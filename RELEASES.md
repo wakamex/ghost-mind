@@ -27,7 +27,7 @@ Each archive contains the `gmind` binary (`gmind.exe` on Windows) and `LICENSE`.
 
 ```bash
 gh attestation verify gmind-vX.Y.Z-aarch64-apple-darwin.tar.gz \
-  --repo wakamex/gmind \
+  --repo wakamex/ghost-mind \
   --signer-workflow wakamex/release-actions/.github/workflows/binary-release.yml
-gh release verify-asset vX.Y.Z gmind-vX.Y.Z-aarch64-apple-darwin.tar.gz --repo wakamex/gmind
+gh release verify-asset vX.Y.Z gmind-vX.Y.Z-aarch64-apple-darwin.tar.gz --repo wakamex/ghost-mind
 ```

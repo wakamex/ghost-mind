@@ -11,7 +11,7 @@ VERSION_NO_V="${TAG_NAME#v}"
 PUSH="${2:-}"
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 GH_BIN="${GH_BIN:-$(command -v gh || echo gh)}"
-REPO="${GMIND_REPO:-wakamex/gmind}"
+REPO="${GMIND_REPO:-wakamex/ghost-mind}"
 TAP_REPO="${HOMEBREW_TAP_REPO:-wakamex/homebrew-tap}"
 BUCKET_REPO="${SCOOP_BUCKET_REPO:-wakamex/scoop-bucket}"
 
