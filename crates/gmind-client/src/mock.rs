@@ -1,9 +1,11 @@
 //! Offline scripted `GhostClient` implementation for deterministic unit and mission tests.
 
+use crate::catalog::CatalogSchema;
 use crate::traits::{GameError, GhostClient};
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// One recorded call made against `MockClient`.
@@ -19,6 +21,7 @@ pub struct MockCallRecord {
 pub struct MockClient {
     holds_lease: bool,
     strict_lease_check: bool,
+    catalog: Option<Arc<CatalogSchema>>,
     queued: HashMap<String, VecDeque<std::result::Result<Value, GameError>>>,
     defaults: HashMap<String, Value>,
     history: Vec<MockCallRecord>,
@@ -30,11 +33,17 @@ impl MockClient {
         Self {
             holds_lease: true,
             strict_lease_check: false,
+            catalog: None,
             queued: HashMap::new(),
             defaults: HashMap::new(),
             history: Vec::new(),
             wait_calls: Vec::new(),
         }
+    }
+
+    pub fn with_catalog(&mut self, catalog: Arc<CatalogSchema>) -> &mut Self {
+        self.catalog = Some(catalog);
+        self
     }
 
     pub fn set_holds_lease(&mut self, held: bool) -> &mut Self {
@@ -85,7 +94,7 @@ fn is_read_command(command: &str) -> bool {
 
 /// Validates Ghost Protocol JSON-RPC argument names for core commands so offline unit tests fail
 /// immediately with `-32602 invalid_params` if code sends unknown or missing parameters.
-fn validate_command_arguments(
+pub fn validate_command_arguments(
     command: &str,
     arguments: &Value,
 ) -> std::result::Result<(), GameError> {
@@ -268,6 +277,11 @@ impl GhostClient for MockClient {
                 "control_required",
                 format!("mutating command {command} requires a writer lease"),
             )));
+        }
+        if let Some(ref catalog) = self.catalog
+            && let Err(msg) = catalog.validate_call(command, &arguments)
+        {
+            return Err(anyhow!(GameError::new(-32602, "invalid_params", msg)));
         }
         if let Err(err) = validate_command_arguments(command, &arguments) {
             return Err(anyhow!(err));

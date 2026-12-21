@@ -629,7 +629,17 @@ pub async fn run_shadow_session(
         }
 
         let (snap, extras) = read_live_tick_batch(client, &limits, &mut poll_cache).await?;
-        let base_hull = *baseline_hull.get_or_insert(snap.hull_damage);
+        let base_hull = match baseline_hull {
+            None => {
+                baseline_hull = Some(snap.hull_damage);
+                snap.hull_damage
+            }
+            Some(prev) if snap.hull_damage < prev => {
+                baseline_hull = Some(snap.hull_damage);
+                snap.hull_damage
+            }
+            Some(prev) => prev,
+        };
 
         // Staggered `list_overview` (20 s parked / 6 s moving) to match watch.ndjson consumers.
         let overview_period = if snap.speed >= crate::safety::CRAFT_PARKED_SPEED_MPS {
@@ -1358,7 +1368,17 @@ async fn run_daemon_session_with_signals_inner(
 
         // 2. Continuous safety-chain guard evaluation (runs even while idle between missions).
         let (snap, extras) = read_live_tick_batch(client, &limits, &mut poll_cache).await?;
-        let base_hull = *baseline_hull_damage.get_or_insert(snap.hull_damage);
+        let base_hull = match baseline_hull_damage {
+            None => {
+                baseline_hull_damage = Some(snap.hull_damage);
+                snap.hull_damage
+            }
+            Some(prev) if snap.hull_damage < prev => {
+                baseline_hull_damage = Some(snap.hull_damage);
+                snap.hull_damage
+            }
+            Some(prev) => prev,
+        };
         status.ticks = ticks;
         status.updated_ms = now_ms();
         status.solar_system_id = Some(snap.solar_system_id);

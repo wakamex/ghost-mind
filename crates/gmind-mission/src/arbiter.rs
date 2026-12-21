@@ -23,9 +23,7 @@ use crate::daemon::{
     write_daemon_status,
 };
 use crate::exec::nav::{DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M};
-use crate::guard::{
-    cast_away, cold_space_cast_candidates, should_cast_for_escape, should_cast_out_of_heat,
-};
+use crate::guard::{cast_away, should_cast_for_escape, should_cast_out_of_heat};
 use crate::mission::mission_sha256;
 use crate::overlay::{LocalOverlay, load_overlay_from};
 use crate::resolve::{anti_sun_point, parse_vec3};
@@ -1057,19 +1055,29 @@ impl EscapeMode {
                     }
                     BackupPrimitive::Hold => world.nearest_shade_point(),
                 };
-                if let Some(candidate_point) = dest {
-                    // Latch the active escape destination for up to 15 s (until within 1.5 km) so
-                    // oscillating backup candidates cannot flip the ship 90 degrees every tick.
-                    let (point, freshly_latched) = match self.last_escape_fly {
+                let fallback_latched = self.last_escape_fly.and_then(|(pt, ts)| {
+                    (world.now_ms.saturating_sub(ts) < 15_000 && norm(sub(pt, here)) > 150.0)
+                        .then_some(pt)
+                });
+                if let Some(candidate_point) = dest.or(fallback_latched) {
+                    // Latch the active escape destination for up to 15 s (until within 150 m) so
+                    // oscillating backup candidates cannot flip the ship or spam fly_to during the
+                    // final 1.5 km approach into shade.
+                    let (point, freshly_latched, since_issue_ms) = match self.last_escape_fly {
                         Some((latched_pt, ts))
                             if world.now_ms.saturating_sub(ts) < 15_000
-                                && norm(sub(latched_pt, here)) > 1_500.0 =>
+                                && norm(sub(latched_pt, here)) > 150.0 =>
                         {
-                            (latched_pt, false)
+                            (latched_pt, false, world.now_ms.saturating_sub(ts))
+                        }
+                        Some((_, ts)) if world.now_ms.saturating_sub(ts) < 3_000 => {
+                            // Even after arriving within 150 m, debounce re-issuing for 3 s so
+                            // the ship can settle into shade instead of spamming fly_to at 1 Hz.
+                            (candidate_point, false, world.now_ms.saturating_sub(ts))
                         }
                         _ => {
                             self.last_escape_fly = Some((candidate_point, world.now_ms));
-                            (candidate_point, true)
+                            (candidate_point, true, 0)
                         }
                     };
                     let dist = norm(sub(point, here));
@@ -1078,13 +1086,11 @@ impl EscapeMode {
                     let emergency_leap = dist >= BACKUP_LEAP_MIN_DISTANCE_M
                         && world.fitted_leap_id.is_some()
                         && (should_use_leap(world, dist) || world.ws.cap_mj >= 40.0);
+                    // Wait 5 s for Leap spool-up (0 -> >500 m/s) before re-issuing fly_to +
+                    // activate_module so we never spam fly_to every tick while accelerating.
                     let need_reissue = freshly_latched
-                        || (emergency_leap && !world.ws.leaping)
-                        || (!world.ws.leaping
-                            && world.snap.speed < 15.0
-                            && self
-                                .last_escape_fly
-                                .is_some_and(|(_, ts)| world.now_ms.saturating_sub(ts) >= 3_000));
+                        || (emergency_leap && !world.ws.leaping && since_issue_ms >= 5_000)
+                        || (!world.ws.leaping && world.snap.speed < 15.0 && since_issue_ms >= 3_000);
                     if need_reissue {
                         self.last_escape_fly = Some((point, world.now_ms));
                         proposals.push(CommandProposal {
@@ -1500,6 +1506,7 @@ async fn run_arbiter_daemon_session_inner(
     let mut overview_tick = 0u64;
     let mut current_mode: &'static str = "Rest";
     let mut park_announced = false;
+    let mut seek_shade_after_failure: Option<String> = None;
     let mut heat_guard_reported = false;
     let mut fuel_low_reported = false;
     let mut last_auto_refuel_tick = 0u64;
@@ -1508,6 +1515,7 @@ async fn run_arbiter_daemon_session_inner(
     let mut cargo_counts: HashMap<String, u64> = HashMap::new();
     let mut fitted_leap_id: Option<Value> = None;
     let mut fitted_miner_id: Option<Value> = None;
+    let mut prev_ship_powered = true;
     let mut last_chain_key: Option<String> = None;
 
     if let Some(ref sink) = base_options.log {
@@ -1625,11 +1633,33 @@ async fn run_arbiter_daemon_session_inner(
 
         // 1. OBSERVE: one batched 1 Hz telemetry RPC + cached static occluders + 3D player coords.
         let (snap, extras) = read_live_tick_batch(client, &limits, &mut poll_cache).await?;
-        let base_hull = *baseline_hull.get_or_insert(snap.hull_damage);
         status.ticks = ticks;
         status.updated_ms = now_ms();
         status.solar_system_id = Some(snap.solar_system_id);
         status.external_k = Some(snap.external_k);
+
+        // Right after a stargate jump the server reports `in_space: true` with `ball_id: null`
+        // and `position: null` for 1-3 s while the new solar system loads. Observe-only until
+        // the ship's position and ball_id populate so we never act against `[0, 0, 0]`.
+        if snap.in_space && snap.ship_ball_id.is_none() && snap.position.is_none() {
+            status.last_event = Some("system_loading_wait".into());
+            write_daemon_status(&config.status_file, &status);
+            continue;
+        }
+
+        // Lower baseline hull damage whenever a repair lowers `snap.hull_damage` so subsequent
+        // combat damage is detected immediately.
+        let base_hull = match baseline_hull {
+            None => {
+                baseline_hull = Some(snap.hull_damage);
+                snap.hull_damage
+            }
+            Some(prev) if snap.hull_damage < prev => {
+                baseline_hull = Some(snap.hull_damage);
+                snap.hull_damage
+            }
+            Some(prev) => prev,
+        };
 
         // Staggered `list_overview` (20 s parked / 6 s moving) to keep live dashboard consumers fresh.
         let overview_period = if snap.speed >= CRAFT_PARKED_SPEED_MPS {
@@ -1646,6 +1676,16 @@ async fn run_arbiter_daemon_session_inner(
             build_live_world_state_from_tick(client, &snap, &extras, &live_overlay, &mut poll_cache)
                 .await;
         atlas.populate_world_state(snap.solar_system_id, &mut ws);
+
+        // If ship power just came back online (`false -> true`), invalidate cached modules so
+        // freshly onlined Leap, Torchlighter, Cast Torch, and Cutting Laser IDs refresh immediately
+        // instead of staying stale as `online: false` for up to 60 ticks.
+        if !prev_ship_powered && ws.ship_powered {
+            poll_cache.invalidate_modules();
+            fitted_leap_id = None;
+            fitted_miner_id = None;
+        }
+        prev_ship_powered = ws.ship_powered;
 
         if signals.take_under_fire() {
             ws.threats.under_active_fire = true;
@@ -1918,16 +1958,24 @@ async fn run_arbiter_daemon_session_inner(
             }
         }
 
-        // 2.6 EMERGENCY PARK-NOW CONTROL (P1): preempts all missions, flies to the nearest
-        //     certified shade, and holds stationary there until the park control file is cleared
-        //     or `gmind daemon stop` is issued.
-        let park_reason = park_requested(&config.control_file);
+        // 2.6 EMERGENCY PARK-NOW CONTROL (P1) & POST-FAILURE SHADE RECOVERY:
+        //     - Explicit `gmind daemon park` preempts all missions, flies to shade, and holds.
+        //     - After a `goal_failed` leaves the daemon idle in sunlight, seek shade automatically
+        //       until shaded (clearing once shade is reached so future missions can run).
+        let explicit_park = park_requested(&config.control_file);
+        if explicit_park.is_none()
+            && seek_shade_after_failure.is_some()
+            && (!state.goals.is_empty() || world.snap.is_shaded(limits.sunlit_k))
+        {
+            seek_shade_after_failure = None;
+        }
+        let park_reason = explicit_park.clone().or_else(|| seek_shade_after_failure.clone());
         if let Some(ref reason) = park_reason {
-            if !state.goals.is_empty() {
+            if explicit_park.is_some() && !state.goals.is_empty() {
                 state.goals.clear();
                 let _ = state.save(&state_path);
             }
-            if !park_announced {
+            if explicit_park.is_some() && !park_announced {
                 park_announced = true;
                 if let Some(ref sink) = base_options.log {
                     sink.write("decision", "park", json!({"reason": reason}));
@@ -1978,16 +2026,14 @@ async fn run_arbiter_daemon_session_inner(
                             });
                         }
                         if should_cast_out_of_heat(&world.ws, &b) {
-                            if let Some(&pt) = cold_space_cast_candidates(&world.ws).first() {
-                                proposals.push(CommandProposal {
-                                    priority: 1,
-                                    goal_id: "P1:park".into(),
-                                    resource: ResourceSlot::CastSlot,
-                                    command: ShipCommand::CastToPoint { point: pt },
-                                    reason: format!("park cast to cold space ({reason})"),
-                                    non_idempotent_op: Some("cast_commit".into()),
-                                });
-                            }
+                            proposals.push(CommandProposal {
+                                priority: 1,
+                                goal_id: "P1:park".into(),
+                                resource: ResourceSlot::CastSlot,
+                                command: ShipCommand::EscapeCast,
+                                reason: format!("park cast to cold space ({reason})"),
+                                non_idempotent_op: Some("cast_commit".into()),
+                            });
                         } else {
                             let dest = match b.primitive {
                                 BackupPrimitive::Shade { point, .. } => Some(point),
@@ -2280,6 +2326,11 @@ async fn run_arbiter_daemon_session_inner(
                                 );
                             }
                         }
+                        ShipCommand::SetShipPower { powered: true } => {
+                            poll_cache.invalidate_modules();
+                            fitted_leap_id = None;
+                            fitted_miner_id = None;
+                        }
                         ShipCommand::UseConsumable { type_name } => {
                             mark_one_shot_goal_completed(&mut state.goals, &win.goal_id);
                             if type_name.eq_ignore_ascii_case("Thermal Salve")
@@ -2357,6 +2408,10 @@ async fn run_arbiter_daemon_session_inner(
                                 sink.write("decision", "goal_failed", payload.clone());
                             }
                             dispatch_hooks(&config.hooks, "goal_failed", &payload);
+                            if state.goals.is_empty() && !world.snap.is_shaded(limits.sunlit_k) {
+                                seek_shade_after_failure =
+                                    Some(format!("post-failure shade seek ({})", win.goal_id));
+                            }
                         }
                     }
                 }

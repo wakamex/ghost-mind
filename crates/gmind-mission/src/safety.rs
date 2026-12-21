@@ -441,6 +441,7 @@ impl SafetySnapshot {
         WorldState {
             pos: self.position.unwrap_or([0.0, 0.0, 0.0]),
             speed_mps: self.speed,
+            leaping: self.speed > 500.0,
             external_k: self.external_k,
             sunlit_external_k: self.external_k.max(ghost_world::SHADOW_TEMP_K),
             internal_k: self.internal_k,

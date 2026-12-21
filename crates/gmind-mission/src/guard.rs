@@ -234,43 +234,12 @@ pub async fn ensure_ship_power(client: &mut impl GhostClient, state_powered: boo
     false
 }
 
-/// Detects whether the ship can execute a Cast escape (`list_abilities` / `list_modules`).
+/// Detects whether the ship can execute a Cast escape via shared `ghost_world::wire` parsing
+/// (requires online Torchlighter + Cast Torch on `list_modules`, with legacy `list_abilities`
+/// fallback only when `list_modules` is unavailable).
 async fn has_casting_gear(client: &mut impl GhostClient) -> bool {
-    if let Ok(abilities) = client.call("list_abilities", json!({})).await
-        && abilities["abilities"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|a| {
-                a["name"]
-                    .as_str()
-                    .or_else(|| a["type_name"].as_str())
-                    .is_some_and(|n| {
-                        let low = n.to_ascii_lowercase();
-                        low.contains("cast") || low.contains("lantern") || low.contains("emitter")
-                    })
-                    && a["available"].as_bool().unwrap_or(true)
-            })
-    {
-        return true;
-    }
-    if let Ok(mods) = client.call("list_modules", json!({})).await
-        && mods["modules"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|m| {
-                let ty = m["type_name"].as_str().unwrap_or("").to_ascii_lowercase();
-                let grp = m["group_name"].as_str().unwrap_or("").to_ascii_lowercase();
-                (ty.contains("lantern")
-                    || ty.contains("emitter")
-                    || ty.contains("cast")
-                    || grp.contains("lantern")
-                    || grp.contains("cast"))
-                    && m["online"].as_bool().unwrap_or(true)
-            })
-    {
-        return true;
+    if let Ok(mods) = client.call("list_modules", json!({})).await {
+        return ghost_world::wire::parse_fitted_modules(&mods).has_casting_gear;
     }
     false
 }
@@ -844,7 +813,16 @@ mod tests {
             "list_abilities",
             json!({
                 "ship_powered": false,
-                "abilities": [{"name": "Cast", "available": true}]
+                "modules": []
+            }),
+        );
+        client.set_default(
+            "list_modules",
+            json!({
+                "modules": [
+                    {"module_id": 1001, "type_name": "Torchlighter", "online": true},
+                    {"module_id": 1002, "type_name": "Cast Torch", "online": true}
+                ]
             }),
         );
         client.set_default("set_ship_power", json!({"issued": true, "changed": true}));
@@ -854,10 +832,13 @@ mod tests {
             json!({"castable": true, "arrival": 1.0, "landing_spread": 5000.0, "fuel_short": false}),
         );
         client.set_default("cast_plot", json!({"ok": true}));
-        client.push_reply("get_cast_status", json!({"plotted": true, "aligned": true}));
+        client.push_reply(
+            "get_cast_status",
+            json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 0.0001}}),
+        );
         client.set_default(
             "get_cast_status",
-            json!({"plotted": false, "charging": false, "phase": {"name": "landing", "left_s": 0.0}}),
+            json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}),
         );
         client.set_default("cast_commit", json!({"ok": true}));
         client.set_default("stop", json!({"ok": true}));

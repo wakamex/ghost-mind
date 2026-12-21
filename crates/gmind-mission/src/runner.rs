@@ -2,15 +2,17 @@
 //! and live `ghost-world` backup execution (escape to shade / consumable wrap on preemption).
 
 use crate::daemon::{EventSignals, LeaseHeartbeat, park_requested, stop_requested, swap_requested};
-use crate::exec::nav::WaypointDetourHook;
+use crate::exec::ExecContext;
+use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, WaypointDetourHook, travel_point_multihop};
 use crate::guard::{
     RecoverablePreemption, cool_and_wait_for_closed_chain, evaluate_guard_chain,
     execute_guard_escape,
 };
 use crate::overlay::AvoidZone;
 use crate::resolve::{
-    DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, find_nearest_occluder, norm,
-    resolve_mining_module, resolve_module, resolve_stargate, resolve_target, sub,
+    DEFAULT_SHADE_CLEARANCE_M, add, compute_anti_sun_shade_point, find_nearest_occluder, norm,
+    parse_vec3, resolve_mining_module, resolve_module, resolve_stargate, resolve_target, scale,
+    sub,
 };
 use crate::safety::{
     SafetyLimits, SafetySnapshot, SafetyVerdict, build_live_world_state, ensure_certified,
@@ -1346,6 +1348,26 @@ async fn fly_point_guarded(
     monitor_guided_flight(client, stop_when_shaded, baseline_hull_damage, options).await
 }
 
+/// Waits briefly for post-cast / post-jump flight suppression (`suppressed: true`) to clear
+/// before issuing `fly_to`, preventing `"the game took the ship"` from immediately aborting the
+/// flight on its first poll.
+async fn wait_for_flight_unsuppressed(
+    client: &mut impl GhostClient,
+    options: &RunOptions,
+) {
+    let mut lease = LeaseKeeper::for_options(options);
+    for _ in 0..15 {
+        let Ok(flight) = client.call("get_flight_input", json!({})).await else {
+            return;
+        };
+        if flight["suppressed"].as_bool() != Some(true) {
+            return;
+        }
+        let _ = client.wait_event(&[], options.poll_interval).await;
+        lease.tick(client).await;
+    }
+}
+
 async fn fly_object_guarded(
     client: &mut impl GhostClient,
     ball_id: &str,
@@ -1353,18 +1375,36 @@ async fn fly_object_guarded(
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<SafetySnapshot> {
-    client
-        .call(
-            "fly_to",
-            json!({
-                "ball_id": ball_id,
-                "distance": gap_m,
-                "go_around": true,
-            }),
-        )
-        .await
-        .context("fly_to target failed")?;
-    monitor_guided_flight(client, false, baseline_hull_damage, options).await
+    wait_for_flight_unsuppressed(client, options).await;
+    for attempt in 0..3 {
+        client
+            .call(
+                "fly_to",
+                json!({
+                    "ball_id": ball_id,
+                    "distance": gap_m,
+                    "go_around": true,
+                }),
+            )
+            .await
+            .context("fly_to target failed")?;
+        let snap = monitor_guided_flight(client, false, baseline_hull_damage, options).await?;
+        let suppressed_abort = client
+            .call("get_flight_input", json!({}))
+            .await
+            .ok()
+            .is_some_and(|f| {
+                f["suppressed"].as_bool() == Some(true)
+                    || f["guided"]["last_end"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("the game took the ship"))
+            });
+        if !suppressed_abort || attempt == 2 {
+            return Ok(snap);
+        }
+        wait_for_flight_unsuppressed(client, options).await;
+    }
+    unreachable!("fly_object_guarded loop returns on attempt 2")
 }
 
 async fn monitor_guided_flight(
@@ -1865,14 +1905,48 @@ async fn execute_jump(
         bail!("jump requires gate_to or target");
     };
 
-    let dist = client
+    let dir_reply = client
         .call("get_direction", json!({"ball_id": ball_id}))
         .await
-        .ok()
+        .ok();
+    let mut dist = dir_reply
+        .as_ref()
         .and_then(|d| d["distance"].as_f64())
         .unwrap_or(0.0);
+
+    // Long Stargate approaches (e.g. landing 60 km off-gate after a site cast) use multi-hop Leap
+    // travel first so the ship closes in ~30 s instead of crawling sublight for 13 minutes and
+    // timing out `max_flight_polls`.
+    if dist >= MULTIHOP_LEAP_MIN_M
+        && let (Some(ship_pos), Some(dir)) = (
+            snap.position,
+            dir_reply.as_ref().and_then(|d| parse_vec3(&d["direction"])),
+        )
+    {
+        wait_for_flight_unsuppressed(client, options).await;
+        let approach_point = add(ship_pos, scale(dir, (dist - 1_800.0).max(0.0)));
+        let mut exec_ctx = ExecContext::new(baseline_hull_damage, options);
+        let _ = travel_point_multihop(client, approach_point, 1_500.0, false, &mut exec_ctx).await?;
+        dist = client
+            .call("get_direction", json!({"ball_id": ball_id}))
+            .await
+            .ok()
+            .and_then(|d| d["distance"].as_f64())
+            .unwrap_or(0.0);
+    }
+
     if dist > 2_500.0 {
         fly_object_guarded(client, &ball_id, 1_500.0, baseline_hull_damage, options).await?;
+        dist = client
+            .call("get_direction", json!({"ball_id": ball_id}))
+            .await
+            .ok()
+            .and_then(|d| d["distance"].as_f64())
+            .unwrap_or(0.0);
+        if dist > 2_500.0 {
+            // One retry if post-cast suppression ended the first approach early.
+            fly_object_guarded(client, &ball_id, 1_500.0, baseline_hull_damage, options).await?;
+        }
     }
 
     let pre = read_safety_snapshot(client, &options.limits).await?;
@@ -1887,6 +1961,19 @@ async fn execute_jump(
         if let Ok(state) = client.call("get_ship_state", json!({})).await {
             let new_sys = state["solar_system_id"].as_u64().unwrap_or(start_system);
             if new_sys != 0 && new_sys != start_system {
+                // Wait briefly for the post-jump grid (`position` / `ball_id`) to finish loading
+                // before returning so the next mission step does not read `position: null`.
+                if parse_vec3(&state["position"]).is_none() {
+                    for _ in 0..6 {
+                        let _ = client.wait_event(&[], options.poll_interval).await;
+                        lease.tick(client).await;
+                        if let Ok(loaded) = client.call("get_ship_state", json!({})).await
+                            && parse_vec3(&loaded["position"]).is_some()
+                        {
+                            break;
+                        }
+                    }
+                }
                 return Ok(json!({
                     "gate": label,
                     "from_system": start_system,
@@ -2873,7 +2960,16 @@ mod tests {
         client.set_default("list_nearby", json!({"objects": []}));
         client.set_default(
             "list_abilities",
-            json!({"ship_powered": true, "abilities": [{"name": "Cast", "available": true}]}),
+            json!({"ship_powered": true, "modules": []}),
+        );
+        client.set_default(
+            "list_modules",
+            json!({
+                "modules": [
+                    {"module_id": 1001, "type_name": "Torchlighter", "online": true},
+                    {"module_id": 1002, "type_name": "Cast Torch", "online": true}
+                ]
+            }),
         );
         client.set_default(
             "get_cast_quote",

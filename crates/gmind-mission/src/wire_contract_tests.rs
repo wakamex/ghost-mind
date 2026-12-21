@@ -414,3 +414,161 @@ async fn live_wire_replay_mission1_refuel_cast_harvest_and_cooldown_return_cast(
     );
     assert!(hb.is_alive(Duration::from_secs(5)));
 }
+
+#[test]
+fn snapshot_sets_leaping_above_500_mps() {
+    let ship_leaping = json!({
+        "ball_id": "9000000000000000001",
+        "in_space": true,
+        "berthed": false,
+        "position": [10_000.0, 0.0, 0.0],
+        "speed": 2077.7,
+        "max_speed": 2077.7,
+        "solar_system_id": 30000001
+    });
+    let ship_sublight = json!({
+        "ball_id": "9000000000000000001",
+        "in_space": true,
+        "berthed": false,
+        "position": [10_000.0, 0.0, 0.0],
+        "speed": 77.7,
+        "max_speed": 77.7,
+        "solar_system_id": 30000001
+    });
+    let temp = json!({"external": 2.7, "internal": 350.0, "overheat_at": 500.0});
+    let shell = json!({"shell_points": 0.0, "shell_points_cap": 100.0});
+    let vitals = json!({"capacitor": 200.0, "capacitor_capacity": 257.0, "fuel": 1000.0, "hull_damage": 0.0, "hull_hp": 2100.0});
+    let ships = json!({"ships": []});
+
+    let ws_leap = crate::safety::snapshot_from_values(
+        &ship_leaping,
+        &temp,
+        &shell,
+        &vitals,
+        &ships,
+        &SafetyLimits::default(),
+    )
+    .to_world_state(&[]);
+    assert!(ws_leap.leaping, "speed > 500 m/s must set WorldState.leaping = true");
+
+    let ws_sub = crate::safety::snapshot_from_values(
+        &ship_sublight,
+        &temp,
+        &shell,
+        &vitals,
+        &ships,
+        &SafetyLimits::default(),
+    )
+    .to_world_state(&[]);
+    assert!(!ws_sub.leaping, "sublight speed must keep WorldState.leaping = false");
+}
+
+#[tokio::test]
+async fn jump_gate_60km_away_waits_for_suppression_uses_multihop_and_jumps_cleanly() {
+    let mut client = MockClient::new();
+    seed_real_stillness_combat_env(&mut client, true);
+    client.set_default("list_ships", json!({"count": 0, "ships": []}));
+    client.set_default("list_nearby", json!({"objects": []}));
+    client.set_default(
+        "list_overview",
+        json!({
+            "objects": [{
+                "ball_id": "9000000000000000777",
+                "name": "Stargate (SYS.B)",
+                "group_name": "Stargate",
+                "distance": 60_000.0
+            }]
+        }),
+    );
+
+    // Initial get_direction is 60 km away; after multihop leap it is 1,200 m away.
+    client.push_reply(
+        "get_direction",
+        json!({"direction": [1.0, 0.0, 0.0], "distance": 60_000.0, "centre_distance": 60_200.0}),
+    );
+    client.set_default(
+        "get_direction",
+        json!({"direction": [1.0, 0.0, 0.0], "distance": 1_200.0, "centre_distance": 1_400.0}),
+    );
+
+    // First get_flight_input simulates post-cast suppression ("the game took the ship"),
+    // second clears suppression so multihop travel proceeds.
+    client.push_reply(
+        "get_flight_input",
+        json!({"suppressed": true, "guided": {"flight": null, "last_end": "the game took the ship (docking, warp or a jump)"}}),
+    );
+    client.set_default(
+        "get_flight_input",
+        json!({"suppressed": false, "guided": {"flight": null}}),
+    );
+
+    // Ship moves from [0,0,0] to [58_200, 0, 0] after the leap hop, then jumps to system 30000002.
+    let at_start = json!({
+        "ball_id": "9000000000000000001",
+        "in_space": true,
+        "berthed": false,
+        "position": [0.0, 0.0, 0.0],
+        "speed": 0.0,
+        "max_speed": 77.7,
+        "solar_system_id": 30000001
+    });
+    let at_gate = json!({
+        "ball_id": "9000000000000000001",
+        "in_space": true,
+        "berthed": false,
+        "position": [58_200.0, 0.0, 0.0],
+        "speed": 0.0,
+        "max_speed": 77.7,
+        "solar_system_id": 30000001
+    });
+    let post_jump_loading = json!({
+        "ball_id": null,
+        "in_space": true,
+        "berthed": false,
+        "position": null,
+        "speed": null,
+        "solar_system_id": 30000002
+    });
+    let post_jump_loaded = json!({
+        "ball_id": "9000000000000000002",
+        "in_space": true,
+        "berthed": false,
+        "position": [5_000.0, 0.0, 0.0],
+        "speed": 0.0,
+        "max_speed": 77.7,
+        "solar_system_id": 30000002
+    });
+    // Preflight + execute_jump snap + multihop hop 1 snap + multihop flight poll snaps
+    for _ in 0..4 {
+        client.push_reply("get_ship_state", at_start.clone());
+    }
+    for _ in 0..4 {
+        client.push_reply("get_ship_state", at_gate.clone());
+    }
+    client.push_reply("get_ship_state", post_jump_loading);
+    client.set_default("get_ship_state", post_jump_loaded);
+    client.set_default("jump", json!({"ok": true}));
+    client.set_default("deactivate_module", json!({"ok": true}));
+
+    let mission = parse_mission_str(r#"[{"do": "jump", "gate_to": "SYS.B"}]"#).unwrap();
+    let rep = run_mission(
+        &mut client,
+        &mission,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            external_lease_renewer: true,
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect("60 km jump must wait for suppression, leap close, and jump cleanly");
+    assert_eq!(rep.steps.len(), 1);
+    assert!(
+        client.history().iter().any(|c| c.command == "activate_module"),
+        "60 km gate approach must engage Leap via travel_point_multihop"
+    );
+    assert!(
+        client.history().iter().any(|c| c.command == "jump"),
+        "must execute jump once within 2,500 m"
+    );
+}

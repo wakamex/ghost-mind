@@ -16,6 +16,7 @@ pub mod signature;
 pub mod stack;
 pub mod step;
 pub mod telemetry;
+pub mod wire_replay;
 #[cfg(test)]
 mod wire_contract_tests;
 
@@ -83,6 +84,7 @@ pub use safety::{
     select_backup_plan,
 };
 pub use telemetry::{LogSink, LoggingClient};
+pub use wire_replay::{WireBucket, WireReplayConfig, WireReplayReport, WireSample, replay_wire_logs};
 pub use signature::{
     ALG_MLDSA44_ED25519, MISSION_SIG_CONTEXT, MissionSignature, OfficerEntry, OfficerKeypair,
     SIG_BLOCK_END, SIG_BLOCK_START, TribeRoster, VerificationResult, build_officer_entry,

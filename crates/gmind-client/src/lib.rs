@@ -4,6 +4,7 @@
 //! frames on macOS and Linux) or message-mode named pipe (on Windows). Exposes a minimal
 //! `GhostClient` async trait shared between the live `Client` and the offline `MockClient`.
 
+pub mod catalog;
 pub mod client;
 pub mod mock;
 pub mod registry;
@@ -11,8 +12,9 @@ pub mod token_store;
 pub mod traits;
 pub mod transport;
 
+pub use catalog::{CatalogCommand, CatalogSchema};
 pub use client::{CTL_VERSION, Client, DEFAULT_SCOPES, VALID_SCOPES};
-pub use mock::{MockCallRecord, MockClient};
+pub use mock::{MockCallRecord, MockClient, validate_command_arguments};
 pub use registry::{
     Endpoint, Instance, InstanceStatus, RegistryEntry, STALE_HEARTBEAT_SECS, app_root, instances,
     instances_in, registry_dir, scan_registry, scan_registry_in, select_instance,

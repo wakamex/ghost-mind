@@ -3,8 +3,9 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use gmind_client::{
-    Client, DEFAULT_SCOPES, Endpoint, Instance, InstanceStatus, app_root, default_token_dir,
-    instances, load_token, registry_dir, save_token, scan_registry, select_instance,
+    CatalogSchema, Client, DEFAULT_SCOPES, Endpoint, Instance, InstanceStatus, app_root,
+    default_token_dir, instances, load_token, registry_dir, save_token, scan_registry,
+    select_instance,
 };
 use gmind_mission::{
     AvoidZone, DAEMON_LEASE_RENEW_S, DAEMON_LEASE_TTL_S, DEFAULT_CLIENT_EXIT_AFTER_S,
@@ -24,7 +25,7 @@ use gmind_mission::{
     resolve_mission_path, run_arbiter_daemon_session, run_mission, run_shadow_session,
     run_stack_watched, save_overlay_to, save_roster_to, save_stack_file, spawn_detached_command,
     split_signed_mission_text, starter_overlay_toml, stop_requested, verify_signed_mission_text,
-    write_park_request, write_stop_request, write_swap_request,
+    WireReplayConfig, replay_wire_logs, write_park_request, write_stop_request, write_swap_request,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -278,11 +279,29 @@ enum Command {
         json: bool,
     },
 
-    /// Replay `psf_snapshot` safety decisions or run thermal audits on `watch.ndjson` logs offline.
+    /// Replay `psf_snapshot` safety decisions, thermal audits, or full raw wire-decoder audits on `watch.ndjson` logs offline.
     Replay {
         /// One or more `.ndjson` telemetry log files produced by `--log`.
         #[arg(long = "logs", required = true)]
         logs: Vec<PathBuf>,
+        /// Run raw wire-decoder, catalog-schema, and P0 arbiter safety replay on recorded polls.
+        #[arg(long)]
+        wire: bool,
+        /// Optional `gmind catalog --json` file for full 295-command RPC argument validation (`--wire`).
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+        /// Optional local `overlay.toml` to apply during `--wire` ContactTracker / safety replay.
+        #[arg(long)]
+        overlay: Option<PathBuf>,
+        /// Optional self character ID override for `--wire` own-hull filtering.
+        #[arg(long)]
+        self_character_id: Option<u64>,
+        /// Restrict `--wire` audit to records with this `src` label (e.g. `gmind-daemon` or `ghostd`).
+        #[arg(long)]
+        src: Option<String>,
+        /// Optional maximum number of non-empty log lines to scan (`--wire`).
+        #[arg(long)]
+        limit: Option<usize>,
         /// Run thermal model audit instead of safety-decision replay.
         #[arg(long)]
         thermal: bool,
@@ -304,7 +323,7 @@ enum Command {
         /// Optional file path to write JSON output (`--audit-json` or `--json`).
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Exit non-zero if any decision differs (loosening, tightening, or detail change).
+        /// Exit non-zero if any decision differs (loosening, tightening, detail change, or `--wire` findings).
         #[arg(long)]
         zero_diff: bool,
         /// Output JSON.
@@ -918,6 +937,12 @@ fn run() -> Result<()> {
         } => cmd_daemon_status(status.as_deref(), log.as_deref(), max_stale_s, as_json),
         Command::Replay {
             logs,
+            wire,
+            catalog,
+            overlay,
+            self_character_id,
+            src,
+            limit,
             thermal,
             checkpoint,
             full,
@@ -929,6 +954,12 @@ fn run() -> Result<()> {
             json: as_json,
         } => cmd_replay(
             &logs,
+            wire,
+            catalog.as_deref(),
+            overlay.as_deref(),
+            self_character_id,
+            src.as_deref(),
+            limit,
             thermal,
             checkpoint.as_deref(),
             full,
@@ -2372,6 +2403,12 @@ fn cmd_overlay(action: OverlayCommand) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 fn cmd_replay(
     logs: &[PathBuf],
+    wire: bool,
+    catalog: Option<&Path>,
+    overlay: Option<&Path>,
+    self_character_id: Option<u64>,
+    src: Option<&str>,
+    limit: Option<usize>,
     thermal: bool,
     checkpoint: Option<&Path>,
     full: bool,
@@ -2382,6 +2419,86 @@ fn cmd_replay(
     zero_diff: bool,
     as_json: bool,
 ) -> Result<()> {
+    if wire {
+        let cat_schema = match catalog {
+            Some(p) => Some(CatalogSchema::from_file(p)?),
+            None => None,
+        };
+        let ov = match overlay {
+            Some(p) => load_overlay_from(p)?,
+            None => gmind_mission::LocalOverlay::default(),
+        };
+        let cfg = WireReplayConfig {
+            catalog: cat_schema,
+            overlay: ov,
+            self_character_id,
+            src_filter: src.map(str::to_owned),
+            max_records: limit,
+        };
+        let report = replay_wire_logs(logs, &cfg)?;
+        let body = serde_json::to_string_pretty(&report)?;
+        if let Some(dest) = out {
+            std::fs::write(dest, &body)
+                .with_context(|| format!("writing wire replay report {}", dest.display()))?;
+        }
+        if as_json {
+            println!("{body}");
+        } else {
+            println!(
+                "Wire replay: {} file(s), {} lines ({} matched), {} ticks, catalog={} cmds, self_char={:?}",
+                report.files_scanned,
+                report.lines_read,
+                report.records_matched,
+                report.ticks_evaluated,
+                report.catalog_commands_loaded,
+                report.detected_self_character_id,
+            );
+            println!(
+                "Envelope: invalid_json={} envelope_issues={} seq_regressions={}",
+                report.invalid_json_lines, report.envelope_issues, report.seq_regressions
+            );
+            println!(
+                "Findings: decoder_anomalies={} emitted_catalog_violations={} behavioral_findings={} recorded_catalog_violations={} rpc_errors={}",
+                report.decoder_anomalies.len(),
+                report.emitted_catalog_violations.len(),
+                report.behavioral_findings.len(),
+                report.recorded_catalog_violations.len(),
+                report.rpc_errors.len(),
+            );
+            if !report.escape_ticks_by_contact.is_empty() {
+                println!("Escape ticks by contact: {:?}", report.escape_ticks_by_contact);
+                println!("Escape commands proposed: {:?}", report.escape_commands_proposed);
+            }
+            for (label, map) in [
+                ("Decoder anomalies", &report.decoder_anomalies),
+                ("Emitted catalog violations", &report.emitted_catalog_violations),
+                ("Behavioral findings", &report.behavioral_findings),
+                ("Recorded catalog violations", &report.recorded_catalog_violations),
+                ("Recorded RPC errors", &report.rpc_errors),
+            ] {
+                if !map.is_empty() {
+                    println!("\n{label}:");
+                    for (k, b) in map {
+                        let sample = b
+                            .samples
+                            .first()
+                            .map(|s| format!(" [seq={:?} {}:{} {}]", s.seq, s.file, s.line, s.detail))
+                            .unwrap_or_default();
+                        println!("  - {k}: count={} (seq {:?}..{:?}){sample}", b.count, b.first_seq, b.last_seq);
+                    }
+                }
+            }
+        }
+        if zero_diff && report.has_findings() {
+            bail!(
+                "wire replay failed: {} decoder anomalies, {} emitted catalog violations, {} behavioral findings",
+                report.decoder_anomalies.len(),
+                report.emitted_catalog_violations.len(),
+                report.behavioral_findings.len(),
+            );
+        }
+        return Ok(());
+    }
     let use_bundle = checkpoint.is_some() || audit_json || show_stats;
     if use_bundle {
         let bundle = ghost_world::decision_replay::update_replay_checkpoint(

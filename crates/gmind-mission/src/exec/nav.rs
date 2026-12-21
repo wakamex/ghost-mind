@@ -1015,14 +1015,21 @@ pub async fn execute_static_cast(
         let _ = client.wait_event(&[], ctx.options.poll_interval).await;
         ctx.lease.tick(client).await;
         let status = client.call("get_cast_status", json!({})).await?;
-        let phase = &status["phase"];
-        if phase["name"] == "stopped" {
+        let parsed = ghost_world::cast::parse_cast_status(&status);
+        let phase_name = parsed
+            .as_ref()
+            .and_then(|s| s.phase_name.as_deref())
+            .unwrap_or("");
+        if phase_name == "stopped" {
             bail!("static_cast charge was stopped before landing");
         }
-        if (phase["name"] == "landing" && phase["left_s"].as_f64().unwrap_or(1.0) <= 0.0)
-            || (status["plotted"].as_bool() == Some(false)
-                && !status["charging"].as_bool().unwrap_or(false))
-        {
+        let landed = parsed.as_ref().is_some_and(|s| {
+            s.arrival_present
+                || (s.phase_name.as_deref() == Some("landing")
+                    && s.phase_left_s.unwrap_or(1.0) <= 0.0)
+                || (!s.plotted && !s.charging && status["static"].is_null())
+        });
+        if landed {
             arrival = status["arrival"].clone();
             break;
         }
