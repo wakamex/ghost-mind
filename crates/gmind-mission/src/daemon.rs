@@ -106,6 +106,7 @@ pub struct EventSignals {
     pub industry_job_ready: AtomicBool,
     pub object_changed: AtomicBool,
     pub dock_changed: AtomicBool,
+    pub jumped: AtomicBool,
     pub events_received: AtomicU64,
     wake: tokio::sync::Notify,
 }
@@ -168,7 +169,11 @@ impl EventSignals {
                 self.dock_changed.store(true, Ordering::Release);
                 urgent_wake = true;
             }
-            "jumped" | "cast_landed" | "cast_stopped" | "status_effect_applied" | "fuel_low" => {
+            "jumped" => {
+                self.jumped.store(true, Ordering::Release);
+                urgent_wake = true;
+            }
+            "cast_landed" | "cast_stopped" | "status_effect_applied" | "fuel_low" => {
                 urgent_wake = true;
             }
             _ => {}
@@ -199,6 +204,11 @@ impl EventSignals {
     /// Consumes the one-shot `dock_changed` flag (used to refresh cached fitted modules).
     pub fn take_dock_changed(&self) -> bool {
         self.dock_changed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Consumes the one-shot `jumped` flag (used to detect Stargate jump-in transitions).
+    pub fn take_jumped(&self) -> bool {
+        self.jumped.swap(false, Ordering::AcqRel)
     }
 
     /// Consumes transient combat-event triggers (`incoming_combat_hit || attacked_by || hull_low`).

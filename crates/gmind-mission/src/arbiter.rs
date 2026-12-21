@@ -1429,6 +1429,14 @@ pub fn mission_to_active_goal(
     })
 }
 
+/// Hold window after a Stargate jump during which EVE Frontier's transient post-jump
+/// `temporal_drift` ("Strain", observed 5-7 s with grace 0.03-0.15 across 9/9 live gate jumps)
+/// is allowed to disarm in place instead of burning a 300 Gm escape cast on every gate jump.
+const POST_JUMP_STRAIN_HOLD: Duration = Duration::from_secs(15);
+/// Maximum `strain_grace` tolerated during `POST_JUMP_STRAIN_HOLD`; grace >= 0.30 or
+/// `strain_triggered == true` escapes immediately.
+const POST_JUMP_STRAIN_MAX_GRACE: f64 = 0.30;
+
 /// Runs the single-owner tick-driven arbiter daemon session over an authenticated `GhostClient`.
 ///
 /// Replaces blocking inline stack execution with one owner loop:
@@ -1530,6 +1538,8 @@ async fn run_arbiter_daemon_session_inner(
     let mut fitted_leap_id: Option<Value> = None;
     let mut fitted_miner_id: Option<Value> = None;
     let mut prev_ship_powered = true;
+    let mut prev_solar_system_id: Option<u64> = None;
+    let mut last_jump_at: Option<Instant> = None;
     let mut last_chain_key: Option<String> = None;
 
     if let Some(ref sink) = base_options.log {
@@ -1653,6 +1663,16 @@ async fn run_arbiter_daemon_session_inner(
         status.updated_ms = now_ms();
         status.solar_system_id = Some(snap.solar_system_id);
         status.external_k = Some(snap.external_k);
+
+        let saw_jump_event = signals.take_jumped();
+        let sys_changed = snap.solar_system_id != 0
+            && prev_solar_system_id.is_some_and(|prev| prev != snap.solar_system_id);
+        if snap.solar_system_id != 0 {
+            prev_solar_system_id = Some(snap.solar_system_id);
+        }
+        if saw_jump_event || sys_changed {
+            last_jump_at = Some(Instant::now());
+        }
 
         // Right after a stargate jump the server reports `in_space: true` with `ball_id: null`
         // and `position: null` for 1-3 s while the new solar system loads. Observe-only until
@@ -1833,6 +1853,21 @@ async fn run_arbiter_daemon_session_inner(
                     *cargo_counts.entry(name.to_ascii_lowercase()).or_insert(0) += qty;
                 }
             }
+        }
+
+        // Suppress EVE Frontier's 5-7 s transient post-jump Strain arm (`grace < 0.30`,
+        // `triggered == false`, within 15 s of jumping systems) while holding mission execution
+        // until it disarms. Real Rift/mass Strain (outside the jump window, `grace >= 0.30`,
+        // `triggered == true`, or still armed past 15 s) opens `StrainAndCorruption` immediately.
+        let post_jump_strain_hold = last_jump_at
+            .is_some_and(|t| t.elapsed() < POST_JUMP_STRAIN_HOLD)
+            && ws.strain_armed
+            && !ws.strain_triggered
+            && ws.strain_grace < POST_JUMP_STRAIN_MAX_GRACE;
+        if post_jump_strain_hold {
+            ws.strain_armed = false;
+            ws.strain_grace = 0.0;
+            status.last_event = Some("post_jump_strain_settle".into());
         }
 
         let chain_state = chain(&ws, &env, &cal);
@@ -2205,9 +2240,9 @@ async fn run_arbiter_daemon_session_inner(
         }
 
         // 3. P2..PN GOALS: evaluate every active goal in priority order against live ArbiterWorld
-        //    (suppressed while emergency park-now hold is active).
+        //    (suppressed while emergency park-now hold or post-jump Strain settle hold is active).
         let mut completed_indices = Vec::new();
-        if park_reason.is_none() {
+        if park_reason.is_none() && !post_jump_strain_hold {
             for (idx, g) in state.goals.iter_mut().enumerate() {
                 match g.tick(&world, &state.delivered, base_options) {
                     GoalTick::Propose(mut props) => proposals.append(&mut props),
