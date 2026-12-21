@@ -2865,10 +2865,10 @@ async fn cmd_daemon_shadow(
     let signals = EventSignals::new();
 
     // Pipe 1: dedicated read-only subscribed event stream (no writer lease).
-    let (_inst1, event_client) = connect_authenticated(program, character, pid)
+    let (inst1, event_client) = connect_authenticated(program, character, pid)
         .await
         .context("connecting shadow Pipe 1 (events)")?;
-    let (_subscribed, mut rx) = event_client
+    let (subscribed, mut rx) = event_client
         .into_events(None)
         .await
         .context("subscribing shadow Pipe 1 to game events")?;
@@ -2892,6 +2892,9 @@ async fn cmd_daemon_shadow(
         max_ticks: 0,
         max_duration: duration_s.map(std::time::Duration::from_secs),
         control_file: control,
+        character_id: inst1.character_id,
+        character_name: inst1.character_name,
+        subscribed_events: subscribed,
     };
 
     let report = run_shadow_session(&mut logged, &sink, signals, &cfg, &overlay).await;

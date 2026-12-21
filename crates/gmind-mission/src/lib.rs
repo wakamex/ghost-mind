@@ -58,9 +58,10 @@ pub use resolve::{
 pub use runner::{BackupExecution, RunOptions, RunReport, StepOutcome, execute_backup_plan, run_mission};
 pub use safety::{
     CRAFT_CLEAR_M, CRAFT_PARKED_SHADE_CLEAR_M, CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K,
-    NearbyShipSummary, SafetyLimits, SafetySnapshot, SafetyVerdict, StaggeredPollCache,
-    build_live_world_state, build_live_world_state_cached, craft_player_hold,
-    evaluate_backup_decision, evaluate_inflight, evaluate_preflight, read_safety_snapshot,
+    LiveTickExtras, NearbyShipSummary, SafetyLimits, SafetySnapshot, SafetyVerdict,
+    StaggeredPollCache, build_live_world_state, build_live_world_state_cached,
+    build_live_world_state_from_tick, craft_player_hold, evaluate_backup_decision,
+    evaluate_inflight, evaluate_preflight, read_live_tick_batch, read_safety_snapshot,
     select_backup_plan,
 };
 pub use telemetry::{LogSink, LoggingClient};

@@ -4,7 +4,7 @@
 //! `ghost_world::WorldState`, checks preflight and in-flight safety invariants, certifies actions
 //! with `ghost_world::safety_filter`, and selects `BackupPlan` escape trajectories when preempted.
 
-use crate::overlay::AvoidZone;
+use crate::overlay::{AvoidZone, LocalOverlay};
 use crate::resolve::{DEFAULT_SHADE_CLEARANCE_M, add, parse_vec3, scale, try_exact_hull_shade_point};
 use anyhow::{Context, Result};
 use ghost_world::safety_filter::{
@@ -14,6 +14,7 @@ use ghost_world::safety_filter::{
 use gmind_client::GhostClient;
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 /// Safety thresholds enforced before and during a mission.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -51,6 +52,8 @@ pub struct NearbyShipSummary {
     pub speed_mps: f64,
     pub targeting_me: bool,
     pub attacking_me: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<[f64; 3]>,
 }
 
 /// Default player clearance radius (m) for crafting in sunlit space or with moving players.
@@ -103,26 +106,75 @@ pub fn craft_player_hold(
     worst
 }
 
-/// Staggered cache for heavy client-side lookups (`list_nearby`, `list_cargo`) that can cause
-/// 120-154 ms client main-thread frame stalls when batched together every 1-3 s.
+/// Static occluder geometry cached per solar system + `ball_id` (asteroids and structures do not
+/// move, so `get_direction` and `get_collision_shapes` are queried once per rock instead of every
+/// 1 Hz safety tick).
+#[derive(Debug, Clone, PartialEq)]
+struct CachedOccluder {
+    pos: [f64; 3],
+    radius_m: f64,
+    exact_shade_point: Option<[f64; 3]>,
+}
+
+/// Optional extra replies collected inside the batched 1 Hz live tick RPC (`read_live_tick_batch`)
+/// so steady-state ticks make one 9-call batch instead of separate sequential round-trips.
+#[derive(Debug, Clone, Default)]
+pub struct LiveTickExtras {
+    pub dock_status: Option<Value>,
+    pub flight_input: Option<Value>,
+    pub cast_status: Option<Value>,
+    pub abilities: Option<Value>,
+}
+
+/// Staggered cache for heavy and static client-side lookups (`list_nearby`, `list_cargo`,
+/// `list_landmarks`, `list_modules`, and static occluder `get_direction` / `get_collision_shapes`).
 ///
 /// Reuses the battle-tested backoff cadence: `list_nearby` refreshes every 20 s while parked,
 /// 6 s while moving, and within 3 s after `object_added`/`object_removed`; `list_cargo` refreshes
-/// every 10 s; both are staggered so they do not fire in the same tick. `list_ships` is never
-/// cached and stays on every safety tick.
+/// every 10 s; both are staggered so they do not fire in the same tick. Static per-system state
+/// (`list_landmarks`, `list_modules`, and asteroid/structure geometry) is cached per solar system
+/// so steady-state shadow/guard ticks run at ~1 Hz (~150 ms/tick) instead of stalling on repeated
+/// `get_collision_shapes` RPCs. `list_ships` is never cached and stays on every 1 Hz tick.
 #[derive(Debug, Default, Clone)]
 pub struct StaggeredPollCache {
     tick: u64,
+    cached_system_id: Option<u64>,
     last_nearby_tick: Option<u64>,
     last_cargo_tick: Option<u64>,
+    last_modules_tick: Option<u64>,
     object_event_pending: bool,
     cached_nearby: Option<Value>,
     cached_cargo: Option<Value>,
+    cached_suns: Option<Vec<[f64; 3]>>,
+    cached_modules: Option<Value>,
+    cached_occluders: HashMap<String, CachedOccluder>,
 }
 
 impl StaggeredPollCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Clears per-system caches (`suns`, `modules`, `occluders`, `nearby`) when jumping systems.
+    pub fn set_system(&mut self, solar_system_id: u64) {
+        if solar_system_id == 0 {
+            return;
+        }
+        if self.cached_system_id != Some(solar_system_id) {
+            self.cached_system_id = Some(solar_system_id);
+            self.cached_suns = None;
+            self.cached_modules = None;
+            self.last_modules_tick = None;
+            self.cached_occluders.clear();
+            self.cached_nearby = None;
+            self.last_nearby_tick = None;
+        }
+    }
+
+    /// Invalidates cached module state (for example after `dock_changed` or fitting changes).
+    pub fn invalidate_modules(&mut self) {
+        self.cached_modules = None;
+        self.last_modules_tick = None;
     }
 
     /// Marks that an `object_added` or `object_removed` event arrived so `list_nearby` wakes
@@ -159,6 +211,13 @@ impl StaggeredPollCache {
         }
     }
 
+    fn need_modules(&self) -> bool {
+        self.cached_modules.is_none()
+            || self
+                .last_modules_tick
+                .is_none_or(|t| self.tick.saturating_sub(t) >= 60)
+    }
+
     fn record_nearby(&mut self, value: Value) {
         self.last_nearby_tick = Some(self.tick);
         self.object_event_pending = false;
@@ -168,6 +227,11 @@ impl StaggeredPollCache {
     fn record_cargo(&mut self, value: Value) {
         self.last_cargo_tick = Some(self.tick);
         self.cached_cargo = Some(value);
+    }
+
+    fn record_modules(&mut self, value: Value) {
+        self.last_modules_tick = Some(self.tick);
+        self.cached_modules = Some(value);
     }
 }
 
@@ -201,6 +265,9 @@ pub struct SafetySnapshot {
     pub capacitor_capacity: f64,
     pub fuel: f64,
     pub nearby_players: Vec<NearbyShipSummary>,
+    /// All non-NPC players seen in `list_ships` at any range (sorted by distance).
+    #[serde(default)]
+    pub all_players: Vec<NearbyShipSummary>,
     pub aggressors: Vec<NearbyShipSummary>,
 }
 
@@ -212,6 +279,7 @@ impl SafetySnapshot {
     /// Projects this live telemetry snapshot (plus optional local overlay avoid zones) into the
     /// shared `ghost_world::WorldState` consumed by `evaluate_safety_filter`.
     pub fn to_world_state(&self, avoid_zones: &[AvoidZone]) -> WorldState {
+        let ship_pos = self.position.unwrap_or([0.0, 0.0, 0.0]);
         let kill_zones: Vec<[f64; 3]> = avoid_zones
             .iter()
             .filter(|z| z.solar_system_id.is_none_or(|s| s == self.solar_system_id))
@@ -220,12 +288,21 @@ impl SafetySnapshot {
         let nearby_players: Vec<NearbyPlayer> = self
             .nearby_players
             .iter()
-            .map(|p| NearbyPlayer {
-                ball_id: p.ball_id.clone(),
-                name: p.name.clone(),
-                pos: self.position.unwrap_or([0.0, 0.0, 0.0]),
-                radius_m: 30.0,
-                speed_mps: p.speed_mps,
+            .map(|p| {
+                // Use resolved 3D position when known; otherwise preserve scalar distance along +X
+                // so threat geometry never collapses onto our own ship coordinate.
+                let fallback_pos = if p.distance_m.is_finite() {
+                    [ship_pos[0] + p.distance_m, ship_pos[1], ship_pos[2]]
+                } else {
+                    ship_pos
+                };
+                NearbyPlayer {
+                    ball_id: p.ball_id.clone(),
+                    name: p.name.clone(),
+                    pos: p.position.unwrap_or(fallback_pos),
+                    radius_m: 30.0,
+                    speed_mps: p.speed_mps,
+                }
             })
             .collect();
         let targeting_me = self.aggressors.iter().any(|a| a.targeting_me);
@@ -382,44 +459,142 @@ pub fn ensure_certified(label: &str, decision: SafetyDecision) -> Result<()> {
 }
 
 /// Enriches a `SafetySnapshot` into a live `ghost_world::WorldState` by querying star positions,
-/// up to 6 nearest solid occluders, and cargo consumables (Thermal Salves, Psyche Inoculations).
+/// up to 6 nearest solid occluders, cargo consumables, and 3D positions for nearby players.
 pub async fn build_live_world_state(
     client: &mut impl GhostClient,
     snapshot: &SafetySnapshot,
     avoid_zones: &[AvoidZone],
 ) -> WorldState {
-    build_live_world_state_inner(client, snapshot, avoid_zones, None).await
+    build_live_world_state_inner(client, snapshot, None, None, avoid_zones, None).await
 }
 
 /// Same as `build_live_world_state`, reusing a `StaggeredPollCache` across repeated polls so
-/// `list_nearby` and `list_cargo` are staggered and backed off while parked.
+/// `list_nearby`, `list_cargo`, `list_landmarks`, `list_modules`, and static occluder geometry
+/// are cached/staggered across 1 Hz ticks.
 pub async fn build_live_world_state_cached(
     client: &mut impl GhostClient,
     snapshot: &SafetySnapshot,
     avoid_zones: &[AvoidZone],
     cache: &mut StaggeredPollCache,
 ) -> WorldState {
-    build_live_world_state_inner(client, snapshot, avoid_zones, Some(cache)).await
+    build_live_world_state_inner(client, snapshot, None, None, avoid_zones, Some(cache)).await
+}
+
+/// Builds a live `WorldState` from one batched 1 Hz tick (`read_live_tick_batch`), reusing cached
+/// per-system suns, modules, and static occluder geometry (`get_direction` / `get_collision_shapes`
+/// queried once per `ball_id` per system) and resolving real 3D positions (`ship_pos + dir * dist`)
+/// via one batched `get_direction` call for nearby players and tracked profiled pilots.
+pub async fn build_live_world_state_from_tick(
+    client: &mut impl GhostClient,
+    snapshot: &SafetySnapshot,
+    extras: &LiveTickExtras,
+    overlay: &LocalOverlay,
+    cache: &mut StaggeredPollCache,
+) -> WorldState {
+    build_live_world_state_inner(
+        client,
+        snapshot,
+        Some(extras),
+        Some(overlay),
+        &overlay.avoid_zones,
+        Some(cache),
+    )
+    .await
 }
 
 async fn build_live_world_state_inner(
     client: &mut impl GhostClient,
     snapshot: &SafetySnapshot,
+    extras: Option<&LiveTickExtras>,
+    overlay: Option<&LocalOverlay>,
     avoid_zones: &[AvoidZone],
     mut cache: Option<&mut StaggeredPollCache>,
 ) -> WorldState {
     let mut ws = snapshot.to_world_state(avoid_zones);
 
+    if let Some(c) = cache.as_deref_mut() {
+        c.set_system(snapshot.solar_system_id);
+    }
     let (refresh_nearby, refresh_cargo) = match cache.as_deref_mut() {
         Some(c) => c.plan_refresh(snapshot.speed),
         None => (true, true),
     };
 
-    if let Ok(landmarks) = client
+    // 1. Resolve real 3D positions for nearby players (within clearance) and tracked overlay
+    //    pilots (hunters/opportunists/armed_unknown/avoid_pilots at any range) in one batch.
+    if let Some(ship_pos) = snapshot.position {
+        let mut to_resolve: Vec<&NearbyShipSummary> = Vec::new();
+        let source_players = if snapshot.all_players.is_empty() {
+            &snapshot.nearby_players
+        } else {
+            &snapshot.all_players
+        };
+        for p in source_players {
+            if p.ball_id.is_empty() {
+                continue;
+            }
+            let in_nearby = snapshot
+                .nearby_players
+                .iter()
+                .any(|n| n.ball_id == p.ball_id);
+            let tracked = overlay.is_some_and(|ov| ov.is_tracked_pilot(&p.name));
+            if in_nearby || tracked || p.attacking_me || p.targeting_me {
+                to_resolve.push(p);
+            }
+        }
+        if !to_resolve.is_empty() {
+            let calls: Vec<(&str, Value)> = to_resolve
+                .iter()
+                .map(|p| ("get_direction", json!({"ball_id": p.ball_id})))
+                .collect();
+            let mut resolved_map: HashMap<&str, [f64; 3]> = HashMap::new();
+            if let Ok(replies) = client.call_batch(&calls).await {
+                for (player, reply) in to_resolve.iter().zip(replies) {
+                    if let Ok(dir_reply) = reply
+                        && let Some(dir) = parse_vec3(&dir_reply["direction"])
+                    {
+                        let dist = dir_reply["centre_distance"]
+                            .as_f64()
+                            .or_else(|| dir_reply["distance"].as_f64())
+                            .unwrap_or(player.distance_m);
+                        if dist.is_finite() {
+                            resolved_map
+                                .insert(player.ball_id.as_str(), add(ship_pos, scale(dir, dist)));
+                        }
+                    }
+                }
+            }
+            // Update existing nearby_players with their resolved 3D positions and include any
+            // tracked out-of-25km profiled pilot so threat-avoidance geometry sees them too.
+            for np in &mut ws.nearby_players {
+                if let Some(&pos) = resolved_map.get(np.ball_id.as_str()) {
+                    np.pos = pos;
+                }
+            }
+            for p in &to_resolve {
+                if !ws.nearby_players.iter().any(|np| np.ball_id == p.ball_id)
+                    && let Some(&pos) = resolved_map.get(p.ball_id.as_str())
+                {
+                    ws.nearby_players.push(NearbyPlayer {
+                        ball_id: p.ball_id.clone(),
+                        name: p.name.clone(),
+                        pos,
+                        radius_m: 30.0,
+                        speed_mps: p.speed_mps,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Star landmarks (cached once per solar system when using StaggeredPollCache).
+    let suns = if let Some(cached) = cache.as_deref().and_then(|c| c.cached_suns.clone()) {
+        cached
+    } else if let Ok(landmarks) = client
         .call("list_landmarks", json!({"kind": "sun"}))
         .await
     {
-        let suns: Vec<[f64; 3]> = landmarks["landmarks"]
+        let parsed: Vec<[f64; 3]> = landmarks["landmarks"]
             .as_array()
             .into_iter()
             .flatten()
@@ -430,12 +605,21 @@ async fn build_live_world_state_inner(
             })
             .filter_map(|lm| parse_vec3(&lm["position"]))
             .collect();
-        if !suns.is_empty() {
-            ws.sun_pos = suns[0];
-            ws.suns = suns;
+        if !parsed.is_empty()
+            && let Some(c) = cache.as_deref_mut()
+        {
+            c.cached_suns = Some(parsed.clone());
         }
+        parsed
+    } else {
+        Vec::new()
+    };
+    if !suns.is_empty() {
+        ws.sun_pos = suns[0];
+        ws.suns = suns;
     }
 
+    // 3. Cargo consumables (staggered every 10 ticks).
     let cargo_val = if refresh_cargo {
         if let Ok(cargo) = client.call("list_cargo", json!({})).await {
             if let Some(c) = cache.as_deref_mut() {
@@ -464,6 +648,7 @@ async fn build_live_world_state_inner(
         ws.psyche_inoculations = u32::try_from(psyche).unwrap_or(u32::MAX);
     }
 
+    // 4. Nearby solid occluders (list_nearby staggered; static rock geometry cached by ball_id).
     let nearby_val = if snapshot.position.is_some() {
         if refresh_nearby {
             if let Ok(nearby) = client
@@ -524,6 +709,17 @@ async fn build_live_world_state_inner(
             })
             .collect();
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let top6: Vec<(f64, String, String, bool)> = candidates.into_iter().take(6).collect();
+
+        // Batch `get_direction` only for uncached occluders (static asteroids do not move).
+        let missing: Vec<&(f64, String, String, bool)> = top6
+            .iter()
+            .filter(|(_, bid, _, _)| {
+                cache
+                    .as_deref()
+                    .is_none_or(|c| !c.cached_occluders.contains_key(bid))
+            })
+            .collect();
 
         let suns_for_hull: Vec<[f64; 3]> = if ws.suns.is_empty() {
             vec![ws.sun_pos]
@@ -532,55 +728,97 @@ async fn build_live_world_state_inner(
         };
         let measured_sunlit = snapshot.external_k >= ghost_world::SHADOW_TEMP_K;
 
-        for (dist, ball_id, name, despawnable) in candidates.into_iter().take(6) {
-            let Ok(dir_reply) = client
-                .call("get_direction", json!({"ball_id": ball_id}))
-                .await
-            else {
-                continue;
-            };
-            let Some(dir) = parse_vec3(&dir_reply["direction"]) else {
-                continue;
-            };
-            let centre_dist = dir_reply["centre_distance"]
-                .as_f64()
-                .unwrap_or(dist + 120.0);
-            let surface_dist = dir_reply["distance"].as_f64().unwrap_or(dist);
-            let radius_m = (centre_dist - surface_dist).max(20.0);
-            let pos = add(ship_pos, scale(dir, centre_dist));
-            let exact_shade_point = if surface_dist <= 5_000.0 {
-                try_exact_hull_shade_point(
-                    client,
-                    ship_pos,
-                    &suns_for_hull,
-                    Some(&ball_id),
-                    DEFAULT_SHADE_CLEARANCE_M.min(60.0),
-                    measured_sunlit,
-                )
-                .await
-            } else {
-                None
-            };
-            ws.occluders.push(LiveOccluder {
-                ball_id,
-                name,
-                pos,
-                radius_m,
-                despawnable,
-                is_decor: false,
-                exact_shade_point,
-            });
+        let mut freshly_resolved: HashMap<String, CachedOccluder> = HashMap::new();
+        if !missing.is_empty() {
+            let dir_calls: Vec<(&str, Value)> = missing
+                .iter()
+                .map(|(_, bid, _, _)| ("get_direction", json!({"ball_id": bid})))
+                .collect();
+            if let Ok(replies) = client.call_batch(&dir_calls).await {
+                for ((dist, bid, _, _), reply) in missing.iter().zip(replies) {
+                    let Ok(dir_reply) = reply else {
+                        continue;
+                    };
+                    let Some(dir) = parse_vec3(&dir_reply["direction"]) else {
+                        continue;
+                    };
+                    let centre_dist = dir_reply["centre_distance"]
+                        .as_f64()
+                        .unwrap_or(*dist + 120.0);
+                    let surface_dist = dir_reply["distance"].as_f64().unwrap_or(*dist);
+                    let radius_m = (centre_dist - surface_dist).max(20.0);
+                    let pos = add(ship_pos, scale(dir, centre_dist));
+                    let exact_shade_point = if surface_dist <= 5_000.0 {
+                        try_exact_hull_shade_point(
+                            client,
+                            ship_pos,
+                            &suns_for_hull,
+                            Some(bid),
+                            DEFAULT_SHADE_CLEARANCE_M.min(60.0),
+                            measured_sunlit,
+                        )
+                        .await
+                    } else {
+                        None
+                    };
+                    let entry = CachedOccluder {
+                        pos,
+                        radius_m,
+                        exact_shade_point,
+                    };
+                    if let Some(c) = cache.as_deref_mut() {
+                        c.cached_occluders.insert(bid.clone(), entry.clone());
+                    }
+                    freshly_resolved.insert(bid.clone(), entry);
+                }
+            }
+        }
+
+        for (_, ball_id, name, despawnable) in top6 {
+            let geom = cache
+                .as_deref()
+                .and_then(|c| c.cached_occluders.get(&ball_id))
+                .or_else(|| freshly_resolved.get(&ball_id));
+            if let Some(g) = geom {
+                ws.occluders.push(LiveOccluder {
+                    ball_id,
+                    name,
+                    pos: g.pos,
+                    radius_m: g.radius_m,
+                    despawnable,
+                    is_decor: false,
+                    exact_shade_point: g.exact_shade_point,
+                });
+            }
         }
     }
 
-    if let Ok(dock) = client.call("get_dock_status", json!({})).await {
+    // 5. Dock, cast, and ability status (reused from batched 1 Hz tick when provided).
+    let dock_val = match extras.and_then(|e| e.dock_status.clone()) {
+        Some(v) => Some(v),
+        None if extras.is_some() => None,
+        None => client.call("get_dock_status", json!({})).await.ok(),
+    };
+    if let Some(dock) = dock_val {
         ws.docking_mode = dock["docking_mode"].as_bool().unwrap_or(false);
         ws.docked = dock["docked"].as_bool().unwrap_or(false);
     }
-    if let Ok(cast) = client.call("get_cast_status", json!({})).await {
+
+    let cast_val = match extras.and_then(|e| e.cast_status.clone()) {
+        Some(v) => Some(v),
+        None if extras.is_some() => None,
+        None => client.call("get_cast_status", json!({})).await.ok(),
+    };
+    if let Some(cast) = cast_val {
         ws.cast_plotted = cast["plotted"].as_bool().unwrap_or(false);
     }
-    if let Ok(abilities) = client.call("list_abilities", json!({})).await {
+
+    let abilities_val = match extras.and_then(|e| e.abilities.clone()) {
+        Some(v) => Some(v),
+        None if extras.is_some() => None,
+        None => client.call("list_abilities", json!({})).await.ok(),
+    };
+    if let Some(abilities) = abilities_val {
         if let Some(powered) = abilities["ship_powered"].as_bool() {
             ws.ship_powered = powered;
         }
@@ -594,7 +832,22 @@ async fn build_live_world_state_inner(
             });
         }
     }
-    if let Ok(mods) = client.call("list_modules", json!({})).await
+
+    // 6. Fitted modules (cached per system / refreshed every 60 ticks or on dock_changed).
+    let need_mods = cache.as_deref().is_none_or(StaggeredPollCache::need_modules);
+    let mods_val = if need_mods {
+        if let Ok(mods) = client.call("list_modules", json!({})).await {
+            if let Some(c) = cache.as_deref_mut() {
+                c.record_modules(mods.clone());
+            }
+            Some(mods)
+        } else {
+            cache.as_deref().and_then(|c| c.cached_modules.clone())
+        }
+    } else {
+        cache.as_deref().and_then(|c| c.cached_modules.clone())
+    };
+    if let Some(mods) = mods_val
         && let Some(arr) = mods["modules"].as_array()
     {
         let twin_boosters = arr
@@ -675,6 +928,63 @@ impl SafetyVerdict {
     }
 }
 
+/// Reads the 9 core 1 Hz telemetry polls in ONE `call_batch` RPC so shadow/guard loops run at
+/// ~1 Hz (~150 ms/tick) and emit `get_flight_input` / `get_dock_status` / `get_cast_status` /
+/// `list_abilities` alongside core ship state, temperature, shell, vitals, and ships.
+pub async fn read_live_tick_batch(
+    client: &mut impl GhostClient,
+    limits: &SafetyLimits,
+) -> Result<(SafetySnapshot, LiveTickExtras)> {
+    let batch = client
+        .call_batch(&[
+            ("get_ship_state", json!({})),
+            ("get_temperature", json!({})),
+            ("get_shell_status", json!({})),
+            ("get_vitals", json!({})),
+            ("list_ships", json!({})),
+            ("get_dock_status", json!({})),
+            ("get_flight_input", json!({})),
+            ("get_cast_status", json!({})),
+            ("list_abilities", json!({})),
+        ])
+        .await
+        .context("reading 1 Hz live telemetry batch")?;
+
+    let mut iter = batch.into_iter();
+    let ship = iter
+        .next()
+        .context("missing get_ship_state reply")?
+        .context("get_ship_state failed")?;
+    let temp = iter
+        .next()
+        .context("missing get_temperature reply")?
+        .context("get_temperature failed")?;
+    let shell = iter
+        .next()
+        .context("missing get_shell_status reply")?
+        .context("get_shell_status failed")?;
+    let vitals = iter
+        .next()
+        .context("missing get_vitals reply")?
+        .context("get_vitals failed")?;
+    let ships = iter
+        .next()
+        .context("missing list_ships reply")?
+        .context("list_ships failed")?;
+
+    let extras = LiveTickExtras {
+        dock_status: iter.next().and_then(Result::ok),
+        flight_input: iter.next().and_then(Result::ok),
+        cast_status: iter.next().and_then(Result::ok),
+        abilities: iter.next().and_then(Result::ok),
+    };
+
+    Ok((
+        snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits),
+        extras,
+    ))
+}
+
 /// Reads ship state, temperature, shell status, vitals, and nearby ships in one 5-call batch.
 pub async fn read_safety_snapshot(
     client: &mut impl GhostClient,
@@ -731,6 +1041,7 @@ pub fn snapshot_from_values(
         .or_else(|| ship["ball_id"].as_u64().map(|n| n.to_string()));
 
     let mut nearby_players = Vec::new();
+    let mut all_players = Vec::new();
     let mut aggressors = Vec::new();
 
     for entry in ships["ships"].as_array().into_iter().flatten() {
@@ -764,18 +1075,23 @@ pub fn snapshot_from_values(
             speed_mps,
             targeting_me,
             attacking_me,
+            position: None,
         };
 
         if attacking_me || targeting_me {
             aggressors.push(summary.clone());
         }
         // Treat unknown `npc` (null/absent) conservatively as a potential player ship.
-        if !npc && distance_m <= limits.player_clearance_m {
-            nearby_players.push(summary);
+        if !npc {
+            all_players.push(summary.clone());
+            if distance_m <= limits.player_clearance_m {
+                nearby_players.push(summary);
+            }
         }
     }
 
     nearby_players.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+    all_players.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
     aggressors.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
 
     let effect_entry = |key: &str| -> Option<&Value> {
@@ -850,6 +1166,7 @@ pub fn snapshot_from_values(
         capacitor_capacity: vitals["capacitor_capacity"].as_f64().unwrap_or(0.0),
         fuel: vitals["fuel"].as_f64().unwrap_or(0.0),
         nearby_players,
+        all_players,
         aggressors,
     }
 }
@@ -1002,6 +1319,7 @@ mod tests {
             speed_mps: speed,
             targeting_me: false,
             attacking_me: false,
+            position: None,
         };
 
         // Parked neutral at 31.8 km in verified shade (< 50 K): allowed (> 25 km).
@@ -1057,5 +1375,135 @@ mod tests {
             }
         }
         assert!(woke, "object event must wake list_nearby within 3 ticks");
+    }
+
+    #[tokio::test]
+    async fn staggered_cache_caches_suns_modules_and_occluder_shapes_across_ticks() {
+        let mut client = gmind_client::MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        client.set_default(
+            "get_shell_status",
+            json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+        );
+        client.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+        );
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        client.set_default("get_cast_status", json!({"plotted": false}));
+        client.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+        client.set_default(
+            "list_landmarks",
+            json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}),
+        );
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default(
+            "list_nearby",
+            json!({"objects": [
+                {"ball_id": "ast-1", "category_name": "Asteroid", "type_name": "Silicate", "distance": 1_200.0},
+                {"ball_id": "ast-2", "category_name": "Asteroid", "type_name": "Silicate", "distance": 2_400.0}
+            ]}),
+        );
+        client.set_default(
+            "get_direction",
+            json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 1_400.0, "distance": 1_200.0}),
+        );
+        client.set_default("get_collision_shapes", json!({"shapes": []}));
+
+        let limits = SafetyLimits::default();
+        let overlay = LocalOverlay::default();
+        let mut cache = StaggeredPollCache::new();
+
+        for _ in 0..5 {
+            let (snap, extras) = read_live_tick_batch(&mut client, &limits).await.unwrap();
+            let ws = build_live_world_state_from_tick(&mut client, &snap, &extras, &overlay, &mut cache)
+                .await;
+            assert_eq!(ws.occluders.len(), 2);
+            assert_eq!(ws.suns.len(), 1);
+        }
+
+        let count = |cmd: &str| client.history().iter().filter(|c| c.command == cmd).count();
+        assert_eq!(count("get_flight_input"), 5, "batched 1 Hz poll must include get_flight_input");
+        assert_eq!(count("list_landmarks"), 1, "suns must be cached per system");
+        assert_eq!(count("list_modules"), 1, "modules must be cached across ticks");
+        assert_eq!(count("get_direction"), 2, "static occluder directions must be cached by ball_id");
+        assert_eq!(count("get_collision_shapes"), 2, "static occluder collision shapes must be queried once per ball_id");
+    }
+
+    #[tokio::test]
+    async fn player_positions_resolved_from_get_direction_instead_of_own_ship_pos() {
+        let mut client = gmind_client::MockClient::new();
+        let ship_pos = [1_000_000.0, 2_000_000.0, 3_000_000.0];
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": ship_pos, "speed": 0.0}),
+        );
+        client.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        client.set_default(
+            "get_shell_status",
+            json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+        );
+        client.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+        );
+        client.set_default(
+            "list_ships",
+            json!({"ships": [
+                {"ball_id": "p-near", "npc": false, "pilot_name": "UnknownPilot", "distance": 12_000.0, "speed": 250.0},
+                {"ball_id": "p-far-hunter", "npc": false, "pilot_name": "KnownHunter", "distance": 80_000.0, "speed": 10.0}
+            ]}),
+        );
+        client.push_reply(
+            "get_direction",
+            json!({"direction": [0.0, 1.0, 0.0], "centre_distance": 12_030.0, "distance": 12_000.0}),
+        );
+        client.push_reply(
+            "get_direction",
+            json!({"direction": [0.0, 0.0, -1.0], "centre_distance": 80_030.0, "distance": 80_000.0}),
+        );
+        client.set_default("list_landmarks", json!({"landmarks": []}));
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default("list_nearby", json!({"objects": []}));
+        client.set_default("list_modules", json!({"modules": []}));
+
+        let overlay: LocalOverlay = toml::from_str(
+            r#"
+[[pilot_profiles]]
+name = "KnownHunter"
+tier = "hunter"
+"#,
+        )
+        .unwrap();
+        let limits = SafetyLimits::default();
+        let mut cache = StaggeredPollCache::new();
+        let (snap, extras) = read_live_tick_batch(&mut client, &limits).await.unwrap();
+        let ws = build_live_world_state_from_tick(&mut client, &snap, &extras, &overlay, &mut cache)
+            .await;
+
+        assert_eq!(ws.nearby_players.len(), 2);
+        let near = ws.nearby_players.iter().find(|p| p.ball_id == "p-near").unwrap();
+        assert_ne!(near.pos, ship_pos, "player pos must never collapse onto own ship pos");
+        assert!((near.pos[1] - (ship_pos[1] + 12_030.0)).abs() < 1e-3);
+
+        let hunter = ws
+            .nearby_players
+            .iter()
+            .find(|p| p.ball_id == "p-far-hunter")
+            .unwrap();
+        assert!((hunter.pos[2] - (ship_pos[2] - 80_030.0)).abs() < 1e-3);
     }
 }

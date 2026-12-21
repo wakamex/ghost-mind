@@ -7,8 +7,9 @@ use crate::guard::{evaluate_guard_chain, execute_guard_escape};
 use crate::overlay::{LocalOverlay, PilotThreatAction, default_atlas_path};
 use crate::runner::{LeaseKeeper, RunOptions};
 use crate::safety::{
-    SafetyLimits, SafetySnapshot, SafetyVerdict, StaggeredPollCache, build_live_world_state_cached,
-    evaluate_backup_decision, evaluate_inflight, read_safety_snapshot,
+    SafetyLimits, SafetySnapshot, SafetyVerdict, StaggeredPollCache,
+    build_live_world_state_from_tick, evaluate_backup_decision, evaluate_inflight,
+    read_live_tick_batch,
 };
 use crate::stack::{StackFile, load_stack_file, run_stack_watched};
 use crate::telemetry::LogSink;
@@ -18,7 +19,7 @@ use ghost_world::safety_filter::{ChainState, RiskEnvelope, SafetyCalibration, ch
 use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -45,6 +46,7 @@ pub struct EventSignals {
     pub hull_low: AtomicBool,
     pub industry_job_ready: AtomicBool,
     pub object_changed: AtomicBool,
+    pub dock_changed: AtomicBool,
     pub events_received: AtomicU64,
 }
 
@@ -96,6 +98,9 @@ impl EventSignals {
             "object_added" | "object_removed" => {
                 self.object_changed.store(true, Ordering::Release);
             }
+            "dock_changed" => {
+                self.dock_changed.store(true, Ordering::Release);
+            }
             _ => {}
         }
     }
@@ -103,6 +108,11 @@ impl EventSignals {
     /// Consumes the one-shot `object_changed` wakeup flag.
     pub fn take_object_changed(&self) -> bool {
         self.object_changed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Consumes the one-shot `dock_changed` flag (used to refresh cached fitted modules).
+    pub fn take_dock_changed(&self) -> bool {
+        self.dock_changed.swap(false, Ordering::AcqRel)
     }
 
     /// Consumes transient combat-event triggers (`incoming_combat_hit || attacked_by || hull_low`).
@@ -183,6 +193,12 @@ pub struct ShadowConfig {
     pub max_duration: Option<Duration>,
     /// Optional control file watched for `gmind daemon stop`.
     pub control_file: Option<PathBuf>,
+    /// Character ID recorded in `meta/start` for speedrun/viewer consumers.
+    pub character_id: Option<u64>,
+    /// Character name recorded in `meta/start`.
+    pub character_name: Option<String>,
+    /// Accepted Ghost Protocol event names from Pipe 1 `subscribe`, recorded in `meta/start`.
+    pub subscribed_events: Vec<String>,
 }
 
 /// Summary returned by `run_shadow_session`.
@@ -194,12 +210,212 @@ pub struct ShadowReport {
     pub contacts_seen: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ContactLevel {
+    Watch = 1,
+    Closing = 2,
+    Evade = 3,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TrackedContact {
+    last_distance_m: f64,
+    last_seen: Instant,
+    last_level: ContactLevel,
+}
+
+/// Tracks every observed player across ticks (profiled and unprofiled), computing closing speed
+/// and emitting `decision/contact` on first sighting and on escalation (`watch` -> `closing` ->
+/// `evade`) so external alarms fire identically to live guard runs.
+#[derive(Debug, Default)]
+struct ContactTracker {
+    seen: HashMap<String, TrackedContact>,
+}
+
+impl ContactTracker {
+    fn evaluate_tick(
+        &mut self,
+        snap: &SafetySnapshot,
+        limits: &SafetyLimits,
+        overlay: &LocalOverlay,
+        ws: &mut ghost_world::safety_filter::WorldState,
+        sink: Option<&LogSink>,
+    ) -> u64 {
+        let now = Instant::now();
+        let players = if snap.all_players.is_empty() {
+            &snap.nearby_players
+        } else {
+            &snap.all_players
+        };
+        let active_ids: HashSet<&str> = players.iter().map(|p| p.ball_id.as_str()).collect();
+        self.seen.retain(|id, _| active_ids.contains(id.as_str()));
+
+        let mut emitted = 0u64;
+        for ship in players {
+            let prev = self.seen.get(&ship.ball_id).copied();
+            let (closing, closing_mps) = match prev {
+                Some(p) => {
+                    let dt = now.duration_since(p.last_seen).as_secs_f64().max(0.1);
+                    let delta = p.last_distance_m - ship.distance_m;
+                    let rate = (delta / dt).max(0.0);
+                    let is_closing = delta > 50.0 || rate >= 25.0;
+                    (is_closing, rate)
+                }
+                None => (false, 0.0),
+            };
+
+            let profile = overlay.find_pilot_profile(&ship.name);
+            let tier_str = if let Some(p) = profile {
+                p.tier.as_str()
+            } else if !ship.name.is_empty()
+                && overlay
+                    .avoid_pilots
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case(&ship.name))
+            {
+                "avoid_pilot"
+            } else {
+                "unknown"
+            };
+            let cast_str = profile
+                .map(|p| p.cast_ability.as_str())
+                .unwrap_or("unknown");
+
+            let in_clearance = ship.distance_m <= limits.player_clearance_m;
+            let overlay_action = overlay.evaluate_pilot_threat(ship, closing);
+
+            let (level, action_taken, prefer_cast, reason, mark_hostile_evade) = match overlay_action
+            {
+                PilotThreatAction::Evade {
+                    prefer_cast,
+                    reason,
+                } => (ContactLevel::Evade, "evade", prefer_cast, reason, true),
+                PilotThreatAction::Watch { reason } => {
+                    if ship.attacking_me || ship.targeting_me {
+                        (
+                            ContactLevel::Evade,
+                            "evade",
+                            false,
+                            format!(
+                                "pilot \"{}\" ({:.1} km) targeting/attacking",
+                                ship.name,
+                                ship.distance_m / 1000.0
+                            ),
+                            true,
+                        )
+                    } else if closing {
+                        (ContactLevel::Closing, "watch", false, reason, false)
+                    } else {
+                        (ContactLevel::Watch, "watch", false, reason, false)
+                    }
+                }
+                PilotThreatAction::Ignore => {
+                    if ship.attacking_me || ship.targeting_me {
+                        (
+                            ContactLevel::Evade,
+                            "evade",
+                            false,
+                            format!(
+                                "player \"{}\" ({:.1} km) targeting/attacking",
+                                ship.name,
+                                ship.distance_m / 1000.0
+                            ),
+                            true,
+                        )
+                    } else if in_clearance {
+                        let fast_or_closing = closing
+                            || ship.speed_mps >= 25.0
+                            || ship.distance_m <= 5_000.0;
+                        if fast_or_closing {
+                            (
+                                ContactLevel::Evade,
+                                "evade",
+                                false,
+                                format!(
+                                    "player \"{}\" within {:.1} km (speed {:.0} m/s, closing {:.0} m/s)",
+                                    ship.name,
+                                    ship.distance_m / 1000.0,
+                                    ship.speed_mps,
+                                    closing_mps
+                                ),
+                                false,
+                            )
+                        } else {
+                            (
+                                ContactLevel::Watch,
+                                "watch",
+                                false,
+                                format!(
+                                    "nearby player \"{}\" sighted at {:.1} km",
+                                    ship.name,
+                                    ship.distance_m / 1000.0
+                                ),
+                                false,
+                            )
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+            };
+
+            if mark_hostile_evade {
+                ws.threats.known_hostile_evade = true;
+            }
+
+            let is_first_or_escalated = match prev {
+                None => true,
+                Some(p) => level > p.last_level,
+            };
+
+            self.seen.insert(
+                ship.ball_id.clone(),
+                TrackedContact {
+                    last_distance_m: ship.distance_m,
+                    last_seen: now,
+                    last_level: prev
+                        .map(|p| p.last_level.max(level))
+                        .unwrap_or(level),
+                },
+            );
+
+            if is_first_or_escalated {
+                emitted += 1;
+                if let Some(s) = sink {
+                    s.write(
+                        "decision",
+                        "contact",
+                        json!({
+                            "name": ship.name,
+                            "pilot": ship.name,
+                            "ball_id": ship.ball_id,
+                            "distance_m": ship.distance_m.round(),
+                            "speed_mps": (ship.speed_mps * 10.0).round() / 10.0,
+                            "closing_mps": (closing_mps * 10.0).round() / 10.0,
+                            "closing": closing,
+                            "tier": tier_str,
+                            "cast_ability": cast_str,
+                            "action_taken": action_taken,
+                            "action": action_taken,
+                            "prefer_cast": prefer_cast,
+                            "reason": reason,
+                        }),
+                    );
+                }
+            }
+        }
+
+        emitted
+    }
+}
+
 /// Runs a 100% read-only shadow observer session (NO writer lease):
 /// - Consumes live events from `signals` (populated by Pipe 1 `into_events`),
-/// - Runs 1 Hz polls + staggered heavy lookups (`list_nearby`, `list_overview`, `list_cargo`) on
-///   Pipe 2, emitting full `watch.ndjson` v1 records (`meta/start`, `psf_calibration`, polls,
-///   events, `psf_snapshot`, `contact`, `mode`) compatible with `ghost-replay`, `ghost-speedrun`,
-///   `ghost-players`, `ghost-alarm`, and dashboards.
+/// - Runs batched 1 Hz polls (`read_live_tick_batch`) + cached per-system occluder/sun/module
+///   geometry + batched 3D player position resolution + staggered `list_nearby` / `list_overview`
+///   / `list_cargo` on Pipe 2, emitting full `watch.ndjson` v1 records (`meta/start`,
+///   `psf_calibration`, polls, events, `psf_snapshot`, `contact`, `mode`) compatible with
+///   `ghost-replay`, `ghost-speedrun`, `ghost-players`, `ghost-alarm`, and dashboards.
 pub async fn run_shadow_session(
     client: &mut impl GhostClient,
     sink: &LogSink,
@@ -215,6 +431,9 @@ pub async fn run_shadow_session(
             "version": env!("CARGO_PKG_VERSION"),
             "pid": std::process::id(),
             "read_only": true,
+            "character_id": config.character_id,
+            "character_name": config.character_name,
+            "events": config.subscribed_events,
         }),
     );
     sink.write("decision", "mode", json!({"mode": "shadow"}));
@@ -229,7 +448,7 @@ pub async fn run_shadow_session(
     let env = RiskEnvelope::default();
 
     let mut poll_cache = StaggeredPollCache::new();
-    let mut prev_distances: HashMap<String, f64> = HashMap::new();
+    let mut contacts = ContactTracker::default();
     let mut last_chain_key: Option<String> = None;
     let mut baseline_hull: Option<f64> = None;
     let mut overview_tick = 0u64;
@@ -254,12 +473,16 @@ pub async fn run_shadow_session(
             break;
         }
 
+        let tick_started = Instant::now();
         ticks += 1;
         if signals.take_object_changed() {
             poll_cache.notify_object_event();
         }
+        if signals.take_dock_changed() {
+            poll_cache.invalidate_modules();
+        }
 
-        let snap = read_safety_snapshot(client, &limits).await?;
+        let (snap, extras) = read_live_tick_batch(client, &limits).await?;
         let base_hull = *baseline_hull.get_or_insert(snap.hull_damage);
 
         // Staggered `list_overview` (20 s parked / 6 s moving) to match watch.ndjson consumers.
@@ -274,7 +497,7 @@ pub async fn run_shadow_session(
         }
 
         let mut ws =
-            build_live_world_state_cached(client, &snap, &overlay.avoid_zones, &mut poll_cache)
+            build_live_world_state_from_tick(client, &snap, &extras, overlay, &mut poll_cache)
                 .await;
         atlas.populate_world_state(snap.solar_system_id, &mut ws);
 
@@ -290,46 +513,7 @@ pub async fn run_shadow_session(
             ws.threats.hull_damage_rose = true;
         }
 
-        // Evaluate tiered pilot threat profiles from LocalOverlay and emit contact decisions.
-        for ship in &snap.nearby_players {
-            let prev = prev_distances.insert(ship.ball_id.clone(), ship.distance_m);
-            let closing = prev.is_some_and(|d0| ship.distance_m + 50.0 < d0);
-            match overlay.evaluate_pilot_threat(ship, closing) {
-                PilotThreatAction::Evade {
-                    prefer_cast,
-                    reason,
-                } => {
-                    ws.threats.known_hostile_evade = true;
-                    contacts_seen += 1;
-                    sink.write(
-                        "decision",
-                        "contact",
-                        json!({
-                            "action": "evade",
-                            "prefer_cast": prefer_cast,
-                            "pilot": ship.name,
-                            "distance_m": ship.distance_m.round(),
-                            "closing": closing,
-                            "reason": reason,
-                        }),
-                    );
-                }
-                PilotThreatAction::Watch { reason } => {
-                    sink.write(
-                        "decision",
-                        "contact",
-                        json!({
-                            "action": "watch",
-                            "pilot": ship.name,
-                            "distance_m": ship.distance_m.round(),
-                            "closing": closing,
-                            "reason": reason,
-                        }),
-                    );
-                }
-                PilotThreatAction::Ignore => {}
-            }
-        }
+        contacts_seen += contacts.evaluate_tick(&snap, &limits, overlay, &mut ws, Some(sink));
 
         let state = chain(&ws, &env, &cal);
         let chain_key = match &state {
@@ -349,8 +533,9 @@ pub async fn run_shadow_session(
             psf_snapshots_emitted += 1;
         }
 
-        if config.tick_interval > Duration::ZERO {
-            tokio::time::sleep(config.tick_interval).await;
+        let remaining = config.tick_interval.saturating_sub(tick_started.elapsed());
+        if remaining > Duration::ZERO {
+            tokio::time::sleep(remaining).await;
         }
     }
 
@@ -658,7 +843,7 @@ pub async fn run_daemon_session_with_signals(
 ) -> Result<DaemonReport> {
     let mut lease = LeaseKeeper::new(base_options.lease_renew_interval);
     let mut poll_cache = StaggeredPollCache::new();
-    let mut prev_distances: HashMap<String, f64> = HashMap::new();
+    let mut contacts = ContactTracker::default();
     let mut atlas = config
         .atlas_path
         .as_deref()
@@ -747,9 +932,12 @@ pub async fn run_daemon_session_with_signals(
         if signals.take_object_changed() {
             poll_cache.notify_object_event();
         }
+        if signals.take_dock_changed() {
+            poll_cache.invalidate_modules();
+        }
 
         // 2. Continuous safety-chain guard evaluation (runs even while idle between missions).
-        let snap: SafetySnapshot = read_safety_snapshot(client, &limits).await?;
+        let (snap, extras) = read_live_tick_batch(client, &limits).await?;
         let base_hull = *baseline_hull_damage.get_or_insert(snap.hull_damage);
         status.ticks = ticks;
         status.updated_ms = now_ms();
@@ -757,7 +945,7 @@ pub async fn run_daemon_session_with_signals(
         status.external_k = Some(snap.external_k);
 
         let mut ws =
-            build_live_world_state_cached(client, &snap, &overlay.avoid_zones, &mut poll_cache)
+            build_live_world_state_from_tick(client, &snap, &extras, overlay, &mut poll_cache)
                 .await;
         atlas.populate_world_state(snap.solar_system_id, &mut ws);
         if signals.take_under_fire() {
@@ -767,31 +955,7 @@ pub async fn run_daemon_session_with_signals(
         if signals.take_locked() {
             ws.threats.targeting_me = true;
         }
-        for ship in &snap.nearby_players {
-            let prev = prev_distances.insert(ship.ball_id.clone(), ship.distance_m);
-            let closing = prev.is_some_and(|d0| ship.distance_m + 50.0 < d0);
-            if let PilotThreatAction::Evade {
-                prefer_cast,
-                reason,
-            } = overlay.evaluate_pilot_threat(ship, closing)
-            {
-                ws.threats.known_hostile_evade = true;
-                if let Some(ref sink) = base_options.log {
-                    sink.write(
-                        "decision",
-                        "contact",
-                        json!({
-                            "action": "evade",
-                            "prefer_cast": prefer_cast,
-                            "pilot": ship.name,
-                            "distance_m": ship.distance_m.round(),
-                            "closing": closing,
-                            "reason": reason,
-                        }),
-                    );
-                }
-            }
-        }
+        let _ = contacts.evaluate_tick(&snap, &limits, overlay, &mut ws, base_options.log.as_ref());
         if snap.hull_damage > base_hull + 0.5 {
             ws.threats.hull_damage_rose = true;
         }
@@ -1108,19 +1272,52 @@ mod tests {
             "get_vitals",
             json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
         );
-        raw.set_default("list_ships", json!({"ships": []}));
+        // Tick 1: unprofiled nearby pilot parked at 14 km (watch).
+        // Tick 2: same pilot accelerates and closes to 12 km at 900 m/s (evade escalation!).
+        raw.push_reply(
+            "list_ships",
+            json!({"ships": [{"ball_id": "p-unk", "npc": false, "pilot_name": "ScoutAnon", "distance": 14_000.0, "speed": 0.0}]}),
+        );
+        raw.set_default(
+            "list_ships",
+            json!({"ships": [{"ball_id": "p-unk", "npc": false, "pilot_name": "ScoutAnon", "distance": 12_000.0, "speed": 900.0}]}),
+        );
+        raw.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        raw.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        raw.set_default("get_cast_status", json!({"plotted": false}));
+        raw.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
         raw.set_default("list_overview", json!({"objects": []}));
-        raw.set_default("list_nearby", json!({"objects": []}));
+        raw.set_default(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "ast-1", "category_name": "Asteroid", "type_name": "Silicate", "distance": 1_500.0}]}),
+        );
+        raw.push_reply(
+            "get_direction",
+            json!({"direction": [0.0, 1.0, 0.0], "centre_distance": 12_030.0, "distance": 12_000.0}),
+        );
+        raw.push_reply(
+            "get_direction",
+            json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 1_700.0, "distance": 1_500.0}),
+        );
+        raw.set_default(
+            "get_direction",
+            json!({"direction": [0.0, 1.0, 0.0], "centre_distance": 12_030.0, "distance": 12_000.0}),
+        );
+        raw.set_default("get_collision_shapes", json!({"shapes": []}));
         raw.set_default("list_cargo", json!({"items": []}));
+        raw.set_default("list_modules", json!({"modules": []}));
         raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
 
         let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
         let cfg = ShadowConfig {
             atlas_path: None,
             tick_interval: Duration::ZERO,
-            max_ticks: 2,
+            max_ticks: 3,
             max_duration: None,
             control_file: None,
+            character_id: Some(12345),
+            character_name: Some("TestPilot".into()),
+            subscribed_events: vec!["game_message".into(), "object_added".into()],
         };
         let rep = run_shadow_session(
             &mut logged,
@@ -1131,10 +1328,19 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(rep.ticks, 2);
+        assert_eq!(rep.ticks, 3);
         assert_eq!(rep.events_received, 2);
         assert!(rep.psf_snapshots_emitted >= 1);
-        drop(logged);
+        assert_eq!(rep.contacts_seen, 2, "must emit watch on first sighting + evade on escalation");
+
+        // Verify static occluder collision shapes were queried ONCE across 3 ticks.
+        let inner = logged.into_inner();
+        let shape_calls = inner
+            .history()
+            .iter()
+            .filter(|c| c.command == "get_collision_shapes")
+            .count();
+        assert_eq!(shape_calls, 1, "get_collision_shapes must be cached per static rock");
         drop(sink);
 
         // Wait for background writer flush and verify zero-diff replay via ghost_world!
@@ -1147,7 +1353,15 @@ mod tests {
         }
         let body = std::fs::read_to_string(&log_path).unwrap();
         assert!(body.contains("\"kind\":\"meta\",\"name\":\"start\""), "{body}");
+        assert!(body.contains("\"character_id\":12345"), "{body}");
+        assert!(body.contains("\"events\":[\"game_message\",\"object_added\"]"), "{body}");
+        assert!(body.contains("\"name\":\"get_flight_input\""), "{body}");
         assert!(body.contains("\"kind\":\"event\",\"name\":\"game_message\""), "{body}");
+        assert!(body.contains("\"action_taken\":\"watch\""), "{body}");
+        assert!(body.contains("\"action_taken\":\"evade\""), "{body}");
+        assert!(body.contains("\"closing_mps\":"), "{body}");
+        // Verify resolved player 3D position [10000, 12030, 0] appears in psf_snapshot (NOT own [10000, 0, 0]).
+        assert!(body.contains("12030.0"), "player pos must reflect get_direction offset: {body}");
         let replay = ghost_world::decision_replay::replay_log_files(&[log_path], None).unwrap();
         assert!(replay.total_snapshots >= 1);
         assert_eq!(replay.exact, replay.total_snapshots);

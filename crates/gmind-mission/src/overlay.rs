@@ -43,6 +43,17 @@ pub enum PilotThreatTier {
     Neutral,
 }
 
+impl PilotThreatTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PilotThreatTier::Hunter => "hunter",
+            PilotThreatTier::Opportunist => "opportunist",
+            PilotThreatTier::ArmedUnknown => "armed_unknown",
+            PilotThreatTier::Neutral => "neutral",
+        }
+    }
+}
+
 /// Observed casting capability for a pilot profile (guides escape primitive preference).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +62,16 @@ pub enum CastCapability {
     NonCaster,
     #[default]
     Unknown,
+}
+
+impl CastCapability {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CastCapability::Casts => "casts",
+            CastCapability::NonCaster => "non_caster",
+            CastCapability::Unknown => "unknown",
+        }
+    }
 }
 
 /// Generic tiered pilot threat entry stored in local private `overlay.toml`.
@@ -169,13 +190,42 @@ impl LocalOverlay {
         {
             reasons.push(msg);
         }
-        for p in &snap.nearby_players {
+        let players = if snap.all_players.is_empty() {
+            &snap.nearby_players
+        } else {
+            &snap.all_players
+        };
+        for p in players {
             match self.evaluate_pilot_threat(p, false) {
                 PilotThreatAction::Evade { reason, .. } => reasons.push(reason),
                 PilotThreatAction::Watch { .. } | PilotThreatAction::Ignore => {}
             }
         }
         reasons
+    }
+
+    /// Looks up a configured `PilotProfile` by case-insensitive pilot name.
+    pub fn find_pilot_profile(&self, name: &str) -> Option<&PilotProfile> {
+        if name.trim().is_empty() {
+            return None;
+        }
+        self.pilot_profiles
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Returns true if `name` is listed in `avoid_pilots` or has a non-neutral `pilot_profiles`
+    /// entry (used to decide whether a player beyond 25 km still needs 3D position resolution).
+    pub fn is_tracked_pilot(&self, name: &str) -> bool {
+        if name.trim().is_empty() {
+            return false;
+        }
+        if let Some(p) = self.find_pilot_profile(name) {
+            return p.tier != PilotThreatTier::Neutral;
+        }
+        self.avoid_pilots
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(name))
     }
 
     /// Evaluates one observed player ship against `avoid_pilots` and tiered `pilot_profiles`.
@@ -481,6 +531,7 @@ cast_ability = "casts"
             speed_mps: speed,
             targeting_me: false,
             attacking_me: false,
+            position: None,
         };
 
         // Hunter evades on sight at 200 km.

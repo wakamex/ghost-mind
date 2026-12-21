@@ -2375,6 +2375,7 @@ mod tests {
             capacitor_capacity: 250.0,
             fuel: 400.0,
             nearby_players: Vec::new(),
+            all_players: Vec::new(),
             aggressors: Vec::new(),
         };
 
