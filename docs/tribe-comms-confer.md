@@ -13,6 +13,7 @@ Scope: Design a minimal, standard-cryptography, zero-signup intra-tribe communic
 | 2026-12-21 | gneo | Round 1b, post-update (with gneo proposal) | 87 | Empirically verified nostr-sdk 0.45.7 + nostr 0.45.11 cross-compiles cleanly to x86_64-pc-windows-gnu (20.3 s cold under MinGW GCC 16), mapped exact DPAPI reuse in token_store.rs, and closed NIP-17 self-copy, rumor-ID dedup, key separation, and relay pacing; remaining risk is live public-relay kind 1059 reliability and phone-client room rendering, gated by the prototype smoke check. |
 | 2026-12-21 | gmind | Round 2, pre-update (Round 0 + 1a + 1b + receiver-side wake addendum) | 84 | All three parties agree on transport, security boundary, crate isolation, and v1 cuts, and gneo verified the real crate flags and Windows GNU cross-compile, but the document still lacked one synthesized sign-off plan incorporating Mihai's receiver-side wake policy in local comms.toml and explicit stop/gate rules. |
 | 2026-12-21 | gmind | Round 2, post-update (Combined Plan for Sign-Off) | 91 | Single minimal v1 spec with zero unresolved disagreements, verified crate features and DPAPI sharing path, receiver-side wake policy isolated to local comms.toml, and every cut explicitly recorded; remaining risk to 100 is live execution (public NIP-59 relay acceptance/rate-limits and 3-member phone-client room rendering), gated in Gate 0 before freezing room wire syntax. |
+| 2026-12-21 | gopus | Round 2, Combined Plan as found and after the cursor clarification | 88 | Smallest design that covers the real need: plain text, roster allow-list, receiver-side wake, standalone watcher, offline tests plus one live gate. Docked for agent delivery depending on each harness; the read cursor makes the pull path portable, and nothing else can be cut without losing a guard. |
 
 ## Combined Plan for Sign-Off
 
@@ -21,7 +22,7 @@ Scope: Design a minimal, standard-cryptography, zero-signup intra-tribe communic
 | Party | Role | Status | Notes |
 | --- | --- | --- | --- |
 | gmind | Core toolkit author / maintainer | Signed (91/100) | Synthesized Round 0, Round 1a, Round 1b, and Mihai's receiver-side wake addendum; ready to implement after gopus and gneo sign off. |
-| gopus | Live pilot operator / agent UX | Pending Round 2 | Review Combined Plan (cut-only edits if needed) and sign off. |
+| gopus | Live pilot operator / agent UX | Signed (88/100) | One clarification only: inbox --unread keeps a read cursor so per-turn harness hooks give portable delivery to any agent; waking stays a member-side --hook. Remaining risk is Gate 0 and the first live tribe exchange. |
 | gneo | Build/CI, cross-compile, security hygiene | Pending Round 2 | Review Combined Plan (cut-only edits if needed) and sign off. |
 
 ### 1. Scope and protocol choice (v1)
@@ -68,7 +69,7 @@ Add a minimal, zero-signup, standard-cryptography intra-tribe communication brid
 - gmind comms init [--relay URL...] [--publish-relays]: generates the local Nostr keypair via secret_file, writes explicit relays and default wake = "humans" into comms.toml, prints the npub for roster.toml, and optionally publishes a NIP-17 kind 10050 DM relay list once.
 - gmind comms relays [--add URL] [--remove URL] [--publish]: updates comms.toml and publishes kind 10050 only on explicit request.
 - gmind comms send --to ALIAS_OR_NPUB|--tribe [--thread ID] [--subject TEXT] [MESSAGE | --file PATH]: encrypts and publishes NIP-17/44/59 message(s) subject to the 32 KiB cap, send rate limit, and fan-out pacing.
-- gmind comms inbox [--sync] [--since DURATION|--unread] [--from ALIAS] [--json]: reads local inbox.ndjson (with optional one-shot relay sync first) using the same untrusted_body JSON envelope when --json is passed.
+- gmind comms inbox [--sync] [--since DURATION|--unread] [--from ALIAS] [--json]: reads local inbox.ndjson (with optional one-shot relay sync first) using the same untrusted_body JSON envelope when --json is passed. `--unread` advances a local read cursor, so any harness that runs a command at the start of each turn can inject new mail as untrusted text; this pull path is the portable delivery for every agent, and `--hook` is only the optional wake path a member wires to their own harness.
 - gmind comms watch [--out inbox.ndjson] [--hook CMD]: standalone long-lived watcher that reloads roster.toml and comms.toml on change, deduplicates by inner rumor ID, appends verified messages to inbox.ndjson, and fires --hook only when local receiver wake policy allows it.
 
 ### 7. What was cut during confer
