@@ -65,6 +65,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// Minimum fuel bay level (kg) before the idle/P1 fuel guard automatically refuels from cargo.
@@ -72,8 +73,37 @@ pub const FUEL_GUARD_LOW_KG: f64 = 150.0;
 /// Minimum combined bay + cargo fuel reserve (kg) below which `decision/fuel_low` is emitted.
 pub const FUEL_CAST_RESERVE_KG: f64 = 500.0;
 /// Maximum consecutive command failures before the arbiter drops a failing mission goal and
-/// emits `decision/goal_failed` (fatal `invalid_params` errors drop immediately on attempt 1).
+/// emits `decision/goal_failed`. A goal is dropped sooner when another try cannot go better.
 pub const MAX_GOAL_CONSECUTIVE_FAILURES: u32 = 5;
+
+/// The last failure of a goal, to tell whether another try can go better.
+struct GoalFailure {
+    attempts: u32,
+    error: String,
+    /// `EventSignals::changes` at the time.
+    changes: u64,
+    position: Option<Vec3>,
+}
+
+impl GoalFailure {
+    /// Whether this is the failure `before` over again, with the ship where it was and nothing new
+    /// around it.
+    fn repeats(&self, before: &Self) -> bool {
+        let still = match (self.position, before.position) {
+            (Some(now), Some(then)) => norm(sub(now, then)) < 100.0,
+            _ => false,
+        };
+        // Reasons that pass with time, without anything the game tells us about.
+        let passing = [
+            "cooldown", "busy", "TooHot", "NotEnoughEnergy", "capacitor", "cannot cast now",
+            "FlightKeysHeld", "control_", "loading", "in space", "timeout", "aborted", "preempted",
+        ];
+        still
+            && self.changes == before.changes
+            && self.error == before.error
+            && !passing.iter().any(|reason| self.error.contains(reason))
+    }
+}
 
 /// Exclusive ship-local resource slot arbitrated on each tick.
 /// At most one command may claim each slot per tick.
@@ -1827,7 +1857,7 @@ async fn run_arbiter_daemon_session_inner(
     let mut last_fuel_headroom_at: Option<Instant> = None;
     let mut last_below_bingo: Option<bool> = None;
     let mut auto_fuel_printer_job: Option<(String, u64)> = None;
-    let mut goal_failures: HashMap<String, u32> = HashMap::new();
+    let mut goal_failures: HashMap<String, GoalFailure> = HashMap::new();
     let mut industry_slots: HashMap<String, IndustrySlot> = HashMap::new();
     let mut cargo_counts: HashMap<String, u64> = HashMap::new();
     let mut fitted_leap_id: Option<Value> = None;
@@ -2247,19 +2277,32 @@ async fn run_arbiter_daemon_session_inner(
                             desired.insert(sm.id.clone(), sha);
                         }
                     }
-                    let before_len = state.goals.len();
+                    let mut removed = Vec::new();
                     state.goals.retain(|g| {
                         if g.id == "bingo-home" {
                             return true;
                         }
-                        match desired.get(&g.id) {
-                            Some(sha) => g.mission_sha256.as_deref() == Some(sha.as_str()),
-                            None => false,
+                        let listed = desired.get(&g.id);
+                        let keep = listed.is_some() && listed == g.mission_sha256.as_ref();
+                        if !keep {
+                            removed.push((g.id.clone(), listed.is_some()));
                         }
+                        keep
                     });
-                    if state.goals.len() != before_len {
+                    if !removed.is_empty() {
                         goal_failures.retain(|id, _| desired.contains_key(id));
                         changed = true;
+                    }
+                    for (goal_id, replaced) in removed {
+                        let reason = if replaced {
+                            "mission changed in stack manifest"
+                        } else {
+                            "removed from stack manifest"
+                        };
+                        if let Some(ref sink) = base_options.log {
+                            let what = json!({"goal_id": goal_id, "reason": reason});
+                            sink.write("decision", "goal_removed", what);
+                        }
                     }
                     let before_done = state.completed_missions.len();
                     state.completed_missions.retain(|key| {
@@ -3094,6 +3137,9 @@ async fn run_arbiter_daemon_session_inner(
                 stack_runs += 1;
                 status.stack_runs = stack_runs;
                 status.last_event = Some(format!("goal_done: {}", done.id));
+                if let Some(ref sink) = base_options.log {
+                    sink.write("decision", "mission_done", json!({"goal_id": done.id}));
+                }
                 dispatch_hooks(
                     &config.hooks,
                     "stack_complete",
@@ -3361,11 +3407,16 @@ async fn run_arbiter_daemon_session_inner(
                         && !win.goal_id.starts_with("P0:")
                         && !win.goal_id.starts_with("P1:")
                     {
-                        let attempts = goal_failures
-                            .entry(win.goal_id.clone())
-                            .and_modify(|c| *c = c.saturating_add(1))
-                            .or_insert(1);
-                        let count = *attempts;
+                        let before = goal_failures.remove(&win.goal_id);
+                        let count = before.as_ref().map_or(1, |last| last.attempts + 1);
+                        let failure = GoalFailure {
+                            attempts: count,
+                            error: err_text.clone(),
+                            changes: signals.changes.load(Ordering::Acquire),
+                            position: world.snap.position,
+                        };
+                        let repeats = before.is_some_and(|last| failure.repeats(&last));
+                        goal_failures.insert(win.goal_id.clone(), failure);
                         let is_bingo_fuel = err_text.contains("bingo_fuel:");
                         let fatal_params = err_text.contains("invalid_params")
                             || err_text.contains("-32602")
@@ -3373,6 +3424,7 @@ async fn run_arbiter_daemon_session_inner(
                             || err_text.contains("cast destination unreachable")
                             || err_text.contains("cast split refused")
                             || err_text.contains("cast quote refused")
+                            || err_text.contains("no harvestable")
                             || is_bingo_fuel;
                         let displaced_by_escape_cast = err_text.contains("CastToColdSpace")
                             || err_text.contains("CastToShade")
@@ -3390,6 +3442,7 @@ async fn run_arbiter_daemon_session_inner(
                         }
                         if fatal_params
                             || displaced_by_escape_cast
+                            || repeats
                             || count >= MAX_GOAL_CONSECUTIVE_FAILURES
                         {
                             if let Some(pos) =
@@ -3411,6 +3464,7 @@ async fn run_arbiter_daemon_session_inner(
                                 "attempts": count,
                                 "fatal_invalid_params": fatal_params,
                                 "displaced_by_escape_cast": displaced_by_escape_cast,
+                                "same_failure_again": repeats,
                                 "error": err_text,
                             });
                             if let Some(ref sink) = base_options.log {
@@ -3957,7 +4011,7 @@ mod tests {
     use super::*;
     use crate::exec::leap_game::LeapGame;
     use ghost_world::shapes::{add, normalize, scale};
-    use gmind_client::MockClient;
+    use gmind_client::{GameError, MockClient};
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -5172,6 +5226,11 @@ mod tests {
         );
         let body = std::fs::read_to_string(&log_path).unwrap();
         assert!(body.contains("\"kind\":\"decision\",\"name\":\"goal_failed\""), "{body}");
+        let removals = || {
+            let removed = decisions(&log_path).into_iter().filter(|r| r["name"] == "goal_removed");
+            removed.map(|r| r["payload"].clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(removals(), [json!(null); 0], "a failed goal is not a removed one");
 
         // Now empty stack.toml (missions = []) -> declarative reconciliation must remove long-route!
         crate::stack::save_stack_file(
@@ -5203,6 +5262,9 @@ mod tests {
             state_after_empty.goals.is_empty(),
             "emptying stack.toml must remove active goals from daemon_state.json"
         );
+        sink.flush();
+        let reason = "removed from stack manifest";
+        assert_eq!(removals(), [json!({"goal_id": "long-route", "reason": reason})]);
 
         drop(logged);
         drop(sink);
@@ -6167,13 +6229,13 @@ mod tests {
     }
 
     /// Ticks the daemon once a second against `game`, with `mission` (if any) on its stack, and
-    /// returns the state it saved.
+    /// returns the state it saved and the decisions it logged.
     async fn watch_game(
         game: &mut LeapGame,
         tag: &str,
         max_ticks: u64,
         mission: Option<&str>,
-    ) -> ArbiterState {
+    ) -> (ArbiterState, Vec<Value>) {
         let dir = temp_dir(tag);
         game.tick_s = 1.0;
         if let Some(steps) = mission {
@@ -6201,24 +6263,37 @@ mod tests {
             tick_interval: Duration::ZERO,
             max_ticks,
         };
-        run_arbiter_daemon_session(
+        let log_path = dir.join("watch.ndjson");
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+        // Boxed, because the futures of a debug build overflow a small stack.
+        Box::pin(run_arbiter_daemon_session(
             game,
             &cfg,
             &LocalOverlay::default(),
             &RunOptions {
                 external_lease_renewer: true,
                 poll_interval: Duration::ZERO,
+                log: Some(sink.clone()),
                 ..RunOptions::default()
             },
             0,
             EventSignals::new(),
             LeaseHeartbeat::new(),
-        )
+        ))
         .await
         .unwrap();
+        sink.flush();
         let state = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
+        let decisions = decisions(&log_path);
+        drop(sink);
         let _ = std::fs::remove_dir_all(&dir);
-        state
+        (state, decisions)
+    }
+
+    fn decisions(log_path: &Path) -> Vec<Value> {
+        let log = std::fs::read_to_string(log_path).unwrap();
+        let records = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+        records.filter(|record| record["kind"] == "decision").collect()
     }
 
     /// Hot in sunlight with no cast drive, and a 6 km rock 60 km off that casts the only shade.
@@ -6229,7 +6304,7 @@ mod tests {
         (game, add(rock, scale(normalize(rock).unwrap(), 7_200.0)))
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn daemon_escape_turns_leaps_and_lets_go_in_the_shade_it_chose() {
         let (mut game, shade) = game_with_far_shade();
         watch_game(&mut game, "escape_leap", 90, None).await;
@@ -6239,29 +6314,78 @@ mod tests {
         assert!(left < 5_000.0, "ended {left:.0} m from the shade");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn daemon_route_flies_one_leap_while_its_goal_repeats_the_order_every_tick() {
         let start = [500_000.0, 0.0, 0.0];
         let target = [500_000.0, 0.0, 100_000.0];
         let mut game = LeapGame::new(start, target, 147.0);
         let route = r#"[{"do": "route", "point": [500000.0, 0.0, 100000.0], "gap": 1500.0}]"#;
-        watch_game(&mut game, "route_leap", 80, Some(route)).await;
+        let (_, log) = watch_game(&mut game, "route_leap", 80, Some(route)).await;
         assert_eq!((game.engaged.len(), game.refused_flights), (1, 0));
         let left = norm(sub(target, game.position));
         assert!(left < 1_600.0, "ended {left:.0} m from the point");
+        let done = log.iter().filter(|r| r["name"] == "mission_done");
+        let done: Vec<_> = done.map(|r| &r["payload"]).collect();
+        assert_eq!(done, [&json!({"goal_id": "flight"})]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn daemon_drops_a_route_out_of_reach_without_moving_the_ship() {
         let start = [500_000.0, 0.0, 0.0];
         let mut game = LeapGame::new(start, [128.0e9, 0.0, 0.0], 0.0);
         let route = r#"[{"do": "route", "point": [128000000000.0, 0.0, 0.0]}]"#;
-        let state = watch_game(&mut game, "far_route", 12, Some(route)).await;
+        let (state, _) = watch_game(&mut game, "far_route", 12, Some(route)).await;
         assert!(state.goals.is_empty(), "{:?}", state.goals);
         assert_eq!((game.position, game.engaged.len()), (start, 0));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn daemon_tries_a_failed_goal_again_only_when_that_can_help() {
+        const MINE: &str = r#"[{"do": "harvest", "kind": "Grist", "stock": 1, "yields": {"Grist": 1}}]"#;
+        const SWITCH: &str = r#"[{"do": "set_module_online", "module": "Leap", "online": false}]"#;
+        for (tag, mission, refusal, attempts) in [
+            ("nothing_to_mine", MINE, "", 1),
+            ("no_such_module", SWITCH, "no such module", 2),
+            ("module_busy", SWITCH, "module busy", 5),
+        ] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            for _ in 0..10 {
+                let refusal = GameError::new(-32000, "game_error", refusal);
+                game.mock.push_error("set_module_online", refusal);
+            }
+            let (state, log) = watch_game(&mut game, tag, 12, Some(mission)).await;
+            assert!(state.goals.is_empty(), "{tag}: {:?}", state.goals);
+            let named = |name: &str| {
+                let named = log.iter().filter(|r| r["name"] == name);
+                named.map(|r| r["payload"].clone()).collect::<Vec<_>>()
+            };
+            let (tries, failed) = (named("goal_error"), named("goal_failed"));
+            assert_eq!((tries.len(), failed.len()), (attempts, 1), "{tag}: {tries:#?}");
+            assert_eq!(failed[0]["attempts"], attempts, "{tag}");
+            assert_eq!(named("mission_done").len(), 0, "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_failure_repeats_only_with_the_ship_and_its_surroundings_unchanged() {
+        let failure = |error: &str, changes, x_m| GoalFailure {
+            attempts: 1,
+            error: error.into(),
+            changes,
+            position: Some([x_m, 0.0, 0.0]),
+        };
+        let before = failure("dock target not found", 7, 0.0);
+        assert!(failure("dock target not found", 7, 50.0).repeats(&before));
+        assert!(!failure("dock target too far", 7, 0.0).repeats(&before), "another error");
+        assert!(!failure("dock target not found", 8, 0.0).repeats(&before), "something changed");
+        assert!(!failure("dock target not found", 7, 200.0).repeats(&before), "the ship moved");
+        for passing in ["module on cooldown", "control_draining", "the system is loading"] {
+            let before = failure(passing, 7, 0.0);
+            assert!(!failure(passing, 7, 0.0).repeats(&before), "{passing}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn daemon_that_starts_in_the_middle_of_a_leap_lets_it_go() {
         let (mut game, _) = game_with_far_shade();
         game.call("activate_module", json!({"module_id": 102})).await.unwrap();

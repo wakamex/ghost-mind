@@ -6,6 +6,7 @@
 
 pub mod catalog;
 pub mod client;
+pub mod events;
 pub mod mock;
 pub mod registry;
 pub mod secret_file;
@@ -15,6 +16,7 @@ pub mod transport;
 
 pub use catalog::{CatalogCommand, CatalogSchema};
 pub use client::{CTL_VERSION, Client, DEFAULT_SCOPES, VALID_SCOPES};
+pub use events::EventFeed;
 pub use mock::{MockCallRecord, MockClient, validate_command_arguments};
 pub use registry::{
     Endpoint, Instance, InstanceStatus, RegistryEntry, STALE_HEARTBEAT_SECS, app_root, instances,

@@ -8,10 +8,13 @@
 
 use crate::exec::leap::LeapLeg;
 use crate::exec::nav::safe_unit_toward;
+use crate::exec::pace::{Patience, SOON, Trend, up_to};
 use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, find_nearest_occluder, resolve_ability,
 };
-use crate::runner::{BackupExecution, LeaseKeeper, RunOptions, find_cargo_item};
+use crate::runner::{
+    BackupExecution, LeaseKeeper, RunOptions, find_cargo_item, wait_for_flight_unsuppressed,
+};
 use crate::safety::{
     SafetySnapshot, StaggeredPollCache, build_live_world_state, build_live_world_state_cached,
     read_safety_snapshot,
@@ -34,7 +37,7 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Default clearance (m) when flying to a backup point.
 const POINT_GAP_M: f64 = 50.0;
@@ -654,7 +657,7 @@ pub async fn cast_to_cold_space(
     options: &RunOptions,
 ) -> Result<Vec3> {
     let mut refueled = false;
-    let mut waited_cooldown_polls = 0usize;
+    let mut cooldown = Patience::new(25, up_to(Duration::from_secs(2), options.poll_interval));
     let mut tried_per_ring: std::collections::HashMap<usize, usize> =
         std::collections::HashMap::new();
     let mut skipped_rings: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -691,7 +694,7 @@ pub async fn cast_to_cold_space(
 
         // Wait out brief post-cast cooldown/settle on cold open-space candidates instead of
         // burning through candidates during cooldown and landing on a sunlit fallback site.
-        while !quote_is_clean(&quote, true) && waited_cooldown_polls < 25 {
+        while !quote_is_clean(&quote, true) {
             if let Some(ref ctrl) = options.control_file
                 && crate::daemon::stop_requested(ctrl).is_some()
             {
@@ -708,16 +711,13 @@ pub async fn cast_to_cold_space(
                 | ghost_world::cast::CastQuoteVerdict::WaitSettle { seconds } => seconds,
                 _ => break,
             };
-            waited_cooldown_polls += 1;
             if let Some(ref hb) = options.heartbeat {
                 hb.beat();
             }
-            let sleep_d = if options.poll_interval.is_zero() {
-                std::time::Duration::ZERO
-            } else {
-                std::time::Duration::from_secs_f64(wait_s.clamp(0.5, 2.0))
-            };
-            let _ = client.wait_event(&[], sleep_d).await;
+            let wait = up_to(Duration::from_secs_f64(wait_s.clamp(0.1, 2.0)), options.poll_interval);
+            if !cooldown.wait(client, &[], wait).await {
+                break;
+            }
             quote = client
                 .call("get_cast_quote", req.clone())
                 .await
@@ -1210,9 +1210,12 @@ pub async fn cool_and_wait_for_closed_chain(
 ) -> Result<()> {
     let mut lease = LeaseKeeper::for_options(options);
     let mut poll_cache = StaggeredPollCache::new();
-    let max_polls = options.max_flight_polls.clamp(1, 120);
-    for _ in 0..max_polls {
+    let poll = options.poll_interval;
+    let mut patience = Patience::new(options.max_flight_polls.clamp(1, 120), poll);
+    let mut cooling = Trend::default();
+    loop {
         let snap = read_safety_snapshot(client, &options.limits).await?;
+        let heat_limit = (snap.overheat_at_k - options.limits.overheat_margin_k).max(0.0);
         let (_, chain_state) = evaluate_guard_chain_cached(
             client,
             &snap,
@@ -1225,7 +1228,6 @@ pub async fn cool_and_wait_for_closed_chain(
         match chain_state {
             ChainState::Closed { .. } => {
                 // Also verify internal heat is below our overheat margin before resuming.
-                let heat_limit = (snap.overheat_at_k - options.limits.overheat_margin_k).max(0.0);
                 if snap.is_shaded(options.limits.sunlit_k) || snap.internal_k < heat_limit {
                     return Ok(());
                 }
@@ -1237,10 +1239,13 @@ pub async fn cool_and_wait_for_closed_chain(
             }
             ChainState::Open { .. } => {}
         }
-        let _ = client.wait_event(&[], options.poll_interval).await;
+        let too_hot_k = snap.internal_k - heat_limit;
+        let wait = if too_hot_k > 0.0 { cooling.due(too_hot_k, poll) } else { poll };
+        if !patience.wait(client, &["status_effect_disarmed"], wait).await {
+            bail!("safety chain did not close before cooldown timeout");
+        }
         lease.tick(client).await;
     }
-    bail!("safety chain did not close before cooldown timeout")
 }
 
 /// Flies one escape leg and returns whether it ended in shade and whether it used the Leap.
@@ -1265,6 +1270,7 @@ async fn fly_backup_leg(
             "go_around": go_around,
         })
     };
+    wait_for_flight_unsuppressed(client, options).await;
     if client.call("fly_to", fly_to(!use_leap)).await.is_err() {
         return (false, false);
     }
@@ -1290,10 +1296,11 @@ async fn fly_backup_leg(
         }
     }
 
-    let max_polls = options.max_flight_polls.clamp(1, 60);
+    // Nothing tells when the ship crosses into the shade.
+    let poll = options.poll_interval;
+    let mut patience = Patience::new(options.max_flight_polls.clamp(1, 60), poll);
     let mut shaded = false;
-    for _ in 0..max_polls {
-        let _ = client.wait_event(&[], options.poll_interval).await;
+    while patience.wait(client, &["came_to_rest"], SOON.min(poll)).await {
         lease.tick(client).await;
         if let Ok(temp) = client.call("get_temperature", json!({})).await {
             let ext = temp["external"].as_f64().unwrap_or(f64::INFINITY);
@@ -1323,9 +1330,8 @@ mod tests {
     use crate::exec::leap_game::LeapGame;
     use ghost_world::safety_filter::RolloutOutcome;
     use gmind_client::MockClient;
-    use std::time::Duration;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn backup_leap_reaches_shade_from_a_nose_pointing_away_from_it() {
         // A 6 km rock 70 km off with its shade side facing across the ship's line to it.
         let start = [500_000.0, 0.0, 0.0];
@@ -1340,7 +1346,7 @@ mod tests {
         assert!(norm(sub(shade, game.position)) < 5_000.0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn backup_leap_from_an_attacker_never_flies_at_them_and_lets_go_once_clear() {
         for off_deg in [0.0, 90.0, 180.0] {
             let start = [500_000.0, 0.0, 0.0];

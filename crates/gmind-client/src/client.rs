@@ -1,5 +1,6 @@
 //! High-level Ghost Protocol JSON-RPC 2.0 client.
 
+use crate::events::EventFeed;
 use crate::registry::Instance;
 use crate::token_store::TokenRecord;
 use crate::traits::{GameError, GhostClient, MAX_BATCH_CALLS, rate_limit_wait};
@@ -9,6 +10,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::time::Instant;
 
 /// Companion protocol version presented in `handshake`.
 pub const CTL_VERSION: &str = "1.0.0";
@@ -40,6 +42,8 @@ pub struct Client {
     auth: Option<Value>,
     control: Arc<Mutex<Option<Value>>>,
     next_id: u64,
+    events: Option<Arc<EventFeed>>,
+    events_seen: u64,
 }
 
 impl Client {
@@ -62,6 +66,8 @@ impl Client {
             auth: None,
             control: Arc::default(),
             next_id: 1,
+            events: None,
+            events_seen: 0,
         };
         let reply = client
             .request("handshake", json!({"ctl_version": CTL_VERSION}))
@@ -275,23 +281,27 @@ impl Client {
             "writer lease ttl_seconds must be between 5 and 120"
         );
         let args = json!({"controller_id": controller_id, "ttl_seconds": ttl_seconds});
-        let mut attempt = 0u32;
+        // No lease outlives this without being renewed.
+        let give_up = Instant::now() + Duration::from_secs(120);
         let status = loop {
             match self.request("control_claim", args.clone()).await {
-                Err(error) if attempt < 10 && error.to_string().contains("control_draining") => {
-                    attempt += 1;
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    let _ = self.control_status().await;
+                // The previous writer's last command is still running.
+                Err(error)
+                    if error.to_string().contains("control_draining")
+                        && Instant::now() < give_up =>
+                {
+                    tokio::time::sleep(CLAIM_AGAIN).await;
                 }
+                // A writer that ended without giving the lease back holds it until it runs out.
                 Err(error) if error.to_string().contains("control_busy") => {
-                    let st = self.control_status().await.unwrap_or_default();
-                    let holder = &st["writer"]["controller_id"];
-                    if (holder != controller_id && !holder.is_null()) || attempt >= 24 {
+                    let writer = self.control_status().await.unwrap_or_default()["writer"].take();
+                    let holder = &writer["controller_id"];
+                    if (holder != controller_id && !holder.is_null()) || Instant::now() >= give_up {
                         return Err(error)
                             .with_context(|| format!("writer lease is held by {holder}"));
                     }
-                    attempt += 1;
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    let left = writer["seconds_left"].as_f64().unwrap_or(0.0).clamp(0.0, 120.0);
+                    tokio::time::sleep(CLAIM_AGAIN + Duration::from_secs_f64(left)).await;
                 }
                 other => break other?,
             }
@@ -301,6 +311,16 @@ impl Client {
             .context("control_claim returned no lease")?;
         self.adopt_lease(json!({"controller_id": controller_id, "lease": lease}));
         Ok(status)
+    }
+
+    /// Waits until no one holds the writer lease, for at most `longest`.
+    pub async fn wait_until_released(&mut self, longest: Duration) {
+        let give_up = Instant::now() + longest;
+        while Instant::now() < give_up
+            && self.control_status().await.is_ok_and(|status| !status["writer"].is_null())
+        {
+            tokio::time::sleep(CLAIM_AGAIN).await;
+        }
     }
 
     /// Extends the currently held writer lease to `ttl_seconds` from now.
@@ -341,6 +361,11 @@ impl Client {
     /// Adopts a lease object obtained on another connection.
     pub fn adopt_lease(&mut self, control: Value) {
         *self.held() = Some(control);
+    }
+
+    /// Lets `wait_event` end when an event arrives on `feed`, which another connection fills.
+    pub fn follow(&mut self, feed: Arc<EventFeed>) {
+        self.events = Some(feed);
     }
 
     /// Returns whether this client currently holds a writer lease.
@@ -393,6 +418,11 @@ impl Client {
 /// so three keep a daemon tick well inside its 10 s lease heartbeat.
 const BATCH_RATE_LIMIT_RETRIES: usize = 3;
 
+/// The game closes a connection that has been idle for 30 s.
+const KEEPALIVE: Duration = Duration::from_secs(10);
+/// Pause between two claims of a lease that is about to come free.
+const CLAIM_AGAIN: Duration = Duration::from_millis(100);
+
 impl GhostClient for Client {
     async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
         Client::call(self, command, arguments).await
@@ -410,22 +440,31 @@ impl GhostClient for Client {
         Client::call_batch(self, calls).await
     }
 
-    /// Sleeps up to `timeout` in 10 s chunks, sending keepalive `ping`s (the game closes idle
-    /// connections after 30 s) and renewing the writer lease if held.
-    async fn wait_event(&mut self, _names: &[&str], timeout: Duration) -> Result<Option<Value>> {
-        let mut left = timeout;
-        while !left.is_zero() {
-            let chunk = left.min(Duration::from_secs(10));
-            tokio::time::sleep(chunk).await;
-            left -= chunk;
-            if chunk.as_secs() >= 10 {
-                self.ping().await?;
-                if Client::holds_lease(self) {
-                    Client::renew(self, 120).await?;
+    /// Waits until one of the named events or an urgent one arrives on the feed this client follows,
+    /// or until `timeout`. An event that came since the last wait ends it at once. Long waits send
+    /// keepalive `ping`s and renew the writer lease if held.
+    async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+        let until = Instant::now() + timeout;
+        loop {
+            let look = until.min(Instant::now() + KEEPALIVE);
+            let event = match &self.events {
+                Some(feed) => {
+                    let news = feed.next(&mut self.events_seen, names);
+                    tokio::time::timeout_at(look, news).await.ok()
                 }
+                None => {
+                    tokio::time::sleep_until(look).await;
+                    None
+                }
+            };
+            if event.is_some() || look == until {
+                return Ok(event);
+            }
+            self.ping().await?;
+            if Client::holds_lease(self) {
+                Client::renew(self, 120).await?;
             }
         }
-        Ok(None)
     }
 }
 
@@ -471,6 +510,104 @@ mod unix_tests {
         stream.write_all(&len).await.unwrap();
         stream.write_all(&bytes).await.unwrap();
         stream.flush().await.unwrap();
+    }
+
+    /// A client of a game that answers each request after the handshake by its method.
+    async fn client_of(mut answer: impl FnMut(&str) -> Value + Send + 'static) -> Client {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("game.sock")).unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            while let Some(request) = read_frame(&mut stream).await {
+                let mut reply = match request["method"].as_str().unwrap() {
+                    "handshake" => json!({"result": {"protocol": 1}}),
+                    method => answer(method),
+                };
+                reply["id"] = request["id"].clone();
+                write_frame(&mut stream, &reply).await;
+            }
+        });
+        Client::connect_unix(&dir.path().join("game.sock")).await.unwrap()
+    }
+
+    fn refusal(code: &str) -> Value {
+        json!({"error": {"code": -32004, "message": code, "data": {"code": code}}})
+    }
+
+    #[tokio::test]
+    async fn claim_takes_the_lease_the_moment_an_ended_writer_runs_out() {
+        let started = Instant::now();
+        let runs_out = Duration::from_millis(400);
+        let claims = Arc::new(Mutex::new(0));
+        let counted = Arc::clone(&claims);
+        let mut client = client_of(move |method| {
+            let left = runs_out.saturating_sub(started.elapsed());
+            match method {
+                "control_claim" => {
+                    *counted.lock().unwrap() += 1;
+                    if left.is_zero() {
+                        json!({"result": {"lease": "mine"}})
+                    } else {
+                        refusal("control_busy")
+                    }
+                }
+                "control_status" => json!({"result": {"writer": {
+                    "controller_id": "gmind-daemon", "seconds_left": left.as_secs_f64()
+                }}}),
+                _ => json!({"result": {}}),
+            }
+        })
+        .await;
+        client.claim("gmind-daemon", 30).await.unwrap();
+        assert!(client.holds_lease());
+        assert!(started.elapsed() < Duration::from_millis(1_000), "{:?}", started.elapsed());
+        assert_eq!(*claims.lock().unwrap(), 2, "asks once more, when the lease has run out");
+    }
+
+    #[tokio::test]
+    async fn claim_waits_for_a_draining_writer_but_not_for_another_controller() {
+        let started = Instant::now();
+        let mut refusals = 3;
+        let mut client = client_of(move |method| {
+            if method != "control_claim" {
+                return json!({"result": {}});
+            }
+            refusals -= 1;
+            if refusals < 0 { json!({"result": {"lease": "mine"}}) } else { refusal("control_draining") }
+        })
+        .await;
+        client.claim("gmind-daemon", 30).await.unwrap();
+
+        let mut client = client_of(|method| match method {
+            "control_claim" => refusal("control_busy"),
+            "control_status" => json!({"result": {"writer": {
+                "controller_id": "someone-else", "seconds_left": 60.0
+            }}}),
+            _ => json!({"result": {}}),
+        })
+        .await;
+        let refused = client.claim("gmind-daemon", 30).await.unwrap_err();
+        assert!(format!("{refused:#}").contains("held by \"someone-else\""), "{refused:#}");
+        assert!(started.elapsed() < Duration::from_millis(1_500), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_client_waits_for_the_events_of_the_feed_it_follows() {
+        let mut client = client_of(|_| json!({"result": {}})).await;
+        let feed = Arc::new(EventFeed::default());
+        client.follow(Arc::clone(&feed));
+        feed.push("cast_arrived", json!({"event": "cast_arrived"}), false);
+        let started = Instant::now();
+        let long = Duration::from_secs(5);
+        let landed = GhostClient::wait_event(&mut client, &["cast_arrived"], long).await.unwrap();
+        assert_eq!(landed, Some(json!({"event": "cast_arrived"})));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // A wait of no length takes what has come, so that a later one starts afresh.
+        feed.push("scan_finished", Value::Null, false);
+        assert_eq!(client.wait_event(&[], Duration::ZERO).await.unwrap(), None);
+        let short = Duration::from_millis(30);
+        assert_eq!(client.wait_event(&["scan_finished"], short).await.unwrap(), None);
+        assert!(started.elapsed() >= short);
     }
 
     #[tokio::test]

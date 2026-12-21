@@ -1311,17 +1311,12 @@ async fn wait_and_collect_job(
                 }));
             }
             _ => {
-                if let Some(ref sig) = options.signals {
-                    sig.wait_or_timeout(options.poll_interval.min(std::time::Duration::from_secs(30)))
-                        .await;
-                } else {
-                    client
-                        .wait_event(
-                            &["industry_job_ready"],
-                            options.poll_interval.min(std::time::Duration::from_secs(30)),
-                        )
-                        .await?;
-                }
+                client
+                    .wait_event(
+                        &["industry_job_ready"],
+                        options.poll_interval.min(std::time::Duration::from_secs(30)),
+                    )
+                    .await?;
             }
         }
     }

@@ -5,6 +5,7 @@
 //! coasting distance before the point. Neither the guided flight ending nor a repeated `fly_to`
 //! (which the game refuses while a Leap runs) says anything about arrival.
 
+use crate::exec::pace::{Patience, SOON, Trend, coast_due, wait_out};
 use crate::resolve::parse_vec3;
 use crate::runner::LeaseKeeper;
 use anyhow::{Context, Result};
@@ -19,7 +20,7 @@ const ON_LINE_COS: f64 = 0.99985;
 /// Nose error allowed when only opening range: 60 degrees still leaves at half the Leap's speed.
 const AWAY_COS: f64 = 0.5;
 /// Looks to give the turn before giving up. A turn from 150 degrees off takes about 4 s.
-const TURN_LOOKS: u32 = 12;
+const TURN_LOOKS: usize = 12;
 const TURN_LOOK: Duration = Duration::from_millis(500);
 /// Time between looks from engaging the Leap until the ship reports the Leap's speed limit.
 const FIRST_LOOK: Duration = Duration::from_millis(200);
@@ -38,7 +39,7 @@ const STALLED_LOOKS: u32 = 10;
 /// Slow enough for guided flight to take over. At 7 km/s the coast down takes about 13 s.
 const COASTED_MPS: f64 = 200.0;
 const AT_REST_MPS: f64 = 20.0;
-const COAST_LOOKS: u32 = 40;
+const COAST_LOOKS: usize = 40;
 /// Coasting time constant used when the ship's mass cannot be read. High is early, which is safe.
 const FALLBACK_TAU_S: f64 = 4.0;
 
@@ -47,6 +48,14 @@ enum Phase {
     Turn,
     Hold,
     Coast,
+}
+
+/// How slowly the ship loses speed when it coasts, in seconds.
+pub(crate) async fn coast_tau_s(client: &mut impl GhostClient) -> f64 {
+    let stats = client.call("get_ship_stats", json!({})).await.ok();
+    stats
+        .and_then(|stats| LeapShipParams::from_ship_stats_json(&stats, 0.0, true, 1))
+        .map_or(FALLBACK_TAU_S, |ship| ship.tau_s())
 }
 
 /// Where a leg stands after a look.
@@ -74,6 +83,8 @@ pub(crate) struct LeapLeg {
     tau_s: f64,
     phase: Phase,
     looks: u32,
+    patience: Patience,
+    turn: Trend,
     engaged: bool,
     speed_mps: f64,
 }
@@ -86,12 +97,7 @@ impl LeapLeg {
         target: Vec3,
         gap_m: f64,
     ) -> Self {
-        let tau_s = client
-            .call("get_ship_stats", json!({}))
-            .await
-            .ok()
-            .and_then(|stats| LeapShipParams::from_ship_stats_json(&stats, 0.0, true, 1))
-            .map_or(FALLBACK_TAU_S, |ship| ship.tau_s());
+        let tau_s = coast_tau_s(client).await;
         Self {
             module_id,
             target,
@@ -101,6 +107,8 @@ impl LeapLeg {
             tau_s,
             phase: Phase::Turn,
             looks: 0,
+            patience: Patience::new(TURN_LOOKS, TURN_LOOK),
+            turn: Trend::default(),
             engaged: false,
             speed_mps: 0.0,
         }
@@ -162,11 +170,13 @@ impl LeapLeg {
 
         match self.phase {
             Phase::Turn => {
-                let on_line = normalize(to_target)
-                    .is_some_and(|line| dot(forward, line) >= self.min_cos);
-                if !on_line {
-                    return Ok(if self.looks < TURN_LOOKS {
-                        LegState::Flying(TURN_LOOK)
+                let off = normalize(to_target)
+                    .map_or(std::f64::consts::PI, |line| dot(forward, line).clamp(-1.0, 1.0).acos());
+                let left = off - self.min_cos.acos();
+                if left > 0.0 {
+                    let wait = self.turn.due(left, TURN_LOOK);
+                    return Ok(if self.patience.lasts(wait) {
+                        LegState::Flying(wait)
                     } else {
                         LegState::Over
                     });
@@ -207,15 +217,24 @@ impl LeapLeg {
                     return Ok(LegState::Flying(Duration::from_secs_f64(next)));
                 }
                 if pushing && left_s > 0.0 {
-                    let _ = client.wait_event(&[], Duration::from_secs_f64(left_s)).await;
+                    wait_out(client, Duration::from_secs_f64(left_s)).await;
                 }
                 self.release(client).await;
-                Ok(LegState::Coasting(COAST_LOOK))
+                Ok(LegState::Coasting(coast_due(speed, COASTED_MPS, self.tau_s, COAST_LOOK)))
             }
-            Phase::Coast if speed < self.coasted_mps() || self.looks >= COAST_LOOKS => {
-                Ok(LegState::Over)
+            Phase::Coast => {
+                // Below this speed the ship may come within reach at any moment.
+                let wait = if speed < COASTED_MPS {
+                    SOON
+                } else {
+                    coast_due(speed, COASTED_MPS, self.tau_s, COAST_LOOK)
+                };
+                Ok(if speed < self.coasted_mps() || !self.patience.lasts(wait) {
+                    LegState::Over
+                } else {
+                    LegState::Coasting(wait)
+                })
             }
-            Phase::Coast => Ok(LegState::Coasting(COAST_LOOK)),
         }
     }
 
@@ -247,7 +266,7 @@ impl LeapLeg {
                 Ok(LegState::Coasting(wait)) if !until_released => wait,
                 _ => break,
             };
-            let _ = client.wait_event(&[], wait).await;
+            wait_out(client, wait).await;
             lease.tick(client).await;
         }
         self.release(client).await;
@@ -263,6 +282,7 @@ impl LeapLeg {
     fn enter(&mut self, phase: Phase) {
         self.phase = phase;
         self.looks = 0;
+        self.patience = Patience::new(COAST_LOOKS, COAST_LOOK);
     }
 }
 
@@ -272,7 +292,7 @@ mod tests {
     use crate::exec::leap_game::{LEAP_ID, LeapGame};
     use crate::runner::RunOptions;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_leg_ends_just_short_of_its_point_from_any_heading_distance_and_mass() {
         for leap_mps in [2_078.0, 6_996.0] {
             for mass_kg in [1_690_000.0, 2_338_000.0] {

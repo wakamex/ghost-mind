@@ -7,6 +7,7 @@
 
 use crate::exec::ExecContext;
 use crate::exec::leap::LeapLeg;
+use crate::exec::pace::{Patience, SOON};
 use crate::resolve::{parse_vec3, resolve_ability, resolve_module};
 use crate::runner::handle_inflight_abort;
 use crate::safety::{SafetyVerdict, evaluate_inflight, read_safety_snapshot};
@@ -16,7 +17,6 @@ use ghost_world::safety_filter::{NearbyPlayer, check_beam_corridor};
 use ghost_world::shapes::{Vec3, add, dot, norm, normalize, scale, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
-use std::time::Instant;
 
 const BALLISTICS_EPSILON: f64 = 1e-9;
 /// Launch delay (s) between issuing a skillshot command and projectile release.
@@ -25,6 +25,8 @@ const SKILL_SHOT_FIRE_DELAY_S: f64 = 0.5;
 const MIN_PULSE_COAST_M: f64 = 3_000.0;
 /// Approximate radial gain (m) per second of Leap pulse.
 const LEAP_PULSE_GAIN_PER_S_M: f64 = 9_500.0;
+/// Polls to give a weapon that is still on cooldown.
+const RELOAD_POLLS: usize = 5;
 /// Default Railgun slug speed (m/s).
 pub const DEFAULT_SLUG_SPEED_MPS: f64 = 8_000.0;
 
@@ -315,8 +317,10 @@ pub async fn execute_kite_drill(
     let mut misses = 0usize;
     let mut leap_pulses = 0usize;
     let mut abort_reason: Option<String> = None;
+    let poll = ctx.options.poll_interval;
+    let mut reloading = Patience::new(RELOAD_POLLS, poll);
 
-    for _ in 0..params.max_shots.max(1) {
+    while shots_fired < params.max_shots.max(1) {
         let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
         let remaining_hull = (snap.hull_hp - snap.hull_damage).max(0.0);
         if let Some(floor) = params.hull_floor
@@ -452,8 +456,7 @@ pub async fn execute_kite_drill(
         )
         .unwrap_or((dir0, dist0 / DEFAULT_SLUG_SPEED_MPS));
 
-        let started = Instant::now();
-        client
+        let shot = client
             .call(
                 "fire_weapon",
                 json!({
@@ -463,9 +466,20 @@ pub async fn execute_kite_drill(
                     "z": aim_dir[2],
                 }),
             )
-            .await
-            .context("fire_weapon failed during kite_drill")?;
-        shots_fired += 1;
+            .await;
+        match shot {
+            Ok(_) => shots_fired += 1,
+            // The game says that the weapon is not ready, but not for how long.
+            Err(err)
+                if err.to_string().contains("cooldown")
+                    && reloading.wait(client, &[], SOON.min(poll)).await =>
+            {
+                ctx.lease.tick(client).await;
+                continue;
+            }
+            Err(err) => return Err(err).context("fire_weapon failed during kite_drill"),
+        }
+        reloading = Patience::new(RELOAD_POLLS, poll);
 
         if let Ok(Some(ev)) = client
             .wait_event(&["game_message"], ctx.options.poll_interval)
@@ -501,7 +515,6 @@ pub async fn execute_kite_drill(
                 );
             }
         }
-        let _ = started.elapsed();
         ctx.lease.tick(client).await;
     }
 

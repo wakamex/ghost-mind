@@ -12,6 +12,7 @@ pub mod leap;
 #[cfg(test)]
 pub(crate) mod leap_game;
 pub mod nav;
+pub(crate) mod pace;
 pub mod wreck;
 
 use crate::runner::{LeaseKeeper, RunOptions};

@@ -9,6 +9,7 @@
 
 use crate::exec::ExecContext;
 use crate::exec::dock::{execute_refuel, loot_with_room};
+use crate::exec::harvest::run_scan;
 use crate::exec::nav::{
     rest_in_reach_m, safe_unit_toward, travel_into_reach, travel_point_multihop,
 };
@@ -358,15 +359,9 @@ pub async fn execute_wreck_round(
                 .unwrap_or(lookout.point);
             for &beacon in &lookout.beacons {
                 let aim = safe_unit_toward(here, beacon);
-                let _ = client
-                    .call(
-                        "directional_scan",
-                        json!({"module_id": sid, "angle": 45.0, "x": aim[0], "y": aim[1], "z": aim[2]}),
-                    )
-                    .await;
-                let _ = client
-                    .wait_event(&["scan_finished", "object_added"], ctx.options.poll_interval)
-                    .await;
+                let cone =
+                    json!({"module_id": sid, "angle": 45.0, "x": aim[0], "y": aim[1], "z": aim[2]});
+                run_scan(client, cone, ctx).await;
                 round.look_around(client, round.nearby_m.max(300_000.0), ctx).await;
             }
         }
@@ -421,7 +416,7 @@ mod tests {
         execute_wreck_round(game, &params, &mut ctx).await.unwrap()
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn wreck_round_casts_to_far_lookouts_and_wrecks_and_home_below_the_fuel_floor() {
         let home = [500_000.0, 0.0, 0.0];
         let garden = [128.0e9, 0.0, 0.0];
@@ -442,7 +437,7 @@ mod tests {
         assert!(game.longest_flight_m <= DEFAULT_CAST_OVER_M, "{} m flown", game.longest_flight_m);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn wreck_round_loots_what_each_lookout_shows_before_going_on() {
         let home = [500_000.0, 0.0, 0.0];
         let first = [128.0e9, 0.0, 0.0];
@@ -457,9 +452,14 @@ mod tests {
             ("raider close", "Wreck", add(south, [0.0, 8_000.0, 0.0])),
             ("south", "Spawn Container", south),
         ];
+        // Only a scan that has run to its end shows these.
+        game.hidden = vec!["south", "raider close", "beyond"];
         let out = round(&mut game, &[first, second], home).await;
         assert_eq!(game.looted, ["south", "raider close", "between", "beyond"], "{out}");
         assert_eq!(out["total_looted"], json!(4));
+        assert_eq!(game.too_early, 0, "orders while the game still had the ship");
+        let late_s = game.commit_delays_s.iter().copied().fold(0.0, f64::max);
+        assert!(late_s < 0.6, "cast {late_s:.1} s after it was lined up");
     }
 
     #[tokio::test]

@@ -339,6 +339,7 @@ async fn live_wire_replay_mission1_refuel_cast_harvest_and_cooldown_return_cast(
     client.set_default("get_cast_status", json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}));
 
     // Step 1 harvest: empty post-cast grid once -> rock appears -> start_mining cooldown -> ore piece -> tractor pull completes.
+    client.push_wait("object_added", false).push_wait("object_added", true);
     client.push_reply("list_nearby", json!({"objects": []}));
     client.push_reply(
         "list_nearby",

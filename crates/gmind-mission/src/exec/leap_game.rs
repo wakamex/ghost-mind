@@ -1,9 +1,15 @@
 //! Test double for flying: a ship that moves the way the live one was measured to move, and casts.
 //!
 //! It turns onto a `fly_to` point in about 4 s, pushes along its nose at full from the first moment,
-//! and gains and loses speed with a time constant of mass times inertia (3.7 s at 1,750 t). A Leap ends the guided flight, holds the nose
-//! where it was and makes the game refuse `fly_to`, and its speed limit shows a second late. A read
-//! takes 0.1 s and an order 0.25 s. Wrecks show within 300 km until they are looted, from 2.5 km.
+//! and gains and loses speed with a time constant of mass times inertia (3.7 s at 1,750 t), or twice as
+//! fast when a guided flight brakes. A Leap ends the guided flight, holds the nose where it was and
+//! makes the game refuse `fly_to`, and its speed limit shows a second late. A read takes 0.05 s and an
+//! order 0.25 s. Wrecks show within 300 km until they are looted, from 2.5 km.
+//!
+//! After a landing the game lists what is around the ship 0.3 to 1 s later, and has the ship for 6.1 s:
+//! until then it ends flights at once and refuses scans. A scan takes 7.2 s. The game takes 20 requests
+//! a second and up to 40 at once, and a test that sends more fails. Tests that use the ship run on a
+//! paused clock, which follows its time.
 
 use anyhow::{Result, anyhow};
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
@@ -14,7 +20,20 @@ use std::time::Duration;
 const CRUISE_MPS: f64 = 77.7;
 const TURN_RAD_S: f64 = 0.7;
 const STEP_S: f64 = 0.01;
+const READ_S: f64 = 0.05;
+const REQUESTS_PER_S: f64 = 20.0;
+const REQUESTS_AT_ONCE: f64 = 40.0;
 const CAST_FUEL_KG: f64 = 165.0;
+/// Time from the commit of a cast to its landing.
+const CAST_S: f64 = 20.0;
+/// Time the game has the ship after a landing.
+const TAKEN_S: f64 = 6.1;
+/// Times after a landing at which the objects around the ship are listed, in two batches.
+const LISTED_S: [f64; 2] = [0.31, 0.96];
+const SCAN_S: f64 = 7.2;
+const SHOWN_M: f64 = 300_000.0;
+/// A plotted cast can be committed when the nose is this close to its line.
+const CIRCLE_RAD: f64 = 0.242;
 const LOOT_REACH_M: f64 = 2_500.0;
 pub(crate) const LEAP_ID: u64 = 102;
 
@@ -47,16 +66,40 @@ pub(crate) struct LeapGame {
     pub order_s: f64,
     /// Id, group and place of the wrecks to find and loot.
     pub wrecks: Vec<(&'static str, &'static str, Vec3)>,
+    /// Ids of the wrecks that show only after a scan.
+    pub hidden: Vec<&'static str>,
     /// Ids looted, in order.
     pub looted: Vec<&'static str>,
     /// Closest the ship has come to a wreck.
     pub closest_m: f64,
     /// Points cast to, in order.
     pub casts: Vec<Vec3>,
+    /// Time between each cast being lined up and committed.
+    pub commit_delays_s: Vec<f64>,
+    /// Scans and flights ordered while the game had the ship.
+    pub too_early: usize,
+    /// When the last cast landed.
+    pub landed_s: f64,
+    /// Times, from the start of a cut, between which the mining beam misses its rock.
+    pub beam_misses_s: (f64, f64),
+    /// How long each cut lasted.
+    pub cuts_s: Vec<f64>,
     /// Control file in which someone asks for a stop as soon as a Leap engages.
     pub stop_file: Option<std::path::PathBuf>,
     plotted: Option<Vec3>,
+    /// When the nose will be on the line of the plotted cast.
+    lined_up_s: f64,
+    /// When and where the cast under way lands.
+    landing: Option<(f64, Vec3)>,
     landed: bool,
+    beam_since_s: Option<f64>,
+    scan_ends_s: Option<f64>,
+    /// Whether the ship has been fast since it last came to rest.
+    fast: bool,
+    /// Events since the last wait.
+    events: Vec<&'static str>,
+    /// Requests the game would take right now.
+    requests_left: f64,
     guided: Option<(Vec3, f64)>,
     last_end: Value,
 }
@@ -75,15 +118,17 @@ impl LeapGame {
         for (command, reply) in [
             ("list_ships", json!({"ships": []})),
             ("get_dock_status", json!({"docked": false, "docking_mode": false})),
-            ("directional_scan", json!({"issued": true})),
             ("list_cargo", json!({"items": []})),
+            ("list_charges", json!({"loaded": {"type_name": "Lens"}, "available": []})),
+            ("get_collision_shapes", json!({"shapes": []})),
             ("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]})),
             ("list_abilities", json!({"ship_powered": true, "modules": [{"module_id": LEAP_ID, "name": "Leap", "online": true}]})),
             ("list_modules", json!({"modules": [
                 {"module_id": LEAP_ID, "type_name": "Leap", "online": true, "slot_online": true},
                 {"module_id": 103, "type_name": "Leap Twin Booster", "online": true, "slot_online": true},
                 {"module_id": 104, "type_name": "Leap Twin Booster", "online": true, "slot_online": true},
-                {"module_id": 105, "type_name": "Directional Scanner", "online": true, "slot_online": true}
+                {"module_id": 105, "type_name": "Directional Scanner", "online": true, "slot_online": true},
+                {"module_id": 106, "type_name": "Cutting Laser", "online": true, "slot_online": true}
             ]})),
         ] {
             mock.set_default(command, reply);
@@ -109,12 +154,25 @@ impl LeapGame {
             fuel_kg: 900.0,
             order_s: 0.25,
             wrecks: Vec::new(),
+            hidden: Vec::new(),
             looted: Vec::new(),
             closest_m: f64::INFINITY,
             casts: Vec::new(),
+            commit_delays_s: Vec::new(),
+            too_early: 0,
+            landed_s: f64::NEG_INFINITY,
+            beam_misses_s: (f64::INFINITY, f64::INFINITY),
+            cuts_s: Vec::new(),
             stop_file: None,
             plotted: None,
+            lined_up_s: 0.0,
+            landing: None,
             landed: false,
+            beam_since_s: None,
+            scan_ends_s: None,
+            fast: false,
+            events: Vec::new(),
+            requests_left: REQUESTS_AT_ONCE,
             guided: None,
             last_end: Value::Null,
         }
@@ -122,6 +180,28 @@ impl LeapGame {
 
     pub fn leaping(&self) -> bool {
         self.engaged.len() > self.released.len()
+    }
+
+    /// Whether the game has the ship, as it does for a while after a landing.
+    fn taken(&self) -> bool {
+        self.time_s < self.landed_s + TAKEN_S
+    }
+
+    fn off_line_rad(&self) -> f64 {
+        TURN_RAD_S * (self.lined_up_s - self.time_s).max(0.0)
+    }
+
+    /// Whether the mining beam is on its rock, when it is on.
+    fn beam_hits(&self) -> Option<bool> {
+        let (from, to) = self.beam_misses_s;
+        self.beam_since_s.map(|since| !(from..to).contains(&(self.time_s - since)))
+    }
+
+    fn shows(&self, wreck: &(&'static str, &'static str, Vec3)) -> bool {
+        norm(sub(wreck.2, self.position)) <= SHOWN_M
+            && self.time_s >= self.landed_s + LISTED_S[1]
+            && !self.hidden.contains(&wreck.0)
+            && !self.looted.contains(&wreck.0)
     }
 
     fn shaded(&self) -> bool {
@@ -149,6 +229,8 @@ impl LeapGame {
         let tau = self.mass_kg * 2.1e-6;
         for _ in 0..(seconds / STEP_S).round() as usize {
             self.time_s += STEP_S;
+            let more = REQUESTS_PER_S * STEP_S;
+            self.requests_left = (self.requests_left + more).min(REQUESTS_AT_ONCE);
             let mut push = [0.0; 3];
             if self.leaping() {
                 push = scale(self.nose, self.leap_mps);
@@ -163,8 +245,9 @@ impl LeapGame {
                     self.nose = turned(self.nose, line, TURN_RAD_S * STEP_S);
                 }
                 let closing = dot(self.velocity, line);
-                if norm(to) <= gap + closing.max(0.0) * tau {
-                    if norm(self.velocity) < 5.0 {
+                if norm(to) <= gap + closing.max(0.0) * tau / 2.0 {
+                    push = scale(self.velocity, -1.0);
+                    if norm(self.velocity) < 1.0 {
                         self.end_flight("arrived");
                     }
                 } else if dot(self.nose, line) > 0.99 {
@@ -180,6 +263,39 @@ impl LeapGame {
             for (_, _, wreck) in &self.wrecks {
                 self.closest_m = self.closest_m.min(norm(sub(*wreck, self.position)));
             }
+            self.happen();
+        }
+    }
+
+    /// What the game does by itself, with the events that tell of it.
+    fn happen(&mut self) {
+        let speed = norm(self.velocity);
+        self.fast |= speed > 20.0;
+        if self.fast && speed < 2.0 {
+            self.fast = false;
+            self.events.push("came_to_rest");
+        }
+        if let Some((_, point)) = self.landing.take_if(|(at, _)| self.time_s >= *at) {
+            (self.position, self.velocity, self.landed) = (point, [0.0; 3], true);
+            self.landed_s = self.time_s;
+            self.events.push("cast_arrived");
+        }
+        let since_landing = self.time_s - self.landed_s;
+        if LISTED_S.iter().any(|at| (at - since_landing).abs() < STEP_S / 2.0) {
+            self.events.push("object_added");
+        }
+        if let Some(since) = self.beam_since_s {
+            let (from, to) = self.beam_misses_s;
+            if [from, to].iter().any(|at| (self.time_s - since - at).abs() < STEP_S / 2.0) {
+                self.events.push("beam_hit_changed");
+            }
+        }
+        if self.scan_ends_s.take_if(|at| self.time_s >= *at).is_some() {
+            let (wrecks, here) = (&self.wrecks, self.position);
+            self.hidden.retain(|id| {
+                wrecks.iter().any(|w| w.0 == *id && norm(sub(w.2, here)) > SHOWN_M)
+            });
+            self.events.push("scan_finished");
         }
     }
 
@@ -203,6 +319,12 @@ impl LeapGame {
                         "client",
                         "The Leap is engaged: release it with stop or deactivate_module",
                     ))));
+                }
+                if self.taken() {
+                    self.too_early += 1;
+                    self.guided = None;
+                    self.last_end = json!("the game took the ship (docking, warp or a jump)");
+                    return Some(Ok(json!({"issued": true})));
                 }
                 let point = [at("x"), at("y"), at("z")];
                 self.flown_from.push(self.position);
@@ -248,7 +370,7 @@ impl LeapGame {
             "get_flight_input" => json!({
                 "forward": self.nose,
                 "velocity": self.velocity,
-                "suppressed": false,
+                "suppressed": self.taken(),
                 "guided": {"flight": self.guided.map(|_| "fly_to"), "last_end": self.last_end}
             }),
             "get_ship_stats" => json!({"sections": [{"stats": [
@@ -259,23 +381,43 @@ impl LeapGame {
                 "arrival": 1.0, "castable": true, "cooldown_s": 0.0, "landing_spread": 8.2,
                 "fuel_kg": CAST_FUEL_KG, "fuel_held_kg": self.fuel_kg, "fuel_short": false
             }),
+            "directional_scan" if self.scan_ends_s.is_some() => {
+                return Some(Err(anyhow!(GameError::new(-32000, "busy", "module busy"))));
+            }
+            "directional_scan" => {
+                if self.taken() {
+                    self.too_early += 1;
+                    self.events.push("scan_finished");
+                } else {
+                    self.scan_ends_s = Some(self.time_s + SCAN_S);
+                }
+                json!({"issued": true})
+            }
             "cast_plot" => {
                 self.plotted = Some([at("x"), at("y"), at("z")]);
+                self.lined_up_s = self.time_s + 3.0;
                 self.landed = false;
                 json!({"aligning": true})
             }
             "cast_commit" => {
+                assert!(self.off_line_rad() <= CIRCLE_RAD, "committed before the cast was lined up");
                 let point = self.plotted.take().expect("a cast is plotted before it is committed");
-                (self.position, self.velocity, self.landed) = (point, [0.0; 3], true);
+                let lined_up_s = self.lined_up_s - CIRCLE_RAD / TURN_RAD_S;
+                self.commit_delays_s.push(self.time_s - lined_up_s);
+                self.landing = Some((self.time_s + CAST_S, point));
                 self.fuel_kg -= CAST_FUEL_KG;
                 self.casts.push(point);
                 json!({"committed": true, "charge_s": 13.9})
             }
             "get_cast_status" => json!({
                 "arrival": self.landed.then(|| json!({"outcome": "arrived", "off_m": 0.0})),
-                "charging": false,
-                "phase": null,
-                "plot": self.plotted.map(|_| json!({"aligned": true, "off_rad": 0.0}))
+                "charging": self.landing.is_some(),
+                "phase": self.landing.map(|_| json!({"name": "charge"})),
+                "plot": self.plotted.map(|_| json!({
+                    "aligned": self.off_line_rad() <= CIRCLE_RAD,
+                    "off_rad": self.off_line_rad(),
+                    "circle_rad": CIRCLE_RAD
+                }))
             }),
             "get_vitals" => json!({
                 "hull_hp": 2_100.0, "hull_damage": 0.0, "fuel": self.fuel_kg,
@@ -296,13 +438,13 @@ impl LeapGame {
                 json!({"objects": near.into_iter().collect::<Vec<Value>>()})
             }
             "list_overview" => {
-                let near = self.wrecks.iter().filter_map(|&(id, group, position)| {
-                    let distance = norm(sub(position, self.position));
+                let near = self.wrecks.iter().filter(|wreck| self.shows(wreck)).map(|wreck| {
+                    let &(id, group, position) = wreck;
                     let kind = if group == "Wreck" { "Spilled Cargo" } else { "Miner Wreck" };
-                    (distance <= 300_000.0 && !self.looted.contains(&id)).then(|| json!({
+                    json!({
                         "ball_id": id, "group_name": group, "type_name": kind,
-                        "distance": distance, "lootable": true
-                    }))
+                        "distance": norm(sub(position, self.position)), "lootable": true
+                    })
                 });
                 json!({"objects": near.collect::<Vec<Value>>()})
             }
@@ -314,6 +456,17 @@ impl LeapGame {
                 }
                 self.looted.push(id);
                 json!({"contents": ["Feral Data"]})
+            }
+            "start_mining" => {
+                self.beam_since_s = Some(self.time_s);
+                json!({"issued": true})
+            }
+            "stop_mining" => {
+                self.cuts_s.extend(self.beam_since_s.take().map(|since| self.time_s - since));
+                json!({"issued": true})
+            }
+            "get_beam_state" => {
+                json!({"firing": self.beam_since_s.is_some(), "hitting": self.beam_hits()})
             }
             "get_direction" => {
                 let (centre, radius) = self.ball(args["ball_id"].as_str().unwrap()).unwrap();
@@ -335,10 +488,23 @@ fn turned(from: Vec3, to: Vec3, angle: f64) -> Vec3 {
     }
 }
 
+impl LeapGame {
+    async fn pass(&mut self, seconds: f64) {
+        self.advance(seconds);
+        tokio::time::advance(Duration::from_secs_f64(seconds)).await;
+    }
+
+    fn take_requests(&mut self, count: usize) {
+        self.requests_left -= count as f64;
+        assert!(self.requests_left >= 0.0, "more requests than the game takes at {} s", self.time_s);
+    }
+}
+
 impl GhostClient for LeapGame {
     async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
         let read = command.starts_with("get_") || command.starts_with("list_");
-        self.advance(if read { 0.1 } else { self.order_s });
+        self.take_requests(1);
+        self.pass(if read { READ_S } else { self.order_s }).await;
         match self.reply(command, &arguments) {
             Some(reply) => reply,
             None => self.mock.call(command, arguments).await,
@@ -347,7 +513,8 @@ impl GhostClient for LeapGame {
 
     async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
         let starts_tick = calls.iter().any(|(command, _)| *command == "get_vitals");
-        self.advance(if starts_tick { 0.1 + self.tick_s } else { 0.1 });
+        self.take_requests(calls.len());
+        self.pass(if starts_tick { READ_S + self.tick_s } else { READ_S }).await;
         let mut replies = Vec::new();
         for (command, arguments) in calls {
             replies.push(match self.reply(command, arguments) {
@@ -366,8 +533,17 @@ impl GhostClient for LeapGame {
         self.mock.renew(ttl_seconds).await
     }
 
-    async fn wait_event(&mut self, _names: &[&str], timeout: Duration) -> Result<Option<Value>> {
-        self.advance(timeout.as_secs_f64());
-        Ok(None)
+    async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+        let until_s = self.time_s + timeout.as_secs_f64();
+        loop {
+            let news = std::mem::take(&mut self.events);
+            if let Some(name) = news.iter().find(|name| names.contains(name)) {
+                return Ok(Some(json!({"event": name, "payload": {}})));
+            }
+            if self.time_s + STEP_S / 2.0 >= until_s {
+                return Ok(None);
+            }
+            self.pass(STEP_S).await;
+        }
     }
 }

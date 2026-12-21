@@ -2,10 +2,14 @@
 //! clear cast, system scouting, static cast, and Creche exit.
 
 use crate::exec::ExecContext;
-use crate::exec::leap::{LeapLeg, LegState};
+use crate::exec::leap::{LeapLeg, LegState, coast_tau_s};
+use crate::exec::pace::{Patience, SOON, Trend, arrival_due, coast_due};
 use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
 use crate::resolve::{parse_vec3, resolve_ability, resolve_target};
-use crate::runner::{RunOptions, find_cargo_item, handle_inflight_abort};
+use crate::runner::{
+    RunOptions, find_cargo_item, fly_object_guarded, handle_inflight_abort, surroundings_listed,
+    wait_for_flight_unsuppressed,
+};
 use crate::safety::{SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safety_snapshot};
 use crate::step::Target;
 use anyhow::{Context, Result, bail};
@@ -188,6 +192,7 @@ pub async fn fly_rock_waypoints(
         return Ok(RockFlyOutcome::Done);
     }
     let last = waypoints.len() - 1;
+    let tau_s = coast_tau_s(client).await;
     for (i, &point) in waypoints.iter().enumerate() {
         let is_last = i == last;
         let ship0 = client.call("get_ship_state", json!({})).await.ok();
@@ -213,7 +218,9 @@ pub async fn fly_rock_waypoints(
                 > 40.0
         {
             let _ = client.call("stop", json!({})).await;
-            let _ = client.wait_event(&[], ctx.options.poll_interval).await;
+            let speed_mps = ship0.as_ref().and_then(|s| s["speed"].as_f64()).unwrap_or(0.0);
+            let slowed = coast_due(speed_mps, 40.0, tau_s, ctx.options.poll_interval);
+            let _ = client.wait_event(&[], slowed).await;
         }
 
         client
@@ -233,8 +240,10 @@ pub async fn fly_rock_waypoints(
 
         let mut closest_m = start_dist;
         let mut arrived = false;
-        let max_polls = ctx.options.max_flight_polls.clamp(1, 120);
-        for _ in 0..max_polls {
+        let poll = ctx.options.poll_interval;
+        let mut patience = Patience::new(ctx.options.max_flight_polls.clamp(1, 120), poll);
+        let mut wait = SOON.min(poll);
+        loop {
             if let Some((is_stop, reason)) =
                 crate::runner::check_stop_or_combat_signal(ctx.options)
             {
@@ -252,7 +261,9 @@ pub async fn fly_rock_waypoints(
                 )
                 .await);
             }
-            let _ = client.wait_event(&[], ctx.options.poll_interval).await;
+            if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
+                break;
+            }
             ctx.lease.tick(client).await;
 
             let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
@@ -293,6 +304,7 @@ pub async fn fly_rock_waypoints(
                 arrived = dist <= pass_m + 50.0;
                 break;
             }
+            wait = arrival_due(dist - stop_m, 15.0, snap.speed, tau_s, poll);
         }
         if !arrived {
             return Ok(RockFlyOutcome::Missed);
@@ -347,10 +359,10 @@ pub async fn fly_to_retry_for(
             Err(err)
                 if err.to_string().contains("control_required")
                     && started.elapsed() < cap
-                    && attempts < 15 =>
+                    && attempts < 60 =>
             {
                 attempts += 1;
-                let _ = client.wait_event(&[], step).await;
+                let _ = client.wait_event(&[], step.min(SOON)).await;
             }
             Err(err) => return Err(err),
         }
@@ -460,6 +472,9 @@ async fn travel(
                 "shaded": snap.is_shaded(ctx.options.limits.sunlit_k),
             }));
         }
+        if hops == 0 {
+            wait_for_flight_unsuppressed(client, ctx.options).await;
+        }
         hops += 1;
 
         let mut beside = (leap_into_reach && dist >= MULTIHOP_LEAP_MIN_M)
@@ -518,7 +533,7 @@ async fn travel(
             let leap_mps = ws.ship_params.leap_speed_mps;
             let mut why_not = "no Leap online";
             if ws.ship_params.has_online_leap {
-                if capacitor_covers(&snap, leg_dist, leap_mps, ctx.options) {
+                if capacitor_missing_mj(&snap, leg_dist, leap_mps, ctx.options) <= 0.0 {
                     leap_id = resolve_ability(client, "Leap").await.ok().and_then(|a| a.module_id);
                 } else {
                     recharging_for_mps = Some(leap_mps);
@@ -564,6 +579,7 @@ async fn travel(
             gap_m,
             stop_when_shaded,
             recharging_for_mps,
+            tau_s: coast_tau_s(client).await,
         };
         let flown = leg.fly(client, ctx).await;
         if let Some(ref mut leap) = leg.leap {
@@ -600,6 +616,7 @@ struct TravelLeg {
     stop_when_shaded: bool,
     /// Leap speed to resume at once the capacitor covers the distance left.
     recharging_for_mps: Option<f64>,
+    tau_s: f64,
 }
 
 impl TravelLeg {
@@ -611,11 +628,11 @@ impl TravelLeg {
         ctx: &mut ExecContext<'_>,
     ) -> Result<bool> {
         let options = ctx.options;
-        let mut wait = options.poll_interval;
-        if self.leap.is_some() {
-            wait = wait.min(Duration::from_millis(500));
-        }
-        for _ in 0..options.max_flight_polls.clamp(1, 120) {
+        let poll = options.poll_interval;
+        let mut patience = Patience::new(options.max_flight_polls.clamp(1, 120), poll);
+        let mut recharge = Trend::default();
+        let mut wait = SOON.min(poll);
+        loop {
             if let Some((is_stop, reason)) = crate::runner::check_stop_or_combat_signal(options) {
                 let stopped = match self.leap {
                     Some(ref mut leap) => leap.release(client).await,
@@ -637,7 +654,12 @@ impl TravelLeg {
                 )
                 .await);
             }
-            let _ = client.wait_event(&[], wait).await;
+            // A Leap leg ends by itself, after up to 5 minutes.
+            if self.leap.is_some() {
+                let _ = client.wait_event(&[], wait).await;
+            } else if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
+                return Ok(false);
+            }
             ctx.lease.tick(client).await;
 
             let snap = read_safety_snapshot(client, &options.limits).await?;
@@ -666,27 +688,30 @@ impl TravelLeg {
                     return Ok(true);
                 }
                 if let Some(pos) = snap.position {
-                    if norm(sub(self.destination, pos)) <= self.gap_m + 50.0 {
+                    let to_go_m = norm(sub(self.destination, pos)) - self.gap_m;
+                    if to_go_m <= 50.0 {
                         return Ok(true);
                     }
+                    wait = arrival_due(to_go_m, 50.0, snap.speed, self.tau_s, poll);
                     let left_m = norm(sub(self.target, pos));
                     if let Some(leap_mps) = self.recharging_for_mps
                         && left_m >= MULTIHOP_LEAP_MIN_M
-                        && capacitor_covers(&snap, left_m, leap_mps, options)
                     {
-                        return Ok(false);
+                        let missing_mj = capacitor_missing_mj(&snap, left_m, leap_mps, options);
+                        if missing_mj <= 0.0 {
+                            return Ok(false);
+                        }
+                        wait = wait.min(recharge.due(missing_mj, poll));
                     }
                 }
             }
             if let Some(ref mut leap) = self.leap {
                 match leap.look(client).await? {
-                    LegState::Flying(next) | LegState::Coasting(next) => {
-                        wait = next.min(options.poll_interval);
-                    }
+                    LegState::Flying(next) | LegState::Coasting(next) => wait = next.min(poll),
                     LegState::Over => return Ok(false),
                     LegState::Refused(err) => {
                         self.leap = None;
-                        wait = options.poll_interval;
+                        wait = poll;
                         log_sublight_leg(options, &snap, self.target, &format!("Leap refused: {err:#}"));
                     }
                 }
@@ -697,20 +722,19 @@ impl TravelLeg {
                 }
             }
         }
-        Ok(false)
     }
 }
 
-/// Whether the capacitor holds enough to Leap `distance_m`, or to start on a longer way.
-fn capacitor_covers(
+/// What the capacitor lacks to Leap `distance_m`, or to start on a longer way.
+fn capacitor_missing_mj(
     snap: &SafetySnapshot,
     distance_m: f64,
     leap_mps: f64,
     options: &RunOptions,
-) -> bool {
+) -> f64 {
     let sunlit = !snap.is_shaded(options.limits.sunlit_k);
     let capacity = snap.capacitor_capacity.max(1.0);
-    snap.capacitor >= leap_resume_cap_mj(distance_m, leap_mps, capacity, sunlit)
+    leap_resume_cap_mj(distance_m, leap_mps, capacity, sunlit) - snap.capacitor
 }
 
 /// Records why a leg long enough to Leap is flown at sublight speed, which takes 13 s per km.
@@ -917,6 +941,8 @@ pub async fn execute_backtrack(
         bail!("backtrack has no recorded track samples in system {sys_id}");
     }
 
+    wait_for_flight_unsuppressed(client, ctx.options).await;
+    let tau_s = coast_tau_s(client).await;
     for (idx, &wp) in waypoints.iter().enumerate() {
         ctx.lease.tick(client).await;
         client
@@ -934,8 +960,10 @@ pub async fn execute_backtrack(
             .await
             .context("backtrack fly_to failed")?;
 
-        let max_polls = ctx.options.max_flight_polls.clamp(1, 60);
-        for _ in 0..max_polls {
+        let poll = ctx.options.poll_interval;
+        let mut patience = Patience::new(ctx.options.max_flight_polls.clamp(1, 60), poll);
+        let mut wait = SOON.min(poll);
+        loop {
             if let Some((is_stop, reason)) =
                 crate::runner::check_stop_or_combat_signal(ctx.options)
             {
@@ -953,7 +981,9 @@ pub async fn execute_backtrack(
                 )
                 .await);
             }
-            let _ = client.wait_event(&[], ctx.options.poll_interval).await;
+            if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
+                break;
+            }
             ctx.lease.tick(client).await;
             let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
             if let SafetyVerdict::Refuse(reasons) =
@@ -968,13 +998,15 @@ pub async fn execute_backtrack(
                 )
                 .await);
             }
-            if snap.position.is_some_and(|p| norm(sub(wp, p)) <= dist_m + 25.0) {
+            let to_go_m = snap.position.map_or(0.0, |p| norm(sub(wp, p)) - dist_m);
+            if snap.position.is_some() && to_go_m <= 25.0 {
                 break;
             }
             let flight = client.call("get_flight_input", json!({})).await?;
             if flight["guided"]["flight"].is_null() {
                 break;
             }
+            wait = arrival_due(to_go_m, 25.0, snap.speed, tau_s, poll);
         }
 
         let pos = client
@@ -1012,16 +1044,16 @@ async fn call_scout_retry(
     args: Value,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    for attempt in 0..5 {
+    let poll = ctx.options.poll_interval;
+    let mut patience = Patience::new(4, poll);
+    loop {
         match client.call(command, args.clone()).await {
-            Ok(v) => return Ok(v),
-            Err(err) if attempt < 4 && err.to_string().contains("system_loading") => {
-                let _ = client.wait_event(&[], ctx.options.poll_interval).await;
-            }
-            Err(err) => return Err(err),
+            Err(err)
+                if err.to_string().contains("system_loading")
+                    && patience.wait(client, &[], SOON.min(poll)).await => {}
+            reply => return reply,
         }
     }
-    unreachable!()
 }
 
 /// Executes `Step::ScoutSystem`: queries `get_system_map`, `list_cast_targets`, `list_sites`,
@@ -1138,23 +1170,28 @@ pub async fn execute_static_cast(
         .await
         .is_err()
     {
-        client
-            .call(
-                "fly_to",
-                json!({"ball_id": resolved.ball_id, "distance": 100.0, "go_around": true}),
-            )
-            .await
-            .context("approaching static caster")?;
-        let _ = client.wait_event(&[], ctx.options.poll_interval).await;
+        fly_object_guarded(
+            client,
+            &resolved.ball_id,
+            100.0,
+            ctx.baseline_hull_damage,
+            ctx.options,
+        )
+        .await
+        .context("approaching static caster")?;
         client
             .call("initiate_static_cast", json!({"ball_id": ball_arg}))
             .await
             .context("initiate_static_cast failed")?;
     }
 
+    let poll = ctx.options.poll_interval;
     let max_polls = ctx.options.max_flight_polls.clamp(1, 120);
+    let tau_s = coast_tau_s(client).await;
+    let mut patience = Patience::new(max_polls, poll);
+    let mut flying = false;
     let mut ready = false;
-    for _ in 0..max_polls {
+    loop {
         let poll_snap = read_safety_snapshot(client, &ctx.options.limits).await?;
         if let SafetyVerdict::Refuse(reasons) =
             evaluate_inflight(&poll_snap, ctx.baseline_hull_damage, &ctx.options.limits)
@@ -1178,21 +1215,24 @@ pub async fn execute_static_cast(
         if !fixed["refused"].is_null() {
             bail!("static_cast refused: {}", fixed["refused"]);
         }
+        let mut wait = poll;
         if let Some(centre) = parse_vec3(&fixed["field"]["centre"]) {
-            let _ = client
-                .call(
-                    "fly_to",
-                    json!({
-                        "ball_id": 0,
-                        "x": centre[0],
-                        "y": centre[1],
-                        "z": centre[2],
-                        "distance": 1.0,
-                    }),
-                )
-                .await;
+            if !flying || poll_snap.speed < 1.0 {
+                let to_centre = json!({
+                    "ball_id": 0,
+                    "x": centre[0],
+                    "y": centre[1],
+                    "z": centre[2],
+                    "distance": 1.0,
+                });
+                flying = client.call("fly_to", to_centre).await.is_ok();
+            }
+            let left_m = poll_snap.position.map_or(0.0, |pos| norm(sub(centre, pos)));
+            wait = arrival_due(left_m, 1.0, poll_snap.speed, tau_s, poll);
         }
-        let _ = client.wait_event(&[], ctx.options.poll_interval).await;
+        if !patience.wait(client, &["came_to_rest"], wait).await {
+            break;
+        }
         ctx.lease.tick(client).await;
     }
     if !ready {
@@ -1202,8 +1242,8 @@ pub async fn execute_static_cast(
 
     let commit = client.call("cast_commit", json!({})).await?;
     let mut arrival = Value::Null;
-    for _ in 0..max_polls {
-        let _ = client.wait_event(&[], ctx.options.poll_interval).await;
+    let mut patience = Patience::new(max_polls, poll);
+    while patience.wait(client, &["cast_arrived"], poll).await {
         ctx.lease.tick(client).await;
         let status = client.call("get_cast_status", json!({})).await?;
         let parsed = ghost_world::cast::parse_cast_status(&status);
@@ -1221,6 +1261,7 @@ pub async fn execute_static_cast(
                 || (!s.plotted && !s.charging && status["static"].is_null())
         });
         if landed {
+            surroundings_listed(client, ctx.options).await;
             arrival = status["arrival"].clone();
             break;
         }
@@ -1291,10 +1332,7 @@ pub async fn execute_creche_exit(
             .map(str::to_owned)
             .or_else(|| keeper["ball_id"].as_u64().map(|n| n.to_string()))
             .context("Keeper Assembly missing ball_id")?;
-        let _ = client
-            .call("fly_to", json!({"ball_id": bid, "distance": 150.0, "go_around": true}))
-            .await;
-        let _ = client.wait_event(&[], ctx.options.poll_interval).await;
+        fly_object_guarded(client, &bid, 150.0, ctx.baseline_hull_damage, ctx.options).await?;
         client.call("dock", json!({"ball_id": keeper["ball_id"]})).await?;
         let preview = client.call("get_merge_preview", json!({})).await?;
         if preview["mergeable"] != true {
@@ -1321,13 +1359,8 @@ pub async fn execute_creche_exit(
         }
         let dist = obj["distance"].as_f64().unwrap_or(0.0);
         if dist > 2_300.0 {
-            let _ = client
-                .call(
-                    "fly_to",
-                    json!({"ball_id": obj["ball_id"], "distance": 1_000.0, "go_around": true}),
-                )
-                .await;
-            let _ = client.wait_event(&[], ctx.options.poll_interval).await;
+            let id = obj["ball_id"].as_str().map_or_else(|| obj["ball_id"].to_string(), str::to_owned);
+            fly_object_guarded(client, &id, 1_000.0, ctx.baseline_hull_damage, ctx.options).await?;
         }
         if client
             .call("loot", json!({"ball_id": obj["ball_id"]}))
@@ -1385,7 +1418,6 @@ pub async fn execute_creche_exit(
                 json!({"ball_id": marker, "distance": 200.0, "go_around": true}),
             )
             .await;
-        let _ = client.wait_event(&[], ctx.options.poll_interval).await;
         exited_marker = true;
     }
 
@@ -1635,7 +1667,7 @@ mod tests {
         assert!((tiny - 40.0).abs() < 0.01, "got {tiny}");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn long_travel_turns_first_and_arrives_on_one_leap() {
         let opts = RunOptions::default();
         for (distance_m, off_deg) in [(168_000.0, 147.0), (64_000.0, 102.0), (14_000.0, 180.0)] {
@@ -1676,7 +1708,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_leap_to_a_wreck_rests_in_reach_of_it_and_a_late_release_passes_beside() {
         const CLEAR: &str = r#"{"kind":"clear"}"#;
         for distance_m in [14_000.0, 80_000.0, 360_000.0] {
@@ -1694,7 +1726,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_leap_to_a_wreck_ends_short_unless_the_way_is_known_to_be_clear() {
         let game = leap_to_a_wreck("no-answer", 80_000.0, 1_750_000.0, 0.11).await;
         let from_m: Vec<_> =
@@ -1702,7 +1734,7 @@ mod tests {
         assert!(from_m.len() == 2 && from_m[1] > 3_900.0, "flights began at {from_m:?} m");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn travel_leaps_as_soon_as_the_capacitor_covers_the_distance() {
         let target = [668_000.0, 0.0, 0.0];
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], target, 30.0);
@@ -1714,7 +1746,7 @@ mod tests {
         assert!(game.time_s < 150.0, "took {:.0} s", game.time_s);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn travel_refuses_a_point_out_of_reach_before_the_ship_moves() {
         let target = [128.0e9, 0.0, 0.0];
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], target, 0.0);
@@ -1725,7 +1757,7 @@ mod tests {
         assert_eq!((game.longest_flight_m, game.engaged.len()), (0.0, 0));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn travel_stopped_in_the_middle_of_a_leap_lets_it_go_with_one_stop() {
         let target = [668_000.0, 0.0, 0.0];
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], target, 0.0);
@@ -1739,7 +1771,7 @@ mod tests {
         assert_eq!((game.stops, game.leaping()), (1, false));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn travel_that_cannot_get_close_fails_instead_of_reporting_success() {
         let target = [668_000.0, 0.0, 0.0];
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], target, 90.0);

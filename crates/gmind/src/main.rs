@@ -1932,6 +1932,45 @@ async fn connect_authenticated(
     Ok((inst, client))
 }
 
+/// Listens for game events on a connection of its own, so that waits in `client` end when their
+/// event arrives. Without that connection they run their full time.
+async fn listen_for_events(
+    client: &mut Client,
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    sink: Option<LogSink>,
+) -> Arc<EventSignals> {
+    let signals = EventSignals::new();
+    client.follow(Arc::clone(&signals.feed));
+    let subscribed = match connect_authenticated(program, character, pid).await {
+        Ok((_, listener)) => listener.into_events(None).await,
+        Err(err) => Err(err),
+    };
+    match subscribed {
+        Ok((_, messages)) => drop(signals.listen(messages, sink)),
+        Err(err) => eprintln!("no game events ({err:#}); waits run their full time"),
+    }
+    signals
+}
+
+/// Waits for a new sign of life from a running game client, for at most `longest`.
+async fn wait_for_client(longest: std::time::Duration) {
+    let signs = || {
+        let running = instances().unwrap_or_default();
+        running.iter().map(|i| (i.pid, i.heartbeat.map(f64::to_bits))).collect::<Vec<_>>()
+    };
+    let before = signs();
+    let give_up = std::time::Instant::now() + longest;
+    while std::time::Instant::now() < give_up {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let now = signs();
+        if !now.is_empty() && now != before {
+            return;
+        }
+    }
+}
+
 async fn cmd_status(
     program: &str,
     character: Option<&str>,
@@ -3387,11 +3426,13 @@ async fn cmd_apply(
     let sink = log_path
         .map(|p| LogSink::spawn(p, "gmind-apply"))
         .transpose()?;
+    let signals = listen_for_events(&mut client, program, character, pid, sink.clone()).await;
     let mut opts = RunOptions {
         auto_escape: !stop_only,
         auto_resume: !no_auto_resume,
         log: sink.clone(),
         atlas: load_default_atlas().ok(),
+        signals: Some(signals),
         ..RunOptions::default()
     };
     opts.limits.self_character_id = inst.character_id;
@@ -3466,9 +3507,15 @@ async fn cmd_run(
     let sink = log_path
         .map(|p| LogSink::spawn(p, "gmind-run"))
         .transpose()?;
+    let signals = if dry_run {
+        None
+    } else {
+        Some(listen_for_events(&mut client, program, character, pid, sink.clone()).await)
+    };
     let options = RunOptions {
         dry_run,
         allow_raw_call,
+        signals,
         auto_escape: !stop_only,
         auto_resume: !no_auto_resume,
         avoid_zones: overlay.avoid_zones.clone(),
@@ -3621,11 +3668,14 @@ async fn cmd_stack(
                 .as_deref()
                 .map(|p| LogSink::spawn(p, "gmind-stack-apply"))
                 .transpose()?;
+            let signals =
+                listen_for_events(&mut client, program, character, pid, sink.clone()).await;
             let mut opts = RunOptions {
                 auto_escape: !stop_only,
                 auto_resume: !no_auto_resume,
                 log: sink.clone(),
                 atlas: load_default_atlas().ok(),
+                signals: Some(signals),
                 ..RunOptions::default()
             };
             opts.limits.self_character_id = inst.character_id;
@@ -3668,11 +3718,14 @@ async fn cmd_stack(
                 .as_deref()
                 .map(|p| LogSink::spawn(p, "gmind-stack-run"))
                 .transpose()?;
+            let signals =
+                listen_for_events(&mut client, program, character, pid, sink.clone()).await;
             let mut opts = RunOptions {
                 auto_escape: !stop_only,
                 auto_resume: !no_auto_resume,
                 log: sink.clone(),
                 atlas: load_default_atlas().ok(),
+                signals: Some(signals),
                 ..RunOptions::default()
             };
             opts.limits.self_character_id = inst.character_id;
@@ -4193,17 +4246,11 @@ async fn cmd_daemon_shadow(
     let (inst1, event_client) = connect_authenticated(program, character, pid)
         .await
         .context("connecting shadow Pipe 1 (events)")?;
-    let (subscribed, mut rx) = event_client
+    let (subscribed, messages) = event_client
         .into_events(None)
         .await
         .context("subscribing shadow Pipe 1 to game events")?;
-    let sig_clone = Arc::clone(&signals);
-    let sink_clone = sink.clone();
-    let event_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            sig_clone.ingest(&msg, Some(&sink_clone));
-        }
-    });
+    let event_task = signals.listen(messages, Some(sink.clone()));
 
     // Pipe 2: dedicated read-only staggered 1 Hz poller (no writer lease).
     let (_inst2, poll_client) = connect_authenticated(program, character, pid)
@@ -4348,26 +4395,19 @@ async fn cmd_daemon_run(
                 if let Err(err) = lease_client.claim("gmind-daemon", DAEMON_LEASE_TTL_S).await {
                     let wait = reconnect.record_disconnect(started.elapsed());
                     eprintln!(
-                        "daemon lease unavailable ({err:#}); retrying in {} s",
+                        "daemon lease unavailable ({err:#}); retrying within {} s",
                         wait.as_secs()
                     );
-                    tokio::time::sleep(wait).await;
+                    lease_client.wait_until_released(wait).await;
                     continue;
                 }
                 work_client.share_lease(&lease_client);
+                work_client.follow(Arc::clone(&signals.feed));
                 reconnect.note_connected();
 
                 // Pipe 1 task: subscribe to all allowed game events.
                 let event_task = match ev_client.into_events(None).await {
-                    Ok((_names, mut rx)) => {
-                        let sig_ev = Arc::clone(&signals);
-                        let sink_ev = sink.clone();
-                        Some(tokio::spawn(async move {
-                            while let Some(msg) = rx.recv().await {
-                                sig_ev.ingest(&msg, sink_ev.as_ref());
-                            }
-                        }))
-                    }
+                    Ok((_names, messages)) => Some(signals.listen(messages, sink.clone())),
                     Err(err) => {
                         eprintln!("daemon Pipe 1 subscribe warning ({err:#}); continuing with polling");
                         None
@@ -4504,7 +4544,7 @@ async fn cmd_daemon_run(
                             );
                         }
                         eprintln!(
-                            "daemon connection lost ({err:#}); reconnecting in {} s",
+                            "daemon connection lost ({err:#}); reconnecting within {} s",
                             wait.as_secs()
                         );
                         if let Some(cmd) = on_client_exit
@@ -4527,7 +4567,7 @@ async fn cmd_daemon_run(
                                 eprintln!("daemon --on-client-exit failed: {spawn_err:#}");
                             }
                         }
-                        tokio::time::sleep(wait).await;
+                        wait_for_client(wait).await;
                     }
                 }
             }
@@ -4557,10 +4597,10 @@ async fn cmd_daemon_run(
                     }
                 }
                 eprintln!(
-                    "daemon waiting for game client ({err:#}); retrying in {} s",
+                    "daemon waiting for game client ({err:#}); retrying within {} s",
                     wait.as_secs()
                 );
-                tokio::time::sleep(wait).await;
+                wait_for_client(wait).await;
             }
         }
     }

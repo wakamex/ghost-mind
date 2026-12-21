@@ -55,8 +55,8 @@ pub trait GhostClient {
     async fn renew(&mut self, ttl_seconds: u32) -> Result<Value>;
 
     /// Waits up to `timeout` for one of the named game events, keeping the connection and lease
-    /// alive. Returning `Ok(None)` means no matching event arrived before `timeout` (or this
-    /// connection has no event feed).
+    /// alive. Any combat event ends the wait too. Returning `Ok(None)` means no such event arrived
+    /// before `timeout` (or this connection has no event feed).
     async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>>;
 
     /// Runs 1 to `MAX_BATCH_CALLS` (16) read commands. Defaults to sequential calls; live clients
@@ -81,7 +81,8 @@ pub trait GhostClient {
 ///
 /// Covers server-side `ThrottleGeneric: remainingTime <n>`, which counts in units of 100 ns (a
 /// second `stop` within a second is refused this way), and client-side `rate_limited` /
-/// `"One read every X s: wait Y s"` refusals.
+/// `"One read every X s: wait Y s"` refusals. A connection takes 20 requests a second and up to 40 at
+/// once, and the refusal of more gives no time: half a second makes room for ten.
 pub fn rate_limit_wait(error: &anyhow::Error) -> Option<Duration> {
     let text = error.to_string();
     if text.contains("ThrottleGeneric") {
@@ -113,7 +114,8 @@ pub fn rate_limit_wait(error: &anyhow::Error) -> Option<Duration> {
             .nth(1)
             .and_then(|s| s.split(|c: char| !c.is_ascii_digit() && c != '.').next())
             .and_then(|s| s.parse::<f64>().ok());
-        let secs = data_wait.or(text_wait).unwrap_or(2.0).clamp(0.01, 5.0);
+        let unstated = if text.contains("on this connection") { 0.35 } else { 2.0 };
+        let secs = data_wait.or(text_wait).unwrap_or(unstated).clamp(0.01, 5.0);
         return Some(Duration::from_secs_f64(secs + 0.15));
     }
     None
@@ -149,6 +151,10 @@ mod tests {
         let text_only = anyhow!("One read every 2.0 s: wait 0.8 s");
         let wait2 = rate_limit_wait(&text_only).expect("should parse text wait");
         assert!((wait2.as_secs_f64() - 0.95).abs() < 1e-6);
+
+        let too_many = GameError::new(-32002, "client", "Too many requests on this connection");
+        let error = anyhow!("rate_limited (-32002): {}", too_many.message);
+        assert_eq!(rate_limit_wait(&error), Some(Duration::from_millis(500)));
     }
 
     #[test]

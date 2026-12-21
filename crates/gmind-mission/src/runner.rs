@@ -8,7 +8,9 @@ use crate::daemon::{
 use crate::duel::DuelPolicy;
 use crate::exec::ExecContext;
 use crate::fuel::{FuelPolicy, check_bingo_fuel_for_cast, compute_fuel_headroom};
+use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, WaypointDetourHook, travel_point_multihop};
+use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, Trend, arrival_due, up_to, wait_for};
 use crate::guard::{
     RecoverablePreemption, cool_and_wait_for_closed_chain, evaluate_guard_chain,
     execute_guard_escape,
@@ -144,6 +146,8 @@ impl Default for RunOptions {
 const CAST_ALIGN_TIMEOUT: Duration = Duration::from_secs(60);
 /// Time without angular alignment progress before re-issuing `cast_plot` once.
 const CAST_TURN_STALL_TIMEOUT: Duration = Duration::from_secs(12);
+/// Polls after which a plot that neither turns the ship nor gets closer is given up.
+const STALLED_ALIGN_POLLS: usize = 2;
 /// Hard timeout after `cast_commit` for charging/transit to begin (on-chain fuel reads take 5-18 s).
 const CAST_CHARGE_START_TIMEOUT: Duration = Duration::from_secs(30);
 /// Hard timeout after `cast_commit` for landing to complete.
@@ -227,20 +231,12 @@ impl LeaseKeeper {
         if !self.enabled {
             return;
         }
-        if client.holds_lease() && self.last_renew.elapsed() >= self.interval {
-            match client.renew(120).await {
-                Ok(_) => {
-                    self.last_renew = Instant::now();
-                }
-                Err(err) if err.to_string().contains("control_required") => {
-                    // Transient lease refresh race after a client freeze: retry once briefly.
-                    let _ = client.wait_event(&[], Duration::from_secs(2)).await;
-                    if client.renew(120).await.is_ok() {
-                        self.last_renew = Instant::now();
-                    }
-                }
-                Err(_) => {}
-            }
+        // A renewal that fails, as it can after a client freeze, is tried again at the next tick.
+        if client.holds_lease()
+            && self.last_renew.elapsed() >= self.interval
+            && client.renew(120).await.is_ok()
+        {
+            self.last_renew = Instant::now();
         }
     }
 }
@@ -800,9 +796,10 @@ pub(crate) async fn execute_step(
             }
         }
         Step::Recharge { to } => {
-            let mut last_cap = 0.0;
             let mut lease = LeaseKeeper::for_options(options);
-            for _ in 0..options.max_flight_polls {
+            let mut patience = Patience::new(options.max_flight_polls, options.poll_interval);
+            let mut charge = Trend::default();
+            let last_cap = loop {
                 if let Some((is_stop, reason)) = check_stop_or_combat_signal(options) {
                     if is_stop {
                         bail!("recharge stopped cleanly: {reason}");
@@ -827,7 +824,6 @@ pub(crate) async fn execute_step(
                             .await,
                     );
                 }
-                last_cap = snap.capacitor;
                 if snap.capacitor >= *to {
                     return Ok(StepOutcome {
                         index: idx,
@@ -836,8 +832,11 @@ pub(crate) async fn execute_step(
                         detail: json!({"capacitor_mj": snap.capacitor, "target_mj": to}),
                     });
                 }
-                client.wait_event(&[], options.poll_interval).await?;
-            }
+                let full = charge.due(to - snap.capacitor, options.poll_interval);
+                if !patience.wait(client, &[], full).await {
+                    break snap.capacitor;
+                }
+            };
             bail!(
                 "capacitor did not reach {to:.1} MJ before timeout (last reading {last_cap:.1} MJ)"
             );
@@ -978,10 +977,8 @@ pub(crate) async fn execute_step(
                     )
                     .await);
                 }
-                let slice = (total - waited).min(step_chunk);
-                client.wait_event(&[], slice).await?;
+                waited += wait_for(client, &[], (total - waited).min(step_chunk)).await;
                 lease.tick(client).await;
-                waited += slice;
                 let snap = read_safety_snapshot(client, &options.limits).await?;
                 if let SafetyVerdict::Refuse(reasons) =
                     evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
@@ -1464,6 +1461,7 @@ async fn fly_point_guarded(
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<SafetySnapshot> {
+    wait_for_flight_unsuppressed(client, options).await;
     client
         .call(
             "fly_to",
@@ -1478,30 +1476,29 @@ async fn fly_point_guarded(
         )
         .await
         .context("fly_to point failed")?;
-    monitor_guided_flight(client, stop_when_shaded, baseline_hull_damage, options).await
+    let to = Destination::Point(point);
+    monitor_guided_flight(client, to, gap_m, stop_when_shaded, baseline_hull_damage, options).await
 }
 
-/// Waits briefly for post-cast / post-jump flight suppression (`suppressed: true`) to clear
-/// before issuing `fly_to`, preventing `"the game took the ship"` from immediately aborting the
-/// flight on its first poll.
-async fn wait_for_flight_unsuppressed(
+/// Waits until the game gives the ship back (`suppressed`), which it does 6 s after a landing. Until
+/// then it takes `fly_to` but ends the flight at once, and it refuses scans.
+pub(crate) async fn wait_for_flight_unsuppressed(
     client: &mut impl GhostClient,
     options: &RunOptions,
 ) {
     let mut lease = LeaseKeeper::for_options(options);
-    for _ in 0..15 {
-        let Ok(flight) = client.call("get_flight_input", json!({})).await else {
-            return;
-        };
-        if flight["suppressed"].as_bool() != Some(true) {
-            return;
-        }
-        let _ = client.wait_event(&[], options.poll_interval).await;
+    let mut patience = Patience::new(15, options.poll_interval);
+    let look = SOON.min(options.poll_interval);
+    while let Ok(flight) = client.call("get_flight_input", json!({})).await
+        && flight["suppressed"].as_bool() == Some(true)
+        && patience.wait(client, &[], look).await
+    {
         lease.tick(client).await;
     }
 }
 
-async fn fly_object_guarded(
+/// Flies to `gap_m` from an object and returns once the ship is there.
+pub(crate) async fn fly_object_guarded(
     client: &mut impl GhostClient,
     ball_id: &str,
     gap_m: f64,
@@ -1521,7 +1518,9 @@ async fn fly_object_guarded(
             )
             .await
             .context("fly_to target failed")?;
-        let snap = monitor_guided_flight(client, false, baseline_hull_damage, options).await?;
+        let to = Destination::Object(ball_id);
+        let snap =
+            monitor_guided_flight(client, to, gap_m, false, baseline_hull_damage, options).await?;
         let suppressed_abort = client
             .call("get_flight_input", json!({}))
             .await
@@ -1540,14 +1539,29 @@ async fn fly_object_guarded(
     unreachable!("fly_object_guarded loop returns on attempt 2")
 }
 
+#[derive(Clone, Copy)]
+enum Destination<'a> {
+    Point([f64; 3]),
+    Object(&'a str),
+}
+
+/// A guided flight this close to its end is over. The last metres take the game several seconds more.
+const ARRIVED_M: f64 = 5.0;
+
 async fn monitor_guided_flight(
     client: &mut impl GhostClient,
+    to: Destination<'_>,
+    gap_m: f64,
     stop_when_shaded: bool,
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<SafetySnapshot> {
     let mut lease = LeaseKeeper::for_options(options);
-    for _ in 0..options.max_flight_polls {
+    let poll = options.poll_interval;
+    let mut patience = Patience::new(options.max_flight_polls, poll);
+    let tau_s = coast_tau_s(client).await;
+    let mut wait = SOON.min(poll);
+    loop {
         if let Some((is_stop, reason)) = check_stop_or_combat_signal(options) {
             let _ = client.call("stop", json!({})).await;
             if is_stop {
@@ -1563,7 +1577,10 @@ async fn monitor_guided_flight(
             )
             .await);
         }
-        client.wait_event(&[], options.poll_interval).await?;
+        if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
+            let _ = client.call("stop", json!({})).await;
+            bail!("guided flight did not finish before safety poll timeout");
+        }
         lease.tick(client).await;
         let snap = read_safety_snapshot(client, &options.limits).await?;
         if let SafetyVerdict::Refuse(reasons) =
@@ -1582,9 +1599,22 @@ async fn monitor_guided_flight(
         if flight["guided"]["flight"].is_null() {
             return Ok(snap);
         }
+        let distance_m = match to {
+            Destination::Point(point) => snap.position.map(|pos| norm(sub(point, pos))),
+            Destination::Object(ball_id) => client
+                .call("get_direction", json!({"ball_id": ball_id}))
+                .await
+                .ok()
+                .and_then(|direction| direction["distance"].as_f64()),
+        };
+        wait = match distance_m {
+            Some(distance_m) if distance_m <= gap_m + ARRIVED_M => return Ok(snap),
+            Some(distance_m) => {
+                arrival_due(distance_m - gap_m, ARRIVED_M, snap.speed, tau_s, poll)
+            }
+            None => poll,
+        };
     }
-    let _ = client.call("stop", json!({})).await;
-    bail!("guided flight did not finish before safety poll timeout")
 }
 
 fn matching_loot_targets(nearby: &Value, object_type: Option<&str>) -> Vec<String> {
@@ -1744,7 +1774,7 @@ async fn execute_cast_depth(
                 let wait_total = if options.poll_interval.is_zero() {
                     Duration::ZERO
                 } else {
-                    Duration::from_secs_f64(seconds.clamp(1.0, 60.0))
+                    Duration::from_secs_f64(seconds.clamp(0.1, 60.0))
                 };
                 let slice =
                     options
@@ -1766,10 +1796,8 @@ async fn execute_cast_depth(
                         )
                         .await);
                     }
-                    let step = (wait_total - waited).min(slice);
-                    client.wait_event(&[], step).await?;
+                    waited += wait_for(client, &[], (wait_total - waited).min(slice)).await;
                     lease.tick(client).await;
-                    waited += step;
                     let cur = read_safety_snapshot(client, &options.limits).await?;
                     if let SafetyVerdict::Refuse(reasons) =
                         evaluate_inflight(&cur, baseline_hull_damage, &options.limits)
@@ -2059,14 +2087,16 @@ async fn align_cast_plot(
     }
 
     let poll_wait = options.poll_interval.min(Duration::from_secs(2));
-    let max_align_polls = options.max_flight_polls.clamp(1, 60);
+    let mut patience = Patience::new(options.max_flight_polls.clamp(1, 60), poll_wait);
+    let mut stall = Patience::new(STALLED_ALIGN_POLLS, poll_wait);
     let align_started = Instant::now();
     let mut best_off = f64::INFINITY;
+    let mut turn = Trend::default();
     let mut last_turn_progress = Instant::now();
     let mut replotted = false;
-    let mut not_aligning_stalled_polls = 0u32;
 
-    for _ in 0..max_align_polls {
+    loop {
+        let mut wait = poll_wait;
         if check_inflight && let Some((is_stop, reason)) = check_stop_or_combat_signal(options) {
             if is_stop {
                 return Ok(CastAlignOutcome::Stopped(reason));
@@ -2080,7 +2110,10 @@ async fn align_cast_plot(
 
         let st = client.call("get_cast_status", json!({})).await?;
         let Some(parsed) = parse_cast_status(&st) else {
-            continue;
+            if patience.wait(client, &[], wait).await {
+                continue;
+            }
+            break;
         };
         if parsed.shielded {
             let _ = client.call("cast_abort", json!({})).await;
@@ -2106,6 +2139,9 @@ async fn align_cast_plot(
                 if align_started.elapsed() >= CAST_ALIGN_TIMEOUT {
                     break;
                 }
+                if let (Some(off), Some(circle)) = (parsed.off_rad, parsed.circle_rad) {
+                    wait = turn.due(off - circle, poll_wait);
+                }
                 let mut made_turn_progress = false;
                 if let Some(off) = parsed.off_rad {
                     if off < best_off - 0.01 {
@@ -2123,24 +2159,26 @@ async fn align_cast_plot(
                 // self-turning Emitters slew on their own (`off_rad` still decreasing). Abort fast
                 // only when `aligning == false` AND `off_rad` is not improving.
                 if parsed.aligning == Some(false) && !made_turn_progress {
-                    not_aligning_stalled_polls += 1;
+                    let hopeless = !stall.lasts(wait);
                     if !replotted {
                         replotted = true;
                         last_turn_progress = Instant::now();
                         let _ = client.call("cast_plot", plot_args.clone()).await;
-                    } else if not_aligning_stalled_polls >= 3 {
+                    } else if hopeless {
                         let _ = client.call("cast_abort", json!({})).await;
                         bail!(
                             "cast plot is not aligning for {label} (plot.aligning=false and stalled)"
                         );
                     }
                 } else {
-                    not_aligning_stalled_polls = 0;
+                    stall = Patience::new(STALLED_ALIGN_POLLS, poll_wait);
                 }
             }
         }
 
-        client.wait_event(&["cast_stopped"], poll_wait).await?;
+        if !patience.wait(client, &[], wait).await {
+            break;
+        }
         lease.tick(client).await;
 
         if check_inflight {
@@ -2191,15 +2229,11 @@ async fn commit_and_land_cast(
     let commit_pending = commit_res["pending"] == true;
     let poll_wait = options.poll_interval.min(Duration::from_secs(2));
     let commit_started = Instant::now();
-    let max_land_polls = options.max_flight_polls.clamp(1, 150);
+    let mut patience = Patience::new(options.max_flight_polls.clamp(1, 150), poll_wait);
     let mut saw_active_charge = false;
     let mut cleared_without_arrival_polls = 0u32;
 
-    for _ in 0..max_land_polls {
-        lease.tick(client).await;
-        client
-            .wait_event(&["cast_landed", "cast_arrived", "cast_stopped"], poll_wait)
-            .await?;
+    while patience.wait(client, &["cast_arrived"], poll_wait).await {
         lease.tick(client).await;
 
         let st = client.call("get_cast_status", json!({})).await?;
@@ -2222,12 +2256,7 @@ async fn commit_and_land_cast(
                 continue;
             }
             CastProgress::Landed { .. } => {
-                if !poll_wait.is_zero() {
-                    let _ = client
-                        .wait_event(&["object_added"], Duration::from_millis(2500))
-                        .await;
-                    lease.tick(client).await;
-                }
+                surroundings_listed(client, options).await;
                 if let Some(reason) = cast_arrival_failure_reason(&parsed) {
                     bail!("cast landing failed for {label}: {reason}");
                 }
@@ -2261,12 +2290,7 @@ async fn commit_and_land_cast(
             false
         };
         if landed_by_clear {
-            if !poll_wait.is_zero() {
-                let _ = client
-                    .wait_event(&["object_added"], Duration::from_millis(2500))
-                    .await;
-                lease.tick(client).await;
-            }
+            surroundings_listed(client, options).await;
             if (arrival_is_fresh || saw_active_charge)
                 && let Some(reason) = cast_arrival_failure_reason(&parsed)
             {
@@ -2310,6 +2334,17 @@ async fn commit_and_land_cast(
         bail!("cast never entered charge/transit phase for {label}");
     }
     bail!("cast did not complete landing before timeout for {label}")
+}
+
+/// Waits after a landing until the game has listed what is around the ship, which it does in batches
+/// up to 0.7 s apart.
+pub(crate) async fn surroundings_listed(client: &mut impl GhostClient, options: &RunOptions) {
+    let mut wait = up_to(FIRST_OBJECT, options.poll_interval);
+    while let Ok(Some(event)) = client.wait_event(&["object_added"], wait).await
+        && event["event"] == "object_added"
+    {
+        wait = up_to(Duration::from_millis(700), options.poll_interval);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2889,9 +2924,9 @@ async fn execute_jump(
     let gate_type = jump_reply["gate"].as_str().map(str::to_owned);
 
     let mut lease = LeaseKeeper::for_options(options);
-    for _ in 0..options.max_flight_polls.min(30) {
-        lease.tick(client).await;
-        client.wait_event(&[], options.poll_interval).await?;
+    let poll = options.poll_interval;
+    let mut patience = Patience::new(options.max_flight_polls.min(30), poll);
+    while patience.wait(client, &["jumped"], poll).await {
         lease.tick(client).await;
         if let Ok(state) = client.call("get_ship_state", json!({})).await {
             let new_sys = state["solar_system_id"].as_u64().unwrap_or(start_system);
@@ -2899,8 +2934,8 @@ async fn execute_jump(
                 // Wait briefly for the post-jump grid (`position` / `ball_id`) to finish loading
                 // before returning so the next mission step does not read `position: null`.
                 if parse_vec3(&state["position"]).is_none() {
-                    for _ in 0..6 {
-                        let _ = client.wait_event(&[], options.poll_interval).await;
+                    let mut loading = Patience::new(6, poll);
+                    while loading.wait(client, &[], SOON.min(poll)).await {
                         lease.tick(client).await;
                         if let Ok(loaded) = client.call("get_ship_state", json!({})).await
                             && parse_vec3(&loaded["position"]).is_some()
@@ -3011,10 +3046,8 @@ async fn execute_craft(
     // Wait for job completion while monitoring safety; wake immediately on `industry_job_ready`
     // and cap fallback `list_industry` rechecks to 30 s.
     let industry_poll = options.poll_interval.min(Duration::from_secs(30));
-    for _ in 0..options.max_flight_polls {
-        client
-            .wait_event(&["industry_job_ready"], industry_poll)
-            .await?;
+    let mut patience = Patience::new(options.max_flight_polls, industry_poll);
+    while patience.wait(client, &["industry_job_ready"], industry_poll).await {
         let snap = read_safety_snapshot(client, &options.limits).await?;
         if let SafetyVerdict::Refuse(reasons) =
             evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
@@ -3262,6 +3295,7 @@ pub async fn execute_backup_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::leap_game::LeapGame;
     use crate::step::parse_mission_str;
     use gmind_client::MockClient;
 
@@ -3393,6 +3427,25 @@ mod tests {
         // Asteroid centre at [11700, 0, 0], radius 200, clearance 300 -> x = 12200.
         assert_eq!(fly.arguments["x"], json!(12_200.0));
         assert_eq!(fly.arguments["go_around"], json!(true));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cast_ends_with_its_surroundings_listed_and_the_next_flight_waits_for_the_ship() {
+        let landing = [900_000.0, 0.0, 0.0];
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], landing, 40.0);
+        let cast = parse_mission_str(r#"[{"do": "cast", "point": [900000.0, 0.0, 0.0]}]"#).unwrap();
+        run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap();
+        let after_s = game.time_s - game.landed_s;
+        assert!((0.96..2.0).contains(&after_s), "ended {after_s:.1} s after the landing");
+
+        let fly = r#"[{"do": "travel", "point": [900000.0, 0.0, 1000.0], "gap": 100.0}]"#;
+        let fly = parse_mission_str(fly).unwrap();
+        run_mission(&mut game, &fly, &RunOptions::default()).await.unwrap();
+        assert_eq!((game.too_early, game.flown_from.len()), (0, 1));
+        let left_m = norm(sub([900_000.0, 0.0, 1_000.0], game.position));
+        assert!((left_m - 100.0).abs() < 60.0, "{left_m:.0} m left");
+        let took_s = game.time_s - game.landed_s;
+        assert!(took_s < 28.0, "at the point {took_s:.1} s after the landing");
     }
 
     #[tokio::test]

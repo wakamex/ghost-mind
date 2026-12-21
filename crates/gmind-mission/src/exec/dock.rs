@@ -2,9 +2,10 @@
 //! `loot_with_room`).
 
 use crate::exec::ExecContext;
+use crate::exec::pace::{Patience, SOON};
 use crate::fuel::MIN_LOADABLE_FUEL_STACK_KG;
 use crate::resolve::{ball_id_json_value, resolve_target};
-use crate::runner::handle_inflight_abort;
+use crate::runner::{fly_object_guarded, handle_inflight_abort};
 use crate::safety::{SafetyVerdict, evaluate_inflight, read_safety_snapshot};
 use crate::step::{ModuleTarget, Target};
 use anyhow::{Context, Result, bail};
@@ -46,7 +47,6 @@ pub fn is_emptied_container_error(reason: &str) -> bool {
 pub async fn make_loot_room(
     client: &mut impl GhostClient,
     min_free_m3: f64,
-    ctx: &mut ExecContext<'_>,
 ) -> Result<bool> {
     if min_free_m3 <= 0.0 {
         return Ok(false);
@@ -115,7 +115,6 @@ pub async fn make_loot_room(
         return Ok(false);
     }
     client.call("jettison", json!({"item_ids": ids})).await?;
-    let _ = client.wait_event(&[], ctx.options.poll_interval).await;
     Ok(true)
 }
 
@@ -129,7 +128,7 @@ pub async fn loot_with_room(
     ctx: &mut ExecContext<'_>,
 ) -> Result<bool> {
     if min_room_m3 > 0.0 {
-        let _ = make_loot_room(client, min_room_m3, ctx).await;
+        let _ = make_loot_room(client, min_room_m3).await;
     }
     match client.call("loot", json!({"ball_id": target})).await {
         Ok(_) => {
@@ -143,7 +142,7 @@ pub async fn loot_with_room(
                 return Ok(false);
             }
             if is_full_hold_error(&reason)
-                && make_loot_room(client, min_room_m3.max(80.0), ctx)
+                && make_loot_room(client, min_room_m3.max(80.0))
                     .await
                     .unwrap_or(false)
             {
@@ -330,6 +329,30 @@ fn is_refuel_full_refusal(err_text: &str) -> bool {
         || lower.contains("no space")
 }
 
+/// Waits until a load the game reports as pending shows in the bays, which over 30 loads took 1 s as
+/// a rule and 2.4 s at most. Other loads show at once.
+async fn wait_for_fuel(
+    client: &mut impl GhostClient,
+    before_kg: f64,
+    options: &crate::runner::RunOptions,
+) {
+    let poll = options.poll_interval.min(std::time::Duration::from_secs(1));
+    if poll.is_zero() {
+        return;
+    }
+    let mut patience = Patience::new(4, poll);
+    while patience.wait(client, &[], SOON.min(poll)).await {
+        if let Some(ref hb) = options.heartbeat {
+            hb.beat();
+        }
+        if let Ok(v) = client.call("get_vitals", json!({})).await
+            && (fuel_bays_full(&v) || v["fuel"].as_f64().is_some_and(|kg| kg > before_kg + 0.5))
+        {
+            return;
+        }
+    }
+}
+
 /// Shared refuel helper used by pre-cast/scout/escape refuels (`runner.rs`, `exec/nav.rs`,
 /// `guard.rs`). Skips immediately if fuel bays are already >= 98% full, tries each compatible
 /// fuel stack in `list_cargo` (skipping stacks that return `loads == 0` or incompatible-bay
@@ -363,7 +386,6 @@ pub async fn refuel_bays_from_cargo(
         }
     }
 
-    let settle_step = options.poll_interval.min(std::time::Duration::from_secs(1));
     let mut loads_total = 0u64;
     let mut tried_stacks = 0usize;
     let mut skipped: HashSet<String> = HashSet::new();
@@ -431,21 +453,8 @@ pub async fn refuel_bays_from_cargo(
         if !pending && amount.is_some() {
             break;
         }
-        if pending && !settle_step.is_zero() {
-            // Wait up to ~4 s for the async fuel transfer to apply before polling the next round.
-            for _ in 0..4 {
-                let _ = client.wait_event(&["game_message"], settle_step).await;
-                if let Some(ref hb) = options.heartbeat {
-                    hb.beat();
-                }
-                if let Ok(v) = client.call("get_vitals", json!({})).await {
-                    let cur = v["fuel"].as_f64().unwrap_or(0.0);
-                    last_fuel = cur;
-                    if fuel_bays_full(&v) || cur > before_round_fuel + 0.5 {
-                        break;
-                    }
-                }
-            }
+        if pending {
+            wait_for_fuel(client, before_round_fuel, options).await;
         }
     }
 
@@ -577,22 +586,8 @@ pub async fn execute_refuel(
         if !pending && amount.is_some() {
             break;
         }
-        let settle_step = ctx.options.poll_interval.min(std::time::Duration::from_secs(1));
-        if pending && !settle_step.is_zero() {
-            let before_fuel = snap.fuel;
-            for _ in 0..4 {
-                let _ = client.wait_event(&["game_message"], settle_step).await;
-                ctx.lease.tick(client).await;
-                if let Ok(v) = client.call("get_vitals", json!({})).await {
-                    let cur = v["fuel"].as_f64().unwrap_or(0.0);
-                    if fuel_bays_full(&v) || cur > before_fuel + 0.5 {
-                        break;
-                    }
-                }
-            }
-        } else {
-            let _ = client.wait_event(&[], ctx.options.poll_interval).await;
-            ctx.lease.tick(client).await;
+        if pending {
+            wait_for_fuel(client, snap.fuel, ctx.options).await;
         }
     }
 
@@ -630,18 +625,10 @@ pub async fn execute_dock(
     let resolved = resolve_target(client, target).await?;
     let bid_val = ball_id_json_value(&resolved.ball_id);
     if resolved.distance_m > 2_000.0 {
-        client
-            .call(
-                "fly_to",
-                json!({
-                    "ball_id": bid_val,
-                    "distance": 500.0,
-                    "go_around": true,
-                }),
-            )
+        let id = &resolved.ball_id;
+        fly_object_guarded(client, id, 500.0, ctx.baseline_hull_damage, ctx.options)
             .await
             .context("approaching dock target")?;
-        let _ = client.wait_event(&[], ctx.options.poll_interval).await;
     }
 
     let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
@@ -704,19 +691,10 @@ pub async fn execute_board_ship(
     let resolved = resolve_target(client, target).await?;
     let bid_val = ball_id_json_value(&resolved.ball_id);
     if resolved.distance_m > BOARD_SHIP_APPROACH_LIMIT_M {
-        client
-            .call(
-                "fly_to",
-                json!({
-                    "ball_id": bid_val,
-                    "distance": 1_500.0,
-                    "go_around": true,
-                }),
-            )
+        let id = &resolved.ball_id;
+        fly_object_guarded(client, id, 1_500.0, ctx.baseline_hull_damage, ctx.options)
             .await
             .context("approaching assembly to board")?;
-        let _ = client.wait_event(&["came_to_rest"], ctx.options.poll_interval).await;
-        ctx.lease.tick(client).await;
     }
 
     let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
@@ -1027,9 +1005,7 @@ mod tests {
         );
         client.set_default("jettison", json!({"ok": true}));
 
-        let opts = fast_opts();
-        let mut ctx = ExecContext::new(0.0, &opts);
-        let freed = make_loot_room(&mut client, 50.0, &mut ctx).await.unwrap();
+        let freed = make_loot_room(&mut client, 50.0).await.unwrap();
         assert!(freed);
         let call = client
             .history()

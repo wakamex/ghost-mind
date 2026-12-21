@@ -17,7 +17,7 @@ use crate::telemetry::LogSink;
 use anyhow::{Context, Result};
 use ghost_world::atlas::Atlas;
 use ghost_world::safety_filter::{ChainState, RiskEnvelope, SafetyCalibration, chain};
-use gmind_client::GhostClient;
+use gmind_client::{EventFeed, GhostClient};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -116,6 +116,10 @@ pub struct EventSignals {
     pub scan_finished: AtomicBool,
     pub cast_arrived: AtomicBool,
     pub events_received: AtomicU64,
+    /// Counts the events that change what a goal can do, such as an object coming into view.
+    pub changes: AtomicU64,
+    /// Every event, for the client whose waits inside a step end when theirs arrives.
+    pub feed: Arc<EventFeed>,
     combat_messages: Mutex<VecDeque<(u64, Value)>>,
     wake: tokio::sync::Notify,
 }
@@ -168,6 +172,7 @@ impl EventSignals {
         }
 
         let mut urgent_wake = false;
+        let mut combat = false;
         match event_name {
             "game_message" => {
                 if is_incoming_combat_hit(&payload) {
@@ -178,20 +183,20 @@ impl EventSignals {
                         }
                         q.push_back((now_ms(), payload.clone()));
                     }
-                    urgent_wake = true;
+                    combat = true;
                 }
             }
             "attacked_by" => {
                 self.attacked_by.store(true, Ordering::Release);
-                urgent_wake = true;
+                combat = true;
             }
             "locked_by" => {
                 self.locked_by.store(true, Ordering::Release);
-                urgent_wake = true;
+                combat = true;
             }
-            "hull_low" => {
+            "hull_low" | "hull_critical" => {
                 self.hull_low.store(true, Ordering::Release);
-                urgent_wake = true;
+                combat = true;
             }
             "industry_job_ready" => {
                 self.industry_job_ready.store(true, Ordering::Release);
@@ -216,12 +221,21 @@ impl EventSignals {
                 self.cast_arrived.store(true, Ordering::Release);
                 urgent_wake = true;
             }
-            "cast_landed" | "cast_stopped" | "status_effect_applied" | "fuel_low" => {
+            "came_to_rest" | "status_effect_armed" | "status_effect_disarmed"
+            | "status_effect_triggered" | "shell_injured" | "fuel_low" => {
                 urgent_wake = true;
             }
             _ => {}
         }
-        if urgent_wake {
+        if matches!(
+            event_name,
+            "object_added" | "object_removed" | "scan_finished" | "industry_job_ready"
+                | "dock_changed" | "jumped" | "cast_arrived" | "status_effect_disarmed"
+        ) {
+            self.changes.fetch_add(1, Ordering::Release);
+        }
+        self.feed.push(event_name, json!({"event": event_name, "payload": payload}), combat);
+        if urgent_wake || combat {
             self.wake.notify_one();
         }
     }
@@ -260,6 +274,20 @@ impl EventSignals {
 
     pub fn take_cast_arrived(&self) -> bool {
         self.cast_arrived.swap(false, Ordering::AcqRel)
+    }
+
+    /// Feeds the signals from the messages of a subscribed connection until it closes.
+    pub fn listen(
+        self: &Arc<Self>,
+        mut messages: tokio::sync::mpsc::Receiver<Value>,
+        sink: Option<LogSink>,
+    ) -> tokio::task::JoinHandle<()> {
+        let signals = Arc::clone(self);
+        tokio::spawn(async move {
+            while let Some(message) = messages.recv().await {
+                signals.ingest(&message, sink.as_ref());
+            }
+        })
     }
 
     /// Consumes transient combat-event triggers (`incoming_combat_hit || attacked_by || hull_low`).
@@ -2914,6 +2942,37 @@ mod tests {
         assert_eq!(sys.shades[0].point, [10_000.0, 0.0, 0.0]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn events_end_the_waits_for_them_and_combat_ends_every_wait() {
+        let signals = EventSignals::new();
+        let mut seen = 0;
+        let hit = json!({"kind": "combat", "text": "112 hits from HostileLaser"});
+        for (event, payload, combat, change) in [
+            ("object_added", json!({}), false, true),
+            ("scan_finished", json!({}), false, true),
+            ("cast_arrived", json!({}), false, true),
+            ("status_effect_disarmed", json!({}), false, true),
+            ("came_to_rest", json!({}), false, false),
+            ("game_message", json!({"kind": "info", "text": "hello"}), false, false),
+            ("game_message", hit, true, false),
+            ("attacked_by", json!({}), true, false),
+            ("locked_by", json!({}), true, false),
+            ("hull_low", json!({}), true, false),
+            ("hull_critical", json!({}), true, false),
+        ] {
+            let changes = signals.changes.load(Ordering::Acquire);
+            signals.ingest(&json!({"params": {"event": event, "payload": payload}}), None);
+            let now = Duration::ZERO;
+            let (mut unseen, name) = (seen, [event]);
+            let named = tokio::time::timeout(now, signals.feed.next(&mut unseen, &name)).await;
+            assert_eq!(named.unwrap(), json!({"event": event, "payload": payload}));
+            let other = tokio::time::timeout(now, signals.feed.next(&mut seen, &["jumped"])).await;
+            assert_eq!(other.is_ok(), combat, "{event}");
+            let changes = signals.changes.load(Ordering::Acquire) - changes;
+            assert_eq!(changes, u64::from(change), "{event}");
+        }
     }
 
     #[tokio::test]
