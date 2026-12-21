@@ -5,7 +5,7 @@
 //! compiled safety limits; it can never loosen them.
 
 use crate::resolve::{norm, sub};
-use crate::safety::{SafetyLimits, SafetySnapshot};
+use crate::safety::{NearbyShipSummary, SafetyLimits, SafetySnapshot};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -23,6 +23,64 @@ pub struct AvoidZone {
     pub radius_m: f64,
 }
 
+/// Default parked clearance radius (m) for `opportunist` pilot profiles.
+pub const DEFAULT_OPPORTUNIST_PARKED_RADIUS_M: f64 = 40_000.0;
+/// Default clearance radius (m) for `armed_unknown` pilot profiles.
+pub const DEFAULT_ARMED_UNKNOWN_RADIUS_M: f64 = 100_000.0;
+
+/// Threat classification tier for a pilot listed in `LocalOverlay::pilot_profiles`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PilotThreatTier {
+    /// Evade on sight at any range.
+    Hunter,
+    /// Evade at any range when closing; cap parked clearance at `parked_radius_m` (default 40 km),
+    /// or watch-only when parked and `cast_ability == NonCaster` beyond close range.
+    Opportunist,
+    /// Evade within 100 km (or at any range when closing).
+    ArmedUnknown,
+    /// Explicitly marked neutral (no extra evasion beyond standard clearance).
+    Neutral,
+}
+
+/// Observed casting capability for a pilot profile (guides escape primitive preference).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CastCapability {
+    Casts,
+    NonCaster,
+    #[default]
+    Unknown,
+}
+
+/// Generic tiered pilot threat entry stored in local private `overlay.toml`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PilotProfile {
+    pub name: String,
+    pub tier: PilotThreatTier,
+    #[serde(default)]
+    pub cast_ability: CastCapability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked_radius_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notes: String,
+}
+
+/// Decision produced by `LocalOverlay::evaluate_pilot_threat` for one observed player ship.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PilotThreatAction {
+    Evade {
+        /// True when the threat is known not to carry casting gear so casting away beats a Leap.
+        prefer_cast: bool,
+        reason: String,
+    },
+    Watch {
+        reason: String,
+    },
+    Ignore,
+}
+
 /// Private per-pilot overlay stored locally in `~/.config/gmind/overlay.toml` (or `GMIND_OVERLAY`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,10 +91,14 @@ pub struct LocalOverlay {
     pub max_shell_injuries: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_overheat_margin_k: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_ship_name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_zones: Vec<AvoidZone>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_pilots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pilot_profiles: Vec<PilotProfile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_systems: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -108,19 +170,135 @@ impl LocalOverlay {
             reasons.push(msg);
         }
         for p in &snap.nearby_players {
-            if self
-                .avoid_pilots
-                .iter()
-                .any(|bad| bad.eq_ignore_ascii_case(&p.name))
-            {
-                reasons.push(format!(
-                    "avoided pilot \"{}\" detected {:.1} km away",
-                    p.name,
-                    p.distance_m / 1000.0
-                ));
+            match self.evaluate_pilot_threat(p, false) {
+                PilotThreatAction::Evade { reason, .. } => reasons.push(reason),
+                PilotThreatAction::Watch { .. } | PilotThreatAction::Ignore => {}
             }
         }
         reasons
+    }
+
+    /// Evaluates one observed player ship against `avoid_pilots` and tiered `pilot_profiles`.
+    pub fn evaluate_pilot_threat(
+        &self,
+        ship: &NearbyShipSummary,
+        closing: bool,
+    ) -> PilotThreatAction {
+        if ship.npc || ship.name.trim().is_empty() {
+            return PilotThreatAction::Ignore;
+        }
+        let parked = ship.speed_mps < crate::safety::CRAFT_PARKED_SPEED_MPS && !closing;
+
+        if let Some(profile) = self
+            .pilot_profiles
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&ship.name))
+        {
+            let prefer_cast = profile.cast_ability == CastCapability::NonCaster;
+            return match profile.tier {
+                PilotThreatTier::Hunter => PilotThreatAction::Evade {
+                    prefer_cast,
+                    reason: format!(
+                        "hunter \"{}\" detected {:.1} km away",
+                        ship.name,
+                        ship.distance_m / 1000.0
+                    ),
+                },
+                PilotThreatTier::Opportunist => {
+                    let cap_m = profile
+                        .parked_radius_m
+                        .unwrap_or(DEFAULT_OPPORTUNIST_PARKED_RADIUS_M);
+                    if closing {
+                        PilotThreatAction::Evade {
+                            prefer_cast,
+                            reason: format!(
+                                "closing opportunist \"{}\" at {:.1} km",
+                                ship.name,
+                                ship.distance_m / 1000.0
+                            ),
+                        }
+                    } else if parked && profile.cast_ability == CastCapability::NonCaster {
+                        if ship.distance_m <= crate::safety::CRAFT_PARKED_SHADE_CLEAR_M {
+                            PilotThreatAction::Evade {
+                                prefer_cast: true,
+                                reason: format!(
+                                    "parked non-caster opportunist \"{}\" within {:.1} km",
+                                    ship.name,
+                                    ship.distance_m / 1000.0
+                                ),
+                            }
+                        } else {
+                            PilotThreatAction::Watch {
+                                reason: format!(
+                                    "watching parked non-caster opportunist \"{}\" at {:.1} km",
+                                    ship.name,
+                                    ship.distance_m / 1000.0
+                                ),
+                            }
+                        }
+                    } else if ship.distance_m <= cap_m {
+                        PilotThreatAction::Evade {
+                            prefer_cast,
+                            reason: format!(
+                                "opportunist \"{}\" within {:.1} km (cap {:.0} km)",
+                                ship.name,
+                                ship.distance_m / 1000.0,
+                                cap_m / 1000.0
+                            ),
+                        }
+                    } else {
+                        PilotThreatAction::Watch {
+                            reason: format!(
+                                "opportunist \"{}\" parked beyond {:.0} km ({:.1} km)",
+                                ship.name,
+                                cap_m / 1000.0,
+                                ship.distance_m / 1000.0
+                            ),
+                        }
+                    }
+                }
+                PilotThreatTier::ArmedUnknown => {
+                    let cap_m = profile
+                        .parked_radius_m
+                        .unwrap_or(DEFAULT_ARMED_UNKNOWN_RADIUS_M);
+                    if closing || ship.distance_m <= cap_m {
+                        PilotThreatAction::Evade {
+                            prefer_cast,
+                            reason: format!(
+                                "armed_unknown \"{}\" at {:.1} km",
+                                ship.name,
+                                ship.distance_m / 1000.0
+                            ),
+                        }
+                    } else {
+                        PilotThreatAction::Watch {
+                            reason: format!(
+                                "watching armed_unknown \"{}\" at {:.1} km",
+                                ship.name,
+                                ship.distance_m / 1000.0
+                            ),
+                        }
+                    }
+                }
+                PilotThreatTier::Neutral => PilotThreatAction::Ignore,
+            };
+        }
+
+        if self
+            .avoid_pilots
+            .iter()
+            .any(|bad| bad.eq_ignore_ascii_case(&ship.name))
+        {
+            return PilotThreatAction::Evade {
+                prefer_cast: false,
+                reason: format!(
+                    "avoided pilot \"{}\" detected {:.1} km away",
+                    ship.name,
+                    ship.distance_m / 1000.0
+                ),
+            };
+        }
+        PilotThreatAction::Ignore
     }
 
     /// Deterministic SHA-256 hex digest of this overlay so saved plans detect intel updates.
@@ -273,5 +451,61 @@ radius_m = 25000.0
         let hit = overlay.check_destination(30000001, [12_200.0, 0.0, 0.0]);
         assert!(hit.unwrap().contains("Known Camp"));
         assert!(overlay.check_destination(30000002, [12_200.0, 0.0, 0.0]).is_none());
+    }
+
+    #[test]
+    fn tiered_pilot_profiles_distinguish_hunter_opportunist_and_non_caster() {
+        let toml_text = r#"
+[[pilot_profiles]]
+name = "AlphaHunter"
+tier = "hunter"
+cast_ability = "casts"
+
+[[pilot_profiles]]
+name = "BetaOpp"
+tier = "opportunist"
+cast_ability = "non_caster"
+
+[[pilot_profiles]]
+name = "GammaOpp"
+tier = "opportunist"
+cast_ability = "casts"
+"#;
+        let overlay: LocalOverlay = toml::from_str(toml_text).unwrap();
+        let make_ship = |name: &str, dist: f64, speed: f64| NearbyShipSummary {
+            ball_id: "p".into(),
+            name: name.into(),
+            type_name: "Reflex".into(),
+            npc: false,
+            distance_m: dist,
+            speed_mps: speed,
+            targeting_me: false,
+            attacking_me: false,
+        };
+
+        // Hunter evades on sight at 200 km.
+        assert!(matches!(
+            overlay.evaluate_pilot_threat(&make_ship("AlphaHunter", 200_000.0, 0.0), false),
+            PilotThreatAction::Evade { prefer_cast: false, .. }
+        ));
+        // Parked non-caster opportunist at 35 km -> watch only.
+        assert!(matches!(
+            overlay.evaluate_pilot_threat(&make_ship("BetaOpp", 35_000.0, 0.0), false),
+            PilotThreatAction::Watch { .. }
+        ));
+        // Closing non-caster opportunist at 150 km -> evade preferring cast!
+        assert!(matches!(
+            overlay.evaluate_pilot_threat(&make_ship("BetaOpp", 150_000.0, 60.0), true),
+            PilotThreatAction::Evade { prefer_cast: true, .. }
+        ));
+        // Parked casting opportunist at 35 km (<= 40 km cap) -> evade; at 50 km -> watch.
+        assert!(matches!(
+            overlay.evaluate_pilot_threat(&make_ship("GammaOpp", 35_000.0, 0.0), false),
+            PilotThreatAction::Evade { .. }
+        ));
+        assert!(matches!(
+            overlay.evaluate_pilot_threat(&make_ship("GammaOpp", 50_000.0, 0.0), false),
+            PilotThreatAction::Watch { .. }
+        ));
     }
 }

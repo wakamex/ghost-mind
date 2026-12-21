@@ -16,11 +16,14 @@ pub mod step;
 pub mod telemetry;
 
 pub use daemon::{
-    DaemonConfig, DaemonControl, DaemonReport, DaemonStatus, PluginHook, ReconnectState,
-    clear_control_file, default_daemon_dir, read_daemon_status, run_daemon_session,
+    DAEMON_LEASE_RENEW_S, DAEMON_LEASE_TTL_S, DaemonConfig, DaemonControl, DaemonReport,
+    DaemonStatus, EventSignals, MissionCheckpoint, PluginHook, ReconnectState, ShadowConfig,
+    ShadowReport, clear_control_file, default_daemon_dir, is_incoming_combat_hit,
+    read_daemon_status, run_daemon_session, run_daemon_session_with_signals, run_shadow_session,
     stop_requested, write_stop_request,
 };
 pub use exec::ExecContext;
+pub use exec::nav::{DetourQuery, DetourReply, WaypointDetourHook, leap_resume_cap_mj};
 pub use ghost_world;
 pub use guard::{
     COLD_SPACE_CAST_DIST_M, MAX_ESCAPE_LEAP_M, MAX_UNPROVEN_HEAT_SHADE_M, cast_away,
@@ -38,9 +41,10 @@ pub use mission::{
     parse_mission_doc_str, parse_mission_with_params, step_required_scopes, verify_safe_ascii,
 };
 pub use overlay::{
-    AvoidZone, LocalOverlay, default_atlas_path, default_overlay_path, load_default_atlas,
-    load_default_overlay, load_overlay_from, save_default_atlas, save_overlay_to,
-    starter_overlay_toml,
+    AvoidZone, CastCapability, DEFAULT_ARMED_UNKNOWN_RADIUS_M, DEFAULT_OPPORTUNIST_PARKED_RADIUS_M,
+    LocalOverlay, PilotProfile, PilotThreatAction, PilotThreatTier, default_atlas_path,
+    default_overlay_path, load_default_atlas, load_default_overlay, load_overlay_from,
+    save_default_atlas, save_overlay_to, starter_overlay_toml,
 };
 pub use plan::{
     ExecutionPlan, MAX_APPLY_DRIFT_M, PlanDiff, PlannedStep, StepPlanDiff, apply_plan, build_plan,

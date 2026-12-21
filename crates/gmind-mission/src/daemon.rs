@@ -4,28 +4,363 @@
 //! intel/alarm overlays.
 
 use crate::guard::{evaluate_guard_chain, execute_guard_escape};
-use crate::overlay::{LocalOverlay, default_atlas_path};
+use crate::overlay::{LocalOverlay, PilotThreatAction, default_atlas_path};
 use crate::runner::{LeaseKeeper, RunOptions};
 use crate::safety::{
     SafetyLimits, SafetySnapshot, SafetyVerdict, StaggeredPollCache, build_live_world_state_cached,
     evaluate_backup_decision, evaluate_inflight, read_safety_snapshot,
 };
 use crate::stack::{StackFile, load_stack_file, run_stack_watched};
+use crate::telemetry::LogSink;
 use anyhow::{Context, Result};
 use ghost_world::atlas::Atlas;
 use ghost_world::safety_filter::{ChainState, RiskEnvelope, SafetyCalibration, chain};
 use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// A child session that stays healthy this long resets reconnect backoff and fast-failure counts.
 pub const DAEMON_HEALTHY_AFTER: Duration = Duration::from_secs(15);
 /// A disconnect/failure faster than this counts toward fast-failure tracking.
 pub const DAEMON_FAST_FAILURE_WITHIN: Duration = Duration::from_secs(5);
+/// Multi-pipe writer lease TTL (s) with 26 s stall margin on 4 s renew ticks.
+pub const DAEMON_LEASE_TTL_S: u32 = 30;
+/// Multi-pipe lease renewal cadence (s) using `MissedTickBehavior::Delay`.
+pub const DAEMON_LEASE_RENEW_S: u64 = 4;
+
+/// Lock-free signal flags populated by Pipe 1 (`into_events`) and consumed by Pipe 2 (1 Hz
+/// watcher / shadow poller). Using atomics guarantees zero lock contention or guard deadlocks.
+#[derive(Debug, Default)]
+pub struct EventSignals {
+    pub incoming_combat_hit: AtomicBool,
+    pub attacked_by: AtomicBool,
+    pub locked_by: AtomicBool,
+    pub hull_low: AtomicBool,
+    pub industry_job_ready: AtomicBool,
+    pub object_changed: AtomicBool,
+    pub events_received: AtomicU64,
+}
+
+impl EventSignals {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Classifies a subscribed Ghost Protocol event JSON frame, updating lock-free threat/wakeup
+    /// signals and forwarding the event verbatim to `LogSink` when present.
+    pub fn ingest(&self, message: &Value, sink: Option<&LogSink>) {
+        let body = if message.get("params").is_some_and(Value::is_object) {
+            &message["params"]
+        } else {
+            message
+        };
+        let event_name = body["event"]
+            .as_str()
+            .or_else(|| message["method"].as_str())
+            .unwrap_or("event");
+        let payload = body
+            .get("payload")
+            .cloned()
+            .unwrap_or_else(|| body.clone());
+
+        self.events_received.fetch_add(1, Ordering::Relaxed);
+        if let Some(s) = sink {
+            s.write("event", event_name, payload.clone());
+        }
+
+        match event_name {
+            "game_message" => {
+                if is_incoming_combat_hit(&payload) {
+                    self.incoming_combat_hit.store(true, Ordering::Release);
+                }
+            }
+            "attacked_by" => {
+                self.attacked_by.store(true, Ordering::Release);
+            }
+            "locked_by" => {
+                self.locked_by.store(true, Ordering::Release);
+            }
+            "hull_low" => {
+                self.hull_low.store(true, Ordering::Release);
+            }
+            "industry_job_ready" => {
+                self.industry_job_ready.store(true, Ordering::Release);
+            }
+            "object_added" | "object_removed" => {
+                self.object_changed.store(true, Ordering::Release);
+            }
+            _ => {}
+        }
+    }
+
+    /// Consumes the one-shot `object_changed` wakeup flag.
+    pub fn take_object_changed(&self) -> bool {
+        self.object_changed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Consumes transient combat-event triggers (`incoming_combat_hit || attacked_by || hull_low`).
+    pub fn take_under_fire(&self) -> bool {
+        let hit = self.incoming_combat_hit.swap(false, Ordering::AcqRel);
+        let atk = self.attacked_by.swap(false, Ordering::AcqRel);
+        let low = self.hull_low.swap(false, Ordering::AcqRel);
+        hit || atk || low
+    }
+
+    /// Consumes the transient `locked_by` flag.
+    pub fn take_locked(&self) -> bool {
+        self.locked_by.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// Detects incoming combat hits in `game_message` events (including manual Cutting Laser hits
+/// that deal hull damage without setting `attacking_me` or `targeting_me` on `list_ships`).
+pub fn is_incoming_combat_hit(payload: &Value) -> bool {
+    if payload["kind"].as_str() != Some("combat") {
+        return false;
+    }
+    let Some(text) = payload["text"].as_str() else {
+        return false;
+    };
+    let lower = text.to_ascii_lowercase();
+    lower.contains(" from ") && !lower.contains("misses") && !lower.contains("missed")
+}
+
+/// Step-boundary mission checkpoint (`mission_state.json`) enabling safe restarts and binary swaps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionCheckpoint {
+    pub mission_path: String,
+    pub next_step: usize,
+    pub updated_ms: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+impl MissionCheckpoint {
+    pub fn load(path: &Path) -> Result<Option<Self>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading mission checkpoint {}", path.display()))?;
+        let cp: Self = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing mission checkpoint {}", path.display()))?;
+        Ok(Some(cp))
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn clear(path: &Path) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Configuration for read-only `gmind daemon shadow` (Pipe 1 events + Pipe 2 staggered 1 Hz polls,
+/// zero writer lease, emitting `watch.ndjson` v1 + `psf_snapshot` / `psf_calibration`).
+#[derive(Debug, Clone)]
+pub struct ShadowConfig {
+    pub atlas_path: Option<PathBuf>,
+    pub tick_interval: Duration,
+    /// Optional cap on total shadow ticks (`0` = run until interrupted).
+    pub max_ticks: u64,
+    /// Optional duration cap (when `Some`, exits cleanly once elapsed).
+    pub max_duration: Option<Duration>,
+    /// Optional control file watched for `gmind daemon stop`.
+    pub control_file: Option<PathBuf>,
+}
+
+/// Summary returned by `run_shadow_session`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowReport {
+    pub ticks: u64,
+    pub events_received: u64,
+    pub psf_snapshots_emitted: u64,
+    pub contacts_seen: u64,
+}
+
+/// Runs a 100% read-only shadow observer session (NO writer lease):
+/// - Consumes live events from `signals` (populated by Pipe 1 `into_events`),
+/// - Runs 1 Hz polls + staggered heavy lookups (`list_nearby`, `list_overview`, `list_cargo`) on
+///   Pipe 2, emitting full `watch.ndjson` v1 records (`meta/start`, `psf_calibration`, polls,
+///   events, `psf_snapshot`, `contact`, `mode`) compatible with `ghost-replay`, `ghost-speedrun`,
+///   `ghost-players`, `ghost-alarm`, and dashboards.
+pub async fn run_shadow_session(
+    client: &mut impl GhostClient,
+    sink: &LogSink,
+    signals: Arc<EventSignals>,
+    config: &ShadowConfig,
+    overlay: &LocalOverlay,
+) -> Result<ShadowReport> {
+    sink.write(
+        "meta",
+        "start",
+        json!({
+            "mode": "shadow",
+            "version": env!("CARGO_PKG_VERSION"),
+            "pid": std::process::id(),
+            "read_only": true,
+        }),
+    );
+    sink.write("decision", "mode", json!({"mode": "shadow"}));
+
+    let atlas = config
+        .atlas_path
+        .as_deref()
+        .and_then(|p| Atlas::load(p).ok())
+        .unwrap_or_default();
+    let limits = overlay.tighten_limits(SafetyLimits::default());
+    let cal = SafetyCalibration::default();
+    let env = RiskEnvelope::default();
+
+    let mut poll_cache = StaggeredPollCache::new();
+    let mut prev_distances: HashMap<String, f64> = HashMap::new();
+    let mut last_chain_key: Option<String> = None;
+    let mut baseline_hull: Option<f64> = None;
+    let mut overview_tick = 0u64;
+    let mut ticks = 0u64;
+    let mut psf_snapshots_emitted = 0u64;
+    let mut contacts_seen = 0u64;
+    let started = Instant::now();
+
+    loop {
+        if let Some(ref ctrl) = config.control_file
+            && stop_requested(ctrl).is_some()
+        {
+            clear_control_file(ctrl);
+            break;
+        }
+        if config.max_ticks > 0 && ticks >= config.max_ticks {
+            break;
+        }
+        if let Some(max_dur) = config.max_duration
+            && started.elapsed() >= max_dur
+        {
+            break;
+        }
+
+        ticks += 1;
+        if signals.take_object_changed() {
+            poll_cache.notify_object_event();
+        }
+
+        let snap = read_safety_snapshot(client, &limits).await?;
+        let base_hull = *baseline_hull.get_or_insert(snap.hull_damage);
+
+        // Staggered `list_overview` (20 s parked / 6 s moving) to match watch.ndjson consumers.
+        let overview_period = if snap.speed >= crate::safety::CRAFT_PARKED_SPEED_MPS {
+            6
+        } else {
+            20
+        };
+        if ticks == 1 || ticks.saturating_sub(overview_tick) >= overview_period {
+            overview_tick = ticks;
+            let _ = client.call("list_overview", json!({})).await;
+        }
+
+        let mut ws =
+            build_live_world_state_cached(client, &snap, &overlay.avoid_zones, &mut poll_cache)
+                .await;
+        atlas.populate_world_state(snap.solar_system_id, &mut ws);
+
+        // Apply live Pipe 1 combat events (catches manual Cutting Laser hits without attacking_me).
+        if signals.take_under_fire() {
+            ws.threats.under_active_fire = true;
+            ws.threats.attacking_me = true;
+        }
+        if signals.take_locked() {
+            ws.threats.targeting_me = true;
+        }
+        if snap.hull_damage > base_hull + 0.5 {
+            ws.threats.hull_damage_rose = true;
+        }
+
+        // Evaluate tiered pilot threat profiles from LocalOverlay and emit contact decisions.
+        for ship in &snap.nearby_players {
+            let prev = prev_distances.insert(ship.ball_id.clone(), ship.distance_m);
+            let closing = prev.is_some_and(|d0| ship.distance_m + 50.0 < d0);
+            match overlay.evaluate_pilot_threat(ship, closing) {
+                PilotThreatAction::Evade {
+                    prefer_cast,
+                    reason,
+                } => {
+                    ws.threats.known_hostile_evade = true;
+                    contacts_seen += 1;
+                    sink.write(
+                        "decision",
+                        "contact",
+                        json!({
+                            "action": "evade",
+                            "prefer_cast": prefer_cast,
+                            "pilot": ship.name,
+                            "distance_m": ship.distance_m.round(),
+                            "closing": closing,
+                            "reason": reason,
+                        }),
+                    );
+                }
+                PilotThreatAction::Watch { reason } => {
+                    sink.write(
+                        "decision",
+                        "contact",
+                        json!({
+                            "action": "watch",
+                            "pilot": ship.name,
+                            "distance_m": ship.distance_m.round(),
+                            "closing": closing,
+                            "reason": reason,
+                        }),
+                    );
+                }
+                PilotThreatAction::Ignore => {}
+            }
+        }
+
+        let state = chain(&ws, &env, &cal);
+        let chain_key = match &state {
+            ChainState::Closed { best_backup, .. } => {
+                format!("Closed:{:?}", best_backup.primitive)
+            }
+            ChainState::Open { contact, plan, .. } => {
+                format!(
+                    "Open:{contact:?}:{:?}",
+                    plan.as_ref().map(|p| &p.primitive)
+                )
+            }
+        };
+        if last_chain_key.as_deref() != Some(chain_key.as_str()) {
+            last_chain_key = Some(chain_key);
+            sink.write_chain_snapshot("shadow_chain", None, &ws, &env, &state);
+            psf_snapshots_emitted += 1;
+        }
+
+        if config.tick_interval > Duration::ZERO {
+            tokio::time::sleep(config.tick_interval).await;
+        }
+    }
+
+    Ok(ShadowReport {
+        ticks,
+        events_received: signals.events_received.load(Ordering::Relaxed),
+        psf_snapshots_emitted,
+        contacts_seen,
+    })
+}
 
 /// Reconnect backoff state machine (reused from the hardened supervisor contract: 1 s -> 2 s -> 5 s,
 /// resetting once a connection stays up >= 15 s; environmental disconnects retry indefinitely).
@@ -299,8 +634,31 @@ pub async fn run_daemon_session(
     base_options: &RunOptions,
     reconnects: u64,
 ) -> Result<DaemonReport> {
+    run_daemon_session_with_signals(
+        client,
+        config,
+        overlay,
+        base_options,
+        reconnects,
+        EventSignals::new(),
+    )
+    .await
+}
+
+/// Same as `run_daemon_session`, wired to a live Pipe 1 `EventSignals` feed so manual Cutting
+/// Laser `game_message` hits, `attacked_by`, `locked_by`, and `object_added`/`object_removed`
+/// wake the guard immediately even between polls.
+pub async fn run_daemon_session_with_signals(
+    client: &mut impl GhostClient,
+    config: &DaemonConfig,
+    overlay: &LocalOverlay,
+    base_options: &RunOptions,
+    reconnects: u64,
+    signals: Arc<EventSignals>,
+) -> Result<DaemonReport> {
     let mut lease = LeaseKeeper::new(base_options.lease_renew_interval);
     let mut poll_cache = StaggeredPollCache::new();
+    let mut prev_distances: HashMap<String, f64> = HashMap::new();
     let mut atlas = config
         .atlas_path
         .as_deref()
@@ -312,6 +670,31 @@ pub async fn run_daemon_session(
     let mut stack_runs = 0u64;
     let mut last_stack_mtime = None;
     let mut baseline_hull_damage: Option<f64> = None;
+
+    if let Some(ref sink) = base_options.log {
+        sink.write(
+            "meta",
+            "start",
+            json!({
+                "mode": "daemon",
+                "version": env!("CARGO_PKG_VERSION"),
+                "pid": std::process::id(),
+                "read_only": false,
+            }),
+        );
+        sink.write("decision", "mode", json!({"mode": "guarding"}));
+    }
+
+    // Optional startup preferred ship rename from LocalOverlay (zero private names in gmind).
+    if let Some(ref wanted_name) = overlay.preferred_ship_name
+        && !wanted_name.trim().is_empty()
+        && let Ok(st) = client.call("get_ship_state", json!({})).await
+        && st["ship_name"].as_str() != Some(wanted_name.as_str())
+    {
+        let _ = client
+            .call("rename_ship", json!({"name": wanted_name}))
+            .await;
+    }
 
     let mut status = DaemonStatus {
         pid: std::process::id(),
@@ -361,6 +744,9 @@ pub async fn run_daemon_session(
 
         ticks += 1;
         lease.tick(client).await;
+        if signals.take_object_changed() {
+            poll_cache.notify_object_event();
+        }
 
         // 2. Continuous safety-chain guard evaluation (runs even while idle between missions).
         let snap: SafetySnapshot = read_safety_snapshot(client, &limits).await?;
@@ -374,6 +760,38 @@ pub async fn run_daemon_session(
             build_live_world_state_cached(client, &snap, &overlay.avoid_zones, &mut poll_cache)
                 .await;
         atlas.populate_world_state(snap.solar_system_id, &mut ws);
+        if signals.take_under_fire() {
+            ws.threats.under_active_fire = true;
+            ws.threats.attacking_me = true;
+        }
+        if signals.take_locked() {
+            ws.threats.targeting_me = true;
+        }
+        for ship in &snap.nearby_players {
+            let prev = prev_distances.insert(ship.ball_id.clone(), ship.distance_m);
+            let closing = prev.is_some_and(|d0| ship.distance_m + 50.0 < d0);
+            if let PilotThreatAction::Evade {
+                prefer_cast,
+                reason,
+            } = overlay.evaluate_pilot_threat(ship, closing)
+            {
+                ws.threats.known_hostile_evade = true;
+                if let Some(ref sink) = base_options.log {
+                    sink.write(
+                        "decision",
+                        "contact",
+                        json!({
+                            "action": "evade",
+                            "prefer_cast": prefer_cast,
+                            "pilot": ship.name,
+                            "distance_m": ship.distance_m.round(),
+                            "closing": closing,
+                            "reason": reason,
+                        }),
+                    );
+                }
+            }
+        }
         if snap.hull_damage > base_hull + 0.5 {
             ws.threats.hull_damage_rose = true;
         }
@@ -653,6 +1071,106 @@ mod tests {
         assert_eq!(sys.shades.len(), 1);
         assert_eq!(sys.shades[0].point, [10_000.0, 0.0, 0.0]);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shadow_session_emits_watch_ndjson_v1_events_polls_and_zero_diff_psf_snapshots() {
+        let dir = temp_dir("shadow");
+        let log_path = dir.join("watch.ndjson");
+        let sink = LogSink::spawn(&log_path, "gmind-shadow").unwrap();
+        let signals = EventSignals::new();
+
+        // Simulate Pipe 1 receiving a manual Cutting Laser combat hit + object_added event.
+        signals.ingest(
+            &json!({"event": "object_added", "payload": {"ball_id": "rock-2"}}),
+            Some(&sink),
+        );
+        signals.ingest(
+            &json!({"event": "game_message", "payload": {"kind": "combat", "text": "112 hits from HostileLaser"}}),
+            Some(&sink),
+        );
+        assert!(signals.incoming_combat_hit.load(Ordering::Acquire));
+
+        let mut raw = MockClient::new();
+        raw.set_holds_lease(false);
+        raw.set_strict_lease_check(true); // Proves shadow mode NEVER calls any mutating command!
+        raw.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 1, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        raw.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        raw.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+        raw.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+        );
+        raw.set_default("list_ships", json!({"ships": []}));
+        raw.set_default("list_overview", json!({"objects": []}));
+        raw.set_default("list_nearby", json!({"objects": []}));
+        raw.set_default("list_cargo", json!({"items": []}));
+        raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+
+        let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
+        let cfg = ShadowConfig {
+            atlas_path: None,
+            tick_interval: Duration::ZERO,
+            max_ticks: 2,
+            max_duration: None,
+            control_file: None,
+        };
+        let rep = run_shadow_session(
+            &mut logged,
+            &sink,
+            signals,
+            &cfg,
+            &LocalOverlay::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep.ticks, 2);
+        assert_eq!(rep.events_received, 2);
+        assert!(rep.psf_snapshots_emitted >= 1);
+        drop(logged);
+        drop(sink);
+
+        // Wait for background writer flush and verify zero-diff replay via ghost_world!
+        for _ in 0..100 {
+            let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if text.contains("psf_snapshot") && text.contains("game_message") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let body = std::fs::read_to_string(&log_path).unwrap();
+        assert!(body.contains("\"kind\":\"meta\",\"name\":\"start\""), "{body}");
+        assert!(body.contains("\"kind\":\"event\",\"name\":\"game_message\""), "{body}");
+        let replay = ghost_world::decision_replay::replay_log_files(&[log_path], None).unwrap();
+        assert!(replay.total_snapshots >= 1);
+        assert_eq!(replay.exact, replay.total_snapshots);
+        assert_eq!(replay.loosening, 0);
+        assert_eq!(replay.tightening, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mission_checkpoint_round_trips_and_clears() {
+        let dir = temp_dir("ckpt");
+        let path = dir.join("mission_state.json");
+        let cp = MissionCheckpoint {
+            mission_path: "missions/mine-and-shade.gmind".into(),
+            next_step: 2,
+            updated_ms: 12345,
+            note: "in shade".into(),
+        };
+        cp.save(&path).unwrap();
+        assert_eq!(MissionCheckpoint::load(&path).unwrap(), Some(cp));
+        MissionCheckpoint::clear(&path);
+        assert_eq!(MissionCheckpoint::load(&path).unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

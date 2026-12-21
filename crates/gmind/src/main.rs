@@ -7,9 +7,10 @@ use gmind_client::{
     instances, load_token, registry_dir, save_token, scan_registry, select_instance,
 };
 use gmind_mission::{
-    AvoidZone, DaemonConfig, ExecutionPlan, LintOptions, LogSink, LoggingClient, OfficerKeypair,
-    PluginHook, ReconnectState, RunOptions, STEP_DOCS, SafetyLimits, SafetyVerdict, Severity,
-    StackFile, StackFileEntry, StackedMission, StackedPlan, StepLane, TribeRoster, apply_plan,
+    AvoidZone, DAEMON_LEASE_RENEW_S, DAEMON_LEASE_TTL_S, DaemonConfig, EventSignals,
+    ExecutionPlan, LintOptions, LogSink, LoggingClient, OfficerKeypair, PluginHook, ReconnectState,
+    RunOptions, STEP_DOCS, SafetyLimits, SafetyVerdict, Severity, ShadowConfig, StackFile,
+    StackFileEntry, StackedMission, StackedPlan, StepLane, TribeRoster, apply_plan,
     apply_stack_plan, build_officer_entry, build_plan, build_stack_plan, clear_control_file,
     default_atlas_path, default_daemon_dir, default_overlay_path, default_roster_path,
     diff_missions, diff_plans, evaluate_preflight, explain_mission, explain_stack,
@@ -17,14 +18,16 @@ use gmind_mission::{
     load_default_atlas, load_default_overlay, load_default_roster, load_overlay_from,
     load_roster_from, load_stack_file, load_stacked_missions_from_file, mission_json_schema,
     mission_sha256, parse_cli_mission_spec, parse_mission_doc_file, parse_officer_snippet,
-    read_daemon_status, read_safety_snapshot, run_daemon_session, run_mission, run_stack_watched,
-    save_overlay_to, save_roster_to, save_stack_file, split_signed_mission_text,
-    starter_overlay_toml, stop_requested, verify_signed_mission_text, write_stop_request,
+    read_daemon_status, read_safety_snapshot, run_daemon_session_with_signals, run_mission,
+    run_shadow_session, run_stack_watched, save_overlay_to, save_roster_to, save_stack_file,
+    split_signed_mission_text, starter_overlay_toml, stop_requested, verify_signed_mission_text,
+    write_stop_request,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Parser)]
@@ -89,7 +92,7 @@ enum Command {
         #[arg(long)]
         filter: Option<String>,
         /// Stop after receiving this many events (0 for unlimited).
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, alias = "count", default_value_t = 0)]
         limit: usize,
         /// Print compact raw JSON lines (one event per line).
         #[arg(long)]
@@ -681,6 +684,26 @@ enum DaemonCommand {
         log: Option<PathBuf>,
     },
 
+    /// Run a 100% read-only shadow observer (Pipe 1 events + Pipe 2 staggered 1 Hz polls, zero
+    /// writer lease) writing watch.ndjson v1 + psf_snapshot / psf_calibration side-by-side.
+    Shadow {
+        /// Output watch.ndjson path for shadow telemetry and psf_snapshot records.
+        #[arg(long)]
+        log: PathBuf,
+        /// Optional local atlas.json path (defaults to GMIND_ATLAS or user config atlas.json).
+        #[arg(long)]
+        atlas: Option<PathBuf>,
+        /// Optional duration limit in seconds (omit to run until interrupted or daemon stop).
+        #[arg(long)]
+        duration: Option<u64>,
+        /// Optional control file watched for clean `gmind daemon stop`.
+        #[arg(long)]
+        control: Option<PathBuf>,
+        /// Output final shadow summary as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Request a running `gmind daemon run` process to stop cleanly (cancels/skips crafting).
     Stop {
         /// Control file path (defaults to GMIND_DAEMON_DIR/daemon.control.json).
@@ -908,6 +931,28 @@ async fn rt_dispatch(
             }
             Command::Stack { action } => {
                 cmd_stack(&program, character.as_deref(), pid, action).await
+            }
+            Command::Daemon {
+                action:
+                    DaemonCommand::Shadow {
+                        log,
+                        atlas,
+                        duration,
+                        control,
+                        json: as_json,
+                    },
+            } => {
+                cmd_daemon_shadow(
+                    &program,
+                    character.as_deref(),
+                    pid,
+                    &log,
+                    atlas,
+                    duration,
+                    control,
+                    as_json,
+                )
+                .await
             }
             Command::Daemon {
                 action:
@@ -2805,6 +2850,70 @@ fn cmd_daemon_status(status: Option<&Path>, as_json: bool) -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn cmd_daemon_shadow(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    log_path: &Path,
+    atlas: Option<PathBuf>,
+    duration_s: Option<u64>,
+    control: Option<PathBuf>,
+    as_json: bool,
+) -> Result<()> {
+    let overlay = load_default_overlay()?;
+    let sink = LogSink::spawn(log_path, "gmind-shadow")?;
+    let signals = EventSignals::new();
+
+    // Pipe 1: dedicated read-only subscribed event stream (no writer lease).
+    let (_inst1, event_client) = connect_authenticated(program, character, pid)
+        .await
+        .context("connecting shadow Pipe 1 (events)")?;
+    let (_subscribed, mut rx) = event_client
+        .into_events(None)
+        .await
+        .context("subscribing shadow Pipe 1 to game events")?;
+    let sig_clone = Arc::clone(&signals);
+    let sink_clone = sink.clone();
+    let event_task = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            sig_clone.ingest(&msg, Some(&sink_clone));
+        }
+    });
+
+    // Pipe 2: dedicated read-only staggered 1 Hz poller (no writer lease).
+    let (_inst2, poll_client) = connect_authenticated(program, character, pid)
+        .await
+        .context("connecting shadow Pipe 2 (polls)")?;
+    let mut logged = LoggingClient::new(poll_client, sink.clone());
+
+    let cfg = ShadowConfig {
+        atlas_path: atlas.or_else(|| default_atlas_path().ok()),
+        tick_interval: std::time::Duration::from_secs(1),
+        max_ticks: 0,
+        max_duration: duration_s.map(std::time::Duration::from_secs),
+        control_file: control,
+    };
+
+    let report = run_shadow_session(&mut logged, &sink, signals, &cfg, &overlay).await;
+    event_task.abort();
+    let rep = report?;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+    } else {
+        println!(
+            "Shadow session complete: ticks={}, events={}, psf_snapshots={}, contacts={}, log={}",
+            rep.ticks,
+            rep.events_received,
+            rep.psf_snapshots_emitted,
+            rep.contacts_seen,
+            log_path.display()
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn cmd_daemon_run(
     program: &str,
     character: Option<&str>,
@@ -2854,37 +2963,102 @@ async fn cmd_daemon_run(
         }
 
         let started = std::time::Instant::now();
-        match connect_authenticated(program, character, pid).await {
-            Ok((_inst, mut client)) => {
-                if let Err(err) = client.claim("gmind-daemon", 120).await {
+        // Multi-pipe architecture:
+        // - Pipe 1: subscribed event stream (`into_events`) feeding lock-free `EventSignals` + `LogSink`.
+        // - Pipe 2: dedicated background writer-lease renewer (30 s TTL, 4 s `MissedTickBehavior::Delay`,
+        //           auto re-claim on `control_required`).
+        // - Pipe 3: daemon guard + stack mission runner sharing Pipe 2's writer lease.
+        let signals = EventSignals::new();
+        let pipe1 = connect_authenticated(program, character, pid).await;
+        let pipe2 = connect_authenticated(program, character, pid).await;
+        let pipe3 = connect_authenticated(program, character, pid).await;
+
+        match (pipe1, pipe2, pipe3) {
+            (Ok((_i1, ev_client)), Ok((_i2, mut lease_client)), Ok((_i3, mut work_client))) => {
+                if let Err(err) = lease_client.claim("gmind-daemon", DAEMON_LEASE_TTL_S).await {
                     let wait = reconnect.record_disconnect(started.elapsed());
-                    eprintln!("daemon lease unavailable ({err:#}); retrying in {} s", wait.as_secs());
+                    eprintln!(
+                        "daemon lease unavailable ({err:#}); retrying in {} s",
+                        wait.as_secs()
+                    );
                     tokio::time::sleep(wait).await;
                     continue;
                 }
+                work_client.share_lease(&lease_client);
+
+                // Pipe 1 task: subscribe to all allowed game events.
+                let event_task = match ev_client.into_events(None).await {
+                    Ok((_names, mut rx)) => {
+                        let sig_ev = Arc::clone(&signals);
+                        let sink_ev = sink.clone();
+                        Some(tokio::spawn(async move {
+                            while let Some(msg) = rx.recv().await {
+                                sig_ev.ingest(&msg, sink_ev.as_ref());
+                            }
+                        }))
+                    }
+                    Err(err) => {
+                        eprintln!("daemon Pipe 1 subscribe warning ({err:#}); continuing with polling");
+                        None
+                    }
+                };
+
+                // Pipe 2 task: renew writer lease every 4 s with MissedTickBehavior::Delay and
+                // auto re-claim on transient control_required.
+                let (lease_stop_tx, mut lease_stop_rx) = tokio::sync::oneshot::channel::<()>();
+                let lease_task = tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+                        DAEMON_LEASE_RENEW_S,
+                    ));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    interval.tick().await;
+                    loop {
+                        tokio::select! {
+                            _ = &mut lease_stop_rx => break,
+                            _ = interval.tick() => {
+                                if let Err(err) = lease_client.renew(DAEMON_LEASE_TTL_S).await {
+                                    let msg = format!("{err:#}").to_ascii_lowercase();
+                                    if msg.contains("control_required") || msg.contains("control") {
+                                        let _ = lease_client.claim("gmind-daemon", DAEMON_LEASE_TTL_S).await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = lease_client.release().await;
+                });
+
+                // Pipe 3: run guard + stack executor sharing the lease and reading Pipe 1 signals.
                 let res = if let Some(ref s) = sink {
-                    let mut logged = LoggingClient::new(client, s.clone());
-                    let r = run_daemon_session(
+                    let mut logged = LoggingClient::new(work_client, s.clone());
+                    let r = run_daemon_session_with_signals(
                         &mut logged,
                         &cfg,
                         &overlay,
                         &base_opts,
                         reconnect.reconnects,
+                        Arc::clone(&signals),
                     )
                     .await;
-                    client = logged.into_inner();
+                    let _ = logged.into_inner();
                     r
                 } else {
-                    run_daemon_session(
-                        &mut client,
+                    run_daemon_session_with_signals(
+                        &mut work_client,
                         &cfg,
                         &overlay,
                         &base_opts,
                         reconnect.reconnects,
+                        Arc::clone(&signals),
                     )
                     .await
                 };
-                let _ = client.release().await;
+
+                if let Some(t) = event_task {
+                    t.abort();
+                }
+                let _ = lease_stop_tx.send(());
+                let _ = lease_task.await;
 
                 match res {
                     Ok(rep) if rep.stopped_cleanly => {
@@ -2898,7 +3072,10 @@ async fn cmd_daemon_run(
                     Err(err) => {
                         let wait = reconnect.record_disconnect(started.elapsed());
                         for h in &cfg.hooks {
-                            let _ = h.invoke("reconnect", &json!({"error": format!("{err:#}"), "wait_s": wait.as_secs()}));
+                            let _ = h.invoke(
+                                "reconnect",
+                                &json!({"error": format!("{err:#}"), "wait_s": wait.as_secs()}),
+                            );
                         }
                         eprintln!(
                             "daemon connection lost ({err:#}); reconnecting in {} s",
@@ -2908,7 +3085,12 @@ async fn cmd_daemon_run(
                     }
                 }
             }
-            Err(err) => {
+            (r1, r2, r3) => {
+                let err = r1
+                    .err()
+                    .or_else(|| r2.err())
+                    .or_else(|| r3.err())
+                    .unwrap_or_else(|| anyhow::anyhow!("unknown connection failure"));
                 let wait = reconnect.record_disconnect(started.elapsed());
                 eprintln!(
                     "daemon waiting for game client ({err:#}); retrying in {} s",

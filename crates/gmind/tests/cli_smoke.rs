@@ -483,5 +483,19 @@ fn atlas_and_daemon_cli_helpers_work_offline() {
     assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
     assert_eq!(String::from_utf8_lossy(&status.stdout).trim(), "null");
 
+    let shadow_help = Command::new(gmind_bin())
+        .args(["daemon", "shadow", "--help"])
+        .output()
+        .unwrap();
+    assert!(shadow_help.status.success());
+    assert!(String::from_utf8_lossy(&shadow_help.stdout).contains("--log"));
+
+    let events_help = Command::new(gmind_bin())
+        .args(["events", "--help"])
+        .output()
+        .unwrap();
+    assert!(events_help.status.success());
+    assert!(String::from_utf8_lossy(&events_help.stdout).contains("--limit"));
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -12,9 +12,71 @@ use ghost_world::leap::simulate_leap_leg;
 use ghost_world::safety_filter::{BACKUP_LEAP_MIN_DISTANCE_M, ChainState};
 use ghost_world::shapes::{Vec3, add, norm, normalize, scale, sub};
 use gmind_client::GhostClient;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::io::Write;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+/// JSON request sent over stdin to an optional private local collision/octree detour hook.
+/// Keeps client-extracted collision meshes and octree caches strictly outside public `gmind`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DetourQuery {
+    pub solar_system_id: u64,
+    pub from: Vec3,
+    pub to: Vec3,
+    pub ship_radius_m: f64,
+}
+
+/// JSON response returned over stdout by an optional private local collision/detour hook.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DetourReply {
+    Clear,
+    LeapVia { point: Vec3 },
+    RockPath { waypoints: Vec<Vec3> },
+    Shut,
+}
+
+/// External local command implementing `DetourQuery` (stdin JSON) -> `DetourReply` (stdout JSON).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaypointDetourHook {
+    pub command: Vec<String>,
+}
+
+impl WaypointDetourHook {
+    pub fn parse_spec(spec: &str) -> Result<Self> {
+        let command: Vec<String> = spec.split_whitespace().map(str::to_owned).collect();
+        if command.is_empty() {
+            bail!("detour hook command cannot be empty");
+        }
+        Ok(Self { command })
+    }
+
+    /// Queries the external local detour hook, returning `DetourReply::Clear` if no command is set.
+    pub fn query(&self, req: &DetourQuery) -> Result<DetourReply> {
+        if self.command.is_empty() {
+            return Ok(DetourReply::Clear);
+        }
+        let body = serde_json::to_vec(req)?;
+        let mut child = Command::new(&self.command[0])
+            .args(&self.command[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("spawning detour hook {}", self.command[0]))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&body)?;
+        }
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            bail!("detour hook exited with status {}", out.status);
+        }
+        serde_json::from_slice(&out.stdout).context("parsing DetourReply JSON from detour hook")
+    }
+}
 
 /// Minimum `get_cast_quote.arrival` threshold treated as an unobstructed cast corridor.
 pub const CLEAR_CAST_ARRIVAL: f64 = 0.95;
@@ -1319,5 +1381,22 @@ mod tests {
             2
         );
         assert!(!client.history().iter().any(|c| c.command == "stop"));
+    }
+
+    #[test]
+    fn detour_reply_json_contract_round_trips() {
+        let via: DetourReply =
+            serde_json::from_str(r#"{"kind":"leap_via","point":[1.0,2.0,3.0]}"#).unwrap();
+        assert_eq!(via, DetourReply::LeapVia { point: [1.0, 2.0, 3.0] });
+        let path: DetourReply = serde_json::from_str(
+            r#"{"kind":"rock_path","waypoints":[[10.0,0.0,0.0],[20.0,0.0,0.0]]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            path,
+            DetourReply::RockPath {
+                waypoints: vec![[10.0, 0.0, 0.0], [20.0, 0.0, 0.0]]
+            }
+        );
     }
 }
