@@ -7,10 +7,13 @@ use gmind_client::{
     instances, load_token, registry_dir, save_token, scan_registry, select_instance,
 };
 use gmind_mission::{
-    LintOptions, RunOptions, STEP_DOCS, SafetyLimits, SafetyVerdict, Severity, evaluate_preflight,
-    lint_steps, mission_json_schema, parse_mission_file, read_safety_snapshot, run_mission,
+    ExecutionPlan, LintOptions, RunOptions, STEP_DOCS, SafetyLimits, SafetyVerdict, Severity,
+    apply_plan, build_plan, evaluate_preflight, explain_mission, format_mission_text, lint_mission,
+    load_default_overlay, mission_json_schema, mission_sha256, parse_mission_doc_file,
+    read_safety_snapshot, run_mission,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -118,10 +121,13 @@ enum Command {
         claim: bool,
     },
 
-    /// Parse and lint a mission JSON file offline.
+    /// Parse and lint a mission file (.gmind plain text or .json) offline.
     Lint {
-        /// Path to the mission JSON file.
+        /// Path to the mission file (.gmind or .json).
         mission: PathBuf,
+        /// Parameter bindings as KEY=VALUE (repeatable).
+        #[arg(long = "param", value_name = "KEY=VALUE")]
+        params: Vec<String>,
         /// Promote portability warnings (hardcoded IDs, raw call, risk overrides) to errors.
         #[arg(long)]
         strict: bool,
@@ -130,10 +136,61 @@ enum Command {
         json: bool,
     },
 
-    /// Lint, preflight-check, and fly (or dry-run) a mission JSON file.
-    Run {
-        /// Path to the mission JSON file.
+    /// Normalize and format a mission file into canonical ASCII plain-text `.gmind` format.
+    Fmt {
+        /// Path to the mission file (.gmind or .json).
         mission: PathBuf,
+    },
+
+    /// Print the canonical SHA-256 hash of a mission file.
+    Hash {
+        /// Path to the mission file (.gmind or .json).
+        mission: PathBuf,
+        /// Parameter bindings as KEY=VALUE (repeatable).
+        #[arg(long = "param", value_name = "KEY=VALUE")]
+        params: Vec<String>,
+    },
+
+    /// Print a plain-English explanation and permission summary of a mission offline.
+    Explain {
+        /// Path to the mission file (.gmind or .json).
+        mission: PathBuf,
+        /// Parameter bindings as KEY=VALUE (repeatable).
+        #[arg(long = "param", value_name = "KEY=VALUE")]
+        params: Vec<String>,
+    },
+
+    /// Resolve a mission read-only against live space and local overlay, saving a hashed plan.
+    Plan {
+        /// Path to the mission file (.gmind or .json).
+        mission: PathBuf,
+        /// Parameter bindings as KEY=VALUE (repeatable).
+        #[arg(long = "param", value_name = "KEY=VALUE")]
+        params: Vec<String>,
+        /// Write the concrete hashed plan JSON to this file for `gmind apply`.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Output the plan JSON to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Execute a saved plan file produced by `gmind plan` after checking hash and state drift.
+    Apply {
+        /// Path to the saved plan JSON file from `gmind plan --out`.
+        plan: PathBuf,
+        /// Output the run report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Lint, preflight-check, and fly (or dry-run) a mission file (.gmind or .json).
+    Run {
+        /// Path to the mission file (.gmind or .json).
+        mission: PathBuf,
+        /// Parameter bindings as KEY=VALUE (repeatable).
+        #[arg(long = "param", value_name = "KEY=VALUE")]
+        params: Vec<String>,
         /// Resolve targets and run safety preflight without claiming a lease or moving the ship.
         #[arg(long)]
         dry_run: bool,
@@ -217,11 +274,43 @@ async fn run() -> Result<()> {
         }
         Command::Lint {
             mission,
+            params,
             strict,
             json: as_json,
-        } => cmd_lint(&mission, strict, as_json),
+        } => cmd_lint(&mission, &params, strict, as_json),
+        Command::Fmt { mission } => cmd_fmt(&mission),
+        Command::Hash { mission, params } => cmd_hash(&mission, &params),
+        Command::Explain { mission, params } => cmd_explain(&mission, &params),
+        Command::Plan {
+            mission,
+            params,
+            out,
+            json: as_json,
+        } => {
+            cmd_plan(
+                &cli.program,
+                cli.character.as_deref(),
+                cli.pid,
+                &mission,
+                &params,
+                out.as_deref(),
+                as_json,
+            )
+            .await
+        }
+        Command::Apply { plan, json: as_json } => {
+            cmd_apply(
+                &cli.program,
+                cli.character.as_deref(),
+                cli.pid,
+                &plan,
+                as_json,
+            )
+            .await
+        }
         Command::Run {
             mission,
+            params,
             dry_run,
             allow_raw_call,
             json: as_json,
@@ -231,6 +320,7 @@ async fn run() -> Result<()> {
                 cli.character.as_deref(),
                 cli.pid,
                 &mission,
+                &params,
                 dry_run,
                 allow_raw_call,
                 as_json,
@@ -786,9 +876,21 @@ async fn cmd_call(
     Ok(())
 }
 
-fn cmd_lint(path: &Path, strict: bool, as_json: bool) -> Result<()> {
-    let report = match parse_mission_file(path) {
-        Ok(steps) => lint_steps(steps, LintOptions { strict }),
+fn parse_cli_params(raw: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    for item in raw {
+        let (k, v) = item
+            .split_once('=')
+            .with_context(|| format!("invalid --param \"{item}\"; expected KEY=VALUE"))?;
+        map.insert(k.trim().to_owned(), v.trim().to_owned());
+    }
+    Ok(map)
+}
+
+fn cmd_lint(path: &Path, params_raw: &[String], strict: bool, as_json: bool) -> Result<()> {
+    let params = parse_cli_params(params_raw)?;
+    let report = match parse_mission_doc_file(path, &params) {
+        Ok(mission) => lint_mission(&mission, LintOptions { strict }),
         Err(err) => {
             if as_json {
                 println!(
@@ -848,17 +950,125 @@ fn cmd_lint(path: &Path, strict: bool, as_json: bool) -> Result<()> {
     Ok(())
 }
 
+fn cmd_fmt(path: &Path) -> Result<()> {
+    let mission = parse_mission_doc_file(path, &BTreeMap::new())?;
+    print!("{}", format_mission_text(&mission)?);
+    Ok(())
+}
+
+fn cmd_hash(path: &Path, params_raw: &[String]) -> Result<()> {
+    let params = parse_cli_params(params_raw)?;
+    let mission = parse_mission_doc_file(path, &params)?;
+    println!("{}  {}", mission_sha256(&mission)?, path.display());
+    Ok(())
+}
+
+fn cmd_explain(path: &Path, params_raw: &[String]) -> Result<()> {
+    let params = parse_cli_params(params_raw)?;
+    let mission = parse_mission_doc_file(path, &params)?;
+    let overlay = load_default_overlay()?;
+    println!("{}", explain_mission(&mission, &overlay.routine_scopes)?);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_plan(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    path: &Path,
+    params_raw: &[String],
+    out_path: Option<&Path>,
+    as_json: bool,
+) -> Result<()> {
+    let params = parse_cli_params(params_raw)?;
+    let mission = parse_mission_doc_file(path, &params)?;
+    let lint = lint_mission(&mission, LintOptions { strict: true });
+    if lint.has_errors() {
+        for d in &lint.diagnostics {
+            if d.severity == Severity::Error {
+                eprintln!("lint error ({}): {}", d.code, d.message);
+            }
+        }
+        bail!("mission failed strict lint with {} error(s)", lint.error_count());
+    }
+    let overlay = load_default_overlay()?;
+    let (_inst, mut client) = connect_authenticated(program, character, pid).await?;
+    let plan = build_plan(&mut client, &mission, &overlay, &RunOptions::default()).await?;
+
+    if let Some(dest) = out_path {
+        std::fs::write(dest, serde_json::to_string_pretty(&plan)?)
+            .with_context(|| format!("writing plan file {}", dest.display()))?;
+    }
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+        return Ok(());
+    }
+
+    println!(
+        "PLAN OK: {} (plan sha256 {})",
+        plan.mission_name.as_deref().unwrap_or("<unnamed>"),
+        &plan.plan_sha256[..12]
+    );
+    println!("  Allowed scopes: {}", plan.allowed_scopes.join(", "));
+    println!("  Allowed actions: {}", plan.allowed_actions.join(", "));
+    for step in &plan.steps {
+        println!("  [{}] {} -> {}", step.index, step.original_kind, step.detail);
+    }
+    if let Some(dest) = out_path {
+        println!("Saved plan to {}. Run `gmind apply {}` to execute.", dest.display(), dest.display());
+    }
+    Ok(())
+}
+
+async fn cmd_apply(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    plan_path: &Path,
+    as_json: bool,
+) -> Result<()> {
+    let raw = std::fs::read_to_string(plan_path)
+        .with_context(|| format!("reading plan file {}", plan_path.display()))?;
+    let plan: ExecutionPlan = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing plan file {}", plan_path.display()))?;
+    let overlay = load_default_overlay()?;
+    let (_inst, mut client) = connect_authenticated(program, character, pid).await?;
+    client
+        .claim("gmind-cli", 120)
+        .await
+        .context("claiming Ghost Protocol writer lease")?;
+
+    let result = apply_plan(&mut client, &plan, &overlay, &RunOptions::default()).await;
+    let _ = client.release().await;
+
+    let report = result?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!("APPLIED: {}", plan_path.display());
+    for step in &report.steps {
+        println!("  [{}] {} -> {} {}", step.index, step.step, step.status, step.detail);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn cmd_run(
     program: &str,
     character: Option<&str>,
     pid: Option<u64>,
     path: &Path,
+    params_raw: &[String],
     dry_run: bool,
     allow_raw_call: bool,
     as_json: bool,
 ) -> Result<()> {
-    let steps = parse_mission_file(path)?;
-    let lint = lint_steps(steps, LintOptions { strict: false });
+    let params = parse_cli_params(params_raw)?;
+    let mission = parse_mission_doc_file(path, &params)?;
+    let lint = lint_mission(&mission, LintOptions { strict: false });
     if lint.has_errors() {
         for d in &lint.diagnostics {
             if d.severity == Severity::Error {
@@ -867,6 +1077,7 @@ async fn cmd_run(
         }
         bail!("mission failed lint with {} error(s)", lint.error_count());
     }
+    let overlay = load_default_overlay()?;
 
     let (_inst, mut client) = connect_authenticated(program, character, pid)
         .await
@@ -889,6 +1100,7 @@ async fn cmd_run(
     let options = RunOptions {
         dry_run,
         allow_raw_call,
+        limits: overlay.tighten_limits(SafetyLimits::default()),
         ..RunOptions::default()
     };
     let result = run_mission(&mut client, &lint.steps, &options).await;

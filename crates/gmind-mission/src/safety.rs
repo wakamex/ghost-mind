@@ -1,13 +1,17 @@
-//! Minimal preflight and stop-on-threat safety gate for first flights.
+//! Preflight and in-flight safety gate backed by the shared `ghost-world` certifier.
 //!
-//! `gmind` refuses to start or continue a flight when another player is within 25 km, any ship is
-//! targeting or attacking the ship, shell injuries exceed 30, hull damage rises mid-flight, or
-//! internal heat approaches overheat while sunlit. It stops rather than evading or fighting.
-//! This module is intentionally small and is meant to be replaced by the shared safety certifier
-//! once calibration and replay stabilize, rather than growing into a second safety implementation.
+//! Converts live ship telemetry into `ghost_world::WorldState`, checks preflight and in-flight
+//! safety invariants (25 km player clearance, targeting/attacking ships, shell injuries > 30,
+//! rising hull damage, sunlit overheat margin, and `ghost_world::safety_filter` certification),
+//! and stops the ship on refusal rather than evading or fighting.
 
+use crate::overlay::AvoidZone;
 use crate::resolve::parse_vec3;
 use anyhow::{Context, Result};
+use ghost_world::safety_filter::{
+    NearbyPlayer, ProposedAction, SafetyCalibration, SafetyDecision, ThreatSnapshot, WorldState,
+    evaluate_safety_filter,
+};
 use gmind_client::GhostClient;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -75,6 +79,76 @@ pub struct SafetySnapshot {
 impl SafetySnapshot {
     pub fn is_shaded(&self, sunlit_k: f64) -> bool {
         self.external_k < sunlit_k
+    }
+
+    /// Projects this live telemetry snapshot (plus optional local overlay avoid zones) into the
+    /// shared `ghost_world::WorldState` consumed by `evaluate_safety_filter`.
+    pub fn to_world_state(&self, avoid_zones: &[AvoidZone]) -> WorldState {
+        let kill_zones: Vec<[f64; 3]> = avoid_zones
+            .iter()
+            .filter(|z| z.solar_system_id.is_none_or(|s| s == self.solar_system_id))
+            .map(|z| z.position)
+            .collect();
+        let nearby_players: Vec<NearbyPlayer> = self
+            .nearby_players
+            .iter()
+            .map(|p| NearbyPlayer {
+                ball_id: p.ball_id.clone(),
+                name: p.name.clone(),
+                pos: self.position.unwrap_or([0.0, 0.0, 0.0]),
+                radius_m: 30.0,
+                speed_mps: 0.0,
+            })
+            .collect();
+        let targeting_me = self.aggressors.iter().any(|a| a.targeting_me);
+        let attacking_me = self.aggressors.iter().any(|a| a.attacking_me);
+        let nearest_player_m = self
+            .nearby_players
+            .iter()
+            .map(|p| p.distance_m)
+            .fold(f64::INFINITY, f64::min);
+
+        WorldState {
+            pos: self.position.unwrap_or([0.0, 0.0, 0.0]),
+            external_k: self.external_k,
+            sunlit_external_k: self.external_k.max(ghost_world::SHADOW_TEMP_K),
+            internal_k: self.internal_k,
+            overheat_at_k: self.overheat_at_k,
+            shell_points: self.shell_points,
+            hull_hp: self.hull_hp,
+            hull_max: self.hull_hp.max(1.0),
+            cap_mj: self.capacitor,
+            cap_max_mj: self.capacitor_capacity.max(1.0),
+            fuel_kg: self.fuel,
+            kill_zones,
+            nearby_players,
+            threats: ThreatSnapshot {
+                under_active_fire: attacking_me,
+                attacking_me,
+                targeting_me,
+                nearest_player_m: if nearest_player_m.is_finite() {
+                    Some(nearest_player_m)
+                } else {
+                    None
+                },
+                ..ThreatSnapshot::default()
+            },
+            ..WorldState::default()
+        }
+    }
+
+    /// Runs the shared `ghost_world::safety_filter` certifier on a proposed point flight.
+    pub fn certify_point_flight(
+        &self,
+        destination: [f64; 3],
+        avoid_zones: &[AvoidZone],
+    ) -> SafetyDecision {
+        let ws = self.to_world_state(avoid_zones);
+        let cal = SafetyCalibration::default();
+        let action = ProposedAction::PreemptibleStep {
+            target_pos: Some(destination),
+        };
+        evaluate_safety_filter(&ws, &action, &cal)
     }
 }
 

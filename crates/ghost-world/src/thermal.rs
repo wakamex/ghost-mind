@@ -1,0 +1,785 @@
+//! Empirical and game-exact dogma thermal model and Heat Leash safety-envelope calculations.
+//!
+//! Calibrated against live flight thermal telemetry:
+//!
+//!   tonnes      = mass_kg * 0.001
+//!   capacity    = heat_capacity * tonnes
+//!   conductance = heat_conductance * tonnes^(2/3) + (42.0 / 0.625) * quench_heat_rejection
+//!   base        = external_k + continuous_heat / conductance
+//!   T(t)        = base + (T0 - base) * exp(-dt / tau),  tau = capacity / conductance
+//!
+//! On the unquenched starter hull in sunlight (`external = 666.4 K`), this evaluates to
+//! `tau = 45.0 s`, `flight_offset = +20.0 K`, and `idle_offset = +7.0 K`.
+
+/// Cast temperature ceiling for casting (K).
+pub const CAST_HEAT_LIMIT_K: f64 = 800.0;
+
+/// Maximum safe internal ship temperature for engaging Leap travel (K).
+/// Above this ceiling, Leap's added heat plus sunlight can push the ship into the 1,500 K
+/// critical band where hull integrity drops rapidly; seek nearby shade at cruise first.
+pub const MAX_SAFE_LEAP_INTERNAL_K: f64 = 1000.0;
+
+/// Critical ship internal temperature threshold where thermal hull damage starts (K).
+pub const SHIP_CRITICAL_TEMP_K: f64 = 1500.0;
+
+/// Multiplier converting `QuenchHeatRejection` into thermal conductance (`42.0 / 0.625 = 67.2`).
+pub const QUENCH_CONDUCTANCE_FACTOR: f64 = 42.0 / 0.625;
+
+/// Reference frostline temperature in the thermal model (K).
+pub const FROSTLINE_TEMP_K: f64 = 150.0;
+
+/// Cosmic background / full-umbra external temperature floor (K).
+pub const SHADOW_TEMP_K: f64 = 2.7;
+
+/// Seconds required for `get_shell_status` heat `grace` to fill from 0.0 to 1.0 once internal
+/// temperature exceeds `overheat_at` (500 K), calibrated from live server ticks
+/// (`+1/90` per 1 s tick: `0.011, 0.011, 0.012, ...`).
+pub const HEAT_GRACE_FILL_S: f64 = 90.0;
+
+/// Seconds required for `get_shell_status` heat `grace` to drain from 1.0 back to 0.0 once
+/// internal temperature drops below `overheat_at`, calibrated from live ticks
+/// (`-2/90 = -1/45` per 1 s tick).
+pub const HEAT_GRACE_DRAIN_S: f64 = 45.0;
+
+/// Mean seconds per `+1` shell injury point while heat status effect is `triggered == true`,
+/// calibrated from live telemetry (`28` points across `242.7` s triggered = `8.67` s/pt).
+/// Note that `triggered` latches `true` at `grace >= 1.0` and keeps ticking injuries until `grace`
+/// drains all the way back to `0.0` (an unavoidable 5-6 pt tail even after reaching 2.7 K shade).
+pub const HEAT_INJURY_INTERVAL_S: f64 = 8.67;
+
+/// Maximum peak heat `grace` targeted by zero-injury flight planning (`0.80` leaves 18 s margin
+/// below the `1.0` latched-trigger cliff).
+pub const SAFE_PEAK_GRACE: f64 = 0.80;
+
+/// Exponential time scale `tau = temporalDriftCapacity / temporalDriftConductance` for Rift
+/// Temporal Drift ("Strain") on Assemblies (`3.0 / 1.0 = 3.0 s`, 15x faster than thermal `tau`).
+pub const STRAIN_TAU_S: f64 = 3.0;
+
+/// Seconds required for `get_shell_status` `temporal_drift` ("Strain") `grace` to fill from
+/// `0.0` to `1.0` inside a Crude Rift field, calibrated from live Rift telemetry
+/// (`+1/30` per 1 s tick, 3x faster than Heat's `90.0 s`).
+pub const STRAIN_GRACE_FILL_S: f64 = 30.0;
+
+/// Seconds required for `temporal_drift` `grace` to drain from `1.0` back to `0.0` once outside
+/// the Rift field, calibrated from live Rift telemetry (`-2/30 = -1/15` per 1 s tick).
+pub const STRAIN_GRACE_DRAIN_S: f64 = 15.0;
+
+/// Mean seconds per `+1` shell injury point while `temporal_drift` is `triggered == true`,
+/// calibrated from live Rift telemetry (`17` points across `~188 s`).
+pub const STRAIN_INJURY_INTERVAL_S: f64 = 11.1;
+
+/// Strain immunity duration granted by one Phase Reagent (`96035`, `remedyTemporalDriftImmunityDuration`).
+pub const PHASE_REAGENT_IMMUNITY_S: f64 = 180.0;
+
+/// Maximum extraction range of the Crude Matter Extractor (`95503`, `maxRange = 35,000 m`).
+/// Live Rift telemetry showed Strain already armed at `48.6 km` from Fine Old Fault, so
+/// extraction range lies well inside the Rift's Strain field.
+pub const CRUDE_EXTRACTOR_MAX_RANGE_M: f64 = 35_000.0;
+
+/// Conversion ratio from thermal weapon damage (HP) to heat energy injected into the target
+/// ship .
+/// Verified against observed thermal weapon hits (66.7% thermal):
+/// `delta_T_K = (thermal_damage_hp * 15_000.0 * heat_multiplier) / (specific_heat * mass_tonnes)`.
+pub const THERMAL_DAMAGE_TO_HEAT_RATIO: f64 = 15_000.0;
+
+/// Instant internal temperature rise (K) injected by `thermal_damage_hp` of thermal weapon damage
+/// on a ship with `mass_kg` and `specific_heat_mj_per_k_t` (typically `2.5 MJ/(K*t)` on Assemblies).
+/// Matches `ShipDogmaItem.add_damage_heat` before clamping to `attributeDamageHeatCeiling`.
+pub fn thermal_damage_delta_k(
+    thermal_damage_hp: f64,
+    mass_kg: f64,
+    specific_heat_mj_per_k_t: f64,
+    heat_multiplier: f64,
+) -> f64 {
+    let cap = specific_heat_mj_per_k_t.max(0.0) * (mass_kg * 0.001).max(0.0);
+    if cap <= 0.0 || thermal_damage_hp <= 0.0 || heat_multiplier <= 0.0 {
+        return 0.0;
+    }
+    (thermal_damage_hp * THERMAL_DAMAGE_TO_HEAT_RATIO * heat_multiplier) / cap
+}
+
+/// Thermal model attributes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DogmaThermalParams {
+    pub mass_kg: f64,
+    pub heat_capacity: f64,
+    pub heat_conductance: f64,
+    pub continuous_heat: f64,
+    pub quench_heat_rejection: f64,
+}
+
+impl DogmaThermalParams {
+    /// Total thermal conductance: `HeatConductance * tonnes^(2/3) + 67.2 * QuenchHeatRejection`.
+    /// Drops the passive conductance term when `heat_conductance <= 0.0`.
+    pub fn conductance(&self) -> f64 {
+        let tonnes = (self.mass_kg * 0.001).max(0.0);
+        let passive = if self.heat_conductance > 0.0 && tonnes > 0.0 {
+            self.heat_conductance * tonnes.powf(2.0 / 3.0)
+        } else {
+            0.0
+        };
+        passive + self.quench_heat_rejection.max(0.0) * QUENCH_CONDUCTANCE_FACTOR
+    }
+
+    /// Total heat capacity: `HeatCapacity * tonnes`.
+    pub fn capacity(&self) -> f64 {
+        let tonnes = (self.mass_kg * 0.001).max(0.0);
+        self.heat_capacity.max(0.0) * tonnes
+    }
+
+    /// Exponential thermal time constant `tau = capacity / conductance` in seconds.
+    /// Returns `None` when capacity or conductance is non-positive (temperature stays constant).
+    pub fn tau_s(&self) -> Option<f64> {
+        let cap = self.capacity();
+        let cond = self.conductance();
+        if cap > 0.0 && cond > 0.0 {
+            Some(cap / cond)
+        } else {
+            None
+        }
+    }
+
+    /// Steady-state internal temperature rise above external: `ContinuousHeat / conductance` (K).
+    pub fn equilibrium_offset_k(&self) -> f64 {
+        let cond = self.conductance();
+        if cond > 0.0 {
+            self.continuous_heat / cond
+        } else {
+            0.0
+        }
+    }
+
+    /// Instant internal temperature jump (K) from one thermal damage hit (`ShipDogmaItem.add_damage_heat`).
+    pub fn damage_heat_delta_k(&self, thermal_damage_hp: f64, heat_multiplier: f64) -> f64 {
+        thermal_damage_delta_k(
+            thermal_damage_hp,
+            self.mass_kg,
+            self.heat_capacity,
+            heat_multiplier,
+        )
+    }
+}
+
+/// First-order Newton thermal parameters for a ship in a given solar environment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThermalModel {
+    /// Heating time constant in seconds (empirically 45.0 s on a starter hull).
+    pub tau_heat_s: f64,
+    /// Cooling time constant in seconds (empirically 45.0 s on a starter hull).
+    pub tau_cool_s: f64,
+    /// Steady-state internal temperature offset above external during active flight/modules (K).
+    pub flight_offset_k: f64,
+    /// Steady-state internal temperature offset above external while idle in shade (K).
+    pub idle_offset_k: f64,
+    /// Reference sunlit external temperature used to project excursions while parked in shade (K).
+    pub sunlit_external_k: f64,
+    /// External temperature threshold above which the ship is treated as sunlit (K).
+    pub sunlit_threshold_k: f64,
+    /// Temperature buffer below `overheat_at` where return-to-shade should begin (K).
+    pub safety_margin_k: f64,
+    /// Approximate shell vitality loss per minute once saturated near equilibrium overheat.
+    pub overheat_damage_per_min: f64,
+}
+
+impl Default for ThermalModel {
+    fn default() -> Self {
+        Self {
+            tau_heat_s: 45.0,
+            tau_cool_s: 45.0,
+            flight_offset_k: 20.0,
+            idle_offset_k: 7.0,
+            sunlit_external_k: 666.4,
+            sunlit_threshold_k: 50.0,
+            safety_margin_k: 50.0,
+            overheat_damage_per_min: 10.0,
+        }
+    }
+}
+
+impl ThermalModel {
+    /// Builds a `ThermalModel` directly from exact dogma thermal parameters.
+    pub fn from_dogma(
+        flight: &DogmaThermalParams,
+        idle: &DogmaThermalParams,
+        sunlit_external_k: f64,
+    ) -> Self {
+        let base = Self::default();
+        let tau_flight = flight.tau_s().unwrap_or(base.tau_heat_s);
+        let tau_idle = idle.tau_s().unwrap_or(tau_flight);
+        Self {
+            tau_heat_s: tau_flight,
+            tau_cool_s: tau_idle,
+            flight_offset_k: flight.equilibrium_offset_k(),
+            idle_offset_k: idle.equilibrium_offset_k(),
+            sunlit_external_k,
+            ..base
+        }
+    }
+
+    /// Scales an unquenched model from `base_mass_kg` to `new_mass_kg` (e.g. after merging a
+    /// Section or loading cargo/fuel): `tau` scales as `mass^(1/3)` and offsets scale as `mass^(-2/3)`.
+    pub fn scaled_for_mass(&self, base_mass_kg: f64, new_mass_kg: f64) -> Self {
+        if base_mass_kg <= 0.0 || new_mass_kg <= 0.0 {
+            return *self;
+        }
+        let ratio = new_mass_kg / base_mass_kg;
+        let tau_scale = ratio.cbrt();
+        let offset_scale = ratio.powf(-2.0 / 3.0);
+        Self {
+            tau_heat_s: self.tau_heat_s * tau_scale,
+            tau_cool_s: self.tau_cool_s * tau_scale,
+            flight_offset_k: self.flight_offset_k * offset_scale,
+            idle_offset_k: self.idle_offset_k * offset_scale,
+            ..*self
+        }
+    }
+}
+
+/// Computes combined external temperature (K) from one or more stars `(frostline_m, distance_m, t_max_k)`
+/// using the radiative equilibrium formula:
+/// `T_i = min(t_max_k, 150 * sqrt(frostline_m / max(1, distance_m)))`,
+/// `T_ext = max(2.7, (sum T_i^4)^(1/4))`.
+pub fn star_external_temp_k(stars: &[(f64, f64, f64)]) -> f64 {
+    let mut sum_pow4 = 0.0;
+    for &(frostline_m, distance_m, t_max_k) in stars {
+        if frostline_m <= 0.0 || t_max_k <= 0.0 {
+            continue;
+        }
+        let d = distance_m.max(1.0);
+        let ti = (FROSTLINE_TEMP_K * (frostline_m / d).sqrt()).min(t_max_k);
+        sum_pow4 += ti.powi(4);
+    }
+    if sum_pow4 <= 0.0 {
+        SHADOW_TEMP_K
+    } else {
+        sum_pow4.powf(0.25).max(SHADOW_TEMP_K)
+    }
+}
+
+/// Output of `heat_leash`: remaining sunlit time/distance budget and return-to-shade trigger.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeatLeash {
+    /// True when the ship's current external temperature indicates direct sunlight.
+    pub currently_sunlit: bool,
+    /// External temperature assumed for the sunlit budget (live external when sunlit, else model reference).
+    pub assumed_external_k: f64,
+    /// Internal equilibrium temperature under `assumed_external_k` in active flight (K).
+    pub equilibrium_k: f64,
+    /// Soft safety ceiling (`overheat_at - safety_margin_k`) targeted by the leash (K).
+    pub margin_k: f64,
+    /// Seconds until internal temperature reaches `overheat_at` under sunlit flight.
+    pub seconds_to_overheat: f64,
+    /// Seconds until internal temperature reaches `margin_k` under sunlit flight.
+    pub seconds_to_margin: f64,
+    /// Seconds required to cover `dist_to_shade_m` at `speed_m_s`.
+    pub return_seconds: f64,
+    /// Total remaining one-way sunlit distance before reaching `margin_k` (m).
+    pub max_one_way_m: f64,
+    /// Out-and-back sunlit radius from shade before reaching `margin_k` (m).
+    pub max_round_trip_radius_m: f64,
+    /// Additional outbound-and-return distance available from the current position (m).
+    pub remaining_excursion_m: f64,
+    /// True if returning straight to shade now arrives at or below `margin_k`.
+    pub can_reach_shade_safely: bool,
+    /// True when currently sunlit and return travel time meets or exceeds `seconds_to_margin`.
+    pub return_now: bool,
+}
+
+/// Predicts internal temperature after `dt_s` seconds under constant equilibrium `equilibrium_k`.
+pub fn predict_temp_after(internal_k: f64, equilibrium_k: f64, dt_s: f64, tau_s: f64) -> f64 {
+    if dt_s <= 0.0 || tau_s <= 0.0 {
+        return internal_k;
+    }
+    equilibrium_k + (internal_k - equilibrium_k) * (-dt_s / tau_s).exp()
+}
+
+/// Computes seconds required for internal temperature to reach `target_k` moving toward `equilibrium_k`.
+///
+/// Returns `0.0` if `internal_k` is already at or past `target_k` on the `equilibrium_k` side,
+/// and `f64::INFINITY` if `equilibrium_k` never reaches `target_k`.
+pub fn seconds_to_temp(internal_k: f64, equilibrium_k: f64, target_k: f64, tau_s: f64) -> f64 {
+    if tau_s <= 0.0 {
+        return 0.0;
+    }
+    let heating = equilibrium_k > internal_k;
+    if heating {
+        if internal_k >= target_k {
+            return 0.0;
+        }
+        if equilibrium_k <= target_k {
+            return f64::INFINITY;
+        }
+    } else {
+        if internal_k <= target_k {
+            return 0.0;
+        }
+        if equilibrium_k >= target_k {
+            return f64::INFINITY;
+        }
+    }
+    let ratio = (equilibrium_k - target_k) / (equilibrium_k - internal_k);
+    if ratio <= 0.0 {
+        return f64::INFINITY;
+    }
+    -tau_s * ratio.ln()
+}
+
+/// Evaluates the ship's thermal safety envelope ("Heat Leash").
+///
+/// When currently sunlit (`external_k >= model.sunlit_threshold_k`), uses live `external_k`.
+/// When parked in shade, projects the excursion envelope against `model.sunlit_external_k`.
+pub fn heat_leash(
+    internal_k: f64,
+    external_k: f64,
+    overheat_at_k: f64,
+    speed_m_s: f64,
+    dist_to_shade_m: f64,
+    model: &ThermalModel,
+) -> HeatLeash {
+    let currently_sunlit = external_k >= model.sunlit_threshold_k;
+    let assumed_external_k = if currently_sunlit {
+        external_k
+    } else {
+        model.sunlit_external_k
+    };
+    let equilibrium_k = assumed_external_k + model.flight_offset_k;
+    let margin_k = (overheat_at_k - model.safety_margin_k).max(0.0);
+
+    let seconds_to_overheat =
+        seconds_to_temp(internal_k, equilibrium_k, overheat_at_k, model.tau_heat_s);
+    let seconds_to_margin = seconds_to_temp(internal_k, equilibrium_k, margin_k, model.tau_heat_s);
+
+    let dist = dist_to_shade_m.max(0.0);
+    let speed = speed_m_s.max(0.0);
+
+    let return_seconds = if dist <= 0.0 {
+        0.0
+    } else if speed > 0.0 {
+        dist / speed
+    } else {
+        f64::INFINITY
+    };
+
+    let max_one_way_m = if speed > 0.0 {
+        if seconds_to_margin.is_finite() {
+            seconds_to_margin * speed
+        } else {
+            f64::INFINITY
+        }
+    } else {
+        0.0
+    };
+
+    let max_round_trip_radius_m = if max_one_way_m.is_finite() {
+        0.5 * max_one_way_m
+    } else {
+        f64::INFINITY
+    };
+
+    let remaining_excursion_m = if max_one_way_m.is_finite() {
+        (0.5 * (max_one_way_m - dist)).max(0.0)
+    } else {
+        f64::INFINITY
+    };
+
+    let can_reach_shade_safely = return_seconds <= seconds_to_margin;
+    let return_now = currently_sunlit && return_seconds >= seconds_to_margin;
+
+    HeatLeash {
+        currently_sunlit,
+        assumed_external_k,
+        equilibrium_k,
+        margin_k,
+        seconds_to_overheat,
+        seconds_to_margin,
+        return_seconds,
+        max_one_way_m,
+        max_round_trip_radius_m,
+        remaining_excursion_m,
+        can_reach_shade_safely,
+        return_now,
+    }
+}
+
+/// Estimates the median Newton time constant `tau` (seconds) from consecutive `(ts_s, internal_k, external_k)`
+/// telemetry samples under a steady external environment.
+pub fn fit_tau_from_samples(samples: &[(f64, f64, f64)], internal_offset_k: f64) -> Option<f64> {
+    let mut taus = Vec::new();
+    for pair in samples.windows(2) {
+        let (t0, i0, e0) = pair[0];
+        let (t1, i1, e1) = pair[1];
+        let dt = t1 - t0;
+        if !(0.5..=60.0).contains(&dt) {
+            continue;
+        }
+        if (e1 - e0).abs() > 5.0 {
+            continue;
+        }
+        if (i1 - i0).abs() < 1.0 {
+            continue;
+        }
+        let t_eq = 0.5 * (e0 + e1) + internal_offset_k;
+        let d0 = t_eq - i0;
+        let d1 = t_eq - i1;
+        if d0 * d1 <= 0.0 || d1.abs() < 5.0 {
+            continue;
+        }
+        let ratio = d1 / d0;
+        if ratio > 0.0 && ratio < 1.0 {
+            let tau = -dt / ratio.ln();
+            if tau.is_finite() && (1.0..=600.0).contains(&tau) {
+                taus.push(tau);
+            }
+        }
+    }
+    if taus.is_empty() {
+        return None;
+    }
+    taus.sort_by(f64::total_cmp);
+    Some(taus[taus.len() / 2])
+}
+
+/// Projected shell heat-grace and injury trajectory across a sunlit excursion (plus post-arrival
+/// shade cooldown tail), grounded in live tick calibration.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShellHeatProjection {
+    /// Peak internal ship temperature reached at the end of the sunlit leg (K).
+    pub peak_internal_k: f64,
+    /// Total seconds spent with `internal_k >= overheat_at_k` during the sunlit leg.
+    pub seconds_above_overheat: f64,
+    /// Peak `get_shell_status` heat `grace` counter reached (`0.0..=1.0`).
+    pub peak_grace: f64,
+    /// Whether `grace` reaches `1.0` and latches `triggered = true`.
+    pub triggers_injury: bool,
+    /// Total seconds with `triggered == true` (including post-shade cooling below 500 K and the
+    /// full 45 s grace drain tail when `arrives_in_shade` is true).
+    pub triggered_seconds: f64,
+    /// Predicted shell injury points added by this leg (0 when `triggers_injury == false`).
+    pub predicted_shell_injuries: u32,
+    /// Post-arrival seconds required in shade to cool below 500 K and drain `grace` back to 0.0.
+    pub post_shade_drain_s: f64,
+    /// Minimum Thermal Salves (each providing `salve_duration_s` of immunity) required to keep
+    /// `peak_grace <= SAFE_PEAK_GRACE` (`0.80`) and guarantee zero shell injuries.
+    pub salves_needed_zero_injury: u32,
+}
+
+/// Projects shell heat `grace`, latched `triggered` state, post-shade drain tail, and predicted
+/// shell injuries across a sunlit leg of `sunlit_duration_s` seconds using `thermal`.
+///
+/// `salves_used` models Thermal Salves consumed once `internal_k` crosses
+/// `overheat_at_k`, each pausing `grace` accumulation for `salve_duration_s` (typically 30 s).
+/// Note: Psyche Inoculation grants Corruption (`feralization`) immunity only, NOT heat immunity.
+#[allow(clippy::too_many_arguments)]
+pub fn predict_shell_heat_exposure(
+    thermal: &ThermalModel,
+    initial_internal_k: f64,
+    initial_grace: f64,
+    initial_triggered: bool,
+    overheat_at_k: f64,
+    sunlit_duration_s: f64,
+    salves_used: u32,
+    salve_duration_s: f64,
+    arrives_in_shade: bool,
+) -> ShellHeatProjection {
+    let dur = sunlit_duration_s.max(0.0);
+    let sunlit_eq = thermal.sunlit_external_k + thermal.flight_offset_k;
+    let peak_internal_k = predict_temp_after(initial_internal_k, sunlit_eq, dur, thermal.tau_heat_s);
+    let t_to_overheat = seconds_to_temp(
+        initial_internal_k,
+        sunlit_eq,
+        overheat_at_k,
+        thermal.tau_heat_s,
+    );
+    let seconds_above_overheat = (dur - t_to_overheat).max(0.0);
+
+    // Phase 1: before reaching overheat_at_k (if starting cooler), existing grace drains at 1/45 s^-1.
+    let cool_prefix_s = t_to_overheat.min(dur);
+    let mut grace = initial_grace.clamp(0.0, 1.0);
+    let mut triggered = initial_triggered || grace >= 1.0;
+    let mut triggered_seconds = 0.0;
+    if cool_prefix_s > 0.0 && grace > 0.0 {
+        let drain_time = (grace * HEAT_GRACE_DRAIN_S).min(cool_prefix_s);
+        if triggered {
+            triggered_seconds += drain_time;
+        }
+        grace = (grace - cool_prefix_s / HEAT_GRACE_DRAIN_S).max(0.0);
+        if grace <= 1e-9 {
+            grace = 0.0;
+            triggered = false;
+        }
+    }
+
+    // Phase 2: time spent above overheat_at_k during the sunlit leg.
+    // Thermal Salves pause grace buildup for `salves_used * salve_duration_s` seconds.
+    let immunity_s = (salves_used as f64) * salve_duration_s.max(0.0);
+    let unshielded_hot_s = (seconds_above_overheat - immunity_s).max(0.0);
+    let grace_before_hot = grace;
+    let triggered_before_hot = triggered;
+    let time_to_trigger_s = if triggered {
+        0.0
+    } else {
+        ((1.0 - grace).max(0.0)) * HEAT_GRACE_FILL_S
+    };
+    let peak_grace = (grace + unshielded_hot_s / HEAT_GRACE_FILL_S).min(1.0);
+    if unshielded_hot_s >= time_to_trigger_s && (triggered || unshielded_hot_s > 0.0) {
+        triggered = true;
+        triggered_seconds += (unshielded_hot_s - time_to_trigger_s).max(0.0);
+        grace = 1.0;
+    } else {
+        grace = peak_grace;
+    }
+
+    // Phase 3: post-arrival shade cooldown (if arriving in shade).
+    // While internal_k > overheat_at_k in shade, grace still fills (or stays pinned at 1.0);
+    // once below overheat_at_k, grace drains at 1/45 s^-1, and if triggered == true, injuries keep
+    // ticking until grace reaches 0.0.
+    let shade_eq = SHADOW_TEMP_K + thermal.idle_offset_k;
+    let mut post_shade_drain_s = 0.0;
+    if arrives_in_shade {
+        let t_cool_to_overheat = seconds_to_temp(
+            peak_internal_k,
+            shade_eq,
+            overheat_at_k,
+            thermal.tau_cool_s,
+        );
+        let cool_hot_s = if t_cool_to_overheat.is_finite() {
+            t_cool_to_overheat.max(0.0)
+        } else {
+            0.0
+        };
+        // Any remaining immunity covers part of the post-arrival hot cooldown too.
+        let leftover_immunity_s = (immunity_s - seconds_above_overheat).max(0.0);
+        let post_unshielded_hot_s = (cool_hot_s - leftover_immunity_s).max(0.0);
+        if post_unshielded_hot_s > 0.0 {
+            let rem_to_trig = if triggered {
+                0.0
+            } else {
+                ((1.0 - grace).max(0.0)) * HEAT_GRACE_FILL_S
+            };
+            let new_grace = (grace + post_unshielded_hot_s / HEAT_GRACE_FILL_S).min(1.0);
+            if post_unshielded_hot_s >= rem_to_trig {
+                triggered = true;
+                triggered_seconds += (post_unshielded_hot_s - rem_to_trig).max(0.0);
+                grace = 1.0;
+            } else {
+                grace = new_grace;
+            }
+        }
+        let drain_tail_s = grace * HEAT_GRACE_DRAIN_S;
+        if triggered {
+            triggered_seconds += drain_tail_s;
+        }
+        post_shade_drain_s = cool_hot_s + drain_tail_s;
+    }
+
+    let final_peak_grace = peak_grace.max(grace);
+    let triggers_injury = triggered || triggered_seconds > 0.0;
+    let predicted_shell_injuries = if triggers_injury && triggered_seconds > 0.0 {
+        (triggered_seconds / HEAT_INJURY_INTERVAL_S).floor() as u32
+    } else {
+        0
+    };
+
+    // Minimum salves required to keep peak_grace <= SAFE_PEAK_GRACE (0.80) including the brief
+    // post-arrival cooldown above 500 K when arriving in shade.
+    let cool_tail_hot_s = if arrives_in_shade {
+        let t = seconds_to_temp(peak_internal_k, shade_eq, overheat_at_k, thermal.tau_cool_s);
+        if t.is_finite() { t.max(0.0) } else { 0.0 }
+    } else {
+        0.0
+    };
+    let total_hot_s = seconds_above_overheat + cool_tail_hot_s;
+    let free_grace_s = if triggered_before_hot {
+        0.0
+    } else {
+        ((SAFE_PEAK_GRACE - grace_before_hot).max(0.0)) * HEAT_GRACE_FILL_S
+    };
+    let excess_hot_s = (total_hot_s - free_grace_s).max(0.0);
+    let salves_needed_zero_injury = if excess_hot_s > 0.0 && salve_duration_s > 0.0 {
+        (excess_hot_s / salve_duration_s).ceil() as u32
+    } else {
+        0
+    };
+
+    ShellHeatProjection {
+        peak_internal_k,
+        seconds_above_overheat,
+        peak_grace: final_peak_grace,
+        triggers_injury,
+        triggered_seconds,
+        predicted_shell_injuries,
+        post_shade_drain_s,
+        salves_needed_zero_injury,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empirical_heating_to_overheat_is_58_seconds() {
+        let m = ThermalModel::default();
+        // Starting from 10 K internal in 666.4 K sunlight (T_eq = 686.4 K), tau = 45.0 s:
+        // 45 * ln((686.4 - 10) / (686.4 - 500)) = 58.00 s.
+        let leash = heat_leash(10.0, 666.4, 500.0, 78.0, 0.0, &m);
+        assert!(leash.currently_sunlit);
+        assert!((leash.seconds_to_overheat - 58.0).abs() < 0.2);
+        // To 450 K safety margin: 45 * ln((686.4 - 10) / (686.4 - 450)) = 47.3 s.
+        assert!((leash.seconds_to_margin - 47.3).abs() < 0.3);
+        // At 78 m/s thrust, safe round-trip radius from shade is ~1.84 km.
+        assert!((leash.max_round_trip_radius_m - 1845.0).abs() < 40.0);
+        assert!(leash.can_reach_shade_safely);
+        assert!(!leash.return_now);
+    }
+
+    #[test]
+    fn leap_speed_covers_46km_wreck_field_within_budget() {
+        let m = ThermalModel::default();
+        let leash = heat_leash(10.0, 2.7, 500.0, 1302.0, 0.0, &m);
+        assert!(!leash.currently_sunlit);
+        // One-way sunlit distance at 1,302 m/s before 450 K margin is ~61.6 km (> 46 km wreck field).
+        assert!(leash.max_one_way_m > 55_000.0);
+        assert!(leash.max_round_trip_radius_m > 28_000.0);
+        // After a 30 s Leap in 666.4 K sunlight from 10 K, internal temp reaches ~339 K.
+        let t_arrival = predict_temp_after(10.0, 686.4, 30.0, m.tau_heat_s);
+        assert!((t_arrival - 339.0).abs() < 3.0);
+    }
+
+    #[test]
+    fn return_now_triggers_when_shade_distance_exceeds_margin_time() {
+        let m = ThermalModel::default();
+        // At 350 K internal, seconds to 450 K margin is 45 * ln(336.4 / 236.4) = 15.88 s.
+        // At 78 m/s, 1,500 m to shade requires 19.23 s -> must return now.
+        let leash = heat_leash(350.0, 666.4, 500.0, 78.0, 1500.0, &m);
+        assert!(leash.return_now);
+        assert!(!leash.can_reach_shade_safely);
+        assert_eq!(leash.remaining_excursion_m, 0.0);
+
+        // At 800 m to shade (10.26 s < 15.88 s), still safe with ~219 m extra excursion.
+        let safe = heat_leash(350.0, 666.4, 500.0, 78.0, 800.0, &m);
+        assert!(!safe.return_now);
+        assert!(safe.can_reach_shade_safely);
+        assert!(safe.remaining_excursion_m > 180.0 && safe.remaining_excursion_m < 260.0);
+    }
+
+    #[test]
+    fn fit_tau_recovers_45s_from_heating_curve() {
+        // Observed sunlit heating curve.
+        let samples = [
+            (0.0, 19.9, 666.4),
+            (3.0, 63.1, 666.4),
+            (6.0, 103.4, 666.4),
+            (9.0, 141.1, 666.4),
+            (12.0, 176.4, 666.4),
+            (15.0, 209.4, 666.4),
+            (18.0, 240.3, 666.4),
+        ];
+        let tau = fit_tau_from_samples(&samples, 20.0).expect("tau fit");
+        assert!((tau - 45.0).abs() < 0.6, "expected ~45.0 s, got {tau:.2}");
+    }
+
+    #[test]
+    fn cooling_in_shade_converges_toward_idle_equilibrium() {
+        let m = ThermalModel::default();
+        // Cooling from 102.2 K to 45.5 K in 2.7 K shade (T_eq = 9.7 K) takes ~42.5 s.
+        let dt = seconds_to_temp(102.2, 2.7 + m.idle_offset_k, 45.5, m.tau_cool_s);
+        assert!((dt - 42.5).abs() < 2.0, "got {dt:.2}");
+        let t_after = predict_temp_after(102.2, 2.7 + m.idle_offset_k, dt, m.tau_cool_s);
+        assert!((t_after - 45.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn dogma_thermal_mass_scaling_quench_and_star_temperature() {
+        // Exact dogma attributes yielding tau = 45 s and +20 K offset on an 8,000 t (8e6 kg) hull:
+        // tonnes = 8000, tonnes^(2/3) = 400. With HeatConductance = 1.0, conductance = 400.
+        // Capacity = 45 * 400 = 18,000 => HeatCapacity = 2.25. ContinuousHeat = 20 * 400 = 8,000.
+        let flight = DogmaThermalParams {
+            mass_kg: 8_000_000.0,
+            heat_capacity: 2.25,
+            heat_conductance: 1.0,
+            continuous_heat: 8_000.0,
+            quench_heat_rejection: 0.0,
+        };
+        let idle = DogmaThermalParams {
+            continuous_heat: 2_800.0,
+            ..flight
+        };
+        let m = ThermalModel::from_dogma(&flight, &idle, 666.4);
+        assert!((m.tau_heat_s - 45.0).abs() < 1e-9);
+        assert!((m.flight_offset_k - 20.0).abs() < 1e-9);
+        assert!((m.idle_offset_k - 7.0).abs() < 1e-9);
+
+        // Doubling ship mass scales unquenched tau by 2^(1/3) (~56.7 s) and offset by 2^(-2/3).
+        let heavy = m.scaled_for_mass(8_000_000.0, 16_000_000.0);
+        assert!((heavy.tau_heat_s - 45.0 * 2.0f64.cbrt()).abs() < 1e-9);
+        assert!(heavy.flight_offset_k < m.flight_offset_k);
+
+        // QuenchHeatRejection adds 67.2 * quench to conductance, lowering both tau and offset.
+        let quenched = DogmaThermalParams {
+            quench_heat_rejection: 5.0,
+            ..flight
+        };
+        assert!((quenched.conductance() - (400.0 + 336.0)).abs() < 1e-9);
+        assert!(quenched.tau_s().unwrap() < 25.0);
+        assert!(quenched.equilibrium_offset_k() < 11.5);
+
+        // Single star at its frostline gives 150 K; at 1/16 frostline gives 600 K; empty gives 2.7 K.
+        assert!((star_external_temp_k(&[(1e11, 1e11, 5778.0)]) - 150.0).abs() < 1e-6);
+        assert!((star_external_temp_k(&[(1.6e11, 1.0e10, 5778.0)]) - 600.0).abs() < 1e-6);
+        assert!((star_external_temp_k(&[]) - 2.7).abs() < 1e-9);
+    }
+
+    #[test]
+    fn shell_heat_exposure_matches_sunlit_leg_and_drain_tail() {
+        let m = ThermalModel {
+            sunlit_external_k: 672.8,
+            ..ThermalModel::default()
+        };
+        // Live #BQ-WRD0 273 km Pitch leg: started at 241 K, 0 salves, ~165 s sunlit (129 s cruise
+        // + 20 s aim-blocked + ~16 s align/coast) arriving in Pitch shade.
+        // Crosses 500 K at ~38.4 s, exceeds 90 s grace fill, then suffers ~14 s cooling + 45 s
+        // latched drain tail -> ~11-12 shell injuries predicted (observed: 15 including extra align).
+        let no_salve = predict_shell_heat_exposure(&m, 241.0, 0.0, false, 500.0, 165.0, 0, 30.0, true);
+        assert!(no_salve.triggers_injury);
+        assert!(
+            (10..=15).contains(&no_salve.predicted_shell_injuries),
+            "expected ~11-13 injuries, got {:?}",
+            no_salve
+        );
+        assert!(no_salve.post_shade_drain_s > 55.0);
+        assert_eq!(no_salve.salves_needed_zero_injury, 3);
+
+        // Same 165 s leg with 3 Thermal Salves (90 s immunity) stays well below grace 1.0 -> 0 injuries!
+        let salved = predict_shell_heat_exposure(&m, 241.0, 0.0, false, 500.0, 165.0, 3, 30.0, true);
+        assert!(!salved.triggers_injury);
+        assert_eq!(salved.predicted_shell_injuries, 0);
+        assert!(salved.peak_grace <= SAFE_PEAK_GRACE + 0.02);
+
+        // Twin-Booster 273 km dash (~55 s total sunlit): crosses 500 K briefly (~17 s),
+        // peak_grace ~0.23, ZERO salves needed and ZERO shell injuries.
+        let twin = predict_shell_heat_exposure(&m, 241.0, 0.0, false, 500.0, 55.0, 0, 30.0, true);
+        assert!(!twin.triggers_injury);
+        assert_eq!(twin.predicted_shell_injuries, 0);
+        assert_eq!(twin.salves_needed_zero_injury, 0);
+        assert!(twin.peak_grace < 0.35);
+    }
+
+    #[test]
+    fn thermal_damage_heat_matches_observed_hits() {
+        // Observed thermal hit: 4.0 thermal + 2.0 kinetic = 2/3 thermal damage.
+        // Before Emergency Assembler refit (#BQ-WRD0 mass = 2,632,886 kg, specific_heat = 2.5):
+        // 30 HP base hit -> 20 HP thermal -> +45.58 K (1.519 K/total HP; live median 1.500 K/HP).
+        let pre_refit_k_per_hp = thermal_damage_delta_k(2.0 / 3.0, 2_632_886.0, 2.5, 1.0);
+        assert!((pre_refit_k_per_hp - 1.5192).abs() < 0.01);
+
+        // After Emergency Assembler + 2x Twin Boosters (mass = 2,958,361 kg, specific_heat = 2.5):
+        // 30 HP base hit -> 20 HP thermal -> +40.56 K (1.352 K/total HP; live median 1.345 K/HP).
+        let post_refit_k_per_hp = thermal_damage_delta_k(2.0 / 3.0, 2_958_361.0, 2.5, 1.0);
+        assert!((post_refit_k_per_hp - 1.3521).abs() < 0.01);
+
+        // 42 HP Caird Smash -> 28 HP thermal -> +56.79 K (measured live: +55.79 K).
+        let smash_k = thermal_damage_delta_k(42.0 * (2.0 / 3.0), 2_958_361.0, 2.5, 1.0);
+        assert!((smash_k - 56.79).abs() < 0.2);
+    }
+}

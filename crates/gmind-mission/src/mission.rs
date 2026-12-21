@@ -1,0 +1,1442 @@
+//! High-level `Mission` document supporting bare JSON arrays, `format: 1` JSON envelopes, and
+//! strict ASCII plain-text `.gmind` missions with top-of-file permission blocks, bounded
+//! parameters, requirements, canonical formatting, SHA-256 hashing, and plain-English explanation.
+
+use crate::lint::{Diagnostic, Severity};
+use crate::step::{
+    CategoryTarget, MissionStep, ModuleTarget, Step, Target, TypeTarget, parse_mission_values,
+};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+/// Declared permission and scope ceiling at the top of a shared mission.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionBlock {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<String>,
+}
+
+impl PermissionBlock {
+    pub fn is_empty(&self) -> bool {
+        self.scopes.is_empty() && self.actions.is_empty()
+    }
+}
+
+/// Supported parameter types for parameterized tribe mission templates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamType {
+    Number,
+    Seconds,
+    Integer,
+    String,
+    Bool,
+}
+
+impl ParamType {
+    pub fn parse_label(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "number" | "f64" | "float" => Ok(Self::Number),
+            "seconds" | "secs" | "s" => Ok(Self::Seconds),
+            "integer" | "int" | "u64" => Ok(Self::Integer),
+            "string" | "str" => Ok(Self::String),
+            "bool" | "boolean" => Ok(Self::Bool),
+            other => bail!("unknown parameter type \"{other}\""),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Number => "number",
+            Self::Seconds => "seconds",
+            Self::Integer => "integer",
+            Self::String => "string",
+            Self::Bool => "bool",
+        }
+    }
+}
+
+/// One typed, bounded parameter declared in a mission header.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParamSpec {
+    #[serde(rename = "type")]
+    pub kind: ParamType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+}
+
+impl ParamSpec {
+    /// Validates a string value against this parameter's type and optional numeric bounds.
+    pub fn validate_value(&self, name: &str, raw: &str) -> Result<String> {
+        let trimmed = raw.trim();
+        match self.kind {
+            ParamType::Number | ParamType::Seconds => {
+                let cleaned = trimmed.strip_suffix('s').unwrap_or(trimmed);
+                let val: f64 = cleaned
+                    .parse()
+                    .with_context(|| format!("parameter `{name}` expects a number, got \"{raw}\""))?;
+                if !val.is_finite() {
+                    bail!("parameter `{name}` must be finite");
+                }
+                if let Some(min) = self.min
+                    && val < min
+                {
+                    bail!("parameter `{name}` value {val} is below minimum {min}");
+                }
+                if let Some(max) = self.max
+                    && val > max
+                {
+                    bail!("parameter `{name}` value {val} exceeds maximum {max}");
+                }
+                Ok(val.to_string())
+            }
+            ParamType::Integer => {
+                let val: i64 = trimmed.parse().with_context(|| {
+                    format!("parameter `{name}` expects an integer, got \"{raw}\"")
+                })?;
+                if let Some(min) = self.min
+                    && (val as f64) < min
+                {
+                    bail!("parameter `{name}` value {val} is below minimum {min}");
+                }
+                if let Some(max) = self.max
+                    && (val as f64) > max
+                {
+                    bail!("parameter `{name}` value {val} exceeds maximum {max}");
+                }
+                Ok(val.to_string())
+            }
+            ParamType::Bool => match trimmed {
+                "true" | "false" => Ok(trimmed.to_owned()),
+                other => bail!("parameter `{name}` expects true or false, got \"{other}\""),
+            },
+            ParamType::String => {
+                if trimmed.is_empty() {
+                    bail!("parameter `{name}` must not be empty");
+                }
+                Ok(trimmed.to_owned())
+            }
+        }
+    }
+}
+
+/// Ship and cargo requirements checked before executing step 1.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Requirements {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_salves: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_fuel: Option<f64>,
+}
+
+impl Requirements {
+    pub fn is_empty(&self) -> bool {
+        self.modules.is_empty() && self.min_salves.is_none() && self.min_fuel.is_none()
+    }
+}
+
+/// Complete mission representation shared across bare JSON arrays, `format: 1` JSON envelopes,
+/// and strict ASCII plain-text `.gmind` files.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mission {
+    #[serde(default = "default_format")]
+    pub format: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow: Option<PermissionBlock>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, ParamSpec>,
+    #[serde(default, skip_serializing_if = "Requirements::is_empty")]
+    pub requires: Requirements,
+    pub steps: Vec<MissionStep>,
+}
+
+fn default_format() -> u32 {
+    1
+}
+
+/// Rejects any non-ASCII, control, or Unicode bidirectional override characters (Trojan Source
+/// defense) so text rendered in chat parses identically to how it displays.
+pub fn verify_safe_ascii(input: &str) -> Result<()> {
+    for (idx, ch) in input.char_indices() {
+        if matches!(
+            ch,
+            '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{061C}'
+        ) {
+            bail!(
+                "rejected Unicode bidirectional override character U+{:04X} at byte {idx}",
+                ch as u32
+            );
+        }
+        let allowed = ch == '\n' || ch == '\r' || ch == '\t' || (' '..='~').contains(&ch);
+        if !allowed {
+            bail!(
+                "rejected non-ASCII or control character U+{:04X} at byte {idx}; shared missions must be printable ASCII",
+                ch as u32
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Parses a mission from JSON (bare array or `format: 1` object) or strict ASCII plain-text
+/// `.gmind` format, optionally binding `param` overrides.
+pub fn parse_mission_with_params(
+    input: &str,
+    param_overrides: &BTreeMap<String, String>,
+) -> Result<Mission> {
+    verify_safe_ascii(input)?;
+    let trimmed = input.trim_start();
+    if trimmed.starts_with('[') {
+        if !param_overrides.is_empty() {
+            bail!("bare JSON array missions do not declare parameters");
+        }
+        let raw: Value = serde_json::from_str(input).context("mission is not valid JSON")?;
+        let arr = raw
+            .as_array()
+            .context("mission must be a JSON array of step objects")?;
+        let steps = parse_mission_values(arr)?;
+        return Ok(Mission {
+            format: 1,
+            name: None,
+            description: None,
+            allow: None,
+            params: BTreeMap::new(),
+            requires: Requirements::default(),
+            steps,
+        });
+    }
+    if trimmed.starts_with('{') {
+        let mut mission: Mission =
+            serde_json::from_str(input).context("parsing format: 1 JSON mission")?;
+        if mission.format != 1 {
+            bail!("unsupported mission format {}; expected 1", mission.format);
+        }
+        validate_param_overrides(&mission.params, param_overrides)?;
+        if !param_overrides.is_empty() {
+            // Re-serialize steps JSON string and substitute any exact `"$name"` strings.
+            let bound = resolve_params(&mission.params, param_overrides)?;
+            mission.steps = substitute_json_steps(&mission.steps, &bound)?;
+        }
+        return Ok(mission);
+    }
+    parse_plain_text_mission(input, param_overrides)
+}
+
+/// Parses a mission from string with default parameter values.
+pub fn parse_mission_doc_str(input: &str) -> Result<Mission> {
+    parse_mission_with_params(input, &BTreeMap::new())
+}
+
+/// Reads and parses a mission file (`.json` or `.gmind`) from disk.
+pub fn parse_mission_doc_file(
+    path: &Path,
+    param_overrides: &BTreeMap<String, String>,
+) -> Result<Mission> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading mission file {}", path.display()))?;
+    parse_mission_with_params(&text, param_overrides)
+        .with_context(|| format!("parsing mission file {}", path.display()))
+}
+
+fn validate_param_overrides(
+    declared: &BTreeMap<String, ParamSpec>,
+    overrides: &BTreeMap<String, String>,
+) -> Result<()> {
+    for key in overrides.keys() {
+        if !declared.contains_key(key) {
+            bail!("unknown parameter `{key}` (not declared by mission)");
+        }
+    }
+    Ok(())
+}
+
+fn resolve_params(
+    declared: &BTreeMap<String, ParamSpec>,
+    overrides: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    validate_param_overrides(declared, overrides)?;
+    let mut out = BTreeMap::new();
+    for (name, spec) in declared {
+        let raw = overrides
+            .get(name)
+            .or(spec.default.as_ref())
+            .with_context(|| format!("missing required parameter `{name}` (pass --param {name}=VALUE)"))?;
+        let checked = spec.validate_value(name, raw)?;
+        out.insert(name.clone(), checked);
+    }
+    Ok(out)
+}
+
+fn substitute_json_steps(
+    steps: &[MissionStep],
+    bound: &BTreeMap<String, String>,
+) -> Result<Vec<MissionStep>> {
+    let mut raw = serde_json::to_value(steps)?;
+    replace_value_placeholders(&mut raw, bound);
+    let arr = raw.as_array().context("expected steps array")?;
+    parse_mission_values(arr)
+}
+
+fn replace_value_placeholders(val: &mut Value, bound: &BTreeMap<String, String>) {
+    match val {
+        Value::String(s) => {
+            if let Some(name) = s.strip_prefix('$')
+                && let Some(rep) = bound.get(name)
+            {
+                if let Ok(n) = rep.parse::<f64>()
+                    && let Some(num) = serde_json::Number::from_f64(n)
+                {
+                    *val = Value::Number(num);
+                } else if rep == "true" {
+                    *val = Value::Bool(true);
+                } else if rep == "false" {
+                    *val = Value::Bool(false);
+                } else {
+                    *s = rep.clone();
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                replace_value_placeholders(item, bound);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                replace_value_placeholders(v, bound);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_plain_text_mission(
+    input: &str,
+    param_overrides: &BTreeMap<String, String>,
+) -> Result<Mission> {
+    let mut format = 1u32;
+    let mut name: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut allow = PermissionBlock::default();
+    let mut saw_allow = false;
+    let mut params: BTreeMap<String, ParamSpec> = BTreeMap::new();
+    let mut requires = Requirements::default();
+    let mut body_lines: Vec<(usize, String)> = Vec::new();
+    let mut in_body = false;
+
+    for (line_idx, raw_line) in input.lines().enumerate() {
+        let line_no = line_idx + 1;
+        let stripped = strip_comment(raw_line).trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        if !in_body && stripped == "---" {
+            in_body = true;
+            continue;
+        }
+        if !in_body && is_header_directive(stripped) {
+            parse_header_line(
+                stripped,
+                line_no,
+                &mut format,
+                &mut name,
+                &mut description,
+                &mut allow,
+                &mut saw_allow,
+                &mut params,
+                &mut requires,
+            )?;
+        } else {
+            in_body = true;
+            body_lines.push((line_no, stripped.to_owned()));
+        }
+    }
+
+    if format != 1 {
+        bail!("unsupported mission format {format}; expected 1");
+    }
+
+    let bound = resolve_params(&params, param_overrides)?;
+    let mut steps = Vec::with_capacity(body_lines.len());
+    for (line_no, line) in body_lines {
+        let step = parse_plain_step(&line, &bound)
+            .with_context(|| format!("plain-text mission line {line_no}: `{line}`"))?;
+        steps.push(MissionStep::new(step));
+    }
+
+    Ok(Mission {
+        format,
+        name,
+        description,
+        allow: if saw_allow { Some(allow) } else { None },
+        params,
+        requires,
+        steps,
+    })
+}
+
+fn is_header_directive(line: &str) -> bool {
+    let first = line.split_whitespace().next().unwrap_or("");
+    matches!(
+        first,
+        "mission" | "description" | "format" | "allow" | "require" | "param"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_header_line(
+    line: &str,
+    line_no: usize,
+    format: &mut u32,
+    name: &mut Option<String>,
+    description: &mut Option<String>,
+    allow: &mut PermissionBlock,
+    saw_allow: &mut bool,
+    params: &mut BTreeMap<String, ParamSpec>,
+    requires: &mut Requirements,
+) -> Result<()> {
+    let tokens = tokenize(line).with_context(|| format!("line {line_no}"))?;
+    match tokens.first().map(String::as_str) {
+        Some("mission") => {
+            if tokens.len() != 2 {
+                bail!("line {line_no}: expected `mission \"Name\"`");
+            }
+            *name = Some(tokens[1].clone());
+        }
+        Some("description") => {
+            if tokens.len() != 2 {
+                bail!("line {line_no}: expected `description \"Text\"`");
+            }
+            *description = Some(tokens[1].clone());
+        }
+        Some("format") => {
+            if tokens.len() != 2 {
+                bail!("line {line_no}: expected `format 1`");
+            }
+            *format = tokens[1]
+                .parse()
+                .with_context(|| format!("line {line_no}: invalid format version"))?;
+        }
+        Some("allow") => {
+            *saw_allow = true;
+            if tokens.len() < 3 {
+                bail!("line {line_no}: expected `allow scopes ...` or `allow actions ...`");
+            }
+            let items = parse_comma_list(&tokens[2..]);
+            match tokens[1].as_str() {
+                "scopes" | "scope" => {
+                    for s in items {
+                        if !allow.scopes.contains(&s) {
+                            allow.scopes.push(s);
+                        }
+                    }
+                }
+                "actions" | "action" => {
+                    for a in items {
+                        if !allow.actions.contains(&a) {
+                            allow.actions.push(a);
+                        }
+                    }
+                }
+                other => bail!("line {line_no}: unknown allow target \"{other}\"; expected scopes or actions"),
+            }
+        }
+        Some("require") => {
+            if tokens.len() < 3 {
+                bail!("line {line_no}: invalid require directive");
+            }
+            match tokens[1].as_str() {
+                "module" => {
+                    if tokens.len() != 3 {
+                        bail!("line {line_no}: expected `require module \"Type Name\"`");
+                    }
+                    requires.modules.push(tokens[2].clone());
+                }
+                "salves" => {
+                    let raw = if tokens[2] == ">=" && tokens.len() == 4 {
+                        &tokens[3]
+                    } else if tokens.len() == 3 {
+                        &tokens[2]
+                    } else {
+                        bail!("line {line_no}: expected `require salves >= N`");
+                    };
+                    requires.min_salves = Some(raw.parse().context("invalid salve count")?);
+                }
+                "fuel" => {
+                    let raw = if tokens[2] == ">=" && tokens.len() == 4 {
+                        &tokens[3]
+                    } else if tokens.len() == 3 {
+                        &tokens[2]
+                    } else {
+                        bail!("line {line_no}: expected `require fuel >= N`");
+                    };
+                    requires.min_fuel = Some(raw.parse().context("invalid fuel amount")?);
+                }
+                other => bail!("line {line_no}: unknown require target \"{other}\"; expected module, salves, or fuel"),
+            }
+        }
+        Some("param") => {
+            parse_param_directive(line, line_no, params)?;
+        }
+        other => bail!("line {line_no}: unknown header directive {other:?}"),
+    }
+    Ok(())
+}
+
+/// Parses `param name: type [= default] [[min..max]]`.
+fn parse_param_directive(
+    line: &str,
+    line_no: usize,
+    params: &mut BTreeMap<String, ParamSpec>,
+) -> Result<()> {
+    let rest = line
+        .strip_prefix("param")
+        .context("missing param keyword")?
+        .trim();
+    let (lhs, rhs) = rest
+        .split_once(':')
+        .with_context(|| format!("line {line_no}: expected `param name: type [= default] [min..max]`"))?;
+    let pname = lhs.trim();
+    if pname.is_empty()
+        || !pname
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        bail!("line {line_no}: invalid parameter name \"{pname}\"");
+    }
+
+    let mut rhs = rhs.trim();
+    let mut min = None;
+    let mut max = None;
+    if let Some(open) = rhs.rfind('[') {
+        let close = rhs
+            .rfind(']')
+            .with_context(|| format!("line {line_no}: unclosed range bracket in param"))?;
+        if close > open {
+            let range_str = &rhs[open + 1..close];
+            let (lo, hi) = range_str
+                .split_once("..")
+                .with_context(|| format!("line {line_no}: expected [min..max] range"))?;
+            if !lo.trim().is_empty() {
+                min = Some(lo.trim().parse().context("invalid param min")?);
+            }
+            if !hi.trim().is_empty() {
+                max = Some(hi.trim().parse().context("invalid param max")?);
+            }
+            rhs = rhs[..open].trim();
+        }
+    }
+
+    let (type_part, default) = match rhs.split_once('=') {
+        Some((t, d)) => {
+            let d = d.trim();
+            let unquoted = d
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(d);
+            (t.trim(), Some(unquoted.to_owned()))
+        }
+        None => (rhs, None),
+    };
+
+    let kind = ParamType::parse_label(type_part)?;
+    let spec = ParamSpec {
+        kind,
+        default,
+        min,
+        max,
+    };
+    if let Some(ref def) = spec.default {
+        spec.validate_value(pname, def)
+            .with_context(|| format!("line {line_no}: invalid default for param `{pname}`"))?;
+    }
+    if params.insert(pname.to_owned(), spec).is_some() {
+        bail!("line {line_no}: duplicate param `{pname}`");
+    }
+    Ok(())
+}
+
+fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step> {
+    let raw_tokens = tokenize(line)?;
+    if raw_tokens.is_empty() {
+        bail!("empty step");
+    }
+    let tokens: Vec<String> = raw_tokens
+        .into_iter()
+        .map(|tok| expand_param_token(&tok, bound))
+        .collect::<Result<Vec<_>>>()?;
+
+    match tokens[0].as_str() {
+        "travel" => {
+            let mut target = None;
+            let mut point = None;
+            let mut gap = None;
+            let mut shade = None;
+            let mut i = 1;
+            while i < tokens.len() {
+                let tok = tokens[i].as_str();
+                if tok == "shade" {
+                    shade = Some(true);
+                    i += 1;
+                } else if let Some(v) = tok.strip_prefix("gap=") {
+                    gap = Some(v.parse().context("invalid gap")?);
+                    i += 1;
+                } else if let Some(cat) = tok.strip_prefix("category:") {
+                    target = Some(Target::ByCategory(CategoryTarget {
+                        category: cat.to_owned(),
+                        max_distance: None,
+                    }));
+                    i += 1;
+                } else if let Some(ty) = tok.strip_prefix("type:") {
+                    target = Some(Target::ByType(TypeTarget {
+                        type_name: ty.to_owned(),
+                        max_distance: None,
+                    }));
+                    i += 1;
+                } else if tok == "point" {
+                    if i + 3 >= tokens.len() {
+                        bail!("travel point requires x y z");
+                    }
+                    point = Some([
+                        tokens[i + 1].parse().context("invalid x")?,
+                        tokens[i + 2].parse().context("invalid y")?,
+                        tokens[i + 3].parse().context("invalid z")?,
+                    ]);
+                    i += 4;
+                } else {
+                    bail!("unknown travel token \"{tok}\"");
+                }
+            }
+            Ok(Step::Travel {
+                target,
+                point,
+                gap,
+                shade,
+                expect: None,
+                fallback: None,
+            })
+        }
+        "route" => {
+            if tokens.len() < 4 {
+                bail!("route requires x y z [gap=N]");
+            }
+            let point = [
+                tokens[1].parse().context("invalid x")?,
+                tokens[2].parse().context("invalid y")?,
+                tokens[3].parse().context("invalid z")?,
+            ];
+            let mut gap = None;
+            for tok in &tokens[4..] {
+                if let Some(v) = tok.strip_prefix("gap=") {
+                    gap = Some(v.parse().context("invalid gap")?);
+                } else {
+                    bail!("unknown route token \"{tok}\"");
+                }
+            }
+            Ok(Step::Route { point, gap })
+        }
+        "shade" => {
+            let mut radius = None;
+            let mut clearance = None;
+            for tok in &tokens[1..] {
+                if let Some(v) = tok.strip_prefix("radius=") {
+                    radius = Some(v.parse().context("invalid radius")?);
+                } else if let Some(v) = tok.strip_prefix("clearance=") {
+                    clearance = Some(v.parse().context("invalid clearance")?);
+                } else {
+                    bail!("unknown shade token \"{tok}\"");
+                }
+            }
+            Ok(Step::Shade { radius, clearance })
+        }
+        "wait" => {
+            if tokens.len() != 2 {
+                bail!("wait requires one duration (for example `wait 30` or `wait 30s`)");
+            }
+            let raw = tokens[1].strip_suffix('s').unwrap_or(&tokens[1]);
+            let seconds: f64 = raw.parse().context("invalid wait duration")?;
+            Ok(Step::Wait { seconds })
+        }
+        "recharge" => {
+            if tokens.len() != 2 {
+                bail!("recharge requires target MJ (for example `recharge 200`)");
+            }
+            let to: f64 = tokens[1].parse().context("invalid recharge target")?;
+            Ok(Step::Recharge { to })
+        }
+        "use" => {
+            if tokens.len() != 2 {
+                bail!("use requires one item type (for example `use \"Thermal Salve\"`)");
+            }
+            Ok(Step::Use {
+                item_type: tokens[1].clone(),
+            })
+        }
+        "refuel" => {
+            let mut amount = None;
+            for tok in &tokens[1..] {
+                if let Some(v) = tok.strip_prefix("amount=") {
+                    amount = Some(v.parse().context("invalid amount")?);
+                } else {
+                    bail!("unknown refuel token \"{tok}\"");
+                }
+            }
+            Ok(Step::Refuel {
+                amount,
+                fuel_type: None,
+                floor_kg: None,
+                to_kg: None,
+            })
+        }
+        "dock" => {
+            if tokens.len() < 2 {
+                bail!("dock requires target (for example `dock type:\"Access Dock\"`)");
+            }
+            let target = if let Some(ty) = tokens[1].strip_prefix("type:") {
+                Target::ByType(TypeTarget {
+                    type_name: ty.to_owned(),
+                    max_distance: None,
+                })
+            } else if let Some(cat) = tokens[1].strip_prefix("category:") {
+                Target::ByCategory(CategoryTarget {
+                    category: cat.to_owned(),
+                    max_distance: None,
+                })
+            } else {
+                bail!("dock target must use type:... or category:...");
+            };
+            let mut take = false;
+            let mut stay = false;
+            for tok in &tokens[2..] {
+                match tok.as_str() {
+                    "take" => take = true,
+                    "stay" => stay = true,
+                    other => bail!("unknown dock token \"{other}\""),
+                }
+            }
+            Ok(Step::Dock { target, take, stay })
+        }
+        "undock" => {
+            if tokens.len() != 1 {
+                bail!("undock takes no arguments");
+            }
+            Ok(Step::Undock {})
+        }
+        "install" => {
+            if tokens.len() != 2 {
+                bail!("install requires one module type");
+            }
+            Ok(Step::Install {
+                module_type: tokens[1].clone(),
+            })
+        }
+        "install_exterior" => {
+            if tokens.len() < 2 || tokens.len() > 3 {
+                bail!("install_exterior requires module type and optional facing=SIDE");
+            }
+            let mut facing = None;
+            if let Some(tok) = tokens.get(2) {
+                if let Some(f) = tok.strip_prefix("facing=") {
+                    facing = Some(f.to_owned());
+                } else {
+                    bail!("unknown install_exterior token \"{tok}\"");
+                }
+            }
+            Ok(Step::InstallExterior {
+                module_type: tokens[1].clone(),
+                facing,
+            })
+        }
+        "uninstall" => {
+            if tokens.len() != 2 {
+                bail!("uninstall requires one module type");
+            }
+            Ok(Step::Uninstall {
+                module_type: tokens[1].clone(),
+            })
+        }
+        "online" | "offline" => {
+            if tokens.len() != 2 {
+                bail!("{} requires one module type", tokens[0]);
+            }
+            Ok(Step::SetModuleOnline {
+                module: ModuleTarget::ByName(tokens[1].clone()),
+                online: tokens[0] == "online",
+            })
+        }
+        "take_nearby" => {
+            if tokens.len() < 2 {
+                bail!("take_nearby requires an object type");
+            }
+            let mut count = None;
+            let mut radius = None;
+            for tok in &tokens[2..] {
+                if let Some(v) = tok.strip_prefix("count=") {
+                    count = Some(v.parse().context("invalid count")?);
+                } else if let Some(v) = tok.strip_prefix("radius=") {
+                    radius = Some(v.parse().context("invalid radius")?);
+                } else {
+                    bail!("unknown take_nearby token \"{tok}\"");
+                }
+            }
+            Ok(Step::TakeNearby {
+                object_type: tokens[1].clone(),
+                count,
+                radius,
+            })
+        }
+        "loot_nearby" => {
+            let mut object_type = None;
+            let mut radius = None;
+            let mut room = None;
+            for tok in &tokens[1..] {
+                if let Some(v) = tok.strip_prefix("type=") {
+                    object_type = Some(v.to_owned());
+                } else if let Some(v) = tok.strip_prefix("radius=") {
+                    radius = Some(v.parse().context("invalid radius")?);
+                } else if let Some(v) = tok.strip_prefix("room=") {
+                    room = Some(v.parse().context("invalid room")?);
+                } else {
+                    bail!("unknown loot_nearby token \"{tok}\"");
+                }
+            }
+            Ok(Step::LootNearby {
+                object_type,
+                radius,
+                room,
+            })
+        }
+        "call" => bail!("plain-text shared missions forbid raw `call`"),
+        other => bail!("unknown plain-text step verb \"{other}\""),
+    }
+}
+
+fn expand_param_token(tok: &str, bound: &BTreeMap<String, String>) -> Result<String> {
+    if let Some(name) = tok.strip_prefix('$') {
+        return bound
+            .get(name)
+            .cloned()
+            .with_context(|| format!("undeclared parameter `${name}`"));
+    }
+    if let Some((prefix, rest)) = tok.split_once(":$") {
+        let val = bound
+            .get(rest)
+            .with_context(|| format!("undeclared parameter `${rest}`"))?;
+        return Ok(format!("{prefix}:{val}"));
+    }
+    if let Some((prefix, rest)) = tok.split_once("=$") {
+        let val = bound
+            .get(rest)
+            .with_context(|| format!("undeclared parameter `${rest}`"))?;
+        return Ok(format!("{prefix}={val}"));
+    }
+    Ok(tok.to_owned())
+}
+
+fn strip_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    for (i, ch) in line.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn tokenize(line: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in line.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ' ' | '\t' if !in_quotes => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if in_quotes {
+        bail!("unterminated quoted string");
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+fn parse_comma_list(tokens: &[String]) -> Vec<String> {
+    tokens
+        .iter()
+        .flat_map(|t| t.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Returns the Ghost Protocol scopes required to execute `step`.
+pub fn step_required_scopes(step: &Step) -> &'static [&'static str] {
+    match step {
+        Step::Wait { .. } | Step::Recharge { .. } | Step::ScoutSystem { .. } => &["observe"],
+        Step::Travel { .. }
+        | Step::Route { .. }
+        | Step::Shade { .. }
+        | Step::Dock { .. }
+        | Step::Undock {}
+        | Step::Cast { .. }
+        | Step::StaticCast { .. }
+        | Step::Jump { .. }
+        | Step::Backtrack { .. }
+        | Step::CrecheExit {} => &["observe", "nav"],
+        Step::Use { .. }
+        | Step::Refuel { .. }
+        | Step::Install { .. }
+        | Step::InstallExterior { .. }
+        | Step::Uninstall { .. }
+        | Step::SetModuleOnline { .. } => &["observe", "ship"],
+        Step::TakeNearby { .. } | Step::LootNearby { .. } | Step::WreckRound { .. } => {
+            &["observe", "nav", "cargo"]
+        }
+        Step::Harvest { .. } | Step::Extract { .. } | Step::Craft { .. } | Step::FinishOrders { .. } => {
+            &["observe", "nav", "cargo", "industry"]
+        }
+        Step::KiteDrill { .. } => &["observe", "nav", "ship", "combat"],
+        Step::Call { .. } => &["observe"],
+    }
+}
+
+/// Computes the exact sorted set of scopes and action verbs used by a mission's steps.
+pub fn derive_mission_permissions(steps: &[MissionStep]) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut scopes = BTreeSet::new();
+    let mut actions = BTreeSet::new();
+    for ms in steps {
+        actions.insert(ms.step.kind().to_owned());
+        for s in step_required_scopes(&ms.step) {
+            scopes.insert((*s).to_owned());
+        }
+    }
+    (scopes, actions)
+}
+
+/// Validates a mission's top-of-file `allow` permission/scope block against its body steps.
+///
+/// Rejects any step whose required scopes or action kind exceed what the `allow` block declares,
+/// and warns on unused permissions so headers remain tight.
+pub fn check_mission_permissions(mission: &Mission) -> Vec<Diagnostic> {
+    let Some(ref allow) = mission.allow else {
+        return Vec::new();
+    };
+    let mut diags = Vec::new();
+    let declared_scopes: BTreeSet<&str> = allow.scopes.iter().map(String::as_str).collect();
+    let declared_actions: BTreeSet<&str> = allow.actions.iter().map(String::as_str).collect();
+    let (used_scopes, used_actions) = derive_mission_permissions(&mission.steps);
+
+    for (idx, ms) in mission.steps.iter().enumerate() {
+        for req_scope in step_required_scopes(&ms.step) {
+            if !declared_scopes.contains(req_scope) {
+                diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    step: Some(idx),
+                    code: "permission_exceeded".into(),
+                    message: format!(
+                        "step {} requires scope \"{req_scope}\", which is not granted by the top allow scopes block",
+                        ms.step.kind()
+                    ),
+                });
+            }
+        }
+        if !declared_actions.is_empty() && !declared_actions.contains(ms.step.kind()) {
+            diags.push(Diagnostic {
+                severity: Severity::Error,
+                step: Some(idx),
+                code: "action_not_allowed".into(),
+                message: format!(
+                    "step action \"{}\" is not listed in the top allow actions block",
+                    ms.step.kind()
+                ),
+            });
+        }
+    }
+
+    for s in &allow.scopes {
+        if !used_scopes.contains(s) {
+            diags.push(Diagnostic {
+                severity: Severity::Warning,
+                step: None,
+                code: "unused_permission".into(),
+                message: format!("allow scopes declares \"{s}\" but no step requires it"),
+            });
+        }
+    }
+    for a in &allow.actions {
+        if !used_actions.contains(a) {
+            diags.push(Diagnostic {
+                severity: Severity::Warning,
+                step: None,
+                code: "unused_permission".into(),
+                message: format!("allow actions declares \"{a}\" but no step uses it"),
+            });
+        }
+    }
+
+    diags
+}
+
+/// Computes the deterministic SHA-256 hex digest of a normalized `Mission`.
+pub fn mission_sha256(mission: &Mission) -> Result<String> {
+    let bytes = serde_json::to_vec(mission)?;
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Renders a `Mission` into canonical, chat-pasteable plain-text `.gmind` format.
+pub fn format_mission_text(mission: &Mission) -> Result<String> {
+    let mut lines = Vec::new();
+    if let Some(ref name) = mission.name {
+        lines.push(format!("mission \"{}\"", name.replace('"', "")));
+    }
+    if let Some(ref desc) = mission.description {
+        lines.push(format!("description \"{}\"", desc.replace('"', "")));
+    }
+    lines.push(format!("format {}", mission.format));
+
+    let (derived_scopes, derived_actions) = derive_mission_permissions(&mission.steps);
+    let scopes: Vec<String> = match &mission.allow {
+        Some(a) if !a.scopes.is_empty() => a.scopes.clone(),
+        _ => derived_scopes.into_iter().collect(),
+    };
+    if !scopes.is_empty() {
+        lines.push(format!("allow scopes {}", scopes.join(", ")));
+    }
+    let actions: Vec<String> = match &mission.allow {
+        Some(a) if !a.actions.is_empty() => a.actions.clone(),
+        _ => derived_actions.into_iter().collect(),
+    };
+    if !actions.is_empty() {
+        lines.push(format!("allow actions {}", actions.join(", ")));
+    }
+
+    for m in &mission.requires.modules {
+        lines.push(format!("require module \"{m}\""));
+    }
+    if let Some(s) = mission.requires.min_salves {
+        lines.push(format!("require salves >= {s}"));
+    }
+    if let Some(f) = mission.requires.min_fuel {
+        lines.push(format!("require fuel >= {f}"));
+    }
+    for (pname, spec) in &mission.params {
+        let mut p = format!("param {pname}: {}", spec.kind.as_str());
+        if let Some(ref def) = spec.default {
+            if spec.kind == ParamType::String {
+                p.push_str(&format!(" = \"{def}\""));
+            } else {
+                p.push_str(&format!(" = {def}"));
+            }
+        }
+        if spec.min.is_some() || spec.max.is_some() {
+            let lo = spec.min.map(|v| v.to_string()).unwrap_or_default();
+            let hi = spec.max.map(|v| v.to_string()).unwrap_or_default();
+            p.push_str(&format!(" [{lo}..{hi}]"));
+        }
+        lines.push(p);
+    }
+    lines.push("---".into());
+
+    for ms in &mission.steps {
+        lines.push(format_plain_step(&ms.step)?);
+    }
+    Ok(format!("{}\n", lines.join("\n")))
+}
+
+fn format_plain_step(step: &Step) -> Result<String> {
+    match step {
+        Step::Travel {
+            target: Some(t),
+            gap,
+            shade,
+            ..
+        } => {
+            let mut s = format!("travel {}", format_plain_target(t)?);
+            if *shade == Some(true) {
+                s.push_str(" shade");
+            }
+            if let Some(g) = gap {
+                s.push_str(&format!(" gap={g}"));
+            }
+            Ok(s)
+        }
+        Step::Travel {
+            point: Some(p),
+            gap,
+            ..
+        } => {
+            let mut s = format!("travel point {} {} {}", p[0], p[1], p[2]);
+            if let Some(g) = gap {
+                s.push_str(&format!(" gap={g}"));
+            }
+            Ok(s)
+        }
+        Step::Route { point, gap } => {
+            let mut s = format!("route {} {} {}", point[0], point[1], point[2]);
+            if let Some(g) = gap {
+                s.push_str(&format!(" gap={g}"));
+            }
+            Ok(s)
+        }
+        Step::Shade { radius, clearance } => {
+            let mut s = "shade".to_owned();
+            if let Some(r) = radius {
+                s.push_str(&format!(" radius={r}"));
+            }
+            if let Some(c) = clearance {
+                s.push_str(&format!(" clearance={c}"));
+            }
+            Ok(s)
+        }
+        Step::Wait { seconds } => Ok(format!("wait {seconds}s")),
+        Step::Recharge { to } => Ok(format!("recharge {to}")),
+        Step::Use { item_type } => Ok(format!("use \"{item_type}\"")),
+        Step::Refuel { amount, .. } => match amount {
+            Some(a) => Ok(format!("refuel amount={a}")),
+            None => Ok("refuel".into()),
+        },
+        Step::Dock { target, take, stay } => {
+            let mut s = format!("dock {}", format_plain_target(target)?);
+            if *take {
+                s.push_str(" take");
+            }
+            if *stay {
+                s.push_str(" stay");
+            }
+            Ok(s)
+        }
+        Step::Undock {} => Ok("undock".into()),
+        Step::Install { module_type } => Ok(format!("install \"{module_type}\"")),
+        Step::InstallExterior {
+            module_type,
+            facing,
+        } => match facing {
+            Some(f) => Ok(format!("install_exterior \"{module_type}\" facing={f}")),
+            None => Ok(format!("install_exterior \"{module_type}\"")),
+        },
+        Step::Uninstall { module_type } => Ok(format!("uninstall \"{module_type}\"")),
+        Step::SetModuleOnline { module, online } => {
+            let verb = if *online { "online" } else { "offline" };
+            let name = match module {
+                ModuleTarget::ByName(n) => n.as_str(),
+                ModuleTarget::ByType(t) => t.type_name.as_str(),
+                ModuleTarget::ById(id) => {
+                    bail!("cannot format numeric module_id {id} into portable plain text")
+                }
+            };
+            Ok(format!("{verb} \"{name}\""))
+        }
+        Step::TakeNearby {
+            object_type,
+            count,
+            radius,
+        } => {
+            let mut s = format!("take_nearby \"{object_type}\"");
+            if let Some(c) = count {
+                s.push_str(&format!(" count={c}"));
+            }
+            if let Some(r) = radius {
+                s.push_str(&format!(" radius={r}"));
+            }
+            Ok(s)
+        }
+        Step::LootNearby {
+            object_type,
+            radius,
+            room,
+        } => {
+            let mut s = "loot_nearby".to_owned();
+            if let Some(ty) = object_type {
+                s.push_str(&format!(" type=\"{ty}\""));
+            }
+            if let Some(r) = radius {
+                s.push_str(&format!(" radius={r}"));
+            }
+            if let Some(rm) = room {
+                s.push_str(&format!(" room={rm}"));
+            }
+            Ok(s)
+        }
+        other => bail!(
+            "step kind \"{}\" is not supported in portable plain-text format yet",
+            other.kind()
+        ),
+    }
+}
+
+fn format_plain_target(t: &Target) -> Result<String> {
+    match t {
+        Target::ByCategory(c) => {
+            if c.category.contains(' ') {
+                Ok(format!("category:\"{}\"", c.category))
+            } else {
+                Ok(format!("category:{}", c.category))
+            }
+        }
+        Target::ByType(ty) => {
+            if ty.type_name.contains(' ') {
+                Ok(format!("type:\"{}\"", ty.type_name))
+            } else {
+                Ok(format!("type:{}", ty.type_name))
+            }
+        }
+        Target::ByBallId(id) => bail!("cannot format hardcoded ball_id \"{id}\" into portable plain text"),
+    }
+}
+
+/// Produces a concise plain-English explanation of a mission, highlighting non-routine scopes
+/// and actions above `routine_scopes`.
+pub fn explain_mission(mission: &Mission, routine_scopes: &[String]) -> Result<String> {
+    let hash = mission_sha256(mission)?;
+    let (used_scopes, used_actions) = derive_mission_permissions(&mission.steps);
+    let baseline: BTreeSet<&str> = if routine_scopes.is_empty() {
+        ["observe", "nav"].into_iter().collect()
+    } else {
+        routine_scopes.iter().map(String::as_str).collect()
+    };
+
+    let elevated: Vec<&String> = used_scopes
+        .iter()
+        .filter(|s| !baseline.contains(s.as_str()))
+        .collect();
+
+    let mut out = Vec::new();
+    out.push(format!(
+        "Mission: {}",
+        mission.name.as_deref().unwrap_or("<unnamed>")
+    ));
+    if let Some(ref desc) = mission.description {
+        out.push(format!("Description: {desc}"));
+    }
+    out.push(format!("SHA-256: {hash}"));
+    out.push(format!(
+        "Scopes used: {}",
+        used_scopes.iter().cloned().collect::<Vec<_>>().join(", ")
+    ));
+    out.push(format!(
+        "Actions used: {}",
+        used_actions.iter().cloned().collect::<Vec<_>>().join(", ")
+    ));
+    if !elevated.is_empty() {
+        out.push(format!(
+            "ATTENTION - elevated scopes above routine baseline: {}",
+            elevated
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if let Some(ref allow) = mission.allow {
+        out.push(format!(
+            "Declared allow scopes: {}",
+            allow.scopes.join(", ")
+        ));
+    } else {
+        out.push("Declared allow block: none (bare mission)".into());
+    }
+    if !mission.requires.is_empty() {
+        let mut reqs = Vec::new();
+        for m in &mission.requires.modules {
+            reqs.push(format!("module \"{m}\""));
+        }
+        if let Some(s) = mission.requires.min_salves {
+            reqs.push(format!("salves >= {s}"));
+        }
+        if let Some(f) = mission.requires.min_fuel {
+            reqs.push(format!("fuel >= {f:.0}"));
+        }
+        out.push(format!("Requires: {}", reqs.join(", ")));
+    }
+    out.push("Steps:".into());
+    for (idx, ms) in mission.steps.iter().enumerate() {
+        out.push(format!("  {}. {}", idx + 1, describe_step(&ms.step)));
+    }
+    Ok(out.join("\n"))
+}
+
+fn describe_step(step: &Step) -> String {
+    match step {
+        Step::Travel {
+            target: Some(t),
+            shade: Some(true),
+            ..
+        } => format!("Fly into anti-sun shade behind nearest {}", t.describe()),
+        Step::Travel {
+            target: Some(t),
+            gap,
+            ..
+        } => format!(
+            "Fly to nearest {} (gap {:.0} m)",
+            t.describe(),
+            gap.unwrap_or(200.0)
+        ),
+        Step::Travel {
+            point: Some(p),
+            gap,
+            ..
+        } => format!(
+            "Fly to coordinates [{:.0}, {:.0}, {:.0}] (gap {:.0} m)",
+            p[0],
+            p[1],
+            p[2],
+            gap.unwrap_or(50.0)
+        ),
+        Step::Route { point, gap } => format!(
+            "Route to coordinates [{:.0}, {:.0}, {:.0}] (gap {:.0} m)",
+            point[0],
+            point[1],
+            point[2],
+            gap.unwrap_or(50.0)
+        ),
+        Step::Shade { .. } => "If sunlit, fly to anti-sun shade behind nearest occluder".into(),
+        Step::Wait { seconds } => format!("Hold position for {seconds:.0} seconds while monitoring threats"),
+        Step::Recharge { to } => format!("Hold until capacitor reaches {to:.0} MJ"),
+        Step::Use { item_type } => format!("Use consumable \"{item_type}\" from cargo"),
+        Step::Refuel { amount, .. } => match amount {
+            Some(a) => format!("Refuel {a} units from cargo"),
+            None => "Refuel to full from cargo".into(),
+        },
+        Step::Dock { target, take, stay } => format!(
+            "Dock at {} (take={}, stay={})",
+            target.describe(),
+            take,
+            stay
+        ),
+        Step::Undock {} => "Undock from current structure".into(),
+        Step::Install { module_type } => format!("Install interior module \"{module_type}\""),
+        Step::InstallExterior {
+            module_type,
+            facing,
+        } => format!(
+            "Install exterior module \"{module_type}\" (facing {:?})",
+            facing
+        ),
+        Step::Uninstall { module_type } => format!("Uninstall fitted module \"{module_type}\""),
+        Step::SetModuleOnline { module, online } => format!(
+            "Set {} {}",
+            module.describe(),
+            if *online { "online" } else { "offline" }
+        ),
+        Step::TakeNearby {
+            object_type, count, ..
+        } => format!(
+            "Pick up up to {} nearby \"{object_type}\"",
+            count.unwrap_or(1)
+        ),
+        Step::LootNearby { object_type, .. } => match object_type {
+            Some(ty) => format!("Loot nearby \"{ty}\" containers"),
+            None => "Loot nearby containers".into(),
+        },
+        Step::Call { command, .. } => format!("RAW CALL \"{command}\" (untyped)"),
+        other => format!("Step `{}` (downstream executor)", other.kind()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_formats_and_hashes_plain_text_mission_with_params() {
+        let src = r#"
+# Shared tribe starter
+mission "Asteroid Shade Refuel"
+format 1
+allow scopes observe, nav, ship
+allow actions travel, refuel, wait
+param wait_s: seconds = 30 [5..120]
+---
+travel category:Asteroid shade
+refuel
+wait $wait_s
+"#;
+        let m = parse_mission_doc_str(src).unwrap();
+        assert_eq!(m.name.as_deref(), Some("Asteroid Shade Refuel"));
+        assert_eq!(m.steps.len(), 3);
+        assert!(check_mission_permissions(&m).is_empty());
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert("wait_s".into(), "45".into());
+        let bound = parse_mission_with_params(src, &overrides).unwrap();
+        assert_eq!(bound.steps[2].step, Step::Wait { seconds: 45.0 });
+
+        // Out-of-bounds parameter is rejected.
+        overrides.insert("wait_s".into(), "999".into());
+        assert!(parse_mission_with_params(src, &overrides).is_err());
+
+        // Formatting round-trips with identical SHA-256.
+        let formatted = format_mission_text(&m).unwrap();
+        let reparsed = parse_mission_doc_str(&formatted).unwrap();
+        assert_eq!(mission_sha256(&m).unwrap(), mission_sha256(&reparsed).unwrap());
+    }
+
+    #[test]
+    fn rejects_trojan_source_bidi_and_non_ascii_chars() {
+        let bidi = "mission \"Safe\"\n---\nwait 10\u{202E}\n";
+        let err = parse_mission_doc_str(bidi).unwrap_err();
+        assert!(format!("{err:#}").contains("bidirectional"));
+
+        let non_ascii = "mission \"Café\"\n---\nwait 10\n";
+        assert!(parse_mission_doc_str(non_ascii).is_err());
+    }
+
+    #[test]
+    fn rejects_step_exceeding_top_allow_block() {
+        let sneaky = r#"
+mission "Read Only"
+format 1
+allow scopes observe
+allow actions wait
+---
+wait 10
+uninstall "Leap Booster"
+"#;
+        let m = parse_mission_doc_str(sneaky).unwrap();
+        let diags = check_mission_permissions(&m);
+        assert!(diags.iter().any(|d| d.code == "permission_exceeded"));
+        assert!(diags.iter().any(|d| d.code == "action_not_allowed"));
+    }
+
+    #[test]
+    fn rejects_raw_call_in_plain_text_missions() {
+        let raw = "mission \"Bad\"\n---\ncall jettison\n";
+        assert!(parse_mission_doc_str(raw).is_err());
+    }
+}

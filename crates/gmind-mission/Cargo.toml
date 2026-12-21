@@ -8,7 +8,10 @@ description = "Typed Ghost Protocol mission parser, linter, target resolver, saf
 
 [dependencies]
 anyhow.workspace = true
+ghost-world = { path = "../ghost-world" }
 gmind-client = { path = "../gmind-client" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
+toml.workspace = true

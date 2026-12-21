@@ -29,10 +29,52 @@ fn help_prints_subcommands() {
         "catalog",
         "call",
         "lint",
+        "fmt",
+        "hash",
+        "explain",
+        "plan",
+        "apply",
         "run",
     ] {
         assert!(stdout.contains(cmd), "missing subcommand {cmd} in --help");
     }
+}
+
+#[test]
+fn plain_text_mission_fmt_hash_explain_and_lint() {
+    let path = workspace_root().join("missions/nearest-asteroid-shade.gmind");
+    let lint = Command::new(gmind_bin())
+        .args(["lint", "--strict"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(lint.status.success(), "{}", String::from_utf8_lossy(&lint.stderr));
+
+    let hash = Command::new(gmind_bin())
+        .args(["hash"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(hash.status.success());
+    assert!(String::from_utf8_lossy(&hash.stdout).len() >= 64);
+
+    let explain = Command::new(gmind_bin())
+        .args(["explain"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(explain.status.success());
+    let text = String::from_utf8_lossy(&explain.stdout);
+    assert!(text.contains("Nearest Asteroid Shade"));
+    assert!(text.contains("Scopes used: nav, observe"));
+
+    let fmt = Command::new(gmind_bin())
+        .args(["fmt"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(fmt.status.success());
+    assert!(String::from_utf8_lossy(&fmt.stdout).contains("allow scopes"));
 }
 
 #[test]

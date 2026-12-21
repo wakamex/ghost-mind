@@ -1,12 +1,28 @@
 //! Typed Ghost Protocol mission parser, linter, target resolver, safety check, and runner.
 
 pub mod lint;
+pub mod mission;
+pub mod overlay;
+pub mod plan;
 pub mod resolve;
 pub mod runner;
 pub mod safety;
 pub mod step;
 
-pub use lint::{Diagnostic, LintOptions, LintReport, Severity, lint_steps, lint_str};
+pub use ghost_world;
+pub use lint::{
+    Diagnostic, LintOptions, LintReport, Severity, lint_mission, lint_steps, lint_str,
+};
+pub use mission::{
+    Mission, ParamSpec, ParamType, PermissionBlock, Requirements, check_mission_permissions,
+    derive_mission_permissions, explain_mission, format_mission_text, mission_sha256,
+    parse_mission_doc_file, parse_mission_doc_str, parse_mission_with_params, step_required_scopes,
+    verify_safe_ascii,
+};
+pub use overlay::{
+    AvoidZone, LocalOverlay, default_overlay_path, load_default_overlay, load_overlay_from,
+};
+pub use plan::{ExecutionPlan, MAX_APPLY_DRIFT_M, PlannedStep, apply_plan, build_plan};
 pub use resolve::{
     ResolvedAbility, ResolvedModule, ResolvedTarget, ShadeGeometry, anti_sun_point,
     compute_anti_sun_shade_point, resolve_ability, resolve_module, resolve_target,

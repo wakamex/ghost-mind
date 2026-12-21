@@ -4,10 +4,12 @@ gmind is a cross-platform [Rust](https://www.rust-lang.org/) toolkit for playing
 
 ## Workspace layout
 
+- `crates/ghost-world`: shared world geometry, shadow solver, thermal model, Leap kinematics, safety certifier (`safety_filter`), and decision-snapshot replay (`decision_replay`).
 - `crates/gmind-client`: registry discovery, Unix domain socket transport (4-byte big-endian length-prefixed JSON frames) and Windows message-mode named pipe transport, pairing, private token storage, `Client`, the `GhostClient` async trait, and an offline `MockClient` for tests.
-- `crates/gmind-mission`: typed `Step` parser that refuses unknown step kinds and unknown fields, target and module resolution by type or category (such as `{"category": "Asteroid"}` or `"Emergency Printer"`), static mission linter, preflight and in-flight safety checks, and mission runner with `--dry-run`.
+- `crates/gmind-mission`: typed `Mission` and `Step` parser (bare JSON arrays, `format: 1` JSON envelopes, and strict ASCII plain-text `.gmind` files with enforced top-of-file permission blocks), target and module resolution by type or category, static linter, local private overlay (`overlay.toml`), two-phase `plan` / `apply`, and safety-monitored runner.
 - `crates/gmind`: the `gmind` command-line interface (CLI) binary.
 - `missions/`: portable starter missions written without hardcoded object or module identifiers.
+- `docs/tribe-mission-plan.md`: architecture plan for tribe-scale plain-text mission sharing.
 
 ## Prerequisites
 
@@ -81,53 +83,56 @@ gmind call get_temperature
 gmind events --limit 10
 ```
 
-## 6. Lint and dry-run a safe mission
+## 6. Lint, explain, and plan a safe mission
 
-Missions are bare JSON arrays of `{"do": ...}` step objects. The starter mission `missions/nearest-asteroid-shade.json` locates the nearest asteroid by category, computes the anti-sun shadow point behind it, flies there, and waits 30 seconds:
+Missions can be written as bare JSON arrays of `{"do": ...}` steps, `format: 1` JSON envelopes, or strict ASCII plain-text `.gmind` files with a top-of-file `allow` permission/scope block and bounded parameters (`missions/nearest-asteroid-shade.gmind`):
 
-```json
-[
-  {
-    "do": "travel",
-    "target": { "category": "Asteroid" },
-    "shade": true
-  },
-  {
-    "do": "wait",
-    "seconds": 30
-  }
-]
+```text
+mission "Nearest Asteroid Shade"
+description "Fly into the anti-sun shadow behind the nearest asteroid and hold"
+format 1
+allow scopes observe, nav
+allow actions travel, wait
+param wait_s: seconds = 30 [5..180]
+---
+travel category:Asteroid shade
+wait $wait_s
 ```
 
-Check a mission offline before connecting to the game, list every supported step kind, or export a JSON Schema for editor validation:
+Check, explain, hash, or format a mission offline before connecting to the game, list every supported step kind, or export a JSON Schema for editor validation:
 
 ```bash
-gmind lint --strict missions/nearest-asteroid-shade.json
+gmind lint --strict missions/nearest-asteroid-shade.gmind
+gmind explain missions/nearest-asteroid-shade.gmind
+gmind hash missions/nearest-asteroid-shade.gmind
+gmind fmt missions/nearest-asteroid-shade.gmind
 gmind steps
 gmind steps --schema > gmind-mission.schema.json
 ```
 
-`lint` refuses unknown step kinds and unknown fields (catching typos immediately). With `--strict`, it also rejects hardcoded ball or module IDs, raw `call` steps, and risk-override fields.
+`lint` refuses unknown step kinds, unknown fields, non-ASCII or Unicode bidirectional override characters, and any step whose required scopes or action exceed the top `allow` block. With `--strict`, it also rejects hardcoded ball or module IDs, raw `call` steps, and risk-override fields.
 
-Preview what the mission will do against live space telemetry without claiming a writer lease or moving the ship:
+Preview what a mission will do against live space telemetry and your private local overlay (`~/.config/gmind/overlay.toml` on Linux, `~/Library/Application Support/gmind/overlay.toml` on macOS, `%LOCALAPPDATA%\gmind\overlay.toml` on Windows) without claiming a writer lease or moving the ship:
 
 ```bash
-gmind run --dry-run missions/nearest-asteroid-shade.json
+gmind plan missions/nearest-asteroid-shade.gmind --param wait_s=20 --out run.plan.json
 ```
+
+You can also run a quick one-step preview with `gmind run --dry-run missions/nearest-asteroid-shade.json`.
 
 ## 7. Fly the starter mission
 
-When `gmind status` reports `Preflight: SAFE` and `--dry-run` shows the expected target asteroid and shade point, fly the mission:
+When `gmind status` reports `Preflight: SAFE` and `gmind plan` shows the expected target asteroid and shade point, apply the exact saved plan (or run directly):
 
 ```bash
-gmind run missions/nearest-asteroid-shade.json
+gmind apply run.plan.json
 ```
 
-`gmind` claims the character's writer lease before moving, monitors threats and heat continuously during guided flight and waits, stops the ship on any safety refusal, and releases the writer lease on exit.
+`gmind apply` verifies the plan's SHA-256 hash, checks that your ship state and local overlay have not drifted since planning, claims the character's writer lease, executes the previewed steps under continuous threat and heat monitoring, and releases the writer lease on exit.
 
 ## Safety checks and current limits
 
-gmind currently ships a minimal safety gate built for safe first flights. It checks basic preflight conditions and calls `stop` when danger appears rather than running a full thermal simulator or evasive flight controller. A full shared safety certifier is planned to replace this minimal gate once its calibration and replay work stabilizes, so downstream pilots share one certifier instead of maintaining separate safety implementations.
+gmind includes the shared `ghost-world` safety certifier, thermal model, shadow solver, and decision replay crate alongside a stop-on-threat runner for first flights. Your optional local overlay (`overlay.toml`, never touched by mission import) can add tighter clearance/shell limits, forbidden solar systems, hostile pilot names, and avoid zones; it can only tighten safety, never loosen it.
 
 - Preflight refuses to start if the ship is not in space, another player ship is within 25 km, any ship is targeting or attacking you, or shell injuries exceed 30.
 - In-flight monitoring aborts and calls `stop` if a player enters 25 km, anything targets or attacks you, hull damage increases, or internal temperature comes within 50 K of overheat while sunlit.

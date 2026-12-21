@@ -402,7 +402,59 @@ async fn end_to_end_cli_over_framed_unix_socket() {
     assert_eq!(dry_json["steps"][0]["detail"]["target_ball_id"], "ast-e2e");
     assert!(!fly_seen.load(Ordering::SeqCst));
 
-    // 7. live run claims lease, flies into shade, and releases lease.
+    // 7. Two-phase plan -> apply using a plain-text .gmind mission with --param.
+    let gmind_mission_path = home.join("shade.gmind");
+    std::fs::write(
+        &gmind_mission_path,
+        "mission \"E2E Shade\"\nformat 1\nallow scopes observe, nav\nallow actions travel\n---\ntravel category:Asteroid shade\n",
+    )
+    .unwrap();
+    let plan_path = home.join("e2e.plan.json");
+    let out = tokio::task::spawn_blocking({
+        let home = home.clone();
+        let token_dir = token_dir.clone();
+        let m = gmind_mission_path.clone();
+        let p = plan_path.clone();
+        move || {
+            Command::new(gmind_bin())
+                .args(["plan", "--out"])
+                .arg(&p)
+                .arg(&m)
+                .env("HOME", &home)
+                .env("GMIND_TOKEN_DIR", &token_dir)
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "plan failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(plan_path.exists());
+    assert!(!fly_seen.load(Ordering::SeqCst));
+
+    let out = tokio::task::spawn_blocking({
+        let home = home.clone();
+        let token_dir = token_dir.clone();
+        let p = plan_path.clone();
+        move || {
+            Command::new(gmind_bin())
+                .args(["apply", "--json"])
+                .arg(&p)
+                .env("HOME", &home)
+                .env("GMIND_TOKEN_DIR", &token_dir)
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "apply failed: {}", String::from_utf8_lossy(&out.stderr));
+    let apply_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(apply_json["dry_run"], false);
+    assert!(fly_seen.load(Ordering::SeqCst));
+    assert!(lease_released.load(Ordering::SeqCst));
+
+    // 8. live run claims lease, flies into shade, and releases lease.
     let out = tokio::task::spawn_blocking({
         let home = home.clone();
         let token_dir = token_dir.clone();

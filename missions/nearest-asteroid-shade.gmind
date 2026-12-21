@@ -1,0 +1,10 @@
+# Portable starter mission in strict ASCII plain-text format
+mission "Nearest Asteroid Shade"
+description "Fly into the anti-sun shadow behind the nearest asteroid and hold"
+format 1
+allow scopes observe, nav
+allow actions travel, wait
+param wait_s: seconds = 30 [5..180]
+---
+travel category:Asteroid shade
+wait $wait_s

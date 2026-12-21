@@ -4,6 +4,7 @@
 //! invariants, portability (warning or failing on hardcoded IDs and raw `call` steps), and safe
 //! shaded endings.
 
+use crate::mission::{Mission, check_mission_permissions};
 use crate::step::{MissionStep, Step, parse_mission_str};
 use serde::Serialize;
 
@@ -76,6 +77,13 @@ pub fn lint_str(input: &str, options: LintOptions) -> LintReport {
             }],
         },
     }
+}
+
+/// Lints a full `Mission` (steps plus top-of-file `allow` permission/scope block).
+pub fn lint_mission(mission: &Mission, options: LintOptions) -> LintReport {
+    let mut report = lint_steps(mission.steps.clone(), options);
+    report.diagnostics.extend(check_mission_permissions(mission));
+    report
 }
 
 /// Lints an already-parsed sequence of mission steps.
