@@ -621,6 +621,13 @@ pub async fn execute_harvest(
             params.kind
         );
     }
+    if params.stock > 0.0 && !params.yields.is_empty() && gained <= 0.0 {
+        bail!(
+            "harvest of \"{}\" yielded 0 wanted stock after {cuts} cut(s) (target {:.1})",
+            params.kind,
+            params.stock
+        );
+    }
 
     Ok(json!({
         "kind": params.kind,
@@ -1245,5 +1252,51 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn harvest_bails_when_cuts_yield_zero_wanted_stock() {
+        let mut client = MockClient::new();
+        seed_clean(&mut client);
+        client.set_default(
+            "list_modules",
+            json!({"modules": [{"module_id": "laser-1", "type_name": "Cutting Laser", "online": true}]}),
+        );
+        client.set_default("list_charges", json!({"loaded": {"type_name": "Lens"}, "available": []}));
+        client.push_reply(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "spar-1", "type_name": "Spar", "group_name": "Asteroid", "distance": 1_200.0}]}),
+        );
+        client.set_default(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "piece-junk", "type_name": "Silicate Dust", "group_name": "Ore", "distance": 900.0}]}),
+        );
+        client.set_default("list_overview", json!({"objects": []}));
+        client.set_default("start_mining", json!({"ok": true}));
+        client.set_default("stop_mining", json!({"ok": true}));
+        client.set_default("list_cargo", json!({"items": []}));
+
+        let mut yields = BTreeMap::new();
+        yields.insert("Clinker".into(), 1.0);
+        let opts = fast_opts();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = execute_harvest(
+            &mut client,
+            &HarvestParams {
+                target: None,
+                kind: "Spar",
+                stock: 2.0,
+                yields: &yields,
+                max_cuts: Some(1),
+                cut_s: Some(2),
+                max_rock_s: Some(20),
+                only_wanted: true,
+                require_clear_exit: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .expect_err("harvest with stock > 0 and 0 wanted stock gained must fail");
+        assert!(err.to_string().contains("yielded 0 wanted stock"), "{err:#}");
     }
 }
