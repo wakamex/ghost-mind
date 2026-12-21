@@ -16,8 +16,8 @@ use crate::safety::{
 };
 use anyhow::{Result, bail};
 pub use ghost_world::cast::{
-    MAX_UNPROVEN_HEAT_SHADE_M, point_within_a_leap, shade_within_a_leap, should_cast_for_escape,
-    should_cast_out_of_heat,
+    LASER_KILL_RANGE_M, MAX_UNPROVEN_HEAT_SHADE_M, close_armed_attacker_needs_leap_first,
+    point_within_a_leap, shade_within_a_leap, should_cast_for_escape, should_cast_out_of_heat,
 };
 use ghost_world::leap::simulate_leap_leg;
 use ghost_world::safety_filter::{
@@ -199,6 +199,17 @@ fn threat_origin(state: &WorldState) -> Option<Vec3> {
                 .map(|p| p.pos)
         })
         .or(state.threats.hazard_source_pos)
+}
+
+/// Computes an open-range emergency Leap destination 60 km away from the closest active threat
+/// (or outward anti-sun when no threat position is known) so the ship rapidly clears the 12 km
+/// Cutting Laser kill envelope before plotting a Cast.
+pub fn open_range_escape_point(state: &WorldState, from: Vec3) -> Vec3 {
+    let dir = threat_origin(state)
+        .and_then(|t| normalize(sub(from, t)))
+        .or_else(|| normalize(sub(from, state.nearest_sun(from))))
+        .unwrap_or([1.0, 0.0, 0.0]);
+    add(from, scale(dir, PLAYER_HUNTER_CLEAR_M.max(60_000.0)))
 }
 
 /// Guards a single escape Leap target against cross-system stale coordinates or capacitor infeasibility.
@@ -984,6 +995,60 @@ pub async fn execute_guard_escape(
     }
 
     let ship_pos = snap.position.unwrap_or(ws.pos);
+
+    // 0.8.3.1 Cutting Laser lethality guard: inside 12 km of an armed non-NPC attacker with online
+    // Leap, NEVER sit stationary through a ~12 s Cast align+charge (Eclipsite/Radiantium kills a
+    // 2,100 HP hull in 10-12 s). Leap out past 12 km first (~2.2 s on Twin Boosters), then cast.
+    if close_armed_attacker_needs_leap_first(ws, !snap.aggressors.is_empty()) {
+        if ws.docked {
+            let _ = client.call("undock", json!({})).await;
+        }
+        let base_away = match plan.map(|b| &b.primitive) {
+            Some(BackupPrimitive::AwayThenShade { escape_point, .. })
+                if norm(sub(*escape_point, ship_pos)) >= 25_000.0 =>
+            {
+                *escape_point
+            }
+            _ => open_range_escape_point(ws, ship_pos),
+        };
+        let varied_away = vary_away_escape_point(
+            base_away,
+            ship_pos,
+            ws,
+            &recent_escape_points(),
+            next_escape_seed(),
+        );
+        let _ = ensure_leap_reachable(varied_away, ship_pos, ws);
+        let (_, leap_used) = fly_backup_leg(client, varied_away, false, true, options).await;
+        record_recent_escape_point(varied_away);
+        if casts && let Ok(label) = cast_away(client, ws, options).await {
+            let _ = client.call("stop", json!({})).await;
+            return Ok(BackupExecution {
+                action: format!("LeapClearThenCast ({label})"),
+                thermal_salve_used,
+                psyche_inoc_used,
+                leap_used,
+                cast_escaped: true,
+                power_restored,
+                destination: None,
+                reached_shade: true,
+            });
+        }
+        let _ = client.call("stop", json!({})).await;
+        return Ok(BackupExecution {
+            action: format!(
+                "LeapClear to [{:.0}, {:.0}, {:.0}]",
+                varied_away[0], varied_away[1], varied_away[2]
+            ),
+            thermal_salve_used,
+            psyche_inoc_used,
+            leap_used,
+            cast_escaped: false,
+            power_restored,
+            destination: Some(varied_away),
+            reached_shade: false,
+        });
+    }
 
     // Under raider/hostile fire, close player company (<= 5 km, e.g. crowded mining rock),
     // strain, Hold, or shade outside Leap range with casting gear -> cast away immediately instead

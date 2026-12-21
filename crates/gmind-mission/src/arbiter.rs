@@ -24,9 +24,9 @@ use crate::daemon::{
 };
 use crate::exec::nav::{DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M};
 use crate::guard::{
-    cast_away, next_escape_seed, recent_escape_points, record_recent_escape_point,
-    seed_recent_escape_points, should_cast_for_escape, should_cast_out_of_heat,
-    vary_away_escape_point,
+    cast_away, close_armed_attacker_needs_leap_first, next_escape_seed, open_range_escape_point,
+    recent_escape_points, record_recent_escape_point, seed_recent_escape_points,
+    should_cast_for_escape, should_cast_out_of_heat, vary_away_escape_point,
 };
 use crate::mission::mission_sha256;
 use crate::overlay::{LocalOverlay, load_overlay_from};
@@ -1050,8 +1050,21 @@ impl EscapeMode {
             }
 
             // 4. Emit the escape actuator command for this tick.
+            let leap_first_open_range =
+                close_armed_attacker_needs_leap_first(&world.ws, !world.snap.aggressors.is_empty());
             if want_cast {
                 self.last_escape_fly = None;
+                if world.ws.leaping && world.fitted_leap_id.is_some() {
+                    proposals.push(CommandProposal {
+                        priority: 0,
+                        goal_id: "P0:safety".into(),
+                        resource: ResourceSlot::HullMotion,
+                        command: ShipCommand::DeactivateLeap,
+                        reason: "deactivate Leap after clearing weapon range before escape cast"
+                            .into(),
+                        non_idempotent_op: None,
+                    });
+                }
                 proposals.push(CommandProposal {
                     priority: 0,
                     goal_id: "P0:safety".into(),
@@ -1060,27 +1073,41 @@ impl EscapeMode {
                     reason: format!("escape cast away ({contact_label})"),
                     non_idempotent_op: None,
                 });
-            } else if let Some(ref b) = backup {
+            } else if backup.is_some() || leap_first_open_range {
                 let here = world.snap.position.unwrap_or(world.ws.pos);
-                let (dest, is_away_leg) = match b.primitive {
-                    BackupPrimitive::Shade { point, .. } => (Some(point), false),
-                    BackupPrimitive::AwayThenShade {
-                        escape_point,
-                        shade_point,
-                        ..
-                    } => {
-                        // Fly away from attackers first while threats are close, then shade.
-                        if norm(sub(escape_point, here)) > 2_000.0
-                            && (world.ws.threats.under_active_fire
-                                || world.ws.threats.attacking_me
-                                || !world.snap.aggressors.is_empty())
+                let (dest, is_away_leg) = if leap_first_open_range {
+                    // 0.8.3.1 high-tier Cutting Laser defense: open range past 12 km by Leap
+                    // immediately instead of hiding behind a close rock or sitting stationary.
+                    let away = match backup.as_ref().map(|b| &b.primitive) {
+                        Some(BackupPrimitive::AwayThenShade { escape_point, .. })
+                            if norm(sub(*escape_point, here)) >= 25_000.0 =>
                         {
-                            (Some(escape_point), true)
-                        } else {
-                            (Some(shade_point), false)
+                            *escape_point
                         }
+                        _ => open_range_escape_point(&world.ws, here),
+                    };
+                    (Some(away), true)
+                } else {
+                    match backup.as_ref().map(|b| &b.primitive) {
+                        Some(BackupPrimitive::Shade { point, .. }) => (Some(*point), false),
+                        Some(BackupPrimitive::AwayThenShade {
+                            escape_point,
+                            shade_point,
+                            ..
+                        }) => {
+                            // Fly away from attackers first while threats are close, then shade.
+                            if norm(sub(*escape_point, here)) > 2_000.0
+                                && (world.ws.threats.under_active_fire
+                                    || world.ws.threats.attacking_me
+                                    || !world.snap.aggressors.is_empty())
+                            {
+                                (Some(*escape_point), true)
+                            } else {
+                                (Some(*shade_point), false)
+                            }
+                        }
+                        Some(BackupPrimitive::Hold) | None => (world.nearest_shade_point(), false),
                     }
-                    BackupPrimitive::Hold => (world.nearest_shade_point(), false),
                 };
                 let fallback_latched = self.last_escape_fly.and_then(|(pt, ts)| {
                     (world.now_ms.saturating_sub(ts) < 15_000 && norm(sub(pt, here)) > 150.0)
@@ -4474,5 +4501,124 @@ mod tests {
         world2.now_ms = 11_000;
         let _ = esc.tick(&world2, 0.0, &opts);
         assert_eq!(esc.last_escape_fly.map(|(p, _)| p), Some(first_pt));
+    }
+
+    #[test]
+    fn escape_mode_leaps_past_12km_first_against_close_player_attacker_then_casts() {
+        let attacker = [5_000.0, 0.0, 0.0];
+        let mut ws = WorldState {
+            pos: [0.0, 0.0, 0.0],
+            cap_mj: 200.0,
+            fuel_kg: 400.0,
+            internal_k: 120.0,
+            ..WorldState::default()
+        };
+        ws.threats.under_active_fire = true;
+        ws.threats.attacking_me = true;
+        ws.threats.npc_fire_only = false;
+        ws.threats.attacker_pos = Some(attacker);
+        ws.threats.nearest_player_m = Some(5_000.0);
+
+        let snap = SafetySnapshot {
+            in_space: true,
+            ship_ball_id: Some("self-1".into()),
+            ship_name: "Scout".into(),
+            ship_type: "Reflex".into(),
+            solar_system_id: 30_000_001,
+            position: Some([0.0, 0.0, 0.0]),
+            speed: 0.0,
+            external_k: 650.0,
+            internal_k: 120.0,
+            overheat_at_k: 500.0,
+            shell_points: 0.0,
+            shell_points_cap: 100.0,
+            heat_grace: 0.0,
+            heat_triggered: false,
+            heat_immune: false,
+            strain_grace: 0.0,
+            strain_armed: false,
+            strain_triggered: false,
+            corruption_grace: 0.0,
+            corruption_armed: false,
+            corruption_triggered: false,
+            corruption_immune: false,
+            hull_hp: 2100.0,
+            hull_damage: 0.0,
+            capacitor: 200.0,
+            capacitor_capacity: 257.0,
+            fuel: 400.0,
+            nearby_players: Vec::new(),
+            all_players: Vec::new(),
+            aggressors: Vec::new(),
+        };
+
+        // Tick 1: attacker at 5 km -> must Leap clear (NOT stationary EscapeCast) even with cast gear!
+        let world1 = ArbiterWorld {
+            tick: 1,
+            now_ms: 10_000,
+            snap: snap.clone(),
+            ws: ws.clone(),
+            chain_state: ChainState::Open {
+                contact: ghost_world::safety_filter::SafetyContact::Hit,
+                reason: "under player fire".into(),
+                plan: None,
+            },
+            industry: HashMap::new(),
+            cargo_counts: HashMap::new(),
+            fitted_leap_id: Some(json!(101)),
+            fitted_miner_id: None,
+            has_cast_gear: true,
+            craft_held_reason: None,
+        };
+        let opts = RunOptions::default();
+        let mut esc = EscapeMode::default();
+        match esc.tick(&world1, 0.0, &opts) {
+            EscapeTick::Active { proposals, .. } => {
+                assert!(
+                    !proposals
+                        .iter()
+                        .any(|p| matches!(p.command, ShipCommand::EscapeCast)),
+                    "must NOT stationary-cast inside 12 km of armed player attacker: {proposals:?}"
+                );
+                assert!(
+                    proposals.iter().any(|p| matches!(
+                        p.command,
+                        ShipCommand::FlyToPoint {
+                            activate_leap: true,
+                            ..
+                        }
+                    )),
+                    "expected emergency Leap out past 12 km first: {proposals:?}"
+                );
+            }
+            other => panic!("expected Active escape tick, got {other:?}"),
+        }
+
+        // Tick 2: ship has Leaped past 12 km (now 15 km from attacker, leaping=true) ->
+        // must deactivate Leap and immediately EscapeCast!
+        let mut world2 = world1;
+        world2.tick = 2;
+        world2.now_ms = 12_500;
+        world2.ws.pos = [-10_000.0, 0.0, 0.0];
+        world2.ws.leaping = true;
+        world2.ws.threats.nearest_player_m = Some(15_000.0);
+        world2.snap.position = Some([-10_000.0, 0.0, 0.0]);
+        match esc.tick(&world2, 0.0, &opts) {
+            EscapeTick::Active { proposals, .. } => {
+                assert!(
+                    proposals
+                        .iter()
+                        .any(|p| matches!(p.command, ShipCommand::DeactivateLeap)),
+                    "expected DeactivateLeap once past 12 km: {proposals:?}"
+                );
+                assert!(
+                    proposals
+                        .iter()
+                        .any(|p| matches!(p.command, ShipCommand::EscapeCast)),
+                    "expected EscapeCast once past 12 km: {proposals:?}"
+                );
+            }
+            other => panic!("expected Active escape tick, got {other:?}"),
+        }
     }
 }

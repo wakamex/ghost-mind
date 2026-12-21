@@ -853,12 +853,60 @@ pub fn should_cast_out_of_heat(state: &WorldState, plan: &BackupPlan) -> bool {
     }
 }
 
+/// Cutting Laser weapon range ceiling (m) under EVE Frontier 0.8.3.1 where high-tier lenses
+/// (Radiantium, Luminalis, Gravionite, Eclipsite) can kill a 2,100 HP hull in 10-12 s, faster
+/// than a stationary 12 s Cast align+charge. Inside this range of an armed non-NPC attacker,
+/// leap out past `LASER_KILL_RANGE_M` (~2.2 s on Twin Boosters) BEFORE plotting a Cast.
+pub const LASER_KILL_RANGE_M: f64 = 12_000.0;
+
+/// Returns `true` when an armed non-NPC attacker or known hostile is within `LASER_KILL_RANGE_M`
+/// (12 km) AND the ship has online Leap + >= 40 MJ capacitor to open range first (~2.2 s) instead
+/// of sitting stationary through a ~12 s cast charge that Eclipsite/Radiantium lenses can lethal.
+pub fn close_armed_attacker_needs_leap_first(ws: &WorldState, has_aggressors: bool) -> bool {
+    if !ws.ship_params.has_online_leap || ws.cap_mj < 40.0 {
+        return false;
+    }
+    // Weak/NPC-only fire (e.g. Frail Mycena at 800 m) does not out-DPS a cast; keep direct cast.
+    if ws.threats.npc_fire_only {
+        return false;
+    }
+    let active_hostile = has_aggressors
+        || ws.threats.under_active_fire
+        || ws.threats.attacking_me
+        || ws.threats.targeting_me
+        || ws.threats.hull_damage_rose
+        || ws.threats.known_hostile_evade;
+    if !active_hostile {
+        return false;
+    }
+    let attacker_close = ws
+        .threats
+        .attacker_pos
+        .is_some_and(|p| norm(sub(p, ws.pos)) <= LASER_KILL_RANGE_M);
+    let hostile_close = ws
+        .threats
+        .known_hostile_pos
+        .is_some_and(|p| norm(sub(p, ws.pos)) <= LASER_KILL_RANGE_M);
+    let player_close = ws
+        .threats
+        .nearest_player_m
+        .is_some_and(|d| d <= LASER_KILL_RANGE_M)
+        || ws
+            .nearby_players
+            .iter()
+            .any(|p| norm(sub(p.pos, ws.pos)) <= LASER_KILL_RANGE_M);
+    attacker_close || hostile_close || player_close
+}
+
 /// Shared combat/thermal/strain cast-escape decision.
 ///
 /// When online casting gear (`Torchlighter` + `Cast Torch`) is fitted, internal heat is below
 /// `CAST_HEAT_LIMIT_K`, and fuel bays are not below the minimum in-system cast opening cost (55 kg),
 /// cast away immediately on raider lock/fire/company, active hostile fire/lock, known hostile evade,
-/// extreme heat, rift strain, or whenever the nearest shade lies outside a single Leap.
+/// extreme heat, rift strain, or whenever the nearest shade lies outside a single Leap, except
+/// inside `LASER_KILL_RANGE_M` (12 km) of an armed non-NPC attacker when online Leap + >= 40 MJ
+/// cap is available, where opening range by Leap first (~2.2 s) prevents dying to Eclipsite or
+/// Radiantium Cutting Lasers during cast alignment/charge.
 pub fn should_cast_for_escape(
     ws: &WorldState,
     plan: Option<&BackupPlan>,
@@ -868,6 +916,7 @@ pub fn should_cast_for_escape(
     if !has_cast_gear
         || ws.internal_k >= CAST_HEAT_LIMIT_K - 5.0
         || (ws.fuel_kg > 0.0 && ws.fuel_kg < 55.0)
+        || close_armed_attacker_needs_leap_first(ws, has_aggressors)
     {
         return false;
     }
@@ -1173,5 +1222,47 @@ mod tests {
         let mid = sun_dogleg_waypoint(a, b, 50_000_000_000.0).unwrap();
         assert!(!sun_in_cast_gabriel_sphere(a, mid));
         assert!(!sun_in_cast_gabriel_sphere(mid, b));
+    }
+
+    #[test]
+    fn close_armed_player_within_12km_requires_leap_first_then_casts_once_clear() {
+        let mut ws = WorldState {
+            pos: [0.0, 0.0, 0.0],
+            cap_mj: 200.0,
+            fuel_kg: 400.0,
+            internal_k: 120.0,
+            ..WorldState::default()
+        };
+        ws.threats.under_active_fire = true;
+        ws.threats.attacking_me = true;
+        ws.threats.npc_fire_only = false;
+        ws.threats.attacker_pos = Some([6_000.0, 0.0, 0.0]);
+        ws.threats.nearest_player_m = Some(6_000.0);
+
+        // Inside 12 km with online Leap + cap >= 40 MJ: must Leap clear first, never stationary cast.
+        assert!(close_armed_attacker_needs_leap_first(&ws, true));
+        assert!(!should_cast_for_escape(&ws, None, true, true));
+
+        // Once Leaped past 12 km (e.g. 15 km): direct cast is immediately allowed.
+        ws.pos = [-9_000.0, 0.0, 0.0];
+        ws.threats.nearest_player_m = Some(15_000.0);
+        assert!(!close_armed_attacker_needs_leap_first(&ws, true));
+        assert!(should_cast_for_escape(&ws, None, true, true));
+
+        // Weak/NPC-only fire (Frail Mycena at 800 m): direct cast remains allowed.
+        ws.pos = [0.0, 0.0, 0.0];
+        ws.threats.npc_fire_only = true;
+        ws.threats.attacker_pos = Some([800.0, 0.0, 0.0]);
+        ws.threats.nearest_player_m = None;
+        assert!(!close_armed_attacker_needs_leap_first(&ws, true));
+        assert!(should_cast_for_escape(&ws, None, true, true));
+
+        // Armed player at 6 km when Leap is offline: fall back to direct cast.
+        ws.threats.npc_fire_only = false;
+        ws.threats.attacker_pos = Some([6_000.0, 0.0, 0.0]);
+        ws.threats.nearest_player_m = Some(6_000.0);
+        ws.ship_params.has_online_leap = false;
+        assert!(!close_armed_attacker_needs_leap_first(&ws, true));
+        assert!(should_cast_for_escape(&ws, None, true, true));
     }
 }
