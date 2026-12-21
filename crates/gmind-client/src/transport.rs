@@ -1,0 +1,174 @@
+//! Low-level wire transport for Ghost Protocol.
+//!
+//! - On Unix (macOS and Linux): Unix domain stream socket with 4-byte unsigned big-endian length
+//!   prefix followed by one UTF-8 JSON message in both directions. Requests are capped at 64 KiB
+//!   and replies at 1 MiB.
+//! - On Windows: message-mode named pipe with one JSON message per pipe write and no length prefix.
+
+use crate::registry::Endpoint;
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+
+/// Maximum outgoing JSON request frame size accepted by the game client (64 KiB).
+pub const MAX_REQUEST_FRAME_BYTES: usize = 65_536;
+
+/// Maximum incoming JSON reply frame size produced by the game client (1 MiB).
+pub const MAX_REPLY_FRAME_BYTES: usize = 1_048_576;
+
+/// Connected wire transport to a single Ghost Protocol server.
+pub struct Transport {
+    #[cfg(unix)]
+    stream: tokio::net::UnixStream,
+    #[cfg(windows)]
+    pipe: tokio::net::windows::named_pipe::NamedPipeClient,
+    #[cfg(windows)]
+    buffer: Vec<u8>,
+}
+
+impl Transport {
+    /// Opens a transport connection to `endpoint`.
+    pub async fn connect(endpoint: &Endpoint) -> Result<Self> {
+        #[cfg(unix)]
+        match endpoint {
+            Endpoint::UnixSocket(path) => Self::connect_unix(path).await,
+            Endpoint::NamedPipe(name) => {
+                bail!("cannot connect to Windows named pipe {name} on Unix")
+            }
+        }
+        #[cfg(windows)]
+        match endpoint {
+            Endpoint::NamedPipe(name) => Self::connect_pipe(name),
+            Endpoint::UnixSocket(path) => {
+                bail!(
+                    "cannot connect to Unix socket {} on Windows",
+                    path.display()
+                )
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    pub async fn connect_unix(path: &std::path::Path) -> Result<Self> {
+        let stream = tokio::net::UnixStream::connect(path).await.with_context(|| {
+            format!(
+                "connecting to Ghost Protocol socket at {} (ensure the game runs under the same user)",
+                path.display()
+            )
+        })?;
+        Ok(Self { stream })
+    }
+
+    #[cfg(windows)]
+    pub fn connect_pipe(pipe_name: &str) -> Result<Self> {
+        use tokio::net::windows::named_pipe::{ClientOptions, PipeMode};
+        let pipe = ClientOptions::new()
+            .pipe_mode(PipeMode::Message)
+            .open(pipe_name)
+            .with_context(|| format!("opening Ghost Protocol pipe {pipe_name}"))?;
+        Ok(Self {
+            pipe,
+            buffer: vec![0; 64 * 1024],
+        })
+    }
+
+    /// Writes one JSON message frame to the game client.
+    pub async fn write_json(&mut self, value: &Value) -> Result<()> {
+        let payload = serde_json::to_vec(value)?;
+        if payload.is_empty() {
+            bail!("refusing to send empty JSON frame");
+        }
+        if payload.len() > MAX_REQUEST_FRAME_BYTES {
+            bail!(
+                "request frame is {} bytes, exceeding the {} byte limit",
+                payload.len(),
+                MAX_REQUEST_FRAME_BYTES
+            );
+        }
+        self.write_raw(&payload).await
+    }
+
+    /// Reads one JSON message frame from the game client.
+    pub async fn read_json(&mut self) -> Result<Value> {
+        #[cfg(unix)]
+        {
+            use tokio::io::AsyncReadExt;
+            let mut header = [0u8; 4];
+            match self.stream.read_exact(&mut header).await {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    bail!("the game closed the Ghost Protocol socket");
+                }
+                Err(err) => return Err(err).context("reading frame length from Ghost Protocol socket"),
+            }
+            let len = u32::from_be_bytes(header) as usize;
+            if len == 0 {
+                bail!("received zero-length frame from Ghost Protocol socket");
+            }
+            if len > MAX_REPLY_FRAME_BYTES {
+                bail!(
+                    "reply frame is {len} bytes, exceeding the {MAX_REPLY_FRAME_BYTES} byte limit"
+                );
+            }
+            let mut payload = vec![0u8; len];
+            self.stream
+                .read_exact(&mut payload)
+                .await
+                .context("reading frame body from Ghost Protocol socket")?;
+            serde_json::from_slice(&payload).context("parsing JSON reply from Ghost Protocol")
+        }
+        #[cfg(windows)]
+        {
+            use tokio::io::AsyncReadExt;
+            let mut message = Vec::new();
+            loop {
+                let n = self.pipe.read(&mut self.buffer).await?;
+                if n == 0 {
+                    bail!("the game closed the Ghost Protocol pipe");
+                }
+                if message.len() + n > MAX_REPLY_FRAME_BYTES {
+                    bail!(
+                        "reply exceeded the {MAX_REPLY_FRAME_BYTES} byte limit before completing JSON"
+                    );
+                }
+                message.extend_from_slice(&self.buffer[..n]);
+                match serde_json::from_slice(&message) {
+                    Ok(value) => return Ok(value),
+                    Err(err) if err.is_eof() => continue,
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+    }
+
+    async fn write_raw(&mut self, payload: &[u8]) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use tokio::io::AsyncWriteExt;
+            let len = u32::try_from(payload.len())
+                .context("frame length overflows u32")?
+                .to_be_bytes();
+            self.stream
+                .write_all(&len)
+                .await
+                .context("writing frame length to Ghost Protocol socket")?;
+            self.stream
+                .write_all(payload)
+                .await
+                .context("writing frame body to Ghost Protocol socket")?;
+            self.stream
+                .flush()
+                .await
+                .context("flushing Ghost Protocol socket")?;
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            use tokio::io::AsyncWriteExt;
+            self.pipe
+                .write_all(payload)
+                .await
+                .context("writing message to Ghost Protocol pipe")?;
+            Ok(())
+        }
+    }
+}

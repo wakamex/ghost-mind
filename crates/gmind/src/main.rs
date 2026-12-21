@@ -1,0 +1,563 @@
+//! CLI toolkit for playing EVE Frontier through Ghost Protocol.
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use gmind_client::{
+    Client, DEFAULT_SCOPES, Instance, default_token_dir, instances, load_token, registry_dir,
+    save_token, select_instance,
+};
+use gmind_mission::{
+    LintOptions, RunOptions, SafetyLimits, SafetyVerdict, Severity, evaluate_preflight, lint_steps,
+    parse_mission_file, read_safety_snapshot, run_mission,
+};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Parser)]
+#[command(
+    name = "gmind",
+    version,
+    about = "Cross-platform Rust toolkit for EVE Frontier Ghost Protocol"
+)]
+struct Cli {
+    /// Program name used when pairing and loading tokens.
+    #[arg(long, default_value = "gmind", global = true)]
+    program: String,
+
+    /// Character name to target when multiple game clients are running.
+    #[arg(long, global = true)]
+    character: Option<String>,
+
+    /// Process ID to target when multiple game clients are running.
+    #[arg(long, global = true)]
+    pid: Option<u64>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// List running EVE Frontier clients found in the Ghost Protocol registry.
+    Instances {
+        /// Output raw JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Pair this program with a running EVE Frontier client and save the token privately.
+    Pair {
+        /// Comma-separated scopes to request (default: observe,nav,cargo,ship).
+        #[arg(long)]
+        scopes: Option<String>,
+    },
+
+    /// Show read-only ship state, temperature, shell status, vitals, threats, and fitted modules.
+    Status {
+        /// Output JSON instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List available Ghost Protocol commands from the running client's catalog.
+    Catalog {
+        /// Optional substring filter on command name or scope.
+        #[arg(long)]
+        filter: Option<String>,
+        /// Output raw catalog JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Run one Ghost Protocol catalog command.
+    Call {
+        /// Catalog command name, such as get_temperature or list_nearby.
+        command: String,
+        /// Optional JSON object of arguments (defaults to {}).
+        #[arg(default_value = "{}")]
+        arguments: String,
+        /// Claim a writer lease before calling and release it afterward (needed for mutating calls).
+        #[arg(long)]
+        claim: bool,
+    },
+
+    /// Parse and lint a mission JSON file offline.
+    Lint {
+        /// Path to the mission JSON file.
+        mission: PathBuf,
+        /// Promote portability warnings (hardcoded IDs, raw call, risk overrides) to errors.
+        #[arg(long)]
+        strict: bool,
+        /// Output diagnostics as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Lint, preflight-check, and fly (or dry-run) a mission JSON file.
+    Run {
+        /// Path to the mission JSON file.
+        mission: PathBuf,
+        /// Resolve targets and run safety preflight without claiming a lease or moving the ship.
+        #[arg(long)]
+        dry_run: bool,
+        /// Allow untyped `{"do": "call", ...}` steps in the mission.
+        #[arg(long)]
+        allow_raw_call: bool,
+        /// Output the run report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(err) = run().await {
+        eprintln!("error: {err:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Instances { json: as_json } => cmd_instances(as_json),
+        Command::Pair { scopes } => {
+            cmd_pair(&cli.program, cli.character.as_deref(), cli.pid, scopes.as_deref()).await
+        }
+        Command::Status { json: as_json } => {
+            cmd_status(&cli.program, cli.character.as_deref(), cli.pid, as_json).await
+        }
+        Command::Catalog {
+            filter,
+            json: as_json,
+        } => {
+            cmd_catalog(
+                &cli.program,
+                cli.character.as_deref(),
+                cli.pid,
+                filter.as_deref(),
+                as_json,
+            )
+            .await
+        }
+        Command::Call {
+            command,
+            arguments,
+            claim,
+        } => {
+            cmd_call(
+                &cli.program,
+                cli.character.as_deref(),
+                cli.pid,
+                &command,
+                &arguments,
+                claim,
+            )
+            .await
+        }
+        Command::Lint {
+            mission,
+            strict,
+            json: as_json,
+        } => cmd_lint(&mission, strict, as_json),
+        Command::Run {
+            mission,
+            dry_run,
+            allow_raw_call,
+            json: as_json,
+        } => {
+            cmd_run(
+                &cli.program,
+                cli.character.as_deref(),
+                cli.pid,
+                &mission,
+                dry_run,
+                allow_raw_call,
+                as_json,
+            )
+            .await
+        }
+    }
+}
+
+fn cmd_instances(as_json: bool) -> Result<()> {
+    let dir = registry_dir()?;
+    let list = instances()?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+
+    if as_json {
+        let rows: Vec<Value> = list
+            .iter()
+            .map(|inst| {
+                json!({
+                    "instance_id": inst.instance_id,
+                    "pid": inst.pid,
+                    "character_name": inst.character_name,
+                    "character_id": inst.character_id,
+                    "solar_system_id": inst.solar_system_id,
+                    "ship_item_id": inst.ship_item_id,
+                    "endpoint": inst.endpoint.to_string(),
+                    "heartbeat_age_s": inst.heartbeat.map(|hb| ((now - hb).max(0.0) * 10.0).round() / 10.0),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "registry_dir": dir.display().to_string(),
+                "instances": rows,
+            }))?
+        );
+        return Ok(());
+    }
+
+    println!("Registry: {}", dir.display());
+    if list.is_empty() {
+        println!("No running EVE Frontier clients found.");
+        println!("Start the game and enable Settings -> GHOST PROTOCOL -> Allow external programs.");
+        return Ok(());
+    }
+    for inst in &list {
+        let character = inst.character_name.as_deref().unwrap_or("<no character>");
+        let age = inst
+            .heartbeat
+            .map(|hb| format!("{:.1}s ago", (now - hb).max(0.0)))
+            .unwrap_or_else(|| "unknown".into());
+        println!(
+            "- {character} (pid {}, heartbeat {age}, endpoint {})",
+            inst.pid, inst.endpoint
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_pair(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    scopes_arg: Option<&str>,
+) -> Result<()> {
+    let list = instances()?;
+    let inst = select_instance(&list, character, pid)?;
+    let target_character = character
+        .map(str::to_owned)
+        .or_else(|| inst.character_name.clone())
+        .context("no character is currently in session in that game client; log into a character first")?;
+
+    let owned_scopes: Vec<String> = match scopes_arg {
+        Some(raw) => raw
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        None => DEFAULT_SCOPES.iter().map(|s| (*s).to_owned()).collect(),
+    };
+    let scope_refs: Vec<&str> = owned_scopes.iter().map(String::as_str).collect();
+
+    println!(
+        "Requesting pairing for program \"{program}\" on character \"{target_character}\" with scopes [{}]...",
+        scope_refs.join(", ")
+    );
+    println!("Accept the pairing prompt inside EVE Frontier (it expires in 60 seconds).");
+
+    let mut client = Client::connect(inst).await?;
+    let record = client
+        .pair(program, &target_character, &scope_refs)
+        .await
+        .context("pairing failed")?;
+    let saved_path = save_token(&record)?;
+
+    println!(
+        "Paired \"{}\" with character \"{}\" (scopes: {}).",
+        record.program,
+        record.character,
+        record.scopes.join(", ")
+    );
+    println!("Token saved privately to {}", saved_path.display());
+    Ok(())
+}
+
+async fn connect_authenticated(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+) -> Result<(Instance, Client)> {
+    let list = instances()?;
+    let inst = select_instance(&list, character, pid)?.clone();
+    let want_char = character.or(inst.character_name.as_deref());
+    let record = load_token(program, want_char)?;
+    let mut client = Client::connect(&inst).await?;
+    client.login_record(&record);
+    Ok((inst, client))
+}
+
+async fn cmd_status(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    as_json: bool,
+) -> Result<()> {
+    let (inst, mut client) = connect_authenticated(program, character, pid).await?;
+    let limits = SafetyLimits::default();
+    let snap = read_safety_snapshot(&mut client, &limits).await?;
+    let modules = client
+        .call("list_modules", json!({}))
+        .await
+        .unwrap_or_else(|_| json!({"modules": []}));
+    let verdict = evaluate_preflight(&snap, &limits);
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "character": inst.character_name,
+                "snapshot": snap,
+                "preflight_safe": verdict.is_safe(),
+                "preflight_reasons": verdict.reasons(),
+                "modules": modules["modules"],
+            }))?
+        );
+        return Ok(());
+    }
+
+    let shade_label = if snap.is_shaded(limits.sunlit_k) {
+        "shaded"
+    } else {
+        "sunlit"
+    };
+    println!(
+        "Character: {}",
+        inst.character_name.as_deref().unwrap_or("<unknown>")
+    );
+    println!(
+        "Ship: {} ({}), in_space={}, speed={:.1} m/s",
+        snap.ship_name, snap.ship_type, snap.in_space, snap.speed
+    );
+    println!(
+        "Temperature: external {:.1} K ({shade_label}), internal {:.1} K / overheat {:.1} K",
+        snap.external_k, snap.internal_k, snap.overheat_at_k
+    );
+    println!(
+        "Shell: {:.1} / {:.1} injuries",
+        snap.shell_points, snap.shell_points_cap
+    );
+    println!(
+        "Vitals: hull {:.0} (damage {:.0}), capacitor {:.1}/{:.1} MJ, fuel {:.1}",
+        snap.hull_hp, snap.hull_damage, snap.capacitor, snap.capacitor_capacity, snap.fuel
+    );
+    println!(
+        "Threats: {} player(s) within {:.0} km, {} aggressor(s)",
+        snap.nearby_players.len(),
+        limits.player_clearance_m / 1000.0,
+        snap.aggressors.len()
+    );
+
+    if let Some(arr) = modules["modules"].as_array()
+        && !arr.is_empty()
+    {
+        let names: Vec<String> = arr
+            .iter()
+            .filter_map(|m| {
+                let ty = m["type_name"].as_str()?;
+                let state = if m["online"].as_bool().unwrap_or(false) {
+                    "online"
+                } else {
+                    "offline"
+                };
+                Some(format!("{ty} ({state})"))
+            })
+            .collect();
+        println!("Modules: {}", names.join(", "));
+    }
+
+    match verdict {
+        SafetyVerdict::Safe => println!("Preflight: SAFE"),
+        SafetyVerdict::Refuse(reasons) => {
+            println!("Preflight: REFUSED ({})", reasons.join("; "));
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_catalog(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    filter: Option<&str>,
+    as_json: bool,
+) -> Result<()> {
+    let (_inst, mut client) = connect_authenticated(program, character, pid).await?;
+    let catalog = client.catalog().await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&catalog)?);
+        return Ok(());
+    }
+    let needle = filter.map(|f| f.to_ascii_lowercase());
+    let mut count = 0usize;
+    for cmd in catalog["commands"].as_array().into_iter().flatten() {
+        let name = cmd["name"].as_str().unwrap_or("");
+        let scope = cmd["scope"].as_str().unwrap_or("");
+        if let Some(ref f) = needle
+            && !name.to_ascii_lowercase().contains(f)
+            && !scope.to_ascii_lowercase().contains(f)
+        {
+            continue;
+        }
+        println!("{name:<28} [{scope}]");
+        count += 1;
+    }
+    println!("{count} command(s) listed.");
+    Ok(())
+}
+
+async fn cmd_call(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    command: &str,
+    arguments_raw: &str,
+    claim: bool,
+) -> Result<()> {
+    let arguments: Value =
+        serde_json::from_str(arguments_raw).context("parsing command arguments as JSON")?;
+    let (_inst, mut client) = connect_authenticated(program, character, pid).await?;
+    if claim {
+        client.claim("gmind-cli", 60).await?;
+    }
+    let outcome = client.call(command, arguments).await;
+    if claim {
+        let _ = client.release().await;
+    }
+    let result = outcome?;
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}
+
+fn cmd_lint(path: &Path, strict: bool, as_json: bool) -> Result<()> {
+    let report = match parse_mission_file(path) {
+        Ok(steps) => lint_steps(steps, LintOptions { strict }),
+        Err(err) => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "file": path.display().to_string(),
+                        "ok": false,
+                        "diagnostics": [{
+                            "severity": "error",
+                            "code": "parse_error",
+                            "message": format!("{err:#}"),
+                        }],
+                    }))?
+                );
+                std::process::exit(1);
+            }
+            return Err(err);
+        }
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "file": path.display().to_string(),
+                "ok": !report.has_errors(),
+                "steps": report.steps.len(),
+                "errors": report.error_count(),
+                "warnings": report.warning_count(),
+                "diagnostics": report.diagnostics,
+            }))?
+        );
+    } else {
+        for diag in &report.diagnostics {
+            let sev = match diag.severity {
+                Severity::Error => "ERROR",
+                Severity::Warning => "WARN",
+            };
+            let loc = diag
+                .step
+                .map(|i| format!("step {i}"))
+                .unwrap_or_else(|| "mission".into());
+            println!("{sev} [{loc}] {}: {}", diag.code, diag.message);
+        }
+        println!(
+            "{}: {} step(s), {} error(s), {} warning(s)",
+            path.display(),
+            report.steps.len(),
+            report.error_count(),
+            report.warning_count()
+        );
+    }
+
+    if report.has_errors() {
+        bail!("mission lint failed with {} error(s)", report.error_count());
+    }
+    Ok(())
+}
+
+async fn cmd_run(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    path: &Path,
+    dry_run: bool,
+    allow_raw_call: bool,
+    as_json: bool,
+) -> Result<()> {
+    let steps = parse_mission_file(path)?;
+    let lint = lint_steps(steps, LintOptions { strict: false });
+    if lint.has_errors() {
+        for d in &lint.diagnostics {
+            if d.severity == Severity::Error {
+                eprintln!("lint error ({}): {}", d.code, d.message);
+            }
+        }
+        bail!("mission failed lint with {} error(s)", lint.error_count());
+    }
+
+    let (_inst, mut client) = connect_authenticated(program, character, pid)
+        .await
+        .with_context(|| {
+            format!(
+                "connecting to game client (token dir: {})",
+                default_token_dir()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "<unknown>".into())
+            )
+        })?;
+
+    if !dry_run {
+        client
+            .claim("gmind-cli", 120)
+            .await
+            .context("claiming Ghost Protocol writer lease")?;
+    }
+
+    let options = RunOptions {
+        dry_run,
+        allow_raw_call,
+        ..RunOptions::default()
+    };
+    let result = run_mission(&mut client, &lint.steps, &options).await;
+
+    if !dry_run {
+        let _ = client.release().await;
+    }
+
+    let report = result?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    let mode = if report.dry_run { "DRY RUN" } else { "COMPLETED" };
+    println!("{mode}: {}", path.display());
+    for step in &report.steps {
+        println!("  [{}] {} -> {} {}", step.index, step.step, step.status, step.detail);
+    }
+    Ok(())
+}

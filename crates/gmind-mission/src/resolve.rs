@@ -1,0 +1,493 @@
+//! Live resolution of spatial targets, ship modules, abilities, and anti-sun shade geometry.
+
+use crate::step::{ModuleTarget, Target};
+use anyhow::{Context, Result, bail};
+use gmind_client::GhostClient;
+use serde_json::{Value, json};
+
+/// Default search radius (300 km) for resolving spatial targets by type or category.
+pub const DEFAULT_TARGET_SEARCH_M: f64 = 300_000.0;
+
+/// Default clearance behind an occluder's surface when computing an anti-sun shade point.
+pub const DEFAULT_SHADE_CLEARANCE_M: f64 = 300.0;
+
+/// A spatial object resolved from live `list_nearby` or `list_overview` telemetry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedTarget {
+    pub ball_id: String,
+    pub name: String,
+    pub type_name: String,
+    pub category_name: String,
+    pub distance_m: f64,
+}
+
+/// A fitted ship module resolved from live `list_modules` telemetry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedModule {
+    pub module_id: Value,
+    pub type_name: String,
+    pub group_name: String,
+    pub online: bool,
+}
+
+/// A ship ability resolved by name (for example `"Leap"`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedAbility {
+    pub name: String,
+    pub module_id: Option<Value>,
+    pub available: bool,
+}
+
+/// Computed anti-sun shadow point behind a target object.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShadeGeometry {
+    pub target_ball_id: String,
+    pub target_centre: [f64; 3],
+    pub target_radius_m: f64,
+    pub shade_point: [f64; 3],
+    pub distance_from_ship_m: f64,
+}
+
+/// Resolves `target` against live space objects, preferring the nearest match.
+pub async fn resolve_target(client: &mut impl GhostClient, target: &Target) -> Result<ResolvedTarget> {
+    match target {
+        Target::ByBallId(ball_id) => resolve_by_ball_id(client, ball_id).await,
+        Target::ByType(spec) => {
+            let max_dist = spec.max_distance.unwrap_or(DEFAULT_TARGET_SEARCH_M);
+            resolve_by_predicate(
+                client,
+                max_dist,
+                Some(&spec.type_name),
+                |obj| {
+                    obj["type_name"]
+                        .as_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&spec.type_name))
+                        || obj["name"]
+                            .as_str()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(&spec.type_name))
+                },
+                &format!("type \"{}\"", spec.type_name),
+            )
+            .await
+        }
+        Target::ByCategory(spec) => {
+            let max_dist = spec.max_distance.unwrap_or(DEFAULT_TARGET_SEARCH_M);
+            resolve_by_predicate(
+                client,
+                max_dist,
+                None,
+                |obj| {
+                    obj["category_name"]
+                        .as_str()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(&spec.category))
+                },
+                &format!("category \"{}\"", spec.category),
+            )
+            .await
+        }
+    }
+}
+
+/// Resolves a fitted module by type name (such as `"Emergency Printer"` or `"Leap Booster"`) or
+/// numeric `module_id` from `list_modules`.
+pub async fn resolve_module(
+    client: &mut impl GhostClient,
+    target: &ModuleTarget,
+) -> Result<ResolvedModule> {
+    let response = client.call("list_modules", json!({})).await?;
+    let modules = response["modules"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut matches: Vec<ResolvedModule> = modules
+        .iter()
+        .filter_map(|m| {
+            let module_id = m.get("module_id").filter(|v| !v.is_null())?.clone();
+            let type_name = m["type_name"].as_str().unwrap_or("").to_owned();
+            let group_name = m["group_name"].as_str().unwrap_or("").to_owned();
+            let name = m["name"].as_str().unwrap_or("");
+            let online = m["online"].as_bool().unwrap_or(false);
+
+            let matched = match target {
+                ModuleTarget::ById(id) => {
+                    module_id.as_u64() == Some(*id)
+                        || module_id.as_str().and_then(|s| s.parse::<u64>().ok()) == Some(*id)
+                }
+                ModuleTarget::ByName(want) => {
+                    type_name.eq_ignore_ascii_case(want)
+                        || group_name.eq_ignore_ascii_case(want)
+                        || name.eq_ignore_ascii_case(want)
+                }
+                ModuleTarget::ByType(spec) => {
+                    type_name.eq_ignore_ascii_case(&spec.type_name)
+                        || group_name.eq_ignore_ascii_case(&spec.type_name)
+                }
+            };
+
+            if matched {
+                Some(ResolvedModule {
+                    module_id,
+                    type_name,
+                    group_name,
+                    online,
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if matches.is_empty() {
+        bail!("no fitted module matching {}", target.describe());
+    }
+    // Prefer online modules when multiple identical modules are fitted.
+    matches.sort_by_key(|m| !m.online);
+    Ok(matches.remove(0))
+}
+
+/// Resolves a ship ability by name (such as `"Leap"`), checking `list_abilities` and falling back
+/// to fitted modules whose type or group name contains the ability name.
+pub async fn resolve_ability(
+    client: &mut impl GhostClient,
+    name: &str,
+) -> Result<ResolvedAbility> {
+    if let Ok(abilities) = client.call("list_abilities", json!({})).await {
+        for item in abilities["abilities"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let label = item["name"]
+                .as_str()
+                .or_else(|| item["type_name"].as_str())
+                .unwrap_or("");
+            if label.eq_ignore_ascii_case(name) {
+                return Ok(ResolvedAbility {
+                    name: label.to_owned(),
+                    module_id: item.get("module_id").filter(|v| !v.is_null()).cloned(),
+                    available: item["available"].as_bool().unwrap_or(true),
+                });
+            }
+        }
+    }
+
+    let modules = client.call("list_modules", json!({})).await?;
+    let needle = name.to_ascii_lowercase();
+    for m in modules["modules"].as_array().into_iter().flatten() {
+        let ty = m["type_name"].as_str().unwrap_or("");
+        let grp = m["group_name"].as_str().unwrap_or("");
+        if ty.to_ascii_lowercase().contains(&needle) || grp.to_ascii_lowercase().contains(&needle) {
+            return Ok(ResolvedAbility {
+                name: ty.to_owned(),
+                module_id: m.get("module_id").filter(|v| !v.is_null()).cloned(),
+                available: m["online"].as_bool().unwrap_or(false),
+            });
+        }
+    }
+
+    bail!("no ship ability or fitted module matching \"{name}\"")
+}
+
+/// Computes the anti-sun shade point behind `target_ball_id` from live ship position, direction,
+/// and nearest star landmark.
+pub async fn compute_anti_sun_shade_point(
+    client: &mut impl GhostClient,
+    target_ball_id: &str,
+    clearance_m: f64,
+) -> Result<ShadeGeometry> {
+    let ship = client.call("get_ship_state", json!({})).await?;
+    let here = parse_vec3(&ship["position"]).context("get_ship_state missing ship position")?;
+
+    let direction = client
+        .call("get_direction", json!({"ball_id": target_ball_id}))
+        .await?;
+    let dir = parse_vec3(&direction["direction"]).context("get_direction missing direction")?;
+    let centre_distance = direction["centre_distance"]
+        .as_f64()
+        .context("get_direction missing centre_distance")?;
+    let surface_distance = direction["distance"].as_f64().unwrap_or(centre_distance);
+    let target_radius_m = (centre_distance - surface_distance).max(0.0);
+    let target_centre = add(here, scale(dir, centre_distance));
+
+    let landmarks = client.call("list_landmarks", json!({"kind": "sun"})).await?;
+    let nearest_sun = landmarks["landmarks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| {
+            l["kind"]
+                .as_str()
+                .is_none_or(|k| k.eq_ignore_ascii_case("sun"))
+        })
+        .filter_map(|l| parse_vec3(&l["position"]))
+        .min_by(|a, b| norm(sub(*a, here)).total_cmp(&norm(sub(*b, here))))
+        .context("no Sun landmark returned by list_landmarks")?;
+
+    let shade_point = anti_sun_point(target_centre, target_radius_m, nearest_sun, clearance_m)
+        .context("target sits directly on the star position")?;
+    let distance_from_ship_m = norm(sub(shade_point, here));
+
+    Ok(ShadeGeometry {
+        target_ball_id: target_ball_id.to_owned(),
+        target_centre,
+        target_radius_m,
+        shade_point,
+        distance_from_ship_m,
+    })
+}
+
+/// Pure geometry helper: returns the point `target_radius_m + clearance_m` behind `target_centre`
+/// directly away from `sun`.
+pub fn anti_sun_point(
+    target_centre: [f64; 3],
+    target_radius_m: f64,
+    sun: [f64; 3],
+    clearance_m: f64,
+) -> Option<[f64; 3]> {
+    let away = normalize(sub(target_centre, sun))?;
+    Some(add(
+        target_centre,
+        scale(away, target_radius_m.max(0.0) + clearance_m.max(0.0)),
+    ))
+}
+
+/// Finds the nearest shading occluder (asteroid, large collidable object, or wreckage) within
+/// `radius_m`.
+pub async fn find_nearest_occluder(
+    client: &mut impl GhostClient,
+    radius_m: f64,
+) -> Result<ResolvedTarget> {
+    resolve_by_predicate(
+        client,
+        radius_m,
+        None,
+        |obj| {
+            let cat = obj["category_name"].as_str().unwrap_or("");
+            let grp = obj["group_name"].as_str().unwrap_or("");
+            let ty = obj["type_name"].as_str().unwrap_or("");
+            let is_container = cat.eq_ignore_ascii_case("Container")
+                || grp.eq_ignore_ascii_case("Spawn Container")
+                || ty.contains("Container");
+            let is_rift = grp.eq_ignore_ascii_case("Rift") || grp.eq_ignore_ascii_case("Crude Rift");
+            if is_container || is_rift || ty == "Debris" {
+                return false;
+            }
+            cat.eq_ignore_ascii_case("Asteroid")
+                || grp.eq_ignore_ascii_case("Large Collidable Object")
+                || ty.contains("Wreckage")
+        },
+        &format!("shading occluder within {:.0} km", radius_m / 1000.0),
+    )
+    .await
+}
+
+async fn resolve_by_ball_id(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+) -> Result<ResolvedTarget> {
+    let nearby = client
+        .call(
+            "list_nearby",
+            json!({"distance": DEFAULT_TARGET_SEARCH_M, "skip_category_ids": [2]}),
+        )
+        .await
+        .unwrap_or_default();
+    if let Some(obj) = nearby["objects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|o| object_ball_id(o).as_deref() == Some(ball_id))
+    {
+        return Ok(target_from_value(obj));
+    }
+
+    let dir = client
+        .call("get_direction", json!({"ball_id": ball_id}))
+        .await
+        .with_context(|| format!("could not locate ball_id \"{ball_id}\""))?;
+    Ok(ResolvedTarget {
+        ball_id: ball_id.to_owned(),
+        name: String::new(),
+        type_name: String::new(),
+        category_name: String::new(),
+        distance_m: dir["distance"].as_f64().unwrap_or(0.0),
+    })
+}
+
+async fn resolve_by_predicate<F>(
+    client: &mut impl GhostClient,
+    max_distance_m: f64,
+    overview_query: Option<&str>,
+    matches: F,
+    label: &str,
+) -> Result<ResolvedTarget>
+where
+    F: Fn(&Value) -> bool,
+{
+    let self_ball = client
+        .call("get_ship_state", json!({}))
+        .await
+        .ok()
+        .and_then(|s| object_ball_id(&s));
+
+    let nearby = client
+        .call(
+            "list_nearby",
+            json!({"distance": max_distance_m, "skip_category_ids": [2]}),
+        )
+        .await?;
+
+    let mut candidates: Vec<ResolvedTarget> = nearby["objects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|o| object_ball_id(o) != self_ball)
+        .filter(|o| matches(o))
+        .filter(|o| o["distance"].as_f64().unwrap_or(0.0) <= max_distance_m)
+        .map(target_from_value)
+        .filter(|t| !t.ball_id.is_empty())
+        .collect();
+
+    if candidates.is_empty()
+        && let Some(query) = overview_query
+        && let Ok(overview) = client
+            .call("list_overview", json!({"query": query, "limit": 100}))
+            .await
+    {
+        candidates = overview["objects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|o| object_ball_id(o) != self_ball)
+            .filter(|o| matches(o))
+            .filter(|o| o["distance"].as_f64().unwrap_or(0.0) <= max_distance_m)
+            .map(target_from_value)
+            .filter(|t| !t.ball_id.is_empty())
+            .collect();
+    }
+
+    candidates.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+    candidates
+        .into_iter()
+        .next()
+        .with_context(|| format!("no object matching {label} within {:.0} km", max_distance_m / 1000.0))
+}
+
+fn object_ball_id(value: &Value) -> Option<String> {
+    value["ball_id"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| value["ball_id"].as_u64().map(|n| n.to_string()))
+}
+
+fn target_from_value(obj: &Value) -> ResolvedTarget {
+    ResolvedTarget {
+        ball_id: object_ball_id(obj).unwrap_or_default(),
+        name: obj["name"].as_str().unwrap_or("").to_owned(),
+        type_name: obj["type_name"].as_str().unwrap_or("").to_owned(),
+        category_name: obj["category_name"].as_str().unwrap_or("").to_owned(),
+        distance_m: obj["distance"].as_f64().unwrap_or(f64::INFINITY),
+    }
+}
+
+pub fn parse_vec3(value: &Value) -> Option<[f64; 3]> {
+    let arr = value.as_array()?;
+    if arr.len() != 3 {
+        return None;
+    }
+    let x = arr[0].as_f64()?;
+    let y = arr[1].as_f64()?;
+    let z = arr[2].as_f64()?;
+    if x.is_finite() && y.is_finite() && z.is_finite() {
+        Some([x, y, z])
+    } else {
+        None
+    }
+}
+
+pub fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+pub fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+pub fn scale(v: [f64; 3], s: f64) -> [f64; 3] {
+    [v[0] * s, v[1] * s, v[2] * s]
+}
+
+pub fn norm(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+pub fn normalize(v: [f64; 3]) -> Option<[f64; 3]> {
+    let n = norm(v);
+    if n <= 1e-9 || !n.is_finite() {
+        return None;
+    }
+    Some([v[0] / n, v[1] / n, v[2] / n])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::step::CategoryTarget;
+    use gmind_client::MockClient;
+
+    #[test]
+    fn anti_sun_point_sits_behind_asteroid_away_from_sun() {
+        let sun = [0.0, 0.0, 0.0];
+        let asteroid = [10_000.0, 0.0, 0.0];
+        let pt = anti_sun_point(asteroid, 400.0, sun, 300.0).unwrap();
+        assert!((pt[0] - 10_700.0).abs() < 1e-6);
+        assert!(pt[1].abs() < 1e-6);
+        assert!(pt[2].abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn resolves_nearest_asteroid_and_module_by_type() {
+        let mut client = MockClient::new();
+        client.set_default("get_ship_state", json!({"ball_id": "self-1", "position": [0.0, 0.0, 0.0]}));
+        client.set_default(
+            "list_nearby",
+            json!({
+                "objects": [
+                    {"ball_id": "far-rock", "category_name": "Asteroid", "type_name": "Carbonaceous", "distance": 12_000.0},
+                    {"ball_id": "near-rock", "category_name": "Asteroid", "type_name": "Silicate", "distance": 2_400.0}
+                ]
+            }),
+        );
+        client.set_default(
+            "list_modules",
+            json!({
+                "modules": [
+                    {"module_id": 7, "type_name": "Emergency Printer", "group_name": "Printer", "online": true},
+                    {"module_id": 9, "type_name": "Leap Booster", "group_name": "Propulsion", "online": true}
+                ]
+            }),
+        );
+
+        let target = resolve_target(
+            &mut client,
+            &Target::ByCategory(CategoryTarget {
+                category: "Asteroid".into(),
+                max_distance: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(target.ball_id, "near-rock");
+        assert_eq!(target.distance_m, 2_400.0);
+
+        let printer = resolve_module(&mut client, &ModuleTarget::ByName("Emergency Printer".into()))
+            .await
+            .unwrap();
+        assert_eq!(printer.module_id, json!(7));
+
+        let leap = resolve_ability(&mut client, "Leap").await.unwrap();
+        assert_eq!(leap.name, "Leap Booster");
+        assert!(leap.available);
+    }
+}

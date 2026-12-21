@@ -1,0 +1,4 @@
+/target
+*.token
+.env
+.DS_Store

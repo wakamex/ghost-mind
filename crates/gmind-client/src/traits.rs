@@ -1,0 +1,157 @@
+//! Core trait and error types shared between live Ghost Protocol clients and offline tests.
+
+use anyhow::{Result, anyhow};
+use serde_json::Value;
+use std::time::Duration;
+
+/// Maximum number of read commands allowed in one Ghost Protocol JSON-RPC batch frame.
+pub const MAX_BATCH_CALLS: usize = 16;
+
+/// An error returned by the game client, with its JSON-RPC code and `data.code` reason.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GameError {
+    pub code: i64,
+    pub reason: String,
+    pub message: String,
+    pub data: Value,
+}
+
+impl GameError {
+    pub fn new(code: i64, reason: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            reason: reason.into(),
+            message: message.into(),
+            data: Value::Null,
+        }
+    }
+
+    pub fn from_rpc_error(error: &Value) -> Self {
+        Self {
+            code: error["code"].as_i64().unwrap_or_default(),
+            reason: error["data"]["code"]
+                .as_str()
+                .unwrap_or("error")
+                .to_owned(),
+            message: error["message"].as_str().unwrap_or_default().to_owned(),
+            data: error["data"].clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for GameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({}): {}", self.reason, self.code, self.message)
+    }
+}
+
+impl std::error::Error for GameError {}
+
+/// Minimal async client interface shared between live `Client` and offline test clients.
+#[allow(async_fn_in_trait)]
+pub trait GhostClient {
+    async fn call(&mut self, command: &str, arguments: Value) -> Result<Value>;
+    fn holds_lease(&self) -> bool;
+    async fn renew(&mut self, ttl_seconds: u32) -> Result<Value>;
+
+    /// Waits up to `timeout` for one of the named game events, keeping the connection and lease
+    /// alive. Returning `Ok(None)` means no matching event arrived before `timeout` (or this
+    /// connection has no event feed).
+    async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>>;
+
+    /// Runs 1 to `MAX_BATCH_CALLS` (16) read commands. Defaults to sequential calls; live clients
+    /// override this to send a single JSON-RPC array frame.
+    async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
+        if calls.is_empty() || calls.len() > MAX_BATCH_CALLS {
+            return Err(anyhow!(GameError::new(
+                -32600,
+                "invalid_request",
+                format!("a batch holds 1 to {MAX_BATCH_CALLS} read calls"),
+            )));
+        }
+        let mut out = Vec::with_capacity(calls.len());
+        for (command, arguments) in calls {
+            out.push(self.call(command, arguments.clone()).await);
+        }
+        Ok(out)
+    }
+}
+
+/// Parses a transient Ghost Protocol throttle or rate-limit refusal into a retry delay.
+///
+/// Covers server-side `ThrottleGeneric: remainingTime <micros>` and client-side
+/// `rate_limited` / `"One read every X s: wait Y s"` refusals.
+pub fn rate_limit_wait(error: &anyhow::Error) -> Option<Duration> {
+    let text = error.to_string();
+    if text.contains("ThrottleGeneric") {
+        let micros: u64 = text
+            .split("remainingTime ")
+            .nth(1)
+            .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(1_000_000);
+        return Some(Duration::from_micros(micros.min(5_000_000) + 50_000));
+    }
+
+    let (game_rate, data_wait) = error
+        .downcast_ref::<GameError>()
+        .map(|ge| {
+            (
+                ge.reason == "rate_limited",
+                ge.data["wait_seconds"]
+                    .as_f64()
+                    .or_else(|| ge.data["retry_after"].as_f64()),
+            )
+        })
+        .unwrap_or((false, None));
+
+    if game_rate || text.contains("One read every") || text.contains("rate_limited") {
+        let text_wait = text
+            .split("wait ")
+            .nth(1)
+            .and_then(|s| s.split(|c: char| !c.is_ascii_digit() && c != '.').next())
+            .and_then(|s| s.parse::<f64>().ok());
+        let secs = data_wait.or(text_wait).unwrap_or(2.0).clamp(0.01, 5.0);
+        return Some(Duration::from_secs_f64(secs + 0.15));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_throttle_generic_micros() {
+        let err = anyhow!(GameError::new(
+            -32000,
+            "game_error",
+            "ThrottleGeneric: remainingTime 750000"
+        ));
+        let wait = rate_limit_wait(&err).expect("should parse throttle delay");
+        assert_eq!(wait, Duration::from_micros(800_000));
+    }
+
+    #[test]
+    fn parses_rate_limited_from_data_and_text() {
+        let err = anyhow!(GameError {
+            code: -32005,
+            reason: "rate_limited".into(),
+            message: "One read every 2.0 s: wait 1.4 s".into(),
+            data: json!({"code": "rate_limited", "wait_seconds": 1.4}),
+        });
+        let wait = rate_limit_wait(&err).expect("should parse rate_limited delay");
+        assert!((wait.as_secs_f64() - 1.55).abs() < 1e-6);
+
+        let text_only = anyhow!("One read every 2.0 s: wait 0.8 s");
+        let wait2 = rate_limit_wait(&text_only).expect("should parse text wait");
+        assert!((wait2.as_secs_f64() - 0.95).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ignores_non_throttle_errors() {
+        let err = anyhow!(GameError::new(-32001, "not_paired", "Not paired"));
+        assert!(rate_limit_wait(&err).is_none());
+    }
+}

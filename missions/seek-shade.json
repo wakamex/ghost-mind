@@ -1,0 +1,11 @@
+[
+  {
+    "do": "shade",
+    "note": "If sunlit, fly to the anti-sun shadow behind the nearest asteroid or large occluder"
+  },
+  {
+    "do": "wait",
+    "seconds": 15,
+    "note": "Hold position in shade for 15 seconds while monitoring threats"
+  }
+]

@@ -1,0 +1,142 @@
+# gmind
+
+gmind is a cross-platform [Rust](https://www.rust-lang.org/) toolkit for playing EVE Frontier through Ghost Protocol, the game client's local [JSON-RPC 2.0](https://www.jsonrpc.org/specification) automation interface. It connects directly to the game over a Unix domain socket on macOS and Linux or a named pipe on Windows, pairs without extra companion tools, validates missions offline with a strict typed parser, and flies safe starter missions with preflight and in-flight threat checks.
+
+## Workspace layout
+
+- `crates/gmind-client`: registry discovery, Unix domain socket transport (4-byte big-endian length-prefixed JSON frames) and Windows message-mode named pipe transport, pairing, private token storage, `Client`, the `GhostClient` async trait, and an offline `MockClient` for tests.
+- `crates/gmind-mission`: typed `Step` parser that refuses unknown step kinds and unknown fields, target and module resolution by type or category (such as `{"category": "Asteroid"}` or `"Emergency Printer"`), static mission linter, preflight and in-flight safety checks, and mission runner with `--dry-run`.
+- `crates/gmind`: the `gmind` command-line interface (CLI) binary.
+- `missions/`: portable starter missions written without hardcoded object or module identifiers.
+
+## Prerequisites
+
+- [Rust](https://www.rust-lang.org/) and Cargo (Edition 2024; tested with Rust 1.98+).
+- An EVE Frontier client running under the same operating system user account as `gmind`. On macOS and Linux the game checks peer credentials on the Unix socket and silently drops connections from any other user.
+
+## 1. Enable Ghost Protocol in EVE Frontier
+
+1. Launch EVE Frontier and log into your character.
+2. Open Settings, go to the GHOST PROTOCOL section, and accept the Ghost Protocol terms when prompted (the same controls are also available in the in-game GHOST PROTOCOL window under Access).
+3. Check "Allow external programs".
+
+Once enabled, the game client writes a registry JSON file every 2 seconds into its per-user registry directory:
+
+- macOS: `~/Library/Application Support/frontier-client-api/registry`
+- Linux: `~/.local/share/frontier-client-api/registry`
+- Windows: `%LOCALAPPDATA%\frontier-client-api\registry`
+
+On macOS and Linux the game reads `$HOME` only and does not consult `XDG_DATA_HOME`. Entries whose process is gone or whose heartbeat is older than 30 seconds are ignored as stale.
+
+## 2. Build from source
+
+```bash
+cargo build --release
+```
+
+Run the binary via `cargo run --bin gmind -- ...` or copy `target/release/gmind` onto your `PATH`.
+
+## 3. Verify the running client
+
+Confirm that `gmind` sees your running EVE Frontier instance:
+
+```bash
+gmind instances
+```
+
+You should see your character name, process ID (PID), heartbeat age, and the Unix socket path (or Windows named pipe).
+
+## 4. Pair with your character
+
+Request a pairing token from the running game client:
+
+```bash
+gmind pair
+```
+
+EVE Frontier displays an in-game approval popup that expires after 60 seconds. Click Allow in the game. By default `gmind pair` requests the scopes `observe,nav,cargo,ship` (pass `--scopes observe,nav` for a narrower read-plus-navigation grant).
+
+Token storage:
+
+- macOS: mode-0600 JSON file inside mode-0700 `~/Library/Application Support/gmind/tokens`
+- Linux: mode-0600 JSON file inside mode-0700 `$XDG_CONFIG_HOME/gmind/tokens` (or `~/.config/gmind/tokens`)
+- Windows: sealed with [Data Protection API (DPAPI)](https://learn.microsoft.com/en-us/windows/win32/seccng/cng-dpapi) inside `%LOCALAPPDATA%\gmind\tokens` (with read fallback to `%LOCALAPPDATA%\frontier-client-api\tokens`)
+
+Set `GMIND_TOKEN_DIR` to override the token directory. Tokens are never printed by `gmind`.
+
+## 5. Check ship telemetry (read-only)
+
+Read ship state, thermal status, shell injuries, vitals, nearby threats, and fitted modules without claiming a writer lease:
+
+```bash
+gmind status
+```
+
+You can also inspect the game's command catalog or run a single read-only command:
+
+```bash
+gmind catalog --filter temperature
+gmind call get_temperature
+```
+
+## 6. Lint and dry-run a safe mission
+
+Missions are bare JSON arrays of `{"do": ...}` step objects. The starter mission `missions/nearest-asteroid-shade.json` locates the nearest asteroid by category, computes the anti-sun shadow point behind it, flies there, and waits 30 seconds:
+
+```json
+[
+  {
+    "do": "travel",
+    "target": { "category": "Asteroid" },
+    "shade": true
+  },
+  {
+    "do": "wait",
+    "seconds": 30
+  }
+]
+```
+
+Check a mission offline before connecting to the game:
+
+```bash
+gmind lint --strict missions/nearest-asteroid-shade.json
+```
+
+`lint` refuses unknown step kinds and unknown fields (catching typos immediately). With `--strict`, it also rejects hardcoded ball or module IDs, raw `call` steps, and risk-override fields.
+
+Preview what the mission will do against live space telemetry without claiming a writer lease or moving the ship:
+
+```bash
+gmind run --dry-run missions/nearest-asteroid-shade.json
+```
+
+## 7. Fly the starter mission
+
+When `gmind status` reports `Preflight: SAFE` and `--dry-run` shows the expected target asteroid and shade point, fly the mission:
+
+```bash
+gmind run missions/nearest-asteroid-shade.json
+```
+
+`gmind` claims the character's writer lease before moving, monitors threats and heat continuously during guided flight and waits, stops the ship on any safety refusal, and releases the writer lease on exit.
+
+## Safety checks and current limits
+
+gmind currently ships a minimal safety gate built for safe first flights. It checks basic preflight conditions and calls `stop` when danger appears rather than running a full thermal simulator or evasive flight controller. A full shared safety certifier is planned to replace this minimal gate once its calibration and replay work stabilizes, so downstream pilots share one certifier instead of maintaining separate safety implementations.
+
+- Preflight refuses to start if the ship is not in space, another player ship is within 25 km, any ship is targeting or attacking you, or shell injuries exceed 30.
+- In-flight monitoring aborts and calls `stop` if a player enters 25 km, anything targets or attacks you, hull damage increases, or internal temperature comes within 50 K of overheat while sunlit.
+- `gmind` does not evade or fight; it stops and returns control to you.
+- `gmind run` refuses risk-override fields and refuses raw `call` steps unless `--allow-raw-call` is passed explicitly.
+- The macOS Unix socket transport follows the client's documented 4-byte big-endian framing and registry layout, tested locally against a framed Unix socket test server; verify `gmind instances` and `gmind status` first against a live macOS client before flying.
+
+## Development checks
+
+```bash
+cargo build --workspace --all-targets
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run --bin gmind -- lint --strict missions/nearest-asteroid-shade.json
+cargo run --bin gmind -- lint --strict missions/seek-shade.json
+```
