@@ -189,6 +189,121 @@ pub async fn resolve_ability(
     bail!("no ship ability or fitted module matching \"{name}\"")
 }
 
+/// A resolved Stargate from live `list_overview` and/or `list_cast_targets`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedGate {
+    pub ball_id: Option<String>,
+    pub target_id: Option<u64>,
+    pub name: String,
+    pub distance_m: f64,
+}
+
+/// Resolves a Stargate leading to `dest_system` (case-insensitive, matching either `"SYS"` or
+/// `"Stargate (SYS)"`) from `list_overview` and `list_cast_targets`.
+pub async fn resolve_stargate(
+    client: &mut impl GhostClient,
+    dest_system: &str,
+) -> Result<ResolvedGate> {
+    let want = normalize_gate_name(dest_system);
+    let mut ball_id: Option<String> = None;
+    let mut target_id: Option<u64> = None;
+    let mut name = String::new();
+    let mut distance_m = f64::INFINITY;
+
+    if let Ok(overview) = client
+        .call("list_overview", json!({"query": "Stargate", "limit": 100}))
+        .await
+    {
+        for obj in overview["objects"].as_array().into_iter().flatten() {
+            let obj_name = obj["name"].as_str().unwrap_or("");
+            if normalize_gate_name(obj_name) == want {
+                ball_id = object_ball_id(obj);
+                target_id = obj["item_id"]
+                    .as_u64()
+                    .or_else(|| obj["item_id"].as_str().and_then(|s| s.parse().ok()));
+                name = obj_name.to_owned();
+                distance_m = obj["distance"].as_f64().unwrap_or(f64::INFINITY);
+                break;
+            }
+        }
+    }
+
+    if target_id.is_none()
+        && let Ok(targets) = client.call("list_cast_targets", json!({"offset": 0})).await
+    {
+        for t in targets["targets"].as_array().into_iter().flatten() {
+            let t_name = t["name"].as_str().unwrap_or("");
+            if normalize_gate_name(t_name) == want {
+                target_id = t["target_id"]
+                    .as_u64()
+                    .or_else(|| t["target_id"].as_str().and_then(|s| s.parse().ok()));
+                if name.is_empty() {
+                    name = t_name.to_owned();
+                }
+                break;
+            }
+        }
+    }
+
+    if ball_id.is_none() && target_id.is_none() {
+        bail!("no Stargate found for destination \"{dest_system}\"");
+    }
+
+    Ok(ResolvedGate {
+        ball_id,
+        target_id,
+        name,
+        distance_m,
+    })
+}
+
+fn normalize_gate_name(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("stargate (")
+        && let Some(inner) = rest.strip_suffix(')')
+    {
+        return inner.trim().to_owned();
+    }
+    lower
+}
+
+/// Resolves a fitted mining beam module (preferring online modules) without hardcoded module IDs.
+pub async fn resolve_mining_module(client: &mut impl GhostClient) -> Result<ResolvedModule> {
+    let response = client.call("list_modules", json!({})).await?;
+    let mut matches: Vec<ResolvedModule> = response["modules"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let module_id = m.get("module_id").filter(|v| !v.is_null())?.clone();
+            let type_name = m["type_name"].as_str().unwrap_or("").to_owned();
+            let group_name = m["group_name"].as_str().unwrap_or("").to_owned();
+            let online = m["online"].as_bool().unwrap_or(false);
+            let ty_low = type_name.to_ascii_lowercase();
+            let grp_low = group_name.to_ascii_lowercase();
+            let is_miner = ty_low.contains("mining")
+                || ty_low.contains("cutting laser")
+                || grp_low.contains("mining")
+                || grp_low.contains("cutter");
+            if is_miner {
+                Some(ResolvedModule {
+                    module_id,
+                    type_name,
+                    group_name,
+                    online,
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    if matches.is_empty() {
+        bail!("no fitted mining laser or cutter module found in list_modules");
+    }
+    matches.sort_by_key(|m| !m.online);
+    Ok(matches.remove(0))
+}
+
 /// Computes the anti-sun shade point behind `target_ball_id` from live ship position, direction,
 /// and nearest star landmark.
 pub async fn compute_anti_sun_shade_point(

@@ -103,13 +103,13 @@ Trust tiers are kept flat and optional with no public-key infrastructure or cert
 3. Add local overlay loading (`~/.config/gmind/overlay.toml`: tighter limits, avoid zones, local aliases) and enforce the stripped-verb shared-mission profile by default on imported missions.
 4. Implement two-phase `gmind plan --out FILE` and `gmind apply FILE` with state-drift detection before execution.
 5. Replace `gmind-mission`'s minimal safety gate with the shared `ghost-world` certifier once thermal calibration and decision replay settle, then enable higher-risk mission steps (`cast`, `jump`, `harvest`, `craft`) under that certifier.
-6. Confirm game-operator policy on sharing runnable Ghost Protocol missions before building any tribe mission catalog or optional Ed25519 officer signing (Tier 1).
+6. Add optional Ed25519 officer signing (Tier 1) and a tribe mission catalog once tribe officers actively distribute multi-step playbooks.
 
 ## What stays out until triggered
 
 | Cut or deferred | Trigger to revisit |
 |---|---|
-| Embedded scripting in shared missions (Starlark, Lua, Rhai, Wasmtime) | A proven tribe mission pattern that declarative steps plus typed parameters cannot express, and only inside a fuel-metered sandbox after operator policy is clear |
+| Embedded scripting in shared missions (Starlark, Lua, Rhai, Wasmtime) | A proven tribe mission pattern that declarative steps plus typed parameters cannot express, and only inside a fuel-metered sandbox |
 | Policy DSL (Cedar, CEL) | Recurring runtime boolean predicates that neither `ghost-world` physics nor the local overlay can express |
 | Ed25519 officer signing (Tier 1) | Tribe officers actively distributing multi-step playbooks that need authorship verification beyond chat history |
-| Central mission registry or auto-updater | Active tribe mission library after operator terms allow shared missions; would require provenance and compromise handling modelled on The Update Framework (TUF) |
+| Central mission registry or auto-updater | Active tribe mission library needing provenance and compromise handling modelled on The Update Framework (TUF) |

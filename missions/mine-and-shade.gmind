@@ -1,0 +1,13 @@
+# Portable parameterized mining + shade mission in strict ASCII plain-text format
+mission "Mine and Shade"
+description "Mine matching asteroids with beam-corridor checks, then park in shade"
+format 1
+allow scopes observe, nav, cargo, industry
+allow actions harvest, shade, wait
+require module "Cutting Laser"
+param rock_kind: string = "Bone"
+param max_cuts: integer = 2 [1..10]
+---
+harvest $rock_kind stock=1000 yields="Lampblack:800,Inkstone:50" max_cuts=$max_cuts cut_s=15
+shade
+wait 15s

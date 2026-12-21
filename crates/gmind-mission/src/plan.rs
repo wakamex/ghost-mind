@@ -12,10 +12,12 @@ use crate::mission::{
 use crate::overlay::LocalOverlay;
 use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, find_nearest_occluder, norm,
-    resolve_module, resolve_target, sub,
+    resolve_mining_module, resolve_module, resolve_stargate, resolve_target, sub,
 };
 use crate::runner::{RunOptions, RunReport, StepOutcome, run_mission};
-use crate::safety::{SafetyVerdict, evaluate_preflight, read_safety_snapshot};
+use crate::safety::{
+    SafetyVerdict, ensure_certified, evaluate_preflight, read_safety_snapshot,
+};
 use crate::step::{MissionStep, Step};
 use anyhow::{Context, Result, bail};
 use gmind_client::GhostClient;
@@ -170,6 +172,22 @@ pub async fn build_plan(
     };
     plan.plan_sha256 = plan.compute_hash()?;
     Ok(plan)
+}
+
+async fn count_salves_in_cargo(client: &mut impl GhostClient) -> Result<u32> {
+    let cargo = client.call("list_cargo", json!({})).await?;
+    let count: u64 = cargo["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| {
+            i["type_name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case("Thermal Salve"))
+        })
+        .map(|i| i["quantity"].as_f64().unwrap_or(0.0).max(0.0) as u64)
+        .sum();
+    Ok(u32::try_from(count).unwrap_or(u32::MAX))
 }
 
 async fn check_requirements(
@@ -331,6 +349,147 @@ async fn resolve_step_for_plan(
                 });
                 (concrete, Some(geom.shade_point), detail)
             }
+        }
+        Step::Cast {
+            gate_to,
+            point,
+            target_id,
+            refuel,
+            ..
+        } => {
+            let (quote_args, dest_pos, label) = if let Some(g) = gate_to {
+                let gate = resolve_stargate(client, g).await?;
+                let tid = gate
+                    .target_id
+                    .with_context(|| format!("Stargate to \"{g}\" has no cast target_id"))?;
+                (json!({"target_id": tid}), None, format!("gate_to:{g}"))
+            } else if let Some(p) = point {
+                if let Some(reason) = overlay.check_destination(snap.solar_system_id, *p) {
+                    bail!("step {idx} cast destination blocked by local overlay: {reason}");
+                }
+                let here = snap.position.unwrap_or([0.0; 3]);
+                let dist = norm(sub(*p, here));
+                (
+                    json!({"target_id": 0, "x": p[0], "y": p[1], "z": p[2], "distance": dist}),
+                    Some(*p),
+                    "point".to_owned(),
+                )
+            } else if let Some(tid) = target_id {
+                (json!({"target_id": tid}), None, format!("target_id:{tid}"))
+            } else {
+                bail!("cast step {idx} requires gate_to, point, or target_id");
+            };
+            let quote = client.call("get_cast_quote", quote_args).await?;
+            let spread = quote["landing_spread"].as_f64().unwrap_or(0.0);
+            let arrival = quote["arrival"].as_f64().unwrap_or(0.0);
+            let dest_k = quote["external_k"]
+                .as_f64()
+                .unwrap_or(snap.external_k);
+            if quote["castable"] == false || arrival < 0.95 {
+                bail!(
+                    "cast quote not acceptable for {label}: castable={}, arrival={arrival:.2}",
+                    quote["castable"]
+                );
+            }
+            let salves = count_salves_in_cargo(client).await.unwrap_or(0);
+            ensure_certified(
+                "cast",
+                snap.certify_cast(dest_pos, spread, dest_k, salves, &overlay.avoid_zones),
+            )?;
+            (
+                step.clone(),
+                dest_pos,
+                json!({
+                    "action": "cast",
+                    "destination": label,
+                    "arrival": arrival,
+                    "landing_spread_m": spread,
+                    "refuel": refuel,
+                }),
+            )
+        }
+        Step::Jump { gate_to, target } => {
+            ensure_certified("jump", snap.certify_jump(&overlay.avoid_zones))?;
+            let (ball_id, label) = if let Some(g) = gate_to {
+                let gate = resolve_stargate(client, g).await?;
+                let bid = gate
+                    .ball_id
+                    .with_context(|| format!("Stargate to \"{g}\" not on local overview"))?;
+                (bid, format!("gate_to:{g}"))
+            } else if let Some(t) = target {
+                let resolved = resolve_target(client, t).await?;
+                (resolved.ball_id, t.describe())
+            } else {
+                bail!("jump step {idx} requires gate_to or target");
+            };
+            (
+                step.clone(),
+                None,
+                json!({"action": "jump", "gate_ball_id": ball_id, "label": label}),
+            )
+        }
+        Step::Harvest {
+            kind,
+            target,
+            stock,
+            ..
+        } => {
+            let miner = resolve_mining_module(client).await?;
+            let rock = match target {
+                Some(t) => resolve_target(client, t).await?,
+                None => {
+                    resolve_target(
+                        client,
+                        &crate::step::Target::ByType(crate::step::TypeTarget {
+                            type_name: kind.clone(),
+                            max_distance: None,
+                        }),
+                    )
+                    .await?
+                }
+            };
+            ensure_certified(
+                "harvest",
+                snap.certify_start_mining(&rock.ball_id, None, &overlay.avoid_zones),
+            )?;
+            (
+                step.clone(),
+                None,
+                json!({
+                    "action": "harvest",
+                    "module": miner.type_name,
+                    "rock_ball_id": rock.ball_id,
+                    "rock_type": rock.type_name,
+                    "stock": stock,
+                }),
+            )
+        }
+        Step::Craft {
+            module,
+            module_id,
+            recipe_id,
+            runs,
+            fit,
+            ..
+        } => {
+            let mtarget = match (module, module_id) {
+                (Some(m), _) => m.clone(),
+                (None, Some(id)) => crate::step::ModuleTarget::ById(*id),
+                (None, None) => bail!("craft step {idx} requires module or module_id"),
+            };
+            let resolved = resolve_module(client, &mtarget).await?;
+            (
+                step.clone(),
+                None,
+                json!({
+                    "action": "craft",
+                    "module": resolved.type_name,
+                    "module_id": resolved.module_id,
+                    "recipe_id": recipe_id,
+                    "runs": runs,
+                    "fit": fit,
+                }),
+            )
         }
         other => (other.clone(), None, json!({"action": other.kind()})),
     };

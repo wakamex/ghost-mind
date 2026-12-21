@@ -667,9 +667,9 @@ pub const STEP_DOCS: &[StepDoc] = &[
     },
     StepDoc {
         kind: "craft",
-        executable: false,
+        executable: true,
         fields: "module (type name or {type}) | module_id, recipe_id, runs?, keep?, fit?",
-        summary: "Parsed and linted; executed by downstream industrial controller",
+        summary: "Run an industry job on a module resolved by type, wait, and collect output",
     },
     StepDoc {
         kind: "finish_orders",
@@ -679,21 +679,21 @@ pub const STEP_DOCS: &[StepDoc] = &[
     },
     StepDoc {
         kind: "cast",
-        executable: false,
+        executable: true,
         fields: "gate_to? | point? | target_id?, refuel?, exit_candidates?",
-        summary: "Parsed and linted; requires full thermal certifier before execution",
+        summary: "Quote, certify with ghost-world safety_filter, plot, commit, and land a cast",
     },
     StepDoc {
         kind: "static_cast",
         executable: false,
         fields: "target",
-        summary: "Parsed and linted; requires full thermal certifier before execution",
+        summary: "Parsed and linted; executed by downstream static-cast controller",
     },
     StepDoc {
         kind: "jump",
-        executable: false,
+        executable: true,
         fields: "gate_to? | target?",
-        summary: "Parsed and linted; requires full thermal certifier before execution",
+        summary: "Resolve a stargate by destination name or target, approach, and jump",
     },
     StepDoc {
         kind: "scout_system",
@@ -715,9 +715,9 @@ pub const STEP_DOCS: &[StepDoc] = &[
     },
     StepDoc {
         kind: "harvest",
-        executable: false,
+        executable: true,
         fields: "kind, stock, yields, target?, room?, max_cuts?, cut_s?, max_rock_s?, only_wanted?",
-        summary: "Parsed and linted; executed by downstream mining controller",
+        summary: "Mine matching asteroids with ghost-world beam-corridor checks until stock or cut limit",
     },
     StepDoc {
         kind: "extract",
@@ -918,6 +918,61 @@ pub fn mission_json_schema() -> Value {
                 "type": { "type": "string" },
                 "radius": { "type": "number", "exclusiveMinimum": 0 },
                 "room": { "type": "number", "minimum": 0 },
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "required": ["do"],
+            "properties": {
+                "do": { "const": "cast" },
+                "gate_to": { "type": "string" },
+                "point": vec3,
+                "target_id": { "type": "integer", "minimum": 1 },
+                "refuel": { "type": "boolean" },
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "required": ["do"],
+            "properties": {
+                "do": { "const": "jump" },
+                "gate_to": { "type": "string" },
+                "target": target_ref,
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "required": ["do", "kind", "stock", "yields"],
+            "properties": {
+                "do": { "const": "harvest" },
+                "kind": { "type": "string" },
+                "target": target_ref,
+                "stock": { "type": "number", "exclusiveMinimum": 0 },
+                "yields": { "type": "object", "additionalProperties": { "type": "number" } },
+                "max_cuts": { "type": "integer", "minimum": 1 },
+                "cut_s": { "type": "integer", "minimum": 1 },
+                "max_rock_s": { "type": "integer", "minimum": 1 },
+                "only_wanted": { "type": "boolean" },
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "required": ["do", "recipe_id"],
+            "properties": {
+                "do": { "const": "craft" },
+                "module": module_target_ref,
+                "recipe_id": { "type": "integer", "minimum": 1 },
+                "runs": { "type": "integer", "minimum": 1 },
+                "keep": { "type": "array", "items": { "type": "string" } },
+                "fit": { "type": "boolean" },
                 "note": { "type": "string" }
             },
             "additionalProperties": false

@@ -1,14 +1,14 @@
 //! Safe mission runner with `--dry-run`, anti-sun shade parking, and continuous threat checks.
 
 use crate::resolve::{
-    DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, find_nearest_occluder, resolve_module,
-    resolve_target,
+    DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, find_nearest_occluder, norm,
+    resolve_mining_module, resolve_module, resolve_stargate, resolve_target, sub,
 };
 use crate::safety::{
-    SafetyLimits, SafetySnapshot, SafetyVerdict, evaluate_inflight, evaluate_preflight,
-    read_safety_snapshot,
+    SafetyLimits, SafetySnapshot, SafetyVerdict, ensure_certified, evaluate_inflight,
+    evaluate_preflight, read_safety_snapshot,
 };
-use crate::step::{MissionStep, Step};
+use crate::step::{MissionStep, ModuleTarget, Step, Target, TypeTarget};
 use anyhow::{Context, Result, bail};
 use gmind_client::GhostClient;
 use serde::Serialize;
@@ -270,6 +270,87 @@ async fn plan_step_dry_run(
         } => json!({"action": "install_exterior_module", "type": module_type, "facing": facing}),
         Step::Uninstall { module_type } => {
             json!({"action": "uninstall_module", "type": module_type})
+        }
+        Step::Cast {
+            gate_to,
+            point,
+            target_id,
+            refuel,
+            ..
+        } => {
+            let dest = if let Some(g) = gate_to {
+                let gate = resolve_stargate(client, g).await?;
+                json!({"gate_to": g, "target_id": gate.target_id, "distance_m": gate.distance_m})
+            } else if let Some(p) = point {
+                json!({"point": p})
+            } else {
+                json!({"target_id": target_id})
+            };
+            json!({"action": "cast", "destination": dest, "refuel": refuel})
+        }
+        Step::Jump { gate_to, target } => {
+            let dest = if let Some(g) = gate_to {
+                let gate = resolve_stargate(client, g).await?;
+                json!({"gate_to": g, "ball_id": gate.ball_id})
+            } else if let Some(t) = target {
+                let resolved = resolve_target(client, t).await?;
+                json!({"ball_id": resolved.ball_id, "type": resolved.type_name})
+            } else {
+                json!(null)
+            };
+            json!({"action": "jump", "destination": dest})
+        }
+        Step::Harvest {
+            kind,
+            target,
+            stock,
+            max_cuts,
+            ..
+        } => {
+            let miner = resolve_mining_module(client).await?;
+            let rock = match target {
+                Some(t) => resolve_target(client, t).await?,
+                None => {
+                    resolve_target(
+                        client,
+                        &Target::ByType(TypeTarget {
+                            type_name: kind.clone(),
+                            max_distance: None,
+                        }),
+                    )
+                    .await?
+                }
+            };
+            json!({
+                "action": "harvest",
+                "module": miner.type_name,
+                "rock_ball_id": rock.ball_id,
+                "stock": stock,
+                "max_cuts": max_cuts,
+            })
+        }
+        Step::Craft {
+            module,
+            module_id,
+            recipe_id,
+            runs,
+            fit,
+            ..
+        } => {
+            let mtarget = match (module, module_id) {
+                (Some(m), _) => m.clone(),
+                (None, Some(id)) => ModuleTarget::ById(*id),
+                (None, None) => bail!("craft step {idx} requires module or module_id"),
+            };
+            let resolved = resolve_module(client, &mtarget).await?;
+            json!({
+                "action": "craft",
+                "module": resolved.type_name,
+                "module_id": resolved.module_id,
+                "recipe_id": recipe_id,
+                "runs": runs,
+                "fit": fit,
+            })
         }
         Step::Call {
             command, arguments, ..
@@ -636,6 +717,76 @@ async fn execute_step(
                 .await?;
             json!({"type": module_type, "result": result})
         }
+        Step::Cast {
+            gate_to,
+            point,
+            target_id,
+            refuel,
+            ..
+        } => {
+            execute_cast(
+                client,
+                gate_to.as_deref(),
+                *point,
+                *target_id,
+                *refuel == Some(true),
+                baseline_hull_damage,
+                options,
+            )
+            .await?
+        }
+        Step::Jump { gate_to, target } => {
+            execute_jump(
+                client,
+                gate_to.as_deref(),
+                target.as_ref(),
+                baseline_hull_damage,
+                options,
+            )
+            .await?
+        }
+        Step::Harvest {
+            kind,
+            target,
+            stock,
+            yields,
+            max_cuts,
+            cut_s,
+            ..
+        } => {
+            execute_harvest(
+                client,
+                kind,
+                target.as_ref(),
+                *stock,
+                yields,
+                *max_cuts,
+                *cut_s,
+                baseline_hull_damage,
+                options,
+            )
+            .await?
+        }
+        Step::Craft {
+            module,
+            module_id,
+            recipe_id,
+            runs,
+            fit,
+            ..
+        } => {
+            execute_craft(
+                client,
+                module.as_ref(),
+                *module_id,
+                *recipe_id,
+                *runs,
+                *fit,
+                baseline_hull_damage,
+                options,
+            )
+            .await?
+        }
         Step::Call {
             command, arguments, ..
         } => {
@@ -758,6 +909,450 @@ fn matching_loot_targets(nearby: &Value, object_type: Option<&str>) -> Vec<Strin
                 .or_else(|| o["ball_id"].as_u64().map(|n| n.to_string()))
         })
         .collect()
+}
+
+async fn count_cargo_qty(client: &mut impl GhostClient, type_name: &str) -> Result<f64> {
+    let cargo = client.call("list_cargo", json!({})).await?;
+    let total = cargo["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| {
+            i["type_name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(type_name))
+        })
+        .map(|i| i["quantity"].as_f64().unwrap_or(0.0))
+        .sum();
+    Ok(total)
+}
+
+async fn execute_cast(
+    client: &mut impl GhostClient,
+    gate_to: Option<&str>,
+    point: Option<[f64; 3]>,
+    target_id: Option<u64>,
+    do_refuel: bool,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<Value> {
+    let snap = read_safety_snapshot(client, &options.limits).await?;
+    let (plot_args, quote_args, dest_pos, label) = if let Some(g) = gate_to {
+        let gate = resolve_stargate(client, g).await?;
+        let tid = gate
+            .target_id
+            .with_context(|| format!("Stargate to \"{g}\" has no cast target_id"))?;
+        (
+            json!({"target_id": tid, "align": true}),
+            json!({"target_id": tid}),
+            None,
+            format!("gate_to:{g}"),
+        )
+    } else if let Some(p) = point {
+        let here = snap.position.unwrap_or([0.0; 3]);
+        let dist = norm(sub(p, here));
+        (
+            json!({"target_id": 0, "x": p[0], "y": p[1], "z": p[2], "distance": dist, "align": true}),
+            json!({"target_id": 0, "x": p[0], "y": p[1], "z": p[2], "distance": dist}),
+            Some(p),
+            "point".to_owned(),
+        )
+    } else if let Some(tid) = target_id {
+        (
+            json!({"target_id": tid, "align": true}),
+            json!({"target_id": tid}),
+            None,
+            format!("target_id:{tid}"),
+        )
+    } else {
+        bail!("cast requires gate_to, point, or target_id");
+    };
+
+    if do_refuel {
+        let _ = client.call("refuel", json!({"amount": 0})).await?;
+    }
+
+    let quote = client.call("get_cast_quote", quote_args).await?;
+    let arrival = quote["arrival"].as_f64().unwrap_or(0.0);
+    let spread = quote["landing_spread"].as_f64().unwrap_or(0.0);
+    let dest_k = quote["external_k"].as_f64().unwrap_or(snap.external_k);
+    if quote["castable"] == false || arrival < 0.95 {
+        bail!(
+            "cast quote refused for {label}: castable={}, arrival={arrival:.2}",
+            quote["castable"]
+        );
+    }
+
+    let salves = count_cargo_qty(client, "Thermal Salve")
+        .await
+        .unwrap_or(0.0)
+        .max(0.0) as u32;
+    ensure_certified(
+        "cast",
+        snap.certify_cast(dest_pos, spread, dest_k, salves, &[]),
+    )?;
+
+    client.call("cast_plot", plot_args).await?;
+
+    // Wait for alignment while watching threats; abort plot if safety refuses before commit.
+    for _ in 0..options.max_flight_polls {
+        let st = client.call("get_cast_status", json!({})).await?;
+        let aligned = st["aligned"] == true || st["ready"] == true;
+        if aligned {
+            break;
+        }
+        client.wait_event(&[], options.poll_interval).await?;
+        let cur = read_safety_snapshot(client, &options.limits).await?;
+        if let SafetyVerdict::Refuse(reasons) =
+            evaluate_inflight(&cur, baseline_hull_damage, &options.limits)
+        {
+            let _ = client.call("cast_abort", json!({})).await;
+            bail!("cast aborted before commit for safety: {}", reasons.join("; "));
+        }
+    }
+
+    // Re-certify immediately prior to irreversible cast_commit.
+    let pre_commit = read_safety_snapshot(client, &options.limits).await?;
+    ensure_certified(
+        "cast_commit",
+        pre_commit.certify_cast(dest_pos, spread, dest_k, salves, &[]),
+    )?;
+    client.call("cast_commit", json!({})).await?;
+
+    // Wait for landing.
+    for _ in 0..options.max_flight_polls {
+        client.wait_event(&[], options.poll_interval).await?;
+        let st = client.call("get_cast_status", json!({})).await?;
+        let phase = &st["phase"];
+        if phase["name"] == "stopped" {
+            bail!("cast charge stopped before landing");
+        }
+        if (phase["name"] == "landing" && phase["left_s"].as_f64().unwrap_or(1.0) <= 0.0)
+            || (st["charging"] == false && st["plotted"] == false)
+        {
+            return Ok(json!({
+                "destination": label,
+                "arrival": arrival,
+                "landing_spread_m": spread,
+            }));
+        }
+    }
+    bail!("cast did not complete landing before timeout")
+}
+
+async fn execute_jump(
+    client: &mut impl GhostClient,
+    gate_to: Option<&str>,
+    target: Option<&Target>,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<Value> {
+    let snap = read_safety_snapshot(client, &options.limits).await?;
+    ensure_certified("jump", snap.certify_jump(&[]))?;
+    let start_system = snap.solar_system_id;
+
+    let (ball_id, label) = if let Some(g) = gate_to {
+        let gate = resolve_stargate(client, g).await?;
+        let bid = gate
+            .ball_id
+            .with_context(|| format!("Stargate to \"{g}\" not visible on local overview"))?;
+        (bid, format!("gate_to:{g}"))
+    } else if let Some(t) = target {
+        let resolved = resolve_target(client, t).await?;
+        (resolved.ball_id, t.describe())
+    } else {
+        bail!("jump requires gate_to or target");
+    };
+
+    let dist = client
+        .call("get_direction", json!({"ball_id": ball_id}))
+        .await
+        .ok()
+        .and_then(|d| d["distance"].as_f64())
+        .unwrap_or(0.0);
+    if dist > 2_500.0 {
+        fly_object_guarded(client, &ball_id, 1_500.0, baseline_hull_damage, options).await?;
+    }
+
+    let pre = read_safety_snapshot(client, &options.limits).await?;
+    ensure_certified("jump_gate", pre.certify_jump(&[]))?;
+    client.call("jump_gate", json!({"ball_id": ball_id})).await?;
+
+    for _ in 0..options.max_flight_polls.min(30) {
+        client.wait_event(&[], options.poll_interval).await?;
+        if let Ok(state) = client.call("get_ship_state", json!({})).await {
+            let new_sys = state["solar_system_id"].as_u64().unwrap_or(start_system);
+            if new_sys != 0 && new_sys != start_system {
+                return Ok(json!({
+                    "gate": label,
+                    "from_system": start_system,
+                    "to_system": new_sys,
+                }));
+            }
+        }
+    }
+    Ok(json!({"gate": label, "jumped": true}))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_harvest(
+    client: &mut impl GhostClient,
+    kind: &str,
+    target: Option<&Target>,
+    stock: f64,
+    yields: &std::collections::BTreeMap<String, f64>,
+    max_cuts: Option<usize>,
+    cut_s: Option<u64>,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<Value> {
+    let miner = resolve_mining_module(client).await?;
+    let rock = match target {
+        Some(t) => resolve_target(client, t).await?,
+        None => {
+            resolve_target(
+                client,
+                &Target::ByType(TypeTarget {
+                    type_name: kind.to_owned(),
+                    max_distance: None,
+                }),
+            )
+            .await?
+        }
+    };
+
+    let dist = client
+        .call("get_direction", json!({"ball_id": rock.ball_id}))
+        .await
+        .ok()
+        .and_then(|d| d["distance"].as_f64())
+        .unwrap_or(rock.distance_m);
+    if dist > 1_500.0 {
+        fly_object_guarded(client, &rock.ball_id, 600.0, baseline_hull_damage, options).await?;
+    }
+
+    let cycles = max_cuts.unwrap_or(1).max(1);
+    let cut_wait = Duration::from_secs(cut_s.unwrap_or(15));
+    let mut cuts_done = 0usize;
+    let mut gained_value = 0.0_f64;
+
+    for _ in 0..cycles {
+        let snap = read_safety_snapshot(client, &options.limits).await?;
+        if let SafetyVerdict::Refuse(reasons) =
+            evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
+        {
+            bail!("harvest refused before cut for safety: {}", reasons.join("; "));
+        }
+        ensure_certified(
+            "start_mining",
+            snap.certify_start_mining(&rock.ball_id, None, &[]),
+        )?;
+
+        let before = cargo_yield_value(client, yields).await.unwrap_or(0.0);
+        client
+            .call(
+                "start_mining",
+                json!({"module_id": miner.module_id, "ball_id": rock.ball_id}),
+            )
+            .await?;
+
+        let wait_slice = if options.poll_interval.is_zero() {
+            Duration::ZERO
+        } else {
+            cut_wait.min(options.poll_interval)
+        };
+        let polls = if options.poll_interval.is_zero() {
+            1
+        } else {
+            (cut_wait.as_secs_f64() / options.poll_interval.as_secs_f64()).ceil() as usize
+        }
+        .max(1);
+
+        let mut aborted: Option<String> = None;
+        for _ in 0..polls {
+            client.wait_event(&[], wait_slice).await?;
+            let mid = read_safety_snapshot(client, &options.limits).await?;
+            if let SafetyVerdict::Refuse(reasons) =
+                evaluate_inflight(&mid, baseline_hull_damage, &options.limits)
+            {
+                aborted = Some(reasons.join("; "));
+                break;
+            }
+            if let Err(err) = ensure_certified(
+                "mining_corridor",
+                mid.certify_start_mining(&rock.ball_id, None, &[]),
+            ) {
+                aborted = Some(format!("{err:#}"));
+                break;
+            }
+        }
+
+        let _ = client
+            .call("stop_mining", json!({"module_id": miner.module_id}))
+            .await;
+
+        if let Some(reason) = aborted {
+            bail!("harvest aborted and stopped beam for safety: {reason}");
+        }
+
+        cuts_done += 1;
+        let after = cargo_yield_value(client, yields).await.unwrap_or(before);
+        gained_value += (after - before).max(0.0);
+        if gained_value >= stock {
+            break;
+        }
+    }
+
+    Ok(json!({
+        "kind": kind,
+        "rock_ball_id": rock.ball_id,
+        "module": miner.type_name,
+        "cuts": cuts_done,
+        "gained_stock": gained_value,
+    }))
+}
+
+async fn cargo_yield_value(
+    client: &mut impl GhostClient,
+    yields: &std::collections::BTreeMap<String, f64>,
+) -> Result<f64> {
+    let cargo = client.call("list_cargo", json!({})).await?;
+    let mut total = 0.0;
+    for item in cargo["items"].as_array().into_iter().flatten() {
+        let name = item["type_name"].as_str().unwrap_or("");
+        let qty = item["quantity"].as_f64().unwrap_or(0.0);
+        for (ore, worth) in yields {
+            if name.eq_ignore_ascii_case(ore) {
+                total += qty * worth;
+            }
+        }
+    }
+    Ok(total)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_craft(
+    client: &mut impl GhostClient,
+    module: Option<&ModuleTarget>,
+    module_id: Option<u64>,
+    recipe_id: u64,
+    runs: Option<u64>,
+    fit: bool,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<Value> {
+    let mtarget = match (module, module_id) {
+        (Some(m), _) => m.clone(),
+        (None, Some(id)) => ModuleTarget::ById(id),
+        (None, None) => bail!("craft requires module or module_id"),
+    };
+    let resolved = resolve_module(client, &mtarget).await?;
+
+    // Collect any already-finished job sitting on this module first.
+    if let Ok(ind) = client.call("list_industry", json!({})).await
+        && module_job_state(&ind, &resolved.module_id).as_deref() == Some("ready")
+    {
+        let _ = client
+            .call(
+                "collect_output",
+                json!({"module_id": resolved.module_id, "destination_id": 0}),
+            )
+            .await?;
+    }
+
+    let mut args = json!({
+        "module_id": resolved.module_id,
+        "recipe_id": recipe_id,
+        "runs": runs.unwrap_or(1),
+    });
+    let start_res = client.call("start_job", args.clone()).await;
+    if let Err(err) = start_res {
+        // Respect game's "at most N" stack cap cleanly if requested runs exceed available stacks.
+        if let Some(cap) = err
+            .to_string()
+            .split("at most ")
+            .nth(1)
+            .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|n| n.parse::<u64>().ok())
+            && cap > 0
+        {
+            args["runs"] = json!(cap);
+            client.call("start_job", args).await?;
+        } else {
+            return Err(err);
+        }
+    }
+
+    // Wait for job completion while monitoring safety.
+    for _ in 0..options.max_flight_polls {
+        client.wait_event(&[], options.poll_interval).await?;
+        let snap = read_safety_snapshot(client, &options.limits).await?;
+        if let SafetyVerdict::Refuse(reasons) =
+            evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
+        {
+            bail!("craft aborted while waiting on job for safety: {}", reasons.join("; "));
+        }
+        let ind = client.call("list_industry", json!({})).await?;
+        match module_job_state(&ind, &resolved.module_id).as_deref() {
+            Some("ready") => {
+                let collected = client
+                    .call(
+                        "collect_output",
+                        json!({"module_id": resolved.module_id, "destination_id": 0}),
+                    )
+                    .await?;
+                if fit
+                    && let Some(first_type) = collected["items"]
+                        .as_array()
+                        .and_then(|a| a.first())
+                        .and_then(|i| i["type_name"].as_str())
+                    && let Some(item_id) = find_cargo_item(client, first_type).await?
+                    && let Ok(spots) = client
+                        .call("list_fit_spots", json!({"item_id": item_id}))
+                        .await
+                    && let Some(spot) = spots["spots"].as_array().and_then(|s| s.first())
+                {
+                    let _ = client
+                        .call(
+                            "install_module",
+                            json!({
+                                "item_id": item_id,
+                                "section_id": spot["section_id"],
+                                "level": spot["level"],
+                                "rotation": spot["rotation"],
+                                "x": spot["x"],
+                                "y": spot["y"],
+                            }),
+                        )
+                        .await?;
+                }
+                return Ok(json!({
+                    "module": resolved.type_name,
+                    "recipe_id": recipe_id,
+                    "collected": collected,
+                }));
+            }
+            Some("idle") | None => {
+                return Ok(json!({
+                    "module": resolved.type_name,
+                    "recipe_id": recipe_id,
+                    "state": "idle",
+                }));
+            }
+            _ => {}
+        }
+    }
+    bail!("craft job on {} did not finish before timeout", resolved.type_name)
+}
+
+fn module_job_state(industry: &Value, module_id: &Value) -> Option<String> {
+    industry["modules"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|m| m.get("module_id") == Some(module_id))
+        .and_then(|m| m["job"]["state"].as_str())
+        .map(str::to_owned)
 }
 
 async fn find_cargo_item(client: &mut impl GhostClient, type_name: &str) -> Result<Option<Value>> {
@@ -1040,5 +1635,140 @@ mod tests {
         assert_eq!(report.steps[1].detail["looted"], json!(1));
         assert!(client.history().iter().any(|c| c.command == "take"));
         assert!(client.history().iter().any(|c| c.command == "loot"));
+    }
+
+    #[tokio::test]
+    async fn certified_cast_and_jump_succeed_and_unsafe_sunlit_cast_is_rejected() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        client.set_default(
+            "get_temperature",
+            json!({"external": 80.0, "internal": 110.0, "overheat_at": 500.0}),
+        );
+        client.set_default(
+            "list_overview",
+            json!({"objects": [{"ball_id": "gate-1", "item_id": 60000001, "group_name": "Stargate", "name": "Stargate (SYS-B)", "distance": 500_000.0}]}),
+        );
+        client.set_default(
+            "get_cast_quote",
+            json!({"castable": true, "arrival": 0.99, "landing_spread": 2_000.0, "external_k": 80.0}),
+        );
+        client.set_default("list_cargo", json!({"items": [{"type_name": "Thermal Salve", "quantity": 8.0}]}));
+        client.set_default("cast_plot", json!({"ok": true}));
+        client.set_default("cast_commit", json!({"ok": true}));
+        client.push_reply("get_cast_status", json!({"plotted": true, "aligned": true}));
+        client.set_default("get_cast_status", json!({"plotted": false, "charging": false, "phase": {"name": "landing", "left_s": 0.0}}));
+        client.set_default("get_direction", json!({"distance": 1_200.0}));
+        client.set_default("jump_gate", json!({"ok": true}));
+
+        let steps = parse_mission_str(
+            r#"[
+                {"do": "cast", "gate_to": "SYS-B"},
+                {"do": "jump", "gate_to": "SYS-B"}
+            ]"#,
+        )
+        .unwrap();
+        let report = run_mission(
+            &mut client,
+            &steps,
+            &RunOptions {
+                poll_interval: Duration::ZERO,
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.steps.len(), 2);
+        assert!(client.history().iter().any(|c| c.command == "cast_commit"));
+        assert!(client.history().iter().any(|c| c.command == "jump_gate"));
+
+        // Zero salves into a hot sunlit landing (650 K) must be rejected by ghost-world certifier.
+        let mut hot_client = MockClient::new();
+        seed_safe_space(&mut hot_client);
+        hot_client.set_default(
+            "get_temperature",
+            json!({"external": 80.0, "internal": 110.0, "overheat_at": 500.0}),
+        );
+        hot_client.set_default(
+            "list_overview",
+            json!({"objects": [{"ball_id": "gate-1", "item_id": 60000001, "group_name": "Stargate", "name": "Stargate (HOT-SYS)", "distance": 500_000.0}]}),
+        );
+        hot_client.set_default(
+            "get_cast_quote",
+            json!({"castable": true, "arrival": 0.99, "landing_spread": 5_000.0, "external_k": 650.0}),
+        );
+        hot_client.set_default("list_cargo", json!({"items": []}));
+        let hot_steps = parse_mission_str(r#"[{"do": "cast", "gate_to": "HOT-SYS"}]"#).unwrap();
+        let err = run_mission(
+            &mut hot_client,
+            &hot_steps,
+            &RunOptions {
+                poll_interval: Duration::ZERO,
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("ghost-world safety certifier"),
+            "expected ghost-world certifier refusal, got: {err:#}"
+        );
+        assert!(!hot_client.history().iter().any(|c| c.command == "cast_commit"));
+    }
+
+    #[tokio::test]
+    async fn harvest_and_craft_resolve_modules_by_type_and_complete() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        client.set_default(
+            "get_temperature",
+            json!({"external": 85.0, "internal": 110.0, "overheat_at": 500.0}),
+        );
+        client.set_default(
+            "list_modules",
+            json!({
+                "modules": [
+                    {"module_id": 3, "type_name": "Cutting Laser", "group_name": "Mining Laser", "online": true},
+                    {"module_id": 7, "type_name": "Emergency Printer", "group_name": "Printer", "online": true}
+                ]
+            }),
+        );
+        client.set_default(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "rock-9", "category_name": "Asteroid", "type_name": "Bone", "distance": 800.0}]}),
+        );
+        client.set_default("get_direction", json!({"distance": 800.0}));
+        client.set_default("start_mining", json!({"ok": true}));
+        client.set_default("stop_mining", json!({"ok": true}));
+        client.push_reply("list_cargo", json!({"items": []}));
+        client.set_default("list_cargo", json!({"items": [{"type_name": "Lampblack", "quantity": 2.0}]}));
+        client.push_reply("list_industry", json!({"modules": [{"module_id": 7, "job": {"state": "idle"}}]}));
+        client.set_default("start_job", json!({"ok": true}));
+        client.set_default("list_industry", json!({"modules": [{"module_id": 7, "job": {"state": "ready"}}]}));
+        client.set_default("collect_output", json!({"items": [{"type_name": "Thermal Salve", "quantity": 1.0}]}));
+
+        let steps = parse_mission_str(
+            r#"[
+                {"do": "harvest", "kind": "Bone", "stock": 1000, "yields": {"Lampblack": 800}, "max_cuts": 2, "cut_s": 1},
+                {"do": "craft", "module": "Emergency Printer", "recipe_id": 68, "runs": 1}
+            ]"#,
+        )
+        .unwrap();
+        let report = run_mission(
+            &mut client,
+            &steps,
+            &RunOptions {
+                poll_interval: Duration::ZERO,
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.steps[0].detail["cuts"], json!(1));
+        assert_eq!(report.steps[0].detail["gained_stock"], json!(1600.0));
+        assert!(client.history().iter().any(|c| c.command == "start_mining"));
+        assert!(client.history().iter().any(|c| c.command == "stop_mining"));
+        assert!(client.history().iter().any(|c| c.command == "start_job"));
+        assert!(client.history().iter().any(|c| c.command == "collect_output"));
     }
 }

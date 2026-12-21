@@ -24,8 +24,9 @@ pub use overlay::{
 };
 pub use plan::{ExecutionPlan, MAX_APPLY_DRIFT_M, PlannedStep, apply_plan, build_plan};
 pub use resolve::{
-    ResolvedAbility, ResolvedModule, ResolvedTarget, ShadeGeometry, anti_sun_point,
-    compute_anti_sun_shade_point, resolve_ability, resolve_module, resolve_target,
+    ResolvedAbility, ResolvedGate, ResolvedModule, ResolvedTarget, ShadeGeometry, anti_sun_point,
+    compute_anti_sun_shade_point, resolve_ability, resolve_mining_module, resolve_module,
+    resolve_stargate, resolve_target,
 };
 pub use runner::{RunOptions, RunReport, StepOutcome, run_mission};
 pub use safety::{

@@ -830,6 +830,150 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 room,
             })
         }
+        "cast" => {
+            let mut gate_to = None;
+            let mut point = None;
+            let mut refuel = None;
+            let mut i = 1;
+            while i < tokens.len() {
+                let tok = tokens[i].as_str();
+                if let Some(g) = tok
+                    .strip_prefix("gate_to:")
+                    .or_else(|| tok.strip_prefix("gate_to="))
+                {
+                    gate_to = Some(g.to_owned());
+                    i += 1;
+                } else if tok == "refuel" {
+                    refuel = Some(true);
+                    i += 1;
+                } else if tok == "point" {
+                    if i + 3 >= tokens.len() {
+                        bail!("cast point requires x y z");
+                    }
+                    point = Some([
+                        tokens[i + 1].parse().context("invalid x")?,
+                        tokens[i + 2].parse().context("invalid y")?,
+                        tokens[i + 3].parse().context("invalid z")?,
+                    ]);
+                    i += 4;
+                } else {
+                    bail!("unknown cast token \"{tok}\"");
+                }
+            }
+            Ok(Step::Cast {
+                target_id: None,
+                point,
+                gate_to,
+                refuel,
+                exit_candidates: None,
+            })
+        }
+        "jump" => {
+            let mut gate_to = None;
+            let mut target = None;
+            for tok in &tokens[1..] {
+                if let Some(g) = tok
+                    .strip_prefix("gate_to:")
+                    .or_else(|| tok.strip_prefix("gate_to="))
+                {
+                    gate_to = Some(g.to_owned());
+                } else if let Some(ty) = tok.strip_prefix("type:") {
+                    target = Some(Target::ByType(TypeTarget {
+                        type_name: ty.to_owned(),
+                        max_distance: None,
+                    }));
+                } else {
+                    bail!("unknown jump token \"{tok}\"");
+                }
+            }
+            Ok(Step::Jump { target, gate_to })
+        }
+        "harvest" => {
+            if tokens.len() < 2 {
+                bail!("harvest requires rock kind, stock=N, and yields=\"Ore:worth,...\"");
+            }
+            let kind = tokens[1].clone();
+            let mut stock: Option<f64> = None;
+            let mut yields = BTreeMap::new();
+            let mut max_cuts = None;
+            let mut cut_s = None;
+            let mut max_rock_s = None;
+            let mut only_wanted = false;
+            for tok in &tokens[2..] {
+                if let Some(v) = tok.strip_prefix("stock=") {
+                    stock = Some(v.parse().context("invalid stock")?);
+                } else if let Some(v) = tok.strip_prefix("yields=") {
+                    for pair in v.split(',') {
+                        let pair = pair.trim();
+                        if pair.is_empty() {
+                            continue;
+                        }
+                        let (ore, worth) = pair.split_once(':').with_context(|| {
+                            format!("invalid yield entry \"{pair}\"; expected Ore:worth")
+                        })?;
+                        yields.insert(
+                            ore.trim().to_owned(),
+                            worth.trim().parse().context("invalid yield worth")?,
+                        );
+                    }
+                } else if let Some(v) = tok.strip_prefix("max_cuts=") {
+                    max_cuts = Some(v.parse().context("invalid max_cuts")?);
+                } else if let Some(v) = tok.strip_prefix("cut_s=") {
+                    cut_s = Some(v.parse().context("invalid cut_s")?);
+                } else if let Some(v) = tok.strip_prefix("max_rock_s=") {
+                    max_rock_s = Some(v.parse().context("invalid max_rock_s")?);
+                } else if tok == "only_wanted" {
+                    only_wanted = true;
+                } else {
+                    bail!("unknown harvest token \"{tok}\"");
+                }
+            }
+            let stock = stock.context("harvest requires stock=N")?;
+            Ok(Step::Harvest {
+                kind,
+                target: None,
+                stock,
+                yields,
+                room: None,
+                max_cuts,
+                cut_s,
+                max_rock_s,
+                only_wanted,
+                require_clear_exit: None,
+            })
+        }
+        "craft" => {
+            if tokens.len() < 3 {
+                bail!("craft requires module type and recipe=ID (for example `craft \"Emergency Printer\" recipe=68 runs=1`)");
+            }
+            let module = Some(ModuleTarget::ByName(tokens[1].clone()));
+            let mut recipe_id: Option<u64> = None;
+            let mut runs = None;
+            let mut fit = false;
+            for tok in &tokens[2..] {
+                if let Some(v) = tok
+                    .strip_prefix("recipe=")
+                    .or_else(|| tok.strip_prefix("recipe_id="))
+                {
+                    recipe_id = Some(v.parse().context("invalid recipe id")?);
+                } else if let Some(v) = tok.strip_prefix("runs=") {
+                    runs = Some(v.parse().context("invalid runs")?);
+                } else if tok == "fit" {
+                    fit = true;
+                } else {
+                    bail!("unknown craft token \"{tok}\"");
+                }
+            }
+            let recipe_id = recipe_id.context("craft requires recipe=ID")?;
+            Ok(Step::Craft {
+                module,
+                module_id: None,
+                recipe_id,
+                runs,
+                keep: Vec::new(),
+                fit,
+            })
+        }
         "call" => bail!("plain-text shared missions forbid raw `call`"),
         other => bail!("unknown plain-text step verb \"{other}\""),
     }
@@ -1193,6 +1337,91 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             Ok(s)
         }
+        Step::Cast {
+            gate_to,
+            point,
+            refuel,
+            target_id,
+            ..
+        } => {
+            if let Some(id) = target_id {
+                bail!("cannot format hardcoded cast target_id {id} into portable plain text");
+            }
+            let mut s = "cast".to_owned();
+            if let Some(g) = gate_to {
+                s.push_str(&format!(" gate_to:\"{g}\""));
+            } else if let Some(p) = point {
+                s.push_str(&format!(" point {} {} {}", p[0], p[1], p[2]));
+            }
+            if *refuel == Some(true) {
+                s.push_str(" refuel");
+            }
+            Ok(s)
+        }
+        Step::Jump { gate_to, target } => {
+            let mut s = "jump".to_owned();
+            if let Some(g) = gate_to {
+                s.push_str(&format!(" gate_to:\"{g}\""));
+            } else if let Some(t) = target {
+                s.push_str(&format!(" {}", format_plain_target(t)?));
+            }
+            Ok(s)
+        }
+        Step::Harvest {
+            kind,
+            stock,
+            yields,
+            max_cuts,
+            cut_s,
+            max_rock_s,
+            only_wanted,
+            target,
+            ..
+        } => {
+            if target.as_ref().is_some_and(|t| t.is_hardcoded_id()) {
+                bail!("cannot format hardcoded harvest target into portable plain text");
+            }
+            let y: Vec<String> = yields.iter().map(|(k, v)| format!("{k}:{v}")).collect();
+            let mut s = format!("harvest \"{kind}\" stock={stock} yields=\"{}\"", y.join(","));
+            if let Some(mc) = max_cuts {
+                s.push_str(&format!(" max_cuts={mc}"));
+            }
+            if let Some(cs) = cut_s {
+                s.push_str(&format!(" cut_s={cs}"));
+            }
+            if let Some(mr) = max_rock_s {
+                s.push_str(&format!(" max_rock_s={mr}"));
+            }
+            if *only_wanted {
+                s.push_str(" only_wanted");
+            }
+            Ok(s)
+        }
+        Step::Craft {
+            module,
+            module_id,
+            recipe_id,
+            runs,
+            fit,
+            ..
+        } => {
+            if module_id.is_some() {
+                bail!("cannot format numeric module_id into portable plain text");
+            }
+            let mname = match module {
+                Some(ModuleTarget::ByName(n)) => n.as_str(),
+                Some(ModuleTarget::ByType(t)) => t.type_name.as_str(),
+                _ => bail!("craft requires a named module type for portable plain text"),
+            };
+            let mut s = format!("craft \"{mname}\" recipe={recipe_id}");
+            if let Some(r) = runs {
+                s.push_str(&format!(" runs={r}"));
+            }
+            if *fit {
+                s.push_str(" fit");
+            }
+            Ok(s)
+        }
         other => bail!(
             "step kind \"{}\" is not supported in portable plain-text format yet",
             other.kind()
@@ -1364,6 +1593,62 @@ fn describe_step(step: &Step) -> String {
             Some(ty) => format!("Loot nearby \"{ty}\" containers"),
             None => "Loot nearby containers".into(),
         },
+        Step::Cast {
+            gate_to: Some(g),
+            refuel,
+            ..
+        } => format!(
+            "Certify and cast to Stargate for \"{g}\"{}",
+            if *refuel == Some(true) {
+                " (refueling first)"
+            } else {
+                ""
+            }
+        ),
+        Step::Cast {
+            point: Some(p), ..
+        } => format!(
+            "Certify and cast to coordinates [{:.0}, {:.0}, {:.0}]",
+            p[0], p[1], p[2]
+        ),
+        Step::Cast {
+            target_id: Some(id),
+            ..
+        } => format!("Certify and cast to target_id {id}"),
+        Step::Jump {
+            gate_to: Some(g), ..
+        } => format!("Approach and jump Stargate to \"{g}\""),
+        Step::Jump {
+            target: Some(t), ..
+        } => format!("Approach and jump {}", t.describe()),
+        Step::Harvest {
+            kind,
+            stock,
+            max_cuts,
+            ..
+        } => format!(
+            "Mine \"{kind}\" asteroids with beam-corridor checks up to stock {stock:.0}{}",
+            max_cuts
+                .map(|c| format!(" (max {c} cuts)"))
+                .unwrap_or_default()
+        ),
+        Step::Craft {
+            module,
+            module_id,
+            recipe_id,
+            runs,
+            fit,
+            ..
+        } => {
+            let mlabel = module
+                .as_ref()
+                .map(ModuleTarget::describe)
+                .unwrap_or_else(|| format!("module_id {}", module_id.unwrap_or(0)));
+            format!(
+                "Craft recipe {recipe_id} on {mlabel} (runs={:?}, fit={fit})",
+                runs
+            )
+        }
         Step::Call { command, .. } => format!("RAW CALL \"{command}\" (untyped)"),
         other => format!("Step `{}` (downstream executor)", other.kind()),
     }
@@ -1438,5 +1723,36 @@ uninstall "Leap Booster"
     fn rejects_raw_call_in_plain_text_missions() {
         let raw = "mission \"Bad\"\n---\ncall jettison\n";
         assert!(parse_mission_doc_str(raw).is_err());
+    }
+
+    #[test]
+    fn round_trips_cast_jump_harvest_and_craft_plain_text() {
+        let src = r#"
+mission "Gate Mine and Craft"
+format 1
+allow scopes observe, nav, cargo, industry
+allow actions cast, jump, harvest, craft, shade
+require module "Cutting Laser"
+require salves >= 2
+---
+cast gate_to="System Beta" refuel
+jump gate_to="System Beta"
+harvest "Bone" stock=1000 yields="Inkstone:50,Lampblack:800" max_cuts=2 cut_s=15
+craft "Emergency Printer" recipe=68 runs=1
+shade
+"#;
+        let m = parse_mission_doc_str(src).unwrap();
+        assert_eq!(m.steps.len(), 5);
+        assert!(check_mission_permissions(&m).is_empty());
+
+        let formatted = format_mission_text(&m).unwrap();
+        let reparsed = parse_mission_doc_str(&formatted).unwrap();
+        assert_eq!(mission_sha256(&m).unwrap(), mission_sha256(&reparsed).unwrap());
+
+        let explanation = explain_mission(&m, &[]).unwrap();
+        assert!(explanation.contains("Certify and cast to Stargate for \"System Beta\""));
+        assert!(explanation.contains("Approach and jump Stargate to \"System Beta\""));
+        assert!(explanation.contains("Mine \"Bone\" asteroids"));
+        assert!(explanation.contains("Craft recipe 68 on module \"Emergency Printer\""));
     }
 }

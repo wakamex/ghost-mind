@@ -150,6 +150,69 @@ impl SafetySnapshot {
         };
         evaluate_safety_filter(&ws, &action, &cal)
     }
+
+    /// Runs the shared `ghost_world::safety_filter` certifier on a proposed Cast commit.
+    pub fn certify_cast(
+        &self,
+        target_pos: Option<[f64; 3]>,
+        landing_spread_m: f64,
+        dest_external_k: f64,
+        thermal_salves: u32,
+        avoid_zones: &[AvoidZone],
+    ) -> SafetyDecision {
+        let mut ws = self.to_world_state(avoid_zones);
+        ws.thermal_salves = thermal_salves;
+        let cal = SafetyCalibration::default();
+        let action = ProposedAction::CastCommit {
+            target_pos,
+            landing_spread_m,
+            nearest_atlas_cover_m: None,
+            second_atlas_cover_m: None,
+            dest_external_k,
+        };
+        evaluate_safety_filter(&ws, &action, &cal)
+    }
+
+    /// Runs the shared `ghost_world::safety_filter` certifier on a Stargate jump.
+    pub fn certify_jump(&self, avoid_zones: &[AvoidZone]) -> SafetyDecision {
+        let ws = self.to_world_state(avoid_zones);
+        let cal = SafetyCalibration::default();
+        evaluate_safety_filter(&ws, &ProposedAction::Jump, &cal)
+    }
+
+    /// Runs the shared `ghost_world::safety_filter` certifier (including beam-corridor checks)
+    /// before activating a mining beam on `target_ball_id`.
+    pub fn certify_start_mining(
+        &self,
+        target_ball_id: &str,
+        target_pos: Option<[f64; 3]>,
+        avoid_zones: &[AvoidZone],
+    ) -> SafetyDecision {
+        let ws = self.to_world_state(avoid_zones);
+        let cal = SafetyCalibration::default();
+        let action = ProposedAction::StartMining {
+            target_ball_id: target_ball_id.to_owned(),
+            target_pos,
+        };
+        evaluate_safety_filter(&ws, &action, &cal)
+    }
+}
+
+/// Converts a `ghost_world::SafetyDecision` into an `anyhow::Result<()>`, returning an error
+/// describing why the certifier rejected or preempted the action.
+pub fn ensure_certified(label: &str, decision: SafetyDecision) -> Result<()> {
+    match decision {
+        SafetyDecision::Allow { .. } => Ok(()),
+        SafetyDecision::RejectInfeasible { reason, .. } => {
+            anyhow::bail!("{label} rejected by ghost-world safety certifier: {reason}")
+        }
+        SafetyDecision::PreemptForBackup { backup, reason, .. } => {
+            anyhow::bail!(
+                "{label} preempted by ghost-world safety certifier (backup {:?}): {reason}",
+                backup.primitive
+            )
+        }
+    }
 }
 
 /// Decision produced by preflight or in-flight safety evaluation.

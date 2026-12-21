@@ -110,6 +110,8 @@ fn lint_strict_accepts_bundled_missions() {
     let root = workspace_root();
     for file in [
         "missions/nearest-asteroid-shade.json",
+        "missions/nearest-asteroid-shade.gmind",
+        "missions/mine-and-shade.gmind",
         "missions/seek-shade.json",
         "missions/recharge-in-shade.json",
     ] {
