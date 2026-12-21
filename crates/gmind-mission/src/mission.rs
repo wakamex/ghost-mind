@@ -243,7 +243,8 @@ pub fn parse_mission_with_params(
         }
         return Ok(mission);
     }
-    parse_plain_text_mission(input, param_overrides)
+    let (body, _sig) = crate::signature::split_signed_mission_text(input)?;
+    parse_plain_text_mission(body, param_overrides)
 }
 
 /// Parses a mission from string with default parameter values.

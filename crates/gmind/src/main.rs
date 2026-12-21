@@ -7,13 +7,15 @@ use gmind_client::{
     instances, load_token, registry_dir, save_token, scan_registry, select_instance,
 };
 use gmind_mission::{
-    ExecutionPlan, LintOptions, RunOptions, STEP_DOCS, SafetyLimits, SafetyVerdict, Severity,
-    apply_plan, build_plan, evaluate_preflight, explain_mission, format_mission_text, lint_mission,
-    load_default_overlay, mission_json_schema, mission_sha256, parse_mission_doc_file,
-    read_safety_snapshot, run_mission,
+    ExecutionPlan, LintOptions, OfficerKeypair, RunOptions, STEP_DOCS, SafetyLimits, SafetyVerdict,
+    Severity, apply_plan, build_plan, default_roster_path, evaluate_preflight, explain_mission,
+    format_mission_text, lint_mission, load_default_overlay, load_default_roster, load_roster_from,
+    mission_json_schema, mission_sha256, parse_mission_doc_file, read_safety_snapshot, run_mission,
+    split_signed_mission_text, verify_signed_mission_text,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -160,6 +162,46 @@ enum Command {
         params: Vec<String>,
     },
 
+    /// Generate a post-quantum hybrid officer keypair (ML-DSA-44 + Ed25519) for mission signing.
+    Keygen {
+        /// Officer handle to record in the key file and roster TOML snippet.
+        #[arg(long, default_value = "officer")]
+        name: String,
+        /// Officer role label for the printed roster TOML snippet (for example fc or logistics).
+        #[arg(long, default_value = "officer")]
+        role: String,
+        /// Path to write the private key JSON (created with mode 0600 on Unix).
+        #[arg(long)]
+        out: PathBuf,
+    },
+
+    /// Sign a plain-text .gmind mission file offline with an mldsa44-ed25519 officer keypair.
+    Sign {
+        /// Path to the mission file (.gmind).
+        mission: PathBuf,
+        /// Path to the officer private key JSON created by `gmind keygen`.
+        #[arg(long)]
+        key: PathBuf,
+        /// Optional signer label override for the signature block.
+        #[arg(long)]
+        signer: Option<String>,
+        /// Write the signed mission text to this file (omit to write to stdout).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+
+    /// Verify a signed mission file (or `-` for stdin/chat paste) offline against a tribe roster.
+    Verify {
+        /// Path to the signed mission file (.gmind or .txt), or `-` to read from stdin.
+        mission: PathBuf,
+        /// Path to the local tribe roster TOML (defaults to GMIND_ROSTER or config roster.toml).
+        #[arg(long)]
+        roster: Option<PathBuf>,
+        /// Output verification result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Resolve a mission read-only against live space and local overlay, saving a hashed plan.
     Plan {
         /// Path to the mission file (.gmind or .json).
@@ -287,6 +329,18 @@ async fn run() -> Result<()> {
         Command::Fmt { mission } => cmd_fmt(&mission),
         Command::Hash { mission, params } => cmd_hash(&mission, &params),
         Command::Explain { mission, params } => cmd_explain(&mission, &params),
+        Command::Keygen { name, role, out } => cmd_keygen(&name, &role, &out),
+        Command::Sign {
+            mission,
+            key,
+            signer,
+            out,
+        } => cmd_sign(&mission, &key, signer, out.as_deref()),
+        Command::Verify {
+            mission,
+            roster,
+            json: as_json,
+        } => cmd_verify(&mission, roster.as_deref(), as_json),
         Command::Plan {
             mission,
             params,
@@ -978,9 +1032,130 @@ fn cmd_hash(path: &Path, params_raw: &[String]) -> Result<()> {
 
 fn cmd_explain(path: &Path, params_raw: &[String]) -> Result<()> {
     let params = parse_cli_params(params_raw)?;
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading mission file {}", path.display()))?;
     let mission = parse_mission_doc_file(path, &params)?;
     let overlay = load_default_overlay()?;
     println!("{}", explain_mission(&mission, &overlay.routine_scopes)?);
+    if let Ok((_, Some(sig))) = split_signed_mission_text(&raw) {
+        let roster = load_default_roster().unwrap_or_default();
+        match verify_signed_mission_text(&raw, &roster) {
+            Ok(v) => println!(
+                "Signature: VERIFIED ({}, officer \"{}\" [{}], kid {})",
+                v.alg, v.officer_name, v.officer_role, v.kid
+            ),
+            Err(err) => println!(
+                "Signature: PRESENT BUT UNVERIFIED ({}, kid {}, reason: {err:#})",
+                sig.alg, sig.kid
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn cmd_keygen(name: &str, role: &str, out: &Path) -> Result<()> {
+    let kp = OfficerKeypair::generate(Some(name.to_owned()))?;
+    kp.save_to_file(out)?;
+    eprintln!(
+        "Saved private {} keypair (kid {}) to {}",
+        kp.alg,
+        kp.kid,
+        out.display()
+    );
+    eprintln!(
+        "Keep {} private. Share this public roster entry with your tribe (for {}):",
+        out.display(),
+        default_roster_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "roster.toml".into())
+    );
+    print!("{}", kp.to_roster_toml_snippet(role));
+    Ok(())
+}
+
+fn cmd_sign(
+    mission_path: &Path,
+    key_path: &Path,
+    signer: Option<String>,
+    out_path: Option<&Path>,
+) -> Result<()> {
+    let raw = std::fs::read_to_string(mission_path)
+        .with_context(|| format!("reading mission file {}", mission_path.display()))?;
+    let mission = parse_mission_doc_file(mission_path, &BTreeMap::new())?;
+    let lint = lint_mission(&mission, LintOptions { strict: true });
+    if lint.has_errors() {
+        for d in &lint.diagnostics {
+            if d.severity == Severity::Error {
+                eprintln!("lint error ({}): {}", d.code, d.message);
+            }
+        }
+        bail!(
+            "refusing to sign mission that failed strict lint ({} error(s))",
+            lint.error_count()
+        );
+    }
+    let kp = OfficerKeypair::load_from_file(key_path)?;
+    let signed = kp.sign_mission_text(&raw, signer)?;
+    if let Some(dest) = out_path {
+        std::fs::write(dest, &signed)
+            .with_context(|| format!("writing signed mission {}", dest.display()))?;
+        println!(
+            "Signed {} -> {} ({}, kid {})",
+            mission_path.display(),
+            dest.display(),
+            kp.alg,
+            kp.kid
+        );
+    } else {
+        print!("{signed}");
+    }
+    Ok(())
+}
+
+fn cmd_verify(
+    mission_path: &Path,
+    roster_path: Option<&Path>,
+    as_json: bool,
+) -> Result<()> {
+    let raw = if mission_path == Path::new("-") {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .context("reading signed mission from stdin")?;
+        buf
+    } else {
+        std::fs::read_to_string(mission_path)
+            .with_context(|| format!("reading signed mission {}", mission_path.display()))?
+    };
+
+    let roster = match roster_path {
+        Some(p) => load_roster_from(p)?,
+        None => {
+            let p = default_roster_path()?;
+            if !p.exists() {
+                bail!(
+                    "tribe roster not found at {} (pass --roster FILE or set GMIND_ROSTER)",
+                    p.display()
+                );
+            }
+            load_roster_from(&p)?
+        }
+    };
+
+    let res = verify_signed_mission_text(&raw, &roster)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+        return Ok(());
+    }
+    println!(
+        "VERIFIED: {} (officer \"{}\" [{}], alg {}, kid {}, sha256 {})",
+        res.mission_name.as_deref().unwrap_or("<unnamed>"),
+        res.officer_name,
+        res.officer_role,
+        res.alg,
+        res.kid,
+        res.mission_sha256
+    );
     Ok(())
 }
 

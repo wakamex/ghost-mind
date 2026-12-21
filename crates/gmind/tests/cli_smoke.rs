@@ -32,6 +32,9 @@ fn help_prints_subcommands() {
         "fmt",
         "hash",
         "explain",
+        "keygen",
+        "sign",
+        "verify",
         "plan",
         "apply",
         "run",
@@ -142,4 +145,93 @@ fn lint_rejects_unknown_field_typo() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("unknown field"), "unexpected stderr: {stderr}");
+}
+
+#[test]
+fn keygen_sign_and_verify_cli_round_trip_file_and_stdin() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let tmp = std::env::temp_dir().join(format!("gmind-sig-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let key_path = tmp.join("officer.key.json");
+    let roster_path = tmp.join("roster.toml");
+    let signed_path = tmp.join("signed.gmind");
+    let mission_src = workspace_root().join("missions/nearest-asteroid-shade.gmind");
+
+    let keygen = Command::new(gmind_bin())
+        .args(["keygen", "--name", "FleetLead", "--role", "fc", "--out"])
+        .arg(&key_path)
+        .output()
+        .unwrap();
+    assert!(keygen.status.success(), "{}", String::from_utf8_lossy(&keygen.stderr));
+    std::fs::write(&roster_path, &keygen.stdout).unwrap();
+
+    let sign = Command::new(gmind_bin())
+        .args(["sign"])
+        .arg(&mission_src)
+        .arg("--key")
+        .arg(&key_path)
+        .arg("--out")
+        .arg(&signed_path)
+        .output()
+        .unwrap();
+    assert!(sign.status.success(), "{}", String::from_utf8_lossy(&sign.stderr));
+
+    // Signed mission still passes strict lint.
+    let lint = Command::new(gmind_bin())
+        .args(["lint", "--strict"])
+        .arg(&signed_path)
+        .output()
+        .unwrap();
+    assert!(lint.status.success(), "{}", String::from_utf8_lossy(&lint.stderr));
+
+    // Verify from file path.
+    let verify_file = Command::new(gmind_bin())
+        .args(["verify"])
+        .arg(&signed_path)
+        .arg("--roster")
+        .arg(&roster_path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(verify_file.status.success(), "{}", String::from_utf8_lossy(&verify_file.stderr));
+    let parsed: serde_json::Value = serde_json::from_slice(&verify_file.stdout).unwrap();
+    assert_eq!(parsed["valid"], true);
+    assert_eq!(parsed["alg"], "mldsa44-ed25519");
+    assert_eq!(parsed["officer_name"], "FleetLead");
+
+    // Verify from stdin (`-`, simulating chat/clipboard paste).
+    let signed_bytes = std::fs::read(&signed_path).unwrap();
+    let mut child = Command::new(gmind_bin())
+        .args(["verify", "-", "--roster"])
+        .arg(&roster_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(&signed_bytes).unwrap();
+    let verify_stdin = child.wait_with_output().unwrap();
+    assert!(verify_stdin.status.success(), "{}", String::from_utf8_lossy(&verify_stdin.stderr));
+    assert!(String::from_utf8_lossy(&verify_stdin.stdout).contains("VERIFIED:"));
+
+    // Tampered mission fails verify.
+    let tampered_path = tmp.join("tampered.gmind");
+    let tampered = String::from_utf8(signed_bytes)
+        .unwrap()
+        .replace("wait $wait_s", "wait 10");
+    std::fs::write(&tampered_path, tampered).unwrap();
+    let bad_verify = Command::new(gmind_bin())
+        .args(["verify"])
+        .arg(&tampered_path)
+        .arg("--roster")
+        .arg(&roster_path)
+        .output()
+        .unwrap();
+    assert!(!bad_verify.status.success());
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

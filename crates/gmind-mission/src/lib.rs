@@ -7,6 +7,7 @@ pub mod plan;
 pub mod resolve;
 pub mod runner;
 pub mod safety;
+pub mod signature;
 pub mod step;
 
 pub use ghost_world;
@@ -32,6 +33,12 @@ pub use runner::{BackupExecution, RunOptions, RunReport, StepOutcome, execute_ba
 pub use safety::{
     NearbyShipSummary, SafetyLimits, SafetySnapshot, SafetyVerdict, build_live_world_state,
     evaluate_inflight, evaluate_preflight, read_safety_snapshot, select_backup_plan,
+};
+pub use signature::{
+    ALG_MLDSA44_ED25519, MISSION_SIG_CONTEXT, MissionSignature, OfficerEntry, OfficerKeypair,
+    SIG_BLOCK_END, SIG_BLOCK_START, TribeRoster, VerificationResult, compute_kid,
+    default_roster_path, format_signature_block, load_default_roster, load_roster_from,
+    split_signed_mission_text, verify_signed_mission_text,
 };
 pub use step::{
     MissionStep, ModuleTarget, RiskOverrides, STEP_DOCS, Step, StepDoc, Target, WreckLookout,

@@ -1,0 +1,739 @@
+//! Offline post-quantum hybrid mission signatures (`mldsa44-ed25519`) and local tribe roster.
+//!
+//! Uses finalized FIPS 204 `ML-DSA-44` concatenated with RFC 8032 `Ed25519` (both halves required
+//! to verify) with explicit algorithm tagging, unpadded base64url ASCII encoding, 16-hex SHA-256
+//! key IDs (`kid`), and domain separation (`gmind-mission-v1`).
+//!
+//! Verification proves which officer in the pilot's local `roster.toml` signed a mission; it never
+//! widens the top-of-file `allow` block, bypasses `lint --strict`, or overrides the pilot's local
+//! `overlay.toml` or `ghost-world` safety certifier.
+
+use crate::mission::{mission_sha256, parse_mission_doc_str, verify_safe_ascii};
+use anyhow::{Context, Result, bail};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ed25519_dalek::{Signature as EdSignature, Signer as _, SigningKey, VerifyingKey};
+use fips204::ml_dsa_44;
+use fips204::traits::{SerDes, Signer as _, Verifier as _};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256, Sha512};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
+
+/// Algorithm identifier for the finalized FIPS 204 ML-DSA-44 + RFC 8032 Ed25519 hybrid scheme.
+pub const ALG_MLDSA44_ED25519: &str = "mldsa44-ed25519";
+
+/// Fixed domain-separation context string for mission signatures.
+pub const MISSION_SIG_CONTEXT: &[u8] = b"gmind-mission-v1";
+
+/// Delimiter opening a plain-text mission signature trailer block.
+pub const SIG_BLOCK_START: &str = "--- gmind-signature ---";
+
+/// Delimiter closing a plain-text mission signature trailer block.
+pub const SIG_BLOCK_END: &str = "--- end-gmind-signature ---";
+
+const HYBRID_PK_LEN: usize = ml_dsa_44::PK_LEN + 32; // 1312 + 32 = 1344 B
+const HYBRID_SK_LEN: usize = ml_dsa_44::SK_LEN + 32; // 2560 + 32 = 2592 B
+const HYBRID_SIG_LEN: usize = ml_dsa_44::SIG_LEN + 64; // 2420 + 64 = 2484 B
+
+/// Hybrid officer signing keypair (`ML-DSA-44 || Ed25519`).
+pub struct OfficerKeypair {
+    pub alg: String,
+    pub kid: String,
+    pub name: Option<String>,
+    pub public_key_bytes: Vec<u8>,
+    secret_key_bytes: Zeroizing<Vec<u8>>,
+}
+
+impl fmt::Debug for OfficerKeypair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OfficerKeypair")
+            .field("alg", &self.alg)
+            .field("kid", &self.kid)
+            .field("name", &self.name)
+            .field("public_key_len", &self.public_key_bytes.len())
+            .field("secret_key_bytes", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredKeypairFile {
+    format: u32,
+    alg: String,
+    kid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    public_key: String,
+    secret_key: String,
+}
+
+/// Public entry for one trusted officer inside the pilot's local `roster.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfficerEntry {
+    pub name: String,
+    #[serde(default)]
+    pub role: String,
+    pub alg: String,
+    pub kid: String,
+    pub public_key: String,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+/// Local tribe roster listing officer public keys (no online CA).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TribeRoster {
+    #[serde(default)]
+    pub officers: Vec<OfficerEntry>,
+}
+
+/// Parsed plain-text signature block attached to a `.gmind` (or `.txt`) mission file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionSignature {
+    pub alg: String,
+    pub kid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer: Option<String>,
+    pub signature: String,
+}
+
+/// Successful offline verification report for a signed mission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VerificationResult {
+    pub valid: bool,
+    pub alg: String,
+    pub kid: String,
+    pub officer_name: String,
+    pub officer_role: String,
+    pub mission_sha256: String,
+    pub mission_name: Option<String>,
+}
+
+/// Computes the 16-character lowercase hex key identifier `SHA-256(pubkey_bytes)[..8]`.
+pub fn compute_kid(pubkey_bytes: &[u8]) -> String {
+    let digest = Sha256::digest(pubkey_bytes);
+    let mut out = String::with_capacity(16);
+    for b in &digest[..8] {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Normalizes line endings (`\r\n` -> `\n`) and trims trailing horizontal whitespace per line
+/// so chat relays (Discord, Signal, Slack) do not invalidate signatures, while preserving every
+/// character of the mission header, `allow` block, `param` placeholders, and steps.
+fn normalize_body_for_signing(body: &str) -> String {
+    body.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
+}
+
+/// Computes the combined SHA-256 hex digest bound by the officer signature over both the parsed
+/// canonical `Mission` digest and the normalized ASCII body (protecting `$param` placeholders).
+fn combined_signing_digest(body: &str, mission_digest_hex: &str) -> String {
+    let norm = normalize_body_for_signing(body);
+    let mut h = Sha256::new();
+    h.update(mission_digest_hex.as_bytes());
+    h.update(b":");
+    h.update(norm.as_bytes());
+    let out = h.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in out {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
+}
+
+/// Computes the domain-separated SHA-512 prehash signed by the Ed25519 half.
+fn ed25519_prehash(signing_digest_hex: &str) -> [u8; 64] {
+    let mut h = Sha512::new();
+    h.update(MISSION_SIG_CONTEXT);
+    h.update([0u8]);
+    h.update(signing_digest_hex.as_bytes());
+    h.finalize().into()
+}
+
+impl OfficerKeypair {
+    /// Generates a fresh `mldsa44-ed25519` hybrid keypair using OS randomness.
+    pub fn generate(name: Option<String>) -> Result<Self> {
+        let (ml_pk, ml_sk) = ml_dsa_44::try_keygen()
+            .map_err(|e| anyhow::anyhow!("ML-DSA-44 key generation failed: {e}"))?;
+
+        let mut ed_seed = Zeroizing::new([0u8; 32]);
+        getrandom::getrandom(&mut *ed_seed)
+            .map_err(|e| anyhow::anyhow!("OS randomness unavailable for Ed25519 keygen: {e}"))?;
+        let ed_sk = SigningKey::from_bytes(&ed_seed);
+        let ed_pk = ed_sk.verifying_key();
+
+        let mut pk_bytes = Vec::with_capacity(HYBRID_PK_LEN);
+        pk_bytes.extend_from_slice(&ml_pk.into_bytes());
+        pk_bytes.extend_from_slice(ed_pk.as_bytes());
+
+        let mut sk_bytes = Zeroizing::new(Vec::with_capacity(HYBRID_SK_LEN));
+        sk_bytes.extend_from_slice(&ml_sk.into_bytes());
+        sk_bytes.extend_from_slice(ed_sk.as_bytes());
+
+        let kid = compute_kid(&pk_bytes);
+        Ok(Self {
+            alg: ALG_MLDSA44_ED25519.into(),
+            kid,
+            name,
+            public_key_bytes: pk_bytes,
+            secret_key_bytes: sk_bytes,
+        })
+    }
+
+    /// Returns the unpadded base64url encoding of `mldsa44_pk || ed25519_pk`.
+    pub fn public_key_b64url(&self) -> String {
+        URL_SAFE_NO_PAD.encode(&self.public_key_bytes)
+    }
+
+    /// Formats a `[[officers]]` TOML snippet ready to paste into a tribe `roster.toml`.
+    pub fn to_roster_toml_snippet(&self, role: &str) -> String {
+        let name = self.name.as_deref().unwrap_or("officer");
+        format!(
+            "[[officers]]\nname = \"{}\"\nrole = \"{}\"\nalg = \"{}\"\nkid = \"{}\"\npublic_key = \"{}\"\nrevoked = false\n",
+            name.replace('"', ""),
+            role.replace('"', ""),
+            self.alg,
+            self.kid,
+            self.public_key_b64url(),
+        )
+    }
+
+    /// Saves the keypair to `path`, creating parent directories with mode 0700 and writing the key
+    /// file with mode 0600 on Unix.
+    pub fn save_to_file(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating key directory {}", parent.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let record = StoredKeypairFile {
+            format: 1,
+            alg: self.alg.clone(),
+            kid: self.kid.clone(),
+            name: self.name.clone(),
+            public_key: self.public_key_b64url(),
+            secret_key: URL_SAFE_NO_PAD.encode(self.secret_key_bytes.as_slice()),
+        };
+        let payload = Zeroizing::new(serde_json::to_string_pretty(&record)?);
+
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)
+                .with_context(|| format!("creating key file {}", path.display()))?;
+            file.write_all(payload.as_bytes())
+                .with_context(|| format!("writing key file {}", path.display()))?;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+
+        #[cfg(not(unix))]
+        {
+            std::fs::write(path, payload.as_bytes())
+                .with_context(|| format!("writing key file {}", path.display()))?;
+        }
+
+        Ok(())
+    }
+
+    /// Loads an `OfficerKeypair` from a JSON key file saved by `save_to_file`.
+    pub fn load_from_file(path: &Path) -> Result<Self> {
+        let raw = Zeroizing::new(
+            std::fs::read_to_string(path)
+                .with_context(|| format!("reading key file {}", path.display()))?,
+        );
+        let rec: StoredKeypairFile = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing key file {}", path.display()))?;
+        if rec.alg != ALG_MLDSA44_ED25519 {
+            bail!(
+                "unsupported key algorithm \"{}\"; expected \"{}\"",
+                rec.alg,
+                ALG_MLDSA44_ED25519
+            );
+        }
+        let pk_bytes = decode_b64url_ws(&rec.public_key).context("decoding public_key")?;
+        let sk_bytes = Zeroizing::new(
+            decode_b64url_ws(&rec.secret_key).context("decoding secret_key")?,
+        );
+        if pk_bytes.len() != HYBRID_PK_LEN {
+            bail!(
+                "invalid public_key length {} (expected {HYBRID_PK_LEN})",
+                pk_bytes.len()
+            );
+        }
+        if sk_bytes.len() != HYBRID_SK_LEN {
+            bail!(
+                "invalid secret_key length {} (expected {HYBRID_SK_LEN})",
+                sk_bytes.len()
+            );
+        }
+        let expected_kid = compute_kid(&pk_bytes);
+        if rec.kid != expected_kid {
+            bail!(
+                "key file kid \"{}\" does not match public key digest \"{expected_kid}\"",
+                rec.kid
+            );
+        }
+        Ok(Self {
+            alg: rec.alg,
+            kid: rec.kid,
+            name: rec.name,
+            public_key_bytes: pk_bytes,
+            secret_key_bytes: sk_bytes,
+        })
+    }
+
+    /// Signs a canonical mission SHA-256 hex digest with both ML-DSA-44 and Ed25519.
+    pub fn sign_digest(&self, canonical_digest_hex: &str, signer: Option<String>) -> Result<MissionSignature> {
+        if self.alg != ALG_MLDSA44_ED25519 {
+            bail!("unsupported signing algorithm \"{}\"", self.alg);
+        }
+        let ml_sk_arr: [u8; ml_dsa_44::SK_LEN] = self.secret_key_bytes[..ml_dsa_44::SK_LEN]
+            .try_into()
+            .context("invalid ML-DSA-44 secret key slice")?;
+        let ed_seed_arr: [u8; 32] = self.secret_key_bytes[ml_dsa_44::SK_LEN..]
+            .try_into()
+            .context("invalid Ed25519 secret seed slice")?;
+
+        let ml_sk = ml_dsa_44::PrivateKey::try_from_bytes(ml_sk_arr)
+            .map_err(|e| anyhow::anyhow!("decoding ML-DSA-44 secret key: {e}"))?;
+        let ml_sig = ml_sk
+            .try_sign(canonical_digest_hex.as_bytes(), MISSION_SIG_CONTEXT)
+            .map_err(|e| anyhow::anyhow!("ML-DSA-44 signing failed: {e}"))?;
+
+        let ed_sk = SigningKey::from_bytes(&ed_seed_arr);
+        let prehash = ed25519_prehash(canonical_digest_hex);
+        let ed_sig = ed_sk.sign(&prehash);
+
+        let mut sig_bytes = Vec::with_capacity(HYBRID_SIG_LEN);
+        sig_bytes.extend_from_slice(&ml_sig);
+        sig_bytes.extend_from_slice(&ed_sig.to_bytes());
+
+        Ok(MissionSignature {
+            alg: self.alg.clone(),
+            kid: self.kid.clone(),
+            signer: signer.or_else(|| self.name.clone()),
+            signature: URL_SAFE_NO_PAD.encode(&sig_bytes),
+        })
+    }
+
+    /// Validates `mission_source` (stripping any existing signature trailer while preserving
+    /// `$param` placeholders and comments) and appends a delimited `mldsa44-ed25519` signature
+    /// block over the combined canonical mission + normalized body digest.
+    pub fn sign_mission_text(&self, mission_source: &str, signer: Option<String>) -> Result<String> {
+        let (body, _old_sig) = split_signed_mission_text(mission_source)?;
+        let mission = parse_mission_doc_str(body)?;
+        let mission_digest = mission_sha256(&mission)?;
+        let signing_digest = combined_signing_digest(body, &mission_digest);
+        let sig = self.sign_digest(&signing_digest, signer)?;
+        let normalized_body = normalize_body_for_signing(body);
+        Ok(format!(
+            "{normalized_body}\n{}\n",
+            format_signature_block(&sig).trim_end()
+        ))
+    }
+}
+
+/// Renders a `MissionSignature` into a delimited plain-ASCII block wrapped at 64 columns.
+pub fn format_signature_block(sig: &MissionSignature) -> String {
+    let mut out = String::new();
+    out.push_str(SIG_BLOCK_START);
+    out.push('\n');
+    out.push_str(&format!("alg {}\n", sig.alg));
+    out.push_str(&format!("kid {}\n", sig.kid));
+    if let Some(ref signer) = sig.signer
+        && !signer.trim().is_empty()
+    {
+        out.push_str(&format!("signer {}\n", signer.trim()));
+    }
+    out.push_str("sig\n");
+    let clean: String = sig
+        .signature
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    for chunk in clean.as_bytes().chunks(64) {
+        if let Ok(line) = std::str::from_utf8(chunk) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str(SIG_BLOCK_END);
+    out.push('\n');
+    out
+}
+
+/// Splits an optional delimited `--- gmind-signature ---` trailer block from a plain-text mission.
+///
+/// Always validates ASCII / Trojan Source safety on the entire input before splitting.
+pub fn split_signed_mission_text(raw: &str) -> Result<(&str, Option<MissionSignature>)> {
+    verify_safe_ascii(raw)?;
+    let Some(start_idx) = find_delimiter_line(raw, SIG_BLOCK_START) else {
+        return Ok((raw, None));
+    };
+    let body = &raw[..start_idx];
+    let after_start = &raw[start_idx..];
+    let Some(end_rel) = find_delimiter_line(after_start, SIG_BLOCK_END) else {
+        bail!("unterminated signature block: missing \"{SIG_BLOCK_END}\"");
+    };
+    let block_text = &after_start[..end_rel];
+    let trailing = after_start[end_rel..]
+        .strip_prefix(SIG_BLOCK_END)
+        .unwrap_or("")
+        .trim();
+    if !trailing.is_empty() {
+        bail!("unexpected trailing text after \"{SIG_BLOCK_END}\"");
+    }
+
+    let sig = parse_signature_block(block_text)?;
+    Ok((body, Some(sig)))
+}
+
+fn find_delimiter_line(text: &str, delim: &str) -> Option<usize> {
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        if line.trim() == delim {
+            return Some(offset);
+        }
+        offset += line.len();
+    }
+    None
+}
+
+fn parse_signature_block(block: &str) -> Result<MissionSignature> {
+    let mut alg: Option<String> = None;
+    let mut kid: Option<String> = None;
+    let mut signer: Option<String> = None;
+    let mut sig_b64 = String::new();
+    let mut in_sig = false;
+
+    for raw_line in block.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line == SIG_BLOCK_START || line == SIG_BLOCK_END {
+            continue;
+        }
+        if in_sig {
+            sig_b64.push_str(line);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("alg ") {
+            alg = Some(rest.trim().to_owned());
+        } else if let Some(rest) = line.strip_prefix("kid ") {
+            kid = Some(rest.trim().to_ascii_lowercase());
+        } else if let Some(rest) = line.strip_prefix("signer ") {
+            signer = Some(rest.trim().to_owned());
+        } else if line == "sig" {
+            in_sig = true;
+        } else if let Some(rest) = line.strip_prefix("sig ") {
+            sig_b64.push_str(rest.trim());
+            in_sig = true;
+        } else {
+            bail!("unknown line inside signature block: \"{line}\"");
+        }
+    }
+
+    let alg = alg.context("signature block missing `alg` field")?;
+    let kid = kid.context("signature block missing `kid` field")?;
+    if sig_b64.is_empty() {
+        bail!("signature block missing `sig` payload");
+    }
+    Ok(MissionSignature {
+        alg,
+        kid,
+        signer,
+        signature: sig_b64,
+    })
+}
+
+/// Verifies a signed `.gmind` (or `.txt`) mission text offline against a `TribeRoster`.
+///
+/// Requires the officer's `kid` to exist in `roster`, not be revoked, match `SHA-256(public_key)`,
+/// and pass BOTH the FIPS 204 `ML-DSA-44` verification and the RFC 8032 strict `Ed25519` check.
+pub fn verify_signed_mission_text(
+    raw: &str,
+    roster: &TribeRoster,
+) -> Result<VerificationResult> {
+    let (body, sig_opt) = split_signed_mission_text(raw)?;
+    let sig = sig_opt.context("mission does not contain a `--- gmind-signature ---` block")?;
+
+    if sig.alg != ALG_MLDSA44_ED25519 {
+        bail!(
+            "unsupported signature algorithm \"{}\"; expected \"{}\"",
+            sig.alg,
+            ALG_MLDSA44_ED25519
+        );
+    }
+
+    let officer = roster
+        .officers
+        .iter()
+        .find(|o| o.kid.eq_ignore_ascii_case(&sig.kid))
+        .with_context(|| format!("unknown officer kid \"{}\" (not in local tribe roster)", sig.kid))?;
+
+    if officer.revoked {
+        bail!(
+            "officer \"{}\" (kid {}) is revoked in the local tribe roster",
+            officer.name,
+            officer.kid
+        );
+    }
+    if officer.alg != sig.alg {
+        bail!(
+            "algorithm mismatch: mission uses \"{}\" but roster entry for \"{}\" specifies \"{}\"",
+            sig.alg,
+            officer.name,
+            officer.alg
+        );
+    }
+
+    let pk_bytes = decode_b64url_ws(&officer.public_key)
+        .with_context(|| format!("decoding roster public_key for \"{}\"", officer.name))?;
+    if pk_bytes.len() != HYBRID_PK_LEN {
+        bail!(
+            "roster public_key for \"{}\" has invalid length {} (expected {HYBRID_PK_LEN})",
+            officer.name,
+            pk_bytes.len()
+        );
+    }
+    let derived_kid = compute_kid(&pk_bytes);
+    if !derived_kid.eq_ignore_ascii_case(&officer.kid) {
+        bail!(
+            "roster integrity error: officer \"{}\" kid \"{}\" does not match SHA-256(public_key) \"{derived_kid}\"",
+            officer.name,
+            officer.kid
+        );
+    }
+
+    let sig_bytes = decode_b64url_ws(&sig.signature).context("decoding mission signature")?;
+    if sig_bytes.len() != HYBRID_SIG_LEN {
+        bail!(
+            "invalid hybrid signature length {} (expected {HYBRID_SIG_LEN})",
+            sig_bytes.len()
+        );
+    }
+
+    let mission = parse_mission_doc_str(body)?;
+    let mission_digest = mission_sha256(&mission)?;
+    let signing_digest = combined_signing_digest(body, &mission_digest);
+
+    // 1. Verify FIPS 204 ML-DSA-44 half.
+    let ml_pk_arr: [u8; ml_dsa_44::PK_LEN] = pk_bytes[..ml_dsa_44::PK_LEN]
+        .try_into()
+        .context("invalid ML-DSA-44 public key slice")?;
+    let ml_sig_arr: [u8; ml_dsa_44::SIG_LEN] = sig_bytes[..ml_dsa_44::SIG_LEN]
+        .try_into()
+        .context("invalid ML-DSA-44 signature slice")?;
+    let ml_pk = ml_dsa_44::PublicKey::try_from_bytes(ml_pk_arr)
+        .map_err(|e| anyhow::anyhow!("invalid ML-DSA-44 public key: {e}"))?;
+    if !ml_pk.verify(signing_digest.as_bytes(), &ml_sig_arr, MISSION_SIG_CONTEXT) {
+        bail!(
+            "INVALID SIGNATURE: ML-DSA-44 verification failed for officer \"{}\" (kid {})",
+            officer.name,
+            officer.kid
+        );
+    }
+
+    // 2. Verify RFC 8032 Ed25519 half strictly.
+    let ed_pk_arr: [u8; 32] = pk_bytes[ml_dsa_44::PK_LEN..]
+        .try_into()
+        .context("invalid Ed25519 public key slice")?;
+    let ed_sig_arr: [u8; 64] = sig_bytes[ml_dsa_44::SIG_LEN..]
+        .try_into()
+        .context("invalid Ed25519 signature slice")?;
+    let ed_pk = VerifyingKey::from_bytes(&ed_pk_arr)
+        .map_err(|e| anyhow::anyhow!("invalid Ed25519 public key: {e}"))?;
+    let ed_sig = EdSignature::from_bytes(&ed_sig_arr);
+    let prehash = ed25519_prehash(&signing_digest);
+    ed_pk.verify_strict(&prehash, &ed_sig).map_err(|_| {
+        anyhow::anyhow!(
+            "INVALID SIGNATURE: Ed25519 verification failed for officer \"{}\" (kid {})",
+            officer.name,
+            officer.kid
+        )
+    })?;
+
+    Ok(VerificationResult {
+        valid: true,
+        alg: sig.alg,
+        kid: officer.kid.clone(),
+        officer_name: officer.name.clone(),
+        officer_role: officer.role.clone(),
+        mission_sha256: mission_digest,
+        mission_name: mission.name,
+    })
+}
+
+fn decode_b64url_ws(raw: &str) -> Result<Vec<u8>> {
+    let cleaned: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    URL_SAFE_NO_PAD
+        .decode(cleaned.as_bytes())
+        .context("invalid unpadded base64url encoding")
+}
+
+/// Returns the default path for the pilot's local tribe roster (`roster.toml`).
+pub fn default_roster_path() -> Result<PathBuf> {
+    if let Ok(override_path) = std::env::var("GMIND_ROSTER")
+        && !override_path.trim().is_empty()
+    {
+        return Ok(PathBuf::from(override_path));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").context("HOME is not set")?;
+        Ok(PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("gmind")
+            .join("roster.toml"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .context("LOCALAPPDATA is not set")?;
+        Ok(PathBuf::from(base).join("gmind").join("roster.toml"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            && !xdg.is_empty()
+        {
+            return Ok(PathBuf::from(xdg).join("gmind").join("roster.toml"));
+        }
+        let home = std::env::var_os("HOME").context("HOME is not set")?;
+        Ok(PathBuf::from(home)
+            .join(".config")
+            .join("gmind")
+            .join("roster.toml"))
+    }
+}
+
+/// Loads a `TribeRoster` from `path`.
+pub fn load_roster_from(path: &Path) -> Result<TribeRoster> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading tribe roster {}", path.display()))?;
+    let roster: TribeRoster = toml::from_str(&raw)
+        .with_context(|| format!("parsing tribe roster {}", path.display()))?;
+    Ok(roster)
+}
+
+/// Loads the pilot's default `TribeRoster`, returning an empty roster if the file does not exist.
+pub fn load_default_roster() -> Result<TribeRoster> {
+    let path = default_roster_path()?;
+    if !path.exists() {
+        return Ok(TribeRoster::default());
+    }
+    load_roster_from(&path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keygen_sign_verify_round_trip_and_tamper_detection() {
+        let kp = OfficerKeypair::generate(Some("FleetCommander".into())).unwrap();
+        assert_eq!(kp.alg, ALG_MLDSA44_ED25519);
+        assert_eq!(kp.kid.len(), 16);
+        assert_eq!(kp.public_key_bytes.len(), HYBRID_PK_LEN);
+
+        let roster_toml = kp.to_roster_toml_snippet("fc");
+        let roster: TribeRoster = toml::from_str(&roster_toml).unwrap();
+        assert_eq!(roster.officers.len(), 1);
+
+        let mission_src = r#"
+mission "Belt Shade Run"
+format 1
+allow scopes observe, nav
+allow actions travel, wait
+param wait_s: seconds = 30 [5..120]
+---
+travel category:Asteroid shade
+wait $wait_s
+"#;
+        let signed = kp.sign_mission_text(mission_src, None).unwrap();
+        assert!(signed.contains(SIG_BLOCK_START));
+        assert!(signed.contains(SIG_BLOCK_END));
+
+        // Signed text parses cleanly as a normal mission too.
+        let parsed = parse_mission_doc_str(&signed).unwrap();
+        assert_eq!(parsed.name.as_deref(), Some("Belt Shade Run"));
+
+        // Verification succeeds offline against the roster.
+        let res = verify_signed_mission_text(&signed, &roster).unwrap();
+        assert!(res.valid);
+        assert_eq!(res.officer_name, "FleetCommander");
+        assert_eq!(res.officer_role, "fc");
+        assert_eq!(res.alg, ALG_MLDSA44_ED25519);
+        assert_eq!(res.kid, kp.kid);
+
+        // Extra spaces / CRLF wrapping inside the signature block still verify cleanly.
+        let crlf_wrapped = signed.replace('\n', "\r\n");
+        assert!(verify_signed_mission_text(&crlf_wrapped, &roster).is_ok());
+
+        // Tampering with even one byte of the mission body fails verification.
+        let tampered = signed.replace("wait $wait_s", "wait 10");
+        let err = verify_signed_mission_text(&tampered, &roster).unwrap_err();
+        assert!(format!("{err:#}").contains("INVALID SIGNATURE"));
+
+        // Corrupting the Ed25519 half alone fails verification even though ML-DSA-44 passes.
+        let (body, Some(mut sig)) = split_signed_mission_text(&signed).unwrap() else {
+            panic!("expected signature");
+        };
+        let mut raw_sig = decode_b64url_ws(&sig.signature).unwrap();
+        let last = raw_sig.len() - 1;
+        raw_sig[last] ^= 0x01;
+        sig.signature = URL_SAFE_NO_PAD.encode(&raw_sig);
+        let bad_ed = format!("{}\n{}", body.trim_end(), format_signature_block(&sig));
+        let err = verify_signed_mission_text(&bad_ed, &roster).unwrap_err();
+        assert!(format!("{err:#}").contains("Ed25519 verification failed"));
+
+        // Revoking the officer in the roster rejects verification.
+        let mut revoked_roster = roster.clone();
+        revoked_roster.officers[0].revoked = true;
+        let err = verify_signed_mission_text(&signed, &revoked_roster).unwrap_err();
+        assert!(format!("{err:#}").contains("revoked"));
+    }
+
+    #[test]
+    fn keypair_file_round_trips_with_private_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys").join("officer.key.json");
+        let kp = OfficerKeypair::generate(Some("OfficerA".into())).unwrap();
+        kp.save_to_file(&path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = OfficerKeypair::load_from_file(&path).unwrap();
+        assert_eq!(loaded.kid, kp.kid);
+        assert_eq!(loaded.public_key_bytes, kp.public_key_bytes);
+        assert!(format!("{loaded:?}").contains("[REDACTED]"));
+    }
+}

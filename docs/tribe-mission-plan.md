@@ -94,16 +94,16 @@ Copying Terraform's saved-plan workflow, running a shared mission separates reso
 Trust tiers are kept flat and optional with no public-key infrastructure or certificate authority:
 
 - Tier 0 (peer paste, default): declarative safe core only (no raw `call`, no risk overrides, no raw coordinates, no hardcoded IDs). Works immediately with zero key setup.
-- Tier 1 (optional officer-signed templates, built only when needed): plain Ed25519 signature verified against a local `trusted_keys` file listing tribe officer keys, unlocking longer multi-step templates or named pattern packs. Signatures prove authorship only; a compromised officer or spy still cannot bypass the pilot's local intel overlay or compiled `ghost-world` certifier.
+- Tier 1 (optional officer-signed missions): post-quantum hybrid `mldsa44-ed25519` signatures (finalized FIPS 204 ML-DSA-44 concatenated with RFC 8032 Ed25519, both halves required to verify, unpadded base64url wrapped at 64 columns in a `--- gmind-signature ---` trailer block, matched by 16-hex SHA-256 `kid`) verified offline against a local `roster.toml` (`gmind keygen`, `gmind sign`, `gmind verify` accepting files or stdin for Discord `.txt` attachments and chat pastes). Signatures prove authorship only; a compromised officer or spy still cannot bypass strict lint, the top `allow` block, the pilot's local intel overlay, or the compiled `ghost-world` certifier.
 
 ## Build order
 
 1. Keep `gmind-client`, `gmind-mission`, and live macOS/Linux/Windows smoke testing rock-solid (done on CI across all three platforms; first live macOS test next).
-2. Add `Mission` (`format: 1` envelope with `name`, `allow`, `params`, `requires`, `steps`) alongside bare JSON arrays in `gmind-mission`, plus strict ASCII plain-text parser, `gmind fmt`, `gmind hash`, and `gmind explain`.
-3. Add local overlay loading (`~/.config/gmind/overlay.toml`: tighter limits, avoid zones, local aliases) and enforce the stripped-verb shared-mission profile by default on imported missions.
-4. Implement two-phase `gmind plan --out FILE` and `gmind apply FILE` with state-drift detection before execution.
-5. Replace `gmind-mission`'s minimal safety gate with the shared `ghost-world` certifier once thermal calibration and decision replay settle, then enable higher-risk mission steps (`cast`, `jump`, `harvest`, `craft`) under that certifier.
-6. Add optional Ed25519 officer signing (Tier 1) and a tribe mission catalog once tribe officers actively distribute multi-step playbooks.
+2. Add `Mission` (`format: 1` envelope with `name`, `allow`, `params`, `requires`, `steps`) alongside bare JSON arrays in `gmind-mission`, plus strict ASCII plain-text parser, `gmind fmt`, `gmind hash`, and `gmind explain` (landed).
+3. Add local overlay loading (`~/.config/gmind/overlay.toml`: tighter limits, avoid zones, local aliases) and enforce the stripped-verb shared-mission profile by default on imported missions (landed).
+4. Implement two-phase `gmind plan --out FILE` and `gmind apply FILE` with state-drift detection before execution (landed).
+5. Move `ghost-world` into the public workspace and wire `cast`, `jump`, `harvest`, `craft`, and live backup escapes through `ghost-world::safety_filter` (landed).
+6. Add optional post-quantum hybrid `mldsa44-ed25519` officer signing (`gmind keygen`, `gmind sign`, `gmind verify`) against a local `roster.toml` (landed).
 
 ## What stays out until triggered
 
@@ -111,5 +111,5 @@ Trust tiers are kept flat and optional with no public-key infrastructure or cert
 |---|---|
 | Embedded scripting in shared missions (Starlark, Lua, Rhai, Wasmtime) | A proven tribe mission pattern that declarative steps plus typed parameters cannot express, and only inside a fuel-metered sandbox |
 | Policy DSL (Cedar, CEL) | Recurring runtime boolean predicates that neither `ghost-world` physics nor the local overlay can express |
-| Ed25519 officer signing (Tier 1) | Tribe officers actively distributing multi-step playbooks that need authorship verification beyond chat history |
+| Compact PQ signatures (`fndsa512-ed25519`) | Finalization of NIST FIPS 206 so inline signed missions fit under Discord's 2,000-character free-tier cap without `.txt` attachment fallback |
 | Central mission registry or auto-updater | Active tribe mission library needing provenance and compromise handling modelled on The Update Framework (TUF) |

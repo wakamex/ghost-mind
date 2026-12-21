@@ -112,6 +112,17 @@ gmind steps --schema > gmind-mission.schema.json
 
 `lint` refuses unknown step kinds, unknown fields, non-ASCII or Unicode bidirectional override characters, and any step whose required scopes or action exceed the top `allow` block. With `--strict`, it also rejects hardcoded ball or module IDs, raw `call` steps, and risk-override fields.
 
+Optionally sign and verify tribe missions offline with post-quantum hybrid `mldsa44-ed25519` keys (finalized [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final) ML-DSA-44 + [RFC 8032](https://www.rfc-editor.org/rfc/rfc8032) Ed25519, both halves required to verify, against a local `roster.toml` with no online certificate authority):
+
+```bash
+gmind keygen --name FleetLead --role fc --out ~/.config/gmind/officer.key.json >> ~/.config/gmind/roster.toml
+gmind sign missions/nearest-asteroid-shade.gmind --key ~/.config/gmind/officer.key.json --out shade.signed.gmind
+gmind verify shade.signed.gmind
+gmind verify - < message.txt
+```
+
+Signatures prove authorship only; they never bypass strict lint, the top `allow` block, your local `overlay.toml`, or `ghost-world` safety checks.
+
 Preview what a mission will do against live space telemetry and your private local overlay (`~/.config/gmind/overlay.toml` on Linux, `~/Library/Application Support/gmind/overlay.toml` on macOS, `%LOCALAPPDATA%\gmind\overlay.toml` on Windows) without claiming a writer lease or moving the ship:
 
 ```bash
