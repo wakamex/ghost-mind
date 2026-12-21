@@ -253,7 +253,7 @@ pub async fn execute_wreck_round(
                 let _ = client
                     .call(
                         "directional_scan",
-                        json!({"module_id": sid, "angle": 60.0, "x": aim[0], "y": aim[1], "z": aim[2]}),
+                        json!({"module_id": sid, "angle": 45.0, "x": aim[0], "y": aim[1], "z": aim[2]}),
                     )
                     .await;
                 let _ = client

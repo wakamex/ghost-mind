@@ -1175,6 +1175,7 @@ pub(crate) async fn execute_step(
             cut_s,
             max_rock_s,
             only_wanted,
+            search_range_m,
             require_clear_exit,
             ..
         } => {
@@ -1190,6 +1191,7 @@ pub(crate) async fn execute_step(
                     cut_s: *cut_s,
                     max_rock_s: *max_rock_s,
                     only_wanted: *only_wanted,
+                    search_range_m: *search_range_m,
                     require_clear_exit: require_clear_exit.as_deref(),
                 },
                 &mut ctx,

@@ -340,6 +340,8 @@ pub enum Step {
         #[serde(default)]
         only_wanted: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        search_range_m: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         require_clear_exit: Option<Vec<Value>>,
     },
     Extract {

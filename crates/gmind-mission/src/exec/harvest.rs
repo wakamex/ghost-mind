@@ -5,8 +5,10 @@
 //! automatic lease renewal.
 
 use crate::exec::ExecContext;
-use crate::exec::nav::cast_out_cold_space;
-use crate::resolve::{parse_vec3, resolve_mining_module, resolve_target};
+use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, cast_out_cold_space, travel_point_multihop};
+use crate::resolve::{
+    compute_anti_sun_shade_point, parse_vec3, resolve_mining_module, resolve_target,
+};
 use crate::runner::handle_inflight_abort;
 use crate::safety::{
     SafetyVerdict, certify_start_mining_live, ensure_certified, evaluate_inflight,
@@ -14,7 +16,7 @@ use crate::safety::{
 };
 use crate::step::Target;
 use anyhow::{Context, Result, bail};
-use ghost_world::shapes::{add, scale};
+use ghost_world::shapes::{add, norm, scale, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -26,6 +28,12 @@ const ROUND_CUTS: usize = 3;
 const DEFAULT_CUT_S: u64 = 20;
 /// Default Crude Matter Extractor range (m).
 const EXTRACTOR_RANGE_M: f64 = 15_000.0;
+/// Default maximum search/scan range (m) for belt rocks in `Step::Harvest` (150 km).
+pub const DEFAULT_HARVEST_SEARCH_RANGE_M: f64 = 150_000.0;
+/// Maximum `directional_scan` invocations per harvest belt search to bound capacitor/time cost.
+const MAX_BELT_SCANS: usize = 8;
+/// Maximum `directional_scan` cone angle accepted by Ghost Protocol (degrees).
+const MAX_DSCAN_ANGLE_DEG: f64 = 45.0;
 
 /// Whether a harvest round should take another cut.
 pub fn another_cut_with_cap(
@@ -67,20 +75,33 @@ async fn cargo_item_totals(client: &mut impl GhostClient) -> BTreeMap<String, (f
     out
 }
 
+struct MiningFitInfo {
+    laser_count: usize,
+    laser_module_types: Vec<String>,
+    lens_name: Option<String>,
+    lens_health: Option<f64>,
+    has_online_leap: bool,
+}
+
 async fn read_mining_fit_info(
     client: &mut impl GhostClient,
     primary_laser_id: &Value,
     primary_laser_name: &str,
-) -> (usize, Vec<String>, Option<String>, Option<f64>) {
+) -> MiningFitInfo {
     let mut laser_types: Vec<String> = Vec::new();
+    let mut has_online_leap = false;
     if let Ok(mods) = client.call("list_modules", json!({})).await {
         for m in mods["modules"].as_array().into_iter().flatten() {
             let name = m["type_name"].as_str().unwrap_or("");
             let low = name.to_ascii_lowercase();
+            let online = m["online"] != false;
+            if online && low == "leap" {
+                has_online_leap = true;
+            }
             if (low == "cutting laser"
                 || low.contains("mining laser")
                 || low.contains("crude matter extractor"))
-                && m["online"] != false
+                && online
             {
                 laser_types.push(name.to_owned());
             }
@@ -105,7 +126,13 @@ async fn read_mining_fit_info(
         }
         Err(_) => (None, None),
     };
-    (laser_count, laser_types, lens, lens_health)
+    MiningFitInfo {
+        laser_count,
+        laser_module_types: laser_types,
+        lens_name: lens,
+        lens_health,
+        has_online_leap,
+    }
 }
 
 /// Checks that the fitted Cutting Laser holds a loaded lens or has a spare available in cargo.
@@ -152,6 +179,7 @@ fn find_harvest_target(
     kind: &str,
     explicit_ball_id: Option<&str>,
     spent: &HashSet<String>,
+    max_range_m: f64,
 ) -> Option<Value> {
     let fresh = || {
         [&listing["objects"], &listing["entries"]]
@@ -169,7 +197,7 @@ fn find_harvest_target(
                     && (o["type_name"].as_str() == Some(kind)
                         || o["group_name"].as_str() == Some(kind)
                         || o["category_name"].as_str() == Some(kind))
-                    && o["distance"].as_f64().is_none_or(|d| d <= 300_000.0)
+                    && o["distance"].as_f64().is_none_or(|d| d <= max_range_m)
             })
     };
     if let Some(id) = explicit_ball_id
@@ -188,6 +216,300 @@ fn find_harvest_target(
                 .total_cmp(&b["distance"].as_f64().unwrap_or(f64::MAX))
         })
         .cloned()
+}
+
+/// Counts unique resolved rocks/objects visible across `list_nearby` and `list_overview` within
+/// `max_range_m`, grouped by `type_name` (or `group_name`) so `decision/harvest_search` makes
+/// empty sites cleanly distinguishable from unscanned ones.
+fn collect_rocks_by_type(
+    nearby: &Value,
+    overview: Option<&Value>,
+    max_range_m: f64,
+) -> (usize, BTreeMap<String, usize>) {
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut by_type: BTreeMap<String, usize> = BTreeMap::new();
+    let mut inspect = |listing: &Value| {
+        for o in [&listing["objects"], &listing["entries"]]
+            .into_iter()
+            .filter_map(Value::as_array)
+            .flatten()
+        {
+            let bid = o["ball_id"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| o["ball_id"].as_u64().map(|n| n.to_string()))
+                .unwrap_or_default();
+            if bid.is_empty() || !seen_ids.insert(bid) {
+                continue;
+            }
+            if o["distance"].as_f64().is_some_and(|d| d > max_range_m) {
+                continue;
+            }
+            let label = o["type_name"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| o["group_name"].as_str().filter(|s| !s.trim().is_empty()))
+                .unwrap_or("unknown");
+            *by_type.entry(label.to_owned()).or_insert(0) += 1;
+        }
+    };
+    inspect(nearby);
+    if let Some(ov) = overview {
+        inspect(ov);
+    }
+    (seen_ids.len(), by_type)
+}
+
+async fn resolve_scanner_module(client: &mut impl GhostClient) -> Option<Value> {
+    let mods = client.call("list_modules", json!({})).await.ok()?;
+    let arr = mods["modules"].as_array()?;
+    arr.iter()
+        .find(|m| {
+            m["online"] != false
+                && m["type_name"]
+                    .as_str()
+                    .is_some_and(|n| n.to_ascii_lowercase().contains("directional scanner"))
+        })
+        .or_else(|| {
+            arr.iter().find(|m| {
+                m["online"] != false
+                    && m["type_name"].as_str().is_some_and(|n| {
+                        let low = n.to_ascii_lowercase();
+                        low.contains("scanner") && !low.contains("cargo") && !low.contains("ship")
+                    })
+            })
+        })
+        .and_then(|m| m.get("module_id").cloned())
+}
+
+#[derive(Debug, Default)]
+struct BeltScanSummary {
+    scanner_used: bool,
+    scans_run: usize,
+    signatures_seen: usize,
+    signatures_within_range: usize,
+}
+
+/// Chooses directional scan cone angle (degrees) based on signature distance: wider sweeps up close
+/// resolve whole belt clusters in one scan, while narrower cones reach further with less capacitor.
+fn belt_scan_angle_deg(distance_m: f64) -> f64 {
+    if distance_m <= 60_000.0 {
+        MAX_DSCAN_ANGLE_DEG
+    } else if distance_m <= 100_000.0 {
+        30.0
+    } else {
+        15.0
+    }
+}
+
+/// Scans unresolved asteroid signature blobs within `search_range_m` via `list_signatures` and
+/// `directional_scan` until a rock of `wanted_kind` resolves or `MAX_BELT_SCANS` is exhausted.
+async fn scan_harvest_belt_signatures(
+    client: &mut impl GhostClient,
+    wanted_kind: &str,
+    explicit_ball_id: Option<&str>,
+    spent: &HashSet<String>,
+    search_range_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<(BeltScanSummary, Option<Value>, Value, Option<Value>)> {
+    let mut summary = BeltScanSummary::default();
+    let mut last_nearby = json!({"objects": []});
+    let mut last_overview: Option<Value> = None;
+    let mut scan_attempts_id: BTreeMap<u64, u8> = BTreeMap::new();
+    let mut scan_attempts_dir: BTreeMap<[i32; 3], u8> = BTreeMap::new();
+    let mut scanner_id_cache: Option<Option<Value>> = None;
+
+    let scan_wait = if ctx.options.poll_interval.is_zero() {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(8)
+    };
+
+    for pass in 0..MAX_BELT_SCANS {
+        let sigs_reply = client
+            .call("list_signatures", json!({}))
+            .await
+            .unwrap_or_default();
+        let sig_entries = sigs_reply["signatures"]
+            .as_array()
+            .or_else(|| sigs_reply["items"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        if pass == 0 {
+            summary.signatures_seen = sig_entries.len();
+        }
+
+        struct BeltScanCandidate {
+            prior_attempts: u8,
+            distance_m: f64,
+            scan_id: Option<u64>,
+            direction: Option<[f64; 3]>,
+        }
+        let mut targets_to_scan: Vec<BeltScanCandidate> = sig_entries
+            .iter()
+            .filter_map(|s| {
+                let d = s["distance"].as_f64().unwrap_or(0.0);
+                if d > search_range_m {
+                    return None;
+                }
+                if s["resolved"] == true {
+                    return None;
+                }
+                let scan_id = s["scan_id"]
+                    .as_u64()
+                    .or_else(|| s["id"].as_u64())
+                    .or_else(|| s["scan_id"].as_str().and_then(|v| v.parse().ok()))
+                    .filter(|&id| id > 0);
+                let dir = parse_vec3(&s["direction"]).or_else(|| parse_vec3(&s["world_direction"]));
+                if scan_id.is_none() && dir.is_none() {
+                    return None;
+                }
+                let prior = if let Some(sid) = scan_id {
+                    *scan_attempts_id.get(&sid).unwrap_or(&0)
+                } else if let Some(v) = dir {
+                    let key = [
+                        (v[0] * 100.0).round() as i32,
+                        (v[1] * 100.0).round() as i32,
+                        (v[2] * 100.0).round() as i32,
+                    ];
+                    *scan_attempts_dir.get(&key).unwrap_or(&0)
+                } else {
+                    0
+                };
+                if prior >= 2 {
+                    return None;
+                }
+                Some(BeltScanCandidate {
+                    prior_attempts: prior,
+                    distance_m: d,
+                    scan_id,
+                    direction: dir,
+                })
+            })
+            .collect();
+        if pass == 0 {
+            summary.signatures_within_range = targets_to_scan.len();
+        }
+        if targets_to_scan.is_empty() {
+            break;
+        }
+        // Prefer untouched signatures first, then nearest first.
+        targets_to_scan.sort_by(|a, b| {
+            a.prior_attempts
+                .cmp(&b.prior_attempts)
+                .then_with(|| a.distance_m.total_cmp(&b.distance_m))
+        });
+
+        let scanner_id = match &scanner_id_cache {
+            Some(cached) => cached.clone(),
+            None => {
+                let resolved = resolve_scanner_module(client).await;
+                scanner_id_cache = Some(resolved.clone());
+                resolved
+            }
+        };
+        let Some(scanner_id) = scanner_id else {
+            break;
+        };
+        summary.scanner_used = true;
+
+        if let Some((is_stop, reason)) = crate::runner::check_stop_or_combat_signal(ctx.options) {
+            if is_stop {
+                bail!("harvest belt scan stopped cleanly: {reason}");
+            }
+            let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+            return Err(handle_inflight_abort(
+                client,
+                &snap,
+                "aborted during harvest belt scan",
+                &[reason],
+                ctx.options,
+            )
+            .await);
+        }
+        let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+        if let SafetyVerdict::Refuse(reasons) =
+            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.options.limits)
+        {
+            return Err(handle_inflight_abort(
+                client,
+                &snap,
+                "aborted during harvest belt scan",
+                &reasons,
+                ctx.options,
+            )
+            .await);
+        }
+
+        let chosen = &targets_to_scan[0];
+        let angle = belt_scan_angle_deg(chosen.distance_m);
+        let req = if let Some(sid) = chosen.scan_id {
+            *scan_attempts_id.entry(sid).or_insert(0) += 1;
+            json!({
+                "module_id": scanner_id,
+                "angle": angle,
+                "scan_id": sid,
+            })
+        } else if let Some(d) = chosen.direction {
+            let key = [
+                (d[0] * 100.0).round() as i32,
+                (d[1] * 100.0).round() as i32,
+                (d[2] * 100.0).round() as i32,
+            ];
+            *scan_attempts_dir.entry(key).or_insert(0) += 1;
+            json!({
+                "module_id": scanner_id,
+                "angle": angle,
+                "x": d[0],
+                "y": d[1],
+                "z": d[2],
+            })
+        } else {
+            break;
+        };
+
+        if client.call("directional_scan", req).await.is_ok() {
+            summary.scans_run += 1;
+            let _ = client.wait_event(&["scan_finished"], scan_wait).await;
+            if !ctx.options.poll_interval.is_zero() {
+                let _ = client
+                    .wait_event(&["object_added"], Duration::from_millis(1_000))
+                    .await;
+            }
+            ctx.lease.tick(client).await;
+
+            if let Ok(nb) = client
+                .call(
+                    "list_nearby",
+                    json!({"distance": search_range_m, "skip_category_ids": [2]}),
+                )
+                .await
+            {
+                last_nearby = nb;
+            }
+            last_overview = client
+                .call("list_overview", json!({"limit": 200}))
+                .await
+                .ok();
+            let found = find_harvest_target(
+                &last_nearby,
+                wanted_kind,
+                explicit_ball_id,
+                spent,
+                search_range_m,
+            )
+            .or_else(|| {
+                last_overview.as_ref().and_then(|ov| {
+                    find_harvest_target(ov, wanted_kind, explicit_ball_id, spent, search_range_m)
+                })
+            });
+            if found.is_some() {
+                return Ok((summary, found, last_nearby, last_overview));
+            }
+        }
+    }
+
+    Ok((summary, None, last_nearby, last_overview))
 }
 
 /// Checks optional `require_clear_exit` candidates via live `get_cast_quote` before mining.
@@ -240,6 +562,7 @@ pub struct HarvestParams<'a> {
     pub cut_s: Option<u64>,
     pub max_rock_s: Option<u64>,
     pub only_wanted: bool,
+    pub search_range_m: Option<f64>,
     pub require_clear_exit: Option<&'a [Value]>,
 }
 
@@ -429,8 +752,13 @@ pub async fn execute_harvest(
 
     let laser = resolve_mining_module(client).await?;
     require_lens(client, &laser.module_id).await?;
-    let (laser_count, laser_module_types, lens_name, lens_health) =
-        read_mining_fit_info(client, &laser.module_id, &laser.type_name).await;
+    let MiningFitInfo {
+        laser_count,
+        laser_module_types,
+        lens_name,
+        lens_health,
+        has_online_leap,
+    } = read_mining_fit_info(client, &laser.module_id, &laser.type_name).await;
 
     let explicit_ball_id = if let Some(t) = params.target {
         Some(resolve_target(client, t).await?.ball_id)
@@ -447,6 +775,14 @@ pub async fn execute_harvest(
     let mut spent: HashSet<String> = HashSet::new();
     let mut last_ball_id = String::new();
     let cut_duration = params.cut_s.unwrap_or(DEFAULT_CUT_S).max(1);
+    let search_range_m = params
+        .search_range_m
+        .unwrap_or(DEFAULT_HARVEST_SEARCH_RANGE_M)
+        .max(2_500.0);
+    let mut belt_scanned = false;
+    let mut last_scan_summary = BeltScanSummary::default();
+    let mut last_rocks_by_type: BTreeMap<String, usize> = BTreeMap::new();
+    let mut search_logged = false;
 
     let mut empty_nearby_retries = 0u32;
     while another_cut_with_cap(cuts, gained, by_products, params.max_cuts) {
@@ -455,21 +791,61 @@ pub async fn execute_harvest(
         {
             break;
         }
-        let nearby = client
+        let mut nearby = client
             .call(
                 "list_nearby",
-                json!({"distance": 300_000.0, "skip_category_ids": [2]}),
+                json!({"distance": search_range_m, "skip_category_ids": [2]}),
             )
             .await?;
-        let mut pick = find_harvest_target(&nearby, params.kind, explicit_ball_id.as_deref(), &spent);
+        let mut overview: Option<Value> = None;
+        let mut pick = find_harvest_target(
+            &nearby,
+            params.kind,
+            explicit_ball_id.as_deref(),
+            &spent,
+            search_range_m,
+        );
         if pick.is_none()
-            && let Ok(overview) = client.call("list_overview", json!({})).await
+            && let Ok(ov) = client.call("list_overview", json!({"limit": 200})).await
         {
-            pick = find_harvest_target(&overview, params.kind, explicit_ball_id.as_deref(), &spent);
+            pick = find_harvest_target(
+                &ov,
+                params.kind,
+                explicit_ball_id.as_deref(),
+                &spent,
+                search_range_m,
+            );
+            overview = Some(ov);
         }
+        if pick.is_none() && !belt_scanned {
+            belt_scanned = true;
+            let (scan_sum, scanned_pick, scanned_nb, scanned_ov) = scan_harvest_belt_signatures(
+                client,
+                params.kind,
+                explicit_ball_id.as_deref(),
+                &spent,
+                search_range_m,
+                ctx,
+            )
+            .await?;
+            last_scan_summary = scan_sum;
+            if scanned_nb["objects"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+            {
+                nearby = scanned_nb;
+            }
+            if scanned_ov.is_some() {
+                overview = scanned_ov;
+            }
+            pick = scanned_pick;
+        }
+        let (total_res, by_ty) = collect_rocks_by_type(&nearby, overview.as_ref(), search_range_m);
+        last_rocks_by_type = by_ty;
+
         let Some(target_obj) = pick else {
             // Immediately after landing from a cast, grid objects can take a few seconds to load.
-            if cuts == 0 && empty_nearby_retries < 3 {
+            if cuts == 0 && empty_nearby_retries < 3 && last_scan_summary.scans_run == 0 {
                 empty_nearby_retries += 1;
                 if let Some((is_stop, reason)) =
                     crate::runner::check_stop_or_combat_signal(ctx.options)
@@ -493,6 +869,25 @@ pub async fn execute_harvest(
                 ctx.lease.tick(client).await;
                 continue;
             }
+            if !search_logged
+                && let Some(ref sink) = ctx.options.log
+            {
+                sink.write(
+                    "decision",
+                    "harvest_search",
+                    json!({
+                        "wanted_kind": params.kind,
+                        "search_range_m": search_range_m,
+                        "found": false,
+                        "total_resolved_objects": total_res,
+                        "rocks_by_type": last_rocks_by_type,
+                        "signatures_seen": last_scan_summary.signatures_seen,
+                        "signatures_within_range": last_scan_summary.signatures_within_range,
+                        "scanner_used": last_scan_summary.scanner_used,
+                        "scans_run": last_scan_summary.scans_run,
+                    }),
+                );
+            }
             break;
         };
         let ball_id = target_obj["ball_id"]
@@ -503,11 +898,96 @@ pub async fn execute_harvest(
         last_ball_id = ball_id.clone();
 
         let dist = target_obj["distance"].as_f64().unwrap_or(0.0);
+        if !search_logged
+            && let Some(ref sink) = ctx.options.log
+        {
+            search_logged = true;
+            sink.write(
+                "decision",
+                "harvest_search",
+                json!({
+                    "wanted_kind": params.kind,
+                    "search_range_m": search_range_m,
+                    "found": true,
+                    "selected_ball_id": ball_id,
+                    "selected_distance_m": dist,
+                    "total_resolved_objects": total_res,
+                    "rocks_by_type": last_rocks_by_type,
+                    "signatures_seen": last_scan_summary.signatures_seen,
+                    "signatures_within_range": last_scan_summary.signatures_within_range,
+                    "scanner_used": last_scan_summary.scanner_used,
+                    "scans_run": last_scan_summary.scans_run,
+                }),
+            );
+        }
+
         let is_debris = target_obj["group_name"] == "Cuttable Container Debris";
         let arrive_range = if is_debris { 250.0 } else { 2_500.0 };
         let fly_gap = if is_debris { 180.0 } else { 1_500.0 };
         if dist > arrive_range {
-            approach_object_for_harvest(client, &ball_id, fly_gap, arrive_range, ctx).await?;
+            // For distant rocks (>= 8 km) or sunlit approaches, compute the rock's anti-sun shade
+            // side and Leap/fly there first so we arrive in cover within laser range.
+            let mut approached_via_multihop = false;
+            let shade_approach = if !is_debris {
+                compute_anti_sun_shade_point(client, &ball_id, 1_200.0)
+                    .await
+                    .ok()
+                    .map(|g| g.shade_point)
+            } else {
+                None
+            };
+            if dist >= MULTIHOP_LEAP_MIN_M && (has_online_leap || shade_approach.is_some()) {
+                let leap_dest = if let Some(sp) = shade_approach {
+                    Some(sp)
+                } else if let (Ok(st), Ok(dir)) = (
+                    client.call("get_ship_state", json!({})).await,
+                    client
+                        .call("get_direction", json!({"ball_id": ball_id}))
+                        .await,
+                ) && let (Some(ship_pos), Some(u)) =
+                    (parse_vec3(&st["position"]), parse_vec3(&dir["direction"]))
+                {
+                    let d = dir["centre_distance"]
+                        .as_f64()
+                        .or_else(|| dir["distance"].as_f64())
+                        .unwrap_or(dist);
+                    Some(add(ship_pos, scale(u, (d - fly_gap).max(0.0))))
+                } else {
+                    None
+                };
+                if let Some(pt) = leap_dest {
+                    let _ = travel_point_multihop(client, pt, 1_500.0, false, ctx).await?;
+                    approached_via_multihop = true;
+                }
+            } else if let Some(sp) = shade_approach {
+                let cur_pos = client
+                    .call("get_ship_state", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|s| parse_vec3(&s["position"]));
+                if cur_pos.is_none_or(|p| norm(sub(sp, p)) > 300.0) {
+                    let _ = travel_point_multihop(client, sp, 150.0, false, ctx).await;
+                    approached_via_multihop = true;
+                }
+            }
+            let need_approach = if approached_via_multihop {
+                let post_dist = client
+                    .call("get_direction", json!({"ball_id": ball_id}))
+                    .await
+                    .ok()
+                    .and_then(|d| {
+                        d["distance"]
+                            .as_f64()
+                            .or_else(|| d["centre_distance"].as_f64())
+                    })
+                    .unwrap_or(dist);
+                post_dist > arrive_range
+            } else {
+                true
+            };
+            if need_approach {
+                approach_object_for_harvest(client, &ball_id, fly_gap, arrive_range, ctx).await?;
+            }
         }
 
         let mut snap = read_safety_snapshot(client, &ctx.options.limits).await?;
@@ -814,9 +1294,22 @@ pub async fn execute_harvest(
     }
 
     if cuts == 0 && gained == 0.0 {
+        let seen_summary = if last_rocks_by_type.is_empty() {
+            "none".to_owned()
+        } else {
+            last_rocks_by_type
+                .iter()
+                .map(|(k, v)| format!("{k}:{v}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         bail!(
-            "no harvestable \"{}\" targets found nearby (0 cuts, 0 stock gained)",
-            params.kind
+            "no harvestable \"{}\" targets found within {:.0} km (saw {}; scans={}, unresolved_sigs={})",
+            params.kind,
+            search_range_m / 1_000.0,
+            seen_summary,
+            last_scan_summary.scans_run,
+            last_scan_summary.signatures_within_range,
         );
     }
     if params.stock > 0.0 && !params.yields.is_empty() && gained <= 0.0 {
@@ -1115,6 +1608,7 @@ mod tests {
                 cut_s: Some(2),
                 max_rock_s: None,
                 only_wanted: true,
+                search_range_m: None,
                 require_clear_exit: None,
             },
             &mut ctx,
@@ -1195,6 +1689,7 @@ mod tests {
                 cut_s: Some(2),
                 max_rock_s: None,
                 only_wanted: true,
+                search_range_m: None,
                 require_clear_exit: None,
             },
             &mut ctx,
@@ -1339,6 +1834,7 @@ mod tests {
                 cut_s: Some(2),
                 max_rock_s: Some(20),
                 only_wanted: true,
+                search_range_m: None,
                 require_clear_exit: None,
             },
             &mut ctx,
@@ -1387,6 +1883,7 @@ mod tests {
                 cut_s: Some(2),
                 max_rock_s: Some(20),
                 only_wanted: true,
+                search_range_m: None,
                 require_clear_exit: None,
             },
             &mut ctx,
@@ -1435,6 +1932,7 @@ mod tests {
                 cut_s: Some(2),
                 max_rock_s: Some(20),
                 only_wanted: true,
+                search_range_m: None,
                 require_clear_exit: None,
             },
             &mut ctx2,
@@ -1489,6 +1987,7 @@ mod tests {
                 cut_s: Some(2),
                 max_rock_s: Some(20),
                 only_wanted: true,
+                search_range_m: None,
                 require_clear_exit: None,
             },
             &mut ctx,
@@ -1496,5 +1995,196 @@ mod tests {
         .await
         .expect_err("harvest with stock > 0 and 0 wanted stock gained must fail");
         assert!(err.to_string().contains("yielded 0 wanted stock"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn harvest_scans_belt_signatures_with_directional_scanner_and_logs_search_and_mining_cycle() {
+        let dir = std::env::temp_dir().join(format!(
+            "gmind_harvest_belt_scan_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("watch.ndjson");
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-test").unwrap();
+
+        let mut client = MockClient::new();
+        seed_clean(&mut client);
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 1001, "type_name": "Cutting Laser", "online": true},
+                {"module_id": 9001, "type_name": "Directional Scanner", "online": true},
+                {"module_id": 2001, "type_name": "Leap", "online": true}
+            ]}),
+        );
+        client.set_default(
+            "list_charges",
+            json!({"loaded": {"type_name": "Eclipsite Mining Lens", "health": 0.92}, "available": []}),
+        );
+        // Initial nearby has only 1 Grist rock (0 Ingots); after directional_scan an Ingot resolves 65 km away.
+        client.push_reply(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "grist-1", "type_name": "Grist", "group_name": "Asteroid", "distance": 5_000.0}]}),
+        );
+        client.set_default("list_overview", json!({"objects": []}));
+        client.set_default(
+            "list_signatures",
+            json!({"signatures": [{"scan_id": 42, "title": "Belt Blob", "distance": 65_000.0, "direction": [1.0, 0.0, 0.0]}]}),
+        );
+        client.set_default("directional_scan", json!({"ok": true}));
+        client.push_reply(
+            "list_nearby",
+            json!({"objects": [
+                {"ball_id": "grist-1", "type_name": "Grist", "group_name": "Asteroid", "distance": 5_000.0},
+                {"ball_id": "ingot-65k", "type_name": "Ingot", "group_name": "Asteroid", "distance": 65_000.0}
+            ]}),
+        );
+        client.set_default(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "piece-tetra", "type_name": "Tetrataenite", "group_name": "Ore", "distance": 900.0}]}),
+        );
+        client.set_default(
+            "get_direction",
+            json!({"ball_id": "ingot-65k", "direction": [1.0, 0.0, 0.0], "distance": 1_200.0, "centre_distance": 1_200.0}),
+        );
+        client.set_default("fly_to", json!({"ok": true}));
+        client.set_default("stop", json!({"ok": true}));
+        client.set_default("activate_module", json!({"ok": true}));
+        client.set_default("deactivate_module", json!({"ok": true}));
+        client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        client.set_default("start_mining", json!({"ok": true}));
+        client.set_default("stop_mining", json!({"ok": true}));
+        client.set_default("take", json!({"ok": true}));
+        // Empty cargo for: initial cargo_yield_worth, travel_point_multihop's list_cargo check,
+        // and cargo_before_cut; then post-cut Tetrataenite in cargo for after_map & yield update.
+        for _ in 0..3 {
+            client.push_reply("list_cargo", json!({"items": []}));
+        }
+        client.set_default(
+            "list_cargo",
+            json!({"items": [{"type_name": "Tetrataenite", "quantity": 120.0, "unit": "kg", "volume": 45.0}]}),
+        );
+
+        let mut yields = BTreeMap::new();
+        yields.insert("Tetrataenite".into(), 1.0);
+        let mut opts = fast_opts();
+        opts.log = Some(sink.clone());
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let out = execute_harvest(
+            &mut client,
+            &HarvestParams {
+                target: None,
+                kind: "Ingot",
+                stock: 100.0,
+                yields: &yields,
+                max_cuts: Some(1),
+                cut_s: Some(2),
+                max_rock_s: Some(20),
+                only_wanted: true,
+                search_range_m: Some(150_000.0),
+                require_clear_exit: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .expect("belt scan must resolve distant Ingot and harvest it");
+        assert_eq!(out["cuts"], json!(1));
+        assert!(
+            client.history().iter().any(|c| c.command == "directional_scan"
+                && c.arguments["module_id"] == json!(9001)
+                && c.arguments["angle"].as_f64().is_some_and(|a| a <= 45.0)),
+            "expected directional_scan with scanner module_id 9001 and angle <= 45"
+        );
+        sink.flush();
+        let log_body = std::fs::read_to_string(&log_path).unwrap();
+        assert!(log_body.contains("\"name\":\"harvest_search\""), "{log_body}");
+        assert!(log_body.contains("\"found\":true"), "{log_body}");
+        assert!(log_body.contains("\"scans_run\":1"), "{log_body}");
+        assert!(log_body.contains("\"name\":\"mining_cycle\""), "{log_body}");
+        assert!(log_body.contains("\"lens\":\"Eclipsite Mining Lens\""), "{log_body}");
+        assert!(log_body.contains("\"total_volume_m3\":45.0"), "{log_body}");
+
+        drop(sink);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn harvest_empty_belt_after_scan_logs_rocks_by_type_and_fails_clearly() {
+        let dir = std::env::temp_dir().join(format!(
+            "gmind_harvest_belt_empty_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("watch.ndjson");
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-test").unwrap();
+
+        let mut client = MockClient::new();
+        seed_clean(&mut client);
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 1001, "type_name": "Cutting Laser", "online": true},
+                {"module_id": 9001, "type_name": "Directional Scanner", "online": true}
+            ]}),
+        );
+        client.set_default("list_charges", json!({"loaded": {"type_name": "M-Lens"}, "available": []}));
+        client.push_reply(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "grist-1", "type_name": "Grist", "group_name": "Asteroid", "distance": 5_000.0}]}),
+        );
+        client.set_default(
+            "list_nearby",
+            json!({"objects": [
+                {"ball_id": "grist-1", "type_name": "Grist", "group_name": "Asteroid", "distance": 5_000.0},
+                {"ball_id": "spar-2", "type_name": "Spar", "group_name": "Asteroid", "distance": 45_000.0}
+            ]}),
+        );
+        client.set_default("list_overview", json!({"objects": []}));
+        client.push_reply(
+            "list_signatures",
+            json!({"signatures": [{"scan_id": 77, "title": "Rock Blob", "distance": 45_000.0}]}),
+        );
+        client.set_default("list_signatures", json!({"signatures": []}));
+        client.set_default("directional_scan", json!({"ok": true}));
+        client.set_default("list_cargo", json!({"items": []}));
+
+        let mut yields = BTreeMap::new();
+        yields.insert("Tetrataenite".into(), 1.0);
+        let mut opts = fast_opts();
+        opts.log = Some(sink.clone());
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = execute_harvest(
+            &mut client,
+            &HarvestParams {
+                target: None,
+                kind: "Ingot",
+                stock: 100.0,
+                yields: &yields,
+                max_cuts: Some(1),
+                cut_s: Some(2),
+                max_rock_s: Some(20),
+                only_wanted: true,
+                search_range_m: Some(150_000.0),
+                require_clear_exit: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .expect_err("site with only Grist and Spar must fail Ingot harvest");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Grist:1, Spar:1"), "{msg}");
+        assert!(msg.contains("scans=1"), "{msg}");
+
+        sink.flush();
+        let log_body = std::fs::read_to_string(&log_path).unwrap();
+        assert!(log_body.contains("\"name\":\"harvest_search\""), "{log_body}");
+        assert!(log_body.contains("\"found\":false"), "{log_body}");
+        assert!(log_body.contains("\"Grist\":1"), "{log_body}");
+        assert!(log_body.contains("\"Spar\":1"), "{log_body}");
+
+        drop(sink);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

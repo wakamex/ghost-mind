@@ -512,17 +512,6 @@ pub async fn compute_anti_sun_shade_point(
     let ship = client.call("get_ship_state", json!({})).await?;
     let here = parse_vec3(&ship["position"]).context("get_ship_state missing ship position")?;
 
-    let direction = client
-        .call("get_direction", json!({"ball_id": target_ball_id}))
-        .await?;
-    let dir = parse_vec3(&direction["direction"]).context("get_direction missing direction")?;
-    let centre_distance = direction["centre_distance"]
-        .as_f64()
-        .context("get_direction missing centre_distance")?;
-    let surface_distance = direction["distance"].as_f64().unwrap_or(centre_distance);
-    let target_radius_m = (centre_distance - surface_distance).max(0.0);
-    let target_centre = add(here, scale(dir, centre_distance));
-
     let landmarks = client.call("list_landmarks", json!({"kind": "sun"})).await?;
     let suns: Vec<[f64; 3]> = landmarks["landmarks"]
         .as_array()
@@ -540,6 +529,17 @@ pub async fn compute_anti_sun_shade_point(
         .copied()
         .min_by(|a, b| norm(sub(*a, here)).total_cmp(&norm(sub(*b, here))))
         .context("no Sun landmark returned by list_landmarks")?;
+
+    let direction = client
+        .call("get_direction", json!({"ball_id": target_ball_id}))
+        .await?;
+    let dir = parse_vec3(&direction["direction"]).context("get_direction missing direction")?;
+    let centre_distance = direction["centre_distance"]
+        .as_f64()
+        .context("get_direction missing centre_distance")?;
+    let surface_distance = direction["distance"].as_f64().unwrap_or(centre_distance);
+    let target_radius_m = (centre_distance - surface_distance).max(0.0);
+    let target_centre = add(here, scale(dir, centre_distance));
 
     // Prefer exact collision-hull umbra geometry via `ghost_world::shadow` when available.
     if let Some(exact_pt) =

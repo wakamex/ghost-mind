@@ -952,6 +952,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             let mut cut_s = None;
             let mut max_rock_s = None;
             let mut only_wanted = false;
+            let mut search_range_m = None;
             for tok in &tokens[2..] {
                 if let Some(v) = tok.strip_prefix("stock=") {
                     stock = Some(v.parse().context("invalid stock")?);
@@ -975,6 +976,8 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     cut_s = Some(v.parse().context("invalid cut_s")?);
                 } else if let Some(v) = tok.strip_prefix("max_rock_s=") {
                     max_rock_s = Some(v.parse().context("invalid max_rock_s")?);
+                } else if let Some(v) = tok.strip_prefix("search_range_m=") {
+                    search_range_m = Some(v.parse().context("invalid search_range_m")?);
                 } else if tok == "only_wanted" {
                     only_wanted = true;
                 } else {
@@ -992,6 +995,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 cut_s,
                 max_rock_s,
                 only_wanted,
+                search_range_m,
                 require_clear_exit: None,
             })
         }
@@ -1704,6 +1708,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             cut_s,
             max_rock_s,
             only_wanted,
+            search_range_m,
             target,
             ..
         } => {
@@ -1720,6 +1725,9 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if let Some(mr) = max_rock_s {
                 s.push_str(&format!(" max_rock_s={mr}"));
+            }
+            if let Some(sr) = search_range_m {
+                s.push_str(&format!(" search_range_m={sr}"));
             }
             if *only_wanted {
                 s.push_str(" only_wanted");
