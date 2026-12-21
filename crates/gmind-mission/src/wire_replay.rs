@@ -6,8 +6,12 @@
 //! `ghost_world::safety_filter::chain`, and `EscapeMode::tick`) to detect schema mismatches,
 //! silent `None` fallbacks, recorded RPC failures, and P0 safety behavioral regressions offline.
 
-use crate::arbiter::{ArbiterWorld, EscapeMode, EscapeTick, ShipCommand};
+use crate::arbiter::{ArbiterWorld, EscapeMode, EscapeTick, ShipCommand, assess_live_duel};
 use crate::daemon::{ContactTracker, is_incoming_combat_hit};
+use crate::duel::{
+    DuelPolicy, InFightLensTracker, LensModelConfig, evaluate_duel_gate, update_lens_from_hits,
+};
+use crate::guard::close_armed_attacker_needs_leap_first;
 use crate::overlay::LocalOverlay;
 use crate::resolve::parse_vec3;
 use crate::runner::RunOptions;
@@ -24,6 +28,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 const MAX_SAMPLES_PER_BUCKET: usize = 10;
 
@@ -41,6 +46,48 @@ pub struct WireReplayConfig {
     pub src_filter: Option<String>,
     /// Optional maximum number of non-empty lines to read across all input files.
     pub max_records: Option<usize>,
+    /// Optional local `ghost.duel_policy.v1` uncertainty-band duel policy to evaluate during replay.
+    pub duel_policy: Option<Arc<DuelPolicy>>,
+    /// Opt-in fight-back toggle for duel-policy replay (default `false`: escape-only).
+    pub fight_back: bool,
+}
+
+/// One checkpoint along the attacker's Bayesian Cutting Laser lens posterior progression during a fight.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LensProgressionPoint {
+    pub hit_index: u64,
+    pub ts_ms: Option<u64>,
+    pub attacker: String,
+    pub damage: f64,
+    pub mode: String,
+    pub fitted_start_rate_dps: Option<f64>,
+    pub best_lens: String,
+    pub best_prob: f64,
+    pub p_upgraded: f64,
+    pub posterior_win_p10: Option<f64>,
+    pub posterior_lose_p90: Option<f64>,
+    pub gate_pass: Option<bool>,
+    pub verdict: Option<String>,
+}
+
+/// Structured fight-replay validation metrics emitted by `replay_wire_logs` whenever combat hits,
+/// `hull_low` events, or a `duel_policy` evaluation occur in the replayed logs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FightReplayValidation {
+    pub first_combat_hit_ts_ms: Option<u64>,
+    pub first_combat_hit_seq: Option<u64>,
+    pub first_response_ts_ms: Option<u64>,
+    pub first_response_latency_ms: Option<u64>,
+    pub first_response_action: Option<String>,
+    pub combat_hits_taken: u64,
+    pub cutting_laser_hits_taken: u64,
+    pub attackers_seen: Vec<String>,
+    pub lens_posterior_progression: Vec<LensProgressionPoint>,
+    pub final_gate_verdict: Option<String>,
+    pub final_duel_action: Option<String>,
+    pub actions_proposed: BTreeMap<String, u64>,
+    pub synthetic_vitals_used: bool,
+    pub synthetic_fit_from_policy: bool,
 }
 
 /// One concise finding sample referencing a specific log line and sequence number.
@@ -98,6 +145,8 @@ pub struct WireReplayReport {
     pub escape_ticks_by_contact: BTreeMap<String, u64>,
     pub escape_commands_proposed: BTreeMap<String, u64>,
     pub behavioral_findings: BTreeMap<String, WireBucket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fight_validation: Option<FightReplayValidation>,
 }
 
 impl WireReplayReport {
@@ -129,7 +178,12 @@ struct RollingWireState {
     baseline_hull: Option<f64>,
     pending_under_fire: bool,
     pending_locked: bool,
+    under_fire_until_ms: u64,
     cast_cooldown_until_ms: u64,
+    hull_max_hp: f64,
+    synthetic_fuel_kg: f64,
+    synthetic_hull_damage: Option<f64>,
+    cumulative_combat_damage: f64,
 }
 
 impl RollingWireState {
@@ -137,6 +191,9 @@ impl RollingWireState {
         self.baseline_hull = None;
         self.pending_under_fire = false;
         self.pending_locked = false;
+        self.under_fire_until_ms = 0;
+        self.synthetic_hull_damage = None;
+        self.cumulative_combat_damage = 0.0;
         if override_char.is_some() {
             self.self_character_id = override_char;
         }
@@ -254,6 +311,14 @@ fn ship_command_to_wire_calls(
             json!({"module_id": 1, "ball_id": target_ball_id}),
         )],
         ShipCommand::StopMining => vec![("stop_mining", json!({"module_id": 1}))],
+        ShipCommand::EngageTarget {
+            target_ball_id,
+            weapon_module_id,
+        } => vec![
+            ("lock_target", json!({"ball_id": target_ball_id})),
+            ("select_target", json!({"ball_id": target_ball_id})),
+            ("activate_module", json!({"module_id": weapon_module_id})),
+        ],
         ShipCommand::Dock { target_ball_id } => vec![("dock", json!({"ball_id": target_ball_id}))],
         ShipCommand::Undock => vec![("undock", json!({}))],
         ShipCommand::Refuel { .. } => vec![("refuel", json!({"item_id": 1}))],
@@ -287,6 +352,7 @@ fn command_label(cmd: &ShipCommand) -> &'static str {
         ShipCommand::CollectCraft { .. } => "CollectCraft",
         ShipCommand::StartMining { .. } => "StartMining",
         ShipCommand::StopMining => "StopMining",
+        ShipCommand::EngageTarget { .. } => "EngageTarget",
         ShipCommand::Dock { .. } => "Dock",
         ShipCommand::Undock => "Undock",
         ShipCommand::Refuel { .. } => "Refuel",
@@ -551,16 +617,78 @@ fn audit_decoder_reply(
     }
 }
 
+fn parse_attr_number(raw: &str) -> Option<f64> {
+    let token = raw.split_whitespace().next()?.replace(',', "");
+    token.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn parse_hull_show_info(result: &Value) -> (Option<f64>, Option<f64>) {
+    let mut hp = None;
+    let mut fuel_cap = None;
+    for attr in result["attributes"].as_array().into_iter().flatten() {
+        let name = attr["name"].as_str().unwrap_or("");
+        let val = attr["value"].as_str().unwrap_or("");
+        if (name.eq_ignore_ascii_case("HP") || attr["attribute_id"].as_u64() == Some(9))
+            && let Some(v) = parse_attr_number(val)
+        {
+            hp = Some(v);
+        } else if (name.eq_ignore_ascii_case("Fuel Capacity")
+            || attr["attribute_id"].as_u64() == Some(5633))
+            && let Some(v) = parse_attr_number(val)
+        {
+            fuel_cap = Some(v);
+        }
+    }
+    (hp, fuel_cap)
+}
+
+fn nearest_logged_player_name(ships_val: Option<&Value>, self_char_id: Option<u64>) -> Option<String> {
+    let arr = ships_val?.get("ships")?.as_array()?;
+    let mut best: Option<(f64, String)> = None;
+    for s in arr {
+        if s["npc"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let pid = s["pilot_id"]
+            .as_u64()
+            .or_else(|| s["pilot_id"].as_str().and_then(|v| v.parse().ok()));
+        if pid.is_none() || (self_char_id.is_some() && pid == self_char_id) {
+            continue;
+        }
+        let dist = s["distance"].as_f64().unwrap_or(f64::INFINITY);
+        if dist > 50_000.0 {
+            continue;
+        }
+        let name = s["pilot_name"]
+            .as_str()
+            .filter(|n| !n.trim().is_empty())
+            .or_else(|| s["owner_name"].as_str().filter(|n| !n.trim().is_empty()))
+            .or_else(|| s["name"].as_str().filter(|n| !n.trim().is_empty()));
+        if let Some(n) = name
+            && best.as_ref().is_none_or(|(bd, _)| dist < *bd)
+        {
+            best = Some((dist, n.to_owned()));
+        }
+    }
+    best.map(|(_, n)| n)
+}
+
+struct ReplayWorldBuild {
+    ws: ghost_world::safety_filter::WorldState,
+    fitted_leap_id: Option<Value>,
+    fitted_miner_id: Option<Value>,
+    fitted_weapon_id: Option<Value>,
+    fitted_weapon_range_m: f64,
+    has_cast_gear: bool,
+    synthetic_fit_from_policy: bool,
+}
+
 fn build_replay_world_state(
     state: &RollingWireState,
     snap: &crate::safety::SafetySnapshot,
     overlay: &LocalOverlay,
-) -> (
-    ghost_world::safety_filter::WorldState,
-    Option<Value>,
-    Option<Value>,
-    bool,
-) {
+    duel_policy: Option<&DuelPolicy>,
+) -> ReplayWorldBuild {
     let mut ws = snap.to_world_state(&overlay.avoid_zones);
 
     if let Some(ship_pos) = snap.position {
@@ -683,7 +811,10 @@ fn build_replay_world_state(
 
     let mut fitted_leap_id = None;
     let mut fitted_miner_id = None;
+    let mut fitted_weapon_id = None;
+    let mut fitted_weapon_range_m = 0.0;
     let mut has_cast_gear = false;
+    let mut synthetic_fit_from_policy = false;
 
     if let Some(ref abilities) = state.abilities {
         let parsed = ghost_world::wire::parse_abilities(abilities);
@@ -712,10 +843,34 @@ fn build_replay_world_state(
             fitted_leap_id = parsed.leap_module_id;
         }
         fitted_miner_id = parsed.laser_module_id;
+        fitted_weapon_id = parsed.weapon_module_id;
+        fitted_weapon_range_m = parsed.weapon_range_m;
         has_cast_gear = parsed.has_casting_gear;
+    } else if let Some(policy) = duel_policy {
+        // Legacy ghost-guard logs omit `poll/list_modules`: when a `--duel-policy` is supplied,
+        // synthesize Leap and weapon fit from the policy's declared `us_*` parameters for replay.
+        if policy.us_leap_speed_mps > 0.0 {
+            ws.ship_params.has_online_leap = true;
+            ws.ship_params.leap_speed_mps = policy.us_leap_speed_mps;
+            fitted_leap_id = Some(json!(1));
+            synthetic_fit_from_policy = true;
+        }
+        if policy.us_weapon_range_m > 0.0 {
+            fitted_weapon_id = Some(json!(2));
+            fitted_weapon_range_m = policy.us_weapon_range_m;
+            synthetic_fit_from_policy = true;
+        }
     }
 
-    (ws, fitted_leap_id, fitted_miner_id, has_cast_gear)
+    ReplayWorldBuild {
+        ws,
+        fitted_leap_id,
+        fitted_miner_id,
+        fitted_weapon_id,
+        fitted_weapon_range_m,
+        has_cast_gear,
+        synthetic_fit_from_policy,
+    }
 }
 
 /// Streams one or more `watch.ndjson` logs and audits live wire decoding, Ghost Protocol catalog
@@ -732,14 +887,30 @@ pub fn replay_wire_logs(
 
     let cal = SafetyCalibration::default();
     let env = RiskEnvelope::default();
-    let base_options = RunOptions::default();
+    let base_options = RunOptions {
+        duel_policy: config.duel_policy.clone(),
+        fight_back: config.fight_back,
+        ..RunOptions::default()
+    };
+    let default_lens_model = LensModelConfig::default();
 
     let mut state = RollingWireState {
         self_character_id: config.self_character_id,
+        hull_max_hp: config
+            .duel_policy
+            .as_ref()
+            .filter(|p| p.us_hull_hp > 0.0)
+            .map_or(2_100.0, |p| p.us_hull_hp),
+        synthetic_fuel_kg: 500.0,
         ..RollingWireState::default()
     };
     let mut contacts = ContactTracker::default();
+    let mut lens_tracker = InFightLensTracker::default();
     let mut escape = EscapeMode::default();
+    let mut fight_val = FightReplayValidation::default();
+    let mut fight_active = config.duel_policy.is_some();
+    let mut last_prog_lens: Option<String> = None;
+    let mut last_prog_gate: Option<bool> = None;
     let mut last_fly_proposal: Option<(Vec3, Vec3, Vec3, u64)> = None;
     let mut recent_fly_ts: VecDeque<u64> = VecDeque::new();
     let mut total_lines_cap_hit = false;
@@ -796,6 +967,20 @@ pub fn replay_wire_logs(
             let kind = rec["kind"].as_str().unwrap_or("");
             let name = rec["name"].as_str().unwrap_or("");
 
+            // Legacy fight logs include a leading `meta/hull_show_info` record without seq/ts_ms/src.
+            if kind == "meta" && name == "hull_show_info" {
+                if let Some(res) = rec.get("result") {
+                    let (hp, fuel_cap) = parse_hull_show_info(res);
+                    if let Some(h) = hp {
+                        state.hull_max_hp = h;
+                    }
+                    if let Some(fc) = fuel_cap {
+                        state.synthetic_fuel_kg = fc;
+                    }
+                }
+                continue;
+            }
+
             if rec.get("v").is_none()
                 || seq.is_none()
                 || ts_ms.is_none()
@@ -809,6 +994,7 @@ pub fn replay_wire_logs(
             if kind == "meta" && name == "start" {
                 prev_seq_by_src.insert(src.to_owned(), seq.unwrap_or(0));
                 state.reset_session(config.self_character_id);
+                lens_tracker.reset();
                 escape = EscapeMode::default();
                 last_fly_proposal = None;
                 recent_fly_ts.clear();
@@ -838,10 +1024,132 @@ pub fn replay_wire_logs(
             if kind == "event" {
                 *report.event_counts.entry(name.to_owned()).or_insert(0) += 1;
                 let payload = rec.get("payload").unwrap_or(&Value::Null);
+                let ev_ts = ts_ms.unwrap_or(report.ticks_evaluated * 1_000);
                 match name {
                     "attacked_by" => {
+                        if is_incoming_combat_hit(payload) || payload.get("ball_id").is_some() {
+                            state.pending_under_fire = true;
+                            state.under_fire_until_ms = ev_ts.saturating_add(15_000);
+                            fight_active = true;
+                        }
+                    }
+                    "game_message" => {
                         if is_incoming_combat_hit(payload) {
                             state.pending_under_fire = true;
+                            state.under_fire_until_ms = ev_ts.saturating_add(15_000);
+                            fight_active = true;
+                            let hit_ts_ms = rec["game_time"]
+                                .as_f64()
+                                .filter(|g| g.is_finite() && *g > 0.0)
+                                .map(|g| (g * 1_000.0).round() as u64)
+                                .unwrap_or(ev_ts);
+                            let fallback_name = nearest_logged_player_name(
+                                state.ships.as_ref(),
+                                state.self_character_id,
+                            );
+                            if let Some(hit) = lens_tracker.record_combat_message(
+                                hit_ts_ms,
+                                payload,
+                                fallback_name.as_deref(),
+                            ) {
+                                state.cumulative_combat_damage =
+                                    (state.cumulative_combat_damage + hit.damage)
+                                        .min(state.hull_max_hp);
+                                if fight_val.first_combat_hit_ts_ms.is_none() {
+                                    fight_val.first_combat_hit_ts_ms = ts_ms;
+                                    fight_val.first_combat_hit_seq = seq;
+                                }
+                                fight_val.combat_hits_taken += 1;
+                                if !fight_val
+                                    .attackers_seen
+                                    .iter()
+                                    .any(|a| a.eq_ignore_ascii_case(&hit.attacker_display))
+                                {
+                                    fight_val.attackers_seen.push(hit.attacker_display.clone());
+                                }
+                                if hit.is_cutting_laser {
+                                    fight_val.cutting_laser_hits_taken += 1;
+                                    let hit_idx = fight_val.cutting_laser_hits_taken;
+                                    let hits_slice =
+                                        lens_tracker.hits_for(Some(&hit.attacker_display));
+                                    let cur_dmg = state
+                                        .synthetic_hull_damage
+                                        .unwrap_or(state.cumulative_combat_damage);
+                                    let hull_frac = ((state.hull_max_hp - cur_dmg).max(0.0)
+                                        / state.hull_max_hp.max(1.0))
+                                    .clamp(0.0, 1.0);
+                                    let (upd, p_win, p_lose, g_pass, verdict) =
+                                        if let Some(ref pol) = config.duel_policy {
+                                            let assessment = evaluate_duel_gate(
+                                                pol,
+                                                Some(&hit.attacker_display),
+                                                None,
+                                                hits_slice,
+                                                5_000.0,
+                                                hull_frac,
+                                            );
+                                            fight_val.final_gate_verdict =
+                                                Some(assessment.verdict.clone());
+                                            fight_val.final_duel_action =
+                                                Some(assessment.action.as_str().to_owned());
+                                            (
+                                                assessment.lens_update,
+                                                Some(assessment.posterior_win_p10),
+                                                Some(assessment.posterior_lose_p90),
+                                                Some(assessment.gate_pass),
+                                                Some(assessment.verdict),
+                                            )
+                                        } else {
+                                            let u = update_lens_from_hits(
+                                                &default_lens_model,
+                                                default_lens_model.population_prior(),
+                                                hits_slice,
+                                            );
+                                            (u, None, None, None, None)
+                                        };
+                                    let best_lbl = upd.best_lens.label().to_owned();
+                                    let flipped = last_prog_lens.as_deref()
+                                        != Some(best_lbl.as_str())
+                                        || last_prog_gate != g_pass;
+                                    let milestone = matches!(hit_idx, 1 | 2 | 3 | 5 | 6 | 10)
+                                        || hit_idx.is_multiple_of(10);
+                                    if flipped || milestone {
+                                        last_prog_lens = Some(best_lbl.clone());
+                                        last_prog_gate = g_pass;
+                                        fight_val.lens_posterior_progression.push(
+                                            LensProgressionPoint {
+                                                hit_index: hit_idx,
+                                                ts_ms,
+                                                attacker: hit.attacker_display,
+                                                damage: hit.damage,
+                                                mode: upd.mode,
+                                                fitted_start_rate_dps: upd.fitted_start_rate_dps,
+                                                best_lens: best_lbl,
+                                                best_prob: upd.best_prob,
+                                                p_upgraded: upd.posterior.p_upgraded(),
+                                                posterior_win_p10: p_win,
+                                                posterior_lose_p90: p_lose,
+                                                gate_pass: g_pass,
+                                                verdict,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "hull_low" | "hull_critical" => {
+                        state.pending_under_fire = true;
+                        state.under_fire_until_ms = ev_ts.saturating_add(15_000);
+                        fight_active = true;
+                        if let Some(hmax) = payload["hull_max"].as_f64()
+                            && hmax > 0.0
+                        {
+                            state.hull_max_hp = hmax;
+                        }
+                        if let Some(hull) = payload["hull"].as_f64() {
+                            state.synthetic_hull_damage =
+                                Some((state.hull_max_hp - hull).max(0.0));
                         }
                     }
                     "locked_by" => {
@@ -951,15 +1259,46 @@ pub fn replay_wire_logs(
                     }
                     state.ship = Some(result.clone());
 
-                    // Only evaluate an arbiter tick once the core 5 poll replies are present.
-                    let (Some(ship), Some(temp), Some(shell), Some(vitals), Some(ships)) = (
+                    // Require the 3 core polls (`get_ship_state`, `get_temperature`, `list_ships`).
+                    // Legacy `ghost-guard` logs omit `get_shell_status` and `get_vitals`; synthesize
+                    // them from `hull_low`, cumulative combat hits, and `meta/hull_show_info`.
+                    let (Some(ship), Some(temp), Some(ships)) = (
                         state.ship.as_ref(),
                         state.temp.as_ref(),
-                        state.shell.as_ref(),
-                        state.vitals.as_ref(),
                         state.ships.as_ref(),
                     ) else {
                         continue;
+                    };
+                    let synth_shell;
+                    let shell = if let Some(sh) = state.shell.as_ref() {
+                        sh
+                    } else {
+                        synth_shell = json!({
+                            "shell_points": 0.0,
+                            "shell_points_cap": 100.0,
+                            "heat": {"grace": 0.0},
+                            "strain": {"grace": 0.0},
+                            "corruption": {"grace": 0.0},
+                        });
+                        &synth_shell
+                    };
+                    let synth_vitals;
+                    let vitals = if let Some(vt) = state.vitals.as_ref() {
+                        vt
+                    } else {
+                        fight_val.synthetic_vitals_used = true;
+                        let dmg = state
+                            .synthetic_hull_damage
+                            .unwrap_or(state.cumulative_combat_damage)
+                            .min(state.hull_max_hp);
+                        synth_vitals = json!({
+                            "hull_hp": state.hull_max_hp,
+                            "hull_damage": dmg,
+                            "capacitor": 240.0,
+                            "capacitor_capacity": 257.2,
+                            "fuel": state.synthetic_fuel_kg,
+                        });
+                        &synth_vitals
                     };
 
                     let limits = config.overlay.tighten_limits(SafetyLimits {
@@ -1054,9 +1393,23 @@ pub fn replay_wire_logs(
                         }
                     };
 
-                    let (mut ws, fitted_leap_id, fitted_miner_id, has_cast_gear) =
-                        build_replay_world_state(&state, &snap, &config.overlay);
-                    if state.pending_under_fire {
+                    let tick_now = ts_ms.unwrap_or(report.ticks_evaluated * 1_000);
+                    let built = build_replay_world_state(
+                        &state,
+                        &snap,
+                        &config.overlay,
+                        config.duel_policy.as_deref(),
+                    );
+                    let mut ws = built.ws;
+                    let fitted_leap_id = built.fitted_leap_id;
+                    let fitted_miner_id = built.fitted_miner_id;
+                    let fitted_weapon_id = built.fitted_weapon_id;
+                    let fitted_weapon_range_m = built.fitted_weapon_range_m;
+                    let has_cast_gear = built.has_cast_gear;
+                    if built.synthetic_fit_from_policy {
+                        fight_val.synthetic_fit_from_policy = true;
+                    }
+                    if state.pending_under_fire || tick_now <= state.under_fire_until_ms {
                         ws.threats.under_active_fire = true;
                         ws.threats.attacking_me = true;
                         state.pending_under_fire = false;
@@ -1070,8 +1423,37 @@ pub fn replay_wire_logs(
                     }
 
                     let _ = contacts.evaluate_tick(&snap, &limits, &config.overlay, &mut ws, None);
+                    // For manual Cutting Laser attacks that never set `attacking_me` on `list_ships`,
+                    // populate `attacker_pos` / `nearest_player_m` from the nearest player ship so
+                    // close-range Leap-clear and open-range vectors orient away from the attacker.
+                    if (ws.threats.under_active_fire || ws.threats.attacking_me)
+                        && ws.threats.attacker_pos.is_none()
+                        && let Some(nearest) = ws
+                            .nearby_players
+                            .iter()
+                            .min_by(|a, b| {
+                                norm(sub(a.pos, ws.pos)).total_cmp(&norm(sub(b.pos, ws.pos)))
+                            })
+                    {
+                        let d = norm(sub(nearest.pos, ws.pos));
+                        ws.threats.attacker_pos = Some(nearest.pos);
+                        if ws.threats.nearest_player_m.is_none_or(|cur| d < cur) {
+                            ws.threats.nearest_player_m = Some(d);
+                        }
+                    }
+
+                    lens_tracker.prune_stale(tick_now);
+                    let active_duel_assessment = config
+                        .duel_policy
+                        .as_deref()
+                        .and_then(|p| assess_live_duel(p, &snap, &ws, &lens_tracker));
+                    if let Some(ref duel) = active_duel_assessment {
+                        fight_active = true;
+                        fight_val.final_gate_verdict = Some(duel.verdict.clone());
+                        fight_val.final_duel_action = Some(duel.action.as_str().to_owned());
+                    }
+
                     let chain_state = chain(&ws, &env, &cal);
-                    let tick_now = ts_ms.unwrap_or(report.ticks_evaluated * 1_000);
                     report.ticks_evaluated += 1;
 
                     let world = ArbiterWorld {
@@ -1084,8 +1466,11 @@ pub fn replay_wire_logs(
                         cargo_counts: HashMap::new(),
                         fitted_leap_id: fitted_leap_id.clone(),
                         fitted_miner_id,
+                        fitted_weapon_id,
+                        fitted_weapon_range_m,
                         has_cast_gear,
                         craft_held_reason: None,
+                        active_duel_assessment,
                     };
 
                     match escape.tick(&world, base_hull, &base_options) {
@@ -1107,14 +1492,35 @@ pub fn replay_wire_logs(
                                 .or_insert(0) += 1;
 
                             let mut proposed_cast = false;
+                            let mut proposed_leap_fly = false;
                             let mut proposed_sublight_fly = false;
+                            let mut proposed_engage = false;
                             let here = world.snap.position.unwrap_or(world.ws.pos);
 
                             for p in &proposals {
+                                let label = command_label(&p.command);
                                 *report
                                     .escape_commands_proposed
-                                    .entry(command_label(&p.command).to_owned())
+                                    .entry(label.to_owned())
                                     .or_insert(0) += 1;
+                                if fight_active {
+                                    *fight_val
+                                        .actions_proposed
+                                        .entry(label.to_owned())
+                                        .or_insert(0) += 1;
+                                    if fight_val.first_response_ts_ms.is_none()
+                                        && let Some(first_hit_ts) = fight_val.first_combat_hit_ts_ms
+                                        && tick_now >= first_hit_ts
+                                    {
+                                        fight_val.first_response_ts_ms = Some(tick_now);
+                                        fight_val.first_response_latency_ms =
+                                            Some(tick_now.saturating_sub(first_hit_ts));
+                                        fight_val.first_response_action = Some(format!(
+                                            "{label}: {}",
+                                            p.reason
+                                        ));
+                                    }
+                                }
 
                                 for (rpc_cmd, rpc_args) in
                                     ship_command_to_wire_calls(&p.command, fitted_leap_id.as_ref())
@@ -1138,12 +1544,15 @@ pub fn replay_wire_logs(
 
                                 match &p.command {
                                     ShipCommand::EscapeCast => proposed_cast = true,
+                                    ShipCommand::EngageTarget { .. } => proposed_engage = true,
                                     ShipCommand::FlyToPoint {
                                         point,
                                         activate_leap,
                                         ..
                                     } => {
-                                        if !activate_leap {
+                                        if *activate_leap {
+                                            proposed_leap_fly = true;
+                                        } else {
                                             proposed_sublight_fly = true;
                                         }
                                         let dir_vec = sub(*point, here);
@@ -1206,12 +1615,26 @@ pub fn replay_wire_logs(
                             }
 
                             // Behavioral invariant 1: under fire with online cast gear + fuel +
-                            // safe heat + not on post-cast cooldown should EscapeCast.
+                            // safe heat + not on post-cast cooldown should EscapeCast, EXCEPT when
+                            // (a) Leap-clearing past 12 km Cutting Laser range first, or
+                            // (b) executing a certified opt-in fight-back engagement / open-range.
+                            let leap_clear_intended = close_armed_attacker_needs_leap_first(
+                                &world.ws,
+                                !world.snap.aggressors.is_empty(),
+                            ) && proposed_leap_fly;
+                            let certified_duel_intended = base_options.fight_back
+                                && world
+                                    .active_duel_assessment
+                                    .as_ref()
+                                    .is_some_and(|d| d.gate_pass)
+                                && (proposed_engage || proposed_leap_fly);
                             let cast_expected = !world.snap.aggressors.is_empty()
                                 && world.has_cast_gear
                                 && world.ws.internal_k < 800.0
                                 && world.ws.fuel_kg >= 55.0
-                                && tick_now >= state.cast_cooldown_until_ms;
+                                && tick_now >= state.cast_cooldown_until_ms
+                                && !leap_clear_intended
+                                && !certified_duel_intended;
                             if cast_expected && !proposed_cast {
                                 push_bucket(
                                     &mut report.behavioral_findings,
@@ -1258,6 +1681,10 @@ pub fn replay_wire_logs(
                 _ => {}
             }
         }
+    }
+
+    if fight_active {
+        report.fight_validation = Some(fight_val);
     }
 
     Ok(report)
@@ -1852,5 +2279,225 @@ mod tests {
             .checks
             .iter()
             .any(|c| c.endpoint == "get_vitals" && c.unknown_keys == vec!["void_rot"]));
+    }
+
+    fn test_duel_policy() -> Arc<DuelPolicy> {
+        let raw = json!({
+            "schema": "ghost.duel_policy.v1",
+            "generated_utc": "2026-12-21T17:00:00Z",
+            "us_pilot": "TestPilot",
+            "us_hull_hp": 2100.0,
+            "us_weapon_range_m": 45000.0,
+            "us_leap_speed_mps": 2078.0,
+            "gate": { "min_p10_win": 0.90, "max_p90_lose": 0.05 },
+            "lens_model": {
+                "m_lens_reference_dps": 28.2,
+                "m_lens_reference_hit": 24.5,
+                "lens_dps_ratio": {
+                    "m-lens": 1.0,
+                    "radiantium": 1.768421,
+                    "luminalis": 2.084211,
+                    "gravionite": 2.4,
+                    "eclipsite": 2.768421
+                },
+                "prior": {
+                    "m-lens": 0.85,
+                    "radiantium": 0.05,
+                    "luminalis": 0.05,
+                    "gravionite": 0.03,
+                    "eclipsite": 0.02
+                }
+            },
+            "default_unknown": {
+                "verdict": "escape",
+                "gate_pass": false,
+                "win_p10": 0.15,
+                "lose_p90": 0.75,
+                "retreat_hp_frac": 0.40
+            },
+            "pilots": {
+                "Raider Alpha": {
+                    "verdict": "fight",
+                    "gate_pass": true,
+                    "win_p10": 0.94,
+                    "lose_p90": 0.02,
+                    "lens_prior": {
+                        "m-lens": 0.90,
+                        "radiantium": 0.04,
+                        "luminalis": 0.03,
+                        "gravionite": 0.02,
+                        "eclipsite": 0.01
+                    },
+                    "by_lens": {
+                        "m-lens": { "win_p10": 0.96, "lose_p90": 0.01, "gate_pass": true },
+                        "radiantium": { "win_p10": 0.70, "lose_p90": 0.20, "gate_pass": false },
+                        "luminalis": { "win_p10": 0.55, "lose_p90": 0.32, "gate_pass": false },
+                        "gravionite": { "win_p10": 0.35, "lose_p90": 0.50, "gate_pass": false },
+                        "eclipsite": { "win_p10": 0.15, "lose_p90": 0.75, "gate_pass": false }
+                    },
+                    "recommended_fight_min_m": 15000.0,
+                    "recommended_fight_max_m": 42000.0,
+                    "retreat_hp_frac": 0.40,
+                    "range_policy": [
+                        { "max_range_m": 15000.0, "action": "open_range", "win_p10": 0.94, "lose_p90": 0.02 },
+                        { "max_range_m": 42000.0, "action": "hold_fire", "win_p10": 0.96, "lose_p90": 0.01 }
+                    ]
+                },
+                "Raider Heavy": {
+                    "verdict": "escape",
+                    "gate_pass": false,
+                    "win_p10": 0.20,
+                    "lose_p90": 0.65,
+                    "retreat_hp_frac": 0.40,
+                    "range_policy": [
+                        { "max_range_m": 15000.0, "action": "escape", "win_p10": 0.20, "lose_p90": 0.65 }
+                    ]
+                }
+            }
+        });
+        Arc::new(DuelPolicy::from_json_str(&raw.to_string()).unwrap())
+    }
+
+    #[test]
+    fn wire_replay_evaluates_legacy_fight_logs_without_shell_or_vitals_and_attributes_some_object() {
+        let dir = std::env::temp_dir().join(format!(
+            "gmind_legacy_fight_replay_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("legacy-fight.ndjson");
+        let mut f = File::create(&log_path).unwrap();
+
+        // Mirrors legacy ghost-guard fight logs: meta/hull_show_info, get_temperature, list_ships
+        // (with attacking_me=false), event/game_message ("Some object" + bracketed "[Assembly]"),
+        // event/hull_low, and NO get_shell_status / get_vitals / list_modules.
+        let records = [
+            json!({"kind":"meta","name":"hull_show_info","type_id":95968,"result":{"attributes":[{"attribute_id":9,"name":"HP","value":"2,100 HP"},{"attribute_id":5633,"name":"Fuel Capacity","value":"1,498.4 units"}]}}),
+            json!({"v":1,"seq":10,"ts_ms":10_000,"src":"ghost-guard","kind":"poll","name":"get_temperature","args":{},"result":{"external":2.7,"internal":80.0,"overheat_at":500.0}}),
+            json!({"v":1,"seq":11,"ts_ms":10_100,"src":"ghost-guard","kind":"poll","name":"list_ships","args":{},"result":{"ships":[{"ball_id":"9000000000000000099","name":"Assembly #AA-0001","npc":false,"pilot_id":2000001,"pilot_name":"Raider Heavy","distance":3_400.0,"attacking_me":false,"targeting_me":false}]}}),
+            json!({"v":1,"seq":12,"ts_ms":10_200,"src":"ghost-guard","kind":"poll","name":"get_ship_state","args":{},"result":{"ball_id":"9000000000000000001","in_space":true,"position":[1000.0,0.0,0.0],"speed":0.0,"solar_system_id":30000001}}),
+            json!({"v":1,"seq":13,"ts_ms":10_500,"src":"ghost-guard","kind":"event","name":"game_message","payload":{"kind":"combat","text":"33 from Some object - Cutting Laser - Hits"}}),
+            json!({"v":1,"seq":14,"ts_ms":11_100,"src":"ghost-guard","kind":"event","name":"game_message","payload":{"kind":"combat","text":"35 from Some object - Cutting Laser - Hits"}}),
+            json!({"v":1,"seq":15,"ts_ms":11_200,"src":"ghost-guard","kind":"poll","name":"get_ship_state","args":{},"result":{"ball_id":"9000000000000000001","in_space":true,"position":[1000.0,0.0,0.0],"speed":0.0,"solar_system_id":30000001}}),
+            json!({"v":1,"seq":16,"ts_ms":12_000,"src":"ghost-guard","kind":"event","name":"hull_low","payload":{"hull":1240.0,"hull_max":2100.0}}),
+            json!({"v":1,"seq":17,"ts_ms":12_200,"src":"ghost-guard","kind":"poll","name":"get_ship_state","args":{},"result":{"ball_id":"9000000000000000001","in_space":true,"position":[1000.0,0.0,0.0],"speed":0.0,"solar_system_id":30000001}}),
+        ];
+        for r in records {
+            writeln!(f, "{r}").unwrap();
+        }
+        drop(f);
+
+        let report = replay_wire_logs(
+            &[log_path],
+            &WireReplayConfig {
+                duel_policy: Some(test_duel_policy()),
+                fight_back: true,
+                ..WireReplayConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.ticks_evaluated, 3, "legacy logs without shell/vitals must evaluate ticks");
+        assert_eq!(report.envelope_issues, 0, "meta/hull_show_info must not count as envelope issue");
+        assert!(report.behavioral_findings.is_empty(), "{:?}", report.behavioral_findings);
+        let fv = report.fight_validation.expect("fight_validation must be populated");
+        assert!(fv.synthetic_vitals_used);
+        assert!(fv.synthetic_fit_from_policy);
+        assert_eq!(fv.combat_hits_taken, 2);
+        assert_eq!(fv.cutting_laser_hits_taken, 2);
+        assert_eq!(fv.first_combat_hit_ts_ms, Some(10_500));
+        assert_eq!(fv.first_response_latency_ms, Some(700));
+        assert!(fv.attackers_seen.iter().any(|a| a == "Raider Heavy"), "{:?}", fv.attackers_seen);
+        assert_eq!(fv.final_gate_verdict.as_deref(), Some("escape"));
+        assert!(
+            fv.actions_proposed.contains_key("FlyToPoint(leap)"),
+            "heavy attacker must trigger Leap escape: {:?}",
+            fv.actions_proposed
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wire_replay_fight_back_opens_range_engages_and_flips_to_escape_on_eclipsite_hit() {
+        let dir = std::env::temp_dir().join(format!(
+            "gmind_duel_eclipsite_flip_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("duel-flip.ndjson");
+        let mut f = File::create(&log_path).unwrap();
+
+        let records = [
+            json!({"v":1,"seq":1,"ts_ms":1000,"src":"gmind-daemon","kind":"meta","name":"start","payload":{"character_id":1000001}}),
+            json!({"v":1,"seq":2,"ts_ms":1001,"src":"gmind-daemon","kind":"poll","name":"list_modules","args":{},"result":{"modules":[
+                {"module_id":101,"type_name":"Leap","online":true},
+                {"module_id":102,"type_name":"Leap Booster","online":true},
+                {"module_id":103,"type_name":"Leap Booster","online":true},
+                {"module_id":104,"type_name":"Railgun","online":true},
+                {"module_id":105,"type_name":"Torchlighter","online":true},
+                {"module_id":106,"type_name":"Cast Torch","online":true}
+            ]}}),
+            json!({"v":1,"seq":3,"ts_ms":1002,"src":"gmind-daemon","kind":"poll","name":"list_abilities","args":{},"result":{"ship_powered":true,"modules":[]}}),
+            json!({"v":1,"seq":4,"ts_ms":1003,"src":"gmind-daemon","kind":"poll","name":"get_temperature","args":{},"result":{"external":2.7,"internal":120.0,"overheat_at":500.0}}),
+            json!({"v":1,"seq":5,"ts_ms":1004,"src":"gmind-daemon","kind":"poll","name":"get_shell_status","args":{},"result":{"shell_points":5.0,"shell_points_cap":100.0}}),
+            json!({"v":1,"seq":6,"ts_ms":1005,"src":"gmind-daemon","kind":"poll","name":"get_vitals","args":{},"result":{"capacitor":250.0,"capacitor_capacity":257.0,"fuel":1200.0,"hull_damage":0.0,"hull_hp":2100.0}}),
+            // Phase 1: Raider Alpha at 5 km (inside 15 km fight_min) with M-Lens hit -> must Leap-open range (NOT sit inside 12 km or trigger invariant 1)!
+            json!({"v":1,"seq":7,"ts_ms":1006,"src":"gmind-daemon","kind":"poll","name":"list_ships","args":{},"result":{"ships":[{"ball_id":"9000000000000000055","pilot_id":3000001,"pilot_name":"Raider Alpha","npc":false,"distance":5_000.0,"attacking_me":true,"targeting_me":true}]}}),
+            json!({"v":1,"seq":8,"ts_ms":1007,"src":"gmind-daemon","kind":"event","name":"game_message","payload":{"kind":"combat","text":"26 from Raider Alpha [Assembly] - Cutting Laser - Hits"}}),
+            json!({"v":1,"seq":9,"ts_ms":1008,"src":"gmind-daemon","kind":"poll","name":"get_ship_state","args":{},"result":{"ball_id":"9000000000000000001","in_space":true,"position":[0.0,0.0,0.0],"speed":0.0,"solar_system_id":30000001}}),
+            // Phase 2: Opened range to 22 km -> gate still passes with M-Lens -> must EngageTarget (Railgun)!
+            json!({"v":1,"seq":10,"ts_ms":4000,"src":"gmind-daemon","kind":"poll","name":"list_ships","args":{},"result":{"ships":[{"ball_id":"9000000000000000055","pilot_id":3000001,"pilot_name":"Raider Alpha","npc":false,"distance":22_000.0,"attacking_me":true,"targeting_me":true}]}}),
+            json!({"v":1,"seq":11,"ts_ms":4100,"src":"gmind-daemon","kind":"poll","name":"get_ship_state","args":{},"result":{"ball_id":"9000000000000000001","in_space":true,"position":[17000.0,0.0,0.0],"speed":0.0,"solar_system_id":30000001}}),
+            // Phase 3: Surprise Eclipsite hits (85 HP, 90 HP) -> posterior flips gate_pass to false -> immediate EscapeCast!
+            json!({"v":1,"seq":12,"ts_ms":5000,"src":"gmind-daemon","kind":"event","name":"game_message","payload":{"kind":"combat","text":"85 from Raider Alpha [Assembly] - Cutting Laser - Hits"}}),
+            json!({"v":1,"seq":13,"ts_ms":5600,"src":"gmind-daemon","kind":"event","name":"game_message","payload":{"kind":"combat","text":"90 from Raider Alpha [Assembly] - Cutting Laser - Hits"}}),
+            json!({"v":1,"seq":14,"ts_ms":5800,"src":"gmind-daemon","kind":"poll","name":"get_ship_state","args":{},"result":{"ball_id":"9000000000000000001","in_space":true,"position":[17000.0,0.0,0.0],"speed":0.0,"solar_system_id":30000001}}),
+        ];
+        for r in records {
+            writeln!(f, "{r}").unwrap();
+        }
+        drop(f);
+
+        // With fight_back = false (default): never emits EngageTarget, always escapes!
+        let esc_only = replay_wire_logs(
+            std::slice::from_ref(&log_path),
+            &WireReplayConfig {
+                duel_policy: Some(test_duel_policy()),
+                fight_back: false,
+                ..WireReplayConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(!esc_only.escape_commands_proposed.contains_key("EngageTarget"));
+        assert!(esc_only.behavioral_findings.is_empty(), "{:?}", esc_only.behavioral_findings);
+
+        // With fight_back = true: opens range inside 15 km (FlyToPoint(leap)), engages at 22 km
+        // (EngageTarget), then flips immediately to EscapeCast when Eclipsite hits arrive!
+        let duel_rep = replay_wire_logs(
+            &[log_path],
+            &WireReplayConfig {
+                duel_policy: Some(test_duel_policy()),
+                fight_back: true,
+                ..WireReplayConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(duel_rep.emitted_catalog_violations.is_empty(), "{:?}", duel_rep.emitted_catalog_violations);
+        assert!(duel_rep.behavioral_findings.is_empty(), "{:?}", duel_rep.behavioral_findings);
+        assert_eq!(duel_rep.escape_commands_proposed.get("FlyToPoint(leap)"), Some(&1));
+        assert_eq!(duel_rep.escape_commands_proposed.get("EngageTarget"), Some(&1));
+        assert_eq!(duel_rep.escape_commands_proposed.get("EscapeCast"), Some(&1));
+        let fv = duel_rep.fight_validation.unwrap();
+        assert_eq!(fv.final_gate_verdict.as_deref(), Some("escape"));
+        assert!(
+            fv.lens_posterior_progression.iter().any(|p| p.gate_pass == Some(true))
+                && fv.lens_posterior_progression.iter().any(|p| p.gate_pass == Some(false)),
+            "progression must record the gate flip from pass -> escape: {:?}",
+            fv.lens_posterior_progression
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

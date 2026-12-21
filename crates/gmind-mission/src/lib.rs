@@ -9,6 +9,7 @@ pub const BUILD_TARGET: &str = env!("GMIND_TARGET");
 
 pub mod arbiter;
 pub mod daemon;
+pub mod duel;
 pub mod exec;
 pub mod guard;
 pub mod lint;
@@ -45,6 +46,13 @@ pub use daemon::{
     run_daemon_session_with_signals, run_shadow_session, spawn_detached_command,
     spawn_detached_process, stop_requested, summarize_scan_signatures, swap_requested,
     verify_staged_binary, write_park_request, write_stop_request, write_swap_request,
+};
+pub use duel::{
+    CuttingLens, DEFAULT_LENS_RATIO_SPREAD, DEFAULT_RETREAT_HP_FRAC, DUEL_POLICY_SCHEMA,
+    DuelAction, DuelAssessment, DuelGate, DuelPolicy, IN_FIGHT_HIT_WINDOW_S, InFightLensTracker,
+    LensDistribution, LensGateOutcome, LensHitUpdate, LensModelConfig, PilotDuelPolicy,
+    RangePolicyEntry, RecordedCombatHit, evaluate_duel_gate, fit_laser_start_rate,
+    is_unknown_attacker_label, normalize_attacker_name, update_lens_from_hits,
 };
 pub use exec::ExecContext;
 pub use exec::nav::{
@@ -107,8 +115,8 @@ pub use update::{
     select_release_assets, sha256_file_hex, stable_tag_is_newer, verify_archive_checksum,
 };
 pub use wire_replay::{
-    LiveWireProbeReport, WireBucket, WireProbeCheck, WireReplayConfig, WireReplayReport,
-    WireSample, probe_live_wire_schema, replay_wire_logs,
+    FightReplayValidation, LensProgressionPoint, LiveWireProbeReport, WireBucket, WireProbeCheck,
+    WireReplayConfig, WireReplayReport, WireSample, probe_live_wire_schema, replay_wire_logs,
 };
 pub use signature::{
     ALG_MLDSA44_ED25519, MISSION_SIG_CONTEXT, MissionSignature, OfficerEntry, OfficerKeypair,

@@ -12,6 +12,10 @@ use serde_json::Value;
 pub struct FittedModulesSummary {
     pub leap_module_id: Option<Value>,
     pub laser_module_id: Option<Value>,
+    /// Longest-range online combat weapon module (`Railgun`, `Stuttergun`, or `Needle`).
+    pub weapon_module_id: Option<Value>,
+    pub weapon_type_name: Option<String>,
+    pub weapon_range_m: f64,
     pub has_online_leap: bool,
     pub online_boosters: usize,
     pub estimated_leap_speed_mps: f64,
@@ -28,6 +32,19 @@ fn is_mining_beam_name(name: &str) -> bool {
     lower == "cutting laser"
         || lower.contains("mining laser")
         || lower.contains("crude matter extractor")
+}
+
+fn combat_weapon_range_m(name: &str) -> Option<f64> {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("railgun") {
+        Some(45_000.0)
+    } else if lower.contains("stuttergun") {
+        Some(35_000.0)
+    } else if lower.contains("needle") {
+        Some(30_000.0)
+    } else {
+        None
+    }
 }
 
 /// Parses a `list_modules` response into fitted Leap, booster, mining beam, and casting gear state.
@@ -56,6 +73,14 @@ pub fn parse_fitted_modules(modules_val: &Value) -> FittedModulesSummary {
         }
         if online && is_mining_beam_name(ty) && summary.laser_module_id.is_none() {
             summary.laser_module_id = mid.clone();
+        }
+        if online
+            && let Some(range_m) = combat_weapon_range_m(ty)
+            && range_m > summary.weapon_range_m
+        {
+            summary.weapon_module_id = mid.clone();
+            summary.weapon_type_name = Some(ty.to_owned());
+            summary.weapon_range_m = range_m;
         }
         if online && ty.eq_ignore_ascii_case("Leap Twin Booster") {
             twin_boosters += 1;

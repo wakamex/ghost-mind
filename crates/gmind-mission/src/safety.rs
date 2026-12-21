@@ -222,6 +222,18 @@ impl StaggeredPollCache {
             .and_then(|m| ghost_world::wire::parse_fitted_modules(m).leap_module_id)
     }
 
+    /// Returns `(weapon_module_id, weapon_range_m)` for the longest-range online combat weapon
+    /// (`Railgun`, `Stuttergun`, or `Needle`) from cached `list_modules`.
+    pub fn weapon_module(&self) -> (Option<Value>, f64) {
+        self.cached_modules
+            .as_ref()
+            .map(|m| {
+                let parsed = ghost_world::wire::parse_fitted_modules(m);
+                (parsed.weapon_module_id, parsed.weapon_range_m)
+            })
+            .unwrap_or((None, 0.0))
+    }
+
     /// Returns true when the cached `list_modules` snapshot contains both `"Torchlighter"` and
     /// `"Cast Torch"` online (matching live casting capability).
     pub fn has_casting_gear(&self) -> bool {

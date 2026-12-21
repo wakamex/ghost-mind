@@ -20,11 +20,11 @@ use ghost_world::safety_filter::{ChainState, RiskEnvelope, SafetyCalibration, ch
 use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -116,6 +116,7 @@ pub struct EventSignals {
     pub scan_finished: AtomicBool,
     pub cast_arrived: AtomicBool,
     pub events_received: AtomicU64,
+    combat_messages: Mutex<VecDeque<(u64, Value)>>,
     wake: tokio::sync::Notify,
 }
 
@@ -171,6 +172,12 @@ impl EventSignals {
             "game_message" => {
                 if is_incoming_combat_hit(&payload) {
                     self.incoming_combat_hit.store(true, Ordering::Release);
+                    if let Ok(mut q) = self.combat_messages.lock() {
+                        while q.len() >= 128 {
+                            q.pop_front();
+                        }
+                        q.push_back((now_ms(), payload.clone()));
+                    }
                     urgent_wake = true;
                 }
             }
@@ -266,6 +273,15 @@ impl EventSignals {
     /// Consumes the transient `locked_by` flag.
     pub fn take_locked(&self) -> bool {
         self.locked_by.swap(false, Ordering::AcqRel)
+    }
+
+    /// Drains queued incoming `game_message` combat hit payloads recorded by Pipe 1.
+    pub fn drain_combat_messages(&self) -> Vec<(u64, Value)> {
+        if let Ok(mut q) = self.combat_messages.lock() {
+            q.drain(..).collect()
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -1698,6 +1714,10 @@ pub struct DaemonConfig {
     pub atlas_path: Option<PathBuf>,
     /// Optional local `overlay.toml` path watched for mtime hot-reloads without restarting.
     pub overlay_path: Option<PathBuf>,
+    /// Optional local `ghost.duel_policy.v1` JSON policy path (hot-reloaded on mtime change).
+    pub duel_policy_path: Option<PathBuf>,
+    /// Opt-in toggle for policy-gated fight-back in `EscapeMode` (default `false`: escape only).
+    pub fight_back: bool,
     pub hooks: Vec<PluginHook>,
     pub detour_hook: Option<WaypointDetourHook>,
     pub tick_interval: Duration,
@@ -1714,6 +1734,8 @@ impl DaemonConfig {
             status_file: base.join("daemon.status.json"),
             atlas_path: default_atlas_path().ok(),
             overlay_path: crate::overlay::default_overlay_path().ok(),
+            duel_policy_path: None,
+            fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
             tick_interval: Duration::from_secs(1),
@@ -2757,6 +2779,8 @@ mod tests {
             status_file: status.clone(),
             atlas_path: Some(dir.join("atlas.json")),
             overlay_path: None,
+            duel_policy_path: None,
+            fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
             tick_interval: Duration::ZERO,
@@ -2837,6 +2861,8 @@ mod tests {
             status_file: dir.join("daemon.status.json"),
             atlas_path: Some(atlas_path.clone()),
             overlay_path: None,
+            duel_policy_path: None,
+            fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
             tick_interval: Duration::ZERO,

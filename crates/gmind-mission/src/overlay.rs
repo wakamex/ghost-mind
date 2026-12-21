@@ -119,6 +119,12 @@ pub struct LocalOverlay {
     pub parked_ok: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_ship_name: Option<String>,
+    /// Optional local path to a `ghost.duel_policy.v1` JSON file for uncertainty-band duel gating.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duel_policy_path: Option<String>,
+    /// Opt-in toggle for policy-gated fight-back in `EscapeMode` (default `false`: always escape).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fight_back: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_zones: Vec<AvoidZone>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

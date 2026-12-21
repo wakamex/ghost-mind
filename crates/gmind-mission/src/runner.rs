@@ -5,6 +5,7 @@ use crate::daemon::{
     EventSignals, LIGHT_SECOND_M, LIGHT_YEAR_M, LeaseHeartbeat, extract_system_security,
     park_requested, stop_requested, swap_requested,
 };
+use crate::duel::DuelPolicy;
 use crate::exec::ExecContext;
 use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, WaypointDetourHook, travel_point_multihop};
 use crate::guard::{
@@ -97,6 +98,10 @@ pub struct RunOptions {
     pub stack_file: Option<PathBuf>,
     /// Mission ID in `stack_file` currently executing this delegated step.
     pub active_goal_id: Option<String>,
+    /// Optional local `ghost.duel_policy.v1` uncertainty-band duel policy.
+    pub duel_policy: Option<Arc<DuelPolicy>>,
+    /// Strictly opt-in toggle for policy-gated fight-back in `EscapeMode` (default `false`).
+    pub fight_back: bool,
 }
 
 impl Default for RunOptions {
@@ -121,6 +126,8 @@ impl Default for RunOptions {
             heartbeat: None,
             stack_file: None,
             active_goal_id: None,
+            duel_policy: None,
+            fight_back: false,
         }
     }
 }

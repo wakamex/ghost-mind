@@ -23,11 +23,16 @@ use crate::daemon::{
     clear_control_file, dispatch_hooks, extract_system_security, now_ms, park_requested,
     stop_requested, summarize_scan_signatures, swap_requested, write_daemon_status,
 };
+use crate::duel::{
+    DuelAction, DuelAssessment, DuelPolicy, InFightLensTracker, evaluate_duel_gate,
+    normalize_attacker_name,
+};
 use crate::exec::nav::{DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M};
 use crate::guard::{
-    cast_away, close_armed_attacker_needs_leap_first, next_escape_seed, open_range_escape_point,
-    recent_escape_points, record_recent_escape_point, seed_recent_escape_points,
-    should_cast_for_escape, should_cast_out_of_heat, vary_away_escape_point,
+    LASER_KILL_RANGE_M, cast_away, close_armed_attacker_needs_leap_first, next_escape_seed,
+    open_range_escape_point, recent_escape_points, record_recent_escape_point,
+    seed_recent_escape_points, should_cast_for_escape, should_cast_out_of_heat,
+    vary_away_escape_point,
 };
 use crate::mission::mission_sha256;
 use crate::overlay::{LocalOverlay, load_overlay_from};
@@ -125,6 +130,12 @@ pub enum ShipCommand {
         target_ball_id: String,
     },
     StopMining,
+    /// Policy-gated defensive engagement (`lock_target` + `select_target` + `activate_module`).
+    /// Only emitted when `fight_back` is explicitly enabled and `DuelAssessment::gate_pass` holds.
+    EngageTarget {
+        target_ball_id: String,
+        weapon_module_id: Value,
+    },
     Dock {
         target_ball_id: String,
     },
@@ -201,8 +212,77 @@ pub struct ArbiterWorld {
     pub cargo_counts: HashMap<String, u64>,
     pub fitted_leap_id: Option<Value>,
     pub fitted_miner_id: Option<Value>,
+    pub fitted_weapon_id: Option<Value>,
+    pub fitted_weapon_range_m: f64,
     pub has_cast_gear: bool,
     pub craft_held_reason: Option<String>,
+    pub active_duel_assessment: Option<DuelAssessment>,
+}
+
+/// Evaluates the live uncertainty-band duel policy against the active combat attacker (if any),
+/// sharing one deterministic attacker-selection and Bayesian posterior update path between the
+/// live arbiter loop and offline `wire_replay`.
+pub fn assess_live_duel(
+    policy: &DuelPolicy,
+    snap: &SafetySnapshot,
+    ws: &WorldState,
+    tracker: &InFightLensTracker,
+) -> Option<DuelAssessment> {
+    let under_combat = !snap.aggressors.is_empty()
+        || ws.threats.under_active_fire
+        || ws.threats.attacking_me
+        || ws.threats.hull_damage_rose
+        || tracker.last_attacker_display().is_some();
+    if !under_combat {
+        return None;
+    }
+
+    let ship_choice = snap
+        .aggressors
+        .iter()
+        .filter(|s| !s.npc)
+        .min_by(|a, b| a.distance_m.total_cmp(&b.distance_m))
+        .or_else(|| {
+            let last = tracker.last_attacker_display()?;
+            snap.all_players.iter().find(|p| {
+                normalize_attacker_name(&p.name).eq_ignore_ascii_case(last)
+            })
+        })
+        .or_else(|| {
+            if ws.threats.under_active_fire || ws.threats.hull_damage_rose {
+                snap.all_players
+                    .iter()
+                    .filter(|p| p.distance_m <= 50_000.0)
+                    .min_by(|a, b| a.distance_m.total_cmp(&b.distance_m))
+            } else {
+                None
+            }
+        });
+
+    let (attacker_name, attacker_ball_id, range_m) = if let Some(s) = ship_choice {
+        let name = if !s.name.trim().is_empty() {
+            Some(s.name.clone())
+        } else {
+            tracker.last_attacker_display().map(str::to_owned)
+        };
+        (name, Some(s.ball_id.clone()), s.distance_m)
+    } else {
+        let last = tracker.last_attacker_display()?;
+        let fallback_range = ws.threats.nearest_player_m.unwrap_or(5_000.0);
+        (Some(last.to_owned()), None, fallback_range)
+    };
+
+    let hull_frac =
+        ((snap.hull_hp - snap.hull_damage).max(0.0) / snap.hull_hp.max(1.0)).clamp(0.0, 1.0);
+    let hits = tracker.hits_for(attacker_name.as_deref());
+    Some(evaluate_duel_gate(
+        policy,
+        attacker_name.as_deref(),
+        attacker_ball_id,
+        hits,
+        range_m,
+        hull_frac,
+    ))
 }
 
 impl ArbiterWorld {
@@ -985,7 +1065,30 @@ impl EscapeMode {
             }
 
             let backup: Option<BackupPlan> = plan.or_else(|| evaluate_backup_decision(&world.ws).1);
-            let want_cast = world.now_ms >= self.cast_backoff_until_ms
+            let strain_contact = matches!(
+                world.chain_state,
+                ChainState::Open {
+                    contact: ghost_world::safety_filter::SafetyContact::StrainAndCorruption,
+                    ..
+                }
+            );
+            let thermal_safe_for_duel =
+                world.ws.internal_k < world.snap.overheat_at_k - 60.0 && !strain_contact;
+            let certified_duel = if options.fight_back && thermal_safe_for_duel {
+                world.active_duel_assessment.as_ref().and_then(|duel| {
+                    let weapon_id = world.fitted_weapon_id.as_ref()?;
+                    let target_ball_id = duel.attacker_ball_id.as_ref()?;
+                    if duel.gate_pass && world.fitted_weapon_range_m > 0.0 {
+                        Some((duel, target_ball_id.clone(), weapon_id.clone()))
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            let want_cast = certified_duel.is_none()
+                && world.now_ms >= self.cast_backoff_until_ms
                 && should_cast_for_escape(
                     &world.ws,
                     backup.as_ref(),
@@ -1050,10 +1153,86 @@ impl EscapeMode {
                 }
             }
 
-            // 4. Emit the escape actuator command for this tick.
+            // 4. Emit the fight-back (opt-in, strictly gated) or escape actuator command.
             let leap_first_open_range =
                 close_armed_attacker_needs_leap_first(&world.ws, !world.snap.aggressors.is_empty());
-            if want_cast {
+            if let Some((duel, target_ball_id, weapon_id)) = certified_duel {
+                let fight_min_m = duel.recommended_fight_min_m.max(LASER_KILL_RANGE_M);
+                let in_weapon_range = duel.range_m <= world.fitted_weapon_range_m
+                    && duel
+                        .recommended_fight_max_m
+                        .is_none_or(|mx| duel.range_m <= mx);
+                if duel.action == DuelAction::OpenRange || duel.range_m < fight_min_m {
+                    // Never sit inside 12 km Cutting Laser kill range: Leap-open range first.
+                    let here = world.snap.position.unwrap_or(world.ws.pos);
+                    let away = open_range_escape_point(&world.ws, here);
+                    let dist = norm(sub(away, here));
+                    let use_leap =
+                        world.fitted_leap_id.is_some() && world.ws.cap_mj >= 40.0;
+                    proposals.push(CommandProposal {
+                        priority: 0,
+                        goal_id: "P0:safety".into(),
+                        resource: ResourceSlot::HullMotion,
+                        command: ShipCommand::FlyToPoint {
+                            point: away,
+                            distance: 50.0,
+                            go_around: !use_leap,
+                            activate_leap: use_leap,
+                        },
+                        reason: format!(
+                            "duel open_range past {:.0} m against {} (range={:.0} m, win_p10={:.2}, dist={:.0} m)",
+                            fight_min_m, duel.attacker_name, duel.range_m, duel.posterior_win_p10, dist
+                        ),
+                        non_idempotent_op: None,
+                    });
+                } else if in_weapon_range {
+                    self.last_escape_fly = None;
+                    if world.ws.leaping && world.fitted_leap_id.is_some() {
+                        proposals.push(CommandProposal {
+                            priority: 0,
+                            goal_id: "P0:safety".into(),
+                            resource: ResourceSlot::HullMotion,
+                            command: ShipCommand::DeactivateLeap,
+                            reason: format!(
+                                "deactivate Leap at {:.0} m to hold fire on {}",
+                                duel.range_m, duel.attacker_name
+                            ),
+                            non_idempotent_op: None,
+                        });
+                    }
+                    proposals.push(CommandProposal {
+                        priority: 0,
+                        goal_id: "P0:safety".into(),
+                        resource: ResourceSlot::MinerOrWeapon,
+                        command: ShipCommand::EngageTarget {
+                            target_ball_id,
+                            weapon_module_id: weapon_id,
+                        },
+                        reason: format!(
+                            "duel fight_back against {} (range={:.0} m, win_p10={:.2}, lose_p90={:.2}, lens={})",
+                            duel.attacker_name,
+                            duel.range_m,
+                            duel.posterior_win_p10,
+                            duel.posterior_lose_p90,
+                            duel.lens_update.best_lens.label()
+                        ),
+                        non_idempotent_op: None,
+                    });
+                } else {
+                    self.last_escape_fly = None;
+                    proposals.push(CommandProposal {
+                        priority: 0,
+                        goal_id: "P0:safety".into(),
+                        resource: ResourceSlot::HullMotion,
+                        command: ShipCommand::Stop,
+                        reason: format!(
+                            "duel hold outside weapon range ({:.0} m > {:.0} m)",
+                            duel.range_m, world.fitted_weapon_range_m
+                        ),
+                        non_idempotent_op: None,
+                    });
+                }
+            } else if want_cast {
                 self.last_escape_fly = None;
                 if world.ws.leaping && world.fitted_leap_id.is_some() {
                     proposals.push(CommandProposal {
@@ -1623,6 +1802,24 @@ async fn run_arbiter_daemon_session_inner(
     let mut cargo_counts: HashMap<String, u64> = HashMap::new();
     let mut fitted_leap_id: Option<Value> = None;
     let mut fitted_miner_id: Option<Value> = None;
+    let mut fitted_weapon_id: Option<Value> = None;
+    let mut fitted_weapon_range_m: f64 = 0.0;
+    let mut duel_policy: Option<Arc<DuelPolicy>> = base_options.duel_policy.clone();
+    let mut duel_policy_path: Option<std::path::PathBuf> = config
+        .duel_policy_path
+        .clone()
+        .or_else(|| live_overlay.duel_policy_path.as_deref().map(std::path::PathBuf::from));
+    let mut last_duel_policy_mtime: Option<std::time::SystemTime> = None;
+    if duel_policy.is_none()
+        && let Some(ref dp_path) = duel_policy_path
+        && dp_path.exists()
+        && let Ok(loaded) = DuelPolicy::load(dp_path)
+    {
+        last_duel_policy_mtime = std::fs::metadata(dp_path).and_then(|m| m.modified()).ok();
+        duel_policy = Some(Arc::new(loaded));
+    }
+    let mut lens_tracker = InFightLensTracker::default();
+    let mut last_duel_gate_key: Option<String> = None;
     let mut prev_ship_powered = true;
     let mut prev_solar_system_id: Option<u64> = None;
     let mut prev_ship_pos: Option<Vec3> = None;
@@ -1721,12 +1918,39 @@ async fn run_arbiter_daemon_session_inner(
                     );
                 }
                 live_overlay = reloaded;
+                if config.duel_policy_path.is_none() {
+                    duel_policy_path = live_overlay
+                        .duel_policy_path
+                        .as_deref()
+                        .map(std::path::PathBuf::from);
+                }
                 limits = live_overlay.tighten_limits(SafetyLimits {
                     self_character_id: self_char_id,
                     parked_ok: true,
                     ..SafetyLimits::default()
                 });
                 exec_options.limits = limits.clone();
+            }
+        }
+        if let Some(ref dp_path) = duel_policy_path
+            && let Ok(mtime) = std::fs::metadata(dp_path).and_then(|m| m.modified())
+            && last_duel_policy_mtime != Some(mtime)
+        {
+            last_duel_policy_mtime = Some(mtime);
+            if let Ok(reloaded) = DuelPolicy::load(dp_path) {
+                if let Some(ref sink) = base_options.log {
+                    sink.write(
+                        "decision",
+                        "duel_policy_reloaded",
+                        json!({
+                            "schema": reloaded.schema,
+                            "pilots": reloaded.pilots.len(),
+                            "min_p10_win": reloaded.gate.min_p10_win,
+                            "max_p90_lose": reloaded.gate.max_p90_lose,
+                        }),
+                    );
+                }
+                duel_policy = Some(Arc::new(reloaded));
             }
         }
         if signals.take_object_changed() {
@@ -1736,6 +1960,8 @@ async fn run_arbiter_daemon_session_inner(
             poll_cache.invalidate_modules();
             fitted_leap_id = None;
             fitted_miner_id = None;
+            fitted_weapon_id = None;
+            fitted_weapon_range_m = 0.0;
         }
         let industry_wakeup = signals.take_industry_job_ready();
 
@@ -1909,8 +2135,25 @@ async fn run_arbiter_daemon_session_inner(
             poll_cache.invalidate_modules();
             fitted_leap_id = None;
             fitted_miner_id = None;
+            fitted_weapon_id = None;
+            fitted_weapon_range_m = 0.0;
         }
         prev_ship_powered = ws.ship_powered;
+
+        let nearest_player_name = snap
+            .all_players
+            .iter()
+            .filter(|p| p.distance_m <= 25_000.0)
+            .min_by(|a, b| a.distance_m.total_cmp(&b.distance_m))
+            .map(|p| p.name.clone());
+        for (hit_ts_ms, payload) in signals.drain_combat_messages() {
+            let _ = lens_tracker.record_combat_message(
+                hit_ts_ms,
+                &payload,
+                nearest_player_name.as_deref(),
+            );
+        }
+        lens_tracker.prune_stale(now_ms());
 
         if signals.take_under_fire() {
             ws.threats.under_active_fire = true;
@@ -1961,15 +2204,22 @@ async fn run_arbiter_daemon_session_inner(
 
         // Refresh fitted Leap/miner IDs from shared `ghost_world::wire` parsers (live `list_modules`
         // preferred, with `list_abilities` `modules` / `abilities` fallback).
-        if ticks == 1 || fitted_leap_id.is_none() {
-            fitted_leap_id = poll_cache.leap_module_id();
-            if fitted_leap_id.is_none()
-                && let Some(ref ab) = extras.abilities
-            {
-                fitted_leap_id = ghost_world::wire::parse_abilities(ab).leap_module_id;
+        if ticks == 1 || fitted_leap_id.is_none() || fitted_weapon_id.is_none() {
+            if fitted_leap_id.is_none() {
+                fitted_leap_id = poll_cache.leap_module_id();
+                if fitted_leap_id.is_none()
+                    && let Some(ref ab) = extras.abilities
+                {
+                    fitted_leap_id = ghost_world::wire::parse_abilities(ab).leap_module_id;
+                }
             }
             if fitted_miner_id.is_none() {
                 fitted_miner_id = poll_cache.beam_module_id().cloned();
+            }
+            if fitted_weapon_id.is_none() {
+                let (wid, wrange) = poll_cache.weapon_module();
+                fitted_weapon_id = wid;
+                fitted_weapon_range_m = wrange;
             }
         }
 
@@ -2154,6 +2404,33 @@ async fn run_arbiter_daemon_session_inner(
         let craft_held_reason =
             craft_player_hold(&snap, ws.docked, &live_overlay.avoid_pilots).map(|(_, r)| r.to_owned());
 
+        let active_duel_assessment = duel_policy
+            .as_deref()
+            .and_then(|p| assess_live_duel(p, &snap, &ws, &lens_tracker));
+        if let Some(ref duel) = active_duel_assessment
+            && let Some(ref sink) = base_options.log
+        {
+            let dk = format!(
+                "{}:{}:{}:{}:{}",
+                duel.attacker_name,
+                duel.gate_pass,
+                duel.action.as_str(),
+                duel.lens_update.best_lens.key(),
+                duel.lens_update.hits_used
+            );
+            if last_duel_gate_key.as_deref() != Some(dk.as_str()) {
+                last_duel_gate_key = Some(dk);
+                sink.write("decision", "duel_gate", json!(duel));
+            }
+        }
+
+        let effective_fight_back = base_options.fight_back
+            || config.fight_back
+            || live_overlay.fight_back.unwrap_or(false);
+        let mut tick_escape_options = base_options.clone();
+        tick_escape_options.duel_policy = duel_policy.clone();
+        tick_escape_options.fight_back = effective_fight_back;
+
         let world = ArbiterWorld {
             tick: ticks,
             now_ms: now_ms(),
@@ -2164,8 +2441,11 @@ async fn run_arbiter_daemon_session_inner(
             cargo_counts: cargo_counts.clone(),
             fitted_leap_id: fitted_leap_id.clone(),
             fitted_miner_id: fitted_miner_id.clone(),
+            fitted_weapon_id: fitted_weapon_id.clone(),
+            fitted_weapon_range_m,
             has_cast_gear: poll_cache.has_casting_gear(),
             craft_held_reason,
+            active_duel_assessment,
         };
 
         // 2. P0 SAFETY SHIELD (TCAS/Simplex): always evaluated first, never blocking.
@@ -2173,7 +2453,7 @@ async fn run_arbiter_daemon_session_inner(
         let mut blocked_slots = HashSet::new();
         let was_escaping = escape.active;
 
-        match escape.tick(&world, base_hull, base_options) {
+        match escape.tick(&world, base_hull, &tick_escape_options) {
             EscapeTick::Nominal => {}
             EscapeTick::Active {
                 proposals: p0,
@@ -2978,6 +3258,21 @@ async fn execute_arbiter_command(
             }
             Ok(())
         }
+        ShipCommand::EngageTarget {
+            target_ball_id,
+            weapon_module_id,
+        } => {
+            let _ = client
+                .call("lock_target", json!({"ball_id": target_ball_id}))
+                .await;
+            let _ = client
+                .call("select_target", json!({"ball_id": target_ball_id}))
+                .await;
+            client
+                .call("activate_module", json!({"module_id": weapon_module_id}))
+                .await?;
+            Ok(())
+        }
         ShipCommand::Dock { target_ball_id } => {
             client
                 .call("dock", json!({"ball_id": target_ball_id}))
@@ -3461,6 +3756,8 @@ mod tests {
             status_file: dir.join("daemon.status.json"),
             atlas_path: Some(dir.join("atlas.json")),
             overlay_path: None,
+            duel_policy_path: None,
+            fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
             tick_interval: Duration::ZERO,
@@ -3611,6 +3908,8 @@ mod tests {
             status_file: status_path.clone(),
             atlas_path: Some(dir.join("atlas.json")),
             overlay_path: None,
+            duel_policy_path: None,
+            fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
             tick_interval: Duration::ZERO,
@@ -3721,6 +4020,8 @@ mod tests {
             status_file: dir.join("daemon.status.json"),
             atlas_path: Some(dir.join("atlas.json")),
             overlay_path: Some(overlay_path),
+            duel_policy_path: None,
+            fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
             tick_interval: Duration::ZERO,
@@ -3822,8 +4123,11 @@ mod tests {
             cargo_counts: HashMap::new(),
             fitted_leap_id: Some(json!(22)),
             fitted_miner_id: Some(json!(55)),
+            fitted_weapon_id: None,
+            fitted_weapon_range_m: 0.0,
             has_cast_gear: false,
             craft_held_reason: None,
+            active_duel_assessment: None,
         };
         let opts = RunOptions::default();
 
@@ -3958,8 +4262,11 @@ mod tests {
             cargo_counts: HashMap::new(),
             fitted_leap_id: None,
             fitted_miner_id: None,
+            fitted_weapon_id: None,
+            fitted_weapon_range_m: 0.0,
             has_cast_gear: false,
             craft_held_reason: None,
+            active_duel_assessment: None,
         };
         let mut escape = EscapeMode::default();
         let tick = escape.tick(&world, 0.0, &RunOptions::default());
@@ -4014,8 +4321,11 @@ mod tests {
             cargo_counts: HashMap::new(),
             fitted_leap_id: Some(json!(22)),
             fitted_miner_id: None,
+            fitted_weapon_id: None,
+            fitted_weapon_range_m: 0.0,
             has_cast_gear: true,
             craft_held_reason: None,
+            active_duel_assessment: None,
         };
         let mut escape = EscapeMode::default();
         match escape.tick(&world_cast, 298.0, &RunOptions::default()) {
@@ -4153,6 +4463,8 @@ mod tests {
             status_file: status_path.clone(),
             atlas_path: Some(dir.join("atlas.json")),
             overlay_path: None,
+            duel_policy_path: None,
+            fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
             tick_interval: Duration::ZERO,
@@ -4217,8 +4529,11 @@ mod tests {
             cargo_counts: HashMap::new(),
             fitted_leap_id: Some(json!(22)),
             fitted_miner_id: None,
+            fitted_weapon_id: None,
+            fitted_weapon_range_m: 0.0,
             has_cast_gear: false,
             craft_held_reason: None,
+            active_duel_assessment: None,
         };
         assert!(should_use_leap(&world, 98_000.0), "98 km dropped Leap in sunlight must resume at 175 MJ");
         assert!(should_use_leap(&world, 500_000.0), "500 km multi-tank leg in sunlight must resume at 68% cap");
@@ -4273,6 +4588,8 @@ mod tests {
             status_file: dir.join("daemon.status.json"),
             atlas_path: Some(dir.join("atlas.json")),
             overlay_path: None,
+            duel_policy_path: None,
+            fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
             tick_interval: Duration::ZERO,
@@ -4378,6 +4695,8 @@ mod tests {
             status_file: status_path.clone(),
             atlas_path: Some(dir.join("atlas.json")),
             overlay_path: None,
+            duel_policy_path: None,
+            fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
             tick_interval: Duration::ZERO,
@@ -4566,8 +4885,11 @@ mod tests {
             cargo_counts: HashMap::new(),
             fitted_leap_id: Some(json!(101)),
             fitted_miner_id: None,
+            fitted_weapon_id: None,
+            fitted_weapon_range_m: 0.0,
             has_cast_gear: false,
             craft_held_reason: None,
+            active_duel_assessment: None,
         };
 
         let opts = RunOptions::default();
@@ -4660,8 +4982,11 @@ mod tests {
             cargo_counts: HashMap::new(),
             fitted_leap_id: Some(json!(101)),
             fitted_miner_id: None,
+            fitted_weapon_id: None,
+            fitted_weapon_range_m: 0.0,
             has_cast_gear: true,
             craft_held_reason: None,
+            active_duel_assessment: None,
         };
         let opts = RunOptions::default();
         let mut esc = EscapeMode::default();
