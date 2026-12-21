@@ -38,6 +38,8 @@ fn help_prints_subcommands() {
         "diff",
         "roster",
         "overlay",
+        "atlas",
+        "daemon",
         "plan",
         "replay",
         "apply",
@@ -408,6 +410,78 @@ fn stack_cli_add_explain_and_remove_work_offline() {
         .output()
         .unwrap();
     assert!(rm.status.success(), "{}", String::from_utf8_lossy(&rm.stderr));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn atlas_and_daemon_cli_helpers_work_offline() {
+    let tmp = std::env::temp_dir().join(format!(
+        "gmind_atlas_daemon_cli_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let atlas_path = tmp.join("atlas.json");
+    let ctrl_path = tmp.join("daemon.control.json");
+    let status_path = tmp.join("daemon.status.json");
+
+    let add_shade = Command::new(gmind_bin())
+        .args(["atlas", "add-shade", "--atlas"])
+        .arg(&atlas_path)
+        .args([
+            "--system", "42",
+            "--system-name", "SYS-TEST",
+            "--x", "50000", "--y", "0", "--z", "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(add_shade.status.success(), "{}", String::from_utf8_lossy(&add_shade.stderr));
+
+    let add_kz = Command::new(gmind_bin())
+        .args(["atlas", "add-kill-zone", "--atlas"])
+        .arg(&atlas_path)
+        .args([
+            "--system", "42",
+            "--label", "Hostile Camp",
+            "--x", "12000", "--y", "0", "--z", "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(add_kz.status.success(), "{}", String::from_utf8_lossy(&add_kz.stderr));
+
+    let show = Command::new(gmind_bin())
+        .args(["atlas", "show", "--atlas"])
+        .arg(&atlas_path)
+        .args(["--system", "42", "--json"])
+        .output()
+        .unwrap();
+    assert!(show.status.success(), "{}", String::from_utf8_lossy(&show.stderr));
+    let parsed: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(parsed["system_name"], "SYS-TEST");
+    assert_eq!(parsed["shades"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["kill_zones"].as_array().unwrap().len(), 1);
+
+    let stop = Command::new(gmind_bin())
+        .args(["daemon", "stop", "--control"])
+        .arg(&ctrl_path)
+        .args(["--reason", "smoke"])
+        .output()
+        .unwrap();
+    assert!(stop.status.success(), "{}", String::from_utf8_lossy(&stop.stderr));
+    assert!(ctrl_path.exists());
+
+    let status = Command::new(gmind_bin())
+        .args(["daemon", "status", "--status"])
+        .arg(&status_path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+    assert_eq!(String::from_utf8_lossy(&status.stdout).trim(), "null");
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

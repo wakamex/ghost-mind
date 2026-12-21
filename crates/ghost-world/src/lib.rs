@@ -1,6 +1,7 @@
 //! Shared world geometry, shadow solver, thermal physics, Leap kinematics, safety certifier,
 //! and decision snapshot replay for EVE Frontier Ghost Protocol tools.
 
+pub mod atlas;
 pub mod decision_replay;
 pub mod leap;
 pub mod safety_filter;
@@ -8,6 +9,9 @@ pub mod shadow;
 pub mod shapes;
 pub mod thermal;
 
+pub use atlas::{
+    ATLAS_SCHEMA_VERSION, Atlas, AtlasLanding, AtlasShade, AtlasZone, SystemAtlas,
+};
 pub use decision_replay::{
     DecisionSnapshot, FlipClass, ReplayFlip, ReplaySummary, SnapshotKind, ThermalAuditReport,
     audit_thermal_logs, replay_log_files, replay_snapshot,

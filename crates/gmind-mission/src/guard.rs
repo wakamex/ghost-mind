@@ -349,6 +349,9 @@ pub async fn evaluate_guard_chain(
     options: &RunOptions,
 ) -> (WorldState, ChainState) {
     let mut ws = build_live_world_state(client, snap, &options.avoid_zones).await;
+    if let Some(ref atlas) = options.atlas {
+        atlas.populate_world_state(snap.solar_system_id, &mut ws);
+    }
     if snap.hull_damage > baseline_hull_damage + 0.5 {
         ws.threats.hull_damage_rose = true;
     }
@@ -370,6 +373,9 @@ async fn evaluate_guard_chain_cached(
     cache: &mut StaggeredPollCache,
 ) -> (WorldState, ChainState) {
     let mut ws = build_live_world_state_cached(client, snap, &options.avoid_zones, cache).await;
+    if let Some(ref atlas) = options.atlas {
+        atlas.populate_world_state(snap.solar_system_id, &mut ws);
+    }
     if snap.hull_damage > baseline_hull_damage + 0.5 {
         ws.threats.hull_damage_rose = true;
     }

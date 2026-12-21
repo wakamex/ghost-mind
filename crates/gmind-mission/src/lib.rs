@@ -1,5 +1,6 @@
 //! Typed Ghost Protocol mission parser, linter, target resolver, safety check, and runner.
 
+pub mod daemon;
 pub mod exec;
 pub mod guard;
 pub mod lint;
@@ -14,6 +15,11 @@ pub mod stack;
 pub mod step;
 pub mod telemetry;
 
+pub use daemon::{
+    DaemonConfig, DaemonControl, DaemonReport, DaemonStatus, PluginHook, ReconnectState,
+    clear_control_file, default_daemon_dir, read_daemon_status, run_daemon_session,
+    stop_requested, write_stop_request,
+};
 pub use exec::ExecContext;
 pub use ghost_world;
 pub use guard::{
@@ -32,8 +38,9 @@ pub use mission::{
     parse_mission_doc_str, parse_mission_with_params, step_required_scopes, verify_safe_ascii,
 };
 pub use overlay::{
-    AvoidZone, LocalOverlay, default_overlay_path, load_default_overlay, load_overlay_from,
-    save_overlay_to, starter_overlay_toml,
+    AvoidZone, LocalOverlay, default_atlas_path, default_overlay_path, load_default_atlas,
+    load_default_overlay, load_overlay_from, save_default_atlas, save_overlay_to,
+    starter_overlay_toml,
 };
 pub use plan::{
     ExecutionPlan, MAX_APPLY_DRIFT_M, PlanDiff, PlannedStep, StepPlanDiff, apply_plan, build_plan,

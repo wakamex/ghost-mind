@@ -7,17 +7,19 @@ use gmind_client::{
     instances, load_token, registry_dir, save_token, scan_registry, select_instance,
 };
 use gmind_mission::{
-    AvoidZone, ExecutionPlan, LintOptions, LogSink, LoggingClient, OfficerKeypair, RunOptions,
-    STEP_DOCS, SafetyLimits, SafetyVerdict, Severity, StackFile, StackFileEntry, StackedMission,
-    StackedPlan, StepLane, TribeRoster, apply_plan, apply_stack_plan, build_officer_entry,
-    build_plan, build_stack_plan, default_overlay_path, default_roster_path, diff_missions,
-    diff_plans, evaluate_preflight, explain_mission, explain_stack, format_mission_diff,
-    format_mission_text, format_plan_diff, ghost_world, lint_mission, load_default_overlay,
-    load_default_roster, load_overlay_from, load_roster_from, load_stack_file,
-    load_stacked_missions_from_file, mission_json_schema, mission_sha256, parse_cli_mission_spec,
-    parse_mission_doc_file, parse_officer_snippet, read_safety_snapshot, run_mission,
-    run_stack_watched, save_overlay_to, save_roster_to, save_stack_file, split_signed_mission_text,
-    starter_overlay_toml, verify_signed_mission_text,
+    AvoidZone, DaemonConfig, ExecutionPlan, LintOptions, LogSink, LoggingClient, OfficerKeypair,
+    PluginHook, ReconnectState, RunOptions, STEP_DOCS, SafetyLimits, SafetyVerdict, Severity,
+    StackFile, StackFileEntry, StackedMission, StackedPlan, StepLane, TribeRoster, apply_plan,
+    apply_stack_plan, build_officer_entry, build_plan, build_stack_plan, clear_control_file,
+    default_atlas_path, default_daemon_dir, default_overlay_path, default_roster_path,
+    diff_missions, diff_plans, evaluate_preflight, explain_mission, explain_stack,
+    format_mission_diff, format_mission_text, format_plan_diff, ghost_world, lint_mission,
+    load_default_atlas, load_default_overlay, load_default_roster, load_overlay_from,
+    load_roster_from, load_stack_file, load_stacked_missions_from_file, mission_json_schema,
+    mission_sha256, parse_cli_mission_spec, parse_mission_doc_file, parse_officer_snippet,
+    read_daemon_status, read_safety_snapshot, run_daemon_session, run_mission, run_stack_watched,
+    save_overlay_to, save_roster_to, save_stack_file, split_signed_mission_text,
+    starter_overlay_toml, stop_requested, verify_signed_mission_text, write_stop_request,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -232,6 +234,18 @@ enum Command {
     Overlay {
         #[command(subcommand)]
         action: OverlayCommand,
+    },
+
+    /// Manage the local persistent per-system spatial atlas (atlas.json: shades, stars, kill/hazard zones).
+    Atlas {
+        #[command(subcommand)]
+        action: AtlasCommand,
+    },
+
+    /// Run, inspect, or stop the long-running gmind daemon (client reconnect, live stack queue, guard, hooks).
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonCommand,
     },
 
     /// Resolve a mission read-only against live space and local overlay, saving a hashed plan.
@@ -533,6 +547,161 @@ enum OverlayCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum AtlasCommand {
+    /// Inspect remembered shades, stars, and kill/hazard zones in local atlas.json.
+    Show {
+        /// Path to atlas.json (defaults to GMIND_ATLAS or user config atlas.json).
+        #[arg(long)]
+        atlas: Option<PathBuf>,
+        /// Optional solar system ID filter.
+        #[arg(long)]
+        system: Option<u64>,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Record a verified shade coordinate into local atlas.json.
+    AddShade {
+        /// Path to atlas.json.
+        #[arg(long)]
+        atlas: Option<PathBuf>,
+        /// Solar system ID.
+        #[arg(long)]
+        system: u64,
+        /// Optional system name label.
+        #[arg(long)]
+        system_name: Option<String>,
+        /// X coordinate (m).
+        #[arg(long, allow_hyphen_values = true)]
+        x: f64,
+        /// Y coordinate (m).
+        #[arg(long, allow_hyphen_values = true)]
+        y: f64,
+        /// Z coordinate (m).
+        #[arg(long, allow_hyphen_values = true)]
+        z: f64,
+        /// External temperature observed in shade (K, default 2.7).
+        #[arg(long, default_value_t = 2.7)]
+        external_k: f64,
+        /// Optional note.
+        #[arg(long, default_value = "")]
+        notes: String,
+    },
+
+    /// Record a kill zone (hostile camp) into local atlas.json.
+    AddKillZone {
+        /// Path to atlas.json.
+        #[arg(long)]
+        atlas: Option<PathBuf>,
+        /// Solar system ID.
+        #[arg(long)]
+        system: u64,
+        /// Short label for the kill zone.
+        #[arg(long)]
+        label: String,
+        /// X coordinate (m).
+        #[arg(long, allow_hyphen_values = true)]
+        x: f64,
+        /// Y coordinate (m).
+        #[arg(long, allow_hyphen_values = true)]
+        y: f64,
+        /// Z coordinate (m).
+        #[arg(long, allow_hyphen_values = true)]
+        z: f64,
+        /// Exclusion radius (m, default 25000).
+        #[arg(long, default_value_t = 25_000.0)]
+        radius: f64,
+    },
+
+    /// Record a hazard zone (gun tower / field) into local atlas.json.
+    AddHazard {
+        /// Path to atlas.json.
+        #[arg(long)]
+        atlas: Option<PathBuf>,
+        /// Solar system ID.
+        #[arg(long)]
+        system: u64,
+        /// Short label for the hazard zone.
+        #[arg(long)]
+        label: String,
+        /// X coordinate (m).
+        #[arg(long, allow_hyphen_values = true)]
+        x: f64,
+        /// Y coordinate (m).
+        #[arg(long, allow_hyphen_values = true)]
+        y: f64,
+        /// Z coordinate (m).
+        #[arg(long, allow_hyphen_values = true)]
+        z: f64,
+        /// Exclusion radius (m, default 250000).
+        #[arg(long, default_value_t = 250_000.0)]
+        radius: f64,
+    },
+
+    /// Remove all cached entries for one solar system from local atlas.json.
+    ClearSystem {
+        /// Path to atlas.json.
+        #[arg(long)]
+        atlas: Option<PathBuf>,
+        /// Solar system ID to remove.
+        #[arg(long)]
+        system: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum DaemonCommand {
+    /// Run the long-running guard + live stack.toml daemon with automatic client reconnect.
+    Run {
+        /// Path to the stack.toml manifest to watch for hot-added missions.
+        #[arg(long, default_value = "stack.toml")]
+        stack: PathBuf,
+        /// Control file path watched for clean `gmind daemon stop` requests.
+        #[arg(long)]
+        control: Option<PathBuf>,
+        /// Status JSON file path written periodically for `gmind daemon status`.
+        #[arg(long)]
+        status: Option<PathBuf>,
+        /// Optional local atlas.json path (defaults to GMIND_ATLAS or user config atlas.json).
+        #[arg(long)]
+        atlas: Option<PathBuf>,
+        /// External JSON plugin hook as EVENT=CMD (repeatable, e.g. contact_open=/path/to/alert.sh).
+        #[arg(long = "hook", value_name = "EVENT=CMD")]
+        hooks: Vec<String>,
+        /// Stop in place on safety aborts instead of executing ghost-world escape.
+        #[arg(long)]
+        stop_only: bool,
+        /// Do not auto-resume recoverable heat/strain escapes.
+        #[arg(long)]
+        no_auto_resume: bool,
+        /// Optional watch.ndjson telemetry log path.
+        #[arg(long)]
+        log: Option<PathBuf>,
+    },
+
+    /// Request a running `gmind daemon run` process to stop cleanly (cancels/skips crafting).
+    Stop {
+        /// Control file path (defaults to GMIND_DAEMON_DIR/daemon.control.json).
+        #[arg(long)]
+        control: Option<PathBuf>,
+        /// Optional human reason recorded in the stop request.
+        #[arg(long, default_value = "requested via gmind daemon stop")]
+        reason: String,
+    },
+
+    /// Show the latest status snapshot written by `gmind daemon run`.
+    Status {
+        /// Status file path (defaults to GMIND_DAEMON_DIR/daemon.status.json).
+        #[arg(long)]
+        status: Option<PathBuf>,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 fn main() {
     // Run on a dedicated 8 MiB stack so debug builds of clap's multi-subcommand parser and
     // async mission runner never overflow Windows' 1 MiB default main-thread stack.
@@ -594,6 +763,16 @@ fn run() -> Result<()> {
         } => cmd_diff(&old_mission, &new_mission, &params, as_json),
         Command::Roster { action } => cmd_roster(action),
         Command::Overlay { action } => cmd_overlay(action),
+        Command::Atlas { action } => cmd_atlas(action),
+        Command::Daemon {
+            action: DaemonCommand::Stop { control, reason },
+        } => cmd_daemon_stop(control.as_deref(), &reason),
+        Command::Daemon {
+            action: DaemonCommand::Status {
+                status,
+                json: as_json,
+            },
+        } => cmd_daemon_status(status.as_deref(), as_json),
         Command::Replay {
             logs,
             thermal,
@@ -729,6 +908,34 @@ async fn rt_dispatch(
             }
             Command::Stack { action } => {
                 cmd_stack(&program, character.as_deref(), pid, action).await
+            }
+            Command::Daemon {
+                action:
+                    DaemonCommand::Run {
+                        stack,
+                        control,
+                        status,
+                        atlas,
+                        hooks,
+                        stop_only,
+                        no_auto_resume,
+                        log,
+                    },
+            } => {
+                cmd_daemon_run(
+                    &program,
+                    character.as_deref(),
+                    pid,
+                    stack,
+                    control,
+                    status,
+                    atlas,
+                    &hooks,
+                    stop_only,
+                    no_auto_resume,
+                    log.as_deref(),
+                )
+                .await
             }
             Command::Run {
                 mission,
@@ -2032,6 +2239,7 @@ async fn cmd_apply(
         auto_escape: !stop_only,
         auto_resume: !no_auto_resume,
         log: sink.clone(),
+        atlas: load_default_atlas().ok(),
         ..RunOptions::default()
     };
     let result = if let Some(s) = sink {
@@ -2112,6 +2320,7 @@ async fn cmd_run(
         avoid_zones: overlay.avoid_zones.clone(),
         limits: overlay.tighten_limits(SafetyLimits::default()),
         log: sink.clone(),
+        atlas: load_default_atlas().ok(),
         ..RunOptions::default()
     };
     let result = if let Some(s) = sink {
@@ -2256,6 +2465,7 @@ async fn cmd_stack(
                 auto_escape: !stop_only,
                 auto_resume: !no_auto_resume,
                 log: sink.clone(),
+                atlas: load_default_atlas().ok(),
                 ..RunOptions::default()
             };
             let result = if let Some(s) = sink {
@@ -2301,6 +2511,7 @@ async fn cmd_stack(
                 auto_escape: !stop_only,
                 auto_resume: !no_auto_resume,
                 log: sink.clone(),
+                atlas: load_default_atlas().ok(),
                 ..RunOptions::default()
             };
             let result = if let Some(s) = sink {
@@ -2382,6 +2593,329 @@ async fn cmd_stack(
             save_stack_file(&file, &stack)?;
             println!("Removed \"{id}\" from {}", file.display());
             Ok(())
+        }
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn cmd_atlas(action: AtlasCommand) -> Result<()> {
+    match action {
+        AtlasCommand::Show {
+            atlas: atlas_path,
+            system,
+            json: as_json,
+        } => {
+            let path = match atlas_path {
+                Some(p) => p,
+                None => default_atlas_path()?,
+            };
+            let atlas = ghost_world::Atlas::load(&path)?;
+            if as_json {
+                if let Some(sid) = system {
+                    println!("{}", serde_json::to_string_pretty(&atlas.system(sid))?);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&atlas)?);
+                }
+                return Ok(());
+            }
+            println!(
+                "Atlas: {} ({} system(s))",
+                path.display(),
+                atlas.systems.len()
+            );
+            for (sid, sys) in &atlas.systems {
+                if let Some(filter) = system
+                    && *sid != filter
+                {
+                    continue;
+                }
+                println!(
+                    "  System {} \"{}\": {} star(s), {} shade(s) ({} safe), {} kill zone(s), {} hazard zone(s)",
+                    sid,
+                    sys.system_name,
+                    sys.stars.len(),
+                    sys.shades.len(),
+                    sys.safe_shades().len(),
+                    sys.kill_zones.len(),
+                    sys.hazard_zones.len()
+                );
+            }
+            Ok(())
+        }
+        AtlasCommand::AddShade {
+            atlas: atlas_path,
+            system,
+            system_name,
+            x,
+            y,
+            z,
+            external_k,
+            notes,
+        } => {
+            let path = match atlas_path {
+                Some(p) => p,
+                None => default_atlas_path()?,
+            };
+            let mut atlas = ghost_world::Atlas::load(&path)?;
+            let sys = atlas.system_mut(system);
+            if let Some(name) = system_name {
+                sys.system_name = name;
+            }
+            sys.record_verified_shade(ghost_world::AtlasShade {
+                point: [x, y, z],
+                occluder_ball_id: String::new(),
+                occluder_type_name: "manual".into(),
+                external_k,
+                verified_ms: now_unix_ms(),
+                notes,
+            });
+            atlas.save(&path)?;
+            println!(
+                "Saved shade [{x:.0}, {y:.0}, {z:.0}] ({external_k:.1} K) for system {system} to {}",
+                path.display()
+            );
+            Ok(())
+        }
+        AtlasCommand::AddKillZone {
+            atlas: atlas_path,
+            system,
+            label,
+            x,
+            y,
+            z,
+            radius,
+        } => {
+            let path = match atlas_path {
+                Some(p) => p,
+                None => default_atlas_path()?,
+            };
+            let mut atlas = ghost_world::Atlas::load(&path)?;
+            atlas
+                .system_mut(system)
+                .record_kill_zone(ghost_world::AtlasZone {
+                    label: label.clone(),
+                    position: [x, y, z],
+                    radius_m: radius,
+                    recorded_ms: now_unix_ms(),
+                    notes: String::new(),
+                });
+            atlas.save(&path)?;
+            println!(
+                "Saved kill zone \"{label}\" ([{x:.0}, {y:.0}, {z:.0}], r={radius:.0} m) for system {system} to {}",
+                path.display()
+            );
+            Ok(())
+        }
+        AtlasCommand::AddHazard {
+            atlas: atlas_path,
+            system,
+            label,
+            x,
+            y,
+            z,
+            radius,
+        } => {
+            let path = match atlas_path {
+                Some(p) => p,
+                None => default_atlas_path()?,
+            };
+            let mut atlas = ghost_world::Atlas::load(&path)?;
+            atlas
+                .system_mut(system)
+                .record_hazard_zone(ghost_world::AtlasZone {
+                    label: label.clone(),
+                    position: [x, y, z],
+                    radius_m: radius,
+                    recorded_ms: now_unix_ms(),
+                    notes: String::new(),
+                });
+            atlas.save(&path)?;
+            println!(
+                "Saved hazard zone \"{label}\" ([{x:.0}, {y:.0}, {z:.0}], r={radius:.0} m) for system {system} to {}",
+                path.display()
+            );
+            Ok(())
+        }
+        AtlasCommand::ClearSystem {
+            atlas: atlas_path,
+            system,
+        } => {
+            let path = match atlas_path {
+                Some(p) => p,
+                None => default_atlas_path()?,
+            };
+            let mut atlas = ghost_world::Atlas::load(&path)?;
+            if atlas.systems.remove(&system).is_none() {
+                bail!("no entries for system {system} in {}", path.display());
+            }
+            atlas.save(&path)?;
+            println!("Cleared system {system} from {}", path.display());
+            Ok(())
+        }
+    }
+}
+
+fn cmd_daemon_stop(control: Option<&Path>, reason: &str) -> Result<()> {
+    let path = match control {
+        Some(p) => p.to_path_buf(),
+        None => default_daemon_dir()?.join("daemon.control.json"),
+    };
+    write_stop_request(&path, reason)?;
+    println!("Wrote daemon stop request to {}", path.display());
+    Ok(())
+}
+
+fn cmd_daemon_status(status: Option<&Path>, as_json: bool) -> Result<()> {
+    let path = match status {
+        Some(p) => p.to_path_buf(),
+        None => default_daemon_dir()?.join("daemon.status.json"),
+    };
+    match read_daemon_status(&path)? {
+        Some(st) => {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                println!(
+                    "Daemon pid={} state={} ticks={} reconnects={} escapes={} stack_runs={} last={}",
+                    st.pid,
+                    st.state,
+                    st.ticks,
+                    st.reconnects,
+                    st.guard_escapes,
+                    st.stack_runs,
+                    st.last_event.as_deref().unwrap_or("-")
+                );
+            }
+        }
+        None => {
+            if as_json {
+                println!("null");
+            } else {
+                println!("No daemon status file at {}", path.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_daemon_run(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    stack: PathBuf,
+    control: Option<PathBuf>,
+    status: Option<PathBuf>,
+    atlas: Option<PathBuf>,
+    hook_specs: &[String],
+    stop_only: bool,
+    no_auto_resume: bool,
+    log_path: Option<&Path>,
+) -> Result<()> {
+    let mut cfg = DaemonConfig::with_defaults(stack)?;
+    if let Some(c) = control {
+        cfg.control_file = c;
+    }
+    if let Some(s) = status {
+        cfg.status_file = s;
+    }
+    if let Some(a) = atlas {
+        cfg.atlas_path = Some(a);
+    }
+    for spec in hook_specs {
+        cfg.hooks.push(PluginHook::parse_spec(spec)?);
+    }
+
+    let overlay = load_default_overlay()?;
+    let sink = log_path
+        .map(|p| LogSink::spawn(p, "gmind-daemon"))
+        .transpose()?;
+    let base_opts = RunOptions {
+        auto_escape: !stop_only,
+        auto_resume: !no_auto_resume,
+        avoid_zones: overlay.avoid_zones.clone(),
+        limits: overlay.tighten_limits(SafetyLimits::default()),
+        log: sink.clone(),
+        ..RunOptions::default()
+    };
+
+    let mut reconnect = ReconnectState::default();
+    loop {
+        if let Some(reason) = stop_requested(&cfg.control_file) {
+            clear_control_file(&cfg.control_file);
+            println!("Daemon stopped cleanly: {reason}");
+            return Ok(());
+        }
+
+        let started = std::time::Instant::now();
+        match connect_authenticated(program, character, pid).await {
+            Ok((_inst, mut client)) => {
+                if let Err(err) = client.claim("gmind-daemon", 120).await {
+                    let wait = reconnect.record_disconnect(started.elapsed());
+                    eprintln!("daemon lease unavailable ({err:#}); retrying in {} s", wait.as_secs());
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+                let res = if let Some(ref s) = sink {
+                    let mut logged = LoggingClient::new(client, s.clone());
+                    let r = run_daemon_session(
+                        &mut logged,
+                        &cfg,
+                        &overlay,
+                        &base_opts,
+                        reconnect.reconnects,
+                    )
+                    .await;
+                    client = logged.into_inner();
+                    r
+                } else {
+                    run_daemon_session(
+                        &mut client,
+                        &cfg,
+                        &overlay,
+                        &base_opts,
+                        reconnect.reconnects,
+                    )
+                    .await
+                };
+                let _ = client.release().await;
+
+                match res {
+                    Ok(rep) if rep.stopped_cleanly => {
+                        println!(
+                            "Daemon exited cleanly (ticks={}, escapes={}, stack_runs={})",
+                            rep.ticks, rep.guard_escapes, rep.stack_runs
+                        );
+                        return Ok(());
+                    }
+                    Ok(_) => return Ok(()),
+                    Err(err) => {
+                        let wait = reconnect.record_disconnect(started.elapsed());
+                        for h in &cfg.hooks {
+                            let _ = h.invoke("reconnect", &json!({"error": format!("{err:#}"), "wait_s": wait.as_secs()}));
+                        }
+                        eprintln!(
+                            "daemon connection lost ({err:#}); reconnecting in {} s",
+                            wait.as_secs()
+                        );
+                        tokio::time::sleep(wait).await;
+                    }
+                }
+            }
+            Err(err) => {
+                let wait = reconnect.record_disconnect(started.elapsed());
+                eprintln!(
+                    "daemon waiting for game client ({err:#}); retrying in {} s",
+                    wait.as_secs()
+                );
+                tokio::time::sleep(wait).await;
+            }
         }
     }
 }

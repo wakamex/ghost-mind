@@ -61,6 +61,8 @@ pub struct RunOptions {
     pub max_flight_polls: usize,
     /// Optional `watch.ndjson` telemetry sink for recording `psf_snapshot` certifier decisions.
     pub log: Option<LogSink>,
+    /// Optional local persistent spatial atlas (remembered verified shades, stars, kill/hazard zones).
+    pub atlas: Option<ghost_world::Atlas>,
     /// Override interval for periodic writer-lease renewal inside long poll loops (default 45 s).
     pub lease_renew_interval: Duration,
 }
@@ -78,6 +80,7 @@ impl Default for RunOptions {
             poll_interval: Duration::from_secs(2),
             max_flight_polls: 180,
             log: None,
+            atlas: None,
             lease_renew_interval: LEASE_RENEW_INTERVAL,
         }
     }
@@ -1771,7 +1774,10 @@ pub async fn execute_backup_plan(
     snap: &SafetySnapshot,
     options: &RunOptions,
 ) -> Result<BackupExecution> {
-    let ws = build_live_world_state(client, snap, &options.avoid_zones).await;
+    let mut ws = build_live_world_state(client, snap, &options.avoid_zones).await;
+    if let Some(ref atlas) = options.atlas {
+        atlas.populate_world_state(snap.solar_system_id, &mut ws);
+    }
     let (decision, plan) = evaluate_backup_decision(&ws);
     if let Some(ref sink) = options.log {
         sink.write_gate_snapshot(

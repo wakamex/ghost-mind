@@ -186,6 +186,31 @@ pub fn load_default_overlay() -> Result<LocalOverlay> {
     load_overlay_from(&path)
 }
 
+/// Returns the default local persistent spatial atlas path (`GMIND_ATLAS` if set).
+pub fn default_atlas_path() -> Result<PathBuf> {
+    if let Some(override_path) = std::env::var_os("GMIND_ATLAS").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(override_path));
+    }
+    let overlay = default_overlay_path()?;
+    Ok(overlay
+        .parent()
+        .map(|p| p.join("atlas.json"))
+        .unwrap_or_else(|| PathBuf::from("atlas.json")))
+}
+
+/// Loads the default local persistent `Atlas` if present, else returns an empty `Atlas`.
+pub fn load_default_atlas() -> Result<ghost_world::Atlas> {
+    let path = default_atlas_path()?;
+    ghost_world::Atlas::load(&path)
+}
+
+/// Saves `atlas` atomically to the default local atlas path.
+pub fn save_default_atlas(atlas: &ghost_world::Atlas) -> Result<PathBuf> {
+    let path = default_atlas_path()?;
+    atlas.save(&path)?;
+    Ok(path)
+}
+
 /// Saves `overlay` to `path` as TOML, creating parent directories if needed.
 pub fn save_overlay_to(path: &Path, overlay: &LocalOverlay) -> Result<()> {
     if let Some(parent) = path.parent()
