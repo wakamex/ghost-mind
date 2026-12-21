@@ -1867,3 +1867,95 @@ async fn emptying_stack_clears_completed_mission_so_re_adding_same_id_reruns_it(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn cast_refuses_unreachable_arrival_zero_destination_and_enforces_split_fuel_budget() {
+    // 1. Live m6i reproduction: point quotes arrival=0.0, break_chance=1.0 well inside ship reach
+    //    (e.g. Stargate exclusion zone). Must fail immediately with ZERO cast_plot/cast_commit calls!
+    let mut blocked_client = MockClient::new();
+    seed_real_stillness_combat_env(&mut blocked_client, true);
+    blocked_client.set_default("list_ships", json!({"count": 0, "ships": []}));
+    blocked_client.set_default(
+        "get_ship_state",
+        json!({"ball_id": "9000000000000000001", "in_space": true, "position": [0.0, 0.0, 0.0], "solar_system_id": 30000001, "speed": 0.0}),
+    );
+    blocked_client.set_default(
+        "get_cast_quote",
+        json!({
+            "castable": true,
+            "arrival": 0.0,
+            "break_chance": 1.0,
+            "break_warning": true,
+            "fuel_kg": 163.0,
+            "fuel_held_kg": 1400.0,
+            "reaches": {
+                "charge": 4.1e16,
+                "cistern": 8.9e16,
+                "fathom": 1.7e16,
+                "lantern_rating": 1.5e18
+            },
+            "warning": "This cast is sure to break on the way (arrival 0.0)"
+        }),
+    );
+
+    let steps = parse_mission_str(
+        r#"[{"do": "cast", "point": [50000000000.0, 0.0, 0.0], "refuel": false}]"#,
+    )
+    .unwrap();
+    let err = run_mission(
+        &mut blocked_client,
+        &steps,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            external_lease_renewer: true,
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect_err("arrival=0.0 / break_chance=1.0 inside reach must fail at once without splitting");
+    assert!(
+        err.to_string().contains("cast destination unreachable"),
+        "unexpected error: {err:#}"
+    );
+    assert!(
+        !blocked_client.history().iter().any(|c| c.command == "cast_plot"),
+        "unreachable destination must commit 0 split hops"
+    );
+
+    // 2. Fuel budget cap: partial-risk cast where 2 split legs (2 * 165 = 330 kg) would leave
+    //    only 170 kg (< 200 kg escape reserve) out of 500 kg held must refuse without committing!
+    let mut low_fuel_client = MockClient::new();
+    seed_real_stillness_combat_env(&mut low_fuel_client, true);
+    low_fuel_client.set_default("list_ships", json!({"count": 0, "ships": []}));
+    low_fuel_client.set_default(
+        "get_ship_state",
+        json!({"ball_id": "9000000000000000001", "in_space": true, "position": [0.0, 0.0, 0.0], "solar_system_id": 30000001, "speed": 0.0}),
+    );
+    low_fuel_client.push_reply(
+        "get_cast_quote",
+        json!({"castable": true, "arrival": 0.80, "break_chance": 0.20, "break_warning": true, "fuel_kg": 165.0, "fuel_held_kg": 500.0}),
+    );
+    low_fuel_client.set_default(
+        "get_cast_quote",
+        json!({"castable": true, "arrival": 1.0, "break_chance": 0.0, "fuel_kg": 165.0, "fuel_held_kg": 500.0}),
+    );
+    let err2 = run_mission(
+        &mut low_fuel_client,
+        &steps,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            external_lease_renewer: true,
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect_err("split exceeding escape fuel reserve must refuse without committing leg 1");
+    assert!(
+        err2.to_string().contains("escape reserve"),
+        "unexpected error: {err2:#}"
+    );
+    assert!(
+        !low_fuel_client.history().iter().any(|c| c.command == "cast_plot"),
+        "over-budget split must commit 0 split hops"
+    );
+}

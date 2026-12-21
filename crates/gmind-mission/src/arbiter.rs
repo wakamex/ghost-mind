@@ -2532,7 +2532,10 @@ async fn run_arbiter_daemon_session_inner(
                         let count = *attempts;
                         let fatal_params = err_text.contains("invalid_params")
                             || err_text.contains("-32602")
-                            || err_text.contains("refuel loaded 0 kg across");
+                            || err_text.contains("refuel loaded 0 kg across")
+                            || err_text.contains("cast destination unreachable")
+                            || err_text.contains("cast split refused")
+                            || err_text.contains("cast quote refused");
                         let displaced_by_escape_cast = err_text.contains("CastToColdSpace")
                             || err_text.contains("CastToShade")
                             || err_text.contains("CastAway");

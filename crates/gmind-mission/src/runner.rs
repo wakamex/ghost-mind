@@ -1528,11 +1528,15 @@ async fn count_cargo_qty(client: &mut impl GhostClient, type_name: &str) -> Resu
     Ok(total)
 }
 
-/// Maximum midpoint split depth for long in-system point hops with material miss/arrival risk
-/// (Sigils 0.8.3.0+: depth 3 => up to 8 shorter legs).
-const MAX_POINT_HOP_SPLIT_DEPTH: u8 = 3;
+/// Maximum midpoint split depth for long in-system point hops with partial miss/break risk
+/// (depth 1 => at most one midpoint split = 2 total legs; prevents runaway half-hop fuel burn).
+const MAX_POINT_HOP_SPLIT_DEPTH: u8 = 1;
 /// Minimum total hop distance (m) eligible for midpoint splitting so each leg stays >= 2,000 m.
 const MIN_SPLITTABLE_HOP_M: f64 = 4_000.0;
+/// Maximum combined fuel (kg) allowed across a 2-leg split hop.
+const MAX_SPLIT_TOTAL_FUEL_KG: f64 = 500.0;
+/// Minimum fuel (kg) that must remain in the fuel bays after a 2-leg split hop for emergency escape.
+const SPLIT_FUEL_RESERVE_KG: f64 = 200.0;
 
 async fn execute_cast(
     client: &mut impl GhostClient,
@@ -1680,12 +1684,74 @@ async fn execute_cast_depth(
                     && hop_dist >= MIN_SPLITTABLE_HOP_M
                     && split_depth < MAX_POINT_HOP_SPLIT_DEPTH =>
             {
+                // A quote with `arrival == 0.0` or `break_chance == 1.0` inside ship reach (or
+                // without reaches exceeding distance) indicates an unreachable destination itself
+                // (e.g. a Stargate exclusion zone), not a distance curve -- refuse immediately
+                // without burning fuel on half-hops.
+                if parsed.is_sure_to_break()
+                    && parsed.min_reach_m.is_none_or(|reach| hop_dist < reach)
+                {
+                    bail!(
+                        "cast destination unreachable for {label}: arrival={:.2}, break_chance={:.2} inside ship reach (do not split; use gate_to or target_id instead of point)",
+                        parsed.arrival,
+                        parsed.break_chance.unwrap_or(1.0 - parsed.arrival),
+                    );
+                }
                 let p = dest_pos.expect("checked is_some");
                 let mid = [
                     (here[0] + p[0]) * 0.5,
                     (here[1] + p[1]) * 0.5,
                     (here[2] + p[2]) * 0.5,
                 ];
+                let mid_dist = norm(sub(mid, here));
+                let mid_quote = client
+                    .call(
+                        "get_cast_quote",
+                        json!({"target_id": 0, "x": mid[0], "y": mid[1], "z": mid[2], "distance": mid_dist}),
+                    )
+                    .await?;
+                let mid_parsed =
+                    parse_cast_quote(&mid_quote).context("malformed midpoint get_cast_quote reply")?;
+                let orig_risk = parsed
+                    .break_chance
+                    .or(parsed.miss_chance)
+                    .unwrap_or((1.0 - parsed.arrival).max(0.0));
+                let mid_risk = mid_parsed
+                    .break_chance
+                    .or(mid_parsed.miss_chance)
+                    .unwrap_or((1.0 - mid_parsed.arrival).max(0.0));
+                if evaluate_hop_quote(&mid_parsed, 0.95, false) != CastQuoteVerdict::Ready
+                    || mid_risk >= orig_risk - 0.05
+                {
+                    bail!(
+                        "cast split refused for {label}: midpoint did not cleanly lower break/miss risk (full={:.1}%, mid={:.1}%)",
+                        orig_risk * 100.0,
+                        mid_risk * 100.0,
+                    );
+                }
+                // Enforce split fuel budget before committing leg 1 so splitting never drains the
+                // bays below emergency escape reserve.
+                let leg_fuel_kg = mid_parsed.fuel_kg.or(parsed.fuel_kg).unwrap_or(0.0);
+                let total_split_fuel_kg = leg_fuel_kg * 2.0;
+                if total_split_fuel_kg > MAX_SPLIT_TOTAL_FUEL_KG {
+                    bail!(
+                        "cast split refused for {label}: 2-leg fuel cost {total_split_fuel_kg:.0} kg exceeds {MAX_SPLIT_TOTAL_FUEL_KG:.0} kg split budget"
+                    );
+                }
+                let held_fuel_kg = mid_parsed
+                    .fuel_held_kg
+                    .or(parsed.fuel_held_kg)
+                    .unwrap_or(snap.fuel);
+                if total_split_fuel_kg > 0.0
+                    && held_fuel_kg > 0.0
+                    && held_fuel_kg - total_split_fuel_kg < SPLIT_FUEL_RESERVE_KG
+                {
+                    bail!(
+                        "cast split refused for {label}: 2-leg fuel cost {total_split_fuel_kg:.0} kg would leave {:.0} kg (< {SPLIT_FUEL_RESERVE_KG:.0} kg escape reserve)",
+                        (held_fuel_kg - total_split_fuel_kg).max(0.0)
+                    );
+                }
+
                 let leg1 = Box::pin(execute_cast_depth(
                     client,
                     None,
@@ -1707,7 +1773,10 @@ async fn execute_cast_depth(
                     options,
                     split_depth + 1,
                 ))
-                .await?;
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("cast destination unreachable after midpoint split for {label}: {e:#}")
+                })?;
                 let legs = leg1["legs"].as_u64().unwrap_or(1) + leg2["legs"].as_u64().unwrap_or(1);
                 return Ok(json!({
                     "destination": label,

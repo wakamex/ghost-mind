@@ -76,9 +76,21 @@ pub struct CastQuote {
     /// is sure to break, e.g. `arrival: 0.0`).
     #[serde(default)]
     pub warning: Option<String>,
+    /// Minimum positive reach (m) across `reaches.{charge,cistern,fathom,lantern_rating}` when
+    /// reported by `get_cast_quote` (used to distinguish distance-limited casts from blocked
+    /// destinations such as gate exclusion zones).
+    #[serde(default)]
+    pub min_reach_m: Option<f64>,
     /// True when an active Mass Displacement Shield (`held_still`) blocks plotting or charging.
     #[serde(default)]
     pub shielded: bool,
+}
+
+impl CastQuote {
+    /// True when the quote reports a cast sure to break (`arrival <= 0.001` or `break_chance >= 0.999`).
+    pub fn is_sure_to_break(&self) -> bool {
+        self.arrival <= 0.001 || self.break_chance.is_some_and(|b| b >= 0.999)
+    }
 }
 
 /// Parses a live `get_cast_quote` JSON response (either unwrapped result or `{"result": ...}`).
@@ -202,6 +214,14 @@ pub fn parse_cast_quote(v: &Value) -> Option<CastQuote> {
                 || text_hint.contains("land in the caustic")
                 || text_hint.contains("into the caustic")));
 
+    let min_reach_m = root.get("reaches").and_then(Value::as_object).and_then(|r| {
+        ["charge", "cistern", "fathom", "lantern_rating"]
+            .iter()
+            .filter_map(|k| r.get(*k).and_then(Value::as_f64))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .reduce(f64::min)
+    });
+
     let shielded = bool_any(&["shielded", "displacement_shield", "held_still"]).unwrap_or(false)
         || text_hint.contains("held_still")
         || text_hint.contains("not_held_still")
@@ -271,6 +291,7 @@ pub fn parse_cast_quote(v: &Value) -> Option<CastQuote> {
         break_warning,
         partial_chance: break_chance,
         warning,
+        min_reach_m,
         shielded,
     })
 }
