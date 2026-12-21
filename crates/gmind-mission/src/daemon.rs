@@ -1229,7 +1229,7 @@ pub fn verify_staged_binary(
             );
         }
         let replay_out = Command::new(staged_exe)
-            .args(["replay", "--wire"])
+            .args(["replay", "--wire", "--zero-diff", "--logs"])
             .arg(&tmp_log)
             .output()
             .with_context(|| format!("running pre-swap wire replay with {}", staged_exe.display()))?;

@@ -11,7 +11,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025]
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+            bin: gmind
+          - os: macos-15
+            target: aarch64-apple-darwin
+            ext: tar.gz
+            bin: gmind
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            ext: zip
+            bin: gmind.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -37,6 +49,47 @@ jobs:
           cargo run --locked --bin gmind -- lint --strict missions/craft-salves.gmind
           cargo run --locked --bin gmind -- lint --strict missions/seek-shade.json
           cargo run --locked --bin gmind -- lint --strict missions/recharge-in-shade.json
+      - name: Package edge Unix archive
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.ext == 'tar.gz'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          set -euo pipefail
+          short_sha="$(git rev-parse --short=7 HEAD)"
+          stage="gmind-edge-${short_sha}-${TARGET}"
+          mkdir -p "$stage" edge-out
+          cp "target/release/${BIN}" "$stage/${BIN}"
+          cp LICENSE "$stage/LICENSE"
+          chmod 0755 "$stage/${BIN}"
+          tar -czf "edge-out/${stage}.tar.gz" "$stage"
+          (cd edge-out && if command -v sha256sum >/dev/null 2>&1; then sha256sum "${stage}.tar.gz"; else shasum -a 256 "${stage}.tar.gz"; fi > SHA256SUMS)
+      - name: Package edge Windows archive
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.ext == 'zip'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $shortSha = (git rev-parse --short=7 HEAD).Trim()
+          $stage = "gmind-edge-$shortSha-$env:TARGET"
+          New-Item -ItemType Directory -Force -Path $stage, edge-out | Out-Null
+          Copy-Item "target/release/$env:BIN" "$stage/$env:BIN"
+          Copy-Item "LICENSE" "$stage/LICENSE"
+          $zipPath = "edge-out/$stage.zip"
+          Compress-Archive -Path $stage -DestinationPath $zipPath
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          "$hash  $stage.zip" | Set-Content -NoNewline -Encoding ascii -Path "edge-out/SHA256SUMS"
+      - name: Upload edge build artifact
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gmind-edge-${{ matrix.target }}
+          path: edge-out/
+          retention-days: 14
+          if-no-files-found: error
 
   validate:
     name: validate

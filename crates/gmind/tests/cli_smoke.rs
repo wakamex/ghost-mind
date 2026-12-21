@@ -40,6 +40,7 @@ fn help_prints_subcommands() {
         "overlay",
         "atlas",
         "daemon",
+        "update",
         "plan",
         "replay",
         "apply",

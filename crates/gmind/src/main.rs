@@ -13,7 +13,7 @@ use gmind_mission::{
     ExecutionPlan, LEASE_HEARTBEAT_MAX_AGE, LeaseHeartbeat, LintOptions, LogSink, LoggingClient,
     OfficerKeypair, PluginHook, ReconnectState, RunOptions, STEP_DOCS, SafetyLimits, SafetyVerdict,
     Severity, ShadowConfig, StackFile, StackFileEntry, StackedMission, StackedPlan, StepLane,
-    SwapOptions, TribeRoster, WaypointDetourHook, apply_plan, apply_stack_plan,
+    SwapOptions, TribeRoster, UpdateChannel, WaypointDetourHook, apply_plan, apply_stack_plan,
     build_officer_entry, build_plan, build_stack_plan, check_daemon_health, clear_control_file,
     default_atlas_path, default_daemon_dir, default_missions_dir, default_overlay_path,
     default_roster_path, diff_missions, diff_plans, evaluate_preflight, execute_daemon_swap,
@@ -23,10 +23,10 @@ use gmind_mission::{
     load_stack_file, load_stacked_missions_from_file, mission_json_schema, mission_sha256,
     parse_cli_mission_spec, parse_mission_doc_file, parse_officer_snippet, read_daemon_status,
     read_safety_snapshot, replay_wire_logs, resolve_mission_path, run_arbiter_daemon_session,
-    run_mission, run_shadow_session, run_stack_watched, save_overlay_to, save_roster_to,
-    save_stack_file, spawn_detached_command, split_signed_mission_text, starter_overlay_toml,
-    stop_requested, verify_signed_mission_text, WireReplayConfig, write_park_request,
-    write_stop_request,
+    run_mission, run_shadow_session, run_stack_watched, run_update, save_overlay_to,
+    save_roster_to, save_stack_file, spawn_detached_command, split_signed_mission_text,
+    starter_overlay_toml, stop_requested, verify_signed_mission_text, WireReplayConfig,
+    write_park_request, write_stop_request,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -260,6 +260,44 @@ enum Command {
     Daemon {
         #[command(subcommand)]
         action: DaemonCommand,
+    },
+
+    /// Check for or install a SHA-256 verified `gmind` release (or rolling `--edge` main CI build),
+    /// optionally pre-checking and atomically swapping into a running daemon.
+    Update {
+        /// Pull the latest passing `main` CI build artifact via `gh` instead of the latest stable release.
+        #[arg(long)]
+        edge: bool,
+        /// Check whether an update is available without downloading or replacing anything.
+        #[arg(long)]
+        check: bool,
+        /// Download and install even if the running version/SHA already matches.
+        #[arg(long)]
+        force: bool,
+        /// Stage the verified binary to this path instead of replacing the running/current executable.
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+        /// Explicit target executable path to overwrite (defaults to daemon's exe_path or current exe).
+        #[arg(long, value_name = "PATH")]
+        target: Option<PathBuf>,
+        /// Daemon control file path when swapping into a running daemon.
+        #[arg(long)]
+        control: Option<PathBuf>,
+        /// Daemon status file path when swapping into a running daemon.
+        #[arg(long)]
+        status: Option<PathBuf>,
+        /// Run a read-only shadow + wire-replay pre-check with the downloaded binary before swapping.
+        #[arg(long)]
+        verify: bool,
+        /// Replace on disk without relaunching the daemon.
+        #[arg(long = "no-relaunch")]
+        no_relaunch: bool,
+        /// GitHub repository (OWNER/REPO) to pull releases/builds from.
+        #[arg(long, default_value = gmind_mission::DEFAULT_RELEASE_REPO)]
+        repo: String,
+        /// Output structured JSON update report.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Resolve a mission read-only against live space and local overlay, saving a hashed plan.
@@ -995,6 +1033,34 @@ fn run() -> Result<()> {
                     json: as_json,
                 },
         } => cmd_daemon_status(status.as_deref(), log.as_deref(), max_stale_s, as_json),
+        Command::Update {
+            edge,
+            check,
+            force,
+            out,
+            target,
+            control,
+            status,
+            verify,
+            no_relaunch,
+            repo,
+            json,
+        } => cmd_update(
+            &cli.program,
+            cli.character.as_deref(),
+            cli.pid,
+            edge,
+            check,
+            force,
+            out.as_deref(),
+            target,
+            control.as_deref(),
+            status.as_deref(),
+            verify,
+            no_relaunch,
+            &repo,
+            json,
+        ),
         Command::Replay {
             logs,
             wire,
@@ -3357,6 +3423,90 @@ fn cmd_daemon_park(control: Option<&Path>, reason: &str, clear: bool) -> Result<
     } else {
         write_park_request(&path, reason)?;
         println!("Wrote emergency park-in-shade request to {}", path.display());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_update(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    edge: bool,
+    check_only: bool,
+    force: bool,
+    out_path: Option<&Path>,
+    target: Option<PathBuf>,
+    control: Option<&Path>,
+    status: Option<&Path>,
+    verify: bool,
+    no_relaunch: bool,
+    repo: &str,
+    as_json: bool,
+) -> Result<()> {
+    let channel = if edge {
+        UpdateChannel::Edge
+    } else {
+        UpdateChannel::Stable
+    };
+    let swap_opts = if out_path.is_none() && !check_only {
+        let control_file = match control {
+            Some(p) => p.to_path_buf(),
+            None => default_daemon_dir()?.join("daemon.control.json"),
+        };
+        let status_file = match status {
+            Some(p) => p.to_path_buf(),
+            None => match control {
+                Some(c) => c.with_file_name("daemon.status.json"),
+                None => default_daemon_dir()?.join("daemon.status.json"),
+            },
+        };
+        Some(SwapOptions {
+            control_file,
+            status_file,
+            reason: format!(
+                "update via gmind update{}",
+                if edge { " --edge" } else { "" }
+            ),
+            wait: true,
+            replace_with: None,
+            target_exe: target,
+            verify,
+            verify_duration_s: 4,
+            program: program.to_owned(),
+            character: character.map(str::to_owned),
+            pid,
+            timeout: std::time::Duration::from_secs(60),
+            no_relaunch,
+        })
+    } else {
+        None
+    };
+
+    let res = run_update(repo, channel, check_only, force, out_path, swap_opts)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else if check_only {
+        println!(
+            "channel={:?} current={} available={} update_available={}",
+            res.check.channel,
+            res.check.current_version,
+            res.check.available_version,
+            res.check.update_available
+        );
+    } else if let Some(ref dest) = res.installed_to {
+        println!(
+            "Updated {} -> {} at {} (sha256={})",
+            res.check.current_version,
+            res.check.available_version,
+            dest.display(),
+            res.verified_sha256.as_deref().unwrap_or("-")
+        );
+    } else {
+        println!(
+            "Already up to date (current={}, available={}; pass --force to reinstall)",
+            res.check.current_version, res.check.available_version
+        );
     }
     Ok(())
 }
