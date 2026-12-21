@@ -590,7 +590,8 @@ pub async fn run_shadow_session(
             poll_cache.invalidate_modules();
         }
 
-        let (snap, extras) = read_live_tick_batch(client, &limits).await?;
+        let (snap, extras) =
+            read_live_tick_batch(client, &limits, poll_cache.beam_module_id()).await?;
         let base_hull = *baseline_hull.get_or_insert(snap.hull_damage);
 
         // Staggered `list_overview` (20 s parked / 6 s moving) to match watch.ndjson consumers.
@@ -1098,7 +1099,8 @@ pub async fn run_daemon_session_with_signals(
         }
 
         // 2. Continuous safety-chain guard evaluation (runs even while idle between missions).
-        let (snap, extras) = read_live_tick_batch(client, &limits).await?;
+        let (snap, extras) =
+            read_live_tick_batch(client, &limits, poll_cache.beam_module_id()).await?;
         let base_hull = *baseline_hull_damage.get_or_insert(snap.hull_damage);
         status.ticks = ticks;
         status.updated_ms = now_ms();

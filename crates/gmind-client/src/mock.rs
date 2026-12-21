@@ -83,11 +83,86 @@ fn is_read_command(command: &str) -> bool {
         || matches!(command, "show_info" | "preview_recipe" | "directional_scan")
 }
 
+/// Validates Ghost Protocol JSON-RPC argument names for core commands so offline unit tests fail
+/// immediately with `-32602 invalid_params` if code sends unknown or missing parameters.
+fn validate_command_arguments(
+    command: &str,
+    arguments: &Value,
+) -> std::result::Result<(), GameError> {
+    let check = |required: &[&str], allowed: &[&str]| -> std::result::Result<(), GameError> {
+        let Some(obj) = arguments.as_object() else {
+            return Err(GameError::new(
+                -32602,
+                "invalid_params",
+                format!("{command}: arguments must be a JSON object"),
+            ));
+        };
+        for &req in required {
+            if !obj.contains_key(req) || obj[req].is_null() {
+                return Err(GameError::new(
+                    -32602,
+                    "invalid_params",
+                    format!("{command}: Invalid argument '{req}': missing"),
+                ));
+            }
+        }
+        for key in obj.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(GameError::new(
+                    -32602,
+                    "invalid_params",
+                    format!("{command}: Invalid argument '{key}': unknown"),
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    match command {
+        "start_job" => check(
+            &["module_id", "recipe_id"],
+            &["module_id", "recipe_id", "runs", "item_ids"],
+        ),
+        "collect_output" => {
+            check(&["module_id"], &["module_id", "destination_id"])?;
+            if let Some(dest) = arguments.get("destination_id")
+                && dest.as_u64() == Some(0)
+            {
+                return Err(GameError::new(
+                    -32000,
+                    "unknown_destination",
+                    "collect_output: destination_id 0 is not a valid container (omit to collect into cargo)",
+                ));
+            }
+            Ok(())
+        }
+        "get_beam_state" => check(&["module_id"], &["module_id", "failures_since"]),
+        "start_mining" => check(&["module_id", "ball_id"], &["module_id", "ball_id"]),
+        "stop_mining" => check(&["module_id"], &["module_id"]),
+        "set_ship_power" => check(&["on"], &["on"]),
+        "activate_module" | "deactivate_module" => check(&["module_id"], &["module_id"]),
+        "cast_plot" => check(
+            &["target_id"],
+            &["target_id", "x", "y", "z", "distance", "align"],
+        ),
+        "cast_commit" | "cast_abort" | "stop" | "undock" | "cancel_docking" => check(&[], &[]),
+        "dock" => check(&["ball_id"], &["ball_id", "ship_port", "target_port"]),
+        "jump" => check(&["ball_id"], &["ball_id"]),
+        "use_item" => check(&["item_id"], &["item_id"]),
+        "fly_to" => check(
+            &["ball_id"],
+            &["ball_id", "x", "y", "z", "distance", "go_around"],
+        ),
+        "rename_ship" => check(&["name"], &["name"]),
+        _ => Ok(()),
+    }
+}
+
 impl GhostClient for MockClient {
     async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
         self.history.push(MockCallRecord {
             command: command.to_owned(),
-            arguments,
+            arguments: arguments.clone(),
         });
         if self.strict_lease_check && !self.holds_lease && !is_read_command(command) {
             return Err(anyhow!(GameError::new(
@@ -95,6 +170,9 @@ impl GhostClient for MockClient {
                 "control_required",
                 format!("mutating command {command} requires a writer lease"),
             )));
+        }
+        if let Err(err) = validate_command_arguments(command, &arguments) {
+            return Err(anyhow!(err));
         }
         if let Some(queue) = self.queued.get_mut(command)
             && let Some(item) = queue.pop_front()
@@ -129,5 +207,112 @@ impl GhostClient for MockClient {
     async fn wait_event(&mut self, _names: &[&str], timeout: Duration) -> Result<Option<Value>> {
         self.wait_calls.push(timeout);
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mock_rejects_invalid_ghost_protocol_arguments() {
+        let mut client = MockClient::new();
+        for cmd in [
+            "start_job",
+            "collect_output",
+            "get_beam_state",
+            "start_mining",
+            "set_ship_power",
+            "activate_module",
+            "cast_plot",
+        ] {
+            client.set_default(cmd, json!({"ok": true}));
+        }
+
+        // Unknown / invalid parameters observed live must fail immediately with -32602 / unknown_destination.
+        assert!(
+            client
+                .call(
+                    "start_job",
+                    json!({"module_id": 1, "recipe_id": 121, "runs": 2, "input_source_id": 0}),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .call("collect_output", json!({"module_id": 1, "destination_id": 0}))
+                .await
+                .is_err()
+        );
+        assert!(client.call("get_beam_state", json!({})).await.is_err());
+        assert!(
+            client
+                .call("start_mining", json!({"module_id": 1, "target_id": "rock-1"}))
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .call("set_ship_power", json!({"powered": true}))
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .call("activate_module", json!({"module_id": 1, "target_ball_id": "r"}))
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .call("cast_plot", json!({"x": 1.0, "y": 2.0, "z": 3.0}))
+                .await
+                .is_err()
+        );
+
+        // Valid live Ghost Protocol payloads pass cleanly.
+        assert!(
+            client
+                .call("start_job", json!({"module_id": 1, "recipe_id": 121, "runs": 2}))
+                .await
+                .is_ok()
+        );
+        assert!(
+            client
+                .call("collect_output", json!({"module_id": 1}))
+                .await
+                .is_ok()
+        );
+        assert!(
+            client
+                .call("get_beam_state", json!({"module_id": 1}))
+                .await
+                .is_ok()
+        );
+        assert!(
+            client
+                .call("start_mining", json!({"module_id": 1, "ball_id": "rock-1"}))
+                .await
+                .is_ok()
+        );
+        assert!(
+            client
+                .call("set_ship_power", json!({"on": true}))
+                .await
+                .is_ok()
+        );
+        assert!(
+            client
+                .call("activate_module", json!({"module_id": 1}))
+                .await
+                .is_ok()
+        );
+        assert!(
+            client
+                .call("cast_plot", json!({"target_id": 0, "x": 1.0, "y": 2.0, "z": 3.0, "align": true}))
+                .await
+                .is_ok()
+        );
     }
 }

@@ -1095,10 +1095,7 @@ pub async fn apply_stack_plan(
                     && state == "ready"
                 {
                     let _ = client
-                        .call(
-                            "collect_output",
-                            json!({"module_id": resolved.module_id, "destination_id": 0}),
-                        )
+                        .call("collect_output", json!({"module_id": resolved.module_id}))
                         .await?;
                 }
                 let mut start_args = json!({
@@ -1221,10 +1218,7 @@ async fn poll_and_collect_ready_jobs(
         if let Some(state) = module_job_state(&ind, &job.module_id)
             && matches!(state.as_str(), "ready" | "complete" | "done")
             && let Ok(collected) = client
-                .call(
-                    "collect_output",
-                    json!({"module_id": job.module_id, "destination_id": 0}),
-                )
+                .call("collect_output", json!({"module_id": job.module_id}))
                 .await
         {
             if job.fit {
@@ -1277,10 +1271,7 @@ async fn wait_and_collect_job(
         match module_job_state(&ind, module_id).as_deref() {
             Some("ready") | Some("complete") | Some("done") => {
                 let collected = match client
-                    .call(
-                        "collect_output",
-                        json!({"module_id": module_id, "destination_id": 0}),
-                    )
+                    .call("collect_output", json!({"module_id": module_id}))
                     .await
                 {
                     Ok(v) => v,
@@ -1638,10 +1629,7 @@ async fn execute_merged_step(
                 && state == "ready"
             {
                 let _ = client
-                    .call(
-                        "collect_output",
-                        json!({"module_id": resolved.module_id, "destination_id": 0}),
-                    )
+                    .call("collect_output", json!({"module_id": resolved.module_id}))
                     .await?;
             }
             let mut start_args = json!({

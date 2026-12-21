@@ -1532,8 +1532,9 @@ pub async fn run_arbiter_daemon_session(
         }
         let industry_wakeup = signals.take_industry_job_ready();
 
-        // 1. OBSERVE: one 10-call batched telemetry RPC + cached static occluders + 3D player coords.
-        let (snap, extras) = read_live_tick_batch(client, &limits).await?;
+        // 1. OBSERVE: one batched 1 Hz telemetry RPC + cached static occluders + 3D player coords.
+        let (snap, extras) =
+            read_live_tick_batch(client, &limits, poll_cache.beam_module_id()).await?;
         let base_hull = *baseline_hull.get_or_insert(snap.hull_damage);
         status.ticks = ticks;
         status.updated_ms = now_ms();
@@ -1588,15 +1589,8 @@ pub async fn run_arbiter_daemon_session(
             {
                 fitted_leap_id = leap.get("module_id").cloned().filter(|v| !v.is_null());
             }
-            if fitted_miner_id.is_none()
-                && let Ok(mods) = client.call("list_modules", json!({})).await
-                && let Some(arr) = mods["modules"].as_array()
-                && let Some(miner) = arr.iter().find(|m| {
-                    let ty = m["type_name"].as_str().unwrap_or("").to_ascii_lowercase();
-                    ty.contains("mining") || ty.contains("cutting laser")
-                })
-            {
-                fitted_miner_id = miner.get("module_id").cloned().filter(|v| !v.is_null());
+            if fitted_miner_id.is_none() {
+                fitted_miner_id = poll_cache.beam_module_id().cloned();
             }
         }
 
@@ -1974,7 +1968,7 @@ async fn execute_arbiter_command(
     match cmd {
         ShipCommand::Stop => client.call("stop", json!({})).await.is_ok(),
         ShipCommand::SetShipPower { powered } => client
-            .call("set_ship_power", json!({"powered": powered}))
+            .call("set_ship_power", json!({"on": powered}))
             .await
             .is_ok(),
         ShipCommand::CastAbort => client.call("cast_abort", json!({})).await.is_ok(),
@@ -2033,7 +2027,13 @@ async fn execute_arbiter_command(
             let plotted = client
                 .call(
                     "cast_plot",
-                    json!({"x": point[0], "y": point[1], "z": point[2]}),
+                    json!({
+                        "target_id": 0,
+                        "x": point[0],
+                        "y": point[1],
+                        "z": point[2],
+                        "align": true,
+                    }),
                 )
                 .await
                 .is_ok();
@@ -2056,7 +2056,6 @@ async fn execute_arbiter_command(
                             "module_id": slot.module_id,
                             "recipe_id": recipe_id,
                             "runs": runs,
-                            "input_source_id": 0,
                         }),
                     )
                     .await
@@ -2068,10 +2067,7 @@ async fn execute_arbiter_command(
         ShipCommand::CollectCraft { machine_key, .. } => {
             if let Some(slot) = world.find_printer(machine_key) {
                 match client
-                    .call(
-                        "collect_output",
-                        json!({"module_id": slot.module_id, "destination_id": 0}),
-                    )
+                    .call("collect_output", json!({"module_id": slot.module_id}))
                     .await
                 {
                     Ok(_) => true,
@@ -2086,8 +2082,8 @@ async fn execute_arbiter_command(
             if let Some(ref mid) = world.fitted_miner_id {
                 client
                     .call(
-                        "activate_module",
-                        json!({"module_id": mid, "target_ball_id": target_ball_id}),
+                        "start_mining",
+                        json!({"module_id": mid, "ball_id": target_ball_id}),
                     )
                     .await
                     .is_ok()
@@ -2098,7 +2094,7 @@ async fn execute_arbiter_command(
         ShipCommand::StopMining => {
             if let Some(ref mid) = world.fitted_miner_id {
                 client
-                    .call("deactivate_module", json!({"module_id": mid}))
+                    .call("stop_mining", json!({"module_id": mid}))
                     .await
                     .is_ok()
             } else {
@@ -2726,7 +2722,10 @@ mod tests {
         raw.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
         raw.set_default("get_beam_state", json!({"firing": false}));
         raw.set_default("list_overview", json!({"objects": []}));
-        raw.set_default("list_modules", json!({"modules": []}));
+        raw.set_default(
+            "list_modules",
+            json!({"modules": [{"module_id": 55, "type_name": "Cutting Laser"}]}),
+        );
         raw.set_default("list_cargo", json!({"items": []}));
         raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
         raw.set_default("list_nearby", json!({"objects": []}));
@@ -2751,11 +2750,9 @@ mod tests {
             hooks: Vec::new(),
             detour_hook: None,
             tick_interval: Duration::ZERO,
-            max_ticks: 2,
+            max_ticks: 32,
         };
         let signals = EventSignals::new();
-        // Wake industry polling on tick 2 so the ready job collects cleanly.
-        signals.ingest(&json!({"event": "industry_job_ready", "payload": {}}), None);
         let _rep = run_arbiter_daemon_session(
             &mut logged,
             &cfg,
@@ -2777,12 +2774,151 @@ mod tests {
         drop(sink);
 
         let body = std::fs::read_to_string(&log_path).unwrap();
-        assert!(body.contains("\"name\":\"get_beam_state\""), "{body}");
+        assert!(body.contains("\"args\":{\"module_id\":55},\"kind\":\"poll\",\"name\":\"get_beam_state\""), "{body}");
+        assert!(body.contains("\"args\":{\"module_id\":11,\"recipe_id\":77,\"runs\":1},\"kind\":\"poll\",\"name\":\"start_job\""), "{body}");
+        assert!(body.contains("\"args\":{\"module_id\":11},\"kind\":\"poll\",\"name\":\"collect_output\""), "{body}");
         assert!(body.contains("\"name\":\"list_overview\""), "{body}");
         assert!(body.contains("\"from\":\"Rest\",\"to\":\"Mission\""), "{body}");
         assert!(body.contains("\"kind\":\"decision\",\"name\":\"craft_started\""), "{body}");
+        assert!(body.contains("\"kind\":\"decision\",\"name\":\"crafted\""), "{body}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn execute_arbiter_command_sends_valid_ghost_protocol_wire_arguments() {
+        let mut client = MockClient::new();
+        for cmd in [
+            "start_job",
+            "collect_output",
+            "start_mining",
+            "stop_mining",
+            "set_ship_power",
+            "cast_plot",
+            "cast_commit",
+        ] {
+            client.set_default(cmd, json!({"ok": true}));
+        }
+
+        let mut industry = HashMap::new();
+        industry.insert(
+            "type:emergency printer".into(),
+            IndustrySlot {
+                module_id: json!(11),
+                type_name: "Emergency Printer".into(),
+                state: IndustryJobState::Idle,
+            },
+        );
+        let snap = crate::safety::snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [0.0, 0.0, 0.0], "speed": 0.0}),
+            &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2000.0, "hull_damage": 0.0}),
+            &json!({"ships": []}),
+            &SafetyLimits::default(),
+        );
+        let world = ArbiterWorld {
+            tick: 1,
+            now_ms: 1_000,
+            snap,
+            ws: WorldState::default(),
+            chain_state: chain(
+                &WorldState::default(),
+                &RiskEnvelope::default(),
+                &SafetyCalibration::default(),
+            ),
+            industry,
+            cargo_counts: HashMap::new(),
+            fitted_leap_id: Some(json!(22)),
+            fitted_miner_id: Some(json!(55)),
+            craft_held_reason: None,
+        };
+        let opts = RunOptions::default();
+
+        assert!(
+            execute_arbiter_command(
+                &mut client,
+                &world,
+                &ShipCommand::StartCraft {
+                    machine_key: "type:emergency printer".into(),
+                    recipe_id: 121,
+                    runs: 2,
+                },
+                0.0,
+                &opts,
+            )
+            .await
+        );
+        assert!(
+            execute_arbiter_command(
+                &mut client,
+                &world,
+                &ShipCommand::CollectCraft {
+                    machine_key: "type:emergency printer".into(),
+                    recipe_id: 121,
+                    fit: false,
+                },
+                0.0,
+                &opts,
+            )
+            .await
+        );
+        assert!(
+            execute_arbiter_command(
+                &mut client,
+                &world,
+                &ShipCommand::StartMining {
+                    target_ball_id: "rock-9".into(),
+                },
+                0.0,
+                &opts,
+            )
+            .await
+        );
+        assert!(
+            execute_arbiter_command(&mut client, &world, &ShipCommand::StopMining, 0.0, &opts).await
+        );
+        assert!(
+            execute_arbiter_command(
+                &mut client,
+                &world,
+                &ShipCommand::SetShipPower { powered: true },
+                0.0,
+                &opts,
+            )
+            .await
+        );
+        assert!(
+            execute_arbiter_command(
+                &mut client,
+                &world,
+                &ShipCommand::CastToPoint {
+                    point: [100.0, 200.0, 300.0],
+                },
+                0.0,
+                &opts,
+            )
+            .await
+        );
+
+        let args_of = |cmd: &str| {
+            client
+                .history()
+                .iter()
+                .find(|c| c.command == cmd)
+                .unwrap_or_else(|| panic!("missing {cmd}"))
+                .arguments
+                .clone()
+        };
+        assert_eq!(args_of("start_job"), json!({"module_id": 11, "recipe_id": 121, "runs": 2}));
+        assert_eq!(args_of("collect_output"), json!({"module_id": 11}));
+        assert_eq!(args_of("start_mining"), json!({"module_id": 55, "ball_id": "rock-9"}));
+        assert_eq!(args_of("stop_mining"), json!({"module_id": 55}));
+        assert_eq!(args_of("set_ship_power"), json!({"on": true}));
+        assert_eq!(
+            args_of("cast_plot"),
+            json!({"target_id": 0, "x": 100.0, "y": 200.0, "z": 300.0, "align": true})
+        );
     }
 
     #[test]

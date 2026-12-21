@@ -1115,10 +1115,7 @@ pub(crate) async fn execute_step(
                     match m["job"]["state"].as_str() {
                         Some("ready") | Some("complete") | Some("done") => {
                             let res = client
-                                .call(
-                                    "collect_output",
-                                    json!({"module_id": mid, "destination_id": 0}),
-                                )
+                                .call("collect_output", json!({"module_id": mid}))
                                 .await?;
                             collected.push(json!({"module_id": mid, "collected": res}));
                         }
@@ -1555,8 +1552,8 @@ async fn execute_jump(
     }
 
     let pre = read_safety_snapshot(client, &options.limits).await?;
-    ensure_certified("jump_gate", pre.certify_jump(&options.avoid_zones))?;
-    client.call("jump_gate", json!({"ball_id": ball_id})).await?;
+    ensure_certified("jump", pre.certify_jump(&options.avoid_zones))?;
+    client.call("jump", json!({"ball_id": ball_id})).await?;
 
     for _ in 0..options.max_flight_polls.min(30) {
         client.wait_event(&[], options.poll_interval).await?;
@@ -1604,10 +1601,7 @@ async fn execute_craft(
         && module_job_state(&ind, &resolved.module_id).as_deref() == Some("ready")
     {
         let _ = client
-            .call(
-                "collect_output",
-                json!({"module_id": resolved.module_id, "destination_id": 0}),
-            )
+            .call("collect_output", json!({"module_id": resolved.module_id}))
             .await?;
     }
 
@@ -1651,10 +1645,7 @@ async fn execute_craft(
         match module_job_state(&ind, &resolved.module_id).as_deref() {
             Some("ready") | Some("complete") | Some("done") => {
                 let collected = match client
-                    .call(
-                        "collect_output",
-                        json!({"module_id": resolved.module_id, "destination_id": 0}),
-                    )
+                    .call("collect_output", json!({"module_id": resolved.module_id}))
                     .await
                 {
                     Ok(v) => v,
@@ -2162,7 +2153,7 @@ mod tests {
         client.push_reply("get_cast_status", json!({"plotted": true, "aligned": true}));
         client.set_default("get_cast_status", json!({"plotted": false, "charging": false, "phase": {"name": "landing", "left_s": 0.0}}));
         client.set_default("get_direction", json!({"distance": 1_200.0}));
-        client.set_default("jump_gate", json!({"ok": true}));
+        client.set_default("jump", json!({"ok": true}));
 
         let steps = parse_mission_str(
             r#"[
@@ -2183,7 +2174,7 @@ mod tests {
         .unwrap();
         assert_eq!(report.steps.len(), 2);
         assert!(client.history().iter().any(|c| c.command == "cast_commit"));
-        assert!(client.history().iter().any(|c| c.command == "jump_gate"));
+        assert!(client.history().iter().any(|c| c.command == "jump"));
 
         // Zero salves into a hot sunlit landing (650 K) must be rejected by ghost-world certifier.
         let mut hot_client = MockClient::new();

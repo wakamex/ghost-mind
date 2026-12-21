@@ -153,12 +153,18 @@ pub struct StaggeredPollCache {
     cached_cargo: Option<Value>,
     cached_suns: Option<Vec<[f64; 3]>>,
     cached_modules: Option<Value>,
+    cached_beam_module_id: Option<Value>,
     cached_occluders: HashMap<String, CachedOccluder>,
 }
 
 impl StaggeredPollCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the cached Cutting Laser / Mining / Extractor `module_id` from `list_modules`, if any.
+    pub fn beam_module_id(&self) -> Option<&Value> {
+        self.cached_beam_module_id.as_ref()
     }
 
     /// Clears per-system caches (`suns`, `modules`, `occluders`, `nearby`) when jumping systems.
@@ -170,6 +176,7 @@ impl StaggeredPollCache {
             self.cached_system_id = Some(solar_system_id);
             self.cached_suns = None;
             self.cached_modules = None;
+            self.cached_beam_module_id = None;
             self.last_modules_tick = None;
             self.cached_occluders.clear();
             self.cached_nearby = None;
@@ -180,6 +187,7 @@ impl StaggeredPollCache {
     /// Invalidates cached module state (for example after `dock_changed` or fitting changes).
     pub fn invalidate_modules(&mut self) {
         self.cached_modules = None;
+        self.cached_beam_module_id = None;
         self.last_modules_tick = None;
     }
 
@@ -237,6 +245,15 @@ impl StaggeredPollCache {
 
     fn record_modules(&mut self, value: Value) {
         self.last_modules_tick = Some(self.tick);
+        self.cached_beam_module_id = value["modules"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|m| {
+                let ty = m["type_name"].as_str().unwrap_or("").to_ascii_lowercase();
+                ty.contains("cutting laser") || ty.contains("mining") || ty.contains("extractor")
+            })
+            .and_then(|m| m.get("module_id").filter(|v| !v.is_null()).cloned());
         self.cached_modules = Some(value);
     }
 }
@@ -934,27 +951,30 @@ impl SafetyVerdict {
     }
 }
 
-/// Reads the 10 core 1 Hz telemetry polls in ONE `call_batch` RPC so shadow/guard/arbiter loops
-/// run at ~1 Hz (~150 ms/tick) and emit `get_flight_input` / `get_dock_status` / `get_cast_status`
-/// / `list_abilities` / `get_beam_state` alongside core ship state, temperature, shell, vitals,
-/// and ships.
+/// Reads the 9 core 1 Hz telemetry polls (plus `get_beam_state` when a beam `module_id` is known)
+/// in ONE `call_batch` RPC so shadow/guard/arbiter loops run at ~1 Hz (~150 ms/tick) and never
+/// send an invalid empty `get_beam_state` call when no Cutting Laser / Extractor is fitted.
 pub async fn read_live_tick_batch(
     client: &mut impl GhostClient,
     limits: &SafetyLimits,
+    beam_module_id: Option<&Value>,
 ) -> Result<(SafetySnapshot, LiveTickExtras)> {
+    let mut calls: Vec<(&str, Value)> = vec![
+        ("get_ship_state", json!({})),
+        ("get_temperature", json!({})),
+        ("get_shell_status", json!({})),
+        ("get_vitals", json!({})),
+        ("list_ships", json!({})),
+        ("get_dock_status", json!({})),
+        ("get_flight_input", json!({})),
+        ("get_cast_status", json!({})),
+        ("list_abilities", json!({})),
+    ];
+    if let Some(mid) = beam_module_id {
+        calls.push(("get_beam_state", json!({"module_id": mid})));
+    }
     let batch = client
-        .call_batch(&[
-            ("get_ship_state", json!({})),
-            ("get_temperature", json!({})),
-            ("get_shell_status", json!({})),
-            ("get_vitals", json!({})),
-            ("list_ships", json!({})),
-            ("get_dock_status", json!({})),
-            ("get_flight_input", json!({})),
-            ("get_cast_status", json!({})),
-            ("list_abilities", json!({})),
-            ("get_beam_state", json!({})),
-        ])
+        .call_batch(&calls)
         .await
         .context("reading 1 Hz live telemetry batch")?;
 
@@ -985,7 +1005,11 @@ pub async fn read_live_tick_batch(
         flight_input: iter.next().and_then(Result::ok),
         cast_status: iter.next().and_then(Result::ok),
         abilities: iter.next().and_then(Result::ok),
-        beam_state: iter.next().and_then(Result::ok),
+        beam_state: if beam_module_id.is_some() {
+            iter.next().and_then(Result::ok)
+        } else {
+            None
+        },
     };
 
     Ok((
@@ -1458,7 +1482,10 @@ mod tests {
         let mut cache = StaggeredPollCache::new();
 
         for _ in 0..5 {
-            let (snap, extras) = read_live_tick_batch(&mut client, &limits).await.unwrap();
+            let (snap, extras) =
+                read_live_tick_batch(&mut client, &limits, cache.beam_module_id())
+                    .await
+                    .unwrap();
             let ws = build_live_world_state_from_tick(&mut client, &snap, &extras, &overlay, &mut cache)
                 .await;
             assert_eq!(ws.occluders.len(), 2);
@@ -1467,10 +1494,70 @@ mod tests {
 
         let count = |cmd: &str| client.history().iter().filter(|c| c.command == cmd).count();
         assert_eq!(count("get_flight_input"), 5, "batched 1 Hz poll must include get_flight_input");
+        assert_eq!(count("get_beam_state"), 0, "must skip get_beam_state when no laser is fitted");
         assert_eq!(count("list_landmarks"), 1, "suns must be cached per system");
         assert_eq!(count("list_modules"), 1, "modules must be cached across ticks");
         assert_eq!(count("get_direction"), 2, "static occluder directions must be cached by ball_id");
         assert_eq!(count("get_collision_shapes"), 2, "static occluder collision shapes must be queried once per ball_id");
+    }
+
+    #[tokio::test]
+    async fn live_tick_batch_passes_cached_beam_module_id_when_laser_fitted() {
+        let mut client = gmind_client::MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [0.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        client.set_default(
+            "get_shell_status",
+            json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+        );
+        client.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+        );
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        client.set_default("get_cast_status", json!({"plotted": false}));
+        client.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+        client.set_default("get_beam_state", json!({"firing": true}));
+        client.set_default("list_landmarks", json!({"landmarks": []}));
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default("list_nearby", json!({"objects": []}));
+        client.set_default(
+            "list_modules",
+            json!({"modules": [{"module_id": 4242, "type_name": "Cutting Laser"}]}),
+        );
+
+        let limits = SafetyLimits::default();
+        let overlay = LocalOverlay::default();
+        let mut cache = StaggeredPollCache::new();
+
+        // Tick 1 primes list_modules without calling empty get_beam_state; tick 2 polls module_id 4242.
+        let (snap1, extras1) = read_live_tick_batch(&mut client, &limits, cache.beam_module_id())
+            .await
+            .unwrap();
+        assert!(extras1.beam_state.is_none());
+        let _ = build_live_world_state_from_tick(&mut client, &snap1, &extras1, &overlay, &mut cache)
+            .await;
+        assert_eq!(cache.beam_module_id(), Some(&json!(4242)));
+
+        let (_snap2, extras2) = read_live_tick_batch(&mut client, &limits, cache.beam_module_id())
+            .await
+            .unwrap();
+        assert_eq!(extras2.beam_state, Some(json!({"firing": true})));
+        let beam_calls: Vec<_> = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "get_beam_state")
+            .collect();
+        assert_eq!(beam_calls.len(), 1);
+        assert_eq!(beam_calls[0].arguments, json!({"module_id": 4242}));
     }
 
     #[tokio::test]
@@ -1523,7 +1610,9 @@ tier = "hunter"
         .unwrap();
         let limits = SafetyLimits::default();
         let mut cache = StaggeredPollCache::new();
-        let (snap, extras) = read_live_tick_batch(&mut client, &limits).await.unwrap();
+        let (snap, extras) = read_live_tick_batch(&mut client, &limits, cache.beam_module_id())
+            .await
+            .unwrap();
         let ws = build_live_world_state_from_tick(&mut client, &snap, &extras, &overlay, &mut cache)
             .await;
 

@@ -282,7 +282,7 @@ pub async fn execute_harvest(
         client
             .call(
                 "start_mining",
-                json!({"module_id": laser.module_id, "target_id": ball_id}),
+                json!({"module_id": laser.module_id, "ball_id": ball_id}),
             )
             .await
             .context("start_mining failed")?;
@@ -484,7 +484,7 @@ pub async fn execute_extract(
         match client
             .call(
                 "start_mining",
-                json!({"module_id": extractor, "target_id": target}),
+                json!({"module_id": extractor, "ball_id": target}),
             )
             .await
         {
