@@ -12,7 +12,7 @@ use crate::safety_filter::{
 use crate::shapes::{Vec3, norm, sub};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 
 /// Current on-disk JSON schema version for `Atlas`.
@@ -59,6 +59,16 @@ pub struct AtlasLanding {
     pub recorded_ms: u64,
 }
 
+/// A remembered Stargate link from one solar system to a neighbor (learned automatically on jump).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AtlasGate {
+    pub to_system_id: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub to_system_name: String,
+    #[serde(default)]
+    pub recorded_ms: u64,
+}
+
 /// Persistent spatial knowledge recorded inside one solar system.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SystemAtlas {
@@ -75,6 +85,8 @@ pub struct SystemAtlas {
     pub hazard_zones: Vec<AtlasZone>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub landings: Vec<AtlasLanding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gates: Vec<AtlasGate>,
     #[serde(default)]
     pub updated_ms: u64,
 }
@@ -196,6 +208,26 @@ impl SystemAtlas {
         }
         self.landings.push(landing);
     }
+
+    /// Records an observed outgoing Stargate neighbor, deduplicating by `to_system_id`.
+    pub fn record_gate(&mut self, gate: AtlasGate) {
+        if gate.to_system_id == 0 || gate.to_system_id == self.solar_system_id {
+            return;
+        }
+        self.updated_ms = self.updated_ms.max(gate.recorded_ms);
+        if let Some(existing) = self
+            .gates
+            .iter_mut()
+            .find(|g| g.to_system_id == gate.to_system_id)
+        {
+            if !gate.to_system_name.is_empty() {
+                existing.to_system_name = gate.to_system_name;
+            }
+            existing.recorded_ms = existing.recorded_ms.max(gate.recorded_ms);
+            return;
+        }
+        self.gates.push(gate);
+    }
 }
 
 /// Top-level multi-system local Atlas persisted to user config JSON.
@@ -261,6 +293,112 @@ impl Atlas {
                 solar_system_id,
                 ..SystemAtlas::default()
             })
+    }
+
+    /// Records a bidirectional Stargate edge between `from_id` and `to_id` learned on jump.
+    pub fn record_gate_link(
+        &mut self,
+        from_id: u64,
+        from_name: Option<&str>,
+        to_id: u64,
+        to_name: Option<&str>,
+        now_ms: u64,
+    ) {
+        if from_id == 0 || to_id == 0 || from_id == to_id {
+            return;
+        }
+        let f_name = from_name
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                self.systems
+                    .get(&from_id)
+                    .map(|s| s.system_name.clone())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_default();
+        let t_name = to_name
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                self.systems
+                    .get(&to_id)
+                    .map(|s| s.system_name.clone())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_default();
+
+        {
+            let from_sys = self.system_mut(from_id);
+            if !f_name.is_empty() {
+                from_sys.system_name = f_name.clone();
+            }
+            from_sys.record_gate(AtlasGate {
+                to_system_id: to_id,
+                to_system_name: t_name.clone(),
+                recorded_ms: now_ms,
+            });
+        }
+        {
+            let to_sys = self.system_mut(to_id);
+            if !t_name.is_empty() {
+                to_sys.system_name = t_name;
+            }
+            to_sys.record_gate(AtlasGate {
+                to_system_id: from_id,
+                to_system_name: f_name,
+                recorded_ms: now_ms,
+            });
+        }
+    }
+
+    /// Finds the shortest Stargate hop route from `from_id` to `to_id` over remembered `AtlasGate`
+    /// edges using BFS, returning ordered `(system_id, system_name)` hops (excluding `from_id`).
+    pub fn shortest_gate_route(&self, from_id: u64, to_id: u64) -> Option<Vec<(u64, String)>> {
+        if from_id == 0 || to_id == 0 {
+            return None;
+        }
+        if from_id == to_id {
+            return Some(Vec::new());
+        }
+        let mut queue: VecDeque<u64> = VecDeque::new();
+        let mut parent: HashMap<u64, (u64, String)> = HashMap::new();
+        queue.push_back(from_id);
+        parent.insert(from_id, (0, String::new()));
+
+        while let Some(cur) = queue.pop_front() {
+            let Some(sys) = self.systems.get(&cur) else {
+                continue;
+            };
+            for gate in &sys.gates {
+                if parent.contains_key(&gate.to_system_id) {
+                    continue;
+                }
+                let label = if !gate.to_system_name.is_empty() {
+                    gate.to_system_name.clone()
+                } else {
+                    self.systems
+                        .get(&gate.to_system_id)
+                        .map(|s| s.system_name.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| gate.to_system_id.to_string())
+                };
+                parent.insert(gate.to_system_id, (cur, label));
+                if gate.to_system_id == to_id {
+                    let mut path = Vec::new();
+                    let mut walk = to_id;
+                    while walk != from_id {
+                        let (prev, name) = parent.get(&walk)?;
+                        path.push((walk, name.clone()));
+                        walk = *prev;
+                    }
+                    path.reverse();
+                    return Some(path);
+                }
+                queue.push_back(gate.to_system_id);
+            }
+        }
+        None
     }
 
     /// Populates a live `WorldState` with remembered stars (when live suns were absent), safe
@@ -362,5 +500,27 @@ mod tests {
         assert_eq!(ws.kill_zones, vec![[12_000.0, 0.0, 0.0]]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shortest_gate_route_finds_multi_hop_path_from_recorded_links() {
+        let mut atlas = Atlas::default();
+        atlas.record_gate_link(100, Some("SYS-A"), 200, Some("SYS-B"), 1000);
+        atlas.record_gate_link(200, Some("SYS-B"), 300, Some("SYS-C"), 2000);
+        atlas.record_gate_link(300, Some("SYS-C"), 400, Some("SYS-D"), 3000);
+
+        let route = atlas.shortest_gate_route(100, 300).unwrap();
+        assert_eq!(
+            route,
+            vec![(200, "SYS-B".to_string()), (300, "SYS-C".to_string())]
+        );
+        // Bidirectional link also resolves the return path cleanly.
+        let back = atlas.shortest_gate_route(300, 100).unwrap();
+        assert_eq!(
+            back,
+            vec![(200, "SYS-B".to_string()), (100, "SYS-A".to_string())]
+        );
+        assert_eq!(atlas.shortest_gate_route(100, 100), Some(Vec::new()));
+        assert_eq!(atlas.shortest_gate_route(100, 999), None);
     }
 }

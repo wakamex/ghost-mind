@@ -2009,6 +2009,22 @@ async fn run_arbiter_daemon_session_inner(
                     .as_ref()
                     .map(extract_system_security)
                     .unwrap_or((None, None, None));
+                if let Some(prev_id) = prev_sys_before_tick
+                    && prev_id != 0
+                    && snap.solar_system_id != 0
+                    && prev_id != snap.solar_system_id
+                {
+                    atlas.record_gate_link(
+                        prev_id,
+                        None,
+                        snap.solar_system_id,
+                        dest_name.as_deref(),
+                        now_ms(),
+                    );
+                    if let Some(ref ap) = config.atlas_path {
+                        let _ = atlas.save(ap);
+                    }
+                }
                 sink.write(
                     "decision",
                     "gate_jump",
@@ -3097,6 +3113,7 @@ async fn run_arbiter_daemon_session_inner(
             }
 
             let mut step_options = exec_options.clone();
+            step_options.atlas = Some(atlas.clone());
             if !win.goal_id.starts_with("P0:") && !win.goal_id.starts_with("P1:") {
                 step_options.active_goal_id = Some(win.goal_id.clone());
             }
@@ -3309,7 +3326,44 @@ async fn run_arbiter_daemon_session_inner(
                             dispatch_hooks(&config.hooks, "goal_failed", &payload);
                             if is_bingo_fuel {
                                 dispatch_hooks(&config.hooks, "bingo_fuel", &payload);
-                                if let Some(ref home_path) = live_overlay.fuel.home_mission
+                                if live_overlay.fuel.uses_route_home()
+                                    && !state.goals.iter().any(|g| g.id == "bingo-home")
+                                {
+                                    let steps = vec![crate::step::MissionStep {
+                                        step: Step::GoHome {
+                                            system_id: None,
+                                            system_name: None,
+                                            point: None,
+                                            refuel: true,
+                                            shade: true,
+                                        },
+                                        note: Some("route-aware bingo-fuel return home".into()),
+                                        risk: crate::step::RiskOverrides::default(),
+                                    }];
+                                    if let Some(home_goal) =
+                                        mission_to_active_goal("bingo-home", 1, "route", &steps)
+                                    {
+                                        state.goals.push(home_goal);
+                                        state.goals.sort_by_key(|g| g.priority);
+                                        let _ = state.save(&state_path);
+                                        status.last_event =
+                                            Some("bingo_home_queued: route".into());
+                                        if let Some(ref sink) = base_options.log {
+                                            sink.write(
+                                                "decision",
+                                                "bingo_home_queued",
+                                                json!({
+                                                    "triggered_by_goal": win.goal_id,
+                                                    "mode": "route",
+                                                    "home_system_id": live_overlay.fuel.home_system_id,
+                                                    "home_system_name": live_overlay.fuel.home_system_name,
+                                                    "home_point": live_overlay.fuel.home_point,
+                                                    "error": err_text,
+                                                }),
+                                            );
+                                        }
+                                    }
+                                } else if let Some(ref home_path) = live_overlay.fuel.home_mission
                                     && !state.goals.iter().any(|g| g.id == "bingo-home")
                                 {
                                     match crate::mission::parse_mission_doc_file(
@@ -5672,6 +5726,116 @@ mod tests {
 
         let st = crate::daemon::read_daemon_status(&status_path).unwrap().unwrap();
         assert_eq!(st.last_event.as_deref(), Some("goal_failed: survey-hot-site"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bingo_fuel_with_home_mission_route_queues_go_home_automatically() {
+        let dir = temp_dir("bingo_home_route");
+        let log_path = dir.join("watch.ndjson");
+        let stack_path = dir.join("stack.toml");
+        let survey_path = dir.join("survey.json");
+        std::fs::write(&survey_path, r#"[{"do": "cast", "target_id": 600001}]"#).unwrap();
+        crate::stack::save_stack_file(
+            &stack_path,
+            &crate::stack::StackFile {
+                format: 1,
+                missions: vec![crate::stack::StackFileEntry {
+                    id: "survey-away".into(),
+                    priority: 2,
+                    path: survey_path.display().to_string(),
+                    params: BTreeMap::new(),
+                }],
+            },
+        )
+        .unwrap();
+
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+        let mut raw = MockClient::new();
+        raw.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_003, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        raw.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        raw.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+        raw.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 257.0, "fuel": 700.0}),
+        );
+        raw.set_default("list_ships", json!({"ships": []}));
+        raw.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        raw.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        raw.set_default("get_cast_status", json!({"plotted": false}));
+        raw.set_default("list_abilities", json!({"ship_powered": true, "modules": []}));
+        raw.set_default("list_modules", json!({"modules": []}));
+        raw.set_default("list_cargo", json!({"items": []}));
+        raw.set_default("list_overview", json!({"objects": []}));
+        raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+        raw.set_default("list_nearby", json!({"objects": []}));
+        raw.set_default(
+            "get_cast_quote",
+            json!({"castable": true, "arrival": 1.0, "fuel_kg": 170.0, "landing_spread": 50.0, "external_k": 2.7}),
+        );
+        raw.set_default("cast_plot", json!({"ok": true}));
+
+        let mut overlay = LocalOverlay::default();
+        overlay.fuel.home_system_id = Some(30_000_001);
+        overlay.fuel.home_system_name = Some("SYS-HOME".into());
+        overlay.fuel.home_point = Some([10_000.0, 0.0, 0.0]);
+        overlay.fuel.home_mission = Some("route".into());
+        overlay.fuel.return_casts_from_away = Some(4);
+        overlay.fuel.escape_reserve_kg = Some(200.0);
+
+        let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
+        let cfg = DaemonConfig {
+            stack_file: stack_path,
+            control_file: dir.join("daemon.control.json"),
+            status_file: dir.join("daemon.status.json"),
+            atlas_path: Some(dir.join("atlas.json")),
+            overlay_path: None,
+            duel_policy_path: None,
+            fight_back: false,
+            hooks: Vec::new(),
+            detour_hook: None,
+            tick_interval: Duration::ZERO,
+            max_ticks: 1,
+        };
+        let _rep = run_arbiter_daemon_session(
+            &mut logged,
+            &cfg,
+            &overlay,
+            &RunOptions {
+                external_lease_renewer: true,
+                poll_interval: Duration::ZERO,
+                log: Some(sink.clone()),
+                ..RunOptions::default()
+            },
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap();
+        sink.flush();
+        drop(logged);
+        drop(sink);
+
+        let body = std::fs::read_to_string(&log_path).unwrap();
+        assert!(body.contains("\"name\":\"bingo_fuel\""), "{body}");
+        assert!(body.contains("\"name\":\"bingo_home_queued\""), "{body}");
+        assert!(body.contains("\"mode\":\"route\""), "{body}");
+
+        let st = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
+        assert!(
+            st.goals.iter().any(|g| g.id == "bingo-home"
+                && matches!(&g.goal, GoalKind::DelegatedStep { step, .. } if matches!(step.as_ref(), Step::GoHome { .. }))),
+            "expected bingo-home GoHome goal in daemon_state.json: {:?}",
+            st.goals
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

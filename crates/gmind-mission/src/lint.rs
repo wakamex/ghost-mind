@@ -499,6 +499,7 @@ fn ends_in_safe_cover(steps: &[MissionStep]) -> bool {
     for ms in steps {
         match &ms.step {
             Step::Shade { .. } => shaded = true,
+            Step::GoHome { shade, .. } => shaded = *shade,
             Step::Travel { shade, .. } => shaded = *shade == Some(true),
             Step::Dock { stay, .. } => shaded = *stay,
             Step::Wait { .. }

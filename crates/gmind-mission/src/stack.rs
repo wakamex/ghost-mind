@@ -402,6 +402,7 @@ pub fn step_lane_and_resources(step: &Step) -> (StepLane, Vec<ResourceClaim>) {
         | Step::Extract { .. }
         | Step::ScoutSystem { .. }
         | Step::Backtrack { .. }
+        | Step::GoHome { .. }
         | Step::CrecheExit {}
         | Step::WreckRound { .. }
         | Step::KiteDrill { .. }

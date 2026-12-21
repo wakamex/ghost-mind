@@ -135,10 +135,12 @@ pub fn validate_command_arguments(
         "cancel_docking"
         | "cast_abort"
         | "cast_commit"
+        | "clear_route"
         | "get_cast_status"
         | "get_character_sheet"
         | "get_dock_status"
         | "get_flight_input"
+        | "get_route"
         | "get_shell_status"
         | "get_ship_state"
         | "get_temperature"
@@ -151,6 +153,8 @@ pub fn validate_command_arguments(
         | "stop"
         | "undock" => check(&[], &[]),
         "get_map_info" => check(&[], &["system", "item_id"]),
+        "add_waypoint" => check(&["system"], &["system"]),
+        "list_known_systems" => check(&[], &["query", "max_jumps", "reachable_only", "limit"]),
         "list_cargo" => check(&[], &["name"]),
         "cast_plot" => {
             check(

@@ -64,11 +64,15 @@ pub struct FuelPolicy {
     /// Home solar system ID (for distinguishing local vs away return-cast counts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_system_id: Option<u64>,
+    /// Optional home solar system name (helps `go_home` / `list_known_systems` route lookup).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_system_name: Option<String>,
     /// Optional home coordinate (for example hideout shade point) in `home_system_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_point: Option<Vec3>,
-    /// Optional local mission file (`.json` or `.gmind`) automatically queued when bingo fuel
-    /// refuses an outbound cast so the ship returns home instead of stranding.
+    /// Optional home action queued automatically when bingo fuel refuses an outbound cast:
+    /// either `"route"` (built-in route-aware `go_home` from any solar system to `home_system_id`
+    /// and `home_point`) or a local mission file path (`.json` / `.gmind`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_mission: Option<String>,
     /// Estimated casts needed to return home from an away solar system (default 4).
@@ -109,6 +113,13 @@ impl FuelPolicy {
 
     pub fn effective_auto_print(&self) -> bool {
         self.auto_print_fuel.unwrap_or(true)
+    }
+
+    /// True when `home_mission = "route"` is configured to run the built-in route-aware `go_home`.
+    pub fn uses_route_home(&self) -> bool {
+        self.home_mission
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("route"))
     }
 
     /// True when bingo-fuel enforcement is active (explicitly enabled, or any home setting is

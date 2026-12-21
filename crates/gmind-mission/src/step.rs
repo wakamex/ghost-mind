@@ -434,6 +434,22 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_range_m: Option<f64>,
     },
+    /// Route-aware return home from any solar system to configured `[fuel]` home (`home_system_id`
+    /// / `home_point`) or explicit overrides: plans gate hops dynamically via `list_known_systems`,
+    /// `add_waypoint`+`get_route`, or local `atlas.json`, casts + jumps each gate with auto-refuel,
+    /// then casts to `home_point` and settles in verified shade.
+    GoHome {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        point: Option<[f64; 3]>,
+        #[serde(default = "default_true")]
+        refuel: bool,
+        #[serde(default = "default_true")]
+        shade: bool,
+    },
     Call {
         command: String,
         #[serde(default = "default_empty_object")]
@@ -476,6 +492,7 @@ impl Step {
             Step::Extract { .. } => "extract",
             Step::WreckRound { .. } => "wreck_round",
             Step::KiteDrill { .. } => "kite_drill",
+            Step::GoHome { .. } => "go_home",
             Step::Call { .. } => "call",
         }
     }

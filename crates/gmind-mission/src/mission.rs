@@ -1089,6 +1089,46 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 log_path: None,
             })
         }
+        "go_home" => {
+            let mut system_id = None;
+            let mut system_name = None;
+            let mut point = None;
+            let mut refuel = true;
+            let mut shade = true;
+            for tok in &tokens[1..] {
+                if let Some(v) = tok.strip_prefix("system_id=") {
+                    system_id = Some(v.parse().context("invalid system_id")?);
+                } else if let Some(v) = tok.strip_prefix("system=") {
+                    system_name = Some(v.to_owned());
+                } else if let Some(v) = tok.strip_prefix("point=") {
+                    let parts: Vec<&str> = v.split(',').collect();
+                    if parts.len() != 3 {
+                        bail!("go_home point expects x,y,z, got \"{v}\"");
+                    }
+                    let x: f64 = parts[0].trim().parse().context("invalid go_home point x")?;
+                    let y: f64 = parts[1].trim().parse().context("invalid go_home point y")?;
+                    let z: f64 = parts[2].trim().parse().context("invalid go_home point z")?;
+                    point = Some([x, y, z]);
+                } else if tok == "refuel" {
+                    refuel = true;
+                } else if let Some(v) = tok.strip_prefix("refuel=") {
+                    refuel = v.parse().context("invalid refuel boolean")?;
+                } else if tok == "shade" {
+                    shade = true;
+                } else if let Some(v) = tok.strip_prefix("shade=") {
+                    shade = v.parse().context("invalid shade boolean")?;
+                } else {
+                    bail!("unknown go_home token \"{tok}\"");
+                }
+            }
+            Ok(Step::GoHome {
+                system_id,
+                system_name,
+                point,
+                refuel,
+                shade,
+            })
+        }
         "kite_drill" => {
             let mut weapon = None;
             let mut types = Vec::new();
@@ -1366,6 +1406,7 @@ pub fn step_required_scopes(step: &Step) -> &'static [&'static str] {
         | Step::StaticCast { .. }
         | Step::Jump { .. }
         | Step::Backtrack { .. }
+        | Step::GoHome { .. }
         | Step::CrecheExit {} => &["observe", "nav"],
         Step::Use { .. }
         | Step::Refuel { .. }
@@ -1788,6 +1829,31 @@ fn format_plain_step(step: &Step) -> Result<String> {
             let mut s = "backtrack".to_owned();
             if let Some(d) = distance {
                 s.push_str(&format!(" distance={d}"));
+            }
+            Ok(s)
+        }
+        Step::GoHome {
+            system_id,
+            system_name,
+            point,
+            refuel,
+            shade,
+        } => {
+            let mut s = "go_home".to_owned();
+            if let Some(id) = system_id {
+                s.push_str(&format!(" system_id={id}"));
+            }
+            if let Some(name) = system_name {
+                s.push_str(&format!(" system=\"{name}\""));
+            }
+            if let Some(p) = point {
+                s.push_str(&format!(" point={},{},{}", p[0], p[1], p[2]));
+            }
+            if !refuel {
+                s.push_str(" refuel=false");
+            }
+            if !shade {
+                s.push_str(" shade=false");
             }
             Ok(s)
         }
@@ -2241,6 +2307,24 @@ fn describe_step(step: &Step) -> String {
                 runs
             )
         }
+        Step::GoHome {
+            system_id,
+            system_name,
+            point,
+            refuel,
+            shade,
+        } => {
+            let dest = match (system_name, system_id) {
+                (Some(name), Some(id)) => format!("system \"{name}\" ({id})"),
+                (Some(name), None) => format!("system \"{name}\""),
+                (None, Some(id)) => format!("system {id}"),
+                (None, None) => "configured [fuel] home".into(),
+            };
+            let pt = point
+                .map(|p| format!(" at [{:.0}, {:.0}, {:.0}]", p[0], p[1], p[2]))
+                .unwrap_or_default();
+            format!("Route home to {dest}{pt} (refuel={refuel}, shade={shade})")
+        }
         Step::Call { command, .. } => format!("RAW CALL \"{command}\" (untyped)"),
         other => format!("Step `{}` (downstream executor)", other.kind()),
     }
@@ -2517,5 +2601,29 @@ shade
         let formatted = format_mission_text(&m).unwrap();
         let reparsed = parse_mission_doc_str(&formatted).unwrap();
         assert_eq!(mission_sha256(&m).unwrap(), mission_sha256(&reparsed).unwrap());
+    }
+
+    #[test]
+    fn round_trips_go_home_plain_text_and_explains_it() {
+        let src = r#"
+mission "Return Home"
+format 1
+allow scopes observe, nav
+allow actions go_home
+---
+go_home
+go_home system_id=30000001 system="SYS-HOME" point=10000,20000,-30000 refuel=false shade=false
+"#;
+        let m = parse_mission_doc_str(src).unwrap();
+        assert_eq!(m.steps.len(), 2);
+        assert!(check_mission_permissions(&m).is_empty());
+
+        let formatted = format_mission_text(&m).unwrap();
+        let reparsed = parse_mission_doc_str(&formatted).unwrap();
+        assert_eq!(mission_sha256(&m).unwrap(), mission_sha256(&reparsed).unwrap());
+
+        let explanation = explain_mission(&m, &[]).unwrap();
+        assert!(explanation.contains("Route home to configured [fuel] home"));
+        assert!(explanation.contains("Route home to system \"SYS-HOME\" (30000001)"));
     }
 }

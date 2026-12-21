@@ -618,6 +618,22 @@ async fn plan_step_dry_run(
         Step::Backtrack { distance, log_path } => {
             json!({"action": "backtrack", "distance": distance, "log_path": log_path})
         }
+        Step::GoHome {
+            system_id,
+            system_name,
+            point,
+            refuel,
+            shade,
+        } => {
+            json!({
+                "action": "go_home",
+                "system_id": system_id.or(options.fuel_policy.home_system_id),
+                "system_name": system_name.as_deref().or(options.fuel_policy.home_system_name.as_deref()),
+                "point": point.or(options.fuel_policy.home_point),
+                "refuel": refuel,
+                "shade": shade,
+            })
+        }
         Step::CrecheExit {} => {
             json!({"action": "creche_exit"})
         }
@@ -1300,6 +1316,25 @@ pub(crate) async fn execute_step(
                 *distance,
                 log_path.as_deref(),
                 &mut ctx,
+            )
+            .await?
+        }
+        Step::GoHome {
+            system_id,
+            system_name,
+            point,
+            refuel,
+            shade,
+        } => {
+            execute_go_home(
+                client,
+                *system_id,
+                system_name.as_deref(),
+                *point,
+                *refuel,
+                *shade,
+                baseline_hull_damage,
+                options,
             )
             .await?
         }
@@ -2341,6 +2376,340 @@ pub(crate) async fn execute_cast_escape_sequence(
         CastAlignOutcome::Stopped(reason) => bail!("escape cast stopped: {reason}"),
         CastAlignOutcome::Preempted { context, .. } => bail!("{context}"),
     }
+}
+
+/// Maximum Stargate hops a single `Step::GoHome` execution will traverse.
+const MAX_GO_HOME_HOPS: usize = 16;
+
+fn extract_route_names_from_known_systems(
+    reply: &Value,
+    cur_sys_id: u64,
+    home_sys_id: Option<u64>,
+    home_sys_name: Option<&str>,
+) -> Option<Vec<String>> {
+    let here_name = reply["here"]["name"].as_str().unwrap_or("");
+    let entry = reply["systems"].as_array()?.iter().find(|s| {
+        let id_match = home_sys_id.is_some_and(|want| {
+            s["id"]
+                .as_u64()
+                .or_else(|| s["solar_system_id"].as_u64())
+                == Some(want)
+        });
+        let name_match = home_sys_name.is_some_and(|want| {
+            s["name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(want))
+        });
+        id_match || name_match
+    })?;
+    let dest_id = entry["id"]
+        .as_u64()
+        .or_else(|| entry["solar_system_id"].as_u64())
+        .unwrap_or(0);
+    if dest_id != 0 && dest_id == cur_sys_id {
+        return Some(Vec::new());
+    }
+    let jumps = entry["stargate_jumps"]
+        .as_u64()
+        .or_else(|| entry["jumps"].as_u64());
+    if jumps.is_none() && entry["via"].as_array().is_none_or(Vec::is_empty) {
+        return None;
+    }
+    let mut hops: Vec<String> = Vec::new();
+    for v in entry["via"].as_array().into_iter().flatten() {
+        let label = v
+            .as_str()
+            .or_else(|| v["name"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(name) = label
+            && !name.eq_ignore_ascii_case(here_name)
+            && !hops.iter().any(|h| h.eq_ignore_ascii_case(name))
+        {
+            hops.push(name.to_owned());
+        }
+    }
+    if let Some(dest_name) = entry["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !dest_name.eq_ignore_ascii_case(here_name)
+        && !hops.iter().any(|h| h.eq_ignore_ascii_case(dest_name))
+    {
+        hops.push(dest_name.to_owned());
+    }
+    (!hops.is_empty()).then_some(hops)
+}
+
+fn extract_route_names_from_get_route(reply: &Value, cur_sys_id: u64) -> Option<Vec<String>> {
+    let arr = reply["jumps"]
+        .as_array()
+        .or_else(|| reply["route"].as_array())
+        .or_else(|| reply["systems"].as_array())
+        .or_else(|| reply["waypoints"].as_array())?;
+    let mut hops = Vec::new();
+    for item in arr {
+        let id = item["id"]
+            .as_u64()
+            .or_else(|| item["solar_system_id"].as_u64());
+        if id == Some(cur_sys_id) {
+            continue;
+        }
+        let label = item
+            .as_str()
+            .or_else(|| item["name"].as_str())
+            .or_else(|| item["solar_system_name"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(name) = label
+            && !hops.iter().any(|h: &String| h.eq_ignore_ascii_case(name))
+        {
+            hops.push(name.to_owned());
+        }
+    }
+    (!hops.is_empty()).then_some(hops)
+}
+
+/// Plans ordered Stargate hop system names from `cur_sys_id` to `(home_sys_id, home_sys_name)`
+/// using read-only `list_known_systems`, non-autopilot `add_waypoint`+`get_route`+`clear_route`,
+/// local `atlas.json` BFS over observed gates, or a direct visible stargate in `list_cast_targets`.
+async fn plan_home_route_hops(
+    client: &mut impl GhostClient,
+    cur_sys_id: u64,
+    home_sys_id: Option<u64>,
+    home_sys_name: Option<&str>,
+    atlas: Option<&ghost_world::Atlas>,
+    poll_interval: Duration,
+) -> Result<Vec<String>> {
+    if home_sys_id.is_some_and(|h| h == cur_sys_id) {
+        return Ok(Vec::new());
+    }
+
+    // 1. Read-only star map query (`list_known_systems`).
+    if let Ok(rep) = client
+        .call(
+            "list_known_systems",
+            json!({"reachable_only": true, "limit": 25}),
+        )
+        .await
+        && let Some(hops) =
+            extract_route_names_from_known_systems(&rep, cur_sys_id, home_sys_id, home_sys_name)
+    {
+        return Ok(hops);
+    }
+    if let Some(qname) = home_sys_name
+        && let Ok(rep) = client
+            .call(
+                "list_known_systems",
+                json!({"query": qname, "reachable_only": true, "limit": 25}),
+            )
+            .await
+        && let Some(hops) =
+            extract_route_names_from_known_systems(&rep, cur_sys_id, home_sys_id, Some(qname))
+    {
+        return Ok(hops);
+    }
+
+    // 2. Non-autopilot star map waypoint query (`add_waypoint` does not turn autopilot on).
+    let sys_arg = home_sys_name
+        .map(str::to_owned)
+        .or_else(|| home_sys_id.map(|id| id.to_string()));
+    if let Some(target_sys) = sys_arg {
+        let _ = client.call("clear_route", json!({})).await;
+        let wp_rep = client
+            .call("add_waypoint", json!({"system": target_sys}))
+            .await;
+        let mut route_hops = None;
+        if let Ok(wp) = wp_rep {
+            let pending = wp["pending"].as_bool().unwrap_or(false);
+            let attempts = if pending { 3 } else { 2 };
+            for attempt in 0..attempts {
+                if attempt > 0 && !poll_interval.is_zero() {
+                    tokio::time::sleep(poll_interval.min(Duration::from_millis(250))).await;
+                }
+                if let Ok(r) = client.call("get_route", json!({})).await
+                    && let Some(hops) = extract_route_names_from_get_route(&r, cur_sys_id)
+                {
+                    route_hops = Some(hops);
+                    break;
+                }
+            }
+        }
+        let _ = client.call("clear_route", json!({})).await;
+        if let Some(hops) = route_hops {
+            return Ok(hops);
+        }
+    }
+
+    // 3. Local `atlas.json` BFS over previously observed Stargate links.
+    if let (Some(at), Some(target_id)) = (atlas, home_sys_id)
+        && let Some(hops) = at.shortest_gate_route(cur_sys_id, target_id)
+    {
+        return Ok(hops.into_iter().map(|(_, name)| name).collect());
+    }
+
+    // 4. Direct local Stargate fallback.
+    if let Some(name) = home_sys_name
+        && resolve_stargate(client, name).await.is_ok()
+    {
+        return Ok(vec![name.to_owned()]);
+    }
+
+    bail!(
+        "go_home could not find a Stargate route from system {cur_sys_id} to home (id={home_sys_id:?}, name={home_sys_name:?})"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_go_home(
+    client: &mut impl GhostClient,
+    system_id: Option<u64>,
+    system_name: Option<&str>,
+    point: Option<[f64; 3]>,
+    refuel: bool,
+    shade: bool,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<Value> {
+    let target_sys_id = system_id.or(options.fuel_policy.home_system_id);
+    let target_sys_name = system_name
+        .map(str::to_owned)
+        .or_else(|| options.fuel_policy.home_system_name.clone());
+    let target_point = point.or(options.fuel_policy.home_point);
+    if target_sys_id.is_none() && target_sys_name.is_none() && target_point.is_none() {
+        bail!(
+            "go_home requires home_system_id, home_system_name, or home_point (in step or [fuel] overlay)"
+        );
+    }
+
+    let mut home_opts = options.clone();
+    home_opts.active_goal_id = Some("bingo-home".into());
+
+    let mut route_taken: Vec<String> = Vec::new();
+    let mut snap = read_safety_snapshot(client, &home_opts.limits).await?;
+
+    for _ in 0..MAX_GO_HOME_HOPS {
+        let cur_sys = snap.solar_system_id;
+        let already_in_home_sys = match (target_sys_id, target_sys_name.as_deref()) {
+            (Some(want_id), _) => cur_sys == want_id,
+            (None, Some(want_name)) => client
+                .call("get_map_info", json!({"system": ""}))
+                .await
+                .ok()
+                .and_then(|m| extract_system_security(&m).0)
+                .is_some_and(|cur_name| cur_name.eq_ignore_ascii_case(want_name)),
+            (None, None) => true,
+        };
+        if already_in_home_sys {
+            break;
+        }
+        let hops = plan_home_route_hops(
+            client,
+            cur_sys,
+            target_sys_id,
+            target_sys_name.as_deref(),
+            home_opts.atlas.as_ref(),
+            home_opts.poll_interval,
+        )
+        .await?;
+        let Some(next_hop) = hops.first().cloned() else {
+            break;
+        };
+
+        let _ = execute_cast(
+            client,
+            Some(&next_hop),
+            None,
+            None,
+            refuel,
+            baseline_hull_damage,
+            &home_opts,
+        )
+        .await
+        .with_context(|| format!("go_home cast to Stargate ({next_hop}) failed"))?;
+        let _ = execute_jump(
+            client,
+            Some(&next_hop),
+            None,
+            baseline_hull_damage,
+            &home_opts,
+        )
+        .await
+        .with_context(|| format!("go_home jump through Stargate ({next_hop}) failed"))?;
+        route_taken.push(next_hop);
+        snap = read_safety_snapshot(client, &home_opts.limits).await?;
+    }
+
+    if let Some(want_id) = target_sys_id
+        && snap.solar_system_id != want_id
+    {
+        bail!(
+            "go_home stopped in system {} after {} hop(s) without reaching home system {want_id}",
+            snap.solar_system_id,
+            route_taken.len()
+        );
+    }
+
+    // Cast to home_point if far away, then settle into the exact coordinate.
+    if let Some(hp) = target_point {
+        let dist = snap
+            .position
+            .map(|p| norm(sub(hp, p)))
+            .unwrap_or(f64::INFINITY);
+        if dist > crate::fuel::HOME_ARRIVAL_RADIUS_M {
+            let _ = execute_cast(
+                client,
+                None,
+                Some(hp),
+                None,
+                refuel,
+                baseline_hull_damage,
+                &home_opts,
+            )
+            .await
+            .context("go_home cast to home_point failed")?;
+            snap = read_safety_snapshot(client, &home_opts.limits).await?;
+        }
+        let post_dist = snap
+            .position
+            .map(|p| norm(sub(hp, p)))
+            .unwrap_or(0.0);
+        if post_dist > 500.0 {
+            let mut ctx = ExecContext::new(baseline_hull_damage, &home_opts);
+            let _ = travel_point_multihop(client, hp, 50.0, false, &mut ctx).await?;
+            snap = read_safety_snapshot(client, &home_opts.limits).await?;
+        }
+    }
+
+    // Guarantee we end in verified shade when `shade = true` and still sunlit.
+    if shade && !snap.is_shaded(home_opts.limits.sunlit_k) {
+        let shade_step = Step::Shade {
+            radius: None,
+            clearance: None,
+        };
+        let _ = Box::pin(execute_step(
+            client,
+            0,
+            &shade_step,
+            baseline_hull_damage,
+            &home_opts,
+        ))
+        .await?;
+        snap = read_safety_snapshot(client, &home_opts.limits).await?;
+    }
+
+    let shaded = snap.is_shaded(home_opts.limits.sunlit_k);
+    let summary = json!({
+        "action": "go_home",
+        "hops_jumped": route_taken.len(),
+        "route_taken": route_taken,
+        "final_system_id": snap.solar_system_id,
+        "shaded": shaded,
+    });
+    if let Some(ref sink) = home_opts.log {
+        sink.write("decision", "go_home_completed", summary.clone());
+    }
+    Ok(summary)
 }
 
 async fn execute_jump(
@@ -3837,5 +4206,174 @@ mod tests {
             4,
             "must not exit early on plotted=false/charging=false before arrival populates"
         );
+    }
+
+    #[tokio::test]
+    async fn go_home_routes_two_gate_hops_via_list_known_systems_and_casts_to_home_point() {
+        let mut client = MockClient::new();
+        client.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        client.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+        client.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 257.0, "fuel": 650.0}),
+        );
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        client.set_default("get_direction", json!({"direction": [1.0, 0.0, 0.0], "distance": 500.0, "centre_distance": 500.0}));
+        client.set_default("get_cast_quote", json!({"castable": true, "arrival": 1.0, "fuel_kg": 170.0, "landing_spread": 40.0, "external_k": 2.7}));
+        client.set_default("cast_plot", json!({"ok": true}));
+        client.set_default("cast_commit", json!({"ok": true}));
+        client.set_default("jump", json!({"ok": true}));
+        client.set_default("fly_to", json!({"ok": true}));
+        client.set_default("stop", json!({"ok": true}));
+        client.set_default(
+            "list_cast_targets",
+            json!({"targets": [
+                {"kind": "site", "name": "SYS-MID", "target_id": 60000010, "distance": 1.0e11},
+                {"kind": "site", "name": "SYS-HOME", "target_id": 60000020, "distance": 1.0e11}
+            ]}),
+        );
+        client.set_default(
+            "list_overview",
+            json!({"objects": [
+                {"ball_id": "gate-mid", "type_name": "Stargate", "name": "Stargate (SYS-MID)", "distance": 500.0},
+                {"ball_id": "gate-home", "type_name": "Stargate", "name": "Stargate (SYS-HOME)", "distance": 500.0}
+            ]}),
+        );
+        client.set_default(
+            "list_nearby",
+            json!({"objects": [
+                {"ball_id": "gate-mid", "type_name": "Stargate", "name": "Stargate (SYS-MID)", "distance": 500.0},
+                {"ball_id": "gate-home", "type_name": "Stargate", "name": "Stargate (SYS-HOME)", "distance": 500.0}
+            ]}),
+        );
+        for _ in 0..3 {
+            client.push_reply(
+                "get_cast_status",
+                json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 0.0001}}),
+            );
+            client.push_reply(
+                "get_cast_status",
+                json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}),
+            );
+        }
+        client.set_default(
+            "get_cast_status",
+            json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}),
+        );
+        client.push_reply(
+            "list_known_systems",
+            json!({
+                "here": {"id": 30_000_003, "name": "SYS-FAR"},
+                "systems": [{"id": 30_000_001, "name": "SYS-HOME", "stargate_jumps": 2, "via": ["SYS-MID"]}]
+            }),
+        );
+        client.set_default(
+            "list_known_systems",
+            json!({
+                "here": {"id": 30_000_002, "name": "SYS-MID"},
+                "systems": [{"id": 30_000_001, "name": "SYS-HOME", "stargate_jumps": 1, "via": []}]
+            }),
+        );
+
+        let sys3 = json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_003, "position": [0.0, 0.0, 0.0], "speed": 0.0});
+        let sys2 = json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_002, "position": [0.0, 0.0, 0.0], "speed": 0.0});
+        let sys1_far = json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_001, "position": [500_000.0, 0.0, 0.0], "speed": 0.0});
+        let sys1_home = json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_001, "position": [10_000.0, 0.0, 0.0], "speed": 0.0});
+        for _ in 0..4 {
+            client.push_reply("get_ship_state", sys3.clone());
+        }
+        for _ in 0..5 {
+            client.push_reply("get_ship_state", sys2.clone());
+        }
+        client.push_reply("get_ship_state", sys1_far.clone());
+        client.push_reply("get_ship_state", sys1_far.clone());
+        client.push_reply("get_ship_state", sys1_far);
+        client.set_default("get_ship_state", sys1_home);
+
+        let mut opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        };
+        opts.fuel_policy.home_system_id = Some(30_000_001);
+        opts.fuel_policy.home_system_name = Some("SYS-HOME".into());
+        opts.fuel_policy.home_point = Some([10_000.0, 0.0, 0.0]);
+        opts.fuel_policy.bingo_enforce = Some(true);
+
+        let out = execute_go_home(&mut client, None, None, None, false, true, 0.0, &opts)
+            .await
+            .expect("go_home must plan 2 gate hops and cast to home_point without self-blocking on bingo");
+        assert_eq!(out["hops_jumped"], json!(2));
+        assert_eq!(out["route_taken"], json!(["SYS-MID", "SYS-HOME"]));
+        assert_eq!(out["final_system_id"], json!(30_000_001));
+        assert_eq!(out["shaded"], json!(true));
+        let jumps: Vec<_> = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "jump")
+            .map(|c| c.arguments["ball_id"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(jumps, vec!["gate-mid", "gate-home"]);
+    }
+
+    #[tokio::test]
+    async fn plan_home_route_hops_falls_back_to_waypoint_route_and_atlas_bfs() {
+        // Tier 2: list_known_systems omits home, add_waypoint + get_route resolves it and clears route.
+        let mut client = MockClient::new();
+        client.set_default("list_known_systems", json!({"here": {"id": 30_000_003}, "systems": []}));
+        client.set_default("clear_route", json!({"ok": true}));
+        client.set_default("add_waypoint", json!({"pending": true}));
+        client.push_reply("get_route", json!({"jumps": []}));
+        client.push_reply(
+            "get_route",
+            json!({"jumps": [
+                {"id": 30_000_002, "name": "SYS-MID"},
+                {"id": 30_000_001, "name": "SYS-HOME"}
+            ]}),
+        );
+        let hops = plan_home_route_hops(
+            &mut client,
+            30_000_003,
+            Some(30_000_001),
+            None,
+            None,
+            Duration::ZERO,
+        )
+        .await
+        .expect("tier 2 waypoint route must resolve home_system_id");
+        assert_eq!(hops, vec!["SYS-MID", "SYS-HOME"]);
+        assert_eq!(
+            client
+                .history()
+                .iter()
+                .filter(|c| c.command == "clear_route")
+                .count(),
+            2
+        );
+
+        // Tier 3: both star-map queries fail/empty -> local Atlas BFS provides the route.
+        let mut offline_client = MockClient::new();
+        offline_client.set_default("list_known_systems", json!({"systems": []}));
+        offline_client.set_default("clear_route", json!({"ok": true}));
+        offline_client.set_default("add_waypoint", json!({"pending": false}));
+        offline_client.set_default("get_route", json!({"jumps": []}));
+        let mut atlas = ghost_world::Atlas::default();
+        atlas.record_gate_link(30_000_003, Some("SYS-FAR"), 30_000_002, Some("SYS-MID"), 1000);
+        atlas.record_gate_link(30_000_002, Some("SYS-MID"), 30_000_001, Some("SYS-HOME"), 2000);
+        let hops = plan_home_route_hops(
+            &mut offline_client,
+            30_000_003,
+            Some(30_000_001),
+            None,
+            Some(&atlas),
+            Duration::ZERO,
+        )
+        .await
+        .expect("tier 3 atlas BFS must resolve multi-hop route");
+        assert_eq!(hops, vec!["SYS-MID", "SYS-HOME"]);
     }
 }
