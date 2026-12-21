@@ -503,75 +503,38 @@ enum OverlayCommand {
     },
 }
 
-#[tokio::main]
-async fn main() {
-    if let Err(err) = run().await {
-        eprintln!("error: {err:#}");
-        std::process::exit(1);
+fn main() {
+    // Run on a dedicated 8 MiB stack so debug builds of clap's multi-subcommand parser and
+    // async mission runner never overflow Windows' 1 MiB default main-thread stack.
+    let result = std::thread::Builder::new()
+        .name("gmind-main".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run)
+        .and_then(|h| h.join().map_err(|_| std::io::Error::other("gmind main thread panicked")));
+
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            eprintln!("error: {err:#}");
+            std::process::exit(1);
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
     }
 }
 
-async fn run() -> Result<()> {
+fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        // Offline commands run synchronously with zero async stack overhead.
         Command::Instances { all, json: as_json } => cmd_instances(all, as_json),
-        Command::Doctor { json: as_json } => {
-            cmd_doctor(&cli.program, cli.character.as_deref(), cli.pid, as_json).await
-        }
-        Command::Pair { scopes } => {
-            cmd_pair(&cli.program, cli.character.as_deref(), cli.pid, scopes.as_deref()).await
-        }
-        Command::Status { json: as_json } => {
-            cmd_status(&cli.program, cli.character.as_deref(), cli.pid, as_json).await
-        }
-        Command::Events {
-            filter,
-            limit,
-            json: as_json,
-        } => {
-            cmd_events(
-                &cli.program,
-                cli.character.as_deref(),
-                cli.pid,
-                filter.as_deref(),
-                limit,
-                as_json,
-            )
-            .await
-        }
         Command::Steps {
             executable_only,
             schema,
             json: as_json,
         } => cmd_steps(executable_only, schema, as_json),
-        Command::Catalog {
-            filter,
-            json: as_json,
-        } => {
-            cmd_catalog(
-                &cli.program,
-                cli.character.as_deref(),
-                cli.pid,
-                filter.as_deref(),
-                as_json,
-            )
-            .await
-        }
-        Command::Call {
-            command,
-            arguments,
-            claim,
-        } => {
-            cmd_call(
-                &cli.program,
-                cli.character.as_deref(),
-                cli.pid,
-                &command,
-                &arguments,
-                claim,
-            )
-            .await
-        }
         Command::Lint {
             mission,
             params,
@@ -601,75 +564,150 @@ async fn run() -> Result<()> {
         } => cmd_diff(&old_mission, &new_mission, &params, as_json),
         Command::Roster { action } => cmd_roster(action),
         Command::Overlay { action } => cmd_overlay(action),
-        Command::Plan {
-            mission,
-            params,
-            diff_against,
-            out,
-            json: as_json,
-        } => {
-            cmd_plan(
-                &cli.program,
-                cli.character.as_deref(),
-                cli.pid,
-                &mission,
-                &params,
-                diff_against.as_deref(),
-                out.as_deref(),
-                as_json,
-            )
-            .await
-        }
         Command::Replay {
             logs,
             thermal,
             zero_diff,
             json: as_json,
         } => cmd_replay(&logs, thermal, zero_diff, as_json),
-        Command::Apply {
-            plan,
-            stop_only,
-            log,
-            json: as_json,
-        } => {
-            cmd_apply(
-                &cli.program,
-                cli.character.as_deref(),
-                cli.pid,
-                &plan,
+
+        // Online async commands run on a Tokio worker thread with an explicit 8 MiB stack so
+        // debug builds never overflow Windows' 1 MiB default main-thread stack.
+        other => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(8 * 1024 * 1024)
+                .build()
+                .context("building async runtime")?;
+            let program = cli.program;
+            let character = cli.character;
+            let pid = cli.pid;
+            rt.block_on(async move {
+                rt_dispatch(program, character, pid, other).await
+            })
+        }
+    }
+}
+
+async fn rt_dispatch(
+    program: String,
+    character: Option<String>,
+    pid: Option<u64>,
+    command: Command,
+) -> Result<()> {
+    let handle = tokio::spawn(async move {
+        match command {
+            Command::Doctor { json: as_json } => {
+                cmd_doctor(&program, character.as_deref(), pid, as_json).await
+            }
+            Command::Pair { scopes } => {
+                cmd_pair(&program, character.as_deref(), pid, scopes.as_deref()).await
+            }
+            Command::Status { json: as_json } => {
+                cmd_status(&program, character.as_deref(), pid, as_json).await
+            }
+            Command::Events {
+                filter,
+                limit,
+                json: as_json,
+            } => {
+                cmd_events(
+                    &program,
+                    character.as_deref(),
+                    pid,
+                    filter.as_deref(),
+                    limit,
+                    as_json,
+                )
+                .await
+            }
+            Command::Catalog {
+                filter,
+                json: as_json,
+            } => {
+                cmd_catalog(&program, character.as_deref(), pid, filter.as_deref(), as_json).await
+            }
+            Command::Call {
+                command,
+                arguments,
+                claim,
+            } => {
+                cmd_call(
+                    &program,
+                    character.as_deref(),
+                    pid,
+                    &command,
+                    &arguments,
+                    claim,
+                )
+                .await
+            }
+            Command::Plan {
+                mission,
+                params,
+                diff_against,
+                out,
+                json: as_json,
+            } => {
+                cmd_plan(
+                    &program,
+                    character.as_deref(),
+                    pid,
+                    &mission,
+                    &params,
+                    diff_against.as_deref(),
+                    out.as_deref(),
+                    as_json,
+                )
+                .await
+            }
+            Command::Apply {
+                plan,
                 stop_only,
-                log.as_deref(),
-                as_json,
-            )
-            .await
-        }
-        Command::Stack { action } => {
-            cmd_stack(&cli.program, cli.character.as_deref(), cli.pid, action).await
-        }
-        Command::Run {
-            mission,
-            params,
-            dry_run,
-            allow_raw_call,
-            stop_only,
-            log,
-            json: as_json,
-        } => {
-            cmd_run(
-                &cli.program,
-                cli.character.as_deref(),
-                cli.pid,
-                &mission,
-                &params,
+                log,
+                json: as_json,
+            } => {
+                cmd_apply(
+                    &program,
+                    character.as_deref(),
+                    pid,
+                    &plan,
+                    stop_only,
+                    log.as_deref(),
+                    as_json,
+                )
+                .await
+            }
+            Command::Stack { action } => {
+                cmd_stack(&program, character.as_deref(), pid, action).await
+            }
+            Command::Run {
+                mission,
+                params,
                 dry_run,
                 allow_raw_call,
                 stop_only,
-                log.as_deref(),
-                as_json,
-            )
-            .await
+                log,
+                json: as_json,
+            } => {
+                cmd_run(
+                    &program,
+                    character.as_deref(),
+                    pid,
+                    &mission,
+                    &params,
+                    dry_run,
+                    allow_raw_call,
+                    stop_only,
+                    log.as_deref(),
+                    as_json,
+                )
+                .await
+            }
+            _ => unreachable!("offline commands are handled synchronously"),
         }
-    }
+    });
+    handle.await.context("async command task panicked")?
 }
 
 fn cmd_instances(show_all: bool, as_json: bool) -> Result<()> {
@@ -1846,11 +1884,11 @@ async fn cmd_apply(
     };
     let result = if let Some(s) = sink {
         let mut logged = LoggingClient::new(client, s);
-        let r = apply_plan(&mut logged, &plan, &overlay, &opts).await;
+        let r = Box::pin(apply_plan(&mut logged, &plan, &overlay, &opts)).await;
         client = logged.into_inner();
         r
     } else {
-        apply_plan(&mut client, &plan, &overlay, &opts).await
+        Box::pin(apply_plan(&mut client, &plan, &overlay, &opts)).await
     };
     let _ = client.release().await;
 
@@ -1924,11 +1962,11 @@ async fn cmd_run(
     };
     let result = if let Some(s) = sink {
         let mut logged = LoggingClient::new(client, s);
-        let r = run_mission(&mut logged, &lint.steps, &options).await;
+        let r = Box::pin(run_mission(&mut logged, &lint.steps, &options)).await;
         client = logged.into_inner();
         r
     } else {
-        run_mission(&mut client, &lint.steps, &options).await
+        Box::pin(run_mission(&mut client, &lint.steps, &options)).await
     };
 
     if !dry_run {
@@ -2066,11 +2104,11 @@ async fn cmd_stack(
             };
             let result = if let Some(s) = sink {
                 let mut logged = LoggingClient::new(client, s);
-                let r = apply_stack_plan(&mut logged, &plan, &overlay, &opts).await;
+                let r = Box::pin(apply_stack_plan(&mut logged, &plan, &overlay, &opts)).await;
                 client = logged.into_inner();
                 r
             } else {
-                apply_stack_plan(&mut client, &plan, &overlay, &opts).await
+                Box::pin(apply_stack_plan(&mut client, &plan, &overlay, &opts)).await
             };
             let _ = client.release().await;
 
@@ -2109,11 +2147,11 @@ async fn cmd_stack(
             };
             let result = if let Some(s) = sink {
                 let mut logged = LoggingClient::new(client, s);
-                let r = run_stack_watched(&mut logged, &file, &overlay, &opts).await;
+                let r = Box::pin(run_stack_watched(&mut logged, &file, &overlay, &opts)).await;
                 client = logged.into_inner();
                 r
             } else {
-                run_stack_watched(&mut client, &file, &overlay, &opts).await
+                Box::pin(run_stack_watched(&mut client, &file, &overlay, &opts)).await
             };
             let _ = client.release().await;
 
