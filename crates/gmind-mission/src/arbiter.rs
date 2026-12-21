@@ -201,6 +201,8 @@ pub struct IndustrySlot {
     pub module_id: Value,
     pub type_name: String,
     pub state: IndustryJobState,
+    /// Recipe of the job in the slot, if it holds one.
+    pub recipe_id: Option<u64>,
 }
 
 /// Immutable canonical world snapshot built once at the start of every arbiter tick.
@@ -381,6 +383,10 @@ pub enum GoalKind {
         target_batches: u32,
         #[serde(default)]
         completed_batches: u32,
+        /// Set while a batch this goal started is in the printer. Any other job found there is
+        /// collected without counting.
+        #[serde(default)]
+        batch_started: bool,
         #[serde(default)]
         fit: bool,
     },
@@ -658,6 +664,7 @@ fn tick_goal_kind(
             target_batches,
             completed_batches,
             fit,
+            ..
         } => {
             if *completed_batches >= *target_batches {
                 return GoalTick::Done;
@@ -666,20 +673,23 @@ fn tick_goal_kind(
                 return GoalTick::Blocked(format!("printer {machine_key} not found"));
             };
             match slot.state {
-                IndustryJobState::Ready => GoalTick::Propose(vec![CommandProposal {
-                    priority,
-                    goal_id: goal_id.to_owned(),
-                    resource: ResourceSlot::Printer {
-                        key: machine_key.clone(),
-                    },
-                    command: ShipCommand::CollectCraft {
-                        machine_key: machine_key.clone(),
-                        recipe_id: *recipe_id,
-                        fit: *fit,
-                    },
-                    reason: format!("collect ready recipe {recipe_id} on {machine_key}"),
-                    non_idempotent_op: Some(format!("collect_output:{machine_key}:{recipe_id}")),
-                }]),
+                IndustryJobState::Ready => {
+                    let recipe_id = slot.recipe_id.unwrap_or(*recipe_id);
+                    GoalTick::Propose(vec![CommandProposal {
+                        priority,
+                        goal_id: goal_id.to_owned(),
+                        resource: ResourceSlot::Printer {
+                            key: machine_key.clone(),
+                        },
+                        command: ShipCommand::CollectCraft {
+                            machine_key: machine_key.clone(),
+                            recipe_id,
+                            fit: *fit,
+                        },
+                        reason: format!("collect ready recipe {recipe_id} on {machine_key}"),
+                        non_idempotent_op: Some(format!("collect_output:{machine_key}:{recipe_id}")),
+                    }])
+                }
                 IndustryJobState::Running => {
                     GoalTick::Blocked(format!("printer {machine_key} busy"))
                 }
@@ -770,7 +780,7 @@ fn tick_goal_kind(
                     resource: ResourceSlot::Printer { key: key.clone() },
                     command: ShipCommand::CollectCraft {
                         machine_key: key.clone(),
-                        recipe_id: 0,
+                        recipe_id: slot.recipe_id.unwrap_or(0),
                         fit: false,
                     },
                     reason: format!("finish_orders collect ready output on {}", slot.type_name),
@@ -1611,6 +1621,7 @@ pub fn mission_to_active_goal(
                     runs: run_count,
                     target_batches: 1,
                     completed_batches: 0,
+                    batch_started: false,
                     fit: *fit,
                 });
             }
@@ -3153,12 +3164,18 @@ async fn run_arbiter_daemon_session_inner(
                             {
                                 auto_fuel_printer_job = None;
                             }
-                            mark_craft_batch_collected(
-                                &mut state.goals,
-                                &win.goal_id,
-                                machine_key,
-                                *recipe_id,
-                            );
+                            if let Some(GoalKind::CraftOrder {
+                                recipe_id: wanted,
+                                completed_batches,
+                                batch_started,
+                                ..
+                            }) = current_craft_order(&mut state.goals, &win.goal_id)
+                                && *batch_started
+                                && wanted == recipe_id
+                            {
+                                *batch_started = false;
+                                *completed_batches = completed_batches.saturating_add(1);
+                            }
                             let collected_mid = industry_slots
                                 .get(machine_key)
                                 .map(|s| s.module_id.clone());
@@ -3189,6 +3206,11 @@ async fn run_arbiter_daemon_session_inner(
                             runs,
                         } => {
                             state.active_jobs.insert(machine_key.clone(), *recipe_id);
+                            if let Some(GoalKind::CraftOrder { batch_started, .. }) =
+                                current_craft_order(&mut state.goals, &win.goal_id)
+                            {
+                                *batch_started = true;
+                            }
                             if win.goal_id == "P1:fuel_print" {
                                 auto_fuel_printer_job = Some((machine_key.clone(), *recipe_id));
                             }
@@ -3790,35 +3812,19 @@ fn goal_contains_harvest(kind: &GoalKind) -> bool {
     }
 }
 
-fn mark_craft_batch_collected(
-    goals: &mut [ActiveGoal],
+/// Returns the craft order that goal `goal_id` is working on now, if any.
+fn current_craft_order<'a>(
+    goals: &'a mut [ActiveGoal],
     goal_id: &str,
-    machine_key: &str,
-    recipe_id: u64,
-) {
-    fn bump(kind: &mut GoalKind, machine_key: &str, recipe_id: u64) {
+) -> Option<&'a mut GoalKind> {
+    fn current(kind: &mut GoalKind) -> Option<&mut GoalKind> {
         match kind {
-            GoalKind::CraftOrder {
-                machine_key: mk,
-                recipe_id: rid,
-                completed_batches,
-                ..
-            } if mk == machine_key && *rid == recipe_id => {
-                *completed_batches = completed_batches.saturating_add(1);
-            }
-            GoalKind::Sequence { steps, cursor } => {
-                if let Some(cur) = steps.get_mut(*cursor) {
-                    bump(cur, machine_key, recipe_id);
-                }
-            }
-            _ => {}
+            GoalKind::CraftOrder { .. } => Some(kind),
+            GoalKind::Sequence { steps, cursor } => steps.get_mut(*cursor).and_then(current),
+            _ => None,
         }
     }
-    for g in goals {
-        if g.id == goal_id {
-            bump(&mut g.goal, machine_key, recipe_id);
-        }
-    }
+    current(&mut goals.iter_mut().find(|g| g.id == goal_id)?.goal)
 }
 
 fn mark_one_shot_goal_completed(goals: &mut [ActiveGoal], goal_id: &str) {
@@ -3851,7 +3857,7 @@ fn parse_industry_slots(ind: &Value) -> HashMap<String, IndustrySlot> {
         let Some(mid) = m.get("module_id").filter(|v| !v.is_null()).cloned() else {
             continue;
         };
-        let type_name = m["type_name"].as_str().unwrap_or("Printer").to_owned();
+        let type_name = m["name"].as_str().unwrap_or("Printer").to_owned();
         let state = match m["job"]["state"].as_str().unwrap_or("idle") {
             "ready" | "complete" | "done" => IndustryJobState::Ready,
             "running" | "active" | "in_progress" => IndustryJobState::Running,
@@ -3861,6 +3867,7 @@ fn parse_industry_slots(ind: &Value) -> HashMap<String, IndustrySlot> {
             module_id: mid.clone(),
             type_name: type_name.clone(),
             state,
+            recipe_id: m["job"]["recipe_id"].as_u64(),
         };
         let type_key = format!("type:{}", type_name.to_ascii_lowercase());
         map.insert(type_key, slot.clone());
@@ -4014,6 +4021,7 @@ mod tests {
                 runs: 2,
                 target_batches: 3,
                 completed_batches: 1,
+                batch_started: true,
                 fit: false,
             },
         });
@@ -4110,11 +4118,11 @@ mod tests {
         client.set_default("get_collision_shapes", json!({"shapes": []}));
         client.push_reply(
             "list_industry",
-            json!({"modules": [{"module_id": 11, "type_name": "Emergency Printer", "job": {"state": "idle"}}]}),
+            json!({"modules": [{"module_id": 11, "name": "Emergency Printer", "job": {"state": "idle"}}]}),
         );
         client.set_default(
             "list_industry",
-            json!({"modules": [{"module_id": 11, "type_name": "Emergency Printer", "job": {"state": "ready"}}]}),
+            json!({"modules": [{"module_id": 11, "name": "Emergency Printer", "job": {"state": "ready"}}]}),
         );
         client.set_default("fly_to", json!({"ok": true}));
         client.set_default("start_job", json!({"ok": true}));
@@ -4375,11 +4383,11 @@ mod tests {
         raw.set_default("list_nearby", json!({"objects": []}));
         raw.push_reply(
             "list_industry",
-            json!({"modules": [{"module_id": 11, "type_name": "Emergency Printer", "job": {"state": "idle"}}]}),
+            json!({"modules": [{"module_id": 11, "name": "Emergency Printer", "job": {"state": "idle"}}]}),
         );
         raw.set_default(
             "list_industry",
-            json!({"modules": [{"module_id": 11, "type_name": "Emergency Printer", "job": {"state": "ready"}}]}),
+            json!({"modules": [{"module_id": 11, "name": "Emergency Printer", "job": {"state": "ready"}}]}),
         );
         raw.set_default("start_job", json!({"ok": true}));
         raw.set_default("collect_output", json!({"ok": true}));
@@ -4470,6 +4478,7 @@ mod tests {
                 module_id: json!(11),
                 type_name: "Emergency Printer".into(),
                 state: IndustryJobState::Idle,
+                recipe_id: None,
             },
         );
         let snap = crate::safety::snapshot_from_values(
@@ -5485,11 +5494,11 @@ mod tests {
         );
         raw.push_reply(
             "list_industry",
-            json!({"modules": [{"module_id": 88, "type_name": "Emergency Printer", "job": {"state": "idle"}}]}),
+            json!({"modules": [{"module_id": 88, "name": "Emergency Printer", "job": {"state": "idle"}}]}),
         );
         raw.set_default(
             "list_industry",
-            json!({"modules": [{"module_id": 88, "type_name": "Emergency Printer", "job": {"state": "ready"}}]}),
+            json!({"modules": [{"module_id": 88, "name": "Emergency Printer", "job": {"state": "ready"}}]}),
         );
         raw.set_default("list_overview", json!({"objects": []}));
         raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
@@ -5953,6 +5962,147 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("writer lease"), "{err:#}");
         assert_eq!(refuels(&client), sent);
+    }
+
+    /// Scripted printer that holds one job at a time, finished by the next time anyone looks.
+    struct PrinterGame {
+        mock: MockClient,
+        job: Option<u64>,
+        started: Vec<u64>,
+        collected: Vec<u64>,
+    }
+
+    impl GhostClient for PrinterGame {
+        async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+            match command {
+                "list_industry" => Ok(json!({"modules": [{
+                    "job": self.job.map(|recipe| json!({"recipe_id": recipe, "state": "ready"})),
+                    "kind": "printer",
+                    "module_id": 11,
+                    "name": "Emergency Printer",
+                    "online": true
+                }]})),
+                "start_job" => {
+                    anyhow::ensure!(self.job.is_none(), "the printer still holds a job");
+                    let recipe = arguments["recipe_id"].as_u64().unwrap();
+                    self.job = Some(recipe);
+                    self.started.push(recipe);
+                    Ok(json!({"started": true}))
+                }
+                "collect_output" => {
+                    self.collected.extend(self.job.take());
+                    Ok(json!({"collected": true}))
+                }
+                _ => self.mock.call(command, arguments).await,
+            }
+        }
+
+        fn holds_lease(&self) -> bool {
+            self.mock.holds_lease()
+        }
+
+        async fn renew(&mut self, ttl_seconds: u32) -> Result<Value> {
+            self.mock.renew(ttl_seconds).await
+        }
+
+        async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+            self.mock.wait_event(names, timeout).await
+        }
+    }
+
+    #[tokio::test]
+    async fn craft_goal_counts_only_the_batches_it_started_across_a_restart() {
+        // What an earlier mission left in the printer: another recipe, or one of the same kind.
+        for (leftover, machine) in [(315, r#""module_id": 11"#), (300, r#""module": "Emergency Printer""#)] {
+            let dir = temp_dir(&format!("craft_leftover_{leftover}"));
+            let log_path = dir.join("watch.ndjson");
+            let stack_path = dir.join("stack.toml");
+            let craft_path = dir.join("fuel.json");
+            let step = format!(r#"{{"do": "craft", {machine}, "recipe_id": 300, "runs": 5}}"#);
+            std::fs::write(&craft_path, format!("[{step}, {step}]")).unwrap();
+            crate::stack::save_stack_file(
+                &stack_path,
+                &crate::stack::StackFile {
+                    format: 1,
+                    missions: vec![crate::stack::StackFileEntry {
+                        id: "fuel".into(),
+                        priority: 2,
+                        path: craft_path.display().to_string(),
+                        params: BTreeMap::new(),
+                    }],
+                },
+            )
+            .unwrap();
+
+            let mut mock = MockClient::new();
+            mock.set_default(
+                "get_ship_state",
+                json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+            );
+            mock.set_default(
+                "get_temperature",
+                json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            );
+            mock.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+            mock.set_default(
+                "get_vitals",
+                json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 900.0}),
+            );
+            mock.set_default("list_ships", json!({"ships": []}));
+            let mut game = PrinterGame {
+                mock,
+                job: Some(leftover),
+                started: Vec::new(),
+                collected: Vec::new(),
+            };
+
+            // The first session ends while the goal's first batch is still in the printer.
+            let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+            let mut goals_done = 0;
+            for max_ticks in [5, 80] {
+                let cfg = DaemonConfig {
+                    stack_file: stack_path.clone(),
+                    control_file: dir.join("daemon.control.json"),
+                    status_file: dir.join("daemon.status.json"),
+                    atlas_path: None,
+                    overlay_path: None,
+                    duel_policy_path: None,
+                    fight_back: false,
+                    hooks: Vec::new(),
+                    detour_hook: None,
+                    tick_interval: Duration::ZERO,
+                    max_ticks,
+                };
+                let report = run_arbiter_daemon_session(
+                    &mut game,
+                    &cfg,
+                    &LocalOverlay::default(),
+                    &RunOptions {
+                        poll_interval: Duration::ZERO,
+                        log: Some(sink.clone()),
+                        ..RunOptions::default()
+                    },
+                    0,
+                    EventSignals::new(),
+                    LeaseHeartbeat::new(),
+                )
+                .await
+                .unwrap();
+                goals_done += report.stack_runs;
+            }
+            sink.flush();
+
+            assert_eq!(game.collected, [leftover, 300, 300], "leftover {leftover}");
+            assert_eq!((game.started, goals_done), (vec![300, 300], 1), "leftover {leftover}");
+            let log = std::fs::read_to_string(&log_path).unwrap();
+            let records = log.lines().map(|l| serde_json::from_str::<Value>(l).unwrap());
+            let crafted: Vec<Value> = records
+                .filter(|r| r["name"] == "crafted")
+                .map(|r| r["payload"]["recipe_id"].clone())
+                .collect();
+            assert_eq!(crafted, [leftover, 300, 300], "leftover {leftover}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// Scripted game that aligns every plot at once and lands every committed cast at `home`.
