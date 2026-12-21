@@ -2292,13 +2292,25 @@ mod tests {
             r#"[{"do": "craft", "module": "Emergency Printer", "recipe_id": 77, "runs": 1}]"#,
         )
         .unwrap();
-        std::fs::write(
+        crate::stack::save_stack_file(
             &stack_path,
-            format!(
-                "version = 1\n\n[[missions]]\nid = \"fg-travel\"\npriority = 1\npath = \"{}\"\n\n[[missions]]\nid = \"bg-craft\"\npriority = 2\npath = \"{}\"\n",
-                travel_path.display(),
-                craft_path.display()
-            ),
+            &crate::stack::StackFile {
+                format: 1,
+                missions: vec![
+                    crate::stack::StackFileEntry {
+                        id: "fg-travel".into(),
+                        priority: 1,
+                        path: travel_path.display().to_string(),
+                        params: BTreeMap::new(),
+                    },
+                    crate::stack::StackFileEntry {
+                        id: "bg-craft".into(),
+                        priority: 2,
+                        path: craft_path.display().to_string(),
+                        params: BTreeMap::new(),
+                    },
+                ],
+            },
         )
         .unwrap();
 
