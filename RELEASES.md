@@ -1,0 +1,32 @@
+# Releases
+
+`gmind` distributes prebuilt binaries through GitHub Releases built from annotated `vX.Y.Z` tags.
+
+## Version source and targets
+
+- Version source: `[workspace.package]` `version` in `Cargo.toml`.
+- Rust toolchain: pinned in `.github/workflows/validation.yml` and `.github/workflows/publish.yml` (`dtolnay/rust-toolchain`, Rust 1.99.1).
+- Build command: `cargo build --release --locked --bin gmind`.
+- Release targets:
+  - `x86_64-unknown-linux-gnu` (`ubuntu-24.04`, `gmind-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz`)
+  - `aarch64-apple-darwin` (`macos-15`, `gmind-vX.Y.Z-aarch64-apple-darwin.tar.gz`)
+  - `x86_64-pc-windows-msvc` (`windows-2025`, `gmind-vX.Y.Z-x86_64-pc-windows-msvc.zip`)
+
+Each archive contains the `gmind` binary (`gmind.exe` on Windows) and `LICENSE`.
+
+## Release workflow
+
+1. Enable immutable releases in the GitHub repository settings and configure the `Validated release tags` ruleset on `refs/tags/v*` requiring `release-eligible / validate`.
+2. Commit the version bump in `Cargo.toml`, updated `Cargo.lock`, and committed release notes at `release-notes/vX.Y.Z.md` as `Release vX.Y.Z`.
+3. Push `main` without tags and wait for `release-eligible / validate` to pass on that commit.
+4. Create an annotated tag `git tag -a vX.Y.Z -m "Release vX.Y.Z"` on that exact commit and push only the tag (`git push origin vX.Y.Z`).
+5. `.github/workflows/publish.yml` verifies the tag and notes, reruns `.github/workflows/validation.yml`, builds all three target archives on clean runners, and hands the combined artifact to `wakamex/release-actions/.github/workflows/binary-release.yml@stable` to generate `SHA256SUMS`, attest and verify every asset, and create the immutable GitHub Release.
+
+## Verifying downloaded release assets
+
+```bash
+gh attestation verify gmind-vX.Y.Z-aarch64-apple-darwin.tar.gz \
+  --repo wakamex/gmind \
+  --signer-workflow wakamex/release-actions/.github/workflows/binary-release.yml
+gh release verify-asset vX.Y.Z gmind-vX.Y.Z-aarch64-apple-darwin.tar.gz --repo wakamex/gmind
+```

@@ -50,7 +50,12 @@ async fn write_frame(stream: &mut tokio::net::UnixStream, value: &Value) {
     stream.flush().await.unwrap();
 }
 
-fn handle_catalog_call(cmd: &str, shaded: &Arc<AtomicBool>) -> Value {
+fn handle_catalog_call(
+    cmd: &str,
+    shaded: &Arc<AtomicBool>,
+    craft_started: &Arc<AtomicBool>,
+    craft_collected: &Arc<AtomicBool>,
+) -> Value {
     match cmd {
         "get_ship_state" => json!({
             "in_space": true,
@@ -83,6 +88,23 @@ fn handle_catalog_call(cmd: &str, shaded: &Arc<AtomicBool>) -> Value {
                 {"module_id": 1, "type_name": "Emergency Printer", "group_name": "Printer", "online": true}
             ]
         }),
+        "list_industry" => {
+            let state = if craft_started.load(Ordering::SeqCst) && !craft_collected.load(Ordering::SeqCst) {
+                "ready"
+            } else {
+                "idle"
+            };
+            json!({"modules": [{"module_id": 1, "job": {"state": state}}]})
+        }
+        "start_job" => {
+            craft_started.store(true, Ordering::SeqCst);
+            craft_collected.store(false, Ordering::SeqCst);
+            json!({"ok": true})
+        }
+        "collect_output" => {
+            craft_collected.store(true, Ordering::SeqCst);
+            json!({"items": [{"type_name": "Thermal Salve", "quantity": 2.0}]})
+        }
         "list_nearby" => json!({
             "objects": [
                 {"ball_id": "ast-e2e", "category_name": "Asteroid", "type_name": "Silicate", "distance": 1_800.0}
@@ -138,10 +160,14 @@ async fn end_to_end_cli_over_framed_unix_socket() {
     let shaded = Arc::new(AtomicBool::new(false));
     let fly_seen = Arc::new(AtomicBool::new(false));
     let lease_released = Arc::new(AtomicBool::new(false));
+    let craft_started = Arc::new(AtomicBool::new(false));
+    let craft_collected = Arc::new(AtomicBool::new(false));
 
     let shaded_srv = shaded.clone();
     let fly_srv = fly_seen.clone();
     let rel_srv = lease_released.clone();
+    let cs_srv = craft_started.clone();
+    let cc_srv = craft_collected.clone();
 
     let server = tokio::spawn(async move {
         loop {
@@ -151,6 +177,8 @@ async fn end_to_end_cli_over_framed_unix_socket() {
             let shaded_c = shaded_srv.clone();
             let fly_c = fly_srv.clone();
             let rel_c = rel_srv.clone();
+            let cs_c = cs_srv.clone();
+            let cc_c = cc_srv.clone();
             tokio::spawn(async move {
                 while let Some(msg) = read_frame(&mut stream).await {
                     if let Some(batch) = msg.as_array() {
@@ -162,7 +190,7 @@ async fn end_to_end_cli_over_framed_unix_socket() {
                                 json!({
                                     "jsonrpc": "2.0",
                                     "id": id,
-                                    "result": handle_catalog_call(cmd, &shaded_c)
+                                    "result": handle_catalog_call(cmd, &shaded_c, &cs_c, &cc_c)
                                 })
                             })
                             .collect();
@@ -251,7 +279,7 @@ async fn end_to_end_cli_over_framed_unix_socket() {
                             if cmd == "fly_to" {
                                 fly_c.store(true, Ordering::SeqCst);
                             }
-                            let result = handle_catalog_call(cmd, &shaded_c);
+                            let result = handle_catalog_call(cmd, &shaded_c, &cs_c, &cc_c);
                             write_frame(
                                 &mut stream,
                                 &json!({"jsonrpc": "2.0", "id": id, "result": result}),
@@ -402,11 +430,11 @@ async fn end_to_end_cli_over_framed_unix_socket() {
     assert_eq!(dry_json["steps"][0]["detail"]["target_ball_id"], "ast-e2e");
     assert!(!fly_seen.load(Ordering::SeqCst));
 
-    // 7. Two-phase plan -> apply using a plain-text .gmind mission with --param.
+    // 7. Two-phase plan -> plan --diff -> apply using a parameterized plain-text .gmind mission.
     let gmind_mission_path = home.join("shade.gmind");
     std::fs::write(
         &gmind_mission_path,
-        "mission \"E2E Shade\"\nformat 1\nallow scopes observe, nav\nallow actions travel\n---\ntravel category:Asteroid shade\n",
+        "mission \"E2E Shade\"\nformat 1\nallow scopes observe, nav\nallow actions travel, wait\nparam wait_s: seconds = 1 [0..60]\n---\ntravel category:Asteroid shade\nwait $wait_s\n",
     )
     .unwrap();
     let plan_path = home.join("e2e.plan.json");
@@ -417,7 +445,7 @@ async fn end_to_end_cli_over_framed_unix_socket() {
         let p = plan_path.clone();
         move || {
             Command::new(gmind_bin())
-                .args(["plan", "--out"])
+                .args(["plan", "--param", "wait_s=0", "--out"])
                 .arg(&p)
                 .arg(&m)
                 .env("HOME", &home)
@@ -431,6 +459,31 @@ async fn end_to_end_cli_over_framed_unix_socket() {
     assert!(out.status.success(), "plan failed: {}", String::from_utf8_lossy(&out.stderr));
     assert!(plan_path.exists());
     assert!(!fly_seen.load(Ordering::SeqCst));
+
+    // 7b. plan --diff compares updated parameter binding against the saved baseline plan.
+    let out = tokio::task::spawn_blocking({
+        let home = home.clone();
+        let token_dir = token_dir.clone();
+        let m = gmind_mission_path.clone();
+        let p = plan_path.clone();
+        move || {
+            Command::new(gmind_bin())
+                .args(["plan", "--param", "wait_s=15", "--diff"])
+                .arg(&p)
+                .arg("--json")
+                .arg(&m)
+                .env("HOME", &home)
+                .env("GMIND_TOKEN_DIR", &token_dir)
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "plan --diff failed: {}", String::from_utf8_lossy(&out.stderr));
+    let diff_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(diff_json["diff"]["mission_changed"], true);
+    assert!(diff_json["diff"]["step_diffs"].as_array().is_some_and(|a| !a.is_empty()));
 
     let out = tokio::task::spawn_blocking({
         let home = home.clone();
@@ -477,6 +530,118 @@ async fn end_to_end_cli_over_framed_unix_socket() {
     assert_eq!(live_json["steps"][0]["detail"]["shaded"], true);
     assert!(fly_seen.load(Ordering::SeqCst));
     assert!(lease_released.load(Ordering::SeqCst));
+
+    // 9. Stacked missions over the real Unix socket: stack add -> stack plan -> stack apply & stack run.
+    let craft_mission_path = home.join("craft.gmind");
+    std::fs::write(
+        &craft_mission_path,
+        "mission \"E2E Craft\"\nformat 1\nallow scopes observe, nav, cargo, industry\nallow actions craft\nrequire module \"Emergency Printer\"\n---\ncraft \"Emergency Printer\" recipe=68 runs=1\n",
+    )
+    .unwrap();
+    let stack_toml = home.join("active.toml");
+    let stack_plan = home.join("stack.plan.json");
+
+    let out = tokio::task::spawn_blocking({
+        let s = stack_toml.clone();
+        let m = gmind_mission_path.clone();
+        move || {
+            Command::new(gmind_bin())
+                .args(["stack", "add"])
+                .arg(&s)
+                .args(["--priority", "1", "--id", "shade-fg", "--param", "wait_s=0"])
+                .arg(&m)
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "stack add 1 failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    let out = tokio::task::spawn_blocking({
+        let s = stack_toml.clone();
+        let m = craft_mission_path.clone();
+        move || {
+            Command::new(gmind_bin())
+                .args(["stack", "add"])
+                .arg(&s)
+                .args(["--priority", "2", "--id", "craft-bg"])
+                .arg(&m)
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "stack add 2 failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    let out = tokio::task::spawn_blocking({
+        let home = home.clone();
+        let token_dir = token_dir.clone();
+        let s = stack_toml.clone();
+        let sp = stack_plan.clone();
+        move || {
+            Command::new(gmind_bin())
+                .args(["stack", "plan", "--file"])
+                .arg(&s)
+                .args(["--out"])
+                .arg(&sp)
+                .arg("--json")
+                .env("HOME", &home)
+                .env("GMIND_TOKEN_DIR", &token_dir)
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "stack plan failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(stack_plan.exists());
+
+    let out = tokio::task::spawn_blocking({
+        let home = home.clone();
+        let token_dir = token_dir.clone();
+        let sp = stack_plan.clone();
+        move || {
+            Command::new(gmind_bin())
+                .args(["stack", "apply", "--json"])
+                .arg(&sp)
+                .env("HOME", &home)
+                .env("GMIND_TOKEN_DIR", &token_dir)
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "stack apply failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(craft_started.load(Ordering::SeqCst));
+    assert!(craft_collected.load(Ordering::SeqCst));
+
+    // Also exercise `gmind stack run` (live watched runner) end-to-end over the Unix socket.
+    craft_started.store(false, Ordering::SeqCst);
+    craft_collected.store(false, Ordering::SeqCst);
+    let out = tokio::task::spawn_blocking({
+        let home = home.clone();
+        let token_dir = token_dir.clone();
+        let s = stack_toml.clone();
+        move || {
+            Command::new(gmind_bin())
+                .args(["stack", "run", "--json"])
+                .arg(&s)
+                .env("HOME", &home)
+                .env("GMIND_TOKEN_DIR", &token_dir)
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "stack run failed: {}", String::from_utf8_lossy(&out.stderr));
+    let watch_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(watch_json["steps"].as_array().map(Vec::len), Some(4));
+    assert!(craft_started.load(Ordering::SeqCst));
+    assert!(craft_collected.load(Ordering::SeqCst));
 
     server.abort();
     let _ = std::fs::remove_file(&sock_path);

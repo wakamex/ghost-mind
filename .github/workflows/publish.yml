@@ -1,0 +1,119 @@
+name: Publish release binaries
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-tag:
+    name: Verify release tag and notes
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: wakamex/release-actions/verify-release-tag@stable
+        with:
+          version-command: sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1
+
+  validate:
+    needs: verify-tag
+    uses: ./.github/workflows/validation.yml
+
+  build:
+    name: Build release archive (${{ matrix.target }})
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+            bin: gmind
+          - os: macos-15
+            target: aarch64-apple-darwin
+            ext: tar.gz
+            bin: gmind
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            ext: zip
+            bin: gmind.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build release binary
+        run: cargo build --release --locked --bin gmind
+      - name: Package Unix archive
+        if: matrix.ext == 'tar.gz'
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          set -euo pipefail
+          stage="gmind-${TAG}-${TARGET}"
+          mkdir -p "$stage" out
+          cp "target/release/${BIN}" "$stage/${BIN}"
+          cp LICENSE "$stage/LICENSE"
+          chmod 0755 "$stage/${BIN}"
+          tar -czf "out/${stage}.tar.gz" "$stage"
+      - name: Package Windows archive
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = "gmind-$env:TAG-$env:TARGET"
+          New-Item -ItemType Directory -Force -Path $stage, out | Out-Null
+          Copy-Item "target/release/$env:BIN" "$stage/$env:BIN"
+          Copy-Item "LICENSE" "$stage/LICENSE"
+          Compress-Archive -Path $stage -DestinationPath "out/$stage.zip"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-asset-${{ matrix.target }}
+          path: out/
+          if-no-files-found: error
+
+  stage:
+    name: Stage combined release assets
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: release-asset-*
+          merge-multiple: true
+          path: release-assets
+      - name: Verify staged archives
+        run: |
+          set -euo pipefail
+          ls -la release-assets
+          test "$(ls -1 release-assets | wc -l)" -eq 3
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-assets
+          path: release-assets/
+          if-no-files-found: error
+
+  release:
+    needs: stage
+    permissions:
+      artifact-metadata: write
+      attestations: write
+      contents: write
+      id-token: write
+    uses: wakamex/release-actions/.github/workflows/binary-release.yml@stable
+    with:
+      artifact: release-assets

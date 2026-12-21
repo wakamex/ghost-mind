@@ -30,7 +30,18 @@ Once enabled, the game client writes a registry JSON file every 2 seconds into i
 
 On macOS and Linux the game reads `$HOME` only and does not consult `XDG_DATA_HOME`. Entries whose process is gone or whose heartbeat is older than 30 seconds are ignored as stale.
 
-## 2. Build from source
+## 2. Install or build from source
+
+Prebuilt binaries for Linux (`x86_64`), macOS (`arm64`), and Windows (`x86_64`) are published on GitHub Releases once tagged. Verify any downloaded archive before running it:
+
+```bash
+gh attestation verify gmind-vX.Y.Z-aarch64-apple-darwin.tar.gz \
+  --repo wakamex/gmind \
+  --signer-workflow wakamex/release-actions/.github/workflows/binary-release.yml
+gh release verify-asset vX.Y.Z gmind-vX.Y.Z-aarch64-apple-darwin.tar.gz --repo wakamex/gmind
+```
+
+Or build directly from source:
 
 ```bash
 cargo build --release

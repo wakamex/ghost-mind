@@ -1,0 +1,49 @@
+name: Validation
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build workspace
+        run: cargo build --workspace --all-targets --locked
+      - name: Test workspace
+        run: cargo test --workspace --locked
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Build release binary
+        run: cargo build --release --locked --bin gmind
+      - name: Lint bundled missions
+        run: |
+          cargo run --locked --bin gmind -- lint --strict missions/nearest-asteroid-shade.json
+          cargo run --locked --bin gmind -- lint --strict missions/nearest-asteroid-shade.gmind
+          cargo run --locked --bin gmind -- lint --strict missions/mine-and-shade.gmind
+          cargo run --locked --bin gmind -- lint --strict missions/craft-salves.gmind
+          cargo run --locked --bin gmind -- lint --strict missions/seek-shade.json
+          cargo run --locked --bin gmind -- lint --strict missions/recharge-in-shade.json
+
+  validate:
+    name: validate
+    if: always()
+    needs: [check]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: wakamex/release-actions/validate-gate@stable
+        with:
+          needs: ${{ toJSON(needs) }}
