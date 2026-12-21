@@ -6,4 +6,4 @@ allow actions craft
 require module "Emergency Printer"
 param runs: integer = 2 [1..20]
 ---
-craft "Emergency Printer" recipe=68 runs=$runs
+craft "Emergency Printer" recipe=121 runs=$runs

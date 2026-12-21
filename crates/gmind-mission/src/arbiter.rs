@@ -2295,7 +2295,18 @@ async fn run_arbiter_daemon_session_inner(
                                 machine_key,
                                 *recipe_id,
                             );
-                            industry_slots.remove(machine_key);
+                            let collected_mid = industry_slots
+                                .get(machine_key)
+                                .map(|s| s.module_id.clone());
+                            for (k, slot) in &mut industry_slots {
+                                if k == machine_key
+                                    || collected_mid
+                                        .as_ref()
+                                        .is_some_and(|mid| &slot.module_id == mid)
+                                {
+                                    slot.state = IndustryJobState::Idle;
+                                }
+                            }
                             if let Some(ref sink) = base_options.log {
                                 sink.write(
                                     "decision",
@@ -2314,8 +2325,17 @@ async fn run_arbiter_daemon_session_inner(
                             runs,
                         } => {
                             state.active_jobs.insert(machine_key.clone(), *recipe_id);
-                            if let Some(slot) = industry_slots.get_mut(machine_key) {
-                                slot.state = IndustryJobState::Running;
+                            let started_mid = industry_slots
+                                .get(machine_key)
+                                .map(|s| s.module_id.clone());
+                            for (k, slot) in &mut industry_slots {
+                                if k == machine_key
+                                    || started_mid
+                                        .as_ref()
+                                        .is_some_and(|mid| &slot.module_id == mid)
+                                {
+                                    slot.state = IndustryJobState::Running;
+                                }
                             }
                             if let Some(ref sink) = base_options.log {
                                 sink.write(
