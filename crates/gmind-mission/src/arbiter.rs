@@ -19,8 +19,9 @@
 
 use crate::daemon::{
     CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, ContactTracker, DaemonConfig,
-    DaemonReport, DaemonStatus, EventSignals, LeaseHeartbeat, clear_control_file, dispatch_hooks,
-    now_ms, park_requested, stop_requested, swap_requested, write_daemon_status,
+    DaemonReport, DaemonStatus, EventSignals, LIGHT_SECOND_M, LIGHT_YEAR_M, LeaseHeartbeat,
+    clear_control_file, dispatch_hooks, extract_system_security, now_ms, park_requested,
+    stop_requested, summarize_scan_signatures, swap_requested, write_daemon_status,
 };
 use crate::exec::nav::{DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M};
 use crate::guard::{
@@ -1624,6 +1625,8 @@ async fn run_arbiter_daemon_session_inner(
     let mut fitted_miner_id: Option<Value> = None;
     let mut prev_ship_powered = true;
     let mut prev_solar_system_id: Option<u64> = None;
+    let mut prev_ship_pos: Option<Vec3> = None;
+    let mut prev_hull_damage: Option<(f64, Instant)> = None;
     let mut last_jump_at: Option<Instant> = None;
     let mut last_chain_key: Option<String> = None;
     let mut recent_escape_occluders: Vec<(String, Instant)> = Vec::new();
@@ -1744,6 +1747,7 @@ async fn run_arbiter_daemon_session_inner(
         status.external_k = Some(snap.external_k);
 
         let saw_jump_event = signals.take_jumped();
+        let prev_sys_before_tick = prev_solar_system_id;
         let sys_changed = snap.solar_system_id != 0
             && prev_solar_system_id.is_some_and(|prev| prev != snap.solar_system_id);
         if snap.solar_system_id != 0 {
@@ -1751,6 +1755,88 @@ async fn run_arbiter_daemon_session_inner(
         }
         if saw_jump_event || sys_changed {
             last_jump_at = Some(Instant::now());
+            if !escape.active
+                && let Some(ref sink) = base_options.log
+            {
+                let map_info = client
+                    .call("get_map_info", json!({"system": ""}))
+                    .await
+                    .ok();
+                let (dest_name, dest_security, dest_status) = map_info
+                    .as_ref()
+                    .map(extract_system_security)
+                    .unwrap_or((None, None, None));
+                sink.write(
+                    "decision",
+                    "gate_jump",
+                    json!({
+                        "source": "passive",
+                        "origin_system_id": prev_sys_before_tick,
+                        "dest_system_id": snap.solar_system_id,
+                        "dest_system_name": dest_name,
+                        "dest_security": dest_security,
+                        "dest_status": dest_status,
+                    }),
+                );
+            }
+        }
+
+        // Passive post-cast distance logging (ls + ly) when Pipe 1 fires `cast_arrived`.
+        if signals.take_cast_arrived()
+            && let Some(ref sink) = base_options.log
+        {
+            let dist_m = match (prev_ship_pos, snap.position) {
+                (Some(a), Some(b))
+                    if prev_sys_before_tick.is_none()
+                        || prev_sys_before_tick == Some(snap.solar_system_id) =>
+                {
+                    Some(norm(sub(b, a)))
+                }
+                _ => None,
+            };
+            sink.write(
+                "decision",
+                "cast_completed",
+                json!({
+                    "source": "passive",
+                    "origin_system_id": prev_sys_before_tick,
+                    "dest_system_id": snap.solar_system_id,
+                    "distance_m": dist_m,
+                    "distance_ls": dist_m.map(|d| d / LIGHT_SECOND_M),
+                    "distance_ly": dist_m.map(|d| d / LIGHT_YEAR_M),
+                }),
+            );
+        }
+        if let Some(p) = snap.position {
+            prev_ship_pos = Some(p);
+        }
+
+        // Passive repair tracking: emit `decision/repair` with exact HP delta whenever hull_damage drops.
+        if let Some((prev_hd, prev_at)) = prev_hull_damage
+            && snap.hull_damage + 0.05 < prev_hd
+            && let Some(ref sink) = base_options.log
+        {
+            sink.write(
+                "decision",
+                "repair",
+                json!({
+                    "hull_damage_before": prev_hd,
+                    "hull_damage_after": snap.hull_damage,
+                    "hp_repaired": prev_hd - snap.hull_damage,
+                    "hull_hp": snap.hull_hp,
+                    "dt_s": prev_at.elapsed().as_secs_f64(),
+                }),
+            );
+        }
+        prev_hull_damage = Some((snap.hull_damage, Instant::now()));
+
+        // Passive post-scan signature strength logging when Pipe 1 fires `scan_finished`.
+        if !escape.active
+            && signals.take_scan_finished()
+            && let Some(ref sink) = base_options.log
+            && let Ok(sigs) = client.call("list_signatures", json!({})).await
+        {
+            sink.write("decision", "scan_event", summarize_scan_signatures(&sigs));
         }
 
         // Right after a stargate jump the server reports `in_space: true` with `ball_id: null`
@@ -1799,6 +1885,13 @@ async fn run_arbiter_daemon_session_inner(
                 && let Some(ref sink) = base_options.log
             {
                 for ev in character_sheet_tracker.observe(&sheet) {
+                    sink.write("decision", "skills_event", ev);
+                }
+            }
+            if let Some(mods) = poll_cache.cached_modules()
+                && let Some(ref sink) = base_options.log
+            {
+                for ev in character_sheet_tracker.observe_modules(mods) {
                     sink.write("decision", "skills_event", ev);
                 }
             }

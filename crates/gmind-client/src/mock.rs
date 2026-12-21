@@ -147,8 +147,10 @@ pub fn validate_command_arguments(
         | "list_industry"
         | "list_modules"
         | "list_prompts"
+        | "list_signatures"
         | "stop"
         | "undock" => check(&[], &[]),
+        "get_map_info" => check(&[], &["system", "item_id"]),
         "list_cargo" => check(&[], &["name"]),
         "cast_plot" => {
             check(

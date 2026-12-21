@@ -210,6 +210,11 @@ impl StaggeredPollCache {
         self.cached_beam_module_id.as_ref()
     }
 
+    /// Returns the cached `list_modules` payload, if already fetched.
+    pub fn cached_modules(&self) -> Option<&Value> {
+        self.cached_modules.as_ref()
+    }
+
     /// Returns the cached online `"Leap"` engine `module_id` from `list_modules`, if any.
     pub fn leap_module_id(&self) -> Option<Value> {
         self.cached_modules

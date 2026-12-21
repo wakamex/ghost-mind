@@ -386,6 +386,10 @@ pub async fn execute_kite_drill(
             .or_else(|| target["ball_id"].as_u64().map(|n| n.to_string()))
             .context("drill target missing ball_id")?;
         let target_ty = ship_type_label(&target).unwrap_or("NPC");
+        let target_size_m = target["radius"]
+            .as_f64()
+            .or_else(|| target["radius_m"].as_f64())
+            .or_else(|| target["size"].as_f64());
         let min_r = params
             .min_range_m
             .unwrap_or_else(|| raider_kite_min_range_m(target_ty));
@@ -479,12 +483,35 @@ pub async fn execute_kite_drill(
         if let Ok(Some(ev)) = client
             .wait_event(&["game_message"], ctx.options.poll_interval)
             .await
-            && let Some((hit, _dmg, _txt)) = parse_outgoing_combat_hit(&ev)
+            && let Some((hit, dmg, txt)) = parse_outgoing_combat_hit(&ev)
         {
             if hit {
                 hits += 1;
             } else {
                 misses += 1;
+            }
+            let lower = txt.to_ascii_lowercase();
+            let kill =
+                lower.contains("destroyed") || lower.contains("killed") || lower.contains("wrecked");
+            if let Some(ref sink) = ctx.options.log {
+                sink.write(
+                    "decision",
+                    "combat_event",
+                    json!({
+                        "source": "kite_drill",
+                        "direction": "dealt",
+                        "weapon": weapon.type_name,
+                        "target_type": target_ty,
+                        "target_size_m": target_size_m,
+                        "range_m": dist0,
+                        "damage": dmg,
+                        "hit": hit,
+                        "kill": kill,
+                        "shots_fired": shots_fired,
+                        "hits": hits,
+                        "text": txt,
+                    }),
+                );
             }
         }
         let _ = started.elapsed();

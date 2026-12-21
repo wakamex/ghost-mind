@@ -40,6 +40,74 @@ pub fn another_cut_with_cap(
     }
 }
 
+async fn cargo_item_totals(client: &mut impl GhostClient) -> BTreeMap<String, (f64, f64, String)> {
+    let mut out: BTreeMap<String, (f64, f64, String)> = BTreeMap::new();
+    let Ok(cargo) = client.call("list_cargo", json!({})).await else {
+        return out;
+    };
+    for item in cargo["items"].as_array().into_iter().flatten() {
+        let Some(name) = item["type_name"].as_str() else {
+            continue;
+        };
+        let qty = item["quantity"].as_f64().unwrap_or(0.0);
+        let vol = item["volume"]
+            .as_f64()
+            .or_else(|| item["volume_m3"].as_f64())
+            .unwrap_or(0.0);
+        let unit = item["unit"].as_str().unwrap_or("units").to_owned();
+        let entry = out
+            .entry(name.to_owned())
+            .or_insert_with(|| (0.0, 0.0, unit.clone()));
+        entry.0 += qty;
+        entry.1 += vol;
+        if entry.2 == "units" && unit != "units" {
+            entry.2 = unit;
+        }
+    }
+    out
+}
+
+async fn read_mining_fit_info(
+    client: &mut impl GhostClient,
+    primary_laser_id: &Value,
+    primary_laser_name: &str,
+) -> (usize, Vec<String>, Option<String>, Option<f64>) {
+    let mut laser_types: Vec<String> = Vec::new();
+    if let Ok(mods) = client.call("list_modules", json!({})).await {
+        for m in mods["modules"].as_array().into_iter().flatten() {
+            let name = m["type_name"].as_str().unwrap_or("");
+            let low = name.to_ascii_lowercase();
+            if (low == "cutting laser"
+                || low.contains("mining laser")
+                || low.contains("crude matter extractor"))
+                && m["online"] != false
+            {
+                laser_types.push(name.to_owned());
+            }
+        }
+    }
+    if laser_types.is_empty() {
+        laser_types.push(primary_laser_name.to_owned());
+    }
+    let laser_count = laser_types.len();
+
+    let (lens, lens_health) = match client
+        .call("list_charges", json!({"module_id": primary_laser_id}))
+        .await
+    {
+        Ok(ch) => {
+            let loaded = ch.get("loaded").or_else(|| ch.get("charge"));
+            let lens_name = loaded
+                .and_then(|l| l["type_name"].as_str().or_else(|| l["name"].as_str()))
+                .map(str::to_owned);
+            let health = loaded.and_then(|l| l["health"].as_f64());
+            (lens_name, health)
+        }
+        Err(_) => (None, None),
+    };
+    (laser_count, laser_types, lens, lens_health)
+}
+
 /// Checks that the fitted Cutting Laser holds a loaded lens or has a spare available in cargo.
 /// Silently succeeds when the client does not expose `list_charges` (empty/unsupported mock).
 pub async fn require_lens(client: &mut impl GhostClient, laser_module_id: &Value) -> Result<()> {
@@ -361,6 +429,8 @@ pub async fn execute_harvest(
 
     let laser = resolve_mining_module(client).await?;
     require_lens(client, &laser.module_id).await?;
+    let (laser_count, laser_module_types, lens_name, lens_health) =
+        read_mining_fit_info(client, &laser.module_id, &laser.type_name).await;
 
     let explicit_ball_id = if let Some(t) = params.target {
         Some(resolve_target(client, t).await?.ball_id)
@@ -497,6 +567,17 @@ pub async fn execute_harvest(
             .await,
         )?;
 
+        let rock_type = target_obj["type_name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(params.kind)
+            .to_owned();
+        let cargo_before_cut = if ctx.options.log.is_some() {
+            Some(cargo_item_totals(client).await)
+        } else {
+            None
+        };
+        let beam_started = Instant::now();
         let mut started_cut = false;
         let mut last_mine_err: Option<anyhow::Error> = None;
         for attempt in 0..4 {
@@ -618,6 +699,7 @@ pub async fn execute_harvest(
         let _ = client
             .call("stop_mining", json!({"module_id": laser.module_id}))
             .await;
+        let beam_seconds = beam_started.elapsed().as_secs_f64();
 
         // Collect dropped pieces around the rock.
         let mut taken_ids: Vec<String> = Vec::new();
@@ -664,6 +746,59 @@ pub async fn execute_harvest(
         if !taken_ids.is_empty() {
             let max_take_wait_s = params.max_rock_s.unwrap_or(25).min(25);
             wait_for_taken_pieces(client, &taken_ids, max_take_wait_s, ctx).await?;
+        }
+        if let (Some(sink), Some(before_map)) = (&ctx.options.log, cargo_before_cut) {
+            let after_map = cargo_item_totals(client).await;
+            let mut ore_extracted: Vec<Value> = Vec::new();
+            let mut ore_names: Vec<String> = Vec::new();
+            let mut total_vol_m3 = 0.0;
+            let mut total_kg = 0.0;
+            let mut total_units = 0.0;
+            for (name, (after_qty, after_vol, unit)) in &after_map {
+                let (before_qty, before_vol) = before_map
+                    .get(name)
+                    .map(|(q, v, _)| (*q, *v))
+                    .unwrap_or((0.0, 0.0));
+                let d_qty = (after_qty - before_qty).max(0.0);
+                let d_vol = (after_vol - before_vol).max(0.0);
+                if d_qty > 1e-6 || d_vol > 1e-6 {
+                    let is_kg = unit.eq_ignore_ascii_case("kg");
+                    if is_kg {
+                        total_kg += d_qty;
+                    } else {
+                        total_units += d_qty;
+                    }
+                    total_vol_m3 += d_vol;
+                    ore_names.push(name.clone());
+                    ore_extracted.push(json!({
+                        "ore_type": name,
+                        "kg": if is_kg { d_qty } else { 0.0 },
+                        "units": if is_kg { 0.0 } else { d_qty },
+                        "volume_m3": d_vol,
+                        "unit": unit,
+                    }));
+                }
+            }
+            sink.write(
+                "decision",
+                "mining_cycle",
+                json!({
+                    "cut_index": cuts,
+                    "rock_type": rock_type,
+                    "rock_ball_id": ball_id,
+                    "ore_type": if ore_names.is_empty() { None } else { Some(ore_names.join(",")) },
+                    "ore_extracted": ore_extracted,
+                    "total_volume_m3": total_vol_m3,
+                    "total_kg": total_kg,
+                    "total_units": total_units,
+                    "laser_count": laser_count,
+                    "laser_module_types": laser_module_types,
+                    "lens": lens_name,
+                    "lens_health": lens_health,
+                    "beam_seconds": beam_seconds,
+                    "pieces_taken": cut_pieces,
+                }),
+            );
         }
         by_products |= cut_pieces > 0;
         let now_worth = cargo_yield_worth(client, params.yields)

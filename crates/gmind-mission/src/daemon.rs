@@ -48,6 +48,10 @@ pub const DEFAULT_CLIENT_EXIT_AFTER_S: u64 = 15;
 pub const DEFAULT_CLIENT_EXIT_COOLDOWN_S: u64 = 120;
 /// Cadence for passive `get_character_sheet` skills/memories snapshots in `watch.ndjson` (60 s).
 pub const CHARACTER_SHEET_POLL_INTERVAL: Duration = Duration::from_secs(60);
+/// Exact metres per light-second (speed of light in vacuum).
+pub const LIGHT_SECOND_M: f64 = 299_792_458.0;
+/// Exact metres per Julian light-year (`365.25 * 86400 * c`).
+pub const LIGHT_YEAR_M: f64 = 9_460_730_472_580_800.0;
 
 /// F Prime-style dead-man heartbeat shared between the owner loop and the Pipe 2 lease renewer.
 /// Pipe 2 renews the writer lease ONLY while `is_alive(LEASE_HEARTBEAT_MAX_AGE)` is true.
@@ -109,6 +113,8 @@ pub struct EventSignals {
     pub object_changed: AtomicBool,
     pub dock_changed: AtomicBool,
     pub jumped: AtomicBool,
+    pub scan_finished: AtomicBool,
+    pub cast_arrived: AtomicBool,
     pub events_received: AtomicU64,
     wake: tokio::sync::Notify,
 }
@@ -140,6 +146,23 @@ impl EventSignals {
             s.write("event", event_name, payload.clone());
             if let Some(skills_ev) = classify_skills_pipe_event(event_name, &payload) {
                 s.write("decision", "skills_event", skills_ev);
+            }
+            if event_name == "game_message"
+                && let Some(combat_ev) = parse_combat_game_message(&payload)
+            {
+                s.write("decision", "combat_event", combat_ev);
+            }
+            if event_name == "scan_finished" {
+                s.write(
+                    "decision",
+                    "scan_event",
+                    json!({
+                        "source": "pipe1",
+                        "outcome": payload["outcome"],
+                        "reason": payload["reason"],
+                        "signatures": payload["signatures"],
+                    }),
+                );
             }
         }
 
@@ -178,6 +201,14 @@ impl EventSignals {
                 self.jumped.store(true, Ordering::Release);
                 urgent_wake = true;
             }
+            "scan_finished" => {
+                self.scan_finished.store(true, Ordering::Release);
+                urgent_wake = true;
+            }
+            "cast_arrived" => {
+                self.cast_arrived.store(true, Ordering::Release);
+                urgent_wake = true;
+            }
             "cast_landed" | "cast_stopped" | "status_effect_applied" | "fuel_low" => {
                 urgent_wake = true;
             }
@@ -214,6 +245,14 @@ impl EventSignals {
     /// Consumes the one-shot `jumped` flag (used to detect Stargate jump-in transitions).
     pub fn take_jumped(&self) -> bool {
         self.jumped.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn take_scan_finished(&self) -> bool {
+        self.scan_finished.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn take_cast_arrived(&self) -> bool {
+        self.cast_arrived.swap(false, Ordering::AcqRel)
     }
 
     /// Consumes transient combat-event triggers (`incoming_combat_hit || attacked_by || hull_low`).
@@ -281,6 +320,21 @@ pub fn classify_skills_pipe_event(event_name: &str, payload: &Value) -> Option<V
                 || lower.contains("purchased memory")
             {
                 "memory_card_bought"
+            } else if lower.contains("implant") {
+                if lower.contains("removed")
+                    || lower.contains("unplugged")
+                    || lower.contains("destroyed")
+                    || lower.contains("uninstalled")
+                {
+                    "implant_removed"
+                } else if lower.contains("fitted")
+                    || lower.contains("installed")
+                    || lower.contains("plugged")
+                {
+                    "implant_fitted"
+                } else {
+                    "implant_changed"
+                }
             } else {
                 return None;
             };
@@ -295,9 +349,177 @@ pub fn classify_skills_pipe_event(event_name: &str, payload: &Value) -> Option<V
     }
 }
 
+/// Parses a Pipe 1 `game_message` with `kind == "combat"` into a structured `decision/combat_event`
+/// payload capturing damage dealt/taken, hit/miss, kill flag, and target label.
+pub fn parse_combat_game_message(payload: &Value) -> Option<Value> {
+    if payload["kind"].as_str() != Some("combat") {
+        return None;
+    }
+    let text = payload["text"].as_str()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    let direction = if lower.contains(" from ") {
+        "taken"
+    } else {
+        "dealt"
+    };
+    let miss = lower.contains("misses") || lower.contains("missed");
+    let kill = lower.contains("destroyed") || lower.contains("killed") || lower.contains("wrecked");
+    let damage = text
+        .split_whitespace()
+        .find_map(|tok| tok.trim_matches(|c: char| !c.is_ascii_digit() && c != '.').parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let hit = !miss
+        && (damage > 0.0
+            || kill
+            || lower.contains("hit")
+            || lower.contains("smash")
+            || lower.contains("penetr")
+            || lower.contains("graze")
+            || lower.contains("glanc"));
+    let target_type = if let Some(idx) = lower.find(" from ") {
+        let rest = &text[idx + 6..];
+        rest.split(" - ")
+            .next()
+            .and_then(|s| s.split(" (").next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    } else if let Some(idx) = lower.find(" to ") {
+        let rest = &text[idx + 4..];
+        rest.split(" - ")
+            .next()
+            .and_then(|s| s.split(" (").next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    Some(json!({
+        "source": "pipe1",
+        "direction": direction,
+        "damage": damage,
+        "hit": hit,
+        "kill": kill,
+        "target_type": target_type,
+        "text": text,
+    }))
+}
+
+/// Summarizes a `list_signatures` reply into structured scan metrics (`signatures_count`,
+/// `signatures_resolved`, `max_scan_strength`, and per-signature strengths) for `decision/scan_event`.
+pub fn summarize_scan_signatures(sig_reply: &Value) -> Value {
+    let entries = sig_reply["signatures"]
+        .as_array()
+        .or_else(|| sig_reply["items"].as_array());
+    let mut count = 0usize;
+    let mut resolved = 0usize;
+    let mut max_strength = 0.0_f64;
+    let mut details = Vec::new();
+    for sig in entries.into_iter().flatten() {
+        count += 1;
+        let mut sig_max = sig["scan_strength"]
+            .as_f64()
+            .or_else(|| sig["signal_strength"].as_f64())
+            .or_else(|| sig["strength"].as_f64())
+            .unwrap_or(0.0);
+        if let Some(bars) = sig["bars"].as_object().or_else(|| sig["signals"].as_object()) {
+            for val in bars.values() {
+                if let Some(v) = val.as_f64() {
+                    sig_max = sig_max.max(v);
+                }
+            }
+        } else if let Some(bars) = sig["bars"].as_array() {
+            for b in bars {
+                if let Some(v) = b["value"]
+                    .as_f64()
+                    .or_else(|| b["strength"].as_f64())
+                    .or_else(|| b.as_f64())
+                {
+                    sig_max = sig_max.max(v);
+                }
+            }
+        }
+        let is_resolved = sig["resolved"] == true || sig_max >= 0.999;
+        if is_resolved {
+            resolved += 1;
+        }
+        max_strength = max_strength.max(sig_max);
+        details.push(json!({
+            "id": sig["scan_id"].as_u64().or_else(|| sig["id"].as_u64()),
+            "title": sig["title"].as_str().or_else(|| sig["name"].as_str()),
+            "scan_strength": sig_max,
+            "resolved": is_resolved,
+            "blur_radius_m": sig["blur_radius"].as_f64().or_else(|| sig["blur_radius_m"].as_f64()),
+            "distance_m": sig["distance"].as_f64(),
+        }));
+    }
+    json!({
+        "source": "post_scan_poll",
+        "signatures_count": count,
+        "signatures_resolved": resolved,
+        "max_scan_strength": max_strength,
+        "signatures": details,
+    })
+}
+
+/// Extracts `(system_name, security, status)` from a `get_map_info` reply.
+pub fn extract_system_security(map_info: &Value) -> (Option<String>, Option<Value>, Option<String>) {
+    let name = map_info["title"]
+        .as_str()
+        .or_else(|| map_info["name"].as_str())
+        .or_else(|| map_info["solar_system_name"].as_str())
+        .map(str::to_owned);
+    let mut security = map_info
+        .get("security")
+        .or_else(|| map_info.get("security_status"))
+        .filter(|v| !v.is_null())
+        .cloned();
+    let mut status = map_info["status"].as_str().map(str::to_owned);
+    if let Some(chips) = map_info["chips"].as_array() {
+        for chip in chips {
+            let label = chip["label"]
+                .as_str()
+                .or_else(|| chip["name"].as_str())
+                .or_else(|| chip["key"].as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let val = chip.get("value").or_else(|| chip.get("text"));
+            if label.contains("sec") && security.is_none() {
+                security = val.filter(|v| !v.is_null()).cloned();
+            } else if label.contains("status") && status.is_none() {
+                status = val.and_then(Value::as_str).map(str::to_owned);
+            } else if status.is_none()
+                && let Some(s) = chip.as_str()
+                && !s.trim().is_empty()
+            {
+                status = Some(s.trim().to_owned());
+            }
+        }
+    } else if let Some(chips) = map_info["chips"].as_object() {
+        if security.is_none() {
+            security = chips
+                .get("security")
+                .or_else(|| chips.get("security_status"))
+                .filter(|v| !v.is_null())
+                .cloned();
+        }
+        if status.is_none() {
+            status = chips
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+    }
+    (name, security, status)
+}
+
 /// Passive diff tracker over periodic `get_character_sheet` polls. Emits `decision/skills_event`
-/// markers whenever an Ascension, Crown weave/change, Memory card purchase, or session boundary
-/// occurs so offline skill-rate analysis can exclude discontinuous jumps.
+/// markers whenever an Ascension, Crown weave/change, Memory card purchase, Implant fit/remove,
+/// or session boundary occurs so offline skill-rate analysis can exclude discontinuous jumps.
 #[derive(Debug, Default, Clone)]
 pub struct CharacterSheetTracker {
     initialized: bool,
@@ -307,6 +529,8 @@ pub struct CharacterSheetTracker {
     shell_memory_ids: BTreeSet<String>,
     char_memory_ids: BTreeSet<String>,
     crown_memory_ids: BTreeSet<String>,
+    implants: Option<BTreeSet<String>>,
+    module_implants: Option<BTreeSet<String>>,
     total_acquired_complexity: Option<f64>,
     total_inherited_complexity: Option<f64>,
 }
@@ -376,7 +600,89 @@ fn sum_skill_complexities(skills: &Value) -> (Option<f64>, Option<f64>) {
     (saw_acq.then_some(acq_sum), saw_inh.then_some(inh_sum))
 }
 
+fn collect_implant_set(val: &Value) -> Option<BTreeSet<String>> {
+    let arr = val.as_array()?;
+    let mut set = BTreeSet::new();
+    for item in arr {
+        let label = item["type_name"]
+            .as_str()
+            .or_else(|| item["name"].as_str())
+            .or_else(|| item.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| item["item_id"].as_u64().map(|n| n.to_string()))
+            .or_else(|| item["type_id"].as_u64().map(|n| n.to_string()));
+        if let Some(l) = label {
+            set.insert(l);
+        }
+    }
+    Some(set)
+}
+
+fn diff_implant_sets(
+    prev: &BTreeSet<String>,
+    curr: &BTreeSet<String>,
+    source: &str,
+) -> Option<Value> {
+    if prev == curr {
+        return None;
+    }
+    let added: Vec<String> = curr.difference(prev).cloned().collect();
+    let removed: Vec<String> = prev.difference(curr).cloned().collect();
+    let event_type = match (!added.is_empty(), !removed.is_empty()) {
+        (true, false) => "implant_fitted",
+        (false, true) => "implant_removed",
+        _ => "implant_changed",
+    };
+    Some(json!({
+        "event_type": event_type,
+        "source": source,
+        "added_implants": added,
+        "removed_implants": removed,
+        "implants": curr.iter().cloned().collect::<Vec<_>>(),
+    }))
+}
+
 impl CharacterSheetTracker {
+    /// Observes a `list_modules` snapshot for any fitted implant modules (on/off or added/removed).
+    pub fn observe_modules(&mut self, mods: &Value) -> Vec<Value> {
+        let Some(arr) = mods["modules"].as_array() else {
+            return Vec::new();
+        };
+        let mut curr = BTreeSet::new();
+        for m in arr {
+            let ty = m["type_name"].as_str().unwrap_or("");
+            let grp = m["group_name"]
+                .as_str()
+                .or_else(|| m["group"].as_str())
+                .unwrap_or("");
+            let cat = m["category_name"]
+                .as_str()
+                .or_else(|| m["category"].as_str())
+                .unwrap_or("");
+            let is_implant = ty.to_ascii_lowercase().contains("implant")
+                || grp.to_ascii_lowercase().contains("implant")
+                || cat.to_ascii_lowercase().contains("implant");
+            if is_implant && m["online"] != false {
+                let id = m["module_id"]
+                    .as_u64()
+                    .map(|n| n.to_string())
+                    .or_else(|| m["module_id"].as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                curr.insert(format!("{ty}:{id}"));
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(ref prev) = self.module_implants
+            && let Some(ev) = diff_implant_sets(prev, &curr, "list_modules")
+        {
+            out.push(ev);
+        }
+        self.module_implants = Some(curr);
+        out
+    }
+
     /// Observes one `get_character_sheet` RPC result and returns zero or more structured
     /// `decision/skills_event` payloads marking discontinuous events to exclude from activity rates.
     pub fn observe(&mut self, sheet: &Value) -> Vec<Value> {
@@ -401,6 +707,7 @@ impl CharacterSheetTracker {
         let mut crown_mem_ids = shell_crown_ids;
         crown_mem_ids.extend(char_crown_ids);
         let (acq_total, inh_total) = sum_skill_complexities(&sheet["skills"]);
+        let sheet_implants = sheet.get("implants").and_then(collect_implant_set);
 
         let mut events = Vec::new();
         if !self.initialized {
@@ -517,6 +824,14 @@ impl CharacterSheetTracker {
             }
         }
 
+        if let Some(curr_implants) = sheet_implants {
+            if let Some(ref prev_implants) = self.implants
+                && let Some(ev) = diff_implant_sets(prev_implants, &curr_implants, "character_sheet")
+            {
+                events.push(ev);
+            }
+            self.implants = Some(curr_implants);
+        }
         if incarnation.is_some() {
             self.incarnation = incarnation;
         }
@@ -938,6 +1253,9 @@ pub async fn run_shadow_session(
     let mut contacts = ContactTracker::default();
     let mut last_chain_key: Option<String> = None;
     let mut baseline_hull: Option<f64> = None;
+    let mut prev_hull_damage: Option<(f64, Instant)> = None;
+    let mut prev_pos: Option<ghost_world::shapes::Vec3> = None;
+    let mut prev_sys: Option<u64> = None;
     let mut overview_tick = 0u64;
     let mut ticks = 0u64;
     let mut psf_snapshots_emitted = 0u64;
@@ -992,6 +1310,88 @@ pub async fn run_shadow_session(
         }
 
         let (snap, extras) = read_live_tick_batch(client, &limits, &mut poll_cache).await?;
+        // Passive repair tracking: emit `decision/repair` whenever hull_damage decreases.
+        if let Some((prev_hd, prev_at)) = prev_hull_damage
+            && snap.hull_damage + 0.05 < prev_hd
+        {
+            sink.write(
+                "decision",
+                "repair",
+                json!({
+                    "hull_damage_before": prev_hd,
+                    "hull_damage_after": snap.hull_damage,
+                    "hp_repaired": prev_hd - snap.hull_damage,
+                    "hull_hp": snap.hull_hp,
+                    "dt_s": prev_at.elapsed().as_secs_f64(),
+                }),
+            );
+        }
+        prev_hull_damage = Some((snap.hull_damage, Instant::now()));
+
+        // Passive post-cast distance logging (ls + ly) when Pipe 1 fires `cast_arrived`.
+        if signals.take_cast_arrived() {
+            let dist_m = match (prev_pos, snap.position) {
+                (Some(a), Some(b))
+                    if prev_sys.is_none() || prev_sys == Some(snap.solar_system_id) =>
+                {
+                    Some(ghost_world::shapes::norm(ghost_world::shapes::sub(b, a)))
+                }
+                _ => None,
+            };
+            sink.write(
+                "decision",
+                "cast_completed",
+                json!({
+                    "source": "passive",
+                    "origin_system_id": prev_sys,
+                    "dest_system_id": snap.solar_system_id,
+                    "distance_m": dist_m,
+                    "distance_ls": dist_m.map(|d| d / LIGHT_SECOND_M),
+                    "distance_ly": dist_m.map(|d| d / LIGHT_YEAR_M),
+                }),
+            );
+        }
+
+        // Passive gate jump logging with destination system security/status.
+        let saw_jump = signals.take_jumped();
+        let sys_changed =
+            snap.solar_system_id != 0 && prev_sys.is_some_and(|p| p != snap.solar_system_id);
+        if saw_jump || sys_changed {
+            let map_info = client
+                .call("get_map_info", json!({"system": ""}))
+                .await
+                .ok();
+            let (dest_name, dest_security, dest_status) = map_info
+                .as_ref()
+                .map(extract_system_security)
+                .unwrap_or((None, None, None));
+            sink.write(
+                "decision",
+                "gate_jump",
+                json!({
+                    "source": "passive",
+                    "origin_system_id": prev_sys,
+                    "dest_system_id": snap.solar_system_id,
+                    "dest_system_name": dest_name,
+                    "dest_security": dest_security,
+                    "dest_status": dest_status,
+                }),
+            );
+        }
+        if snap.solar_system_id != 0 {
+            prev_sys = Some(snap.solar_system_id);
+        }
+        if let Some(p) = snap.position {
+            prev_pos = Some(p);
+        }
+
+        // Passive post-scan signature strength logging when Pipe 1 fires `scan_finished`.
+        if signals.take_scan_finished()
+            && let Ok(sigs) = client.call("list_signatures", json!({})).await
+        {
+            sink.write("decision", "scan_event", summarize_scan_signatures(&sigs));
+        }
+
         let base_hull = match baseline_hull {
             None => {
                 baseline_hull = Some(snap.hull_damage);
@@ -1023,6 +1423,11 @@ pub async fn run_shadow_session(
             last_character_sheet_at = Some(Instant::now());
             if let Ok(sheet) = client.call("get_character_sheet", json!({})).await {
                 for ev in character_sheet_tracker.observe(&sheet) {
+                    sink.write("decision", "skills_event", ev);
+                }
+            }
+            if let Some(mods) = poll_cache.cached_modules() {
+                for ev in character_sheet_tracker.observe_modules(mods) {
                     sink.write("decision", "skills_event", ev);
                 }
             }
@@ -2827,5 +3232,68 @@ mod tests {
         assert!(
             classify_skills_pipe_event("game_message", &json!({"text": "Ship stopping"})).is_none()
         );
+
+        // Implant fit/remove tracking from character sheet and list_modules.
+        let imp1 = json!({
+            "character_id": 1000001,
+            "incarnation": "Shell Beta",
+            "implants": [{"type_name": "Neural Accelerator"}]
+        });
+        let _ = tracker.observe(&imp1);
+        let imp2 = json!({
+            "character_id": 1000001,
+            "incarnation": "Shell Beta",
+            "implants": []
+        });
+        let ev_imp = tracker.observe(&imp2);
+        assert!(ev_imp.iter().any(|e| e["event_type"] == "implant_removed"), "{ev_imp:?}");
+
+        let _ = tracker.observe_modules(&json!({"modules": []}));
+        let ev_mod_imp = tracker.observe_modules(&json!({"modules": [
+            {"module_id": 501, "type_name": "Mining Implant Mk1", "group": "Implant", "online": true}
+        ]}));
+        assert!(ev_mod_imp.iter().any(|e| e["event_type"] == "implant_fitted"), "{ev_mod_imp:?}");
+
+        // Combat message parsing (taken vs dealt + kill).
+        let taken = parse_combat_game_message(&json!({
+            "kind": "combat",
+            "text": "142 from Frail Mycena - Hits"
+        }))
+        .unwrap();
+        assert_eq!(taken["direction"], "taken");
+        assert_eq!(taken["damage"], 142.0);
+        assert_eq!(taken["hit"], true);
+        assert_eq!(taken["target_type"], "Frail Mycena");
+
+        let dealt_kill = parse_combat_game_message(&json!({
+            "kind": "combat",
+            "text": "310 to Frail Mycena - Destroyed"
+        }))
+        .unwrap();
+        assert_eq!(dealt_kill["direction"], "dealt");
+        assert_eq!(dealt_kill["damage"], 310.0);
+        assert_eq!(dealt_kill["kill"], true);
+
+        // Scan signatures summary & system security extraction.
+        let scan_sum = summarize_scan_signatures(&json!({
+            "signatures": [
+                {"scan_id": 1, "title": "Garden", "bars": {"BASE": 1.0, "MASS": 0.8}, "distance": 50000.0},
+                {"scan_id": 2, "title": "Unknown", "bars": {"BASE": 0.4}, "distance": 120000.0}
+            ]
+        }));
+        assert_eq!(scan_sum["signatures_count"], 2);
+        assert_eq!(scan_sum["signatures_resolved"], 1);
+        assert_eq!(scan_sum["max_scan_strength"], 1.0);
+
+        let (sys_name, sec, status) = extract_system_security(&json!({
+            "title": "System Alpha",
+            "chips": [
+                {"label": "Security", "value": -0.5},
+                {"label": "Status", "value": "PRISTINE"}
+            ]
+        }));
+        assert_eq!(sys_name.as_deref(), Some("System Alpha"));
+        assert_eq!(sec, Some(json!(-0.5)));
+        assert_eq!(status.as_deref(), Some("PRISTINE"));
     }
 }

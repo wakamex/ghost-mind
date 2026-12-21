@@ -1,7 +1,10 @@
 //! Safe mission runner with `--dry-run`, anti-sun shade parking, continuous threat checks,
 //! and live `ghost-world` backup execution (escape to shade / consumable wrap on preemption).
 
-use crate::daemon::{EventSignals, LeaseHeartbeat, park_requested, stop_requested, swap_requested};
+use crate::daemon::{
+    EventSignals, LIGHT_SECOND_M, LIGHT_YEAR_M, LeaseHeartbeat, extract_system_security,
+    park_requested, stop_requested, swap_requested,
+};
 use crate::exec::ExecContext;
 use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, WaypointDetourHook, travel_point_multihop};
 use crate::guard::{
@@ -1890,7 +1893,24 @@ async fn execute_cast_depth(
         pre_commit.certify_cast(dest_pos, spread, dest_k, salves, &options.avoid_zones),
     )?;
 
-    commit_and_land_cast(client, &label, prior_arrival.as_ref(), options).await?;
+    let planned_distance_m = if hop_dist > 0.0 {
+        Some(hop_dist)
+    } else {
+        plot_args["distance"].as_f64().filter(|&d| d > 0.0)
+    };
+    let cast_target_id = plot_args["target_id"]
+        .as_u64()
+        .filter(|&id| id > 0)
+        .or(target_id);
+    commit_and_land_cast(
+        client,
+        &label,
+        prior_arrival.as_ref(),
+        planned_distance_m,
+        cast_target_id,
+        options,
+    )
+    .await?;
 
     Ok(json!({
         "destination": label,
@@ -2046,15 +2066,27 @@ async fn align_cast_plot(
 
 /// Commits an aligned cast once (honoring `pending: true` without double-committing) and waits
 /// for landing while beating `LeaseHeartbeat` on every poll, failing on `outcome: "locus"` or
-/// `"broke"`, and enforcing charge-start and landing timeouts.
+/// `"broke"`, enforcing charge-start and landing timeouts, and recording `decision/cast_completed`
+/// with distance in metres, light-seconds, and light-years.
 async fn commit_and_land_cast(
     client: &mut impl GhostClient,
     label: &str,
     prior_arrival: Option<&Value>,
+    planned_distance_m: Option<f64>,
+    target_id: Option<u64>,
     options: &RunOptions,
 ) -> Result<()> {
     let mut lease = LeaseKeeper::for_options(options);
     lease.tick(client).await;
+
+    let (origin_pos, origin_sys) = if options.log.is_some() {
+        match client.call("get_ship_state", json!({})).await {
+            Ok(st) => (parse_vec3(&st["position"]), st["solar_system_id"].as_u64()),
+            Err(_) => (None, None),
+        }
+    } else {
+        (None, None)
+    };
 
     let commit_res = client.call("cast_commit", json!({})).await?;
     let commit_pending = commit_res["pending"] == true;
@@ -2100,6 +2132,17 @@ async fn commit_and_land_cast(
                 if let Some(reason) = cast_arrival_failure_reason(&parsed) {
                     bail!("cast landing failed for {label}: {reason}");
                 }
+                emit_cast_completed_decision(
+                    client,
+                    label,
+                    origin_pos,
+                    origin_sys,
+                    planned_distance_m,
+                    target_id,
+                    parsed.arrival_outcome.as_deref().unwrap_or("arrived"),
+                    options,
+                )
+                .await;
                 return Ok(());
             }
             _ => {}
@@ -2130,6 +2173,17 @@ async fn commit_and_land_cast(
             {
                 bail!("cast landing failed for {label}: {reason}");
             }
+            emit_cast_completed_decision(
+                client,
+                label,
+                origin_pos,
+                origin_sys,
+                planned_distance_m,
+                target_id,
+                parsed.arrival_outcome.as_deref().unwrap_or("arrived"),
+                options,
+            )
+            .await;
             return Ok(());
         }
         if !saw_active_charge
@@ -2159,6 +2213,49 @@ async fn commit_and_land_cast(
     bail!("cast did not complete landing before timeout for {label}")
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn emit_cast_completed_decision(
+    client: &mut impl GhostClient,
+    label: &str,
+    origin_pos: Option<[f64; 3]>,
+    origin_sys: Option<u64>,
+    planned_distance_m: Option<f64>,
+    target_id: Option<u64>,
+    outcome: &str,
+    options: &RunOptions,
+) {
+    let Some(ref sink) = options.log else {
+        return;
+    };
+    let (dest_pos, dest_sys) = match client.call("get_ship_state", json!({})).await {
+        Ok(st) => (parse_vec3(&st["position"]), st["solar_system_id"].as_u64()),
+        Err(_) => (None, None),
+    };
+    let measured_m = match (origin_pos, dest_pos) {
+        (Some(a), Some(b)) if origin_sys.is_none() || origin_sys == dest_sys => {
+            let d = norm(sub(b, a));
+            (d > 1.0).then_some(d)
+        }
+        _ => None,
+    };
+    let distance_m = measured_m.or(planned_distance_m);
+    sink.write(
+        "decision",
+        "cast_completed",
+        json!({
+            "source": "executor",
+            "label": label,
+            "outcome": outcome,
+            "target_id": target_id,
+            "origin_system_id": origin_sys,
+            "dest_system_id": dest_sys,
+            "distance_m": distance_m,
+            "distance_ls": distance_m.map(|d| d / LIGHT_SECOND_M),
+            "distance_ly": distance_m.map(|d| d / LIGHT_YEAR_M),
+        }),
+    );
+}
+
 /// Shared non-recursive escape cast helper (`cast_plot` -> align -> `cast_commit` -> land) used
 /// by `guard::execute_escape_cast`, `exec/harvest` rift-extract escape, and
 /// `arbiter::ShipCommand::CastToPoint`.
@@ -2168,9 +2265,19 @@ pub(crate) async fn execute_cast_escape_sequence(
     label: &str,
     options: &RunOptions,
 ) -> Result<()> {
+    let planned_distance_m = plot_args["distance"].as_f64().filter(|&d| d > 0.0);
+    let target_id = plot_args["target_id"].as_u64().filter(|&id| id > 0);
     match align_cast_plot(client, &plot_args, label, false, 0.0, options).await? {
         CastAlignOutcome::Aligned { prior_arrival } => {
-            commit_and_land_cast(client, label, prior_arrival.as_ref(), options).await
+            commit_and_land_cast(
+                client,
+                label,
+                prior_arrival.as_ref(),
+                planned_distance_m,
+                target_id,
+                options,
+            )
+            .await
         }
         CastAlignOutcome::Stopped(reason) => bail!("escape cast stopped: {reason}"),
         CastAlignOutcome::Preempted { context, .. } => bail!("{context}"),
@@ -2253,7 +2360,8 @@ async fn execute_jump(
         "jump",
         certify_jump_live(client, &pre, &options.avoid_zones).await,
     )?;
-    client.call("jump", json!({"ball_id": ball_id})).await?;
+    let jump_reply = client.call("jump", json!({"ball_id": ball_id})).await?;
+    let gate_type = jump_reply["gate"].as_str().map(str::to_owned);
 
     let mut lease = LeaseKeeper::for_options(options);
     for _ in 0..options.max_flight_polls.min(30) {
@@ -2276,15 +2384,46 @@ async fn execute_jump(
                         }
                     }
                 }
+                let map_info = if options.log.is_some() {
+                    client
+                        .call("get_map_info", json!({"system": ""}))
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+                let (dest_name, dest_security, dest_status) = map_info
+                    .as_ref()
+                    .map(extract_system_security)
+                    .unwrap_or((None, None, None));
+                if let Some(ref sink) = options.log {
+                    sink.write(
+                        "decision",
+                        "gate_jump",
+                        json!({
+                            "source": "executor",
+                            "gate": label,
+                            "gate_type": gate_type,
+                            "origin_system_id": start_system,
+                            "dest_system_id": new_sys,
+                            "dest_system_name": dest_name,
+                            "dest_security": dest_security,
+                            "dest_status": dest_status,
+                        }),
+                    );
+                }
                 return Ok(json!({
                     "gate": label,
+                    "gate_type": gate_type,
                     "from_system": start_system,
                     "to_system": new_sys,
+                    "dest_security": dest_security,
+                    "dest_status": dest_status,
                 }));
             }
         }
     }
-    Ok(json!({"gate": label, "jumped": true}))
+    Ok(json!({"gate": label, "gate_type": gate_type, "jumped": true}))
 }
 
 #[allow(clippy::too_many_arguments)]
