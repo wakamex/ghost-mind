@@ -144,6 +144,7 @@ pub struct LiveTickExtras {
 #[derive(Debug, Default, Clone)]
 pub struct StaggeredPollCache {
     tick: u64,
+    batch_tick: u64,
     cached_system_id: Option<u64>,
     last_nearby_tick: Option<u64>,
     last_cargo_tick: Option<u64>,
@@ -154,6 +155,11 @@ pub struct StaggeredPollCache {
     cached_suns: Option<Vec<[f64; 3]>>,
     cached_modules: Option<Value>,
     cached_beam_module_id: Option<Value>,
+    cached_dock_status: Option<Value>,
+    cached_flight_input: Option<Value>,
+    cached_abilities: Option<Value>,
+    cached_beam_state: Option<Value>,
+    last_speed_mps: f64,
     cached_occluders: HashMap<String, CachedOccluder>,
 }
 
@@ -173,21 +179,30 @@ impl StaggeredPollCache {
             return;
         }
         if self.cached_system_id != Some(solar_system_id) {
+            let switched_system = self.cached_system_id.is_some();
             self.cached_system_id = Some(solar_system_id);
-            self.cached_suns = None;
-            self.cached_modules = None;
-            self.cached_beam_module_id = None;
-            self.last_modules_tick = None;
-            self.cached_occluders.clear();
-            self.cached_nearby = None;
-            self.last_nearby_tick = None;
+            if switched_system {
+                self.cached_suns = None;
+                self.cached_modules = None;
+                self.cached_beam_module_id = None;
+                self.cached_beam_state = None;
+                self.cached_dock_status = None;
+                self.cached_abilities = None;
+                self.last_modules_tick = None;
+                self.cached_occluders.clear();
+                self.cached_nearby = None;
+                self.last_nearby_tick = None;
+            }
         }
     }
 
-    /// Invalidates cached module state (for example after `dock_changed` or fitting changes).
+    /// Invalidates cached module/dock/ability state (for example after `dock_changed` or fitting changes).
     pub fn invalidate_modules(&mut self) {
         self.cached_modules = None;
         self.cached_beam_module_id = None;
+        self.cached_beam_state = None;
+        self.cached_dock_status = None;
+        self.cached_abilities = None;
         self.last_modules_tick = None;
     }
 
@@ -245,7 +260,7 @@ impl StaggeredPollCache {
 
     fn record_modules(&mut self, value: Value) {
         self.last_modules_tick = Some(self.tick);
-        self.cached_beam_module_id = value["modules"]
+        let new_beam = value["modules"]
             .as_array()
             .into_iter()
             .flatten()
@@ -254,7 +269,41 @@ impl StaggeredPollCache {
                 ty.contains("cutting laser") || ty.contains("mining") || ty.contains("extractor")
             })
             .and_then(|m| m.get("module_id").filter(|v| !v.is_null()).cloned());
+        if new_beam != self.cached_beam_module_id {
+            self.cached_beam_state = None;
+        }
+        self.cached_beam_module_id = new_beam;
         self.cached_modules = Some(value);
+    }
+
+    fn plan_secondary_batch_polls(&mut self) -> (bool, bool, bool, Option<Value>) {
+        self.batch_tick = self.batch_tick.saturating_add(1);
+        let t = self.batch_tick;
+        let docking_active = self
+            .cached_dock_status
+            .as_ref()
+            .is_some_and(|d| d["docking_mode"] == true);
+        let flight_active = self.last_speed_mps >= CRAFT_PARKED_SPEED_MPS
+            || self
+                .cached_flight_input
+                .as_ref()
+                .is_some_and(|f| !f["guided"]["flight"].is_null());
+        let beam_firing = self
+            .cached_beam_state
+            .as_ref()
+            .is_some_and(|b| b["firing"] == true);
+
+        let poll_dock =
+            self.cached_dock_status.is_none() || docking_active || t.is_multiple_of(5);
+        let poll_flight = self.cached_flight_input.is_none()
+            || (flight_active && t.is_multiple_of(2))
+            || t % 4 == 1;
+        let poll_abilities = self.cached_abilities.is_none() || t % 5 == 2;
+        let poll_beam = self.cached_beam_module_id.as_ref().and_then(|mid| {
+            let due = self.cached_beam_state.is_none() || beam_firing || t % 4 == 3;
+            due.then(|| mid.clone())
+        });
+        (poll_dock, poll_flight, poll_abilities, poll_beam)
     }
 }
 
@@ -951,26 +1000,34 @@ impl SafetyVerdict {
     }
 }
 
-/// Reads the 9 core 1 Hz telemetry polls (plus `get_beam_state` when a beam `module_id` is known)
-/// in ONE `call_batch` RPC so shadow/guard/arbiter loops run at ~1 Hz (~150 ms/tick) and never
-/// send an invalid empty `get_beam_state` call when no Cutting Laser / Extractor is fitted.
+/// Reads the 6 essential 1 Hz telemetry polls (`get_ship_state`, `get_temperature`,
+/// `get_shell_status`, `get_vitals`, `list_ships`, `get_cast_status`) plus staggered secondary
+/// polls (`get_dock_status`, `get_flight_input`, `list_abilities`, and `get_beam_state` when a
+/// beam `module_id` is cached) in ONE `call_batch` RPC so steady-state Pipe 3 traffic stays at
+/// ~7 req/s, well below Ghost Protocol's ~20 req/s per-connection rate limit.
 pub async fn read_live_tick_batch(
     client: &mut impl GhostClient,
     limits: &SafetyLimits,
-    beam_module_id: Option<&Value>,
+    cache: &mut StaggeredPollCache,
 ) -> Result<(SafetySnapshot, LiveTickExtras)> {
-    let mut calls: Vec<(&str, Value)> = vec![
-        ("get_ship_state", json!({})),
-        ("get_temperature", json!({})),
-        ("get_shell_status", json!({})),
-        ("get_vitals", json!({})),
-        ("list_ships", json!({})),
-        ("get_dock_status", json!({})),
-        ("get_flight_input", json!({})),
-        ("get_cast_status", json!({})),
-        ("list_abilities", json!({})),
-    ];
-    if let Some(mid) = beam_module_id {
+    let (poll_dock, poll_flight, poll_abilities, poll_beam) = cache.plan_secondary_batch_polls();
+    let mut calls: Vec<(&str, Value)> = Vec::with_capacity(10);
+    calls.push(("get_ship_state", json!({})));
+    calls.push(("get_temperature", json!({})));
+    calls.push(("get_shell_status", json!({})));
+    calls.push(("get_vitals", json!({})));
+    calls.push(("list_ships", json!({})));
+    calls.push(("get_cast_status", json!({})));
+    if poll_dock {
+        calls.push(("get_dock_status", json!({})));
+    }
+    if poll_flight {
+        calls.push(("get_flight_input", json!({})));
+    }
+    if poll_abilities {
+        calls.push(("list_abilities", json!({})));
+    }
+    if let Some(ref mid) = poll_beam {
         calls.push(("get_beam_state", json!({"module_id": mid})));
     }
     let batch = client
@@ -999,23 +1056,33 @@ pub async fn read_live_tick_batch(
         .next()
         .context("missing list_ships reply")?
         .context("list_ships failed")?;
+    let cast_status = iter.next().and_then(Result::ok);
+
+    if poll_dock && let Some(v) = iter.next().and_then(Result::ok) {
+        cache.cached_dock_status = Some(v);
+    }
+    if poll_flight && let Some(v) = iter.next().and_then(Result::ok) {
+        cache.cached_flight_input = Some(v);
+    }
+    if poll_abilities && let Some(v) = iter.next().and_then(Result::ok) {
+        cache.cached_abilities = Some(v);
+    }
+    if poll_beam.is_some() && let Some(v) = iter.next().and_then(Result::ok) {
+        cache.cached_beam_state = Some(v);
+    }
+
+    let snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
+    cache.last_speed_mps = snap.speed;
 
     let extras = LiveTickExtras {
-        dock_status: iter.next().and_then(Result::ok),
-        flight_input: iter.next().and_then(Result::ok),
-        cast_status: iter.next().and_then(Result::ok),
-        abilities: iter.next().and_then(Result::ok),
-        beam_state: if beam_module_id.is_some() {
-            iter.next().and_then(Result::ok)
-        } else {
-            None
-        },
+        dock_status: cache.cached_dock_status.clone(),
+        flight_input: cache.cached_flight_input.clone(),
+        cast_status,
+        abilities: cache.cached_abilities.clone(),
+        beam_state: cache.cached_beam_state.clone(),
     };
 
-    Ok((
-        snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits),
-        extras,
-    ))
+    Ok((snap, extras))
 }
 
 /// Reads ship state, temperature, shell status, vitals, and nearby ships in one 5-call batch.
@@ -1481,24 +1548,47 @@ mod tests {
         let overlay = LocalOverlay::default();
         let mut cache = StaggeredPollCache::new();
 
-        for _ in 0..5 {
-            let (snap, extras) =
-                read_live_tick_batch(&mut client, &limits, cache.beam_module_id())
-                    .await
-                    .unwrap();
+        for _ in 0..10 {
+            let (snap, extras) = read_live_tick_batch(&mut client, &limits, &mut cache)
+                .await
+                .unwrap();
             let ws = build_live_world_state_from_tick(&mut client, &snap, &extras, &overlay, &mut cache)
                 .await;
             assert_eq!(ws.occluders.len(), 2);
             assert_eq!(ws.suns.len(), 1);
+            assert!(extras.dock_status.is_some(), "cached dock_status must stay populated");
+            assert!(extras.flight_input.is_some(), "cached flight_input must stay populated");
+            assert!(extras.abilities.is_some(), "cached abilities must stay populated");
         }
 
         let count = |cmd: &str| client.history().iter().filter(|c| c.command == cmd).count();
-        assert_eq!(count("get_flight_input"), 5, "batched 1 Hz poll must include get_flight_input");
+        assert_eq!(count("get_ship_state"), 10, "core 1 Hz poll runs every tick");
+        assert_eq!(count("get_cast_status"), 10, "core 1 Hz cast poll runs every tick");
+        assert!(
+            (2..=4).contains(&count("get_flight_input")),
+            "idle get_flight_input must stagger across 10 ticks, got {}",
+            count("get_flight_input")
+        );
+        assert!(
+            (2..=3).contains(&count("get_dock_status")),
+            "idle get_dock_status must stagger across 10 ticks, got {}",
+            count("get_dock_status")
+        );
+        assert!(
+            (2..=3).contains(&count("list_abilities")),
+            "idle list_abilities must stagger across 10 ticks, got {}",
+            count("list_abilities")
+        );
         assert_eq!(count("get_beam_state"), 0, "must skip get_beam_state when no laser is fitted");
         assert_eq!(count("list_landmarks"), 1, "suns must be cached per system");
         assert_eq!(count("list_modules"), 1, "modules must be cached across ticks");
         assert_eq!(count("get_direction"), 2, "static occluder directions must be cached by ball_id");
         assert_eq!(count("get_collision_shapes"), 2, "static occluder collision shapes must be queried once per ball_id");
+        assert!(
+            client.history().len() <= 80,
+            "10 idle ticks must stay well under Ghost Protocol's 20 req/s cap (~7-8 req/s), got {}",
+            client.history().len()
+        );
     }
 
     #[tokio::test]
@@ -1539,7 +1629,7 @@ mod tests {
         let mut cache = StaggeredPollCache::new();
 
         // Tick 1 primes list_modules without calling empty get_beam_state; tick 2 polls module_id 4242.
-        let (snap1, extras1) = read_live_tick_batch(&mut client, &limits, cache.beam_module_id())
+        let (snap1, extras1) = read_live_tick_batch(&mut client, &limits, &mut cache)
             .await
             .unwrap();
         assert!(extras1.beam_state.is_none());
@@ -1547,7 +1637,7 @@ mod tests {
             .await;
         assert_eq!(cache.beam_module_id(), Some(&json!(4242)));
 
-        let (_snap2, extras2) = read_live_tick_batch(&mut client, &limits, cache.beam_module_id())
+        let (_snap2, extras2) = read_live_tick_batch(&mut client, &limits, &mut cache)
             .await
             .unwrap();
         assert_eq!(extras2.beam_state, Some(json!({"firing": true})));
@@ -1610,7 +1700,7 @@ tier = "hunter"
         .unwrap();
         let limits = SafetyLimits::default();
         let mut cache = StaggeredPollCache::new();
-        let (snap, extras) = read_live_tick_batch(&mut client, &limits, cache.beam_module_id())
+        let (snap, extras) = read_live_tick_batch(&mut client, &limits, &mut cache)
             .await
             .unwrap();
         let ws = build_live_world_state_from_tick(&mut client, &snap, &extras, &overlay, &mut cache)

@@ -1533,8 +1533,7 @@ pub async fn run_arbiter_daemon_session(
         let industry_wakeup = signals.take_industry_job_ready();
 
         // 1. OBSERVE: one batched 1 Hz telemetry RPC + cached static occluders + 3D player coords.
-        let (snap, extras) =
-            read_live_tick_batch(client, &limits, poll_cache.beam_module_id()).await?;
+        let (snap, extras) = read_live_tick_batch(client, &limits, &mut poll_cache).await?;
         let base_hull = *baseline_hull.get_or_insert(snap.hull_damage);
         status.ticks = ticks;
         status.updated_ms = now_ms();
@@ -1878,6 +1877,7 @@ pub async fn run_arbiter_daemon_session(
                         recipe_id,
                         ..
                     } => {
+                        state.active_jobs.remove(machine_key);
                         mark_craft_batch_collected(
                             &mut state.goals,
                             &win.goal_id,
@@ -1950,7 +1950,7 @@ pub async fn run_arbiter_daemon_session(
 
         write_daemon_status(&config.status_file, &status);
 
-        // Wait up to tick_interval (default 500 ms) or wake in <1 ms on any Pipe 1 event.
+        // Wait up to tick_interval (default 1 s) or wake in <1 ms on urgent Pipe 1 events.
         let remaining = config.tick_interval.saturating_sub(tick_started.elapsed());
         if remaining > Duration::ZERO {
             signals.wait_or_timeout(remaining).await;
@@ -2781,6 +2781,15 @@ mod tests {
         assert!(body.contains("\"from\":\"Rest\",\"to\":\"Mission\""), "{body}");
         assert!(body.contains("\"kind\":\"decision\",\"name\":\"craft_started\""), "{body}");
         assert!(body.contains("\"kind\":\"decision\",\"name\":\"crafted\""), "{body}");
+
+        let state_path = dir.join("daemon_state.json");
+        assert!(state_path.exists(), "daemon_state.json must be saved");
+        let persisted = ArbiterState::load(&state_path).unwrap();
+        assert!(
+            persisted.active_jobs.is_empty(),
+            "CollectCraft must clear active_jobs in daemon_state.json, found {:?}",
+            persisted.active_jobs
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -130,33 +130,45 @@ impl EventSignals {
             s.write("event", event_name, payload.clone());
         }
 
+        let mut urgent_wake = false;
         match event_name {
             "game_message" => {
                 if is_incoming_combat_hit(&payload) {
                     self.incoming_combat_hit.store(true, Ordering::Release);
+                    urgent_wake = true;
                 }
             }
             "attacked_by" => {
                 self.attacked_by.store(true, Ordering::Release);
+                urgent_wake = true;
             }
             "locked_by" => {
                 self.locked_by.store(true, Ordering::Release);
+                urgent_wake = true;
             }
             "hull_low" => {
                 self.hull_low.store(true, Ordering::Release);
+                urgent_wake = true;
             }
             "industry_job_ready" => {
                 self.industry_job_ready.store(true, Ordering::Release);
+                urgent_wake = true;
             }
             "object_added" | "object_removed" => {
                 self.object_changed.store(true, Ordering::Release);
             }
             "dock_changed" => {
                 self.dock_changed.store(true, Ordering::Release);
+                urgent_wake = true;
+            }
+            "jumped" | "cast_landed" | "cast_stopped" | "status_effect_applied" => {
+                urgent_wake = true;
             }
             _ => {}
         }
-        self.wake.notify_one();
+        if urgent_wake {
+            self.wake.notify_one();
+        }
     }
 
     /// Wakes the owner loop immediately when a Pipe 1 event arrives, or returns after `timeout`.
@@ -590,8 +602,7 @@ pub async fn run_shadow_session(
             poll_cache.invalidate_modules();
         }
 
-        let (snap, extras) =
-            read_live_tick_batch(client, &limits, poll_cache.beam_module_id()).await?;
+        let (snap, extras) = read_live_tick_batch(client, &limits, &mut poll_cache).await?;
         let base_hull = *baseline_hull.get_or_insert(snap.hull_damage);
 
         // Staggered `list_overview` (20 s parked / 6 s moving) to match watch.ndjson consumers.
@@ -814,7 +825,7 @@ impl DaemonConfig {
             overlay_path: crate::overlay::default_overlay_path().ok(),
             hooks: Vec::new(),
             detour_hook: None,
-            tick_interval: Duration::from_millis(500),
+            tick_interval: Duration::from_secs(1),
             max_ticks: 0,
         })
     }
@@ -1099,8 +1110,7 @@ pub async fn run_daemon_session_with_signals(
         }
 
         // 2. Continuous safety-chain guard evaluation (runs even while idle between missions).
-        let (snap, extras) =
-            read_live_tick_batch(client, &limits, poll_cache.beam_module_id()).await?;
+        let (snap, extras) = read_live_tick_batch(client, &limits, &mut poll_cache).await?;
         let base_hull = *baseline_hull_damage.get_or_insert(snap.hull_damage);
         status.ticks = ticks;
         status.updated_ms = now_ms();
