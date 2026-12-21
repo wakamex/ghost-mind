@@ -14,6 +14,7 @@ use ghost_world::shapes::{Vec3, add, norm, normalize, scale, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// Minimum `get_cast_quote.arrival` threshold treated as an unobstructed cast corridor.
 pub const CLEAR_CAST_ARRIVAL: f64 = 0.95;
@@ -161,6 +162,62 @@ pub async fn fly_rock_waypoints(
     Ok(RockFlyOutcome::Done)
 }
 
+/// Minimum capacitor (MJ) needed before re-engaging a Leap after a mid-flight drop.
+///
+/// Computes the energy to finish the remaining leg at observed Leap speed (`2 MJ/s` + `30 MJ`
+/// margin), clamped to `[40 MJ, 0.90 * capacity]`. For multi-tank legs exceeding `0.90 * capacity`,
+/// skips the slow upper recharge tail in sunlight by resuming at `0.65 * capacity` (`0.90 * capacity`
+/// in shade).
+pub fn leap_resume_cap_mj(
+    distance_m: f64,
+    leap_speed_mps: f64,
+    capacity_mj: f64,
+    sunlit: bool,
+) -> f64 {
+    let cap_max = (capacity_mj * 0.90).max(1.0);
+    let speed = if leap_speed_mps > 500.0 {
+        leap_speed_mps
+    } else {
+        1_500.0
+    };
+    let leg_need = (distance_m.max(0.0) / speed) * 2.0 + 30.0;
+    if leg_need <= cap_max {
+        leg_need.clamp(40.0_f64.min(cap_max), cap_max)
+    } else if sunlit {
+        (capacity_mj * 0.65).min(cap_max)
+    } else {
+        cap_max
+    }
+}
+
+/// Issues `fly_to` retrying transient `control_required` errors (up to `max_wait`, capped at 15 s)
+/// without issuing `stop` so a brief lease re-claim after a client freeze does not abort active
+/// travel or escape.
+pub async fn fly_to_retry_for(
+    client: &mut impl GhostClient,
+    args: Value,
+    max_wait: Duration,
+    step: Duration,
+) -> Result<Value> {
+    let started = Instant::now();
+    let cap = max_wait.min(Duration::from_secs(15));
+    let mut attempts = 0usize;
+    loop {
+        match client.call("fly_to", args.clone()).await {
+            Ok(v) => return Ok(v),
+            Err(err)
+                if err.to_string().contains("control_required")
+                    && started.elapsed() < cap
+                    && attempts < 15 =>
+            {
+                attempts += 1;
+                let _ = client.wait_event(&[], step).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Multi-hop Leap + sublight travel to `destination` within `gap_m`:
 /// - For distances `>= MULTIHOP_LEAP_MIN_M` when an online Leap module is available and capacitor
 ///   covers the leg, activates Leap after `fly_to` and monitors distance/safety/salve wrapping.
@@ -241,20 +298,21 @@ pub async fn travel_point_multihop(
         }
 
         let use_leap = active_leap_id.is_some();
-        client
-            .call(
-                "fly_to",
-                json!({
-                    "ball_id": 0,
-                    "x": destination[0],
-                    "y": destination[1],
-                    "z": destination[2],
-                    "distance": gap_m,
-                    "go_around": !use_leap,
-                }),
-            )
-            .await
-            .context("fly_to multi-hop leg failed")?;
+        fly_to_retry_for(
+            client,
+            json!({
+                "ball_id": 0,
+                "x": destination[0],
+                "y": destination[1],
+                "z": destination[2],
+                "distance": gap_m,
+                "go_around": !use_leap,
+            }),
+            Duration::from_secs(15),
+            ctx.options.poll_interval.min(Duration::from_secs(1)),
+        )
+        .await
+        .context("fly_to multi-hop leg failed")?;
 
         if let Some(ref mid) = active_leap_id {
             if client
@@ -270,6 +328,7 @@ pub async fn travel_point_multihop(
 
         let max_polls = ctx.options.max_flight_polls.clamp(1, 120);
         let mut arrived = false;
+        let mut peak_leap_speed = 0.0_f64;
         for _ in 0..max_polls {
             let _ = client.wait_event(&[], ctx.options.poll_interval).await;
             ctx.lease.tick(client).await;
@@ -277,6 +336,9 @@ pub async fn travel_point_multihop(
             let poll_snap = read_safety_snapshot(client, &ctx.options.limits).await?;
             if let Some(pos) = poll_snap.position {
                 ctx.record_position(poll_snap.solar_system_id, pos);
+            }
+            if active_leap_id.is_some() && poll_snap.speed > peak_leap_speed {
+                peak_leap_speed = poll_snap.speed;
             }
             if let SafetyVerdict::Refuse(reasons) =
                 evaluate_inflight(&poll_snap, ctx.baseline_hull_damage, &ctx.options.limits)
@@ -307,6 +369,22 @@ pub async fn travel_point_multihop(
                 }
                 if active_leap_id.is_some() && rem < BACKUP_LEAP_MIN_DISTANCE_M {
                     break;
+                }
+                // Detect mid-flight Leap drop immediately once peak speed exceeded 600 m/s and
+                // break out to re-engage once capacitor meets leap_resume_cap_mj.
+                if active_leap_id.is_some()
+                    && peak_leap_speed > 600.0
+                    && poll_snap.speed < 500.0
+                {
+                    let need_mj = leap_resume_cap_mj(
+                        rem,
+                        peak_leap_speed,
+                        poll_snap.capacitor_capacity.max(1.0),
+                        !poll_snap.is_shaded(ctx.options.limits.sunlit_k),
+                    );
+                    if poll_snap.capacitor >= need_mj {
+                        break;
+                    }
                 }
             }
             let flight = client.call("get_flight_input", json!({})).await?;
@@ -1195,5 +1273,51 @@ mod tests {
         assert_eq!(out["containers_looted"], json!(1));
         assert_eq!(out["leap_installed"], json!(true));
         assert_eq!(out["exited_marker"], json!(true));
+    }
+
+    #[test]
+    fn leap_resume_cap_mj_avoids_sunlit_90pct_recharge_stall() {
+        // 98 km remaining at 2,073 m/s on a 257.2 MJ cap needs ~124.6 MJ, not 90% (231.5 MJ).
+        let need = leap_resume_cap_mj(98_000.0, 2_073.0, 257.2, true);
+        assert!((124.0..=125.5).contains(&need), "got {need}");
+
+        // Multi-tank leg in sunlight resumes at 65% cap; in shade waits for 90% cap.
+        let sun_multi = leap_resume_cap_mj(500_000.0, 2_000.0, 257.2, true);
+        let shade_multi = leap_resume_cap_mj(500_000.0, 2_000.0, 257.2, false);
+        assert!((sun_multi - 257.2 * 0.65).abs() < 0.01, "got {sun_multi}");
+        assert!((shade_multi - 257.2 * 0.90).abs() < 0.01, "got {shade_multi}");
+
+        // Tiny remaining leg clamps to 40 MJ floor.
+        let tiny = leap_resume_cap_mj(1_000.0, 2_000.0, 257.2, true);
+        assert!((tiny - 40.0).abs() < 0.01, "got {tiny}");
+    }
+
+    #[tokio::test]
+    async fn fly_to_retry_for_recovers_from_transient_control_required() {
+        let mut client = MockClient::new();
+        client.push_error(
+            "fly_to",
+            gmind_client::GameError::new(
+                -32001,
+                "control_required",
+                "Claim writer control before changing this character.",
+            ),
+        );
+        client.push_reply("fly_to", json!({"ok": true}));
+
+        let out = fly_to_retry_for(
+            &mut client,
+            json!({"ball_id": 0, "x": 1.0, "y": 2.0, "z": 3.0}),
+            Duration::from_secs(5),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["ok"], json!(true));
+        assert_eq!(
+            client.history().iter().filter(|c| c.command == "fly_to").count(),
+            2
+        );
+        assert!(!client.history().iter().any(|c| c.command == "stop"));
     }
 }

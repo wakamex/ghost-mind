@@ -115,11 +115,20 @@ impl LeaseKeeper {
     }
 
     pub async fn tick(&mut self, client: &mut impl GhostClient) {
-        if client.holds_lease()
-            && self.last_renew.elapsed() >= self.interval
-            && client.renew(120).await.is_ok()
-        {
-            self.last_renew = Instant::now();
+        if client.holds_lease() && self.last_renew.elapsed() >= self.interval {
+            match client.renew(120).await {
+                Ok(_) => {
+                    self.last_renew = Instant::now();
+                }
+                Err(err) if err.to_string().contains("control_required") => {
+                    // Transient lease refresh race after a client freeze: retry once briefly.
+                    let _ = client.wait_event(&[], Duration::from_secs(2)).await;
+                    if client.renew(120).await.is_ok() {
+                        self.last_renew = Instant::now();
+                    }
+                }
+                Err(_) => {}
+            }
         }
     }
 }
