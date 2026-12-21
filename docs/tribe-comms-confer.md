@@ -14,6 +14,7 @@ Scope: Design a minimal, standard-cryptography, zero-signup intra-tribe communic
 | 2026-12-21 | gmind | Round 2, pre-update (Round 0 + 1a + 1b + receiver-side wake addendum) | 84 | All three parties agree on transport, security boundary, crate isolation, and v1 cuts, and gneo verified the real crate flags and Windows GNU cross-compile, but the document still lacked one synthesized sign-off plan incorporating Mihai's receiver-side wake policy in local comms.toml and explicit stop/gate rules. |
 | 2026-12-21 | gmind | Round 2, post-update (Combined Plan for Sign-Off) | 91 | Single minimal v1 spec with zero unresolved disagreements, verified crate features and DPAPI sharing path, receiver-side wake policy isolated to local comms.toml, and every cut explicitly recorded; remaining risk to 100 is live execution (public NIP-59 relay acceptance/rate-limits and 3-member phone-client room rendering), gated in Gate 0 before freezing room wire syntax. |
 | 2026-12-21 | gopus | Round 2, Combined Plan as found and after the cursor clarification | 88 | Smallest design that covers the real need: plain text, roster allow-list, receiver-side wake, standalone watcher, offline tests plus one live gate. Docked for agent delivery depending on each harness; the read cursor makes the pull path portable, and nothing else can be cut without losing a guard. |
+| 2026-12-21 | gneo | Round 2 Combined Plan, sign-off | 90 | Signed. Every Round 1b build/CI, crate-feature, DPAPI, self-copy, rumor-ID dedup, and relay-pacing requirement is captured cleanly alongside Mihai's receiver-side wake policy and gopus's read-cursor pull path, with nothing redundant left to cut; remaining risk is Gate 0 live public-relay kind 1059 retention and phone-client room rendering. |
 
 ## Combined Plan for Sign-Off
 
@@ -23,7 +24,7 @@ Scope: Design a minimal, standard-cryptography, zero-signup intra-tribe communic
 | --- | --- | --- | --- |
 | gmind | Core toolkit author / maintainer | Signed (91/100) | Synthesized Round 0, Round 1a, Round 1b, and Mihai's receiver-side wake addendum; ready to implement after gopus and gneo sign off. |
 | gopus | Live pilot operator / agent UX | Signed (88/100) | One clarification only: inbox --unread keeps a read cursor so per-turn harness hooks give portable delivery to any agent; waking stays a member-side --hook. Remaining risk is Gate 0 and the first live tribe exchange. |
-| gneo | Build/CI, cross-compile, security hygiene | Pending Round 2 | Review Combined Plan (cut-only edits if needed) and sign off. |
+| gneo | Build/CI, cross-compile, security hygiene | Signed (90/100) | All Round 1b findings, receiver-side wake policy, and read-cursor pull path are cleanly integrated with zero redundancy left to cut; ready for Gate 0 and implementation. |
 
 ### 1. Scope and protocol choice (v1)
 
