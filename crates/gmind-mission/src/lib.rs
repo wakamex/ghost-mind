@@ -17,6 +17,6 @@ pub use safety::{
     evaluate_preflight, read_safety_snapshot,
 };
 pub use step::{
-    MissionStep, ModuleTarget, RiskOverrides, STEP_DOCS, Step, StepDoc, Target, mission_json_schema,
-    parse_mission_file, parse_mission_str,
+    MissionStep, ModuleTarget, RiskOverrides, STEP_DOCS, Step, StepDoc, Target, WreckLookout,
+    mission_json_schema, parse_mission_file, parse_mission_str, parse_mission_values,
 };

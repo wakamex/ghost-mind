@@ -104,12 +104,17 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 .hull_floor_reason
                 .as_deref()
                 .is_none_or(|r| r.trim().is_empty())
+            && ms
+                .risk
+                .reason
+                .as_deref()
+                .is_none_or(|r| r.trim().is_empty())
         {
             diagnostics.push(Diagnostic {
                 severity: Severity::Error,
                 step: Some(idx),
                 code: "hull_floor_unexplained".into(),
-                message: "hull_floor requires a non-empty hull_floor_reason".into(),
+                message: "hull_floor requires a non-empty hull_floor_reason or reason".into(),
             });
         }
 
@@ -333,6 +338,60 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                         code: "non_portable_id".into(),
                         message: "extract uses a hardcoded cast_target_id".into(),
                     });
+                }
+            }
+            Step::WreckRound {
+                lookouts,
+                return_to,
+                scanner,
+                scanner_id,
+                ..
+            } => {
+                if lookouts.is_empty() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "wreck_round_empty_lookouts".into(),
+                        message: "wreck_round requires at least one lookout point".into(),
+                    });
+                }
+                for (li, lk) in lookouts.iter().enumerate() {
+                    check_vec3(&lk.point, idx, &format!("lookouts[{li}].point"), &mut diagnostics);
+                    for (bi, b) in lk.beacons.iter().enumerate() {
+                        check_vec3(b, idx, &format!("lookouts[{li}].beacons[{bi}]"), &mut diagnostics);
+                    }
+                }
+                if let Some(rt) = return_to {
+                    check_vec3(rt, idx, "return_to", &mut diagnostics);
+                }
+                if scanner_id.is_some() || scanner.as_ref().is_some_and(|m| m.is_hardcoded_id()) {
+                    diagnostics.push(Diagnostic {
+                        severity: strict_sev,
+                        step: Some(idx),
+                        code: "non_portable_id".into(),
+                        message: "wreck_round uses a numeric scanner_id; resolve by module type instead".into(),
+                    });
+                }
+            }
+            Step::KiteDrill {
+                target_ball_id,
+                scan_point,
+                search_point,
+                ..
+            } => {
+                if target_ball_id.is_some() {
+                    diagnostics.push(Diagnostic {
+                        severity: strict_sev,
+                        step: Some(idx),
+                        code: "non_portable_id".into(),
+                        message: "kite_drill uses a hardcoded target_ball_id".into(),
+                    });
+                }
+                if let Some(p) = scan_point {
+                    check_vec3(p, idx, "scan_point", &mut diagnostics);
+                }
+                if let Some(p) = search_point {
+                    check_vec3(p, idx, "search_point", &mut diagnostics);
                 }
             }
             Step::Call { command, .. } => {

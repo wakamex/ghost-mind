@@ -271,7 +271,9 @@ async fn plan_step_dry_run(
         Step::Uninstall { module_type } => {
             json!({"action": "uninstall_module", "type": module_type})
         }
-        Step::Call { command, arguments } => {
+        Step::Call {
+            command, arguments, ..
+        } => {
             json!({"action": "call", "command": command, "arguments": arguments})
         }
         other => bail!(
@@ -634,7 +636,9 @@ async fn execute_step(
                 .await?;
             json!({"type": module_type, "result": result})
         }
-        Step::Call { command, arguments } => {
+        Step::Call {
+            command, arguments, ..
+        } => {
             let result = client.call(command, arguments.clone()).await?;
             json!({"command": command, "result": result})
         }

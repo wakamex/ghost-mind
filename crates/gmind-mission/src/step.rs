@@ -86,6 +86,15 @@ pub struct ModuleTypeTarget {
     pub type_name: String,
 }
 
+/// One lookout vantage point and optional beacon directions for a `wreck_round` step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WreckLookout {
+    pub point: [f64; 3],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beacons: Vec<[f64; 3]>,
+}
+
 /// Optional per-step risk-envelope overrides parsed for compatibility with downstream pilots.
 ///
 /// `gmind run` refuses risk-widening overrides; `gmind lint --strict` reports them as errors.
@@ -96,6 +105,8 @@ pub struct RiskOverrides {
     pub hull_floor: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hull_floor_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_shell: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,6 +121,12 @@ pub struct RiskOverrides {
     pub accept_risk: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_craft: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_external_k: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub star_distance_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub star_distance_km: Option<f64>,
 }
 
 impl RiskOverrides {
@@ -296,10 +313,88 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cast_away: Option<bool>,
     },
+    WreckRound {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        lookouts: Vec<WreckLookout>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        return_to: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        standoff_m: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refuel: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fuel_floor_kg: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_fd_per_min: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cast_over_m: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nearby_m: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wreck_timeout_s: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wreck_max_stall_legs: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cast_check_s: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scanner: Option<ModuleTarget>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scanner_id: Option<u64>,
+    },
+    KiteDrill {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        weapon: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        types: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frail_only: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_ball_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_shots: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_kills: Option<u32>,
+        #[serde(default)]
+        loot_kills: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slug_speed_mps: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search_range_m: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scan_point: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search_point: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scan_angle_deg: Option<f64>,
+        #[serde(default)]
+        rescan_before_shot: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        leap_backoff: Option<bool>,
+        #[serde(default)]
+        cruise_backoff: bool,
+        #[serde(default)]
+        offline_after: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        abort_other_m: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        break_on_lock: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hop_trigger_m: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_range_m: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_range_m: Option<f64>,
+    },
     Call {
         command: String,
         #[serde(default = "default_empty_object")]
         arguments: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shield_drop_ok: Option<bool>,
     },
 }
 
@@ -331,6 +426,8 @@ impl Step {
             Step::LootNearby { .. } => "loot_nearby",
             Step::Harvest { .. } => "harvest",
             Step::Extract { .. } => "extract",
+            Step::WreckRound { .. } => "wreck_round",
+            Step::KiteDrill { .. } => "kite_drill",
             Step::Call { .. } => "call",
         }
     }
@@ -366,6 +463,7 @@ impl MissionStep {
 const RISK_KEYS: &[&str] = &[
     "hull_floor",
     "hull_floor_reason",
+    "reason",
     "max_shell",
     "min_salves",
     "parked_ok",
@@ -373,6 +471,9 @@ const RISK_KEYS: &[&str] = &[
     "evade_m",
     "accept_risk",
     "no_craft",
+    "expected_external_k",
+    "star_distance_m",
+    "star_distance_km",
 ];
 
 impl<'de> Deserialize<'de> for MissionStep {
@@ -623,6 +724,18 @@ pub const STEP_DOCS: &[StepDoc] = &[
         executable: false,
         fields: "want?, seconds?, return_to?, cast_to?, cast_target_id?, cast_away?",
         summary: "Parsed and linted; executed by downstream extraction controller",
+    },
+    StepDoc {
+        kind: "wreck_round",
+        executable: false,
+        fields: "lookouts, return_to?, room?, standoff_m?, scanner?",
+        summary: "Parsed and linted; executed by downstream salvage controller",
+    },
+    StepDoc {
+        kind: "kite_drill",
+        executable: false,
+        fields: "weapon?, types?, max_shots?, max_kills?, max_range_m?, offline_after?",
+        summary: "Parsed and linted; executed by downstream combat controller",
     },
 ];
 
@@ -883,12 +996,9 @@ pub fn mission_json_schema() -> Value {
     })
 }
 
-/// Parses a bare JSON array of mission steps, refusing unknown step kinds and unknown fields.
-pub fn parse_mission_str(input: &str) -> Result<Vec<MissionStep>> {
-    let raw: Value = serde_json::from_str(input).context("mission is not valid JSON")?;
-    let Some(items) = raw.as_array() else {
-        bail!("mission must be a JSON array of step objects");
-    };
+/// Parses a slice of already-decoded JSON step values, refusing unknown step kinds and unknown
+/// fields.
+pub fn parse_mission_values(items: &[Value]) -> Result<Vec<MissionStep>> {
     let mut steps = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
         let step: MissionStep = serde_json::from_value(item.clone())
@@ -896,6 +1006,15 @@ pub fn parse_mission_str(input: &str) -> Result<Vec<MissionStep>> {
         steps.push(step);
     }
     Ok(steps)
+}
+
+/// Parses a bare JSON array of mission steps, refusing unknown step kinds and unknown fields.
+pub fn parse_mission_str(input: &str) -> Result<Vec<MissionStep>> {
+    let raw: Value = serde_json::from_str(input).context("mission is not valid JSON")?;
+    let Some(items) = raw.as_array() else {
+        bail!("mission must be a JSON array of step objects");
+    };
+    parse_mission_values(items)
 }
 
 /// Reads and parses a mission JSON file from disk.
