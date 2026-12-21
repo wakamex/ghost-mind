@@ -1,5 +1,12 @@
 //! Typed Ghost Protocol mission parser, linter, target resolver, safety check, and runner.
 
+/// Package version combined with short git SHA when built from a git checkout (e.g. `0.2.1+9e41fc3`).
+pub const BUILD_VERSION: &str = env!("GMIND_BUILD_VERSION");
+/// Short git SHA at compile time (with `-dirty` suffix if tracked files were modified), or `"unknown"`.
+pub const GIT_SHA: &str = env!("GMIND_GIT_SHA");
+/// Rust target triple this binary was compiled for (e.g. `x86_64-pc-windows-msvc`).
+pub const BUILD_TARGET: &str = env!("GMIND_TARGET");
+
 pub mod arbiter;
 pub mod daemon;
 pub mod exec;

@@ -37,7 +37,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Parser)]
 #[command(
     name = "gmind",
-    version,
+    version = gmind_mission::BUILD_VERSION,
     about = "Cross-platform Rust toolkit for EVE Frontier Ghost Protocol"
 )]
 struct Cli {
@@ -3262,8 +3262,9 @@ fn cmd_daemon_status(
                 println!("{}", serde_json::to_string_pretty(&st)?);
             } else {
                 println!(
-                    "Daemon pid={} state={} ticks={} reconnects={} escapes={} stack_runs={} last={}",
+                    "Daemon pid={} version={} state={} ticks={} reconnects={} escapes={} stack_runs={} last={}",
                     st.pid,
+                    st.version.as_deref().unwrap_or("-"),
                     st.state,
                     st.ticks,
                     st.reconnects,

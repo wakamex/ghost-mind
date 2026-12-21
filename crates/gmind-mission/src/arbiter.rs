@@ -1601,7 +1601,8 @@ async fn run_arbiter_daemon_session_inner(
             "start",
             json!({
                 "mode": "arbiter",
-                "version": env!("CARGO_PKG_VERSION"),
+                "version": crate::BUILD_VERSION,
+                "git_sha": crate::GIT_SHA,
                 "pid": std::process::id(),
                 "read_only": false,
                 "character_id": self_char_id,
@@ -1621,18 +1622,8 @@ async fn run_arbiter_daemon_session_inner(
             .await;
     }
 
-    let mut status = DaemonStatus {
-        pid: std::process::id(),
-        state: "arbiter".into(),
-        updated_ms: now_ms(),
-        ticks: 0,
-        reconnects,
-        guard_escapes: 0,
-        stack_runs: 0,
-        last_event: Some("started".into()),
-        solar_system_id: None,
-        external_k: None,
-    };
+    let mut status =
+        DaemonStatus::for_current_process("arbiter", reconnects, Some("started".into()));
     write_daemon_status(&config.status_file, &status);
 
     loop {

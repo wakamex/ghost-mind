@@ -586,7 +586,8 @@ pub async fn run_shadow_session(
         "start",
         json!({
             "mode": "shadow",
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": crate::BUILD_VERSION,
+            "git_sha": crate::GIT_SHA,
             "pid": std::process::id(),
             "read_only": true,
             "character_id": config.character_id,
@@ -856,11 +857,46 @@ pub struct DaemonStatus {
     pub guard_escapes: u64,
     pub stack_runs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launch_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_event: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub solar_system_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_k: Option<f64>,
+}
+
+impl DaemonStatus {
+    /// Initializes a `DaemonStatus` snapshot populated with the current process PID, build
+    /// version/SHA, executable path, and CLI arguments (for atomic `daemon swap --replace`).
+    pub fn for_current_process(state: &str, reconnects: u64, last_event: Option<String>) -> Self {
+        let exe_path = std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+        let launch_args: Vec<String> = std::env::args().skip(1).collect();
+        Self {
+            pid: std::process::id(),
+            state: state.to_owned(),
+            updated_ms: now_ms(),
+            ticks: 0,
+            reconnects,
+            guard_escapes: 0,
+            stack_runs: 0,
+            version: Some(crate::BUILD_VERSION.to_owned()),
+            git_sha: Some(crate::GIT_SHA.to_owned()),
+            exe_path,
+            launch_args,
+            last_event,
+            solar_system_id: None,
+            external_k: None,
+        }
+    }
 }
 
 /// External plugin hook invoked on daemon lifecycle or safety events (receives event JSON on stdin).
@@ -1339,7 +1375,8 @@ async fn run_daemon_session_with_signals_inner(
             "start",
             json!({
                 "mode": "daemon",
-                "version": env!("CARGO_PKG_VERSION"),
+                "version": crate::BUILD_VERSION,
+                "git_sha": crate::GIT_SHA,
                 "pid": std::process::id(),
                 "read_only": false,
             }),
@@ -1358,18 +1395,8 @@ async fn run_daemon_session_with_signals_inner(
             .await;
     }
 
-    let mut status = DaemonStatus {
-        pid: std::process::id(),
-        state: "guarding".into(),
-        updated_ms: now_ms(),
-        ticks: 0,
-        reconnects,
-        guard_escapes: 0,
-        stack_runs: 0,
-        last_event: Some("started".into()),
-        solar_system_id: None,
-        external_k: None,
-    };
+    let mut status =
+        DaemonStatus::for_current_process("guarding", reconnects, Some("started".into()));
     write_daemon_status(&config.status_file, &status);
 
     loop {
@@ -1929,6 +1956,10 @@ mod tests {
             reconnects: 0,
             guard_escapes: 0,
             stack_runs: 0,
+            version: Some(crate::BUILD_VERSION.to_owned()),
+            git_sha: Some(crate::GIT_SHA.to_owned()),
+            exe_path: None,
+            launch_args: Vec::new(),
             last_event: None,
             solar_system_id: Some(1),
             external_k: Some(2.7),

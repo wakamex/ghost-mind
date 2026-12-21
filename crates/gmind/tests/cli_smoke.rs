@@ -48,6 +48,14 @@ fn help_prints_subcommands() {
     ] {
         assert!(stdout.contains(cmd), "missing subcommand {cmd} in --help");
     }
+
+    let ver = Command::new(gmind_bin()).arg("--version").output().unwrap();
+    assert!(ver.status.success());
+    let ver_str = String::from_utf8_lossy(&ver.stdout);
+    assert!(
+        ver_str.starts_with("gmind ") && ver_str.contains('+'),
+        "expected git SHA in --version output, got: {ver_str}"
+    );
 }
 
 #[test]
