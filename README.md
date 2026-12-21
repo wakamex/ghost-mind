@@ -215,8 +215,11 @@ gmind daemon run --stack stack.toml --overlay overlay.toml --log watch.ndjson
 gmind daemon status --log watch.ndjson --max-stale-s 20
 gmind daemon park --reason "emergency hide"
 gmind daemon park --clear
-gmind daemon swap --reason "upgrade binary"
+gmind daemon swap --wait --replace /path/to/new-gmind --verify
 gmind daemon stop --reason "done for tonight"
+gmind update --check
+gmind update --edge --verify
+gmind doctor --probe-live
 ```
 
 Daemon architecture:
@@ -225,7 +228,9 @@ Daemon architecture:
 - Pipe 2 (dead-man lease watchdog) renews the 30-second writer lease every 4 seconds (`MissedTickBehavior::Delay`) only while the owner loop's heartbeat is fresh (< 10 seconds old). If the owner loop or `watch.ndjson` goes silent past `--deadman-timeout-s` (default 20 s), Pipe 2 proactively releases the writer lease and spawns `--fallback-cmd CMD` detached so a standby guard can take over immediately. After a client freeze and re-claim (`control_required`), the owner loop forces one observe-only tick before issuing any mutating command.
 - Pipe 3 (single-owner arbiter loop) executes every tick in strict order: Observe (6 core 1 Hz polls plus staggered secondary polls staying around 7 to 8 req/s, per-system cached static occluders/suns/modules, and batched 3D player positions skipping unpiloted and own-character parked hulls) -> P0 Safety Shield (non-blocking `EscapeMode` re-evaluated every tick against `ghost-world::safety_filter::chain`) -> P1 Emergency Park (`gmind daemon park`), Manual Stop (`gmind daemon stop`), and Fuel/Power Watch (auto-refuels from cargo fuel below 150 kg, restores `set_ship_power` when unpowered, and emits `decision/fuel_low` below 500 kg bay plus cargo reserve) -> P2..PN prioritized goals arbitrated per resource slot (`HullMotion`, `MinerOrWeapon`, `CastSlot`, `Printer(key)`, `CargoTransfer`, `ShipSystem`) so foreground flight and background printer crafts run concurrently.
 - `gmind daemon park` preempts and clears all active missions, flies or casts to the nearest certified shade, and holds stationary in shade (`parked_in_shade`) across reconnects until cleared (`gmind daemon park --clear`) or stopped.
-- `gmind daemon swap` waits until P0 safety is nominal and no non-idempotent intent is in flight, flushes `daemon_state.json` and `atlas.json`, releases the writer lease, and exits with code 0 so the binary can be replaced (including on Windows) and relaunched cleanly.
+- `gmind daemon swap` waits until P0 safety is nominal and no non-idempotent intent is in flight, flushes `daemon_state.json` and `atlas.json`, releases the writer lease, and exits with code 0 so the binary can be replaced (including on Windows) and relaunched cleanly. Passing `--replace PATH` (optionally with `--verify` for a read-only pre-swap shadow and wire-replay check) waits for exit, saves `<target>.bak` for rollback, replaces the binary atomically, and relaunches with the launch arguments recorded in `daemon.status.json`.
+- `gmind update` checks for or downloads a SHA-256 verified binary from the latest GitHub Release (or `--edge` for the latest passing `main` CI artifact via `gh`) and hands it straight to `daemon swap --replace`.
+- `gmind doctor --probe-live` runs a strictly read-only patch-day wire-schema probe across the core telemetry endpoints and flags missing required fields or newly added vitals keys before flying any mission.
 - `gmind daemon status --log watch.ndjson --max-stale-s 20` acts as a host-watcher health gate, exiting 0 only while the daemon is active and both status and log are fresh, and exiting 1 when stopped or stale.
 - `--on-client-exit CMD` (with `--client-exit-after-s`, default 15 s, 120 s cooldown) invokes a configurable relaunch command when the game client pipe remains lost beyond the short reconnect window.
 

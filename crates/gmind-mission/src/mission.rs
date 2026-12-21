@@ -827,6 +827,20 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 online: tokens[0] == "online",
             })
         }
+        "set_module_online" => {
+            if tokens.len() < 2 || tokens.len() > 3 {
+                bail!("set_module_online requires module name and optional on|off / online=BOOL");
+            }
+            let online = match tokens.get(2).map(String::as_str) {
+                None | Some("on") | Some("online=true") => true,
+                Some("off") | Some("online=false") => false,
+                Some(other) => bail!("unknown set_module_online token \"{other}\""),
+            };
+            Ok(Step::SetModuleOnline {
+                module: ModuleTarget::ByName(tokens[1].clone()),
+                online,
+            })
+        }
         "take_nearby" => {
             if tokens.len() < 2 {
                 bail!("take_nearby requires an object type");
@@ -1031,21 +1045,11 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
         }
         "static_cast" => {
             if tokens.len() != 2 {
-                bail!("static_cast requires target (for example `static_cast type:\"Static Caster\"`)");
+                bail!(
+                    "static_cast requires target (for example `static_cast type:\"Static Caster\"`)"
+                );
             }
-            let target = if let Some(ty) = tokens[1].strip_prefix("type:") {
-                Target::ByType(TypeTarget {
-                    type_name: ty.to_owned(),
-                    max_distance: None,
-                })
-            } else if let Some(cat) = tokens[1].strip_prefix("category:") {
-                Target::ByCategory(CategoryTarget {
-                    category: cat.to_owned(),
-                    max_distance: None,
-                })
-            } else {
-                bail!("static_cast target must use type:... or category:...");
-            };
+            let target = parse_plain_target(&tokens[1], "static_cast")?;
             Ok(Step::StaticCast { target })
         }
         "scout_system" => {
@@ -1121,6 +1125,8 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     max_kills = Some(v.parse().context("invalid max_kills")?);
                 } else if tok == "loot_kills" {
                     loot_kills = true;
+                } else if let Some(v) = tok.strip_prefix("loot_kills=") {
+                    loot_kills = v.parse().context("invalid loot_kills boolean")?;
                 } else if let Some(v) = tok.strip_prefix("room=") {
                     room = Some(v.parse().context("invalid room")?);
                 } else if let Some(v) = tok.strip_prefix("slug_speed_mps=") {
@@ -1131,14 +1137,20 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     scan_angle_deg = Some(v.parse().context("invalid scan_angle_deg")?);
                 } else if tok == "rescan_before_shot" {
                     rescan_before_shot = true;
+                } else if let Some(v) = tok.strip_prefix("rescan_before_shot=") {
+                    rescan_before_shot = v.parse().context("invalid rescan_before_shot boolean")?;
                 } else if tok == "leap_backoff" {
                     leap_backoff = Some(true);
                 } else if let Some(v) = tok.strip_prefix("leap_backoff=") {
                     leap_backoff = Some(v.parse().context("invalid leap_backoff boolean")?);
                 } else if tok == "cruise_backoff" {
                     cruise_backoff = true;
+                } else if let Some(v) = tok.strip_prefix("cruise_backoff=") {
+                    cruise_backoff = v.parse().context("invalid cruise_backoff boolean")?;
                 } else if tok == "offline_after" {
                     offline_after = true;
+                } else if let Some(v) = tok.strip_prefix("offline_after=") {
+                    offline_after = v.parse().context("invalid offline_after boolean")?;
                 } else if let Some(v) = tok.strip_prefix("abort_other_m=") {
                     abort_other_m = Some(v.parse().context("invalid abort_other_m")?);
                 } else if tok == "break_on_lock" {
@@ -1178,6 +1190,90 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 hop_trigger_m,
                 min_range_m,
                 max_range_m,
+            })
+        }
+        "extract" => {
+            let mut want = None;
+            let mut seconds = None;
+            let mut cast_away = None;
+            for tok in &tokens[1..] {
+                if let Some(v) = tok.strip_prefix("want=") {
+                    want = Some(v.parse().context("invalid want")?);
+                } else if let Some(v) = tok.strip_prefix("seconds=") {
+                    seconds = Some(v.parse().context("invalid seconds")?);
+                } else if tok == "cast_away" {
+                    cast_away = Some(true);
+                } else if let Some(v) = tok.strip_prefix("cast_away=") {
+                    cast_away = Some(v.parse().context("invalid cast_away boolean")?);
+                } else {
+                    bail!("unknown extract token \"{tok}\"");
+                }
+            }
+            Ok(Step::Extract {
+                want,
+                seconds,
+                return_to: None,
+                cast_to: None,
+                cast_target_id: None,
+                cast_away,
+            })
+        }
+        "wreck_round" => {
+            let mut room = None;
+            let mut standoff_m = None;
+            let mut refuel = None;
+            let mut fuel_floor_kg = None;
+            let mut min_fd_per_min = None;
+            let mut cast_over_m = None;
+            let mut nearby_m = None;
+            let mut wreck_timeout_s = None;
+            let mut wreck_max_stall_legs = None;
+            let mut cast_check_s = None;
+            let mut scanner = None;
+            for tok in &tokens[1..] {
+                if let Some(v) = tok.strip_prefix("room=") {
+                    room = Some(v.parse().context("invalid room")?);
+                } else if let Some(v) = tok.strip_prefix("standoff_m=") {
+                    standoff_m = Some(v.parse().context("invalid standoff_m")?);
+                } else if tok == "refuel" {
+                    refuel = Some(true);
+                } else if let Some(v) = tok.strip_prefix("refuel=") {
+                    refuel = Some(v.parse().context("invalid refuel boolean")?);
+                } else if let Some(v) = tok.strip_prefix("fuel_floor_kg=") {
+                    fuel_floor_kg = Some(v.parse().context("invalid fuel_floor_kg")?);
+                } else if let Some(v) = tok.strip_prefix("min_fd_per_min=") {
+                    min_fd_per_min = Some(v.parse().context("invalid min_fd_per_min")?);
+                } else if let Some(v) = tok.strip_prefix("cast_over_m=") {
+                    cast_over_m = Some(v.parse().context("invalid cast_over_m")?);
+                } else if let Some(v) = tok.strip_prefix("nearby_m=") {
+                    nearby_m = Some(v.parse().context("invalid nearby_m")?);
+                } else if let Some(v) = tok.strip_prefix("wreck_timeout_s=") {
+                    wreck_timeout_s = Some(v.parse().context("invalid wreck_timeout_s")?);
+                } else if let Some(v) = tok.strip_prefix("wreck_max_stall_legs=") {
+                    wreck_max_stall_legs = Some(v.parse().context("invalid wreck_max_stall_legs")?);
+                } else if let Some(v) = tok.strip_prefix("cast_check_s=") {
+                    cast_check_s = Some(v.parse().context("invalid cast_check_s")?);
+                } else if let Some(v) = tok.strip_prefix("scanner=") {
+                    scanner = Some(ModuleTarget::ByName(v.to_owned()));
+                } else {
+                    bail!("unknown wreck_round token \"{tok}\"");
+                }
+            }
+            Ok(Step::WreckRound {
+                lookouts: Vec::new(),
+                return_to: None,
+                room,
+                standoff_m,
+                refuel,
+                fuel_floor_kg,
+                min_fd_per_min,
+                cast_over_m,
+                nearby_m,
+                wreck_timeout_s,
+                wreck_max_stall_legs,
+                cast_check_s,
+                scanner,
+                scanner_id: None,
             })
         }
         "call" => bail!("plain-text shared missions forbid raw `call`"),
@@ -1774,6 +1870,91 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             Ok(s)
         }
+        Step::Extract {
+            want,
+            seconds,
+            return_to,
+            cast_to,
+            cast_target_id,
+            cast_away,
+        } => {
+            if return_to.is_some() || cast_to.is_some() || cast_target_id.is_some() {
+                bail!("cannot format hardcoded extract coordinates or target_id into portable plain text");
+            }
+            let mut s = "extract".to_owned();
+            if let Some(w) = want {
+                s.push_str(&format!(" want={w}"));
+            }
+            if let Some(sec) = seconds {
+                s.push_str(&format!(" seconds={sec}"));
+            }
+            if let Some(ca) = cast_away {
+                s.push_str(&format!(" cast_away={ca}"));
+            }
+            Ok(s)
+        }
+        Step::WreckRound {
+            lookouts,
+            return_to,
+            room,
+            standoff_m,
+            refuel,
+            fuel_floor_kg,
+            min_fd_per_min,
+            cast_over_m,
+            nearby_m,
+            wreck_timeout_s,
+            wreck_max_stall_legs,
+            cast_check_s,
+            scanner,
+            scanner_id,
+        } => {
+            if !lookouts.is_empty() || return_to.is_some() || scanner_id.is_some() {
+                bail!("cannot format hardcoded wreck_round lookouts, coordinates, or scanner_id into portable plain text");
+            }
+            let mut s = "wreck_round".to_owned();
+            if let Some(v) = room {
+                s.push_str(&format!(" room={v}"));
+            }
+            if let Some(v) = standoff_m {
+                s.push_str(&format!(" standoff_m={v}"));
+            }
+            if let Some(v) = refuel {
+                s.push_str(&format!(" refuel={v}"));
+            }
+            if let Some(v) = fuel_floor_kg {
+                s.push_str(&format!(" fuel_floor_kg={v}"));
+            }
+            if let Some(v) = min_fd_per_min {
+                s.push_str(&format!(" min_fd_per_min={v}"));
+            }
+            if let Some(v) = cast_over_m {
+                s.push_str(&format!(" cast_over_m={v}"));
+            }
+            if let Some(v) = nearby_m {
+                s.push_str(&format!(" nearby_m={v}"));
+            }
+            if let Some(v) = wreck_timeout_s {
+                s.push_str(&format!(" wreck_timeout_s={v}"));
+            }
+            if let Some(v) = wreck_max_stall_legs {
+                s.push_str(&format!(" wreck_max_stall_legs={v}"));
+            }
+            if let Some(v) = cast_check_s {
+                s.push_str(&format!(" cast_check_s={v}"));
+            }
+            if let Some(sc) = scanner {
+                let name = match sc {
+                    ModuleTarget::ByName(n) => n.as_str(),
+                    ModuleTarget::ByType(t) => t.type_name.as_str(),
+                    ModuleTarget::ById(_) => {
+                        bail!("cannot format numeric wreck_round scanner id into portable plain text")
+                    }
+                };
+                s.push_str(&format!(" scanner=\"{name}\""));
+            }
+            Ok(s)
+        }
         other => bail!(
             "step kind \"{}\" is not supported in portable plain-text format yet",
             other.kind()
@@ -2294,6 +2475,31 @@ scout_system expect_system="System Alpha" refuel
 backtrack distance=15000
 kite_drill weapon="Railgun" types="Frail Mycena" frail_only max_shots=6 max_kills=2 loot_kills offline_after min_range_m=6000 max_range_m=15000
 finish_orders
+shade
+"#;
+        let m = parse_mission_doc_str(src).unwrap();
+        assert_eq!(m.steps.len(), 7);
+        assert!(check_mission_permissions(&m).is_empty());
+
+        let formatted = format_mission_text(&m).unwrap();
+        let reparsed = parse_mission_doc_str(&formatted).unwrap();
+        assert_eq!(mission_sha256(&m).unwrap(), mission_sha256(&reparsed).unwrap());
+    }
+
+    #[test]
+    fn round_trips_set_module_online_extract_wreck_round_and_extended_plain_syntax() {
+        let src = r#"
+mission "Full Plain Text Coverage"
+format 1
+allow scopes observe, nav, ship, cargo, industry, combat
+allow actions set_module_online, static_cast, extract, wreck_round, kite_drill, shade
+---
+set_module_online "Cutting Laser" on
+set_module_online "Leap" online=false
+static_cast assembly:"Field Caster"
+extract want=250 seconds=90 cast_away=true
+wreck_round room=120 standoff_m=3000 refuel=true fuel_floor_kg=250 scanner="Cargo Scanner"
+kite_drill weapon="Railgun" types="Frail Mycena" loot_kills=true rescan_before_shot=true cruise_backoff=false offline_after=true
 shade
 "#;
         let m = parse_mission_doc_str(src).unwrap();
