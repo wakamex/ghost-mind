@@ -173,6 +173,23 @@ impl StaggeredPollCache {
         self.cached_beam_module_id.as_ref()
     }
 
+    /// Returns total fuel (kg) currently in cargo from the most recent cached `list_cargo` reply
+    /// (`None` if `list_cargo` has not been polled yet).
+    pub fn cached_cargo_fuel_kg(&self) -> Option<f64> {
+        let cargo = self.cached_cargo.as_ref()?;
+        let total = cargo["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| {
+                let ty = item["type_name"].as_str().unwrap_or("").to_ascii_lowercase();
+                ty.contains("fuel") || matches!(item["type_id"].as_u64(), Some(98666 | 98667))
+            })
+            .map(|item| item["quantity"].as_f64().unwrap_or(0.0).max(0.0))
+            .sum();
+        Some(total)
+    }
+
     /// Clears per-system caches (`suns`, `modules`, `occluders`, `nearby`) when jumping systems.
     pub fn set_system(&mut self, solar_system_id: u64) {
         if solar_system_id == 0 {

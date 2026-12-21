@@ -1439,7 +1439,7 @@ async fn execute_cast(
     };
 
     if do_refuel {
-        let _ = client.call("refuel", json!({"amount": 0})).await?;
+        let _ = client.call("refuel", json!({})).await?;
     }
 
     let quote = client.call("get_cast_quote", quote_args).await?;

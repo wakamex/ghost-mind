@@ -58,6 +58,8 @@ pub struct ExecutionPlan {
     pub ship_position: Option<[f64; 3]>,
     pub baseline_hull_damage: f64,
     pub overlay_sha256: String,
+    #[serde(default)]
+    pub required_salves: u64,
     pub steps: Vec<PlannedStep>,
 }
 
@@ -140,6 +142,17 @@ pub async fn build_plan(
         planned_steps.push(planned);
     }
 
+    // Pre-apply safety and resource checks: reject missions ending sunlit with no cover,
+    // exceeding free hold capacity, or requiring more Thermal Salves than currently aboard.
+    let required_salves = check_pre_apply_safety(
+        client,
+        &planned_steps,
+        &snap,
+        &limits,
+        mission.requires.min_salves.unwrap_or(0),
+    )
+    .await?;
+
     let (used_scopes, used_actions) = derive_mission_permissions(&mission.steps);
     let allowed_scopes = match &mission.allow {
         Some(a) if !a.scopes.is_empty() => a.scopes.clone(),
@@ -168,6 +181,7 @@ pub async fn build_plan(
         ship_position: snap.position,
         baseline_hull_damage: snap.hull_damage,
         overlay_sha256: overlay.sha256()?,
+        required_salves,
         steps: planned_steps,
     };
     plan.plan_sha256 = plan.compute_hash()?;
@@ -176,7 +190,11 @@ pub async fn build_plan(
 
 async fn count_salves_in_cargo(client: &mut impl GhostClient) -> Result<u32> {
     let cargo = client.call("list_cargo", json!({})).await?;
-    let count: u64 = cargo["items"]
+    Ok(u32::try_from(count_salves_from_value(&cargo)).unwrap_or(u32::MAX))
+}
+
+fn count_salves_from_value(cargo: &Value) -> u64 {
+    cargo["items"]
         .as_array()
         .into_iter()
         .flatten()
@@ -186,8 +204,187 @@ async fn count_salves_in_cargo(client: &mut impl GhostClient) -> Result<u32> {
                 .is_some_and(|n| n.eq_ignore_ascii_case("Thermal Salve"))
         })
         .map(|i| i["quantity"].as_f64().unwrap_or(0.0).max(0.0) as u64)
-        .sum();
-    Ok(u32::try_from(count).unwrap_or(u32::MAX))
+        .sum()
+}
+
+fn cargo_qty_and_unit_vol(cargo: &Value, item_name: &str) -> (f64, f64) {
+    let mut qty = 0.0f64;
+    let mut unit_vol: Option<f64> = None;
+    for item in cargo["items"].as_array().into_iter().flatten() {
+        if item["type_name"]
+            .as_str()
+            .is_some_and(|n| n.eq_ignore_ascii_case(item_name))
+        {
+            qty += item["quantity"].as_f64().unwrap_or(0.0).max(0.0);
+            if unit_vol.is_none() {
+                unit_vol = item["volume"]
+                    .as_f64()
+                    .or_else(|| item["unit_volume"].as_f64())
+                    .filter(|&v| v > 0.0);
+            }
+        }
+    }
+    (qty, unit_vol.unwrap_or(0.1))
+}
+
+/// Enforces pre-apply safety and resource checks on a planned mission:
+/// 1. Rejects missions that end sunlit with no certified shade or dock cover.
+/// 2. Rejects cargo-collecting/crafting missions that exceed available hold capacity.
+/// 3. Rejects missions requiring more Thermal Salves than currently aboard.
+pub(crate) async fn check_pre_apply_safety(
+    client: &mut impl GhostClient,
+    steps: &[PlannedStep],
+    snap: &crate::safety::SafetySnapshot,
+    limits: &crate::safety::SafetyLimits,
+    declared_min_salves: u64,
+) -> Result<u64> {
+    let mut covered = snap.is_shaded(limits.sunlit_k);
+    let mut cursor_pos = snap.position;
+    let mut estimated_salves = 0u64;
+    let mut touches_cargo = false;
+
+    for ps in steps {
+        let action = ps.detail["action"].as_str().unwrap_or("");
+        match &ps.step {
+            Step::Shade { .. } | Step::WreckRound { .. } => {
+                if matches!(ps.step, Step::WreckRound { .. }) {
+                    estimated_salves = estimated_salves.saturating_add(1);
+                    touches_cargo = true;
+                }
+                covered = true;
+            }
+            Step::Dock { stay, .. } => {
+                covered = *stay;
+            }
+            Step::Travel { shade, .. } => {
+                let dest_shaded = *shade == Some(true) || action == "fly_to_shade";
+                if let (Some(from), Some(to)) = (cursor_pos, ps.destination) {
+                    let dist_m = norm(sub(to, from));
+                    // Long sunlit legs (> 45 s at Leap cruise, ~67 km) require Thermal Salves.
+                    if (!covered || !dest_shaded) && dist_m > 60_000.0 {
+                        let leg_s = dist_m / 1_500.0;
+                        let need = ((leg_s / 55.0).ceil() as u64).max(1);
+                        estimated_salves = estimated_salves.saturating_add(need);
+                    }
+                    cursor_pos = Some(to);
+                }
+                covered = dest_shaded;
+            }
+            Step::Route { point, .. } => {
+                let dest_shaded = action == "fly_to_shade";
+                if let Some(from) = cursor_pos {
+                    let dist_m = norm(sub(*point, from));
+                    if (!covered || !dest_shaded) && dist_m > 60_000.0 {
+                        let leg_s = dist_m / 1_500.0;
+                        let need = ((leg_s / 55.0).ceil() as u64).max(1);
+                        estimated_salves = estimated_salves.saturating_add(need);
+                    }
+                }
+                cursor_pos = Some(*point);
+                covered = dest_shaded;
+            }
+            Step::Cast { .. } => {
+                let dest_k = ps.detail["external_k"].as_f64();
+                let dest_shaded = dest_k.is_some_and(|k| k < limits.sunlit_k);
+                if dest_k.is_some_and(|k| k >= limits.sunlit_k) {
+                    estimated_salves = estimated_salves.saturating_add(1);
+                }
+                if let Some(to) = ps.destination {
+                    cursor_pos = Some(to);
+                }
+                covered = dest_shaded;
+            }
+            Step::Harvest { .. } => {
+                touches_cargo = true;
+                if !covered {
+                    estimated_salves = estimated_salves.saturating_add(1);
+                }
+                covered = false;
+            }
+            Step::Extract { cast_away, .. } => {
+                touches_cargo = true;
+                estimated_salves = estimated_salves.saturating_add(1);
+                covered = *cast_away != Some(false);
+            }
+            Step::Craft { .. } | Step::TakeNearby { .. } | Step::LootNearby { .. } => {
+                touches_cargo = true;
+            }
+            Step::Use { item_type } if item_type.eq_ignore_ascii_case("Thermal Salve") => {
+                estimated_salves = estimated_salves.saturating_add(1);
+            }
+            Step::Jump { .. } | Step::ScoutSystem { .. } | Step::KiteDrill { .. } => {
+                covered = false;
+            }
+            _ => {
+                if ps.original_kind == "shade" || action == "already_shaded" {
+                    covered = true;
+                }
+            }
+        }
+    }
+
+    if !covered {
+        bail!(
+            "plan refused: mission ends sunlit with no certified shade or dock cover; add a shade step or travel with shade=true"
+        );
+    }
+
+    let required_salves = declared_min_salves.max(estimated_salves);
+    if required_salves > 0 || touches_cargo {
+        if let Ok(cargo) = client.call("list_cargo", json!({})).await {
+            let salves_aboard = count_salves_from_value(&cargo);
+            if required_salves > 0 && salves_aboard < required_salves {
+                bail!(
+                    "plan refused: mission requires at least {required_salves} Thermal Salve(s), only {salves_aboard} aboard"
+                );
+            }
+
+            if touches_cargo
+                && let Some(containers) = cargo["containers"].as_array()
+                && !containers.is_empty()
+            {
+                let max_free_m3 = containers
+                    .iter()
+                    .filter_map(|c| c["free"].as_f64())
+                    .fold(0.0f64, f64::max);
+                let mut needed_m3 = 0.0f64;
+                for ps in steps {
+                    match &ps.step {
+                        Step::Harvest { kind, stock, .. } => {
+                            let (have, uvol) = cargo_qty_and_unit_vol(&cargo, kind);
+                            needed_m3 += (*stock - have).max(0.0) * uvol;
+                        }
+                        Step::Extract { want, .. } => {
+                            if let Some(target_qty) = want {
+                                let (have, uvol) = cargo_qty_and_unit_vol(&cargo, "Crude Matter");
+                                needed_m3 += (*target_qty - have).max(0.0) * uvol;
+                            } else {
+                                needed_m3 += 1.0;
+                            }
+                        }
+                        Step::TakeNearby { .. } | Step::LootNearby { .. } => {
+                            needed_m3 += 1.0;
+                        }
+                        Step::Craft { runs, .. } => {
+                            needed_m3 += runs.unwrap_or(1) as f64 * 0.1;
+                        }
+                        _ => {}
+                    }
+                }
+                if max_free_m3 <= 0.01 || needed_m3 > max_free_m3 {
+                    bail!(
+                        "plan refused: mission cargo demand ({needed_m3:.1} m3) exceeds available hold capacity ({max_free_m3:.1} m3 free)"
+                    );
+                }
+            }
+        } else if required_salves > 0 {
+            bail!(
+                "plan refused: cannot verify {required_salves} required Thermal Salve(s) (list_cargo unavailable)"
+            );
+        }
+    }
+
+    Ok(required_salves)
 }
 
 pub(crate) async fn check_requirements(
@@ -404,6 +601,7 @@ pub(crate) async fn resolve_step_for_plan(
                     "destination": label,
                     "arrival": arrival,
                     "landing_spread_m": spread,
+                    "external_k": dest_k,
                     "refuel": refuel,
                 }),
             )
@@ -561,6 +759,9 @@ pub async fn apply_plan(
             bail!("apply refused at step {}: {reason}", ps.index);
         }
     }
+
+    // Re-run pre-apply sunlit-end, hold-capacity, and Thermal Salve checks against live cargo/space.
+    let _ = check_pre_apply_safety(client, &plan.steps, &snap, &limits, plan.required_salves).await?;
 
     let mission_steps: Vec<MissionStep> = plan
         .steps
@@ -847,5 +1048,90 @@ mod tests {
             .find(|c| c.command == "fly_to")
             .unwrap();
         assert_eq!(fly.arguments["x"], json!(12_200.0));
+    }
+
+    #[tokio::test]
+    async fn pre_apply_rejects_sunlit_end_hold_overflow_and_insufficient_salves() {
+        // 1. Sunlit end with no cover is rejected by build_plan.
+        let mut client = MockClient::new();
+        seed_space(&mut client);
+        let sunlit_mission = parse_mission_doc_str(
+            "mission \"Unsafe Sunlit\"\nallow scopes observe, nav\n---\nroute 20000 0 0\n",
+        )
+        .unwrap();
+        let err = build_plan(&mut client, &sunlit_mission, &LocalOverlay::default(), &RunOptions::default())
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("ends sunlit"), "{err:#}");
+
+        // 2. Mission exceeding hold capacity is rejected by build_plan.
+        let mut client2 = MockClient::new();
+        seed_space(&mut client2);
+        client2.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        client2.set_default(
+            "list_modules",
+            json!({"modules": [{"module_id": 11, "type_name": "Cutting Laser"}]}),
+        );
+        client2.set_default(
+            "list_cargo",
+            json!({
+                "items": [{"type_name": "Thermal Salve", "quantity": 5.0}],
+                "containers": [{"free": 2.0}]
+            }),
+        );
+        let harvest_mission = parse_mission_doc_str(
+            "mission \"Overfull\"\nallow scopes observe, nav, cargo, industry\n---\nharvest Silicate stock=500\nshade\n",
+        )
+        .unwrap();
+        let err2 = build_plan(&mut client2, &harvest_mission, &LocalOverlay::default(), &RunOptions::default())
+            .await
+            .unwrap_err();
+        assert!(format!("{err2:#}").contains("hold capacity"), "{err2:#}");
+
+        // 3. Mission requiring more Thermal Salves than aboard is rejected by both build_plan and apply_plan.
+        let mut client3 = MockClient::new();
+        seed_space(&mut client3);
+        client3.set_default(
+            "list_cargo",
+            json!({
+                "items": [{"type_name": "Thermal Salve", "quantity": 1.0}],
+                "containers": [{"free": 500.0}]
+            }),
+        );
+        let long_sun_mission = parse_mission_doc_str(
+            "mission \"Long Sunlit Leg\"\nrequire salves >= 3\nallow scopes observe, nav\n---\ntravel category:Asteroid shade\n",
+        )
+        .unwrap();
+        let err3 = build_plan(&mut client3, &long_sun_mission, &LocalOverlay::default(), &RunOptions::default())
+            .await
+            .unwrap_err();
+        assert!(format!("{err3:#}").contains("Thermal Salve"), "{err3:#}");
+
+        // Plan succeeds with 3 salves aboard, then apply_plan rejects if cargo drops to 1 salve before apply.
+        client3.set_default(
+            "list_cargo",
+            json!({
+                "items": [{"type_name": "Thermal Salve", "quantity": 3.0}],
+                "containers": [{"free": 500.0}]
+            }),
+        );
+        let plan = build_plan(&mut client3, &long_sun_mission, &LocalOverlay::default(), &RunOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(plan.required_salves, 3);
+        client3.set_default(
+            "list_cargo",
+            json!({
+                "items": [{"type_name": "Thermal Salve", "quantity": 1.0}],
+                "containers": [{"free": 500.0}]
+            }),
+        );
+        let err4 = apply_plan(&mut client3, &plan, &LocalOverlay::default(), &RunOptions::default())
+            .await
+            .unwrap_err();
+        assert!(format!("{err4:#}").contains("Thermal Salve"), "{err4:#}");
     }
 }

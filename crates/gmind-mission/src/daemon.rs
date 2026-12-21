@@ -39,6 +39,13 @@ pub const DAEMON_LEASE_RENEW_S: u64 = 4;
 /// Maximum allowed age of the owner loop's heartbeat before the F Prime dead-man lease renewer
 /// refuses to renew the writer lease (letting the 30 s lease expire cleanly on a real hang).
 pub const LEASE_HEARTBEAT_MAX_AGE: Duration = Duration::from_secs(10);
+/// Default silence threshold (seconds) before Pipe 2 proactively releases the writer lease and
+/// triggers any configured dead-man fallback command so another guard can take over immediately.
+pub const DEFAULT_DEADMAN_TIMEOUT_S: u64 = 20;
+/// Default continuous disconnect window (seconds) before invoking `--on-client-exit CMD`.
+pub const DEFAULT_CLIENT_EXIT_AFTER_S: u64 = 15;
+/// Minimum cooldown (seconds) between repeated `--on-client-exit CMD` invocations.
+pub const DEFAULT_CLIENT_EXIT_COOLDOWN_S: u64 = 120;
 
 /// F Prime-style dead-man heartbeat shared between the owner loop and the Pipe 2 lease renewer.
 /// Pipe 2 renews the writer lease ONLY while `is_alive(LEASE_HEARTBEAT_MAX_AGE)` is true.
@@ -161,7 +168,7 @@ impl EventSignals {
                 self.dock_changed.store(true, Ordering::Release);
                 urgent_wake = true;
             }
-            "jumped" | "cast_landed" | "cast_stopped" | "status_effect_applied" => {
+            "jumped" | "cast_landed" | "cast_stopped" | "status_effect_applied" | "fuel_low" => {
                 urgent_wake = true;
             }
             _ => {}
@@ -463,6 +470,23 @@ impl ContactTracker {
 
             if is_first_or_escalated {
                 emitted += 1;
+                let reaction = match level {
+                    ContactLevel::Evade => {
+                        if prefer_cast {
+                            "evade_far"
+                        } else {
+                            "evade_course"
+                        }
+                    }
+                    ContactLevel::Closing => "close_company",
+                    ContactLevel::Watch => {
+                        if in_clearance {
+                            "close_company"
+                        } else {
+                            "tolerated"
+                        }
+                    }
+                };
                 if let Some(s) = sink {
                     s.write(
                         "decision",
@@ -476,7 +500,9 @@ impl ContactTracker {
                             "closing_mps": (closing_mps * 10.0).round() / 10.0,
                             "closing": closing,
                             "tier": tier_str,
+                            "kind": tier_str,
                             "cast_ability": cast_str,
+                            "reaction": reaction,
                             "action_taken": action_taken,
                             "action": action_taken,
                             "prefer_cast": prefer_cast,
@@ -674,6 +700,8 @@ pub struct ReconnectState {
     pub consecutive_failures: u32,
     pub backoff_s: u64,
     pub reconnects: u64,
+    pub disconnected_since_ms: Option<u64>,
+    pub last_client_exit_ms: Option<u64>,
 }
 
 impl ReconnectState {
@@ -683,6 +711,7 @@ impl ReconnectState {
         if session_uptime >= DAEMON_HEALTHY_AFTER {
             self.consecutive_failures = 0;
             self.backoff_s = 1;
+            self.disconnected_since_ms = Some(now_ms());
         } else {
             self.consecutive_failures += 1;
             self.backoff_s = match self.backoff_s {
@@ -690,17 +719,45 @@ impl ReconnectState {
                 1 => 2,
                 _ => 5,
             };
+            self.disconnected_since_ms.get_or_insert_with(now_ms);
         }
         Duration::from_secs(self.backoff_s)
+    }
+
+    /// Marks the daemon as connected so future disconnects start a fresh client-exit window.
+    pub fn note_connected(&mut self) {
+        self.disconnected_since_ms = None;
+    }
+
+    /// Returns `true` when the client pipe has been unavailable for at least `after` and the
+    /// cooldown since the last `--on-client-exit` invocation has elapsed, recording `current_ms`.
+    pub fn should_trigger_client_exit(
+        &mut self,
+        current_ms: u64,
+        after: Duration,
+        cooldown: Duration,
+    ) -> bool {
+        let since = *self.disconnected_since_ms.get_or_insert(current_ms);
+        if current_ms.saturating_sub(since) < after.as_millis() as u64 {
+            return false;
+        }
+        if let Some(last) = self.last_client_exit_ms
+            && current_ms.saturating_sub(last) < cooldown.as_millis() as u64
+        {
+            return false;
+        }
+        self.last_client_exit_ms = Some(current_ms);
+        true
     }
 
     pub fn reset(&mut self) {
         self.consecutive_failures = 0;
         self.backoff_s = 0;
+        self.disconnected_since_ms = None;
     }
 }
 
-/// Control-file command written by `gmind daemon stop` / `gmind daemon swap` (or external supervisors).
+/// Control-file command written by `gmind daemon stop` / `swap` / `park` (or external supervisors).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum DaemonControl {
@@ -713,6 +770,14 @@ pub enum DaemonControl {
     /// Graceful binary-swap handoff: waits until P0 safety chain is closed and no non-idempotent
     /// intent is in flight, flushes `daemon_state.json` + telemetry, releases the lease, and exits 0.
     Swap {
+        #[serde(default)]
+        reason: String,
+        #[serde(default)]
+        requested_ms: u64,
+    },
+    /// Emergency park-now command: preempts all active missions, moves to the nearest certified
+    /// shade, and holds stationary in shade until cleared or stopped.
+    Park {
         #[serde(default)]
         reason: String,
         #[serde(default)]
@@ -871,7 +936,7 @@ pub fn stop_requested(control_file: &Path) -> Option<String> {
         } else {
             reason
         }),
-        DaemonControl::Swap { .. } => None,
+        DaemonControl::Swap { .. } | DaemonControl::Park { .. } => None,
     }
 }
 
@@ -904,7 +969,173 @@ pub fn swap_requested(control_file: &Path) -> Option<String> {
         } else {
             reason
         }),
-        DaemonControl::Stop { .. } => None,
+        DaemonControl::Stop { .. } | DaemonControl::Park { .. } => None,
+    }
+}
+
+/// Writes an emergency `Park` request into `control_file` so a running daemon preempts all active
+/// missions, flies to the nearest certified shade, and holds stationary there until cleared.
+pub fn write_park_request(control_file: &Path, reason: &str) -> Result<()> {
+    if let Some(parent) = control_file.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let ctrl = DaemonControl::Park {
+        reason: reason.to_owned(),
+        requested_ms: now_ms(),
+    };
+    let tmp = control_file.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&ctrl)?)?;
+    std::fs::rename(&tmp, control_file)?;
+    Ok(())
+}
+
+/// Returns `Some(reason)` when `control_file` currently requests emergency park-in-shade hold.
+pub fn park_requested(control_file: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(control_file).ok()?;
+    let ctrl: DaemonControl = serde_json::from_str(&raw).ok()?;
+    match ctrl {
+        DaemonControl::Park { reason, .. } => Some(if reason.is_empty() {
+            "emergency park requested".into()
+        } else {
+            reason
+        }),
+        DaemonControl::Stop { .. } | DaemonControl::Swap { .. } => None,
+    }
+}
+
+/// Spawns an external fallback or client-exit command detached from this process, passing a small
+/// JSON event payload on stdin so fallback guards outlive `gmind` without blocking shutdown.
+pub fn spawn_detached_command(cmd_spec: &str, event_name: &str, payload: &Value) -> Result<()> {
+    let parts: Vec<String> = cmd_spec
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    if parts.is_empty() {
+        anyhow::bail!("external command cannot be empty");
+    }
+    let body = serde_json::to_vec(&json!({
+        "event": event_name,
+        "ts_ms": now_ms(),
+        "payload": payload,
+    }))?;
+    let mut child = Command::new(&parts[0])
+        .args(&parts[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("spawning external command {}", parts[0]))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&body);
+    }
+    Ok(())
+}
+
+/// Health verdict returned by `check_daemon_health` (used by `gmind daemon status --max-stale-s`
+/// so host watchers or standby guards can decide when to take over the writer lease).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DaemonHealth {
+    pub healthy: bool,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_age_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_age_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<DaemonStatus>,
+}
+
+/// Evaluates whether a `gmind daemon run` instance is actively guarding based on its status file
+/// and optional `watch.ndjson` mtime. Returns `healthy == false` when stopped, missing, or silent
+/// beyond `max_stale_s` seconds.
+pub fn check_daemon_health(
+    status_file: &Path,
+    log_file: Option<&Path>,
+    max_stale_s: u64,
+) -> DaemonHealth {
+    let now = now_ms();
+    let status = match read_daemon_status(status_file) {
+        Ok(Some(st)) => st,
+        Ok(None) => {
+            return DaemonHealth {
+                healthy: false,
+                reason: format!("no daemon status file at {}", status_file.display()),
+                status_age_s: None,
+                log_age_s: None,
+                status: None,
+            };
+        }
+        Err(err) => {
+            return DaemonHealth {
+                healthy: false,
+                reason: format!("unreadable daemon status: {err:#}"),
+                status_age_s: None,
+                log_age_s: None,
+                status: None,
+            };
+        }
+    };
+
+    let status_age_s = now.saturating_sub(status.updated_ms) / 1000;
+    let log_age_s = log_file.and_then(|p| {
+        let modified = std::fs::metadata(p).ok()?.modified().ok()?;
+        let m_ms = modified.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
+        Some(now.saturating_sub(m_ms) / 1000)
+    });
+
+    if matches!(
+        status.state.as_str(),
+        "stopped" | "ready_for_swap" | "idle_done" | "deadman_released"
+    ) {
+        return DaemonHealth {
+            healthy: false,
+            reason: format!("daemon is not active (state={})", status.state),
+            status_age_s: Some(status_age_s),
+            log_age_s,
+            status: Some(status),
+        };
+    }
+    if status_age_s > max_stale_s {
+        return DaemonHealth {
+            healthy: false,
+            reason: format!("daemon status stale ({status_age_s}s > {max_stale_s}s)"),
+            status_age_s: Some(status_age_s),
+            log_age_s,
+            status: Some(status),
+        };
+    }
+    if let Some(lp) = log_file {
+        match log_age_s {
+            None => {
+                return DaemonHealth {
+                    healthy: false,
+                    reason: format!("watch log missing at {}", lp.display()),
+                    status_age_s: Some(status_age_s),
+                    log_age_s: None,
+                    status: Some(status),
+                };
+            }
+            Some(age) if age > max_stale_s => {
+                return DaemonHealth {
+                    healthy: false,
+                    reason: format!("watch.ndjson silent ({age}s > {max_stale_s}s)"),
+                    status_age_s: Some(status_age_s),
+                    log_age_s: Some(age),
+                    status: Some(status),
+                };
+            }
+            _ => {}
+        }
+    }
+
+    DaemonHealth {
+        healthy: true,
+        reason: format!("healthy (state={}, status_age={}s)", status.state, status_age_s),
+        status_age_s: Some(status_age_s),
+        log_age_s,
+        status: Some(status),
     }
 }
 
@@ -1530,6 +1761,9 @@ mod tests {
         assert!(body.contains("\"kind\":\"event\",\"name\":\"game_message\""), "{body}");
         assert!(body.contains("\"action_taken\":\"watch\""), "{body}");
         assert!(body.contains("\"action_taken\":\"evade\""), "{body}");
+        assert!(body.contains("\"reaction\":\"close_company\""), "{body}");
+        assert!(body.contains("\"reaction\":\"evade_course\""), "{body}");
+        assert!(body.contains("\"kind\":\"unknown\""), "{body}");
         assert!(body.contains("\"closing_mps\":"), "{body}");
         // Verify resolved player 3D position [10000, 12030, 0] appears in psf_snapshot (NOT own [10000, 0, 0]).
         assert!(body.contains("12030.0"), "player pos must reflect get_direction offset: {body}");
@@ -1573,5 +1807,63 @@ mod tests {
         assert!(!hb.is_alive(LEASE_HEARTBEAT_MAX_AGE));
         hb.beat();
         assert!(hb.is_alive(LEASE_HEARTBEAT_MAX_AGE));
+    }
+
+    #[test]
+    fn park_control_client_exit_window_and_daemon_health_behave_as_specified() {
+        let dir = temp_dir("deadman_park");
+        let ctrl = dir.join("daemon.control.json");
+        let status_file = dir.join("daemon.status.json");
+        let log_file = dir.join("watch.ndjson");
+
+        write_park_request(&ctrl, "operator emergency").unwrap();
+        assert_eq!(park_requested(&ctrl).as_deref(), Some("operator emergency"));
+        assert!(stop_requested(&ctrl).is_none());
+        assert!(swap_requested(&ctrl).is_none());
+        clear_control_file(&ctrl);
+        assert!(park_requested(&ctrl).is_none());
+
+        // Client-exit trigger fires once pipe loss crosses window and honors cooldown.
+        let mut r = ReconnectState::default();
+        assert!(!r.should_trigger_client_exit(1_000, Duration::from_secs(15), Duration::from_secs(120)));
+        assert!(!r.should_trigger_client_exit(15_999, Duration::from_secs(15), Duration::from_secs(120)));
+        assert!(r.should_trigger_client_exit(16_000, Duration::from_secs(15), Duration::from_secs(120)));
+        assert!(!r.should_trigger_client_exit(60_000, Duration::from_secs(15), Duration::from_secs(120)));
+        assert!(r.should_trigger_client_exit(136_000, Duration::from_secs(15), Duration::from_secs(120)));
+        r.note_connected();
+        assert!(r.disconnected_since_ms.is_none());
+
+        // Dead-man health check detects fresh vs stale/stopped daemon status and log.
+        std::fs::write(&log_file, "{}\n").unwrap();
+        let fresh = DaemonStatus {
+            pid: 42,
+            state: "arbiter".into(),
+            updated_ms: now_ms(),
+            ticks: 10,
+            reconnects: 0,
+            guard_escapes: 0,
+            stack_runs: 0,
+            last_event: None,
+            solar_system_id: Some(1),
+            external_k: Some(2.7),
+        };
+        write_daemon_status(&status_file, &fresh);
+        assert!(check_daemon_health(&status_file, Some(&log_file), 20).healthy);
+
+        let stale = DaemonStatus {
+            updated_ms: now_ms().saturating_sub(35_000),
+            ..fresh.clone()
+        };
+        write_daemon_status(&status_file, &stale);
+        assert!(!check_daemon_health(&status_file, Some(&log_file), 20).healthy);
+
+        let stopped = DaemonStatus {
+            state: "stopped".into(),
+            ..fresh
+        };
+        write_daemon_status(&status_file, &stopped);
+        assert!(!check_daemon_health(&status_file, Some(&log_file), 20).healthy);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

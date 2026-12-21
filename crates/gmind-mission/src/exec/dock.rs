@@ -186,7 +186,10 @@ pub async fn execute_refuel(
         }));
     }
 
-    let mut args = json!({"amount": amount.unwrap_or(0)});
+    let mut args = json!({});
+    if let Some(a) = amount.filter(|&a| a > 0) {
+        args["amount"] = json!(a);
+    }
     if let Some(ft) = fuel_type
         && let Ok(Some(item_id)) = find_cargo_item(client, ft).await
     {

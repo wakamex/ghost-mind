@@ -483,6 +483,24 @@ fn atlas_and_daemon_cli_helpers_work_offline() {
     assert!(swap.status.success(), "{}", String::from_utf8_lossy(&swap.stderr));
     assert!(std::fs::read_to_string(&ctrl_path).unwrap().contains("\"swap\""));
 
+    let park = Command::new(gmind_bin())
+        .args(["daemon", "park", "--control"])
+        .arg(&ctrl_path)
+        .args(["--reason", "emergency"])
+        .output()
+        .unwrap();
+    assert!(park.status.success(), "{}", String::from_utf8_lossy(&park.stderr));
+    assert!(std::fs::read_to_string(&ctrl_path).unwrap().contains("\"park\""));
+
+    let unpark = Command::new(gmind_bin())
+        .args(["daemon", "park", "--control"])
+        .arg(&ctrl_path)
+        .arg("--clear")
+        .output()
+        .unwrap();
+    assert!(unpark.status.success(), "{}", String::from_utf8_lossy(&unpark.stderr));
+    assert!(!ctrl_path.exists());
+
     let status = Command::new(gmind_bin())
         .args(["daemon", "status", "--status"])
         .arg(&status_path)
@@ -491,6 +509,15 @@ fn atlas_and_daemon_cli_helpers_work_offline() {
         .unwrap();
     assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
     assert_eq!(String::from_utf8_lossy(&status.stdout).trim(), "null");
+
+    let stale_check = Command::new(gmind_bin())
+        .args(["daemon", "status", "--status"])
+        .arg(&status_path)
+        .args(["--max-stale-s", "20", "--json"])
+        .output()
+        .unwrap();
+    assert!(!stale_check.status.success(), "missing status file must fail --max-stale-s health gate");
+    assert!(String::from_utf8_lossy(&stale_check.stdout).contains("\"healthy\": false"));
 
     let shadow_help = Command::new(gmind_bin())
         .args(["daemon", "shadow", "--help"])
@@ -516,6 +543,10 @@ fn atlas_and_daemon_cli_helpers_work_offline() {
     let run_text = String::from_utf8_lossy(&run_help.stdout);
     assert!(run_text.contains("--detour-hook-timeout-ms"));
     assert!(run_text.contains("--overlay"));
+    assert!(run_text.contains("--deadman-timeout-s"));
+    assert!(run_text.contains("--fallback-cmd"));
+    assert!(run_text.contains("--on-client-exit"));
+    assert!(run_text.contains("--client-exit-after-s"));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

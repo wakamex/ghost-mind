@@ -14,6 +14,8 @@ use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
@@ -64,10 +66,11 @@ struct Writer {
     start: Option<String>,
     seq: u64,
     src: String,
+    last_write_ms: Arc<AtomicU64>,
 }
 
 impl Writer {
-    fn open(path: PathBuf, src: String) -> std::io::Result<Self> {
+    fn open(path: PathBuf, src: String, last_write_ms: Arc<AtomicU64>) -> std::io::Result<Self> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -95,6 +98,7 @@ impl Writer {
             start: None,
             seq: 0,
             src,
+            last_write_ms,
         })
     }
 
@@ -137,7 +141,9 @@ impl Writer {
         if entry.kind == "meta" && entry.name == "start" {
             self.start = Some(line.clone());
         }
-        let _ = self.file.write_all(line.as_bytes());
+        if self.file.write_all(line.as_bytes()).is_ok() {
+            self.last_write_ms.store(ts_ms, Ordering::Release);
+        }
     }
 }
 
@@ -146,6 +152,7 @@ impl Writer {
 #[derive(Clone)]
 pub struct LogSink {
     tx: mpsc::Sender<WriterMsg>,
+    last_write_ms: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for LogSink {
@@ -157,7 +164,9 @@ impl std::fmt::Debug for LogSink {
 impl LogSink {
     pub fn spawn(path: impl AsRef<Path>, src: impl Into<String>) -> Result<Self> {
         let path = path.as_ref().to_owned();
-        let writer = Writer::open(path, src.into()).context("opening watch.ndjson telemetry log")?;
+        let last_write_ms = Arc::new(AtomicU64::new(now_ms()));
+        let writer = Writer::open(path, src.into(), Arc::clone(&last_write_ms))
+            .context("opening watch.ndjson telemetry log")?;
         let (tx, mut rx) = mpsc::channel::<WriterMsg>(QUEUE);
         std::thread::spawn(move || {
             let mut writer = writer;
@@ -171,9 +180,20 @@ impl LogSink {
                 }
             }
         });
-        let sink = Self { tx };
+        let sink = Self { tx, last_write_ms };
         sink.write_calibration(&SafetyCalibration::default());
         Ok(sink)
+    }
+
+    /// Unix timestamp (ms) of the most recent record written to `watch.ndjson`.
+    pub fn last_write_ms(&self) -> u64 {
+        self.last_write_ms.load(Ordering::Acquire)
+    }
+
+    /// Elapsed duration since the most recent record was written to `watch.ndjson`.
+    pub fn last_write_age(&self) -> Duration {
+        let last = self.last_write_ms();
+        Duration::from_millis(now_ms().saturating_sub(last))
     }
 
     /// Waits for all queued telemetry records up to this point to be written and flushed to disk.

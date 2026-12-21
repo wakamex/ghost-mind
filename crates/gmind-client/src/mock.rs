@@ -153,6 +153,19 @@ fn validate_command_arguments(
             &["ball_id"],
             &["ball_id", "x", "y", "z", "distance", "go_around"],
         ),
+        "refuel" => {
+            check(&[], &["amount", "item_id", "type_id"])?;
+            if let Some(amt) = arguments.get("amount")
+                && amt.as_u64() == Some(0)
+            {
+                return Err(GameError::new(
+                    -32000,
+                    "bad_quantity",
+                    "refuel: amount 0 is invalid (omit amount to fill a fuel bay)",
+                ));
+            }
+            Ok(())
+        }
         "rename_ship" => check(&["name"], &["name"]),
         _ => Ok(()),
     }
@@ -225,6 +238,7 @@ mod tests {
             "set_ship_power",
             "activate_module",
             "cast_plot",
+            "refuel",
         ] {
             client.set_default(cmd, json!({"ok": true}));
         }
@@ -270,6 +284,7 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert!(client.call("refuel", json!({"amount": 0})).await.is_err());
 
         // Valid live Ghost Protocol payloads pass cleanly.
         assert!(
@@ -314,5 +329,6 @@ mod tests {
                 .await
                 .is_ok()
         );
+        assert!(client.call("refuel", json!({})).await.is_ok());
     }
 }

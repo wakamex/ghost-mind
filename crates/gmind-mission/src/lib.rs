@@ -22,12 +22,14 @@ pub use arbiter::{
     mission_to_active_goal, run_arbiter_daemon_session,
 };
 pub use daemon::{
-    DAEMON_LEASE_RENEW_S, DAEMON_LEASE_TTL_S, DaemonConfig, DaemonControl, DaemonReport,
-    DaemonStatus, EventSignals, LEASE_HEARTBEAT_MAX_AGE, LeaseHeartbeat, MissionCheckpoint,
-    PluginHook, ReconnectState, ShadowConfig, ShadowReport, clear_control_file, default_daemon_dir,
-    is_incoming_combat_hit, read_daemon_status, run_daemon_session,
-    run_daemon_session_with_signals, run_shadow_session, stop_requested, swap_requested,
-    write_stop_request, write_swap_request,
+    DAEMON_LEASE_RENEW_S, DAEMON_LEASE_TTL_S, DEFAULT_CLIENT_EXIT_AFTER_S,
+    DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S, DaemonConfig, DaemonControl,
+    DaemonHealth, DaemonReport, DaemonStatus, EventSignals, LEASE_HEARTBEAT_MAX_AGE,
+    LeaseHeartbeat, MissionCheckpoint, PluginHook, ReconnectState, ShadowConfig, ShadowReport,
+    check_daemon_health, clear_control_file, default_daemon_dir, is_incoming_combat_hit,
+    park_requested, read_daemon_status, run_daemon_session, run_daemon_session_with_signals,
+    run_shadow_session, spawn_detached_command, stop_requested, swap_requested,
+    write_park_request, write_stop_request, write_swap_request,
 };
 pub use exec::ExecContext;
 pub use exec::nav::{

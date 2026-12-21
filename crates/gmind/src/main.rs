@@ -7,21 +7,23 @@ use gmind_client::{
     instances, load_token, registry_dir, save_token, scan_registry, select_instance,
 };
 use gmind_mission::{
-    AvoidZone, DAEMON_LEASE_RENEW_S, DAEMON_LEASE_TTL_S, DaemonConfig, EventSignals,
+    AvoidZone, DAEMON_LEASE_RENEW_S, DAEMON_LEASE_TTL_S, DEFAULT_CLIENT_EXIT_AFTER_S,
+    DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S, DaemonConfig, EventSignals,
     ExecutionPlan, LEASE_HEARTBEAT_MAX_AGE, LeaseHeartbeat, LintOptions, LogSink, LoggingClient,
     OfficerKeypair, PluginHook, ReconnectState, RunOptions, STEP_DOCS, SafetyLimits, SafetyVerdict,
     Severity, ShadowConfig, StackFile, StackFileEntry, StackedMission, StackedPlan, StepLane,
     TribeRoster, WaypointDetourHook, apply_plan, apply_stack_plan, build_officer_entry, build_plan,
-    build_stack_plan, clear_control_file, default_atlas_path, default_daemon_dir,
-    default_overlay_path, default_roster_path, diff_missions, diff_plans, evaluate_preflight,
-    explain_mission, explain_stack, format_mission_diff, format_mission_text, format_plan_diff,
-    ghost_world, lint_mission, load_default_atlas, load_default_overlay, load_default_roster,
-    load_overlay_from, load_roster_from, load_stack_file, load_stacked_missions_from_file,
-    mission_json_schema, mission_sha256, parse_cli_mission_spec, parse_mission_doc_file,
-    parse_officer_snippet, read_daemon_status, read_safety_snapshot, run_arbiter_daemon_session,
-    run_mission, run_shadow_session, run_stack_watched, save_overlay_to, save_roster_to,
-    save_stack_file, split_signed_mission_text, starter_overlay_toml, stop_requested,
-    verify_signed_mission_text, write_stop_request, write_swap_request,
+    build_stack_plan, check_daemon_health, clear_control_file, default_atlas_path,
+    default_daemon_dir, default_overlay_path, default_roster_path, diff_missions, diff_plans,
+    evaluate_preflight, explain_mission, explain_stack, format_mission_diff, format_mission_text,
+    format_plan_diff, ghost_world, lint_mission, load_default_atlas, load_default_overlay,
+    load_default_roster, load_overlay_from, load_roster_from, load_stack_file,
+    load_stacked_missions_from_file, mission_json_schema, mission_sha256, parse_cli_mission_spec,
+    parse_mission_doc_file, parse_officer_snippet, read_daemon_status, read_safety_snapshot,
+    run_arbiter_daemon_session, run_mission, run_shadow_session, run_stack_watched,
+    save_overlay_to, save_roster_to, save_stack_file, spawn_detached_command,
+    split_signed_mission_text, starter_overlay_toml, stop_requested, verify_signed_mission_text,
+    write_park_request, write_stop_request, write_swap_request,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -682,6 +684,22 @@ enum DaemonCommand {
         /// Timeout in milliseconds for each `--detour-hook` query (default 1500 ms).
         #[arg(long = "detour-hook-timeout-ms", default_value_t = 1500)]
         detour_hook_timeout_ms: u64,
+        /// Dead-man silence timeout in seconds (default 20 s; 0 disables): if the owner loop or
+        /// watch.ndjson goes silent for this long, Pipe 2 proactively releases the writer lease
+        /// and launches `--fallback-cmd` so a standby guard can take over with no gap.
+        #[arg(long = "deadman-timeout-s", default_value_t = DEFAULT_DEADMAN_TIMEOUT_S)]
+        deadman_timeout_s: u64,
+        /// Optional fallback guard command spawned detached when the dead-man switch trips or the
+        /// daemon exits unexpectedly (never invoked on clean `daemon stop` or `daemon swap`).
+        #[arg(long = "fallback-cmd", value_name = "CMD")]
+        fallback_cmd: Option<String>,
+        /// Optional command invoked when the game client pipe remains unreachable beyond
+        /// `--client-exit-after-s` (e.g. a cross-platform client relaunch script; 120 s cooldown).
+        #[arg(long = "on-client-exit", value_name = "CMD")]
+        on_client_exit: Option<String>,
+        /// Continuous pipe-loss window in seconds before invoking `--on-client-exit` (default 15 s).
+        #[arg(long = "client-exit-after-s", default_value_t = DEFAULT_CLIENT_EXIT_AFTER_S)]
+        client_exit_after_s: u64,
         /// Stop in place on safety aborts instead of executing ghost-world escape.
         #[arg(long)]
         stop_only: bool,
@@ -738,11 +756,32 @@ enum DaemonCommand {
         reason: String,
     },
 
+    /// Emergency park-now command: preempts all missions on a running `gmind daemon run`,
+    /// flies to the nearest certified shade, and holds stationary there until cleared or stopped.
+    Park {
+        /// Control file path (defaults to GMIND_DAEMON_DIR/daemon.control.json).
+        #[arg(long)]
+        control: Option<PathBuf>,
+        /// Reason recorded in the park request.
+        #[arg(long, default_value = "emergency park requested via gmind daemon park")]
+        reason: String,
+        /// Clear an active park-in-shade hold so stacked missions may resume.
+        #[arg(long)]
+        clear: bool,
+    },
+
     /// Show the latest status snapshot written by `gmind daemon run`.
     Status {
         /// Status file path (defaults to GMIND_DAEMON_DIR/daemon.status.json).
         #[arg(long)]
         status: Option<PathBuf>,
+        /// Optional watch.ndjson path whose mtime is checked when `--max-stale-s` is set.
+        #[arg(long)]
+        log: Option<PathBuf>,
+        /// Dead-man health gate (seconds): exit 0 only when the daemon is active and both status
+        /// and `--log` (if given) were updated within this many seconds; exit 1 otherwise.
+        #[arg(long = "max-stale-s")]
+        max_stale_s: Option<u64>,
         /// Output JSON.
         #[arg(long)]
         json: bool,
@@ -818,11 +857,22 @@ fn run() -> Result<()> {
             action: DaemonCommand::Swap { control, reason },
         } => cmd_daemon_swap(control.as_deref(), &reason),
         Command::Daemon {
-            action: DaemonCommand::Status {
-                status,
-                json: as_json,
-            },
-        } => cmd_daemon_status(status.as_deref(), as_json),
+            action:
+                DaemonCommand::Park {
+                    control,
+                    reason,
+                    clear,
+                },
+        } => cmd_daemon_park(control.as_deref(), &reason, clear),
+        Command::Daemon {
+            action:
+                DaemonCommand::Status {
+                    status,
+                    log,
+                    max_stale_s,
+                    json: as_json,
+                },
+        } => cmd_daemon_status(status.as_deref(), log.as_deref(), max_stale_s, as_json),
         Command::Replay {
             logs,
             thermal,
@@ -994,6 +1044,10 @@ async fn rt_dispatch(
                         hooks,
                         detour_hook,
                         detour_hook_timeout_ms,
+                        deadman_timeout_s,
+                        fallback_cmd,
+                        on_client_exit,
+                        client_exit_after_s,
                         stop_only,
                         no_auto_resume,
                         log,
@@ -1011,6 +1065,10 @@ async fn rt_dispatch(
                     &hooks,
                     detour_hook.as_deref(),
                     detour_hook_timeout_ms,
+                    deadman_timeout_s,
+                    fallback_cmd.as_deref(),
+                    on_client_exit.as_deref(),
+                    client_exit_after_s,
                     stop_only,
                     no_auto_resume,
                     log.as_deref(),
@@ -2861,11 +2919,47 @@ fn cmd_daemon_swap(control: Option<&Path>, reason: &str) -> Result<()> {
     Ok(())
 }
 
-fn cmd_daemon_status(status: Option<&Path>, as_json: bool) -> Result<()> {
+fn cmd_daemon_park(control: Option<&Path>, reason: &str, clear: bool) -> Result<()> {
+    let path = match control {
+        Some(p) => p.to_path_buf(),
+        None => default_daemon_dir()?.join("daemon.control.json"),
+    };
+    if clear {
+        clear_control_file(&path);
+        println!("Cleared daemon park hold at {}", path.display());
+    } else {
+        write_park_request(&path, reason)?;
+        println!("Wrote emergency park-in-shade request to {}", path.display());
+    }
+    Ok(())
+}
+
+fn cmd_daemon_status(
+    status: Option<&Path>,
+    log: Option<&Path>,
+    max_stale_s: Option<u64>,
+    as_json: bool,
+) -> Result<()> {
     let path = match status {
         Some(p) => p.to_path_buf(),
         None => default_daemon_dir()?.join("daemon.status.json"),
     };
+    if let Some(stale_s) = max_stale_s {
+        let health = check_daemon_health(&path, log, stale_s);
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&health)?);
+        } else {
+            println!(
+                "Daemon health={} ({})",
+                if health.healthy { "OK" } else { "STALE" },
+                health.reason
+            );
+        }
+        if !health.healthy {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     match read_daemon_status(&path)? {
         Some(st) => {
             if as_json {
@@ -2981,6 +3075,10 @@ async fn cmd_daemon_run(
     hook_specs: &[String],
     detour_hook_spec: Option<&str>,
     detour_hook_timeout_ms: u64,
+    deadman_timeout_s: u64,
+    fallback_cmd: Option<&str>,
+    on_client_exit: Option<&str>,
+    client_exit_after_s: u64,
     stop_only: bool,
     no_auto_resume: bool,
     log_path: Option<&Path>,
@@ -3063,6 +3161,7 @@ async fn cmd_daemon_run(
                     continue;
                 }
                 work_client.share_lease(&lease_client);
+                reconnect.note_connected();
 
                 // Pipe 1 task: subscribe to all allowed game events.
                 let event_task = match ev_client.into_events(None).await {
@@ -3082,22 +3181,54 @@ async fn cmd_daemon_run(
                 };
 
                 // Pipe 2 task: F Prime dead-man lease watchdog. Renews the 30 s lease every 4 s
-                // ONLY while the owner loop's heartbeat is fresh (< 10 s old). If the owner loop
-                // hangs, stops renewing so the lease expires cleanly. On transient control_required
-                // re-claim, flips `heartbeat.mark_reclaimed()` so the owner loop re-observes first.
+                // ONLY while the owner loop's heartbeat is fresh (< 10 s old). If heartbeat OR
+                // watch.ndjson writes go silent for `deadman_timeout_s` (default 20 s), proactively
+                // calls `release()` and spawns `--fallback-cmd` (if set) so a standby guard can
+                // take over the writer lease immediately without waiting out the 30 s TTL.
                 let (lease_stop_tx, mut lease_stop_rx) = tokio::sync::oneshot::channel::<()>();
                 let hb_lease = Arc::clone(&heartbeat);
+                let sink_lease = sink.clone();
+                let deadman_fallback = fallback_cmd.map(str::to_owned);
+                let deadman_hooks = cfg.hooks.clone();
+                let deadman_after = if deadman_timeout_s > 0 {
+                    Some(std::time::Duration::from_secs(deadman_timeout_s))
+                } else {
+                    None
+                };
                 let lease_task = tokio::spawn(async move {
                     let mut interval = tokio::time::interval(std::time::Duration::from_secs(
                         DAEMON_LEASE_RENEW_S,
                     ));
                     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     interval.tick().await;
+                    let mut deadman_fired = false;
                     loop {
                         tokio::select! {
                             _ = &mut lease_stop_rx => break,
                             _ = interval.tick() => {
-                                if !hb_lease.is_alive(LEASE_HEARTBEAT_MAX_AGE) {
+                                let log_silent = deadman_after.is_some_and(|limit| {
+                                    sink_lease
+                                        .as_ref()
+                                        .is_some_and(|s| s.last_write_age() >= limit)
+                                });
+                                let hb_deadman = deadman_after
+                                    .is_some_and(|limit| !hb_lease.is_alive(limit));
+                                if (hb_deadman || log_silent) && !deadman_fired {
+                                    deadman_fired = true;
+                                    let _ = lease_client.release().await;
+                                    let payload = json!({
+                                        "reason": if log_silent { "watch_ndjson_silent" } else { "owner_loop_silent" },
+                                        "timeout_s": deadman_timeout_s,
+                                    });
+                                    for h in &deadman_hooks {
+                                        let _ = h.invoke("deadman", &payload);
+                                    }
+                                    if let Some(ref cmd) = deadman_fallback {
+                                        let _ = spawn_detached_command(cmd, "deadman", &payload);
+                                    }
+                                    continue;
+                                }
+                                if !hb_lease.is_alive(LEASE_HEARTBEAT_MAX_AGE) || deadman_fired {
                                     // Dead-man switch tripped: do not renew a hung controller's lease.
                                     continue;
                                 }
@@ -3161,7 +3292,16 @@ async fn cmd_daemon_run(
                         );
                         return Ok(());
                     }
-                    Ok(_) => return Ok(()),
+                    Ok(_) => {
+                        if let Some(cmd) = fallback_cmd {
+                            let _ = spawn_detached_command(
+                                cmd,
+                                "daemon_exit",
+                                &json!({"reason": "unexpected_exit"}),
+                            );
+                        }
+                        return Ok(());
+                    }
                     Err(err) => {
                         let wait = reconnect.record_disconnect(started.elapsed());
                         for h in &cfg.hooks {
@@ -3174,6 +3314,26 @@ async fn cmd_daemon_run(
                             "daemon connection lost ({err:#}); reconnecting in {} s",
                             wait.as_secs()
                         );
+                        if let Some(cmd) = on_client_exit
+                            && reconnect.should_trigger_client_exit(
+                                now_unix_ms(),
+                                std::time::Duration::from_secs(client_exit_after_s),
+                                std::time::Duration::from_secs(DEFAULT_CLIENT_EXIT_COOLDOWN_S),
+                            )
+                        {
+                            let payload = json!({
+                                "error": format!("{err:#}"),
+                                "disconnected_after_s": client_exit_after_s,
+                            });
+                            for h in &cfg.hooks {
+                                let _ = h.invoke("client_exit", &payload);
+                            }
+                            if let Err(spawn_err) =
+                                spawn_detached_command(cmd, "client_exit", &payload)
+                            {
+                                eprintln!("daemon --on-client-exit failed: {spawn_err:#}");
+                            }
+                        }
                         tokio::time::sleep(wait).await;
                     }
                 }
@@ -3185,6 +3345,24 @@ async fn cmd_daemon_run(
                     .or_else(|| r3.err())
                     .unwrap_or_else(|| anyhow::anyhow!("unknown connection failure"));
                 let wait = reconnect.record_disconnect(started.elapsed());
+                if let Some(cmd) = on_client_exit
+                    && reconnect.should_trigger_client_exit(
+                        now_unix_ms(),
+                        std::time::Duration::from_secs(client_exit_after_s),
+                        std::time::Duration::from_secs(DEFAULT_CLIENT_EXIT_COOLDOWN_S),
+                    )
+                {
+                    let payload = json!({
+                        "error": format!("{err:#}"),
+                        "disconnected_after_s": client_exit_after_s,
+                    });
+                    for h in &cfg.hooks {
+                        let _ = h.invoke("client_exit", &payload);
+                    }
+                    if let Err(spawn_err) = spawn_detached_command(cmd, "client_exit", &payload) {
+                        eprintln!("daemon --on-client-exit failed: {spawn_err:#}");
+                    }
+                }
                 eprintln!(
                     "daemon waiting for game client ({err:#}); retrying in {} s",
                     wait.as_secs()

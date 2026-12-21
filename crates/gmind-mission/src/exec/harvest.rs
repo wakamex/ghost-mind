@@ -160,9 +160,68 @@ pub struct HarvestParams<'a> {
     pub require_clear_exit: Option<&'a [Value]>,
 }
 
-/// Executes `Step::Harvest`: checks lens & optional clear exit, certifies beam corridor through
-/// `ghost_world::safety_filter`, cuts rocks across up to `max_cuts` / `ROUND_CUTS` until `stock`
-/// is reached or `max_rock_s` expires, and collects dropped ore pieces.
+/// Flies toward `ball_id` and waits until the ship is within `arrive_range_m` (or comes to rest),
+/// checking in-flight safety and renewing the lease on every poll so `start_mining` and `take`
+/// never fire prematurely from out of range.
+async fn approach_object_for_harvest(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    fly_gap_m: f64,
+    arrive_range_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    client
+        .call(
+            "fly_to",
+            json!({"ball_id": ball_id, "distance": fly_gap_m, "go_around": true}),
+        )
+        .await
+        .context("fly_to harvest object failed")?;
+
+    let max_polls = ctx.options.max_flight_polls.max(1);
+    for _ in 0..max_polls {
+        let _ = client.wait_event(&["came_to_rest"], ctx.options.poll_interval).await;
+        ctx.lease.tick(client).await;
+
+        let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+        if let SafetyVerdict::Refuse(reasons) =
+            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.options.limits)
+        {
+            return Err(handle_inflight_abort(
+                client,
+                &snap,
+                "aborted while approaching harvest target",
+                &reasons,
+                ctx.options,
+            )
+            .await);
+        }
+
+        if let Ok(dir) = client.call("get_direction", json!({"ball_id": ball_id})).await
+            && let Some(cur_dist) = dir["distance"]
+                .as_f64()
+                .or_else(|| dir["centre_distance"].as_f64())
+            && cur_dist <= arrive_range_m
+        {
+            return Ok(());
+        }
+
+        let guided_done = client
+            .call("get_flight_input", json!({}))
+            .await
+            .ok()
+            .is_some_and(|fi| fi["guided"]["flight"].is_null());
+        if guided_done && snap.speed <= 2.0 {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Executes `Step::Harvest`: checks lens & optional clear exit, approaches rocks into laser range,
+/// certifies beam corridor through `ghost_world::safety_filter`, cuts rocks across up to
+/// `max_cuts` / `ROUND_CUTS` until `stock` is reached or `max_rock_s` expires, and approaches/takes
+/// dropped ore pieces.
 pub async fn execute_harvest(
     client: &mut impl GhostClient,
     params: &HarvestParams<'_>,
@@ -228,22 +287,10 @@ pub async fn execute_harvest(
 
         let dist = target_obj["distance"].as_f64().unwrap_or(0.0);
         let is_debris = target_obj["group_name"] == "Cuttable Container Debris";
-        if is_debris && dist > 250.0 {
-            let _ = client
-                .call(
-                    "fly_to",
-                    json!({"ball_id": ball_id, "distance": 180.0, "go_around": true}),
-                )
-                .await;
-            let _ = client.wait_event(&[], ctx.options.poll_interval).await;
-        } else if dist > 3_000.0 {
-            let _ = client
-                .call(
-                    "fly_to",
-                    json!({"ball_id": ball_id, "distance": 1_500.0, "go_around": true}),
-                )
-                .await;
-            let _ = client.wait_event(&[], ctx.options.poll_interval).await;
+        let arrive_range = if is_debris { 250.0 } else { 2_500.0 };
+        let fly_gap = if is_debris { 180.0 } else { 1_500.0 };
+        if dist > arrive_range {
+            approach_object_for_harvest(client, &ball_id, fly_gap, arrive_range, ctx).await?;
         }
 
         let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
@@ -334,10 +381,21 @@ pub async fn execute_harvest(
                 if !is_piece {
                     continue;
                 }
-                if let Some(pid) = obj["ball_id"].as_str()
-                    && pid != ball_id
-                    && client.call("take", json!({"ball_id": pid})).await.is_ok()
-                {
+                let Some(pid) = obj["ball_id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| obj["ball_id"].as_u64().map(|n| n.to_string()))
+                else {
+                    continue;
+                };
+                if pid == ball_id {
+                    continue;
+                }
+                let piece_dist = obj["distance"].as_f64().unwrap_or(0.0);
+                if piece_dist > 2_400.0 {
+                    approach_object_for_harvest(client, &pid, 1_800.0, 2_400.0, ctx).await?;
+                }
+                if client.call("take", json!({"ball_id": pid})).await.is_ok() {
                     cut_pieces += 1;
                     pieces_taken += 1;
                 }
@@ -644,6 +702,104 @@ mod tests {
         assert_eq!(out["cuts"], json!(1));
         assert_eq!(out["gained_stock"], json!(100.0));
         assert!(client.history().iter().any(|c| c.command == "list_charges"));
+    }
+
+    #[tokio::test]
+    async fn harvest_waits_for_rock_approach_and_approaches_distant_ore_before_take() {
+        let mut client = MockClient::new();
+        seed_clean(&mut client);
+        client.set_default(
+            "list_modules",
+            json!({"modules": [{"module_id": 7, "type_name": "Cutting Laser", "online": true}]}),
+        );
+        client.set_default(
+            "list_charges",
+            json!({"loaded": {"type_name": "M-Lens"}, "available": []}),
+        );
+        client.set_default("get_flight_input", json!({"guided": {"flight": {"state": "flying"}}}));
+        client.push_reply(
+            "list_nearby",
+            json!({
+                "objects": [
+                    {"ball_id": "rock-far", "type_name": "Grist", "category_name": "Asteroid", "distance": 12_000.0}
+                ]
+            }),
+        );
+        client.set_default(
+            "list_nearby",
+            json!({
+                "objects": [
+                    {"ball_id": "rock-far", "type_name": "Grist", "category_name": "Asteroid", "distance": 1_800.0},
+                    {"ball_id": "ore-far", "type_name": "Grist Ore", "group_name": "Ore", "distance": 3_200.0}
+                ]
+            }),
+        );
+        // Poll 1: still 8 km out -> must keep waiting; Poll 2: 2.1 km -> in laser range!
+        client.push_reply(
+            "get_direction",
+            json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 8_200.0, "distance": 8_000.0}),
+        );
+        client.push_reply(
+            "get_direction",
+            json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 2_300.0, "distance": 2_100.0}),
+        );
+        // Pre-mining certification get_direction + ore approach get_direction (1.7 km).
+        client.set_default(
+            "get_direction",
+            json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 1_900.0, "distance": 1_700.0}),
+        );
+        client.set_default("fly_to", json!({"ok": true}));
+        client.set_default("start_mining", json!({"ok": true}));
+        client.set_default("stop_mining", json!({"ok": true}));
+        client.set_default("take", json!({"ok": true}));
+        client.push_reply("list_cargo", json!({"items": []}));
+        client.set_default(
+            "list_cargo",
+            json!({"items": [{"type_name": "Grist Ore", "quantity": 5.0}]}),
+        );
+
+        let opts = fast_opts();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let mut yields = BTreeMap::new();
+        yields.insert("Grist Ore".into(), 10.0);
+        let out = execute_harvest(
+            &mut client,
+            &HarvestParams {
+                kind: "Grist",
+                target: None,
+                stock: 50.0,
+                yields: &yields,
+                max_cuts: Some(1),
+                cut_s: Some(2),
+                max_rock_s: None,
+                only_wanted: true,
+                require_clear_exit: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out["cuts"], json!(1));
+        assert_eq!(out["pieces_taken"], json!(1));
+        let fly_calls: Vec<_> = client.history().iter().filter(|c| c.command == "fly_to").collect();
+        assert_eq!(fly_calls.len(), 2, "must fly_to distant rock AND distant dropped ore piece");
+        assert_eq!(fly_calls[0].arguments["ball_id"], json!("rock-far"));
+        assert_eq!(fly_calls[1].arguments["ball_id"], json!("ore-far"));
+        let pos_fly_rock = client
+            .history()
+            .iter()
+            .position(|c| c.command == "fly_to" && c.arguments["ball_id"] == "rock-far")
+            .unwrap();
+        let pos_mine = client.history().iter().position(|c| c.command == "start_mining").unwrap();
+        let pos_fly_ore = client
+            .history()
+            .iter()
+            .position(|c| c.command == "fly_to" && c.arguments["ball_id"] == "ore-far")
+            .unwrap();
+        let pos_take = client.history().iter().position(|c| c.command == "take").unwrap();
+        assert!(pos_fly_rock < pos_mine, "must approach rock before start_mining");
+        assert!(pos_fly_ore < pos_take, "must approach distant ore before take");
     }
 
     #[tokio::test]

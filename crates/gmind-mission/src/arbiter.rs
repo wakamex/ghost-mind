@@ -19,7 +19,7 @@
 
 use crate::daemon::{
     ContactTracker, DaemonConfig, DaemonReport, DaemonStatus, EventSignals, LeaseHeartbeat,
-    clear_control_file, dispatch_hooks, now_ms, stop_requested, swap_requested,
+    clear_control_file, dispatch_hooks, now_ms, park_requested, stop_requested, swap_requested,
     write_daemon_status,
 };
 use crate::exec::nav::{DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M};
@@ -39,7 +39,6 @@ use crate::stack::load_stacked_missions_from_file;
 use crate::step::{ModuleTarget, Step, Target};
 use anyhow::{Context, Result};
 use ghost_world::atlas::Atlas;
-use ghost_world::leap::simulate_leap_leg;
 use ghost_world::safety_filter::{
     BACKUP_LEAP_MIN_DISTANCE_M, BackupPlan, BackupPrimitive, ChainState, ProposedAction,
     RiskEnvelope, SafetyCalibration, SafetyDecision, WorldState, chain, evaluate_safety_filter,
@@ -52,6 +51,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Minimum fuel bay level (kg) before the idle/P1 fuel guard automatically refuels from cargo.
+pub const FUEL_GUARD_LOW_KG: f64 = 150.0;
+/// Minimum combined bay + cargo fuel reserve (kg) below which `decision/fuel_low` is emitted.
+pub const FUEL_CAST_RESERVE_KG: f64 = 500.0;
 
 /// Exclusive ship-local resource slot arbitrated on each tick.
 /// At most one command may claim each slot per tick.
@@ -811,8 +815,14 @@ fn should_use_leap(world: &ArbiterWorld, dist_m: f64) -> bool {
     {
         return false;
     }
-    let leg = simulate_leap_leg(&world.ws.ship_params, dist_m, 1_500.0, 0.8, false);
-    leg.cap_used_mj <= world.ws.cap_mj + 0.5
+    let sunlit = !world.snap.is_shaded(ghost_world::SHADOW_TEMP_K);
+    let resume_mj = crate::exec::nav::leap_resume_cap_mj(
+        dist_m,
+        world.ws.ship_params.leap_speed_mps,
+        world.ws.cap_max_mj,
+        sunlit,
+    );
+    world.ws.cap_mj + 0.5 >= resume_mj
 }
 
 /// Non-blocking P0 Safety Shield mode machine (re-evaluated every tick against live `WorldState`).
@@ -1252,23 +1262,6 @@ pub fn mission_to_active_goal(
                     fit: *fit,
                 });
             }
-            Step::Harvest {
-                kind,
-                target,
-                stock,
-                ..
-            } => {
-                all_background = false;
-                let bid = match target {
-                    Some(Target::ByBallId(b)) => Some(b.clone()),
-                    _ => None,
-                };
-                lifted.push(GoalKind::HarvestQuota {
-                    resource_name: kind.clone(),
-                    target_qty: (*stock).max(1.0) as u64,
-                    target_ball_id: bid,
-                });
-            }
             Step::Dock {
                 target: Target::ByBallId(bid),
                 ..
@@ -1315,18 +1308,9 @@ pub fn mission_to_active_goal(
                     origin_system_id: None,
                 });
             }
-            Step::Cast {
-                point: Some(pt),
-                target_id: None,
-                gate_to: None,
-                ..
-            } => {
-                all_background = false;
-                lifted.push(GoalKind::CastToPoint {
-                    point: *pt,
-                    completed: false,
-                });
-            }
+            // Route `Step::Harvest`, `Step::Cast` (all variants), and remaining steps through
+            // `GoalKind::DelegatedStep` so they reuse the full live executors (`exec/harvest.rs`,
+            // `runner.rs::execute_cast` with quote/distance/alignment/re-certification, etc.).
             other => {
                 all_background = false;
                 lifted.push(GoalKind::DelegatedStep {
@@ -1413,6 +1397,10 @@ pub async fn run_arbiter_daemon_session(
     let mut last_industry_tick = 0u64;
     let mut overview_tick = 0u64;
     let mut current_mode: &'static str = "Rest";
+    let mut park_announced = false;
+    let mut heat_guard_reported = false;
+    let mut fuel_low_reported = false;
+    let mut last_auto_refuel_tick = 0u64;
     let mut industry_slots: HashMap<String, IndustrySlot> = HashMap::new();
     let mut cargo_counts: HashMap<String, u64> = HashMap::new();
     let mut fitted_leap_id: Option<Value> = None;
@@ -1738,10 +1726,32 @@ pub async fn run_arbiter_daemon_session(
                         &json!({"contact": contact_label, "reason": reason}),
                     );
                 }
+                // Emit `decision/heat_guard` when sunlit and no backup/salve can resolve heat,
+                // matching external alarm consumers (`ghost-alarm`'s `guard` alarm).
+                let no_backup = matches!(
+                    world.chain_state,
+                    ChainState::Open { plan: None, .. }
+                );
+                if no_backup && !world.snap.is_shaded(limits.sunlit_k) && !heat_guard_reported {
+                    heat_guard_reported = true;
+                    if let Some(ref sink) = base_options.log {
+                        let action = if world.ws.thermal_salves == 0 {
+                            "no_salve"
+                        } else {
+                            "stuck"
+                        };
+                        sink.write(
+                            "decision",
+                            "heat_guard",
+                            json!({"action": action, "reason": reason}),
+                        );
+                    }
+                }
                 proposals.extend(p0);
                 blocked_slots.extend(blk);
             }
             EscapeTick::Resolved { drop_foreground } => {
+                heat_guard_reported = false;
                 status.last_event = Some(if drop_foreground {
                     "escape_resolved_dropped_foreground".into()
                 } else {
@@ -1791,13 +1801,239 @@ pub async fn run_arbiter_daemon_session(
             }
         }
 
-        // 3. P2..PN GOALS: evaluate every active goal in priority order against live ArbiterWorld.
+        // 2.6 EMERGENCY PARK-NOW CONTROL (P1): preempts all missions, flies to the nearest
+        //     certified shade, and holds stationary there until the park control file is cleared
+        //     or `gmind daemon stop` is issued.
+        let park_reason = park_requested(&config.control_file);
+        if let Some(ref reason) = park_reason {
+            if !state.goals.is_empty() {
+                state.goals.clear();
+                let _ = state.save(&state_path);
+            }
+            if !park_announced {
+                park_announced = true;
+                if let Some(ref sink) = base_options.log {
+                    sink.write("decision", "park", json!({"reason": reason}));
+                }
+                dispatch_hooks(&config.hooks, "park", &json!({"reason": reason}));
+            }
+            blocked_slots.insert(ResourceSlot::MinerOrWeapon);
+            blocked_slots.insert(ResourceSlot::CargoTransfer);
+            if world.fitted_miner_id.is_some() {
+                proposals.push(CommandProposal {
+                    priority: 1,
+                    goal_id: "P1:park".into(),
+                    resource: ResourceSlot::MinerOrWeapon,
+                    command: ShipCommand::StopMining,
+                    reason: format!("stop mining for emergency park: {reason}"),
+                    non_idempotent_op: None,
+                });
+            }
+            if !escape.active {
+                if world.snap.is_shaded(limits.sunlit_k) {
+                    status.state = "parked_in_shade".into();
+                    status.last_event = Some(format!("park: {reason}"));
+                    if world.snap.speed > 2.0 {
+                        proposals.push(CommandProposal {
+                            priority: 1,
+                            goal_id: "P1:park".into(),
+                            resource: ResourceSlot::HullMotion,
+                            command: ShipCommand::Stop,
+                            reason: format!("hold stationary in shade ({reason})"),
+                            non_idempotent_op: None,
+                        });
+                    }
+                } else {
+                    status.state = "parking_to_shade".into();
+                    status.last_event = Some(format!("park: seeking shade ({reason})"));
+                    let backup = evaluate_backup_decision(&world.ws).1;
+                    if let Some(b) = backup {
+                        if b.use_thermal_salve && world.ws.thermal_salves > 0 {
+                            proposals.push(CommandProposal {
+                                priority: 1,
+                                goal_id: "P1:park".into(),
+                                resource: ResourceSlot::ShipSystem,
+                                command: ShipCommand::UseConsumable {
+                                    type_name: "Thermal Salve".into(),
+                                },
+                                reason: "wrap Thermal Salve while parking to shade".into(),
+                                non_idempotent_op: Some("use_item:Thermal Salve".into()),
+                            });
+                        }
+                        if should_cast_out_of_heat(&world.ws, &b) {
+                            if let Some(&pt) = cold_space_cast_candidates(&world.ws).first() {
+                                proposals.push(CommandProposal {
+                                    priority: 1,
+                                    goal_id: "P1:park".into(),
+                                    resource: ResourceSlot::CastSlot,
+                                    command: ShipCommand::CastToPoint { point: pt },
+                                    reason: format!("park cast to cold space ({reason})"),
+                                    non_idempotent_op: Some("cast_commit".into()),
+                                });
+                            }
+                        } else {
+                            let dest = match b.primitive {
+                                BackupPrimitive::Shade { point, .. } => Some(point),
+                                BackupPrimitive::AwayThenShade { shade_point, .. } => {
+                                    Some(shade_point)
+                                }
+                                BackupPrimitive::Hold => world.nearest_shade_point(),
+                            };
+                            if let Some(pt) = dest {
+                                let here = world.snap.position.unwrap_or(world.ws.pos);
+                                let dist = norm(sub(pt, here));
+                                let (wp, go_around) = if let Some(ref hook) =
+                                    base_options.detour_hook
+                                    && let Ok(reply) = hook.query(&DetourQuery {
+                                        solar_system_id: world.snap.solar_system_id,
+                                        from: here,
+                                        to: pt,
+                                        ship_radius_m: world.ws.ship_radius_m.max(28.0),
+                                    }) {
+                                    match reply {
+                                        DetourReply::LeapVia { point: via } => (via, false),
+                                        DetourReply::RockPath { waypoints }
+                                            if !waypoints.is_empty() =>
+                                        {
+                                            (waypoints[0], false)
+                                        }
+                                        _ => (pt, true),
+                                    }
+                                } else {
+                                    (pt, true)
+                                };
+                                let activate_leap = dist >= BACKUP_LEAP_MIN_DISTANCE_M
+                                    && should_use_leap(&world, dist);
+                                proposals.push(CommandProposal {
+                                    priority: 1,
+                                    goal_id: "P1:park".into(),
+                                    resource: ResourceSlot::HullMotion,
+                                    command: ShipCommand::FlyToPoint {
+                                        point: wp,
+                                        distance: 50.0,
+                                        go_around: go_around && !activate_leap,
+                                        activate_leap,
+                                    },
+                                    reason: format!("park fly to shade ({dist:.0} m, {reason})"),
+                                    non_idempotent_op: None,
+                                });
+                            } else if world.snap.speed > 2.0 {
+                                proposals.push(CommandProposal {
+                                    priority: 1,
+                                    goal_id: "P1:park".into(),
+                                    resource: ResourceSlot::HullMotion,
+                                    command: ShipCommand::Stop,
+                                    reason: format!("park stop (no shade found: {reason})"),
+                                    non_idempotent_op: None,
+                                });
+                            }
+                        }
+                    } else if world.snap.speed > 2.0 {
+                        proposals.push(CommandProposal {
+                            priority: 1,
+                            goal_id: "P1:park".into(),
+                            resource: ResourceSlot::HullMotion,
+                            command: ShipCommand::Stop,
+                            reason: format!("park stop (no shade found: {reason})"),
+                            non_idempotent_op: None,
+                        });
+                    }
+                }
+            }
+        } else {
+            park_announced = false;
+            if matches!(status.state.as_str(), "parked_in_shade" | "parking_to_shade") {
+                status.state = "arbiter".into();
+            }
+        }
+
+        // 2.7 FUEL & POWER WATCH (P1): keeps fuel bays topped up from cargo D-Fuel while idle or
+        //     guarding, restores ship power if bays ran dry and dropped modules offline, and emits
+        //     `decision/fuel_low` + `fuel_low` hook when combined bay + cargo fuel cannot cover
+        //     the next cast reserve.
+        if !escape.active {
+            let cargo_fuel = poll_cache.cached_cargo_fuel_kg();
+            if !world.ws.ship_powered && world.snap.fuel > 10.0 {
+                proposals.push(CommandProposal {
+                    priority: 1,
+                    goal_id: "P1:fuel_guard".into(),
+                    resource: ResourceSlot::ShipSystem,
+                    command: ShipCommand::SetShipPower { powered: true },
+                    reason: format!(
+                        "restore ship power (fuel={:.0} kg, ship_powered=false)",
+                        world.snap.fuel
+                    ),
+                    non_idempotent_op: None,
+                });
+                if let Some(ref sink) = base_options.log {
+                    sink.write(
+                        "decision",
+                        "fuel_guard",
+                        json!({"action": "power_on", "fuel_kg": world.snap.fuel}),
+                    );
+                }
+            } else if world.snap.fuel < FUEL_GUARD_LOW_KG
+                && cargo_fuel.is_some_and(|cf| cf > 0.0)
+                && (last_auto_refuel_tick == 0 || ticks.saturating_sub(last_auto_refuel_tick) >= 10)
+            {
+                last_auto_refuel_tick = ticks;
+                let cf = cargo_fuel.unwrap_or(0.0);
+                proposals.push(CommandProposal {
+                    priority: 1,
+                    goal_id: "P1:fuel_guard".into(),
+                    resource: ResourceSlot::ShipSystem,
+                    command: ShipCommand::Refuel {
+                        amount: None,
+                        fuel_type: None,
+                    },
+                    reason: format!(
+                        "auto-refuel bays ({:.0} kg < {:.0} kg; {:.0} kg fuel in cargo)",
+                        world.snap.fuel, FUEL_GUARD_LOW_KG, cf
+                    ),
+                    non_idempotent_op: None,
+                });
+                if let Some(ref sink) = base_options.log {
+                    sink.write(
+                        "decision",
+                        "fuel_guard",
+                        json!({"action": "refuel", "fuel_kg": world.snap.fuel, "cargo_fuel_kg": cf}),
+                    );
+                }
+            }
+
+            if let Some(cf) = cargo_fuel {
+                let total_fuel = world.snap.fuel + cf;
+                if total_fuel < FUEL_CAST_RESERVE_KG {
+                    if !fuel_low_reported {
+                        fuel_low_reported = true;
+                        let payload = json!({
+                            "fuel_kg": world.snap.fuel,
+                            "cargo_fuel_kg": cf,
+                            "total_fuel_kg": total_fuel,
+                            "reserve_kg": FUEL_CAST_RESERVE_KG,
+                            "reason": "total bay + cargo fuel below next-cast reserve",
+                        });
+                        if let Some(ref sink) = base_options.log {
+                            sink.write("decision", "fuel_low", payload.clone());
+                        }
+                        dispatch_hooks(&config.hooks, "fuel_low", &payload);
+                    }
+                } else {
+                    fuel_low_reported = false;
+                }
+            }
+        }
+
+        // 3. P2..PN GOALS: evaluate every active goal in priority order against live ArbiterWorld
+        //    (suppressed while emergency park-now hold is active).
         let mut completed_indices = Vec::new();
-        for (idx, g) in state.goals.iter_mut().enumerate() {
-            match g.tick(&world, &state.delivered, base_options) {
-                GoalTick::Propose(mut props) => proposals.append(&mut props),
-                GoalTick::Done => completed_indices.push(idx),
-                GoalTick::Blocked(_) => {}
+        if park_reason.is_none() {
+            for (idx, g) in state.goals.iter_mut().enumerate() {
+                match g.tick(&world, &state.delivered, base_options) {
+                    GoalTick::Propose(mut props) => proposals.append(&mut props),
+                    GoalTick::Done => completed_indices.push(idx),
+                    GoalTick::Blocked(_) => {}
+                }
             }
         }
 
@@ -2555,6 +2791,7 @@ mod tests {
             {"do": "refuel", "to_kg": 400.0},
             {"do": "use", "type": "Thermal Salve"},
             {"do": "cast", "point": [1000.0, 0.0, 0.0]},
+            {"do": "harvest", "kind": "Grist", "stock": 100.0, "yields": {"Grist Ore": 10.0}},
             {"do": "jump", "gate_to": "SYS-B"},
             {"do": "loot_nearby", "type": "Wreckage"},
             {"do": "install_exterior", "type": "Leap Booster"},
@@ -2565,15 +2802,16 @@ mod tests {
         let lifted = mission_to_active_goal("multi", 1, "sha123", &steps).unwrap();
         match lifted.goal {
             GoalKind::Sequence { steps: lifted_steps, .. } => {
-                assert_eq!(lifted_steps.len(), 8, "every step family must lift with zero drops");
+                assert_eq!(lifted_steps.len(), 9, "every step family must lift with zero drops");
                 assert!(matches!(lifted_steps[0], GoalKind::Refuel { .. }));
                 assert!(matches!(lifted_steps[1], GoalKind::UseItem { .. }));
-                assert!(matches!(lifted_steps[2], GoalKind::CastToPoint { .. }));
-                assert!(matches!(lifted_steps[3], GoalKind::JumpGate { .. }));
-                assert!(matches!(lifted_steps[4], GoalKind::DelegatedStep { .. }));
+                assert!(matches!(lifted_steps[2], GoalKind::DelegatedStep { .. }));
+                assert!(matches!(lifted_steps[3], GoalKind::DelegatedStep { .. }));
+                assert!(matches!(lifted_steps[4], GoalKind::JumpGate { .. }));
                 assert!(matches!(lifted_steps[5], GoalKind::DelegatedStep { .. }));
-                assert!(matches!(lifted_steps[6], GoalKind::FinishOrders));
-                assert!(matches!(lifted_steps[7], GoalKind::DelegatedStep { .. }));
+                assert!(matches!(lifted_steps[6], GoalKind::DelegatedStep { .. }));
+                assert!(matches!(lifted_steps[7], GoalKind::FinishOrders));
+                assert!(matches!(lifted_steps[8], GoalKind::DelegatedStep { .. }));
             }
             other => panic!("expected Sequence, got {other:?}"),
         }
@@ -2971,5 +3209,228 @@ mod tests {
             matches!(tick, EscapeTick::Nominal),
             "EscapeMode must stay Nominal for parked neutral pilot when chain is Closed"
         );
+    }
+
+    #[tokio::test]
+    async fn emergency_park_preempts_missions_flies_to_nearest_shade_and_holds() {
+        let dir = temp_dir("park_now");
+        let ctrl_path = dir.join("daemon.control.json");
+        let status_path = dir.join("daemon.status.json");
+        let stack_path = dir.join("stack.toml");
+        let travel_path = dir.join("travel.json");
+        std::fs::write(&travel_path, r#"[{"do": "route", "point": [90000.0, 0.0, 0.0]}]"#).unwrap();
+        crate::stack::save_stack_file(
+            &stack_path,
+            &crate::stack::StackFile {
+                format: 1,
+                missions: vec![crate::stack::StackFileEntry {
+                    id: "far-trip".into(),
+                    priority: 1,
+                    path: travel_path.display().to_string(),
+                    params: BTreeMap::new(),
+                }],
+            },
+        )
+        .unwrap();
+        crate::daemon::write_park_request(&ctrl_path, "alarm triggered").unwrap();
+
+        let mut client = MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 20.0}),
+        );
+        // Tick 1: sunlit -> park flies to nearest shade behind ast-1.
+        // Tick 2: shaded and moving -> park issues Stop and transitions to parked_in_shade.
+        client.push_reply(
+            "get_temperature",
+            json!({"external": 480.0, "internal": 200.0, "overheat_at": 500.0}),
+        );
+        client.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        client.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+        client.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+        );
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        client.set_default("get_cast_status", json!({"plotted": false}));
+        client.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default("list_overview", json!({"objects": []}));
+        client.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+        client.set_default(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "ast-1", "category_name": "Asteroid", "type_name": "Silicate", "distance": 1_500.0}]}),
+        );
+        client.set_default(
+            "get_direction",
+            json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 1_700.0, "distance": 1_500.0}),
+        );
+        client.set_default("get_collision_shapes", json!({"shapes": []}));
+        client.set_default("fly_to", json!({"ok": true}));
+        client.set_default("stop", json!({"ok": true}));
+
+        let cfg = DaemonConfig {
+            stack_file: stack_path,
+            control_file: ctrl_path.clone(),
+            status_file: status_path.clone(),
+            atlas_path: Some(dir.join("atlas.json")),
+            overlay_path: None,
+            hooks: Vec::new(),
+            detour_hook: None,
+            tick_interval: Duration::ZERO,
+            max_ticks: 2,
+        };
+        let _rep = run_arbiter_daemon_session(
+            &mut client,
+            &cfg,
+            &LocalOverlay::default(),
+            &RunOptions {
+                external_lease_renewer: true,
+                poll_interval: Duration::ZERO,
+                ..RunOptions::default()
+            },
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap();
+
+        let fly_calls: Vec<_> = client.history().iter().filter(|c| c.command == "fly_to").collect();
+        assert!(!fly_calls.is_empty(), "park while sunlit must fly to nearest certified shade");
+        assert!(
+            fly_calls.iter().all(|c| c.arguments["x"].as_f64().unwrap_or(0.0) < 50_000.0),
+            "park must preempt the 90 km mission destination: {fly_calls:?}"
+        );
+        assert!(client.history().iter().any(|c| c.command == "stop"), "park in shade must stop");
+        let persisted = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
+        assert!(persisted.goals.is_empty(), "park must clear active mission goals");
+        assert!(ctrl_path.exists(), "park control file must remain active until cleared");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn should_use_leap_reuses_dropped_leap_resume_cap_for_multitank_legs() {
+        let snap = crate::safety::snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [0.0, 0.0, 0.0], "speed": 0.0}),
+            &json!({"external": 520.0, "internal": 150.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 175.0, "capacitor_capacity": 257.2}),
+            &json!({"ships": []}),
+            &SafetyLimits::default(),
+        );
+        let mut ws = snap.to_world_state(&[]);
+        ws.ship_params.has_online_leap = true;
+        ws.ship_params.leap_speed_mps = 2_073.0;
+        ws.cap_mj = 175.0; // ~68% cap -> >= 65% sunlit multi-tank resume threshold
+        ws.cap_max_mj = 257.2;
+        let world = ArbiterWorld {
+            tick: 1,
+            now_ms: 1_000,
+            snap,
+            ws,
+            chain_state: chain(
+                &WorldState::default(),
+                &RiskEnvelope::default(),
+                &SafetyCalibration::default(),
+            ),
+            industry: HashMap::new(),
+            cargo_counts: HashMap::new(),
+            fitted_leap_id: Some(json!(22)),
+            fitted_miner_id: None,
+            craft_held_reason: None,
+        };
+        assert!(should_use_leap(&world, 98_000.0), "98 km dropped Leap in sunlight must resume at 175 MJ");
+        assert!(should_use_leap(&world, 500_000.0), "500 km multi-tank leg in sunlight must resume at 68% cap");
+    }
+
+    #[tokio::test]
+    async fn idle_arbiter_refuels_from_cargo_restores_power_and_alarms_on_low_fuel_reserve() {
+        let dir = temp_dir("fuel_guard");
+        let log_path = dir.join("watch.ndjson");
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+
+        let mut raw = MockClient::new();
+        raw.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        raw.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        raw.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+        // Tick 1: bays dry (0 kg) + ship unpowered; after refuel bays are 200 kg so tick 2 restores power,
+        // while total fuel (200 + 100 = 300 kg < 500 kg reserve) emits decision/fuel_low.
+        raw.push_reply(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 0.0}),
+        );
+        raw.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 200.0}),
+        );
+        raw.set_default("list_ships", json!({"ships": []}));
+        raw.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        raw.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        raw.set_default("get_cast_status", json!({"plotted": false}));
+        raw.set_default("list_abilities", json!({"ship_powered": false, "abilities": []}));
+        raw.set_default("list_modules", json!({"modules": []}));
+        raw.set_default(
+            "list_cargo",
+            json!({"items": [{"type_name": "D-Fuel", "type_id": 98667, "quantity": 100.0}]}),
+        );
+        raw.set_default("list_overview", json!({"objects": []}));
+        raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+        raw.set_default("list_nearby", json!({"objects": []}));
+        raw.set_default("refuel", json!({"loads": 1, "pending": false}));
+        raw.set_default("set_ship_power", json!({"ok": true}));
+
+        let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
+        let cfg = DaemonConfig {
+            stack_file: dir.join("missing.toml"),
+            control_file: dir.join("daemon.control.json"),
+            status_file: dir.join("daemon.status.json"),
+            atlas_path: Some(dir.join("atlas.json")),
+            overlay_path: None,
+            hooks: Vec::new(),
+            detour_hook: None,
+            tick_interval: Duration::ZERO,
+            max_ticks: 2,
+        };
+        let _rep = run_arbiter_daemon_session(
+            &mut logged,
+            &cfg,
+            &LocalOverlay::default(),
+            &RunOptions {
+                external_lease_renewer: true,
+                poll_interval: Duration::ZERO,
+                log: Some(sink.clone()),
+                ..RunOptions::default()
+            },
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap();
+        sink.flush();
+        let inner = logged.into_inner();
+        drop(sink);
+
+        assert!(inner.history().iter().any(|c| c.command == "refuel" && c.arguments == json!({})));
+        assert!(inner.history().iter().any(|c| c.command == "set_ship_power" && c.arguments == json!({"on": true})));
+        let body = std::fs::read_to_string(&log_path).unwrap();
+        assert!(body.contains("\"kind\":\"decision\",\"name\":\"fuel_guard\""), "{body}");
+        assert!(body.contains("\"kind\":\"decision\",\"name\":\"fuel_low\""), "{body}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
