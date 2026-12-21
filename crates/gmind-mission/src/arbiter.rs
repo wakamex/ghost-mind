@@ -979,7 +979,10 @@ pub enum EscapeTick {
         reason: String,
     },
     /// Escape just finished (chain closed + cooled in shade); resume or drop foreground goals.
-    Resolved { drop_foreground: bool },
+    Resolved {
+        drop_foreground: bool,
+        contact_label: String,
+    },
 }
 
 impl EscapeMode {
@@ -1392,8 +1395,13 @@ impl EscapeMode {
                 self.last_escape_fly = None;
                 let drop_fg = !self.recoverable;
                 self.recoverable = false;
+                let contact_label = self
+                    .last_contact
+                    .take()
+                    .unwrap_or_else(|| "Safety".into());
                 return EscapeTick::Resolved {
                     drop_foreground: drop_fg,
+                    contact_label,
                 };
             }
             let mut blocked = HashSet::new();
@@ -2509,6 +2517,41 @@ async fn run_arbiter_daemon_session_inner(
                         "contact_open",
                         &json!({"contact": contact_label, "reason": reason}),
                     );
+                    // When a P0 escape fires on a sunlit site before a queued `Step::Harvest` can
+                    // run, capture a quick read-only rock + signature snapshot so `watch.ndjson`
+                    // still logs `decision/harvest_search` instead of leaving the site unrecorded.
+                    if let Some(ref sink) = base_options.log
+                        && let Some((wanted_kind, search_range_m)) =
+                            pending_foreground_harvest_info(&state.goals)
+                    {
+                        let batch = client
+                            .call_batch(&[
+                                (
+                                    "list_nearby",
+                                    json!({"distance": search_range_m, "skip_category_ids": [2]}),
+                                ),
+                                ("list_overview", json!({"limit": 200})),
+                                ("list_signatures", json!({})),
+                            ])
+                            .await;
+                        if let Ok(mut reps) = batch {
+                            let sigs = reps.pop().and_then(Result::ok);
+                            let ov = reps.pop().and_then(Result::ok);
+                            let nb = reps
+                                .pop()
+                                .and_then(Result::ok)
+                                .unwrap_or_else(|| json!({"objects": []}));
+                            let payload = crate::exec::harvest::summarize_harvest_site_snapshot(
+                                &wanted_kind,
+                                search_range_m,
+                                &nb,
+                                ov.as_ref(),
+                                sigs.as_ref(),
+                                Some(contact_label.as_str()),
+                            );
+                            sink.write("decision", "harvest_search", payload);
+                        }
+                    }
                 }
                 if let ChainState::Open { plan: Some(ref p), .. } = world.chain_state {
                     let occ = match &p.primitive {
@@ -2549,25 +2592,60 @@ async fn run_arbiter_daemon_session_inner(
                 proposals.extend(p0);
                 blocked_slots.extend(blk);
             }
-            EscapeTick::Resolved { drop_foreground } => {
+            EscapeTick::Resolved {
+                drop_foreground,
+                contact_label,
+            } => {
                 heat_guard_reported = false;
                 if let Some(occ_id) = active_escape_occluder.take() {
                     record_recent_escape_occluder(&mut recent_escape_occluders, occ_id, Instant::now());
                 }
                 sync_recent_escape_points(&mut state);
-                status.last_event = Some(if drop_foreground {
-                    "escape_resolved_dropped_foreground".into()
-                } else {
-                    "escape_resolved_resuming".into()
-                });
                 if drop_foreground {
-                    state.goals.retain(|g| g.background);
+                    let mut dropped_fg = Vec::new();
+                    let mut kept = Vec::new();
+                    for g in state.goals.drain(..) {
+                        if g.background {
+                            kept.push(g);
+                        } else {
+                            dropped_fg.push(g);
+                        }
+                    }
+                    state.goals = kept;
+                    if dropped_fg.is_empty() {
+                        status.last_event = Some("escape_resolved_dropped_foreground".into());
+                    } else {
+                        for dropped in dropped_fg {
+                            if let Some(sha) = dropped.mission_sha256 {
+                                state
+                                    .completed_missions
+                                    .insert(format!("{}:{sha}", dropped.id));
+                            }
+                            goal_failures.remove(&dropped.id);
+                            let err_text = format!("displaced by escape {contact_label}");
+                            status.last_event = Some(format!("goal_failed: {}", dropped.id));
+                            let payload = json!({
+                                "goal_id": dropped.id,
+                                "attempts": 1,
+                                "displaced_by_escape": true,
+                                "contact": contact_label,
+                                "error": err_text,
+                            });
+                            if let Some(ref sink) = base_options.log {
+                                sink.write("decision", "goal_failed", payload.clone());
+                            }
+                            dispatch_hooks(&config.hooks, "goal_failed", &payload);
+                        }
+                    }
+                } else {
+                    status.last_event = Some("escape_resolved_resuming".into());
                 }
                 let _ = state.save(&state_path);
+                write_daemon_status(&config.status_file, &status);
                 dispatch_hooks(
                     &config.hooks,
                     "guard_escape",
-                    &json!({"resolved": true, "dropped_foreground": drop_foreground}),
+                    &json!({"resolved": true, "dropped_foreground": drop_foreground, "contact": contact_label}),
                 );
             }
         }
@@ -3607,6 +3685,33 @@ fn active_step_parked_ok(goals: &[ActiveGoal]) -> Option<usize> {
         .iter()
         .filter(|g| !g.background)
         .find_map(|g| current_step_parked_ok(&g.goal))
+}
+
+fn goal_pending_harvest_info(goal: &GoalKind) -> Option<(String, f64)> {
+    match goal {
+        GoalKind::DelegatedStep { step, .. } => match step.as_ref() {
+            Step::Harvest {
+                kind,
+                search_range_m,
+                ..
+            } => Some((
+                kind.clone(),
+                search_range_m.unwrap_or(crate::exec::harvest::DEFAULT_HARVEST_SEARCH_RANGE_M),
+            )),
+            _ => None,
+        },
+        GoalKind::Sequence { steps, cursor } => {
+            steps.get(*cursor).and_then(goal_pending_harvest_info)
+        }
+        _ => None,
+    }
+}
+
+fn pending_foreground_harvest_info(goals: &[ActiveGoal]) -> Option<(String, f64)> {
+    goals
+        .iter()
+        .filter(|g| !g.background)
+        .find_map(|g| goal_pending_harvest_info(&g.goal))
 }
 
 fn goal_contains_craft(kind: &GoalKind) -> bool {
@@ -5453,6 +5558,120 @@ mod tests {
         let body = std::fs::read_to_string(&log_path).unwrap();
         assert!(body.contains("\"name\":\"bingo_fuel\""), "{body}");
         assert!(body.contains("\"name\":\"bingo_home_queued\""), "{body}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn escape_resolved_drop_foreground_emits_goal_failed_and_logs_sunlit_harvest_search() {
+        let dir = temp_dir("escape_drop_goal_failed");
+        let log_path = dir.join("watch.ndjson");
+        let status_path = dir.join("daemon.status.json");
+        let stack_path = dir.join("stack.toml");
+        let harvest_path = dir.join("harvest.json");
+        std::fs::write(
+            &harvest_path,
+            r#"[{"do": "harvest", "kind": "Ingot", "stock": 100.0, "yields": {"Tetrataenite": 1.0}}]"#,
+        )
+        .unwrap();
+        crate::stack::save_stack_file(
+            &stack_path,
+            &crate::stack::StackFile {
+                format: 1,
+                missions: vec![crate::stack::StackFileEntry {
+                    id: "survey-hot-site".into(),
+                    priority: 1,
+                    path: harvest_path.display().to_string(),
+                    params: BTreeMap::new(),
+                }],
+            },
+        )
+        .unwrap();
+
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+        let mut raw = MockClient::new();
+        raw.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_002, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        // Tick 1: extreme 1,100 K sunlight + internal 470 K (Inflight heat escape, drops foreground).
+        // Tick 2: shaded (2.7 K) + cool (120 K) -> EscapeTick::Resolved { drop_foreground: true }.
+        raw.push_reply(
+            "get_temperature",
+            json!({"external": 1100.0, "internal": 470.0, "overheat_at": 500.0}),
+        );
+        raw.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 120.0, "overheat_at": 500.0}),
+        );
+        raw.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+        raw.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 257.0, "fuel": 800.0}),
+        );
+        raw.set_default("list_ships", json!({"ships": []}));
+        raw.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        raw.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        raw.set_default("get_cast_status", json!({"plotted": false}));
+        raw.set_default("list_abilities", json!({"ship_powered": true, "modules": []}));
+        raw.set_default("list_modules", json!({"modules": []}));
+        raw.set_default("list_cargo", json!({"items": []}));
+        raw.set_default("list_overview", json!({"objects": []}));
+        raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+        raw.set_default(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "grist-1", "type_name": "Grist", "group_name": "Asteroid", "distance": 6_000.0}]}),
+        );
+        raw.set_default(
+            "list_signatures",
+            json!({"signatures": [{"scan_id": "-1000000000000000099", "title": "Belt", "distance": 260_000.0}]}),
+        );
+        raw.set_default("stop", json!({"ok": true}));
+
+        let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
+        let cfg = DaemonConfig {
+            stack_file: stack_path,
+            control_file: dir.join("daemon.control.json"),
+            status_file: status_path.clone(),
+            atlas_path: Some(dir.join("atlas.json")),
+            overlay_path: None,
+            duel_policy_path: None,
+            fight_back: false,
+            hooks: Vec::new(),
+            detour_hook: None,
+            tick_interval: Duration::ZERO,
+            max_ticks: 2,
+        };
+        let _rep = run_arbiter_daemon_session(
+            &mut logged,
+            &cfg,
+            &LocalOverlay::default(),
+            &RunOptions {
+                external_lease_renewer: true,
+                poll_interval: Duration::ZERO,
+                auto_resume: false,
+                log: Some(sink.clone()),
+                ..RunOptions::default()
+            },
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap();
+        sink.flush();
+        drop(logged);
+        drop(sink);
+
+        let body = std::fs::read_to_string(&log_path).unwrap();
+        assert!(body.contains("\"name\":\"harvest_search\""), "sunlit heat escape must still log harvest_search: {body}");
+        assert!(body.contains("\"Grist\":1"), "{body}");
+        assert!(body.contains("\"name\":\"goal_failed\""), "displaced foreground goal must emit goal_failed: {body}");
+        assert!(body.contains("\"goal_id\":\"survey-hot-site\""), "{body}");
+        assert!(body.contains("displaced by escape"), "{body}");
+
+        let st = crate::daemon::read_daemon_status(&status_path).unwrap().unwrap();
+        assert_eq!(st.last_event.as_deref(), Some("goal_failed: survey-hot-site"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -304,6 +304,53 @@ fn belt_scan_angle_deg(distance_m: f64) -> f64 {
     }
 }
 
+/// Builds a structured `decision/harvest_search` payload from a read-only snapshot of
+/// `list_nearby`, `list_overview`, and `list_signatures`. Used both by `execute_harvest` and by
+/// the daemon arbiter when a P0 heat escape preempts a queued `Step::Harvest` on a sunlit site.
+pub fn summarize_harvest_site_snapshot(
+    wanted_kind: &str,
+    search_range_m: f64,
+    nearby: &Value,
+    overview: Option<&Value>,
+    signatures: Option<&Value>,
+    displaced_by_escape: Option<&str>,
+) -> Value {
+    let (total_res, rocks_by_type) = collect_rocks_by_type(nearby, overview, search_range_m);
+    let sig_entries = signatures
+        .and_then(|s| s["signatures"].as_array().or_else(|| s["items"].as_array()))
+        .cloned()
+        .unwrap_or_default();
+    let signatures_seen = sig_entries.len();
+    let nearest_signature_m = sig_entries
+        .iter()
+        .filter_map(|s| s["distance"].as_f64().filter(|d| d.is_finite() && *d >= 0.0))
+        .min_by(f64::total_cmp);
+    let signatures_within_range = sig_entries
+        .iter()
+        .filter(|s| s["resolved"] != true && s["distance"].as_f64().unwrap_or(f64::INFINITY) <= search_range_m)
+        .count();
+    let found = find_harvest_target(nearby, wanted_kind, None, &HashSet::new(), search_range_m)
+        .or_else(|| {
+            overview.and_then(|ov| {
+                find_harvest_target(ov, wanted_kind, None, &HashSet::new(), search_range_m)
+            })
+        })
+        .is_some();
+    json!({
+        "wanted_kind": wanted_kind,
+        "search_range_m": search_range_m,
+        "found": found,
+        "total_resolved_objects": total_res,
+        "rocks_by_type": rocks_by_type,
+        "signatures_seen": signatures_seen,
+        "signatures_within_range": signatures_within_range,
+        "nearest_signature_m": nearest_signature_m,
+        "scanner_used": false,
+        "scans_run": 0,
+        "displaced_by_escape": displaced_by_escape,
+    })
+}
+
 /// Scans unresolved asteroid signature blobs within `search_range_m` via `list_signatures` and
 /// `directional_scan` until a rock of `wanted_kind` resolves or `MAX_BELT_SCANS` is exhausted.
 async fn scan_harvest_belt_signatures(
@@ -843,7 +890,7 @@ pub async fn execute_harvest(
         }
         if pick.is_none() && !belt_scanned {
             belt_scanned = true;
-            let (scan_sum, scanned_pick, scanned_nb, scanned_ov) = scan_harvest_belt_signatures(
+            match scan_harvest_belt_signatures(
                 client,
                 params.kind,
                 explicit_ball_id.as_deref(),
@@ -851,18 +898,40 @@ pub async fn execute_harvest(
                 search_range_m,
                 ctx,
             )
-            .await?;
-            last_scan_summary = scan_sum;
-            if scanned_nb["objects"]
-                .as_array()
-                .is_some_and(|a| !a.is_empty())
+            .await
             {
-                nearby = scanned_nb;
+                Ok((scan_sum, scanned_pick, scanned_nb, scanned_ov)) => {
+                    last_scan_summary = scan_sum;
+                    if scanned_nb["objects"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty())
+                    {
+                        nearby = scanned_nb;
+                    }
+                    if scanned_ov.is_some() {
+                        overview = scanned_ov;
+                    }
+                    pick = scanned_pick;
+                }
+                Err(err) => {
+                    if !search_logged
+                        && let Some(ref sink) = ctx.options.log
+                    {
+                        let sigs = client.call("list_signatures", json!({})).await.ok();
+                        let mut payload = summarize_harvest_site_snapshot(
+                            params.kind,
+                            search_range_m,
+                            &nearby,
+                            overview.as_ref(),
+                            sigs.as_ref(),
+                            Some("harvest_scan_aborted"),
+                        );
+                        payload["error"] = json!(format!("{err:#}"));
+                        sink.write("decision", "harvest_search", payload);
+                    }
+                    return Err(err);
+                }
             }
-            if scanned_ov.is_some() {
-                overview = scanned_ov;
-            }
-            pick = scanned_pick;
         }
         let (total_res, by_ty) = collect_rocks_by_type(&nearby, overview.as_ref(), search_range_m);
         last_rocks_by_type = by_ty;
