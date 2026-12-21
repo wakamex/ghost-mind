@@ -2899,6 +2899,7 @@ async fn cmd_daemon_shadow(
 
     let report = run_shadow_session(&mut logged, &sink, signals, &cfg, &overlay).await;
     event_task.abort();
+    sink.flush();
     let rep = report?;
 
     if as_json {

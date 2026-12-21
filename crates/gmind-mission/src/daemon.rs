@@ -1341,16 +1341,9 @@ mod tests {
             .filter(|c| c.command == "get_collision_shapes")
             .count();
         assert_eq!(shape_calls, 1, "get_collision_shapes must be cached per static rock");
+        sink.flush();
         drop(sink);
 
-        // Wait for background writer flush and verify zero-diff replay via ghost_world!
-        for _ in 0..100 {
-            let text = std::fs::read_to_string(&log_path).unwrap_or_default();
-            if text.contains("psf_snapshot") && text.contains("game_message") {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
         let body = std::fs::read_to_string(&log_path).unwrap();
         assert!(body.contains("\"kind\":\"meta\",\"name\":\"start\""), "{body}");
         assert!(body.contains("\"character_id\":12345"), "{body}");

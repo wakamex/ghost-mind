@@ -52,6 +52,11 @@ struct Entry {
     fields: Value,
 }
 
+enum WriterMsg {
+    Entry(Entry),
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
 struct Writer {
     file: std::fs::File,
     path: PathBuf,
@@ -140,7 +145,7 @@ impl Writer {
 /// so slow disk I/O never stalls the Ghost Protocol flight loop.
 #[derive(Clone)]
 pub struct LogSink {
-    tx: mpsc::Sender<Entry>,
+    tx: mpsc::Sender<WriterMsg>,
 }
 
 impl std::fmt::Debug for LogSink {
@@ -153,11 +158,17 @@ impl LogSink {
     pub fn spawn(path: impl AsRef<Path>, src: impl Into<String>) -> Result<Self> {
         let path = path.as_ref().to_owned();
         let writer = Writer::open(path, src.into()).context("opening watch.ndjson telemetry log")?;
-        let (tx, mut rx) = mpsc::channel::<Entry>(QUEUE);
+        let (tx, mut rx) = mpsc::channel::<WriterMsg>(QUEUE);
         std::thread::spawn(move || {
             let mut writer = writer;
-            while let Some(entry) = rx.blocking_recv() {
-                writer.write(entry);
+            while let Some(msg) = rx.blocking_recv() {
+                match msg {
+                    WriterMsg::Entry(entry) => writer.write(entry),
+                    WriterMsg::Flush(ack) => {
+                        let _ = writer.file.flush();
+                        let _ = ack.send(());
+                    }
+                }
             }
         });
         let sink = Self { tx };
@@ -165,12 +176,20 @@ impl LogSink {
         Ok(sink)
     }
 
+    /// Waits for all queued telemetry records up to this point to be written and flushed to disk.
+    pub fn flush(&self) {
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        if self.tx.try_send(WriterMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+        }
+    }
+
     fn send(&self, kind: &str, name: &str, fields: Value) {
-        let _ = self.tx.try_send(Entry {
+        let _ = self.tx.try_send(WriterMsg::Entry(Entry {
             kind: kind.to_owned(),
             name: name.to_owned(),
             fields,
-        });
+        }));
     }
 
     /// Writes a meta, event, or decision record whose structured content is `payload`.
