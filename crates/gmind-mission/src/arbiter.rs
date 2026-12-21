@@ -18,9 +18,9 @@
 //!   printer job bindings, and a `PendingIntent` fence around non-idempotent commands.
 
 use crate::daemon::{
-    ContactTracker, DaemonConfig, DaemonReport, DaemonStatus, EventSignals, LeaseHeartbeat,
-    clear_control_file, dispatch_hooks, now_ms, park_requested, stop_requested, swap_requested,
-    write_daemon_status,
+    CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, ContactTracker, DaemonConfig,
+    DaemonReport, DaemonStatus, EventSignals, LeaseHeartbeat, clear_control_file, dispatch_hooks,
+    now_ms, park_requested, stop_requested, swap_requested, write_daemon_status,
 };
 use crate::exec::nav::{DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M};
 use crate::guard::{
@@ -1542,12 +1542,20 @@ async fn run_arbiter_daemon_session_inner(
         .as_deref()
         .and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
     let mut self_char_id = base_options.limits.self_character_id;
+    let mut character_sheet_tracker = CharacterSheetTracker::default();
+    let mut last_character_sheet_at: Option<Instant> = None;
     if self_char_id.is_none()
         && let Ok(sheet) = client.call("get_character_sheet", json!({})).await
     {
         self_char_id = sheet["character_id"]
             .as_u64()
             .or_else(|| sheet["character_id"].as_str().and_then(|s| s.parse().ok()));
+        last_character_sheet_at = Some(Instant::now());
+        if let Some(ref sink) = base_options.log {
+            for ev in character_sheet_tracker.observe(&sheet) {
+                sink.write("decision", "skills_event", ev);
+            }
+        }
     }
     let mut limits = live_overlay.tighten_limits(SafetyLimits {
         self_character_id: self_char_id,
@@ -1750,6 +1758,23 @@ async fn run_arbiter_daemon_session_inner(
         if ticks == 1 || ticks.saturating_sub(overview_tick) >= overview_period {
             overview_tick = ticks;
             let _ = client.call("list_overview", json!({})).await;
+        }
+
+        // Passive 60 s `get_character_sheet` poll (public API only) for full-precision skills
+        // and memories tracking in `watch.ndjson`, plus ascend/crown/memory exclusion decisions.
+        // Skipped while an active P0 safety escape is underway so emergency ticks stay minimal.
+        if !escape.active
+            && last_character_sheet_at
+                .is_none_or(|t| t.elapsed() >= CHARACTER_SHEET_POLL_INTERVAL)
+        {
+            last_character_sheet_at = Some(Instant::now());
+            if let Ok(sheet) = client.call("get_character_sheet", json!({})).await
+                && let Some(ref sink) = base_options.log
+            {
+                for ev in character_sheet_tracker.observe(&sheet) {
+                    sink.write("decision", "skills_event", ev);
+                }
+            }
         }
 
         let mut ws =

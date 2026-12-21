@@ -20,7 +20,7 @@ use ghost_world::safety_filter::{ChainState, RiskEnvelope, SafetyCalibration, ch
 use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -46,6 +46,8 @@ pub const DEFAULT_DEADMAN_TIMEOUT_S: u64 = 20;
 pub const DEFAULT_CLIENT_EXIT_AFTER_S: u64 = 15;
 /// Minimum cooldown (seconds) between repeated `--on-client-exit CMD` invocations.
 pub const DEFAULT_CLIENT_EXIT_COOLDOWN_S: u64 = 120;
+/// Cadence for passive `get_character_sheet` skills/memories snapshots in `watch.ndjson` (60 s).
+pub const CHARACTER_SHEET_POLL_INTERVAL: Duration = Duration::from_secs(60);
 
 /// F Prime-style dead-man heartbeat shared between the owner loop and the Pipe 2 lease renewer.
 /// Pipe 2 renews the writer lease ONLY while `is_alive(LEASE_HEARTBEAT_MAX_AGE)` is true.
@@ -136,6 +138,9 @@ impl EventSignals {
         self.events_received.fetch_add(1, Ordering::Relaxed);
         if let Some(s) = sink {
             s.write("event", event_name, payload.clone());
+            if let Some(skills_ev) = classify_skills_pipe_event(event_name, &payload) {
+                s.write("decision", "skills_event", skills_ev);
+            }
         }
 
         let mut urgent_wake = false;
@@ -236,6 +241,307 @@ pub fn is_incoming_combat_hit(payload: &Value) -> bool {
     };
     let lower = text.to_ascii_lowercase();
     lower.contains(" from ") && !lower.contains("misses") && !lower.contains("missed")
+}
+
+/// Classifies Pipe 1 game events that mark session resets, Ascension, Crown weaving, or
+/// Memory card purchases so passive skills-progression analysis can cleanly exclude those
+/// intervals from normal activity gains.
+pub fn classify_skills_pipe_event(event_name: &str, payload: &Value) -> Option<Value> {
+    match event_name {
+        "death_screen" | "respawn_map" => Some(json!({
+            "event_type": event_name,
+            "source": "pipe1",
+        })),
+        "notification" | "game_message" => {
+            let mut parts: Vec<&str> = Vec::new();
+            for key in ["text", "message", "body", "title", "header", "name", "type"] {
+                if let Some(s) = payload[key].as_str()
+                    && !s.trim().is_empty()
+                {
+                    parts.push(s.trim());
+                }
+            }
+            if parts.is_empty() {
+                return None;
+            }
+            let joined = parts.join(" | ");
+            let lower = joined.to_ascii_lowercase();
+            let event_type = if lower.contains("ascend") || lower.contains("ascension") {
+                "ascend"
+            } else if lower.contains("crown woven")
+                || lower.contains("weave crown")
+                || lower.contains("created a crown")
+                || lower.contains("crown created")
+                || lower.contains("crown fitted")
+                || lower.contains("fitted a crown")
+            {
+                "crown_woven"
+            } else if lower.contains("memory card")
+                || lower.contains("bought memory")
+                || lower.contains("purchased memory")
+            {
+                "memory_card_bought"
+            } else {
+                return None;
+            };
+            Some(json!({
+                "event_type": event_type,
+                "source": "pipe1",
+                "pipe_event": event_name,
+                "text": joined,
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Passive diff tracker over periodic `get_character_sheet` polls. Emits `decision/skills_event`
+/// markers whenever an Ascension, Crown weave/change, Memory card purchase, or session boundary
+/// occurs so offline skill-rate analysis can exclude discontinuous jumps.
+#[derive(Debug, Default, Clone)]
+pub struct CharacterSheetTracker {
+    initialized: bool,
+    incarnation: Option<String>,
+    crown: Option<bool>,
+    crown_cooldown_seconds: Option<f64>,
+    shell_memory_ids: BTreeSet<String>,
+    char_memory_ids: BTreeSet<String>,
+    crown_memory_ids: BTreeSet<String>,
+    total_acquired_complexity: Option<f64>,
+    total_inherited_complexity: Option<f64>,
+}
+
+fn memory_id_str(m: &Value) -> Option<String> {
+    m["memory_id"]
+        .as_u64()
+        .map(|n| n.to_string())
+        .or_else(|| m["memory_id"].as_str().map(str::to_owned))
+        .or_else(|| m["id"].as_u64().map(|n| n.to_string()))
+        .or_else(|| m["id"].as_str().map(str::to_owned))
+}
+
+fn collect_memory_ids(
+    arr: Option<&Vec<Value>>,
+) -> (BTreeSet<String>, BTreeSet<String>, HashMap<String, String>) {
+    let mut ids = BTreeSet::new();
+    let mut on_crown = BTreeSet::new();
+    let mut titles = HashMap::new();
+    for m in arr.into_iter().flatten() {
+        if let Some(id) = memory_id_str(m) {
+            if m["on_crown"] == true {
+                on_crown.insert(id.clone());
+            }
+            if let Some(t) = m["title"].as_str() {
+                titles.insert(id.clone(), t.to_owned());
+            }
+            ids.insert(id);
+        }
+    }
+    (ids, on_crown, titles)
+}
+
+fn sum_skill_complexities(skills: &Value) -> (Option<f64>, Option<f64>) {
+    let mut acq_sum = 0.0;
+    let mut inh_sum = 0.0;
+    let mut saw_acq = false;
+    let mut saw_inh = false;
+
+    let mut visit = |entry: &Value| {
+        if let Some(a) = entry["acquired"]
+            .as_f64()
+            .or_else(|| entry["acquired_complexity"].as_f64())
+        {
+            acq_sum += a;
+            saw_acq = true;
+        }
+        if let Some(i) = entry["inherited"]
+            .as_f64()
+            .or_else(|| entry["inherited_complexity"].as_f64())
+        {
+            inh_sum += i;
+            saw_inh = true;
+        }
+    };
+
+    if let Some(arr) = skills.as_array() {
+        for entry in arr {
+            visit(entry);
+        }
+    } else if let Some(obj) = skills.as_object() {
+        for entry in obj.values() {
+            visit(entry);
+        }
+    }
+
+    (saw_acq.then_some(acq_sum), saw_inh.then_some(inh_sum))
+}
+
+impl CharacterSheetTracker {
+    /// Observes one `get_character_sheet` RPC result and returns zero or more structured
+    /// `decision/skills_event` payloads marking discontinuous events to exclude from activity rates.
+    pub fn observe(&mut self, sheet: &Value) -> Vec<Value> {
+        let Some(obj) = sheet.as_object() else {
+            return Vec::new();
+        };
+        if obj.is_empty() {
+            return Vec::new();
+        }
+
+        let incarnation = sheet["incarnation"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let crown = sheet["crown"].as_bool();
+        let crown_cd = sheet["crown_cooldown_seconds"].as_f64();
+        let (shell_ids, shell_crown_ids, shell_titles) =
+            collect_memory_ids(sheet["memories"].as_array());
+        let (char_ids, char_crown_ids, char_titles) =
+            collect_memory_ids(sheet["character_memories"].as_array());
+        let mut crown_mem_ids = shell_crown_ids;
+        crown_mem_ids.extend(char_crown_ids);
+        let (acq_total, inh_total) = sum_skill_complexities(&sheet["skills"]);
+
+        let mut events = Vec::new();
+        if !self.initialized {
+            self.initialized = true;
+            events.push(json!({
+                "event_type": "session_start",
+                "source": "character_sheet",
+                "incarnation": incarnation,
+                "crown": crown,
+                "shell_memory_count": shell_ids.len(),
+                "character_memory_count": char_ids.len(),
+                "total_acquired_complexity": acq_total,
+                "total_inherited_complexity": inh_total,
+            }));
+        } else {
+            let mut saw_ascend = false;
+            let inc_changed = match (&self.incarnation, &incarnation) {
+                (Some(prev), Some(curr)) => prev != curr,
+                _ => false,
+            };
+            let new_char_ids: Vec<String> =
+                char_ids.difference(&self.char_memory_ids).cloned().collect();
+            let shell_reset = !self.shell_memory_ids.is_empty()
+                && sheet["memories"].is_array()
+                && shell_ids.len() < self.shell_memory_ids.len();
+            let acq_dropped = match (self.total_acquired_complexity, acq_total) {
+                (Some(prev), Some(curr)) => curr + 1e-6 < prev,
+                _ => false,
+            };
+            if inc_changed || (!new_char_ids.is_empty() && (shell_reset || acq_dropped)) {
+                saw_ascend = true;
+                events.push(json!({
+                    "event_type": "ascend",
+                    "source": "character_sheet",
+                    "prev_incarnation": self.incarnation,
+                    "incarnation": incarnation,
+                    "banked_memory_ids": new_char_ids,
+                    "prev_acquired_complexity": self.total_acquired_complexity,
+                    "acquired_complexity": acq_total,
+                }));
+            }
+
+            let cooldown_jumped = match (self.crown_cooldown_seconds, crown_cd) {
+                (None, Some(c)) if c > 0.0 => true,
+                (Some(prev), Some(curr)) if curr > prev + 5.0 => true,
+                _ => false,
+            };
+            if cooldown_jumped {
+                events.push(json!({
+                    "event_type": "crown_woven",
+                    "source": "character_sheet",
+                    "prev_cooldown_s": self.crown_cooldown_seconds,
+                    "cooldown_s": crown_cd,
+                }));
+            }
+
+            let crown_flipped = match (self.crown, crown) {
+                (Some(prev), Some(curr)) => prev != curr,
+                _ => false,
+            };
+            let crown_mems_changed = !crown_mem_ids.is_empty()
+                && crown_mem_ids != self.crown_memory_ids
+                && !saw_ascend;
+            if crown_flipped || crown_mems_changed {
+                let kind = match (self.crown, crown) {
+                    (Some(false), Some(true)) => "crown_fitted",
+                    (Some(true), Some(false)) => "crown_removed",
+                    _ => "crown_changed",
+                };
+                events.push(json!({
+                    "event_type": kind,
+                    "source": "character_sheet",
+                    "prev_crown": self.crown,
+                    "crown": crown,
+                    "crown_memory_ids": crown_mem_ids.iter().cloned().collect::<Vec<_>>(),
+                }));
+            }
+
+            if !saw_ascend {
+                let new_shell_ids: Vec<String> = shell_ids
+                    .difference(&self.shell_memory_ids)
+                    .cloned()
+                    .collect();
+                let mut added_ids = new_shell_ids;
+                for id in &new_char_ids {
+                    if !added_ids.contains(id) {
+                        added_ids.push(id.clone());
+                    }
+                }
+                let inh_jumped = !crown_flipped
+                    && match (self.total_inherited_complexity, inh_total) {
+                        (Some(prev), Some(curr)) => curr > prev + 1e-6,
+                        _ => false,
+                    };
+                if !added_ids.is_empty() || inh_jumped {
+                    let added_titles: Vec<String> = added_ids
+                        .iter()
+                        .filter_map(|id| {
+                            shell_titles
+                                .get(id)
+                                .or_else(|| char_titles.get(id))
+                                .cloned()
+                        })
+                        .collect();
+                    events.push(json!({
+                        "event_type": "memory_card_bought",
+                        "source": "character_sheet",
+                        "added_memory_ids": added_ids,
+                        "added_titles": added_titles,
+                        "prev_inherited_complexity": self.total_inherited_complexity,
+                        "inherited_complexity": inh_total,
+                    }));
+                }
+            }
+        }
+
+        if incarnation.is_some() {
+            self.incarnation = incarnation;
+        }
+        if crown.is_some() {
+            self.crown = crown;
+        }
+        self.crown_cooldown_seconds = crown_cd;
+        if sheet["memories"].is_array() {
+            self.shell_memory_ids = shell_ids;
+        }
+        if sheet["character_memories"].is_array() {
+            self.char_memory_ids = char_ids;
+        }
+        if !crown_mem_ids.is_empty() || crown == Some(false) {
+            self.crown_memory_ids = crown_mem_ids;
+        }
+        if acq_total.is_some() {
+            self.total_acquired_complexity = acq_total;
+        }
+        if inh_total.is_some() {
+            self.total_inherited_complexity = inh_total;
+        }
+
+        events
+    }
 }
 
 /// Step-boundary mission checkpoint (`mission_state.json`) enabling safe restarts and binary swaps.
@@ -608,12 +914,18 @@ pub async fn run_shadow_session(
         .as_deref()
         .and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
     let mut self_char_id = config.character_id;
+    let mut character_sheet_tracker = CharacterSheetTracker::default();
+    let mut last_character_sheet_at: Option<Instant> = None;
     if self_char_id.is_none()
         && let Ok(sheet) = client.call("get_character_sheet", json!({})).await
     {
         self_char_id = sheet["character_id"]
             .as_u64()
             .or_else(|| sheet["character_id"].as_str().and_then(|s| s.parse().ok()));
+        last_character_sheet_at = Some(Instant::now());
+        for ev in character_sheet_tracker.observe(&sheet) {
+            sink.write("decision", "skills_event", ev);
+        }
     }
     let mut limits = live_overlay.tighten_limits(SafetyLimits {
         self_character_id: self_char_id,
@@ -701,6 +1013,19 @@ pub async fn run_shadow_session(
         if ticks == 1 || ticks.saturating_sub(overview_tick) >= overview_period {
             overview_tick = ticks;
             let _ = client.call("list_overview", json!({})).await;
+        }
+
+        // Passive 60 s `get_character_sheet` poll for full-precision skills/memories logging and
+        // ascend/crown/memory exclusion markers.
+        if last_character_sheet_at
+            .is_none_or(|t| t.elapsed() >= CHARACTER_SHEET_POLL_INTERVAL)
+        {
+            last_character_sheet_at = Some(Instant::now());
+            if let Ok(sheet) = client.call("get_character_sheet", json!({})).await {
+                for ev in character_sheet_tracker.observe(&sheet) {
+                    sink.write("decision", "skills_event", ev);
+                }
+            }
         }
 
         let mut ws =
@@ -2383,5 +2708,124 @@ mod tests {
         assert!(atomic_replace_binary(&target, &target).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn character_sheet_tracker_emits_exclusion_decisions_for_session_ascend_crown_and_memory() {
+        let mut tracker = CharacterSheetTracker::default();
+
+        // Initial snapshot emits session_start.
+        let s1 = json!({
+            "character_id": 1000001,
+            "incarnation": "Shell Alpha",
+            "crown": false,
+            "crown_cooldown_seconds": 0.0,
+            "skills": [
+                {"name": "Navigation", "acquired": 1.2500001, "inherited": 0.5}
+            ],
+            "memories": [
+                {"memory_id": 101, "title": "First Jump", "depth": {"Navigation": 0.25}, "on_crown": false}
+            ],
+            "character_memories": []
+        });
+        let ev1 = tracker.observe(&s1);
+        assert_eq!(ev1.len(), 1);
+        assert_eq!(ev1[0]["event_type"], "session_start");
+
+        // Normal passive complexity growth emits NO exclusion decision.
+        let s2 = json!({
+            "character_id": 1000001,
+            "incarnation": "Shell Alpha",
+            "crown": false,
+            "crown_cooldown_seconds": 0.0,
+            "skills": [
+                {"name": "Navigation", "acquired": 1.3754321, "inherited": 0.5}
+            ],
+            "memories": [
+                {"memory_id": 101, "title": "First Jump", "depth": {"Navigation": 0.375}, "on_crown": false}
+            ],
+            "character_memories": []
+        });
+        assert!(tracker.observe(&s2).is_empty());
+
+        // New memory card added without ascend emits memory_card_bought.
+        let s3 = json!({
+            "character_id": 1000001,
+            "incarnation": "Shell Alpha",
+            "crown": false,
+            "crown_cooldown_seconds": 0.0,
+            "skills": [
+                {"name": "Navigation", "acquired": 1.3754321, "inherited": 0.8}
+            ],
+            "memories": [
+                {"memory_id": 101, "title": "First Jump", "depth": {"Navigation": 0.375}, "on_crown": false},
+                {"memory_id": 102, "title": "Bought Card", "depth": {"Navigation": 0.3}, "on_crown": false}
+            ],
+            "character_memories": []
+        });
+        let ev3 = tracker.observe(&s3);
+        assert!(ev3.iter().any(|e| e["event_type"] == "memory_card_bought"), "{ev3:?}");
+
+        // Crown woven (cooldown jumps) + fitted emits crown_woven and crown_fitted.
+        let s4 = json!({
+            "character_id": 1000001,
+            "incarnation": "Shell Alpha",
+            "crown": true,
+            "crown_cooldown_seconds": 3600.0,
+            "skills": [
+                {"name": "Navigation", "acquired": 1.3754321, "inherited": 1.5}
+            ],
+            "memories": [
+                {"memory_id": 101, "title": "First Jump", "depth": {"Navigation": 0.375}, "on_crown": true},
+                {"memory_id": 102, "title": "Bought Card", "depth": {"Navigation": 0.3}, "on_crown": true}
+            ],
+            "character_memories": []
+        });
+        let ev4 = tracker.observe(&s4);
+        assert!(ev4.iter().any(|e| e["event_type"] == "crown_woven"), "{ev4:?}");
+        assert!(ev4.iter().any(|e| e["event_type"] == "crown_fitted"), "{ev4:?}");
+
+        // Ascension banks memories into character_memories and starts a new incarnation.
+        let s5 = json!({
+            "character_id": 1000001,
+            "incarnation": "Shell Beta",
+            "crown": true,
+            "crown_cooldown_seconds": 3540.0,
+            "skills": [
+                {"name": "Navigation", "acquired": 0.0, "inherited": 1.5}
+            ],
+            "memories": [],
+            "character_memories": [
+                {"memory_id": 101, "title": "First Jump", "depth": {"Navigation": 0.375}, "on_crown": true},
+                {"memory_id": 102, "title": "Bought Card", "depth": {"Navigation": 0.3}, "on_crown": true}
+            ]
+        });
+        let ev5 = tracker.observe(&s5);
+        assert!(ev5.iter().any(|e| e["event_type"] == "ascend"), "{ev5:?}");
+
+        // Pipe 1 event classification.
+        assert_eq!(
+            classify_skills_pipe_event("death_screen", &json!({})).unwrap()["event_type"],
+            "death_screen"
+        );
+        assert_eq!(
+            classify_skills_pipe_event(
+                "notification",
+                &json!({"title": "Ascension", "body": "You ascended to a fresh shell"})
+            )
+            .unwrap()["event_type"],
+            "ascend"
+        );
+        assert_eq!(
+            classify_skills_pipe_event(
+                "game_message",
+                &json!({"text": "Crown woven and placed in cargo"})
+            )
+            .unwrap()["event_type"],
+            "crown_woven"
+        );
+        assert!(
+            classify_skills_pipe_event("game_message", &json!({"text": "Ship stopping"})).is_none()
+        );
     }
 }
