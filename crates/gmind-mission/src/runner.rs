@@ -89,6 +89,11 @@ pub struct RunOptions {
     /// Optional F Prime dead-man heartbeat beaten by the owner loop so Pipe 2 renews the writer
     /// lease only while the controller is actively ticking.
     pub heartbeat: Option<Arc<LeaseHeartbeat>>,
+    /// Optional `stack.toml` manifest path monitored while a mission step is running so removing
+    /// `active_goal_id` from the manifest interrupts the running step immediately.
+    pub stack_file: Option<PathBuf>,
+    /// Mission ID in `stack_file` currently executing this delegated step.
+    pub active_goal_id: Option<String>,
 }
 
 impl Default for RunOptions {
@@ -111,6 +116,8 @@ impl Default for RunOptions {
             signals: None,
             detour_hook: None,
             heartbeat: None,
+            stack_file: None,
+            active_goal_id: None,
         }
     }
 }
@@ -140,6 +147,16 @@ pub(crate) fn check_stop_or_combat_signal(options: &RunOptions) -> Option<(bool,
         if let Some(reason) = park_requested(ctrl) {
             return Some((true, format!("daemon park requested: {reason}")));
         }
+    }
+    if let (Some(stack_path), Some(goal_id)) = (&options.stack_file, &options.active_goal_id)
+        && stack_path.exists()
+        && let Ok(sf) = crate::stack::load_stack_file(stack_path)
+        && !sf.missions.iter().any(|m| m.id == *goal_id)
+    {
+        return Some((
+            true,
+            format!("mission \"{goal_id}\" removed from stack manifest"),
+        ));
     }
     if let Some(ref sig) = options.signals {
         if sig.take_under_fire() {

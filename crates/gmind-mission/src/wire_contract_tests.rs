@@ -806,3 +806,44 @@ async fn cast_away_waits_out_cooldown_on_cold_space_before_falling_back_to_sunli
         "must not query fallback list_cast_targets when cold space clears after cooldown"
     );
 }
+
+#[tokio::test]
+async fn removing_mission_from_stack_manifest_interrupts_running_step_immediately() {
+    let dir = temp_dir("manifest_drop_inflight");
+    let stack_path = dir.join("stack.toml");
+    // Empty manifest on disk while active_goal_id = "m-long-wait" simulates removing the mission
+    // mid-step.
+    crate::stack::save_stack_file(
+        &stack_path,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![],
+        },
+    )
+    .unwrap();
+
+    let mut client = MockClient::new();
+    seed_real_stillness_combat_env(&mut client, true);
+    client.set_default("list_ships", json!({"count": 0, "ships": []}));
+
+    let steps = parse_mission_str(r#"[{"do": "wait", "seconds": 60}]"#).unwrap();
+    let err = run_mission(
+        &mut client,
+        &steps,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            external_lease_renewer: true,
+            stack_file: Some(stack_path),
+            active_goal_id: Some("m-long-wait".into()),
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect_err("removing mission from stack.toml must interrupt running step immediately");
+
+    assert!(
+        err.to_string().contains("removed from stack manifest"),
+        "unexpected error: {err:#}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

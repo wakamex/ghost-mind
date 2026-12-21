@@ -219,6 +219,23 @@ pub async fn fly_rock_waypoints(
         let mut arrived = false;
         let max_polls = ctx.options.max_flight_polls.clamp(1, 120);
         for _ in 0..max_polls {
+            if let Some((is_stop, reason)) =
+                crate::runner::check_stop_or_combat_signal(ctx.options)
+            {
+                let _ = client.call("stop", json!({})).await;
+                if is_stop {
+                    bail!("rock waypoint flight stopped cleanly: {reason}");
+                }
+                let poll_snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+                return Err(handle_inflight_abort(
+                    client,
+                    &poll_snap,
+                    "aborted during rock waypoint flight for combat signal",
+                    &[reason],
+                    ctx.options,
+                )
+                .await);
+            }
             let _ = client.wait_event(&[], ctx.options.poll_interval).await;
             ctx.lease.tick(client).await;
 
@@ -467,6 +484,28 @@ pub async fn travel_point_multihop(
         let mut arrived = false;
         let mut peak_leap_speed = 0.0_f64;
         for _ in 0..max_polls {
+            if let Some((is_stop, reason)) =
+                crate::runner::check_stop_or_combat_signal(ctx.options)
+            {
+                if let Some(ref mid) = active_leap_id {
+                    let _ = client
+                        .call("deactivate_module", json!({"module_id": mid}))
+                        .await;
+                }
+                let _ = client.call("stop", json!({})).await;
+                if is_stop {
+                    bail!("multi-hop travel stopped cleanly: {reason}");
+                }
+                let poll_snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+                return Err(handle_inflight_abort(
+                    client,
+                    &poll_snap,
+                    "aborted during multi-hop travel for combat signal",
+                    &[reason],
+                    ctx.options,
+                )
+                .await);
+            }
             let _ = client.wait_event(&[], ctx.options.poll_interval).await;
             ctx.lease.tick(client).await;
 
@@ -762,6 +801,23 @@ pub async fn execute_backtrack(
 
         let max_polls = ctx.options.max_flight_polls.clamp(1, 60);
         for _ in 0..max_polls {
+            if let Some((is_stop, reason)) =
+                crate::runner::check_stop_or_combat_signal(ctx.options)
+            {
+                let _ = client.call("stop", json!({})).await;
+                if is_stop {
+                    bail!("backtrack flight stopped cleanly: {reason}");
+                }
+                let poll_snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+                return Err(handle_inflight_abort(
+                    client,
+                    &poll_snap,
+                    "aborted during backtrack flight for combat signal",
+                    &[reason],
+                    ctx.options,
+                )
+                .await);
+            }
             let _ = client.wait_event(&[], ctx.options.poll_interval).await;
             ctx.lease.tick(client).await;
             let snap = read_safety_snapshot(client, &ctx.options.limits).await?;

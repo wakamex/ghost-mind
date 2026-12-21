@@ -1492,6 +1492,7 @@ async fn run_arbiter_daemon_session_inner(
     exec_options.limits = limits.clone();
     exec_options.external_lease_renewer = true;
     exec_options.heartbeat = Some(Arc::clone(&heartbeat));
+    exec_options.stack_file = Some(config.stack_file.clone());
     if exec_options.control_file.is_none() {
         exec_options.control_file = Some(config.control_file.clone());
     }
@@ -2270,12 +2271,17 @@ async fn run_arbiter_daemon_session_inner(
                 let _ = state.save(&state_path);
             }
 
+            let mut step_options = exec_options.clone();
+            if !win.goal_id.starts_with("P0:") && !win.goal_id.starts_with("P1:") {
+                step_options.active_goal_id = Some(win.goal_id.clone());
+            }
+
             let exec_res = Box::pin(execute_arbiter_command(
                 client,
                 &world,
                 &win.command,
                 base_hull,
-                &exec_options,
+                &step_options,
             ))
             .await;
 
@@ -2382,7 +2388,23 @@ async fn run_arbiter_daemon_session_inner(
                     if matches!(win.command, ShipCommand::EscapeCast) {
                         escape.note_cast_failed(world.now_ms);
                     }
-                    let interrupted_by_control = stop_requested(&config.control_file).is_some()
+                    let removed_from_manifest = err_text.contains("removed from stack manifest");
+                    if removed_from_manifest {
+                        state.goals.retain(|g| g.id != win.goal_id);
+                        goal_failures.remove(&win.goal_id);
+                        let _ = state.save(&state_path);
+                        status.last_event =
+                            Some(format!("goal_removed: {}", win.goal_id));
+                        if let Some(ref sink) = base_options.log {
+                            sink.write(
+                                "decision",
+                                "goal_removed",
+                                json!({"goal_id": win.goal_id, "reason": "removed from stack manifest"}),
+                            );
+                        }
+                    }
+                    let interrupted_by_control = removed_from_manifest
+                        || stop_requested(&config.control_file).is_some()
                         || swap_requested(&config.control_file).is_some()
                         || park_requested(&config.control_file).is_some();
                     if !interrupted_by_control
