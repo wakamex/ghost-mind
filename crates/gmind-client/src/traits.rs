@@ -79,18 +79,20 @@ pub trait GhostClient {
 
 /// Parses a transient Ghost Protocol throttle or rate-limit refusal into a retry delay.
 ///
-/// Covers server-side `ThrottleGeneric: remainingTime <micros>` and client-side
-/// `rate_limited` / `"One read every X s: wait Y s"` refusals.
+/// Covers server-side `ThrottleGeneric: remainingTime <n>`, which counts in units of 100 ns (a
+/// second `stop` within a second is refused this way), and client-side `rate_limited` /
+/// `"One read every X s: wait Y s"` refusals.
 pub fn rate_limit_wait(error: &anyhow::Error) -> Option<Duration> {
     let text = error.to_string();
     if text.contains("ThrottleGeneric") {
-        let micros: u64 = text
+        let units: u64 = text
             .split("remainingTime ")
             .nth(1)
             .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
             .and_then(|n| n.parse().ok())
-            .unwrap_or(1_000_000);
-        return Some(Duration::from_micros(micros.min(5_000_000) + 50_000));
+            .unwrap_or(10_000_000);
+        let wait = Duration::from_nanos(units.saturating_mul(100)).min(Duration::from_secs(5));
+        return Some(wait + Duration::from_millis(50));
     }
 
     let (game_rate, data_wait) = error
@@ -123,14 +125,14 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn parses_throttle_generic_micros() {
+    fn parses_throttle_generic_in_units_of_100_ns() {
         let err = anyhow!(GameError::new(
             -32000,
             "game_error",
-            "ThrottleGeneric: remainingTime 750000"
+            "ThrottleGeneric: remainingTime 7500000"
         ));
         let wait = rate_limit_wait(&err).expect("should parse throttle delay");
-        assert_eq!(wait, Duration::from_micros(800_000));
+        assert_eq!(wait, Duration::from_millis(800));
     }
 
     #[test]
