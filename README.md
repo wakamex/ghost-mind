@@ -32,7 +32,18 @@ On macOS and Linux the game reads `$HOME` only and does not consult `XDG_DATA_HO
 
 ## 2. Install or build from source
 
-Prebuilt binaries for Linux (`x86_64`), macOS (`arm64`), and Windows (`x86_64`) are published on GitHub Releases once tagged. Verify any downloaded archive before running it:
+Install with [Homebrew](https://brew.sh/) on macOS (`arm64`) or Linux (`x86_64`), or [Scoop](https://scoop.sh/) on Windows (`x86_64`):
+
+```bash
+brew install wakamex/tap/gmind
+```
+
+```powershell
+scoop bucket add wakamex https://github.com/wakamex/scoop-bucket
+scoop install wakamex/gmind
+```
+
+Prebuilt binaries for Linux (`x86_64`), macOS (`arm64`), and Windows (`x86_64`) are also published on GitHub Releases. Verify any downloaded archive before running it:
 
 ```bash
 gh attestation verify gmind-vX.Y.Z-aarch64-apple-darwin.tar.gz \
