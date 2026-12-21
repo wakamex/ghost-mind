@@ -215,7 +215,7 @@ Private pilot intel, tiered threat rules, and custom routing stay outside the re
 
 - `overlay.toml` supports `preferred_ship_name` (optional startup hull rename), `avoid_zones`, `avoid_pilots`, `avoid_systems`, and `[[pilot_profiles]]` entries (`name`, `tier` = `hunter | opportunist | armed_unknown | neutral`, `cast_ability` = `casts | non_caster | unknown`, optional `parked_radius_m`).
 - `--hook EVENT=CMD` passes daemon lifecycle and safety events (`contact_open`, `guard_escape`, `stack_complete`, `reconnect`, `swap`, `stop`, or `*`) as JSON on stdin to external alarm or notification scripts.
-- `--detour-hook CMD` lets a local collision or octree router answer `DetourQuery` JSON on stdin (`{"solar_system_id", "from", "to", "ship_radius_m"}`) with `DetourReply` JSON on stdout (`{"kind": "clear"}`, `{"kind": "leap_via", "point": [x,y,z]}`, `{"kind": "rock_path", "waypoints": [...]}`, or `{"kind": "shut"}`), enforced with a strict 500 ms timeout so a hung helper never stalls the controller.
+- `--detour-hook CMD` lets a local collision or octree router answer `DetourQuery` JSON on stdin (`{"solar_system_id", "from", "to", "ship_radius_m"}`) with `DetourReply` JSON on stdout (`{"kind": "clear"}`, `{"kind": "leap_via", "point": [x,y,z]}`, `{"kind": "rock_path", "waypoints": [...]}`, or `{"kind": "shut"}`), enforced with a configurable `--detour-hook-timeout-ms` limit (default 1500 ms) so a hung helper never stalls the controller.
 
 ## Safety checks and current limits
 

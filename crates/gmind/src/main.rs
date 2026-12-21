@@ -673,9 +673,12 @@ enum DaemonCommand {
         /// External JSON plugin hook as EVENT=CMD (repeatable, e.g. contact_open=/path/to/alert.sh).
         #[arg(long = "hook", value_name = "EVENT=CMD")]
         hooks: Vec<String>,
-        /// Optional external local collision/octree detour hook (stdin DetourQuery JSON -> stdout DetourReply JSON, 500 ms timeout).
+        /// Optional external local collision/octree detour hook (stdin DetourQuery JSON -> stdout DetourReply JSON).
         #[arg(long = "detour-hook", value_name = "CMD")]
         detour_hook: Option<String>,
+        /// Timeout in milliseconds for each `--detour-hook` query (default 1500 ms).
+        #[arg(long = "detour-hook-timeout-ms", default_value_t = 1500)]
+        detour_hook_timeout_ms: u64,
         /// Stop in place on safety aborts instead of executing ghost-world escape.
         #[arg(long)]
         stop_only: bool,
@@ -981,6 +984,7 @@ async fn rt_dispatch(
                         atlas,
                         hooks,
                         detour_hook,
+                        detour_hook_timeout_ms,
                         stop_only,
                         no_auto_resume,
                         log,
@@ -996,6 +1000,7 @@ async fn rt_dispatch(
                     atlas,
                     &hooks,
                     detour_hook.as_deref(),
+                    detour_hook_timeout_ms,
                     stop_only,
                     no_auto_resume,
                     log.as_deref(),
@@ -2958,6 +2963,7 @@ async fn cmd_daemon_run(
     atlas: Option<PathBuf>,
     hook_specs: &[String],
     detour_hook_spec: Option<&str>,
+    detour_hook_timeout_ms: u64,
     stop_only: bool,
     no_auto_resume: bool,
     log_path: Option<&Path>,
@@ -2976,7 +2982,10 @@ async fn cmd_daemon_run(
         cfg.hooks.push(PluginHook::parse_spec(spec)?);
     }
     if let Some(spec) = detour_hook_spec {
-        cfg.detour_hook = Some(WaypointDetourHook::parse_spec(spec)?);
+        cfg.detour_hook = Some(
+            WaypointDetourHook::parse_spec(spec)?
+                .with_timeout(std::time::Duration::from_millis(detour_hook_timeout_ms)),
+        );
     }
 
     let overlay = load_default_overlay()?;

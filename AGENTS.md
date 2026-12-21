@@ -1,0 +1,17 @@
+# Working rules for gmind
+
+## Public-only repository boundary
+
+gmind is a public MIT-licensed toolkit. Never commit private host paths, private tribe intel, live player names, system-specific coordinates, real 19-digit game ball IDs, or game-client internal source paths (client Python paths or extracted collision assets). Keep personal intel in local `overlay.toml`, spatial data in local `atlas.json`, and private collision routers behind `--detour-hook CMD`.
+
+## Anti-over-engineering rule
+
+Solve real, observed requirements with the smallest clean change that works.
+
+- Before adding a new CLI subcommand, schema version wrapper, background process manager, queue, or abstraction layer, check whether an existing command, strict serde check, or simple flag already solves the problem.
+- Do not build speculative lifecycle machinery (for example persistent stdio helper daemons or duplicate `validate` commands when `show` already validates) until live measurements show the simpler design is failing.
+- Reuse existing modules across `ghost-world`, `gmind-client`, and `gmind-mission` rather than writing parallel implementations.
+
+## Verification
+
+Run the full workspace tests, 3-OS clippy (`-D warnings`), and bundled mission strict lint before every commit. The public-hygiene test in `crates/gmind/tests/cli_smoke.rs` runs automatically with `cargo test --workspace`.

@@ -40,11 +40,12 @@ pub enum DetourReply {
 }
 
 /// Default maximum wall-clock duration allowed for one external `WaypointDetourHook` query so a
-/// hung helper process can never stall the daemon's safety loop.
-pub const DEFAULT_DETOUR_HOOK_TIMEOUT: Duration = Duration::from_millis(500);
+/// hung helper process can never stall the daemon's safety loop while leaving headroom for cold
+/// startup and large rock-field octree queries.
+pub const DEFAULT_DETOUR_HOOK_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 /// External local command implementing `DetourQuery` (stdin JSON) -> `DetourReply` (stdout JSON),
-/// enforced with a strict execution timeout (`DEFAULT_DETOUR_HOOK_TIMEOUT` = 500 ms).
+/// enforced with a strict execution timeout (`DEFAULT_DETOUR_HOOK_TIMEOUT` = 1,500 ms).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaypointDetourHook {
     pub command: Vec<String>,
@@ -61,6 +62,11 @@ impl WaypointDetourHook {
             command,
             timeout: DEFAULT_DETOUR_HOOK_TIMEOUT,
         })
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout.max(Duration::from_millis(50));
+        self
     }
 
     /// Queries the external local detour hook with a strict timeout, killing the child process if

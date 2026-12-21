@@ -232,20 +232,37 @@ pub async fn resolve_stargate(
         }
     }
 
-    if target_id.is_none()
-        && let Ok(targets) = client.call("list_cast_targets", json!({"offset": 0})).await
-    {
-        for t in targets["targets"].as_array().into_iter().flatten() {
-            let t_name = t["name"].as_str().unwrap_or("");
-            if normalize_gate_name(t_name) == want {
-                target_id = t["target_id"]
-                    .as_u64()
-                    .or_else(|| t["target_id"].as_str().and_then(|s| s.parse().ok()));
-                if name.is_empty() {
-                    name = t_name.to_owned();
+    if target_id.is_none() {
+        let mut offset = 0usize;
+        for _page in 0..10 {
+            let Ok(targets) = client
+                .call("list_cast_targets", json!({"offset": offset}))
+                .await
+            else {
+                break;
+            };
+            let Some(arr) = targets["targets"].as_array() else {
+                break;
+            };
+            for t in arr {
+                let t_name = t["name"].as_str().unwrap_or("");
+                if normalize_gate_name(t_name) == want {
+                    target_id = t["target_id"]
+                        .as_u64()
+                        .or_else(|| t["target_id"].as_str().and_then(|s| s.parse().ok()));
+                    if name.is_empty() {
+                        name = t_name.to_owned();
+                    }
+                    break;
                 }
+            }
+            if target_id.is_some()
+                || !targets["truncated"].as_bool().unwrap_or(false)
+                || arr.is_empty()
+            {
                 break;
             }
+            offset += arr.len();
         }
     }
 
@@ -662,5 +679,40 @@ mod tests {
         let leap = resolve_ability(&mut client, "Leap").await.unwrap();
         assert_eq!(leap.name, "Leap Booster");
         assert!(leap.available);
+    }
+
+    #[tokio::test]
+    async fn resolve_stargate_pages_truncated_cast_targets() {
+        let mut client = MockClient::new();
+        client.set_default("list_overview", json!({"objects": []}));
+        client.push_reply(
+            "list_cast_targets",
+            json!({
+                "truncated": true,
+                "targets": [
+                    {"target_id": 1001, "name": "Site Alpha"},
+                    {"target_id": 1002, "name": "Site Beta"}
+                ]
+            }),
+        );
+        client.push_reply(
+            "list_cast_targets",
+            json!({
+                "truncated": false,
+                "targets": [
+                    {"target_id": 2099, "name": "Stargate (SYS-FAR)"}
+                ]
+            }),
+        );
+
+        let gate = resolve_stargate(&mut client, "SYS-FAR").await.unwrap();
+        assert_eq!(gate.target_id, Some(2099));
+        let offsets: Vec<u64> = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "list_cast_targets")
+            .filter_map(|c| c.arguments["offset"].as_u64())
+            .collect();
+        assert_eq!(offsets, vec![0, 2]);
     }
 }

@@ -506,5 +506,77 @@ fn atlas_and_daemon_cli_helpers_work_offline() {
     assert!(events_help.status.success());
     assert!(String::from_utf8_lossy(&events_help.stdout).contains("--limit"));
 
+    let run_help = Command::new(gmind_bin())
+        .args(["daemon", "run", "--help"])
+        .output()
+        .unwrap();
+    assert!(run_help.status.success());
+    assert!(String::from_utf8_lossy(&run_help.stdout).contains("--detour-hook-timeout-ms"));
+
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn public_hygiene_rejects_private_paths_and_internal_client_refs() {
+    // Tokens split with format! so this test file itself never embeds forbidden literals.
+    let forbidden: &[(&str, String)] = &[
+        ("local workspace path", format!("/{}/", "code")),
+        ("local user home path", format!("/{}/", "home")),
+        ("local external-disk path", format!("/{}", "seagate")),
+        ("client code archive ref", format!("{}.{}", "code", "ccp")),
+        ("client frontier path", format!("{}/", "frontier")),
+        ("client dogma path", format!("{}/", "dogma")),
+        ("real 19-digit ball id", format!("{}{}", "922337", "203684")),
+        ("em dash", "\u{2014}".to_owned()),
+    ];
+
+    fn walk(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.is_file() {
+                out.push(p);
+            }
+        }
+    }
+
+    let root = workspace_root();
+    let mut files = Vec::new();
+    for top in ["README.md", "AGENTS.md", "RELEASES.md"] {
+        let p = root.join(top);
+        if p.exists() {
+            files.push(p);
+        }
+    }
+    for sub in ["crates", "missions", "packaging"] {
+        walk(&root.join(sub), &mut files);
+    }
+
+    let mut violations = Vec::new();
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for (line_no, line) in text.lines().enumerate() {
+            for (label, needle) in forbidden {
+                if line.contains(needle.as_str()) {
+                    violations.push(format!(
+                        "{}:{} matched {label}",
+                        path.strip_prefix(&root).unwrap_or(&path).display(),
+                        line_no + 1
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "public hygiene violations found:\n{}",
+        violations.join("\n")
+    );
 }
