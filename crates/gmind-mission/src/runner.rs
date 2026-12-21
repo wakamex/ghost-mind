@@ -3803,6 +3803,10 @@ mod tests {
             "get_temperature",
             json!({"external": 80.0, "internal": 150.0, "overheat_at": 500.0}),
         );
+        raw_client.set_default(
+            "get_flight_input",
+            json!({"forward": [1.0, 0.0, 0.0], "guided": {"flight": null}}),
+        );
 
         let mut client = crate::telemetry::LoggingClient::new(raw_client, sink.clone());
         let hot_snap = SafetySnapshot {

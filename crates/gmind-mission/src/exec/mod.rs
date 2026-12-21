@@ -8,6 +8,9 @@
 pub mod combat;
 pub mod dock;
 pub mod harvest;
+pub mod leap;
+#[cfg(test)]
+pub(crate) mod leap_game;
 pub mod nav;
 pub mod wreck;
 

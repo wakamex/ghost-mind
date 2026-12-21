@@ -30,7 +30,7 @@ pub use decision_replay::{
 pub use leap::{
     DEFAULT_CAP_RECHARGE_MW, DEFAULT_ESCAPE_LEAP_DISTANCE_M, LeapLegKinematics, LeapShipParams,
     SunlitLegCost, cap_recharge_wait_s, escape_leap_cap_reserve_mj, estimate_leg_cost, leap_ramp,
-    simulate_leap_leg,
+    leap_hold_left_s, simulate_leap_leg,
 };
 pub use safety_filter::{
     BackupPrimitive, ChainState, DEFAULT_COVER_RADIUS_M, NearbyPlayer, PLAYER_KILL_ZONE_RADIUS_M,

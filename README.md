@@ -253,6 +253,7 @@ gmind uses the shared `ghost-world` safety certifier, thermal model, exact colli
 
 - Preflight refuses to start if the ship is not in space, another player ship is within 25 km, any ship is targeting or attacking you, or shell injuries exceed 30.
 - In-flight monitoring cancels any active mining beam or cast plot if a player enters 25 km, anything targets or attacks you, hull damage increases, or internal temperature comes within 50 K of overheat while sunlit, then runs the `ghost-world` guard escape (and auto-resumes recoverable heat/strain steps after cooling unless `--no-auto-resume` or `--stop-only` is passed).
+- A Leap pushes the ship along its nose, so long travel and escapes first turn the ship toward the target, then hold one Leap and let it go in time to coast the rest. Travel that still ends 12 km or more from its target fails the step instead of continuing at sublight speed.
 - `gmind` does not fight; it escapes to shade and returns control to you.
 - `gmind run` refuses risk-override fields and refuses raw `call` steps unless `--allow-raw-call` is passed explicitly.
 - Pass `--scopes observe,nav,cargo,ship,industry` to `gmind pair` if you plan to run `harvest` or `craft` missions.

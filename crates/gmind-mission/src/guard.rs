@@ -6,6 +6,8 @@
 //! escapes, and supports cooling in shade until the safety chain closes so recoverable contacts
 //! (`Heat`, `StrainAndCorruption`) can auto-resume the interrupted mission step.
 
+use crate::exec::leap::LeapLeg;
+use crate::exec::nav::safe_unit_toward;
 use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, find_nearest_occluder, resolve_ability,
 };
@@ -1020,7 +1022,12 @@ pub async fn execute_guard_escape(
             next_escape_seed(),
         );
         let _ = ensure_leap_reachable(varied_away, ship_pos, ws);
-        let (_, leap_used) = fly_backup_leg(client, varied_away, false, true, options).await;
+        // Only as far as clears the attacker: the cast has to start charging as soon as it can.
+        let clear_point = add(
+            ship_pos,
+            scale(safe_unit_toward(ship_pos, varied_away), FCU_LEAP_CLEAR_RANGE_M + 5_000.0),
+        );
+        let (_, leap_used) = fly_backup_leg(client, clear_point, false, true, options).await;
         record_recent_escape_point(varied_away);
         if casts && let Ok(label) = cast_away(client, ws, options).await {
             let _ = client.call("stop", json!({})).await;
@@ -1236,44 +1243,53 @@ pub async fn cool_and_wait_for_closed_chain(
     bail!("safety chain did not close before cooldown timeout")
 }
 
+/// Flies one escape leg and returns whether it ended in shade and whether it used the Leap.
+///
+/// A leg to shade (`to_shade`) stops there. Any other leg only opens range, so its Leap engages as
+/// soon as the nose points roughly away, and the leg ends when the Leap is let go or the game
+/// refuses it, so that the caller's next move (a cast, or the way to shade) starts at once.
 async fn fly_backup_leg(
     client: &mut impl GhostClient,
     point: [f64; 3],
-    stop_when_shaded: bool,
+    to_shade: bool,
     use_leap: bool,
     options: &RunOptions,
 ) -> (bool, bool) {
-    if client
-        .call(
-            "fly_to",
-            json!({
-                "ball_id": 0,
-                "x": point[0],
-                "y": point[1],
-                "z": point[2],
-                "distance": POINT_GAP_M,
-                "go_around": !use_leap,
-            }),
-        )
-        .await
-        .is_err()
-    {
+    let fly_to = |go_around: bool| {
+        json!({
+            "ball_id": 0,
+            "x": point[0],
+            "y": point[1],
+            "z": point[2],
+            "distance": POINT_GAP_M,
+            "go_around": go_around,
+        })
+    };
+    if client.call("fly_to", fly_to(!use_leap)).await.is_err() {
         return (false, false);
     }
 
-    let mut active_leap_id: Option<Value> = None;
+    let mut lease = LeaseKeeper::for_options(options);
+    let mut leap_used = false;
     if use_leap
-        && let Ok(leap) = resolve_ability(client, "Leap").await
-        && let Some(mid) = leap.module_id
-        && client
-            .call("activate_module", json!({"module_id": mid}))
-            .await
-            .is_ok()
+        && let Ok(ability) = resolve_ability(client, "Leap").await
+        && let Some(mid) = ability.module_id
     {
-        active_leap_id = Some(mid);
+        let mut leg = if to_shade {
+            LeapLeg::toward(client, mid, point, POINT_GAP_M).await
+        } else {
+            LeapLeg::away(client, mid, point).await
+        };
+        leap_used = leg.fly(client, &mut lease, !to_shade).await;
+        if !to_shade {
+            return (false, leap_used);
+        }
+        // The Leap ended the guided flight a few km short of the shade.
+        if client.call("fly_to", fly_to(true)).await.is_err() {
+            return (false, leap_used);
+        }
     }
 
-    let mut lease = LeaseKeeper::for_options(options);
     let max_polls = options.max_flight_polls.clamp(1, 60);
     let mut shaded = false;
     for _ in 0..max_polls {
@@ -1281,7 +1297,7 @@ async fn fly_backup_leg(
         lease.tick(client).await;
         if let Ok(temp) = client.call("get_temperature", json!({})).await {
             let ext = temp["external"].as_f64().unwrap_or(f64::INFINITY);
-            if stop_when_shaded && ext < options.limits.sunlit_k {
+            if to_shade && ext < options.limits.sunlit_k {
                 shaded = true;
                 break;
             }
@@ -1298,22 +1314,53 @@ async fn fly_backup_leg(
             break;
         }
     }
-
-    let leap_used = active_leap_id.is_some();
-    if let Some(mid) = active_leap_id {
-        let _ = client
-            .call("deactivate_module", json!({"module_id": mid}))
-            .await;
-    }
     (shaded, leap_used)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::leap_game::LeapGame;
     use ghost_world::safety_filter::RolloutOutcome;
     use gmind_client::MockClient;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn backup_leap_reaches_shade_from_a_nose_pointing_away_from_it() {
+        // A 6 km rock 70 km off with its shade side facing across the ship's line to it.
+        let start = [500_000.0, 0.0, 0.0];
+        let rock = [500_000.0, 0.0, 70_000.0];
+        let shade = add(rock, scale(normalize(rock).unwrap(), 7_200.0));
+        let mut game = LeapGame::new(start, shade, 102.0);
+        game.rock = Some((rock, 6_000.0));
+        let (shaded, leaped) =
+            fly_backup_leg(&mut game, shade, true, true, &RunOptions::default()).await;
+        assert!(shaded && leaped, "shaded {shaded}, leaped {leaped}");
+        assert_eq!((game.engaged.len(), game.refused_flights), (1, 0));
+        assert!(norm(sub(shade, game.position)) < 5_000.0);
+    }
+
+    #[tokio::test]
+    async fn backup_leap_from_an_attacker_never_flies_at_them_and_lets_go_once_clear() {
+        for off_deg in [0.0, 90.0, 180.0] {
+            let start = [500_000.0, 0.0, 0.0];
+            let attacker = [495_000.0, 0.0, 0.0];
+            let away = [520_000.0, 0.0, 0.0];
+            let mut game = LeapGame::new(start, away, off_deg);
+            let flown = fly_backup_leg(&mut game, away, false, true, &RunOptions::default()).await;
+            assert_eq!(flown, (false, true), "{off_deg} deg");
+            // Waiting for the exact line would take another 1.5 s from behind, and the cast that
+            // follows only starts charging when the leg is over.
+            let engaged_s = game.engaged[0].0;
+            assert!(engaged_s < 4.2, "{off_deg} deg: engaged after {engaged_s:.1} s");
+            assert!(game.time_s < 8.0, "{off_deg} deg: took {:.1} s", game.time_s);
+            let nose_away = dot(game.nose, [1.0, 0.0, 0.0]);
+            assert!(nose_away >= 0.5, "{off_deg} deg: engaged at {nose_away:.2}");
+            game.advance(20.0);
+            let range = norm(sub(game.position, attacker));
+            assert!(range > FCU_LEAP_CLEAR_RANGE_M, "{off_deg} deg: ended {range:.0} m from them");
+        }
+    }
 
     #[test]
     fn cold_space_candidates_avoid_stars_and_kill_zones() {

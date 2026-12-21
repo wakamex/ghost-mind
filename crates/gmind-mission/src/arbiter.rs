@@ -27,6 +27,7 @@ use crate::duel::{
     DuelAction, DuelAssessment, DuelPolicy, InFightLensTracker, evaluate_duel_gate,
     normalize_attacker_name,
 };
+use crate::exec::leap::{LeapLeg, LegState};
 use crate::exec::nav::{DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M};
 use crate::fuel::{
     FUEL_HEADROOM_LOG_INTERVAL, RECIPE_FIELD_FUEL_ID, RECIPE_OXIDISER_ID, compute_fuel_headroom,
@@ -1830,6 +1831,8 @@ async fn run_arbiter_daemon_session_inner(
     let mut industry_slots: HashMap<String, IndustrySlot> = HashMap::new();
     let mut cargo_counts: HashMap<String, u64> = HashMap::new();
     let mut fitted_leap_id: Option<Value> = None;
+    // The Leap under way and the goal it belongs to.
+    let mut leap_leg: Option<(String, LeapLeg)> = None;
     let mut fitted_miner_id: Option<Value> = None;
     let mut fitted_weapon_id: Option<Value> = None;
     let mut fitted_weapon_range_m: f64 = 0.0;
@@ -1995,6 +1998,18 @@ async fn run_arbiter_daemon_session_inner(
             fitted_weapon_range_m = 0.0;
         }
         let industry_wakeup = signals.take_industry_job_ready();
+
+        // Engage or release the Leap under way first, because at 7 km/s a late release overshoots.
+        if let Some((_, leg)) = leap_leg.as_mut() {
+            match leg.look(client).await {
+                Ok(LegState::Flying(_) | LegState::Coasting(_)) => {}
+                ended => {
+                    log_leap_refusal(base_options, &ended);
+                    leg.release(client).await;
+                    leap_leg = None;
+                }
+            }
+        }
 
         // 1. OBSERVE: one batched 1 Hz telemetry RPC + cached static occluders + 3D player coords.
         let (snap, extras) = read_live_tick_batch(client, &limits, &mut poll_cache).await?;
@@ -2525,6 +2540,12 @@ async fn run_arbiter_daemon_session_inner(
             craft_held_reason,
             active_duel_assessment,
         };
+
+        // No leg of this session holds a Leap that was already running, so nothing would let it go,
+        // and the game refuses every fly_to until something does.
+        if ticks == 1 && world.ws.leaping {
+            let _ = client.call("stop", json!({})).await;
+        }
 
         // 2. P0 SAFETY SHIELD (TCAS/Simplex): always evaluated first, never blocking.
         let mut proposals = Vec::new();
@@ -3106,6 +3127,23 @@ async fn run_arbiter_daemon_session_inner(
 
         // 5. ACTUATE: execute winning commands sequentially on our single owner pipe.
         for win in winners {
+            if let Some((owner, leg)) = leap_leg.as_mut() {
+                let moves_ship = matches!(
+                    win.resource,
+                    ResourceSlot::HullMotion | ResourceSlot::CastSlot
+                ) || matches!(
+                    win.command,
+                    ShipCommand::ExecuteStep { .. } | ShipCommand::Refuel { .. }
+                );
+                // The goal that started the Leap repeats its fly_to every tick until it arrives.
+                if *owner == win.goal_id && matches!(win.command, ShipCommand::FlyToPoint { .. }) {
+                    continue;
+                }
+                if moves_ship {
+                    leg.release(client).await;
+                    leap_leg = None;
+                }
+            }
             if let Some(ref sink) = base_options.log {
                 sink.write(
                     "decision",
@@ -3237,6 +3275,29 @@ async fn run_arbiter_daemon_session_inner(
                                         "runs": runs,
                                     }),
                                 );
+                            }
+                        }
+                        ShipCommand::FlyToPoint {
+                            point,
+                            distance,
+                            activate_leap: true,
+                            ..
+                        } => {
+                            if let Some(id) = world.fitted_leap_id.clone() {
+                                let under_fire = close_armed_attacker_needs_leap_first(
+                                    &world.ws,
+                                    !world.snap.aggressors.is_empty(),
+                                );
+                                let mut leg = if under_fire {
+                                    LeapLeg::away(client, id, *point).await
+                                } else {
+                                    LeapLeg::toward(client, id, *point, *distance).await
+                                };
+                                let first = leg.look(client).await;
+                                log_leap_refusal(base_options, &first);
+                                if matches!(first, Ok(LegState::Flying(_))) {
+                                    leap_leg = Some((win.goal_id.clone(), leg));
+                                }
                             }
                         }
                         ShipCommand::SetShipPower { powered: true } => {
@@ -3469,6 +3530,16 @@ async fn run_arbiter_daemon_session_inner(
     }
 }
 
+fn log_leap_refusal(options: &RunOptions, outcome: &Result<LegState>) {
+    if let (Some(sink), Ok(LegState::Refused(err))) = (&options.log, outcome) {
+        sink.write(
+            "decision",
+            "leap_activate_error",
+            json!({"error": format!("{err:#}")}),
+        );
+    }
+}
+
 async fn execute_arbiter_command(
     client: &mut impl GhostClient,
     world: &ArbiterWorld,
@@ -3502,11 +3573,12 @@ async fn execute_arbiter_command(
             client.call("use_item", json!({"item_id": item_id})).await?;
             Ok(())
         }
+        // The daemon loop flies the Leap itself (`LeapLeg`) once this has the ship turning.
         ShipCommand::FlyToPoint {
             point,
             distance,
             go_around,
-            activate_leap,
+            activate_leap: _,
         } => {
             client
                 .call(
@@ -3521,22 +3593,6 @@ async fn execute_arbiter_command(
                     }),
                 )
                 .await?;
-            if *activate_leap
-                && let Some(ref mid) = world.fitted_leap_id
-                && let Err(err) = client
-                    .call("activate_module", json!({"module_id": mid}))
-                    .await
-                && let Some(ref sink) = options.log
-            {
-                sink.write(
-                    "decision",
-                    "leap_activate_error",
-                    json!({
-                        "module_id": mid,
-                        "error": format!("{err:#}"),
-                    }),
-                );
-            }
             Ok(())
         }
         ShipCommand::DeactivateLeap => {
@@ -3896,6 +3952,8 @@ fn _unused_speed_const() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::leap_game::LeapGame;
+    use ghost_world::shapes::{add, normalize, scale};
     use gmind_client::MockClient;
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -6103,6 +6161,93 @@ mod tests {
             assert_eq!(crafted, [leftover, 300, 300], "leftover {leftover}");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Ticks the daemon once a second against `game`, with `mission` (if any) on its stack.
+    async fn watch_game(game: &mut LeapGame, tag: &str, max_ticks: u64, mission: Option<&str>) {
+        let dir = temp_dir(tag);
+        game.tick_s = 1.0;
+        if let Some(steps) = mission {
+            let path = dir.join("mission.json");
+            std::fs::write(&path, steps).unwrap();
+            let entry = crate::stack::StackFileEntry {
+                id: "flight".into(),
+                priority: 1,
+                path: path.display().to_string(),
+                params: BTreeMap::new(),
+            };
+            let stack = crate::stack::StackFile { format: 1, missions: vec![entry] };
+            crate::stack::save_stack_file(&dir.join("stack.toml"), &stack).unwrap();
+        }
+        let cfg = DaemonConfig {
+            stack_file: dir.join("stack.toml"),
+            control_file: dir.join("daemon.control.json"),
+            status_file: dir.join("daemon.status.json"),
+            atlas_path: None,
+            overlay_path: None,
+            duel_policy_path: None,
+            fight_back: false,
+            hooks: Vec::new(),
+            detour_hook: None,
+            tick_interval: Duration::ZERO,
+            max_ticks,
+        };
+        run_arbiter_daemon_session(
+            game,
+            &cfg,
+            &LocalOverlay::default(),
+            &RunOptions {
+                external_lease_renewer: true,
+                poll_interval: Duration::ZERO,
+                ..RunOptions::default()
+            },
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Hot in sunlight with no cast drive, and a 6 km rock 60 km off that casts the only shade.
+    fn game_with_far_shade() -> (LeapGame, Vec3) {
+        let rock = [500_000.0, 0.0, 60_000.0];
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], rock, 102.0);
+        game.rock = Some((rock, 6_000.0));
+        (game, add(rock, scale(normalize(rock).unwrap(), 7_200.0)))
+    }
+
+    #[tokio::test]
+    async fn daemon_escape_turns_leaps_and_lets_go_in_the_shade_it_chose() {
+        let (mut game, shade) = game_with_far_shade();
+        watch_game(&mut game, "escape_leap", 90, None).await;
+        assert_eq!((game.engaged.len(), game.refused_flights), (1, 0));
+        assert!(!game.leaping(), "the Leap was never let go");
+        let left = norm(sub(shade, game.position));
+        assert!(left < 5_000.0, "ended {left:.0} m from the shade");
+    }
+
+    #[tokio::test]
+    async fn daemon_route_flies_one_leap_while_its_goal_repeats_the_order_every_tick() {
+        let start = [500_000.0, 0.0, 0.0];
+        let target = [500_000.0, 0.0, 100_000.0];
+        let mut game = LeapGame::new(start, target, 147.0);
+        let route = r#"[{"do": "route", "point": [500000.0, 0.0, 100000.0], "gap": 1500.0}]"#;
+        watch_game(&mut game, "route_leap", 80, Some(route)).await;
+        assert_eq!((game.engaged.len(), game.refused_flights), (1, 0));
+        let left = norm(sub(target, game.position));
+        assert!(left < 1_600.0, "ended {left:.0} m from the point");
+    }
+
+    #[tokio::test]
+    async fn daemon_that_starts_in_the_middle_of_a_leap_lets_it_go() {
+        let (mut game, _) = game_with_far_shade();
+        game.call("activate_module", json!({"module_id": 102})).await.unwrap();
+        game.advance(5.0);
+        watch_game(&mut game, "orphan_leap", 3, None).await;
+        assert_eq!(game.released.len(), 1);
+        assert_eq!(game.refused_flights, 0);
     }
 
     /// Scripted game that aligns every plot at once and lands every committed cast at `home`.

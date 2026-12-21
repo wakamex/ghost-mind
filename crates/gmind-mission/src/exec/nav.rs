@@ -2,14 +2,14 @@
 //! clear cast, system scouting, static cast, and Creche exit.
 
 use crate::exec::ExecContext;
+use crate::exec::leap::{LeapLeg, LegState};
 use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
 use crate::resolve::{parse_vec3, resolve_ability, resolve_target};
-use crate::runner::{find_cargo_item, handle_inflight_abort};
-use crate::safety::{SafetyVerdict, evaluate_inflight, read_safety_snapshot};
+use crate::runner::{RunOptions, find_cargo_item, handle_inflight_abort};
+use crate::safety::{SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safety_snapshot};
 use crate::step::Target;
 use anyhow::{Context, Result, bail};
-use ghost_world::leap::simulate_leap_leg;
-use ghost_world::safety_filter::{BACKUP_LEAP_MIN_DISTANCE_M, ChainState};
+use ghost_world::safety_filter::ChainState;
 use ghost_world::shapes::{Vec3, add, norm, normalize, scale, sub};
 use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
@@ -341,10 +341,11 @@ pub async fn fly_to_retry_for(
     }
 }
 
-/// Multi-hop Leap + sublight travel to `destination` within `gap_m`:
-/// - For distances `>= MULTIHOP_LEAP_MIN_M` when an online Leap module is available and capacitor
-///   covers the leg, activates Leap after `fly_to` and monitors distance/safety/salve wrapping.
-/// - Re-polls remaining distance after each hop and finishes the final approach sublight.
+/// Leap + sublight travel to `destination` within `gap_m`:
+/// - For distances `>= MULTIHOP_LEAP_MIN_M` when an online Leap module is available and the
+///   capacitor covers the leg, flies one Leap leg that ends a few km short (`LeapLeg`).
+/// - Re-reads the remaining distance after each leg and finishes the final approach sublight.
+/// - Fails when it is still `MULTIHOP_LEAP_MIN_M` or more away after its last leg.
 pub async fn travel_point_multihop(
     client: &mut impl GhostClient,
     destination: Vec3,
@@ -386,6 +387,9 @@ pub async fn travel_point_multihop(
         }
         if hops >= max_hops {
             let _ = client.call("stop", json!({})).await;
+            if dist >= MULTIHOP_LEAP_MIN_M {
+                bail!("travel ended {:.1} km short after {hops} legs", dist / 1_000.0);
+            }
             return Ok(json!({
                 "hops": hops,
                 "leaps_used": leaps_used,
@@ -426,8 +430,9 @@ pub async fn travel_point_multihop(
         }
         let leg_dist = norm(sub(leg_target, here));
 
-        // Check whether a Leap leg is helpful and affordable on capacitor.
-        let mut active_leap_id: Option<Value> = None;
+        // A long leg goes by Leap when the ship has one online and the capacitor covers the distance.
+        let mut leap_id: Option<Value> = None;
+        let mut recharging_for_mps: Option<f64> = None;
         if leg_dist >= MULTIHOP_LEAP_MIN_M {
             let (ws, chain_state) =
                 evaluate_guard_chain(client, &snap, ctx.baseline_hull_damage, None, ctx.options)
@@ -442,16 +447,22 @@ pub async fn travel_point_multihop(
                 )
                 .await);
             }
-            let leg = simulate_leap_leg(&ws.ship_params, leg_dist, 1_500.0, 0.8, false);
-            if ws.ship_params.has_online_leap
-                && leg.cap_used_mj <= ws.cap_mj + 0.5
-                && let Ok(leap) = resolve_ability(client, "Leap").await
-            {
-                active_leap_id = leap.module_id;
+            let leap_mps = ws.ship_params.leap_speed_mps;
+            let mut why_not = "no Leap online";
+            if ws.ship_params.has_online_leap {
+                if capacitor_covers(&snap, leg_dist, leap_mps, ctx.options) {
+                    leap_id = resolve_ability(client, "Leap").await.ok().and_then(|a| a.module_id);
+                } else {
+                    recharging_for_mps = Some(leap_mps);
+                    why_not = "recharging the capacitor for a Leap";
+                }
+            }
+            if leap_id.is_none() {
+                log_sublight_leg(ctx.options, &snap, leg_target, why_not);
             }
         }
 
-        let use_leap = active_leap_id.is_some();
+        let use_leap = leap_id.is_some();
         fly_to_retry_for(
             client,
             json!({
@@ -468,128 +479,172 @@ pub async fn travel_point_multihop(
         .await
         .context("fly_to multi-hop leg failed")?;
 
-        if let Some(ref mid) = active_leap_id {
-            if client
-                .call("activate_module", json!({"module_id": mid}))
-                .await
-                .is_ok()
-            {
-                leaps_used += 1;
-            } else {
-                active_leap_id = None;
-            }
+        let mut leg = TravelLeg {
+            leap: match leap_id {
+                Some(id) => Some(LeapLeg::toward(client, id, leg_target, gap_m).await),
+                None => None,
+            },
+            target: leg_target,
+            destination,
+            gap_m,
+            stop_when_shaded,
+            recharging_for_mps,
+        };
+        let flown = leg.fly(client, ctx).await;
+        if let Some(ref mut leap) = leg.leap {
+            leap.release(client).await;
+            leaps_used += usize::from(leap.engaged());
         }
-
-        let max_polls = ctx.options.max_flight_polls.clamp(1, 120);
-        let mut arrived = false;
-        let mut peak_leap_speed = 0.0_f64;
-        for _ in 0..max_polls {
-            if let Some((is_stop, reason)) =
-                crate::runner::check_stop_or_combat_signal(ctx.options)
-            {
-                if let Some(ref mid) = active_leap_id {
-                    let _ = client
-                        .call("deactivate_module", json!({"module_id": mid}))
-                        .await;
-                }
-                let _ = client.call("stop", json!({})).await;
-                if is_stop {
-                    bail!("multi-hop travel stopped cleanly: {reason}");
-                }
-                let poll_snap = read_safety_snapshot(client, &ctx.options.limits).await?;
-                return Err(handle_inflight_abort(
-                    client,
-                    &poll_snap,
-                    "aborted during multi-hop travel for combat signal",
-                    &[reason],
-                    ctx.options,
-                )
-                .await);
-            }
-            let _ = client.wait_event(&[], ctx.options.poll_interval).await;
-            ctx.lease.tick(client).await;
-
-            let poll_snap = read_safety_snapshot(client, &ctx.options.limits).await?;
-            if let Some(pos) = poll_snap.position {
-                ctx.record_position(poll_snap.solar_system_id, pos);
-            }
-            if active_leap_id.is_some() && poll_snap.speed > peak_leap_speed {
-                peak_leap_speed = poll_snap.speed;
-            }
-            if let SafetyVerdict::Refuse(reasons) =
-                evaluate_inflight(&poll_snap, ctx.baseline_hull_damage, &ctx.options.limits)
-            {
-                if let Some(ref mid) = active_leap_id {
-                    let _ = client
-                        .call("deactivate_module", json!({"module_id": mid}))
-                        .await;
-                }
-                return Err(handle_inflight_abort(
-                    client,
-                    &poll_snap,
-                    "aborted during multi-hop travel",
-                    &reasons,
-                    ctx.options,
-                )
-                .await);
-            }
-            if stop_when_shaded && poll_snap.is_shaded(ctx.options.limits.sunlit_k) {
-                arrived = true;
-                break;
-            }
-            if let Some(pos) = poll_snap.position {
-                let rem = norm(sub(destination, pos));
-                if rem <= gap_m + 50.0 {
-                    arrived = true;
-                    break;
-                }
-                if active_leap_id.is_some() && rem < BACKUP_LEAP_MIN_DISTANCE_M {
-                    break;
-                }
-                // Detect mid-flight Leap drop immediately once peak speed exceeded 600 m/s and
-                // break out to re-engage once capacitor meets leap_resume_cap_mj.
-                if active_leap_id.is_some()
-                    && peak_leap_speed > 600.0
-                    && poll_snap.speed < 500.0
-                {
-                    let need_mj = leap_resume_cap_mj(
-                        rem,
-                        peak_leap_speed,
-                        poll_snap.capacitor_capacity.max(1.0),
-                        !poll_snap.is_shaded(ctx.options.limits.sunlit_k),
-                    );
-                    if poll_snap.capacitor >= need_mj {
-                        break;
-                    }
-                }
-            }
-            let flight = client.call("get_flight_input", json!({})).await?;
-            if flight["guided"]["flight"].is_null() {
-                arrived = true;
-                break;
-            }
-        }
-
-        if let Some(mid) = active_leap_id {
-            let _ = client
-                .call("deactivate_module", json!({"module_id": mid}))
-                .await;
-        }
-        if arrived {
+        if flown? {
             let _ = client.call("stop", json!({})).await;
             let final_snap = read_safety_snapshot(client, &ctx.options.limits).await?;
             let rem = final_snap
                 .position
                 .map_or(0.0, |p| norm(sub(destination, p)));
-            if rem <= gap_m + 500.0 || !use_leap {
+            let shaded = final_snap.is_shaded(ctx.options.limits.sunlit_k);
+            if rem < MULTIHOP_LEAP_MIN_M || (stop_when_shaded && shaded) {
                 return Ok(json!({
                     "hops": hops,
                     "leaps_used": leaps_used,
                     "remaining_m": rem.round(),
-                    "shaded": final_snap.is_shaded(ctx.options.limits.sunlit_k),
+                    "shaded": shaded,
                 }));
             }
         }
+    }
+}
+
+/// One leg of `travel_point_multihop`, already sent off with `fly_to`.
+struct TravelLeg {
+    leap: Option<LeapLeg>,
+    target: Vec3,
+    destination: Vec3,
+    gap_m: f64,
+    stop_when_shaded: bool,
+    /// Leap speed to resume at once the capacitor covers the distance left.
+    recharging_for_mps: Option<f64>,
+}
+
+impl TravelLeg {
+    /// Flies until the ship arrives or its guided flight ends (`true`), or until the travel should
+    /// choose its next leg (`false`). A Leap may still be held when this returns an error.
+    async fn fly(
+        &mut self,
+        client: &mut impl GhostClient,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<bool> {
+        let options = ctx.options;
+        let mut wait = options.poll_interval;
+        if self.leap.is_some() {
+            wait = wait.min(Duration::from_millis(500));
+        }
+        for _ in 0..options.max_flight_polls.clamp(1, 120) {
+            if let Some((is_stop, reason)) = crate::runner::check_stop_or_combat_signal(options) {
+                if let Some(ref mut leap) = self.leap {
+                    leap.release(client).await;
+                }
+                let _ = client.call("stop", json!({})).await;
+                if is_stop {
+                    bail!("multi-hop travel stopped cleanly: {reason}");
+                }
+                let snap = read_safety_snapshot(client, &options.limits).await?;
+                return Err(handle_inflight_abort(
+                    client,
+                    &snap,
+                    "aborted during multi-hop travel for combat signal",
+                    &[reason],
+                    options,
+                )
+                .await);
+            }
+            let _ = client.wait_event(&[], wait).await;
+            ctx.lease.tick(client).await;
+
+            let snap = read_safety_snapshot(client, &options.limits).await?;
+            if let Some(pos) = snap.position {
+                ctx.record_position(snap.solar_system_id, pos);
+            }
+            if let SafetyVerdict::Refuse(reasons) =
+                evaluate_inflight(&snap, ctx.baseline_hull_damage, &options.limits)
+            {
+                if let Some(ref mut leap) = self.leap {
+                    leap.release(client).await;
+                }
+                return Err(handle_inflight_abort(
+                    client,
+                    &snap,
+                    "aborted during multi-hop travel",
+                    &reasons,
+                    options,
+                )
+                .await);
+            }
+
+            // Shade or the destination going by at Leap speed is not an arrival.
+            if !self.leap.as_ref().is_some_and(LeapLeg::leaping) {
+                if self.stop_when_shaded && snap.is_shaded(options.limits.sunlit_k) {
+                    return Ok(true);
+                }
+                if let Some(pos) = snap.position {
+                    if norm(sub(self.destination, pos)) <= self.gap_m + 50.0 {
+                        return Ok(true);
+                    }
+                    let left_m = norm(sub(self.target, pos));
+                    if let Some(leap_mps) = self.recharging_for_mps
+                        && left_m >= MULTIHOP_LEAP_MIN_M
+                        && capacitor_covers(&snap, left_m, leap_mps, options)
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+            if let Some(ref mut leap) = self.leap {
+                match leap.look(client).await? {
+                    LegState::Flying(next) | LegState::Coasting(next) => {
+                        wait = next.min(options.poll_interval);
+                    }
+                    LegState::Over => return Ok(false),
+                    LegState::Refused(err) => {
+                        self.leap = None;
+                        wait = options.poll_interval;
+                        log_sublight_leg(options, &snap, self.target, &format!("Leap refused: {err:#}"));
+                    }
+                }
+            } else {
+                let flight = client.call("get_flight_input", json!({})).await?;
+                if flight["guided"]["flight"].is_null() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Whether the capacitor holds enough to Leap `distance_m`, or to start on a longer way.
+fn capacitor_covers(
+    snap: &SafetySnapshot,
+    distance_m: f64,
+    leap_mps: f64,
+    options: &RunOptions,
+) -> bool {
+    let sunlit = !snap.is_shaded(options.limits.sunlit_k);
+    let capacity = snap.capacitor_capacity.max(1.0);
+    snap.capacitor >= leap_resume_cap_mj(distance_m, leap_mps, capacity, sunlit)
+}
+
+/// Records why a leg long enough to Leap is flown at sublight speed, which takes 13 s per km.
+fn log_sublight_leg(options: &RunOptions, snap: &SafetySnapshot, target: Vec3, reason: &str) {
+    if let (Some(sink), Some(pos)) = (&options.log, snap.position) {
+        sink.write(
+            "decision",
+            "sublight_leg",
+            json!({
+                "distance_m": norm(sub(target, pos)).round(),
+                "capacitor_mj": snap.capacitor,
+                "reason": reason,
+            }),
+        );
     }
 }
 
@@ -1280,7 +1335,7 @@ pub fn safe_unit_toward(from: Vec3, to: Vec3) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runner::RunOptions;
+    use crate::exec::leap_game::LeapGame;
     use gmind_client::MockClient;
     use std::time::Duration;
 
@@ -1498,6 +1553,54 @@ mod tests {
         // Tiny remaining leg clamps to 40 MJ floor.
         let tiny = leap_resume_cap_mj(1_000.0, 2_000.0, 257.2, true);
         assert!((tiny - 40.0).abs() < 0.01, "got {tiny}");
+    }
+
+    #[tokio::test]
+    async fn long_travel_turns_first_and_arrives_on_one_leap() {
+        let opts = RunOptions::default();
+        for (distance_m, off_deg) in [(168_000.0, 147.0), (64_000.0, 102.0), (14_000.0, 180.0)] {
+            let start = [500_000.0, 0.0, 0.0];
+            let target = add(start, scale([0.6, 0.0, -0.8], distance_m));
+            let mut game = LeapGame::new(start, target, off_deg);
+            let mut ctx = ExecContext::new(0.0, &opts);
+            let done = travel_point_multihop(&mut game, target, 1_500.0, false, &mut ctx)
+                .await
+                .unwrap();
+
+            assert_eq!(done["leaps_used"], json!(1), "{distance_m} m: {done}");
+            let left = norm(sub(target, game.position));
+            assert!(left < 2_000.0, "{distance_m} m: ended {left:.0} m away");
+            let farthest = ctx.track.iter().map(|(_, p)| norm(sub(target, *p))).fold(0.0, f64::max);
+            assert!(farthest < distance_m + 100.0, "{distance_m} m: went out to {farthest:.0} m");
+            assert!(game.stops <= 3, "{distance_m} m: {} stops", game.stops);
+            assert!(game.time_s < 120.0, "{distance_m} m: took {:.0} s", game.time_s);
+        }
+    }
+
+    #[tokio::test]
+    async fn travel_leaps_as_soon_as_the_capacitor_covers_the_distance() {
+        let target = [668_000.0, 0.0, 0.0];
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], target, 30.0);
+        game.capacitor_mj = 10.0;
+        let opts = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let done = travel_point_multihop(&mut game, target, 1_500.0, false, &mut ctx).await.unwrap();
+        assert_eq!(done["leaps_used"], json!(1), "{done}");
+        assert!(game.time_s < 150.0, "took {:.0} s", game.time_s);
+    }
+
+    #[tokio::test]
+    async fn travel_that_cannot_get_close_fails_instead_of_reporting_success() {
+        let target = [668_000.0, 0.0, 0.0];
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], target, 90.0);
+        game.held = true;
+        let opts = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = travel_point_multihop(&mut game, target, 1_500.0, false, &mut ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "travel ended 168.0 km short after 8 legs");
+        assert!(game.engaged.is_empty(), "a Leap started off the line");
     }
 
     #[tokio::test]

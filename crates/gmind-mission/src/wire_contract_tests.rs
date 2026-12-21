@@ -224,6 +224,12 @@ async fn live_wire_replay_frail_mycena_without_cast_gear_activates_real_leap_mod
         json!({"arrival": null, "charging": false, "phase": null, "plot": null}),
     );
 
+    // The nose is already on the line the escape takes.
+    client.set_default(
+        "get_flight_input",
+        json!({"forward": [0.0, 0.0, 1.0], "guided": {"flight": "fly_to"}}),
+    );
+
     let mut cfg = DaemonConfig::with_defaults(dir.join("stack.toml")).unwrap();
     cfg.control_file = dir.join("control.json");
     cfg.status_file = dir.join("status.json");
@@ -499,7 +505,7 @@ async fn jump_gate_60km_away_waits_for_suppression_uses_multihop_and_jumps_clean
     );
     client.set_default(
         "get_flight_input",
-        json!({"suppressed": false, "guided": {"flight": null}}),
+        json!({"suppressed": false, "forward": [1.0, 0.0, 0.0], "guided": {"flight": null}}),
     );
 
     // Ship moves from [0,0,0] to [58_200, 0, 0] after the leap hop, then jumps to system 30000002.
@@ -518,7 +524,7 @@ async fn jump_gate_60km_away_waits_for_suppression_uses_multihop_and_jumps_clean
         "berthed": false,
         "position": [58_200.0, 0.0, 0.0],
         "speed": 0.0,
-        "max_speed": 77.7,
+        "max_speed": 6_996.0,
         "solar_system_id": 30000001
     });
     let post_jump_loading = json!({
@@ -538,11 +544,11 @@ async fn jump_gate_60km_away_waits_for_suppression_uses_multihop_and_jumps_clean
         "max_speed": 77.7,
         "solar_system_id": 30000002
     });
-    // Preflight + execute_jump snap + multihop hop 1 snap + multihop flight poll snaps
-    for _ in 0..4 {
+    // Up to and including the look that engages the Leap, then from there to the jump.
+    for _ in 0..5 {
         client.push_reply("get_ship_state", at_start.clone());
     }
-    for _ in 0..4 {
+    for _ in 0..6 {
         client.push_reply("get_ship_state", at_gate.clone());
     }
     client.push_reply("get_ship_state", post_jump_loading);

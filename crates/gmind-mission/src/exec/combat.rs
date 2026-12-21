@@ -6,6 +6,7 @@
 //! loop that checks hull floor and player-free firing corridors on every shot.
 
 use crate::exec::ExecContext;
+use crate::exec::leap::LeapLeg;
 use crate::resolve::{parse_vec3, resolve_ability, resolve_module};
 use crate::runner::handle_inflight_abort;
 use crate::safety::{SafetyVerdict, evaluate_inflight, read_safety_snapshot};
@@ -115,7 +116,6 @@ pub struct LeapPulsePlan {
     pub pulse_s: f64,
     pub angle_deg: f64,
     pub predicted_gain_m: f64,
-    pub brake_after: bool,
 }
 
 /// Projects `(ship_pos, ship_vel, target_pos)` forward across the 0.5 s launch delay, modeling
@@ -172,7 +172,7 @@ pub fn plan_leap_pulse(
     let max_safe_gain = (max_range_m - r - 800.0).max(1_000.0);
     let desired_gain = (r_mid - r_pred).clamp(1_000.0, max_safe_gain);
 
-    let (heading, pulse_s, angle_deg, predicted_gain_m, brake_after) =
+    let (heading, pulse_s, angle_deg, predicted_gain_m) =
         if desired_gain < MIN_PULSE_COAST_M {
             let cos_t = (desired_gain / MIN_PULSE_COAST_M).clamp(0.30, 1.0);
             let sin_t = (1.0 - cos_t * cos_t).sqrt();
@@ -188,12 +188,10 @@ pub fn plan_leap_pulse(
             ])
             .unwrap_or([0.0, 1.0, 0.0]);
             let h = normalize(add(scale(away, cos_t), scale(perp, sin_t))).unwrap_or(away);
-            (h, 0.32, cos_t.acos().to_degrees(), MIN_PULSE_COAST_M * cos_t, true)
+            (h, 0.32, cos_t.acos().to_degrees(), MIN_PULSE_COAST_M * cos_t)
         } else {
             let p_s = (desired_gain / LEAP_PULSE_GAIN_PER_S_M).clamp(0.32, 1.00);
-            let gain = p_s * LEAP_PULSE_GAIN_PER_S_M;
-            let brake = r + gain > max_range_m - 1_500.0;
-            (away, p_s, 0.0, gain, brake)
+            (away, p_s, 0.0, p_s * LEAP_PULSE_GAIN_PER_S_M)
         };
 
     Some(LeapPulsePlan {
@@ -201,7 +199,6 @@ pub fn plan_leap_pulse(
         pulse_s,
         angle_deg,
         predicted_gain_m,
-        brake_after,
     })
 }
 
@@ -414,26 +411,16 @@ pub async fn execute_kite_drill(
             && let Ok(leap) = resolve_ability(client, "Leap").await
             && let Some(mid) = leap.module_id
         {
-            let away_pt = add(ship_pos, scale(pulse.heading, 20_000.0));
+            let away_pt = add(ship_pos, scale(pulse.heading, pulse.predicted_gain_m + 2_000.0));
             let _ = client
                 .call(
                     "fly_to",
                     json!({"ball_id": 0, "x": away_pt[0], "y": away_pt[1], "z": away_pt[2], "distance": 500.0, "go_around": false}),
                 )
                 .await;
-            if client
-                .call("activate_module", json!({"module_id": mid}))
-                .await
-                .is_ok()
-            {
+            let mut leg = LeapLeg::toward(client, mid, away_pt, 500.0).await;
+            if leg.fly(client, &mut ctx.lease, true).await {
                 leap_pulses += 1;
-                let _ = client.wait_event(&[], ctx.options.poll_interval).await;
-                let _ = client
-                    .call("deactivate_module", json!({"module_id": mid}))
-                    .await;
-                if pulse.brake_after {
-                    let _ = client.call("stop", json!({})).await;
-                }
             }
         }
 
@@ -592,7 +579,6 @@ mod tests {
         )
         .expect("should plan pulse near min range");
         assert!(plan.angle_deg > 0.0, "expected oblique angle: {plan:?}");
-        assert!(plan.brake_after);
     }
 
     #[test]

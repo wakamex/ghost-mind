@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::shapes::{Vec3, dot, scale, sub};
 use crate::thermal::{HEAT_GRACE_FILL_S, SAFE_PEAK_GRACE, SHADOW_TEMP_K, ThermalModel, seconds_to_temp};
 
 /// Ramp duration when engaging Leap (1.0 s smoothstep ramp).
@@ -417,6 +418,21 @@ impl LeapShipParams {
     }
 }
 
+/// Seconds to keep a Leap engaged so that the ship, released then, coasts to rest level with a point
+/// `to_target` metres away. Negative when the release is overdue or the nose points away from it.
+///
+/// Thrust along the nose against drag makes this exact at any speed: a ship released after `t`
+/// seconds comes to rest `velocity * tau_s + forward * leap_speed_mps * t` from where it is now.
+pub fn leap_hold_left_s(
+    to_target: Vec3,
+    velocity: Vec3,
+    forward: Vec3,
+    leap_speed_mps: f64,
+    tau_s: f64,
+) -> f64 {
+    dot(sub(to_target, scale(velocity, tau_s)), forward) / leap_speed_mps.max(1.0)
+}
+
 /// Simulated kinematics and resource burn for one straight-line Leap leg.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LeapLegKinematics {
@@ -507,5 +523,30 @@ pub fn simulate_leap_leg(
         release_distance_m,
         cap_used_mj: hold_s * ship.leap_cap_drain_mw.max(0.0),
         fuel_used_units: total_flight_s * ship.leap_fuel_rate_per_s.max(0.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_leap_released_when_told_comes_to_rest_level_with_the_point() {
+        let (tau_s, forward, velocity) = (3.7, [0.6, 0.0, 0.8], [250.0, -40.0, 10.0]);
+        for leap_mps in [2_078.0, 6_996.0] {
+            for to_target in [[9_000.0, 0.0, 4_000.0], [100_000.0, 3_000.0, 130_000.0]] {
+                let hold_s = leap_hold_left_s(to_target, velocity, forward, leap_mps, tau_s);
+                let (mut position, mut v, dt) = ([0.0; 3], velocity, 1e-3);
+                for step in 0..200_000 {
+                    let push = if f64::from(step) * dt < hold_s { leap_mps } else { 0.0 };
+                    for axis in 0..3 {
+                        v[axis] += (push * forward[axis] - v[axis]) * dt / tau_s;
+                        position[axis] += v[axis] * dt;
+                    }
+                }
+                let off = dot(sub(to_target, position), forward);
+                assert!(off.abs() < 20.0, "{leap_mps} m/s: {off:.1} m off after {hold_s:.1} s");
+            }
+        }
     }
 }
