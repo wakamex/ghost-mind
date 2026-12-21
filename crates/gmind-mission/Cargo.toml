@@ -2,6 +2,7 @@
 name = "gmind-mission"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 description = "Typed Ghost Protocol mission parser, linter, target resolver, safety check, and runner"
 
