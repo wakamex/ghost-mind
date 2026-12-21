@@ -138,6 +138,7 @@ pub enum ShipCommand {
     /// reusing the modular executors under `crate::exec` with guard, stop, and signal checks.
     ExecuteStep {
         step: Box<Step>,
+        parked_ok: Option<usize>,
     },
 }
 
@@ -339,6 +340,9 @@ pub enum GoalKind {
         step: Box<Step>,
         #[serde(default)]
         completed: bool,
+        /// Optional per-step parked-player count exception (`MissionStep.risk.parked_ok`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parked_ok: Option<usize>,
     },
     /// Ordered sequence of level-triggered sub-goals lifted from a mission file.
     Sequence {
@@ -772,7 +776,11 @@ fn tick_goal_kind(
                 non_idempotent_op: Some("cast_commit".into()),
             }])
         }
-        GoalKind::DelegatedStep { step, completed } => {
+        GoalKind::DelegatedStep {
+            step,
+            completed,
+            parked_ok,
+        } => {
             if *completed {
                 return GoalTick::Done;
             }
@@ -798,7 +806,10 @@ fn tick_goal_kind(
                 priority,
                 goal_id: goal_id.to_owned(),
                 resource,
-                command: ShipCommand::ExecuteStep { step: step.clone() },
+                command: ShipCommand::ExecuteStep {
+                    step: step.clone(),
+                    parked_ok: *parked_ok,
+                },
                 reason: format!("execute delegated step {}", step.kind()),
                 non_idempotent_op: op,
             }])
@@ -1277,6 +1288,16 @@ pub fn mission_to_active_goal(
     let mut all_background = !steps.is_empty();
 
     for ms in steps {
+        let step_parked_ok = ms.risk.parked_ok.map(|n| n as usize);
+        if step_parked_ok.is_some() {
+            all_background = false;
+            lifted.push(GoalKind::DelegatedStep {
+                step: Box::new(ms.step.clone()),
+                completed: false,
+                parked_ok: step_parked_ok,
+            });
+            continue;
+        }
         match &ms.step {
             Step::Shade { .. } => {
                 all_background = false;
@@ -1404,6 +1425,7 @@ pub fn mission_to_active_goal(
                 lifted.push(GoalKind::DelegatedStep {
                     step: Box::new(other.clone()),
                     completed: false,
+                    parked_ok: step_parked_ok,
                 });
             }
         }
@@ -1734,9 +1756,12 @@ async fn run_arbiter_daemon_session_inner(
             ws.threats.hull_damage_rose = true;
         }
 
+        let active_parked_ok = active_step_parked_ok(&state.goals);
+        let mut tick_limits = limits.clone();
+        tick_limits.parked_ok_limit = active_parked_ok;
         let _ = contacts.evaluate_tick(
             &snap,
-            &limits,
+            &tick_limits,
             &live_overlay,
             &mut ws,
             base_options.log.as_ref(),
@@ -1870,7 +1895,9 @@ async fn run_arbiter_daemon_session_inner(
             status.last_event = Some("post_jump_strain_settle".into());
         }
 
-        let chain_state = chain(&ws, &env, &cal);
+        let mut tick_env = env;
+        tick_env.parked_ok = active_parked_ok;
+        let chain_state = chain(&ws, &tick_env, &cal);
         if let Some(ref sink) = base_options.log {
             let ck = match &chain_state {
                 ChainState::Closed { best_backup, .. } => {
@@ -1882,7 +1909,7 @@ async fn run_arbiter_daemon_session_inner(
             };
             if last_chain_key.as_deref() != Some(ck.as_str()) {
                 last_chain_key = Some(ck);
-                sink.write_chain_snapshot("arbiter_chain", None, &ws, &env, &chain_state);
+                sink.write_chain_snapshot("arbiter_chain", None, &ws, &tick_env, &chain_state);
             }
         }
 
@@ -2741,16 +2768,44 @@ async fn execute_arbiter_command(
             .await
             .map(|_| ())
         }
-        ShipCommand::ExecuteStep { step } => Box::pin(execute_step_with_guard_resume(
-            client,
-            0,
-            step,
-            baseline_hull_damage,
-            options,
-        ))
-        .await
-        .map(|_| ()),
+        ShipCommand::ExecuteStep { step, parked_ok } => {
+            let mut step_opts = options.clone();
+            if let Some(limit) = parked_ok {
+                step_opts.limits.parked_ok = true;
+                step_opts.limits.parked_ok_limit = Some(*limit);
+            }
+            Box::pin(execute_step_with_guard_resume(
+                client,
+                0,
+                step,
+                baseline_hull_damage,
+                &step_opts,
+            ))
+            .await
+            .map(|_| ())
+        }
     }
+}
+
+fn current_step_parked_ok(kind: &GoalKind) -> Option<usize> {
+    match kind {
+        GoalKind::DelegatedStep {
+            completed: false,
+            parked_ok,
+            ..
+        } => *parked_ok,
+        GoalKind::Sequence { steps, cursor } => {
+            steps.get(*cursor).and_then(current_step_parked_ok)
+        }
+        _ => None,
+    }
+}
+
+fn active_step_parked_ok(goals: &[ActiveGoal]) -> Option<usize> {
+    goals
+        .iter()
+        .filter(|g| !g.background)
+        .find_map(|g| current_step_parked_ok(&g.goal))
 }
 
 fn goal_contains_craft(kind: &GoalKind) -> bool {

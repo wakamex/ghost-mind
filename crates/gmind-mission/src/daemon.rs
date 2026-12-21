@@ -462,7 +462,7 @@ impl ContactTracker {
                     } else if in_clearance {
                         let fast_or_closing = closing
                             || effective_speed_mps >= 25.0
-                            || ship.distance_m <= 5_000.0;
+                            || (ship.distance_m <= 5_000.0 && limits.parked_ok_limit.is_none());
                         if fast_or_closing {
                             (
                                 ContactLevel::Evade,

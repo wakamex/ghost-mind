@@ -1566,3 +1566,201 @@ async fn post_jump_transient_strain_holds_without_escape_cast_but_high_grace_sti
     assert!(client2.history().iter().any(|c| c.command == "cast_commit"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn harvest_parked_ok_verifies_null_speed_ships_and_blocks_movers_or_excess_count() {
+    let dir = temp_dir("harvest_parked_ok");
+    let mission_path = dir.join("harvest.json");
+    std::fs::write(
+        &mission_path,
+        r#"{
+            "format": 1,
+            "name": "Parked Harvest",
+            "steps": [
+                {
+                    "do": "harvest",
+                    "kind": "Ingot",
+                    "stock": 1.0,
+                    "yields": {"Tetrataenite": 1.0},
+                    "max_cuts": 1,
+                    "cut_s": 2,
+                    "parked_ok": 12
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let stack_path = dir.join("stack.toml");
+    std::fs::write(
+        &stack_path,
+        format!(
+            "format = 1\n\n[[missions]]\nid = \"m-parked\"\npath = {:?}\npriority = 1\nenabled = true\n",
+            mission_path.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    // 1. Two `speed: null` parked players at 0.9 km and 1.2 km behind the ship (beam shoots +X;
+    //    players sit along -X) with `parked_ok: 12` -> 2-sample position verification proves
+    //    both stationary and harvest succeeds cleanly with 0 escapes!
+    let mut client = MockClient::new();
+    seed_real_stillness_combat_env(&mut client, true);
+    client.set_default(
+        "get_ship_state",
+        json!({"ball_id": "9000000000000000001", "in_space": true, "position": [0.0, 0.0, 0.0], "solar_system_id": 30000001, "speed": 0.0}),
+    );
+    client.set_default(
+        "get_vitals",
+        json!({"capacitor": 257.0, "capacitor_capacity": 257.0, "fuel": 1400.0, "fuel_capacity": 1400.0, "hull_damage": 0.0, "hull_hp": 2100.0}),
+    );
+    client.set_default(
+        "list_ships",
+        json!({
+            "count": 2,
+            "ships": [
+                {"ball_id": "9000000000000000701", "npc": false, "pilot_name": "ParkedOne", "distance": 900.0, "speed": null},
+                {"ball_id": "9000000000000000702", "npc": false, "pilot_name": "ParkedTwo", "distance": 1200.0, "speed": null}
+            ]
+        }),
+    );
+    client.set_default(
+        "list_nearby",
+        json!({
+            "objects": [
+                {"ball_id": "9000000000000000710", "type_name": "Ingot", "category_name": "Asteroid", "distance": 1200.0}
+            ]
+        }),
+    );
+    // Players sit at -X (behind ship), rock sits at +X (in front), so beam corridor is clear:
+    // - Tick 1 build_live_world_state: 2 players (-X), 1 Ingot occluder (+X)
+    // - execute_harvest verify_unknown_player_speeds: 2 players sample 1 (-X) + 2 players sample 2 (-X)
+    // - execute_harvest target_pos: 1 Ingot (+X)
+    // - Tick 2 build_live_world_state: 2 players (-X)
+    let behind = json!({"direction": [-1.0, 0.0, 0.0], "distance": 1000.0, "centre_distance": 1000.0});
+    let in_front = json!({"direction": [1.0, 0.0, 0.0], "distance": 1200.0, "centre_distance": 1200.0});
+    client.push_reply("get_direction", behind.clone());
+    client.push_reply("get_direction", behind.clone());
+    client.push_reply("get_direction", in_front.clone());
+    client.push_reply("get_direction", behind.clone());
+    client.push_reply("get_direction", behind.clone());
+    client.push_reply("get_direction", behind.clone());
+    client.push_reply("get_direction", behind.clone());
+    client.push_reply("get_direction", in_front.clone());
+    client.set_default("get_direction", behind);
+    client.set_default("list_charges", json!({"loaded": {"item_id": 1}, "available": []}));
+    client.set_default("start_mining", json!({"ok": true}));
+    client.set_default("stop_mining", json!({"ok": true}));
+    client.set_default("take", json!({"ok": true}));
+    client.set_default(
+        "get_cast_status",
+        json!({"arrival": null, "charging": false, "phase": null, "plot": null}),
+    );
+    // Before harvest: 0 Tetrataenite; after cut: 2 Tetrataenite.
+    client.push_reply("list_cargo", json!({"items": []}));
+    client.push_reply("list_cargo", json!({"items": []}));
+    client.set_default(
+        "list_cargo",
+        json!({"items": [{"item_id": 1000000000799u64, "type_name": "Tetrataenite", "quantity": 2.0}]}),
+    );
+
+    let mut cfg = DaemonConfig::with_defaults(stack_path).unwrap();
+    cfg.control_file = dir.join("control.json");
+    cfg.status_file = dir.join("status.json");
+    cfg.tick_interval = Duration::ZERO;
+    cfg.max_ticks = 2;
+    let opts = RunOptions {
+        poll_interval: Duration::ZERO,
+        limits: SafetyLimits {
+            self_character_id: Some(1000001),
+            ..SafetyLimits::default()
+        },
+        ..RunOptions::default()
+    };
+    let rep = run_arbiter_daemon_session(
+        &mut client,
+        &cfg,
+        &LocalOverlay::default(),
+        &opts,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.guard_escapes, 0);
+    assert_eq!(rep.stack_runs, 1, "harvest with parked_ok=12 must complete cleanly");
+    assert!(client.history().iter().any(|c| c.command == "start_mining"));
+
+    // 2. Unit check: when a `speed: null` ship moves 80 m between the two verification samples,
+    //    `verify_unknown_player_speeds` derives speed >= 5 m/s and `evaluate_preflight` refuses!
+    let mut move_client = MockClient::new();
+    move_client.set_default(
+        "get_ship_state",
+        json!({"ball_id": "self-1", "in_space": true, "position": [0.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    move_client.set_default(
+        "list_ships",
+        json!({"ships": [{"ball_id": "p-mover", "npc": false, "pilot_name": "MoverThree", "distance": 1120.0, "speed": null}]}),
+    );
+    move_client.push_reply(
+        "get_direction",
+        json!({"direction": [-1.0, 0.0, 0.0], "distance": 1200.0, "centre_distance": 1200.0}),
+    );
+    move_client.push_reply(
+        "get_direction",
+        json!({"direction": [-1.0, 0.0, 0.0], "distance": 1120.0, "centre_distance": 1120.0}),
+    );
+    let parked_limits = SafetyLimits {
+        parked_ok: true,
+        parked_ok_limit: Some(12),
+        ..SafetyLimits::default()
+    };
+    let mut snap = crate::safety::snapshot_from_values(
+        &json!({"ball_id": "self-1", "in_space": true, "position": [0.0, 0.0, 0.0], "speed": 0.0}),
+        &json!({"external": 2.7, "internal": 150.0, "overheat_at": 500.0}),
+        &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+        &json!({"hull_hp": 2100.0, "hull_damage": 0.0}),
+        &json!({"ships": [{"ball_id": "p-mover", "npc": false, "pilot_name": "MoverThree", "distance": 1200.0, "speed": null}]}),
+        &parked_limits,
+    );
+    let mut samples = std::collections::HashMap::new();
+    crate::safety::verify_unknown_player_speeds(
+        &mut move_client,
+        &mut snap,
+        &mut samples,
+        Duration::ZERO,
+    )
+    .await;
+    assert!(snap.nearby_players[0].speed_known);
+    assert!(snap.nearby_players[0].speed_mps >= 50.0);
+    assert!(
+        !crate::safety::evaluate_preflight(&snap, &parked_limits).is_safe(),
+        "moving player detected via 2-sample delta must be refused even under parked_ok=12"
+    );
+
+    // 3. Exceeding `parked_ok` count refuses even when all ships are stationary.
+    let tight_limits = SafetyLimits {
+        parked_ok: true,
+        parked_ok_limit: Some(1),
+        ..SafetyLimits::default()
+    };
+    let crowd_snap = crate::safety::snapshot_from_values(
+        &json!({"ball_id": "self-1", "in_space": true, "position": [0.0, 0.0, 0.0], "speed": 0.0}),
+        &json!({"external": 2.7, "internal": 150.0, "overheat_at": 500.0}),
+        &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+        &json!({"hull_hp": 2100.0, "hull_damage": 0.0}),
+        &json!({
+            "ships": [
+                {"ball_id": "p-1", "npc": false, "pilot_name": "ParkedOne", "distance": 900.0, "speed": 0.0},
+                {"ball_id": "p-2", "npc": false, "pilot_name": "ParkedTwo", "distance": 1200.0, "speed": 0.0}
+            ]
+        }),
+        &tight_limits,
+    );
+    assert!(
+        !crate::safety::evaluate_preflight(&crowd_snap, &tight_limits).is_safe(),
+        "2 parked ships must be refused when parked_ok=1"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

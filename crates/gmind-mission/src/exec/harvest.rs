@@ -10,7 +10,7 @@ use crate::resolve::{parse_vec3, resolve_mining_module, resolve_target};
 use crate::runner::handle_inflight_abort;
 use crate::safety::{
     SafetyVerdict, certify_start_mining_live, ensure_certified, evaluate_inflight,
-    read_safety_snapshot,
+    read_safety_snapshot, verify_unknown_player_speeds,
 };
 use crate::step::Target;
 use anyhow::{Context, Result, bail};
@@ -213,7 +213,24 @@ async fn approach_object_for_harvest(
         let _ = client.wait_event(&["came_to_rest"], ctx.options.poll_interval).await;
         ctx.lease.tick(client).await;
 
-        let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+        let mut snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+        if ctx.options.limits.parked_ok
+            && snap.nearby_players.iter().any(|p| !p.speed_known)
+        {
+            let sample_wait = if ctx.options.poll_interval.is_zero() {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(2)
+            };
+            verify_unknown_player_speeds(
+                client,
+                &mut snap,
+                &mut ctx.observed_ship_samples,
+                sample_wait,
+            )
+            .await;
+            ctx.lease.tick(client).await;
+        }
         if let SafetyVerdict::Refuse(reasons) =
             evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.options.limits)
         {
@@ -423,7 +440,24 @@ pub async fn execute_harvest(
             approach_object_for_harvest(client, &ball_id, fly_gap, arrive_range, ctx).await?;
         }
 
-        let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+        let mut snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+        if ctx.options.limits.parked_ok
+            && snap.nearby_players.iter().any(|p| !p.speed_known)
+        {
+            let sample_wait = if ctx.options.poll_interval.is_zero() {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(2)
+            };
+            verify_unknown_player_speeds(
+                client,
+                &mut snap,
+                &mut ctx.observed_ship_samples,
+                sample_wait,
+            )
+            .await;
+            ctx.lease.tick(client).await;
+        }
         if let SafetyVerdict::Refuse(reasons) =
             evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.options.limits)
         {
@@ -547,7 +581,24 @@ pub async fn execute_harvest(
             }
             let _ = client.wait_event(&[], ctx.options.poll_interval).await;
             ctx.lease.tick(client).await;
-            let poll_snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+            let mut poll_snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+            if ctx.options.limits.parked_ok
+                && poll_snap.nearby_players.iter().any(|p| !p.speed_known)
+            {
+                let sample_wait = if ctx.options.poll_interval.is_zero() {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(2)
+                };
+                verify_unknown_player_speeds(
+                    client,
+                    &mut poll_snap,
+                    &mut ctx.observed_ship_samples,
+                    sample_wait,
+                )
+                .await;
+                ctx.lease.tick(client).await;
+            }
             if let SafetyVerdict::Refuse(reasons) =
                 evaluate_inflight(&poll_snap, ctx.baseline_hull_damage, &ctx.options.limits)
             {

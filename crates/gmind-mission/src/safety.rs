@@ -14,7 +14,8 @@ use ghost_world::safety_filter::{
 use gmind_client::GhostClient;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 /// Close-range hard clearance floor (m) enforced even when `parked_ok` is enabled (matching
 /// `ghost-world`'s 5 km beam-fire mask and `ContactTracker`'s close-range evade floor).
@@ -40,6 +41,12 @@ pub struct SafetyLimits {
     /// still refusing hostiles (`avoid_pilots` / `pilot_profiles`), moving/closing pilots,
     /// attackers/targeters, and any player within 5 km.
     pub parked_ok: bool,
+    /// Optional per-step parked-player exception count from `MissionStep.risk.parked_ok` (e.g.
+    /// `parked_ok: 12` on a local harvest mission). When `Some(limit)`, up to `limit` verified
+    /// parked non-hostile players within `player_clearance_m` are tolerated even inside
+    /// `PARKED_OK_CLOSE_FLOOR_M` (5 km), while moving players, hostiles, attackers, count > limit,
+    /// and 3D beam-corridor violations remain refused.
+    pub parked_ok_limit: Option<usize>,
     /// Hostile pilot handles mirrored from `LocalOverlay::avoid_pilots` for tiered company checks.
     pub avoid_pilots: Vec<String>,
     /// Tiered pilot profiles mirrored from `LocalOverlay::pilot_profiles`.
@@ -55,10 +62,21 @@ impl Default for SafetyLimits {
             overheat_margin_k: 50.0,
             self_character_id: None,
             parked_ok: false,
+            parked_ok_limit: None,
             avoid_pilots: Vec::new(),
             pilot_profiles: Vec::new(),
         }
     }
+}
+
+/// Previous position/distance observation for a ship whose speed is omitted by `list_ships`
+/// (build 3871971+), used by `verify_unknown_player_speeds` to distinguish truly parked hulls
+/// from moving ships across consecutive samples.
+#[derive(Debug, Clone, Copy)]
+pub struct ObservedShipSample {
+    pub pos: Option<[f64; 3]>,
+    pub distance_m: f64,
+    pub at: Instant,
 }
 
 /// Summary of another ship observed by `list_ships`.
@@ -621,7 +639,15 @@ pub async fn certify_start_mining_live(
         target_ball_id: target_ball_id.to_owned(),
         target_pos,
     };
-    let mut ws = snapshot.to_world_state(avoid_zones);
+    let needs_player_positions = snapshot
+        .nearby_players
+        .iter()
+        .any(|p| p.position.is_none());
+    let mut ws = if needs_player_positions {
+        build_live_world_state(client, snapshot, avoid_zones).await
+    } else {
+        snapshot.to_world_state(avoid_zones)
+    };
     if snapshot.external_k >= ghost_world::SHADOW_TEMP_K {
         ws.thermal_salves = count_salves_quick(client).await;
         let first = evaluate_safety_filter(&ws, &action, &cal);
@@ -631,6 +657,183 @@ pub async fn certify_start_mining_live(
         ws = build_live_world_state(client, snapshot, avoid_zones).await;
     }
     evaluate_safety_filter(&ws, &action, &cal)
+}
+
+/// Resolves 3D positions and derives observed speed for any `nearby_players` whose `speed` was
+/// omitted (`speed: null`, build 3871971+).
+///
+/// On first sighting of an unknown-speed player, records their 3D position / distance, waits
+/// `sample_wait` (e.g. ~2 s live), and takes a second `list_ships` + `get_direction` observation
+/// before setting `speed_mps` and `speed_known = true`. Subsequent polls compare instantaneously
+/// against `samples` with zero extra sleep, immediately catching any ship that starts moving.
+pub async fn verify_unknown_player_speeds(
+    client: &mut impl GhostClient,
+    snap: &mut SafetySnapshot,
+    samples: &mut HashMap<String, ObservedShipSample>,
+    sample_wait: Duration,
+) {
+    let active_ids: HashSet<String> = snap
+        .nearby_players
+        .iter()
+        .map(|p| p.ball_id.clone())
+        .collect();
+    samples.retain(|id, _| active_ids.contains(id));
+
+    let resolve_positions = |ship_pos: Option<[f64; 3]>,
+                             ids: &[String],
+                             replies: Vec<Result<Value>>|
+     -> HashMap<String, [f64; 3]> {
+        let mut out = HashMap::new();
+        let Some(sp) = ship_pos else {
+            return out;
+        };
+        for (bid, rep) in ids.iter().zip(replies) {
+            if let Ok(dir_reply) = rep
+                && let Some(dir) = parse_vec3(&dir_reply["direction"])
+                && let Some(dist) = dir_reply["centre_distance"]
+                    .as_f64()
+                    .or_else(|| dir_reply["distance"].as_f64())
+                && dist.is_finite()
+            {
+                out.insert(bid.clone(), add(sp, scale(dir, dist)));
+            }
+        }
+        out
+    };
+
+    let unknown_ids: Vec<String> = snap
+        .nearby_players
+        .iter()
+        .filter(|p| !p.speed_known && !p.ball_id.is_empty())
+        .map(|p| p.ball_id.clone())
+        .collect();
+    if unknown_ids.is_empty() {
+        return;
+    }
+
+    // 1. Resolve current 3D positions for unknown-speed nearby players.
+    let mut cur_positions = if snap.position.is_some() {
+        let calls: Vec<(&str, Value)> = unknown_ids
+            .iter()
+            .map(|id| ("get_direction", json!({"ball_id": id})))
+            .collect();
+        match client.call_batch(&calls).await {
+            Ok(reps) => resolve_positions(snap.position, &unknown_ids, reps),
+            Err(_) => HashMap::new(),
+        }
+    } else {
+        HashMap::new()
+    };
+
+    // 2. If any unknown-speed player has no prior observation yet, seed `samples`, pause briefly,
+    //    and take a fresh second reading so `parked_ok` is verified against real motion.
+    let now0 = Instant::now();
+    let needs_second_sample = unknown_ids.iter().any(|id| !samples.contains_key(id));
+    if needs_second_sample {
+        for p in &snap.nearby_players {
+            if !p.speed_known && !p.ball_id.is_empty() && !samples.contains_key(&p.ball_id) {
+                samples.insert(
+                    p.ball_id.clone(),
+                    ObservedShipSample {
+                        pos: cur_positions.get(&p.ball_id).copied().or(p.position),
+                        distance_m: p.distance_m,
+                        at: now0,
+                    },
+                );
+            }
+        }
+        if !sample_wait.is_zero() {
+            let _ = client.wait_event(&[], sample_wait).await;
+        }
+        let mut ship_pos2 = snap.position;
+        if let Ok(st2) = client.call("get_ship_state", json!({})).await {
+            if let Some(pos) = parse_vec3(&st2["position"]) {
+                ship_pos2 = Some(pos);
+                snap.position = Some(pos);
+            }
+            if let Some(spd) = st2["speed"].as_f64().filter(|v| v.is_finite()) {
+                snap.speed = spd;
+            }
+        }
+        if let Ok(ships2) = client.call("list_ships", json!({})).await {
+            let mut dist2: HashMap<String, f64> = HashMap::new();
+            for entry in ships2["ships"].as_array().into_iter().flatten() {
+                let bid = entry["ball_id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| entry["ball_id"].as_u64().map(|n| n.to_string()))
+                    .unwrap_or_default();
+                if let Some(d) = entry["distance"].as_f64().filter(|v| v.is_finite()) {
+                    dist2.insert(bid, d);
+                }
+            }
+            for p in &mut snap.nearby_players {
+                if let Some(&d) = dist2.get(&p.ball_id) {
+                    p.distance_m = d;
+                }
+            }
+            for p in &mut snap.all_players {
+                if let Some(&d) = dist2.get(&p.ball_id) {
+                    p.distance_m = d;
+                }
+            }
+        }
+        if ship_pos2.is_some() {
+            let calls: Vec<(&str, Value)> = unknown_ids
+                .iter()
+                .map(|id| ("get_direction", json!({"ball_id": id})))
+                .collect();
+            if let Ok(reps) = client.call_batch(&calls).await {
+                cur_positions = resolve_positions(ship_pos2, &unknown_ids, reps);
+            }
+        }
+    }
+
+    // 3. Derive observed speed from consecutive positions / distances and update both player lists.
+    let now1 = Instant::now();
+    let mut derived: HashMap<String, (f64, Option<[f64; 3]>)> = HashMap::new();
+    for p in &mut snap.nearby_players {
+        if p.speed_known || p.ball_id.is_empty() {
+            continue;
+        }
+        let cur_pos = cur_positions.get(&p.ball_id).copied().or(p.position);
+        let speed_mps = if let Some(prev) = samples.get(&p.ball_id).copied() {
+            let raw_dt = now1.duration_since(prev.at).as_secs_f64();
+            let dt = if sample_wait.is_zero() && raw_dt < 0.05 {
+                1.0
+            } else {
+                raw_dt.max(0.25)
+            };
+            if let (Some(a), Some(b)) = (prev.pos, cur_pos) {
+                ghost_world::shapes::norm(ghost_world::shapes::sub(b, a)) / dt
+            } else if snap.speed < CRAFT_PARKED_SPEED_MPS {
+                (p.distance_m - prev.distance_m).abs() / dt
+            } else {
+                ((prev.distance_m - p.distance_m) / dt - snap.speed).max(0.0)
+            }
+        } else {
+            0.0
+        };
+        p.speed_mps = speed_mps;
+        p.speed_known = true;
+        p.position = cur_pos;
+        samples.insert(
+            p.ball_id.clone(),
+            ObservedShipSample {
+                pos: cur_pos,
+                distance_m: p.distance_m,
+                at: now1,
+            },
+        );
+        derived.insert(p.ball_id.clone(), (speed_mps, cur_pos));
+    }
+    for p in &mut snap.all_players {
+        if let Some(&(spd, pos)) = derived.get(&p.ball_id) {
+            p.speed_mps = spd;
+            p.speed_known = true;
+            p.position = pos;
+        }
+    }
 }
 
 /// Converts a `ghost_world::SafetyDecision` into an `anyhow::Result<()>`, returning an error
@@ -1434,7 +1637,9 @@ pub fn player_refusal_reason(
         match ov.evaluate_pilot_threat(player, moving) {
             PilotThreatAction::Evade { reason, .. } => return Some(reason),
             PilotThreatAction::Watch { .. } => {
-                if player.distance_m <= PARKED_OK_CLOSE_FLOOR_M {
+                if player.distance_m <= PARKED_OK_CLOSE_FLOOR_M
+                    && limits.parked_ok_limit.is_none()
+                {
                     return Some(format!(
                         "player ship \"{label}\" is {:.1} km away (within {:.0} km close-range floor)",
                         player.distance_m / 1000.0,
@@ -1453,7 +1658,9 @@ pub fn player_refusal_reason(
 
     if limits.parked_ok {
         let parked = player.speed_mps < CRAFT_PARKED_SPEED_MPS;
-        if parked && player.distance_m > PARKED_OK_CLOSE_FLOOR_M {
+        if parked
+            && (player.distance_m > PARKED_OK_CLOSE_FLOOR_M || limits.parked_ok_limit.is_some())
+        {
             return None;
         }
     }
@@ -1476,6 +1683,18 @@ pub fn evaluate_preflight(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> S
     } else {
         &snapshot.all_players
     };
+    if let Some(limit) = limits.parked_ok_limit {
+        let within_clearance = players
+            .iter()
+            .filter(|p| p.distance_m <= limits.player_clearance_m)
+            .count();
+        if within_clearance > limit {
+            reasons.push(format!(
+                "{within_clearance} player ships within {:.0} km (exceeds parked_ok={limit})",
+                limits.player_clearance_m / 1000.0
+            ));
+        }
+    }
     for player in players {
         if let Some(reason) = player_refusal_reason(player, limits) {
             reasons.push(reason);

@@ -12,9 +12,9 @@ pub mod nav;
 pub mod wreck;
 
 use crate::runner::{LeaseKeeper, RunOptions};
-use crate::safety::StaggeredPollCache;
+use crate::safety::{ObservedShipSample, StaggeredPollCache};
 use ghost_world::shapes::{Vec3, norm, sub};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Per-run mutable state passed into modular step executors (replacing global statics).
 pub struct ExecContext<'a> {
@@ -26,6 +26,9 @@ pub struct ExecContext<'a> {
     pub track: Vec<(u64, Vec3)>,
     /// Container ball IDs already emptied or skipped as raider-guarded during this run.
     pub emptied_containers: HashSet<String>,
+    /// Consecutive position/distance samples for `speed: null` nearby ships (build 3871971+),
+    /// used to verify `parked_ok` without re-sleeping on every poll.
+    pub observed_ship_samples: HashMap<String, ObservedShipSample>,
 }
 
 impl<'a> ExecContext<'a> {
@@ -37,6 +40,7 @@ impl<'a> ExecContext<'a> {
             poll_cache: StaggeredPollCache::new(),
             track: Vec::new(),
             emptied_containers: HashSet::new(),
+            observed_ship_samples: HashMap::new(),
         }
     }
 
