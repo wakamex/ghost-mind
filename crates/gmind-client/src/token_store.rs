@@ -7,11 +7,15 @@
 //!   entropy `frontier-client-api token v1`) in `%LOCALAPPDATA%\gmind\tokens`, with read fallback
 //!   to `%LOCALAPPDATA%\frontier-client-api\tokens` for tokens paired by the game's companion.
 
+use crate::secret_file::{ensure_private_dir, write_sealed_secret};
+#[cfg(windows)]
+use crate::secret_file::dpapi_unprotect;
+#[cfg(unix)]
+use crate::secret_file::verify_not_symlink;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-#[cfg(windows)]
 const DPAPI_ENTROPY: &[u8] = b"frontier-client-api token v1";
 
 /// One stored pairing record for a program and character.
@@ -130,39 +134,12 @@ pub fn save_token_in(dir: &Path, record: &TokenRecord) -> Result<PathBuf> {
     let json_bytes = serde_json::to_vec_pretty(record)?;
 
     #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let final_path = dir.join(format!("{stem}.json"));
-        let tmp_path = dir.join(format!(".{stem}.{}.tmp", std::process::id()));
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp_path)
-            .with_context(|| format!("creating temp token file {}", tmp_path.display()))?;
-        file.write_all(&json_bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp_path, &final_path).with_context(|| {
-            format!(
-                "moving token file into place at {}",
-                final_path.display()
-            )
-        })?;
-        Ok(final_path)
-    }
-
+    let final_path = dir.join(format!("{stem}.json"));
     #[cfg(windows)]
-    {
-        let final_path = dir.join(format!("{stem}.token"));
-        let sealed = dpapi_protect(&json_bytes)?;
-        let tmp_path = dir.join(format!(".{stem}.{}.tmp", std::process::id()));
-        std::fs::write(&tmp_path, sealed)?;
-        std::fs::rename(&tmp_path, &final_path)?;
-        Ok(final_path)
-    }
+    let final_path = dir.join(format!("{stem}.token"));
+
+    write_sealed_secret(&final_path, DPAPI_ENTROPY, &json_bytes)?;
+    Ok(final_path)
 }
 
 /// Loads a matching token record from `dir`.
@@ -185,7 +162,7 @@ pub fn load_token_in(dir: &Path, program: &str, character: Option<&str>) -> Resu
             #[cfg(windows)]
             Some("token") => {
                 let bytes = std::fs::read(&path)?;
-                dpapi_unprotect(&bytes)
+                dpapi_unprotect(&bytes, DPAPI_ENTROPY)
                     .ok()
                     .and_then(|plain| serde_json::from_slice::<TokenRecord>(&plain).ok())
             }
@@ -231,119 +208,6 @@ fn sanitize_filename(input: &str) -> String {
         "default".into()
     } else {
         clean
-    }
-}
-
-#[cfg(unix)]
-fn verify_not_symlink(path: &Path) -> Result<()> {
-    let meta = std::fs::symlink_metadata(path)
-        .with_context(|| format!("inspecting {}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        bail!("refusing to use symlinked token path {}", path.display());
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn ensure_private_dir(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    if dir.exists() {
-        verify_not_symlink(dir)?;
-        let perms = std::fs::metadata(dir)?.permissions();
-        if (perms.mode() & 0o077) != 0 {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-                .with_context(|| format!("tightening permissions on {}", dir.display()))?;
-        }
-    } else {
-        if let Some(parent) = dir.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(dir)
-            .with_context(|| format!("creating private token directory {}", dir.display()))?;
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn ensure_private_dir(dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir)
-        .with_context(|| format!("creating token directory {}", dir.display()))
-}
-
-#[cfg(windows)]
-fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>> {
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptProtectData};
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(plain.len()).context("token record too large")?,
-        pbData: plain.as_ptr() as *mut u8,
-    };
-    let entropy = CRYPT_INTEGER_BLOB {
-        cbData: DPAPI_ENTROPY.len() as u32,
-        pbData: DPAPI_ENTROPY.as_ptr() as *mut u8,
-    };
-    let mut output = CRYPT_INTEGER_BLOB {
-        cbData: 0,
-        pbData: std::ptr::null_mut(),
-    };
-    // SAFETY: input and entropy slices outlive the call; output buffer is copied and freed.
-    unsafe {
-        if CryptProtectData(
-            &input,
-            std::ptr::null(),
-            &entropy,
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-            &mut output,
-        ) == 0
-        {
-            bail!("CryptProtectData failed: {}", std::io::Error::last_os_error());
-        }
-        let data = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-        LocalFree(output.pbData as _);
-        Ok(data)
-    }
-}
-
-#[cfg(windows)]
-fn dpapi_unprotect(blob: &[u8]) -> Result<Vec<u8>> {
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptUnprotectData};
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(blob.len()).context("token blob too large")?,
-        pbData: blob.as_ptr() as *mut u8,
-    };
-    let entropy = CRYPT_INTEGER_BLOB {
-        cbData: DPAPI_ENTROPY.len() as u32,
-        pbData: DPAPI_ENTROPY.as_ptr() as *mut u8,
-    };
-    let mut output = CRYPT_INTEGER_BLOB {
-        cbData: 0,
-        pbData: std::ptr::null_mut(),
-    };
-    // SAFETY: input and entropy slices outlive the call; output buffer is copied and freed.
-    unsafe {
-        if CryptUnprotectData(
-            &input,
-            std::ptr::null_mut(),
-            &entropy,
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-            &mut output,
-        ) == 0
-        {
-            bail!(
-                "CryptUnprotectData failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-        let data = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-        LocalFree(output.pbData as _);
-        Ok(data)
     }
 }
 

@@ -706,3 +706,88 @@ fn public_hygiene_rejects_private_paths_and_internal_client_refs() {
         violations.join("\n")
     );
 }
+
+#[cfg(feature = "comms")]
+#[test]
+fn comms_and_roster_peer_cli_work_offline() {
+    let tmp = std::env::temp_dir().join(format!("gmind-comms-cli-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let cfg_path = tmp.join("comms.toml");
+    let roster_path = tmp.join("roster.toml");
+
+    let init_out = Command::new(gmind_bin())
+        .args(["comms", "init", "--config"])
+        .arg(&cfg_path)
+        .args(["--name", "pilot-a", "--relay", "wss://relay.example.invalid", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let init_json: serde_json::Value = serde_json::from_slice(&init_out.stdout).unwrap();
+    let npub = init_json["npub"].as_str().unwrap();
+    assert!(npub.starts_with("npub1"));
+
+    let relays_out = Command::new(gmind_bin())
+        .args(["comms", "relays", "--config"])
+        .arg(&cfg_path)
+        .args(["--add", "wss://relay2.example.invalid", "--json"])
+        .output()
+        .unwrap();
+    assert!(relays_out.status.success());
+    let relays_json: serde_json::Value = serde_json::from_slice(&relays_out.stdout).unwrap();
+    assert_eq!(relays_json["relays"].as_array().unwrap().len(), 2);
+
+    let peer_add = Command::new(gmind_bin())
+        .args(["roster", "peer-add", "--roster"])
+        .arg(&roster_path)
+        .args(["--alias", "pilot-a", "--npub", npub, "--kind", "human"])
+        .output()
+        .unwrap();
+    assert!(
+        peer_add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&peer_add.stderr)
+    );
+
+    let list_out = Command::new(gmind_bin())
+        .args(["roster", "list", "--roster"])
+        .arg(&roster_path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_json: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_json["peers"][0]["alias"], "pilot-a");
+    assert_eq!(list_json["peers"][0]["kind"], "human");
+
+    let inbox_out = Command::new(gmind_bin())
+        .args(["comms", "inbox", "--config"])
+        .arg(&cfg_path)
+        .args(["--roster"])
+        .arg(&roster_path)
+        .args(["--unread", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        inbox_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inbox_out.stderr)
+    );
+    let inbox_json: serde_json::Value = serde_json::from_slice(&inbox_out.stdout).unwrap();
+    assert_eq!(inbox_json["returned"], 0);
+
+    let revoke_out = Command::new(gmind_bin())
+        .args(["roster", "peer-revoke", "--roster"])
+        .arg(&roster_path)
+        .arg("pilot-a")
+        .output()
+        .unwrap();
+    assert!(revoke_out.status.success());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -130,10 +130,10 @@ pub use wire_replay::{
 };
 pub use signature::{
     ALG_MLDSA44_ED25519, MISSION_SIG_CONTEXT, MissionSignature, OfficerEntry, OfficerKeypair,
-    SIG_BLOCK_END, SIG_BLOCK_START, TribeRoster, VerificationResult, build_officer_entry,
-    compute_kid, default_roster_path, format_signature_block, load_default_roster,
-    load_roster_from, parse_officer_snippet, save_roster_to, split_signed_mission_text,
-    validate_officer_entry, verify_signed_mission_text,
+    PeerEntry, PeerKind, SIG_BLOCK_END, SIG_BLOCK_START, TribeRoster, VerificationResult,
+    build_officer_entry, compute_kid, default_roster_path, format_signature_block,
+    load_default_roster, load_roster_from, parse_officer_snippet, save_roster_to,
+    split_signed_mission_text, validate_officer_entry, verify_signed_mission_text,
 };
 pub use stack::{
     HotReloadEvent, MergedStep, ResourceClaim, ResourceConflict, ScheduledAction, StackFile,

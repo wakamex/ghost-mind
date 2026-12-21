@@ -690,7 +690,10 @@ mod tests {
 
         let kp = OfficerKeypair::generate(Some("FleetLead".into())).unwrap();
         let officers = parse_officer_snippet(&kp.to_roster_toml_snippet("fc")).unwrap();
-        let roster = TribeRoster { officers };
+        let roster = TribeRoster {
+            officers,
+            peers: Vec::new(),
+        };
         let mission_body = "mission \"Quick Shade\"\nallow scopes observe, nav\n---\ntravel category:Asteroid shade\nwait 15\n";
         let signed_body = kp
             .sign_mission_text(mission_body, Some("FleetLead".into()))

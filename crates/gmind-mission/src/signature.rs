@@ -82,11 +82,97 @@ pub struct OfficerEntry {
     pub revoked: bool,
 }
 
-/// Local tribe roster listing officer public keys (no online CA).
+/// Domain-separation entropy for Windows DPAPI sealing of local officer keypairs.
+const OFFICER_KEY_DPAPI_ENTROPY: &[u8] = b"gmind-officer-keypair v1";
+
+/// Classification for a `[[peers]]` entry in `roster.toml` (controls receiver-side wake rules).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerKind {
+    #[default]
+    Human,
+    Agent,
+}
+
+impl PeerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PeerKind::Human => "human",
+            PeerKind::Agent => "agent",
+        }
+    }
+}
+
+/// Comms peer allow-list entry stored under `[[peers]]` in `roster.toml`.
+///
+/// Kept strictly separate from `[[officers]]` so comms membership never implies mission-signing
+/// authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerEntry {
+    pub alias: String,
+    pub npub: String,
+    #[serde(default)]
+    pub kind: PeerKind,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+/// Local tribe roster listing officer public keys (no online CA) and optional comms peers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TribeRoster {
     #[serde(default)]
     pub officers: Vec<OfficerEntry>,
+    #[serde(default)]
+    pub peers: Vec<PeerEntry>,
+}
+
+impl TribeRoster {
+    /// Returns all active (non-revoked) comms peers in `roster.toml`.
+    pub fn active_peers(&self) -> impl Iterator<Item = &PeerEntry> {
+        self.peers.iter().filter(|p| !p.revoked)
+    }
+
+    /// Finds an active (non-revoked) comms peer by case-insensitive alias.
+    pub fn find_active_peer_by_alias(&self, alias: &str) -> Option<&PeerEntry> {
+        let want = alias.trim();
+        self.active_peers()
+            .find(|p| p.alias.eq_ignore_ascii_case(want))
+    }
+
+    /// Finds an active (non-revoked) comms peer by case-insensitive `npub`.
+    pub fn find_active_peer_by_npub(&self, npub: &str) -> Option<&PeerEntry> {
+        let want = npub.trim();
+        self.active_peers()
+            .find(|p| p.npub.eq_ignore_ascii_case(want))
+    }
+
+    /// Adds or updates a `[[peers]]` entry by `npub` (or matching alias).
+    pub fn upsert_peer(&mut self, entry: PeerEntry) {
+        if let Some(existing) = self
+            .peers
+            .iter_mut()
+            .find(|p| p.npub.eq_ignore_ascii_case(&entry.npub) || p.alias.eq_ignore_ascii_case(&entry.alias))
+        {
+            *existing = entry;
+            return;
+        }
+        self.peers.push(entry);
+    }
+
+    /// Marks every `[[peers]]` entry matching `alias_or_npub` as revoked; returns count updated.
+    pub fn revoke_peer(&mut self, alias_or_npub: &str) -> usize {
+        let want = alias_or_npub.trim();
+        let mut count = 0usize;
+        for peer in &mut self.peers {
+            if (peer.alias.eq_ignore_ascii_case(want) || peer.npub.eq_ignore_ascii_case(want))
+                && !peer.revoked
+            {
+                peer.revoked = true;
+                count += 1;
+            }
+        }
+        count
+    }
 }
 
 /// Parsed plain-text signature block attached to a `.gmind` (or `.txt`) mission file.
@@ -208,21 +294,9 @@ impl OfficerKeypair {
         )
     }
 
-    /// Saves the keypair to `path`, creating parent directories with mode 0700 and writing the key
-    /// file with mode 0600 on Unix.
+    /// Saves the keypair to `path` using OS-appropriate secret protection (Windows DPAPI with
+    /// domain-separated entropy; mode 0700 dir and atomic mode 0600 file on Unix).
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating key directory {}", parent.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
-        }
-
         let record = StoredKeypairFile {
             format: 1,
             alg: self.alg.clone(),
@@ -232,37 +306,26 @@ impl OfficerKeypair {
             secret_key: URL_SAFE_NO_PAD.encode(self.secret_key_bytes.as_slice()),
         };
         let payload = Zeroizing::new(serde_json::to_string_pretty(&record)?);
-
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(path)
-                .with_context(|| format!("creating key file {}", path.display()))?;
-            file.write_all(payload.as_bytes())
-                .with_context(|| format!("writing key file {}", path.display()))?;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        }
-
-        #[cfg(not(unix))]
-        {
-            std::fs::write(path, payload.as_bytes())
-                .with_context(|| format!("writing key file {}", path.display()))?;
-        }
-
-        Ok(())
+        gmind_client::secret_file::write_sealed_secret(
+            path,
+            OFFICER_KEY_DPAPI_ENTROPY,
+            payload.as_bytes(),
+        )
+        .with_context(|| format!("writing key file {}", path.display()))
     }
 
-    /// Loads an `OfficerKeypair` from a JSON key file saved by `save_to_file`.
+    /// Loads an `OfficerKeypair` from a key file saved by `save_to_file`.
     pub fn load_from_file(path: &Path) -> Result<Self> {
+        let raw_bytes = Zeroizing::new(
+            gmind_client::secret_file::read_sealed_or_legacy_json(
+                path,
+                OFFICER_KEY_DPAPI_ENTROPY,
+            )
+            .with_context(|| format!("reading key file {}", path.display()))?,
+        );
         let raw = Zeroizing::new(
-            std::fs::read_to_string(path)
-                .with_context(|| format!("reading key file {}", path.display()))?,
+            String::from_utf8(raw_bytes.to_vec())
+                .with_context(|| format!("decoding UTF-8 key file {}", path.display()))?,
         );
         let rec: StoredKeypairFile = serde_json::from_str(&raw)
             .with_context(|| format!("parsing key file {}", path.display()))?;

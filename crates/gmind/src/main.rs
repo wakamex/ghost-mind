@@ -11,7 +11,7 @@ use gmind_mission::{
     AvoidZone, DAEMON_LEASE_RENEW_S, DAEMON_LEASE_TTL_S, DEFAULT_CLIENT_EXIT_AFTER_S,
     DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S, DaemonConfig, EventSignals,
     ExecutionPlan, LEASE_HEARTBEAT_MAX_AGE, LeaseHeartbeat, LintOptions, LogSink, LoggingClient,
-    OfficerKeypair, PluginHook, ReconnectState, RunOptions, STEP_DOCS, SafetyLimits, SafetyVerdict,
+    OfficerKeypair, PeerEntry, PeerKind, PluginHook, ReconnectState, RunOptions, STEP_DOCS, SafetyLimits, SafetyVerdict,
     Severity, ShadowConfig, StackFile, StackFileEntry, StackedMission, StackedPlan, StepLane,
     SwapOptions, TribeRoster, UpdateChannel, WaypointDetourHook, apply_plan, apply_stack_plan,
     build_officer_entry, build_plan, build_stack_plan, check_daemon_health, clear_control_file,
@@ -235,10 +235,17 @@ enum Command {
         json: bool,
     },
 
-    /// Manage the local tribe officer roster (roster.toml) used by `gmind verify`.
+    /// Manage the local tribe officer and comms peer roster (roster.toml).
     Roster {
         #[command(subcommand)]
         action: RosterCommand,
+    },
+
+    /// Zero-signup NIP-17/44/59 Nostr inter-agent and player comms bridge (works headless).
+    #[cfg(feature = "comms")]
+    Comms {
+        #[command(subcommand)]
+        action: CommsCommand,
     },
 
     /// Import and list private mission packs from a .zip archive, git repo URL, or local folder.
@@ -601,6 +608,159 @@ enum RosterCommand {
         roster: Option<PathBuf>,
         /// Officer kid or exact name to revoke.
         target: String,
+    },
+
+    /// Add or update a comms peer entry (`[[peers]]`) in roster.toml (never grants signing authority).
+    PeerAdd {
+        /// Path to roster.toml (created if missing).
+        #[arg(long)]
+        roster: Option<PathBuf>,
+        /// Short alias for the peer (for example `alice` or `scout-bot`).
+        #[arg(long)]
+        alias: String,
+        /// Peer Nostr public key (`npub1...` or 64-hex).
+        #[arg(long)]
+        npub: String,
+        /// Peer classification (`human` or `agent`; used by receiver-side wake policy).
+        #[arg(long, default_value = "human")]
+        kind: String,
+    },
+
+    /// Mark a comms peer as revoked by alias or npub in roster.toml.
+    PeerRevoke {
+        /// Path to roster.toml.
+        #[arg(long)]
+        roster: Option<PathBuf>,
+        /// Peer alias or npub to revoke.
+        target: String,
+    },
+}
+
+#[cfg(feature = "comms")]
+#[derive(Subcommand)]
+enum CommsCommand {
+    /// Generate a local Nostr keypair (DPAPI/0600) and write explicit relays into comms.toml.
+    Init {
+        /// Path to comms.toml (defaults to GMIND_COMMS or config comms.toml).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Optional local alias / display name (used for mention matching).
+        #[arg(long)]
+        name: Option<String>,
+        /// Explicit WebSocket relay URLs (`wss://...`, repeatable).
+        #[arg(long = "relay")]
+        relays: Vec<String>,
+        /// Peer classification for the printed roster snippet (`human` or `agent`).
+        #[arg(long, default_value = "agent")]
+        kind: String,
+        /// Publish a NIP-17 kind 10050 DM inbox relay list after init.
+        #[arg(long = "publish-relays")]
+        publish_relays: bool,
+        /// Regenerate the local Nostr secret key even if one already exists.
+        #[arg(long = "force-new-key")]
+        force_new_key: bool,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Update explicit relay URLs in comms.toml and optionally publish a kind 10050 relay list.
+    Relays {
+        /// Path to comms.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Relay URL to add (`wss://...`, repeatable).
+        #[arg(long = "add")]
+        add: Vec<String>,
+        /// Relay URL to remove (repeatable).
+        #[arg(long = "remove")]
+        remove: Vec<String>,
+        /// Publish updated kind 10050 DM relay list to relays.
+        #[arg(long)]
+        publish: bool,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Send a plain UTF-8 NIP-17/44/59 message to one roster peer or a 2-10 peer `--tribe` room.
+    Send {
+        /// Path to comms.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Path to roster.toml.
+        #[arg(long)]
+        roster: Option<PathBuf>,
+        /// Target peer alias or npub (mutually exclusive with --tribe).
+        #[arg(long)]
+        to: Option<String>,
+        /// Send to all active `[[peers]]` in roster.toml (capped at 10 peers in v1).
+        #[arg(long)]
+        tribe: bool,
+        /// Optional parent rumor ID for reply threading (`e` tag).
+        #[arg(long)]
+        thread: Option<String>,
+        /// Optional room or thread subject (`subject` tag).
+        #[arg(long)]
+        subject: Option<String>,
+        /// Read message body from a file (or `-` for stdin; useful for signed `.gmind` missions).
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Message text (when not using --file).
+        message: Option<String>,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Read verified inbox messages (optionally syncing from relays first and advancing `--unread`).
+    Inbox {
+        /// Path to comms.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Path to roster.toml.
+        #[arg(long)]
+        roster: Option<PathBuf>,
+        /// Fetch new kind 1059 gift wraps from configured relays before reading.
+        #[arg(long)]
+        sync: bool,
+        /// Show only messages after the persisted read cursor and advance the cursor.
+        #[arg(long)]
+        unread: bool,
+        /// Filter to messages within the last duration (for example `30m`, `2h`, `1d`, or seconds).
+        #[arg(long)]
+        since: Option<String>,
+        /// Filter to messages from a specific peer alias or npub.
+        #[arg(long)]
+        from: Option<String>,
+        /// Maximum number of most recent matching messages to return.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Output JSON envelope with `untrusted_body`.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Standalone watcher subscribing to kind 1059 gift wraps with local receiver-side wake policy.
+    Watch {
+        /// Path to comms.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Path to roster.toml.
+        #[arg(long)]
+        roster: Option<PathBuf>,
+        /// Override inbox NDJSON output path.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Optional external hook command (receives JSON envelope on stdin and `GMIND_COMMS_RECORD_PATH`, never in argv).
+        #[arg(long)]
+        hook: Option<String>,
+        /// Hook command timeout in seconds (default 15).
+        #[arg(long = "hook-timeout-s", default_value_t = 15)]
+        hook_timeout_s: u64,
+        /// Also fire `--hook` for newly discovered backfill messages received before relay EOSE.
+        #[arg(long = "wake-on-backfill")]
+        wake_on_backfill: bool,
     },
 }
 
@@ -1142,6 +1302,8 @@ async fn rt_dispatch(
 ) -> Result<()> {
     let handle = tokio::spawn(async move {
         match command {
+            #[cfg(feature = "comms")]
+            Command::Comms { action } => cmd_comms(action).await,
             Command::Doctor {
                 probe_live,
                 json: as_json,
@@ -2362,16 +2524,31 @@ fn cmd_roster(action: RosterCommand) -> Result<()> {
                     serde_json::to_string_pretty(&json!({
                         "path": path.display().to_string(),
                         "officers": roster.officers,
+                        "peers": roster.peers,
                     }))?
                 );
                 return Ok(());
             }
-            println!("Roster: {} ({} officer(s))", path.display(), roster.officers.len());
+            println!(
+                "Roster: {} ({} officer(s), {} comms peer(s))",
+                path.display(),
+                roster.officers.len(),
+                roster.peers.len()
+            );
             for o in &roster.officers {
                 let state = if o.revoked { "REVOKED" } else { "active" };
                 println!(
-                    "  - [{}] {} ({}) alg={} kid={}",
-                    state, o.name, o.role, o.alg, o.kid
+                    "  - [{state}] {} ({}) alg={} kid={}",
+                    o.name, o.role, o.alg, o.kid
+                );
+            }
+            for p in &roster.peers {
+                let state = if p.revoked { "REVOKED" } else { "active" };
+                println!(
+                    "  - [peer:{state}] {} ({}) npub={}",
+                    p.alias,
+                    p.kind.as_str(),
+                    p.npub
                 );
             }
             Ok(())
@@ -2450,6 +2627,322 @@ fn cmd_roster(action: RosterCommand) -> Result<()> {
             }
             save_roster_to(&path, &roster)?;
             Ok(())
+        }
+        RosterCommand::PeerAdd {
+            roster: roster_path,
+            alias,
+            npub,
+            kind,
+        } => {
+            let path = match roster_path {
+                Some(p) => p,
+                None => default_roster_path()?,
+            };
+            let peer_kind = parse_peer_kind(&kind)?;
+            #[cfg(feature = "comms")]
+            let normalized_npub = {
+                let pk = gmind_comms::parse_nostr_pubkey(&npub)?;
+                nostr_to_npub_or_raw(&pk, &npub)
+            };
+            #[cfg(not(feature = "comms"))]
+            let normalized_npub = npub.trim().to_owned();
+
+            let mut roster = if path.exists() {
+                load_roster_from(&path)?
+            } else {
+                TribeRoster::default()
+            };
+            roster.upsert_peer(PeerEntry {
+                alias: alias.trim().to_owned(),
+                npub: normalized_npub.clone(),
+                kind: peer_kind,
+                revoked: false,
+            });
+            save_roster_to(&path, &roster)?;
+            println!(
+                "Added comms peer \"{}\" ({}) npub={} to {}",
+                alias.trim(),
+                peer_kind.as_str(),
+                normalized_npub,
+                path.display()
+            );
+            Ok(())
+        }
+        RosterCommand::PeerRevoke {
+            roster: roster_path,
+            target,
+        } => {
+            let path = match roster_path {
+                Some(p) => p,
+                None => default_roster_path()?,
+            };
+            let mut roster = load_roster_from(&path)?;
+            let matched = roster.revoke_peer(&target);
+            if matched == 0 {
+                bail!(
+                    "no active comms peer matching \"{target}\" found in {}",
+                    path.display()
+                );
+            }
+            save_roster_to(&path, &roster)?;
+            println!("Revoked {matched} comms peer(s) matching \"{target}\"");
+            Ok(())
+        }
+    }
+}
+
+fn parse_peer_kind(raw: &str) -> Result<PeerKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "human" => Ok(PeerKind::Human),
+        "agent" => Ok(PeerKind::Agent),
+        other => bail!("invalid peer kind \"{other}\" (expected \"human\" or \"agent\")"),
+    }
+}
+
+#[cfg(feature = "comms")]
+fn nostr_to_npub_or_raw(pk: &gmind_comms::PublicKey, fallback: &str) -> String {
+    gmind_comms::pubkey_to_npub(pk).unwrap_or_else(|_| fallback.trim().to_owned())
+}
+
+#[cfg(feature = "comms")]
+fn parse_duration_secs(raw: &str) -> Result<u64> {
+    let s = raw.trim().to_ascii_lowercase();
+    if let Some(v) = s.strip_suffix('s') {
+        return v.parse::<u64>().context("invalid --since seconds");
+    }
+    if let Some(v) = s.strip_suffix('m') {
+        return Ok(v.parse::<u64>().context("invalid --since minutes")? * 60);
+    }
+    if let Some(v) = s.strip_suffix('h') {
+        return Ok(v.parse::<u64>().context("invalid --since hours")? * 3600);
+    }
+    if let Some(v) = s.strip_suffix('d') {
+        return Ok(v.parse::<u64>().context("invalid --since days")? * 86_400);
+    }
+    s.parse::<u64>()
+        .with_context(|| format!("invalid --since duration \"{raw}\" (use e.g. 30m, 2h, 1d, or seconds)"))
+}
+
+#[cfg(feature = "comms")]
+async fn cmd_comms(action: CommsCommand) -> Result<()> {
+    match action {
+        CommsCommand::Init {
+            config,
+            name,
+            relays,
+            kind,
+            publish_relays,
+            force_new_key,
+            json: as_json,
+        } => {
+            let cfg_path = match config {
+                Some(p) => p,
+                None => gmind_comms::default_comms_config_path()?,
+            };
+            let peer_kind = parse_peer_kind(&kind)?;
+            let rep = gmind_comms::init_comms(
+                &cfg_path,
+                name,
+                relays,
+                peer_kind,
+                publish_relays,
+                force_new_key,
+            )
+            .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                return Ok(());
+            }
+            println!("Comms config: {}", rep.config_path.display());
+            println!("Sealed key:   {}", rep.key_path.display());
+            println!("npub:         {}", rep.npub);
+            println!("Relays:       {}", rep.relays.join(", "));
+            if rep.published_relay_list {
+                println!("Published NIP-17 kind 10050 DM inbox relay list.");
+            }
+            println!("\nShare this [[peers]] snippet for tribe roster.toml:");
+            println!("{}", rep.roster_peer_snippet);
+            Ok(())
+        }
+        CommsCommand::Relays {
+            config,
+            add,
+            remove,
+            publish,
+            json: as_json,
+        } => {
+            let cfg_path = match config {
+                Some(p) => p,
+                None => gmind_comms::default_comms_config_path()?,
+            };
+            let (relays, published) =
+                gmind_comms::update_relays(&cfg_path, &add, &remove, publish).await?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "config_path": cfg_path.display().to_string(),
+                        "relays": relays,
+                        "published_relay_list": published,
+                    }))?
+                );
+                return Ok(());
+            }
+            println!("Relays ({}):", cfg_path.display());
+            for r in &relays {
+                println!("  - {r}");
+            }
+            if published {
+                println!("Published NIP-17 kind 10050 DM inbox relay list.");
+            }
+            Ok(())
+        }
+        CommsCommand::Send {
+            config,
+            roster,
+            to,
+            tribe,
+            thread,
+            subject,
+            file,
+            message,
+            json: as_json,
+        } => {
+            let cfg_path = match config {
+                Some(p) => p,
+                None => gmind_comms::default_comms_config_path()?,
+            };
+            let roster_path = match roster {
+                Some(p) => p,
+                None => default_roster_path()?,
+            };
+            let body = if let Some(src_path) = file {
+                if src_path == Path::new("-") {
+                    let mut buf = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut buf)
+                        .context("reading message body from stdin")?;
+                    buf
+                } else {
+                    std::fs::read_to_string(&src_path)
+                        .with_context(|| format!("reading message file {}", src_path.display()))?
+                }
+            } else if let Some(msg) = message {
+                msg
+            } else {
+                bail!("provide a MESSAGE argument or --file PATH (use `-` for stdin)");
+            };
+            let rep = gmind_comms::send_message(
+                &cfg_path,
+                &roster_path,
+                to.as_deref(),
+                tribe,
+                &body,
+                thread.as_deref(),
+                subject.as_deref(),
+            )
+            .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                return Ok(());
+            }
+            println!(
+                "Sent rumor {} to {} ({} gift wrap(s) across {} relay(s))",
+                rep.rumor_id,
+                rep.recipients.join(", "),
+                rep.wraps_published,
+                rep.relays.len()
+            );
+            Ok(())
+        }
+        CommsCommand::Inbox {
+            config,
+            roster,
+            sync,
+            unread,
+            since,
+            from,
+            limit,
+            json: as_json,
+        } => {
+            let cfg_path = match config {
+                Some(p) => p,
+                None => gmind_comms::default_comms_config_path()?,
+            };
+            let roster_path = match roster {
+                Some(p) => p,
+                None => default_roster_path()?,
+            };
+            let since_secs = match since {
+                Some(ref raw) => Some(parse_duration_secs(raw)?),
+                None => None,
+            };
+            let rep = gmind_comms::read_inbox(
+                &cfg_path,
+                &roster_path,
+                &gmind_comms::InboxQueryOptions {
+                    sync_first: sync,
+                    unread_only: unread,
+                    since_secs,
+                    from_alias: from,
+                    limit,
+                },
+            )
+            .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                return Ok(());
+            }
+            println!(
+                "Inbox: {} message(s) (synced {}, total {})",
+                rep.returned, rep.synced_new, rep.total_lines
+            );
+            for rec in &rep.records {
+                let dir = match rec.direction {
+                    gmind_comms::MessageDirection::In => "IN ",
+                    gmind_comms::MessageDirection::Out => "OUT",
+                };
+                let subj = rec
+                    .subject
+                    .as_deref()
+                    .map(|s| format!(" [subject: {s}]"))
+                    .unwrap_or_default();
+                println!(
+                    "[{dir}] {} ({}) rumor={}{subj}: {}",
+                    rec.alias,
+                    rec.sender_kind.as_str(),
+                    &rec.rumor_id[..rec.rumor_id.len().min(12)],
+                    rec.untrusted_body
+                );
+            }
+            Ok(())
+        }
+        CommsCommand::Watch {
+            config,
+            roster,
+            out,
+            hook,
+            hook_timeout_s,
+            wake_on_backfill,
+        } => {
+            let cfg_path = match config {
+                Some(p) => p,
+                None => gmind_comms::default_comms_config_path()?,
+            };
+            let roster_path = match roster {
+                Some(p) => p,
+                None => default_roster_path()?,
+            };
+            gmind_comms::watch_inbox(gmind_comms::WatchOptions {
+                roster_path,
+                config_path: cfg_path,
+                inbox_override: out,
+                hook_cmd: hook,
+                hook_timeout: std::time::Duration::from_secs(hook_timeout_s.max(1)),
+                wake_on_backfill,
+                max_duration: None,
+            })
+            .await
         }
     }
 }

@@ -8,6 +8,7 @@ pub mod catalog;
 pub mod client;
 pub mod mock;
 pub mod registry;
+pub mod secret_file;
 pub mod token_store;
 pub mod traits;
 pub mod transport;

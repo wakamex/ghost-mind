@@ -10,10 +10,15 @@ description = "CLI toolkit for playing EVE Frontier through Ghost Protocol"
 name = "gmind"
 path = "src/main.rs"
 
+[features]
+default = ["comms"]
+comms = ["dep:gmind-comms"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
 gmind-client = { path = "../gmind-client" }
+gmind-comms = { path = "../gmind-comms", optional = true }
 gmind-mission = { path = "../gmind-mission" }
 serde_json.workspace = true
 tokio.workspace = true

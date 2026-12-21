@@ -35,6 +35,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build workspace
         run: cargo build --workspace --all-targets --locked
+      - name: Check gmind feature isolation
+        run: |
+          cargo check -p gmind --no-default-features --locked
+          cargo check -p gmind --all-features --locked
       - name: Test workspace
         run: cargo test --workspace --locked
       - name: Clippy
