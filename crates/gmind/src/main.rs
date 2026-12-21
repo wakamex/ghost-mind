@@ -13,19 +13,20 @@ use gmind_mission::{
     ExecutionPlan, LEASE_HEARTBEAT_MAX_AGE, LeaseHeartbeat, LintOptions, LogSink, LoggingClient,
     OfficerKeypair, PluginHook, ReconnectState, RunOptions, STEP_DOCS, SafetyLimits, SafetyVerdict,
     Severity, ShadowConfig, StackFile, StackFileEntry, StackedMission, StackedPlan, StepLane,
-    TribeRoster, WaypointDetourHook, apply_plan, apply_stack_plan, build_officer_entry, build_plan,
-    build_stack_plan, check_daemon_health, clear_control_file, default_atlas_path,
-    default_daemon_dir, default_missions_dir, default_overlay_path, default_roster_path,
-    diff_missions, diff_plans, evaluate_preflight, explain_mission, explain_stack,
-    format_mission_diff, format_mission_text, format_plan_diff, ghost_world, import_pack,
-    lint_mission, list_pack_missions, load_default_atlas, load_default_overlay,
-    load_default_roster, load_overlay_from, load_roster_from, load_stack_file,
-    load_stacked_missions_from_file, mission_json_schema, mission_sha256, parse_cli_mission_spec,
-    parse_mission_doc_file, parse_officer_snippet, read_daemon_status, read_safety_snapshot,
-    resolve_mission_path, run_arbiter_daemon_session, run_mission, run_shadow_session,
-    run_stack_watched, save_overlay_to, save_roster_to, save_stack_file, spawn_detached_command,
-    split_signed_mission_text, starter_overlay_toml, stop_requested, verify_signed_mission_text,
-    WireReplayConfig, replay_wire_logs, write_park_request, write_stop_request, write_swap_request,
+    SwapOptions, TribeRoster, WaypointDetourHook, apply_plan, apply_stack_plan,
+    build_officer_entry, build_plan, build_stack_plan, check_daemon_health, clear_control_file,
+    default_atlas_path, default_daemon_dir, default_missions_dir, default_overlay_path,
+    default_roster_path, diff_missions, diff_plans, evaluate_preflight, execute_daemon_swap,
+    explain_mission, explain_stack, format_mission_diff, format_mission_text, format_plan_diff,
+    ghost_world, import_pack, lint_mission, list_pack_missions, load_default_atlas,
+    load_default_overlay, load_default_roster, load_overlay_from, load_roster_from,
+    load_stack_file, load_stacked_missions_from_file, mission_json_schema, mission_sha256,
+    parse_cli_mission_spec, parse_mission_doc_file, parse_officer_snippet, read_daemon_status,
+    read_safety_snapshot, replay_wire_logs, resolve_mission_path, run_arbiter_daemon_session,
+    run_mission, run_shadow_session, run_stack_watched, save_overlay_to, save_roster_to,
+    save_stack_file, spawn_detached_command, split_signed_mission_text, starter_overlay_toml,
+    stop_requested, verify_signed_mission_text, WireReplayConfig, write_park_request,
+    write_stop_request,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -808,13 +809,44 @@ enum DaemonCommand {
     /// Request a graceful binary-swap handoff: waits until P0 safety is nominal and no intent is
     /// in flight, flushes `daemon_state.json`, releases the lease, and exits 0 so the binary can
     /// be replaced and relaunched without losing state.
+    ///
+    /// Pass `--replace <NEW_BIN>` to wait for exit, atomically replace the live executable (saving
+    /// `<target>.bak` for rollback), and relaunch with the recorded launch arguments; add `--verify`
+    /// to run a read-only live shadow + wire-replay pre-check before touching the running daemon.
     Swap {
         /// Control file path (defaults to GMIND_DAEMON_DIR/daemon.control.json).
         #[arg(long)]
         control: Option<PathBuf>,
+        /// Status file path (defaults to GMIND_DAEMON_DIR/daemon.status.json, or sibling of --control).
+        #[arg(long)]
+        status: Option<PathBuf>,
         /// Optional reason recorded in the swap request.
         #[arg(long, default_value = "binary swap requested via gmind daemon swap")]
         reason: String,
+        /// Block until the daemon reaches `ready_for_swap` and exits (implied by `--replace`).
+        #[arg(long)]
+        wait: bool,
+        /// Staged new `gmind` binary to atomically install once the daemon exits.
+        #[arg(long, value_name = "PATH")]
+        replace: Option<PathBuf>,
+        /// Explicit destination executable path to overwrite (defaults to daemon's recorded exe_path).
+        #[arg(long, value_name = "PATH")]
+        target: Option<PathBuf>,
+        /// Run a read-only shadow + wire-replay pre-check with `--replace` before stopping the live daemon.
+        #[arg(long)]
+        verify: bool,
+        /// Duration (seconds) of the `--verify` read-only shadow pre-check (default 4 s).
+        #[arg(long = "verify-duration-s", default_value_t = 4)]
+        verify_duration_s: u64,
+        /// Maximum seconds to wait for `ready_for_swap` and process exit (default 60 s).
+        #[arg(long = "timeout-s", default_value_t = 60)]
+        timeout_s: u64,
+        /// Replace the binary on disk without relaunching the daemon.
+        #[arg(long = "no-relaunch")]
+        no_relaunch: bool,
+        /// Output structured JSON swap report.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Emergency park-now command: preempts all missions on a running `gmind daemon run`,
@@ -916,8 +948,36 @@ fn run() -> Result<()> {
             action: DaemonCommand::Stop { control, reason },
         } => cmd_daemon_stop(control.as_deref(), &reason),
         Command::Daemon {
-            action: DaemonCommand::Swap { control, reason },
-        } => cmd_daemon_swap(control.as_deref(), &reason),
+            action:
+                DaemonCommand::Swap {
+                    control,
+                    status,
+                    reason,
+                    wait,
+                    replace,
+                    target,
+                    verify,
+                    verify_duration_s,
+                    timeout_s,
+                    no_relaunch,
+                    json,
+                },
+        } => cmd_daemon_swap(
+            &cli.program,
+            cli.character.as_deref(),
+            cli.pid,
+            control.as_deref(),
+            status.as_deref(),
+            &reason,
+            wait,
+            replace,
+            target,
+            verify,
+            verify_duration_s,
+            timeout_s,
+            no_relaunch,
+            json,
+        ),
         Command::Daemon {
             action:
                 DaemonCommand::Park {
@@ -3205,13 +3265,84 @@ fn cmd_daemon_stop(control: Option<&Path>, reason: &str) -> Result<()> {
     Ok(())
 }
 
-fn cmd_daemon_swap(control: Option<&Path>, reason: &str) -> Result<()> {
-    let path = match control {
+#[allow(clippy::too_many_arguments)]
+fn cmd_daemon_swap(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    control: Option<&Path>,
+    status: Option<&Path>,
+    reason: &str,
+    wait: bool,
+    replace: Option<PathBuf>,
+    target: Option<PathBuf>,
+    verify: bool,
+    verify_duration_s: u64,
+    timeout_s: u64,
+    no_relaunch: bool,
+    as_json: bool,
+) -> Result<()> {
+    let control_file = match control {
         Some(p) => p.to_path_buf(),
         None => default_daemon_dir()?.join("daemon.control.json"),
     };
-    write_swap_request(&path, reason)?;
-    println!("Wrote daemon binary-swap request to {}", path.display());
+    let status_file = match status {
+        Some(p) => p.to_path_buf(),
+        None => match control {
+            Some(c) => c.with_file_name("daemon.status.json"),
+            None => default_daemon_dir()?.join("daemon.status.json"),
+        },
+    };
+    let report = execute_daemon_swap(&SwapOptions {
+        control_file: control_file.clone(),
+        status_file,
+        reason: reason.to_owned(),
+        wait,
+        replace_with: replace,
+        target_exe: target,
+        verify,
+        verify_duration_s,
+        program: program.to_owned(),
+        character: character.map(str::to_owned),
+        pid,
+        timeout: std::time::Duration::from_secs(timeout_s),
+        no_relaunch,
+    })?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if report.replaced {
+        println!(
+            "Swapped {} ({} -> {}, backup={}, verified={}, relaunched={}, new_pid={})",
+            report
+                .target_exe
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "gmind".into()),
+            report.old_version.as_deref().unwrap_or("-"),
+            report.new_version.as_deref().unwrap_or("-"),
+            report
+                .backup_exe
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "-".into()),
+            report.verified,
+            report.relaunched,
+            report
+                .new_pid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "-".into()),
+        );
+    } else if report.waited_ready {
+        println!(
+            "Daemon pid={} reached ready_for_swap and exited cleanly",
+            report
+                .old_pid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "-".into())
+        );
+    } else {
+        println!("Wrote daemon binary-swap request to {}", control_file.display());
+    }
     Ok(())
 }
 
@@ -3410,6 +3541,12 @@ async fn cmd_daemon_run(
     let sink = log_path
         .map(|p| LogSink::spawn(p, "gmind-daemon"))
         .transpose()?;
+
+    // Clear any stale one-shot binary-swap request left behind from a prior daemon instance so
+    // a freshly started daemon never exits immediately on tick 1 (preserving `Park` holds).
+    if gmind_mission::swap_requested(&cfg.control_file).is_some() {
+        clear_control_file(&cfg.control_file);
+    }
 
     let mut reconnect = ReconnectState::default();
     loop {

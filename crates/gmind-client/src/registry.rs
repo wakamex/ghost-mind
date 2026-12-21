@@ -319,7 +319,7 @@ fn now_epoch_secs() -> f64 {
 }
 
 #[cfg(unix)]
-fn process_alive(pid: u64) -> bool {
+pub fn process_alive(pid: u64) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
     };
@@ -335,7 +335,7 @@ fn process_alive(pid: u64) -> bool {
 }
 
 #[cfg(windows)]
-fn process_alive(pid: u64) -> bool {
+pub fn process_alive(pid: u64) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,

@@ -1129,6 +1129,375 @@ pub fn spawn_detached_command(cmd_spec: &str, event_name: &str, payload: &Value)
     Ok(())
 }
 
+/// Structured result returned by `execute_daemon_swap`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwapReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_exe: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_exe: Option<PathBuf>,
+    pub verified: bool,
+    pub waited_ready: bool,
+    pub replaced: bool,
+    pub relaunched: bool,
+}
+
+/// Configuration for `execute_daemon_swap`.
+#[derive(Debug, Clone)]
+pub struct SwapOptions {
+    pub control_file: PathBuf,
+    pub status_file: PathBuf,
+    pub reason: String,
+    pub wait: bool,
+    pub replace_with: Option<PathBuf>,
+    pub target_exe: Option<PathBuf>,
+    pub verify: bool,
+    pub verify_duration_s: u64,
+    pub program: String,
+    pub character: Option<String>,
+    pub pid: Option<u64>,
+    pub timeout: Duration,
+    pub no_relaunch: bool,
+}
+
+/// Verifies a staged `gmind` binary before swapping: always checks `--version` so we know the
+/// binary executes cleanly and prints its version/SHA, and when `shadow_duration_s > 0`, runs a
+/// read-only shadow observer + `replay --wire` check against the live game pipe before touching
+/// the running daemon.
+pub fn verify_staged_binary(
+    staged_exe: &Path,
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    shadow_duration_s: u64,
+) -> Result<String> {
+    if !staged_exe.exists() {
+        anyhow::bail!("staged binary does not exist: {}", staged_exe.display());
+    }
+    let ver_out = Command::new(staged_exe)
+        .arg("--version")
+        .output()
+        .with_context(|| format!("running {} --version", staged_exe.display()))?;
+    if !ver_out.status.success() {
+        anyhow::bail!(
+            "staged binary {} --version failed (rc={:?}): {}",
+            staged_exe.display(),
+            ver_out.status.code(),
+            String::from_utf8_lossy(&ver_out.stderr).trim()
+        );
+    }
+    let version = String::from_utf8_lossy(&ver_out.stdout).trim().to_owned();
+
+    if shadow_duration_s > 0 {
+        let tmp_log = std::env::temp_dir().join(format!(
+            "gmind_preswap_shadow_{}_{}.ndjson",
+            std::process::id(),
+            now_ms()
+        ));
+        let mut cmd = Command::new(staged_exe);
+        cmd.args(["--program", program]);
+        if let Some(ch) = character {
+            cmd.args(["--character", ch]);
+        }
+        if let Some(p) = pid {
+            cmd.args(["--pid", &p.to_string()]);
+        }
+        cmd.args([
+            "daemon",
+            "shadow",
+            "--duration",
+            &shadow_duration_s.to_string(),
+            "--log",
+        ]);
+        cmd.arg(&tmp_log);
+        let shadow_out = cmd
+            .output()
+            .with_context(|| format!("running pre-swap shadow check with {}", staged_exe.display()))?;
+        if !shadow_out.status.success() {
+            let _ = std::fs::remove_file(&tmp_log);
+            anyhow::bail!(
+                "pre-swap shadow check failed (live daemon untouched): {}",
+                String::from_utf8_lossy(&shadow_out.stderr).trim()
+            );
+        }
+        let replay_out = Command::new(staged_exe)
+            .args(["replay", "--wire"])
+            .arg(&tmp_log)
+            .output()
+            .with_context(|| format!("running pre-swap wire replay with {}", staged_exe.display()))?;
+        let _ = std::fs::remove_file(&tmp_log);
+        if !replay_out.status.success() {
+            anyhow::bail!(
+                "pre-swap wire replay failed (live daemon untouched): {}",
+                String::from_utf8_lossy(&replay_out.stderr).trim()
+            );
+        }
+    }
+
+    Ok(version)
+}
+
+/// Atomically replaces `target_exe` with `staged_exe`, preserving the previous binary at
+/// `<target>.bak` for 1-step rollback. Copies into the target directory first so renames stay on
+/// the same filesystem, and retries briefly for Windows file-lock release.
+pub fn atomic_replace_binary(staged_exe: &Path, target_exe: &Path) -> Result<PathBuf> {
+    if !staged_exe.exists() {
+        anyhow::bail!("staged binary not found: {}", staged_exe.display());
+    }
+    if let (Ok(a), Ok(b)) = (
+        std::fs::canonicalize(staged_exe),
+        std::fs::canonicalize(target_exe),
+    ) && a == b
+    {
+        anyhow::bail!(
+            "staged binary and target binary are the same file: {}",
+            target_exe.display()
+        );
+    }
+    let parent = target_exe
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let file_name = target_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("gmind");
+    let tmp_new = parent.join(format!("{file_name}.new.{}", std::process::id()));
+    let backup_exe = parent.join(format!("{file_name}.bak"));
+
+    std::fs::copy(staged_exe, &tmp_new).with_context(|| {
+        format!(
+            "copying staged binary {} -> {}",
+            staged_exe.display(),
+            tmp_new.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_new, std::fs::Permissions::from_mode(0o755));
+    }
+
+    // Remove stale backup and move existing binary aside, retrying up to 5 s for Windows handle release.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut moved_old = false;
+    if target_exe.exists() {
+        loop {
+            if backup_exe.exists() {
+                let _ = std::fs::remove_file(&backup_exe);
+            }
+            match std::fs::rename(target_exe, &backup_exe) {
+                Ok(()) => {
+                    moved_old = true;
+                    break;
+                }
+                Err(err) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let _ = err;
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_file(&tmp_new);
+                    return Err(err).with_context(|| {
+                        format!(
+                            "moving existing binary {} -> {} (is another process holding it open?)",
+                            target_exe.display(),
+                            backup_exe.display()
+                        )
+                    });
+                }
+            }
+        }
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_new, target_exe) {
+        let _ = std::fs::remove_file(&tmp_new);
+        if moved_old {
+            let _ = std::fs::rename(&backup_exe, target_exe);
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "installing new binary {} -> {} (rolled back previous binary)",
+                tmp_new.display(),
+                target_exe.display()
+            )
+        });
+    }
+
+    Ok(backup_exe)
+}
+
+/// Spawns a detached background process from an explicit executable path and argument vector.
+pub fn spawn_detached_process(exe: &Path, args: &[String]) -> Result<u32> {
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS (0x00000008) | CREATE_NEW_PROCESS_GROUP (0x00000200)
+        cmd.creation_flags(0x0000_0208);
+    }
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("relaunching {}", exe.display()))?;
+    Ok(child.id())
+}
+
+/// Executes a fire-and-forget, wait-for-ready, or full atomic binary swap + relaunch workflow.
+pub fn execute_daemon_swap(opts: &SwapOptions) -> Result<SwapReport> {
+    let mut report = SwapReport {
+        old_pid: None,
+        new_pid: None,
+        old_version: None,
+        new_version: None,
+        target_exe: None,
+        backup_exe: None,
+        verified: false,
+        waited_ready: false,
+        replaced: false,
+        relaunched: false,
+    };
+
+    // 1. Validate (and optionally live-shadow-verify) the staged binary BEFORE disturbing the live daemon.
+    if let Some(ref staged) = opts.replace_with {
+        let shadow_s = if opts.verify {
+            opts.verify_duration_s.max(1)
+        } else {
+            0
+        };
+        let ver = verify_staged_binary(
+            staged,
+            &opts.program,
+            opts.character.as_deref(),
+            opts.pid,
+            shadow_s,
+        )?;
+        report.new_version = Some(ver);
+        report.verified = opts.verify;
+    }
+
+    // 2. Inspect current daemon status (if any) to capture old PID, exe path, and launch args.
+    let prior_status = read_daemon_status(&opts.status_file).ok().flatten();
+    let mut daemon_active = false;
+    let mut launch_args: Vec<String> = Vec::new();
+    if let Some(ref st) = prior_status {
+        report.old_pid = Some(st.pid);
+        report.old_version = st.version.clone();
+        launch_args = st.launch_args.clone();
+        let terminal = matches!(
+            st.state.as_str(),
+            "stopped" | "ready_for_swap" | "idle_done" | "deadman_released"
+        );
+        daemon_active = !terminal && gmind_client::process_alive(u64::from(st.pid));
+    }
+
+    // 3. Fire-and-forget mode (default when neither --wait nor --replace is given).
+    if !opts.wait && opts.replace_with.is_none() {
+        write_swap_request(&opts.control_file, &opts.reason)?;
+        return Ok(report);
+    }
+
+    // 4. Request graceful swap and wait for `ready_for_swap` + old PID exit when daemon is active.
+    if daemon_active {
+        write_swap_request(&opts.control_file, &opts.reason)?;
+        let deadline = Instant::now() + opts.timeout;
+        let old_pid = report.old_pid.unwrap_or(0);
+        loop {
+            let st_ready = read_daemon_status(&opts.status_file)
+                .ok()
+                .flatten()
+                .is_some_and(|st| {
+                    matches!(
+                        st.state.as_str(),
+                        "ready_for_swap" | "stopped" | "idle_done" | "deadman_released"
+                    )
+                });
+            let pid_gone = old_pid == 0 || !gmind_client::process_alive(u64::from(old_pid));
+            if st_ready && pid_gone {
+                clear_control_file(&opts.control_file);
+                report.waited_ready = true;
+                break;
+            }
+            if Instant::now() >= deadline {
+                clear_control_file(&opts.control_file);
+                anyhow::bail!(
+                    "timed out after {}s waiting for daemon pid {} to reach ready_for_swap and exit (swap request cleared; binary untouched)",
+                    opts.timeout.as_secs(),
+                    old_pid
+                );
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    // 5. Atomically replace target binary (preserving .bak) if --replace was supplied.
+    if let Some(ref staged) = opts.replace_with {
+        let target_exe = opts
+            .target_exe
+            .clone()
+            .or_else(|| {
+                prior_status
+                    .as_ref()
+                    .and_then(|s| s.exe_path.as_deref())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| std::env::current_exe().ok())
+            .context("could not determine target gmind executable path; pass --target <PATH>")?;
+        let backup = atomic_replace_binary(staged, &target_exe)?;
+        report.target_exe = Some(target_exe.clone());
+        report.backup_exe = Some(backup.clone());
+        report.replaced = true;
+
+        // 6. Relaunch detached with saved launch_args and verify the new PID ticks cleanly.
+        if !opts.no_relaunch && daemon_active && !launch_args.is_empty() {
+            let new_pid = spawn_detached_process(&target_exe, &launch_args)?;
+            report.new_pid = Some(new_pid);
+            let verify_deadline = Instant::now() + Duration::from_secs(15);
+            let mut ticked = false;
+            while Instant::now() < verify_deadline {
+                if let Ok(Some(st)) = read_daemon_status(&opts.status_file)
+                    && Some(st.pid) != report.old_pid
+                    && st.ticks >= 1
+                    && !matches!(st.state.as_str(), "stopped" | "ready_for_swap")
+                {
+                    report.new_pid = Some(st.pid);
+                    if st.version.is_some() {
+                        report.new_version = st.version;
+                    }
+                    ticked = true;
+                    break;
+                }
+                if !gmind_client::process_alive(u64::from(new_pid)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            if !ticked {
+                anyhow::bail!(
+                    "relaunched {} (pid {new_pid}) did not report ticks within 15s; previous binary preserved at {}",
+                    target_exe.display(),
+                    backup.display()
+                );
+            }
+            report.relaunched = true;
+        }
+    }
+
+    Ok(report)
+}
+
 /// Health verdict returned by `check_daemon_health` (used by `gmind daemon status --max-stale-s`
 /// so host watchers or standby guards can decide when to take over the writer lease).
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1237,7 +1606,14 @@ pub fn check_daemon_health(
 
 /// Clears any stale control file on clean daemon startup or shutdown.
 pub fn clear_control_file(control_file: &Path) {
-    let _ = std::fs::remove_file(control_file);
+    for attempt in 0..5 {
+        match std::fs::remove_file(control_file) {
+            Ok(()) => return,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) if attempt < 4 => std::thread::sleep(Duration::from_millis(50)),
+            Err(_) => return,
+        }
+    }
 }
 
 /// Reads the latest `DaemonStatus` written by a running or recently stopped daemon.
@@ -1980,6 +2356,31 @@ mod tests {
         };
         write_daemon_status(&status_file, &stopped);
         assert!(!check_daemon_health(&status_file, Some(&log_file), 20).healthy);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_replace_binary_creates_backup_and_swaps_contents() {
+        let dir = std::env::temp_dir().join(format!(
+            "gmind_atomic_swap_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("gmind-target");
+        let staged = dir.join("gmind-staged");
+        std::fs::write(&target, b"old-binary-v1").unwrap();
+        std::fs::write(&staged, b"new-binary-v2").unwrap();
+
+        let bak = atomic_replace_binary(&staged, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-binary-v2");
+        assert_eq!(std::fs::read(&bak).unwrap(), b"old-binary-v1");
+        assert!(bak.ends_with("gmind-target.bak"));
+
+        // Reject replacing a file with itself.
+        assert!(atomic_replace_binary(&target, &target).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -37,10 +37,11 @@ pub use daemon::{
     DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S, DaemonConfig, DaemonControl,
     DaemonHealth, DaemonReport, DaemonStatus, EventSignals, LEASE_HEARTBEAT_MAX_AGE,
     LeaseHeartbeat, MissionCheckpoint, PluginHook, ReconnectState, ShadowConfig, ShadowReport,
-    check_daemon_health, clear_control_file, default_daemon_dir, is_incoming_combat_hit,
-    park_requested, read_daemon_status, run_daemon_session, run_daemon_session_with_signals,
-    run_shadow_session, spawn_detached_command, stop_requested, swap_requested,
-    write_park_request, write_stop_request, write_swap_request,
+    SwapOptions, SwapReport, atomic_replace_binary, check_daemon_health, clear_control_file,
+    default_daemon_dir, execute_daemon_swap, is_incoming_combat_hit, park_requested,
+    read_daemon_status, run_daemon_session, run_daemon_session_with_signals, run_shadow_session,
+    spawn_detached_command, spawn_detached_process, stop_requested, swap_requested,
+    verify_staged_binary, write_park_request, write_stop_request, write_swap_request,
 };
 pub use exec::ExecContext;
 pub use exec::nav::{
