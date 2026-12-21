@@ -18,9 +18,8 @@ use gmind_mission::{
     ghost_world, lint_mission, load_default_atlas, load_default_overlay, load_default_roster,
     load_overlay_from, load_roster_from, load_stack_file, load_stacked_missions_from_file,
     mission_json_schema, mission_sha256, parse_cli_mission_spec, parse_mission_doc_file,
-    parse_officer_snippet, read_daemon_status, read_safety_snapshot,
-    run_daemon_session_with_signals, run_mission, run_shadow_session, run_stack_watched,
-    save_overlay_to, save_roster_to, save_stack_file, split_signed_mission_text,
+    parse_officer_snippet, read_daemon_status, read_safety_snapshot, run_arbiter_daemon_session,
+    run_mission, run_shadow_session, run_stack_watched, save_overlay_to, save_roster_to, save_stack_file, split_signed_mission_text,
     starter_overlay_toml, stop_requested, verify_signed_mission_text, write_stop_request,
 };
 use serde_json::{Value, json};
@@ -3059,28 +3058,31 @@ async fn cmd_daemon_run(
                     let _ = lease_client.release().await;
                 });
 
-                // Pipe 3: run guard + stack executor sharing the lease and reading Pipe 1 signals.
+                // Pipe 3: single-owner arbiter loop (Observe -> P0 Safety -> P1 Stop -> P2..PN Goals).
                 let res = if let Some(ref s) = sink {
                     let mut logged = LoggingClient::new(work_client, s.clone());
-                    let r = run_daemon_session_with_signals(
+                    let r = run_arbiter_daemon_session(
                         &mut logged,
                         &cfg,
                         &overlay,
                         &base_opts,
                         reconnect.reconnects,
                         Arc::clone(&signals),
+                        Arc::clone(&heartbeat),
                     )
                     .await;
                     let _ = logged.into_inner();
+                    s.flush();
                     r
                 } else {
-                    run_daemon_session_with_signals(
+                    run_arbiter_daemon_session(
                         &mut work_client,
                         &cfg,
                         &overlay,
                         &base_opts,
                         reconnect.reconnects,
                         Arc::clone(&signals),
+                        Arc::clone(&heartbeat),
                     )
                     .await
                 };

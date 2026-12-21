@@ -1,0 +1,2059 @@
+//! Single-owner tick-driven controller and resource arbiter for `gmind daemon run`.
+//!
+//! Architecture grounded in Simplex / Predictive Safety Filters, TCAS II priority override,
+//! NASA F Prime heartbeat watchdogs, Kleppmann lease fencing, and level-triggered reconciliation:
+//!
+//! - One owner loop executes every tick (<= 500 ms backstop, woken immediately by Pipe 1
+//!   `EventSignals` Notify). No background task cancels imperative futures or races on the lease.
+//! - Each tick runs in strict priority order:
+//!   1. Observe (`read_live_tick_batch` + cached static occluders/suns/modules + 3D player coords),
+//!   2. P0 Safety Shield (`EscapeMode` re-evaluated from live `WorldState` every tick, never blocking),
+//!   3. P1 Manual Stop (`control_file` checked on every tick, aborting/skipping crafting immediately),
+//!   4. P2..PN Active Goals (`tick(&ArbiterWorld) -> Propose | Done | Blocked`),
+//!   5. Deterministic `arbitrate()` accepting at most ONE command per `ResourceSlot` per tick so
+//!      foreground flight (`HullMotion`) and background crafting (`Printer(key)`) execute genuinely
+//!      concurrently while higher priorities always win resource conflicts.
+//! - Level-triggered persistence (`ArbiterState` in `daemon_state.json`) stores only what cannot be
+//!   observed from live space: active goals, completed mission keys, delivered/batch counts, active
+//!   printer job bindings, and a `PendingIntent` fence around non-idempotent commands.
+
+use crate::daemon::{
+    ContactTracker, DaemonConfig, DaemonReport, DaemonStatus, EventSignals, LeaseHeartbeat,
+    clear_control_file, dispatch_hooks, now_ms, stop_requested, write_daemon_status,
+};
+use crate::exec::nav::{DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M};
+use crate::guard::{cold_space_cast_candidates, should_cast_out_of_heat};
+use crate::mission::mission_sha256;
+use crate::overlay::LocalOverlay;
+use crate::resolve::{anti_sun_point, parse_vec3};
+use crate::runner::{RunOptions, find_cargo_item, is_no_active_job_error};
+use crate::safety::{
+    CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K, SafetyLimits, SafetySnapshot, SafetyVerdict,
+    StaggeredPollCache, build_live_world_state_from_tick, craft_player_hold,
+    evaluate_backup_decision, evaluate_inflight, read_live_tick_batch,
+};
+use crate::stack::load_stacked_missions_from_file;
+use crate::step::{ModuleTarget, Step, Target};
+use anyhow::{Context, Result};
+use ghost_world::atlas::Atlas;
+use ghost_world::leap::simulate_leap_leg;
+use ghost_world::safety_filter::{
+    BACKUP_LEAP_MIN_DISTANCE_M, BackupPlan, BackupPrimitive, ChainState, ProposedAction,
+    RiskEnvelope, SafetyCalibration, SafetyDecision, WorldState, chain, evaluate_safety_filter,
+};
+use ghost_world::shapes::{Vec3, norm, sub};
+use gmind_client::GhostClient;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Exclusive ship-local resource slot arbitrated on each tick.
+/// At most one command may claim each slot per tick.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "slot", rename_all = "snake_case")]
+pub enum ResourceSlot {
+    /// Guided movement, Leap engagement, stopping, docking, undocking.
+    HullMotion,
+    /// Mining beams and cutting lasers.
+    MinerOrWeapon,
+    /// Cast drive plotting, committing, and aborting.
+    CastSlot,
+    /// One onboard printer or refinery, keyed by machine name or module ID.
+    Printer { key: String },
+    /// Cargo loot, take, deposit, or transfer operations.
+    CargoTransfer,
+    /// Ship power, thermal/psyche consumables, hull rename.
+    ShipSystem,
+}
+
+/// Non-blocking single-tick command proposed by P0 safety or a prioritized goal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum ShipCommand {
+    Stop,
+    SetShipPower {
+        powered: bool,
+    },
+    CastAbort,
+    CancelDocking,
+    UseConsumable {
+        type_name: String,
+    },
+    FlyToPoint {
+        point: Vec3,
+        distance: f64,
+        go_around: bool,
+        activate_leap: bool,
+    },
+    DeactivateLeap,
+    CastToPoint {
+        point: Vec3,
+    },
+    StartCraft {
+        machine_key: String,
+        recipe_id: u64,
+        runs: u32,
+    },
+    CollectCraft {
+        machine_key: String,
+        recipe_id: u64,
+        fit: bool,
+    },
+    StartMining {
+        target_ball_id: String,
+    },
+    StopMining,
+    Dock {
+        target_ball_id: String,
+    },
+    Undock,
+}
+
+/// One candidate command submitted to the arbiter for this tick.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommandProposal {
+    /// Strict precedence: `0` = P0 Safety Shield, `1` = P1 Manual Stop, `2+` = mission priority + 1.
+    pub priority: u8,
+    pub goal_id: String,
+    pub resource: ResourceSlot,
+    pub command: ShipCommand,
+    pub reason: String,
+    /// When `Some`, records a durable `PendingIntent` in `daemon_state.json` around non-idempotent
+    /// commands (`start_job`, `deposit`, `transfer`) before sending the RPC.
+    pub non_idempotent_op: Option<String>,
+}
+
+/// Result of evaluating one non-blocking goal against live `ArbiterWorld`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GoalTick {
+    /// Zero or more non-blocking commands to submit to the arbiter on this tick.
+    Propose(Vec<CommandProposal>),
+    /// Goal is satisfied according to live world state (level-triggered completion).
+    Done,
+    /// Goal is waiting on a precondition (cooldown, busy printer, recharge) and yields free slots.
+    Blocked(String),
+}
+
+/// Observed state of one onboard industry printer/refinery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndustryJobState {
+    Idle,
+    Running,
+    Ready,
+}
+
+/// Live observed slot for one fitted printer/refinery.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndustrySlot {
+    pub module_id: Value,
+    pub type_name: String,
+    pub state: IndustryJobState,
+}
+
+/// Immutable canonical world snapshot built once at the start of every arbiter tick.
+#[derive(Debug, Clone)]
+pub struct ArbiterWorld {
+    pub tick: u64,
+    pub now_ms: u64,
+    pub snap: SafetySnapshot,
+    pub ws: WorldState,
+    pub chain_state: ChainState,
+    pub industry: HashMap<String, IndustrySlot>,
+    pub cargo_counts: HashMap<String, u64>,
+    pub fitted_leap_id: Option<Value>,
+    pub fitted_miner_id: Option<Value>,
+    pub craft_held_reason: Option<String>,
+}
+
+impl ArbiterWorld {
+    /// Looks up a fitted printer/refinery by normalized machine key (`type:<name>` or `id:<id>`).
+    pub fn find_printer(&self, machine_key: &str) -> Option<&IndustrySlot> {
+        if let Some(slot) = self.industry.get(machine_key) {
+            return Some(slot);
+        }
+        let lower = machine_key.to_ascii_lowercase();
+        if let Some(wanted_type) = lower.strip_prefix("type:") {
+            return self
+                .industry
+                .values()
+                .find(|s| s.type_name.to_ascii_lowercase().contains(wanted_type));
+        }
+        if let Some(wanted_id) = lower.strip_prefix("id:") {
+            return self.industry.values().find(|s| {
+                s.module_id
+                    .as_u64()
+                    .map(|n| n.to_string())
+                    .or_else(|| s.module_id.as_str().map(str::to_owned))
+                    .is_some_and(|id| id == wanted_id)
+            });
+        }
+        self.industry
+            .values()
+            .find(|s| s.type_name.to_ascii_lowercase().contains(&lower))
+    }
+
+    /// Best known shade point from live occluders or atlas shades (used by `SeekShade`).
+    pub fn nearest_shade_point(&self) -> Option<Vec3> {
+        let here = self.snap.position?;
+        let sun = self.ws.sun_pos;
+        let mut best: Option<(f64, Vec3)> = None;
+        for occ in &self.ws.occluders {
+            if occ.is_decor {
+                continue;
+            }
+            let pt = occ
+                .exact_shade_point
+                .or_else(|| anti_sun_point(occ.pos, occ.radius_m, sun, 60.0));
+            if let Some(p) = pt {
+                let d = norm(sub(p, here));
+                if best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, p));
+                }
+            }
+        }
+        for &p in &self.ws.atlas_shades {
+            let d = norm(sub(p, here));
+            if best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, p));
+            }
+        }
+        best.map(|(_, p)| p)
+    }
+}
+
+/// Level-triggered non-blocking goal kinds lifted from `.gmind` / `.json` missions or direct specs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GoalKind {
+    /// Fly into verified shade (`external_k < max_external_k`). Done immediately if already shaded.
+    SeekShade { max_external_k: f64 },
+    /// Fly to a 3D coordinate within `gap_m` (or stop early if `stop_when_shaded` and shaded).
+    FlyToPoint {
+        point: Vec3,
+        gap_m: f64,
+        #[serde(default)]
+        stop_when_shaded: bool,
+    },
+    /// Wait until ship capacitor reaches `target_mj` (yields free printer slots while waiting).
+    RechargeCap { target_mj: f64 },
+    /// Hold until `until_ms` (Unix ms), yielding free printer slots while waiting.
+    WaitUntil {
+        #[serde(default)]
+        duration_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_ms: Option<u64>,
+    },
+    /// Mine until `cargo_counts[resource_name] + delivered >= target_qty`.
+    HarvestQuota {
+        resource_name: String,
+        target_qty: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_ball_id: Option<String>,
+    },
+    /// Background craft + collect loop on one onboard printer (`target_batches` runs).
+    CraftOrder {
+        machine_key: String,
+        recipe_id: u64,
+        runs: u32,
+        target_batches: u32,
+        #[serde(default)]
+        completed_batches: u32,
+        #[serde(default)]
+        fit: bool,
+    },
+    /// Dock at a resolved structure ball ID (done when `ws.docked`).
+    DockAt { target_ball_id: String },
+    /// Undock into space (done when `!ws.docked && snap.in_space`).
+    Undock,
+    /// Ordered sequence of level-triggered sub-goals lifted from a mission file.
+    Sequence {
+        steps: Vec<GoalKind>,
+        #[serde(default)]
+        cursor: usize,
+    },
+}
+
+/// One prioritized active goal tracked by the arbiter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActiveGoal {
+    pub id: String,
+    pub priority: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_sha256: Option<String>,
+    /// True for background craft goals that survive non-attack foreground drops.
+    #[serde(default)]
+    pub background: bool,
+    pub goal: GoalKind,
+}
+
+impl ActiveGoal {
+    /// Non-blocking per-tick evaluation of this goal against live `ArbiterWorld`.
+    pub fn tick(
+        &mut self,
+        world: &ArbiterWorld,
+        delivered: &BTreeMap<String, u64>,
+        options: &RunOptions,
+    ) -> GoalTick {
+        let arbiter_prio = self.priority.saturating_add(1).max(2);
+        tick_goal_kind(
+            &self.id,
+            arbiter_prio,
+            &mut self.goal,
+            world,
+            delivered,
+            options,
+        )
+    }
+}
+
+fn tick_goal_kind(
+    goal_id: &str,
+    priority: u8,
+    kind: &mut GoalKind,
+    world: &ArbiterWorld,
+    delivered: &BTreeMap<String, u64>,
+    options: &RunOptions,
+) -> GoalTick {
+    match kind {
+        GoalKind::SeekShade { max_external_k } => {
+            if world.snap.external_k < *max_external_k {
+                return GoalTick::Done;
+            }
+            if let Some(point) = world.nearest_shade_point() {
+                let here = world.snap.position.unwrap_or(point);
+                let dist = norm(sub(point, here));
+                let activate_leap = should_use_leap(world, dist);
+                GoalTick::Propose(vec![CommandProposal {
+                    priority,
+                    goal_id: goal_id.to_owned(),
+                    resource: ResourceSlot::HullMotion,
+                    command: ShipCommand::FlyToPoint {
+                        point,
+                        distance: 50.0,
+                        go_around: !activate_leap,
+                        activate_leap,
+                    },
+                    reason: format!("seek shade {:.0} m away", dist),
+                    non_idempotent_op: None,
+                }])
+            } else {
+                GoalTick::Blocked("no shade occluder in range".into())
+            }
+        }
+        GoalKind::FlyToPoint {
+            point,
+            gap_m,
+            stop_when_shaded,
+        } => {
+            if *stop_when_shaded && world.snap.is_shaded(options.limits.sunlit_k) {
+                return GoalTick::Done;
+            }
+            let Some(here) = world.snap.position else {
+                return GoalTick::Blocked("ship position unavailable".into());
+            };
+            let dist = norm(sub(*point, here));
+            if dist <= *gap_m + 50.0 {
+                return GoalTick::Done;
+            }
+            // Optional timed local collision/octree detour hook.
+            let mut leg_target = *point;
+            if let Some(ref hook) = options.detour_hook
+                && let Ok(reply) = hook.query(&DetourQuery {
+                    solar_system_id: world.snap.solar_system_id,
+                    from: here,
+                    to: *point,
+                    ship_radius_m: world.ws.ship_radius_m.max(28.0),
+                })
+            {
+                match reply {
+                    DetourReply::Clear => {}
+                    DetourReply::Shut => {
+                        return GoalTick::Blocked("detour hook reported corridor shut".into());
+                    }
+                    DetourReply::LeapVia { point: via } => {
+                        leg_target = via;
+                    }
+                    DetourReply::RockPath { waypoints } => {
+                        if let Some(&first_wp) = waypoints.first() {
+                            leg_target = first_wp;
+                        }
+                    }
+                }
+            }
+            let leg_dist = norm(sub(leg_target, here));
+            let activate_leap = should_use_leap(world, leg_dist);
+            GoalTick::Propose(vec![CommandProposal {
+                priority,
+                goal_id: goal_id.to_owned(),
+                resource: ResourceSlot::HullMotion,
+                command: ShipCommand::FlyToPoint {
+                    point: leg_target,
+                    distance: *gap_m,
+                    go_around: !activate_leap,
+                    activate_leap,
+                },
+                reason: format!("fly to waypoint ({:.0} m remaining)", dist),
+                non_idempotent_op: None,
+            }])
+        }
+        GoalKind::RechargeCap { target_mj } => {
+            if world.snap.capacitor >= *target_mj {
+                return GoalTick::Done;
+            }
+            if !world.snap.is_shaded(options.limits.sunlit_k)
+                && let Some(point) = world.nearest_shade_point()
+            {
+                return GoalTick::Propose(vec![CommandProposal {
+                    priority,
+                    goal_id: goal_id.to_owned(),
+                    resource: ResourceSlot::HullMotion,
+                    command: ShipCommand::FlyToPoint {
+                        point,
+                        distance: 50.0,
+                        go_around: true,
+                        activate_leap: false,
+                    },
+                    reason: "move to shade while recharging capacitor".into(),
+                    non_idempotent_op: None,
+                }]);
+            }
+            GoalTick::Blocked(format!(
+                "recharging capacitor {:.1}/{:.1} MJ",
+                world.snap.capacitor, target_mj
+            ))
+        }
+        GoalKind::WaitUntil {
+            duration_ms,
+            until_ms,
+        } => {
+            let deadline = *until_ms.get_or_insert_with(|| world.now_ms.saturating_add(*duration_ms));
+            if world.now_ms >= deadline {
+                GoalTick::Done
+            } else {
+                GoalTick::Blocked(format!(
+                    "waiting {:.1} s",
+                    deadline.saturating_sub(world.now_ms) as f64 / 1000.0
+                ))
+            }
+        }
+        GoalKind::HarvestQuota {
+            resource_name,
+            target_qty,
+            target_ball_id,
+        } => {
+            let key = resource_name.to_ascii_lowercase();
+            let in_hold = world.cargo_counts.get(&key).copied().unwrap_or(0);
+            let done_qty = delivered.get(&key).copied().unwrap_or(0);
+            if in_hold.saturating_add(done_qty) >= *target_qty {
+                return GoalTick::Done;
+            }
+            let Some(bid) = target_ball_id.as_deref() else {
+                return GoalTick::Blocked(format!("no target ball resolved for {resource_name}"));
+            };
+            // Certify StartMining through ghost-world beam corridor checks before firing.
+            let target_pos = world
+                .ws
+                .occluders
+                .iter()
+                .find(|o| o.ball_id == bid)
+                .map(|o| o.pos);
+            let cal = SafetyCalibration::default();
+            let decision = evaluate_safety_filter(
+                &world.ws,
+                &ProposedAction::StartMining {
+                    target_ball_id: bid.to_owned(),
+                    target_pos,
+                },
+                &cal,
+            );
+            if !matches!(decision, SafetyDecision::Allow { .. }) {
+                return GoalTick::Blocked(format!("mining {bid} blocked by safety certifier"));
+            }
+            GoalTick::Propose(vec![CommandProposal {
+                priority,
+                goal_id: goal_id.to_owned(),
+                resource: ResourceSlot::MinerOrWeapon,
+                command: ShipCommand::StartMining {
+                    target_ball_id: bid.to_owned(),
+                },
+                reason: format!(
+                    "harvest {resource_name} ({}/{target_qty})",
+                    in_hold + done_qty
+                ),
+                non_idempotent_op: None,
+            }])
+        }
+        GoalKind::CraftOrder {
+            machine_key,
+            recipe_id,
+            runs,
+            target_batches,
+            completed_batches,
+            fit,
+        } => {
+            if *completed_batches >= *target_batches {
+                return GoalTick::Done;
+            }
+            let Some(slot) = world.find_printer(machine_key) else {
+                return GoalTick::Blocked(format!("printer {machine_key} not found"));
+            };
+            match slot.state {
+                IndustryJobState::Ready => GoalTick::Propose(vec![CommandProposal {
+                    priority,
+                    goal_id: goal_id.to_owned(),
+                    resource: ResourceSlot::Printer {
+                        key: machine_key.clone(),
+                    },
+                    command: ShipCommand::CollectCraft {
+                        machine_key: machine_key.clone(),
+                        recipe_id: *recipe_id,
+                        fit: *fit,
+                    },
+                    reason: format!("collect ready recipe {recipe_id} on {machine_key}"),
+                    non_idempotent_op: Some(format!("collect_output:{machine_key}:{recipe_id}")),
+                }]),
+                IndustryJobState::Running => {
+                    GoalTick::Blocked(format!("printer {machine_key} busy"))
+                }
+                IndustryJobState::Idle => {
+                    if let Some(ref hold) = world.craft_held_reason {
+                        return GoalTick::Blocked(format!("craft held: {hold}"));
+                    }
+                    GoalTick::Propose(vec![CommandProposal {
+                        priority,
+                        goal_id: goal_id.to_owned(),
+                        resource: ResourceSlot::Printer {
+                            key: machine_key.clone(),
+                        },
+                        command: ShipCommand::StartCraft {
+                            machine_key: machine_key.clone(),
+                            recipe_id: *recipe_id,
+                            runs: *runs,
+                        },
+                        reason: format!(
+                            "start craft recipe {recipe_id} x{runs} on {machine_key} ({}/{target_batches})",
+                            *completed_batches + 1
+                        ),
+                        non_idempotent_op: Some(format!("start_job:{machine_key}:{recipe_id}")),
+                    }])
+                }
+            }
+        }
+        GoalKind::DockAt { target_ball_id } => {
+            if world.ws.docked {
+                return GoalTick::Done;
+            }
+            GoalTick::Propose(vec![CommandProposal {
+                priority,
+                goal_id: goal_id.to_owned(),
+                resource: ResourceSlot::HullMotion,
+                command: ShipCommand::Dock {
+                    target_ball_id: target_ball_id.clone(),
+                },
+                reason: format!("dock at {target_ball_id}"),
+                non_idempotent_op: None,
+            }])
+        }
+        GoalKind::Undock => {
+            if !world.ws.docked && world.snap.in_space {
+                return GoalTick::Done;
+            }
+            GoalTick::Propose(vec![CommandProposal {
+                priority,
+                goal_id: goal_id.to_owned(),
+                resource: ResourceSlot::HullMotion,
+                command: ShipCommand::Undock,
+                reason: "undock into space".into(),
+                non_idempotent_op: None,
+            }])
+        }
+        GoalKind::Sequence { steps, cursor } => {
+            while *cursor < steps.len() {
+                match tick_goal_kind(
+                    goal_id,
+                    priority,
+                    &mut steps[*cursor],
+                    world,
+                    delivered,
+                    options,
+                ) {
+                    GoalTick::Done => {
+                        *cursor += 1;
+                    }
+                    other => return other,
+                }
+            }
+            GoalTick::Done
+        }
+    }
+}
+
+fn should_use_leap(world: &ArbiterWorld, dist_m: f64) -> bool {
+    if dist_m < MULTIHOP_LEAP_MIN_M
+        || !world.ws.ship_params.has_online_leap
+        || world.fitted_leap_id.is_none()
+    {
+        return false;
+    }
+    let leg = simulate_leap_leg(&world.ws.ship_params, dist_m, 1_500.0, 0.8, false);
+    leg.cap_used_mj <= world.ws.cap_mj + 0.5
+}
+
+/// Non-blocking P0 Safety Shield mode machine (re-evaluated every tick against live `WorldState`).
+#[derive(Debug, Default, Clone)]
+pub struct EscapeMode {
+    pub active: bool,
+    pub recoverable: bool,
+    pub last_contact: Option<String>,
+    pub salve_used_ms: u64,
+    pub psyche_used_ms: u64,
+}
+
+/// Result of one tick of `EscapeMode`.
+#[derive(Debug, Clone)]
+pub enum EscapeTick {
+    /// Safety chain is closed and no escape is active; goals may run normally.
+    Nominal,
+    /// Safety shield is active: emit these P0 proposals and block listed resource slots.
+    Active {
+        proposals: Vec<CommandProposal>,
+        blocked_slots: HashSet<ResourceSlot>,
+        contact_label: String,
+        reason: String,
+    },
+    /// Escape just finished (chain closed + cooled in shade); resume or drop foreground goals.
+    Resolved { drop_foreground: bool },
+}
+
+impl EscapeMode {
+    /// Evaluates `world.chain_state` on every tick. Because this is non-blocking, a new threat
+    /// arriving while cooling from heat immediately re-plans and downgrades `recoverable = false`.
+    pub fn tick(
+        &mut self,
+        world: &ArbiterWorld,
+        base_hull: f64,
+        options: &RunOptions,
+    ) -> EscapeTick {
+        let inflight_bad = !matches!(
+            evaluate_inflight(&world.snap, base_hull, &options.limits),
+            SafetyVerdict::Safe
+        );
+        let chain_open = matches!(world.chain_state, ChainState::Open { .. });
+
+        if chain_open || inflight_bad {
+            let (contact_label, reason, plan, drops_mission) = match &world.chain_state {
+                ChainState::Open {
+                    contact,
+                    plan,
+                    reason,
+                } => (
+                    format!("{contact:?}"),
+                    reason.clone(),
+                    plan.clone(),
+                    contact.drops_mission(),
+                ),
+                ChainState::Closed { best_backup, .. } => (
+                    "Inflight".into(),
+                    "in-flight safety limit triggered".into(),
+                    Some(best_backup.clone()),
+                    true,
+                ),
+            };
+            let is_recov = !drops_mission && options.auto_resume;
+            if !self.active {
+                self.active = true;
+                self.recoverable = is_recov;
+            } else if !is_recov {
+                // Escalation during an ongoing recoverable cooldown immediately drops foreground.
+                self.recoverable = false;
+            }
+            self.last_contact = Some(contact_label.clone());
+
+            let mut blocked = HashSet::new();
+            blocked.insert(ResourceSlot::HullMotion);
+            blocked.insert(ResourceSlot::MinerOrWeapon);
+            blocked.insert(ResourceSlot::CastSlot);
+            blocked.insert(ResourceSlot::CargoTransfer);
+
+            if !options.auto_escape {
+                return EscapeTick::Active {
+                    proposals: vec![CommandProposal {
+                        priority: 0,
+                        goal_id: "P0:safety".into(),
+                        resource: ResourceSlot::HullMotion,
+                        command: ShipCommand::Stop,
+                        reason: format!("stop-only safety abort: {reason}"),
+                        non_idempotent_op: None,
+                    }],
+                    blocked_slots: blocked,
+                    contact_label,
+                    reason,
+                };
+            }
+
+            let mut proposals = Vec::new();
+            // 1. Restore ship power if disabled.
+            if !world.ws.ship_powered {
+                proposals.push(CommandProposal {
+                    priority: 0,
+                    goal_id: "P0:safety".into(),
+                    resource: ResourceSlot::ShipSystem,
+                    command: ShipCommand::SetShipPower { powered: true },
+                    reason: "restore ship power before escape".into(),
+                    non_idempotent_op: None,
+                });
+            }
+
+            let backup: Option<BackupPlan> = plan.or_else(|| evaluate_backup_decision(&world.ws).1);
+            let want_cast = backup
+                .as_ref()
+                .is_some_and(|b| should_cast_out_of_heat(&world.ws, b));
+
+            // 2. Cancel active docking or conflicting cast plot.
+            if world.ws.docking_mode {
+                proposals.push(CommandProposal {
+                    priority: 0,
+                    goal_id: "P0:safety".into(),
+                    resource: ResourceSlot::HullMotion,
+                    command: ShipCommand::CancelDocking,
+                    reason: "cancel docking during safety escape".into(),
+                    non_idempotent_op: None,
+                });
+            }
+            if world.ws.cast_plotted && !want_cast {
+                proposals.push(CommandProposal {
+                    priority: 0,
+                    goal_id: "P0:safety".into(),
+                    resource: ResourceSlot::CastSlot,
+                    command: ShipCommand::CastAbort,
+                    reason: "abort conflicting cast plot".into(),
+                    non_idempotent_op: None,
+                });
+            }
+
+            // 3. Wrap thermal salve or psyche inoculation when requested (20 s cooldown).
+            if let Some(ref b) = backup {
+                if b.use_thermal_salve
+                    && world.ws.thermal_salves > 0
+                    && world.now_ms.saturating_sub(self.salve_used_ms) >= 20_000
+                {
+                    self.salve_used_ms = world.now_ms;
+                    proposals.push(CommandProposal {
+                        priority: 0,
+                        goal_id: "P0:safety".into(),
+                        resource: ResourceSlot::ShipSystem,
+                        command: ShipCommand::UseConsumable {
+                            type_name: "Thermal Salve".into(),
+                        },
+                        reason: "wrap Thermal Salve for safety escape".into(),
+                        non_idempotent_op: None,
+                    });
+                } else if b.use_psyche_inoc
+                    && world.ws.psyche_inoculations > 0
+                    && world.now_ms.saturating_sub(self.psyche_used_ms) >= 20_000
+                {
+                    self.psyche_used_ms = world.now_ms;
+                    proposals.push(CommandProposal {
+                        priority: 0,
+                        goal_id: "P0:safety".into(),
+                        resource: ResourceSlot::ShipSystem,
+                        command: ShipCommand::UseConsumable {
+                            type_name: "Psyche Inoculation".into(),
+                        },
+                        reason: "wrap Psyche Inoculation for strain/corruption".into(),
+                        non_idempotent_op: None,
+                    });
+                }
+            }
+
+            // 4. Emit the non-blocking escape actuator command for this tick.
+            if want_cast {
+                let cands = cold_space_cast_candidates(&world.ws);
+                if let Some(&pt) = cands.first() {
+                    proposals.push(CommandProposal {
+                        priority: 0,
+                        goal_id: "P0:safety".into(),
+                        resource: ResourceSlot::CastSlot,
+                        command: ShipCommand::CastToPoint { point: pt },
+                        reason: format!("cast to 300 Gm cold space ({contact_label})"),
+                        non_idempotent_op: None,
+                    });
+                }
+            } else if let Some(ref b) = backup {
+                let dest = match b.primitive {
+                    BackupPrimitive::Shade { point, .. } => Some(point),
+                    BackupPrimitive::AwayThenShade { shade_point, .. } => Some(shade_point),
+                    BackupPrimitive::Hold => world.nearest_shade_point(),
+                };
+                if let Some(point) = dest {
+                    let here = world.snap.position.unwrap_or(world.ws.pos);
+                    let dist = norm(sub(point, here));
+                    let activate_leap =
+                        dist >= BACKUP_LEAP_MIN_DISTANCE_M && should_use_leap(world, dist);
+                    proposals.push(CommandProposal {
+                        priority: 0,
+                        goal_id: "P0:safety".into(),
+                        resource: ResourceSlot::HullMotion,
+                        command: ShipCommand::FlyToPoint {
+                            point,
+                            distance: 50.0,
+                            go_around: !activate_leap,
+                            activate_leap,
+                        },
+                        reason: format!("escape toward shade ({:.0} m, {contact_label})", dist),
+                        non_idempotent_op: None,
+                    });
+                } else {
+                    proposals.push(CommandProposal {
+                        priority: 0,
+                        goal_id: "P0:safety".into(),
+                        resource: ResourceSlot::HullMotion,
+                        command: ShipCommand::Stop,
+                        reason: format!("hold safe stop ({contact_label})"),
+                        non_idempotent_op: None,
+                    });
+                }
+            }
+
+            return EscapeTick::Active {
+                proposals,
+                blocked_slots: blocked,
+                contact_label,
+                reason,
+            };
+        }
+
+        // Chain is closed: if we were escaping, wait until shaded and cooled before resolving.
+        if self.active {
+            let shaded = world.snap.is_shaded(options.limits.sunlit_k);
+            let cool = world.snap.internal_k <= world.snap.overheat_at_k - 50.0;
+            if shaded && cool {
+                self.active = false;
+                let drop_fg = !self.recoverable;
+                self.recoverable = false;
+                return EscapeTick::Resolved {
+                    drop_foreground: drop_fg,
+                };
+            }
+            let mut blocked = HashSet::new();
+            blocked.insert(ResourceSlot::HullMotion);
+            blocked.insert(ResourceSlot::MinerOrWeapon);
+            blocked.insert(ResourceSlot::CastSlot);
+            return EscapeTick::Active {
+                proposals: vec![CommandProposal {
+                    priority: 0,
+                    goal_id: "P0:safety".into(),
+                    resource: ResourceSlot::HullMotion,
+                    command: ShipCommand::Stop,
+                    reason: format!(
+                        "cooling in shade ({:.0} K / {:.0} K)",
+                        world.snap.internal_k, world.snap.overheat_at_k
+                    ),
+                    non_idempotent_op: None,
+                }],
+                blocked_slots: blocked,
+                contact_label: "Cooldown".into(),
+                reason: "waiting for thermal cooldown in shade".into(),
+            };
+        }
+
+        EscapeTick::Nominal
+    }
+}
+
+/// Deterministic per-tick resource arbiter: sorts proposals by `(priority, goal_id)` and accepts at
+/// most ONE command per `ResourceSlot`, rejecting any slot blocked by P0 safety.
+pub fn arbitrate(
+    mut proposals: Vec<CommandProposal>,
+    blocked_slots: &HashSet<ResourceSlot>,
+) -> Vec<CommandProposal> {
+    proposals.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.goal_id.cmp(&b.goal_id)));
+    let mut claimed: HashSet<ResourceSlot> = HashSet::new();
+    let mut winners = Vec::new();
+    for p in proposals {
+        // P0 Safety proposals may claim slots that are blocked for lower priorities.
+        if p.priority > 0 && blocked_slots.contains(&p.resource) {
+            continue;
+        }
+        if claimed.insert(p.resource.clone()) {
+            winners.push(p);
+        }
+    }
+    winners
+}
+
+/// Durable intent record written around non-idempotent RPCs (`start_job`, `deposit`, `transfer`)
+/// so a crash or restart never blindly submits a duplicate side effect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingIntent {
+    pub goal_id: String,
+    pub op: String,
+    pub started_ms: u64,
+}
+
+/// Level-triggered durable daemon state (`daemon_state.json`).
+/// Persists ONLY what cannot be observed from live space: active goals, completed mission keys,
+/// delivered counts, active printer bindings, and any in-flight non-idempotent intent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArbiterState {
+    pub version: u32,
+    pub goals: Vec<ActiveGoal>,
+    #[serde(default)]
+    pub completed_missions: BTreeSet<String>,
+    #[serde(default)]
+    pub delivered: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub active_jobs: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_intent: Option<PendingIntent>,
+    pub updated_ms: u64,
+}
+
+impl Default for ArbiterState {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            goals: Vec::new(),
+            completed_missions: BTreeSet::new(),
+            delivered: BTreeMap::new(),
+            active_jobs: BTreeMap::new(),
+            pending_intent: None,
+            updated_ms: now_ms(),
+        }
+    }
+}
+
+impl ArbiterState {
+    pub fn load(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading arbiter state {}", path.display()))?;
+        serde_json::from_str(&raw)
+            .with_context(|| format!("parsing arbiter state {}", path.display()))
+    }
+
+    pub fn save(&mut self, path: &Path) -> Result<()> {
+        self.updated_ms = now_ms();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
+
+/// Lifts a mission's typed `Step` list into a level-triggered `ActiveGoal` for the arbiter.
+pub fn mission_to_active_goal(
+    mission_id: &str,
+    priority: u8,
+    mission_sha: &str,
+    steps: &[crate::step::MissionStep],
+) -> Option<ActiveGoal> {
+    let mut lifted = Vec::new();
+    let mut all_background = !steps.is_empty();
+
+    for ms in steps {
+        match &ms.step {
+            Step::Shade { .. } => {
+                all_background = false;
+                lifted.push(GoalKind::SeekShade {
+                    max_external_k: CRAFT_VERIFIED_SHADE_K,
+                });
+            }
+            Step::Travel {
+                point: Some(pt),
+                gap,
+                shade,
+                ..
+            } => {
+                all_background = false;
+                lifted.push(GoalKind::FlyToPoint {
+                    point: *pt,
+                    gap_m: gap.unwrap_or(50.0),
+                    stop_when_shaded: shade.unwrap_or(false),
+                });
+            }
+            Step::Travel {
+                shade: Some(true), ..
+            } => {
+                all_background = false;
+                lifted.push(GoalKind::SeekShade {
+                    max_external_k: CRAFT_VERIFIED_SHADE_K,
+                });
+            }
+            Step::Route { point, gap } => {
+                all_background = false;
+                lifted.push(GoalKind::FlyToPoint {
+                    point: *point,
+                    gap_m: gap.unwrap_or(50.0),
+                    stop_when_shaded: false,
+                });
+            }
+            Step::Wait { seconds } => {
+                lifted.push(GoalKind::WaitUntil {
+                    duration_ms: (*seconds * 1000.0).max(0.0) as u64,
+                    until_ms: None,
+                });
+            }
+            Step::Recharge { to } => {
+                lifted.push(GoalKind::RechargeCap { target_mj: *to });
+            }
+            Step::Craft {
+                module,
+                module_id,
+                recipe_id,
+                runs,
+                fit,
+                ..
+            } => {
+                let machine_key = match (module, module_id) {
+                    (Some(ModuleTarget::ByName(n)), _) => format!("type:{}", n.to_ascii_lowercase()),
+                    (Some(ModuleTarget::ByType(t)), _) => {
+                        format!("type:{}", t.type_name.to_ascii_lowercase())
+                    }
+                    (Some(ModuleTarget::ById(id)), _) | (None, Some(id)) => format!("id:{id}"),
+                    (None, None) => "type:printer".into(),
+                };
+                let run_count = runs.unwrap_or(1).clamp(1, u32::MAX as u64) as u32;
+                lifted.push(GoalKind::CraftOrder {
+                    machine_key,
+                    recipe_id: *recipe_id,
+                    runs: run_count,
+                    target_batches: 1,
+                    completed_batches: 0,
+                    fit: *fit,
+                });
+            }
+            Step::Harvest {
+                kind,
+                target,
+                stock,
+                ..
+            } => {
+                all_background = false;
+                let bid = match target {
+                    Some(Target::ByBallId(b)) => Some(b.clone()),
+                    _ => None,
+                };
+                lifted.push(GoalKind::HarvestQuota {
+                    resource_name: kind.clone(),
+                    target_qty: (*stock).max(1.0) as u64,
+                    target_ball_id: bid,
+                });
+            }
+            Step::Dock {
+                target: Target::ByBallId(bid),
+                ..
+            } => {
+                all_background = false;
+                lifted.push(GoalKind::DockAt {
+                    target_ball_id: bid.clone(),
+                });
+            }
+            Step::Undock {} => {
+                all_background = false;
+                lifted.push(GoalKind::Undock);
+            }
+            _ => {
+                all_background = false;
+            }
+        }
+    }
+
+    if lifted.is_empty() {
+        return None;
+    }
+    let goal = if lifted.len() == 1 {
+        lifted.remove(0)
+    } else {
+        GoalKind::Sequence {
+            steps: lifted,
+            cursor: 0,
+        }
+    };
+    Some(ActiveGoal {
+        id: mission_id.to_owned(),
+        priority,
+        mission_sha256: Some(mission_sha.to_owned()),
+        background: all_background,
+        goal,
+    })
+}
+
+/// Runs the single-owner tick-driven arbiter daemon session over an authenticated `GhostClient`.
+///
+/// Replaces blocking inline stack execution with one owner loop:
+/// - Wakes immediately on Pipe 1 events via `EventSignals::wait_or_timeout` (<= 500 ms backstop).
+/// - Beats the F Prime `LeaseHeartbeat` every tick and honors `take_reclaimed()` fencing.
+/// - Evaluates P0 Safety Shield (`EscapeMode`), P1 Manual Stop, and P2..PN Goals on every tick.
+/// - Arbitrates shared resources (`HullMotion`, `MinerOrWeapon`, `CastSlot`, `Printer(key)`) so
+///   background crafts run concurrently with foreground flight while higher priorities win conflicts.
+/// - Persists level-triggered `ArbiterState` (`daemon_state.json`) across restarts and binary swaps.
+pub async fn run_arbiter_daemon_session(
+    client: &mut impl GhostClient,
+    config: &DaemonConfig,
+    overlay: &LocalOverlay,
+    base_options: &RunOptions,
+    reconnects: u64,
+    signals: Arc<EventSignals>,
+    heartbeat: Arc<LeaseHeartbeat>,
+) -> Result<DaemonReport> {
+    let state_path = config.status_file.with_file_name("daemon_state.json");
+    let mut state = ArbiterState::load(&state_path).unwrap_or_default();
+    let mut poll_cache = StaggeredPollCache::new();
+    let mut contacts = ContactTracker::default();
+    let mut escape = EscapeMode::default();
+    let mut atlas = config
+        .atlas_path
+        .as_deref()
+        .and_then(|p| Atlas::load(p).ok())
+        .unwrap_or_default();
+    let limits = overlay.tighten_limits(SafetyLimits::default());
+    let env = RiskEnvelope::default();
+    let cal = SafetyCalibration::default();
+
+    let mut ticks = 0u64;
+    let mut guard_escapes = 0u64;
+    let mut stack_runs = 0u64;
+    let mut baseline_hull: Option<f64> = None;
+    let mut last_stack_raw: Option<String> = None;
+    let mut last_industry_tick = 0u64;
+    let mut industry_slots: HashMap<String, IndustrySlot> = HashMap::new();
+    let mut cargo_counts: HashMap<String, u64> = HashMap::new();
+    let mut fitted_leap_id: Option<Value> = None;
+    let mut fitted_miner_id: Option<Value> = None;
+    let mut last_chain_key: Option<String> = None;
+
+    if let Some(ref sink) = base_options.log {
+        sink.write(
+            "meta",
+            "start",
+            json!({
+                "mode": "arbiter",
+                "version": env!("CARGO_PKG_VERSION"),
+                "pid": std::process::id(),
+                "read_only": false,
+            }),
+        );
+        sink.write("decision", "mode", json!({"mode": "arbiter"}));
+    }
+
+    // Optional startup hull rename from LocalOverlay (zero private names in gmind).
+    if let Some(ref wanted_name) = overlay.preferred_ship_name
+        && !wanted_name.trim().is_empty()
+        && let Ok(st) = client.call("get_ship_state", json!({})).await
+        && st["ship_name"].as_str() != Some(wanted_name.as_str())
+    {
+        let _ = client
+            .call("rename_ship", json!({"name": wanted_name}))
+            .await;
+    }
+
+    let mut status = DaemonStatus {
+        pid: std::process::id(),
+        state: "arbiter".into(),
+        updated_ms: now_ms(),
+        ticks: 0,
+        reconnects,
+        guard_escapes: 0,
+        stack_runs: 0,
+        last_event: Some("started".into()),
+        solar_system_id: None,
+        external_k: None,
+    };
+    write_daemon_status(&config.status_file, &status);
+
+    loop {
+        let tick_started = Instant::now();
+        heartbeat.beat();
+
+        // P1: Manual stop is checked on EVERY tick before any craft or flight action.
+        if let Some(reason) = stop_requested(&config.control_file) {
+            let _ = client.call("stop", json!({})).await;
+            clear_control_file(&config.control_file);
+            let _ = state.save(&state_path);
+            status.state = "stopped".into();
+            status.updated_ms = now_ms();
+            status.last_event = Some(format!("stop: {reason}"));
+            write_daemon_status(&config.status_file, &status);
+            dispatch_hooks(&config.hooks, "stop", &json!({"reason": reason}));
+            return Ok(DaemonReport {
+                ticks,
+                guard_escapes,
+                stack_runs,
+                stopped_cleanly: true,
+                stop_reason: Some(reason),
+            });
+        }
+
+        if config.max_ticks > 0 && ticks >= config.max_ticks {
+            let _ = state.save(&state_path);
+            status.state = "idle_done".into();
+            status.updated_ms = now_ms();
+            write_daemon_status(&config.status_file, &status);
+            return Ok(DaemonReport {
+                ticks,
+                guard_escapes,
+                stack_runs,
+                stopped_cleanly: true,
+                stop_reason: None,
+            });
+        }
+
+        ticks += 1;
+        if signals.take_object_changed() {
+            poll_cache.notify_object_event();
+        }
+        if signals.take_dock_changed() {
+            poll_cache.invalidate_modules();
+            fitted_leap_id = None;
+            fitted_miner_id = None;
+        }
+        let industry_wakeup = signals.take_industry_job_ready();
+
+        // 1. OBSERVE: one batched telemetry RPC + cached static occluders + 3D player coords.
+        let (snap, extras) = read_live_tick_batch(client, &limits).await?;
+        let base_hull = *baseline_hull.get_or_insert(snap.hull_damage);
+        status.ticks = ticks;
+        status.updated_ms = now_ms();
+        status.solar_system_id = Some(snap.solar_system_id);
+        status.external_k = Some(snap.external_k);
+
+        let mut ws =
+            build_live_world_state_from_tick(client, &snap, &extras, overlay, &mut poll_cache)
+                .await;
+        atlas.populate_world_state(snap.solar_system_id, &mut ws);
+
+        if signals.take_under_fire() {
+            ws.threats.under_active_fire = true;
+            ws.threats.attacking_me = true;
+        }
+        if signals.take_locked() {
+            ws.threats.targeting_me = true;
+        }
+        if snap.hull_damage > base_hull + 0.5 {
+            ws.threats.hull_damage_rose = true;
+        }
+
+        let _ = contacts.evaluate_tick(&snap, &limits, overlay, &mut ws, base_options.log.as_ref());
+
+        // Refresh fitted Leap/miner IDs once (or after dock_changed).
+        if ticks == 1 || fitted_leap_id.is_none() {
+            if let Some(ref ab) = extras.abilities
+                && let Some(arr) = ab["abilities"].as_array()
+                && let Some(leap) = arr.iter().find(|a| {
+                    a["name"]
+                        .as_str()
+                        .or_else(|| a["type_name"].as_str())
+                        .is_some_and(|n| n.to_ascii_lowercase().contains("leap"))
+                })
+            {
+                fitted_leap_id = leap.get("module_id").cloned().filter(|v| !v.is_null());
+            }
+            if fitted_miner_id.is_none()
+                && let Ok(mods) = client.call("list_modules", json!({})).await
+                && let Some(arr) = mods["modules"].as_array()
+                && let Some(miner) = arr.iter().find(|m| {
+                    let ty = m["type_name"].as_str().unwrap_or("").to_ascii_lowercase();
+                    ty.contains("mining") || ty.contains("cutting laser")
+                })
+            {
+                fitted_miner_id = miner.get("module_id").cloned().filter(|v| !v.is_null());
+            }
+        }
+
+        // Persist verified shade observations (< 50 K) into local Atlas automatically.
+        if snap.solar_system_id != 0
+            && snap.external_k < CRAFT_VERIFIED_SHADE_K
+            && let Some(pos) = snap.position
+        {
+            let sys = atlas.system_mut(snap.solar_system_id);
+            if !ws.suns.is_empty() {
+                sys.record_stars(&ws.suns, now_ms());
+            }
+            sys.record_verified_shade(ghost_world::atlas::AtlasShade {
+                point: pos,
+                occluder_ball_id: String::new(),
+                occluder_type_name: "verified_shade".into(),
+                external_k: snap.external_k,
+                verified_ms: now_ms(),
+                notes: "arbiter".into(),
+            });
+            if let Some(ref ap) = config.atlas_path {
+                let _ = atlas.save(ap);
+            }
+        }
+
+        // Hot-reload stack.toml into ArbiterState.goals (skipping already-completed mission keys).
+        if config.stack_file.exists()
+            && let Ok(raw) = std::fs::read_to_string(&config.stack_file)
+            && last_stack_raw.as_deref() != Some(raw.as_str())
+        {
+            last_stack_raw = Some(raw);
+            if let Ok(loaded) = load_stacked_missions_from_file(&config.stack_file) {
+                let mut changed = false;
+                for sm in loaded {
+                    if let Ok(sha) = mission_sha256(&sm.mission) {
+                        let key = format!("{}:{sha}", sm.id);
+                        let already_active = state.goals.iter().any(|g| {
+                            g.id == sm.id && g.mission_sha256.as_deref() == Some(sha.as_str())
+                        });
+                        if !already_active
+                            && !state.completed_missions.contains(&key)
+                            && let Some(goal) = mission_to_active_goal(
+                                &sm.id,
+                                sm.priority.min(u8::MAX as u32) as u8,
+                                &sha,
+                                &sm.mission.steps,
+                            )
+                        {
+                            state.goals.push(goal);
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    state.goals.sort_by_key(|g| g.priority);
+                    let _ = state.save(&state_path);
+                }
+            }
+        }
+
+        // Refresh industry job states on tick 1, industry_job_ready event, or every 30 s when
+        // any CraftOrder goal is active.
+        let has_craft = state.goals.iter().any(|g| goal_contains_craft(&g.goal));
+        if has_craft
+            && (ticks == 1 || industry_wakeup || ticks.saturating_sub(last_industry_tick) >= 30)
+            && let Ok(ind) = client.call("list_industry", json!({})).await
+        {
+            last_industry_tick = ticks;
+            industry_slots = parse_industry_slots(&ind);
+        }
+
+        // Refresh cargo counts when any HarvestQuota goal is active (staggered every 10 ticks).
+        if state.goals.iter().any(|g| goal_contains_harvest(&g.goal))
+            && (ticks == 1 || ticks.is_multiple_of(10))
+            && let Ok(cargo) = client.call("list_cargo", json!({})).await
+        {
+            cargo_counts.clear();
+            for item in cargo["items"].as_array().into_iter().flatten() {
+                if let Some(name) = item["type_name"].as_str() {
+                    let qty = item["quantity"].as_f64().unwrap_or(0.0).max(0.0) as u64;
+                    *cargo_counts.entry(name.to_ascii_lowercase()).or_insert(0) += qty;
+                }
+            }
+        }
+
+        let chain_state = chain(&ws, &env, &cal);
+        if let Some(ref sink) = base_options.log {
+            let ck = match &chain_state {
+                ChainState::Closed { best_backup, .. } => {
+                    format!("Closed:{:?}", best_backup.primitive)
+                }
+                ChainState::Open { contact, plan, .. } => {
+                    format!("Open:{contact:?}:{:?}", plan.as_ref().map(|p| &p.primitive))
+                }
+            };
+            if last_chain_key.as_deref() != Some(ck.as_str()) {
+                last_chain_key = Some(ck);
+                sink.write_chain_snapshot("arbiter_chain", None, &ws, &env, &chain_state);
+            }
+        }
+
+        // Kleppmann lease-reclaim fence: if Pipe 2 re-claimed after a client freeze, observe-only
+        // on this tick so the next tick acts strictly on fresh post-freeze state.
+        if heartbeat.take_reclaimed() {
+            status.last_event = Some("lease_reclaimed_reobserving".into());
+            write_daemon_status(&config.status_file, &status);
+            continue;
+        }
+
+        let craft_held_reason =
+            craft_player_hold(&snap, ws.docked, &overlay.avoid_pilots).map(|(_, r)| r.to_owned());
+
+        let world = ArbiterWorld {
+            tick: ticks,
+            now_ms: now_ms(),
+            snap,
+            ws,
+            chain_state,
+            industry: industry_slots.clone(),
+            cargo_counts: cargo_counts.clone(),
+            fitted_leap_id: fitted_leap_id.clone(),
+            fitted_miner_id: fitted_miner_id.clone(),
+            craft_held_reason,
+        };
+
+        // 2. P0 SAFETY SHIELD (TCAS/Simplex): always evaluated first, never blocking.
+        let mut proposals = Vec::new();
+        let mut blocked_slots = HashSet::new();
+        let was_escaping = escape.active;
+
+        match escape.tick(&world, base_hull, base_options) {
+            EscapeTick::Nominal => {}
+            EscapeTick::Active {
+                proposals: p0,
+                blocked_slots: blk,
+                contact_label,
+                reason,
+            } => {
+                if !was_escaping {
+                    guard_escapes += 1;
+                    status.guard_escapes = guard_escapes;
+                    status.last_event = Some(format!("escape: {contact_label}"));
+                    dispatch_hooks(
+                        &config.hooks,
+                        "contact_open",
+                        &json!({"contact": contact_label, "reason": reason}),
+                    );
+                }
+                proposals.extend(p0);
+                blocked_slots.extend(blk);
+            }
+            EscapeTick::Resolved { drop_foreground } => {
+                status.last_event = Some(if drop_foreground {
+                    "escape_resolved_dropped_foreground".into()
+                } else {
+                    "escape_resolved_resuming".into()
+                });
+                if drop_foreground {
+                    state.goals.retain(|g| g.background);
+                    let _ = state.save(&state_path);
+                }
+                dispatch_hooks(
+                    &config.hooks,
+                    "guard_escape",
+                    &json!({"resolved": true, "dropped_foreground": drop_foreground}),
+                );
+            }
+        }
+
+        // 3. P2..PN GOALS: evaluate every active goal in priority order against live ArbiterWorld.
+        let mut completed_indices = Vec::new();
+        for (idx, g) in state.goals.iter_mut().enumerate() {
+            match g.tick(&world, &state.delivered, base_options) {
+                GoalTick::Propose(mut props) => proposals.append(&mut props),
+                GoalTick::Done => completed_indices.push(idx),
+                GoalTick::Blocked(_) => {}
+            }
+        }
+
+        // Retire completed goals and persist level-triggered completion keys.
+        if !completed_indices.is_empty() {
+            for idx in completed_indices.into_iter().rev() {
+                let done = state.goals.remove(idx);
+                if let Some(sha) = done.mission_sha256 {
+                    state
+                        .completed_missions
+                        .insert(format!("{}:{sha}", done.id));
+                }
+                stack_runs += 1;
+                status.stack_runs = stack_runs;
+                status.last_event = Some(format!("goal_done: {}", done.id));
+                dispatch_hooks(
+                    &config.hooks,
+                    "stack_complete",
+                    &json!({"goal_id": done.id, "priority": done.priority}),
+                );
+            }
+            let _ = state.save(&state_path);
+        }
+
+        // 4. ARBITRATE: at most ONE command per ResourceSlot per tick, strict priority order.
+        let winners = arbitrate(proposals, &blocked_slots);
+
+        // 5. ACTUATE: execute winning commands sequentially on our single owner pipe.
+        for win in winners {
+            if let Some(ref sink) = base_options.log {
+                sink.write(
+                    "decision",
+                    "arbiter",
+                    json!({
+                        "priority": win.priority,
+                        "goal_id": win.goal_id,
+                        "resource": win.resource,
+                        "reason": win.reason,
+                    }),
+                );
+            }
+            if let Some(ref op) = win.non_idempotent_op {
+                state.pending_intent = Some(PendingIntent {
+                    goal_id: win.goal_id.clone(),
+                    op: op.clone(),
+                    started_ms: now_ms(),
+                });
+                let _ = state.save(&state_path);
+            }
+
+            let exec_ok = execute_arbiter_command(client, &world, &win.command).await;
+
+            if exec_ok {
+                if let ShipCommand::CollectCraft {
+                    ref machine_key,
+                    recipe_id,
+                    ..
+                } = win.command
+                {
+                    mark_craft_batch_collected(&mut state.goals, &win.goal_id, machine_key, recipe_id);
+                    industry_slots.remove(machine_key);
+                } else if let ShipCommand::StartCraft {
+                    ref machine_key,
+                    recipe_id,
+                    ..
+                } = win.command
+                {
+                    state.active_jobs.insert(machine_key.clone(), recipe_id);
+                    if let Some(slot) = industry_slots.get_mut(machine_key) {
+                        slot.state = IndustryJobState::Running;
+                    }
+                }
+            }
+
+            if win.non_idempotent_op.is_some() {
+                state.pending_intent = None;
+                let _ = state.save(&state_path);
+            }
+        }
+
+        write_daemon_status(&config.status_file, &status);
+
+        // Wait up to tick_interval (default 500 ms) or wake in <1 ms on any Pipe 1 event.
+        let remaining = config.tick_interval.saturating_sub(tick_started.elapsed());
+        if remaining > Duration::ZERO {
+            signals.wait_or_timeout(remaining).await;
+        }
+    }
+}
+
+async fn execute_arbiter_command(
+    client: &mut impl GhostClient,
+    world: &ArbiterWorld,
+    cmd: &ShipCommand,
+) -> bool {
+    match cmd {
+        ShipCommand::Stop => client.call("stop", json!({})).await.is_ok(),
+        ShipCommand::SetShipPower { powered } => client
+            .call("set_ship_power", json!({"powered": powered}))
+            .await
+            .is_ok(),
+        ShipCommand::CastAbort => client.call("cast_abort", json!({})).await.is_ok(),
+        ShipCommand::CancelDocking => client.call("cancel_docking", json!({})).await.is_ok(),
+        ShipCommand::UseConsumable { type_name } => {
+            if let Ok(Some(item_id)) = find_cargo_item(client, type_name).await {
+                client
+                    .call("use_item", json!({"item_id": item_id}))
+                    .await
+                    .is_ok()
+            } else {
+                false
+            }
+        }
+        ShipCommand::FlyToPoint {
+            point,
+            distance,
+            go_around,
+            activate_leap,
+        } => {
+            let ok = client
+                .call(
+                    "fly_to",
+                    json!({
+                        "ball_id": 0,
+                        "x": point[0],
+                        "y": point[1],
+                        "z": point[2],
+                        "distance": distance,
+                        "go_around": go_around,
+                    }),
+                )
+                .await
+                .is_ok();
+            if ok
+                && *activate_leap
+                && let Some(ref mid) = world.fitted_leap_id
+            {
+                let _ = client
+                    .call("activate_module", json!({"module_id": mid}))
+                    .await;
+            }
+            ok
+        }
+        ShipCommand::DeactivateLeap => {
+            if let Some(ref mid) = world.fitted_leap_id {
+                client
+                    .call("deactivate_module", json!({"module_id": mid}))
+                    .await
+                    .is_ok()
+            } else {
+                true
+            }
+        }
+        ShipCommand::CastToPoint { point } => {
+            let plotted = client
+                .call(
+                    "cast_plot",
+                    json!({"x": point[0], "y": point[1], "z": point[2]}),
+                )
+                .await
+                .is_ok();
+            if plotted {
+                client.call("cast_commit", json!({})).await.is_ok()
+            } else {
+                false
+            }
+        }
+        ShipCommand::StartCraft {
+            machine_key,
+            recipe_id,
+            runs,
+        } => {
+            if let Some(slot) = world.find_printer(machine_key) {
+                client
+                    .call(
+                        "start_job",
+                        json!({
+                            "module_id": slot.module_id,
+                            "recipe_id": recipe_id,
+                            "runs": runs,
+                            "input_source_id": 0,
+                        }),
+                    )
+                    .await
+                    .is_ok()
+            } else {
+                false
+            }
+        }
+        ShipCommand::CollectCraft { machine_key, .. } => {
+            if let Some(slot) = world.find_printer(machine_key) {
+                match client
+                    .call(
+                        "collect_output",
+                        json!({"module_id": slot.module_id, "destination_id": 0}),
+                    )
+                    .await
+                {
+                    Ok(_) => true,
+                    Err(err) if is_no_active_job_error(&err.to_string()) => true,
+                    Err(_) => false,
+                }
+            } else {
+                false
+            }
+        }
+        ShipCommand::StartMining { target_ball_id } => {
+            if let Some(ref mid) = world.fitted_miner_id {
+                client
+                    .call(
+                        "activate_module",
+                        json!({"module_id": mid, "target_ball_id": target_ball_id}),
+                    )
+                    .await
+                    .is_ok()
+            } else {
+                false
+            }
+        }
+        ShipCommand::StopMining => {
+            if let Some(ref mid) = world.fitted_miner_id {
+                client
+                    .call("deactivate_module", json!({"module_id": mid}))
+                    .await
+                    .is_ok()
+            } else {
+                true
+            }
+        }
+        ShipCommand::Dock { target_ball_id } => client
+            .call("dock", json!({"ball_id": target_ball_id}))
+            .await
+            .is_ok(),
+        ShipCommand::Undock => client.call("undock", json!({})).await.is_ok(),
+    }
+}
+
+fn goal_contains_craft(kind: &GoalKind) -> bool {
+    match kind {
+        GoalKind::CraftOrder { .. } => true,
+        GoalKind::Sequence { steps, .. } => steps.iter().any(goal_contains_craft),
+        _ => false,
+    }
+}
+
+fn goal_contains_harvest(kind: &GoalKind) -> bool {
+    match kind {
+        GoalKind::HarvestQuota { .. } => true,
+        GoalKind::Sequence { steps, .. } => steps.iter().any(goal_contains_harvest),
+        _ => false,
+    }
+}
+
+fn mark_craft_batch_collected(
+    goals: &mut [ActiveGoal],
+    goal_id: &str,
+    machine_key: &str,
+    recipe_id: u64,
+) {
+    fn bump(kind: &mut GoalKind, machine_key: &str, recipe_id: u64) {
+        match kind {
+            GoalKind::CraftOrder {
+                machine_key: mk,
+                recipe_id: rid,
+                completed_batches,
+                ..
+            } if mk == machine_key && *rid == recipe_id => {
+                *completed_batches = completed_batches.saturating_add(1);
+            }
+            GoalKind::Sequence { steps, cursor } => {
+                if let Some(cur) = steps.get_mut(*cursor) {
+                    bump(cur, machine_key, recipe_id);
+                }
+            }
+            _ => {}
+        }
+    }
+    for g in goals {
+        if g.id == goal_id {
+            bump(&mut g.goal, machine_key, recipe_id);
+        }
+    }
+}
+
+fn parse_industry_slots(ind: &Value) -> HashMap<String, IndustrySlot> {
+    let mut map = HashMap::new();
+    for m in ind["modules"].as_array().into_iter().flatten() {
+        let Some(mid) = m.get("module_id").filter(|v| !v.is_null()).cloned() else {
+            continue;
+        };
+        let type_name = m["type_name"].as_str().unwrap_or("Printer").to_owned();
+        let state = match m["job"]["state"].as_str().unwrap_or("idle") {
+            "ready" | "complete" | "done" => IndustryJobState::Ready,
+            "running" | "active" | "in_progress" => IndustryJobState::Running,
+            _ => IndustryJobState::Idle,
+        };
+        let slot = IndustrySlot {
+            module_id: mid.clone(),
+            type_name: type_name.clone(),
+            state,
+        };
+        let type_key = format!("type:{}", type_name.to_ascii_lowercase());
+        map.insert(type_key, slot.clone());
+        if let Some(id_str) = mid
+            .as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| mid.as_str().map(str::to_owned))
+        {
+            map.insert(format!("id:{id_str}"), slot);
+        }
+    }
+    map
+}
+
+// Re-export parse_vec3 reference guard (kept clean if unused).
+#[allow(dead_code)]
+fn _unused_parse_vec3_check(v: &Value) -> Option<Vec3> {
+    parse_vec3(v)
+}
+
+#[allow(dead_code)]
+fn _unused_speed_const() -> f64 {
+    CRAFT_PARKED_SPEED_MPS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gmind_client::MockClient;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gmind_arbiter_{tag}_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn arbitrate_allows_concurrent_foreground_flight_and_background_craft_and_resolves_conflicts() {
+        let proposals = vec![
+            // P2 background craft on Printer A
+            CommandProposal {
+                priority: 3,
+                goal_id: "craft-p2".into(),
+                resource: ResourceSlot::Printer {
+                    key: "type:emergency printer".into(),
+                },
+                command: ShipCommand::StartCraft {
+                    machine_key: "type:emergency printer".into(),
+                    recipe_id: 99,
+                    runs: 1,
+                },
+                reason: "lower priority craft".into(),
+                non_idempotent_op: None,
+            },
+            // P1 foreground travel on HullMotion
+            CommandProposal {
+                priority: 2,
+                goal_id: "travel-p1".into(),
+                resource: ResourceSlot::HullMotion,
+                command: ShipCommand::FlyToPoint {
+                    point: [50_000.0, 0.0, 0.0],
+                    distance: 50.0,
+                    go_around: true,
+                    activate_leap: false,
+                },
+                reason: "foreground travel".into(),
+                non_idempotent_op: None,
+            },
+            // P1 higher-priority craft competing for the SAME Printer A
+            CommandProposal {
+                priority: 2,
+                goal_id: "craft-p1".into(),
+                resource: ResourceSlot::Printer {
+                    key: "type:emergency printer".into(),
+                },
+                command: ShipCommand::StartCraft {
+                    machine_key: "type:emergency printer".into(),
+                    recipe_id: 42,
+                    runs: 2,
+                },
+                reason: "higher priority craft".into(),
+                non_idempotent_op: None,
+            },
+        ];
+
+        let winners = arbitrate(proposals, &HashSet::new());
+        assert_eq!(winners.len(), 2, "HullMotion + Printer run concurrently in one tick");
+        assert!(winners.iter().any(|w| w.goal_id == "travel-p1"));
+        assert!(winners.iter().any(|w| w.goal_id == "craft-p1"));
+        assert!(
+            !winners.iter().any(|w| w.goal_id == "craft-p2"),
+            "lower-priority printer conflict must lose"
+        );
+    }
+
+    #[test]
+    fn arbitrate_p0_safety_preempts_all_lower_priority_hull_commands() {
+        let mut blocked = HashSet::new();
+        blocked.insert(ResourceSlot::HullMotion);
+        let proposals = vec![
+            CommandProposal {
+                priority: 2,
+                goal_id: "travel-p1".into(),
+                resource: ResourceSlot::HullMotion,
+                command: ShipCommand::FlyToPoint {
+                    point: [99_000.0, 0.0, 0.0],
+                    distance: 50.0,
+                    go_around: true,
+                    activate_leap: false,
+                },
+                reason: "mission travel".into(),
+                non_idempotent_op: None,
+            },
+            CommandProposal {
+                priority: 0,
+                goal_id: "P0:safety".into(),
+                resource: ResourceSlot::HullMotion,
+                command: ShipCommand::FlyToPoint {
+                    point: [5_000.0, 0.0, 0.0],
+                    distance: 50.0,
+                    go_around: true,
+                    activate_leap: false,
+                },
+                reason: "escape to shade".into(),
+                non_idempotent_op: None,
+            },
+        ];
+        let winners = arbitrate(proposals, &blocked);
+        assert_eq!(winners.len(), 1);
+        assert_eq!(winners[0].goal_id, "P0:safety");
+    }
+
+    #[test]
+    fn arbiter_state_round_trips_level_triggered_goals_and_pending_intent() {
+        let dir = temp_dir("state");
+        let path = dir.join("daemon_state.json");
+        let mut st = ArbiterState::default();
+        st.goals.push(ActiveGoal {
+            id: "salves".into(),
+            priority: 2,
+            mission_sha256: Some("abc123".into()),
+            background: true,
+            goal: GoalKind::CraftOrder {
+                machine_key: "type:emergency printer".into(),
+                recipe_id: 77,
+                runs: 2,
+                target_batches: 3,
+                completed_batches: 1,
+                fit: false,
+            },
+        });
+        st.delivered.insert("ore".into(), 400);
+        st.pending_intent = Some(PendingIntent {
+            goal_id: "salves".into(),
+            op: "start_job:type:emergency printer:77".into(),
+            started_ms: 9999,
+        });
+        st.save(&path).unwrap();
+
+        let loaded = ArbiterState::load(&path).unwrap();
+        assert_eq!(loaded.goals.len(), 1);
+        assert_eq!(loaded.delivered.get("ore"), Some(&400));
+        assert_eq!(loaded.pending_intent, st.pending_intent);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn arbiter_daemon_runs_foreground_travel_and_background_craft_concurrently_and_preempts_on_pipe1_hit()
+    {
+        let dir = temp_dir("concurrent");
+        let stack_path = dir.join("stack.toml");
+        let travel_path = dir.join("travel.json");
+        let craft_path = dir.join("craft.json");
+        std::fs::write(
+            &travel_path,
+            r#"[{"do": "travel", "point": [50000.0, 0.0, 0.0], "gap": 50.0}]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &craft_path,
+            r#"[{"do": "craft", "module": "Emergency Printer", "recipe_id": 77, "runs": 1}]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &stack_path,
+            format!(
+                "version = 1\n\n[[missions]]\nid = \"fg-travel\"\npriority = 1\npath = \"{}\"\n\n[[missions]]\nid = \"bg-craft\"\npriority = 2\npath = \"{}\"\n",
+                travel_path.display(),
+                craft_path.display()
+            ),
+        )
+        .unwrap();
+
+        let mut client = MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        client.set_default(
+            "get_shell_status",
+            json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+        );
+        client.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+        );
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        client.set_default("get_cast_status", json!({"plotted": false}));
+        client.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default(
+            "list_landmarks",
+            json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}),
+        );
+        client.set_default(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "ast-1", "category_name": "Asteroid", "type_name": "Silicate", "distance": 1_500.0}]}),
+        );
+        client.set_default(
+            "get_direction",
+            json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 1_700.0, "distance": 1_500.0}),
+        );
+        client.set_default("get_collision_shapes", json!({"shapes": []}));
+        client.push_reply(
+            "list_industry",
+            json!({"modules": [{"module_id": 11, "type_name": "Emergency Printer", "job": {"state": "idle"}}]}),
+        );
+        client.set_default(
+            "list_industry",
+            json!({"modules": [{"module_id": 11, "type_name": "Emergency Printer", "job": {"state": "ready"}}]}),
+        );
+        client.set_default("fly_to", json!({"ok": true}));
+        client.set_default("start_job", json!({"ok": true}));
+        client.set_default("collect_output", json!({"ok": true}));
+        client.set_default("stop", json!({"ok": true}));
+
+        let cfg = DaemonConfig {
+            stack_file: stack_path,
+            control_file: dir.join("daemon.control.json"),
+            status_file: dir.join("daemon.status.json"),
+            atlas_path: Some(dir.join("atlas.json")),
+            hooks: Vec::new(),
+            detour_hook: None,
+            tick_interval: Duration::ZERO,
+            max_ticks: 2,
+        };
+        let signals = EventSignals::new();
+        let heartbeat = LeaseHeartbeat::new();
+        // Tick 1: both fg-travel (`fly_to`) AND bg-craft (`start_job`) fire on the SAME tick!
+        // Tick 2: simulate Pipe 1 `industry_job_ready` -> collects craft while continuing travel!
+        let rep = run_arbiter_daemon_session(
+            &mut client,
+            &cfg,
+            &LocalOverlay::default(),
+            &RunOptions {
+                external_lease_renewer: true,
+                poll_interval: Duration::ZERO,
+                ..RunOptions::default()
+            },
+            0,
+            Arc::clone(&signals),
+            Arc::clone(&heartbeat),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep.ticks, 2);
+        assert!(
+            client.history().iter().any(|c| c.command == "fly_to"),
+            "foreground travel must run"
+        );
+        assert!(
+            client.history().iter().any(|c| c.command == "start_job"),
+            "background craft must run concurrently on free Printer slot"
+        );
+
+        // Now inject a Pipe 1 manual Cutting Laser hit -> P0 Safety Shield preempts immediately!
+        signals.ingest(
+            &json!({"event": "game_message", "payload": {"kind": "combat", "text": "95 hits from RaiderLaser"}}),
+            None,
+        );
+        let cfg2 = DaemonConfig { max_ticks: 1, ..cfg };
+        let rep2 = run_arbiter_daemon_session(
+            &mut client,
+            &cfg2,
+            &LocalOverlay::default(),
+            &RunOptions {
+                external_lease_renewer: true,
+                poll_interval: Duration::ZERO,
+                ..RunOptions::default()
+            },
+            0,
+            signals,
+            heartbeat,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep2.guard_escapes, 1, "Pipe 1 combat hit must trigger P0 safety escape");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -295,12 +295,12 @@ struct TrackedContact {
 /// and emitting `decision/contact` on first sighting and on escalation (`watch` -> `closing` ->
 /// `evade`) so external alarms fire identically to live guard runs.
 #[derive(Debug, Default)]
-struct ContactTracker {
+pub(crate) struct ContactTracker {
     seen: HashMap<String, TrackedContact>,
 }
 
 impl ContactTracker {
-    fn evaluate_tick(
+    pub(crate) fn evaluate_tick(
         &mut self,
         snap: &SafetySnapshot,
         limits: &SafetyLimits,
@@ -827,7 +827,7 @@ pub fn read_daemon_status(status_file: &Path) -> Result<Option<DaemonStatus>> {
     Ok(Some(st))
 }
 
-fn write_daemon_status(status_file: &Path, status: &DaemonStatus) {
+pub(crate) fn write_daemon_status(status_file: &Path, status: &DaemonStatus) {
     if let Some(parent) = status_file.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -841,13 +841,13 @@ fn write_daemon_status(status_file: &Path, status: &DaemonStatus) {
     }
 }
 
-fn dispatch_hooks(hooks: &[PluginHook], event: &str, payload: &Value) {
+pub(crate) fn dispatch_hooks(hooks: &[PluginHook], event: &str, payload: &Value) {
     for hook in hooks {
         let _ = hook.invoke(event, payload);
     }
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)

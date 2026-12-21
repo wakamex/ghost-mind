@@ -1,5 +1,6 @@
 //! Typed Ghost Protocol mission parser, linter, target resolver, safety check, and runner.
 
+pub mod arbiter;
 pub mod daemon;
 pub mod exec;
 pub mod guard;
@@ -15,6 +16,11 @@ pub mod stack;
 pub mod step;
 pub mod telemetry;
 
+pub use arbiter::{
+    ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, EscapeMode, EscapeTick, GoalKind,
+    GoalTick, IndustryJobState, IndustrySlot, PendingIntent, ResourceSlot, ShipCommand, arbitrate,
+    mission_to_active_goal, run_arbiter_daemon_session,
+};
 pub use daemon::{
     DAEMON_LEASE_RENEW_S, DAEMON_LEASE_TTL_S, DaemonConfig, DaemonControl, DaemonReport,
     DaemonStatus, EventSignals, LEASE_HEARTBEAT_MAX_AGE, LeaseHeartbeat, MissionCheckpoint,
