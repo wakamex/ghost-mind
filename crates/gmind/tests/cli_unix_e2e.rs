@@ -6,9 +6,9 @@
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 
@@ -646,4 +646,170 @@ async fn end_to_end_cli_over_framed_unix_socket() {
     server.abort();
     let _ = std::fs::remove_file(&sock_path);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// How the fake game takes control away from a running daemon.
+#[derive(Clone, Copy, PartialEq)]
+enum ControlLoss {
+    /// Reads stop answering for a while, so the daemon's watchdog hands control over.
+    GameHangs,
+    /// Another program holds the lease when the daemon next renews it.
+    TakenOver,
+}
+
+#[derive(Default)]
+struct FakeControl {
+    batches: u32,
+    /// Leases granted to the daemon.
+    claims: u32,
+    /// Set once the daemon lost control: when the other program lets go of it.
+    free_at: Option<Instant>,
+}
+
+/// Answers one framed message of the daemon's fake game.
+async fn answer_daemon(msg: Value, loss: ControlLoss, control: &Mutex<FakeControl>) -> Value {
+    let idle = Arc::new(AtomicBool::new(true));
+    let read = |params: &Value| {
+        handle_catalog_call(params["command"].as_str().unwrap(), &idle, &idle, &idle)
+    };
+    if let Some(batch) = msg.as_array() {
+        let n = {
+            let mut c = control.lock().unwrap();
+            c.batches += 1;
+            c.batches
+        };
+        if loss == ControlLoss::GameHangs && n == 2 {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        return batch
+            .iter()
+            .map(|c| json!({"jsonrpc": "2.0", "id": c["id"], "result": read(&c["params"])}))
+            .collect();
+    }
+
+    let mut c = control.lock().unwrap();
+    let hand_over = |c: &mut FakeControl| {
+        c.free_at.get_or_insert(Instant::now() + Duration::from_secs(1));
+    };
+    let taken = c.free_at.is_some_and(|t| Instant::now() < t);
+    let result = match msg["method"].as_str().unwrap() {
+        "handshake" => Ok(json!({"protocol": 1})),
+        "pair" => Ok(json!({
+            "token": "e2e_token_43_chars_long_1234567890123456789",
+            "program": msg["params"]["program"],
+            "character": msg["params"]["character"],
+            "scopes": msg["params"]["scopes"],
+            "created": "2026-12-21T00:00:00Z"
+        })),
+        "subscribe" => Ok(json!({"events": ["temp"]})),
+        "call" => Ok(read(&msg["params"])),
+        "control_status" => Ok(json!({"writer": {"controller_id": "other-guard"}})),
+        "control_claim" if taken => Err("control_busy"),
+        "control_claim" => {
+            c.claims += 1;
+            Ok(json!({"lease": format!("lease-{}", c.claims)}))
+        }
+        "control_renew" if loss == ControlLoss::TakenOver && c.claims == 1 => {
+            hand_over(&mut c);
+            Err("control_required")
+        }
+        "control_release" => {
+            hand_over(&mut c);
+            Ok(json!({"ok": true}))
+        }
+        _ => Ok(json!({"ok": true})),
+    };
+    match result {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": msg["id"], "result": result}),
+        Err(code) => json!({
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "error": {"code": -32001, "message": "no control", "data": {"code": code}}
+        }),
+    }
+}
+
+/// Runs the daemon until it loses control, and checks that it claims control again and starts a
+/// fresh session once the other program lets go.
+async fn daemon_regains_control_after(loss: ControlLoss, name: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let unique = format!("gmind-{name}-{}", std::process::id());
+    let home = std::env::temp_dir().join(&unique);
+    let _ = std::fs::remove_dir_all(&home);
+    let reg_dir = registry_path_under(&home);
+    std::fs::create_dir_all(&reg_dir).unwrap();
+    std::fs::set_permissions(&reg_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock_path = PathBuf::from(format!("/tmp/{unique}.sock"));
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+    let instance = format!("client-{name}-aabbccdd");
+    let reg_entry = json!({
+        "schema": 1,
+        "instance_id": instance,
+        "pid": std::process::id(),
+        "socket_path": sock_path,
+        "started_at": now,
+        "heartbeat": now,
+        "character_id": 1001,
+        "character_name": "MacPilot",
+        "solar_system_id": 30000001
+    });
+    std::fs::write(reg_dir.join(format!("{instance}.json")), reg_entry.to_string()).unwrap();
+
+    let control = Arc::new(Mutex::new(FakeControl::default()));
+    let game = Arc::clone(&control);
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let game = Arc::clone(&game);
+            tokio::spawn(async move {
+                while let Some(msg) = read_frame(&mut stream).await {
+                    let reply = answer_daemon(msg, loss, &game).await;
+                    write_frame(&mut stream, &reply).await;
+                }
+            });
+        }
+    });
+
+    let gmind = || {
+        let mut cmd = Command::new(gmind_bin());
+        cmd.env("HOME", &home).env("GMIND_TOKEN_DIR", home.join("tokens"));
+        cmd
+    };
+    assert!(gmind().arg("pair").output().unwrap().status.success());
+    let log = home.join("watch.ndjson");
+    let mut daemon = gmind();
+    daemon.args(["daemon", "run", "--deadman-timeout-s", "2", "--log"]).arg(&log);
+    for file in ["stack", "control", "status", "atlas", "overlay"] {
+        daemon.arg(format!("--{file}")).arg(home.join(file));
+    }
+    let mut daemon = daemon.spawn().unwrap();
+
+    let sessions = || {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let records = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok());
+        records.filter(|r| r["kind"] == "meta" && r["name"] == "start").count()
+    };
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline && (sessions() < 2 || control.lock().unwrap().claims < 2) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    server.abort();
+    let (sessions, claims) = (sessions(), control.lock().unwrap().claims);
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_file(&sock_path);
+    assert_eq!((sessions, claims), (2, 2), "sessions started and leases granted");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn daemon_regains_control_after_its_watchdog_gave_it_up() {
+    daemon_regains_control_after(ControlLoss::GameHangs, "hang").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn daemon_regains_control_after_another_program_took_it() {
+    daemon_regains_control_after(ControlLoss::TakenOver, "taken").await;
 }

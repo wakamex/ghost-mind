@@ -4426,15 +4426,14 @@ async fn cmd_daemon_run(
                                     // Dead-man switch tripped: do not renew a hung controller's lease.
                                     continue;
                                 }
-                                if let Err(err) = lease_client.renew(DAEMON_LEASE_TTL_S).await {
-                                    let msg = format!("{err:#}").to_ascii_lowercase();
-                                    if (msg.contains("control_required") || msg.contains("control"))
-                                        && lease_client
-                                            .claim("gmind-daemon", DAEMON_LEASE_TTL_S)
-                                            .await
-                                            .is_ok()
-                                    {
-                                        hb_lease.mark_reclaimed();
+                                if let Err(err) = lease_client.renew(DAEMON_LEASE_TTL_S).await
+                                    && format!("{err:#}").to_ascii_lowercase().contains("control")
+                                {
+                                    match lease_client.claim("gmind-daemon", DAEMON_LEASE_TTL_S).await {
+                                        Ok(_) => hb_lease.mark_reclaimed(),
+                                        // Another controller has the ship. Dropping the shared lease
+                                        // ends the session, and the daemon goes back to claiming it.
+                                        Err(_) => lease_client.forget_lease(),
                                     }
                                 }
                             }

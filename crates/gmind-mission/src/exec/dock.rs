@@ -520,6 +520,7 @@ pub async fn execute_refuel(
     let max_rounds = 16usize;
     let mut last_res = Value::Null;
     for _ in 0..max_rounds {
+        ctx.lease.tick(client).await;
         let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
         last_fuel = snap.fuel;
         if let SafetyVerdict::Refuse(reasons) =
@@ -931,6 +932,24 @@ mod tests {
             client.history().iter().filter(|c| c.command == "refuel").count(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn refuel_rounds_that_load_nothing_still_feed_the_watchdog() {
+        let mut client = MockClient::new();
+        seed_clean(&mut client);
+        client.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 5000, "type_id": 98667, "type_name": "D-Fuel", "quantity": 40.0}]}),
+        );
+        client.set_default("refuel", json!({"loads": 0, "pending": false}));
+        let heartbeat = crate::daemon::LeaseHeartbeat::new();
+        let opts = RunOptions { heartbeat: Some(heartbeat.clone()), ..fast_opts() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+
+        std::thread::sleep(Duration::from_millis(300));
+        execute_refuel(&mut client, None, None, None, None, &mut ctx).await.unwrap();
+        assert!(heartbeat.is_alive(Duration::from_millis(250)));
     }
 
     #[tokio::test]

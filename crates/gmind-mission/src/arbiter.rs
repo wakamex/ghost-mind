@@ -1709,6 +1709,8 @@ const POST_JUMP_STRAIN_MAX_GRACE: f64 = 0.30;
 /// Replaces blocking inline stack execution with one owner loop:
 /// - Wakes immediately on Pipe 1 events via `EventSignals::wait_or_timeout` (<= 500 ms backstop).
 /// - Beats the F Prime `LeaseHeartbeat` every tick and honors `take_reclaimed()` fencing.
+/// - Ends with an error once the client no longer holds the writer lease, so the daemon claims it
+///   again instead of guarding without control.
 /// - Evaluates P0 Safety Shield (`EscapeMode`), P1 Manual Stop, and P2..PN Goals on every tick.
 /// - Arbitrates shared resources (`HullMotion`, `MinerOrWeapon`, `CastSlot`, `Printer(key)`) so
 ///   background crafts run concurrently with foreground flight while higher priorities win conflicts.
@@ -1880,6 +1882,7 @@ async fn run_arbiter_daemon_session_inner(
     loop {
         let tick_started = Instant::now();
         heartbeat.beat();
+        anyhow::ensure!(client.holds_lease(), "the writer lease is no longer held");
 
         // P1: Manual stop is checked on EVERY tick before any craft or flight action.
         if let Some(reason) = stop_requested(&config.control_file) {
@@ -5879,6 +5882,77 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_ends_without_acting_once_the_writer_lease_is_gone() {
+        let dir = temp_dir("lease_gone");
+        let mut client = MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        client.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+        client.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 100.0}),
+        );
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 5001, "type_name": "D-Fuel", "type_id": 98667, "quantity": 100.0}]}),
+        );
+        client.set_default("refuel", json!({"loads": 1, "pending": false}));
+        let cfg = DaemonConfig {
+            stack_file: dir.join("missing.toml"),
+            control_file: dir.join("daemon.control.json"),
+            status_file: dir.join("daemon.status.json"),
+            atlas_path: None,
+            overlay_path: None,
+            duel_policy_path: None,
+            fight_back: false,
+            hooks: Vec::new(),
+            detour_hook: None,
+            tick_interval: Duration::ZERO,
+            max_ticks: 1,
+        };
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let refuels = |c: &MockClient| c.history().iter().filter(|r| r.command == "refuel").count();
+
+        // With the lease, a ship this low on fuel is refuelled at once.
+        run_arbiter_daemon_session(
+            &mut client,
+            &cfg,
+            &LocalOverlay::default(),
+            &opts,
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap();
+        let sent = refuels(&client);
+        assert!(sent > 0);
+
+        // Without it the game refuses every command, so the daemon must go and claim it again.
+        client.set_holds_lease(false);
+        let err = run_arbiter_daemon_session(
+            &mut client,
+            &cfg,
+            &LocalOverlay::default(),
+            &opts,
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("writer lease"), "{err:#}");
+        assert_eq!(refuels(&client), sent);
     }
 
     /// Scripted game that aligns every plot at once and lands every committed cast at `home`.
