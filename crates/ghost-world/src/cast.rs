@@ -209,7 +209,13 @@ pub fn parse_cast_quote(v: &Value) -> Option<CastQuote> {
         || text_hint.contains("shielded");
 
     Some(CastQuote {
-        target_id: root.get("target_id").and_then(Value::as_u64).unwrap_or(0),
+        target_id: root
+            .get("target_id")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            })
+            .unwrap_or(0),
         castable: root
             .get("castable")
             .and_then(Value::as_bool)
@@ -1105,6 +1111,21 @@ mod tests {
             evaluate_cast_quote(&shielded, 0.95),
             CastQuoteVerdict::Refused { .. }
         ));
+
+        let hop_null_arrival = parse_cast_quote(&json!({
+            "target_id": "9000000000000000074",
+            "castable": true,
+            "arrival": null,
+            "landing_spread": 24.5,
+            "hop": {"direction": null, "distance": 1.0e11}
+        }))
+        .unwrap();
+        assert_eq!(hop_null_arrival.target_id, 9_000_000_000_000_000_074u64);
+        assert_eq!(hop_null_arrival.arrival, 1.0);
+        assert_eq!(
+            evaluate_hop_quote(&hop_null_arrival, 0.95, false),
+            CastQuoteVerdict::Ready
+        );
     }
 
     #[test]

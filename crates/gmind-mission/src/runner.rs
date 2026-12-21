@@ -1608,6 +1608,7 @@ async fn execute_cast_depth(
     }
 
     let mut quote = Value::Null;
+    let mut parsed_arrival = 1.0_f64;
     let mut quote_ready = false;
     let mut lease = LeaseKeeper::for_options(options);
     for attempt in 0..12 {
@@ -1621,6 +1622,7 @@ async fn execute_cast_depth(
         };
         match verdict {
             CastQuoteVerdict::Ready => {
+                parsed_arrival = parsed.arrival;
                 quote_ready = true;
                 break;
             }
@@ -1727,7 +1729,7 @@ async fn execute_cast_depth(
             quote["arrival"].as_f64().unwrap_or(0.0)
         );
     }
-    let arrival = quote["arrival"].as_f64().unwrap_or(0.0);
+    let arrival = parsed_arrival;
     let spread = quote["landing_spread"].as_f64().unwrap_or(0.0);
     let dest_k = quote["external_k"].as_f64().unwrap_or(snap.external_k);
 

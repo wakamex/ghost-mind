@@ -216,20 +216,25 @@ pub async fn resolve_stargate(
     let mut name = String::new();
     let mut distance_m = f64::INFINITY;
 
-    if let Ok(overview) = client
-        .call("list_overview", json!({"query": "Stargate", "limit": 100}))
-        .await
-    {
-        for obj in overview["objects"].as_array().into_iter().flatten() {
-            let obj_name = obj["name"].as_str().unwrap_or("");
-            if normalize_gate_name(obj_name) == want {
-                ball_id = object_ball_id(obj);
-                target_id = obj["item_id"]
-                    .as_u64()
-                    .or_else(|| obj["item_id"].as_str().and_then(|s| s.parse().ok()));
-                name = obj_name.to_owned();
-                distance_m = obj["distance"].as_f64().unwrap_or(f64::INFINITY);
-                break;
+    for query in ["Stargate", dest_system] {
+        if ball_id.is_some() {
+            break;
+        }
+        if let Ok(overview) = client
+            .call("list_overview", json!({"query": query, "limit": 100}))
+            .await
+        {
+            for obj in overview["objects"].as_array().into_iter().flatten() {
+                let obj_name = obj["name"].as_str().unwrap_or("");
+                if normalize_gate_name(obj_name) == want {
+                    ball_id = object_ball_id(obj);
+                    target_id = obj["item_id"]
+                        .as_u64()
+                        .or_else(|| obj["item_id"].as_str().and_then(|s| s.parse().ok()));
+                    name = obj_name.to_owned();
+                    distance_m = obj["distance"].as_f64().unwrap_or(f64::INFINITY);
+                    break;
+                }
             }
         }
     }
@@ -247,6 +252,13 @@ pub async fn resolve_stargate(
                 break;
             };
             for t in arr {
+                // Build 3871971 lists bare-named Stargates (`kind: "site"`, `name: "SYS"`) after
+                // the active route destination (`kind: "system"`, `name: "SYS"`). Skip `kind:
+                // "system"` so `gate_to` always resolves the in-system Stargate site, never an
+                // interstellar system cast.
+                if t["kind"].as_str() == Some("system") {
+                    continue;
+                }
                 let t_name = t["name"].as_str().unwrap_or("");
                 if normalize_gate_name(t_name) == want {
                     target_id = t["target_id"]
@@ -716,5 +728,30 @@ mod tests {
             .filter_map(|c| c.arguments["offset"].as_u64())
             .collect();
         assert_eq!(offsets, vec![0, 2]);
+    }
+
+    #[tokio::test]
+    async fn resolve_stargate_matches_bare_gate_name_skips_system_kind_and_parses_string_ids() {
+        let mut client = MockClient::new();
+        // First list_overview("Stargate") misses bare-named gate; second list_overview("SYS-NEXT") finds it.
+        client.push_reply("list_overview", json!({"objects": []}));
+        client.push_reply(
+            "list_overview",
+            json!({"objects": [{"ball_id": "9000000000000000501", "name": "SYS-NEXT", "distance": 420_000.0}]}),
+        );
+        client.push_reply(
+            "list_cast_targets",
+            json!({
+                "truncated": false,
+                "targets": [
+                    {"kind": "system", "target_id": 30000099, "name": "SYS-NEXT"},
+                    {"kind": "site", "target_id": "9000000000000000502", "name": "SYS-NEXT"}
+                ]
+            }),
+        );
+
+        let gate = resolve_stargate(&mut client, "SYS-NEXT").await.unwrap();
+        assert_eq!(gate.ball_id.as_deref(), Some("9000000000000000501"));
+        assert_eq!(gate.target_id, Some(9_000_000_000_000_000_502u64));
     }
 }

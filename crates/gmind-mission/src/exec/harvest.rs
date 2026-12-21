@@ -130,21 +130,33 @@ async fn verify_clear_exit(client: &mut impl GhostClient, candidates: &[Value]) 
     for cand in candidates {
         let min_arrival = cand["min_arrival"].as_f64().unwrap_or(0.99);
         let max_spread = cand["max_spread_m"].as_f64().unwrap_or(500_000.0);
-        let req = if let Some(id) = cand["target_id"].as_u64() {
-            json!({"target_id": id})
+        let target_id = cand["target_id"]
+            .as_u64()
+            .or_else(|| cand["target_id"].as_str().and_then(|s| s.parse().ok()));
+        let (req, is_hop) = if let Some(id) = target_id {
+            (json!({"target_id": id}), false)
         } else if let Some(pt) = parse_vec3(&cand["point"]) {
-            json!({"target_id": 0, "x": pt[0], "y": pt[1], "z": pt[2]})
+            let mut obj = json!({"target_id": 0, "x": pt[0], "y": pt[1], "z": pt[2]});
+            if let Some(d) = cand["distance"].as_f64().filter(|d| *d > 0.0) {
+                obj["distance"] = json!(d);
+            }
+            (obj, true)
         } else {
             continue;
         };
         if let Ok(q) = client.call("get_cast_quote", req).await
-            && q["castable"] == true
-            && q["arrival"].as_f64().unwrap_or(0.0) >= min_arrival
-            && q["landing_spread"]
-                .as_f64()
-                .is_some_and(|s| s <= max_spread)
+            && let Some(parsed) = ghost_world::cast::parse_cast_quote(&q)
         {
-            return Ok(true);
+            let verdict = if is_hop {
+                ghost_world::cast::evaluate_hop_quote(&parsed, min_arrival, false)
+            } else {
+                ghost_world::cast::evaluate_cast_quote(&parsed, min_arrival)
+            };
+            if verdict == ghost_world::cast::CastQuoteVerdict::Ready
+                && parsed.landing_spread_m <= max_spread
+            {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
