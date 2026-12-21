@@ -19,8 +19,9 @@ use gmind_mission::{
     load_overlay_from, load_roster_from, load_stack_file, load_stacked_missions_from_file,
     mission_json_schema, mission_sha256, parse_cli_mission_spec, parse_mission_doc_file,
     parse_officer_snippet, read_daemon_status, read_safety_snapshot, run_arbiter_daemon_session,
-    run_mission, run_shadow_session, run_stack_watched, save_overlay_to, save_roster_to, save_stack_file, split_signed_mission_text,
-    starter_overlay_toml, stop_requested, verify_signed_mission_text, write_stop_request,
+    run_mission, run_shadow_session, run_stack_watched, save_overlay_to, save_roster_to,
+    save_stack_file, split_signed_mission_text, starter_overlay_toml, stop_requested,
+    verify_signed_mission_text, write_stop_request, write_swap_request,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -716,6 +717,18 @@ enum DaemonCommand {
         reason: String,
     },
 
+    /// Request a graceful binary-swap handoff: waits until P0 safety is nominal and no intent is
+    /// in flight, flushes `daemon_state.json`, releases the lease, and exits 0 so the binary can
+    /// be replaced and relaunched without losing state.
+    Swap {
+        /// Control file path (defaults to GMIND_DAEMON_DIR/daemon.control.json).
+        #[arg(long)]
+        control: Option<PathBuf>,
+        /// Optional reason recorded in the swap request.
+        #[arg(long, default_value = "binary swap requested via gmind daemon swap")]
+        reason: String,
+    },
+
     /// Show the latest status snapshot written by `gmind daemon run`.
     Status {
         /// Status file path (defaults to GMIND_DAEMON_DIR/daemon.status.json).
@@ -792,6 +805,9 @@ fn run() -> Result<()> {
         Command::Daemon {
             action: DaemonCommand::Stop { control, reason },
         } => cmd_daemon_stop(control.as_deref(), &reason),
+        Command::Daemon {
+            action: DaemonCommand::Swap { control, reason },
+        } => cmd_daemon_swap(control.as_deref(), &reason),
         Command::Daemon {
             action: DaemonCommand::Status {
                 status,
@@ -2817,6 +2833,16 @@ fn cmd_daemon_stop(control: Option<&Path>, reason: &str) -> Result<()> {
     };
     write_stop_request(&path, reason)?;
     println!("Wrote daemon stop request to {}", path.display());
+    Ok(())
+}
+
+fn cmd_daemon_swap(control: Option<&Path>, reason: &str) -> Result<()> {
+    let path = match control {
+        Some(p) => p.to_path_buf(),
+        None => default_daemon_dir()?.join("daemon.control.json"),
+    };
+    write_swap_request(&path, reason)?;
+    println!("Wrote daemon binary-swap request to {}", path.display());
     Ok(())
 }
 

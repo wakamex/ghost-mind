@@ -474,6 +474,15 @@ fn atlas_and_daemon_cli_helpers_work_offline() {
     assert!(stop.status.success(), "{}", String::from_utf8_lossy(&stop.stderr));
     assert!(ctrl_path.exists());
 
+    let swap = Command::new(gmind_bin())
+        .args(["daemon", "swap", "--control"])
+        .arg(&ctrl_path)
+        .args(["--reason", "upgrade"])
+        .output()
+        .unwrap();
+    assert!(swap.status.success(), "{}", String::from_utf8_lossy(&swap.stderr));
+    assert!(std::fs::read_to_string(&ctrl_path).unwrap().contains("\"swap\""));
+
     let status = Command::new(gmind_bin())
         .args(["daemon", "status", "--status"])
         .arg(&status_path)

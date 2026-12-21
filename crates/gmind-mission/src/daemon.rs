@@ -647,11 +647,19 @@ impl ReconnectState {
     }
 }
 
-/// Control-file command written by `gmind daemon stop` (or external supervisors).
+/// Control-file command written by `gmind daemon stop` / `gmind daemon swap` (or external supervisors).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum DaemonControl {
     Stop {
+        #[serde(default)]
+        reason: String,
+        #[serde(default)]
+        requested_ms: u64,
+    },
+    /// Graceful binary-swap handoff: waits until P0 safety chain is closed and no non-idempotent
+    /// intent is in flight, flushes `daemon_state.json` + telemetry, releases the lease, and exits 0.
+    Swap {
         #[serde(default)]
         reason: String,
         #[serde(default)]
@@ -797,7 +805,7 @@ pub fn write_stop_request(control_file: &Path, reason: &str) -> Result<()> {
     Ok(())
 }
 
-/// Returns `Some(reason)` when `control_file` currently requests a stop.
+/// Returns `Some(reason)` when `control_file` currently requests an immediate stop.
 pub fn stop_requested(control_file: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(control_file).ok()?;
     let ctrl: DaemonControl = serde_json::from_str(&raw).ok()?;
@@ -807,6 +815,40 @@ pub fn stop_requested(control_file: &Path) -> Option<String> {
         } else {
             reason
         }),
+        DaemonControl::Swap { .. } => None,
+    }
+}
+
+/// Writes a graceful `Swap` request into `control_file` so a running daemon finishes any active
+/// P0 safety escape, flushes `daemon_state.json`, releases its writer lease, and exits 0 cleanly
+/// (unlocking `gmind.exe` on Windows for binary replacement and supervisor relaunch).
+pub fn write_swap_request(control_file: &Path, reason: &str) -> Result<()> {
+    if let Some(parent) = control_file.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let ctrl = DaemonControl::Swap {
+        reason: reason.to_owned(),
+        requested_ms: now_ms(),
+    };
+    let tmp = control_file.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&ctrl)?)?;
+    std::fs::rename(&tmp, control_file)?;
+    Ok(())
+}
+
+/// Returns `Some(reason)` when `control_file` currently requests a graceful binary-swap handoff.
+pub fn swap_requested(control_file: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(control_file).ok()?;
+    let ctrl: DaemonControl = serde_json::from_str(&raw).ok()?;
+    match ctrl {
+        DaemonControl::Swap { reason, .. } => Some(if reason.is_empty() {
+            "binary swap requested".into()
+        } else {
+            reason
+        }),
+        DaemonControl::Stop { .. } => None,
     }
 }
 

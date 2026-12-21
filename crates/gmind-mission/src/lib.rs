@@ -26,7 +26,8 @@ pub use daemon::{
     DaemonStatus, EventSignals, LEASE_HEARTBEAT_MAX_AGE, LeaseHeartbeat, MissionCheckpoint,
     PluginHook, ReconnectState, ShadowConfig, ShadowReport, clear_control_file, default_daemon_dir,
     is_incoming_combat_hit, read_daemon_status, run_daemon_session,
-    run_daemon_session_with_signals, run_shadow_session, stop_requested, write_stop_request,
+    run_daemon_session_with_signals, run_shadow_session, stop_requested, swap_requested,
+    write_stop_request, write_swap_request,
 };
 pub use exec::ExecContext;
 pub use exec::nav::{

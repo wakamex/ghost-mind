@@ -19,14 +19,17 @@
 
 use crate::daemon::{
     ContactTracker, DaemonConfig, DaemonReport, DaemonStatus, EventSignals, LeaseHeartbeat,
-    clear_control_file, dispatch_hooks, now_ms, stop_requested, write_daemon_status,
+    clear_control_file, dispatch_hooks, now_ms, stop_requested, swap_requested,
+    write_daemon_status,
 };
 use crate::exec::nav::{DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M};
 use crate::guard::{cold_space_cast_candidates, should_cast_out_of_heat};
 use crate::mission::mission_sha256;
 use crate::overlay::LocalOverlay;
 use crate::resolve::{anti_sun_point, parse_vec3};
-use crate::runner::{RunOptions, find_cargo_item, is_no_active_job_error};
+use crate::runner::{
+    RunOptions, execute_step_with_guard_resume, find_cargo_item, is_no_active_job_error,
+};
 use crate::safety::{
     CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K, SafetyLimits, SafetySnapshot, SafetyVerdict,
     StaggeredPollCache, build_live_world_state_from_tick, craft_player_hold,
@@ -110,6 +113,20 @@ pub enum ShipCommand {
         target_ball_id: String,
     },
     Undock,
+    Refuel {
+        amount: Option<u64>,
+        fuel_type: Option<String>,
+    },
+    JumpGate {
+        target_ball_id: Option<String>,
+        gate_to: Option<String>,
+    },
+    /// Delegated execution of a rich multi-phase step (such as `WreckRound`, `KiteDrill`,
+    /// `ScoutSystem`, `Backtrack`, `CrecheExit`, `InstallExterior`, `LootNearby`, `TakeNearby`)
+    /// reusing the modular executors under `crate::exec` with guard, stop, and signal checks.
+    ExecuteStep {
+        step: Box<Step>,
+    },
 }
 
 /// One candidate command submitted to the arbiter for this tick.
@@ -268,6 +285,44 @@ pub enum GoalKind {
     DockAt { target_ball_id: String },
     /// Undock into space (done when `!ws.docked && snap.in_space`).
     Undock,
+    /// Level-triggered refuel: done when `snap.fuel >= target_kg`.
+    Refuel {
+        target_kg: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        amount: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fuel_type: Option<String>,
+    },
+    /// Level-triggered wait/collect until all fitted onboard printers are idle.
+    FinishOrders,
+    /// Single-shot consumable usage (`Thermal Salve`, `Psyche Inoculation`, etc.).
+    UseItem {
+        item_type: String,
+        #[serde(default)]
+        completed: bool,
+    },
+    /// Certified Stargate jump: done once `snap.solar_system_id` leaves `origin_system_id`.
+    JumpGate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_ball_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gate_to: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_system_id: Option<u64>,
+    },
+    /// Certified Cast to a 3D coordinate.
+    CastToPoint {
+        point: Vec3,
+        #[serde(default)]
+        completed: bool,
+    },
+    /// Specialized mission step delegated cleanly to `execute_step_with_guard_resume` so 100% of
+    /// all 27 typed mission steps lift into `ActiveGoal` with zero silent drops.
+    DelegatedStep {
+        step: Box<Step>,
+        #[serde(default)]
+        completed: bool,
+    },
     /// Ordered sequence of level-triggered sub-goals lifted from a mission file.
     Sequence {
         steps: Vec<GoalKind>,
@@ -568,6 +623,164 @@ fn tick_goal_kind(
                 command: ShipCommand::Undock,
                 reason: "undock into space".into(),
                 non_idempotent_op: None,
+            }])
+        }
+        GoalKind::Refuel {
+            target_kg,
+            amount,
+            fuel_type,
+        } => {
+            if world.snap.fuel >= *target_kg {
+                return GoalTick::Done;
+            }
+            GoalTick::Propose(vec![CommandProposal {
+                priority,
+                goal_id: goal_id.to_owned(),
+                resource: ResourceSlot::ShipSystem,
+                command: ShipCommand::Refuel {
+                    amount: *amount,
+                    fuel_type: fuel_type.clone(),
+                },
+                reason: format!("refuel {:.0}/{:.0} kg", world.snap.fuel, target_kg),
+                non_idempotent_op: Some("refuel".into()),
+            }])
+        }
+        GoalKind::FinishOrders => {
+            if let Some((key, slot)) = world
+                .industry
+                .iter()
+                .find(|(_, s)| s.state == IndustryJobState::Ready)
+            {
+                return GoalTick::Propose(vec![CommandProposal {
+                    priority,
+                    goal_id: goal_id.to_owned(),
+                    resource: ResourceSlot::Printer { key: key.clone() },
+                    command: ShipCommand::CollectCraft {
+                        machine_key: key.clone(),
+                        recipe_id: 0,
+                        fit: false,
+                    },
+                    reason: format!("finish_orders collect ready output on {}", slot.type_name),
+                    non_idempotent_op: Some(format!("collect_output:{key}")),
+                }]);
+            }
+            if world
+                .industry
+                .values()
+                .any(|s| s.state == IndustryJobState::Running)
+            {
+                return GoalTick::Blocked("waiting for running industry jobs".into());
+            }
+            GoalTick::Done
+        }
+        GoalKind::UseItem {
+            item_type,
+            completed,
+        } => {
+            if *completed {
+                return GoalTick::Done;
+            }
+            GoalTick::Propose(vec![CommandProposal {
+                priority,
+                goal_id: goal_id.to_owned(),
+                resource: ResourceSlot::ShipSystem,
+                command: ShipCommand::UseConsumable {
+                    type_name: item_type.clone(),
+                },
+                reason: format!("use {item_type}"),
+                non_idempotent_op: Some(format!("use_item:{item_type}")),
+            }])
+        }
+        GoalKind::JumpGate {
+            target_ball_id,
+            gate_to,
+            origin_system_id,
+        } => {
+            let origin = *origin_system_id.get_or_insert(world.snap.solar_system_id);
+            if origin != 0 && world.snap.solar_system_id != 0 && world.snap.solar_system_id != origin
+            {
+                return GoalTick::Done;
+            }
+            let cal = SafetyCalibration::default();
+            let decision = evaluate_safety_filter(&world.ws, &ProposedAction::Jump, &cal);
+            if !matches!(decision, SafetyDecision::Allow { .. }) {
+                return GoalTick::Blocked("jump blocked by ghost-world safety certifier".into());
+            }
+            GoalTick::Propose(vec![CommandProposal {
+                priority,
+                goal_id: goal_id.to_owned(),
+                resource: ResourceSlot::HullMotion,
+                command: ShipCommand::JumpGate {
+                    target_ball_id: target_ball_id.clone(),
+                    gate_to: gate_to.clone(),
+                },
+                reason: format!(
+                    "jump stargate {}",
+                    gate_to
+                        .as_deref()
+                        .or(target_ball_id.as_deref())
+                        .unwrap_or("nearest")
+                ),
+                non_idempotent_op: Some("jump".into()),
+            }])
+        }
+        GoalKind::CastToPoint { point, completed } => {
+            if *completed {
+                return GoalTick::Done;
+            }
+            let cal = SafetyCalibration::default();
+            let decision = evaluate_safety_filter(
+                &world.ws,
+                &ProposedAction::CastCommit {
+                    target_pos: Some(*point),
+                    landing_spread_m: 1_500.0,
+                    nearest_atlas_cover_m: None,
+                    second_atlas_cover_m: None,
+                    dest_external_k: world.ws.sunlit_external_k,
+                },
+                &cal,
+            );
+            if !matches!(decision, SafetyDecision::Allow { .. }) {
+                return GoalTick::Blocked("cast blocked by ghost-world safety certifier".into());
+            }
+            GoalTick::Propose(vec![CommandProposal {
+                priority,
+                goal_id: goal_id.to_owned(),
+                resource: ResourceSlot::CastSlot,
+                command: ShipCommand::CastToPoint { point: *point },
+                reason: "certified cast to point".into(),
+                non_idempotent_op: Some("cast_commit".into()),
+            }])
+        }
+        GoalKind::DelegatedStep { step, completed } => {
+            if *completed {
+                return GoalTick::Done;
+            }
+            let resource = match step.as_ref() {
+                Step::LootNearby { .. } | Step::TakeNearby { .. } => ResourceSlot::CargoTransfer,
+                Step::Install { .. }
+                | Step::InstallExterior { .. }
+                | Step::Uninstall { .. }
+                | Step::SetModuleOnline { .. } => ResourceSlot::ShipSystem,
+                Step::Cast { .. } | Step::StaticCast { .. } => ResourceSlot::CastSlot,
+                _ => ResourceSlot::HullMotion,
+            };
+            let op = match step.as_ref() {
+                Step::Install { .. }
+                | Step::InstallExterior { .. }
+                | Step::Uninstall { .. }
+                | Step::LootNearby { .. }
+                | Step::TakeNearby { .. }
+                | Step::Call { .. } => Some(format!("step:{}", step.kind())),
+                _ => None,
+            };
+            GoalTick::Propose(vec![CommandProposal {
+                priority,
+                goal_id: goal_id.to_owned(),
+                resource,
+                command: ShipCommand::ExecuteStep { step: step.clone() },
+                reason: format!("execute delegated step {}", step.kind()),
+                non_idempotent_op: op,
             }])
         }
         GoalKind::Sequence { steps, cursor } => {
@@ -1063,8 +1276,57 @@ pub fn mission_to_active_goal(
                 all_background = false;
                 lifted.push(GoalKind::Undock);
             }
-            _ => {
+            Step::Refuel {
+                amount,
+                fuel_type,
+                floor_kg,
+                to_kg,
+            } => {
+                lifted.push(GoalKind::Refuel {
+                    target_kg: to_kg.or(*floor_kg).unwrap_or(500.0),
+                    amount: *amount,
+                    fuel_type: fuel_type.clone(),
+                });
+            }
+            Step::FinishOrders { .. } => {
+                lifted.push(GoalKind::FinishOrders);
+            }
+            Step::Use { item_type } => {
+                lifted.push(GoalKind::UseItem {
+                    item_type: item_type.clone(),
+                    completed: false,
+                });
+            }
+            Step::Jump { target, gate_to } => {
                 all_background = false;
+                let bid = match target {
+                    Some(Target::ByBallId(b)) => Some(b.clone()),
+                    _ => None,
+                };
+                lifted.push(GoalKind::JumpGate {
+                    target_ball_id: bid,
+                    gate_to: gate_to.clone(),
+                    origin_system_id: None,
+                });
+            }
+            Step::Cast {
+                point: Some(pt),
+                target_id: None,
+                gate_to: None,
+                ..
+            } => {
+                all_background = false;
+                lifted.push(GoalKind::CastToPoint {
+                    point: *pt,
+                    completed: false,
+                });
+            }
+            other => {
+                all_background = false;
+                lifted.push(GoalKind::DelegatedStep {
+                    step: Box::new(other.clone()),
+                    completed: false,
+                });
             }
         }
     }
@@ -1437,6 +1699,38 @@ pub async fn run_arbiter_daemon_session(
             }
         }
 
+        // 2.5 SAFE BINARY-SWAP HANDOFF: when `gmind daemon swap` is requested, wait until P0
+        //     safety is nominal (chain closed, not escaping) and no non-idempotent intent is in
+        //     flight, then stop, flush daemon_state.json + atlas, clear control file, and exit 0
+        //     so Windows unlocks gmind.exe cleanly for replacement and relaunch.
+        if let Some(swap_reason) = swap_requested(&config.control_file) {
+            let safe_for_swap = !escape.active
+                && matches!(world.chain_state, ChainState::Closed { .. })
+                && state.pending_intent.is_none();
+            if safe_for_swap {
+                let _ = client.call("stop", json!({})).await;
+                clear_control_file(&config.control_file);
+                let _ = state.save(&state_path);
+                if let Some(ref ap) = config.atlas_path {
+                    let _ = atlas.save(ap);
+                }
+                status.state = "ready_for_swap".into();
+                status.updated_ms = now_ms();
+                status.last_event = Some(format!("swap: {swap_reason}"));
+                write_daemon_status(&config.status_file, &status);
+                dispatch_hooks(&config.hooks, "swap", &json!({"reason": swap_reason}));
+                return Ok(DaemonReport {
+                    ticks,
+                    guard_escapes,
+                    stack_runs,
+                    stopped_cleanly: true,
+                    stop_reason: Some(format!("swap: {swap_reason}")),
+                });
+            } else {
+                status.last_event = Some("swap_waiting_for_safe_boundary".into());
+            }
+        }
+
         // 3. P2..PN GOALS: evaluate every active goal in priority order against live ArbiterWorld.
         let mut completed_indices = Vec::new();
         for (idx, g) in state.goals.iter_mut().enumerate() {
@@ -1494,27 +1788,40 @@ pub async fn run_arbiter_daemon_session(
                 let _ = state.save(&state_path);
             }
 
-            let exec_ok = execute_arbiter_command(client, &world, &win.command).await;
+            let exec_ok =
+                execute_arbiter_command(client, &world, &win.command, base_hull, base_options).await;
 
             if exec_ok {
-                if let ShipCommand::CollectCraft {
-                    ref machine_key,
-                    recipe_id,
-                    ..
-                } = win.command
-                {
-                    mark_craft_batch_collected(&mut state.goals, &win.goal_id, machine_key, recipe_id);
-                    industry_slots.remove(machine_key);
-                } else if let ShipCommand::StartCraft {
-                    ref machine_key,
-                    recipe_id,
-                    ..
-                } = win.command
-                {
-                    state.active_jobs.insert(machine_key.clone(), recipe_id);
-                    if let Some(slot) = industry_slots.get_mut(machine_key) {
-                        slot.state = IndustryJobState::Running;
+                match &win.command {
+                    ShipCommand::CollectCraft {
+                        machine_key,
+                        recipe_id,
+                        ..
+                    } => {
+                        mark_craft_batch_collected(
+                            &mut state.goals,
+                            &win.goal_id,
+                            machine_key,
+                            *recipe_id,
+                        );
+                        industry_slots.remove(machine_key);
                     }
+                    ShipCommand::StartCraft {
+                        machine_key,
+                        recipe_id,
+                        ..
+                    } => {
+                        state.active_jobs.insert(machine_key.clone(), *recipe_id);
+                        if let Some(slot) = industry_slots.get_mut(machine_key) {
+                            slot.state = IndustryJobState::Running;
+                        }
+                    }
+                    ShipCommand::UseConsumable { .. }
+                    | ShipCommand::CastToPoint { .. }
+                    | ShipCommand::ExecuteStep { .. } => {
+                        mark_one_shot_goal_completed(&mut state.goals, &win.goal_id);
+                    }
+                    _ => {}
                 }
             }
 
@@ -1538,6 +1845,8 @@ async fn execute_arbiter_command(
     client: &mut impl GhostClient,
     world: &ArbiterWorld,
     cmd: &ShipCommand,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
 ) -> bool {
     match cmd {
         ShipCommand::Stop => client.call("stop", json!({})).await.is_ok(),
@@ -1678,12 +1987,40 @@ async fn execute_arbiter_command(
             .await
             .is_ok(),
         ShipCommand::Undock => client.call("undock", json!({})).await.is_ok(),
+        ShipCommand::Refuel { amount, fuel_type } => {
+            let step = Step::Refuel {
+                amount: *amount,
+                fuel_type: fuel_type.clone(),
+                floor_kg: None,
+                to_kg: None,
+            };
+            execute_step_with_guard_resume(client, 0, &step, baseline_hull_damage, options)
+                .await
+                .is_ok()
+        }
+        ShipCommand::JumpGate {
+            target_ball_id,
+            gate_to,
+        } => {
+            let step = Step::Jump {
+                target: target_ball_id.clone().map(Target::ByBallId),
+                gate_to: gate_to.clone(),
+            };
+            execute_step_with_guard_resume(client, 0, &step, baseline_hull_damage, options)
+                .await
+                .is_ok()
+        }
+        ShipCommand::ExecuteStep { step } => {
+            execute_step_with_guard_resume(client, 0, step, baseline_hull_damage, options)
+                .await
+                .is_ok()
+        }
     }
 }
 
 fn goal_contains_craft(kind: &GoalKind) -> bool {
     match kind {
-        GoalKind::CraftOrder { .. } => true,
+        GoalKind::CraftOrder { .. } | GoalKind::FinishOrders => true,
         GoalKind::Sequence { steps, .. } => steps.iter().any(goal_contains_craft),
         _ => false,
     }
@@ -1724,6 +2061,29 @@ fn mark_craft_batch_collected(
     for g in goals {
         if g.id == goal_id {
             bump(&mut g.goal, machine_key, recipe_id);
+        }
+    }
+}
+
+fn mark_one_shot_goal_completed(goals: &mut [ActiveGoal], goal_id: &str) {
+    fn done(kind: &mut GoalKind) {
+        match kind {
+            GoalKind::UseItem { completed, .. }
+            | GoalKind::CastToPoint { completed, .. }
+            | GoalKind::DelegatedStep { completed, .. } => {
+                *completed = true;
+            }
+            GoalKind::Sequence { steps, cursor } => {
+                if let Some(cur) = steps.get_mut(*cursor) {
+                    done(cur);
+                }
+            }
+            _ => {}
+        }
+    }
+    for g in goals {
+        if g.id == goal_id {
+            done(&mut g.goal);
         }
     }
 }
@@ -2053,6 +2413,129 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(rep2.guard_escapes, 1, "Pipe 1 combat hit must trigger P0 safety escape");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mission_to_active_goal_lifts_all_step_families_without_dropping() {
+        let raw = r#"[
+            {"do": "refuel", "to_kg": 400.0},
+            {"do": "use", "type": "Thermal Salve"},
+            {"do": "cast", "point": [1000.0, 0.0, 0.0]},
+            {"do": "jump", "gate_to": "SYS-B"},
+            {"do": "loot_nearby", "type": "Wreckage"},
+            {"do": "install_exterior", "type": "Leap Booster"},
+            {"do": "finish_orders"},
+            {"do": "wreck_round", "lookouts": [{"point": [0.0, 0.0, 0.0]}]}
+        ]"#;
+        let steps = crate::step::parse_mission_str(raw).unwrap();
+        let lifted = mission_to_active_goal("multi", 1, "sha123", &steps).unwrap();
+        match lifted.goal {
+            GoalKind::Sequence { steps: lifted_steps, .. } => {
+                assert_eq!(lifted_steps.len(), 8, "every step family must lift with zero drops");
+                assert!(matches!(lifted_steps[0], GoalKind::Refuel { .. }));
+                assert!(matches!(lifted_steps[1], GoalKind::UseItem { .. }));
+                assert!(matches!(lifted_steps[2], GoalKind::CastToPoint { .. }));
+                assert!(matches!(lifted_steps[3], GoalKind::JumpGate { .. }));
+                assert!(matches!(lifted_steps[4], GoalKind::DelegatedStep { .. }));
+                assert!(matches!(lifted_steps[5], GoalKind::DelegatedStep { .. }));
+                assert!(matches!(lifted_steps[6], GoalKind::FinishOrders));
+                assert!(matches!(lifted_steps[7], GoalKind::DelegatedStep { .. }));
+            }
+            other => panic!("expected Sequence, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn arbiter_swap_waits_for_safe_boundary_then_persists_state_and_exits() {
+        let dir = temp_dir("swap");
+        let ctrl_path = dir.join("daemon.control.json");
+        let status_path = dir.join("daemon.status.json");
+        let state_path = dir.join("daemon_state.json");
+        crate::daemon::write_swap_request(&ctrl_path, "upgrade to v0.2.0").unwrap();
+
+        let mut client = MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        // Tick 1: hot sunlit + hostile raider -> P0 escape active -> swap MUST WAIT!
+        // Tick 2: safe shaded + no threats -> chain closes -> swap saves state and exits cleanly!
+        client.push_reply(
+            "get_temperature",
+            json!({"external": 650.0, "internal": 460.0, "overheat_at": 500.0}),
+        );
+        client.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        client.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+        client.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+        );
+        client.push_reply(
+            "list_ships",
+            json!({"ships": [{"ball_id": "r-1", "npc": true, "name": "Raider", "distance": 5_000.0, "attacking_me": true}]}),
+        );
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        client.set_default("get_cast_status", json!({"plotted": false}));
+        client.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+        client.set_default(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "ast-1", "category_name": "Asteroid", "type_name": "Silicate", "distance": 1_500.0}]}),
+        );
+        client.set_default(
+            "get_direction",
+            json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 1_700.0, "distance": 1_500.0}),
+        );
+        client.set_default("get_collision_shapes", json!({"shapes": []}));
+        client.set_default("fly_to", json!({"ok": true}));
+        client.set_default("stop", json!({"ok": true}));
+
+        let cfg = DaemonConfig {
+            stack_file: dir.join("missing.toml"),
+            control_file: ctrl_path.clone(),
+            status_file: status_path.clone(),
+            atlas_path: Some(dir.join("atlas.json")),
+            hooks: Vec::new(),
+            detour_hook: None,
+            tick_interval: Duration::ZERO,
+            max_ticks: 10,
+        };
+        let rep = run_arbiter_daemon_session(
+            &mut client,
+            &cfg,
+            &LocalOverlay::default(),
+            &RunOptions {
+                external_lease_renewer: true,
+                poll_interval: Duration::ZERO,
+                ..RunOptions::default()
+            },
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap();
+
+        assert!(rep.stopped_cleanly);
+        assert!(rep.ticks >= 2, "swap must defer past tick 1 active escape");
+        assert!(
+            rep.stop_reason.as_deref().is_some_and(|r| r.starts_with("swap:")),
+            "{:?}",
+            rep.stop_reason
+        );
+        assert!(!ctrl_path.exists(), "swap control file must be cleared on handoff");
+        assert!(state_path.exists(), "daemon_state.json must be flushed before swap exit");
+        let st = crate::daemon::read_daemon_status(&status_path).unwrap().unwrap();
+        assert_eq!(st.state, "ready_for_swap");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
