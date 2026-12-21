@@ -286,7 +286,7 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                         severity: strict_sev,
                         step: Some(idx),
                         code: "non_portable_id".into(),
-                        message: "cast uses a hardcoded target_id; prefer gate_to when targeting a stargate".into(),
+                        message: "cast uses a hardcoded target_id; prefer gate_to (for stargates) or portable targets when sharing missions".into(),
                     });
                 }
                 if let Some(p) = point {

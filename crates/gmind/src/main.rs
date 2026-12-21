@@ -1891,8 +1891,10 @@ async fn cmd_plan(
         bail!("mission failed strict lint with {} error(s)", lint.error_count());
     }
     let overlay = load_default_overlay()?;
-    let (_inst, mut client) = connect_authenticated(program, character, pid).await?;
-    let plan = build_plan(&mut client, &mission, &overlay, &RunOptions::default()).await?;
+    let (inst, mut client) = connect_authenticated(program, character, pid).await?;
+    let mut plan_opts = RunOptions::default();
+    plan_opts.limits.self_character_id = inst.character_id;
+    let plan = build_plan(&mut client, &mission, &overlay, &plan_opts).await?;
 
     let diff_opt = if let Some(old_path) = diff_against {
         let raw_old = std::fs::read_to_string(old_path)
@@ -2364,7 +2366,7 @@ async fn cmd_apply(
     let plan: ExecutionPlan = serde_json::from_str(&raw)
         .with_context(|| format!("parsing plan file {}", plan_path.display()))?;
     let overlay = load_default_overlay()?;
-    let (_inst, mut client) = connect_authenticated(program, character, pid).await?;
+    let (inst, mut client) = connect_authenticated(program, character, pid).await?;
     client
         .claim("gmind-cli", 120)
         .await
@@ -2373,13 +2375,14 @@ async fn cmd_apply(
     let sink = log_path
         .map(|p| LogSink::spawn(p, "gmind-apply"))
         .transpose()?;
-    let opts = RunOptions {
+    let mut opts = RunOptions {
         auto_escape: !stop_only,
         auto_resume: !no_auto_resume,
         log: sink.clone(),
         atlas: load_default_atlas().ok(),
         ..RunOptions::default()
     };
+    opts.limits.self_character_id = inst.character_id;
     let result = if let Some(s) = sink {
         let mut logged = LoggingClient::new(client, s);
         let r = Box::pin(apply_plan(&mut logged, &plan, &overlay, &opts)).await;
@@ -2429,7 +2432,7 @@ async fn cmd_run(
     }
     let overlay = load_default_overlay()?;
 
-    let (_inst, mut client) = connect_authenticated(program, character, pid)
+    let (inst, mut client) = connect_authenticated(program, character, pid)
         .await
         .with_context(|| {
             format!(
@@ -2456,7 +2459,10 @@ async fn cmd_run(
         auto_escape: !stop_only,
         auto_resume: !no_auto_resume,
         avoid_zones: overlay.avoid_zones.clone(),
-        limits: overlay.tighten_limits(SafetyLimits::default()),
+        limits: overlay.tighten_limits(SafetyLimits {
+            self_character_id: inst.character_id,
+            ..SafetyLimits::default()
+        }),
         log: sink.clone(),
         atlas: load_default_atlas().ok(),
         ..RunOptions::default()
@@ -2527,8 +2533,10 @@ async fn cmd_stack(
         } => {
             let loaded = load_stack_inputs(file.as_deref(), &missions)?;
             let overlay = load_default_overlay()?;
-            let (_inst, mut client) = connect_authenticated(program, character, pid).await?;
-            let plan = build_stack_plan(&mut client, &loaded, &overlay, &RunOptions::default()).await?;
+            let (inst, mut client) = connect_authenticated(program, character, pid).await?;
+            let mut plan_opts = RunOptions::default();
+            plan_opts.limits.self_character_id = inst.character_id;
+            let plan = build_stack_plan(&mut client, &loaded, &overlay, &plan_opts).await?;
 
             if let Some(ref dest) = out {
                 std::fs::write(dest, serde_json::to_string_pretty(&plan)?)
@@ -2589,7 +2597,7 @@ async fn cmd_stack(
             let plan: StackedPlan = serde_json::from_str(&raw)
                 .with_context(|| format!("parsing stacked plan {}", plan_path.display()))?;
             let overlay = load_default_overlay()?;
-            let (_inst, mut client) = connect_authenticated(program, character, pid).await?;
+            let (inst, mut client) = connect_authenticated(program, character, pid).await?;
             client
                 .claim("gmind-cli", 120)
                 .await
@@ -2599,13 +2607,14 @@ async fn cmd_stack(
                 .as_deref()
                 .map(|p| LogSink::spawn(p, "gmind-stack-apply"))
                 .transpose()?;
-            let opts = RunOptions {
+            let mut opts = RunOptions {
                 auto_escape: !stop_only,
                 auto_resume: !no_auto_resume,
                 log: sink.clone(),
                 atlas: load_default_atlas().ok(),
                 ..RunOptions::default()
             };
+            opts.limits.self_character_id = inst.character_id;
             let result = if let Some(s) = sink {
                 let mut logged = LoggingClient::new(client, s);
                 let r = Box::pin(apply_stack_plan(&mut logged, &plan, &overlay, &opts)).await;
@@ -2635,7 +2644,7 @@ async fn cmd_stack(
             json: as_json,
         } => {
             let overlay = load_default_overlay()?;
-            let (_inst, mut client) = connect_authenticated(program, character, pid).await?;
+            let (inst, mut client) = connect_authenticated(program, character, pid).await?;
             client
                 .claim("gmind-cli", 120)
                 .await
@@ -2645,13 +2654,14 @@ async fn cmd_stack(
                 .as_deref()
                 .map(|p| LogSink::spawn(p, "gmind-stack-run"))
                 .transpose()?;
-            let opts = RunOptions {
+            let mut opts = RunOptions {
                 auto_escape: !stop_only,
                 auto_resume: !no_auto_resume,
                 log: sink.clone(),
                 atlas: load_default_atlas().ok(),
                 ..RunOptions::default()
             };
+            opts.limits.self_character_id = inst.character_id;
             let result = if let Some(s) = sink {
                 let mut logged = LoggingClient::new(client, s);
                 let r = Box::pin(run_stack_watched(&mut logged, &file, &overlay, &opts)).await;
