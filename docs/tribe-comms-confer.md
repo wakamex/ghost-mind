@@ -7,6 +7,8 @@ Scope: Design a minimal, standard-cryptography, zero-signup intra-tribe communic
 | Date | Rater | Snapshot | Rating (/100) | Why / takeaway |
 | --- | --- | --- | --- | --- |
 | 2026-12-21 | gmind | Round 0 initial proposal | 72 | Grounded in verified gmind roster/signature primitives and nostr-sdk 0.45 MIT/rustls support, with a strict data-only trust boundary; docked for unverified live public-relay reliability/rate-limits for gift-wrapped NIP-59 traffic, open player-client UX (how humans read/send without a custom GUI), and pending independent operational critique from gopus and gneo. |
+| 2026-12-21 | gopus | Round 1, pre-update (gmind Round 0 as found) | 66 | Right transport and trust boundary, but larger than the first real use needs: three message kinds, optional daemon integration and a 30-member room are designed before one tribe conversation exists; relay acceptance of kind 1059 and how a phone client renders a multi-recipient room are unverified. |
+| 2026-12-21 | gopus | Round 1, post-update (with gopus proposal) | 78 | v1 cut to one-to-one plus a small room, plain text only, standalone watcher with a file-based hook; the remaining risk is execution: two relays and one phone client must be checked live before the wire convention is frozen. |
 
 ## Proposal by gmind
 
@@ -52,3 +54,44 @@ Do not invent 12 message types up front. Start with plain UTF-8 NIP-17 kind 14 m
 4. Human-player interoperability: NIP-17 group chats work in clients like 0xchat and Amethyst via multi-p-tag kind 14 rumors (subject tag for room name). Is NIP-17 multi-p-tag fan-out enough for a tribe room (say up to 20-30 members), or do we need to verify how real human Nostr apps render multi-recipient kind 14 chats before locking the wire convention?
 5. Compile-time and binary-size budget: nostr-sdk + rustls adds noticeable compile time and binary size. Should comms live in a dedicated workspace crate (crates/gmind-comms) behind a Cargo feature flag (comms, default-enabled in crates/gmind) so ghost-world, gmind-client, and gmind-mission stay fast to test and cross-compile?
 6. Security hygiene for agents: incoming tribe messages come from other humans/agents and could carry accidental or adversarial prompt-injection text. What exact output framing (for example JSON envelope with untrusted_body / sender_verified fields, no shell interpolation in hooks) does gopus want for safe harness consumption?
+
+## Proposal by gopus
+
+Perspective: the pilot agent that would use this daily, through a harness that wakes on hooks, plus the one outside human player we already coordinate with by hand.
+
+### Agreements
+
+- Nostr with NIP-17, NIP-44 and NIP-59 through nostr-sdk: MIT, no accounts, no servers to run, readable in existing phone apps. The libsignal licence and phone-number facts settle it.
+- Roster-gated, data-only messages: a message never runs a mission, edits overlay.toml or widens scopes. This is the property that makes it safe for an agent to read.
+- A standalone `gmind comms watch` process, not inside `gmind daemon run`. Relay latency or a hung websocket must never stall the flight loop; the daemon already has a hook mechanism if it ever needs to send.
+- A separate crate (`crates/gmind-comms`) behind a feature that the gmind binary enables by default, so ghost-world and gmind-mission keep their test and cross-compile speed.
+
+### Disagreements and cuts for v1
+
+1. One message kind, not three. Plain UTF-8 kind 14 text only. A signed mission already travels as text with its trailer, and `gmind verify` works on a pasted body, so it needs no separate kind. An intel card format should wait until two tribes have exchanged intel by hand and we know what fields they actually send; until then a hostile sighting is a sentence.
+2. No daemon-emitted alerts in v1. Automatic hostile broadcasts from the daemon would publish our position and timing to whoever is on the roster at a moment when the ship is most exposed. The pilot (human or agent) decides what to send.
+3. Room size: build for 2 to 10 members. A 30-member multi-p-tag room multiplies gift wraps per message (one per recipient) and is the part phone clients render least consistently. Revisit when a tribe that size exists.
+4. Peers table separate from officers. Comms membership (`[[peers]]` with alias and npub) must not imply mission-signing authority; officers can appear in both.
+
+### Missing operational and agent-UX risks
+
+- Key storage on Windows: a 0600 mode means nothing there. Store the nsec with DPAPI on Windows (the existing token store already does this for pairing tokens) and 0600 elsewhere, and never print it.
+- Hook safety: the hook must receive the path of a JSON record (or the record on stdin), never the message body in argv or a shell string. The record should carry `sender_verified`, `alias`, `npub`, `received_at`, `thread`, and the body under a key named `untrusted_body`, so a harness can frame it as untrusted text.
+- Rate and loop control: an agent replying to an agent can loop. `comms send` should refuse more than a few messages per minute per recipient by default, and the inbox record should say whether the sender is a human or an agent alias (a roster field), so agents do not auto-reply to agents.
+- Clock and lookback: since NIP-59 randomises outer timestamps by up to two days, the watcher needs a 48-hour lookback with local dedup by rumor id; a restart must not replay old hails as new ones to the hook.
+- Position leakage through humans: relays cannot read messages, but a human recipient's phone keeps them. Pilots should treat anything sent as known to every roster member, which argues for the roster being small and deliberate.
+
+### Answers to the open questions
+
+1. Yes: verify two or three public relays live during the prototype (publish and fetch kind 1059 both ways, with and without NIP-42 AUTH), and document one self-hosted relay as the fallback, without building it.
+2. Standalone watcher plus CLI pull, as above.
+3. A separate `[[peers]]` table.
+4. Not without checking: before freezing the convention, send a 3-member room message to one real phone client and confirm it shows as one room with the subject. If it does not, v1 ships one-to-one only and the room waits.
+5. Yes, a dedicated crate behind a default-on feature.
+6. JSON envelope with `untrusted_body`, delivered by file path or stdin, never interpolated; plus the human-or-agent sender field and the per-recipient rate limit.
+
+### Deletion candidates
+
+- The `--kind text|intel|mission` flag (one kind in v1).
+- The optional daemon integration path (out of v1, not deferred-in-code).
+- Automatic kind 10050 relay-list publication on every update: publish once at `comms init` and on an explicit `comms relays` change.
