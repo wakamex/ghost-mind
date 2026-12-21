@@ -1245,6 +1245,21 @@ async fn wait_and_collect_job(
     options: &RunOptions,
 ) -> Result<Value> {
     for _ in 0..options.max_flight_polls {
+        if let Some((is_stop, reason)) = crate::runner::check_stop_or_combat_signal(options) {
+            let _ = client.call("stop", json!({})).await;
+            if is_stop {
+                bail!("craft_collect stopped cleanly: {reason}");
+            }
+            let snap = read_safety_snapshot(client, &options.limits).await?;
+            return Err(handle_inflight_abort(
+                client,
+                &snap,
+                "aborted during craft_collect by Pipe 1 combat event",
+                &[reason],
+                options,
+            )
+            .await);
+        }
         let snap = read_safety_snapshot(client, &options.limits).await?;
         if let SafetyVerdict::Refuse(reasons) =
             evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
@@ -1291,12 +1306,17 @@ async fn wait_and_collect_job(
                 }));
             }
             _ => {
-                client
-                    .wait_event(
-                        &["industry_job_ready"],
-                        options.poll_interval.min(std::time::Duration::from_secs(30)),
-                    )
-                    .await?;
+                if let Some(ref sig) = options.signals {
+                    sig.wait_or_timeout(options.poll_interval.min(std::time::Duration::from_secs(30)))
+                        .await;
+                } else {
+                    client
+                        .wait_event(
+                            &["industry_job_ready"],
+                            options.poll_interval.min(std::time::Duration::from_secs(30)),
+                        )
+                        .await?;
+                }
             }
         }
     }
@@ -1415,6 +1435,23 @@ where
     let mut step_counter = 0usize;
 
     while !pending.is_empty() {
+        // 0. Honor manual --stop or Pipe 1 combat signals immediately inside active stack runs.
+        if let Some((is_stop, reason)) = crate::runner::check_stop_or_combat_signal(&exec_opts) {
+            let _ = client.call("stop", json!({})).await;
+            if is_stop {
+                bail!("stack stopped cleanly: {reason}");
+            }
+            let snap = read_safety_snapshot(client, &exec_opts.limits).await?;
+            return Err(handle_inflight_abort(
+                client,
+                &snap,
+                "aborted during stack run by Pipe 1 combat event",
+                &[reason],
+                &exec_opts,
+            )
+            .await);
+        }
+
         // 1. Check `stack.toml` for hot-added or removed missions before starting the next op.
         if let Ok(cur_raw) = std::fs::read_to_string(stack_path)
             && cur_raw != last_raw

@@ -1054,6 +1054,9 @@ pub fn snapshot_from_values(
             continue;
         }
         let npc = entry["npc"].as_bool().unwrap_or(false);
+        // Ignore unpiloted empty hulls (e.g. parked depot hulls with explicit `"pilot_id": null`)
+        // unless they are actively targeting or attacking us.
+        let unpiloted = entry.get("pilot_id").is_some_and(Value::is_null);
         let distance_m = entry["distance"].as_f64().unwrap_or(f64::INFINITY);
         let speed_mps = entry["speed"].as_f64().unwrap_or(0.0);
         let targeting_me = entry["targeting_me"].as_bool().unwrap_or(false);
@@ -1081,8 +1084,9 @@ pub fn snapshot_from_values(
         if attacking_me || targeting_me {
             aggressors.push(summary.clone());
         }
-        // Treat unknown `npc` (null/absent) conservatively as a potential player ship.
-        if !npc {
+        // Treat unknown `npc` (null/absent) conservatively as a potential player ship,
+        // but skip unpiloted empty hulls (`pilot_id: null`) when not aggressive.
+        if !npc && (!unpiloted || attacking_me || targeting_me) {
             all_players.push(summary.clone());
             if distance_m <= limits.player_clearance_m {
                 nearby_players.push(summary);
@@ -1505,5 +1509,30 @@ tier = "hunter"
             .find(|p| p.ball_id == "p-far-hunter")
             .unwrap();
         assert!((hunter.pos[2] - (ship_pos[2] - 80_030.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn ignores_unpiloted_empty_hulls_while_keeping_piloted_ships_and_aggressors() {
+        let limits = SafetyLimits::default();
+        let snap = snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self-1", "position": [0.0, 0.0, 0.0]}),
+            &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2000.0, "hull_damage": 0.0}),
+            &json!({
+                "ships": [
+                    {"ball_id": "empty-1", "npc": false, "pilot_id": null, "name": "Empty Hull A", "distance": 120.0, "speed": 0.0},
+                    {"ball_id": "empty-2", "npc": false, "pilot_id": null, "name": "Empty Hull B", "distance": 2_100.0, "speed": 0.0},
+                    {"ball_id": "piloted-1", "npc": false, "pilot_id": 9001, "pilot_name": "LivePilot", "distance": 12_000.0, "speed": 0.0},
+                    {"ball_id": "turret-1", "npc": false, "pilot_id": null, "name": "HostileDrone", "distance": 4_000.0, "attacking_me": true}
+                ]
+            }),
+            &limits,
+        );
+        assert_eq!(snap.nearby_players.len(), 2);
+        assert!(snap.nearby_players.iter().any(|p| p.ball_id == "piloted-1"));
+        assert!(snap.nearby_players.iter().any(|p| p.ball_id == "turret-1"));
+        assert!(!snap.all_players.iter().any(|p| p.ball_id == "empty-1"));
+        assert!(!snap.all_players.iter().any(|p| p.ball_id == "empty-2"));
     }
 }

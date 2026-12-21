@@ -8,20 +8,20 @@ use gmind_client::{
 };
 use gmind_mission::{
     AvoidZone, DAEMON_LEASE_RENEW_S, DAEMON_LEASE_TTL_S, DaemonConfig, EventSignals,
-    ExecutionPlan, LintOptions, LogSink, LoggingClient, OfficerKeypair, PluginHook, ReconnectState,
-    RunOptions, STEP_DOCS, SafetyLimits, SafetyVerdict, Severity, ShadowConfig, StackFile,
-    StackFileEntry, StackedMission, StackedPlan, StepLane, TribeRoster, apply_plan,
-    apply_stack_plan, build_officer_entry, build_plan, build_stack_plan, clear_control_file,
-    default_atlas_path, default_daemon_dir, default_overlay_path, default_roster_path,
-    diff_missions, diff_plans, evaluate_preflight, explain_mission, explain_stack,
-    format_mission_diff, format_mission_text, format_plan_diff, ghost_world, lint_mission,
-    load_default_atlas, load_default_overlay, load_default_roster, load_overlay_from,
-    load_roster_from, load_stack_file, load_stacked_missions_from_file, mission_json_schema,
-    mission_sha256, parse_cli_mission_spec, parse_mission_doc_file, parse_officer_snippet,
-    read_daemon_status, read_safety_snapshot, run_daemon_session_with_signals, run_mission,
-    run_shadow_session, run_stack_watched, save_overlay_to, save_roster_to, save_stack_file,
-    split_signed_mission_text, starter_overlay_toml, stop_requested, verify_signed_mission_text,
-    write_stop_request,
+    ExecutionPlan, LEASE_HEARTBEAT_MAX_AGE, LeaseHeartbeat, LintOptions, LogSink, LoggingClient,
+    OfficerKeypair, PluginHook, ReconnectState, RunOptions, STEP_DOCS, SafetyLimits, SafetyVerdict,
+    Severity, ShadowConfig, StackFile, StackFileEntry, StackedMission, StackedPlan, StepLane,
+    TribeRoster, WaypointDetourHook, apply_plan, apply_stack_plan, build_officer_entry, build_plan,
+    build_stack_plan, clear_control_file, default_atlas_path, default_daemon_dir,
+    default_overlay_path, default_roster_path, diff_missions, diff_plans, evaluate_preflight,
+    explain_mission, explain_stack, format_mission_diff, format_mission_text, format_plan_diff,
+    ghost_world, lint_mission, load_default_atlas, load_default_overlay, load_default_roster,
+    load_overlay_from, load_roster_from, load_stack_file, load_stacked_missions_from_file,
+    mission_json_schema, mission_sha256, parse_cli_mission_spec, parse_mission_doc_file,
+    parse_officer_snippet, read_daemon_status, read_safety_snapshot,
+    run_daemon_session_with_signals, run_mission, run_shadow_session, run_stack_watched,
+    save_overlay_to, save_roster_to, save_stack_file, split_signed_mission_text,
+    starter_overlay_toml, stop_requested, verify_signed_mission_text, write_stop_request,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -673,6 +673,9 @@ enum DaemonCommand {
         /// External JSON plugin hook as EVENT=CMD (repeatable, e.g. contact_open=/path/to/alert.sh).
         #[arg(long = "hook", value_name = "EVENT=CMD")]
         hooks: Vec<String>,
+        /// Optional external local collision/octree detour hook (stdin DetourQuery JSON -> stdout DetourReply JSON, 500 ms timeout).
+        #[arg(long = "detour-hook", value_name = "CMD")]
+        detour_hook: Option<String>,
         /// Stop in place on safety aborts instead of executing ghost-world escape.
         #[arg(long)]
         stop_only: bool,
@@ -962,6 +965,7 @@ async fn rt_dispatch(
                         status,
                         atlas,
                         hooks,
+                        detour_hook,
                         stop_only,
                         no_auto_resume,
                         log,
@@ -976,6 +980,7 @@ async fn rt_dispatch(
                     status,
                     atlas,
                     &hooks,
+                    detour_hook.as_deref(),
                     stop_only,
                     no_auto_resume,
                     log.as_deref(),
@@ -2927,6 +2932,7 @@ async fn cmd_daemon_run(
     status: Option<PathBuf>,
     atlas: Option<PathBuf>,
     hook_specs: &[String],
+    detour_hook_spec: Option<&str>,
     stop_only: bool,
     no_auto_resume: bool,
     log_path: Option<&Path>,
@@ -2944,19 +2950,14 @@ async fn cmd_daemon_run(
     for spec in hook_specs {
         cfg.hooks.push(PluginHook::parse_spec(spec)?);
     }
+    if let Some(spec) = detour_hook_spec {
+        cfg.detour_hook = Some(WaypointDetourHook::parse_spec(spec)?);
+    }
 
     let overlay = load_default_overlay()?;
     let sink = log_path
         .map(|p| LogSink::spawn(p, "gmind-daemon"))
         .transpose()?;
-    let base_opts = RunOptions {
-        auto_escape: !stop_only,
-        auto_resume: !no_auto_resume,
-        avoid_zones: overlay.avoid_zones.clone(),
-        limits: overlay.tighten_limits(SafetyLimits::default()),
-        log: sink.clone(),
-        ..RunOptions::default()
-    };
 
     let mut reconnect = ReconnectState::default();
     loop {
@@ -2968,11 +2969,25 @@ async fn cmd_daemon_run(
 
         let started = std::time::Instant::now();
         // Multi-pipe architecture:
-        // - Pipe 1: subscribed event stream (`into_events`) feeding lock-free `EventSignals` + `LogSink`.
-        // - Pipe 2: dedicated background writer-lease renewer (30 s TTL, 4 s `MissedTickBehavior::Delay`,
-        //           auto re-claim on `control_required`).
-        // - Pipe 3: daemon guard + stack mission runner sharing Pipe 2's writer lease.
+        // - Pipe 1: subscribed event stream (`into_events`) feeding lock-free `EventSignals` + Notify + `LogSink`.
+        // - Pipe 2: F Prime dead-man lease renewer (30 s TTL, 4 s `MissedTickBehavior::Delay`,
+        //           renews ONLY while owner loop heartbeat is alive; sets `reclaimed` fence on re-claim).
+        // - Pipe 3: single-owner controller sharing Pipe 2's writer lease.
         let signals = EventSignals::new();
+        let heartbeat = LeaseHeartbeat::new();
+        let base_opts = RunOptions {
+            auto_escape: !stop_only,
+            auto_resume: !no_auto_resume,
+            avoid_zones: overlay.avoid_zones.clone(),
+            limits: overlay.tighten_limits(SafetyLimits::default()),
+            log: sink.clone(),
+            external_lease_renewer: true,
+            control_file: Some(cfg.control_file.clone()),
+            signals: Some(Arc::clone(&signals)),
+            detour_hook: cfg.detour_hook.clone(),
+            heartbeat: Some(Arc::clone(&heartbeat)),
+            ..RunOptions::default()
+        };
         let pipe1 = connect_authenticated(program, character, pid).await;
         let pipe2 = connect_authenticated(program, character, pid).await;
         let pipe3 = connect_authenticated(program, character, pid).await;
@@ -3007,9 +3022,12 @@ async fn cmd_daemon_run(
                     }
                 };
 
-                // Pipe 2 task: renew writer lease every 4 s with MissedTickBehavior::Delay and
-                // auto re-claim on transient control_required.
+                // Pipe 2 task: F Prime dead-man lease watchdog. Renews the 30 s lease every 4 s
+                // ONLY while the owner loop's heartbeat is fresh (< 10 s old). If the owner loop
+                // hangs, stops renewing so the lease expires cleanly. On transient control_required
+                // re-claim, flips `heartbeat.mark_reclaimed()` so the owner loop re-observes first.
                 let (lease_stop_tx, mut lease_stop_rx) = tokio::sync::oneshot::channel::<()>();
+                let hb_lease = Arc::clone(&heartbeat);
                 let lease_task = tokio::spawn(async move {
                     let mut interval = tokio::time::interval(std::time::Duration::from_secs(
                         DAEMON_LEASE_RENEW_S,
@@ -3020,10 +3038,19 @@ async fn cmd_daemon_run(
                         tokio::select! {
                             _ = &mut lease_stop_rx => break,
                             _ = interval.tick() => {
+                                if !hb_lease.is_alive(LEASE_HEARTBEAT_MAX_AGE) {
+                                    // Dead-man switch tripped: do not renew a hung controller's lease.
+                                    continue;
+                                }
                                 if let Err(err) = lease_client.renew(DAEMON_LEASE_TTL_S).await {
                                     let msg = format!("{err:#}").to_ascii_lowercase();
-                                    if msg.contains("control_required") || msg.contains("control") {
-                                        let _ = lease_client.claim("gmind-daemon", DAEMON_LEASE_TTL_S).await;
+                                    if (msg.contains("control_required") || msg.contains("control"))
+                                        && lease_client
+                                            .claim("gmind-daemon", DAEMON_LEASE_TTL_S)
+                                            .await
+                                            .is_ok()
+                                    {
+                                        hb_lease.mark_reclaimed();
                                     }
                                 }
                             }

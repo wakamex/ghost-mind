@@ -39,10 +39,16 @@ pub enum DetourReply {
     Shut,
 }
 
-/// External local command implementing `DetourQuery` (stdin JSON) -> `DetourReply` (stdout JSON).
+/// Default maximum wall-clock duration allowed for one external `WaypointDetourHook` query so a
+/// hung helper process can never stall the daemon's safety loop.
+pub const DEFAULT_DETOUR_HOOK_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// External local command implementing `DetourQuery` (stdin JSON) -> `DetourReply` (stdout JSON),
+/// enforced with a strict execution timeout (`DEFAULT_DETOUR_HOOK_TIMEOUT` = 500 ms).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaypointDetourHook {
     pub command: Vec<String>,
+    pub timeout: Duration,
 }
 
 impl WaypointDetourHook {
@@ -51,11 +57,17 @@ impl WaypointDetourHook {
         if command.is_empty() {
             bail!("detour hook command cannot be empty");
         }
-        Ok(Self { command })
+        Ok(Self {
+            command,
+            timeout: DEFAULT_DETOUR_HOOK_TIMEOUT,
+        })
     }
 
-    /// Queries the external local detour hook, returning `DetourReply::Clear` if no command is set.
+    /// Queries the external local detour hook with a strict timeout, killing the child process if
+    /// it fails to answer in time. Returns `DetourReply::Clear` if no command is configured.
     pub fn query(&self, req: &DetourQuery) -> Result<DetourReply> {
+        use std::io::Read;
+
         if self.command.is_empty() {
             return Ok(DetourReply::Clear);
         }
@@ -68,13 +80,39 @@ impl WaypointDetourHook {
             .spawn()
             .with_context(|| format!("spawning detour hook {}", self.command[0]))?;
         if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&body)?;
+            let _ = stdin.write_all(&body);
         }
-        let out = child.wait_with_output()?;
-        if !out.status.success() {
-            bail!("detour hook exited with status {}", out.status);
+        let mut stdout = child
+            .stdout
+            .take()
+            .context("detour hook missing stdout pipe")?;
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        });
+
+        let deadline = Instant::now() + self.timeout;
+        let status = loop {
+            match child.try_wait()? {
+                Some(st) => break st,
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!(
+                        "detour hook {} timed out after {} ms",
+                        self.command[0],
+                        self.timeout.as_millis()
+                    );
+                }
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        let out = reader.join().unwrap_or_default();
+        if !status.success() {
+            bail!("detour hook exited with status {status}");
         }
-        serde_json::from_slice(&out.stdout).context("parsing DetourReply JSON from detour hook")
+        serde_json::from_slice(&out).context("parsing DetourReply JSON from detour hook")
     }
 }
 
@@ -334,9 +372,40 @@ pub async fn travel_point_multihop(
         }
         hops += 1;
 
+        // Consult optional external local collision/octree detour hook (strictly timed).
+        let mut leg_target = destination;
+        if let Some(ref hook) = ctx.options.detour_hook
+            && let Ok(reply) = hook.query(&DetourQuery {
+                solar_system_id: snap.solar_system_id,
+                from: here,
+                to: destination,
+                ship_radius_m: 30.0,
+            })
+        {
+            match reply {
+                DetourReply::Clear => {}
+                DetourReply::Shut => {
+                    let _ = client.call("stop", json!({})).await;
+                    bail!("detour hook reported destination corridor shut");
+                }
+                DetourReply::LeapVia { point } => {
+                    leg_target = point;
+                }
+                DetourReply::RockPath { waypoints } if !waypoints.is_empty() => {
+                    if fly_rock_waypoints(client, &waypoints, gap_m, ctx).await?
+                        == RockFlyOutcome::Done
+                    {
+                        continue;
+                    }
+                }
+                DetourReply::RockPath { .. } => {}
+            }
+        }
+        let leg_dist = norm(sub(leg_target, here));
+
         // Check whether a Leap leg is helpful and affordable on capacitor.
         let mut active_leap_id: Option<Value> = None;
-        if dist >= MULTIHOP_LEAP_MIN_M {
+        if leg_dist >= MULTIHOP_LEAP_MIN_M {
             let (ws, chain_state) =
                 evaluate_guard_chain(client, &snap, ctx.baseline_hull_damage, None, ctx.options)
                     .await;
@@ -350,7 +419,7 @@ pub async fn travel_point_multihop(
                 )
                 .await);
             }
-            let leg = simulate_leap_leg(&ws.ship_params, dist, 1_500.0, 0.8, false);
+            let leg = simulate_leap_leg(&ws.ship_params, leg_dist, 1_500.0, 0.8, false);
             if ws.ship_params.has_online_leap
                 && leg.cap_used_mj <= ws.cap_mj + 0.5
                 && let Ok(leap) = resolve_ability(client, "Leap").await
@@ -364,9 +433,9 @@ pub async fn travel_point_multihop(
             client,
             json!({
                 "ball_id": 0,
-                "x": destination[0],
-                "y": destination[1],
-                "z": destination[2],
+                "x": leg_target[0],
+                "y": leg_target[1],
+                "z": leg_target[2],
                 "distance": gap_m,
                 "go_around": !use_leap,
             }),
@@ -1397,6 +1466,28 @@ mod tests {
             DetourReply::RockPath {
                 waypoints: vec![[10.0, 0.0, 0.0], [20.0, 0.0, 0.0]]
             }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detour_hook_enforces_timeout_without_hanging() {
+        let mut hook = WaypointDetourHook::parse_spec("sleep 5").unwrap();
+        hook.timeout = Duration::from_millis(60);
+        let started = Instant::now();
+        let err = hook
+            .query(&DetourQuery {
+                solar_system_id: 1,
+                from: [0.0, 0.0, 0.0],
+                to: [1_000.0, 0.0, 0.0],
+                ship_radius_m: 30.0,
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "detour hook took {:?} instead of timing out quickly",
+            started.elapsed()
         );
     }
 }

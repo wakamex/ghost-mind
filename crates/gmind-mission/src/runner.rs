@@ -1,6 +1,8 @@
 //! Safe mission runner with `--dry-run`, anti-sun shade parking, continuous threat checks,
 //! and live `ghost-world` backup execution (escape to shade / consumable wrap on preemption).
 
+use crate::daemon::{EventSignals, LeaseHeartbeat, stop_requested};
+use crate::exec::nav::WaypointDetourHook;
 use crate::guard::{
     RecoverablePreemption, cool_and_wait_for_closed_chain, evaluate_guard_chain,
     execute_guard_escape,
@@ -21,6 +23,8 @@ use ghost_world::safety_filter::{ChainState, ProposedAction};
 use gmind_client::GhostClient;
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Renew a held writer lease whenever this much time has elapsed inside a long poll loop.
@@ -65,6 +69,19 @@ pub struct RunOptions {
     pub atlas: Option<ghost_world::Atlas>,
     /// Override interval for periodic writer-lease renewal inside long poll loops (default 45 s).
     pub lease_renew_interval: Duration,
+    /// True when an external dead-man lease watchdog (daemon Pipe 2) owns lease renewal, disabling
+    /// conflicting inner 120 s `LeaseKeeper` renewals.
+    pub external_lease_renewer: bool,
+    /// Optional daemon control file checked between steps and inside poll loops so `--stop` halts
+    /// active missions and crafts immediately.
+    pub control_file: Option<PathBuf>,
+    /// Optional Pipe 1 `EventSignals` feed for immediate combat-event preemption and wakeup.
+    pub signals: Option<Arc<EventSignals>>,
+    /// Optional external timed collision/octree detour hook (`--detour-hook CMD`).
+    pub detour_hook: Option<WaypointDetourHook>,
+    /// Optional F Prime dead-man heartbeat beaten by the owner loop so Pipe 2 renews the writer
+    /// lease only while the controller is actively ticking.
+    pub heartbeat: Option<Arc<LeaseHeartbeat>>,
 }
 
 impl Default for RunOptions {
@@ -82,8 +99,35 @@ impl Default for RunOptions {
             log: None,
             atlas: None,
             lease_renew_interval: LEASE_RENEW_INTERVAL,
+            external_lease_renewer: false,
+            control_file: None,
+            signals: None,
+            detour_hook: None,
+            heartbeat: None,
         }
     }
+}
+
+/// Checks whether a manual `--stop` control file or Pipe 1 combat event requires immediate
+/// preemption during an active mission or stack run.
+pub(crate) fn check_stop_or_combat_signal(options: &RunOptions) -> Option<(bool, String)> {
+    if let Some(ref hb) = options.heartbeat {
+        hb.beat();
+    }
+    if let Some(ref ctrl) = options.control_file
+        && let Some(reason) = stop_requested(ctrl)
+    {
+        return Some((true, format!("daemon stop requested: {reason}")));
+    }
+    if let Some(ref sig) = options.signals {
+        if sig.take_under_fire() {
+            return Some((false, "Pipe 1 combat event (under active fire)".into()));
+        }
+        if sig.take_locked() {
+            return Some((false, "Pipe 1 event (locked by another ship)".into()));
+        }
+    }
+    None
 }
 
 /// Summary of a `ghost-world` emergency backup executed after an in-flight safety preemption.
@@ -99,22 +143,32 @@ pub struct BackupExecution {
     pub reached_shade: bool,
 }
 
-/// Renews a held writer lease periodically inside short-poll loops so 120 s leases never expire
-/// mid-flight or mid-craft.
+/// Renews a held writer lease periodically inside short-poll loops for standalone `run`/`apply`
+/// invocations. Disabled when `external_lease_renewer` is true (daemon mode) so the Pipe 2
+/// F Prime heartbeat watchdog stays the single lease-renewal owner.
 pub(crate) struct LeaseKeeper {
     last_renew: Instant,
     interval: Duration,
+    enabled: bool,
 }
 
 impl LeaseKeeper {
     pub fn new(interval: Duration) -> Self {
+        Self::with_enabled(interval, true)
+    }
+
+    pub fn with_enabled(interval: Duration, enabled: bool) -> Self {
         Self {
             last_renew: Instant::now(),
             interval,
+            enabled,
         }
     }
 
     pub async fn tick(&mut self, client: &mut impl GhostClient) {
+        if !self.enabled {
+            return;
+        }
         if client.holds_lease() && self.last_renew.elapsed() >= self.interval {
             match client.renew(120).await {
                 Ok(_) => {
@@ -188,6 +242,23 @@ pub async fn run_mission(
     let mut outcomes = Vec::with_capacity(steps.len());
 
     for (idx, ms) in steps.iter().enumerate() {
+        if !options.dry_run
+            && let Some((is_stop, reason)) = check_stop_or_combat_signal(options)
+        {
+            let _ = client.call("stop", json!({})).await;
+            if is_stop {
+                bail!("mission stopped cleanly: {reason}");
+            }
+            let snap = read_safety_snapshot(client, &options.limits).await?;
+            return Err(handle_inflight_abort(
+                client,
+                &snap,
+                "aborted by Pipe 1 combat event",
+                &[reason],
+                options,
+            )
+            .await);
+        }
         let outcome = if options.dry_run {
             plan_step_dry_run(client, idx, &ms.step, options).await?
         } else {

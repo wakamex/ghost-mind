@@ -3,6 +3,7 @@
 //! immediately), and external JSON plugin hooks so private repositories only supply missions and
 //! intel/alarm overlays.
 
+use crate::exec::nav::WaypointDetourHook;
 use crate::guard::{evaluate_guard_chain, execute_guard_escape};
 use crate::overlay::{LocalOverlay, PilotThreatAction, default_atlas_path};
 use crate::runner::{LeaseKeeper, RunOptions};
@@ -35,9 +36,60 @@ pub const DAEMON_FAST_FAILURE_WITHIN: Duration = Duration::from_secs(5);
 pub const DAEMON_LEASE_TTL_S: u32 = 30;
 /// Multi-pipe lease renewal cadence (s) using `MissedTickBehavior::Delay`.
 pub const DAEMON_LEASE_RENEW_S: u64 = 4;
+/// Maximum allowed age of the owner loop's heartbeat before the F Prime dead-man lease renewer
+/// refuses to renew the writer lease (letting the 30 s lease expire cleanly on a real hang).
+pub const LEASE_HEARTBEAT_MAX_AGE: Duration = Duration::from_secs(10);
 
-/// Lock-free signal flags populated by Pipe 1 (`into_events`) and consumed by Pipe 2 (1 Hz
-/// watcher / shadow poller). Using atomics guarantees zero lock contention or guard deadlocks.
+/// F Prime-style dead-man heartbeat shared between the owner loop and the Pipe 2 lease renewer.
+/// Pipe 2 renews the writer lease ONLY while `is_alive(LEASE_HEARTBEAT_MAX_AGE)` is true.
+/// When Pipe 2 has to re-claim after a client freeze (`control_required`), it sets `reclaimed`
+/// so the owner loop re-observes live world state before emitting the next mutating command.
+#[derive(Debug)]
+pub struct LeaseHeartbeat {
+    last_tick_ms: AtomicU64,
+    reclaimed: AtomicBool,
+}
+
+impl Default for LeaseHeartbeat {
+    fn default() -> Self {
+        Self {
+            last_tick_ms: AtomicU64::new(now_ms()),
+            reclaimed: AtomicBool::new(false),
+        }
+    }
+}
+
+impl LeaseHeartbeat {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Records that the owner loop just completed a live tick.
+    pub fn beat(&self) {
+        self.last_tick_ms.store(now_ms(), Ordering::Release);
+    }
+
+    /// Returns true if the owner loop has ticked within `max_age`.
+    pub fn is_alive(&self, max_age: Duration) -> bool {
+        let last = self.last_tick_ms.load(Ordering::Acquire);
+        let cur = now_ms();
+        cur.saturating_sub(last) <= max_age.as_millis() as u64
+    }
+
+    /// Marks that Pipe 2 re-claimed the writer lease after `control_required` (Kleppmann fencing).
+    pub fn mark_reclaimed(&self) {
+        self.reclaimed.store(true, Ordering::Release);
+    }
+
+    /// Consumes the `reclaimed` flag so the owner loop forces a fresh observation tick.
+    pub fn take_reclaimed(&self) -> bool {
+        self.reclaimed.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// Lock-free signal flags populated by Pipe 1 (`into_events`) and consumed by the owner loop /
+/// shadow poller. Includes an immediate `tokio::sync::Notify` wakeup so incoming events cut
+/// tick latency to <1 ms without polling or lock contention.
 #[derive(Debug, Default)]
 pub struct EventSignals {
     pub incoming_combat_hit: AtomicBool,
@@ -48,6 +100,7 @@ pub struct EventSignals {
     pub object_changed: AtomicBool,
     pub dock_changed: AtomicBool,
     pub events_received: AtomicU64,
+    wake: tokio::sync::Notify,
 }
 
 impl EventSignals {
@@ -103,6 +156,20 @@ impl EventSignals {
             }
             _ => {}
         }
+        self.wake.notify_one();
+    }
+
+    /// Wakes the owner loop immediately when a Pipe 1 event arrives, or returns after `timeout`.
+    pub async fn wait_or_timeout(&self, timeout: Duration) {
+        if timeout.is_zero() {
+            return;
+        }
+        let _ = tokio::time::timeout(timeout, self.wake.notified()).await;
+    }
+
+    /// Consumes the one-shot `industry_job_ready` wakeup flag.
+    pub fn take_industry_job_ready(&self) -> bool {
+        self.industry_job_ready.swap(false, Ordering::AcqRel)
     }
 
     /// Consumes the one-shot `object_changed` wakeup flag.
@@ -535,7 +602,7 @@ pub async fn run_shadow_session(
 
         let remaining = config.tick_interval.saturating_sub(tick_started.elapsed());
         if remaining > Duration::ZERO {
-            tokio::time::sleep(remaining).await;
+            signals.wait_or_timeout(remaining).await;
         }
     }
 
@@ -678,6 +745,7 @@ pub struct DaemonConfig {
     pub status_file: PathBuf,
     pub atlas_path: Option<PathBuf>,
     pub hooks: Vec<PluginHook>,
+    pub detour_hook: Option<WaypointDetourHook>,
     pub tick_interval: Duration,
     /// Optional cap on total idle/active ticks (0 = run indefinitely until `--stop`).
     pub max_ticks: u64,
@@ -692,7 +760,8 @@ impl DaemonConfig {
             status_file: base.join("daemon.status.json"),
             atlas_path: default_atlas_path().ok(),
             hooks: Vec::new(),
-            tick_interval: Duration::from_secs(2),
+            detour_hook: None,
+            tick_interval: Duration::from_millis(500),
             max_ticks: 0,
         })
     }
@@ -841,7 +910,10 @@ pub async fn run_daemon_session_with_signals(
     reconnects: u64,
     signals: Arc<EventSignals>,
 ) -> Result<DaemonReport> {
-    let mut lease = LeaseKeeper::new(base_options.lease_renew_interval);
+    let mut lease = LeaseKeeper::with_enabled(
+        base_options.lease_renew_interval,
+        !base_options.external_lease_renewer,
+    );
     let mut poll_cache = StaggeredPollCache::new();
     let mut contacts = ContactTracker::default();
     let mut atlas = config
@@ -928,6 +1000,9 @@ pub async fn run_daemon_session_with_signals(
         }
 
         ticks += 1;
+        if let Some(ref hb) = base_options.heartbeat {
+            hb.beat();
+        }
         lease.tick(client).await;
         if signals.take_object_changed() {
             poll_cache.notify_object_event();
@@ -1134,6 +1209,7 @@ mod tests {
             status_file: status.clone(),
             atlas_path: Some(dir.join("atlas.json")),
             hooks: Vec::new(),
+            detour_hook: None,
             tick_interval: Duration::ZERO,
             max_ticks: 10,
         };
@@ -1212,6 +1288,7 @@ mod tests {
             status_file: dir.join("daemon.status.json"),
             atlas_path: Some(atlas_path.clone()),
             hooks: Vec::new(),
+            detour_hook: None,
             tick_interval: Duration::ZERO,
             max_ticks: 2,
         };
@@ -1379,5 +1456,21 @@ mod tests {
         MissionCheckpoint::clear(&path);
         assert_eq!(MissionCheckpoint::load(&path).unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lease_heartbeat_tracks_liveness_and_reclaim_fencing() {
+        let hb = LeaseHeartbeat::new();
+        assert!(hb.is_alive(LEASE_HEARTBEAT_MAX_AGE));
+        assert!(!hb.take_reclaimed());
+        hb.mark_reclaimed();
+        assert!(hb.take_reclaimed());
+        assert!(!hb.take_reclaimed());
+        // Simulate stale owner loop heartbeat -> dead-man switch refuses renewal.
+        hb.last_tick_ms
+            .store(now_ms().saturating_sub(30_000), Ordering::Release);
+        assert!(!hb.is_alive(LEASE_HEARTBEAT_MAX_AGE));
+        hb.beat();
+        assert!(hb.is_alive(LEASE_HEARTBEAT_MAX_AGE));
     }
 }

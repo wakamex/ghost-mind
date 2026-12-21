@@ -17,13 +17,15 @@ pub mod telemetry;
 
 pub use daemon::{
     DAEMON_LEASE_RENEW_S, DAEMON_LEASE_TTL_S, DaemonConfig, DaemonControl, DaemonReport,
-    DaemonStatus, EventSignals, MissionCheckpoint, PluginHook, ReconnectState, ShadowConfig,
-    ShadowReport, clear_control_file, default_daemon_dir, is_incoming_combat_hit,
-    read_daemon_status, run_daemon_session, run_daemon_session_with_signals, run_shadow_session,
-    stop_requested, write_stop_request,
+    DaemonStatus, EventSignals, LEASE_HEARTBEAT_MAX_AGE, LeaseHeartbeat, MissionCheckpoint,
+    PluginHook, ReconnectState, ShadowConfig, ShadowReport, clear_control_file, default_daemon_dir,
+    is_incoming_combat_hit, read_daemon_status, run_daemon_session,
+    run_daemon_session_with_signals, run_shadow_session, stop_requested, write_stop_request,
 };
 pub use exec::ExecContext;
-pub use exec::nav::{DetourQuery, DetourReply, WaypointDetourHook, leap_resume_cap_mj};
+pub use exec::nav::{
+    DEFAULT_DETOUR_HOOK_TIMEOUT, DetourQuery, DetourReply, WaypointDetourHook, leap_resume_cap_mj,
+};
 pub use ghost_world;
 pub use guard::{
     COLD_SPACE_CAST_DIST_M, MAX_ESCAPE_LEAP_M, MAX_UNPROVEN_HEAT_SHADE_M, cast_away,
