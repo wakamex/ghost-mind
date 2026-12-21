@@ -765,14 +765,59 @@ pub(crate) async fn execute_step(
             let item_id = find_cargo_item(client, module_type)
                 .await?
                 .with_context(|| format!("no \"{module_type}\" found in cargo"))?;
-            let spots = client
-                .call("list_exterior_spots", json!({"item_id": item_id, "offset": 0}))
-                .await?;
-            let spot = spots["spots"]
-                .as_array()
+            let online_anchors: Vec<(u64, i64, i64, i64)> = client
+                .call("list_modules", json!({}))
+                .await
+                .ok()
+                .and_then(|v| v["modules"].as_array().cloned())
                 .into_iter()
                 .flatten()
-                .find(|s| facing.as_deref().is_none_or(|f| s["facing"].as_str() == Some(f)))
+                .filter(|m| m["online"] == true)
+                .filter_map(|m| {
+                    let p = m.get("placement")?;
+                    Some((
+                        p["section_id"].as_u64()?,
+                        p["level"].as_i64()?,
+                        p["x"].as_i64()?,
+                        p["y"].as_i64()?,
+                    ))
+                })
+                .collect();
+
+            let mut candidates: Vec<Value> = Vec::new();
+            for offset in (0..600).step_by(60) {
+                let page = client
+                    .call("list_exterior_spots", json!({"item_id": item_id, "offset": offset}))
+                    .await?;
+                let spots = page["spots"].as_array().cloned().unwrap_or_default();
+                let count = spots.len();
+                for s in spots {
+                    if facing.as_deref().is_none_or(|f| s["facing"].as_str() == Some(f)) {
+                        candidates.push(s);
+                    }
+                }
+                if count < 60 {
+                    break;
+                }
+            }
+            let spot = candidates
+                .into_iter()
+                .min_by_key(|s| {
+                    let sec = s["section_id"].as_u64().unwrap_or(0);
+                    let lvl = s["level"].as_i64().unwrap_or(0);
+                    let x = s["x"].as_i64().unwrap_or(0);
+                    let y = s["y"].as_i64().unwrap_or(0);
+                    online_anchors
+                        .iter()
+                        .filter(|&&(as_, _, _, _)| as_ == sec)
+                        .map(|&(_, al, ax, ay)| {
+                            let dl = (al - lvl).abs();
+                            let dxy = (ax - x).abs() + (ay - y).abs();
+                            (dl * 100) + dxy
+                        })
+                        .min()
+                        .unwrap_or(i64::MAX)
+                })
                 .with_context(|| format!("no exterior fit spot available for \"{module_type}\""))?;
             let result = client
                 .call(
@@ -788,7 +833,7 @@ pub(crate) async fn execute_step(
                     }),
                 )
                 .await?;
-            json!({"type": module_type, "result": result})
+            json!({"type": module_type, "spot": spot, "result": result})
         }
         Step::Uninstall { module_type } => {
             let resolved = resolve_module(
@@ -1400,6 +1445,13 @@ async fn execute_craft(
         (None, Some(id)) => ModuleTarget::ById(id),
         (None, None) => bail!("craft requires module or module_id"),
     };
+    let snap = read_safety_snapshot(client, &options.limits).await?;
+    if let Some((dist_m, why)) = crate::safety::craft_player_hold(&snap, false, &[]) {
+        bail!(
+            "craft held: {why} ({:.1} km away)",
+            dist_m / 1000.0
+        );
+    }
     let resolved = resolve_module(client, &mtarget).await?;
 
     // Collect any already-finished job sitting on this module first.
@@ -2364,5 +2416,42 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("CastToColdSpace"), "expected cast escape in error: {msg}");
         assert!(client.history().iter().any(|c| c.command == "cast_commit"));
+    }
+
+    #[tokio::test]
+    async fn install_exterior_prefers_spot_adjacent_to_online_module() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        client.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": "item-boost", "type_name": "Leap Booster", "quantity": 1}]}),
+        );
+        client.set_default(
+            "list_modules",
+            json!({
+                "modules": [
+                    {"module_id": "m-online", "type_name": "Leap", "online": true, "placement": {"section_id": 2, "level": 1, "x": 5, "y": 5}}
+                ]
+            }),
+        );
+        client.set_default(
+            "list_exterior_spots",
+            json!({
+                "spots": [
+                    {"section_id": 1, "facing": "aft", "level": 0, "quarter_turns": 0, "x": 0, "y": 0},
+                    {"section_id": 2, "facing": "aft", "level": 1, "quarter_turns": 0, "x": 6, "y": 5}
+                ]
+            }),
+        );
+        client.set_default("install_exterior_module", json!({"ok": true}));
+
+        let steps =
+            parse_mission_str(r#"[{"do": "install_exterior", "type": "Leap Booster", "facing": "aft"}]"#)
+                .unwrap();
+        let report = run_mission(&mut client, &steps, &RunOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(report.steps[0].detail["spot"]["section_id"], json!(2));
+        assert_eq!(report.steps[0].detail["spot"]["x"], json!(6));
     }
 }

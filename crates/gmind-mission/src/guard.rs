@@ -10,7 +10,10 @@ use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, find_nearest_occluder, resolve_ability,
 };
 use crate::runner::{BackupExecution, LeaseKeeper, RunOptions, find_cargo_item};
-use crate::safety::{SafetySnapshot, build_live_world_state, read_safety_snapshot};
+use crate::safety::{
+    SafetySnapshot, StaggeredPollCache, build_live_world_state, build_live_world_state_cached,
+    read_safety_snapshot,
+};
 use anyhow::{Result, bail};
 use ghost_world::leap::simulate_leap_leg;
 use ghost_world::safety_filter::{
@@ -346,6 +349,27 @@ pub async fn evaluate_guard_chain(
     options: &RunOptions,
 ) -> (WorldState, ChainState) {
     let mut ws = build_live_world_state(client, snap, &options.avoid_zones).await;
+    if snap.hull_damage > baseline_hull_damage + 0.5 {
+        ws.threats.hull_damage_rose = true;
+    }
+    let env = RiskEnvelope::default();
+    let cal = SafetyCalibration::default();
+    let state = chain(&ws, &env, &cal);
+    if let Some(ref sink) = options.log {
+        sink.write_chain_snapshot("guard_chain", step_index, &ws, &env, &state);
+    }
+    (ws, state)
+}
+
+async fn evaluate_guard_chain_cached(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    baseline_hull_damage: f64,
+    step_index: Option<usize>,
+    options: &RunOptions,
+    cache: &mut StaggeredPollCache,
+) -> (WorldState, ChainState) {
+    let mut ws = build_live_world_state_cached(client, snap, &options.avoid_zones, cache).await;
     if snap.hull_damage > baseline_hull_damage + 0.5 {
         ws.threats.hull_damage_rose = true;
     }
@@ -772,11 +796,19 @@ pub async fn cool_and_wait_for_closed_chain(
     options: &RunOptions,
 ) -> Result<()> {
     let mut lease = LeaseKeeper::new(options.lease_renew_interval);
+    let mut poll_cache = StaggeredPollCache::new();
     let max_polls = options.max_flight_polls.clamp(1, 120);
     for _ in 0..max_polls {
         let snap = read_safety_snapshot(client, &options.limits).await?;
-        let (_, chain_state) =
-            evaluate_guard_chain(client, &snap, baseline_hull_damage, None, options).await;
+        let (_, chain_state) = evaluate_guard_chain_cached(
+            client,
+            &snap,
+            baseline_hull_damage,
+            None,
+            options,
+            &mut poll_cache,
+        )
+        .await;
         match chain_state {
             ChainState::Closed { .. } => {
                 // Also verify internal heat is below our overheat margin before resuming.

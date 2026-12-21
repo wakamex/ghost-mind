@@ -47,8 +47,128 @@ pub struct NearbyShipSummary {
     pub type_name: String,
     pub npc: bool,
     pub distance_m: f64,
+    #[serde(default)]
+    pub speed_mps: f64,
     pub targeting_me: bool,
     pub attacking_me: bool,
+}
+
+/// Default player clearance radius (m) for crafting in sunlit space or with moving players.
+pub const CRAFT_CLEAR_M: f64 = 100_000.0;
+/// Tighter clearance radius (m) for parked non-hostiles when already in verified shade (`< 50 K`).
+pub const CRAFT_PARKED_SHADE_CLEAR_M: f64 = 25_000.0;
+/// Speed ceiling (m/s) below which a nearby ship counts as parked.
+pub const CRAFT_PARKED_SPEED_MPS: f64 = 5.0;
+/// External temperature ceiling (K) treated as verified shade for craft holds.
+pub const CRAFT_VERIFIED_SHADE_K: f64 = 50.0;
+
+/// Returns `Some((distance_m, reason))` when a nearby player contact should hold crafting.
+///
+/// In verified shade (`external_k < 50 K`) or docked, parked non-hostiles beyond 25 km do not
+/// block crafting; aggressors block at any range; moving players and sunlit space keep 100 km.
+pub fn craft_player_hold(
+    snapshot: &SafetySnapshot,
+    docked: bool,
+    hostile_pilots: &[String],
+) -> Option<(f64, &'static str)> {
+    let in_verified_shade = snapshot.external_k < CRAFT_VERIFIED_SHADE_K || docked;
+    let mut worst: Option<(f64, &'static str)> = None;
+
+    for agg in &snapshot.aggressors {
+        if !agg.npc && worst.is_none_or(|(d, _)| agg.distance_m < d) {
+            worst = Some((agg.distance_m, "an aggressive player in range"));
+        }
+    }
+
+    for p in &snapshot.nearby_players {
+        let is_listed_hostile = !p.name.is_empty()
+            && hostile_pilots
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(&p.name));
+        let reason = if is_listed_hostile || p.attacking_me || p.targeting_me {
+            Some("a hostile player in range")
+        } else if p.speed_mps >= CRAFT_PARKED_SPEED_MPS {
+            (p.distance_m <= CRAFT_CLEAR_M).then_some("a moving player within 100 km")
+        } else if in_verified_shade {
+            (p.distance_m <= CRAFT_PARKED_SHADE_CLEAR_M).then_some("a parked player within 25 km")
+        } else {
+            (p.distance_m <= CRAFT_CLEAR_M).then_some("a player within 100 km")
+        };
+        if let Some(why) = reason
+            && worst.is_none_or(|(d, _)| p.distance_m < d)
+        {
+            worst = Some((p.distance_m, why));
+        }
+    }
+    worst
+}
+
+/// Staggered cache for heavy client-side lookups (`list_nearby`, `list_cargo`) that can cause
+/// 120-154 ms client main-thread frame stalls when batched together every 1-3 s.
+///
+/// Reuses the battle-tested backoff cadence: `list_nearby` refreshes every 20 s while parked,
+/// 6 s while moving, and within 3 s after `object_added`/`object_removed`; `list_cargo` refreshes
+/// every 10 s; both are staggered so they do not fire in the same tick. `list_ships` is never
+/// cached and stays on every safety tick.
+#[derive(Debug, Default, Clone)]
+pub struct StaggeredPollCache {
+    tick: u64,
+    last_nearby_tick: Option<u64>,
+    last_cargo_tick: Option<u64>,
+    object_event_pending: bool,
+    cached_nearby: Option<Value>,
+    cached_cargo: Option<Value>,
+}
+
+impl StaggeredPollCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks that an `object_added` or `object_removed` event arrived so `list_nearby` wakes
+    /// within 3 ticks even while parked.
+    pub fn notify_object_event(&mut self) {
+        self.object_event_pending = true;
+    }
+
+    /// Advances the tick counter and decides whether `list_nearby` and/or `list_cargo` should be
+    /// refreshed on this tick without firing both in the same tick.
+    pub fn plan_refresh(&mut self, speed_mps: f64) -> (bool, bool) {
+        self.tick = self.tick.saturating_add(1);
+        let nearby_period = if self.object_event_pending {
+            3
+        } else if speed_mps >= CRAFT_PARKED_SPEED_MPS {
+            6
+        } else {
+            20
+        };
+        let need_nearby = self.cached_nearby.is_none()
+            || self
+                .last_nearby_tick
+                .is_none_or(|t| self.tick.saturating_sub(t) >= nearby_period);
+        let need_cargo = self.cached_cargo.is_none()
+            || self
+                .last_cargo_tick
+                .is_none_or(|t| self.tick.saturating_sub(t) >= 10);
+
+        // Stagger heavy queries onto separate ticks once primed.
+        if need_nearby && need_cargo && self.cached_cargo.is_some() {
+            (true, false)
+        } else {
+            (need_nearby, need_cargo)
+        }
+    }
+
+    fn record_nearby(&mut self, value: Value) {
+        self.last_nearby_tick = Some(self.tick);
+        self.object_event_pending = false;
+        self.cached_nearby = Some(value);
+    }
+
+    fn record_cargo(&mut self, value: Value) {
+        self.last_cargo_tick = Some(self.tick);
+        self.cached_cargo = Some(value);
+    }
 }
 
 /// Point-in-time ship, thermal, shell, vitals, and threat snapshot.
@@ -105,7 +225,7 @@ impl SafetySnapshot {
                 name: p.name.clone(),
                 pos: self.position.unwrap_or([0.0, 0.0, 0.0]),
                 radius_m: 30.0,
-                speed_mps: 0.0,
+                speed_mps: p.speed_mps,
             })
             .collect();
         let targeting_me = self.aggressors.iter().any(|a| a.targeting_me);
@@ -268,7 +388,32 @@ pub async fn build_live_world_state(
     snapshot: &SafetySnapshot,
     avoid_zones: &[AvoidZone],
 ) -> WorldState {
+    build_live_world_state_inner(client, snapshot, avoid_zones, None).await
+}
+
+/// Same as `build_live_world_state`, reusing a `StaggeredPollCache` across repeated polls so
+/// `list_nearby` and `list_cargo` are staggered and backed off while parked.
+pub async fn build_live_world_state_cached(
+    client: &mut impl GhostClient,
+    snapshot: &SafetySnapshot,
+    avoid_zones: &[AvoidZone],
+    cache: &mut StaggeredPollCache,
+) -> WorldState {
+    build_live_world_state_inner(client, snapshot, avoid_zones, Some(cache)).await
+}
+
+async fn build_live_world_state_inner(
+    client: &mut impl GhostClient,
+    snapshot: &SafetySnapshot,
+    avoid_zones: &[AvoidZone],
+    mut cache: Option<&mut StaggeredPollCache>,
+) -> WorldState {
     let mut ws = snapshot.to_world_state(avoid_zones);
+
+    let (refresh_nearby, refresh_cargo) = match cache.as_deref_mut() {
+        Some(c) => c.plan_refresh(snapshot.speed),
+        None => (true, true),
+    };
 
     if let Ok(landmarks) = client
         .call("list_landmarks", json!({"kind": "sun"}))
@@ -291,7 +436,20 @@ pub async fn build_live_world_state(
         }
     }
 
-    if let Ok(cargo) = client.call("list_cargo", json!({})).await {
+    let cargo_val = if refresh_cargo {
+        if let Ok(cargo) = client.call("list_cargo", json!({})).await {
+            if let Some(c) = cache.as_deref_mut() {
+                c.record_cargo(cargo.clone());
+            }
+            Some(cargo)
+        } else {
+            cache.as_deref().and_then(|c| c.cached_cargo.clone())
+        }
+    } else {
+        cache.as_deref().and_then(|c| c.cached_cargo.clone())
+    };
+
+    if let Some(cargo) = cargo_val {
         let mut salves = 0u64;
         let mut psyche = 0u64;
         for item in cargo["items"].as_array().into_iter().flatten() {
@@ -306,14 +464,30 @@ pub async fn build_live_world_state(
         ws.psyche_inoculations = u32::try_from(psyche).unwrap_or(u32::MAX);
     }
 
-    if let Some(ship_pos) = snapshot.position
-        && let Ok(nearby) = client
-            .call(
-                "list_nearby",
-                json!({"distance": 300_000.0, "skip_category_ids": [2]}),
-            )
-            .await
-    {
+    let nearby_val = if snapshot.position.is_some() {
+        if refresh_nearby {
+            if let Ok(nearby) = client
+                .call(
+                    "list_nearby",
+                    json!({"distance": 300_000.0, "skip_category_ids": [2]}),
+                )
+                .await
+            {
+                if let Some(c) = cache.as_deref_mut() {
+                    c.record_nearby(nearby.clone());
+                }
+                Some(nearby)
+            } else {
+                cache.as_deref().and_then(|c| c.cached_nearby.clone())
+            }
+        } else {
+            cache.as_deref().and_then(|c| c.cached_nearby.clone())
+        }
+    } else {
+        None
+    };
+
+    if let (Some(ship_pos), Some(nearby)) = (snapshot.position, nearby_val) {
         let mut candidates: Vec<(f64, String, String, bool)> = nearby["objects"]
             .as_array()
             .into_iter()
@@ -418,6 +592,40 @@ pub async fn build_live_world_state(
                     .is_some_and(|n| n.to_ascii_lowercase().contains("leap"))
                     && a["available"].as_bool().unwrap_or(true)
             });
+        }
+    }
+    if let Ok(mods) = client.call("list_modules", json!({})).await
+        && let Some(arr) = mods["modules"].as_array()
+    {
+        let twin_boosters = arr
+            .iter()
+            .filter(|m| {
+                m["online"] == true
+                    && m["type_name"]
+                        .as_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("Leap Twin Booster"))
+            })
+            .count();
+        let boosters = arr
+            .iter()
+            .filter(|m| {
+                m["online"] == true
+                    && m["type_name"]
+                        .as_str()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains("leap booster"))
+            })
+            .count();
+        let est_speed = if twin_boosters >= 2 {
+            6_500.0
+        } else if twin_boosters == 1 {
+            4_000.0
+        } else if boosters >= 2 {
+            (1_000.0 * boosters as f64).min(6_000.0)
+        } else {
+            0.0
+        };
+        if est_speed > ws.ship_params.leap_speed_mps {
+            ws.ship_params.leap_speed_mps = est_speed;
         }
     }
 
@@ -536,6 +744,7 @@ pub fn snapshot_from_values(
         }
         let npc = entry["npc"].as_bool().unwrap_or(false);
         let distance_m = entry["distance"].as_f64().unwrap_or(f64::INFINITY);
+        let speed_mps = entry["speed"].as_f64().unwrap_or(0.0);
         let targeting_me = entry["targeting_me"].as_bool().unwrap_or(false);
         let attacking_me = entry["attacking_me"].as_bool().unwrap_or(false);
         let name = entry["pilot_name"]
@@ -552,6 +761,7 @@ pub fn snapshot_from_values(
             type_name,
             npc,
             distance_m,
+            speed_mps,
             targeting_me,
             attacking_me,
         };
@@ -777,5 +987,75 @@ mod tests {
         let verdict = evaluate_inflight(&snap, 0.0, &limits);
         assert!(!verdict.is_safe());
         assert_eq!(verdict.reasons().len(), 2);
+    }
+
+    #[test]
+    fn craft_player_hold_shrinks_parked_neutral_clearance_in_verified_shade() {
+        let mut shaded = safe_snapshot();
+        shaded.external_k = 2.7;
+        let neutral = |dist: f64, speed: f64| NearbyShipSummary {
+            ball_id: "p-1".into(),
+            name: "Neutral".into(),
+            type_name: "Reflex".into(),
+            npc: false,
+            distance_m: dist,
+            speed_mps: speed,
+            targeting_me: false,
+            attacking_me: false,
+        };
+
+        // Parked neutral at 31.8 km in verified shade (< 50 K): allowed (> 25 km).
+        shaded.nearby_players = vec![neutral(31_850.0, 0.0)];
+        assert!(craft_player_hold(&shaded, false, &[]).is_none());
+
+        // Parked neutral at 20 km in verified shade: held (<= 25 km).
+        shaded.nearby_players = vec![neutral(20_000.0, 0.0)];
+        assert!(craft_player_hold(&shaded, false, &[]).is_some());
+
+        // Moving neutral at 60 km in verified shade: held (<= 100 km).
+        shaded.nearby_players = vec![neutral(60_000.0, 45.0)];
+        assert!(craft_player_hold(&shaded, false, &[]).is_some());
+
+        // Parked neutral at 31.8 km in sunlight: held (100 km rule outside verified shade).
+        let mut sunlit = shaded.clone();
+        sunlit.external_k = 620.0;
+        sunlit.nearby_players = vec![neutral(31_850.0, 0.0)];
+        assert!(craft_player_hold(&sunlit, false, &[]).is_some());
+
+        // Listed hostile at 200 km in verified shade: held at any range.
+        shaded.nearby_players = vec![neutral(200_000.0, 0.0)];
+        assert!(craft_player_hold(&shaded, false, &["Neutral".into()]).is_some());
+    }
+
+    #[test]
+    fn staggered_poll_cache_backs_off_while_parked_and_wakes_on_object_event() {
+        let mut cache = StaggeredPollCache::new();
+        let mut nearby_polls = 0usize;
+        let mut cargo_polls = 0usize;
+        for _ in 0..20 {
+            let (n, c) = cache.plan_refresh(0.0);
+            if n {
+                nearby_polls += 1;
+                cache.record_nearby(json!({"objects": []}));
+            }
+            if c {
+                cargo_polls += 1;
+                cache.record_cargo(json!({"items": []}));
+            }
+        }
+        assert!(nearby_polls <= 2, "parked nearby polls={nearby_polls}");
+        assert!(cargo_polls <= 3, "parked cargo polls={cargo_polls}");
+
+        cache.notify_object_event();
+        let mut woke = false;
+        for _ in 0..3 {
+            let (n, _) = cache.plan_refresh(0.0);
+            if n {
+                woke = true;
+                cache.record_nearby(json!({"objects": []}));
+                break;
+            }
+        }
+        assert!(woke, "object event must wake list_nearby within 3 ticks");
     }
 }

@@ -14,7 +14,7 @@ use crate::safety_filter::{
     SafetyDecision, WorldState, chain, evaluate_safety_filter,
 };
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
 fn stream_log_file(path: &Path, mut on_line: impl FnMut(&str)) -> Result<()> {
     let file = File::open(path)?;
@@ -856,6 +856,819 @@ pub fn discover_watch_logs(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+// ---------------------------------------------------------------------------
+// Rotation-safe O(1)-RAM incremental checkpoint for combined replay + thermal
+// ---------------------------------------------------------------------------
+
+const REPLAY_CKPT_VERSION: u32 = 1;
+const TAIL_FINGERPRINT_BYTES: u64 = 65_536;
+
+/// Per-file byte-offset and tail-hash metadata stored inside a `ReplayCheckpoint`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileCheckpoint {
+    pub path: String,
+    pub size: u64,
+    pub byte_offset: u64,
+    pub tail_fnv1a: u64,
+}
+
+/// Summary of how much work an incremental replay/audit pass performed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayScanStats {
+    pub used_checkpoint: bool,
+    pub files_skipped: usize,
+    pub files_scanned: usize,
+    pub bytes_ingested: u64,
+}
+
+/// Combined replay summary, thermal audit report, and incremental scan statistics.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReplayAuditBundle {
+    pub replay: ReplaySummary,
+    pub thermal: ThermalAuditReport,
+    pub stats: ReplayScanStats,
+}
+
+fn is_zst_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zst"))
+}
+
+/// Computes an FNV-1a 64-bit fingerprint over up to the last 64 KiB ending at `end_offset`.
+pub fn tail_fnv1a(path: &Path, end_offset: u64) -> Result<u64> {
+    let mut f = File::open(path)?;
+    let start = end_offset.saturating_sub(TAIL_FINGERPRINT_BYTES);
+    let len = (end_offset - start) as usize;
+    f.seek(SeekFrom::Start(start))?;
+    let mut buf = vec![0u8; len];
+    f.read_exact(&mut buf)?;
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in buf {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    Ok(h)
+}
+
+/// Streams complete `\n`-terminated lines from an uncompressed NDJSON file starting at `start_offset`.
+/// Returns `(new_complete_offset, bytes_read)`. Any trailing partial line without `\n` is left
+/// unconsumed so the next incremental pass reads it once fully flushed.
+pub fn stream_ndjson_from_offset(
+    path: &Path,
+    start_offset: u64,
+    mut on_line: impl FnMut(&str),
+) -> Result<(u64, u64)> {
+    let mut f = File::open(path)?;
+    f.seek(SeekFrom::Start(start_offset))?;
+    let mut reader = BufReader::with_capacity(256 * 1024, f);
+    let mut buf = Vec::with_capacity(4096);
+    let mut offset = start_offset;
+    let mut ingested = 0u64;
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if !buf.ends_with(b"\n") {
+            break;
+        }
+        offset += n as u64;
+        ingested += n as u64;
+        let line = String::from_utf8_lossy(&buf);
+        on_line(&line);
+    }
+    Ok((offset, ingested))
+}
+
+/// Returns `Some((prefix_len, resume_offset_for_last))` when `ckpt_files` is a valid prefix of
+/// `log_paths`. All entries before the last must match size and tail hash identically; the last
+/// entry may either match identically (skip) or, for an uncompressed `.ndjson` live log, have
+/// grown past `byte_offset` with an identical tail hash at `byte_offset` (resume).
+pub fn validate_checkpoint_prefix(
+    log_paths: &[PathBuf],
+    ckpt_files: &[FileCheckpoint],
+) -> Option<(usize, Option<u64>)> {
+    if ckpt_files.is_empty() || ckpt_files.len() > log_paths.len() {
+        return None;
+    }
+    let last_idx = ckpt_files.len() - 1;
+    for (i, cf) in ckpt_files.iter().enumerate() {
+        let path = &log_paths[i];
+        if path.to_string_lossy() != cf.path {
+            return None;
+        }
+        let meta = std::fs::metadata(path).ok()?;
+        let cur_size = meta.len();
+        let is_zst = is_zst_path(path);
+        if i < last_idx {
+            if cur_size != cf.size || cf.byte_offset != cf.size {
+                return None;
+            }
+            if tail_fnv1a(path, cf.byte_offset).ok()? != cf.tail_fnv1a {
+                return None;
+            }
+        } else if is_zst {
+            if cur_size != cf.size || cf.byte_offset != cf.size {
+                return None;
+            }
+            if tail_fnv1a(path, cf.byte_offset).ok()? != cf.tail_fnv1a {
+                return None;
+            }
+            return Some((ckpt_files.len(), None));
+        } else {
+            if cur_size < cf.byte_offset {
+                return None;
+            }
+            if tail_fnv1a(path, cf.byte_offset).ok()? != cf.tail_fnv1a {
+                return None;
+            }
+            if cur_size == cf.byte_offset {
+                return Some((ckpt_files.len(), None));
+            }
+            return Some((ckpt_files.len(), Some(cf.byte_offset)));
+        }
+    }
+    Some((ckpt_files.len(), None))
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ColdSunState {
+    start_s: f64,
+    crossed_500k: bool,
+    crossed_080: bool,
+    crossed_100: bool,
+    used_salve: bool,
+}
+
+/// Incremental thermal-audit accumulator persisted inside `ReplayCheckpoint`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ThermalAuditAccum {
+    files_covered: usize,
+    temp_records: usize,
+    shell_records: usize,
+    heating_samples: usize,
+    heat_abs_err: f64,
+    heat_sq_err: f64,
+    heat_bias: f64,
+    heat_taus: Vec<f64>,
+    cooling_samples: usize,
+    cool_abs_err: f64,
+    cool_sq_err: f64,
+    cool_bias: f64,
+    cool_taus: Vec<f64>,
+    fill_s_samples: Vec<f64>,
+    drain_s_samples: Vec<f64>,
+    salve_durations: Vec<f64>,
+    immune_start_s: Option<f64>,
+    immune_last_s: Option<f64>,
+    band_trig_s: [f64; 4],
+    band_actual_pts: [f64; 4],
+    band_pred_pts: [f64; 4],
+    total_triggered_s: f64,
+    total_actual_injuries: f64,
+    total_predicted_injuries: f64,
+    shade_tail_active: Option<f64>,
+    shade_tail_pts: Vec<f64>,
+    cold_sun_entries: usize,
+    cold_sun: Option<ColdSunState>,
+    s_to_500k: Vec<f64>,
+    s_to_080: Vec<f64>,
+    s_to_100: Vec<f64>,
+    last_temp: Option<(f64, f64, f64, f64)>,
+    last_shell: Option<(f64, f64, f64, bool, bool)>,
+    stale_heat_triggered: bool,
+    last_speed_mps: f64,
+    last_ship_id: Option<u64>,
+}
+
+fn median_vec(mut vals: Vec<f64>) -> Option<f64> {
+    vals.retain(|v| v.is_finite());
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(f64::total_cmp);
+    let n = vals.len();
+    if n % 2 == 1 {
+        Some(vals[n / 2])
+    } else {
+        Some(0.5 * (vals[n / 2 - 1] + vals[n / 2]))
+    }
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let idx = ((sorted.len() - 1) as f64 * p.clamp(0.0, 1.0)).round() as usize;
+    sorted.get(idx).copied()
+}
+
+impl ThermalAuditAccum {
+    pub fn ingest_line(&mut self, line: &str, cal: &SafetyCalibration, ghostd_only: bool) {
+        if ghostd_only
+            && !line.contains("\"src\":\"ghostd\"")
+            && !line.contains("\"src\": \"ghostd\"")
+        {
+            return;
+        }
+        let is_temp = line.contains("\"get_temperature\"");
+        let is_shell = line.contains("\"get_shell_status\"");
+        let is_ship = line.contains("\"get_ship_state\"");
+        if !is_temp && !is_shell && !is_ship {
+            return;
+        }
+        let Ok(rec) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        if ghostd_only && rec.get("src").and_then(Value::as_str) != Some("ghostd") {
+            return;
+        }
+        let Some(ts_ms) = rec.get("ts_ms").and_then(Value::as_f64) else {
+            return;
+        };
+        let t_s = ts_ms / 1000.0;
+        let name = rec.get("name").and_then(Value::as_str).unwrap_or("");
+        let res = rec.get("result").unwrap_or(&Value::Null);
+        if !res.is_object() {
+            return;
+        }
+
+        if name == "get_ship_state" {
+            let sid = res
+                .get("ship_item_id")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+            if sid.is_some() && self.last_ship_id.is_some() && sid != self.last_ship_id {
+                self.last_temp = None;
+                self.last_shell = None;
+                self.immune_start_s = None;
+                self.immune_last_s = None;
+                self.shade_tail_active = None;
+                self.cold_sun = None;
+            }
+            if sid.is_some() {
+                self.last_ship_id = sid;
+            }
+            if let Some(spd) = res.get("speed").and_then(Value::as_f64) {
+                self.last_speed_mps = spd;
+            }
+            return;
+        }
+
+        if name == "get_temperature" {
+            let (Some(ext), Some(int_k)) = (
+                res.get("external").and_then(Value::as_f64),
+                res.get("internal").and_then(Value::as_f64),
+            ) else {
+                return;
+            };
+            let overheat = res.get("overheat_at").and_then(Value::as_f64).unwrap_or(500.0);
+            self.temp_records += 1;
+
+            if let Some((t0, ext0, int0, _)) = self.last_temp {
+                let dt = t_s - t0;
+                if (0.5..=5.0).contains(&dt) {
+                    if (ext - ext0).abs() <= 15.0 {
+                        let offset = if self.last_speed_mps > 500.0 {
+                            cal.leap_heat_offset_k
+                        } else if self.last_speed_mps > 5.0 {
+                            cal.sublight_heat_offset_k
+                        } else {
+                            cal.idle_heat_offset_k
+                        };
+                        let base = ext + offset;
+                        if ext >= 300.0 && base - int0 >= 30.0 {
+                            let pred =
+                                base + (int0 - base) * (-dt / cal.tau_heat_default_s).exp();
+                            let err = pred - int_k;
+                            self.heating_samples += 1;
+                            self.heat_abs_err += err.abs();
+                            self.heat_sq_err += err * err;
+                            self.heat_bias += err;
+                            let num = base - int_k;
+                            let den = base - int0;
+                            if num > 5.0 && den > num + 0.5 {
+                                let tau = -dt / (num / den).ln();
+                                if (10.0..=180.0).contains(&tau) {
+                                    self.heat_taus.push(tau);
+                                }
+                            }
+                        } else if ext < 50.0 && int0 - base >= 30.0 {
+                            let pred =
+                                base + (int0 - base) * (-dt / cal.tau_cool_default_s).exp();
+                            let err = pred - int_k;
+                            self.cooling_samples += 1;
+                            self.cool_abs_err += err.abs();
+                            self.cool_sq_err += err * err;
+                            self.cool_bias += err;
+                            let num = int_k - base;
+                            let den = int0 - base;
+                            if num > 5.0 && den > num + 0.5 {
+                                let tau = -dt / (num / den).ln();
+                                if (10.0..=180.0).contains(&tau) {
+                                    self.cool_taus.push(tau);
+                                }
+                            }
+                        }
+                    }
+
+                    let clean_shell =
+                        self.last_shell.is_none_or(|(_, _, g, trig, imm)| !trig && !imm && g < 0.05);
+                    if ext0 < 100.0 && ext >= 500.0 && int0 < 100.0 && clean_shell {
+                        self.cold_sun = Some(ColdSunState {
+                            start_s: t_s,
+                            crossed_500k: false,
+                            crossed_080: false,
+                            crossed_100: false,
+                            used_salve: false,
+                        });
+                        self.cold_sun_entries += 1;
+                    }
+                    if let Some(ref mut run) = self.cold_sun {
+                        if ext < 300.0 || t_s - run.start_s > 600.0 {
+                            self.cold_sun = None;
+                        } else if !run.crossed_500k && int_k >= overheat {
+                            run.crossed_500k = true;
+                            if !run.used_salve {
+                                self.s_to_500k.push(t_s - run.start_s);
+                            }
+                        }
+                    }
+                } else {
+                    self.cold_sun = None;
+                }
+            }
+            self.last_temp = Some((t_s, ext, int_k, overheat));
+            return;
+        }
+
+        if name == "get_shell_status" {
+            let Some(points) = res
+                .get("shell_points")
+                .or_else(|| res.get("points"))
+                .and_then(Value::as_f64)
+            else {
+                return;
+            };
+            self.shell_records += 1;
+            let mut grace = 0.0;
+            let mut armed = true;
+            let mut raw_triggered = false;
+            let mut immune = false;
+            if let Some(effects) = res.get("effects").and_then(Value::as_array) {
+                for eff in effects {
+                    let k = eff
+                        .get("key")
+                        .or_else(|| eff.get("kind"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let n = eff.get("name").and_then(Value::as_str).unwrap_or("");
+                    if k == "heat"
+                        || n.eq_ignore_ascii_case("Heat")
+                        || n.eq_ignore_ascii_case("Thermal Overload")
+                    {
+                        grace = eff.get("grace").and_then(Value::as_f64).unwrap_or(0.0);
+                        armed = eff.get("armed").and_then(Value::as_bool).unwrap_or(true);
+                        raw_triggered = eff.get("triggered").and_then(Value::as_bool).unwrap_or(false);
+                        immune = eff.get("immune").and_then(Value::as_bool).unwrap_or(false);
+                    }
+                }
+            }
+            if !raw_triggered {
+                self.stale_heat_triggered = false;
+            } else if !armed && grace <= 0.001 {
+                self.stale_heat_triggered = true;
+            } else if grace >= 0.99 {
+                self.stale_heat_triggered = false;
+            }
+            let triggered = raw_triggered && armed && grace > 0.001 && !self.stale_heat_triggered;
+
+            if immune {
+                if self.immune_start_s.is_none() {
+                    self.immune_start_s = Some(t_s);
+                }
+                self.immune_last_s = Some(t_s);
+                if let Some(ref mut run) = self.cold_sun {
+                    run.used_salve = true;
+                }
+            } else if let (Some(start), Some(end)) =
+                (self.immune_start_s.take(), self.immune_last_s.take())
+            {
+                let dur = end - start;
+                if (5.0..=120.0).contains(&dur) {
+                    self.salve_durations.push(dur);
+                }
+            }
+
+            if let Some(ref mut run) = self.cold_sun
+                && !run.used_salve
+            {
+                if !run.crossed_080 && grace >= 0.80 {
+                    run.crossed_080 = true;
+                    self.s_to_080.push(t_s - run.start_s);
+                }
+                if !run.crossed_100 && (grace >= 0.999 || triggered) {
+                    run.crossed_100 = true;
+                    self.s_to_100.push(t_s - run.start_s);
+                }
+            }
+
+            let cur_temp = self.last_temp.filter(|(ts, _, _, _)| (t_s - ts).abs() <= 5.0);
+            if let Some((_, ext, int_k, overheat)) = cur_temp {
+                if ext < 50.0 && triggered {
+                    if self.shade_tail_active.is_none() {
+                        self.shade_tail_active = Some(points);
+                    }
+                } else if let Some(start_pts) = self.shade_tail_active.take() {
+                    let gained = (points - start_pts).max(0.0);
+                    if !triggered && gained <= 30.0 {
+                        self.shade_tail_pts.push(gained);
+                    }
+                }
+
+                if let Some((t0, pts0, g0, trig0, imm0)) = self.last_shell {
+                    let dt = t_s - t0;
+                    if (0.5..=5.0).contains(&dt) && points >= pts0 {
+                        let d_pts = points - pts0;
+                        if !immune && !imm0 {
+                            let dg = grace - g0;
+                            if int_k > overheat + 5.0 && g0 >= 0.05 && grace <= 0.95 && dg > 0.001
+                            {
+                                let implied = dt / dg;
+                                if (20.0..=200.0).contains(&implied) {
+                                    self.fill_s_samples.push(implied);
+                                }
+                            } else if int_k < overheat - 5.0
+                                && g0 <= 0.95
+                                && grace >= 0.05
+                                && dg < -0.001
+                            {
+                                let implied = dt / (-dg);
+                                if (15.0..=150.0).contains(&implied) {
+                                    self.drain_s_samples.push(implied);
+                                }
+                            }
+                        }
+                        if triggered && trig0 && !immune && !imm0 && d_pts <= 5.0 {
+                            let idx = if int_k < 500.0 {
+                                0
+                            } else if int_k < 600.0 {
+                                1
+                            } else if int_k < 700.0 {
+                                2
+                            } else {
+                                3
+                            };
+                            let pred = cal.injury_rate_pts_per_s(int_k, overheat) * dt;
+                            self.band_trig_s[idx] += dt;
+                            self.band_actual_pts[idx] += d_pts;
+                            self.band_pred_pts[idx] += pred;
+                            self.total_triggered_s += dt;
+                            self.total_actual_injuries += d_pts;
+                            self.total_predicted_injuries += pred;
+                        }
+                    }
+                }
+            }
+            self.last_shell = Some((t_s, points, grace, triggered, immune));
+        }
+    }
+
+    pub fn build_report(&self, cal: &SafetyCalibration, ghostd_only: bool) -> ThermalAuditReport {
+        let mut report = ThermalAuditReport {
+            ghostd_only,
+            files_scanned: self.files_covered,
+            temp_records: self.temp_records,
+            shell_records: self.shell_records,
+            heating_samples: self.heating_samples,
+            model_tau_heat_s: cal.tau_heat_default_s,
+            cooling_samples: self.cooling_samples,
+            model_tau_cool_s: cal.tau_cool_default_s,
+            grace_fill_samples: self.fill_s_samples.len(),
+            model_grace_fill_s: cal.grace_fill_s,
+            grace_drain_samples: self.drain_s_samples.len(),
+            model_grace_drain_s: cal.grace_drain_s,
+            model_salve_immune_s: cal.salve_immune_s,
+            cold_sun_entries: self.cold_sun_entries,
+            total_triggered_s: self.total_triggered_s,
+            total_actual_injuries: self.total_actual_injuries,
+            total_predicted_injuries: self.total_predicted_injuries,
+            ..Default::default()
+        };
+
+        if self.heating_samples > 0 {
+            let n = self.heating_samples as f64;
+            report.heating_mae_k = self.heat_abs_err / n;
+            report.heating_rmse_k = (self.heat_sq_err / n).sqrt();
+            report.heating_bias_k = self.heat_bias / n;
+        }
+        report.empirical_tau_heat_median_s = median_vec(self.heat_taus.clone());
+
+        if self.cooling_samples > 0 {
+            let n = self.cooling_samples as f64;
+            report.cooling_mae_k = self.cool_abs_err / n;
+            report.cooling_rmse_k = (self.cool_sq_err / n).sqrt();
+            report.cooling_bias_k = self.cool_bias / n;
+        }
+        report.empirical_tau_cool_median_s = median_vec(self.cool_taus.clone());
+
+        report.empirical_grace_fill_median_s = median_vec(self.fill_s_samples.clone());
+        report.empirical_grace_drain_median_s = median_vec(self.drain_s_samples.clone());
+
+        let mut salve_sorted = self.salve_durations.clone();
+        salve_sorted.retain(|v| v.is_finite());
+        salve_sorted.sort_by(f64::total_cmp);
+        report.salve_spans = salve_sorted.len();
+        report.salve_immune_median_s = median_vec(salve_sorted.clone());
+        report.salve_immune_p10_s = percentile_sorted(&salve_sorted, 0.10);
+        report.salve_immune_min_s = salve_sorted.first().copied();
+        report.salve_immune_max_s = salve_sorted.last().copied();
+
+        let band_labels = ["<500 K (tail)", "500-600 K", "600-700 K", "700+ K"];
+        for (i, &label) in band_labels.iter().enumerate() {
+            let emp_spt = if self.band_actual_pts[i] > 0.0 {
+                Some(self.band_trig_s[i] / self.band_actual_pts[i])
+            } else {
+                None
+            };
+            let mod_spt = if self.band_pred_pts[i] > 0.0 {
+                Some(self.band_trig_s[i] / self.band_pred_pts[i])
+            } else {
+                None
+            };
+            report.injury_bands.push(InjuryBandStats {
+                band: label.to_owned(),
+                triggered_s: self.band_trig_s[i],
+                actual_pts: self.band_actual_pts[i],
+                predicted_pts: self.band_pred_pts[i],
+                empirical_s_per_pt: emp_spt,
+                model_s_per_pt: mod_spt,
+            });
+        }
+
+        report.shade_tail_episodes = self.shade_tail_pts.len();
+        report.shade_tail_max_pts = self.shade_tail_pts.iter().copied().reduce(f64::max);
+        report.shade_tail_median_pts = median_vec(self.shade_tail_pts.clone());
+
+        report.median_s_to_500k = median_vec(self.s_to_500k.clone());
+        report.median_s_to_grace_080 = median_vec(self.s_to_080.clone());
+        report.median_s_to_grace_100 = median_vec(self.s_to_100.clone());
+        report
+    }
+}
+
+/// Persisted incremental checkpoint covering both safety-decision replay and thermal audit.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReplayCheckpoint {
+    version: u32,
+    ghostd_only: bool,
+    cal_key: String,
+    files: Vec<FileCheckpoint>,
+    active_cal: SafetyCalibration,
+    replay: ReplaySummary,
+    thermal: ThermalAuditAccum,
+}
+
+impl ReplayCheckpoint {
+    pub fn load(path: &Path, ghostd_only: bool, cal_key: &str) -> Option<Self> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let ckpt: Self = serde_json::from_str(&raw).ok()?;
+        (ckpt.version == REPLAY_CKPT_VERSION
+            && ckpt.ghostd_only == ghostd_only
+            && ckpt.cal_key == cal_key)
+            .then_some(ckpt)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string(self)?)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
+
+fn ingest_replay_line(
+    summary: &mut ReplaySummary,
+    active_cal: &mut SafetyCalibration,
+    cal_override: Option<&SafetyCalibration>,
+    line: &str,
+) {
+    let is_snap = line.contains("\"psf_snapshot\"");
+    let is_cal = line.contains("\"psf_calibration\"");
+    if !is_snap && !is_cal {
+        return;
+    }
+    let Ok(rec) = serde_json::from_str::<Value>(line) else {
+        summary.parse_errors += 1;
+        return;
+    };
+    if rec.get("kind").and_then(Value::as_str) != Some("decision") {
+        return;
+    }
+    let name = rec.get("name").and_then(Value::as_str).unwrap_or("");
+    if name == "psf_calibration" {
+        if cal_override.is_none()
+            && let Ok(cal) = serde_json::from_value::<SafetyCalibration>(rec["payload"].clone())
+        {
+            *active_cal = cal;
+            summary.calibrations_loaded += 1;
+        }
+        return;
+    }
+    if name == "psf_snapshot" {
+        match serde_json::from_value::<DecisionSnapshot>(rec["payload"].clone()) {
+            Ok(mut snap) => {
+                if snap.ts_ms.is_none() {
+                    snap.ts_ms = rec.get("ts_ms").and_then(Value::as_u64);
+                }
+                summary.total_snapshots += 1;
+                match &snap.kind {
+                    SnapshotKind::Chain { .. } => summary.chain_snapshots += 1,
+                    SnapshotKind::Gate { .. } => summary.gate_snapshots += 1,
+                }
+                let (class, flip) = replay_snapshot(&snap, active_cal);
+                match class {
+                    FlipClass::Exact => summary.exact += 1,
+                    FlipClass::Loosening => summary.loosening += 1,
+                    FlipClass::Tightening => summary.tightening += 1,
+                    FlipClass::DetailChanged => summary.detail_changed += 1,
+                }
+                if let Some(f) = flip {
+                    summary.flips.push(f);
+                }
+            }
+            Err(_) => summary.parse_errors += 1,
+        }
+    }
+}
+
+/// Incrementally updates both zero-diff decision replay and thermal simulator audit in a single
+/// pass across plain `.ndjson` log files. Unchanged older files skip in O(1); appended live bytes
+/// resume from the last complete-line byte offset; rotation, truncation, or calibration changes
+/// trigger a clean cold rebuild.
+pub fn update_replay_checkpoint(
+    log_paths: &[PathBuf],
+    checkpoint_path: Option<&Path>,
+    cal_override: Option<SafetyCalibration>,
+    ghostd_only: bool,
+    force_full: bool,
+) -> Result<ReplayAuditBundle> {
+    update_replay_checkpoint_with_streamer(
+        log_paths,
+        checkpoint_path,
+        cal_override,
+        ghostd_only,
+        force_full,
+        |path, on_line| stream_log_file(path, on_line),
+    )
+}
+
+/// Same as `update_replay_checkpoint`, with a custom archive streamer callback for compressed
+/// archives (such as `.ndjson.zst` wrappers in downstream callers).
+pub fn update_replay_checkpoint_with_streamer(
+    log_paths: &[PathBuf],
+    checkpoint_path: Option<&Path>,
+    cal_override: Option<SafetyCalibration>,
+    ghostd_only: bool,
+    force_full: bool,
+    mut stream_archive: impl FnMut(&Path, &mut dyn FnMut(&str)) -> Result<()>,
+) -> Result<ReplayAuditBundle> {
+    let existing: Vec<PathBuf> = log_paths.iter().filter(|p| p.exists()).cloned().collect();
+    let base_cal = cal_override.clone().unwrap_or_default();
+    let cal_key = format!(
+        "{}:{}",
+        cal_override.is_some(),
+        serde_json::to_string(&base_cal).unwrap_or_default()
+    );
+
+    let mut stats = ReplayScanStats::default();
+    let loaded = (!force_full)
+        .then(|| checkpoint_path.and_then(|p| ReplayCheckpoint::load(p, ghostd_only, &cal_key)))
+        .flatten();
+
+    let (mut active_cal, mut replay, mut thermal, mut new_files, start_idx, resume_last_offset) =
+        match loaded {
+            Some(ckpt) => {
+                if let Some((reuse_count, resume_off)) =
+                    validate_checkpoint_prefix(&existing, &ckpt.files)
+                {
+                    stats.used_checkpoint = true;
+                    let kept = ckpt.files[..reuse_count].to_vec();
+                    stats.files_skipped = if resume_off.is_some() {
+                        reuse_count.saturating_sub(1)
+                    } else {
+                        reuse_count
+                    };
+                    (
+                        ckpt.active_cal,
+                        ckpt.replay,
+                        ckpt.thermal,
+                        kept,
+                        reuse_count,
+                        resume_off,
+                    )
+                } else {
+                    (
+                        base_cal.clone(),
+                        ReplaySummary::default(),
+                        ThermalAuditAccum::default(),
+                        Vec::new(),
+                        0,
+                        None,
+                    )
+                }
+            }
+            None => (
+                base_cal.clone(),
+                ReplaySummary::default(),
+                ThermalAuditAccum::default(),
+                Vec::new(),
+                0,
+                None,
+            ),
+        };
+
+    if let Some(resume_off) = resume_last_offset {
+        let idx = start_idx - 1;
+        let path = &existing[idx];
+        let (new_off, added) = stream_ndjson_from_offset(path, resume_off, |line| {
+            ingest_replay_line(&mut replay, &mut active_cal, cal_override.as_ref(), line);
+            thermal.ingest_line(line, &base_cal, ghostd_only);
+        })
+        .with_context(|| format!("resuming replay log {}", path.display()))?;
+        stats.files_scanned += 1;
+        stats.bytes_ingested += added;
+        let size = std::fs::metadata(path)?.len();
+        let hash = tail_fnv1a(path, new_off)?;
+        new_files[idx] = FileCheckpoint {
+            path: path.to_string_lossy().into_owned(),
+            size,
+            byte_offset: new_off,
+            tail_fnv1a: hash,
+        };
+    }
+
+    for path in &existing[start_idx..] {
+        let size = std::fs::metadata(path)
+            .with_context(|| format!("stat replay log {}", path.display()))?
+            .len();
+        replay.files_scanned += 1;
+        thermal.files_covered += 1;
+        let byte_offset = if is_zst_path(path) {
+            let mut on_line = |line: &str| {
+                ingest_replay_line(&mut replay, &mut active_cal, cal_override.as_ref(), line);
+                thermal.ingest_line(line, &base_cal, ghostd_only);
+            };
+            stream_archive(path, &mut on_line)
+                .with_context(|| format!("reading replay archive {}", path.display()))?;
+            stats.bytes_ingested += size;
+            size
+        } else {
+            let (end_off, added) = stream_ndjson_from_offset(path, 0, |line| {
+                ingest_replay_line(&mut replay, &mut active_cal, cal_override.as_ref(), line);
+                thermal.ingest_line(line, &base_cal, ghostd_only);
+            })
+            .with_context(|| format!("reading replay log {}", path.display()))?;
+            stats.bytes_ingested += added;
+            end_off
+        };
+        stats.files_scanned += 1;
+        let hash = tail_fnv1a(path, byte_offset)?;
+        new_files.push(FileCheckpoint {
+            path: path.to_string_lossy().into_owned(),
+            size,
+            byte_offset,
+            tail_fnv1a: hash,
+        });
+    }
+
+    let report = thermal.build_report(&base_cal, ghostd_only);
+    let ckpt = ReplayCheckpoint {
+        version: REPLAY_CKPT_VERSION,
+        ghostd_only,
+        cal_key,
+        files: new_files,
+        active_cal,
+        replay: replay.clone(),
+        thermal,
+    };
+    if let Some(cp) = checkpoint_path
+        && (stats.files_scanned > 0 || !stats.used_checkpoint)
+    {
+        let _ = ckpt.save(cp);
+    }
+
+    Ok(ReplayAuditBundle {
+        replay,
+        thermal: report,
+        stats,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1045,5 +1858,129 @@ mod tests {
         assert!((rep.salve_immune_median_s.unwrap() - 27.0).abs() <= 1.1);
         assert!(rep.total_triggered_s >= 8.0);
         assert!(rep.total_actual_injuries > 1.0);
+    }
+
+    #[test]
+    fn incremental_replay_and_thermal_checkpoint_matches_cold_scan_across_append_and_rotation() {
+        let dir = std::env::temp_dir().join(format!(
+            "gmind_replay_ckpt_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let arch = dir.join("watch-2026-12-19.ndjson");
+        let live = dir.join("watch.ndjson");
+        let ckpt = dir.join("replay_ckpt.json");
+
+        let cal = SafetyCalibration::default();
+        let shade_state = WorldState {
+            external_k: 2.7,
+            internal_k: 10.0,
+            cap_mj: 257.0,
+            cap_max_mj: 257.0,
+            ..Default::default()
+        };
+        let env = RiskEnvelope::default();
+        let recorded = chain(&shade_state, &env, &cal);
+
+        let snap_line = |ts: u64| {
+            json!({
+                "kind": "decision",
+                "name": "psf_snapshot",
+                "ts_ms": ts,
+                "src": "ghostd",
+                "payload": {
+                    "ts_ms": ts,
+                    "trigger": "chain_change",
+                    "step_index": 0,
+                    "eval": "chain",
+                    "state": shade_state,
+                    "envelope": env,
+                    "recorded": recorded
+                }
+            })
+            .to_string()
+        };
+        let temp_line = |ts: u64, ext: f64, int_k: f64| {
+            json!({
+                "kind": "poll",
+                "name": "get_temperature",
+                "ts_ms": ts,
+                "src": "ghostd",
+                "result": {"external": ext, "internal": int_k, "overheat_at": 500.0}
+            })
+            .to_string()
+        };
+
+        std::fs::write(
+            &arch,
+            format!(
+                "{}\n{}\n{}\n",
+                temp_line(1_000, 672.8, 100.0),
+                temp_line(3_000, 672.8, 125.0),
+                snap_line(3_500),
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &live,
+            format!(
+                "{}\n{}\n{{\"kind\":\"poll\",\"name\":\"get_temp",
+                temp_line(5_000, 672.8, 148.0),
+                snap_line(5_500),
+            ),
+        )
+        .unwrap();
+
+        let paths = vec![arch.clone(), live.clone()];
+        let r1 = update_replay_checkpoint(&paths, Some(&ckpt), None, true, false).unwrap();
+        assert!(!r1.stats.used_checkpoint);
+        assert_eq!(r1.replay.exact, 2);
+        assert_eq!(r1.thermal.heating_samples, 2);
+
+        let r2 = update_replay_checkpoint(&paths, Some(&ckpt), None, true, false).unwrap();
+        assert!(r2.stats.used_checkpoint);
+        assert_eq!(r2.stats.files_skipped, 1);
+        assert_eq!(r2.stats.bytes_ingested, 0);
+        assert_eq!(r2.replay, r1.replay);
+        assert_eq!(r2.thermal, r1.thermal);
+
+        let appended = format!(
+            "{}\n{}\n{}\n{}\n",
+            temp_line(5_000, 672.8, 148.0),
+            snap_line(5_500),
+            temp_line(7_000, 672.8, 170.0),
+            snap_line(7_500),
+        );
+        std::fs::write(&live, appended).unwrap();
+        let r3 = update_replay_checkpoint(&paths, Some(&ckpt), None, true, false).unwrap();
+        assert!(r3.stats.used_checkpoint);
+        assert_eq!(r3.stats.files_skipped, 1);
+        assert_eq!(r3.stats.files_scanned, 1);
+        assert_eq!(r3.replay.exact, 3);
+        assert_eq!(r3.thermal.heating_samples, 3);
+
+        let r4 = update_replay_checkpoint(&paths, Some(&ckpt), None, true, false).unwrap();
+        assert!(r4.stats.used_checkpoint);
+        assert_eq!(r4.stats.files_skipped, 2);
+        assert_eq!(r4.stats.files_scanned, 0);
+        assert_eq!(r4.stats.bytes_ingested, 0);
+        assert_eq!(r4.replay, r3.replay);
+        assert_eq!(r4.thermal, r3.thermal);
+
+        let cold_replay = replay_log_files(&paths, None).unwrap();
+        let cold_thermal = audit_thermal_logs(&paths, &cal, true).unwrap();
+        assert_eq!(r3.replay, cold_replay);
+        assert_eq!(r3.thermal, cold_thermal);
+
+        std::fs::write(&live, format!("{}\n", snap_line(9_000))).unwrap();
+        let r_rot = update_replay_checkpoint(&paths, Some(&ckpt), None, true, false).unwrap();
+        assert!(!r_rot.stats.used_checkpoint);
+        assert_eq!(r_rot.replay.exact, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

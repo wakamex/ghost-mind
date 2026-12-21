@@ -260,6 +260,24 @@ enum Command {
         /// Run thermal model audit instead of safety-decision replay.
         #[arg(long)]
         thermal: bool,
+        /// Optional incremental checkpoint JSON file (O(1) skip of unchanged logs, resume live tail).
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+        /// Ignore an existing checkpoint and force a full cold scan.
+        #[arg(long)]
+        full: bool,
+        /// Print incremental scan statistics (files skipped/scanned, bytes ingested).
+        #[arg(long)]
+        stats: bool,
+        /// Emit combined replay + thermal audit bundle JSON (for dashboards or CI).
+        #[arg(long)]
+        audit_json: bool,
+        /// Restrict thermal audit records to `src == "ghostd"`.
+        #[arg(long)]
+        ghostd_only: bool,
+        /// Optional file path to write JSON output (`--audit-json` or `--json`).
+        #[arg(long)]
+        out: Option<PathBuf>,
         /// Exit non-zero if any decision differs (loosening, tightening, or detail change).
         #[arg(long)]
         zero_diff: bool,
@@ -579,9 +597,26 @@ fn run() -> Result<()> {
         Command::Replay {
             logs,
             thermal,
+            checkpoint,
+            full,
+            stats,
+            audit_json,
+            ghostd_only,
+            out,
             zero_diff,
             json: as_json,
-        } => cmd_replay(&logs, thermal, zero_diff, as_json),
+        } => cmd_replay(
+            &logs,
+            thermal,
+            checkpoint.as_deref(),
+            full,
+            stats,
+            audit_json,
+            ghostd_only,
+            out.as_deref(),
+            zero_diff,
+            as_json,
+        ),
 
         // Online async commands run on a Tokio worker thread with an explicit 8 MiB stack so
         // debug builds never overflow Windows' 1 MiB default main-thread stack.
@@ -1820,12 +1855,105 @@ fn cmd_overlay(action: OverlayCommand) -> Result<()> {
     }
 }
 
-fn cmd_replay(logs: &[PathBuf], thermal: bool, zero_diff: bool, as_json: bool) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn cmd_replay(
+    logs: &[PathBuf],
+    thermal: bool,
+    checkpoint: Option<&Path>,
+    full: bool,
+    show_stats: bool,
+    audit_json: bool,
+    ghostd_only: bool,
+    out: Option<&Path>,
+    zero_diff: bool,
+    as_json: bool,
+) -> Result<()> {
+    let use_bundle = checkpoint.is_some() || audit_json || show_stats;
+    if use_bundle {
+        let bundle = ghost_world::decision_replay::update_replay_checkpoint(
+            logs,
+            checkpoint,
+            None,
+            ghostd_only,
+            full,
+        )?;
+        let rendered_json = if audit_json {
+            Some(serde_json::to_string_pretty(&bundle)?)
+        } else if as_json && thermal {
+            Some(serde_json::to_string_pretty(&bundle.thermal)?)
+        } else if as_json {
+            Some(serde_json::to_string_pretty(&bundle.replay)?)
+        } else {
+            None
+        };
+        if let Some(dest) = out {
+            let body = rendered_json
+                .clone()
+                .unwrap_or(serde_json::to_string_pretty(&bundle)?);
+            std::fs::write(dest, body)
+                .with_context(|| format!("writing replay output {}", dest.display()))?;
+        }
+        if let Some(body) = rendered_json {
+            println!("{body}");
+        } else if thermal {
+            let r = &bundle.thermal;
+            println!(
+                "Thermal audit: {} file(s), {} temp records, {} shell records, {} heating samples, {} cooling samples",
+                r.files_scanned,
+                r.temp_records,
+                r.shell_records,
+                r.heating_samples,
+                r.cooling_samples
+            );
+        } else {
+            let s = &bundle.replay;
+            println!(
+                "Replay: {} file(s), {} snapshot(s) ({} exact, {} loosening, {} tightening, {} detail_changed, {} parse_errors)",
+                s.files_scanned,
+                s.total_snapshots,
+                s.exact,
+                s.loosening,
+                s.tightening,
+                s.detail_changed,
+                s.parse_errors
+            );
+        }
+        if show_stats && !audit_json && !as_json {
+            println!(
+                "Scan stats: checkpoint={} skipped={} scanned={} bytes={}",
+                bundle.stats.used_checkpoint,
+                bundle.stats.files_skipped,
+                bundle.stats.files_scanned,
+                bundle.stats.bytes_ingested
+            );
+        }
+        if zero_diff
+            && (bundle.replay.loosening > 0
+                || bundle.replay.tightening > 0
+                || bundle.replay.detail_changed > 0
+                || bundle.replay.parse_errors > 0)
+        {
+            bail!(
+                "zero-diff replay failed: {} loosening, {} tightening, {} detail_changed, {} parse_errors",
+                bundle.replay.loosening,
+                bundle.replay.tightening,
+                bundle.replay.detail_changed,
+                bundle.replay.parse_errors
+            );
+        }
+        return Ok(());
+    }
+
     if thermal {
         let cal = ghost_world::safety_filter::SafetyCalibration::default();
-        let report = ghost_world::decision_replay::audit_thermal_logs(logs, &cal, false)?;
+        let report = ghost_world::decision_replay::audit_thermal_logs(logs, &cal, ghostd_only)?;
+        let body = serde_json::to_string_pretty(&report)?;
+        if let Some(dest) = out {
+            std::fs::write(dest, &body)
+                .with_context(|| format!("writing thermal audit {}", dest.display()))?;
+        }
         if as_json {
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            println!("{body}");
         } else {
             println!(
                 "Thermal audit: {} file(s), {} temp records, {} shell records, {} heating samples, {} cooling samples",
@@ -1839,8 +1967,13 @@ fn cmd_replay(logs: &[PathBuf], thermal: bool, zero_diff: bool, as_json: bool) -
         return Ok(());
     }
     let summary = ghost_world::decision_replay::replay_log_files(logs, None)?;
+    let body = serde_json::to_string_pretty(&summary)?;
+    if let Some(dest) = out {
+        std::fs::write(dest, &body)
+            .with_context(|| format!("writing replay summary {}", dest.display()))?;
+    }
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&summary)?);
+        println!("{body}");
     } else {
         println!(
             "Replay: {} file(s), {} snapshot(s) ({} exact, {} loosening, {} tightening, {} detail_changed, {} parse_errors)",
