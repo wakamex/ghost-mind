@@ -1,10 +1,14 @@
 //! Safe mission runner with `--dry-run`, anti-sun shade parking, continuous threat checks,
 //! and live `ghost-world` backup execution (escape to shade / consumable wrap on preemption).
 
+use crate::guard::{
+    RecoverablePreemption, cool_and_wait_for_closed_chain, evaluate_guard_chain,
+    execute_guard_escape,
+};
 use crate::overlay::AvoidZone;
 use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, find_nearest_occluder, norm,
-    resolve_ability, resolve_mining_module, resolve_module, resolve_stargate, resolve_target, sub,
+    resolve_mining_module, resolve_module, resolve_stargate, resolve_target, sub,
 };
 use crate::safety::{
     SafetyLimits, SafetySnapshot, SafetyVerdict, build_live_world_state, ensure_certified,
@@ -13,7 +17,7 @@ use crate::safety::{
 use crate::step::{MissionStep, ModuleTarget, Step, Target, TypeTarget};
 use crate::telemetry::LogSink;
 use anyhow::{Context, Result, bail};
-use ghost_world::safety_filter::{BackupPrimitive, ProposedAction};
+use ghost_world::safety_filter::{ChainState, ProposedAction};
 use gmind_client::GhostClient;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -21,8 +25,6 @@ use std::time::{Duration, Instant};
 
 /// Renew a held writer lease whenever this much time has elapsed inside a long poll loop.
 const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(45);
-/// Minimum leg distance (m) before engaging the Leap module during an emergency escape.
-const BACKUP_LEAP_MIN_DISTANCE_M: f64 = 5_000.0;
 
 /// Default gap (m) when flying to a coordinate or shade point.
 const POINT_GAP_M: f64 = 50.0;
@@ -39,9 +41,16 @@ pub struct RunOptions {
     /// When true, allows `{"do": "call", ...}` steps to run.
     pub allow_raw_call: bool,
     /// When true (default), an in-flight threat or thermal abort executes the highest-ranked
-    /// `ghost_world::safety_filter` backup plan (such as Thermal Salve + escape to shade) before
-    /// stopping and returning an error. When false, stops immediately without moving.
+    /// `ghost_world::safety_filter` backup plan (such as Thermal Salve + escape to shade or
+    /// cold-space cast) before stopping. When false, stops immediately without moving.
     pub auto_escape: bool,
+    /// When true (default) and `auto_escape` is true, recoverable safety-chain contacts (`Heat`,
+    /// `StrainAndCorruption`, where `contact.drops_mission() == false`) escape to shade, cool down
+    /// until `ghost_world::safety_filter::chain` closes, and automatically resume the interrupted
+    /// mission step. Mission-dropping contacts (`Hit`, `Company`, nearby players) still abort.
+    pub auto_resume: bool,
+    /// Maximum automatic guard escape-and-resume cycles per step (default 3).
+    pub max_guard_resumes: usize,
     /// Local private avoid/kill zones passed into `ghost_world::safety_filter`.
     pub avoid_zones: Vec<AvoidZone>,
     /// Safety thresholds checked before and during execution.
@@ -62,6 +71,8 @@ impl Default for RunOptions {
             dry_run: false,
             allow_raw_call: false,
             auto_escape: true,
+            auto_resume: true,
+            max_guard_resumes: 3,
             avoid_zones: Vec::new(),
             limits: SafetyLimits::default(),
             poll_interval: Duration::from_secs(2),
@@ -79,6 +90,8 @@ pub struct BackupExecution {
     pub thermal_salve_used: bool,
     pub psyche_inoc_used: bool,
     pub leap_used: bool,
+    pub cast_escaped: bool,
+    pub power_restored: bool,
     pub destination: Option<[f64; 3]>,
     pub reached_shade: bool,
 }
@@ -166,7 +179,8 @@ pub async fn run_mission(
         let outcome = if options.dry_run {
             plan_step_dry_run(client, idx, &ms.step, options).await?
         } else {
-            execute_step(client, idx, &ms.step, baseline_hull_damage, options).await?
+            execute_step_with_guard_resume(client, idx, &ms.step, baseline_hull_damage, options)
+                .await?
         };
         outcomes.push(outcome);
     }
@@ -1512,6 +1526,51 @@ pub(crate) async fn find_cargo_item(
         .and_then(|i| i.get("item_id").cloned()))
 }
 
+/// Runs one step under the continuous guard wrapper: if a recoverable safety-chain contact
+/// (`Heat` or `StrainAndCorruption`, where `contact.drops_mission() == false`) preempts the step
+/// and `options.auto_resume` is true, cools in shade until `ghost_world::safety_filter::chain`
+/// closes and automatically resumes the step (up to `options.max_guard_resumes`).
+pub(crate) async fn execute_step_with_guard_resume(
+    client: &mut impl GhostClient,
+    idx: usize,
+    step: &Step,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<StepOutcome> {
+    let max_resumes = if options.auto_escape && options.auto_resume {
+        options.max_guard_resumes
+    } else {
+        0
+    };
+    let mut resumes = 0usize;
+    loop {
+        match execute_step(client, idx, step, baseline_hull_damage, options).await {
+            Ok(mut out) => {
+                if resumes > 0
+                    && let Some(obj) = out.detail.as_object_mut()
+                {
+                    obj.insert("guard_resumes".into(), json!(resumes));
+                }
+                return Ok(out);
+            }
+            Err(err) => {
+                let Some(preempt) = err.downcast_ref::<RecoverablePreemption>() else {
+                    return Err(err);
+                };
+                if resumes >= max_resumes {
+                    bail!(
+                        "step {idx} ({}) exceeded max guard resumes ({max_resumes}) after {}: {preempt}",
+                        step.kind(),
+                        preempt.reason
+                    );
+                }
+                cool_and_wait_for_closed_chain(client, baseline_hull_damage, options).await?;
+                resumes += 1;
+            }
+        }
+    }
+}
+
 pub(crate) async fn handle_inflight_abort(
     client: &mut impl GhostClient,
     snap: &SafetySnapshot,
@@ -1523,15 +1582,47 @@ pub(crate) async fn handle_inflight_abort(
         let _ = client.call("stop", json!({})).await;
         return anyhow::anyhow!("{label}: {}", reasons.join("; "));
     }
-    match execute_backup_plan(client, snap, options).await {
-        Ok(exec) => anyhow::anyhow!(
-            "{label}: {}; executed ghost-world backup: {} (salve={}, psyche={}, shaded={})",
-            reasons.join("; "),
-            exec.action,
-            exec.thermal_salve_used,
-            exec.psyche_inoc_used,
-            exec.reached_shade
-        ),
+
+    let (ws, chain_state) = evaluate_guard_chain(client, snap, snap.hull_damage, None, options).await;
+    let hard_threat = !snap.nearby_players.is_empty()
+        || !snap.aggressors.is_empty()
+        || reasons.iter().any(|r| r.contains("hull damage"));
+
+    let (contact_opt, plan_opt) = match &chain_state {
+        ChainState::Open { contact, plan, .. } => (Some(*contact), plan.clone()),
+        ChainState::Closed { best_backup, .. } => (None, Some(best_backup.clone())),
+    };
+
+    let plan_to_fly = match plan_opt {
+        Some(p) => Some(p),
+        None => evaluate_backup_decision(&ws).1,
+    };
+
+    match execute_guard_escape(client, snap, &ws, plan_to_fly.as_ref(), options).await {
+        Ok(exec) => {
+            if options.auto_resume
+                && !hard_threat
+                && let Some(contact) = contact_opt
+                && !contact.drops_mission()
+            {
+                return RecoverablePreemption {
+                    contact,
+                    reason: reasons.join("; "),
+                    escape: exec,
+                }
+                .into();
+            }
+            anyhow::anyhow!(
+                "{label}: {}; executed ghost-world backup: {} (salve={}, psyche={}, leap={}, cast={}, shaded={})",
+                reasons.join("; "),
+                exec.action,
+                exec.thermal_salve_used,
+                exec.psyche_inoc_used,
+                exec.leap_used,
+                exec.cast_escaped,
+                exec.reached_shade
+            )
+        }
         Err(err) => {
             let _ = client.call("stop", json!({})).await;
             anyhow::anyhow!(
@@ -1544,8 +1635,7 @@ pub(crate) async fn handle_inflight_abort(
 
 /// Evaluates `ghost_world::safety_filter` against live telemetry, records a replayable
 /// `psf_snapshot` if telemetry logging is enabled, and executes the highest-ranked emergency
-/// backup plan (cancelling docking/casts, consumable wrap, optional Leap-assisted escape, plus
-/// `Shade`, `AwayThenShade`, or `Hold`).
+/// backup plan via `guard::execute_guard_escape`.
 pub async fn execute_backup_plan(
     client: &mut impl GhostClient,
     snap: &SafetySnapshot,
@@ -1563,207 +1653,7 @@ pub async fn execute_backup_plan(
             &decision,
         );
     }
-
-    if ws.cast_plotted {
-        let _ = client.call("cast_abort", json!({})).await;
-    }
-    if ws.docking_mode {
-        let _ = client.call("cancel_docking", json!({})).await;
-    }
-
-    let mut thermal_salve_used = false;
-    let mut psyche_inoc_used = false;
-
-    if let Some(ref backup) = plan {
-        if backup.use_thermal_salve
-            && !ws.heat_immune
-            && let Ok(Some(item_id)) = find_cargo_item(client, "Thermal Salve").await
-            && client.call("use_item", json!({"item_id": item_id})).await.is_ok()
-        {
-            thermal_salve_used = true;
-        }
-        if backup.use_psyche_inoc
-            && let Ok(Some(item_id)) = find_cargo_item(client, "Psyche Inoculation").await
-            && client.call("use_item", json!({"item_id": item_id})).await.is_ok()
-        {
-            psyche_inoc_used = true;
-        }
-    }
-
-    let ship_pos = snap.position.unwrap_or(ws.pos);
-
-    match plan.map(|b| b.primitive) {
-        Some(BackupPrimitive::Shade {
-            point,
-            use_leap,
-            undock_first,
-            ..
-        }) => {
-            if undock_first || ws.docked {
-                let _ = client.call("undock", json!({})).await;
-            }
-            let want_leap = use_leap && norm(sub(point, ship_pos)) >= BACKUP_LEAP_MIN_DISTANCE_M;
-            let (shaded, leap_used) =
-                fly_backup_leg(client, point, true, want_leap, options).await;
-            let _ = client.call("stop", json!({})).await;
-            Ok(BackupExecution {
-                action: format!(
-                    "Shade to [{:.0}, {:.0}, {:.0}]",
-                    point[0], point[1], point[2]
-                ),
-                thermal_salve_used,
-                psyche_inoc_used,
-                leap_used,
-                destination: Some(point),
-                reached_shade: shaded,
-            })
-        }
-        Some(BackupPrimitive::AwayThenShade {
-            escape_point,
-            shade_point,
-            undock_first,
-            ..
-        }) => {
-            if undock_first || ws.docked {
-                let _ = client.call("undock", json!({})).await;
-            }
-            let want_leap_away = norm(sub(escape_point, ship_pos)) >= BACKUP_LEAP_MIN_DISTANCE_M;
-            let (_, leap1) =
-                fly_backup_leg(client, escape_point, false, want_leap_away, options).await;
-            let want_leap_shade =
-                norm(sub(shade_point, escape_point)) >= BACKUP_LEAP_MIN_DISTANCE_M;
-            let (shaded, leap2) =
-                fly_backup_leg(client, shade_point, true, want_leap_shade, options).await;
-            let _ = client.call("stop", json!({})).await;
-            Ok(BackupExecution {
-                action: format!(
-                    "AwayThenShade via [{:.0}, {:.0}, {:.0}] to [{:.0}, {:.0}, {:.0}]",
-                    escape_point[0],
-                    escape_point[1],
-                    escape_point[2],
-                    shade_point[0],
-                    shade_point[1],
-                    shade_point[2]
-                ),
-                thermal_salve_used,
-                psyche_inoc_used,
-                leap_used: leap1 || leap2,
-                destination: Some(shade_point),
-                reached_shade: shaded,
-            })
-        }
-        _ => {
-            // If currently sunlit with a nearby occluder, still try shade before stopping.
-            if !snap.is_shaded(options.limits.sunlit_k)
-                && let Ok(occ) = find_nearest_occluder(client, DEFAULT_SHADE_SEARCH_M).await
-                && let Ok(geom) =
-                    compute_anti_sun_shade_point(client, &occ.ball_id, DEFAULT_SHADE_CLEARANCE_M)
-                        .await
-            {
-                let (shaded, leap_used) =
-                    fly_backup_leg(client, geom.shade_point, true, false, options).await;
-                let _ = client.call("stop", json!({})).await;
-                return Ok(BackupExecution {
-                    action: format!(
-                        "FallbackShade behind {} to [{:.0}, {:.0}, {:.0}]",
-                        occ.ball_id,
-                        geom.shade_point[0],
-                        geom.shade_point[1],
-                        geom.shade_point[2]
-                    ),
-                    thermal_salve_used,
-                    psyche_inoc_used,
-                    leap_used,
-                    destination: Some(geom.shade_point),
-                    reached_shade: shaded,
-                });
-            }
-            let _ = client.call("stop", json!({})).await;
-            Ok(BackupExecution {
-                action: "Hold".into(),
-                thermal_salve_used,
-                psyche_inoc_used,
-                leap_used: false,
-                destination: None,
-                reached_shade: snap.is_shaded(options.limits.sunlit_k),
-            })
-        }
-    }
-}
-
-async fn fly_backup_leg(
-    client: &mut impl GhostClient,
-    point: [f64; 3],
-    stop_when_shaded: bool,
-    use_leap: bool,
-    options: &RunOptions,
-) -> (bool, bool) {
-    // Start guided flight first (`go_around: false` for Leap so the nose aligns cleanly without
-    // detour oscillation), activate the Leap module, and always deactivate Leap on exit so
-    // subsequent casts or stops are never blocked.
-    if client
-        .call(
-            "fly_to",
-            json!({
-                "ball_id": 0,
-                "x": point[0],
-                "y": point[1],
-                "z": point[2],
-                "distance": POINT_GAP_M,
-                "go_around": !use_leap,
-            }),
-        )
-        .await
-        .is_err()
-    {
-        return (false, false);
-    }
-
-    let mut active_leap_id: Option<Value> = None;
-    if use_leap
-        && let Ok(leap) = resolve_ability(client, "Leap").await
-        && let Some(mid) = leap.module_id
-        && client
-            .call("activate_module", json!({"module_id": mid}))
-            .await
-            .is_ok()
-    {
-        active_leap_id = Some(mid);
-    }
-
-    let mut lease = LeaseKeeper::new(options.lease_renew_interval);
-    let max_polls = options.max_flight_polls.clamp(1, 60);
-    let mut shaded = false;
-    for _ in 0..max_polls {
-        let _ = client.wait_event(&[], options.poll_interval).await;
-        lease.tick(client).await;
-        if let Ok(temp) = client.call("get_temperature", json!({})).await {
-            let ext = temp["external"].as_f64().unwrap_or(f64::INFINITY);
-            if stop_when_shaded && ext < options.limits.sunlit_k {
-                shaded = true;
-                break;
-            }
-        }
-        if let Ok(flight) = client.call("get_flight_input", json!({})).await
-            && flight["guided"]["flight"].is_null()
-        {
-            shaded = client
-                .call("get_temperature", json!({}))
-                .await
-                .ok()
-                .and_then(|t| t["external"].as_f64())
-                .is_some_and(|ext| ext < options.limits.sunlit_k);
-            break;
-        }
-    }
-
-    let leap_used = active_leap_id.is_some();
-    if let Some(mid) = active_leap_id {
-        let _ = client
-            .call("deactivate_module", json!({"module_id": mid}))
-            .await;
-    }
-    (shaded, leap_used)
+    execute_guard_escape(client, snap, &ws, plan.as_ref(), options).await
 }
 
 #[cfg(test)]
@@ -2203,6 +2093,7 @@ mod tests {
             &RunOptions {
                 poll_interval: Duration::ZERO,
                 auto_escape: true,
+                auto_resume: false,
                 ..RunOptions::default()
             },
         )
@@ -2328,8 +2219,10 @@ mod tests {
             heat_triggered: false,
             heat_immune: false,
             strain_grace: 0.0,
+            strain_armed: false,
             strain_triggered: false,
             corruption_grace: 0.0,
+            corruption_armed: false,
             corruption_triggered: false,
             hull_hp: 2000.0,
             hull_damage: 0.0,
@@ -2373,5 +2266,103 @@ mod tests {
         assert_eq!(summary.exact, 1);
         assert_eq!(summary.loosening, 0);
         assert_eq!(summary.tightening, 0);
+    }
+
+    #[tokio::test]
+    async fn guard_auto_resumes_interrupted_step_after_heat_escape_and_cooldown() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        // Preflight is cool; first wait poll spikes sunlit heat (opening Contact 1 Heat),
+        // backup flies into shade (80 K, 160 K), chain closes, and step auto-resumes to finish!
+        client.push_reply(
+            "get_temperature",
+            json!({"external": 620.0, "internal": 200.0, "overheat_at": 500.0}),
+        );
+        client.push_reply(
+            "get_temperature",
+            json!({"external": 620.0, "internal": 475.0, "overheat_at": 500.0}),
+        );
+        client.set_default(
+            "get_temperature",
+            json!({"external": 80.0, "internal": 160.0, "overheat_at": 500.0}),
+        );
+        client.push_reply(
+            "get_shell_status",
+            json!({"shell_points": 4.0, "shell_points_cap": 100.0, "effects": [{"key": "heat", "grace": 0.0}]}),
+        );
+        client.push_reply(
+            "get_shell_status",
+            json!({"shell_points": 4.0, "shell_points_cap": 100.0, "effects": [{"key": "heat", "grace": 0.92}]}),
+        );
+        client.set_default(
+            "get_shell_status",
+            json!({"shell_points": 4.0, "shell_points_cap": 100.0, "effects": [{"key": "heat", "grace": 0.0}]}),
+        );
+
+        let steps = parse_mission_str(r#"[{"do": "wait", "seconds": 1}]"#).unwrap();
+        let report = run_mission(
+            &mut client,
+            &steps,
+            &RunOptions {
+                poll_interval: Duration::from_millis(500),
+                auto_escape: true,
+                auto_resume: true,
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.steps.len(), 1);
+        assert_eq!(report.steps[0].detail["guard_resumes"], json!(1));
+        assert!(client.history().iter().any(|c| c.command == "fly_to"));
+    }
+
+    #[tokio::test]
+    async fn guard_casts_away_and_drops_mission_without_resuming_on_raider_attack() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        // No nearby rocks for shade cover, no Leap fitted, casting gear fitted, raider attacks mid-wait.
+        client.set_default("list_nearby", json!({"objects": []}));
+        client.set_default(
+            "list_abilities",
+            json!({"ship_powered": true, "abilities": [{"name": "Cast", "available": true}]}),
+        );
+        client.set_default(
+            "get_cast_quote",
+            json!({"castable": true, "arrival": 1.0, "landing_spread": 50_000.0, "fuel_short": false}),
+        );
+        client.set_default("cast_plot", json!({"ok": true}));
+        client.set_default("cast_commit", json!({"ok": true}));
+        client.set_default(
+            "get_cast_status",
+            json!({"plotted": false, "committed": false, "aligned": true}),
+        );
+        // Preflight clean; first wait poll has an attacking raider -> Hit/Company drops mission.
+        client.push_reply("list_ships", json!({"ships": []}));
+        client.set_default(
+            "list_ships",
+            json!({
+                "ships": [
+                    {"ball_id": "raider-1", "name": "Raider", "npc": true, "distance": 9_000.0, "targeting_me": true, "attacking_me": true}
+                ]
+            }),
+        );
+
+        let steps = parse_mission_str(r#"[{"do": "wait", "seconds": 2}]"#).unwrap();
+        let err = run_mission(
+            &mut client,
+            &steps,
+            &RunOptions {
+                poll_interval: Duration::from_millis(500),
+                auto_escape: true,
+                auto_resume: true,
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("CastToColdSpace"), "expected cast escape in error: {msg}");
+        assert!(client.history().iter().any(|c| c.command == "cast_commit"));
     }
 }

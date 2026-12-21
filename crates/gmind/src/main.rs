@@ -275,6 +275,9 @@ enum Command {
         /// Stop in place on in-flight safety aborts instead of executing ghost-world shade escape.
         #[arg(long)]
         stop_only: bool,
+        /// Do not auto-resume interrupted steps after a recoverable heat/strain escape.
+        #[arg(long)]
+        no_auto_resume: bool,
         /// Optional `watch.ndjson` telemetry log path (records polls and `psf_snapshot` decisions).
         #[arg(long)]
         log: Option<PathBuf>,
@@ -306,6 +309,9 @@ enum Command {
         /// Stop in place on in-flight safety aborts instead of executing ghost-world shade escape.
         #[arg(long)]
         stop_only: bool,
+        /// Do not auto-resume interrupted steps after a recoverable heat/strain escape.
+        #[arg(long)]
+        no_auto_resume: bool,
         /// Optional `watch.ndjson` telemetry log path (records polls and `psf_snapshot` decisions).
         #[arg(long)]
         log: Option<PathBuf>,
@@ -350,6 +356,9 @@ enum StackCommand {
         /// Stop in place on in-flight safety aborts instead of executing ghost-world shade escape.
         #[arg(long)]
         stop_only: bool,
+        /// Do not auto-resume interrupted steps after a recoverable heat/strain escape.
+        #[arg(long)]
+        no_auto_resume: bool,
         /// Optional `watch.ndjson` telemetry log path.
         #[arg(long)]
         log: Option<PathBuf>,
@@ -365,6 +374,9 @@ enum StackCommand {
         /// Stop in place on in-flight safety aborts instead of executing ghost-world shade escape.
         #[arg(long)]
         stop_only: bool,
+        /// Do not auto-resume interrupted steps after a recoverable heat/strain escape.
+        #[arg(long)]
+        no_auto_resume: bool,
         /// Optional `watch.ndjson` telemetry log path.
         #[arg(long)]
         log: Option<PathBuf>,
@@ -664,6 +676,7 @@ async fn rt_dispatch(
             Command::Apply {
                 plan,
                 stop_only,
+                no_auto_resume,
                 log,
                 json: as_json,
             } => {
@@ -673,6 +686,7 @@ async fn rt_dispatch(
                     pid,
                     &plan,
                     stop_only,
+                    no_auto_resume,
                     log.as_deref(),
                     as_json,
                 )
@@ -687,6 +701,7 @@ async fn rt_dispatch(
                 dry_run,
                 allow_raw_call,
                 stop_only,
+                no_auto_resume,
                 log,
                 json: as_json,
             } => {
@@ -699,6 +714,7 @@ async fn rt_dispatch(
                     dry_run,
                     allow_raw_call,
                     stop_only,
+                    no_auto_resume,
                     log.as_deref(),
                     as_json,
                 )
@@ -1854,12 +1870,14 @@ fn cmd_replay(logs: &[PathBuf], thermal: bool, zero_diff: bool, as_json: bool) -
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cmd_apply(
     program: &str,
     character: Option<&str>,
     pid: Option<u64>,
     plan_path: &Path,
     stop_only: bool,
+    no_auto_resume: bool,
     log_path: Option<&Path>,
     as_json: bool,
 ) -> Result<()> {
@@ -1879,6 +1897,7 @@ async fn cmd_apply(
         .transpose()?;
     let opts = RunOptions {
         auto_escape: !stop_only,
+        auto_resume: !no_auto_resume,
         log: sink.clone(),
         ..RunOptions::default()
     };
@@ -1914,6 +1933,7 @@ async fn cmd_run(
     dry_run: bool,
     allow_raw_call: bool,
     stop_only: bool,
+    no_auto_resume: bool,
     log_path: Option<&Path>,
     as_json: bool,
 ) -> Result<()> {
@@ -1955,6 +1975,7 @@ async fn cmd_run(
         dry_run,
         allow_raw_call,
         auto_escape: !stop_only,
+        auto_resume: !no_auto_resume,
         avoid_zones: overlay.avoid_zones.clone(),
         limits: overlay.tighten_limits(SafetyLimits::default()),
         log: sink.clone(),
@@ -2079,6 +2100,7 @@ async fn cmd_stack(
         StackCommand::Apply {
             plan: plan_path,
             stop_only,
+            no_auto_resume,
             log,
             json: as_json,
         } => {
@@ -2099,6 +2121,7 @@ async fn cmd_stack(
                 .transpose()?;
             let opts = RunOptions {
                 auto_escape: !stop_only,
+                auto_resume: !no_auto_resume,
                 log: sink.clone(),
                 ..RunOptions::default()
             };
@@ -2126,6 +2149,7 @@ async fn cmd_stack(
         StackCommand::Run {
             file,
             stop_only,
+            no_auto_resume,
             log,
             json: as_json,
         } => {
@@ -2142,6 +2166,7 @@ async fn cmd_stack(
                 .transpose()?;
             let opts = RunOptions {
                 auto_escape: !stop_only,
+                auto_resume: !no_auto_resume,
                 log: sink.clone(),
                 ..RunOptions::default()
             };

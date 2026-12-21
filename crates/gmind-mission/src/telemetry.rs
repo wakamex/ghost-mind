@@ -7,7 +7,9 @@
 
 use anyhow::{Context, Result};
 use ghost_world::decision_replay::{DecisionSnapshot, SnapshotKind};
-use ghost_world::safety_filter::{ProposedAction, SafetyCalibration, SafetyDecision, WorldState};
+use ghost_world::safety_filter::{
+    ChainState, ProposedAction, RiskEnvelope, SafetyCalibration, SafetyDecision, WorldState,
+};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::io::Write;
@@ -181,6 +183,31 @@ impl LogSink {
     pub fn write_calibration(&self, cal: &SafetyCalibration) {
         if let Ok(payload) = serde_json::to_value(cal) {
             self.write("decision", "psf_calibration", payload);
+        }
+    }
+
+    /// Writes a `psf_snapshot` chain decision record replayable by
+    /// `ghost_world::decision_replay::replay_log_files`.
+    pub fn write_chain_snapshot(
+        &self,
+        trigger: &str,
+        step_index: Option<usize>,
+        state: &WorldState,
+        envelope: &RiskEnvelope,
+        recorded: &ChainState,
+    ) {
+        let snap = DecisionSnapshot {
+            ts_ms: Some(now_ms()),
+            trigger: trigger.to_owned(),
+            step_index,
+            kind: SnapshotKind::Chain {
+                state: state.clone(),
+                envelope: *envelope,
+                recorded: recorded.clone(),
+            },
+        };
+        if let Ok(payload) = serde_json::to_value(snap) {
+            self.write("decision", "psf_snapshot", payload);
         }
     }
 

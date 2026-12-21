@@ -70,8 +70,10 @@ pub struct SafetySnapshot {
     pub heat_triggered: bool,
     pub heat_immune: bool,
     pub strain_grace: f64,
+    pub strain_armed: bool,
     pub strain_triggered: bool,
     pub corruption_grace: f64,
+    pub corruption_armed: bool,
     pub corruption_triggered: bool,
     pub hull_hp: f64,
     pub hull_damage: f64,
@@ -146,8 +148,10 @@ impl SafetySnapshot {
             heat_triggered: self.heat_triggered,
             heat_immune: self.heat_immune,
             strain_grace: self.strain_grace,
+            strain_armed: self.strain_armed,
             strain_triggered: self.strain_triggered,
             corruption_grace: self.corruption_grace,
+            corruption_armed: self.corruption_armed,
             corruption_triggered: self.corruption_triggered,
             shell_points: self.shell_points,
             shell_points_cap: self.shell_points_cap.max(1.0),
@@ -402,6 +406,20 @@ pub async fn build_live_world_state(
     if let Ok(cast) = client.call("get_cast_status", json!({})).await {
         ws.cast_plotted = cast["plotted"].as_bool().unwrap_or(false);
     }
+    if let Ok(abilities) = client.call("list_abilities", json!({})).await {
+        if let Some(powered) = abilities["ship_powered"].as_bool() {
+            ws.ship_powered = powered;
+        }
+        if let Some(arr) = abilities["abilities"].as_array() {
+            ws.ship_params.has_online_leap = arr.iter().any(|a| {
+                a["name"]
+                    .as_str()
+                    .or_else(|| a["type_name"].as_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().contains("leap"))
+                    && a["available"].as_bool().unwrap_or(true)
+            });
+        }
+    }
 
     ws
 }
@@ -550,6 +568,16 @@ pub fn snapshot_from_values(
     nearby_players.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
     aggressors.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
 
+    let effect_entry = |key: &str| -> Option<&Value> {
+        shell["effects"]
+            .as_array()?
+            .iter()
+            .find(|e| e["key"].as_str().is_some_and(|k| k.eq_ignore_ascii_case(key)))
+    };
+    let heat_eff = effect_entry("heat");
+    let strain_eff = effect_entry("temporal_drift").or_else(|| effect_entry("strain"));
+    let corr_eff = effect_entry("corruption");
+
     SafetySnapshot {
         in_space: ship["in_space"].as_bool().unwrap_or(false),
         ship_ball_id,
@@ -563,32 +591,47 @@ pub fn snapshot_from_values(
         overheat_at_k: temp["overheat_at"].as_f64().unwrap_or(500.0),
         shell_points: shell["shell_points"].as_f64().unwrap_or(0.0),
         shell_points_cap: shell["shell_points_cap"].as_f64().unwrap_or(100.0),
-        heat_grace: shell["heat_grace"]
-            .as_f64()
+        heat_grace: heat_eff
+            .and_then(|e| e["grace"].as_f64())
+            .or_else(|| shell["heat_grace"].as_f64())
             .or_else(|| shell["heat"]["grace"].as_f64())
             .unwrap_or(0.0),
-        heat_triggered: shell["heat_triggered"]
-            .as_bool()
+        heat_triggered: heat_eff
+            .and_then(|e| e["triggered"].as_bool())
+            .or_else(|| shell["heat_triggered"].as_bool())
             .or_else(|| shell["heat"]["triggered"].as_bool())
             .unwrap_or(false),
-        heat_immune: shell["heat_immune"]
-            .as_bool()
+        heat_immune: heat_eff
+            .and_then(|e| e["immune"].as_bool())
+            .or_else(|| shell["heat_immune"].as_bool())
             .or_else(|| shell["heat"]["immune"].as_bool())
             .unwrap_or(false),
-        strain_grace: shell["strain_grace"]
-            .as_f64()
+        strain_grace: strain_eff
+            .and_then(|e| e["grace"].as_f64())
+            .or_else(|| shell["strain_grace"].as_f64())
             .or_else(|| shell["strain"]["grace"].as_f64())
             .unwrap_or(0.0),
-        strain_triggered: shell["strain_triggered"]
-            .as_bool()
+        strain_armed: strain_eff
+            .and_then(|e| e["armed"].as_bool())
+            .or_else(|| shell["strain_armed"].as_bool())
+            .unwrap_or(false),
+        strain_triggered: strain_eff
+            .and_then(|e| e["triggered"].as_bool())
+            .or_else(|| shell["strain_triggered"].as_bool())
             .or_else(|| shell["strain"]["triggered"].as_bool())
             .unwrap_or(false),
-        corruption_grace: shell["corruption_grace"]
-            .as_f64()
+        corruption_grace: corr_eff
+            .and_then(|e| e["grace"].as_f64())
+            .or_else(|| shell["corruption_grace"].as_f64())
             .or_else(|| shell["corruption"]["grace"].as_f64())
             .unwrap_or(0.0),
-        corruption_triggered: shell["corruption_triggered"]
-            .as_bool()
+        corruption_armed: corr_eff
+            .and_then(|e| e["armed"].as_bool())
+            .or_else(|| shell["corruption_armed"].as_bool())
+            .unwrap_or(false),
+        corruption_triggered: corr_eff
+            .and_then(|e| e["triggered"].as_bool())
+            .or_else(|| shell["corruption_triggered"].as_bool())
             .or_else(|| shell["corruption"]["triggered"].as_bool())
             .unwrap_or(false),
         hull_hp: vitals["hull_hp"].as_f64().unwrap_or(0.0),

@@ -16,7 +16,8 @@ use crate::overlay::LocalOverlay;
 use crate::plan::{MAX_APPLY_DRIFT_M, check_requirements, resolve_step_for_plan};
 use crate::resolve::{norm, resolve_module, sub};
 use crate::runner::{
-    RunOptions, StepOutcome, execute_step, find_cargo_item, handle_inflight_abort, module_job_state,
+    RunOptions, StepOutcome, execute_step_with_guard_resume, find_cargo_item,
+    handle_inflight_abort, module_job_state,
 };
 use crate::safety::{
     SafetySnapshot, SafetyVerdict, evaluate_inflight, evaluate_preflight, read_safety_snapshot,
@@ -1052,9 +1053,14 @@ pub async fn apply_stack_plan(
 
         let outcome = match &item.action {
             ScheduledAction::Step { step } => {
-                let mut res =
-                    execute_step(client, item.index, step, baseline_hull_damage, &exec_opts)
-                        .await?;
+                let mut res = execute_step_with_guard_resume(
+                    client,
+                    item.index,
+                    step,
+                    baseline_hull_damage,
+                    &exec_opts,
+                )
+                .await?;
                 res.step = format!("[P{} {}] {}", item.priority, item.mission_id, res.step);
                 res
             }
@@ -1541,8 +1547,14 @@ async fn execute_merged_step(
 ) -> Result<StepOutcome> {
     match &item.action {
         ScheduledAction::Step { step } => {
-            let mut res =
-                execute_step(client, out_index, step, baseline_hull_damage, exec_opts).await?;
+            let mut res = execute_step_with_guard_resume(
+                client,
+                out_index,
+                step,
+                baseline_hull_damage,
+                exec_opts,
+            )
+            .await?;
             res.step = format!("[P{} {}] {}", item.priority, item.mission_id, res.step);
             Ok(res)
         }
