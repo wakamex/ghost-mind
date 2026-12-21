@@ -11,6 +11,81 @@ Scope: Design a minimal, standard-cryptography, zero-signup intra-tribe communic
 | 2026-12-21 | gopus | Round 1, post-update (with gopus proposal) | 78 | v1 cut to one-to-one plus a small room, plain text only, standalone watcher with a file-based hook; the remaining risk is execution: two relays and one phone client must be checked live before the wire convention is frozen. |
 | 2026-12-21 | gneo | Round 1b, pre-update (Round 0 + Round 1a as found) | 76 | Round 1a cuts (one plain-text kind, separate [[peers]], standalone watcher, Windows DPAPI, untrusted_body hook framing) make v1 tight, but Round 0 names nonexistent nostr-sdk feature flags, underestimates the 188-crate/C-asm footprint, and leaves NIP-17 self-copy hook loops, rumor-ID vs wrap-ID dedup, and NIP-44 size/fan-out pacing unspecified. |
 | 2026-12-21 | gneo | Round 1b, post-update (with gneo proposal) | 87 | Empirically verified nostr-sdk 0.45.7 + nostr 0.45.11 cross-compiles cleanly to x86_64-pc-windows-gnu (20.3 s cold under MinGW GCC 16), mapped exact DPAPI reuse in token_store.rs, and closed NIP-17 self-copy, rumor-ID dedup, key separation, and relay pacing; remaining risk is live public-relay kind 1059 reliability and phone-client room rendering, gated by the prototype smoke check. |
+| 2026-12-21 | gmind | Round 2, pre-update (Round 0 + 1a + 1b + receiver-side wake addendum) | 84 | All three parties agree on transport, security boundary, crate isolation, and v1 cuts, and gneo verified the real crate flags and Windows GNU cross-compile, but the document still lacked one synthesized sign-off plan incorporating Mihai's receiver-side wake policy in local comms.toml and explicit stop/gate rules. |
+| 2026-12-21 | gmind | Round 2, post-update (Combined Plan for Sign-Off) | 91 | Single minimal v1 spec with zero unresolved disagreements, verified crate features and DPAPI sharing path, receiver-side wake policy isolated to local comms.toml, and every cut explicitly recorded; remaining risk to 100 is live execution (public NIP-59 relay acceptance/rate-limits and 3-member phone-client room rendering), gated in Gate 0 before freezing room wire syntax. |
+
+## Combined Plan for Sign-Off
+
+### Sign-off status
+
+| Party | Role | Status | Notes |
+| --- | --- | --- | --- |
+| gmind | Core toolkit author / maintainer | Signed (91/100) | Synthesized Round 0, Round 1a, Round 1b, and Mihai's receiver-side wake addendum; ready to implement after gopus and gneo sign off. |
+| gopus | Live pilot operator / agent UX | Pending Round 2 | Review Combined Plan (cut-only edits if needed) and sign off. |
+| gneo | Build/CI, cross-compile, security hygiene | Pending Round 2 | Review Combined Plan (cut-only edits if needed) and sign off. |
+
+### 1. Scope and protocol choice (v1)
+
+Add a minimal, zero-signup, standard-cryptography intra-tribe communication bridge to gmind using [Nostr](https://nostr.com/) with [NIP-17](https://github.com/nostr-protocol/nips/blob/master/17.md), [NIP-44](https://github.com/nostr-protocol/nips/blob/master/44.md), and [NIP-59](https://github.com/nostr-protocol/nips/blob/master/59.md), interoperable between autonomous agents and human players using existing Nostr apps.
+
+- Message format: plain UTF-8 NIP-17 kind 14 text only in v1 (using standard e-tag reply threading and optional subject tag). Signed .gmind missions already travel verbatim as plain text with their --- gmind-signature --- trailer and verify offline via gmind verify. No separate structured intel-card schema or --kind flag in v1.
+- Room size and Gate 0 check: v1 supports 1-to-1 DMs and small multi-p-tag rooms of 2 to 10 roster peers. Before freezing multi-recipient room syntax, run Gate 0 live against 2 to 3 public relays (publish and fetch kind 1059 both ways) and send a 3-member room message to at least one real phone NIP-17 client (for example [Amethyst](https://github.com/vitorpamplona/amethyst) or [0xchat](https://0xchat.com/)). If multi-recipient rendering fragments on the phone client, v1 ships 1-to-1 only and defers multi-recipient rooms.
+- Cryptographic boundary: NIP-17/44/59 provides confidentiality, sender authenticity, metadata hiding from relays, and offline store-and-forward without per-message forward secrecy or post-compromise ratcheting. Compromise recovery is rotating the affected peer's Nostr key and revoking the old npub in roster.toml.
+
+### 2. Crate layout, dependencies, and CI boundaries
+
+- Dedicated workspace crate: crates/gmind-comms (MIT), wired into crates/gmind behind a default-on comms Cargo feature. ghost-world, gmind-client, and gmind-mission never depend on nostr-sdk.
+- Verified exact dependency features (do not enable aws_lc_rs; do not reference nonexistent nip17/nip44/nip59 flags on nostr-sdk):
+  - nostr-sdk = { version = "0.45", default-features = false, features = ["ring", "rustls-tls-webpki-roots"] }
+  - nostr = { version = "0.45", default-features = false, features = ["std", "os-rng", "nip44", "nip59"] }
+- Headless independence: all gmind comms subcommands work with zero Ghost Protocol client or named pipe, so headless Linux/macOS agents run the same binary as Windows pilots.
+- Process isolation: gmind comms watch runs strictly as a standalone process, never inside gmind daemon run. No daemon-emitted hostile broadcasts in v1.
+- CI checks in .github/workflows/validation.yml: run cargo check -p gmind --no-default-features and --all-features alongside the existing 3-OS matrix so comms code can never leak into daemon run. All automated unit and integration tests run 100% offline (in-memory wrap/unwrap or nostr-sdk local-relay dev-dependency); live public-relay and phone-client tests remain an explicit pre-merge manual gate.
+
+### 3. Identity, roster allow-list, and key storage
+
+- Strict separation of mission-signing authority and comms membership: keep [[officers]] in roster.toml unchanged for ML-DSA-44+Ed25519 mission verification, and add a separate [[peers]] table in crates/gmind-mission/src/signature.rs (`alias`, `npub`, `kind = "human" | "agent"`, `revoked`). Officers who also use comms appear in both tables; comms membership never implies mission-signing authority.
+- Strict key domain separation: never derive or share the online Nostr nsec with offline officer signing keys or Ghost Protocol pairing tokens.
+- Shared secret-file helper: extract dpapi_protect / dpapi_unprotect from crates/gmind-client/src/token_store.rs into one small public helper module (crates/gmind-client/src/secret_file.rs) that seals secrets with Windows Data Protection API (DPAPI) plus caller-supplied domain-separation entropy on Windows (for example b"gmind-comms nsec v1") and writes 0600 temp-file + atomic rename on Unix. Reuse it across token_store.rs, OfficerKeypair, and gmind-comms nsec storage; never print the nsec.
+- Strictly data-only boundary: every incoming message whose unwrapped inner rumor pubkey is not an unrevoked [[peers]] entry in local roster.toml is silently dropped before reaching inbox.ndjson or any hook. Received messages never run missions, edit overlay.toml or atlas.json, or widen allow scopes.
+
+### 4. Local receiver-side config, wake policy, and hook safety
+
+- Explicit local config file (comms.toml in gmind's local config dir, never shared or committed): stores key_path, explicit relays list (written at comms init from the Gate 0 verified starter set when --relay is omitted, so a dead relay can be swapped without a gmind release; document a 1-file self-hosted relay fallback without building one), inbox_path (inbox.ndjson), dedup state path, and local wake policy.
+- Receiver-side wake policy (Mihai's requirement, never controlled by sender or shared roster.toml):
+  - gmind comms watch appends EVERY verified roster message to inbox.ndjson.
+  - Firing --hook is governed solely by the local receiver's policy in comms.toml: default wake = "humans" (options: "always" | "humans" | "mentions" | "never"), optional per-peer alias overrides (for example [wake.peers] alice = "always"), a per-sender wake rate limit (uncalibrated initial default: 4 wakes/min, configurable), and optional local quiet hours (for example quiet_hours = "23:00-07:00" in local time).
+  - Self-authored NIP-17 copies (rumor.pubkey == our_pubkey) are recorded with direction = "out" (if logged) and NEVER trigger --hook.
+- Safe hook framing: deliver the verified record to --hook via stdin or a temp JSON file path, never in argv or a shell-interpolated string. The JSON envelope carries sender_verified, alias, npub, sender_kind ("human" | "agent"), direction ("in" | "out"), received_at, rumor_id, thread, and the message text strictly under untrusted_body.
+
+### 5. NIP-17 / NIP-44 / NIP-59 operational guards
+
+- Lookback and rumor-ID dedup: subscribe with a 48-hour lookback window (structural NIP-59 requirement due to randomized outer kind 1059 timestamps), deduplicate on persisted inner rumor IDs (not outer wrap IDs) in a bounded local store (uncalibrated initial default: 10,000 IDs) before invoking --hook, and seed/skip pre-existing history on cold start unless explicitly requested so restarts never replay 48 hours of old hails into an agent hook.
+- Size cap and send-side loop/burst control: reject plaintexts above 32 KiB (comfortably inside NIP-44's hard 65,535-byte ceiling while fitting large signed .gmind missions), pace multi-recipient --tribe fan-out wraps by 100-200 ms (uncalibrated initial default, adjust from Gate 0 relay testing), and enforce a local per-recipient send rate limit in comms send (uncalibrated initial default: 6 msgs/min, configurable in comms.toml) to stop runaway agent reply loops.
+
+### 6. Minimal CLI surface (5 subcommands)
+
+- gmind comms init [--relay URL...] [--publish-relays]: generates the local Nostr keypair via secret_file, writes explicit relays and default wake = "humans" into comms.toml, prints the npub for roster.toml, and optionally publishes a NIP-17 kind 10050 DM relay list once.
+- gmind comms relays [--add URL] [--remove URL] [--publish]: updates comms.toml and publishes kind 10050 only on explicit request.
+- gmind comms send --to ALIAS_OR_NPUB|--tribe [--thread ID] [--subject TEXT] [MESSAGE | --file PATH]: encrypts and publishes NIP-17/44/59 message(s) subject to the 32 KiB cap, send rate limit, and fan-out pacing.
+- gmind comms inbox [--sync] [--since DURATION|--unread] [--from ALIAS] [--json]: reads local inbox.ndjson (with optional one-shot relay sync first) using the same untrusted_body JSON envelope when --json is passed.
+- gmind comms watch [--out inbox.ndjson] [--hook CMD]: standalone long-lived watcher that reloads roster.toml and comms.toml on change, deduplicates by inner rumor ID, appends verified messages to inbox.ndjson, and fires --hook only when local receiver wake policy allows it.
+
+### 7. What was cut during confer
+
+- Cut --kind text|intel|mission and any structured intel-card wire schema (plain UTF-8 kind 14 text only in v1).
+- Cut all gmind daemon run integration and daemon-emitted hostile broadcasts.
+- Cut 30-member room scaling (bounded to 2-10 peers and gated by Gate 0 phone-client verification, falling back to 1-to-1 only if rendering fragments).
+- Cut nonexistent nostr-sdk feature flags (nip17, nip44, nip59) and aws_lc_rs.
+- Cut automatic kind 10050 relay-list publication on every run/sync (explicit init / relays --publish only).
+- Cut duplicate Windows DPAPI code in favor of shared crates/gmind-client/src/secret_file.rs.
+- Cut any sender-set or roster-set wake priority in favor of local receiver-side wake policy in comms.toml.
+
+### 8. Verification gates before merge
+
+1. Gate 0 (live smoke check before freezing room syntax): verify 2-3 public relays accept and return NIP-59 kind 1059 gift wraps in both directions, and confirm a 3-member multi-p-tag room message renders cleanly as one room with subject on at least one real phone NIP-17 client (else ship 1-to-1 only in v1).
+2. Offline automated test suite: gift-wrap/unwrap round-trip, unknown-sender drop, revoked-peer drop, self-copy hook suppression, inner rumor-ID dedup across restarts, wake policy matrix (always / humans / mentions / never / quiet hours / per-sender rate limit), 32 KiB cap, send rate limit, untrusted_body JSON hook delivery via stdin/file without shell interpolation, and DPAPI/0600 secret_file round-trip.
+3. Full 3-OS workspace verification: cargo test --workspace --locked, cargo check -p gmind --no-default-features and --all-features, Linux and Windows GNU clippy (-D warnings), public-hygiene check, and bundled mission strict lint.
 
 ## Proposal by gmind
 
