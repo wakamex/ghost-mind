@@ -247,8 +247,8 @@ impl StaggeredPollCache {
         self.cached_cargo.as_ref()
     }
 
-    /// Returns total fuel (kg) currently in cargo from the most recent cached `list_cargo` reply
-    /// (`None` if `list_cargo` has not been polled yet).
+    /// Returns the fuel (kg) in cargo stacks the game can load, from the most recent cached
+    /// `list_cargo` reply (`None` if `list_cargo` has not been polled yet).
     pub fn cached_cargo_fuel_kg(&self) -> Option<f64> {
         let cargo = self.cached_cargo.as_ref()?;
         let total = cargo["items"]
@@ -259,7 +259,8 @@ impl StaggeredPollCache {
                 let ty = item["type_name"].as_str().unwrap_or("").to_ascii_lowercase();
                 ty.contains("fuel") || matches!(item["type_id"].as_u64(), Some(98666 | 98667))
             })
-            .map(|item| item["quantity"].as_f64().unwrap_or(0.0).max(0.0))
+            .map(|item| item["quantity"].as_f64().unwrap_or(0.0))
+            .filter(|&kg| kg >= crate::fuel::MIN_LOADABLE_FUEL_STACK_KG)
             .sum();
         Some(total)
     }
@@ -1786,6 +1787,24 @@ pub fn evaluate_inflight(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cargo_fuel_counts_only_stacks_the_game_can_load() {
+        let fuel_in_cargo = |stacks_kg: &[f64]| {
+            let items: Vec<Value> = stacks_kg
+                .iter()
+                .map(|kg| json!({"type_id": 98667, "type_name": "D-Fuel", "quantity": kg}))
+                .collect();
+            let cache = StaggeredPollCache {
+                cached_cargo: Some(json!({"items": items})),
+                ..StaggeredPollCache::default()
+            };
+            cache.cached_cargo_fuel_kg()
+        };
+        // Any amount above zero makes the daemon's low-fuel guard start a refuel.
+        assert_eq!(fuel_in_cargo(&[0.9; 23]), Some(0.0));
+        assert_eq!(fuel_in_cargo(&[0.9, 40.5]), Some(40.5));
+    }
 
     fn safe_snapshot() -> SafetySnapshot {
         snapshot_from_values(

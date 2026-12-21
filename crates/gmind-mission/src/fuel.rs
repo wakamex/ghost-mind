@@ -31,6 +31,10 @@ pub const OXIDISER_OUTPUT_UNITS_PER_RUN: f64 = 100.0;
 /// Background cap on runs per `r73` job so pre-emptive prints stay bounded.
 pub const OXIDISER_MAX_RUNS_PER_JOB: u32 = 5;
 
+/// Smallest fuel stack (kg) worth passing to `refuel`. The game loads whole kilograms from the stack
+/// it is given, so each load can leave a remainder that never goes in on its own.
+pub const MIN_LOADABLE_FUEL_STACK_KG: f64 = 1.0;
+
 /// Default per-cast D-Fuel fallback estimate (kg) when no live cast quote is available.
 pub const DEFAULT_PER_CAST_FUEL_KG: f64 = 170.0;
 /// Default one-escape-cast reserve (kg) held above the trip-home estimate.

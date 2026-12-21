@@ -191,9 +191,30 @@ impl Client {
         }
     }
 
-    /// Sends 1 to 16 read-only catalog calls as one JSON-RPC batch array frame and returns each
-    /// call's outcome in the original order.
+    /// Runs 1 to 16 read-only catalog calls as one JSON-RPC batch array frame and returns each
+    /// call's outcome in the original order, waiting out transient rate limits and resending only
+    /// the refused reads.
     pub async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
+        let mut outcomes = self.send_batch(calls).await?;
+        for _ in 0..BATCH_RATE_LIMIT_RETRIES {
+            let refused: Vec<(usize, Duration)> = outcomes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| Some((i, rate_limit_wait(r.as_ref().err()?)?)))
+                .collect();
+            let Some(wait) = refused.iter().map(|&(_, wait)| wait).max() else {
+                break;
+            };
+            tokio::time::sleep(wait).await;
+            let again: Vec<_> = refused.iter().map(|&(i, _)| calls[i].clone()).collect();
+            for ((i, _), outcome) in refused.into_iter().zip(self.send_batch(&again).await?) {
+                outcomes[i] = outcome;
+            }
+        }
+        Ok(outcomes)
+    }
+
+    async fn send_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
         anyhow::ensure!(
             !calls.is_empty() && calls.len() <= MAX_BATCH_CALLS,
             "a batch holds 1 to {MAX_BATCH_CALLS} read calls"
@@ -367,6 +388,10 @@ impl Client {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
+
+/// Times `call_batch` resends rate-limited reads. A refusal without a stated wait costs about 2 s,
+/// so three keep a daemon tick well inside its 10 s lease heartbeat.
+const BATCH_RATE_LIMIT_RETRIES: usize = 3;
 
 impl GhostClient for Client {
     async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
@@ -602,6 +627,74 @@ mod unix_tests {
 
         drop(client);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn batch_waits_out_a_rate_limit_and_resends_only_the_refused_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("batch.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        // Refuses get_vitals in the first batch only, and get_shell_status every time.
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let hs = read_frame(&mut stream).await.unwrap();
+            write_frame(
+                &mut stream,
+                &json!({"jsonrpc": "2.0", "id": hs["id"], "result": {"protocol": 1}}),
+            )
+            .await;
+            let mut batches: Vec<Vec<String>> = Vec::new();
+            while let Some(msg) = read_frame(&mut stream).await {
+                let mut names = Vec::new();
+                let mut replies = Vec::new();
+                for item in msg.as_array().unwrap() {
+                    let cmd = item["params"]["command"].as_str().unwrap();
+                    let refuse = cmd == "get_shell_status"
+                        || (cmd == "get_vitals" && batches.is_empty());
+                    replies.push(if refuse {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": item["id"],
+                            "error": {
+                                "code": -32002,
+                                "message": "Too many requests on this connection",
+                                "data": {"code": "rate_limited", "wait_seconds": 0.01}
+                            }
+                        })
+                    } else {
+                        json!({"jsonrpc": "2.0", "id": item["id"], "result": {"echo_command": cmd}})
+                    });
+                    names.push(cmd.to_owned());
+                }
+                batches.push(names);
+                write_frame(&mut stream, &Value::Array(replies)).await;
+            }
+            batches
+        });
+
+        let mut client = Client::connect_unix(&sock_path).await.unwrap();
+        let read = |command: &'static str| (command, json!({}));
+        let out = client
+            .call_batch(&[read("get_ship_state"), read("get_vitals"), read("list_ships")])
+            .await
+            .unwrap();
+        let echoed: Vec<&Value> = out
+            .iter()
+            .map(|r| &r.as_ref().expect("refused read must be resent")["echo_command"])
+            .collect();
+        assert_eq!(echoed, ["get_ship_state", "get_vitals", "list_ships"]);
+
+        // A limit that never clears comes back as an error instead of holding up the caller.
+        let out = client.call_batch(&[read("get_shell_status")]).await.unwrap();
+        let err = out[0].as_ref().unwrap_err().to_string();
+        assert!(err.contains("rate_limited"), "{err}");
+
+        drop(client);
+        let batches = server.await.unwrap();
+        assert_eq!(batches[0], ["get_ship_state", "get_vitals", "list_ships"]);
+        assert_eq!(batches[1], ["get_vitals"]);
+        assert_eq!(batches.len(), 2 + 1 + BATCH_RATE_LIMIT_RETRIES);
     }
 
     #[tokio::test]

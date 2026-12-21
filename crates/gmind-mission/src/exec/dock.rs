@@ -2,6 +2,7 @@
 //! `loot_with_room`).
 
 use crate::exec::ExecContext;
+use crate::fuel::MIN_LOADABLE_FUEL_STACK_KG;
 use crate::resolve::{ball_id_json_value, resolve_target};
 use crate::runner::handle_inflight_abort;
 use crate::safety::{SafetyVerdict, evaluate_inflight, read_safety_snapshot};
@@ -219,7 +220,9 @@ async fn pick_cargo_fuel_args(
     if let Ok(cargo) = client.call("list_cargo", json!({})).await {
         let items = cargo["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         let qty_of = |it: &Value| it["quantity"].as_f64().unwrap_or(1.0);
-        let not_skipped = |it: &Value| !skipped.contains(&make_args(it).1);
+        let usable = |it: &Value| {
+            qty_of(it) >= MIN_LOADABLE_FUEL_STACK_KG && !skipped.contains(&make_args(it).1)
+        };
         // Prefer higher-impulse refined D-Fuel (21.0) over separately stacked Stellar Array D-Fuel
         // (12.6, Sigils 0.8.3.0+), falling back cleanly across stacks when bays hold Array fuel.
         let impulse_rank = |it: &Value| -> (i64, u8, i64) {
@@ -243,11 +246,10 @@ async fn pick_cargo_fuel_args(
             items
                 .iter()
                 .filter(|it| {
-                    qty_of(it) > 0.0
-                        && it["type_name"]
-                            .as_str()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(ft))
-                        && not_skipped(it)
+                    it["type_name"]
+                        .as_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(ft))
+                        && usable(it)
                 })
                 .max_by_key(|it| impulse_rank(it))
         } else {
@@ -256,24 +258,22 @@ async fn pick_cargo_fuel_args(
             items
                 .iter()
                 .filter(|it| {
-                    qty_of(it) > 0.0
-                        && (it["type_id"].as_u64() == Some(TYPE_ID_D_FUEL)
-                            || it["type_name"]
-                                .as_str()
-                                .is_some_and(|n| n.to_ascii_lowercase().contains("d-fuel")))
-                        && not_skipped(it)
+                    (it["type_id"].as_u64() == Some(TYPE_ID_D_FUEL)
+                        || it["type_name"]
+                            .as_str()
+                            .is_some_and(|n| n.to_ascii_lowercase().contains("d-fuel")))
+                        && usable(it)
                 })
                 .max_by_key(|it| impulse_rank(it))
                 .or_else(|| {
                     items
                         .iter()
                         .filter(|it| {
-                            qty_of(it) > 0.0
-                                && (it["type_id"].as_u64() == Some(TYPE_ID_C_FUEL)
-                                    || it["type_name"]
-                                        .as_str()
-                                        .is_some_and(|n| n.to_ascii_lowercase().contains("c-fuel")))
-                                && not_skipped(it)
+                            (it["type_id"].as_u64() == Some(TYPE_ID_C_FUEL)
+                                || it["type_name"]
+                                    .as_str()
+                                    .is_some_and(|n| n.to_ascii_lowercase().contains("c-fuel")))
+                                && usable(it)
                         })
                         .max_by_key(|it| impulse_rank(it))
                 })
@@ -281,12 +281,11 @@ async fn pick_cargo_fuel_args(
                     items
                         .iter()
                         .filter(|it| {
-                            qty_of(it) > 0.0
-                                && (it["is_fuel"] == true
-                                    || it["type_name"]
-                                        .as_str()
-                                        .is_some_and(|n| n.to_ascii_lowercase().contains("fuel")))
-                                && not_skipped(it)
+                            (it["is_fuel"] == true
+                                || it["type_name"]
+                                    .as_str()
+                                    .is_some_and(|n| n.to_ascii_lowercase().contains("fuel")))
+                                && usable(it)
                         })
                         .max_by_key(|it| impulse_rank(it))
                 })
@@ -932,6 +931,39 @@ mod tests {
             client.history().iter().filter(|c| c.command == "refuel").count(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn refuel_leaves_stacks_under_one_kilogram_alone() {
+        let d_fuel = |id: u64, kg: f64| {
+            json!({"item_id": id, "type_id": 98667, "type_name": "D-Fuel", "is_fuel": true, "quantity": kg})
+        };
+        // The remainders that whole-kilogram loads leave behind, one per earlier load.
+        let mut items: Vec<Value> = (0..23).map(|i| d_fuel(5000 + i, 0.9)).collect();
+        let mut client = MockClient::new();
+        seed_clean(&mut client);
+        client.set_default("list_cargo", json!({"items": items}));
+        client.set_default(
+            "refuel",
+            json!({"amount": 0.0, "issued": true, "loads": 0, "pending": false, "requested": 0}),
+        );
+        let opts = fast_opts();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let refuels = |client: &MockClient| -> Vec<Value> {
+            let calls = client.history().iter().filter(|c| c.command == "refuel");
+            calls.map(|c| c.arguments["item_id"].clone()).collect()
+        };
+
+        execute_refuel(&mut client, None, None, None, None, &mut ctx).await.unwrap();
+        refuel_bays_from_cargo(&mut client, None, None, None, None, &opts).await.unwrap();
+        assert_eq!(refuels(&client), Vec::<Value>::new());
+
+        // A stack the game can load is still used, and it is the only one tried.
+        items.push(d_fuel(6000, 40.5));
+        client.set_default("list_cargo", json!({"items": items}));
+        execute_refuel(&mut client, None, Some("D-Fuel"), None, None, &mut ctx).await.unwrap();
+        refuel_bays_from_cargo(&mut client, None, None, None, None, &opts).await.unwrap();
+        assert_eq!(refuels(&client), vec![json!(6000), json!(6000)]);
     }
 
     #[tokio::test]
