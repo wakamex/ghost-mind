@@ -28,13 +28,16 @@ const COAST_LOOK: Duration = Duration::from_secs(1);
 const HOLD_LOOK_S: f64 = 2.0;
 /// A release due within this time is waited for in place, because a late look at 7 km/s overshoots.
 const RELEASE_HORIZON_S: f64 = 2.5;
-/// Time for a release to reach the ship.
-const RELEASE_DELAY_S: f64 = 0.3;
+/// Time for a release to take effect: 0.10 to 0.16 s over six Leaps of the live ship.
+const RELEASE_DELAY_S: f64 = 0.11;
+/// Allowed on top where a late release must not bring the ship closer than planned.
+const RELEASE_SPARE_S: f64 = 0.19;
 /// A ship whose speed or speed limit is lower than this after `STALLED_LOOKS` is not leaping.
 const LEAPING_MPS: f64 = 500.0;
 const STALLED_LOOKS: u32 = 10;
 /// Slow enough for guided flight to take over. At 7 km/s the coast down takes about 13 s.
 const COASTED_MPS: f64 = 200.0;
+const AT_REST_MPS: f64 = 20.0;
 const COAST_LOOKS: u32 = 40;
 /// Coasting time constant used when the ship's mass cannot be read. High is early, which is safe.
 const FALLBACK_TAU_S: f64 = 4.0;
@@ -66,11 +69,13 @@ pub(crate) struct LeapLeg {
     module_id: Value,
     target: Vec3,
     stop_short_m: f64,
+    spare_s: f64,
     min_cos: f64,
     tau_s: f64,
     phase: Phase,
     looks: u32,
     engaged: bool,
+    speed_mps: f64,
 }
 
 impl LeapLeg {
@@ -91,11 +96,28 @@ impl LeapLeg {
             module_id,
             target,
             stop_short_m: (gap_m + 1_500.0).max(2_000.0),
+            spare_s: RELEASE_SPARE_S,
             min_cos: ON_LINE_COS,
             tau_s,
             phase: Phase::Turn,
             looks: 0,
             engaged: false,
+            speed_mps: 0.0,
+        }
+    }
+
+    /// A leg that comes to rest `stop_short_m` short of `target`, as exactly as releases take effect.
+    /// A late one runs on along the line, so the line has to pass beside whatever is there.
+    pub(crate) async fn resting(
+        client: &mut impl GhostClient,
+        module_id: Value,
+        target: Vec3,
+        stop_short_m: f64,
+    ) -> Self {
+        Self {
+            stop_short_m,
+            spare_s: 0.0,
+            ..Self::toward(client, module_id, target, 0.0).await
         }
     }
 
@@ -117,9 +139,9 @@ impl LeapLeg {
         self.engaged
     }
 
-    /// Whether the ship is moving under the Leap, held or coasting.
+    /// Whether the ship is still too fast for passing a place to count as arriving there.
     pub(crate) fn leaping(&self) -> bool {
-        self.phase != Phase::Turn
+        self.phase == Phase::Hold || (self.phase == Phase::Coast && self.speed_mps >= COASTED_MPS)
     }
 
     /// Reads the ship once and does what is due: engage, release, or nothing.
@@ -134,6 +156,7 @@ impl LeapLeg {
         let position = parse_vec3(&ship["position"]).context("ship position unavailable")?;
         let forward = parse_vec3(&input["forward"]).context("ship heading unavailable")?;
         let speed = ship["speed"].as_f64().unwrap_or(0.0);
+        self.speed_mps = speed;
         let to_target = sub(self.target, position);
         self.looks += 1;
 
@@ -177,6 +200,7 @@ impl LeapLeg {
                     leap_mps,
                     self.tau_s,
                 ) - RELEASE_DELAY_S
+                    - self.spare_s
                     - read_at.elapsed().as_secs_f64();
                 if pushing && left_s > RELEASE_HORIZON_S {
                     let next = (left_s / 2.0).min(HOLD_LOOK_S);
@@ -188,7 +212,9 @@ impl LeapLeg {
                 self.release(client).await;
                 Ok(LegState::Coasting(COAST_LOOK))
             }
-            Phase::Coast if speed < COASTED_MPS || self.looks >= COAST_LOOKS => Ok(LegState::Over),
+            Phase::Coast if speed < self.coasted_mps() || self.looks >= COAST_LOOKS => {
+                Ok(LegState::Over)
+            }
             Phase::Coast => Ok(LegState::Coasting(COAST_LOOK)),
         }
     }
@@ -226,6 +252,12 @@ impl LeapLeg {
         }
         self.release(client).await;
         self.engaged
+    }
+
+    /// Speed at which the coast is over. A leg that rests where it should needs no guided flight to
+    /// finish, so it coasts nearly to a halt.
+    fn coasted_mps(&self) -> f64 {
+        if self.spare_s > 0.0 { COASTED_MPS } else { AT_REST_MPS }
     }
 
     fn enter(&mut self, phase: Phase) {

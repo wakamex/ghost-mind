@@ -1,15 +1,17 @@
 //! Multi-lookout guarded `WreckRound` salvage executor.
 //!
-//! Pre-loots immediately visible Spawn Containers within `nearby_m`, visits each lookout vantage
-//! point (checking fuel reserve and refueling when enabled), directional-scans each beacon, locks
-//! newly discovered Spawn Container 3D positions via `get_direction`, ranks wrecks by expected
-//! salvage yield per minute, skips wrecks guarded by NPC raiders within 40 km, frees cargo room
-//! from cheap junk via `make_loot_room`, and returns to `return_to`. Any of these legs that is
-//! longer than `cast_over_m` goes by cast, and the ship flies only what is left after landing.
+//! Loots the wrecks in view within `nearby_m`, then goes from lookout to lookout: at each it scans
+//! every beacon and loots what it has found, nearest first, before moving on. One list holds the
+//! wrecks of the whole round, so one seen from two lookouts is visited once. Wrecks guarded by NPC
+//! raiders within 40 km are skipped, dead raiders are looted when they lie close by, cheap junk
+//! makes room via `make_loot_room`, and the round ends at `return_to`. A leg longer than
+//! `cast_over_m` goes by cast, and the ship flies only what is left after landing.
 
 use crate::exec::ExecContext;
 use crate::exec::dock::{execute_refuel, loot_with_room};
-use crate::exec::nav::{safe_unit_toward, travel_point_multihop};
+use crate::exec::nav::{
+    rest_in_reach_m, safe_unit_toward, travel_into_reach, travel_point_multihop,
+};
 use crate::resolve::parse_vec3;
 use crate::runner::{RunOptions, execute_cast, handle_inflight_abort};
 use crate::safety::{SafetyVerdict, evaluate_inflight, read_safety_snapshot};
@@ -28,11 +30,19 @@ pub const DEFAULT_FUEL_FLOOR_KG: f64 = 350.0;
 pub const DEFAULT_NEARBY_WRECK_SWEEP_M: f64 = 160_000.0;
 /// Distance threshold (m) above which a cast leg beats multi-hop Leap.
 pub const DEFAULT_CAST_OVER_M: f64 = 370_000.0;
+/// How close the ship goes to a wreck. `loot` reaches 2.5 km, measured between surfaces.
+pub const DEFAULT_LOOT_STANDOFF_M: f64 = 2_400.0;
+/// Farthest a dead raider may lie to be looted, and how much nearer than a wreck of a known type it
+/// has to be to go first.
+const DEAD_RAIDER_DETOUR_M: f64 = 40_000.0;
 
 /// Expected salvage score (Feral Data equivalents) by container type name.
 pub fn expected_wreck_yield(type_name: &str) -> f64 {
     let low = type_name.to_ascii_lowercase();
-    if low.contains("military") || low.contains("expedition") {
+    if low == "spilled cargo" {
+        // What a dead raider leaves. Its worth is unknown, so it ranks below the rest.
+        0.5
+    } else if low.contains("military") || low.contains("expedition") {
         4.0
     } else if low.contains("miner") || low.contains("scout") || low.contains("industrial") {
         2.5
@@ -87,69 +97,6 @@ async fn nearby_raider_within(client: &mut impl GhostClient, range_m: f64) -> Op
         .min_by(|a, b| a.1.total_cmp(&b.1))
 }
 
-async fn queue_visible_wrecks(
-    client: &mut impl GhostClient,
-    range_m: f64,
-    ctx: &ExecContext<'_>,
-    found: &mut BTreeMap<String, (String, Vec3)>,
-) -> usize {
-    let Ok(ship) = client.call("get_ship_state", json!({})).await else {
-        return 0;
-    };
-    let Some(here) = parse_vec3(&ship["position"]) else {
-        return 0;
-    };
-    let Ok(nearby) = client
-        .call(
-            "list_nearby",
-            json!({"distance": range_m, "skip_category_ids": [2]}),
-        )
-        .await
-    else {
-        return 0;
-    };
-
-    let mut added = 0usize;
-    for obj in nearby["objects"].as_array().into_iter().flatten() {
-        let is_wreck = obj["group_name"] == "Spawn Container"
-            || obj["type_name"].as_str().is_some_and(|n| {
-                n.contains("Wreck") || n.contains("Container") || n.contains("Cache")
-            });
-        if !is_wreck {
-            continue;
-        }
-        let Some(bid) = obj["ball_id"]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| obj["ball_id"].as_u64().map(|n| n.to_string()))
-        else {
-            continue;
-        };
-        if ctx.emptied_containers.contains(&bid) || found.contains_key(&bid) {
-            continue;
-        }
-        let kind = obj["type_name"]
-            .as_str()
-            .unwrap_or("Spawn Container")
-            .to_owned();
-        let pos = if let Ok(d) = client.call("get_direction", json!({"ball_id": bid})).await
-            && let Some(dir) = parse_vec3(&d["direction"])
-        {
-            let dist = d["centre_distance"]
-                .as_f64()
-                .or_else(|| d["distance"].as_f64())
-                .or_else(|| obj["distance"].as_f64())
-                .unwrap_or(0.0);
-            add(here, scale(dir, dist))
-        } else {
-            here
-        };
-        found.insert(bid, (kind, pos));
-        added += 1;
-    }
-    added
-}
-
 /// Parameters for `execute_wreck_round`.
 pub struct WreckRoundParams<'a> {
     pub lookouts: &'a [WreckLookout],
@@ -165,38 +112,159 @@ pub struct WreckRoundParams<'a> {
     pub skip_ids: &'a [String],
 }
 
-/// When and how `go_to` casts instead of flying.
-struct CastLegs<'a> {
-    over_m: f64,
-    refuel: bool,
-    options: &'a RunOptions,
-}
-
-/// Goes to within `gap_m` of `point`, by cast first when it is farther than `casts.over_m`.
-async fn go_to(
+/// Casts to `short_m` short of `point` when it is farther than `over_m`.
+async fn cast_if_far(
     client: &mut impl GhostClient,
     point: Vec3,
-    gap_m: f64,
-    stop_when_shaded: bool,
-    casts: &CastLegs<'_>,
-    ctx: &mut ExecContext<'_>,
+    short_m: f64,
+    over_m: f64,
+    refuel: bool,
+    options: &RunOptions,
+    ctx: &ExecContext<'_>,
 ) -> Result<()> {
     let ship = client.call("get_ship_state", json!({})).await?;
     let here = parse_vec3(&ship["position"]).context("ship position unavailable")?;
-    if norm(sub(point, here)) > casts.over_m {
-        Box::pin(execute_cast(
-            client,
-            None,
-            Some(point),
-            None,
-            casts.refuel,
-            ctx.baseline_hull_damage,
-            casts.options,
-        ))
-        .await?;
+    if norm(sub(point, here)) > over_m {
+        let landing = add(point, scale(safe_unit_toward(point, here), short_m));
+        let baseline = ctx.baseline_hull_damage;
+        Box::pin(execute_cast(client, None, Some(landing), None, refuel, baseline, options)).await?;
     }
-    travel_point_multihop(client, point, gap_m, stop_when_shaded, ctx).await?;
     Ok(())
+}
+
+/// A wreck still to visit.
+struct Wreck {
+    kind: String,
+    position: Vec3,
+    dead_raider: bool,
+}
+
+/// A round under way: how to fly it, the wrecks seen and not yet visited, and the score so far.
+struct Round {
+    room_m3: f64,
+    standoff_m: f64,
+    refuel: bool,
+    fuel_floor_kg: f64,
+    min_fd_per_min: f64,
+    cast_over_m: f64,
+    nearby_m: f64,
+    found: BTreeMap<String, Wreck>,
+    looted: usize,
+    raider_skipped: usize,
+    low_fuel: bool,
+}
+
+impl Round {
+    /// Adds what can be looted within `range_m` to the wrecks to visit. The game leaves emptied
+    /// wrecks out of this list.
+    async fn look_around(
+        &mut self,
+        client: &mut impl GhostClient,
+        range_m: f64,
+        ctx: &ExecContext<'_>,
+    ) {
+        let Ok(ship) = client.call("get_ship_state", json!({})).await else {
+            return;
+        };
+        let Some(here) = parse_vec3(&ship["position"]) else {
+            return;
+        };
+        let Ok(overview) = client
+            .call("list_overview", json!({"lootable_only": true, "limit": 100}))
+            .await
+        else {
+            return;
+        };
+        for obj in overview["objects"].as_array().into_iter().flatten() {
+            let kind = obj["type_name"].as_str().unwrap_or("Spawn Container");
+            let dead_raider = obj["group_name"] == "Wreck";
+            let is_wreck = dead_raider
+                || obj["group_name"] == "Spawn Container"
+                || ["Wreck", "Container", "Cache"].iter().any(|word| kind.contains(word));
+            if !is_wreck || obj["distance"].as_f64().is_none_or(|d| d > range_m) {
+                continue;
+            }
+            let Some(id) = obj["ball_id"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| obj["ball_id"].as_u64().map(|n| n.to_string()))
+            else {
+                continue;
+            };
+            if ctx.emptied_containers.contains(&id) || self.found.contains_key(&id) {
+                continue;
+            }
+            let position = if let Ok(d) = client.call("get_direction", json!({"ball_id": id})).await
+                && let Some(dir) = parse_vec3(&d["direction"])
+            {
+                let dist = d["centre_distance"]
+                    .as_f64()
+                    .or_else(|| d["distance"].as_f64())
+                    .or_else(|| obj["distance"].as_f64())
+                    .unwrap_or(0.0);
+                add(here, scale(dir, dist))
+            } else {
+                here
+            };
+            self.found.insert(id, Wreck { kind: kind.to_owned(), position, dead_raider });
+        }
+    }
+
+    /// The wreck to visit next from `here`: the nearest, with dead raiders only from close by.
+    fn next(&self, here: Vec3, ctx: &ExecContext<'_>) -> Option<(String, Vec3)> {
+        self.found
+            .iter()
+            .filter(|(id, _)| !ctx.emptied_containers.contains(*id))
+            .filter_map(|(id, wreck)| {
+                let dist = norm(sub(wreck.position, here));
+                let worth = wreck_fd_per_min(&wreck.kind, dist, self.cast_over_m);
+                let behind = if wreck.dead_raider { DEAD_RAIDER_DETOUR_M } else { 0.0 };
+                let wanted = worth >= self.min_fd_per_min
+                    && (!wreck.dead_raider || dist <= DEAD_RAIDER_DETOUR_M);
+                wanted.then(|| (dist + behind, id.clone(), wreck.position))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, id, position)| (id, position))
+    }
+
+    /// Visits and loots the wrecks found so far and those that come into view on the way.
+    async fn loot_found(
+        &mut self,
+        client: &mut impl GhostClient,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<()> {
+        while !self.found.is_empty() {
+            let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+            let here = snap.position.unwrap_or([0.0; 3]);
+            let Some((id, position)) = self.next(here, ctx) else {
+                break;
+            };
+            if snap.fuel > 0.0 && snap.fuel < self.fuel_floor_kg {
+                self.low_fuel = true;
+                break;
+            }
+            self.found.remove(&id);
+
+            let beside_m = rest_in_reach_m(self.standoff_m);
+            let options = ctx.options;
+            cast_if_far(client, position, beside_m, self.cast_over_m, self.refuel, options, ctx)
+                .await?;
+            travel_into_reach(client, position, self.standoff_m, ctx).await?;
+
+            if nearby_raider_within(client, WRECK_RAIDER_SKIP_RANGE_M).await.is_some() {
+                ctx.emptied_containers.insert(id);
+                self.raider_skipped += 1;
+                continue;
+            }
+            if loot_with_room(client, &id, self.room_m3, ctx).await? {
+                self.looted += 1;
+            }
+            if self.nearby_m > 0.0 {
+                self.look_around(client, self.nearby_m, ctx).await;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Executes `Step::WreckRound`.
@@ -205,14 +273,19 @@ pub async fn execute_wreck_round(
     params: &WreckRoundParams<'_>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    let room_m3 = params.room.unwrap_or(60.0);
-    let standoff_m = params.standoff_m.unwrap_or(1_500.0);
-    let refuel_enabled = params.refuel != Some(false);
-    let fuel_floor_kg = params.fuel_floor_kg.unwrap_or(DEFAULT_FUEL_FLOOR_KG);
-    let min_fd_per_min = params.min_fd_per_min.unwrap_or(0.0);
-    let cast_over_m = params.cast_over_m.unwrap_or(DEFAULT_CAST_OVER_M);
-    let nearby_m = params.nearby_m.unwrap_or(DEFAULT_NEARBY_WRECK_SWEEP_M);
-    let casts = CastLegs { over_m: cast_over_m, refuel: refuel_enabled, options: ctx.options };
+    let mut round = Round {
+        room_m3: params.room.unwrap_or(60.0),
+        standoff_m: params.standoff_m.unwrap_or(DEFAULT_LOOT_STANDOFF_M),
+        refuel: params.refuel != Some(false),
+        fuel_floor_kg: params.fuel_floor_kg.unwrap_or(DEFAULT_FUEL_FLOOR_KG),
+        min_fd_per_min: params.min_fd_per_min.unwrap_or(0.0),
+        cast_over_m: params.cast_over_m.unwrap_or(DEFAULT_CAST_OVER_M),
+        nearby_m: params.nearby_m.unwrap_or(DEFAULT_NEARBY_WRECK_SWEEP_M),
+        found: BTreeMap::new(),
+        looted: 0,
+        raider_skipped: 0,
+        low_fuel: false,
+    };
 
     for sid in params.skip_ids {
         ctx.emptied_containers.insert(sid.clone());
@@ -241,21 +314,17 @@ pub async fn execute_wreck_round(
         anyhow::bail!("wreck_round with lookouts requires an installed Directional Scanner");
     }
 
-    if refuel_enabled {
+    if round.refuel {
         let _ = execute_refuel(client, None, None, None, None, ctx).await;
     }
 
-    let mut total_looted = 0usize;
-    let mut raider_skipped = 0usize;
-    let mut low_fuel_abort = false;
-    let mut found: BTreeMap<String, (String, Vec3)> = BTreeMap::new();
-
-    if nearby_m > 0.0 {
-        queue_visible_wrecks(client, nearby_m, ctx, &mut found).await;
+    if round.nearby_m > 0.0 {
+        round.look_around(client, round.nearby_m, ctx).await;
+        round.loot_found(client, ctx).await?;
     }
 
     for lookout in params.lookouts {
-        if low_fuel_abort {
+        if round.low_fuel {
             break;
         }
         let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
@@ -271,12 +340,15 @@ pub async fn execute_wreck_round(
             )
             .await);
         }
-        if snap.fuel > 0.0 && snap.fuel < fuel_floor_kg {
-            low_fuel_abort = true;
+        if snap.fuel > 0.0 && snap.fuel < round.fuel_floor_kg {
+            round.low_fuel = true;
             break;
         }
 
-        go_to(client, lookout.point, 2_000.0, false, &casts, ctx).await?;
+        let options = ctx.options;
+        cast_if_far(client, lookout.point, 0.0, round.cast_over_m, round.refuel, options, ctx)
+            .await?;
+        travel_point_multihop(client, lookout.point, 2_000.0, false, ctx).await?;
         if let Some(ref sid) = scanner_id {
             let here = client
                 .call("get_ship_state", json!({}))
@@ -295,67 +367,25 @@ pub async fn execute_wreck_round(
                 let _ = client
                     .wait_event(&["scan_finished", "object_added"], ctx.options.poll_interval)
                     .await;
-                queue_visible_wrecks(client, nearby_m.max(300_000.0), ctx, &mut found).await;
+                round.look_around(client, round.nearby_m.max(300_000.0), ctx).await;
             }
         }
-    }
-
-    // Drain discovered wrecks in descending expected Feral Data / minute order.
-    while !found.is_empty() {
-        let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
-        let here = snap.position.unwrap_or([0.0; 3]);
-        if snap.fuel > 0.0 && snap.fuel < fuel_floor_kg {
-            low_fuel_abort = true;
-            break;
-        }
-        let next = found
-            .iter()
-            .filter(|(id, _)| !ctx.emptied_containers.contains(*id))
-            .map(|(id, (kind, pos))| {
-                let dist = norm(sub(*pos, here));
-                let score = wreck_fd_per_min(kind, dist, cast_over_m);
-                (id.clone(), kind.clone(), *pos, score)
-            })
-            .filter(|(_, _, _, score)| *score >= min_fd_per_min)
-            .max_by(|a, b| a.3.total_cmp(&b.3));
-
-        let Some((id, _kind, pos, _score)) = next else {
-            break;
-        };
-        found.remove(&id);
-
-        go_to(client, pos, standoff_m, false, &casts, ctx).await?;
-
-        if nearby_raider_within(client, WRECK_RAIDER_SKIP_RANGE_M)
-            .await
-            .is_some()
-        {
-            ctx.emptied_containers.insert(id);
-            raider_skipped += 1;
-            continue;
-        }
-
-        if loot_with_room(client, &id, room_m3, ctx).await? {
-            total_looted += 1;
-        }
-        if nearby_m > 0.0 {
-            queue_visible_wrecks(client, nearby_m, ctx, &mut found).await;
-        }
+        round.loot_found(client, ctx).await?;
     }
 
     let mut returned = false;
-    if let Some(ret) = params.return_to {
-        let home_options = RunOptions { exempt_from_bingo: true, ..ctx.options.clone() };
-        let casts = CastLegs { options: &home_options, ..casts };
-        go_to(client, ret, 500.0, true, &casts, ctx).await?;
+    if let Some(home) = params.return_to {
+        let options = RunOptions { exempt_from_bingo: true, ..ctx.options.clone() };
+        cast_if_far(client, home, 0.0, round.cast_over_m, round.refuel, &options, ctx).await?;
+        travel_point_multihop(client, home, 500.0, true, ctx).await?;
         returned = true;
     }
 
     Ok(json!({
         "lookouts": params.lookouts.len(),
-        "total_looted": total_looted,
-        "raider_skipped": raider_skipped,
-        "low_fuel_abort": low_fuel_abort,
+        "total_looted": round.looted,
+        "raider_skipped": round.raider_skipped,
+        "low_fuel_abort": round.low_fuel,
         "returned": returned,
     }))
 }
@@ -367,43 +397,69 @@ mod tests {
     use gmind_client::MockClient;
     use std::time::Duration;
 
+    async fn round(game: &mut LeapGame, lookouts: &[Vec3], home: Vec3) -> Value {
+        let mut opts = RunOptions::default();
+        opts.fuel_policy.bingo_enforce = Some(true);
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let lookouts: Vec<_> = lookouts
+            .iter()
+            .map(|&point| WreckLookout { point, beacons: vec![add(point, [0.0, 90_000.0, 0.0])] })
+            .collect();
+        let params = WreckRoundParams {
+            lookouts: &lookouts,
+            return_to: Some(home),
+            room: None,
+            standoff_m: None,
+            refuel: None,
+            fuel_floor_kg: None,
+            min_fd_per_min: None,
+            cast_over_m: None,
+            nearby_m: None,
+            scanner_id: None,
+            skip_ids: &[],
+        };
+        execute_wreck_round(game, &params, &mut ctx).await.unwrap()
+    }
+
     #[tokio::test]
     async fn wreck_round_casts_to_far_lookouts_and_wrecks_and_home_below_the_fuel_floor() {
         let home = [500_000.0, 0.0, 0.0];
         let garden = [128.0e9, 0.0, 0.0];
         let second = add(garden, [0.0, 0.0, 836_000.0]);
-        let wreck = add(garden, [0.0, 0.0, -250_000.0]);
         let mut game = LeapGame::new(home, garden, 72.0);
-        game.wreck = Some(wreck);
+        game.wrecks = vec![
+            ("near", "Spawn Container", add(garden, [0.0, 0.0, 200_000.0])),
+            ("far", "Spawn Container", add(garden, [0.0, 0.0, -250_000.0])),
+        ];
         // Three casts leave 605 kg, and the floor (530 kg) would stop a fourth unless it goes home.
         game.fuel_kg = 1_100.0;
-        let mut opts = RunOptions::default();
-        opts.fuel_policy.bingo_enforce = Some(true);
-        let mut ctx = ExecContext::new(0.0, &opts);
-        let lookouts = [garden, second]
-            .map(|point| WreckLookout { point, beacons: vec![add(point, [0.0, 90_000.0, 0.0])] });
-        let out = execute_wreck_round(
-            &mut game,
-            &WreckRoundParams {
-                lookouts: &lookouts,
-                return_to: Some(home),
-                room: None,
-                standoff_m: None,
-                refuel: None,
-                fuel_floor_kg: None,
-                min_fd_per_min: None,
-                cast_over_m: None,
-                nearby_m: None,
-                scanner_id: None,
-                skip_ids: &[],
-            },
-            &mut ctx,
-        )
-        .await
-        .unwrap();
-        assert_eq!((&out["total_looted"], &out["returned"]), (&json!(1), &json!(true)), "{out}");
-        assert_eq!(game.casts, [garden, second, wreck, home]);
+        let out = round(&mut game, &[garden, second], home).await;
+        assert_eq!((&out["total_looted"], &out["returned"]), (&json!(2), &json!(true)), "{out}");
+        assert_eq!(game.casts.len(), 4, "{:?}", game.casts);
+        assert_eq!([game.casts[0], game.casts[2], game.casts[3]], [garden, second, home]);
+        let beside_m = norm(sub(game.casts[1], game.wrecks[1].2));
+        assert!((beside_m - 1_680.0).abs() < 1.0, "cast to {beside_m:.0} m from the wreck");
         assert!(game.longest_flight_m <= DEFAULT_CAST_OVER_M, "{} m flown", game.longest_flight_m);
+    }
+
+    #[tokio::test]
+    async fn wreck_round_loots_what_each_lookout_shows_before_going_on() {
+        let home = [500_000.0, 0.0, 0.0];
+        let first = [128.0e9, 0.0, 0.0];
+        let second = add(first, [0.0, 0.0, 400_000.0]);
+        let mut game = LeapGame::new(home, first, 72.0);
+        game.fuel_kg = 5_000.0;
+        let south = add(first, [0.0, 0.0, -100_000.0]);
+        game.wrecks = vec![
+            ("beyond", "Spawn Container", add(second, [0.0, 0.0, 100_000.0])),
+            ("between", "Spawn Container", add(first, [0.0, 0.0, 200_000.0])),
+            ("raider aside", "Wreck", add(first, [100_000.0, 0.0, 0.0])),
+            ("raider close", "Wreck", add(south, [0.0, 8_000.0, 0.0])),
+            ("south", "Spawn Container", south),
+        ];
+        let out = round(&mut game, &[first, second], home).await;
+        assert_eq!(game.looted, ["south", "raider close", "between", "beyond"], "{out}");
+        assert_eq!(out["total_looted"], json!(4));
     }
 
     #[tokio::test]
@@ -434,19 +490,19 @@ mod tests {
         client.set_default("loot", json!({"contents": ["Feral Data"]}));
 
         // Pre-loot nearby returns empty; after directional_scan returns 2 wrecks (w-high guarded by raider, w-safe clean).
-        client.push_reply("list_nearby", json!({"objects": []}));
+        client.push_reply("list_overview", json!({"objects": []}));
         client.set_default(
-            "list_nearby",
+            "list_overview",
             json!({
                 "objects": [
-                    {"ball_id": "w-high", "group_name": "Spawn Container", "type_name": "Military Wreck", "distance": 5_000.0},
-                    {"ball_id": "w-safe", "group_name": "Spawn Container", "type_name": "Miner Wreck", "distance": 6_000.0}
+                    {"ball_id": "w-high", "group_name": "Spawn Container", "type_name": "Military Wreck", "distance": 2_000.0},
+                    {"ball_id": "w-safe", "group_name": "Spawn Container", "type_name": "Miner Wreck", "distance": 2_000.0}
                 ]
             }),
         );
         client.set_default(
             "get_direction",
-            json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 5_000.0, "distance": 5_000.0}),
+            json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 2_000.0, "distance": 2_000.0}),
         );
         // First wreck check sees an NPC raider at 25 km -> skipped; second wreck check is clean -> looted.
         // We queue enough clean list_ships for preflight/travel polls, then one raider on w-high's nearby_raider_within!
@@ -454,8 +510,6 @@ mod tests {
         client.push_reply("list_ships", json!({"ships": []})); // lookout travel
         client.push_reply("list_ships", json!({"ships": []})); // drain loop snap 1
         client.push_reply("list_ships", json!({"ships": []})); // w-high travel snap
-        client.push_reply("list_ships", json!({"ships": []})); // w-high travel poll
-        client.push_reply("list_ships", json!({"ships": []})); // w-high travel final
         client.push_reply(
             "list_ships",
             json!({"ships": [{"ball_id": "raider-1", "npc": true, "type_name": "Raider", "distance": 25_000.0}]}),
@@ -477,7 +531,7 @@ mod tests {
                 lookouts: &lookouts,
                 return_to: Some([0.0, 0.0, 0.0]),
                 room: Some(60.0),
-                standoff_m: Some(1_500.0),
+                standoff_m: None,
                 refuel: Some(false),
                 fuel_floor_kg: Some(350.0),
                 min_fd_per_min: None,

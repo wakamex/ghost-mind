@@ -3,7 +3,7 @@
 //! It turns onto a `fly_to` point in about 4 s, pushes along its nose at full from the first moment,
 //! and gains and loses speed with a time constant of mass times inertia (3.7 s at 1,750 t). A Leap ends the guided flight, holds the nose
 //! where it was and makes the game refuse `fly_to`, and its speed limit shows a second late. A read
-//! takes 0.1 s and an order 0.25 s.
+//! takes 0.1 s and an order 0.25 s. Wrecks show within 300 km until they are looted, from 2.5 km.
 
 use anyhow::{Result, anyhow};
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
@@ -15,6 +15,7 @@ const CRUISE_MPS: f64 = 77.7;
 const TURN_RAD_S: f64 = 0.7;
 const STEP_S: f64 = 0.01;
 const CAST_FUEL_KG: f64 = 165.0;
+const LOOT_REACH_M: f64 = 2_500.0;
 pub(crate) const LEAP_ID: u64 = 102;
 
 pub(crate) struct LeapGame {
@@ -37,11 +38,19 @@ pub(crate) struct LeapGame {
     pub released: Vec<(f64, Vec3)>,
     pub stops: usize,
     pub refused_flights: usize,
+    /// Where the ship was when each flight was ordered.
+    pub flown_from: Vec<Vec3>,
     /// Length of the longest flight ordered.
     pub longest_flight_m: f64,
     pub fuel_kg: f64,
-    /// A wreck to find and loot.
-    pub wreck: Option<Vec3>,
+    /// Time an order takes to reach the ship.
+    pub order_s: f64,
+    /// Id, group and place of the wrecks to find and loot.
+    pub wrecks: Vec<(&'static str, &'static str, Vec3)>,
+    /// Ids looted, in order.
+    pub looted: Vec<&'static str>,
+    /// Closest the ship has come to a wreck.
+    pub closest_m: f64,
     /// Points cast to, in order.
     pub casts: Vec<Vec3>,
     /// Control file in which someone asks for a stop as soon as a Leap engages.
@@ -67,9 +76,7 @@ impl LeapGame {
             ("list_ships", json!({"ships": []})),
             ("get_dock_status", json!({"docked": false, "docking_mode": false})),
             ("directional_scan", json!({"issued": true})),
-            ("loot", json!({"contents": ["Feral Data"]})),
             ("list_cargo", json!({"items": []})),
-            ("list_overview", json!({"objects": []})),
             ("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]})),
             ("list_abilities", json!({"ship_powered": true, "modules": [{"module_id": LEAP_ID, "name": "Leap", "online": true}]})),
             ("list_modules", json!({"modules": [
@@ -97,9 +104,13 @@ impl LeapGame {
             released: Vec::new(),
             stops: 0,
             refused_flights: 0,
+            flown_from: Vec::new(),
             longest_flight_m: 0.0,
             fuel_kg: 900.0,
-            wreck: None,
+            order_s: 0.25,
+            wrecks: Vec::new(),
+            looted: Vec::new(),
+            closest_m: f64::INFINITY,
             casts: Vec::new(),
             stop_file: None,
             plotted: None,
@@ -153,7 +164,9 @@ impl LeapGame {
                 }
                 let closing = dot(self.velocity, line);
                 if norm(to) <= gap + closing.max(0.0) * tau {
-                    self.end_flight("arrived");
+                    if norm(self.velocity) < 5.0 {
+                        self.end_flight("arrived");
+                    }
                 } else if dot(self.nose, line) > 0.99 {
                     push = scale(self.nose, CRUISE_MPS);
                 }
@@ -164,6 +177,9 @@ impl LeapGame {
             self.velocity =
                 add(self.velocity, scale(sub(push, self.velocity), STEP_S / tau));
             self.position = add(self.position, scale(self.velocity, STEP_S));
+            for (_, _, wreck) in &self.wrecks {
+                self.closest_m = self.closest_m.min(norm(sub(*wreck, self.position)));
+            }
         }
     }
 
@@ -171,7 +187,7 @@ impl LeapGame {
     fn ball(&self, id: &str) -> Option<(Vec3, f64)> {
         match id {
             "rock-1" => self.rock,
-            _ => self.wreck.map(|position| (position, 0.0)),
+            _ => self.wrecks.iter().find(|w| w.0 == id).map(|w| (w.2, 0.0)),
         }
     }
 
@@ -189,6 +205,7 @@ impl LeapGame {
                     ))));
                 }
                 let point = [at("x"), at("y"), at("z")];
+                self.flown_from.push(self.position);
                 self.longest_flight_m = self.longest_flight_m.max(norm(sub(point, self.position)));
                 let gap = args["distance"].as_f64().filter(|d| *d > 0.0).unwrap_or(500.0);
                 self.guided = Some((point, gap));
@@ -269,17 +286,34 @@ impl LeapGame {
             }
             "get_temperature" => json!({"external": 560.0, "internal": 480.0, "overheat_at": 500.0}),
             "list_nearby" => {
-                let near = [("rock-1", "Asteroid", "Silicate"), ("wreck-1", "Spawn Container", "Miner Wreck")]
-                    .into_iter()
-                    .filter_map(|(id, group, kind)| {
-                        let (centre, radius) = self.ball(id)?;
-                        let distance = norm(sub(centre, self.position)) - radius;
-                        (distance <= args["distance"].as_f64()?).then(|| json!({
-                            "ball_id": id, "category_name": group, "group_name": group,
-                            "type_name": kind, "distance": distance
-                        }))
-                    });
+                let near = self.rock.and_then(|(centre, radius)| {
+                    let distance = norm(sub(centre, self.position)) - radius;
+                    (distance <= args["distance"].as_f64()?).then(|| json!({
+                        "ball_id": "rock-1", "category_name": "Asteroid", "group_name": "Asteroid",
+                        "type_name": "Silicate", "distance": distance
+                    }))
+                });
+                json!({"objects": near.into_iter().collect::<Vec<Value>>()})
+            }
+            "list_overview" => {
+                let near = self.wrecks.iter().filter_map(|&(id, group, position)| {
+                    let distance = norm(sub(position, self.position));
+                    let kind = if group == "Wreck" { "Spilled Cargo" } else { "Miner Wreck" };
+                    (distance <= 300_000.0 && !self.looted.contains(&id)).then(|| json!({
+                        "ball_id": id, "group_name": group, "type_name": kind,
+                        "distance": distance, "lootable": true
+                    }))
+                });
                 json!({"objects": near.collect::<Vec<Value>>()})
+            }
+            "loot" => {
+                let id = args["ball_id"].as_str().unwrap();
+                let &(id, _, position) = self.wrecks.iter().find(|w| w.0 == id).unwrap();
+                if norm(sub(position, self.position)) > LOOT_REACH_M {
+                    return Some(Err(anyhow!(GameError::new(-32000, "too_far", "too far to loot"))));
+                }
+                self.looted.push(id);
+                json!({"contents": ["Feral Data"]})
             }
             "get_direction" => {
                 let (centre, radius) = self.ball(args["ball_id"].as_str().unwrap()).unwrap();
@@ -304,7 +338,7 @@ fn turned(from: Vec3, to: Vec3, angle: f64) -> Vec3 {
 impl GhostClient for LeapGame {
     async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
         let read = command.starts_with("get_") || command.starts_with("list_");
-        self.advance(if read { 0.1 } else { 0.25 });
+        self.advance(if read { 0.1 } else { self.order_s });
         match self.reply(command, &arguments) {
             Some(reply) => reply,
             None => self.mock.call(command, arguments).await,

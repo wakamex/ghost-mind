@@ -10,7 +10,7 @@ use crate::safety::{SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safet
 use crate::step::Target;
 use anyhow::{Context, Result, bail};
 use ghost_world::safety_filter::ChainState;
-use ghost_world::shapes::{Vec3, add, norm, normalize, scale, sub};
+use ghost_world::shapes::{Vec3, add, cross, norm, normalize, scale, sub};
 use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -357,6 +357,40 @@ pub async fn fly_to_retry_for(
     }
 }
 
+/// How far beside its destination a Leap is aimed when it ends within reach. Leaps keep to their line
+/// within 30 m, so one that is released late passes by at this distance instead of hitting.
+const PASS_BESIDE_M: f64 = 1_000.0;
+
+/// Where in a reach of `gap_m` to come to rest. A Leap released 0.12 s early or 0.5 s late still ends
+/// within reach from here.
+pub(crate) fn rest_in_reach_m(gap_m: f64) -> f64 {
+    0.7 * gap_m
+}
+
+/// Where to aim a Leap that should rest within `gap_m` of `destination`, and how far short of that
+/// aim it has to stop. `None` when the gap leaves no room to pass beside.
+fn aim_beside(here: Vec3, destination: Vec3, gap_m: f64) -> Option<(Vec3, f64)> {
+    let line = normalize(sub(destination, here))?;
+    let across = if line[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+    let side = normalize(cross(line, across))?;
+    let rest_m = rest_in_reach_m(gap_m);
+    (rest_m > PASS_BESIDE_M).then(|| {
+        let short_m = (rest_m * rest_m - PASS_BESIDE_M * PASS_BESIDE_M).sqrt();
+        (add(destination, scale(side, PASS_BESIDE_M)), short_m)
+    })
+}
+
+/// Travel to something small in open space, such as a wreck. A Leap comes to rest within `gap_m` of
+/// it when the detour hook knows the way to be clear, and otherwise ends short as usual.
+pub(crate) async fn travel_into_reach(
+    client: &mut impl GhostClient,
+    destination: Vec3,
+    gap_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    travel(client, destination, gap_m, false, true, ctx).await
+}
+
 /// Leap + sublight travel to `destination` within `gap_m`:
 /// - For distances `>= MULTIHOP_LEAP_MIN_M` when an online Leap module is available and the
 ///   capacitor covers the leg, flies one Leap leg that ends a few km short (`LeapLeg`).
@@ -368,6 +402,17 @@ pub async fn travel_point_multihop(
     destination: Vec3,
     gap_m: f64,
     stop_when_shaded: bool,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    travel(client, destination, gap_m, stop_when_shaded, false, ctx).await
+}
+
+async fn travel(
+    client: &mut impl GhostClient,
+    destination: Vec3,
+    gap_m: f64,
+    stop_when_shaded: bool,
+    leap_into_reach: bool,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     let mut hops = 0usize;
@@ -417,18 +462,23 @@ pub async fn travel_point_multihop(
         }
         hops += 1;
 
+        let mut beside = (leap_into_reach && dist >= MULTIHOP_LEAP_MIN_M)
+            .then(|| aim_beside(here, destination, gap_m))
+            .flatten();
+        let mut known_clear = false;
+
         // Consult optional external local collision/octree detour hook (strictly timed).
         let mut leg_target = destination;
         if let Some(ref hook) = ctx.options.detour_hook
             && let Ok(reply) = hook.query(&DetourQuery {
                 solar_system_id: snap.solar_system_id,
                 from: here,
-                to: destination,
+                to: beside.map_or(destination, |(aim, _)| aim),
                 ship_radius_m: 30.0,
             })
         {
             match reply {
-                DetourReply::Clear => {}
+                DetourReply::Clear => known_clear = true,
                 DetourReply::Shut => {
                     let _ = client.call("stop", json!({})).await;
                     bail!("detour hook reported destination corridor shut");
@@ -481,6 +531,10 @@ pub async fn travel_point_multihop(
         }
 
         let use_leap = leap_id.is_some();
+        beside = beside.filter(|_| use_leap && known_clear);
+        if let Some((aim, _)) = beside {
+            leg_target = aim;
+        }
         fly_to_retry_for(
             client,
             json!({
@@ -498,9 +552,12 @@ pub async fn travel_point_multihop(
         .context("fly_to multi-hop leg failed")?;
 
         let mut leg = TravelLeg {
-            leap: match leap_id {
-                Some(id) => Some(LeapLeg::toward(client, id, leg_target, gap_m).await),
-                None => None,
+            leap: match (leap_id, beside) {
+                (Some(id), Some((aim, short_m))) => {
+                    Some(LeapLeg::resting(client, id, aim, short_m).await)
+                }
+                (Some(id), None) => Some(LeapLeg::toward(client, id, leg_target, gap_m).await),
+                (None, _) => None,
             },
             target: leg_target,
             destination,
@@ -520,7 +577,9 @@ pub async fn travel_point_multihop(
                 .position
                 .map_or(0.0, |p| norm(sub(destination, p)));
             let shaded = final_snap.is_shaded(ctx.options.limits.sunlit_k);
-            if rem < MULTIHOP_LEAP_MIN_M || (stop_when_shaded && shaded) {
+            // A flight that ended at the aim beside the destination has the last bit still to go.
+            let near = if beside.is_some() { gap_m + 50.0 } else { MULTIHOP_LEAP_MIN_M };
+            if rem < near || (stop_when_shaded && shaded) {
                 return Ok(json!({
                     "hops": hops,
                     "leaps_used": leaps_used,
@@ -1596,6 +1655,51 @@ mod tests {
             assert!(game.stops <= 3, "{distance_m} m: {} stops", game.stops);
             assert!(game.time_s < 120.0, "{distance_m} m: took {:.0} s", game.time_s);
         }
+    }
+
+    /// Travels to a wreck with a detour hook that answers `reply`.
+    #[cfg(unix)]
+    async fn leap_to_a_wreck(reply: &str, distance_m: f64, mass_kg: f64, order_s: f64) -> LeapGame {
+        let start = [500_000.0, 0.0, 0.0];
+        let wreck = add(start, scale([0.6, 0.0, -0.8], distance_m));
+        let mut game = LeapGame::new(start, wreck, 72.0);
+        (game.mass_kg, game.order_s) = (mass_kg, order_s);
+        game.wrecks = vec![("wreck-1", "Spawn Container", wreck)];
+        let detour_hook = Some(WaypointDetourHook::parse_spec(&format!("echo {reply}")).unwrap());
+        let opts = RunOptions { detour_hook, ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let done = travel_into_reach(&mut game, wreck, 2_400.0, &mut ctx).await.unwrap();
+        let left = norm(sub(wreck, game.position));
+        assert!(left <= 2_450.0, "{distance_m} m: ended {left:.0} m away, {done}");
+        assert_eq!(done["leaps_used"], json!(1), "{distance_m} m: {done}");
+        game
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_leap_to_a_wreck_rests_in_reach_of_it_and_a_late_release_passes_beside() {
+        const CLEAR: &str = r#"{"kind":"clear"}"#;
+        for distance_m in [14_000.0, 80_000.0, 360_000.0] {
+            for mass_kg in [900_000.0, 1_750_000.0, 2_600_000.0] {
+                for order_s in [0.05, 0.11, 0.2, 0.3] {
+                    let game = leap_to_a_wreck(CLEAR, distance_m, mass_kg, order_s).await;
+                    let case = format!("{distance_m} m, {mass_kg} kg, released in {order_s} s");
+                    assert_eq!(game.flown_from.len(), 1, "{case}: flew the rest at sublight speed");
+                    assert!(game.closest_m > 950.0, "{case}: came within {:.0} m", game.closest_m);
+                }
+                let late = leap_to_a_wreck(CLEAR, distance_m, mass_kg, 0.9).await;
+                assert!(late.closest_m > 950.0, "came within {:.0} m", late.closest_m);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_leap_to_a_wreck_ends_short_unless_the_way_is_known_to_be_clear() {
+        let game = leap_to_a_wreck("no-answer", 80_000.0, 1_750_000.0, 0.11).await;
+        let from_m: Vec<_> =
+            game.flown_from.iter().map(|&from| norm(sub(game.wrecks[0].2, from))).collect();
+        assert!(from_m.len() == 2 && from_m[1] > 3_900.0, "flights began at {from_m:?} m");
     }
 
     #[tokio::test]
