@@ -1261,12 +1261,19 @@ async fn wait_and_collect_job(
         let ind = client.call("list_industry", json!({})).await?;
         match module_job_state(&ind, module_id).as_deref() {
             Some("ready") | Some("complete") | Some("done") => {
-                let collected = client
+                let collected = match client
                     .call(
                         "collect_output",
                         json!({"module_id": module_id, "destination_id": 0}),
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(err) if crate::runner::is_no_active_job_error(&err.to_string()) => {
+                        json!({"skipped": true, "reason": err.to_string()})
+                    }
+                    Err(err) => return Err(err),
+                };
                 if fit {
                     maybe_install_collected(client, &collected).await;
                 }
@@ -1284,7 +1291,12 @@ async fn wait_and_collect_job(
                 }));
             }
             _ => {
-                client.wait_event(&[], options.poll_interval).await?;
+                client
+                    .wait_event(
+                        &["industry_job_ready"],
+                        options.poll_interval.min(std::time::Duration::from_secs(30)),
+                    )
+                    .await?;
             }
         }
     }

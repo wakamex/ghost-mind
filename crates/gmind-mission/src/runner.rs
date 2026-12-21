@@ -1048,7 +1048,12 @@ pub(crate) async fn execute_step(
                 if !any_running {
                     break;
                 }
-                client.wait_event(&[], options.poll_interval).await?;
+                client
+                    .wait_event(
+                        &["industry_job_ready"],
+                        options.poll_interval.min(Duration::from_secs(30)),
+                    )
+                    .await?;
             }
             json!({"collected_count": collected.len(), "collected": collected})
         }
@@ -1164,10 +1169,20 @@ pub(crate) async fn execute_step(
         }
         Step::Call {
             command, arguments, ..
-        } => {
-            let result = client.call(command, arguments.clone()).await?;
-            json!({"command": command, "result": result})
-        }
+        } => match client.call(command, arguments.clone()).await {
+            Ok(result) => json!({"command": command, "result": result}),
+            Err(err)
+                if command == "collect_output"
+                    && is_no_active_job_error(&err.to_string()) =>
+            {
+                json!({
+                    "command": command,
+                    "skipped": true,
+                    "reason": err.to_string(),
+                })
+            }
+            Err(err) => return Err(err),
+        },
     };
 
     Ok(StepOutcome {
@@ -1536,9 +1551,13 @@ async fn execute_craft(
         }
     }
 
-    // Wait for job completion while monitoring safety.
+    // Wait for job completion while monitoring safety; wake immediately on `industry_job_ready`
+    // and cap fallback `list_industry` rechecks to 30 s.
+    let industry_poll = options.poll_interval.min(Duration::from_secs(30));
     for _ in 0..options.max_flight_polls {
-        client.wait_event(&[], options.poll_interval).await?;
+        client
+            .wait_event(&["industry_job_ready"], industry_poll)
+            .await?;
         let snap = read_safety_snapshot(client, &options.limits).await?;
         if let SafetyVerdict::Refuse(reasons) =
             evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
@@ -1547,13 +1566,20 @@ async fn execute_craft(
         }
         let ind = client.call("list_industry", json!({})).await?;
         match module_job_state(&ind, &resolved.module_id).as_deref() {
-            Some("ready") => {
-                let collected = client
+            Some("ready") | Some("complete") | Some("done") => {
+                let collected = match client
                     .call(
                         "collect_output",
                         json!({"module_id": resolved.module_id, "destination_id": 0}),
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(err) if is_no_active_job_error(&err.to_string()) => {
+                        json!({"skipped": true, "reason": err.to_string()})
+                    }
+                    Err(err) => return Err(err),
+                };
                 if fit
                     && let Some(first_type) = collected["items"]
                         .as_array()
@@ -1596,6 +1622,11 @@ async fn execute_craft(
         }
     }
     bail!("craft job on {} did not finish before timeout", resolved.type_name)
+}
+
+pub(crate) fn is_no_active_job_error(reason: &str) -> bool {
+    let low = reason.to_ascii_lowercase();
+    low.contains("facility has no job") || low.contains("start_job first")
 }
 
 pub(crate) fn module_job_state(industry: &Value, module_id: &Value) -> Option<String> {
@@ -2500,5 +2531,35 @@ mod tests {
             .unwrap();
         assert_eq!(report.steps[0].detail["spot"]["section_id"], json!(2));
         assert_eq!(report.steps[0].detail["spot"]["x"], json!(6));
+    }
+
+    #[tokio::test]
+    async fn call_collect_output_with_no_active_job_is_clean_noop() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        client.push_error(
+            "collect_output",
+            gmind_client::GameError::new(
+                -32000,
+                "NoJob",
+                "The facility has no job: start_job first",
+            ),
+        );
+        let steps = parse_mission_str(
+            r#"[{"do": "call", "command": "collect_output", "arguments": {"module_id": 7}}]"#,
+        )
+        .unwrap();
+        let report = run_mission(
+            &mut client,
+            &steps,
+            &RunOptions {
+                allow_raw_call: true,
+                poll_interval: Duration::ZERO,
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.steps[0].detail["skipped"], json!(true));
     }
 }
