@@ -126,6 +126,8 @@ pub enum ShipCommand {
     Refuel {
         amount: Option<u64>,
         fuel_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_kg: Option<f64>,
     },
     JumpGate {
         target_ball_id: Option<String>,
@@ -296,13 +298,17 @@ pub enum GoalKind {
     DockAt { target_ball_id: String },
     /// Undock into space (done when `!ws.docked && snap.in_space`).
     Undock,
-    /// Level-triggered refuel: done when `snap.fuel >= target_kg`.
+    /// Level-triggered refuel: done when `completed` or `snap.fuel >= target_kg`.
     Refuel {
         target_kg: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        explicit_to_kg: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         amount: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fuel_type: Option<String>,
+        #[serde(default)]
+        completed: bool,
     },
     /// Level-triggered wait/collect until all fitted onboard printers are idle.
     FinishOrders,
@@ -638,10 +644,12 @@ fn tick_goal_kind(
         }
         GoalKind::Refuel {
             target_kg,
+            explicit_to_kg,
             amount,
             fuel_type,
+            completed,
         } => {
-            if world.snap.fuel >= *target_kg {
+            if *completed || world.snap.fuel >= *target_kg {
                 return GoalTick::Done;
             }
             GoalTick::Propose(vec![CommandProposal {
@@ -651,6 +659,7 @@ fn tick_goal_kind(
                 command: ShipCommand::Refuel {
                     amount: *amount,
                     fuel_type: fuel_type.clone(),
+                    to_kg: *explicit_to_kg,
                 },
                 reason: format!("refuel {:.0}/{:.0} kg", world.snap.fuel, target_kg),
                 non_idempotent_op: Some("refuel".into()),
@@ -1360,8 +1369,10 @@ pub fn mission_to_active_goal(
             } => {
                 lifted.push(GoalKind::Refuel {
                     target_kg: to_kg.or(*floor_kg).unwrap_or(500.0),
+                    explicit_to_kg: *to_kg,
                     amount: *amount,
                     fuel_type: fuel_type.clone(),
+                    completed: false,
                 });
             }
             Step::FinishOrders { .. } => {
@@ -2153,6 +2164,7 @@ async fn run_arbiter_daemon_session_inner(
                     command: ShipCommand::Refuel {
                         amount: None,
                         fuel_type: None,
+                        to_kg: None,
                     },
                     reason: format!(
                         "auto-refuel bays ({:.0} kg < {:.0} kg; {:.0} kg fuel in cargo)",
@@ -2377,7 +2389,9 @@ async fn run_arbiter_daemon_session_inner(
                                 );
                             }
                         }
-                        ShipCommand::CastToPoint { .. } | ShipCommand::ExecuteStep { .. } => {
+                        ShipCommand::CastToPoint { .. }
+                        | ShipCommand::ExecuteStep { .. }
+                        | ShipCommand::Refuel { .. } => {
                             mark_one_shot_goal_completed(&mut state.goals, &win.goal_id);
                         }
                         _ => {}
@@ -2417,7 +2431,8 @@ async fn run_arbiter_daemon_session_inner(
                             .or_insert(1);
                         let count = *attempts;
                         let fatal_params = err_text.contains("invalid_params")
-                            || err_text.contains("-32602");
+                            || err_text.contains("-32602")
+                            || err_text.contains("refuel loaded 0 kg across");
                         let displaced_by_escape_cast = err_text.contains("CastToColdSpace")
                             || err_text.contains("CastToShade")
                             || err_text.contains("CastAway");
@@ -2652,12 +2667,16 @@ async fn execute_arbiter_command(
             client.call("undock", json!({})).await?;
             Ok(())
         }
-        ShipCommand::Refuel { amount, fuel_type } => {
+        ShipCommand::Refuel {
+            amount,
+            fuel_type,
+            to_kg,
+        } => {
             let step = Step::Refuel {
                 amount: *amount,
                 fuel_type: fuel_type.clone(),
                 floor_kg: None,
-                to_kg: None,
+                to_kg: *to_kg,
             };
             Box::pin(execute_step_with_guard_resume(
                 client,
@@ -2751,7 +2770,8 @@ fn mark_one_shot_goal_completed(goals: &mut [ActiveGoal], goal_id: &str) {
         match kind {
             GoalKind::UseItem { completed, .. }
             | GoalKind::CastToPoint { completed, .. }
-            | GoalKind::DelegatedStep { completed, .. } => {
+            | GoalKind::DelegatedStep { completed, .. }
+            | GoalKind::Refuel { completed, .. } => {
                 *completed = true;
             }
             GoalKind::Sequence { steps, cursor } => {
