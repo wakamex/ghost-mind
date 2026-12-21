@@ -52,10 +52,173 @@ pub struct ShadeGeometry {
     pub exact_hull: bool,
 }
 
+/// A live Assembly / ship resolved from `list_ships` (or `list_nearby` fallback) by stable ship
+/// name or persistent `ship_item_id`, yielding the current session's live `ball_id` safely across
+/// server restarts (which rotate space `ball_id`s).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedAssembly {
+    pub ball_id: String,
+    /// Numeric JSON integer when `ball_id` parses as `u64`, otherwise string (for symbolic mocks).
+    pub ball_id_value: Value,
+    pub name: String,
+    pub type_name: String,
+    pub ship_item_id: Option<u64>,
+    pub distance_m: f64,
+    pub piloted: bool,
+}
+
+/// Converts a canonical `ball_id` string into a JSON integer when parseable as `u64` (matching
+/// strict Ghost Protocol `int` parameters like `dock`, `board_ship`, `get_assembly_panel`),
+/// falling back to a JSON string for symbolic test IDs.
+pub fn ball_id_json_value(ball_id: &str) -> Value {
+    if let Ok(n) = ball_id.trim().parse::<u64>() {
+        json!(n)
+    } else {
+        json!(ball_id)
+    }
+}
+
+/// Resolves an Assembly / ship by stable ship `name` and/or persistent `ship_item_id` using live
+/// `list_ships` (with `list_nearby` fallback for non-ship Creations/structures), handling both
+/// string and integer `ball_id` / `ship_item_id` values and preferring the nearest match.
+pub async fn resolve_assembly(
+    client: &mut impl GhostClient,
+    name: Option<&str>,
+    ship_item_id: Option<u64>,
+    max_distance_m: Option<f64>,
+) -> Result<ResolvedAssembly> {
+    let want_name = name.map(str::trim).filter(|s| !s.is_empty());
+    if want_name.is_none() && ship_item_id.is_none() {
+        bail!("resolve_assembly requires an assembly name or ship_item_id");
+    }
+
+    let self_ball = client
+        .call("get_ship_state", json!({}))
+        .await
+        .ok()
+        .and_then(|s| object_ball_id(&s));
+
+    let extract_item_id = |entry: &Value| -> Option<u64> {
+        entry["ship_item_id"]
+            .as_u64()
+            .or_else(|| entry["ship_item_id"].as_str().and_then(|s| s.parse().ok()))
+            .or_else(|| entry["item_id"].as_u64())
+            .or_else(|| entry["item_id"].as_str().and_then(|s| s.parse().ok()))
+    };
+    let matches_entry = |entry: &Value| -> Option<ResolvedAssembly> {
+        let ball_id = object_ball_id(entry)?;
+        if ball_id.is_empty() || Some(ball_id.as_str()) == self_ball.as_deref() {
+            return None;
+        }
+        let distance_m = entry["distance"].as_f64().unwrap_or(0.0);
+        if let Some(limit) = max_distance_m
+            && distance_m > limit
+        {
+            return None;
+        }
+        let entry_name = entry["ship_name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| entry["name"].as_str().filter(|s| !s.trim().is_empty()))
+            .unwrap_or("");
+        let entry_item_id = extract_item_id(entry);
+        if let Some(want_id) = ship_item_id
+            && entry_item_id != Some(want_id)
+        {
+            return None;
+        }
+        if let Some(wn) = want_name
+            && !entry_name.trim().eq_ignore_ascii_case(wn)
+        {
+            return None;
+        }
+        let piloted = entry
+            .get("pilot_id")
+            .is_some_and(|v| !v.is_null() && v.as_u64() != Some(0));
+        Some(ResolvedAssembly {
+            ball_id_value: ball_id_json_value(&ball_id),
+            ball_id,
+            name: entry_name.to_owned(),
+            type_name: entry["type_name"].as_str().unwrap_or("").to_owned(),
+            ship_item_id: entry_item_id,
+            distance_m,
+            piloted,
+        })
+    };
+
+    let list_args = match max_distance_m {
+        Some(d) => json!({"distance": d}),
+        None => json!({}),
+    };
+    let mut candidates: Vec<ResolvedAssembly> = Vec::new();
+    if let Ok(ships) = client.call("list_ships", list_args).await {
+        for entry in ships["ships"].as_array().into_iter().flatten() {
+            if let Some(hit) = matches_entry(entry) {
+                candidates.push(hit);
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        let nearby_dist = max_distance_m.unwrap_or(DEFAULT_TARGET_SEARCH_M);
+        if let Ok(nearby) = client
+            .call(
+                "list_nearby",
+                json!({"distance": nearby_dist, "skip_category_ids": [2]}),
+            )
+            .await
+        {
+            for entry in nearby["objects"].as_array().into_iter().flatten() {
+                if let Some(hit) = matches_entry(entry) {
+                    candidates.push(hit);
+                }
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+    candidates.into_iter().next().with_context(|| {
+        let label = match (want_name, ship_item_id) {
+            (Some(n), Some(id)) => format!("assembly \"{n}\" (ship_item_id {id})"),
+            (Some(n), None) => format!("assembly \"{n}\""),
+            (None, Some(id)) => format!("ship_item_id {id}"),
+            (None, None) => "assembly".into(),
+        };
+        format!("no live Assembly matching {label} found in list_ships or list_nearby")
+    })
+}
+
 /// Resolves `target` against live space objects, preferring the nearest match.
 pub async fn resolve_target(client: &mut impl GhostClient, target: &Target) -> Result<ResolvedTarget> {
     match target {
         Target::ByBallId(ball_id) => resolve_by_ball_id(client, ball_id).await,
+        Target::ByAssembly(spec) => {
+            let asm = resolve_assembly(
+                client,
+                Some(&spec.assembly),
+                spec.ship_item_id,
+                spec.max_distance,
+            )
+            .await?;
+            Ok(ResolvedTarget {
+                ball_id: asm.ball_id,
+                name: asm.name,
+                type_name: asm.type_name,
+                category_name: "Ship".into(),
+                distance_m: asm.distance_m,
+            })
+        }
+        Target::ByShipItemId(spec) => {
+            let asm =
+                resolve_assembly(client, None, Some(spec.ship_item_id), spec.max_distance).await?;
+            Ok(ResolvedTarget {
+                ball_id: asm.ball_id,
+                name: asm.name,
+                type_name: asm.type_name,
+                category_name: "Ship".into(),
+                distance_m: asm.distance_m,
+            })
+        }
         Target::ByType(spec) => {
             let max_dist = spec.max_distance.unwrap_or(DEFAULT_TARGET_SEARCH_M);
             resolve_by_predicate(

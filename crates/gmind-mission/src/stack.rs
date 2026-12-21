@@ -372,6 +372,18 @@ pub fn step_lane_and_resources(step: &Step) -> (StepLane, Vec<ResourceClaim>) {
             claims.push(ResourceClaim::Machine(module.describe().to_ascii_lowercase()));
             StepLane::Background
         }
+        Step::SetAssemblyPower { target, .. } => {
+            claims.push(ResourceClaim::Machine(target.describe().to_ascii_lowercase()));
+            StepLane::Background
+        }
+        Step::SetAssemblyModuleOnline { target, module, .. } => {
+            claims.push(ResourceClaim::Machine(format!(
+                "{}:{}",
+                target.describe().to_ascii_lowercase(),
+                module.describe().to_ascii_lowercase()
+            )));
+            StepLane::Background
+        }
         Step::Wait { .. } => StepLane::Foreground,
         Step::Cast { .. } | Step::StaticCast { .. } | Step::Harvest { .. } => {
             claims.push(ResourceClaim::Hull);
@@ -383,6 +395,7 @@ pub fn step_lane_and_resources(step: &Step) -> (StepLane, Vec<ResourceClaim>) {
         | Step::Shade { .. }
         | Step::Dock { .. }
         | Step::Undock {}
+        | Step::BoardShip { .. }
         | Step::Jump { .. }
         | Step::TakeNearby { .. }
         | Step::LootNearby { .. }

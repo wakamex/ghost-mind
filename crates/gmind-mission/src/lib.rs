@@ -70,9 +70,10 @@ pub use plan::{
     diff_plans, format_plan_diff,
 };
 pub use resolve::{
-    ResolvedAbility, ResolvedGate, ResolvedModule, ResolvedTarget, ShadeGeometry, anti_sun_point,
-    compute_anti_sun_shade_point, resolve_ability, resolve_mining_module, resolve_module,
-    resolve_stargate, resolve_target, try_exact_hull_shade_point,
+    ResolvedAbility, ResolvedAssembly, ResolvedGate, ResolvedModule, ResolvedTarget, ShadeGeometry,
+    anti_sun_point, ball_id_json_value, compute_anti_sun_shade_point, resolve_ability,
+    resolve_assembly, resolve_mining_module, resolve_module, resolve_stargate, resolve_target,
+    try_exact_hull_shade_point,
 };
 pub use runner::{BackupExecution, RunOptions, RunReport, StepOutcome, execute_backup_plan, run_mission};
 pub use safety::{
@@ -101,6 +102,7 @@ pub use stack::{
     run_stack_watched, save_stack_file, step_lane_and_resources,
 };
 pub use step::{
-    MissionStep, ModuleTarget, RiskOverrides, STEP_DOCS, Step, StepDoc, Target, WreckLookout,
-    mission_json_schema, parse_mission_file, parse_mission_str, parse_mission_values,
+    AssemblyTarget, MissionStep, ModuleTarget, RiskOverrides, STEP_DOCS, ShipItemIdTarget, Step,
+    StepDoc, Target, WreckLookout, mission_json_schema, parse_mission_file, parse_mission_str,
+    parse_mission_values,
 };

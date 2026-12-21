@@ -2,10 +2,10 @@
 //! `loot_with_room`).
 
 use crate::exec::ExecContext;
-use crate::resolve::resolve_target;
+use crate::resolve::{ball_id_json_value, resolve_target};
 use crate::runner::handle_inflight_abort;
 use crate::safety::{SafetyVerdict, evaluate_inflight, read_safety_snapshot};
-use crate::step::Target;
+use crate::step::{ModuleTarget, Target};
 use anyhow::{Context, Result, bail};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
@@ -628,12 +628,13 @@ pub async fn execute_dock(
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     let resolved = resolve_target(client, target).await?;
+    let bid_val = ball_id_json_value(&resolved.ball_id);
     if resolved.distance_m > 2_000.0 {
         client
             .call(
                 "fly_to",
                 json!({
-                    "ball_id": resolved.ball_id,
+                    "ball_id": bid_val,
                     "distance": 500.0,
                     "go_around": true,
                 }),
@@ -658,7 +659,7 @@ pub async fn execute_dock(
     }
 
     let dock_res = client
-        .call("dock", json!({"ball_id": resolved.ball_id}))
+        .call("dock", json!({"ball_id": bid_val}))
         .await;
     if let Err(err) = dock_res {
         let _ = client.call("cancel_docking", json!({})).await;
@@ -687,6 +688,191 @@ pub async fn execute_dock(
         "taken": taken,
         "stay": stay,
         "undocked": undocked,
+    }))
+}
+
+/// Maximum boarding distance (m) before approaching an empty Assembly (`CantBoardTooFar` is 6,550 m).
+const BOARD_SHIP_APPROACH_LIMIT_M: f64 = 6_000.0;
+
+/// Executes `Step::BoardShip`: resolves the target Assembly by name / `ship_item_id` / type,
+/// approaches within boarding range if needed, checks in-flight safety, and calls `board_ship`.
+pub async fn execute_board_ship(
+    client: &mut impl GhostClient,
+    target: &Target,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    let resolved = resolve_target(client, target).await?;
+    let bid_val = ball_id_json_value(&resolved.ball_id);
+    if resolved.distance_m > BOARD_SHIP_APPROACH_LIMIT_M {
+        client
+            .call(
+                "fly_to",
+                json!({
+                    "ball_id": bid_val,
+                    "distance": 1_500.0,
+                    "go_around": true,
+                }),
+            )
+            .await
+            .context("approaching assembly to board")?;
+        let _ = client.wait_event(&["came_to_rest"], ctx.options.poll_interval).await;
+        ctx.lease.tick(client).await;
+    }
+
+    let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+    if let SafetyVerdict::Refuse(reasons) =
+        evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.options.limits)
+    {
+        return Err(handle_inflight_abort(
+            client,
+            &snap,
+            "aborted before board_ship",
+            &reasons,
+            ctx.options,
+        )
+        .await);
+    }
+
+    let res = client
+        .call("board_ship", json!({"ball_id": bid_val}))
+        .await
+        .context("board_ship failed")?;
+
+    Ok(json!({
+        "target_ball_id": resolved.ball_id,
+        "target_name": resolved.name,
+        "result": res,
+    }))
+}
+
+/// Executes `Step::SetAssemblyPower`: resolves the Assembly's live `ball_id`, checks
+/// `get_assembly_panel`, and toggles main power via `set_assembly_power` (build 3871971+).
+pub async fn execute_set_assembly_power(
+    client: &mut impl GhostClient,
+    target: &Target,
+    on: bool,
+    _ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    let resolved = resolve_target(client, target).await?;
+    let bid_val = ball_id_json_value(&resolved.ball_id);
+    if let Ok(panel) = client
+        .call("get_assembly_panel", json!({"ball_id": bid_val}))
+        .await
+        && panel["main_power"].as_bool() == Some(on)
+    {
+        return Ok(json!({
+            "target_ball_id": resolved.ball_id,
+            "target_name": resolved.name,
+            "on": on,
+            "skipped": true,
+        }));
+    }
+    let res = client
+        .call("set_assembly_power", json!({"ball_id": bid_val, "on": on}))
+        .await
+        .context("set_assembly_power failed")?;
+    Ok(json!({
+        "target_ball_id": resolved.ball_id,
+        "target_name": resolved.name,
+        "on": on,
+        "result": res,
+    }))
+}
+
+/// Executes `Step::SetAssemblyModuleOnline`: resolves the Assembly's live `ball_id`, queries
+/// `get_assembly_panel` to resolve the target module by type/name or ID, and calls
+/// `set_assembly_module_online` (build 3871971+).
+pub async fn execute_set_assembly_module_online(
+    client: &mut impl GhostClient,
+    target: &Target,
+    module: &ModuleTarget,
+    online: bool,
+    _ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    let resolved = resolve_target(client, target).await?;
+    let bid_val = ball_id_json_value(&resolved.ball_id);
+    let panel = client
+        .call("get_assembly_panel", json!({"ball_id": bid_val}))
+        .await
+        .context("get_assembly_panel failed")?;
+    let tile = panel["modules"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|m| {
+            let mid = m.get("module_id").filter(|v| !v.is_null());
+            let ty = m["type_name"].as_str().unwrap_or("");
+            let grp = m["group_name"].as_str().unwrap_or("");
+            let name = m["name"].as_str().unwrap_or("");
+            match module {
+                ModuleTarget::ById(id) => mid.is_some_and(|v| {
+                    v.as_u64() == Some(*id)
+                        || v.as_str().and_then(|s| s.parse::<u64>().ok()) == Some(*id)
+                }),
+                ModuleTarget::ByName(want) => {
+                    ty.eq_ignore_ascii_case(want)
+                        || grp.eq_ignore_ascii_case(want)
+                        || name.eq_ignore_ascii_case(want)
+                }
+                ModuleTarget::ByType(spec) => {
+                    ty.eq_ignore_ascii_case(&spec.type_name)
+                        || grp.eq_ignore_ascii_case(&spec.type_name)
+                }
+            }
+        })
+        .with_context(|| {
+            format!(
+                "no module matching {} on assembly \"{}\" panel",
+                module.describe(),
+                if resolved.name.is_empty() {
+                    resolved.ball_id.as_str()
+                } else {
+                    resolved.name.as_str()
+                }
+            )
+        })?;
+
+    let raw_mid = tile
+        .get("module_id")
+        .filter(|v| !v.is_null())
+        .context("assembly panel tile missing module_id")?;
+    let mid_val = if let Some(n) = raw_mid.as_u64() {
+        json!(n)
+    } else if let Some(s) = raw_mid.as_str() {
+        ball_id_json_value(s)
+    } else {
+        raw_mid.clone()
+    };
+    let tile_power = tile["power"].as_str().unwrap_or("");
+    if (online && tile_power.eq_ignore_ascii_case("online"))
+        || (!online && tile_power.eq_ignore_ascii_case("offline"))
+    {
+        return Ok(json!({
+            "target_ball_id": resolved.ball_id,
+            "module_id": mid_val,
+            "online": online,
+            "skipped": true,
+        }));
+    }
+
+    let res = client
+        .call(
+            "set_assembly_module_online",
+            json!({
+                "ball_id": bid_val,
+                "module_id": mid_val,
+                "online": online,
+            }),
+        )
+        .await
+        .context("set_assembly_module_online failed")?;
+
+    Ok(json!({
+        "target_ball_id": resolved.ball_id,
+        "target_name": resolved.name,
+        "module_id": mid_val,
+        "online": online,
+        "result": res,
     }))
 }
 

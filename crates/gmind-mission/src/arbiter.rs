@@ -789,7 +789,9 @@ fn tick_goal_kind(
                 Step::Install { .. }
                 | Step::InstallExterior { .. }
                 | Step::Uninstall { .. }
-                | Step::SetModuleOnline { .. } => ResourceSlot::ShipSystem,
+                | Step::SetModuleOnline { .. }
+                | Step::SetAssemblyPower { .. }
+                | Step::SetAssemblyModuleOnline { .. } => ResourceSlot::ShipSystem,
                 Step::Cast { .. } | Step::StaticCast { .. } => ResourceSlot::CastSlot,
                 _ => ResourceSlot::HullMotion,
             };

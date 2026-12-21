@@ -1959,3 +1959,174 @@ async fn cast_refuses_unreachable_arrival_zero_destination_and_enforces_split_fu
         "over-budget split must commit 0 split hops"
     );
 }
+
+#[tokio::test]
+async fn resolve_assembly_by_name_and_ship_item_id_wires_dock_board_panel_steps_and_lint() {
+    use crate::lint::{LintOptions, lint_steps};
+    use crate::mission::{format_mission_text, parse_mission_doc_str};
+    use crate::resolve::resolve_assembly;
+
+    let mut client = MockClient::new();
+    seed_real_stillness_combat_env(&mut client, true);
+    // Simulate a post-restart session where live ball_ids rotated (both string and integer forms).
+    client.set_default(
+        "list_ships",
+        json!({
+            "count": 2,
+            "ships": [
+                {
+                    "ball_id": "9000000000000000801",
+                    "name": "Depot Hull",
+                    "type_name": "Assembly",
+                    "ship_item_id": 1000000000888u64,
+                    "owner_id": 1000001,
+                    "pilot_id": null,
+                    "npc": false,
+                    "distance": 1200.0,
+                    "speed": null
+                },
+                {
+                    "ball_id": 9000000000000000802u64,
+                    "name": "Relay Hull",
+                    "type_name": "Assembly",
+                    "ship_item_id": 1000000000889u64,
+                    "owner_id": 1000001,
+                    "pilot_id": null,
+                    "npc": false,
+                    "distance": 1800.0,
+                    "speed": null
+                }
+            ]
+        }),
+    );
+    client.set_default(
+        "get_assembly_panel",
+        json!({
+            "main_power": false,
+            "modules": [
+                {
+                    "module_id": 1000000000901u64,
+                    "type_name": "Mass Displacement Shield",
+                    "power": "offline",
+                    "may_online": true,
+                    "may_offline": false
+                }
+            ]
+        }),
+    );
+    client.set_default("dock", json!({"ok": true}));
+    client.set_default("undock", json!({"ok": true}));
+    client.set_default("board_ship", json!({"settled": true}));
+    client.set_default("set_assembly_power", json!({"ok": true}));
+    client.set_default("set_assembly_module_online", json!({"power": "online"}));
+
+    // 1. Direct resolve_assembly by name (string ball_id) and by ship_item_id (integer ball_id).
+    let by_name = resolve_assembly(&mut client, Some("depot hull"), None, None)
+        .await
+        .unwrap();
+    assert_eq!(by_name.ball_id, "9000000000000000801");
+    assert_eq!(by_name.ball_id_value, json!(9000000000000000801u64));
+    assert!(!by_name.piloted);
+
+    let by_id = resolve_assembly(&mut client, None, Some(1000000000889), None)
+        .await
+        .unwrap();
+    assert_eq!(by_id.ball_id, "9000000000000000802");
+    assert_eq!(by_id.ball_id_value, json!(9000000000000000802u64));
+    assert_eq!(by_id.name, "Relay Hull");
+
+    // 2. Execute typed dock, set_assembly_power, set_assembly_module_online, and board_ship.
+    let steps = parse_mission_str(
+        r#"[
+            {"do": "dock", "target": {"assembly": "Depot Hull"}, "stay": false},
+            {"do": "set_assembly_power", "target": {"ship_item_id": 1000000000889}, "on": true},
+            {"do": "set_assembly_module_online", "target": {"assembly": "Depot Hull"}, "module": "Mass Displacement Shield", "online": true},
+            {"do": "board_ship", "target": {"assembly": "Depot Hull"}}
+        ]"#,
+    )
+    .unwrap();
+    // Strict lint accepts assembly / ship_item_id targets with zero non_portable_id errors.
+    let strict_clean = lint_steps(steps.clone(), LintOptions { strict: true });
+    assert!(
+        !strict_clean
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "non_portable_id"),
+        "assembly/ship_item_id targets must not trigger non_portable_id: {:?}",
+        strict_clean.diagnostics
+    );
+
+    let report = run_mission(
+        &mut client,
+        &steps,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            external_lease_renewer: true,
+            limits: SafetyLimits {
+                self_character_id: Some(1000001),
+                ..SafetyLimits::default()
+            },
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect("typed Assembly steps must resolve live ball_ids and execute cleanly");
+    assert_eq!(report.steps.len(), 4);
+
+    let hist = client.history();
+    let dock_call = hist.iter().find(|c| c.command == "dock").unwrap();
+    assert_eq!(dock_call.arguments["ball_id"], json!(9000000000000000801u64));
+    let power_call = hist
+        .iter()
+        .find(|c| c.command == "set_assembly_power")
+        .unwrap();
+    assert_eq!(power_call.arguments["ball_id"], json!(9000000000000000802u64));
+    assert_eq!(power_call.arguments["on"], json!(true));
+    let mod_call = hist
+        .iter()
+        .find(|c| c.command == "set_assembly_module_online")
+        .unwrap();
+    assert_eq!(mod_call.arguments["ball_id"], json!(9000000000000000801u64));
+    assert_eq!(mod_call.arguments["module_id"], json!(1000000000901u64));
+    assert_eq!(mod_call.arguments["online"], json!(true));
+    let board_call = hist.iter().find(|c| c.command == "board_ship").unwrap();
+    assert_eq!(board_call.arguments["ball_id"], json!(9000000000000000801u64));
+
+    // 3. Lint warns/errors on hardcoded Assembly ball_ids in typed AND raw call steps.
+    let bad_steps = parse_mission_str(
+        r#"[
+            {"do": "board_ship", "target": "9000000000000000801"},
+            {"do": "set_assembly_power", "target": "9000000000000000801", "on": true},
+            {"do": "call", "command": "get_assembly_panel", "arguments": {"ball_id": 9000000000000000801}}
+        ]"#,
+    )
+    .unwrap();
+    let bad_lint = lint_steps(bad_steps, LintOptions { strict: true });
+    let id_diags: Vec<_> = bad_lint
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "non_portable_id")
+        .collect();
+    assert_eq!(
+        id_diags.len(),
+        3,
+        "expected non_portable_id on all 3 hardcoded Assembly ball_id steps: {:?}",
+        bad_lint.diagnostics
+    );
+
+    // 4. Plain-text `.gmind` round-trip for Assembly steps and targets.
+    let gmind_src = r#"mission "Assembly Ops"
+format 1
+allow scopes observe, nav, ship
+allow actions dock, board_ship, set_assembly_power, set_assembly_module_online
+---
+dock assembly:"Depot Hull" stay
+set_assembly_power ship_item_id:1000000000889 on
+set_assembly_module_online assembly:"Depot Hull" "Mass Displacement Shield" online
+board_ship assembly:"Depot Hull"
+"#;
+    let parsed_doc = parse_mission_doc_str(gmind_src).unwrap();
+    let formatted = format_mission_text(&parsed_doc).unwrap();
+    let reparsed = parse_mission_doc_str(&formatted).unwrap();
+    assert_eq!(parsed_doc.steps, reparsed.steps);
+}

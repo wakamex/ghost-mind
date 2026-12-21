@@ -193,8 +193,16 @@ pub fn validate_command_arguments(
             &[],
             &["ball_id", "max_triangles", "reach", "skip_triangles"],
         ),
-        "get_direction" | "initiate_static_cast" | "jump" | "loot" | "take" => {
-            check(&["ball_id"], &["ball_id"])
+        "get_direction"
+        | "initiate_static_cast"
+        | "jump"
+        | "loot"
+        | "take"
+        | "board_ship"
+        | "get_assembly_panel" => check(&["ball_id"], &["ball_id"]),
+        "set_assembly_power" => check(&["ball_id"], &["ball_id", "on"]),
+        "set_assembly_module_online" => {
+            check(&["ball_id", "module_id"], &["ball_id", "module_id", "online"])
         }
         "jettison" => check(&[], &["item_id", "item_ids"]),
         "list_cast_targets" => check(&[], &["offset"]),

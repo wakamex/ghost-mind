@@ -4,7 +4,8 @@
 
 use crate::lint::{Diagnostic, Severity};
 use crate::step::{
-    CategoryTarget, MissionStep, ModuleTarget, Step, Target, TypeTarget, parse_mission_values,
+    AssemblyTarget, CategoryTarget, MissionStep, ModuleTarget, ShipItemIdTarget, Step, Target,
+    TypeTarget, parse_mission_values,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -618,6 +619,19 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                         max_distance: None,
                     }));
                     i += 1;
+                } else if let Some(asm) = tok.strip_prefix("assembly:") {
+                    target = Some(Target::ByAssembly(AssemblyTarget {
+                        assembly: asm.to_owned(),
+                        ship_item_id: None,
+                        max_distance: None,
+                    }));
+                    i += 1;
+                } else if let Some(sid) = tok.strip_prefix("ship_item_id:") {
+                    target = Some(Target::ByShipItemId(ShipItemIdTarget {
+                        ship_item_id: sid.parse().context("invalid ship_item_id")?,
+                        max_distance: None,
+                    }));
+                    i += 1;
                 } else if tok == "point" {
                     if i + 3 >= tokens.len() {
                         bail!("travel point requires x y z");
@@ -715,21 +729,9 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
         }
         "dock" => {
             if tokens.len() < 2 {
-                bail!("dock requires target (for example `dock type:\"Access Dock\"`)");
+                bail!("dock requires target (for example `dock type:\"Access Dock\"` or `dock assembly:\"Depot Hull\"`)");
             }
-            let target = if let Some(ty) = tokens[1].strip_prefix("type:") {
-                Target::ByType(TypeTarget {
-                    type_name: ty.to_owned(),
-                    max_distance: None,
-                })
-            } else if let Some(cat) = tokens[1].strip_prefix("category:") {
-                Target::ByCategory(CategoryTarget {
-                    category: cat.to_owned(),
-                    max_distance: None,
-                })
-            } else {
-                bail!("dock target must use type:... or category:...");
-            };
+            let target = parse_plain_target(&tokens[1], "dock")?;
             let mut take = false;
             let mut stay = false;
             for tok in &tokens[2..] {
@@ -746,6 +748,42 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 bail!("undock takes no arguments");
             }
             Ok(Step::Undock {})
+        }
+        "board_ship" => {
+            if tokens.len() != 2 {
+                bail!("board_ship requires target (for example `board_ship assembly:\"Depot Hull\"`)");
+            }
+            let target = parse_plain_target(&tokens[1], "board_ship")?;
+            Ok(Step::BoardShip { target })
+        }
+        "set_assembly_power" => {
+            if tokens.len() < 2 || tokens.len() > 3 {
+                bail!("set_assembly_power requires target and optional on|off");
+            }
+            let target = parse_plain_target(&tokens[1], "set_assembly_power")?;
+            let on = match tokens.get(2).map(String::as_str) {
+                None | Some("on") | Some("true") | Some("on=true") => true,
+                Some("off") | Some("false") | Some("on=false") => false,
+                Some(other) => bail!("unknown set_assembly_power token \"{other}\""),
+            };
+            Ok(Step::SetAssemblyPower { target, on })
+        }
+        "set_assembly_module_online" => {
+            if tokens.len() < 3 || tokens.len() > 4 {
+                bail!("set_assembly_module_online requires target, module name, and optional online|offline");
+            }
+            let target = parse_plain_target(&tokens[1], "set_assembly_module_online")?;
+            let module = ModuleTarget::ByName(tokens[2].clone());
+            let online = match tokens.get(3).map(String::as_str) {
+                None | Some("online") | Some("true") | Some("online=true") => true,
+                Some("offline") | Some("false") | Some("online=false") => false,
+                Some(other) => bail!("unknown set_assembly_module_online token \"{other}\""),
+            };
+            Ok(Step::SetAssemblyModuleOnline {
+                target,
+                module,
+                online,
+            })
         }
         "install" => {
             if tokens.len() != 2 {
@@ -1234,7 +1272,10 @@ pub fn step_required_scopes(step: &Step) -> &'static [&'static str] {
         | Step::Install { .. }
         | Step::InstallExterior { .. }
         | Step::Uninstall { .. }
-        | Step::SetModuleOnline { .. } => &["observe", "ship"],
+        | Step::SetModuleOnline { .. }
+        | Step::BoardShip { .. }
+        | Step::SetAssemblyPower { .. }
+        | Step::SetAssemblyModuleOnline { .. } => &["observe", "ship"],
         Step::TakeNearby { .. } | Step::LootNearby { .. } | Step::WreckRound { .. } => {
             &["observe", "nav", "cargo"]
         }
@@ -1454,6 +1495,30 @@ fn format_plain_step(step: &Step) -> Result<String> {
             Ok(s)
         }
         Step::Undock {} => Ok("undock".into()),
+        Step::BoardShip { target } => Ok(format!("board_ship {}", format_plain_target(target)?)),
+        Step::SetAssemblyPower { target, on } => Ok(format!(
+            "set_assembly_power {} {}",
+            format_plain_target(target)?,
+            if *on { "on" } else { "off" }
+        )),
+        Step::SetAssemblyModuleOnline {
+            target,
+            module,
+            online,
+        } => {
+            let name = match module {
+                ModuleTarget::ByName(n) => n.as_str(),
+                ModuleTarget::ByType(t) => t.type_name.as_str(),
+                ModuleTarget::ById(id) => {
+                    bail!("cannot format numeric module_id {id} into portable plain text")
+                }
+            };
+            Ok(format!(
+                "set_assembly_module_online {} \"{name}\" {}",
+                format_plain_target(target)?,
+                if *online { "online" } else { "offline" }
+            ))
+        }
         Step::Install { module_type } => Ok(format!("install \"{module_type}\"")),
         Step::InstallExterior {
             module_type,
@@ -1716,6 +1781,33 @@ fn format_plain_step(step: &Step) -> Result<String> {
     }
 }
 
+fn parse_plain_target(tok: &str, verb: &str) -> Result<Target> {
+    if let Some(ty) = tok.strip_prefix("type:") {
+        Ok(Target::ByType(TypeTarget {
+            type_name: ty.to_owned(),
+            max_distance: None,
+        }))
+    } else if let Some(cat) = tok.strip_prefix("category:") {
+        Ok(Target::ByCategory(CategoryTarget {
+            category: cat.to_owned(),
+            max_distance: None,
+        }))
+    } else if let Some(asm) = tok.strip_prefix("assembly:") {
+        Ok(Target::ByAssembly(AssemblyTarget {
+            assembly: asm.to_owned(),
+            ship_item_id: None,
+            max_distance: None,
+        }))
+    } else if let Some(sid) = tok.strip_prefix("ship_item_id:") {
+        Ok(Target::ByShipItemId(ShipItemIdTarget {
+            ship_item_id: sid.parse().context("invalid ship_item_id")?,
+            max_distance: None,
+        }))
+    } else {
+        bail!("{verb} target must use type:..., category:..., assembly:..., or ship_item_id:...");
+    }
+}
+
 fn format_plain_target(t: &Target) -> Result<String> {
     match t {
         Target::ByCategory(c) => {
@@ -1732,6 +1824,14 @@ fn format_plain_target(t: &Target) -> Result<String> {
                 Ok(format!("type:{}", ty.type_name))
             }
         }
+        Target::ByAssembly(a) => {
+            if a.assembly.contains(' ') {
+                Ok(format!("assembly:\"{}\"", a.assembly))
+            } else {
+                Ok(format!("assembly:{}", a.assembly))
+            }
+        }
+        Target::ByShipItemId(s) => Ok(format!("ship_item_id:{}", s.ship_item_id)),
         Target::ByBallId(id) => bail!("cannot format hardcoded ball_id \"{id}\" into portable plain text"),
     }
 }
@@ -1856,6 +1956,22 @@ fn describe_step(step: &Step) -> String {
             stay
         ),
         Step::Undock {} => "Undock from current structure".into(),
+        Step::BoardShip { target } => format!("Board empty Assembly {}", target.describe()),
+        Step::SetAssemblyPower { target, on } => format!(
+            "Turn Assembly {} main power {}",
+            target.describe(),
+            if *on { "ON" } else { "OFF" }
+        ),
+        Step::SetAssemblyModuleOnline {
+            target,
+            module,
+            online,
+        } => format!(
+            "Set {} on Assembly {} {}",
+            module.describe(),
+            target.describe(),
+            if *online { "online" } else { "offline" }
+        ),
         Step::Install { module_type } => format!("Install interior module \"{module_type}\""),
         Step::InstallExterior {
             module_type,

@@ -12,12 +12,15 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// A spatial target resolved at runtime by object type, category, or explicit ball ID.
+/// A spatial target resolved at runtime by object type, category, Assembly name/ship_item_id,
+/// or explicit ball ID.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Target {
     ByType(TypeTarget),
     ByCategory(CategoryTarget),
+    ByAssembly(AssemblyTarget),
+    ByShipItemId(ShipItemIdTarget),
     ByBallId(String),
 }
 
@@ -30,9 +33,35 @@ impl Target {
         match self {
             Target::ByType(t) => format!("type \"{}\"", t.type_name),
             Target::ByCategory(c) => format!("category \"{}\"", c.category),
+            Target::ByAssembly(a) => match a.ship_item_id {
+                Some(id) => format!("assembly \"{}\" (ship_item_id {id})", a.assembly),
+                None => format!("assembly \"{}\"", a.assembly),
+            },
+            Target::ByShipItemId(s) => format!("ship_item_id {}", s.ship_item_id),
             Target::ByBallId(id) => format!("ball_id \"{id}\""),
         }
     }
+}
+
+/// Target matching an Assembly / ship by stable name (and optional `ship_item_id`) via
+/// `list_ships`, resolving the current session's live `ball_id` safely across server restarts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssemblyTarget {
+    pub assembly: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_item_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_distance: Option<f64>,
+}
+
+/// Target matching an Assembly / ship by persistent `ship_item_id` via `list_ships`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShipItemIdTarget {
+    pub ship_item_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_distance: Option<f64>,
 }
 
 /// Target matching the nearest object with `type_name == type`.
@@ -195,6 +224,20 @@ pub enum Step {
         stay: bool,
     },
     Undock {},
+    BoardShip {
+        target: Target,
+    },
+    SetAssemblyPower {
+        target: Target,
+        #[serde(default = "default_true")]
+        on: bool,
+    },
+    SetAssemblyModuleOnline {
+        target: Target,
+        module: ModuleTarget,
+        #[serde(default = "default_true")]
+        online: bool,
+    },
     Install {
         #[serde(rename = "type")]
         module_type: String,
@@ -409,6 +452,9 @@ impl Step {
             Step::Refuel { .. } => "refuel",
             Step::Dock { .. } => "dock",
             Step::Undock {} => "undock",
+            Step::BoardShip { .. } => "board_ship",
+            Step::SetAssemblyPower { .. } => "set_assembly_power",
+            Step::SetAssemblyModuleOnline { .. } => "set_assembly_module_online",
             Step::Install { .. } => "install",
             Step::InstallExterior { .. } => "install_exterior",
             Step::Uninstall { .. } => "uninstall",
@@ -634,6 +680,24 @@ pub const STEP_DOCS: &[StepDoc] = &[
         executable: true,
         fields: "(none)",
         summary: "Undock from the current station or assembly",
+    },
+    StepDoc {
+        kind: "board_ship",
+        executable: true,
+        fields: "target ({assembly} | {ship_item_id} | {type})",
+        summary: "Resolve an empty Assembly/ship by name or ship_item_id, approach within boarding range, and board it",
+    },
+    StepDoc {
+        kind: "set_assembly_power",
+        executable: true,
+        fields: "target ({assembly} | {ship_item_id}), on?",
+        summary: "Toggle an Assembly's main power switch via its remote Assembly Panel (build 3871971+)",
+    },
+    StepDoc {
+        kind: "set_assembly_module_online",
+        executable: true,
+        fields: "target ({assembly} | {ship_item_id}), module, online?",
+        summary: "Switch a module on an Assembly online or offline via get_assembly_panel (build 3871971+)",
     },
     StepDoc {
         kind: "install",
@@ -900,6 +964,39 @@ pub fn mission_json_schema() -> Value {
         }),
         json!({
             "type": "object",
+            "required": ["do", "target"],
+            "properties": {
+                "do": { "const": "board_ship" },
+                "target": target_ref,
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "required": ["do", "target"],
+            "properties": {
+                "do": { "const": "set_assembly_power" },
+                "target": target_ref,
+                "on": { "type": "boolean" },
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "required": ["do", "target", "module"],
+            "properties": {
+                "do": { "const": "set_assembly_module_online" },
+                "target": target_ref,
+                "module": module_target_ref,
+                "online": { "type": "boolean" },
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
             "required": ["do", "type"],
             "properties": {
                 "do": { "const": "take_nearby" },
@@ -1021,8 +1118,27 @@ pub fn mission_json_schema() -> Value {
                         "additionalProperties": false
                     },
                     {
+                        "type": "object",
+                        "required": ["assembly"],
+                        "properties": {
+                            "assembly": { "type": "string" },
+                            "ship_item_id": { "type": "integer", "minimum": 1 },
+                            "max_distance": { "type": "number", "exclusiveMinimum": 0 }
+                        },
+                        "additionalProperties": false
+                    },
+                    {
+                        "type": "object",
+                        "required": ["ship_item_id"],
+                        "properties": {
+                            "ship_item_id": { "type": "integer", "minimum": 1 },
+                            "max_distance": { "type": "number", "exclusiveMinimum": 0 }
+                        },
+                        "additionalProperties": false
+                    },
+                    {
                         "type": "string",
-                        "description": "Explicit ball_id (discouraged in portable missions)"
+                        "description": "Explicit ball_id (discouraged in portable missions; rotates on server restart)"
                     }
                 ]
             },

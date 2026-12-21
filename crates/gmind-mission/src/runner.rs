@@ -464,6 +464,37 @@ async fn plan_step_dry_run(
             })
         }
         Step::Undock {} => json!({"action": "undock"}),
+        Step::BoardShip { target } => {
+            let resolved = resolve_target(client, target).await?;
+            json!({
+                "action": "board_ship",
+                "target_ball_id": resolved.ball_id,
+                "target_name": resolved.name,
+            })
+        }
+        Step::SetAssemblyPower { target, on } => {
+            let resolved = resolve_target(client, target).await?;
+            json!({
+                "action": "set_assembly_power",
+                "target_ball_id": resolved.ball_id,
+                "target_name": resolved.name,
+                "on": on,
+            })
+        }
+        Step::SetAssemblyModuleOnline {
+            target,
+            module,
+            online,
+        } => {
+            let resolved = resolve_target(client, target).await?;
+            json!({
+                "action": "set_assembly_module_online",
+                "target_ball_id": resolved.ball_id,
+                "target_name": resolved.name,
+                "module": module.describe(),
+                "online": online,
+            })
+        }
         Step::Install { module_type } => json!({"action": "install_module", "type": module_type}),
         Step::InstallExterior {
             module_type,
@@ -970,6 +1001,25 @@ pub(crate) async fn execute_step(
         Step::Undock {} => {
             let result = client.call("undock", json!({})).await?;
             json!({"result": result})
+        }
+        Step::BoardShip { target } => {
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            crate::exec::dock::execute_board_ship(client, target, &mut ctx).await?
+        }
+        Step::SetAssemblyPower { target, on } => {
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            crate::exec::dock::execute_set_assembly_power(client, target, *on, &mut ctx).await?
+        }
+        Step::SetAssemblyModuleOnline {
+            target,
+            module,
+            online,
+        } => {
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            crate::exec::dock::execute_set_assembly_module_online(
+                client, target, module, *online, &mut ctx,
+            )
+            .await?
         }
         Step::Install { module_type } => {
             let item_id = find_cargo_item(client, module_type)

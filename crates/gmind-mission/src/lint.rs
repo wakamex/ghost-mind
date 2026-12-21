@@ -225,16 +225,37 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     });
                 }
             }
-            Step::Dock { target, .. } | Step::StaticCast { target } => {
+            Step::Dock { target, .. }
+            | Step::BoardShip { target }
+            | Step::SetAssemblyPower { target, .. }
+            | Step::StaticCast { target } => {
                 if target.is_hardcoded_id() {
                     diagnostics.push(Diagnostic {
                         severity: strict_sev,
                         step: Some(idx),
                         code: "non_portable_id".into(),
                         message: format!(
-                            "{} target uses a hardcoded ball_id; prefer {{\"type\": ...}}",
+                            "{} target uses a hardcoded ball_id (space ball_ids rotate on server restart); prefer {{\"assembly\": \"...\"}} or {{\"ship_item_id\": ...}}",
                             ms.step.kind()
                         ),
+                    });
+                }
+            }
+            Step::SetAssemblyModuleOnline { target, module, .. } => {
+                if target.is_hardcoded_id() {
+                    diagnostics.push(Diagnostic {
+                        severity: strict_sev,
+                        step: Some(idx),
+                        code: "non_portable_id".into(),
+                        message: "set_assembly_module_online target uses a hardcoded ball_id (space ball_ids rotate on server restart); prefer {\"assembly\": \"...\"} or {\"ship_item_id\": ...}".into(),
+                    });
+                }
+                if module.is_hardcoded_id() {
+                    diagnostics.push(Diagnostic {
+                        severity: strict_sev,
+                        step: Some(idx),
+                        code: "non_portable_id".into(),
+                        message: "set_assembly_module_online uses a numeric module_id; name the module type instead".into(),
                     });
                 }
             }
@@ -408,7 +429,9 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     check_vec3(p, idx, "search_point", &mut diagnostics);
                 }
             }
-            Step::Call { command, .. } => {
+            Step::Call {
+                command, arguments, ..
+            } => {
                 if command.trim().is_empty() {
                     diagnostics.push(Diagnostic {
                         severity: Severity::Error,
@@ -423,6 +446,26 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                         code: "forbidden_command".into(),
                         message: format!(
                             "raw call \"{command}\" is unconditionally forbidden by gmind"
+                        ),
+                    });
+                }
+                let is_assembly_cmd = matches!(
+                    command.trim().to_ascii_lowercase().as_str(),
+                    "dock"
+                        | "board_ship"
+                        | "get_assembly_panel"
+                        | "set_assembly_power"
+                        | "set_assembly_module_online"
+                );
+                if is_assembly_cmd
+                    && arguments.get("ball_id").is_some_and(|v| !v.is_null())
+                {
+                    diagnostics.push(Diagnostic {
+                        severity: strict_sev,
+                        step: Some(idx),
+                        code: "non_portable_id".into(),
+                        message: format!(
+                            "raw call \"{command}\" hardcodes an Assembly ball_id (space ball_ids rotate on server restart); use the typed step with {{\"assembly\": \"...\"}} or {{\"ship_item_id\": ...}}"
                         ),
                     });
                 }
@@ -462,7 +505,9 @@ fn ends_in_safe_cover(steps: &[MissionStep]) -> bool {
             | Step::Recharge { .. }
             | Step::Use { .. }
             | Step::Refuel { .. }
-            | Step::SetModuleOnline { .. } => {}
+            | Step::SetModuleOnline { .. }
+            | Step::SetAssemblyPower { .. }
+            | Step::SetAssemblyModuleOnline { .. } => {}
             _ => shaded = false,
         }
     }
