@@ -369,6 +369,7 @@ mod tests {
         assert!(dbg.contains("<redacted>"));
 
         let saved = save_token_in(&token_dir, &rec).unwrap();
+        assert!(saved.exists());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
