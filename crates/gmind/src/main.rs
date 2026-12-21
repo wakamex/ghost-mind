@@ -3050,7 +3050,9 @@ async fn cmd_daemon_run(
         let pipe3 = connect_authenticated(program, character, pid).await;
 
         match (pipe1, pipe2, pipe3) {
-            (Ok((_i1, ev_client)), Ok((_i2, mut lease_client)), Ok((_i3, mut work_client))) => {
+            (Ok((i1, ev_client)), Ok((_i2, mut lease_client)), Ok((_i3, mut work_client))) => {
+                let mut base_opts = base_opts;
+                base_opts.limits.self_character_id = i1.character_id;
                 if let Err(err) = lease_client.claim("gmind-daemon", DAEMON_LEASE_TTL_S).await {
                     let wait = reconnect.record_disconnect(started.elapsed());
                     eprintln!(

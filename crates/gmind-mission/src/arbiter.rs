@@ -31,9 +31,9 @@ use crate::runner::{
     RunOptions, execute_step_with_guard_resume, find_cargo_item, is_no_active_job_error,
 };
 use crate::safety::{
-    CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K, SafetyLimits, SafetySnapshot, SafetyVerdict,
+    CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K, SafetyLimits, SafetySnapshot,
     StaggeredPollCache, build_live_world_state_from_tick, craft_player_hold,
-    evaluate_backup_decision, evaluate_inflight, read_live_tick_batch,
+    evaluate_backup_decision, read_live_tick_batch,
 };
 use crate::stack::load_stacked_missions_from_file;
 use crate::step::{ModuleTarget, Step, Target};
@@ -844,19 +844,25 @@ pub enum EscapeTick {
 impl EscapeMode {
     /// Evaluates `world.chain_state` on every tick. Because this is non-blocking, a new threat
     /// arriving while cooling from heat immediately re-plans and downgrades `recoverable = false`.
+    ///
+    /// Player threat/evade decisions are owned by `ghost_world::safety_filter::chain` plus
+    /// `ContactTracker` (which sets `ws.threats.known_hostile_evade` on hunters, closing
+    /// opportunists, or aggressive pilots), so passive parked neutral/harmless players within
+    /// 25 km do not cause unintended escape leaps when the safety chain is `Closed`.
     pub fn tick(
         &mut self,
         world: &ArbiterWorld,
         base_hull: f64,
         options: &RunOptions,
     ) -> EscapeTick {
-        let inflight_bad = !matches!(
-            evaluate_inflight(&world.snap, base_hull, &options.limits),
-            SafetyVerdict::Safe
-        );
+        let combat_or_heat_hazard = !world.snap.aggressors.is_empty()
+            || world.snap.hull_damage > base_hull + 0.5
+            || (!world.snap.is_shaded(options.limits.sunlit_k)
+                && world.snap.internal_k
+                    >= world.snap.overheat_at_k - options.limits.overheat_margin_k);
         let chain_open = matches!(world.chain_state, ChainState::Open { .. });
 
-        if chain_open || inflight_bad {
+        if chain_open || combat_or_heat_hazard {
             let (contact_label, reason, plan, drops_mission) = match &world.chain_state {
                 ChainState::Open {
                     contact,
@@ -1384,7 +1390,18 @@ pub async fn run_arbiter_daemon_session(
         .overlay_path
         .as_deref()
         .and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
-    let mut limits = live_overlay.tighten_limits(SafetyLimits::default());
+    let mut self_char_id = base_options.limits.self_character_id;
+    if self_char_id.is_none()
+        && let Ok(sheet) = client.call("get_character_sheet", json!({})).await
+    {
+        self_char_id = sheet["character_id"]
+            .as_u64()
+            .or_else(|| sheet["character_id"].as_str().and_then(|s| s.parse().ok()));
+    }
+    let mut limits = live_overlay.tighten_limits(SafetyLimits {
+        self_character_id: self_char_id,
+        ..SafetyLimits::default()
+    });
     let env = RiskEnvelope::default();
     let cal = SafetyCalibration::default();
 
@@ -1411,6 +1428,7 @@ pub async fn run_arbiter_daemon_session(
                 "version": env!("CARGO_PKG_VERSION"),
                 "pid": std::process::id(),
                 "read_only": false,
+                "character_id": self_char_id,
             }),
         );
         sink.write("decision", "mode", json!({"from": "Init", "to": current_mode}));
@@ -1487,7 +1505,10 @@ pub async fn run_arbiter_daemon_session(
             last_overlay_mtime = Some(mtime);
             if let Ok(reloaded) = load_overlay_from(ov_path) {
                 live_overlay = reloaded;
-                limits = live_overlay.tighten_limits(SafetyLimits::default());
+                limits = live_overlay.tighten_limits(SafetyLimits {
+                    self_character_id: self_char_id,
+                    ..SafetyLimits::default()
+                });
             }
         }
         if signals.take_object_changed() {
@@ -2751,5 +2772,48 @@ mod tests {
         assert!(body.contains("\"kind\":\"decision\",\"name\":\"craft_started\""), "{body}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escape_mode_does_not_trigger_on_passive_parked_neutral_player_when_chain_is_closed() {
+        let limits = SafetyLimits::default();
+        let snap = crate::safety::snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+            &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+            &json!({"ships": [
+                {"ball_id": "neutral-1", "npc": false, "pilot_id": 9999, "pilot_name": "HarmlessMiner", "distance": 12_000.0, "speed": 0.0}
+            ]}),
+            &limits,
+        );
+        assert_eq!(snap.nearby_players.len(), 1);
+        let ws = snap.to_world_state(&[]);
+        let cal = SafetyCalibration::default();
+        let env = RiskEnvelope::default();
+        let chain_state = chain(&ws, &env, &cal);
+        assert!(
+            matches!(chain_state, ChainState::Closed { .. }),
+            "parked neutral miner at 12 km must keep chain Closed"
+        );
+
+        let world = ArbiterWorld {
+            tick: 1,
+            now_ms: 1000,
+            snap,
+            ws,
+            chain_state,
+            industry: HashMap::new(),
+            cargo_counts: HashMap::new(),
+            fitted_leap_id: None,
+            fitted_miner_id: None,
+            craft_held_reason: None,
+        };
+        let mut escape = EscapeMode::default();
+        let tick = escape.tick(&world, 0.0, &RunOptions::default());
+        assert!(
+            matches!(tick, EscapeTick::Nominal),
+            "EscapeMode must stay Nominal for parked neutral pilot when chain is Closed"
+        );
     }
 }

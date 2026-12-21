@@ -518,7 +518,18 @@ pub async fn run_shadow_session(
         .overlay_path
         .as_deref()
         .and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
-    let mut limits = live_overlay.tighten_limits(SafetyLimits::default());
+    let mut self_char_id = config.character_id;
+    if self_char_id.is_none()
+        && let Ok(sheet) = client.call("get_character_sheet", json!({})).await
+    {
+        self_char_id = sheet["character_id"]
+            .as_u64()
+            .or_else(|| sheet["character_id"].as_str().and_then(|s| s.parse().ok()));
+    }
+    let mut limits = live_overlay.tighten_limits(SafetyLimits {
+        self_character_id: self_char_id,
+        ..SafetyLimits::default()
+    });
     let cal = SafetyCalibration::default();
     let env = RiskEnvelope::default();
 
@@ -557,7 +568,10 @@ pub async fn run_shadow_session(
             last_overlay_mtime = Some(mtime);
             if let Ok(reloaded) = load_overlay_from(ov_path) {
                 live_overlay = reloaded;
-                limits = live_overlay.tighten_limits(SafetyLimits::default());
+                limits = live_overlay.tighten_limits(SafetyLimits {
+                    self_character_id: self_char_id,
+                    ..SafetyLimits::default()
+                });
             }
         }
         if signals.take_object_changed() {

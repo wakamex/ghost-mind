@@ -27,6 +27,10 @@ pub struct SafetyLimits {
     pub sunlit_k: f64,
     /// Margin below `overheat_at` (K) at which sunlit flight aborts and stops.
     pub overheat_margin_k: f64,
+    /// Optional character ID of our own pilot so second owned hulls (e.g. a parked crowned-Shell
+    /// ship reporting `pilot_id == self_character_id` or `owner_id == self_character_id`) are
+    /// never mistaken for another player.
+    pub self_character_id: Option<u64>,
 }
 
 impl Default for SafetyLimits {
@@ -36,6 +40,7 @@ impl Default for SafetyLimits {
             max_shell_injuries: 30.0,
             sunlit_k: 300.0,
             overheat_margin_k: 50.0,
+            self_character_id: None,
         }
     }
 }
@@ -1043,6 +1048,13 @@ pub fn snapshot_from_values(
         .as_str()
         .map(str::to_owned)
         .or_else(|| ship["ball_id"].as_u64().map(|n| n.to_string()));
+    let self_char_id = limits.self_character_id.or_else(|| {
+        ship["character_id"]
+            .as_u64()
+            .or_else(|| ship["character_id"].as_str().and_then(|s| s.parse().ok()))
+            .or_else(|| ship["owner_id"].as_u64())
+            .or_else(|| ship["owner_id"].as_str().and_then(|s| s.parse().ok()))
+    });
 
     let mut nearby_players = Vec::new();
     let mut all_players = Vec::new();
@@ -1059,8 +1071,20 @@ pub fn snapshot_from_values(
         }
         let npc = entry["npc"].as_bool().unwrap_or(false);
         // Ignore unpiloted empty hulls (e.g. parked depot hulls with explicit `"pilot_id": null`)
-        // unless they are actively targeting or attacking us.
+        // and our own second owned hulls (e.g. a parked crowned-Shell hull reporting
+        // `pilot_id == self_character_id` or `owner_id == self_character_id`), unless actively
+        // targeting or attacking us.
         let unpiloted = entry.get("pilot_id").is_some_and(Value::is_null);
+        let entry_pilot_id = entry["pilot_id"]
+            .as_u64()
+            .or_else(|| entry["pilot_id"].as_str().and_then(|s| s.parse().ok()));
+        let entry_owner_id = entry["owner_id"]
+            .as_u64()
+            .or_else(|| entry["owner_id"].as_str().and_then(|s| s.parse().ok()));
+        let is_own_hull = self_char_id.is_some_and(|me| {
+            entry_pilot_id == Some(me)
+                || (entry_owner_id == Some(me) && (unpiloted || entry_pilot_id.is_none()))
+        });
         let distance_m = entry["distance"].as_f64().unwrap_or(f64::INFINITY);
         let speed_mps = entry["speed"].as_f64().unwrap_or(0.0);
         let targeting_me = entry["targeting_me"].as_bool().unwrap_or(false);
@@ -1089,8 +1113,9 @@ pub fn snapshot_from_values(
             aggressors.push(summary.clone());
         }
         // Treat unknown `npc` (null/absent) conservatively as a potential player ship,
-        // but skip unpiloted empty hulls (`pilot_id: null`) when not aggressive.
-        if !npc && (!unpiloted || attacking_me || targeting_me) {
+        // but skip unpiloted empty hulls (`pilot_id: null`) and our own character's other hulls
+        // when not aggressive.
+        if !npc && ((!unpiloted && !is_own_hull) || attacking_me || targeting_me) {
             all_players.push(summary.clone());
             if distance_m <= limits.player_clearance_m {
                 nearby_players.push(summary);
@@ -1538,5 +1563,31 @@ tier = "hunter"
         assert!(snap.nearby_players.iter().any(|p| p.ball_id == "turret-1"));
         assert!(!snap.all_players.iter().any(|p| p.ball_id == "empty-1"));
         assert!(!snap.all_players.iter().any(|p| p.ball_id == "empty-2"));
+    }
+
+    #[test]
+    fn ignores_own_character_parked_hulls_reporting_self_pilot_or_owner_id() {
+        let limits = SafetyLimits {
+            self_character_id: Some(777_001),
+            ..SafetyLimits::default()
+        };
+        let snap = snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self-active", "position": [0.0, 0.0, 0.0]}),
+            &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2000.0, "hull_damage": 0.0}),
+            &json!({
+                "ships": [
+                    {"ball_id": "own-crowned-hull", "npc": false, "owner_id": 777_001, "pilot_id": 777_001, "pilot_name": "SelfPilot", "distance": 2_400.0, "speed": 0.0},
+                    {"ball_id": "own-unpiloted", "npc": false, "owner_id": 777_001, "pilot_id": null, "name": "OwnDepot", "distance": 1_200.0, "speed": 0.0},
+                    {"ball_id": "other-player", "npc": false, "owner_id": 888_002, "pilot_id": 888_002, "pilot_name": "OtherPilot", "distance": 15_000.0, "speed": 0.0}
+                ]
+            }),
+            &limits,
+        );
+        assert_eq!(snap.nearby_players.len(), 1);
+        assert_eq!(snap.nearby_players[0].ball_id, "other-player");
+        assert!(!snap.all_players.iter().any(|p| p.ball_id == "own-crowned-hull"));
+        assert!(!snap.all_players.iter().any(|p| p.ball_id == "own-unpiloted"));
     }
 }
