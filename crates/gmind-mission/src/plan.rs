@@ -190,7 +190,7 @@ async fn count_salves_in_cargo(client: &mut impl GhostClient) -> Result<u32> {
     Ok(u32::try_from(count).unwrap_or(u32::MAX))
 }
 
-async fn check_requirements(
+pub(crate) async fn check_requirements(
     client: &mut impl GhostClient,
     mission: &Mission,
     snap: &crate::safety::SafetySnapshot,
@@ -233,7 +233,7 @@ async fn check_requirements(
     Ok(())
 }
 
-async fn resolve_step_for_plan(
+pub(crate) async fn resolve_step_for_plan(
     client: &mut impl GhostClient,
     idx: usize,
     step: &Step,

@@ -8,10 +8,13 @@ use gmind_client::{
 };
 use gmind_mission::{
     ExecutionPlan, LintOptions, OfficerKeypair, RunOptions, STEP_DOCS, SafetyLimits, SafetyVerdict,
-    Severity, apply_plan, build_plan, default_roster_path, evaluate_preflight, explain_mission,
-    format_mission_text, lint_mission, load_default_overlay, load_default_roster, load_roster_from,
-    mission_json_schema, mission_sha256, parse_mission_doc_file, read_safety_snapshot, run_mission,
-    split_signed_mission_text, verify_signed_mission_text,
+    Severity, StackFile, StackFileEntry, StackedMission, StackedPlan, StepLane, apply_plan,
+    apply_stack_plan, build_plan, build_stack_plan, default_roster_path, evaluate_preflight,
+    explain_mission, explain_stack, format_mission_text, lint_mission, load_default_overlay,
+    load_default_roster, load_roster_from, load_stack_file, load_stacked_missions_from_file,
+    mission_json_schema, mission_sha256, parse_cli_mission_spec, parse_mission_doc_file,
+    read_safety_snapshot, run_mission, save_stack_file, split_signed_mission_text,
+    verify_signed_mission_text,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -229,6 +232,13 @@ enum Command {
         json: bool,
     },
 
+    /// Stack multiple prioritized missions (P1 beats P2; P0 safety always first) so background
+    /// crafts/recharges interleave with foreground travel and harvest steps.
+    Stack {
+        #[command(subcommand)]
+        action: StackCommand,
+    },
+
     /// Lint, preflight-check, and fly (or dry-run) a mission file (.gmind or .json).
     Run {
         /// Path to the mission file (.gmind or .json).
@@ -248,6 +258,72 @@ enum Command {
         /// Output the run report as JSON.
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum StackCommand {
+    /// Preview the merged priority schedule and resource conflicts offline.
+    Explain {
+        /// Optional TOML stack manifest file (stack.toml).
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Repeatable inline mission specs as PRIORITY:PATH (for example 1:missions/nearest-asteroid-shade.gmind).
+        #[arg(long = "mission", value_name = "PRIORITY:PATH")]
+        missions: Vec<String>,
+    },
+
+    /// Resolve a stacked schedule read-only against live space and local overlay, saving a hashed plan.
+    Plan {
+        /// Optional TOML stack manifest file (stack.toml).
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Repeatable inline mission specs as PRIORITY:PATH.
+        #[arg(long = "mission", value_name = "PRIORITY:PATH")]
+        missions: Vec<String>,
+        /// Write the concrete hashed stacked plan JSON to this file for `gmind stack apply`.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Output the stacked plan JSON to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Execute a saved stacked plan file after checking hash, local overlay, and ship drift.
+    Apply {
+        /// Path to the saved stacked plan JSON file from `gmind stack plan --out`.
+        plan: PathBuf,
+        /// Stop in place on in-flight safety aborts instead of executing ghost-world shade escape.
+        #[arg(long)]
+        stop_only: bool,
+        /// Output the run report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Add (or update) a prioritized mission entry inside a TOML stack manifest file.
+    Add {
+        /// Path to the stack manifest file (created if missing).
+        file: PathBuf,
+        /// Explicit priority (1 is highest; 0 is reserved for safety).
+        #[arg(long)]
+        priority: u32,
+        /// Optional short mission identifier (defaults to file stem).
+        #[arg(long)]
+        id: Option<String>,
+        /// Parameter bindings as KEY=VALUE (repeatable).
+        #[arg(long = "param", value_name = "KEY=VALUE")]
+        params: Vec<String>,
+        /// Path to the mission file to add to the stack.
+        mission: PathBuf,
+    },
+
+    /// Remove a mission by id from a TOML stack manifest file.
+    Remove {
+        /// Path to the stack manifest file.
+        file: PathBuf,
+        /// Mission identifier to remove.
+        id: String,
     },
 }
 
@@ -372,6 +448,9 @@ async fn run() -> Result<()> {
                 as_json,
             )
             .await
+        }
+        Command::Stack { action } => {
+            cmd_stack(&cli.program, cli.character.as_deref(), cli.pid, action).await
         }
         Command::Run {
             mission,
@@ -1317,4 +1396,183 @@ async fn cmd_run(
         println!("  [{}] {} -> {} {}", step.index, step.step, step.status, step.detail);
     }
     Ok(())
+}
+
+fn load_stack_inputs(
+    file: Option<&Path>,
+    inline_specs: &[String],
+) -> Result<Vec<StackedMission>> {
+    let mut missions = Vec::new();
+    if let Some(f) = file {
+        missions.extend(load_stacked_missions_from_file(f)?);
+    }
+    let empty = BTreeMap::new();
+    for spec in inline_specs {
+        missions.push(parse_cli_mission_spec(spec, &empty)?);
+    }
+    if missions.is_empty() {
+        bail!("provide at least one mission via --file stack.toml or --mission PRIORITY:PATH");
+    }
+    Ok(missions)
+}
+
+async fn cmd_stack(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    action: StackCommand,
+) -> Result<()> {
+    match action {
+        StackCommand::Explain { file, missions } => {
+            let loaded = load_stack_inputs(file.as_deref(), &missions)?;
+            let overlay = load_default_overlay()?;
+            print!("{}", explain_stack(&loaded, &overlay.routine_scopes)?);
+            Ok(())
+        }
+        StackCommand::Plan {
+            file,
+            missions,
+            out,
+            json: as_json,
+        } => {
+            let loaded = load_stack_inputs(file.as_deref(), &missions)?;
+            let overlay = load_default_overlay()?;
+            let (_inst, mut client) = connect_authenticated(program, character, pid).await?;
+            let plan = build_stack_plan(&mut client, &loaded, &overlay, &RunOptions::default()).await?;
+
+            if let Some(ref dest) = out {
+                std::fs::write(dest, serde_json::to_string_pretty(&plan)?)
+                    .with_context(|| format!("writing stacked plan {}", dest.display()))?;
+            }
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+                return Ok(());
+            }
+            println!(
+                "STACK PLAN OK: {} mission(s), {} merged op(s) (plan sha256 {})",
+                plan.missions.len(),
+                plan.steps.len(),
+                &plan.plan_sha256[..12]
+            );
+            for m in &plan.missions {
+                println!("  P{} \"{}\" ({} step(s))", m.priority, m.id, m.step_count);
+            }
+            if !plan.conflicts.is_empty() {
+                println!("Conflicts resolved by priority:");
+                for c in &plan.conflicts {
+                    println!("  - {}", c.resolution);
+                }
+            }
+            println!("Merged order:");
+            for step in &plan.steps {
+                let lane = match step.lane {
+                    StepLane::Foreground => "fg",
+                    StepLane::Background => "bg",
+                };
+                println!(
+                    "  [{}] P{} {} ({lane}) {} -> {}",
+                    step.index,
+                    step.priority,
+                    step.mission_id,
+                    step.action.label(),
+                    step.detail
+                );
+            }
+            if let Some(dest) = out {
+                println!(
+                    "Saved stacked plan to {}. Run `gmind stack apply {}` to execute.",
+                    dest.display(),
+                    dest.display()
+                );
+            }
+            Ok(())
+        }
+        StackCommand::Apply {
+            plan: plan_path,
+            stop_only,
+            json: as_json,
+        } => {
+            let raw = std::fs::read_to_string(&plan_path)
+                .with_context(|| format!("reading stacked plan {}", plan_path.display()))?;
+            let plan: StackedPlan = serde_json::from_str(&raw)
+                .with_context(|| format!("parsing stacked plan {}", plan_path.display()))?;
+            let overlay = load_default_overlay()?;
+            let (_inst, mut client) = connect_authenticated(program, character, pid).await?;
+            client
+                .claim("gmind-cli", 120)
+                .await
+                .context("claiming Ghost Protocol writer lease")?;
+
+            let opts = RunOptions {
+                auto_escape: !stop_only,
+                ..RunOptions::default()
+            };
+            let result = apply_stack_plan(&mut client, &plan, &overlay, &opts).await;
+            let _ = client.release().await;
+
+            let report = result?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            println!("STACK APPLIED: {}", plan_path.display());
+            for step in &report.steps {
+                println!("  [{}] {} -> {} {}", step.index, step.step, step.status, step.detail);
+            }
+            Ok(())
+        }
+        StackCommand::Add {
+            file,
+            priority,
+            id,
+            params,
+            mission,
+        } => {
+            if priority == 0 {
+                bail!("priority 0 is reserved for safety; use 1 or higher");
+            }
+            let parsed_params = parse_cli_params(&params)?;
+            let loaded = parse_mission_doc_file(&mission, &parsed_params)?;
+            let entry_id = id
+                .or(loaded.name)
+                .or_else(|| {
+                    mission
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| format!("mission-p{priority}"));
+            let mut stack = if file.exists() {
+                load_stack_file(&file)?
+            } else {
+                StackFile::default()
+            };
+            stack.missions.retain(|m| m.id != entry_id);
+            stack.missions.push(StackFileEntry {
+                id: entry_id.clone(),
+                priority,
+                path: mission.display().to_string(),
+                params: parsed_params,
+            });
+            stack.missions.sort_by_key(|m| m.priority);
+            save_stack_file(&file, &stack)?;
+            println!(
+                "Added P{priority} \"{entry_id}\" ({}) to {}",
+                mission.display(),
+                file.display()
+            );
+            Ok(())
+        }
+        StackCommand::Remove { file, id } => {
+            let mut stack = load_stack_file(&file)?;
+            let before = stack.missions.len();
+            stack.missions.retain(|m| m.id != id);
+            if stack.missions.len() == before {
+                bail!("no mission with id \"{id}\" found in {}", file.display());
+            }
+            save_stack_file(&file, &stack)?;
+            println!("Removed \"{id}\" from {}", file.display());
+            Ok(())
+        }
+    }
 }

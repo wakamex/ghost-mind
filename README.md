@@ -141,6 +141,23 @@ gmind apply run.plan.json
 
 `gmind apply` verifies the plan's SHA-256 hash, checks that your ship state and local overlay have not drifted since planning, claims the character's writer lease, executes the previewed steps under continuous threat and heat monitoring, and releases the writer lease on exit.
 
+## 8. Stack prioritized missions (background craft beside foreground flight)
+
+Run multiple missions together with explicit priorities (`P1` beats `P2`; `P0` safety always preempts everything) without splicing files or restarting a mission to queue a craft batch:
+
+```bash
+gmind stack explain \
+  --mission 1:missions/nearest-asteroid-shade.gmind \
+  --mission 2:missions/craft-salves.gmind
+gmind stack plan \
+  --mission 1:missions/nearest-asteroid-shade.gmind \
+  --mission 2:missions/craft-salves.gmind \
+  --out stack.plan.json
+gmind stack apply stack.plan.json
+```
+
+You can also keep a persistent `stack.toml` manifest with `gmind stack add stack.toml --priority 2 missions/craft-salves.gmind` and `gmind stack remove stack.toml <id>`. Background `craft` jobs start asynchronously before foreground travel or harvest steps and collect ready output automatically; when two missions contend for the writer lease, hull, printer/refinery machine, capacitor, or material, the higher priority wins and the conflict resolution is shown in `stack explain` and `stack plan`.
+
 ## Safety checks and current limits
 
 gmind uses the shared `ghost-world` safety certifier, thermal model, shadow solver, and decision replay crate. `cast`, `jump`, and `harvest` steps are certified through `ghost-world::safety_filter` before acting (checking thermal/salve margin for casts and beam-corridor clearances for mining), and in-flight aborts execute the highest-ranked `ghost-world` emergency backup plan (consumable wrap plus `Shade` / `AwayThenShade` escape) before stopping, unless `--stop-only` is passed. Your optional local overlay (`overlay.toml`, never touched by mission import) can add tighter clearance/shell limits, forbidden solar systems, hostile pilot names, and avoid zones; it can only tighten safety, never loosen it.
@@ -161,6 +178,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run --bin gmind -- lint --strict missions/nearest-asteroid-shade.json
 cargo run --bin gmind -- lint --strict missions/nearest-asteroid-shade.gmind
 cargo run --bin gmind -- lint --strict missions/mine-and-shade.gmind
+cargo run --bin gmind -- lint --strict missions/craft-salves.gmind
 cargo run --bin gmind -- lint --strict missions/seek-shade.json
 cargo run --bin gmind -- lint --strict missions/recharge-in-shade.json
 ```

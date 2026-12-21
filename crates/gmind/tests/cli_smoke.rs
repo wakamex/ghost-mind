@@ -37,6 +37,7 @@ fn help_prints_subcommands() {
         "verify",
         "plan",
         "apply",
+        "stack",
         "run",
     ] {
         assert!(stdout.contains(cmd), "missing subcommand {cmd} in --help");
@@ -115,6 +116,7 @@ fn lint_strict_accepts_bundled_missions() {
         "missions/nearest-asteroid-shade.json",
         "missions/nearest-asteroid-shade.gmind",
         "missions/mine-and-shade.gmind",
+        "missions/craft-salves.gmind",
         "missions/seek-shade.json",
         "missions/recharge-in-shade.json",
     ] {
@@ -232,6 +234,63 @@ fn keygen_sign_and_verify_cli_round_trip_file_and_stdin() {
         .output()
         .unwrap();
     assert!(!bad_verify.status.success());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn stack_cli_add_explain_and_remove_work_offline() {
+    let tmp = std::env::temp_dir().join(format!("gmind-stack-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let stack_path = tmp.join("active.toml");
+    let shade = workspace_root().join("missions/nearest-asteroid-shade.gmind");
+    let craft = workspace_root().join("missions/craft-salves.gmind");
+
+    let add1 = Command::new(gmind_bin())
+        .args(["stack", "add"])
+        .arg(&stack_path)
+        .args(["--priority", "1", "--id", "shade-run"])
+        .arg(&shade)
+        .output()
+        .unwrap();
+    assert!(add1.status.success(), "{}", String::from_utf8_lossy(&add1.stderr));
+
+    let add2 = Command::new(gmind_bin())
+        .args(["stack", "add"])
+        .arg(&stack_path)
+        .args(["--priority", "2", "--id", "salve-batch"])
+        .arg(&craft)
+        .output()
+        .unwrap();
+    assert!(add2.status.success(), "{}", String::from_utf8_lossy(&add2.stderr));
+
+    let explain = Command::new(gmind_bin())
+        .args(["stack", "explain", "--file"])
+        .arg(&stack_path)
+        .output()
+        .unwrap();
+    assert!(explain.status.success(), "{}", String::from_utf8_lossy(&explain.stderr));
+    let out = String::from_utf8_lossy(&explain.stdout);
+    assert!(out.contains("P0 Safety"), "unexpected output: {out}");
+    assert!(out.contains("craft_start(recipe=68)"), "unexpected output: {out}");
+    let merged_section = out.split("Merged execution order:").nth(1).unwrap();
+    let pos_start = merged_section.find("craft_start(recipe=68)").unwrap();
+    let pos_travel = merged_section.find("travel").unwrap();
+    let pos_collect = merged_section.find("craft_collect(recipe=68)").unwrap();
+    assert!(
+        pos_start < pos_travel && pos_travel < pos_collect,
+        "unexpected merged order:\n{merged_section}"
+    );
+
+    let rm = Command::new(gmind_bin())
+        .args(["stack", "remove"])
+        .arg(&stack_path)
+        .arg("salve-batch")
+        .output()
+        .unwrap();
+    assert!(rm.status.success(), "{}", String::from_utf8_lossy(&rm.stderr));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

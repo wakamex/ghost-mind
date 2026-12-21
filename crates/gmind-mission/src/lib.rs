@@ -8,6 +8,7 @@ pub mod resolve;
 pub mod runner;
 pub mod safety;
 pub mod signature;
+pub mod stack;
 pub mod step;
 
 pub use ghost_world;
@@ -39,6 +40,12 @@ pub use signature::{
     SIG_BLOCK_END, SIG_BLOCK_START, TribeRoster, VerificationResult, compute_kid,
     default_roster_path, format_signature_block, load_default_roster, load_roster_from,
     split_signed_mission_text, verify_signed_mission_text,
+};
+pub use stack::{
+    MergedStep, ResourceClaim, ResourceConflict, ScheduledAction, StackFile, StackFileEntry,
+    StackRunReport, StackedMission, StackedMissionSummary, StackedPlan, StepLane, apply_stack_plan,
+    build_stack_plan, explain_stack, load_stack_file, load_stacked_missions_from_file,
+    merge_mission_stack, parse_cli_mission_spec, save_stack_file, step_lane_and_resources,
 };
 pub use step::{
     MissionStep, ModuleTarget, RiskOverrides, STEP_DOCS, Step, StepDoc, Target, WreckLookout,

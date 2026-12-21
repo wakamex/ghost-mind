@@ -1,0 +1,9 @@
+mission "Craft Thermal Salves"
+description "Print a batch of Thermal Salves on an onboard Emergency Printer"
+format 1
+allow scopes observe, nav, cargo, industry
+allow actions craft
+require module "Emergency Printer"
+param runs: integer = 2 [1..20]
+---
+craft "Emergency Printer" recipe=68 runs=$runs

@@ -373,6 +373,9 @@ async fn plan_step_dry_run(
                 "fit": fit,
             })
         }
+        Step::FinishOrders { among_players } => {
+            json!({"action": "finish_orders", "among_players": among_players})
+        }
         Step::Call {
             command, arguments, ..
         } => {
@@ -392,7 +395,7 @@ async fn plan_step_dry_run(
     })
 }
 
-async fn execute_step(
+pub(crate) async fn execute_step(
     client: &mut impl GhostClient,
     idx: usize,
     step: &Step,
@@ -811,6 +814,51 @@ async fn execute_step(
                 options,
             )
             .await?
+        }
+        Step::FinishOrders { .. } => {
+            let mut collected = Vec::new();
+            for _ in 0..options.max_flight_polls {
+                let snap = read_safety_snapshot(client, &options.limits).await?;
+                if let SafetyVerdict::Refuse(reasons) =
+                    evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
+                {
+                    return Err(handle_inflight_abort(
+                        client,
+                        &snap,
+                        "aborted during finish_orders",
+                        &reasons,
+                        options,
+                    )
+                    .await);
+                }
+                let ind = client.call("list_industry", json!({})).await?;
+                let mut any_running = false;
+                for m in ind["modules"].as_array().into_iter().flatten() {
+                    let Some(mid) = m.get("module_id").filter(|v| !v.is_null()) else {
+                        continue;
+                    };
+                    match m["job"]["state"].as_str() {
+                        Some("ready") | Some("complete") | Some("done") => {
+                            let res = client
+                                .call(
+                                    "collect_output",
+                                    json!({"module_id": mid, "destination_id": 0}),
+                                )
+                                .await?;
+                            collected.push(json!({"module_id": mid, "collected": res}));
+                        }
+                        Some("running") | Some("active") | Some("in_progress") => {
+                            any_running = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if !any_running {
+                    break;
+                }
+                client.wait_event(&[], options.poll_interval).await?;
+            }
+            json!({"collected_count": collected.len(), "collected": collected})
         }
         Step::Call {
             command, arguments, ..
@@ -1393,7 +1441,7 @@ async fn execute_craft(
     bail!("craft job on {} did not finish before timeout", resolved.type_name)
 }
 
-fn module_job_state(industry: &Value, module_id: &Value) -> Option<String> {
+pub(crate) fn module_job_state(industry: &Value, module_id: &Value) -> Option<String> {
     industry["modules"]
         .as_array()
         .into_iter()
@@ -1403,7 +1451,10 @@ fn module_job_state(industry: &Value, module_id: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-async fn find_cargo_item(client: &mut impl GhostClient, type_name: &str) -> Result<Option<Value>> {
+pub(crate) async fn find_cargo_item(
+    client: &mut impl GhostClient,
+    type_name: &str,
+) -> Result<Option<Value>> {
     let cargo = client.call("list_cargo", json!({})).await?;
     Ok(cargo["items"]
         .as_array()
@@ -1417,7 +1468,7 @@ async fn find_cargo_item(client: &mut impl GhostClient, type_name: &str) -> Resu
         .and_then(|i| i.get("item_id").cloned()))
 }
 
-async fn handle_inflight_abort(
+pub(crate) async fn handle_inflight_abort(
     client: &mut impl GhostClient,
     snap: &SafetySnapshot,
     label: &str,
