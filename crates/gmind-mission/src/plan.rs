@@ -570,6 +570,7 @@ pub async fn apply_plan(
     let mut exec_opts = options.clone();
     exec_opts.dry_run = false;
     exec_opts.limits = limits;
+    exec_opts.avoid_zones = overlay.avoid_zones.clone();
 
     let report = run_mission(client, &mission_steps, &exec_opts).await?;
     Ok(RunReport {

@@ -1,15 +1,18 @@
-//! Safe mission runner with `--dry-run`, anti-sun shade parking, and continuous threat checks.
+//! Safe mission runner with `--dry-run`, anti-sun shade parking, continuous threat checks,
+//! and live `ghost-world` backup execution (escape to shade / consumable wrap on preemption).
 
+use crate::overlay::AvoidZone;
 use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, find_nearest_occluder, norm,
     resolve_mining_module, resolve_module, resolve_stargate, resolve_target, sub,
 };
 use crate::safety::{
-    SafetyLimits, SafetySnapshot, SafetyVerdict, ensure_certified, evaluate_inflight,
-    evaluate_preflight, read_safety_snapshot,
+    SafetyLimits, SafetySnapshot, SafetyVerdict, build_live_world_state, ensure_certified,
+    evaluate_inflight, evaluate_preflight, read_safety_snapshot, select_backup_plan,
 };
 use crate::step::{MissionStep, ModuleTarget, Step, Target, TypeTarget};
 use anyhow::{Context, Result, bail};
+use ghost_world::safety_filter::BackupPrimitive;
 use gmind_client::GhostClient;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -29,6 +32,12 @@ pub struct RunOptions {
     pub dry_run: bool,
     /// When true, allows `{"do": "call", ...}` steps to run.
     pub allow_raw_call: bool,
+    /// When true (default), an in-flight threat or thermal abort executes the highest-ranked
+    /// `ghost_world::safety_filter` backup plan (such as Thermal Salve + escape to shade) before
+    /// stopping and returning an error. When false, stops immediately without moving.
+    pub auto_escape: bool,
+    /// Local private avoid/kill zones passed into `ghost_world::safety_filter`.
+    pub avoid_zones: Vec<AvoidZone>,
     /// Safety thresholds checked before and during execution.
     pub limits: SafetyLimits,
     /// Poll interval while waiting for guided flight or wait steps.
@@ -42,11 +51,23 @@ impl Default for RunOptions {
         Self {
             dry_run: false,
             allow_raw_call: false,
+            auto_escape: true,
+            avoid_zones: Vec::new(),
             limits: SafetyLimits::default(),
             poll_interval: Duration::from_secs(2),
             max_flight_polls: 180,
         }
     }
+}
+
+/// Summary of a `ghost-world` emergency backup executed after an in-flight safety preemption.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BackupExecution {
+    pub action: String,
+    pub thermal_salve_used: bool,
+    pub psyche_inoc_used: bool,
+    pub destination: Option<[f64; 3]>,
+    pub reached_shade: bool,
 }
 
 /// Outcome recorded for one executed (or dry-run planned) mission step.
@@ -449,8 +470,10 @@ async fn execute_step(
                 if let SafetyVerdict::Refuse(reasons) =
                     evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
                 {
-                    let _ = client.call("stop", json!({})).await;
-                    bail!("aborted during recharge: {}", reasons.join("; "));
+                    return Err(
+                        handle_inflight_abort(client, &snap, "aborted during recharge", &reasons, options)
+                            .await,
+                    );
                 }
                 last_cap = snap.capacitor;
                 if snap.capacitor >= *to {
@@ -592,8 +615,10 @@ async fn execute_step(
                 if let SafetyVerdict::Refuse(reasons) =
                     evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
                 {
-                    let _ = client.call("stop", json!({})).await;
-                    bail!("aborted during wait: {}", reasons.join("; "));
+                    return Err(
+                        handle_inflight_abort(client, &snap, "aborted during wait", &reasons, options)
+                            .await,
+                    );
                 }
             }
             json!({"waited_s": seconds})
@@ -865,8 +890,10 @@ async fn monitor_guided_flight(
         if let SafetyVerdict::Refuse(reasons) =
             evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
         {
-            let _ = client.call("stop", json!({})).await;
-            bail!("aborted flight for safety: {}", reasons.join("; "));
+            return Err(
+                handle_inflight_abort(client, &snap, "aborted flight for safety", &reasons, options)
+                    .await,
+            );
         }
         if stop_when_shaded && snap.is_shaded(options.limits.sunlit_k) {
             let _ = client.call("stop", json!({})).await;
@@ -989,7 +1016,7 @@ async fn execute_cast(
         .max(0.0) as u32;
     ensure_certified(
         "cast",
-        snap.certify_cast(dest_pos, spread, dest_k, salves, &[]),
+        snap.certify_cast(dest_pos, spread, dest_k, salves, &options.avoid_zones),
     )?;
 
     client.call("cast_plot", plot_args).await?;
@@ -1007,7 +1034,14 @@ async fn execute_cast(
             evaluate_inflight(&cur, baseline_hull_damage, &options.limits)
         {
             let _ = client.call("cast_abort", json!({})).await;
-            bail!("cast aborted before commit for safety: {}", reasons.join("; "));
+            return Err(handle_inflight_abort(
+                client,
+                &cur,
+                "cast aborted before commit for safety",
+                &reasons,
+                options,
+            )
+            .await);
         }
     }
 
@@ -1015,7 +1049,7 @@ async fn execute_cast(
     let pre_commit = read_safety_snapshot(client, &options.limits).await?;
     ensure_certified(
         "cast_commit",
-        pre_commit.certify_cast(dest_pos, spread, dest_k, salves, &[]),
+        pre_commit.certify_cast(dest_pos, spread, dest_k, salves, &options.avoid_zones),
     )?;
     client.call("cast_commit", json!({})).await?;
 
@@ -1048,7 +1082,7 @@ async fn execute_jump(
     options: &RunOptions,
 ) -> Result<Value> {
     let snap = read_safety_snapshot(client, &options.limits).await?;
-    ensure_certified("jump", snap.certify_jump(&[]))?;
+    ensure_certified("jump", snap.certify_jump(&options.avoid_zones))?;
     let start_system = snap.solar_system_id;
 
     let (ball_id, label) = if let Some(g) = gate_to {
@@ -1075,7 +1109,7 @@ async fn execute_jump(
     }
 
     let pre = read_safety_snapshot(client, &options.limits).await?;
-    ensure_certified("jump_gate", pre.certify_jump(&[]))?;
+    ensure_certified("jump_gate", pre.certify_jump(&options.avoid_zones))?;
     client.call("jump_gate", json!({"ball_id": ball_id})).await?;
 
     for _ in 0..options.max_flight_polls.min(30) {
@@ -1141,11 +1175,18 @@ async fn execute_harvest(
         if let SafetyVerdict::Refuse(reasons) =
             evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
         {
-            bail!("harvest refused before cut for safety: {}", reasons.join("; "));
+            return Err(handle_inflight_abort(
+                client,
+                &snap,
+                "harvest refused before cut for safety",
+                &reasons,
+                options,
+            )
+            .await);
         }
         ensure_certified(
             "start_mining",
-            snap.certify_start_mining(&rock.ball_id, None, &[]),
+            snap.certify_start_mining(&rock.ball_id, None, &options.avoid_zones),
         )?;
 
         let before = cargo_yield_value(client, yields).await.unwrap_or(0.0);
@@ -1168,21 +1209,21 @@ async fn execute_harvest(
         }
         .max(1);
 
-        let mut aborted: Option<String> = None;
+        let mut aborted: Option<(SafetySnapshot, Vec<String>)> = None;
         for _ in 0..polls {
             client.wait_event(&[], wait_slice).await?;
             let mid = read_safety_snapshot(client, &options.limits).await?;
             if let SafetyVerdict::Refuse(reasons) =
                 evaluate_inflight(&mid, baseline_hull_damage, &options.limits)
             {
-                aborted = Some(reasons.join("; "));
+                aborted = Some((mid, reasons));
                 break;
             }
             if let Err(err) = ensure_certified(
                 "mining_corridor",
-                mid.certify_start_mining(&rock.ball_id, None, &[]),
+                mid.certify_start_mining(&rock.ball_id, None, &options.avoid_zones),
             ) {
-                aborted = Some(format!("{err:#}"));
+                aborted = Some((mid, vec![format!("{err:#}")]));
                 break;
             }
         }
@@ -1191,8 +1232,15 @@ async fn execute_harvest(
             .call("stop_mining", json!({"module_id": miner.module_id}))
             .await;
 
-        if let Some(reason) = aborted {
-            bail!("harvest aborted and stopped beam for safety: {reason}");
+        if let Some((mid, reasons)) = aborted {
+            return Err(handle_inflight_abort(
+                client,
+                &mid,
+                "harvest aborted and stopped beam for safety",
+                &reasons,
+                options,
+            )
+            .await);
         }
 
         cuts_done += 1;
@@ -1367,6 +1415,197 @@ async fn find_cargo_item(client: &mut impl GhostClient, type_name: &str) -> Resu
                 .is_some_and(|n| n.eq_ignore_ascii_case(type_name))
         })
         .and_then(|i| i.get("item_id").cloned()))
+}
+
+async fn handle_inflight_abort(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    label: &str,
+    reasons: &[String],
+    options: &RunOptions,
+) -> anyhow::Error {
+    if !options.auto_escape {
+        let _ = client.call("stop", json!({})).await;
+        return anyhow::anyhow!("{label}: {}", reasons.join("; "));
+    }
+    match execute_backup_plan(client, snap, options).await {
+        Ok(exec) => anyhow::anyhow!(
+            "{label}: {}; executed ghost-world backup: {} (salve={}, psyche={}, shaded={})",
+            reasons.join("; "),
+            exec.action,
+            exec.thermal_salve_used,
+            exec.psyche_inoc_used,
+            exec.reached_shade
+        ),
+        Err(err) => {
+            let _ = client.call("stop", json!({})).await;
+            anyhow::anyhow!(
+                "{label}: {}; backup execution failed ({err:#}); ship stopped",
+                reasons.join("; ")
+            )
+        }
+    }
+}
+
+/// Evaluates `ghost_world::safety_filter` against live telemetry and executes the highest-ranked
+/// emergency backup plan (consumable wrap plus `Shade`, `AwayThenShade`, or `Hold`).
+pub async fn execute_backup_plan(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    options: &RunOptions,
+) -> Result<BackupExecution> {
+    let ws = build_live_world_state(client, snap, &options.avoid_zones).await;
+    let plan = select_backup_plan(&ws);
+
+    let mut thermal_salve_used = false;
+    let mut psyche_inoc_used = false;
+
+    if let Some(ref backup) = plan {
+        if backup.use_thermal_salve
+            && let Ok(Some(item_id)) = find_cargo_item(client, "Thermal Salve").await
+            && client.call("use_item", json!({"item_id": item_id})).await.is_ok()
+        {
+            thermal_salve_used = true;
+        }
+        if backup.use_psyche_inoc
+            && let Ok(Some(item_id)) = find_cargo_item(client, "Psyche Inoculation").await
+            && client.call("use_item", json!({"item_id": item_id})).await.is_ok()
+        {
+            psyche_inoc_used = true;
+        }
+    }
+
+    match plan.map(|b| b.primitive) {
+        Some(BackupPrimitive::Shade {
+            point,
+            undock_first,
+            ..
+        }) => {
+            if undock_first {
+                let _ = client.call("undock", json!({})).await;
+            }
+            let shaded = fly_backup_leg(client, point, true, options).await;
+            let _ = client.call("stop", json!({})).await;
+            Ok(BackupExecution {
+                action: format!(
+                    "Shade to [{:.0}, {:.0}, {:.0}]",
+                    point[0], point[1], point[2]
+                ),
+                thermal_salve_used,
+                psyche_inoc_used,
+                destination: Some(point),
+                reached_shade: shaded,
+            })
+        }
+        Some(BackupPrimitive::AwayThenShade {
+            escape_point,
+            shade_point,
+            undock_first,
+            ..
+        }) => {
+            if undock_first {
+                let _ = client.call("undock", json!({})).await;
+            }
+            let _ = fly_backup_leg(client, escape_point, false, options).await;
+            let shaded = fly_backup_leg(client, shade_point, true, options).await;
+            let _ = client.call("stop", json!({})).await;
+            Ok(BackupExecution {
+                action: format!(
+                    "AwayThenShade via [{:.0}, {:.0}, {:.0}] to [{:.0}, {:.0}, {:.0}]",
+                    escape_point[0],
+                    escape_point[1],
+                    escape_point[2],
+                    shade_point[0],
+                    shade_point[1],
+                    shade_point[2]
+                ),
+                thermal_salve_used,
+                psyche_inoc_used,
+                destination: Some(shade_point),
+                reached_shade: shaded,
+            })
+        }
+        _ => {
+            // If currently sunlit with a nearby occluder, still try anti-sun shade before stopping.
+            if !snap.is_shaded(options.limits.sunlit_k)
+                && let Ok(occ) = find_nearest_occluder(client, DEFAULT_SHADE_SEARCH_M).await
+                && let Ok(geom) =
+                    compute_anti_sun_shade_point(client, &occ.ball_id, DEFAULT_SHADE_CLEARANCE_M)
+                        .await
+            {
+                let shaded = fly_backup_leg(client, geom.shade_point, true, options).await;
+                let _ = client.call("stop", json!({})).await;
+                return Ok(BackupExecution {
+                    action: format!(
+                        "FallbackShade behind {} to [{:.0}, {:.0}, {:.0}]",
+                        occ.ball_id,
+                        geom.shade_point[0],
+                        geom.shade_point[1],
+                        geom.shade_point[2]
+                    ),
+                    thermal_salve_used,
+                    psyche_inoc_used,
+                    destination: Some(geom.shade_point),
+                    reached_shade: shaded,
+                });
+            }
+            let _ = client.call("stop", json!({})).await;
+            Ok(BackupExecution {
+                action: "Hold".into(),
+                thermal_salve_used,
+                psyche_inoc_used,
+                destination: None,
+                reached_shade: snap.is_shaded(options.limits.sunlit_k),
+            })
+        }
+    }
+}
+
+async fn fly_backup_leg(
+    client: &mut impl GhostClient,
+    point: [f64; 3],
+    stop_when_shaded: bool,
+    options: &RunOptions,
+) -> bool {
+    if client
+        .call(
+            "fly_to",
+            json!({
+                "ball_id": 0,
+                "x": point[0],
+                "y": point[1],
+                "z": point[2],
+                "distance": POINT_GAP_M,
+                "go_around": true,
+            }),
+        )
+        .await
+        .is_err()
+    {
+        return false;
+    }
+
+    let max_polls = options.max_flight_polls.clamp(1, 60);
+    for _ in 0..max_polls {
+        let _ = client.wait_event(&[], options.poll_interval).await;
+        if let Ok(temp) = client.call("get_temperature", json!({})).await {
+            let ext = temp["external"].as_f64().unwrap_or(f64::INFINITY);
+            if stop_when_shaded && ext < options.limits.sunlit_k {
+                return true;
+            }
+        }
+        if let Ok(flight) = client.call("get_flight_input", json!({})).await
+            && flight["guided"]["flight"].is_null()
+        {
+            return client
+                .call("get_temperature", json!({}))
+                .await
+                .ok()
+                .and_then(|t| t["external"].as_f64())
+                .is_some_and(|ext| ext < options.limits.sunlit_k);
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1770,5 +2009,86 @@ mod tests {
         assert!(client.history().iter().any(|c| c.command == "stop_mining"));
         assert!(client.history().iter().any(|c| c.command == "start_job"));
         assert!(client.history().iter().any(|c| c.command == "collect_output"));
+    }
+
+    #[tokio::test]
+    async fn inflight_threat_executes_ghost_world_shade_backup_and_salve() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        // Sunlit ship with rising heat and a Thermal Salve in cargo; after backup fly_to, enters shade.
+        client.push_reply(
+            "get_temperature",
+            json!({"external": 620.0, "internal": 200.0, "overheat_at": 500.0}),
+        );
+        client.push_reply(
+            "get_temperature",
+            json!({"external": 620.0, "internal": 470.0, "overheat_at": 500.0}),
+        );
+        client.set_default(
+            "get_temperature",
+            json!({"external": 80.0, "internal": 180.0, "overheat_at": 500.0}),
+        );
+        client.set_default(
+            "get_shell_status",
+            json!({"shell_points": 5.0, "shell_points_cap": 100.0, "heat_grace": 0.85}),
+        );
+        client.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 9001, "type_name": "Thermal Salve", "quantity": 4.0}]}),
+        );
+        client.set_default("use_item", json!({"ok": true}));
+
+        let steps = parse_mission_str(r#"[{"do": "wait", "seconds": 5}]"#).unwrap();
+        let err = run_mission(
+            &mut client,
+            &steps,
+            &RunOptions {
+                poll_interval: Duration::ZERO,
+                auto_escape: true,
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("executed ghost-world backup"), "got: {msg}");
+        assert!(msg.contains("shaded=true"), "got: {msg}");
+        assert!(
+            client.history().iter().any(|c| c.command == "fly_to"),
+            "backup should fly to shade occluder"
+        );
+        assert!(
+            client.history().iter().any(|c| c.command == "stop"),
+            "backup should stop after reaching shade"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_only_option_skips_backup_escape_and_stops_immediately() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        client.push_reply("list_ships", json!({"ships": []}));
+        client.set_default(
+            "list_ships",
+            json!({"ships": [{"ball_id": "att-1", "npc": true, "type_name": "Raider", "distance": 15_000.0, "targeting_me": true}]}),
+        );
+
+        let steps = parse_mission_str(r#"[{"do": "wait", "seconds": 5}]"#).unwrap();
+        let err = run_mission(
+            &mut client,
+            &steps,
+            &RunOptions {
+                poll_interval: Duration::ZERO,
+                auto_escape: false,
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("aborted during wait"), "got: {msg}");
+        assert!(!msg.contains("executed ghost-world backup"), "got: {msg}");
+        assert!(!client.history().iter().any(|c| c.command == "fly_to"));
+        assert!(client.history().iter().any(|c| c.command == "stop"));
     }
 }

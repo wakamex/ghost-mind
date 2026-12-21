@@ -28,10 +28,10 @@ pub use resolve::{
     compute_anti_sun_shade_point, resolve_ability, resolve_mining_module, resolve_module,
     resolve_stargate, resolve_target,
 };
-pub use runner::{RunOptions, RunReport, StepOutcome, run_mission};
+pub use runner::{BackupExecution, RunOptions, RunReport, StepOutcome, execute_backup_plan, run_mission};
 pub use safety::{
-    NearbyShipSummary, SafetyLimits, SafetySnapshot, SafetyVerdict, evaluate_inflight,
-    evaluate_preflight, read_safety_snapshot,
+    NearbyShipSummary, SafetyLimits, SafetySnapshot, SafetyVerdict, build_live_world_state,
+    evaluate_inflight, evaluate_preflight, read_safety_snapshot, select_backup_plan,
 };
 pub use step::{
     MissionStep, ModuleTarget, RiskOverrides, STEP_DOCS, Step, StepDoc, Target, WreckLookout,

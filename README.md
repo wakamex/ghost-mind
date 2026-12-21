@@ -132,11 +132,11 @@ gmind apply run.plan.json
 
 ## Safety checks and current limits
 
-gmind uses the shared `ghost-world` safety certifier, thermal model, shadow solver, and decision replay crate alongside a stop-on-threat runner. `cast`, `jump`, and `harvest` steps are certified through `ghost-world::safety_filter` before acting (checking thermal/salve margin for casts and beam-corridor clearances for mining), while your optional local overlay (`overlay.toml`, never touched by mission import) can add tighter clearance/shell limits, forbidden solar systems, hostile pilot names, and avoid zones; it can only tighten safety, never loosen it.
+gmind uses the shared `ghost-world` safety certifier, thermal model, shadow solver, and decision replay crate. `cast`, `jump`, and `harvest` steps are certified through `ghost-world::safety_filter` before acting (checking thermal/salve margin for casts and beam-corridor clearances for mining), and in-flight aborts execute the highest-ranked `ghost-world` emergency backup plan (consumable wrap plus `Shade` / `AwayThenShade` escape) before stopping, unless `--stop-only` is passed. Your optional local overlay (`overlay.toml`, never touched by mission import) can add tighter clearance/shell limits, forbidden solar systems, hostile pilot names, and avoid zones; it can only tighten safety, never loosen it.
 
 - Preflight refuses to start if the ship is not in space, another player ship is within 25 km, any ship is targeting or attacking you, or shell injuries exceed 30.
-- In-flight monitoring aborts and calls `stop` (or `stop_mining` / `cast_abort` when active) if a player enters 25 km, anything targets or attacks you, hull damage increases, or internal temperature comes within 50 K of overheat while sunlit.
-- `gmind` does not evade or fight; it stops and returns control to you.
+- In-flight monitoring cancels any active mining beam or cast plot if a player enters 25 km, anything targets or attacks you, hull damage increases, or internal temperature comes within 50 K of overheat while sunlit, then runs the `ghost-world` backup escape to shade and stops (pass `--stop-only` to stop in place instead).
+- `gmind` does not fight; it escapes to shade and returns control to you.
 - `gmind run` refuses risk-override fields and refuses raw `call` steps unless `--allow-raw-call` is passed explicitly.
 - Pass `--scopes observe,nav,cargo,ship,industry` to `gmind pair` if you plan to run `harvest` or `craft` missions.
 - The macOS Unix socket transport follows the client's documented 4-byte big-endian framing and registry layout, tested locally against a framed Unix socket test server; verify `gmind instances` and `gmind status` first against a live macOS client before flying.

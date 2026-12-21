@@ -179,6 +179,9 @@ enum Command {
     Apply {
         /// Path to the saved plan JSON file from `gmind plan --out`.
         plan: PathBuf,
+        /// Stop in place on in-flight safety aborts instead of executing ghost-world shade escape.
+        #[arg(long)]
+        stop_only: bool,
         /// Output the run report as JSON.
         #[arg(long)]
         json: bool,
@@ -197,6 +200,9 @@ enum Command {
         /// Allow untyped `{"do": "call", ...}` steps in the mission.
         #[arg(long)]
         allow_raw_call: bool,
+        /// Stop in place on in-flight safety aborts instead of executing ghost-world shade escape.
+        #[arg(long)]
+        stop_only: bool,
         /// Output the run report as JSON.
         #[arg(long)]
         json: bool,
@@ -298,12 +304,17 @@ async fn run() -> Result<()> {
             )
             .await
         }
-        Command::Apply { plan, json: as_json } => {
+        Command::Apply {
+            plan,
+            stop_only,
+            json: as_json,
+        } => {
             cmd_apply(
                 &cli.program,
                 cli.character.as_deref(),
                 cli.pid,
                 &plan,
+                stop_only,
                 as_json,
             )
             .await
@@ -313,6 +324,7 @@ async fn run() -> Result<()> {
             params,
             dry_run,
             allow_raw_call,
+            stop_only,
             json: as_json,
         } => {
             cmd_run(
@@ -323,6 +335,7 @@ async fn run() -> Result<()> {
                 &params,
                 dry_run,
                 allow_raw_call,
+                stop_only,
                 as_json,
             )
             .await
@@ -1027,6 +1040,7 @@ async fn cmd_apply(
     character: Option<&str>,
     pid: Option<u64>,
     plan_path: &Path,
+    stop_only: bool,
     as_json: bool,
 ) -> Result<()> {
     let raw = std::fs::read_to_string(plan_path)
@@ -1040,7 +1054,11 @@ async fn cmd_apply(
         .await
         .context("claiming Ghost Protocol writer lease")?;
 
-    let result = apply_plan(&mut client, &plan, &overlay, &RunOptions::default()).await;
+    let opts = RunOptions {
+        auto_escape: !stop_only,
+        ..RunOptions::default()
+    };
+    let result = apply_plan(&mut client, &plan, &overlay, &opts).await;
     let _ = client.release().await;
 
     let report = result?;
@@ -1064,6 +1082,7 @@ async fn cmd_run(
     params_raw: &[String],
     dry_run: bool,
     allow_raw_call: bool,
+    stop_only: bool,
     as_json: bool,
 ) -> Result<()> {
     let params = parse_cli_params(params_raw)?;
@@ -1100,6 +1119,8 @@ async fn cmd_run(
     let options = RunOptions {
         dry_run,
         allow_raw_call,
+        auto_escape: !stop_only,
+        avoid_zones: overlay.avoid_zones.clone(),
         limits: overlay.tighten_limits(SafetyLimits::default()),
         ..RunOptions::default()
     };

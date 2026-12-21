@@ -1,16 +1,15 @@
-//! Preflight and in-flight safety gate backed by the shared `ghost-world` certifier.
+//! Preflight, in-flight safety gate, and live `ghost-world` backup planner.
 //!
-//! Converts live ship telemetry into `ghost_world::WorldState`, checks preflight and in-flight
-//! safety invariants (25 km player clearance, targeting/attacking ships, shell injuries > 30,
-//! rising hull damage, sunlit overheat margin, and `ghost_world::safety_filter` certification),
-//! and stops the ship on refusal rather than evading or fighting.
+//! Converts live ship telemetry (plus live sun, occluder, and cargo state) into
+//! `ghost_world::WorldState`, checks preflight and in-flight safety invariants, certifies actions
+//! with `ghost_world::safety_filter`, and selects `BackupPlan` escape trajectories when preempted.
 
 use crate::overlay::AvoidZone;
-use crate::resolve::parse_vec3;
+use crate::resolve::{add, parse_vec3, scale};
 use anyhow::{Context, Result};
 use ghost_world::safety_filter::{
-    NearbyPlayer, ProposedAction, SafetyCalibration, SafetyDecision, ThreatSnapshot, WorldState,
-    evaluate_safety_filter,
+    BackupPlan, LiveOccluder, NearbyPlayer, NearbyRaider, ProposedAction, SafetyCalibration,
+    SafetyDecision, ThreatSnapshot, WorldState, evaluate_safety_filter,
 };
 use gmind_client::GhostClient;
 use serde::Serialize;
@@ -67,6 +66,13 @@ pub struct SafetySnapshot {
     pub overheat_at_k: f64,
     pub shell_points: f64,
     pub shell_points_cap: f64,
+    pub heat_grace: f64,
+    pub heat_triggered: bool,
+    pub heat_immune: bool,
+    pub strain_grace: f64,
+    pub strain_triggered: bool,
+    pub corruption_grace: f64,
+    pub corruption_triggered: bool,
     pub hull_hp: f64,
     pub hull_damage: f64,
     pub capacitor: f64,
@@ -107,14 +113,44 @@ impl SafetySnapshot {
             .iter()
             .map(|p| p.distance_m)
             .fold(f64::INFINITY, f64::min);
+        let nearby_raiders: Vec<NearbyRaider> = self
+            .aggressors
+            .iter()
+            .filter(|a| a.npc)
+            .map(|a| NearbyRaider {
+                ball_id: a.ball_id.clone(),
+                name: if a.type_name.is_empty() {
+                    a.name.clone()
+                } else {
+                    a.type_name.clone()
+                },
+                distance_m: a.distance_m,
+                targeting_me: a.targeting_me,
+                attacking_me: a.attacking_me,
+                pos: None,
+            })
+            .collect();
+        let nearest_raider_m = nearby_raiders
+            .iter()
+            .map(|r| r.distance_m)
+            .fold(f64::INFINITY, f64::min);
 
         WorldState {
             pos: self.position.unwrap_or([0.0, 0.0, 0.0]),
+            speed_mps: self.speed,
             external_k: self.external_k,
             sunlit_external_k: self.external_k.max(ghost_world::SHADOW_TEMP_K),
             internal_k: self.internal_k,
             overheat_at_k: self.overheat_at_k,
+            heat_grace: self.heat_grace,
+            heat_triggered: self.heat_triggered,
+            heat_immune: self.heat_immune,
+            strain_grace: self.strain_grace,
+            strain_triggered: self.strain_triggered,
+            corruption_grace: self.corruption_grace,
+            corruption_triggered: self.corruption_triggered,
             shell_points: self.shell_points,
+            shell_points_cap: self.shell_points_cap.max(1.0),
             hull_hp: self.hull_hp,
             hull_max: self.hull_hp.max(1.0),
             cap_mj: self.capacitor,
@@ -122,12 +158,18 @@ impl SafetySnapshot {
             fuel_kg: self.fuel,
             kill_zones,
             nearby_players,
+            nearby_raiders,
             threats: ThreatSnapshot {
                 under_active_fire: attacking_me,
                 attacking_me,
                 targeting_me,
                 nearest_player_m: if nearest_player_m.is_finite() {
                     Some(nearest_player_m)
+                } else {
+                    None
+                },
+                nearest_raider_m: if nearest_raider_m.is_finite() {
+                    Some(nearest_raider_m)
                 } else {
                     None
                 },
@@ -212,6 +254,142 @@ pub fn ensure_certified(label: &str, decision: SafetyDecision) -> Result<()> {
                 backup.primitive
             )
         }
+    }
+}
+
+/// Enriches a `SafetySnapshot` into a live `ghost_world::WorldState` by querying star positions,
+/// up to 6 nearest solid occluders, and cargo consumables (Thermal Salves, Psyche Inoculations).
+pub async fn build_live_world_state(
+    client: &mut impl GhostClient,
+    snapshot: &SafetySnapshot,
+    avoid_zones: &[AvoidZone],
+) -> WorldState {
+    let mut ws = snapshot.to_world_state(avoid_zones);
+
+    if let Ok(landmarks) = client
+        .call("list_landmarks", json!({"kind": "sun"}))
+        .await
+    {
+        let suns: Vec<[f64; 3]> = landmarks["landmarks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|lm| {
+                lm["kind"]
+                    .as_str()
+                    .is_none_or(|k| k.eq_ignore_ascii_case("sun") || k.eq_ignore_ascii_case("star"))
+            })
+            .filter_map(|lm| parse_vec3(&lm["position"]))
+            .collect();
+        if !suns.is_empty() {
+            ws.sun_pos = suns[0];
+            ws.suns = suns;
+        }
+    }
+
+    if let Ok(cargo) = client.call("list_cargo", json!({})).await {
+        let mut salves = 0u64;
+        let mut psyche = 0u64;
+        for item in cargo["items"].as_array().into_iter().flatten() {
+            let qty = item["quantity"].as_f64().unwrap_or(0.0).max(0.0) as u64;
+            match item["type_name"].as_str().unwrap_or("") {
+                name if name.eq_ignore_ascii_case("Thermal Salve") => salves += qty,
+                name if name.eq_ignore_ascii_case("Psyche Inoculation") => psyche += qty,
+                _ => {}
+            }
+        }
+        ws.thermal_salves = u32::try_from(salves).unwrap_or(u32::MAX);
+        ws.psyche_inoculations = u32::try_from(psyche).unwrap_or(u32::MAX);
+    }
+
+    if let Some(ship_pos) = snapshot.position
+        && let Ok(nearby) = client
+            .call(
+                "list_nearby",
+                json!({"distance": 300_000.0, "skip_category_ids": [2]}),
+            )
+            .await
+    {
+        let mut candidates: Vec<(f64, String, String, bool)> = nearby["objects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|obj| {
+                let category = obj["category_name"].as_str().unwrap_or("");
+                let group = obj["group_name"].as_str().unwrap_or("");
+                let type_name = obj["type_name"].as_str().unwrap_or("");
+                if category.eq_ignore_ascii_case("Ship")
+                    || category.eq_ignore_ascii_case("Drone")
+                    || group.eq_ignore_ascii_case("Dungeon Decor")
+                {
+                    return None;
+                }
+                let is_solid = category.eq_ignore_ascii_case("Asteroid")
+                    || category.eq_ignore_ascii_case("Structure")
+                    || group.contains("Wreck")
+                    || type_name.contains("Wreck");
+                if !is_solid {
+                    return None;
+                }
+                let ball_id = obj["ball_id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| obj["ball_id"].as_u64().map(|n| n.to_string()))?;
+                let dist = obj["distance"].as_f64().unwrap_or(f64::INFINITY);
+                let despawnable = group.contains("Wreck") || type_name.contains("Wreck");
+                let label = if !type_name.is_empty() {
+                    type_name.to_owned()
+                } else {
+                    category.to_owned()
+                };
+                Some((dist, ball_id, label, despawnable))
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        for (dist, ball_id, name, despawnable) in candidates.into_iter().take(6) {
+            let Ok(dir_reply) = client
+                .call("get_direction", json!({"ball_id": ball_id}))
+                .await
+            else {
+                continue;
+            };
+            let Some(dir) = parse_vec3(&dir_reply["direction"]) else {
+                continue;
+            };
+            let centre_dist = dir_reply["centre_distance"]
+                .as_f64()
+                .unwrap_or(dist + 120.0);
+            let surface_dist = dir_reply["distance"].as_f64().unwrap_or(dist);
+            let radius_m = (centre_dist - surface_dist).max(20.0);
+            let pos = add(ship_pos, scale(dir, centre_dist));
+            ws.occluders.push(LiveOccluder {
+                ball_id,
+                name,
+                pos,
+                radius_m,
+                despawnable,
+                is_decor: false,
+                exact_shade_point: None,
+            });
+        }
+    }
+
+    ws
+}
+
+/// Evaluates `ghost_world::safety_filter` against `world` and returns the highest-ranked
+/// `BackupPlan` (if any) for live threat or thermal preemption.
+pub fn select_backup_plan(world: &WorldState) -> Option<BackupPlan> {
+    let cal = SafetyCalibration::default();
+    match evaluate_safety_filter(
+        world,
+        &ProposedAction::PreemptibleStep { target_pos: None },
+        &cal,
+    ) {
+        SafetyDecision::PreemptForBackup { backup, .. } => Some(backup),
+        SafetyDecision::RejectInfeasible { best_backup, .. } => best_backup,
+        SafetyDecision::Allow { best_backup, .. } => Some(best_backup),
     }
 }
 
@@ -349,6 +527,34 @@ pub fn snapshot_from_values(
         overheat_at_k: temp["overheat_at"].as_f64().unwrap_or(500.0),
         shell_points: shell["shell_points"].as_f64().unwrap_or(0.0),
         shell_points_cap: shell["shell_points_cap"].as_f64().unwrap_or(100.0),
+        heat_grace: shell["heat_grace"]
+            .as_f64()
+            .or_else(|| shell["heat"]["grace"].as_f64())
+            .unwrap_or(0.0),
+        heat_triggered: shell["heat_triggered"]
+            .as_bool()
+            .or_else(|| shell["heat"]["triggered"].as_bool())
+            .unwrap_or(false),
+        heat_immune: shell["heat_immune"]
+            .as_bool()
+            .or_else(|| shell["heat"]["immune"].as_bool())
+            .unwrap_or(false),
+        strain_grace: shell["strain_grace"]
+            .as_f64()
+            .or_else(|| shell["strain"]["grace"].as_f64())
+            .unwrap_or(0.0),
+        strain_triggered: shell["strain_triggered"]
+            .as_bool()
+            .or_else(|| shell["strain"]["triggered"].as_bool())
+            .unwrap_or(false),
+        corruption_grace: shell["corruption_grace"]
+            .as_f64()
+            .or_else(|| shell["corruption"]["grace"].as_f64())
+            .unwrap_or(0.0),
+        corruption_triggered: shell["corruption_triggered"]
+            .as_bool()
+            .or_else(|| shell["corruption"]["triggered"].as_bool())
+            .unwrap_or(false),
         hull_hp: vitals["hull_hp"].as_f64().unwrap_or(0.0),
         hull_damage: vitals["hull_damage"].as_f64().unwrap_or(0.0),
         capacitor: vitals["capacitor"].as_f64().unwrap_or(0.0),
