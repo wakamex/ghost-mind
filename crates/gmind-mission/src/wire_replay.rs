@@ -17,7 +17,7 @@ use ghost_world::safety_filter::{
     LiveOccluder, RiskEnvelope, SafetyCalibration, chain,
 };
 use ghost_world::shapes::{Vec3, add, dot, norm, scale, sub};
-use gmind_client::{CatalogSchema, validate_command_arguments};
+use gmind_client::{CatalogSchema, GhostClient, validate_command_arguments};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -1263,6 +1263,474 @@ pub fn replay_wire_logs(
     Ok(report)
 }
 
+/// One endpoint check produced by `probe_live_wire_schema` (`gmind doctor --probe-live`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireProbeCheck {
+    pub endpoint: String,
+    pub status: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_keys: Vec<String>,
+}
+
+/// Summary report returned by `probe_live_wire_schema` (strictly read-only, zero writer lease).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveWireProbeReport {
+    pub ok: bool,
+    pub pass_count: usize,
+    pub warn_count: usize,
+    pub fail_count: usize,
+    pub checks: Vec<WireProbeCheck>,
+}
+
+fn unknown_object_keys(v: &Value, known: &[&str]) -> Vec<String> {
+    let Some(obj) = v.as_object() else {
+        return Vec::new();
+    };
+    let mut extra: Vec<String> = obj
+        .keys()
+        .filter(|k| !known.iter().any(|allowed| allowed == &k.as_str()))
+        .cloned()
+        .collect();
+    extra.sort();
+    extra
+}
+
+/// Runs a strictly read-only patch-day wire-schema compatibility probe across the key Ghost
+/// Protocol telemetry endpoints (`get_ship_state`, `get_temperature`, `get_vitals`,
+/// `get_shell_status`, `list_modules`, `list_abilities`, `list_ships`, `list_cast_targets`,
+/// `get_cast_status`, `list_cargo`, `list_industry`) and flags missing required fields or newly
+/// added/renamed keys before flying any mission.
+pub async fn probe_live_wire_schema(client: &mut impl GhostClient) -> LiveWireProbeReport {
+    let mut checks = Vec::new();
+    let mut push = |endpoint: &str, status: &str, detail: String, unknown_keys: Vec<String>| {
+        checks.push(WireProbeCheck {
+            endpoint: endpoint.to_owned(),
+            status: status.to_owned(),
+            detail,
+            unknown_keys,
+        });
+    };
+
+    // 1. get_ship_state
+    match client.call("get_ship_state", json!({})).await {
+        Ok(v) => {
+            let mut missing = Vec::new();
+            if v["in_space"].as_bool().is_none() {
+                missing.push("in_space");
+            }
+            if v["solar_system_id"].as_u64().is_none() {
+                missing.push("solar_system_id");
+            }
+            if v["in_space"] == true && parse_vec3(&v["position"]).is_none() {
+                missing.push("position");
+            }
+            let extra = unknown_object_keys(
+                &v,
+                &[
+                    "ball_id",
+                    "berthed",
+                    "docked",
+                    "fuel",
+                    "fuel_capacity",
+                    "hull_damage",
+                    "hull_hp",
+                    "in_space",
+                    "position",
+                    "ship_id",
+                    "ship_name",
+                    "ship_type",
+                    "solar_system_id",
+                    "solar_system_name",
+                    "speed",
+                    "type_id",
+                    "type_name",
+                    "velocity",
+                ],
+            );
+            if !missing.is_empty() {
+                push(
+                    "get_ship_state",
+                    "FAIL",
+                    format!("missing required field(s): {}", missing.join(", ")),
+                    extra,
+                );
+            } else if !extra.is_empty() {
+                push(
+                    "get_ship_state",
+                    "WARN",
+                    format!(
+                        "ok (in_space={}, sys={}); new/unrecognized keys: {}",
+                        v["in_space"],
+                        v["solar_system_id"],
+                        extra.join(", ")
+                    ),
+                    extra,
+                );
+            } else {
+                push(
+                    "get_ship_state",
+                    "PASS",
+                    format!("in_space={}, sys={}", v["in_space"], v["solar_system_id"]),
+                    extra,
+                );
+            }
+        }
+        Err(err) => push("get_ship_state", "FAIL", format!("{err:#}"), Vec::new()),
+    }
+
+    // 2. get_temperature
+    match client.call("get_temperature", json!({})).await {
+        Ok(v) => {
+            let ext = v["external"].as_f64();
+            let int = v["internal"].as_f64();
+            let ov = v["overheat_at"].as_f64();
+            if ext.is_none() || int.is_none() || ov.is_none() {
+                push(
+                    "get_temperature",
+                    "FAIL",
+                    format!("missing numeric external/internal/overheat_at in {v}"),
+                    Vec::new(),
+                );
+            } else {
+                push(
+                    "get_temperature",
+                    "PASS",
+                    format!(
+                        "external={:.1} K internal={:.1} K overheat_at={:.1} K",
+                        ext.unwrap_or(0.0),
+                        int.unwrap_or(0.0),
+                        ov.unwrap_or(0.0)
+                    ),
+                    Vec::new(),
+                );
+            }
+        }
+        Err(err) => push("get_temperature", "FAIL", format!("{err:#}"), Vec::new()),
+    }
+
+    // 3. get_vitals (also catches renamed shell-effect keys like `feralization`)
+    match client.call("get_vitals", json!({})).await {
+        Ok(v) => {
+            let mut missing = Vec::new();
+            if v["capacitor"].as_f64().is_none() {
+                missing.push("capacitor");
+            }
+            if v["fuel"].as_f64().is_none() {
+                missing.push("fuel");
+            }
+            if v["hull_damage"].as_f64().is_none() && v["hull_hp"].as_f64().is_none() {
+                missing.push("hull_damage/hull_hp");
+            }
+            let mut unknown_effects = Vec::new();
+            for eff in v["effects"].as_array().into_iter().flatten() {
+                if let Some(k) = eff["key"].as_str() {
+                    let lower = k.to_ascii_lowercase();
+                    if !matches!(
+                        lower.as_str(),
+                        "heat"
+                            | "overheat"
+                            | "overheating"
+                            | "thermal"
+                            | "temporal_drift"
+                            | "strain"
+                            | "feralization"
+                            | "corruption"
+                    ) {
+                        unknown_effects.push(k.to_owned());
+                    }
+                }
+            }
+            unknown_effects.sort();
+            unknown_effects.dedup();
+            if !missing.is_empty() {
+                push(
+                    "get_vitals",
+                    "FAIL",
+                    format!("missing required field(s): {}", missing.join(", ")),
+                    unknown_effects,
+                );
+            } else if !unknown_effects.is_empty() {
+                push(
+                    "get_vitals",
+                    "WARN",
+                    format!(
+                        "unrecognized vitals effect key(s): {}",
+                        unknown_effects.join(", ")
+                    ),
+                    unknown_effects,
+                );
+            } else {
+                push(
+                    "get_vitals",
+                    "PASS",
+                    format!(
+                        "cap={:.1}/{:.1} fuel={:.1} effects={}",
+                        v["capacitor"].as_f64().unwrap_or(0.0),
+                        v["capacitor_capacity"].as_f64().unwrap_or(0.0),
+                        v["fuel"].as_f64().unwrap_or(0.0),
+                        v["effects"].as_array().map_or(0, Vec::len)
+                    ),
+                    Vec::new(),
+                );
+            }
+        }
+        Err(err) => push("get_vitals", "FAIL", format!("{err:#}"), Vec::new()),
+    }
+
+    // 4. get_shell_status
+    match client.call("get_shell_status", json!({})).await {
+        Ok(v) => {
+            let pts = v["shell_points"].as_f64().or_else(|| v["points"].as_f64());
+            let cap = v["shell_points_cap"]
+                .as_f64()
+                .or_else(|| v["points_cap"].as_f64())
+                .or_else(|| v["cap"].as_f64());
+            if pts.is_none() || cap.is_none() {
+                push(
+                    "get_shell_status",
+                    "FAIL",
+                    format!("missing shell_points/cap in {v}"),
+                    Vec::new(),
+                );
+            } else {
+                push(
+                    "get_shell_status",
+                    "PASS",
+                    format!(
+                        "points={:.1}/{:.1}",
+                        pts.unwrap_or(0.0),
+                        cap.unwrap_or(0.0)
+                    ),
+                    Vec::new(),
+                );
+            }
+        }
+        Err(err) => push("get_shell_status", "FAIL", format!("{err:#}"), Vec::new()),
+    }
+
+    // 5. list_modules
+    match client.call("list_modules", json!({})).await {
+        Ok(v) => {
+            if v["modules"].as_array().is_none() {
+                push(
+                    "list_modules",
+                    "FAIL",
+                    "missing `modules` array".into(),
+                    Vec::new(),
+                );
+            } else {
+                let parsed = ghost_world::wire::parse_fitted_modules(&v);
+                push(
+                    "list_modules",
+                    "PASS",
+                    format!(
+                        "modules={} leap={} boosters={} cast_gear={} beam={}",
+                        v["modules"].as_array().map_or(0, Vec::len),
+                        parsed.has_online_leap,
+                        parsed.online_boosters,
+                        parsed.has_casting_gear,
+                        parsed.laser_module_id.is_some()
+                    ),
+                    Vec::new(),
+                );
+            }
+        }
+        Err(err) => push("list_modules", "FAIL", format!("{err:#}"), Vec::new()),
+    }
+
+    // 6. list_abilities
+    match client.call("list_abilities", json!({})).await {
+        Ok(v) => {
+            let parsed = ghost_world::wire::parse_abilities(&v);
+            if v["ship_powered"].as_bool().is_none()
+                && v["modules"].as_array().is_none()
+                && v["abilities"].as_array().is_none()
+            {
+                push(
+                    "list_abilities",
+                    "FAIL",
+                    "missing ship_powered and modules/abilities arrays".into(),
+                    Vec::new(),
+                );
+            } else {
+                push(
+                    "list_abilities",
+                    "PASS",
+                    format!(
+                        "ship_powered={:?} leap_id={}",
+                        parsed.ship_powered,
+                        parsed.leap_module_id.is_some()
+                    ),
+                    Vec::new(),
+                );
+            }
+        }
+        Err(err) => push("list_abilities", "FAIL", format!("{err:#}"), Vec::new()),
+    }
+
+    // 7. list_ships
+    match client.call("list_ships", json!({})).await {
+        Ok(v) => {
+            if let Some(arr) = v["ships"].as_array() {
+                let bad_entries = arr
+                    .iter()
+                    .filter(|s| {
+                        (s["ball_id"].as_u64().is_none() && s["ball_id"].as_str().is_none())
+                            || s["distance"].as_f64().is_none()
+                    })
+                    .count();
+                let null_speeds = arr.iter().filter(|s| s["speed"].is_null()).count();
+                if bad_entries > 0 {
+                    push(
+                        "list_ships",
+                        "FAIL",
+                        format!("{bad_entries}/{} ship entries missing ball_id or distance", arr.len()),
+                        Vec::new(),
+                    );
+                } else {
+                    push(
+                        "list_ships",
+                        "PASS",
+                        format!("ships={} (null_speed={null_speeds})", arr.len()),
+                        Vec::new(),
+                    );
+                }
+            } else {
+                push(
+                    "list_ships",
+                    "FAIL",
+                    "missing `ships` array".into(),
+                    Vec::new(),
+                );
+            }
+        }
+        Err(err) => push("list_ships", "FAIL", format!("{err:#}"), Vec::new()),
+    }
+
+    // 8. list_cast_targets
+    match client.call("list_cast_targets", json!({})).await {
+        Ok(v) => {
+            if let Some(arr) = v["targets"].as_array() {
+                let bad_ids = arr
+                    .iter()
+                    .filter(|t| {
+                        t["target_id"].as_u64().is_none()
+                            && t["target_id"]
+                                .as_str()
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .is_none()
+                    })
+                    .count();
+                let string_ids = arr.iter().filter(|t| t["target_id"].is_string()).count();
+                if bad_ids > 0 {
+                    push(
+                        "list_cast_targets",
+                        "FAIL",
+                        format!("{bad_ids}/{} entries have unparseable target_id", arr.len()),
+                        Vec::new(),
+                    );
+                } else {
+                    push(
+                        "list_cast_targets",
+                        "PASS",
+                        format!("targets={} (string_ids={string_ids})", arr.len()),
+                        Vec::new(),
+                    );
+                }
+            } else {
+                push(
+                    "list_cast_targets",
+                    "FAIL",
+                    "missing `targets` array".into(),
+                    Vec::new(),
+                );
+            }
+        }
+        Err(err) => push("list_cast_targets", "FAIL", format!("{err:#}"), Vec::new()),
+    }
+
+    // 9. get_cast_status
+    match client.call("get_cast_status", json!({})).await {
+        Ok(v) => {
+            if let Some(parsed) = ghost_world::cast::parse_cast_status(&v) {
+                push(
+                    "get_cast_status",
+                    "PASS",
+                    format!(
+                        "plotted={} charging={} aligned={:?} arrival_present={}",
+                        parsed.plotted, parsed.charging, parsed.aligned, parsed.arrival_present
+                    ),
+                    Vec::new(),
+                );
+            } else {
+                push(
+                    "get_cast_status",
+                    "FAIL",
+                    "expected JSON object reply".into(),
+                    Vec::new(),
+                );
+            }
+        }
+        Err(err) => push("get_cast_status", "FAIL", format!("{err:#}"), Vec::new()),
+    }
+
+    // 10. list_cargo
+    match client.call("list_cargo", json!({})).await {
+        Ok(v) => {
+            if let Some(arr) = v["items"].as_array() {
+                push(
+                    "list_cargo",
+                    "PASS",
+                    format!("items={}", arr.len()),
+                    Vec::new(),
+                );
+            } else {
+                push(
+                    "list_cargo",
+                    "FAIL",
+                    "missing `items` array".into(),
+                    Vec::new(),
+                );
+            }
+        }
+        Err(err) => push("list_cargo", "FAIL", format!("{err:#}"), Vec::new()),
+    }
+
+    // 11. list_industry
+    match client.call("list_industry", json!({})).await {
+        Ok(v) => {
+            if let Some(arr) = v["modules"].as_array() {
+                push(
+                    "list_industry",
+                    "PASS",
+                    format!("modules={}", arr.len()),
+                    Vec::new(),
+                );
+            } else {
+                push(
+                    "list_industry",
+                    "FAIL",
+                    "missing `modules` array".into(),
+                    Vec::new(),
+                );
+            }
+        }
+        Err(err) => push("list_industry", "FAIL", format!("{err:#}"), Vec::new()),
+    }
+
+    let pass_count = checks.iter().filter(|c| c.status == "PASS").count();
+    let warn_count = checks.iter().filter(|c| c.status == "WARN").count();
+    let fail_count = checks.iter().filter(|c| c.status == "FAIL").count();
+    LiveWireProbeReport {
+        ok: fail_count == 0,
+        pass_count,
+        warn_count,
+        fail_count,
+        checks,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1319,5 +1787,70 @@ mod tests {
         assert_eq!(report.escape_commands_proposed.get("EscapeCast"), Some(&1));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_wire_probe_passes_on_3871971_shapes_and_flags_patch_day_drift() {
+        let mut ok_client = gmind_client::MockClient::new();
+        ok_client.set_default(
+            "get_ship_state",
+            json!({"ball_id":"9000000000000000001","in_space":true,"position":[1000.0,0.0,0.0],"speed":0.0,"solar_system_id":30000001}),
+        );
+        ok_client.set_default(
+            "get_temperature",
+            json!({"external":2.7,"internal":80.0,"overheat_at":500.0}),
+        );
+        ok_client.set_default(
+            "get_vitals",
+            json!({"capacitor":250.0,"capacitor_capacity":257.0,"fuel":1200.0,"hull_damage":0.0,"effects":[{"key":"feralization","name":"Corruption","grace":0.0,"armed":false,"triggered":false}]}),
+        );
+        ok_client.set_default(
+            "get_shell_status",
+            json!({"shell_points":10.0,"shell_points_cap":100.0}),
+        );
+        ok_client.set_default(
+            "list_modules",
+            json!({"modules":[{"module_id":101,"type_name":"Leap","online":true}]}),
+        );
+        ok_client.set_default(
+            "list_abilities",
+            json!({"ship_powered":true,"modules":[]}),
+        );
+        ok_client.set_default(
+            "list_ships",
+            json!({"ships":[{"ball_id":"9000000000000000010","distance":1500.0,"speed":null}]}),
+        );
+        ok_client.set_default(
+            "list_cast_targets",
+            json!({"targets":[{"kind":"site","name":"D.XVB.M81","target_id":60006246,"distance":1.0e11},{"kind":"site","name":"Cluster","target_id":"9000000000000000074","distance":2.0e11}]}),
+        );
+        ok_client.set_default(
+            "get_cast_status",
+            json!({"arrival":null,"charging":false,"phase":null,"plot":null}),
+        );
+        ok_client.set_default("list_cargo", json!({"items":[]}));
+        ok_client.set_default("list_industry", json!({"modules":[]}));
+
+        let report = probe_live_wire_schema(&mut ok_client).await;
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.fail_count, 0);
+        assert_eq!(report.warn_count, 0);
+        assert_eq!(report.pass_count, 11);
+
+        // Simulate patch-day schema drift: renamed effect key + missing external temp + bad modules.
+        ok_client.set_default("get_temperature", json!({"internal":80.0}));
+        ok_client.set_default(
+            "get_vitals",
+            json!({"capacitor":250.0,"fuel":1200.0,"hull_damage":0.0,"effects":[{"key":"void_rot","grace":0.2}]}),
+        );
+        ok_client.set_default("list_modules", json!({"fitted":[]}));
+        let drifted = probe_live_wire_schema(&mut ok_client).await;
+        assert!(!drifted.ok);
+        assert_eq!(drifted.fail_count, 2);
+        assert_eq!(drifted.warn_count, 1);
+        assert!(drifted
+            .checks
+            .iter()
+            .any(|c| c.endpoint == "get_vitals" && c.unknown_keys == vec!["void_rot"]));
     }
 }

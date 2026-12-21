@@ -21,8 +21,8 @@ use gmind_mission::{
     ghost_world, import_pack, lint_mission, list_pack_missions, load_default_atlas,
     load_default_overlay, load_default_roster, load_overlay_from, load_roster_from,
     load_stack_file, load_stacked_missions_from_file, mission_json_schema, mission_sha256,
-    parse_cli_mission_spec, parse_mission_doc_file, parse_officer_snippet, read_daemon_status,
-    read_safety_snapshot, replay_wire_logs, resolve_mission_path, run_arbiter_daemon_session,
+    parse_cli_mission_spec, parse_mission_doc_file, parse_officer_snippet, probe_live_wire_schema,
+    read_daemon_status, read_safety_snapshot, replay_wire_logs, resolve_mission_path, run_arbiter_daemon_session,
     run_mission, run_shadow_session, run_stack_watched, run_update, save_overlay_to,
     save_roster_to, save_stack_file, spawn_detached_command, split_signed_mission_text,
     starter_overlay_toml, stop_requested, verify_signed_mission_text, WireReplayConfig,
@@ -72,6 +72,9 @@ enum Command {
 
     /// Diagnose Ghost Protocol registry, socket/pipe connectivity, handshake, and token setup.
     Doctor {
+        /// Run a strictly read-only patch-day wire-schema probe across key telemetry endpoints.
+        #[arg(long = "probe-live")]
+        probe_live: bool,
         /// Output structured JSON diagnostics.
         #[arg(long)]
         json: bool,
@@ -1123,9 +1126,10 @@ async fn rt_dispatch(
 ) -> Result<()> {
     let handle = tokio::spawn(async move {
         match command {
-            Command::Doctor { json: as_json } => {
-                cmd_doctor(&program, character.as_deref(), pid, as_json).await
-            }
+            Command::Doctor {
+                probe_live,
+                json: as_json,
+            } => cmd_doctor(&program, character.as_deref(), pid, probe_live, as_json).await,
             Command::Pair { scopes } => {
                 cmd_pair(&program, character.as_deref(), pid, scopes.as_deref()).await
             }
@@ -1394,15 +1398,19 @@ async fn cmd_doctor(
     program: &str,
     character: Option<&str>,
     pid: Option<u64>,
+    probe_live: bool,
     as_json: bool,
 ) -> Result<()> {
     let mut checks: Vec<Value> = Vec::new();
+    let mut probe_report: Option<gmind_mission::LiveWireProbeReport> = None;
     let mut record_check = |name: &str, status: &str, detail: String| {
         if !as_json {
             println!("[{status:<4}] {name}: {detail}");
         }
         checks.push(json!({"check": name, "status": status, "detail": detail}));
     };
+
+    record_check("version", "PASS", gmind_mission::BUILD_VERSION.to_owned());
 
     record_check(
         "platform",
@@ -1555,14 +1563,27 @@ async fn cmd_doctor(
                         );
                         client.login_record(&token_rec);
                         match client.call("get_temperature", json!({})).await {
-                            Ok(temp) => record_check(
-                                "auth_read",
-                                "PASS",
-                                format!(
-                                    "authenticated get_temperature ok (external {:.1} K)",
-                                    temp["external"].as_f64().unwrap_or(0.0)
-                                ),
-                            ),
+                            Ok(temp) => {
+                                record_check(
+                                    "auth_read",
+                                    "PASS",
+                                    format!(
+                                        "authenticated get_temperature ok (external {:.1} K)",
+                                        temp["external"].as_f64().unwrap_or(0.0)
+                                    ),
+                                );
+                                if probe_live {
+                                    let rep = probe_live_wire_schema(&mut client).await;
+                                    for c in &rep.checks {
+                                        record_check(
+                                            &format!("wire/{}", c.endpoint),
+                                            &c.status,
+                                            c.detail.clone(),
+                                        );
+                                    }
+                                    probe_report = Some(rep);
+                                }
+                            }
                             Err(err) => record_check(
                                 "auth_read",
                                 "FAIL",
@@ -1578,7 +1599,26 @@ async fn cmd_doctor(
     }
 
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&json!({"checks": checks}))?);
+        let mut payload = json!({"checks": checks});
+        if let Some(ref rep) = probe_report {
+            payload["wire_probe"] = serde_json::to_value(rep)?;
+        }
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    }
+    if probe_live {
+        match probe_report {
+            Some(ref rep) if !rep.ok => {
+                bail!(
+                    "live wire-schema probe detected {} failure(s) and {} warning(s)",
+                    rep.fail_count,
+                    rep.warn_count
+                );
+            }
+            None => {
+                bail!("--probe-live requested but no authenticated live game client was reachable");
+            }
+            Some(_) => {}
+        }
     }
     Ok(())
 }

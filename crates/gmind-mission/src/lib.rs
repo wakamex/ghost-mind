@@ -103,7 +103,10 @@ pub use update::{
     extract_binary_from_archive, parse_sha256sums, release_target_for_current_host, run_update,
     select_release_assets, sha256_file_hex, stable_tag_is_newer, verify_archive_checksum,
 };
-pub use wire_replay::{WireBucket, WireReplayConfig, WireReplayReport, WireSample, replay_wire_logs};
+pub use wire_replay::{
+    LiveWireProbeReport, WireBucket, WireProbeCheck, WireReplayConfig, WireReplayReport,
+    WireSample, probe_live_wire_schema, replay_wire_logs,
+};
 pub use signature::{
     ALG_MLDSA44_ED25519, MISSION_SIG_CONTEXT, MissionSignature, OfficerEntry, OfficerKeypair,
     SIG_BLOCK_END, SIG_BLOCK_START, TribeRoster, VerificationResult, build_officer_entry,
