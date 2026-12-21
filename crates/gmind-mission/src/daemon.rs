@@ -567,6 +567,15 @@ pub async fn run_shadow_session(
         {
             last_overlay_mtime = Some(mtime);
             if let Ok(reloaded) = load_overlay_from(ov_path) {
+                sink.write(
+                    "decision",
+                    "overlay_reloaded",
+                    json!({
+                        "avoid_zones": reloaded.avoid_zones.len(),
+                        "avoid_pilots": reloaded.avoid_pilots.len(),
+                        "pilot_profiles": reloaded.pilot_profiles.len(),
+                    }),
+                );
                 live_overlay = reloaded;
                 limits = live_overlay.tighten_limits(SafetyLimits {
                     self_character_id: self_char_id,

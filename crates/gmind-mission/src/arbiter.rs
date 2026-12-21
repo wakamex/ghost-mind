@@ -1504,6 +1504,17 @@ pub async fn run_arbiter_daemon_session(
         {
             last_overlay_mtime = Some(mtime);
             if let Ok(reloaded) = load_overlay_from(ov_path) {
+                if let Some(ref sink) = base_options.log {
+                    sink.write(
+                        "decision",
+                        "overlay_reloaded",
+                        json!({
+                            "avoid_zones": reloaded.avoid_zones.len(),
+                            "avoid_pilots": reloaded.avoid_pilots.len(),
+                            "pilot_profiles": reloaded.pilot_profiles.len(),
+                        }),
+                    );
+                }
                 live_overlay = reloaded;
                 limits = live_overlay.tighten_limits(SafetyLimits {
                     self_character_id: self_char_id,
