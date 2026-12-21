@@ -6,7 +6,7 @@ gmind is a cross-platform [Rust](https://www.rust-lang.org/) toolkit for playing
 
 - `crates/ghost-world`: shared world geometry, shadow solver, thermal model, Leap kinematics, safety certifier (`safety_filter`), and decision-snapshot replay (`decision_replay`).
 - `crates/gmind-client`: registry discovery, Unix domain socket transport (4-byte big-endian length-prefixed JSON frames) and Windows message-mode named pipe transport, pairing, private token storage, `Client`, the `GhostClient` async trait, and an offline `MockClient` for tests.
-- `crates/gmind-mission`: typed `Mission` and `Step` parser (bare JSON arrays, `format: 1` JSON envelopes, and strict ASCII plain-text `.gmind` files with enforced top-of-file permission blocks), target and module resolution by type or category, static linter, local private overlay (`overlay.toml`), two-phase `plan` / `apply`, and safety-monitored runner.
+- `crates/gmind-mission`: typed `Mission` and `Step` parser (bare JSON arrays, `format: 1` JSON envelopes, and strict ASCII plain-text `.gmind` files with enforced top-of-file permission blocks), target and module resolution by type or category, static linter, local private overlay (`overlay.toml`), two-phase `plan` / `apply`, priority mission stacking (`stack`), and modular `exec/` executors (`nav`, `harvest`, `dock`, `combat`, `wreck`) under a continuous `ghost-world` guard loop.
 - `crates/gmind`: the `gmind` command-line interface (CLI) binary.
 - `missions/`: portable starter missions written without hardcoded object or module identifiers.
 - `docs/tribe-mission-plan.md`: architecture plan for tribe-scale plain-text mission sharing.

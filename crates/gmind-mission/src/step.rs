@@ -673,9 +673,9 @@ pub const STEP_DOCS: &[StepDoc] = &[
     },
     StepDoc {
         kind: "finish_orders",
-        executable: false,
+        executable: true,
         fields: "among_players?",
-        summary: "Parsed and linted; executed by downstream industrial controller",
+        summary: "Wait for running industry jobs to finish and collect ready outputs",
     },
     StepDoc {
         kind: "cast",
@@ -685,9 +685,9 @@ pub const STEP_DOCS: &[StepDoc] = &[
     },
     StepDoc {
         kind: "static_cast",
-        executable: false,
+        executable: true,
         fields: "target",
-        summary: "Parsed and linted; executed by downstream static-cast controller",
+        summary: "Verify Thermal Salves/shell, initiate static caster, center inside field, and commit",
     },
     StepDoc {
         kind: "jump",
@@ -697,45 +697,45 @@ pub const STEP_DOCS: &[StepDoc] = &[
     },
     StepDoc {
         kind: "scout_system",
-        executable: false,
+        executable: true,
         fields: "expect_system?, refuel?",
-        summary: "Parsed and linted; executed by downstream scout controller",
+        summary: "Survey system map, cast targets, sites, overview, and ships with optional refuel",
     },
     StepDoc {
         kind: "backtrack",
-        executable: false,
+        executable: true,
         fields: "distance?, log_path?",
-        summary: "Parsed and linted; executed by downstream flight controller",
+        summary: "Fly recorded track backwards until a cast direction quotes clear (> 0.95 arrival)",
     },
     StepDoc {
         kind: "creche_exit",
-        executable: false,
+        executable: true,
         fields: "(none)",
-        summary: "Parsed and linted; executed by downstream recovery controller",
+        summary: "Power on, merge Keeper Assembly, loot/fit Leap, and exit Creche",
     },
     StepDoc {
         kind: "harvest",
         executable: true,
         fields: "kind, stock, yields, target?, room?, max_cuts?, cut_s?, max_rock_s?, only_wanted?",
-        summary: "Mine matching asteroids with ghost-world beam-corridor checks until stock or cut limit",
+        summary: "Mine matching asteroids with lens + ghost-world beam-corridor checks until stock or cut limit",
     },
     StepDoc {
         kind: "extract",
-        executable: false,
+        executable: true,
         fields: "want?, seconds?, return_to?, cast_to?, cast_target_id?, cast_away?",
-        summary: "Parsed and linted; executed by downstream extraction controller",
+        summary: "Extract Crude Matter from Fault/Rift retrying CannotActivate/TooHot, then cast away",
     },
     StepDoc {
         kind: "wreck_round",
-        executable: false,
+        executable: true,
         fields: "lookouts, return_to?, room?, standoff_m?, scanner?",
-        summary: "Parsed and linted; executed by downstream salvage controller",
+        summary: "Scan lookouts, rank wrecks by yield/min, skip raider-guarded wrecks, loot, and return",
     },
     StepDoc {
         kind: "kite_drill",
-        executable: false,
+        executable: true,
         fields: "weapon?, types?, max_shots?, max_kills?, max_range_m?, offline_after?",
-        summary: "Parsed and linted; executed by downstream combat controller",
+        summary: "ROE-gated NPC kiting drill with Leap pulses, lead ballistics, and player-free line checks",
     },
 ];
 

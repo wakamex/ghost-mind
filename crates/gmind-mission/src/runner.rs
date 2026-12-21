@@ -428,15 +428,84 @@ async fn plan_step_dry_run(
         Step::FinishOrders { among_players } => {
             json!({"action": "finish_orders", "among_players": among_players})
         }
+        Step::StaticCast { target } => {
+            let resolved = resolve_target(client, target).await?;
+            json!({
+                "action": "static_cast",
+                "target_ball_id": resolved.ball_id,
+                "target_name": resolved.type_name,
+            })
+        }
+        Step::ScoutSystem {
+            expect_system,
+            refuel,
+        } => {
+            json!({"action": "scout_system", "expect_system": expect_system, "refuel": refuel})
+        }
+        Step::Backtrack { distance, log_path } => {
+            json!({"action": "backtrack", "distance": distance, "log_path": log_path})
+        }
+        Step::CrecheExit {} => {
+            json!({"action": "creche_exit"})
+        }
+        Step::Extract {
+            want,
+            seconds,
+            return_to,
+            cast_to,
+            cast_target_id,
+            cast_away,
+        } => {
+            json!({
+                "action": "extract",
+                "want": want,
+                "seconds": seconds,
+                "return_to": return_to,
+                "cast_to": cast_to,
+                "cast_target_id": cast_target_id,
+                "cast_away": cast_away,
+            })
+        }
+        Step::WreckRound {
+            lookouts,
+            return_to,
+            room,
+            ..
+        } => {
+            json!({
+                "action": "wreck_round",
+                "lookouts": lookouts.len(),
+                "return_to": return_to,
+                "room": room,
+            })
+        }
+        Step::KiteDrill {
+            weapon,
+            types,
+            max_shots,
+            offline_after,
+            ..
+        } => {
+            json!({
+                "action": "kite_drill",
+                "weapon": weapon.as_deref().unwrap_or("Railgun"),
+                "types": types,
+                "max_shots": max_shots.unwrap_or(5),
+                "offline_after": offline_after,
+            })
+        }
+        Step::Travel {
+            target: None,
+            point: None,
+            ..
+        } => {
+            bail!("travel step {idx} requires either target or point")
+        }
         Step::Call {
             command, arguments, ..
         } => {
             json!({"action": "call", "command": command, "arguments": arguments})
         }
-        other => bail!(
-            "step {idx} ({}) is parsed and linted by gmind-mission, but is not yet executed by gmind run",
-            other.kind()
-        ),
     };
 
     Ok(StepOutcome {
@@ -507,16 +576,35 @@ pub(crate) async fn execute_step(
             ..
         }
         | Step::Route { point, gap } => {
-            let arrival = fly_point_guarded(
-                client,
-                *point,
-                gap.unwrap_or(POINT_GAP_M),
-                false,
-                baseline_hull_damage,
-                options,
-            )
-            .await?;
-            json!({"point": point, "external_k": arrival.external_k})
+            let here = client
+                .call("get_ship_state", json!({}))
+                .await
+                .ok()
+                .and_then(|s| crate::resolve::parse_vec3(&s["position"]));
+            let dist = here.map_or(0.0, |p| ghost_world::shapes::norm(ghost_world::shapes::sub(*point, p)));
+            if dist >= crate::exec::nav::MULTIHOP_LEAP_MIN_M {
+                let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+                let res = crate::exec::nav::travel_point_multihop(
+                    client,
+                    *point,
+                    gap.unwrap_or(POINT_GAP_M),
+                    false,
+                    &mut ctx,
+                )
+                .await?;
+                json!({"point": point, "multihop": res})
+            } else {
+                let arrival = fly_point_guarded(
+                    client,
+                    *point,
+                    gap.unwrap_or(POINT_GAP_M),
+                    false,
+                    baseline_hull_damage,
+                    options,
+                )
+                .await?;
+                json!({"point": point, "external_k": arrival.external_k})
+            }
         }
         Step::Recharge { to } => {
             let mut last_cap = 0.0;
@@ -600,13 +688,15 @@ pub(crate) async fn execute_step(
         Step::LootNearby {
             object_type,
             radius,
-            ..
+            room,
         } => {
             let r = radius.unwrap_or(30_000.0);
+            let min_room_m3 = room.unwrap_or(0.0);
             let nearby = client
                 .call("list_nearby", json!({"distance": r, "skip_category_ids": [2]}))
                 .await?;
             let targets = matching_loot_targets(&nearby, object_type.as_deref());
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             let mut looted = 0usize;
             for ball_id in &targets {
                 let dist = client
@@ -619,8 +709,9 @@ pub(crate) async fn execute_step(
                     fly_object_guarded(client, ball_id, 1_500.0, baseline_hull_damage, options)
                         .await?;
                 }
-                client.call("loot", json!({"ball_id": ball_id})).await?;
-                looted += 1;
+                if crate::exec::dock::loot_with_room(client, ball_id, min_room_m3, &mut ctx).await? {
+                    looted += 1;
+                }
             }
             json!({"type": object_type, "looted": looted})
         }
@@ -689,11 +780,22 @@ pub(crate) async fn execute_step(
             let result = client.call("use_item", json!({"item_id": item_id})).await?;
             json!({"type": item_type, "result": result})
         }
-        Step::Refuel { amount, .. } => {
-            let result = client
-                .call("refuel", json!({"amount": amount.unwrap_or(0)}))
-                .await?;
-            json!({"result": result})
+        Step::Refuel {
+            amount,
+            fuel_type,
+            floor_kg,
+            to_kg,
+        } => {
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            crate::exec::dock::execute_refuel(
+                client,
+                *amount,
+                fuel_type.as_deref(),
+                *floor_kg,
+                *to_kg,
+                &mut ctx,
+            )
+            .await?
         }
         Step::SetModuleOnline { module, online } => {
             let resolved = resolve_module(client, module).await?;
@@ -706,27 +808,8 @@ pub(crate) async fn execute_step(
             json!({"module": resolved.type_name, "online": online, "result": result})
         }
         Step::Dock { target, take, stay } => {
-            let resolved = resolve_target(client, target).await?;
-            let ports = client
-                .call("list_dock_ports", json!({"ball_id": resolved.ball_id}))
-                .await
-                .unwrap_or_default();
-            let mut dock_args = json!({"ball_id": resolved.ball_id});
-            if let Some(pair) = ports["pairs"].as_array().and_then(|a| a.first())
-                && pair.get("ship_port").is_some()
-                && pair.get("target_port").is_some()
-            {
-                dock_args["ship_port"] = pair["ship_port"].clone();
-                dock_args["target_port"] = pair["target_port"].clone();
-            }
-            let result = client.call("dock", dock_args).await?;
-            if *take {
-                let _ = client.call("take_from_dock", json!({"item_id": 0})).await?;
-            }
-            if !*stay {
-                let _ = client.call("undock", json!({})).await?;
-            }
-            json!({"target_ball_id": resolved.ball_id, "stay": stay, "result": result})
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            crate::exec::dock::execute_dock(client, target, *take, *stay, &mut ctx).await?
         }
         Step::Undock {} => {
             let result = client.call("undock", json!({})).await?;
@@ -881,18 +964,26 @@ pub(crate) async fn execute_step(
             yields,
             max_cuts,
             cut_s,
+            max_rock_s,
+            only_wanted,
+            require_clear_exit,
             ..
         } => {
-            execute_harvest(
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            crate::exec::harvest::execute_harvest(
                 client,
-                kind,
-                target.as_ref(),
-                *stock,
-                yields,
-                *max_cuts,
-                *cut_s,
-                baseline_hull_damage,
-                options,
+                &crate::exec::harvest::HarvestParams {
+                    kind,
+                    target: target.as_ref(),
+                    stock: *stock,
+                    yields,
+                    max_cuts: *max_cuts,
+                    cut_s: *cut_s,
+                    max_rock_s: *max_rock_s,
+                    only_wanted: *only_wanted,
+                    require_clear_exit: require_clear_exit.as_deref(),
+                },
+                &mut ctx,
             )
             .await?
         }
@@ -961,16 +1052,122 @@ pub(crate) async fn execute_step(
             }
             json!({"collected_count": collected.len(), "collected": collected})
         }
+        Step::StaticCast { target } => {
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            crate::exec::nav::execute_static_cast(client, target, &mut ctx).await?
+        }
+        Step::ScoutSystem {
+            expect_system,
+            refuel,
+        } => {
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            crate::exec::nav::execute_scout_system(
+                client,
+                expect_system.as_deref(),
+                *refuel == Some(true),
+                &mut ctx,
+            )
+            .await?
+        }
+        Step::Backtrack { distance, log_path } => {
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            crate::exec::nav::execute_backtrack(
+                client,
+                *distance,
+                log_path.as_deref(),
+                &mut ctx,
+            )
+            .await?
+        }
+        Step::CrecheExit {} => {
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            crate::exec::nav::execute_creche_exit(client, &mut ctx).await?
+        }
+        Step::Extract {
+            want,
+            seconds,
+            return_to,
+            cast_to,
+            cast_target_id,
+            cast_away,
+        } => {
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            crate::exec::harvest::execute_extract(
+                client,
+                *want,
+                *seconds,
+                *return_to,
+                *cast_to,
+                *cast_target_id,
+                *cast_away,
+                &mut ctx,
+            )
+            .await?
+        }
+        Step::WreckRound {
+            lookouts,
+            return_to,
+            room,
+            standoff_m,
+            refuel,
+            fuel_floor_kg,
+            min_fd_per_min,
+            cast_over_m,
+            nearby_m,
+            scanner_id,
+            ..
+        } => {
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            crate::exec::wreck::execute_wreck_round(
+                client,
+                &crate::exec::wreck::WreckRoundParams {
+                    lookouts,
+                    return_to: *return_to,
+                    room: *room,
+                    standoff_m: *standoff_m,
+                    refuel: *refuel,
+                    fuel_floor_kg: *fuel_floor_kg,
+                    min_fd_per_min: *min_fd_per_min,
+                    cast_over_m: *cast_over_m,
+                    nearby_m: *nearby_m,
+                    scanner_id: *scanner_id,
+                    skip_ids: &[],
+                },
+                &mut ctx,
+            )
+            .await?
+        }
+        Step::KiteDrill {
+            weapon,
+            types,
+            max_shots,
+            min_range_m,
+            max_range_m,
+            offline_after,
+            ..
+        } => {
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            crate::exec::combat::execute_kite_drill(
+                client,
+                &crate::exec::combat::KiteDrillParams {
+                    weapon: weapon.as_deref().unwrap_or("Railgun"),
+                    max_shots: max_shots.unwrap_or(5) as usize,
+                    min_range_m: *min_range_m,
+                    max_range_m: *max_range_m,
+                    offline_after: *offline_after,
+                    allowed_types: types,
+                    hull_floor: None,
+                },
+                &mut ctx,
+            )
+            .await?
+        }
         Step::Call {
             command, arguments, ..
         } => {
             let result = client.call(command, arguments.clone()).await?;
             json!({"command": command, "result": result})
         }
-        other => bail!(
-            "step {idx} ({}) is parsed and linted by gmind-mission, but is not yet executed by gmind run",
-            other.kind()
-        ),
     };
 
     Ok(StepOutcome {
@@ -1277,156 +1474,6 @@ async fn execute_jump(
         }
     }
     Ok(json!({"gate": label, "jumped": true}))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn execute_harvest(
-    client: &mut impl GhostClient,
-    kind: &str,
-    target: Option<&Target>,
-    stock: f64,
-    yields: &std::collections::BTreeMap<String, f64>,
-    max_cuts: Option<usize>,
-    cut_s: Option<u64>,
-    baseline_hull_damage: f64,
-    options: &RunOptions,
-) -> Result<Value> {
-    let miner = resolve_mining_module(client).await?;
-    let rock = match target {
-        Some(t) => resolve_target(client, t).await?,
-        None => {
-            resolve_target(
-                client,
-                &Target::ByType(TypeTarget {
-                    type_name: kind.to_owned(),
-                    max_distance: None,
-                }),
-            )
-            .await?
-        }
-    };
-
-    let dist = client
-        .call("get_direction", json!({"ball_id": rock.ball_id}))
-        .await
-        .ok()
-        .and_then(|d| d["distance"].as_f64())
-        .unwrap_or(rock.distance_m);
-    if dist > 1_500.0 {
-        fly_object_guarded(client, &rock.ball_id, 600.0, baseline_hull_damage, options).await?;
-    }
-
-    let cycles = max_cuts.unwrap_or(1).max(1);
-    let cut_wait = Duration::from_secs(cut_s.unwrap_or(15));
-    let mut cuts_done = 0usize;
-    let mut gained_value = 0.0_f64;
-
-    for _ in 0..cycles {
-        let snap = read_safety_snapshot(client, &options.limits).await?;
-        if let SafetyVerdict::Refuse(reasons) =
-            evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
-        {
-            return Err(handle_inflight_abort(
-                client,
-                &snap,
-                "harvest refused before cut for safety",
-                &reasons,
-                options,
-            )
-            .await);
-        }
-        ensure_certified(
-            "start_mining",
-            snap.certify_start_mining(&rock.ball_id, None, &options.avoid_zones),
-        )?;
-
-        let before = cargo_yield_value(client, yields).await.unwrap_or(0.0);
-        client
-            .call(
-                "start_mining",
-                json!({"module_id": miner.module_id, "ball_id": rock.ball_id}),
-            )
-            .await?;
-
-        let wait_slice = if options.poll_interval.is_zero() {
-            Duration::ZERO
-        } else {
-            cut_wait.min(options.poll_interval)
-        };
-        let polls = if options.poll_interval.is_zero() {
-            1
-        } else {
-            (cut_wait.as_secs_f64() / options.poll_interval.as_secs_f64()).ceil() as usize
-        }
-        .max(1);
-
-        let mut aborted: Option<(SafetySnapshot, Vec<String>)> = None;
-        for _ in 0..polls {
-            client.wait_event(&[], wait_slice).await?;
-            let mid = read_safety_snapshot(client, &options.limits).await?;
-            if let SafetyVerdict::Refuse(reasons) =
-                evaluate_inflight(&mid, baseline_hull_damage, &options.limits)
-            {
-                aborted = Some((mid, reasons));
-                break;
-            }
-            if let Err(err) = ensure_certified(
-                "mining_corridor",
-                mid.certify_start_mining(&rock.ball_id, None, &options.avoid_zones),
-            ) {
-                aborted = Some((mid, vec![format!("{err:#}")]));
-                break;
-            }
-        }
-
-        let _ = client
-            .call("stop_mining", json!({"module_id": miner.module_id}))
-            .await;
-
-        if let Some((mid, reasons)) = aborted {
-            return Err(handle_inflight_abort(
-                client,
-                &mid,
-                "harvest aborted and stopped beam for safety",
-                &reasons,
-                options,
-            )
-            .await);
-        }
-
-        cuts_done += 1;
-        let after = cargo_yield_value(client, yields).await.unwrap_or(before);
-        gained_value += (after - before).max(0.0);
-        if gained_value >= stock {
-            break;
-        }
-    }
-
-    Ok(json!({
-        "kind": kind,
-        "rock_ball_id": rock.ball_id,
-        "module": miner.type_name,
-        "cuts": cuts_done,
-        "gained_stock": gained_value,
-    }))
-}
-
-async fn cargo_yield_value(
-    client: &mut impl GhostClient,
-    yields: &std::collections::BTreeMap<String, f64>,
-) -> Result<f64> {
-    let cargo = client.call("list_cargo", json!({})).await?;
-    let mut total = 0.0;
-    for item in cargo["items"].as_array().into_iter().flatten() {
-        let name = item["type_name"].as_str().unwrap_or("");
-        let qty = item["quantity"].as_f64().unwrap_or(0.0);
-        for (ore, worth) in yields {
-            if name.eq_ignore_ascii_case(ore) {
-                total += qty * worth;
-            }
-        }
-    }
-    Ok(total)
 }
 
 #[allow(clippy::too_many_arguments)]

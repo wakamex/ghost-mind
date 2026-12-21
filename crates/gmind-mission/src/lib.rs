@@ -1,5 +1,6 @@
 //! Typed Ghost Protocol mission parser, linter, target resolver, safety check, and runner.
 
+pub mod exec;
 pub mod guard;
 pub mod lint;
 pub mod mission;
@@ -13,6 +14,7 @@ pub mod stack;
 pub mod step;
 pub mod telemetry;
 
+pub use exec::ExecContext;
 pub use ghost_world;
 pub use guard::{
     COLD_SPACE_CAST_DIST_M, MAX_ESCAPE_LEAP_M, MAX_UNPROVEN_HEAT_SHADE_M, cast_away,
