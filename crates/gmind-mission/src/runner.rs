@@ -3044,6 +3044,7 @@ mod tests {
             corruption_grace: 0.0,
             corruption_armed: false,
             corruption_triggered: false,
+            corruption_immune: false,
             hull_hp: 2000.0,
             hull_damage: 0.0,
             capacitor: 220.0,

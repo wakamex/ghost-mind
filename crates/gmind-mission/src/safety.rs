@@ -382,6 +382,7 @@ pub struct SafetySnapshot {
     pub corruption_grace: f64,
     pub corruption_armed: bool,
     pub corruption_triggered: bool,
+    pub corruption_immune: bool,
     pub hull_hp: f64,
     pub hull_damage: f64,
     pub capacitor: f64,
@@ -474,6 +475,7 @@ impl SafetySnapshot {
             corruption_grace: self.corruption_grace,
             corruption_armed: self.corruption_armed,
             corruption_triggered: self.corruption_triggered,
+            corruption_immune: self.corruption_immune,
             shell_points: self.shell_points,
             shell_points_cap: self.shell_points_cap.max(1.0),
             hull_hp: self.hull_hp,
@@ -1313,15 +1315,20 @@ pub fn snapshot_from_values(
     all_players.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
     aggressors.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
 
-    let effect_entry = |key: &str| -> Option<&Value> {
-        shell["effects"]
-            .as_array()?
-            .iter()
-            .find(|e| e["key"].as_str().is_some_and(|k| k.eq_ignore_ascii_case(key)))
+    let effect_entry = |needle: &str| -> Option<&Value> {
+        shell["effects"].as_array()?.iter().find(|e| {
+            e["key"]
+                .as_str()
+                .is_some_and(|k| k.eq_ignore_ascii_case(needle))
+                || e["name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(needle))
+        })
     };
     let heat_eff = effect_entry("heat");
     let strain_eff = effect_entry("temporal_drift").or_else(|| effect_entry("strain"));
-    let corr_eff = effect_entry("corruption");
+    // Live Stillness reports Corruption under key `"feralization"` (name `"Corruption"`).
+    let corr_eff = effect_entry("feralization").or_else(|| effect_entry("corruption"));
 
     SafetySnapshot {
         in_space: ship["in_space"].as_bool().unwrap_or(false),
@@ -1378,6 +1385,11 @@ pub fn snapshot_from_values(
             .and_then(|e| e["triggered"].as_bool())
             .or_else(|| shell["corruption_triggered"].as_bool())
             .or_else(|| shell["corruption"]["triggered"].as_bool())
+            .unwrap_or(false),
+        corruption_immune: corr_eff
+            .and_then(|e| e["immune"].as_bool())
+            .or_else(|| shell["corruption_immune"].as_bool())
+            .or_else(|| shell["corruption"]["immune"].as_bool())
             .unwrap_or(false),
         hull_hp: vitals["hull_hp"].as_f64().unwrap_or(0.0),
         hull_damage: vitals["hull_damage"].as_f64().unwrap_or(0.0),
@@ -1549,6 +1561,35 @@ mod tests {
     fn accepts_clean_space_snapshot() {
         let snap = safe_snapshot();
         assert_eq!(evaluate_preflight(&snap, &SafetyLimits::default()), SafetyVerdict::Safe);
+    }
+
+    #[test]
+    fn snapshot_parses_live_feralization_corruption_key_and_immunity() {
+        let snap = snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self-1", "position": [0.0, 0.0, 0.0]}),
+            &json!({"external": 2.7, "internal": 150.0, "overheat_at": 500.0}),
+            &json!({
+                "shell_points": 22.0,
+                "shell_points_cap": 100.0,
+                "effects": [
+                    {"key": "heat", "name": "Heat", "armed": false, "grace": 0.0, "immune": false, "triggered": false},
+                    {"key": "feralization", "name": "Corruption", "armed": true, "grace": 0.25, "immune": true, "triggered": false},
+                    {"key": "temporal_drift", "name": "Strain", "armed": true, "grace": 0.1, "immune": false, "triggered": false}
+                ]
+            }),
+            &json!({"hull_hp": 2100.0, "hull_damage": 0.0}),
+            &json!({"ships": []}),
+            &SafetyLimits::default(),
+        );
+        assert!(snap.corruption_armed);
+        assert_eq!(snap.corruption_grace, 0.25);
+        assert!(snap.corruption_immune);
+        assert!(snap.strain_armed);
+        assert_eq!(snap.strain_grace, 0.1);
+        let ws = snap.to_world_state(&[]);
+        assert!(ws.corruption_armed);
+        assert!(ws.corruption_immune);
+        assert!(ws.strain_armed);
     }
 
     #[test]
