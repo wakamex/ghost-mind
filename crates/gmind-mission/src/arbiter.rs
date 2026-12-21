@@ -1804,53 +1804,91 @@ async fn run_arbiter_daemon_session_inner(
         }
 
         // Declarative hot-reload of stack.toml into ArbiterState.goals: removes goals dropped from
-        // stack.toml (or replaced with a new mission SHA) and adds new uncompleted entries.
+        // stack.toml (or replaced with a new mission SHA), prunes dropped entries from
+        // `completed_missions` so emptying and re-adding the same mission ID re-runs it, and adds
+        // new uncompleted entries.
         if config.stack_file.exists()
             && let Ok(raw) = std::fs::read_to_string(&config.stack_file)
             && last_stack_raw.as_deref() != Some(raw.as_str())
         {
             last_stack_raw = Some(raw);
-            if let Ok(loaded) = load_stacked_missions_from_file(&config.stack_file) {
-                let mut changed = false;
-                let mut desired: HashMap<String, String> = HashMap::new();
-                for sm in &loaded {
-                    if let Ok(sha) = mission_sha256(&sm.mission) {
-                        desired.insert(sm.id.clone(), sha);
-                    }
-                }
-                let before_len = state.goals.len();
-                state.goals.retain(|g| match desired.get(&g.id) {
-                    Some(sha) => g.mission_sha256.as_deref() == Some(sha.as_str()),
-                    None => false,
-                });
-                if state.goals.len() != before_len {
-                    goal_failures.retain(|id, _| desired.contains_key(id));
-                    changed = true;
-                }
-                for sm in loaded {
-                    if let Some(sha) = desired.get(&sm.id).cloned() {
-                        let key = format!("{}:{sha}", sm.id);
-                        let already_active = state.goals.iter().any(|g| {
-                            g.id == sm.id && g.mission_sha256.as_deref() == Some(sha.as_str())
-                        });
-                        if !already_active
-                            && !state.completed_missions.contains(&key)
-                            && let Some(goal) = mission_to_active_goal(
-                                &sm.id,
-                                sm.priority.min(u8::MAX as u32) as u8,
-                                &sha,
-                                &sm.mission.steps,
-                            )
-                        {
-                            goal_failures.remove(&sm.id);
-                            state.goals.push(goal);
-                            changed = true;
+            match load_stacked_missions_from_file(&config.stack_file) {
+                Ok(loaded) => {
+                    let mut changed = false;
+                    let mut desired: HashMap<String, String> = HashMap::new();
+                    for sm in &loaded {
+                        if let Ok(sha) = mission_sha256(&sm.mission) {
+                            desired.insert(sm.id.clone(), sha);
                         }
                     }
+                    let before_len = state.goals.len();
+                    state.goals.retain(|g| match desired.get(&g.id) {
+                        Some(sha) => g.mission_sha256.as_deref() == Some(sha.as_str()),
+                        None => false,
+                    });
+                    if state.goals.len() != before_len {
+                        goal_failures.retain(|id, _| desired.contains_key(id));
+                        changed = true;
+                    }
+                    let before_done = state.completed_missions.len();
+                    state.completed_missions.retain(|key| {
+                        desired
+                            .iter()
+                            .any(|(id, sha)| key == &format!("{id}:{sha}"))
+                    });
+                    if state.completed_missions.len() != before_done {
+                        changed = true;
+                    }
+                    for sm in loaded {
+                        if let Some(sha) = desired.get(&sm.id).cloned() {
+                            let key = format!("{}:{sha}", sm.id);
+                            let already_active = state.goals.iter().any(|g| {
+                                g.id == sm.id
+                                    && g.mission_sha256.as_deref() == Some(sha.as_str())
+                            });
+                            if state.completed_missions.contains(&key) {
+                                status.last_event =
+                                    Some(format!("stack_skipped_completed: {}", sm.id));
+                                if let Some(ref sink) = base_options.log {
+                                    sink.write(
+                                        "decision",
+                                        "stack_skipped",
+                                        json!({
+                                            "goal_id": sm.id,
+                                            "reason": "already_completed",
+                                            "key": key,
+                                        }),
+                                    );
+                                }
+                            } else if !already_active
+                                && let Some(goal) = mission_to_active_goal(
+                                    &sm.id,
+                                    sm.priority.min(u8::MAX as u32) as u8,
+                                    &sha,
+                                    &sm.mission.steps,
+                                )
+                            {
+                                goal_failures.remove(&sm.id);
+                                state.goals.push(goal);
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        state.goals.sort_by_key(|g| g.priority);
+                        let _ = state.save(&state_path);
+                    }
                 }
-                if changed {
-                    state.goals.sort_by_key(|g| g.priority);
-                    let _ = state.save(&state_path);
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    status.last_event = Some(format!("stack_reload_error: {msg}"));
+                    if let Some(ref sink) = base_options.log {
+                        sink.write(
+                            "decision",
+                            "stack_error",
+                            json!({"path": config.stack_file, "error": msg}),
+                        );
+                    }
                 }
             }
         }

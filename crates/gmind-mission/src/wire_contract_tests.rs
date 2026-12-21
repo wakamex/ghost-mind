@@ -1764,3 +1764,106 @@ async fn harvest_parked_ok_verifies_null_speed_ships_and_blocks_movers_or_excess
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn emptying_stack_clears_completed_mission_so_re_adding_same_id_reruns_it() {
+    let dir = temp_dir("stack_rerun_same_id");
+    let mission_path = dir.join("wait.json");
+    std::fs::write(&mission_path, r#"[{"do": "wait", "seconds": 0}]"#).unwrap();
+    let stack_path = dir.join("stack.toml");
+    let full_stack = format!(
+        "format = 1\n\n[[missions]]\nid = \"m-repeat\"\npath = {:?}\npriority = 1\n",
+        mission_path.to_string_lossy()
+    );
+    std::fs::write(&stack_path, &full_stack).unwrap();
+
+    let mut client = MockClient::new();
+    seed_real_stillness_combat_env(&mut client, true);
+    client.set_default("list_ships", json!({"count": 0, "ships": []}));
+    client.set_default(
+        "get_vitals",
+        json!({"capacitor": 257.0, "capacitor_capacity": 257.0, "fuel": 1400.0, "fuel_capacity": 1400.0, "hull_damage": 0.0, "hull_hp": 2100.0}),
+    );
+    client.set_default(
+        "get_cast_status",
+        json!({"arrival": null, "charging": false, "phase": null, "plot": null}),
+    );
+
+    let mut cfg = DaemonConfig::with_defaults(stack_path.clone()).unwrap();
+    cfg.control_file = dir.join("control.json");
+    cfg.status_file = dir.join("status.json");
+    cfg.tick_interval = Duration::ZERO;
+    cfg.max_ticks = 2;
+    let opts = RunOptions {
+        poll_interval: Duration::ZERO,
+        limits: SafetyLimits {
+            self_character_id: Some(1000001),
+            ..SafetyLimits::default()
+        },
+        ..RunOptions::default()
+    };
+
+    // Session 1: runs `m-repeat` once and records it in `completed_missions`.
+    let rep1 = run_arbiter_daemon_session(
+        &mut client,
+        &cfg,
+        &LocalOverlay::default(),
+        &opts,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep1.stack_runs, 1);
+
+    // Session 2: with `m-repeat` STILL in stack.toml, restarting does NOT re-run it.
+    let rep2 = run_arbiter_daemon_session(
+        &mut client,
+        &cfg,
+        &LocalOverlay::default(),
+        &opts,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep2.stack_runs, 0, "completed mission left in stack.toml must not re-run");
+
+    // Session 3: empty stack.toml -> prunes `m-repeat` from `completed_missions`.
+    std::fs::write(&stack_path, "format = 1\nmissions = []\n").unwrap();
+    cfg.max_ticks = 1;
+    let _ = run_arbiter_daemon_session(
+        &mut client,
+        &cfg,
+        &LocalOverlay::default(),
+        &opts,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+
+    // Session 4: re-add the exact same `m-repeat` ID and mission file -> MUST run again!
+    std::fs::write(&stack_path, &full_stack).unwrap();
+    cfg.max_ticks = 2;
+    let rep4 = run_arbiter_daemon_session(
+        &mut client,
+        &cfg,
+        &LocalOverlay::default(),
+        &opts,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rep4.stack_runs, 1,
+        "re-adding the same mission ID after removing it from stack.toml must re-run it"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
