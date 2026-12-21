@@ -879,7 +879,7 @@ pub async fn execute_scout_system(
 
     let mut refueled = false;
     if refuel {
-        let _ = client.call("refuel", json!({})).await?;
+        let _ = crate::exec::dock::refuel_bays_from_cargo(client, None, None, None, None).await?;
         refueled = true;
     }
 

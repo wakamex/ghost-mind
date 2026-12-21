@@ -159,7 +159,27 @@ gmind plan missions/nearest-asteroid-shade.gmind --param wait_s=45 --diff run.pl
 
 You can also run a quick one-step preview with `gmind run --dry-run missions/nearest-asteroid-shade.json`.
 
-## 7. Fly the starter mission
+## 7. Import private mission packs (`.zip`, private git repo, or folder)
+
+Keep private tribe missions, personal routes, and overlays outside the public `ghost-mind` repository by importing a pack into your per-user missions directory (`~/.config/gmind/missions` on Linux, `~/Library/Application Support/gmind/missions` on macOS, `%LOCALAPPDATA%\gmind\missions` on Windows; override with `GMIND_MISSIONS_DIR`):
+
+```bash
+gmind pack import tribe-missions.zip
+gmind pack import git@github.com:your-org/private-missions.git
+gmind pack import /path/to/local-missions
+gmind pack list
+gmind pack list --dir tribe-missions.zip
+```
+
+`gmind pack import` rejects zip-slip path traversal, strips a single wrapper folder (such as GitHub's "Download ZIP" root directory), updates an already-imported git pack with `git pull --ff-only` using your existing git/SSH credentials, and prints strict lint plus officer signature status for every mission. Once imported, you can reference missions by short name (`<pack>/<mission>` or unique `<mission>`) in `explain`, `lint`, `plan`, `run`, `verify`, and `stack add`:
+
+```bash
+gmind explain tribe-missions/my-mission
+gmind plan tribe-missions/my-mission --out run.plan.json
+gmind apply run.plan.json
+```
+
+## 8. Fly the starter mission
 
 When `gmind status` reports `Preflight: SAFE` and `gmind plan` shows the expected target asteroid and shade point, apply the exact saved plan (or run directly):
 
@@ -167,9 +187,9 @@ When `gmind status` reports `Preflight: SAFE` and `gmind plan` shows the expecte
 gmind apply run.plan.json
 ```
 
-`gmind apply` verifies the plan's SHA-256 hash, checks that your ship state and local overlay have not drifted since planning, claims the character's writer lease, executes the previewed steps under continuous threat and heat monitoring, and releases the writer lease on exit.
+`gmind plan` and `gmind apply` enforce pre-apply checks: they verify the plan's SHA-256 hash, confirm your ship state and local overlay have not drifted, reject missions that end sunlit with no certified shade or dock cover, reject cargo-collecting missions that exceed available hold capacity, and reject missions requiring more Thermal Salves than currently aboard. On `apply`, `gmind` claims the character's writer lease, executes the previewed steps under continuous threat and heat monitoring, and releases the writer lease on exit.
 
-## 8. Stack prioritized missions (background craft beside foreground flight)
+## 9. Stack prioritized missions (background craft beside foreground flight)
 
 Run multiple missions together with explicit priorities (`P1` beats `P2`; `P0` safety always preempts everything) without splicing files or restarting a mission to queue a craft batch:
 
@@ -186,35 +206,40 @@ gmind stack apply stack.plan.json
 
 You can also keep a persistent `stack.toml` manifest with `gmind stack add stack.toml --priority 2 missions/craft-salves.gmind` and `gmind stack remove stack.toml <id>`, or run `gmind stack run stack.toml` to watch `stack.toml` live between steps so hot-added background missions join without restarting or dropping the writer lease. Background `craft` jobs start asynchronously before foreground travel or harvest steps and collect ready output automatically; when two missions contend for the writer lease, hull, printer/refinery machine, capacitor, or material, the higher priority wins and the conflict resolution is shown in `stack explain` and `stack plan`.
 
-## 9. Long-running daemon, shadow observer, and plugin hooks
+## 10. Long-running daemon, shadow observer, emergency controls, and plugin hooks
 
-For unattended flights, `gmind daemon run` runs a single-owner tick-driven arbiter controller with automatic client reconnect, live `stack.toml` hot-reload, and level-triggered state persistence (`daemon_state.json`):
+For unattended flights, `gmind daemon run` runs a single-owner tick-driven arbiter controller with automatic client reconnect, live `stack.toml` and `overlay.toml` hot-reload, idle fuel and power protection, and level-triggered state persistence (`daemon_state.json`):
 
 ```bash
-gmind daemon run --stack stack.toml --log watch.ndjson
-gmind daemon status
+gmind daemon run --stack stack.toml --overlay overlay.toml --log watch.ndjson
+gmind daemon status --log watch.ndjson --max-stale-s 20
+gmind daemon park --reason "emergency hide"
+gmind daemon park --clear
 gmind daemon swap --reason "upgrade binary"
 gmind daemon stop --reason "done for tonight"
 ```
 
 Daemon architecture:
 
-- Pipe 1 (read-only subscribed event stream) forwards game events (`game_message` combat hits, `attacked_by`, `locked_by`, `hull_low`, `industry_job_ready`, `object_added`, `object_removed`, `dock_changed`) into lock-free signals and wakes the owner loop in under 1 ms (with a 500 ms tick backstop).
-- Pipe 2 (dead-man lease watchdog) renews the 30-second writer lease every 4 seconds only while the owner loop's heartbeat is fresh (< 10 seconds old). If the controller hangs, the lease expires cleanly; after a client freeze and re-claim (`control_required`), the owner loop forces one observe-only tick before issuing any mutating command.
-- Pipe 3 (single-owner arbiter loop) executes every tick in strict order: Observe (one 9-call batched RPC + per-system cached static occluders/suns/modules + batched 3D player positions, skipping unpiloted `pilot_id: null` hulls) -> P0 Safety Shield (non-blocking `EscapeMode` re-evaluated every tick against `ghost-world::safety_filter::chain`) -> P1 Manual Stop -> P2..PN non-blocking goals arbitrated per resource slot (`HullMotion`, `MinerOrWeapon`, `CastSlot`, `Printer(key)`, `CargoTransfer`, `ShipSystem`) so foreground flight and background printer crafts run concurrently.
+- Pipe 1 (read-only subscribed event stream) forwards game events (`game_message` combat hits, `attacked_by`, `locked_by`, `hull_low`, `fuel_low`, `industry_job_ready`, `object_added`, `object_removed`, `dock_changed`) into lock-free signals and wakes the owner loop in under 1 ms on urgent events (with a 1-second tick backstop).
+- Pipe 2 (dead-man lease watchdog) renews the 30-second writer lease every 4 seconds (`MissedTickBehavior::Delay`) only while the owner loop's heartbeat is fresh (< 10 seconds old). If the owner loop or `watch.ndjson` goes silent past `--deadman-timeout-s` (default 20 s), Pipe 2 proactively releases the writer lease and spawns `--fallback-cmd CMD` detached so a standby guard can take over immediately. After a client freeze and re-claim (`control_required`), the owner loop forces one observe-only tick before issuing any mutating command.
+- Pipe 3 (single-owner arbiter loop) executes every tick in strict order: Observe (6 core 1 Hz polls plus staggered secondary polls staying around 7 to 8 req/s, per-system cached static occluders/suns/modules, and batched 3D player positions skipping unpiloted and own-character parked hulls) -> P0 Safety Shield (non-blocking `EscapeMode` re-evaluated every tick against `ghost-world::safety_filter::chain`) -> P1 Emergency Park (`gmind daemon park`), Manual Stop (`gmind daemon stop`), and Fuel/Power Watch (auto-refuels from cargo fuel below 150 kg, restores `set_ship_power` when unpowered, and emits `decision/fuel_low` below 500 kg bay plus cargo reserve) -> P2..PN prioritized goals arbitrated per resource slot (`HullMotion`, `MinerOrWeapon`, `CastSlot`, `Printer(key)`, `CargoTransfer`, `ShipSystem`) so foreground flight and background printer crafts run concurrently.
+- `gmind daemon park` preempts and clears all active missions, flies or casts to the nearest certified shade, and holds stationary in shade (`parked_in_shade`) across reconnects until cleared (`gmind daemon park --clear`) or stopped.
 - `gmind daemon swap` waits until P0 safety is nominal and no non-idempotent intent is in flight, flushes `daemon_state.json` and `atlas.json`, releases the writer lease, and exits with code 0 so the binary can be replaced (including on Windows) and relaunched cleanly.
+- `gmind daemon status --log watch.ndjson --max-stale-s 20` acts as a host-watcher health gate, exiting 0 only while the daemon is active and both status and log are fresh, and exiting 1 when stopped or stale.
+- `--on-client-exit CMD` (with `--client-exit-after-s`, default 15 s, 120 s cooldown) invokes a configurable relaunch command when the game client pipe remains lost beyond the short reconnect window.
 
 To test configuration, overlays, and safety parity side-by-side without claiming a writer lease or moving the ship, run read-only shadow mode:
 
 ```bash
-gmind daemon shadow --log shadow-watch.ndjson --duration 120
+gmind daemon shadow --log shadow-watch.ndjson --overlay overlay.toml --duration 120
 gmind replay --logs shadow-watch.ndjson --zero-diff
 ```
 
 Private pilot intel, tiered threat rules, and custom routing stay outside the repository via local configuration and external hooks:
 
-- `overlay.toml` supports `preferred_ship_name` (optional startup hull rename), `avoid_zones`, `avoid_pilots`, `avoid_systems`, and `[[pilot_profiles]]` entries (`name`, `tier` = `hunter | opportunist | armed_unknown | neutral`, `cast_ability` = `casts | non_caster | unknown`, optional `parked_radius_m`).
-- `--hook EVENT=CMD` passes daemon lifecycle and safety events (`contact_open`, `guard_escape`, `stack_complete`, `reconnect`, `swap`, `stop`, or `*`) as JSON on stdin to external alarm or notification scripts.
+- `overlay.toml` supports `preferred_ship_name` (optional startup hull rename), `avoid_zones`, `avoid_pilots`, `avoid_systems`, and `[[pilot_profiles]]` entries (`name`, `tier` = `hunter | opportunist | armed_unknown | neutral`, `cast_ability` = `casts | non_caster | unknown`, optional `parked_radius_m`), hot-reloaded on mtime changes when passed via `--overlay FILE`.
+- `--hook EVENT=CMD` passes daemon lifecycle and safety events (`contact_open`, `guard_escape`, `park`, `fuel_low`, `deadman`, `client_exit`, `stack_complete`, `reconnect`, `swap`, `stop`, or `*`) as JSON on stdin to external alarm or notification scripts.
 - `--detour-hook CMD` lets a local collision or octree router answer `DetourQuery` JSON on stdin (`{"solar_system_id", "from", "to", "ship_radius_m"}`) with `DetourReply` JSON on stdout (`{"kind": "clear"}`, `{"kind": "leap_via", "point": [x,y,z]}`, `{"kind": "rock_path", "waypoints": [...]}`, or `{"kind": "shut"}`), enforced with a configurable `--detour-hook-timeout-ms` limit (default 1500 ms) so a hung helper never stalls the controller.
 
 ## Safety checks and current limits

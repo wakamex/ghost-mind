@@ -1439,7 +1439,7 @@ async fn execute_cast(
     };
 
     if do_refuel {
-        let _ = client.call("refuel", json!({})).await?;
+        let _ = crate::exec::dock::refuel_bays_from_cargo(client, None, None, None, None).await?;
     }
 
     let quote = client.call("get_cast_quote", quote_args).await?;

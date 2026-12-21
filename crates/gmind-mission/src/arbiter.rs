@@ -56,6 +56,9 @@ use std::time::{Duration, Instant};
 pub const FUEL_GUARD_LOW_KG: f64 = 150.0;
 /// Minimum combined bay + cargo fuel reserve (kg) below which `decision/fuel_low` is emitted.
 pub const FUEL_CAST_RESERVE_KG: f64 = 500.0;
+/// Maximum consecutive command failures before the arbiter drops a failing mission goal and
+/// emits `decision/goal_failed` (fatal `invalid_params` errors drop immediately on attempt 1).
+pub const MAX_GOAL_CONSECUTIVE_FAILURES: u32 = 5;
 
 /// Exclusive ship-local resource slot arbitrated on each tick.
 /// At most one command may claim each slot per tick.
@@ -1401,6 +1404,7 @@ pub async fn run_arbiter_daemon_session(
     let mut heat_guard_reported = false;
     let mut fuel_low_reported = false;
     let mut last_auto_refuel_tick = 0u64;
+    let mut goal_failures: HashMap<String, u32> = HashMap::new();
     let mut industry_slots: HashMap<String, IndustrySlot> = HashMap::new();
     let mut cargo_counts: HashMap<String, u64> = HashMap::new();
     let mut fitted_leap_id: Option<Value> = None;
@@ -1603,7 +1607,8 @@ pub async fn run_arbiter_daemon_session(
             }
         }
 
-        // Hot-reload stack.toml into ArbiterState.goals (skipping already-completed mission keys).
+        // Declarative hot-reload of stack.toml into ArbiterState.goals: removes goals dropped from
+        // stack.toml (or replaced with a new mission SHA) and adds new uncompleted entries.
         if config.stack_file.exists()
             && let Ok(raw) = std::fs::read_to_string(&config.stack_file)
             && last_stack_raw.as_deref() != Some(raw.as_str())
@@ -1611,8 +1616,23 @@ pub async fn run_arbiter_daemon_session(
             last_stack_raw = Some(raw);
             if let Ok(loaded) = load_stacked_missions_from_file(&config.stack_file) {
                 let mut changed = false;
-                for sm in loaded {
+                let mut desired: HashMap<String, String> = HashMap::new();
+                for sm in &loaded {
                     if let Ok(sha) = mission_sha256(&sm.mission) {
+                        desired.insert(sm.id.clone(), sha);
+                    }
+                }
+                let before_len = state.goals.len();
+                state.goals.retain(|g| match desired.get(&g.id) {
+                    Some(sha) => g.mission_sha256.as_deref() == Some(sha.as_str()),
+                    None => false,
+                });
+                if state.goals.len() != before_len {
+                    goal_failures.retain(|id, _| desired.contains_key(id));
+                    changed = true;
+                }
+                for sm in loaded {
+                    if let Some(sha) = desired.get(&sm.id).cloned() {
                         let key = format!("{}:{sha}", sm.id);
                         let already_active = state.goals.iter().any(|g| {
                             g.id == sm.id && g.mission_sha256.as_deref() == Some(sha.as_str())
@@ -1626,6 +1646,7 @@ pub async fn run_arbiter_daemon_session(
                                 &sm.mission.steps,
                             )
                         {
+                            goal_failures.remove(&sm.id);
                             state.goals.push(goal);
                             changed = true;
                         }
@@ -2103,78 +2124,130 @@ pub async fn run_arbiter_daemon_session(
                 let _ = state.save(&state_path);
             }
 
-            let exec_ok =
+            let exec_res =
                 execute_arbiter_command(client, &world, &win.command, base_hull, base_options).await;
 
-            if exec_ok {
-                match &win.command {
-                    ShipCommand::CollectCraft {
-                        machine_key,
-                        recipe_id,
-                        ..
-                    } => {
-                        state.active_jobs.remove(machine_key);
-                        mark_craft_batch_collected(
-                            &mut state.goals,
-                            &win.goal_id,
+            match exec_res {
+                Ok(()) => {
+                    goal_failures.remove(&win.goal_id);
+                    match &win.command {
+                        ShipCommand::CollectCraft {
                             machine_key,
-                            *recipe_id,
-                        );
-                        industry_slots.remove(machine_key);
+                            recipe_id,
+                            ..
+                        } => {
+                            state.active_jobs.remove(machine_key);
+                            mark_craft_batch_collected(
+                                &mut state.goals,
+                                &win.goal_id,
+                                machine_key,
+                                *recipe_id,
+                            );
+                            industry_slots.remove(machine_key);
+                            if let Some(ref sink) = base_options.log {
+                                sink.write(
+                                    "decision",
+                                    "crafted",
+                                    json!({
+                                        "goal_id": win.goal_id,
+                                        "machine": machine_key,
+                                        "recipe_id": recipe_id,
+                                    }),
+                                );
+                            }
+                        }
+                        ShipCommand::StartCraft {
+                            machine_key,
+                            recipe_id,
+                            runs,
+                        } => {
+                            state.active_jobs.insert(machine_key.clone(), *recipe_id);
+                            if let Some(slot) = industry_slots.get_mut(machine_key) {
+                                slot.state = IndustryJobState::Running;
+                            }
+                            if let Some(ref sink) = base_options.log {
+                                sink.write(
+                                    "decision",
+                                    "craft_started",
+                                    json!({
+                                        "goal_id": win.goal_id,
+                                        "machine": machine_key,
+                                        "recipe_id": recipe_id,
+                                        "runs": runs,
+                                    }),
+                                );
+                            }
+                        }
+                        ShipCommand::UseConsumable { type_name } => {
+                            mark_one_shot_goal_completed(&mut state.goals, &win.goal_id);
+                            if type_name.eq_ignore_ascii_case("Thermal Salve")
+                                && let Some(ref sink) = base_options.log
+                            {
+                                sink.write(
+                                    "decision",
+                                    "salve",
+                                    json!({
+                                        "goal_id": win.goal_id,
+                                        "type": type_name,
+                                        "reason": win.reason,
+                                    }),
+                                );
+                            }
+                        }
+                        ShipCommand::CastToPoint { .. } | ShipCommand::ExecuteStep { .. } => {
+                            mark_one_shot_goal_completed(&mut state.goals, &win.goal_id);
+                        }
+                        _ => {}
+                    }
+                }
+                Err(err) => {
+                    let err_text = format!("{err:#}");
+                    if !win.goal_id.starts_with("P0:") && !win.goal_id.starts_with("P1:") {
+                        let attempts = goal_failures
+                            .entry(win.goal_id.clone())
+                            .and_modify(|c| *c = c.saturating_add(1))
+                            .or_insert(1);
+                        let count = *attempts;
+                        let fatal_params = err_text.contains("invalid_params")
+                            || err_text.contains("-32602");
                         if let Some(ref sink) = base_options.log {
                             sink.write(
                                 "decision",
-                                "crafted",
+                                "goal_error",
                                 json!({
                                     "goal_id": win.goal_id,
-                                    "machine": machine_key,
-                                    "recipe_id": recipe_id,
+                                    "attempt": count,
+                                    "error": err_text,
                                 }),
                             );
                         }
-                    }
-                    ShipCommand::StartCraft {
-                        machine_key,
-                        recipe_id,
-                        runs,
-                    } => {
-                        state.active_jobs.insert(machine_key.clone(), *recipe_id);
-                        if let Some(slot) = industry_slots.get_mut(machine_key) {
-                            slot.state = IndustryJobState::Running;
-                        }
-                        if let Some(ref sink) = base_options.log {
-                            sink.write(
-                                "decision",
-                                "craft_started",
-                                json!({
-                                    "goal_id": win.goal_id,
-                                    "machine": machine_key,
-                                    "recipe_id": recipe_id,
-                                    "runs": runs,
-                                }),
-                            );
-                        }
-                    }
-                    ShipCommand::UseConsumable { type_name } => {
-                        mark_one_shot_goal_completed(&mut state.goals, &win.goal_id);
-                        if type_name.eq_ignore_ascii_case("Thermal Salve")
-                            && let Some(ref sink) = base_options.log
-                        {
-                            sink.write(
-                                "decision",
-                                "salve",
-                                json!({
-                                    "goal_id": win.goal_id,
-                                    "type": type_name,
-                                    "reason": win.reason,
-                                }),
-                            );
+                        if fatal_params || count >= MAX_GOAL_CONSECUTIVE_FAILURES {
+                            if let Some(pos) =
+                                state.goals.iter().position(|g| g.id == win.goal_id)
+                            {
+                                let dropped = state.goals.remove(pos);
+                                if let Some(sha) = dropped.mission_sha256 {
+                                    state
+                                        .completed_missions
+                                        .insert(format!("{}:{sha}", dropped.id));
+                                }
+                            }
+                            goal_failures.remove(&win.goal_id);
+                            let _ = state.save(&state_path);
+                            status.last_event =
+                                Some(format!("goal_failed: {}: {err_text}", win.goal_id));
+                            let payload = json!({
+                                "goal_id": win.goal_id,
+                                "attempts": count,
+                                "fatal_invalid_params": fatal_params,
+                                "error": err_text,
+                            });
+                            if let Some(ref sink) = base_options.log {
+                                sink.write("decision", "goal_failed", payload.clone());
+                            }
+                            dispatch_hooks(&config.hooks, "goal_failed", &payload);
                         }
                     }
-                    ShipCommand::CastToPoint { .. } | ShipCommand::ExecuteStep { .. } => {
-                        mark_one_shot_goal_completed(&mut state.goals, &win.goal_id);
-                    }
-                    _ => {}
                 }
             }
 
@@ -2200,24 +2273,32 @@ async fn execute_arbiter_command(
     cmd: &ShipCommand,
     baseline_hull_damage: f64,
     options: &RunOptions,
-) -> bool {
+) -> Result<()> {
     match cmd {
-        ShipCommand::Stop => client.call("stop", json!({})).await.is_ok(),
-        ShipCommand::SetShipPower { powered } => client
-            .call("set_ship_power", json!({"on": powered}))
-            .await
-            .is_ok(),
-        ShipCommand::CastAbort => client.call("cast_abort", json!({})).await.is_ok(),
-        ShipCommand::CancelDocking => client.call("cancel_docking", json!({})).await.is_ok(),
+        ShipCommand::Stop => {
+            client.call("stop", json!({})).await?;
+            Ok(())
+        }
+        ShipCommand::SetShipPower { powered } => {
+            client
+                .call("set_ship_power", json!({"on": powered}))
+                .await?;
+            Ok(())
+        }
+        ShipCommand::CastAbort => {
+            client.call("cast_abort", json!({})).await?;
+            Ok(())
+        }
+        ShipCommand::CancelDocking => {
+            client.call("cancel_docking", json!({})).await?;
+            Ok(())
+        }
         ShipCommand::UseConsumable { type_name } => {
-            if let Ok(Some(item_id)) = find_cargo_item(client, type_name).await {
-                client
-                    .call("use_item", json!({"item_id": item_id}))
-                    .await
-                    .is_ok()
-            } else {
-                false
-            }
+            let item_id = find_cargo_item(client, type_name)
+                .await?
+                .with_context(|| format!("consumable \"{type_name}\" not found in cargo"))?;
+            client.call("use_item", json!({"item_id": item_id})).await?;
+            Ok(())
         }
         ShipCommand::FlyToPoint {
             point,
@@ -2225,7 +2306,7 @@ async fn execute_arbiter_command(
             go_around,
             activate_leap,
         } => {
-            let ok = client
+            client
                 .call(
                     "fly_to",
                     json!({
@@ -2237,30 +2318,26 @@ async fn execute_arbiter_command(
                         "go_around": go_around,
                     }),
                 )
-                .await
-                .is_ok();
-            if ok
-                && *activate_leap
+                .await?;
+            if *activate_leap
                 && let Some(ref mid) = world.fitted_leap_id
             {
                 let _ = client
                     .call("activate_module", json!({"module_id": mid}))
                     .await;
             }
-            ok
+            Ok(())
         }
         ShipCommand::DeactivateLeap => {
             if let Some(ref mid) = world.fitted_leap_id {
                 client
                     .call("deactivate_module", json!({"module_id": mid}))
-                    .await
-                    .is_ok()
-            } else {
-                true
+                    .await?;
             }
+            Ok(())
         }
         ShipCommand::CastToPoint { point } => {
-            let plotted = client
+            client
                 .call(
                     "cast_plot",
                     json!({
@@ -2271,77 +2348,74 @@ async fn execute_arbiter_command(
                         "align": true,
                     }),
                 )
-                .await
-                .is_ok();
-            if plotted {
-                client.call("cast_commit", json!({})).await.is_ok()
-            } else {
-                false
-            }
+                .await?;
+            client.call("cast_commit", json!({})).await?;
+            Ok(())
         }
         ShipCommand::StartCraft {
             machine_key,
             recipe_id,
             runs,
         } => {
-            if let Some(slot) = world.find_printer(machine_key) {
-                client
-                    .call(
-                        "start_job",
-                        json!({
-                            "module_id": slot.module_id,
-                            "recipe_id": recipe_id,
-                            "runs": runs,
-                        }),
-                    )
-                    .await
-                    .is_ok()
-            } else {
-                false
-            }
+            let slot = world
+                .find_printer(machine_key)
+                .with_context(|| format!("printer slot \"{machine_key}\" not found"))?;
+            client
+                .call(
+                    "start_job",
+                    json!({
+                        "module_id": slot.module_id,
+                        "recipe_id": recipe_id,
+                        "runs": runs,
+                    }),
+                )
+                .await?;
+            Ok(())
         }
         ShipCommand::CollectCraft { machine_key, .. } => {
-            if let Some(slot) = world.find_printer(machine_key) {
-                match client
-                    .call("collect_output", json!({"module_id": slot.module_id}))
-                    .await
-                {
-                    Ok(_) => true,
-                    Err(err) if is_no_active_job_error(&err.to_string()) => true,
-                    Err(_) => false,
-                }
-            } else {
-                false
+            let slot = world
+                .find_printer(machine_key)
+                .with_context(|| format!("printer slot \"{machine_key}\" not found"))?;
+            match client
+                .call("collect_output", json!({"module_id": slot.module_id}))
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(err) if is_no_active_job_error(&err.to_string()) => Ok(()),
+                Err(err) => Err(err),
             }
         }
         ShipCommand::StartMining { target_ball_id } => {
-            if let Some(ref mid) = world.fitted_miner_id {
-                client
-                    .call(
-                        "start_mining",
-                        json!({"module_id": mid, "ball_id": target_ball_id}),
-                    )
-                    .await
-                    .is_ok()
-            } else {
-                false
-            }
+            let mid = world
+                .fitted_miner_id
+                .as_ref()
+                .context("no fitted mining module")?;
+            client
+                .call(
+                    "start_mining",
+                    json!({"module_id": mid, "ball_id": target_ball_id}),
+                )
+                .await?;
+            Ok(())
         }
         ShipCommand::StopMining => {
             if let Some(ref mid) = world.fitted_miner_id {
                 client
                     .call("stop_mining", json!({"module_id": mid}))
-                    .await
-                    .is_ok()
-            } else {
-                true
+                    .await?;
             }
+            Ok(())
         }
-        ShipCommand::Dock { target_ball_id } => client
-            .call("dock", json!({"ball_id": target_ball_id}))
-            .await
-            .is_ok(),
-        ShipCommand::Undock => client.call("undock", json!({})).await.is_ok(),
+        ShipCommand::Dock { target_ball_id } => {
+            client
+                .call("dock", json!({"ball_id": target_ball_id}))
+                .await?;
+            Ok(())
+        }
+        ShipCommand::Undock => {
+            client.call("undock", json!({})).await?;
+            Ok(())
+        }
         ShipCommand::Refuel { amount, fuel_type } => {
             let step = Step::Refuel {
                 amount: *amount,
@@ -2351,7 +2425,7 @@ async fn execute_arbiter_command(
             };
             execute_step_with_guard_resume(client, 0, &step, baseline_hull_damage, options)
                 .await
-                .is_ok()
+                .map(|_| ())
         }
         ShipCommand::JumpGate {
             target_ball_id,
@@ -2363,12 +2437,12 @@ async fn execute_arbiter_command(
             };
             execute_step_with_guard_resume(client, 0, &step, baseline_hull_damage, options)
                 .await
-                .is_ok()
+                .map(|_| ())
         }
         ShipCommand::ExecuteStep { step } => {
             execute_step_with_guard_resume(client, 0, step, baseline_hull_damage, options)
                 .await
-                .is_ok()
+                .map(|_| ())
         }
     }
 }
@@ -3095,6 +3169,7 @@ mod tests {
                 &opts,
             )
             .await
+            .is_ok()
         );
         assert!(
             execute_arbiter_command(
@@ -3109,6 +3184,7 @@ mod tests {
                 &opts,
             )
             .await
+            .is_ok()
         );
         assert!(
             execute_arbiter_command(
@@ -3121,9 +3197,12 @@ mod tests {
                 &opts,
             )
             .await
+            .is_ok()
         );
         assert!(
-            execute_arbiter_command(&mut client, &world, &ShipCommand::StopMining, 0.0, &opts).await
+            execute_arbiter_command(&mut client, &world, &ShipCommand::StopMining, 0.0, &opts)
+                .await
+                .is_ok()
         );
         assert!(
             execute_arbiter_command(
@@ -3134,6 +3213,7 @@ mod tests {
                 &opts,
             )
             .await
+            .is_ok()
         );
         assert!(
             execute_arbiter_command(
@@ -3146,6 +3226,7 @@ mod tests {
                 &opts,
             )
             .await
+            .is_ok()
         );
 
         let args_of = |cmd: &str| {
@@ -3385,7 +3466,7 @@ mod tests {
         raw.set_default("list_modules", json!({"modules": []}));
         raw.set_default(
             "list_cargo",
-            json!({"items": [{"type_name": "D-Fuel", "type_id": 98667, "quantity": 100.0}]}),
+            json!({"items": [{"item_id": 5001, "type_name": "D-Fuel", "type_id": 98667, "is_fuel": true, "quantity": 100.0}]}),
         );
         raw.set_default("list_overview", json!({"objects": []}));
         raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
@@ -3425,12 +3506,154 @@ mod tests {
         let inner = logged.into_inner();
         drop(sink);
 
-        assert!(inner.history().iter().any(|c| c.command == "refuel" && c.arguments == json!({})));
+        assert!(inner.history().iter().any(|c| c.command == "refuel" && c.arguments == json!({"item_id": 5001})));
         assert!(inner.history().iter().any(|c| c.command == "set_ship_power" && c.arguments == json!({"on": true})));
         let body = std::fs::read_to_string(&log_path).unwrap();
         assert!(body.contains("\"kind\":\"decision\",\"name\":\"fuel_guard\""), "{body}");
         assert!(body.contains("\"kind\":\"decision\",\"name\":\"fuel_low\""), "{body}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn arbiter_drops_failing_goal_with_goal_failed_and_reconciles_stack_removals() {
+        let dir = temp_dir("fail_reconcile");
+        let log_path = dir.join("watch.ndjson");
+        let status_path = dir.join("daemon.status.json");
+        let stack_path = dir.join("stack.toml");
+        let bad_cast = dir.join("bad_cast.json");
+        let keep_travel = dir.join("keep_travel.json");
+        std::fs::write(&bad_cast, r#"[{"do": "cast", "point": [100000.0, 0.0, 0.0]}]"#).unwrap();
+        std::fs::write(&keep_travel, r#"[{"do": "route", "point": [90000.0, 0.0, 0.0]}]"#).unwrap();
+        crate::stack::save_stack_file(
+            &stack_path,
+            &crate::stack::StackFile {
+                format: 1,
+                missions: vec![
+                    crate::stack::StackFileEntry {
+                        id: "bad-cast".into(),
+                        priority: 1,
+                        path: bad_cast.display().to_string(),
+                        params: BTreeMap::new(),
+                    },
+                    crate::stack::StackFileEntry {
+                        id: "long-route".into(),
+                        priority: 2,
+                        path: keep_travel.display().to_string(),
+                        params: BTreeMap::new(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+        let mut raw = MockClient::new();
+        raw.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        raw.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        raw.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+        raw.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 500.0}),
+        );
+        raw.set_default("list_ships", json!({"ships": []}));
+        raw.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        raw.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        raw.set_default("get_cast_status", json!({"plotted": false}));
+        raw.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+        raw.set_default("list_modules", json!({"modules": []}));
+        raw.set_default("list_cargo", json!({"items": []}));
+        raw.set_default("list_overview", json!({"objects": []}));
+        raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+        raw.set_default("list_nearby", json!({"objects": []}));
+        raw.set_default("fly_to", json!({"ok": true}));
+        // Force invalid_params on get_cast_quote so bad-cast drops immediately on attempt 1!
+        raw.push_error(
+            "get_cast_quote",
+            gmind_client::GameError::new(-32602, "invalid_params", "bad cast param"),
+        );
+
+        let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
+        let cfg = DaemonConfig {
+            stack_file: stack_path.clone(),
+            control_file: dir.join("daemon.control.json"),
+            status_file: status_path.clone(),
+            atlas_path: Some(dir.join("atlas.json")),
+            overlay_path: None,
+            hooks: Vec::new(),
+            detour_hook: None,
+            tick_interval: Duration::ZERO,
+            max_ticks: 2,
+        };
+        let _ = run_arbiter_daemon_session(
+            &mut logged,
+            &cfg,
+            &LocalOverlay::default(),
+            &RunOptions {
+                external_lease_renewer: true,
+                poll_interval: Duration::ZERO,
+                log: Some(sink.clone()),
+                ..RunOptions::default()
+            },
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap();
+        sink.flush();
+
+        let state_after_fail = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
+        assert!(
+            !state_after_fail.goals.iter().any(|g| g.id == "bad-cast"),
+            "fatal invalid_params must drop failing goal immediately"
+        );
+        assert!(
+            state_after_fail.goals.iter().any(|g| g.id == "long-route"),
+            "other valid goals stay active"
+        );
+        let body = std::fs::read_to_string(&log_path).unwrap();
+        assert!(body.contains("\"kind\":\"decision\",\"name\":\"goal_failed\""), "{body}");
+
+        // Now empty stack.toml (missions = []) -> declarative reconciliation must remove long-route!
+        crate::stack::save_stack_file(
+            &stack_path,
+            &crate::stack::StackFile {
+                format: 1,
+                missions: vec![],
+            },
+        )
+        .unwrap();
+        let _ = run_arbiter_daemon_session(
+            &mut logged,
+            &cfg,
+            &LocalOverlay::default(),
+            &RunOptions {
+                external_lease_renewer: true,
+                poll_interval: Duration::ZERO,
+                log: Some(sink.clone()),
+                ..RunOptions::default()
+            },
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap();
+        let state_after_empty = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
+        assert!(
+            state_after_empty.goals.is_empty(),
+            "emptying stack.toml must remove active goals from daemon_state.json"
+        );
+
+        drop(logged);
+        drop(sink);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

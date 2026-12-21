@@ -14,14 +14,15 @@ use gmind_mission::{
     Severity, ShadowConfig, StackFile, StackFileEntry, StackedMission, StackedPlan, StepLane,
     TribeRoster, WaypointDetourHook, apply_plan, apply_stack_plan, build_officer_entry, build_plan,
     build_stack_plan, check_daemon_health, clear_control_file, default_atlas_path,
-    default_daemon_dir, default_overlay_path, default_roster_path, diff_missions, diff_plans,
-    evaluate_preflight, explain_mission, explain_stack, format_mission_diff, format_mission_text,
-    format_plan_diff, ghost_world, lint_mission, load_default_atlas, load_default_overlay,
+    default_daemon_dir, default_missions_dir, default_overlay_path, default_roster_path,
+    diff_missions, diff_plans, evaluate_preflight, explain_mission, explain_stack,
+    format_mission_diff, format_mission_text, format_plan_diff, ghost_world, import_pack,
+    lint_mission, list_pack_missions, load_default_atlas, load_default_overlay,
     load_default_roster, load_overlay_from, load_roster_from, load_stack_file,
     load_stacked_missions_from_file, mission_json_schema, mission_sha256, parse_cli_mission_spec,
     parse_mission_doc_file, parse_officer_snippet, read_daemon_status, read_safety_snapshot,
-    run_arbiter_daemon_session, run_mission, run_shadow_session, run_stack_watched,
-    save_overlay_to, save_roster_to, save_stack_file, spawn_detached_command,
+    resolve_mission_path, run_arbiter_daemon_session, run_mission, run_shadow_session,
+    run_stack_watched, save_overlay_to, save_roster_to, save_stack_file, spawn_detached_command,
     split_signed_mission_text, starter_overlay_toml, stop_requested, verify_signed_mission_text,
     write_park_request, write_stop_request, write_swap_request,
 };
@@ -235,6 +236,12 @@ enum Command {
         action: RosterCommand,
     },
 
+    /// Import and list private mission packs from a .zip archive, git repo URL, or local folder.
+    Pack {
+        #[command(subcommand)]
+        action: PackCommand,
+    },
+
     /// Manage the local private pilot overlay (overlay.toml: tighter limits and avoid zones).
     Overlay {
         #[command(subcommand)]
@@ -445,6 +452,41 @@ enum StackCommand {
         file: PathBuf,
         /// Mission identifier to remove.
         id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum PackCommand {
+    /// Import missions from a .zip archive, private git repo URL, or local directory into
+    /// GMIND_MISSIONS_DIR (defaults to <config-dir>/missions/<pack>).
+    Import {
+        /// Path to a .zip file, local folder, or git repository URL (git@... / https://...).
+        source: String,
+        /// Optional pack name override (defaults to archive, repo, or folder basename).
+        #[arg(long)]
+        name: Option<String>,
+        /// Target missions root directory (defaults to GMIND_MISSIONS_DIR or <config-dir>/missions).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Optional tribe roster.toml used to verify signed missions inside the pack.
+        #[arg(long)]
+        roster: Option<PathBuf>,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List missions installed in GMIND_MISSIONS_DIR (or inspect a folder or .zip file directly).
+    List {
+        /// Missions root directory, pack folder, or .zip file (defaults to GMIND_MISSIONS_DIR).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Optional tribe roster.toml used to verify signed missions.
+        #[arg(long)]
+        roster: Option<PathBuf>,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -848,6 +890,7 @@ fn run() -> Result<()> {
             json: as_json,
         } => cmd_diff(&old_mission, &new_mission, &params, as_json),
         Command::Roster { action } => cmd_roster(action),
+        Command::Pack { action } => cmd_pack(action),
         Command::Overlay { action } => cmd_overlay(action),
         Command::Atlas { action } => cmd_atlas(action),
         Command::Daemon {
@@ -1663,7 +1706,122 @@ fn parse_cli_params(raw: &[String]) -> Result<BTreeMap<String, String>> {
     Ok(map)
 }
 
+fn resolve_cli_mission(path: &Path) -> Result<PathBuf> {
+    resolve_mission_path(&path.to_string_lossy(), None)
+}
+
+fn cmd_pack(action: PackCommand) -> Result<()> {
+    match action {
+        PackCommand::Import {
+            source,
+            name,
+            dir,
+            roster,
+            json: as_json,
+        } => {
+            let base_dir = match dir {
+                Some(d) => d,
+                None => default_missions_dir()?,
+            };
+            let loaded_roster = match roster {
+                Some(p) => Some(load_roster_from(&p)?),
+                None => load_default_roster().ok(),
+            };
+            let report = import_pack(
+                &source,
+                name.as_deref(),
+                &base_dir,
+                loaded_roster.as_ref(),
+            )?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            println!(
+                "Imported pack \"{}\" ({}) into {} ({} file(s), {} mission(s))",
+                report.pack,
+                report.source_kind,
+                report.destination.display(),
+                report.files_imported,
+                report.missions.len()
+            );
+            for m in &report.missions {
+                let sig = match (m.signed, m.signature_valid) {
+                    (false, _) => "unsigned",
+                    (true, Some(true)) => "signed:VERIFIED",
+                    (true, Some(false)) => "signed:UNVERIFIED",
+                    (true, None) => "signed:no-roster",
+                };
+                println!(
+                    "  {}  ({} step(s), strict_errors={}, {})",
+                    m.short_name, m.step_count, m.strict_errors, sig
+                );
+            }
+            if report.stack_found {
+                println!("  note: pack includes a stack.toml");
+            }
+            if report.roster_found {
+                println!("  note: pack includes a roster.toml");
+            }
+            if report.overlay_found {
+                println!("  note: pack includes an overlay.toml (pass --overlay explicitly to use it)");
+            }
+            Ok(())
+        }
+        PackCommand::List {
+            dir,
+            roster,
+            json: as_json,
+        } => {
+            let target = match dir {
+                Some(d) => d,
+                None => default_missions_dir()?,
+            };
+            let loaded_roster = match roster {
+                Some(p) => Some(load_roster_from(&p)?),
+                None => load_default_roster().ok(),
+            };
+            let entries = list_pack_missions(&target, loaded_roster.as_ref())?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+                return Ok(());
+            }
+            if entries.is_empty() {
+                println!(
+                    "No missions found in {} (import one with `gmind pack import <zip|dir|git-url>`).",
+                    target.display()
+                );
+                return Ok(());
+            }
+            println!("Missions in {}:", target.display());
+            for m in &entries {
+                let title = m.name.as_deref().unwrap_or("");
+                let sig = match (m.signed, m.signature_valid) {
+                    (false, _) => "",
+                    (true, Some(true)) => " [VERIFIED]",
+                    (true, Some(false)) => " [UNVERIFIED]",
+                    (true, None) => " [signed]",
+                };
+                if title.is_empty() {
+                    println!(
+                        "  {} ({} step(s), strict_errors={}){sig}",
+                        m.short_name, m.step_count, m.strict_errors
+                    );
+                } else {
+                    println!(
+                        "  {} - {} ({} step(s), strict_errors={}){sig}",
+                        m.short_name, title, m.step_count, m.strict_errors
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 fn cmd_lint(path: &Path, params_raw: &[String], strict: bool, as_json: bool) -> Result<()> {
+    let resolved = resolve_cli_mission(path)?;
+    let path = resolved.as_path();
     let params = parse_cli_params(params_raw)?;
     let report = match parse_mission_doc_file(path, &params) {
         Ok(mission) => lint_mission(&mission, LintOptions { strict }),
@@ -1727,23 +1885,26 @@ fn cmd_lint(path: &Path, params_raw: &[String], strict: bool, as_json: bool) -> 
 }
 
 fn cmd_fmt(path: &Path) -> Result<()> {
-    let mission = parse_mission_doc_file(path, &BTreeMap::new())?;
+    let path = resolve_cli_mission(path)?;
+    let mission = parse_mission_doc_file(&path, &BTreeMap::new())?;
     print!("{}", format_mission_text(&mission)?);
     Ok(())
 }
 
 fn cmd_hash(path: &Path, params_raw: &[String]) -> Result<()> {
+    let path = resolve_cli_mission(path)?;
     let params = parse_cli_params(params_raw)?;
-    let mission = parse_mission_doc_file(path, &params)?;
+    let mission = parse_mission_doc_file(&path, &params)?;
     println!("{}  {}", mission_sha256(&mission)?, path.display());
     Ok(())
 }
 
 fn cmd_explain(path: &Path, params_raw: &[String]) -> Result<()> {
+    let path = resolve_cli_mission(path)?;
     let params = parse_cli_params(params_raw)?;
-    let raw = std::fs::read_to_string(path)
+    let raw = std::fs::read_to_string(&path)
         .with_context(|| format!("reading mission file {}", path.display()))?;
-    let mission = parse_mission_doc_file(path, &params)?;
+    let mission = parse_mission_doc_file(&path, &params)?;
     let overlay = load_default_overlay()?;
     println!("{}", explain_mission(&mission, &overlay.routine_scopes)?);
     if let Ok((_, Some(sig))) = split_signed_mission_text(&raw) {
@@ -1788,6 +1949,8 @@ fn cmd_sign(
     signer: Option<String>,
     out_path: Option<&Path>,
 ) -> Result<()> {
+    let mission_path = resolve_cli_mission(mission_path)?;
+    let mission_path = mission_path.as_path();
     let raw = std::fs::read_to_string(mission_path)
         .with_context(|| format!("reading mission file {}", mission_path.display()))?;
     let mission = parse_mission_doc_file(mission_path, &BTreeMap::new())?;
@@ -1833,8 +1996,9 @@ fn cmd_verify(
             .context("reading signed mission from stdin")?;
         buf
     } else {
-        std::fs::read_to_string(mission_path)
-            .with_context(|| format!("reading signed mission {}", mission_path.display()))?
+        let resolved = resolve_cli_mission(mission_path)?;
+        std::fs::read_to_string(&resolved)
+            .with_context(|| format!("reading signed mission {}", resolved.display()))?
     };
 
     let roster = match roster_path {
@@ -1879,8 +2043,9 @@ async fn cmd_plan(
     out_path: Option<&Path>,
     as_json: bool,
 ) -> Result<()> {
+    let path = resolve_cli_mission(path)?;
     let params = parse_cli_params(params_raw)?;
-    let mission = parse_mission_doc_file(path, &params)?;
+    let mission = parse_mission_doc_file(&path, &params)?;
     let lint = lint_mission(&mission, LintOptions { strict: true });
     if lint.has_errors() {
         for d in &lint.diagnostics {
@@ -1945,9 +2110,11 @@ fn cmd_diff(
     params_raw: &[String],
     as_json: bool,
 ) -> Result<()> {
+    let old_path = resolve_cli_mission(old_path)?;
+    let new_path = resolve_cli_mission(new_path)?;
     let params = parse_cli_params(params_raw)?;
-    let old_m = parse_mission_doc_file(old_path, &params)?;
-    let new_m = parse_mission_doc_file(new_path, &params)?;
+    let old_m = parse_mission_doc_file(&old_path, &params)?;
+    let new_m = parse_mission_doc_file(&new_path, &params)?;
     let diff = diff_missions(&old_m, &new_m)?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&diff)?);
@@ -2419,8 +2586,9 @@ async fn cmd_run(
     log_path: Option<&Path>,
     as_json: bool,
 ) -> Result<()> {
+    let path = resolve_cli_mission(path)?;
     let params = parse_cli_params(params_raw)?;
-    let mission = parse_mission_doc_file(path, &params)?;
+    let mission = parse_mission_doc_file(&path, &params)?;
     let lint = lint_mission(&mission, LintOptions { strict: false });
     if lint.has_errors() {
         for d in &lint.diagnostics {
@@ -2699,6 +2867,7 @@ async fn cmd_stack(
             if priority == 0 {
                 bail!("priority 0 is reserved for safety; use 1 or higher");
             }
+            let mission = resolve_cli_mission(&mission)?;
             let parsed_params = parse_cli_params(&params)?;
             let loaded = parse_mission_doc_file(&mission, &parsed_params)?;
             let entry_id = id

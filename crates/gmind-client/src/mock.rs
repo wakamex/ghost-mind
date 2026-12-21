@@ -164,6 +164,20 @@ fn validate_command_arguments(
                     "refuel: amount 0 is invalid (omit amount to fill a fuel bay)",
                 ));
             }
+            let has_item = arguments.get("item_id").is_some_and(|v| {
+                v.as_u64().is_some_and(|n| n > 0)
+                    || v.as_str().is_some_and(|s| !s.is_empty() && s != "0")
+            });
+            let has_type = arguments
+                .get("type_id")
+                .is_some_and(|v| v.as_u64().is_some_and(|n| n > 0));
+            if !has_item && !has_type {
+                return Err(GameError::new(
+                    -32602,
+                    "invalid_params",
+                    "Invalid argument 'item_id': name the fuel: item_id of a stack, or type_id",
+                ));
+            }
             Ok(())
         }
         "rename_ship" => check(&["name"], &["name"]),
@@ -284,6 +298,7 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert!(client.call("refuel", json!({})).await.is_err());
         assert!(client.call("refuel", json!({"amount": 0})).await.is_err());
 
         // Valid live Ghost Protocol payloads pass cleanly.
@@ -329,6 +344,7 @@ mod tests {
                 .await
                 .is_ok()
         );
-        assert!(client.call("refuel", json!({})).await.is_ok());
+        assert!(client.call("refuel", json!({"item_id": 1001})).await.is_ok());
+        assert!(client.call("refuel", json!({"type_id": 98667})).await.is_ok());
     }
 }

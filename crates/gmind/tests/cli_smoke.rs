@@ -548,6 +548,49 @@ fn atlas_and_daemon_cli_helpers_work_offline() {
     assert!(run_text.contains("--on-client-exit"));
     assert!(run_text.contains("--client-exit-after-s"));
 
+    // Private mission pack import (local directory) + list + short-name explain lookup.
+    let pack_src = tmp.join("my-tribe");
+    let missions_dir = tmp.join("missions-root");
+    std::fs::create_dir_all(&pack_src).unwrap();
+    std::fs::write(
+        pack_src.join("shade-hold.gmind"),
+        "mission \"Tribe Shade Hold\"\nallow scopes observe, nav\n---\ntravel category:Asteroid shade\nwait 10\n",
+    )
+    .unwrap();
+    let imp = Command::new(gmind_bin())
+        .args(["pack", "import"])
+        .arg(&pack_src)
+        .arg("--dir")
+        .arg(&missions_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(imp.status.success(), "{}", String::from_utf8_lossy(&imp.stderr));
+    let imp_json: serde_json::Value = serde_json::from_slice(&imp.stdout).unwrap();
+    assert_eq!(imp_json["pack"], "my-tribe");
+    assert_eq!(imp_json["missions"].as_array().unwrap().len(), 1);
+
+    let list = Command::new(gmind_bin())
+        .args(["pack", "list", "--dir"])
+        .arg(&missions_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(list.status.success(), "{}", String::from_utf8_lossy(&list.stderr));
+    assert!(String::from_utf8_lossy(&list.stdout).contains("my-tribe/shade-hold"));
+
+    let explain_short = Command::new(gmind_bin())
+        .env("GMIND_MISSIONS_DIR", &missions_dir)
+        .args(["explain", "my-tribe/shade-hold"])
+        .output()
+        .unwrap();
+    assert!(
+        explain_short.status.success(),
+        "{}",
+        String::from_utf8_lossy(&explain_short.stderr)
+    );
+    assert!(String::from_utf8_lossy(&explain_short.stdout).contains("Tribe Shade Hold"));
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

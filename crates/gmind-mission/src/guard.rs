@@ -454,7 +454,7 @@ pub async fn cast_to_cold_space(
             .unwrap_or_default();
         if quote["fuel_short"] == true && !refueled {
             refueled = true;
-            let _ = client.call("refuel", json!({})).await;
+            let _ = crate::exec::dock::refuel_bays_from_cargo(client, None, None, None, None).await;
             quote = client.call("get_cast_quote", req).await.unwrap_or_default();
         }
         if clean(&quote) {
@@ -518,7 +518,7 @@ pub async fn cast_away(
             .unwrap_or_default();
         if quote["fuel_short"] == true && !refueled {
             refueled = true;
-            let _ = client.call("refuel", json!({})).await;
+            let _ = crate::exec::dock::refuel_bays_from_cargo(client, None, None, None, None).await;
             quote = client.call("get_cast_quote", req).await.unwrap_or_default();
         }
         if clean(&quote) {
@@ -562,7 +562,7 @@ pub async fn cast_away(
             .unwrap_or_default();
         if quote["fuel_short"] == true && !refueled {
             refueled = true;
-            let _ = client.call("refuel", json!({})).await;
+            let _ = crate::exec::dock::refuel_bays_from_cargo(client, None, None, None, None).await;
             quote = client.call("get_cast_quote", req).await.unwrap_or_default();
         }
         if clean(&quote) {

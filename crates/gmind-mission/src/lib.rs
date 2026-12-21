@@ -7,6 +7,7 @@ pub mod guard;
 pub mod lint;
 pub mod mission;
 pub mod overlay;
+pub mod pack;
 pub mod plan;
 pub mod resolve;
 pub mod runner;
@@ -56,6 +57,10 @@ pub use overlay::{
     LocalOverlay, PilotProfile, PilotThreatAction, PilotThreatTier, default_atlas_path,
     default_overlay_path, load_default_atlas, load_default_overlay, load_overlay_from,
     save_default_atlas, save_overlay_to, starter_overlay_toml,
+};
+pub use pack::{
+    PackImportReport, PackMissionEntry, default_missions_dir, derive_pack_name, import_pack,
+    is_git_source, list_pack_missions, resolve_mission_path, sanitize_pack_name,
 };
 pub use plan::{
     ExecutionPlan, MAX_APPLY_DRIFT_M, PlanDiff, PlannedStep, StepPlanDiff, apply_plan, build_plan,
