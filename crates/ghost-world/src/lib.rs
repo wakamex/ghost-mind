@@ -16,9 +16,10 @@ pub use atlas::{
 };
 pub use cast::{
     CastProgress, CastQuote, CastQuoteVerdict, CastStatus, HOP_MIN_M, MAX_UNPROVEN_HEAT_SHADE_M,
-    StargatePromptSafety, classify_stargate_jump_prompt, evaluate_cast_quote, evaluate_hop_quote,
-    hop_cast_plot_args, next_cast_action, parse_cast_quote, parse_cast_status, point_within_a_leap,
-    shade_within_a_leap, should_cast_for_escape, should_cast_out_of_heat, sun_dogleg_waypoint,
+    StargatePromptSafety, cast_arrival_failure_reason, classify_stargate_jump_prompt,
+    evaluate_cast_quote, evaluate_hop_quote, hop_cast_plot_args, next_cast_action,
+    parse_cast_quote, parse_cast_status, point_within_a_leap, shade_within_a_leap,
+    should_cast_for_escape, should_cast_out_of_heat, sun_dogleg_waypoint,
     sun_in_cast_gabriel_sphere,
 };
 pub use decision_replay::{

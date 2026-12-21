@@ -58,16 +58,25 @@ pub struct CastQuote {
     /// True when the destination itself lies in the Caustics (Sigils 0.8.3.0+).
     #[serde(default)]
     pub caustics: bool,
-    /// Probability `[0.0, 1.0]` of missing the destination (into the Caustics on 0.8.3.0+).
+    /// Probability `[0.0, 1.0]` of missing the destination (legacy alias).
     #[serde(default)]
     pub miss_chance: Option<f64>,
-    /// Probability `[0.0, 1.0]` of a partial cast / mid-transit break (Sigils 0.8.3.0+).
+    /// Probability `[0.0, 1.0]` of a partial cast / Aperture breaking mid-transit (build 3871971
+    /// exact wire field `break_chance`, with `partial_chance` kept as alias).
+    #[serde(default)]
+    pub break_chance: Option<f64>,
+    /// True when the game's cast card flags `break_chance` in its warning colour (>10%, build
+    /// 3871971 exact wire field `break_warning`).
+    #[serde(default)]
+    pub break_warning: bool,
+    /// Alias of `break_chance` retained for backward compatibility.
     #[serde(default)]
     pub partial_chance: Option<f64>,
-    /// Human-readable warning(s) from the game (e.g. sure-to-break or Caustics warning).
+    /// Human-readable warning(s) from the game (build 3871971 sets `warning` in words when a cast
+    /// is sure to break, e.g. `arrival: 0.0`).
     #[serde(default)]
     pub warning: Option<String>,
-    /// True when an active Displacement Shield blocks plotting or charging a cast (0.8.3.0+).
+    /// True when an active Mass Displacement Shield (`held_still`) blocks plotting or charging.
     #[serde(default)]
     pub shielded: bool,
 }
@@ -164,11 +173,20 @@ pub fn parse_cast_quote(v: &Value) -> Option<CastQuote> {
         .or_else(|| prob_opt("miss_prob"))
         .or_else(|| prob_opt("miss_probability"))
         .or_else(|| prob_opt("caustics_chance"));
-    let partial_chance = prob_opt("partial_chance")
+    let break_chance = prob_opt("break_chance")
+        .or_else(|| prob_opt("partial_chance"))
         .or_else(|| prob_opt("partial"))
         .or_else(|| prob_opt("partial_prob"))
-        .or_else(|| prob_opt("partial_probability"))
-        .or_else(|| prob_opt("break_chance"));
+        .or_else(|| prob_opt("partial_probability"));
+    let break_warning = root.get("break_warning").is_some_and(|v| {
+        v.as_bool().unwrap_or(false) || v.as_str().is_some_and(|s| !s.trim().is_empty())
+    });
+    let warning = warning.or_else(|| {
+        root.get("break_warning")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned)
+    });
 
     let caustics = bool_any(&[
         "caustics",
@@ -179,11 +197,14 @@ pub fn parse_cast_quote(v: &Value) -> Option<CastQuote> {
     .unwrap_or(false)
         || dest_hint.contains("caustic")
         || (miss_chance.is_none()
+            && break_chance.is_none()
             && (text_hint.contains("lands in the caustic")
                 || text_hint.contains("land in the caustic")
                 || text_hint.contains("into the caustic")));
 
-    let shielded = bool_any(&["shielded", "displacement_shield"]).unwrap_or(false)
+    let shielded = bool_any(&["shielded", "displacement_shield", "held_still"]).unwrap_or(false)
+        || text_hint.contains("held_still")
+        || text_hint.contains("not_held_still")
         || text_hint.contains("displacement shield")
         || text_hint.contains("shielded");
 
@@ -240,7 +261,9 @@ pub fn parse_cast_quote(v: &Value) -> Option<CastQuote> {
         leaves_system,
         caustics,
         miss_chance,
-        partial_chance,
+        break_chance,
+        break_warning,
+        partial_chance: break_chance,
         warning,
         shielded,
     })
@@ -369,6 +392,30 @@ pub fn evaluate_cast_quote(quote: &CastQuote, min_arrival_prob: f64) -> CastQuot
                 .unwrap_or_else(|| format!("not castable (limit={})", quote.limit)),
         };
     }
+    let effective_break = quote.break_chance.or(quote.partial_chance);
+    if quote.arrival < min_arrival_prob {
+        return CastQuoteVerdict::LowArrivalRisk {
+            arrival: quote.arrival,
+            min_arrival_prob,
+        };
+    }
+    if let Some(bc) = effective_break
+        && bc > max_miss_prob + 1e-9
+    {
+        return CastQuoteVerdict::LowArrivalRisk {
+            arrival: (1.0 - bc).min(quote.arrival).max(0.0),
+            min_arrival_prob,
+        };
+    }
+    if quote.break_warning {
+        let implied_arrival = effective_break
+            .map_or(quote.arrival.min(0.89), |bc| (1.0 - bc).min(quote.arrival))
+            .max(0.0);
+        return CastQuoteVerdict::LowArrivalRisk {
+            arrival: implied_arrival,
+            min_arrival_prob,
+        };
+    }
     if let Some(miss) = quote.miss_chance
         && miss > max_miss_prob + 1e-9
     {
@@ -387,31 +434,14 @@ pub fn evaluate_cast_quote(quote: &CastQuote, min_arrival_prob: f64) -> CastQuot
     }
     if let Some(ref warn) = quote.warning {
         let low = warn.to_ascii_lowercase();
-        if low.contains("sure to break")
-            || low.contains("will break")
-            || low.contains("certain to break")
-            || low.contains("caustic")
-        {
-            return CastQuoteVerdict::MissRisk {
-                miss_chance: quote.miss_chance.unwrap_or(1.0),
-                max_miss_prob,
-                caustics: low.contains("lands in the caustic") || low.contains("land in the caustic"),
-                detail: warn.clone(),
-            };
-        }
-    }
-    if let Some(partial) = quote.partial_chance
-        && partial > max_miss_prob + 1e-9
-    {
-        return CastQuoteVerdict::LowArrivalRisk {
-            arrival: (1.0 - partial).min(quote.arrival).max(0.0),
-            min_arrival_prob,
-        };
-    }
-    if quote.arrival < min_arrival_prob {
-        return CastQuoteVerdict::LowArrivalRisk {
-            arrival: quote.arrival,
-            min_arrival_prob,
+        return CastQuoteVerdict::MissRisk {
+            miss_chance: quote
+                .miss_chance
+                .or(effective_break)
+                .unwrap_or(1.0),
+            max_miss_prob,
+            caustics: low.contains("lands in the caustic") || low.contains("land in the caustic"),
+            detail: warn.clone(),
         };
     }
     CastQuoteVerdict::Ready
@@ -459,6 +489,15 @@ pub struct CastStatus {
     pub arrival_outcome: Option<String>,
     pub arrival_where: Option<String>,
     pub arrival_off_m: Option<f64>,
+    /// Build 3871971: `"locus"` when an active Locus or gate Speculum caught the cast.
+    #[serde(default)]
+    pub arrival_caught_by: Option<String>,
+    /// Build 3871971: share `[0.0, 1.0]` of distance left untravelled when `outcome == "broke"`.
+    #[serde(default)]
+    pub arrival_short: Option<f64>,
+    /// Build 3871971: HUD arrival banner wording (`text`).
+    #[serde(default)]
+    pub arrival_text: Option<String>,
 }
 
 /// Parses a live `get_cast_status` JSON response (unwrapped or `{"result": ...}`).
@@ -537,7 +576,46 @@ pub fn parse_cast_status(v: &Value) -> Option<CastStatus> {
             .and_then(Value::as_str)
             .map(ToOwned::to_owned),
         arrival_off_m: arrival.and_then(|a| a.get("off_m")).and_then(Value::as_f64),
+        arrival_caught_by: arrival
+            .and_then(|a| a.get("caught_by"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        arrival_short: arrival.and_then(|a| a.get("short")).and_then(Value::as_f64),
+        arrival_text: arrival
+            .and_then(|a| a.get("text"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
     })
+}
+
+/// Returns `Some(reason)` when a landed `CastStatus` represents a failed/interrupted arrival
+/// (`outcome == "locus"` / `caught_by` set by a Locus or gate Speculum, or `outcome == "broke"`
+/// where the Aperture broke short of destination). `"arrived"` and `"off_target"` return `None`.
+pub fn cast_arrival_failure_reason(status: &CastStatus) -> Option<String> {
+    let outcome = status.arrival_outcome.as_deref().unwrap_or("");
+    if outcome.eq_ignore_ascii_case("locus") || status.arrival_caught_by.is_some() {
+        let catcher = status.arrival_caught_by.as_deref().unwrap_or("locus");
+        let where_ = status.arrival_where.as_deref().unwrap_or("unknown");
+        let mut msg = format!("cast caught by {catcher} (outcome=locus, where={where_})");
+        if let Some(ref txt) = status.arrival_text {
+            msg.push_str(&format!(": {txt}"));
+        }
+        return Some(msg);
+    }
+    if outcome.eq_ignore_ascii_case("broke") {
+        let short_pct = status.arrival_short.unwrap_or(0.0) * 100.0;
+        let where_ = status.arrival_where.as_deref().unwrap_or("unknown");
+        let mut msg = format!(
+            "cast aperture broke mid-transit ({short_pct:.0}% short, where={where_})"
+        );
+        if let Some(ref txt) = status.arrival_text {
+            msg.push_str(&format!(": {txt}"));
+        }
+        return Some(msg);
+    }
+    None
 }
 
 /// Next step for an automated self-cast loop (`cast_plot` -> align -> `cast_commit` -> transit -> land).
@@ -905,12 +983,51 @@ mod tests {
         let partial = parse_cast_quote(&json!({
             "castable": true,
             "arrival": 0.99,
-            "partial_chance": 0.20
+            "break_chance": 0.20,
+            "break_warning": true
         }))
         .unwrap();
+        assert_eq!(partial.break_chance, Some(0.20));
+        assert!(partial.break_warning);
         assert!(matches!(
             evaluate_cast_quote(&partial, 0.95),
             CastQuoteVerdict::LowArrivalRisk { .. }
+        ));
+
+        let break_warn_only = parse_cast_quote(&json!({
+            "castable": true,
+            "arrival": 1.0,
+            "break_warning": true
+        }))
+        .unwrap();
+        assert!(matches!(
+            evaluate_cast_quote(&break_warn_only, 0.95),
+            CastQuoteVerdict::LowArrivalRisk { .. }
+        ));
+
+        let break_warn_str = parse_cast_quote(&json!({
+            "castable": true,
+            "arrival": 1.0,
+            "break_warning": "High partial cast risk"
+        }))
+        .unwrap();
+        assert!(break_warn_str.break_warning);
+        assert!(matches!(
+            evaluate_cast_quote(&break_warn_str, 0.95),
+            CastQuoteVerdict::LowArrivalRisk { .. }
+        ));
+
+        let sure_to_break = parse_cast_quote(&json!({
+            "castable": true,
+            "arrival": 0.0,
+            "break_chance": 1.0,
+            "break_warning": true,
+            "warning": "This cast is sure to break on the way."
+        }))
+        .unwrap();
+        assert!(matches!(
+            evaluate_cast_quote(&sure_to_break, 0.95),
+            CastQuoteVerdict::LowArrivalRisk { arrival, .. } if arrival == 0.0
         ));
 
         let warning = parse_cast_quote(&json!({
@@ -923,6 +1040,48 @@ mod tests {
             evaluate_cast_quote(&warning, 0.95),
             CastQuoteVerdict::MissRisk { .. }
         ));
+
+        let locus_status = parse_cast_status(&json!({
+            "arrival": {
+                "outcome": "locus",
+                "caught_by": "locus",
+                "where": "system",
+                "solar_system_id": 30000001,
+                "short": 0.0,
+                "off_m": 0.0,
+                "text": "Caught by Locus"
+            },
+            "charging": false,
+            "phase": {"name": "landing", "left_s": 0.0},
+            "plot": null
+        }))
+        .unwrap();
+        assert_eq!(locus_status.arrival_caught_by.as_deref(), Some("locus"));
+        assert!(
+            cast_arrival_failure_reason(&locus_status)
+                .expect("locus must be treated as failed landing")
+                .contains("locus")
+        );
+
+        let broke_status = parse_cast_status(&json!({
+            "arrival": {
+                "outcome": "broke",
+                "caught_by": null,
+                "where": "deep_space",
+                "short": 0.42,
+                "off_m": 0.0,
+                "text": "Lost in deep space"
+            },
+            "charging": false,
+            "phase": null,
+            "plot": null
+        }))
+        .unwrap();
+        assert!(
+            cast_arrival_failure_reason(&broke_status)
+                .expect("broke must be treated as failed landing")
+                .contains("42% short")
+        );
 
         let edge = parse_cast_quote(&json!({
             "castable": true,

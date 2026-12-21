@@ -481,7 +481,10 @@ pub async fn cast_away(
                 pt[0], pt[1], pt[2]
             ));
         }
-        Err(err) if err.to_string().contains("Displacement Shield") => {
+        Err(err)
+            if err.to_string().contains("Displacement Shield")
+                || err.to_string().contains("held_still") =>
+        {
             return Err(err);
         }
         Err(_) => {}

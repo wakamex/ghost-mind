@@ -144,12 +144,12 @@ pub fn validate_command_arguments(
         | "get_temperature"
         | "get_vitals"
         | "list_abilities"
-        | "list_cargo"
         | "list_industry"
         | "list_modules"
         | "list_prompts"
         | "stop"
         | "undock" => check(&[], &[]),
+        "list_cargo" => check(&[], &["name"]),
         "cast_plot" => {
             check(
                 &["target_id"],

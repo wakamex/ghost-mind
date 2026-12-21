@@ -315,9 +315,15 @@ fn fuel_bays_full(vitals: &Value) -> bool {
     cap > 0.0 && cur >= cap * 0.98
 }
 
+fn is_refuel_other_fuel_error(err_text: &str) -> bool {
+    let lower = err_text.to_ascii_lowercase();
+    lower.contains("other_fuel") || lower.contains("holds another fuel")
+}
+
 fn is_refuel_full_refusal(err_text: &str) -> bool {
     let lower = err_text.to_ascii_lowercase();
-    lower.contains("customnotify")
+    lower.contains("tank_full")
+        || lower.contains("customnotify")
         || lower.contains("already full")
         || lower.contains("fuel bay is full")
         || lower.contains("no fuel bay has room")
@@ -391,6 +397,12 @@ pub async fn refuel_bays_from_cargo(
         tried_stacks += 1;
         let res = match client.call("refuel", args).await {
             Ok(v) => v,
+            Err(err) if is_refuel_other_fuel_error(&format!("{err:#}")) => {
+                // Build 3871971 `other_fuel`: every bay with room holds another fuel type; skip
+                // this stack and try the next cargo fuel stack.
+                skipped.insert(stack_key);
+                continue;
+            }
             Err(err) if is_refuel_full_refusal(&format!("{err:#}")) => {
                 if let Ok(v) = client.call("get_vitals", json!({})).await {
                     let cur = v["fuel"].as_f64().unwrap_or(last_fuel);
@@ -541,6 +553,10 @@ pub async fn execute_refuel(
         tried_stacks += 1;
         let res = match client.call("refuel", args).await {
             Ok(v) => v,
+            Err(err) if is_refuel_other_fuel_error(&format!("{err:#}")) => {
+                skipped.insert(stack_key);
+                continue;
+            }
             Err(err) if is_refuel_full_refusal(&format!("{err:#}")) => {
                 if loads_total > 0 {
                     break;

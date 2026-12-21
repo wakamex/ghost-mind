@@ -1207,3 +1207,214 @@ async fn sigils_self_destruct_raw_call_is_unconditionally_refused_in_lint_and_ru
         "self_destruct must never reach GhostClient::call"
     );
 }
+
+#[tokio::test]
+async fn build_3871971_break_chance_break_warning_held_still_locus_and_other_fuel() {
+    use crate::exec::dock::refuel_bays_from_cargo;
+    use crate::guard::cast_away;
+    use ghost_world::safety_filter::WorldState;
+
+    // 1. Exact 3871971 `break_chance` + `break_warning: true` splits a long point hop into 2 legs,
+    //    and a self-turning Emitter (`aligning: false` with decreasing `off_rad`) still aligns cleanly.
+    let mut split_client = MockClient::new();
+    seed_real_stillness_combat_env(&mut split_client, true);
+    split_client.set_default("list_ships", json!({"count": 0, "ships": []}));
+    split_client.set_default(
+        "get_ship_state",
+        json!({
+            "ball_id": "9000000000000000001",
+            "in_space": true,
+            "position": [0.0, 0.0, 0.0],
+            "solar_system_id": 30000001,
+            "speed": 0.0
+        }),
+    );
+    split_client.push_reply(
+        "get_cast_quote",
+        json!({
+            "castable": true,
+            "arrival": 0.85,
+            "break_chance": 0.15,
+            "break_warning": true,
+            "landing_spread": 200.0
+        }),
+    );
+    split_client.set_default(
+        "get_cast_quote",
+        json!({
+            "castable": true,
+            "arrival": 1.0,
+            "break_chance": 0.0,
+            "break_warning": false,
+            "landing_spread": 40.0
+        }),
+    );
+    // Leg 1: self-turning emitter reports aligning=false while off_rad drops 0.8 -> 0.3 -> aligned=true.
+    split_client.push_reply(
+        "get_cast_status",
+        json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": false, "aligning": false, "off_rad": 0.8}}),
+    );
+    split_client.push_reply(
+        "get_cast_status",
+        json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": false, "aligning": false, "off_rad": 0.3}}),
+    );
+    split_client.push_reply(
+        "get_cast_status",
+        json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "aligning": false, "off_rad": 0.01}}),
+    );
+    split_client.push_reply(
+        "get_cast_status",
+        json!({"arrival": {"outcome": "arrived", "where": "destination", "caught_by": null, "short": 0.0, "off_m": 12.0}, "charging": false, "phase": null, "plot": null}),
+    );
+    // Leg 2: aligns immediately and arrives.
+    split_client.push_reply(
+        "get_cast_status",
+        json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "aligning": true, "off_rad": 0.001}}),
+    );
+    split_client.push_reply(
+        "get_cast_status",
+        json!({"arrival": {"outcome": "arrived", "where": "destination", "caught_by": null, "short": 0.0, "off_m": 8.0}, "charging": false, "phase": null, "plot": null}),
+    );
+
+    let steps =
+        parse_mission_str(r#"[{"do": "cast", "point": [100000.0, 0.0, 0.0], "refuel": false}]"#)
+            .unwrap();
+    let rep = run_mission(
+        &mut split_client,
+        &steps,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            external_lease_renewer: true,
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect("break_chance/break_warning point hop must split and tolerate self-turning emitters");
+    assert_eq!(rep.steps[0].detail["split"], true);
+    assert_eq!(rep.steps[0].detail["legs"], 2);
+
+    // 2. Build 3871971 `outcome: "locus"` with `caught_by: "locus"` must fail the cast step.
+    let mut locus_client = MockClient::new();
+    seed_real_stillness_combat_env(&mut locus_client, true);
+    locus_client.set_default("list_ships", json!({"count": 0, "ships": []}));
+    locus_client.push_reply(
+        "get_cast_status",
+        json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "aligning": true, "off_rad": 0.001}}),
+    );
+    locus_client.push_reply(
+        "get_cast_status",
+        json!({
+            "arrival": {
+                "outcome": "locus",
+                "caught_by": "locus",
+                "where": "system",
+                "solar_system_id": 30000001,
+                "short": 0.0,
+                "off_m": 0.0,
+                "text": "Caught by Locus"
+            },
+            "charging": false,
+            "phase": {"name": "landing", "left_s": 0.0},
+            "plot": null
+        }),
+    );
+    let err = run_mission(
+        &mut locus_client,
+        &steps,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            external_lease_renewer: true,
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect_err("outcome=locus must be treated as a failed cast landing");
+    assert!(
+        err.to_string().contains("locus"),
+        "expected locus failure reason, got: {err:#}"
+    );
+
+    // 3. Build 3871971 `cast_plot` failing with `held_still` aborts cast_away immediately.
+    let mut held_client = MockClient::new();
+    held_client.set_default(
+        "get_cast_quote",
+        json!({"castable": true, "arrival": 1.0, "break_chance": 0.0, "break_warning": false, "landing_spread": 100.0}),
+    );
+    held_client.push_error(
+        "cast_plot",
+        gmind_client::GameError::new(
+            -32000,
+            "held_still",
+            "Mass Displacement Shield holds the ship still",
+        ),
+    );
+    let ws = WorldState {
+        pos: [10_000.0, 0.0, 0.0],
+        sun_pos: [0.0, 0.0, 0.0],
+        ..WorldState::default()
+    };
+    let err = cast_away(
+        &mut held_client,
+        &ws,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect_err("held_still on cast_plot must abort cast_away immediately");
+    assert!(
+        err.to_string().contains("held_still"),
+        "expected held_still error, got: {err:#}"
+    );
+    assert_eq!(
+        held_client
+            .history()
+            .iter()
+            .filter(|c| c.command == "cast_plot")
+            .count(),
+        1,
+        "must not retry other cast_away targets while held_still"
+    );
+
+    // 4. Build 3871971 `refuel` error `other_fuel` skips incompatible stack and loads matching stack.
+    let mut fuel_client = MockClient::new();
+    fuel_client.set_default("get_vitals", json!({"fuel": 500.0, "fuel_capacity": 1400.0}));
+    fuel_client.set_default(
+        "list_cargo",
+        json!({
+            "items": [
+                {"item_id": 1000000000901u64, "type_id": 98667, "type_name": "Array D-Fuel", "fuel_impulse": 12.6, "quantity": 600.0},
+                {"item_id": 1000000000902u64, "type_id": 98667, "type_name": "D-Fuel", "fuel_impulse": 21.0, "quantity": 400.0}
+            ]
+        }),
+    );
+    fuel_client.push_error(
+        "refuel",
+        gmind_client::GameError::new(
+            -32000,
+            "other_fuel",
+            "every bay with room holds another fuel",
+        ),
+    );
+    fuel_client.push_reply("refuel", json!({"loads": 1, "pending": false}));
+    fuel_client.push_reply("get_vitals", json!({"fuel": 500.0, "fuel_capacity": 1400.0}));
+    fuel_client.push_reply("get_vitals", json!({"fuel": 500.0, "fuel_capacity": 1400.0}));
+    fuel_client.push_reply("get_vitals", json!({"fuel": 500.0, "fuel_capacity": 1400.0}));
+    fuel_client.push_reply("get_vitals", json!({"fuel": 1400.0, "fuel_capacity": 1400.0}));
+
+    let fuel_res = refuel_bays_from_cargo(
+        &mut fuel_client,
+        None,
+        None,
+        None,
+        None,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect("other_fuel must skip incompatible stack and load Array D-Fuel stack");
+    assert_eq!(fuel_res["loads"], 1);
+}
