@@ -2712,6 +2712,28 @@ async fn execute_go_home(
     Ok(summary)
 }
 
+/// Maximum Stargate surface distance (m) accepted by `jump`.
+const JUMP_RANGE_M: f64 = 2_500.0;
+/// Target distance (m) we close to before calling `jump` (200 m margin inside 2,500 m).
+const JUMP_APPROACH_TARGET_M: f64 = 2_300.0;
+/// Guided `fly_to` gap (m) used during normal Stargate approach.
+const JUMP_APPROACH_GAP_M: f64 = 1_500.0;
+/// Tighter guided `fly_to` gap (m) used if `jump` still reports out-of-range.
+const JUMP_RETRY_APPROACH_GAP_M: f64 = 1_000.0;
+/// Upper bound (m) on how far `execute_jump` will approach on grid without casting closer first.
+const JUMP_MAX_APPROACH_DIST_M: f64 = 500_000.0;
+/// Maximum sublight approach cycles when `fly_to` terminates early while still closing.
+const MAX_JUMP_APPROACH_ATTEMPTS: usize = 12;
+
+fn is_jump_out_of_range_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("within 2500")
+        || lower.contains("get within")
+        || lower.contains("too_far")
+        || lower.contains("out_of_range")
+        || lower.contains("out of range")
+}
+
 async fn execute_jump(
     client: &mut impl GhostClient,
     gate_to: Option<&str>,
@@ -2726,15 +2748,26 @@ async fn execute_jump(
     )?;
     let start_system = snap.solar_system_id;
 
-    let (ball_id, label) = if let Some(g) = gate_to {
+    let (ball_id, label, resolved_dist_m) = if let Some(g) = gate_to {
         let gate = resolve_stargate(client, g).await?;
         let bid = gate
             .ball_id
             .with_context(|| format!("Stargate to \"{g}\" not visible on local overview"))?;
-        (bid, format!("gate_to:{g}"))
+        (
+            bid,
+            format!("gate_to:{g}"),
+            gate.distance_m.is_finite().then_some(gate.distance_m),
+        )
     } else if let Some(t) = target {
         let resolved = resolve_target(client, t).await?;
-        (resolved.ball_id, t.describe())
+        (
+            resolved.ball_id,
+            t.describe(),
+            resolved
+                .distance_m
+                .is_finite()
+                .then_some(resolved.distance_m),
+        )
     } else {
         bail!("jump requires gate_to or target");
     };
@@ -2746,10 +2779,19 @@ async fn execute_jump(
     let mut dist = dir_reply
         .as_ref()
         .and_then(|d| d["distance"].as_f64())
+        .or(resolved_dist_m)
         .unwrap_or(0.0);
 
-    // Long Stargate approaches (e.g. landing 60 km off-gate after a site cast) use multi-hop Leap
-    // travel first so the ship closes in ~30 s instead of crawling sublight for 13 minutes and
+    if dist > JUMP_MAX_APPROACH_DIST_M {
+        bail!(
+            "Stargate {label} is {:.1} km away (> {:.0} km max jump approach; cast closer first)",
+            dist / 1_000.0,
+            JUMP_MAX_APPROACH_DIST_M / 1_000.0
+        );
+    }
+
+    // Long Stargate approaches (e.g. landing 12-500 km off-gate after a site cast) use multi-hop
+    // Leap travel first so the ship closes in ~30 s instead of crawling sublight for minutes and
     // timing out `max_flight_polls`.
     if dist >= MULTIHOP_LEAP_MIN_M
         && let (Some(ship_pos), Some(dir)) = (
@@ -2769,17 +2811,48 @@ async fn execute_jump(
             .unwrap_or(0.0);
     }
 
-    if dist > 2_500.0 {
-        fly_object_guarded(client, &ball_id, 1_500.0, baseline_hull_damage, options).await?;
-        dist = client
-            .call("get_direction", json!({"ball_id": ball_id}))
-            .await
-            .ok()
-            .and_then(|d| d["distance"].as_f64())
-            .unwrap_or(0.0);
-        if dist > 2_500.0 {
-            // One retry if post-cast suppression ended the first approach early.
-            fly_object_guarded(client, &ball_id, 1_500.0, baseline_hull_damage, options).await?;
+    // Close within JUMP_APPROACH_TARGET_M (2,300 m) with a progress-checked loop so transient
+    // early `fly_to` terminations (such as post-cast suppression or "pilot took control" while
+    // the ship is still closing) continue approaching instead of firing an out-of-range `jump`.
+    if dist > JUMP_APPROACH_TARGET_M {
+        let mut no_progress_streak = 0u32;
+        for _ in 0..MAX_JUMP_APPROACH_ATTEMPTS {
+            fly_object_guarded(
+                client,
+                &ball_id,
+                JUMP_APPROACH_GAP_M,
+                baseline_hull_damage,
+                options,
+            )
+            .await?;
+            let Some(new_dist) = client
+                .call("get_direction", json!({"ball_id": ball_id}))
+                .await
+                .ok()
+                .and_then(|d| d["distance"].as_f64())
+            else {
+                dist = 0.0;
+                break;
+            };
+            if new_dist <= JUMP_APPROACH_TARGET_M {
+                dist = new_dist;
+                break;
+            }
+            if new_dist < dist - 10.0 {
+                no_progress_streak = 0;
+            } else {
+                no_progress_streak += 1;
+            }
+            dist = new_dist;
+            if no_progress_streak >= 2 {
+                break;
+            }
+        }
+        if dist > JUMP_RANGE_M {
+            bail!(
+                "could not close within {:.0} m jump range of {label} (stopped at {dist:.0} m)",
+                JUMP_RANGE_M
+            );
         }
     }
 
@@ -2788,7 +2861,26 @@ async fn execute_jump(
         "jump",
         certify_jump_live(client, &pre, &options.avoid_zones).await,
     )?;
-    let jump_reply = client.call("jump", json!({"ball_id": ball_id})).await?;
+    let jump_reply = match client.call("jump", json!({"ball_id": ball_id})).await {
+        Ok(rep) => rep,
+        Err(err) if is_jump_out_of_range_error(&err.to_string()) => {
+            fly_object_guarded(
+                client,
+                &ball_id,
+                JUMP_RETRY_APPROACH_GAP_M,
+                baseline_hull_damage,
+                options,
+            )
+            .await?;
+            let retry_pre = read_safety_snapshot(client, &options.limits).await?;
+            ensure_certified(
+                "jump",
+                certify_jump_live(client, &retry_pre, &options.avoid_zones).await,
+            )?;
+            client.call("jump", json!({"ball_id": ball_id})).await?
+        }
+        Err(err) => return Err(err),
+    };
     let gate_type = jump_reply["gate"].as_str().map(str::to_owned);
 
     let mut lease = LeaseKeeper::for_options(options);
@@ -4375,5 +4467,137 @@ mod tests {
         .await
         .expect("tier 3 atlas BFS must resolve multi-hop route");
         assert_eq!(hops, vec!["SYS-MID", "SYS-HOME"]);
+    }
+
+    #[tokio::test]
+    async fn execute_jump_keeps_approaching_across_early_fly_to_ends_until_within_2500m() {
+        let mut client = MockClient::new();
+        client.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        client.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+        client.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 257.0, "fuel": 650.0}),
+        );
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default("list_nearby", json!({"objects": []}));
+        client.set_default(
+            "list_overview",
+            json!({"objects": [{
+                "ball_id": "gate-1",
+                "type_name": "Stargate",
+                "name": "Stargate (SYS-HOME)",
+                "distance": 5409.5
+            }]}),
+        );
+        client.set_default(
+            "get_flight_input",
+            json!({"suppressed": false, "guided": {"flight": null, "last_end": "pilot took control"}}),
+        );
+        client.set_default("fly_to", json!({"issued": true}));
+        client.set_default("jump", json!({"issued": true, "gate": "npc"}));
+        // Simulate 3 partial fly_to closes before entering 2,300 m range.
+        client.push_reply("get_direction", json!({"direction": [1.0, 0.0, 0.0], "distance": 5409.5}));
+        client.push_reply("get_direction", json!({"direction": [1.0, 0.0, 0.0], "distance": 4877.5}));
+        client.push_reply("get_direction", json!({"direction": [1.0, 0.0, 0.0], "distance": 3400.0}));
+        client.set_default("get_direction", json!({"direction": [1.0, 0.0, 0.0], "distance": 1950.0}));
+
+        let sys_origin = json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_002, "position": [0.0, 0.0, 0.0], "speed": 77.7});
+        let sys_dest = json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_001, "position": [0.0, 0.0, 0.0], "speed": 0.0});
+        for _ in 0..5 {
+            client.push_reply("get_ship_state", sys_origin.clone());
+        }
+        client.set_default("get_ship_state", sys_dest);
+
+        let opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        };
+        let out = execute_jump(&mut client, Some("SYS-HOME"), None, 0.0, &opts)
+            .await
+            .expect("execute_jump must keep approaching until within 2,500 m");
+        assert_eq!(out["to_system"], json!(30_000_001));
+        assert_eq!(
+            client.history().iter().filter(|c| c.command == "fly_to").count(),
+            3
+        );
+        assert_eq!(
+            client.history().iter().filter(|c| c.command == "jump").count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_jump_recovers_from_within_2500m_error_by_closing_and_retrying_jump() {
+        let mut client = MockClient::new();
+        client.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        client.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+        client.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 257.0, "fuel": 650.0}),
+        );
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default("list_nearby", json!({"objects": []}));
+        client.set_default(
+            "list_overview",
+            json!({"objects": [{
+                "ball_id": "gate-1",
+                "type_name": "Stargate",
+                "name": "Stargate (SYS-HOME)",
+                "distance": 2250.0
+            }]}),
+        );
+        client.set_default(
+            "get_direction",
+            json!({"direction": [1.0, 0.0, 0.0], "distance": 2250.0}),
+        );
+        client.set_default(
+            "get_flight_input",
+            json!({"suppressed": false, "guided": {"flight": null, "last_end": "arrived"}}),
+        );
+        client.set_default("fly_to", json!({"issued": true}));
+        client.push_error(
+            "jump",
+            gmind_client::GameError::new(
+                -32000,
+                "TooFar",
+                "Get within 2500 m of the gate first (cast_plot to a site near it, then fly_to)",
+            ),
+        );
+        client.set_default("jump", json!({"issued": true, "gate": "npc"}));
+
+        let sys_origin = json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_002, "position": [0.0, 0.0, 0.0], "speed": 5.0});
+        let sys_dest = json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_001, "position": [0.0, 0.0, 0.0], "speed": 0.0});
+        for _ in 0..4 {
+            client.push_reply("get_ship_state", sys_origin.clone());
+        }
+        client.set_default("get_ship_state", sys_dest);
+
+        let opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        };
+        let out = execute_jump(&mut client, Some("SYS-HOME"), None, 0.0, &opts)
+            .await
+            .expect("execute_jump must recover from out-of-range jump error by flying closer");
+        assert_eq!(out["to_system"], json!(30_000_001));
+        let fly_calls: Vec<_> = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "fly_to")
+            .collect();
+        assert_eq!(fly_calls.len(), 1);
+        assert_eq!(fly_calls[0].arguments["distance"], json!(1000.0));
+        assert_eq!(
+            client.history().iter().filter(|c| c.command == "jump").count(),
+            2
+        );
     }
 }
