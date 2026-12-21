@@ -25,7 +25,7 @@ use crate::daemon::{
 use crate::exec::nav::{DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M};
 use crate::guard::{cold_space_cast_candidates, should_cast_out_of_heat};
 use crate::mission::mission_sha256;
-use crate::overlay::LocalOverlay;
+use crate::overlay::{LocalOverlay, load_overlay_from};
 use crate::resolve::{anti_sun_point, parse_vec3};
 use crate::runner::{
     RunOptions, execute_step_with_guard_resume, find_cargo_item, is_no_active_job_error,
@@ -1379,7 +1379,12 @@ pub async fn run_arbiter_daemon_session(
         .as_deref()
         .and_then(|p| Atlas::load(p).ok())
         .unwrap_or_default();
-    let limits = overlay.tighten_limits(SafetyLimits::default());
+    let mut live_overlay = overlay.clone();
+    let mut last_overlay_mtime = config
+        .overlay_path
+        .as_deref()
+        .and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
+    let mut limits = live_overlay.tighten_limits(SafetyLimits::default());
     let env = RiskEnvelope::default();
     let cal = SafetyCalibration::default();
 
@@ -1389,6 +1394,8 @@ pub async fn run_arbiter_daemon_session(
     let mut baseline_hull: Option<f64> = None;
     let mut last_stack_raw: Option<String> = None;
     let mut last_industry_tick = 0u64;
+    let mut overview_tick = 0u64;
+    let mut current_mode: &'static str = "Rest";
     let mut industry_slots: HashMap<String, IndustrySlot> = HashMap::new();
     let mut cargo_counts: HashMap<String, u64> = HashMap::new();
     let mut fitted_leap_id: Option<Value> = None;
@@ -1406,7 +1413,7 @@ pub async fn run_arbiter_daemon_session(
                 "read_only": false,
             }),
         );
-        sink.write("decision", "mode", json!({"mode": "arbiter"}));
+        sink.write("decision", "mode", json!({"from": "Init", "to": current_mode}));
     }
 
     // Optional startup hull rename from LocalOverlay (zero private names in gmind).
@@ -1472,6 +1479,17 @@ pub async fn run_arbiter_daemon_session(
         }
 
         ticks += 1;
+        // Hot-reload local overlay.toml on mtime change (e.g. 5-minute on-chain intel refresh).
+        if let Some(ref ov_path) = config.overlay_path
+            && let Ok(mtime) = std::fs::metadata(ov_path).and_then(|m| m.modified())
+            && last_overlay_mtime != Some(mtime)
+        {
+            last_overlay_mtime = Some(mtime);
+            if let Ok(reloaded) = load_overlay_from(ov_path) {
+                live_overlay = reloaded;
+                limits = live_overlay.tighten_limits(SafetyLimits::default());
+            }
+        }
         if signals.take_object_changed() {
             poll_cache.notify_object_event();
         }
@@ -1482,7 +1500,7 @@ pub async fn run_arbiter_daemon_session(
         }
         let industry_wakeup = signals.take_industry_job_ready();
 
-        // 1. OBSERVE: one batched telemetry RPC + cached static occluders + 3D player coords.
+        // 1. OBSERVE: one 10-call batched telemetry RPC + cached static occluders + 3D player coords.
         let (snap, extras) = read_live_tick_batch(client, &limits).await?;
         let base_hull = *baseline_hull.get_or_insert(snap.hull_damage);
         status.ticks = ticks;
@@ -1490,8 +1508,19 @@ pub async fn run_arbiter_daemon_session(
         status.solar_system_id = Some(snap.solar_system_id);
         status.external_k = Some(snap.external_k);
 
+        // Staggered `list_overview` (20 s parked / 6 s moving) to keep live dashboard consumers fresh.
+        let overview_period = if snap.speed >= CRAFT_PARKED_SPEED_MPS {
+            6
+        } else {
+            20
+        };
+        if ticks == 1 || ticks.saturating_sub(overview_tick) >= overview_period {
+            overview_tick = ticks;
+            let _ = client.call("list_overview", json!({})).await;
+        }
+
         let mut ws =
-            build_live_world_state_from_tick(client, &snap, &extras, overlay, &mut poll_cache)
+            build_live_world_state_from_tick(client, &snap, &extras, &live_overlay, &mut poll_cache)
                 .await;
         atlas.populate_world_state(snap.solar_system_id, &mut ws);
 
@@ -1506,7 +1535,13 @@ pub async fn run_arbiter_daemon_session(
             ws.threats.hull_damage_rose = true;
         }
 
-        let _ = contacts.evaluate_tick(&snap, &limits, overlay, &mut ws, base_options.log.as_ref());
+        let _ = contacts.evaluate_tick(
+            &snap,
+            &limits,
+            &live_overlay,
+            &mut ws,
+            base_options.log.as_ref(),
+        );
 
         // Refresh fitted Leap/miner IDs once (or after dock_changed).
         if ticks == 1 || fitted_leap_id.is_none() {
@@ -1640,7 +1675,7 @@ pub async fn run_arbiter_daemon_session(
         }
 
         let craft_held_reason =
-            craft_player_hold(&snap, ws.docked, &overlay.avoid_pilots).map(|(_, r)| r.to_owned());
+            craft_player_hold(&snap, ws.docked, &live_overlay.avoid_pilots).map(|(_, r)| r.to_owned());
 
         let world = ArbiterWorld {
             tick: ticks,
@@ -1762,6 +1797,25 @@ pub async fn run_arbiter_daemon_session(
             let _ = state.save(&state_path);
         }
 
+        // Emit `decision/mode` on mode transitions ("Escape" | "Mission" | "Rest") for budget/alarm parity.
+        let next_mode: &'static str = if escape.active {
+            "Escape"
+        } else if !state.goals.is_empty() {
+            "Mission"
+        } else {
+            "Rest"
+        };
+        if next_mode != current_mode {
+            if let Some(ref sink) = base_options.log {
+                sink.write(
+                    "decision",
+                    "mode",
+                    json!({"from": current_mode, "to": next_mode}),
+                );
+            }
+            current_mode = next_mode;
+        }
+
         // 4. ARBITRATE: at most ONE command per ResourceSlot per tick, strict priority order.
         let winners = arbitrate(proposals, &blocked_slots);
 
@@ -1805,20 +1859,57 @@ pub async fn run_arbiter_daemon_session(
                             *recipe_id,
                         );
                         industry_slots.remove(machine_key);
+                        if let Some(ref sink) = base_options.log {
+                            sink.write(
+                                "decision",
+                                "crafted",
+                                json!({
+                                    "goal_id": win.goal_id,
+                                    "machine": machine_key,
+                                    "recipe_id": recipe_id,
+                                }),
+                            );
+                        }
                     }
                     ShipCommand::StartCraft {
                         machine_key,
                         recipe_id,
-                        ..
+                        runs,
                     } => {
                         state.active_jobs.insert(machine_key.clone(), *recipe_id);
                         if let Some(slot) = industry_slots.get_mut(machine_key) {
                             slot.state = IndustryJobState::Running;
                         }
+                        if let Some(ref sink) = base_options.log {
+                            sink.write(
+                                "decision",
+                                "craft_started",
+                                json!({
+                                    "goal_id": win.goal_id,
+                                    "machine": machine_key,
+                                    "recipe_id": recipe_id,
+                                    "runs": runs,
+                                }),
+                            );
+                        }
                     }
-                    ShipCommand::UseConsumable { .. }
-                    | ShipCommand::CastToPoint { .. }
-                    | ShipCommand::ExecuteStep { .. } => {
+                    ShipCommand::UseConsumable { type_name } => {
+                        mark_one_shot_goal_completed(&mut state.goals, &win.goal_id);
+                        if type_name.eq_ignore_ascii_case("Thermal Salve")
+                            && let Some(ref sink) = base_options.log
+                        {
+                            sink.write(
+                                "decision",
+                                "salve",
+                                json!({
+                                    "goal_id": win.goal_id,
+                                    "type": type_name,
+                                    "reason": win.reason,
+                                }),
+                            );
+                        }
+                    }
+                    ShipCommand::CastToPoint { .. } | ShipCommand::ExecuteStep { .. } => {
                         mark_one_shot_goal_completed(&mut state.goals, &win.goal_id);
                     }
                     _ => {}
@@ -2369,6 +2460,7 @@ mod tests {
             control_file: dir.join("daemon.control.json"),
             status_file: dir.join("daemon.status.json"),
             atlas_path: Some(dir.join("atlas.json")),
+            overlay_path: None,
             hooks: Vec::new(),
             detour_hook: None,
             tick_interval: Duration::ZERO,
@@ -2516,6 +2608,7 @@ mod tests {
             control_file: ctrl_path.clone(),
             status_file: status_path.clone(),
             atlas_path: Some(dir.join("atlas.json")),
+            overlay_path: None,
             hooks: Vec::new(),
             detour_hook: None,
             tick_interval: Duration::ZERO,
@@ -2548,6 +2641,114 @@ mod tests {
         assert!(state_path.exists(), "daemon_state.json must be flushed before swap exit");
         let st = crate::daemon::read_daemon_status(&status_path).unwrap().unwrap();
         assert_eq!(st.state, "ready_for_swap");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn arbiter_emits_mode_transitions_craft_decisions_beam_overview_and_reloads_overlay() {
+        let dir = temp_dir("watch_parity");
+        let log_path = dir.join("watch.ndjson");
+        let overlay_path = dir.join("overlay.toml");
+        let stack_path = dir.join("stack.toml");
+        let craft_path = dir.join("craft.json");
+        std::fs::write(&overlay_path, "avoid_pilots = []\n").unwrap();
+        std::fs::write(
+            &craft_path,
+            r#"[{"do": "craft", "module": "Emergency Printer", "recipe_id": 77, "runs": 1}]"#,
+        )
+        .unwrap();
+        crate::stack::save_stack_file(
+            &stack_path,
+            &crate::stack::StackFile {
+                format: 1,
+                missions: vec![crate::stack::StackFileEntry {
+                    id: "salves".into(),
+                    priority: 2,
+                    path: craft_path.display().to_string(),
+                    params: BTreeMap::new(),
+                }],
+            },
+        )
+        .unwrap();
+
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+        let mut raw = MockClient::new();
+        raw.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        raw.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        raw.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+        raw.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+        );
+        raw.set_default("list_ships", json!({"ships": []}));
+        raw.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        raw.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        raw.set_default("get_cast_status", json!({"plotted": false}));
+        raw.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+        raw.set_default("get_beam_state", json!({"firing": false}));
+        raw.set_default("list_overview", json!({"objects": []}));
+        raw.set_default("list_modules", json!({"modules": []}));
+        raw.set_default("list_cargo", json!({"items": []}));
+        raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+        raw.set_default("list_nearby", json!({"objects": []}));
+        raw.push_reply(
+            "list_industry",
+            json!({"modules": [{"module_id": 11, "type_name": "Emergency Printer", "job": {"state": "idle"}}]}),
+        );
+        raw.set_default(
+            "list_industry",
+            json!({"modules": [{"module_id": 11, "type_name": "Emergency Printer", "job": {"state": "ready"}}]}),
+        );
+        raw.set_default("start_job", json!({"ok": true}));
+        raw.set_default("collect_output", json!({"ok": true}));
+
+        let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
+        let cfg = DaemonConfig {
+            stack_file: stack_path,
+            control_file: dir.join("daemon.control.json"),
+            status_file: dir.join("daemon.status.json"),
+            atlas_path: Some(dir.join("atlas.json")),
+            overlay_path: Some(overlay_path),
+            hooks: Vec::new(),
+            detour_hook: None,
+            tick_interval: Duration::ZERO,
+            max_ticks: 2,
+        };
+        let signals = EventSignals::new();
+        // Wake industry polling on tick 2 so the ready job collects cleanly.
+        signals.ingest(&json!({"event": "industry_job_ready", "payload": {}}), None);
+        let _rep = run_arbiter_daemon_session(
+            &mut logged,
+            &cfg,
+            &LocalOverlay::default(),
+            &RunOptions {
+                external_lease_renewer: true,
+                poll_interval: Duration::ZERO,
+                log: Some(sink.clone()),
+                ..RunOptions::default()
+            },
+            0,
+            signals,
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap();
+        sink.flush();
+        drop(logged);
+        drop(sink);
+
+        let body = std::fs::read_to_string(&log_path).unwrap();
+        assert!(body.contains("\"name\":\"get_beam_state\""), "{body}");
+        assert!(body.contains("\"name\":\"list_overview\""), "{body}");
+        assert!(body.contains("\"from\":\"Rest\",\"to\":\"Mission\""), "{body}");
+        assert!(body.contains("\"kind\":\"decision\",\"name\":\"craft_started\""), "{body}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

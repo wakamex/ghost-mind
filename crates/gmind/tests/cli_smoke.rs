@@ -497,7 +497,9 @@ fn atlas_and_daemon_cli_helpers_work_offline() {
         .output()
         .unwrap();
     assert!(shadow_help.status.success());
-    assert!(String::from_utf8_lossy(&shadow_help.stdout).contains("--log"));
+    let shadow_text = String::from_utf8_lossy(&shadow_help.stdout);
+    assert!(shadow_text.contains("--log"));
+    assert!(shadow_text.contains("--overlay"));
 
     let events_help = Command::new(gmind_bin())
         .args(["events", "--help"])
@@ -511,7 +513,9 @@ fn atlas_and_daemon_cli_helpers_work_offline() {
         .output()
         .unwrap();
     assert!(run_help.status.success());
-    assert!(String::from_utf8_lossy(&run_help.stdout).contains("--detour-hook-timeout-ms"));
+    let run_text = String::from_utf8_lossy(&run_help.stdout);
+    assert!(run_text.contains("--detour-hook-timeout-ms"));
+    assert!(run_text.contains("--overlay"));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -117,13 +117,14 @@ struct CachedOccluder {
 }
 
 /// Optional extra replies collected inside the batched 1 Hz live tick RPC (`read_live_tick_batch`)
-/// so steady-state ticks make one 9-call batch instead of separate sequential round-trips.
+/// so steady-state ticks make one 10-call batch instead of separate sequential round-trips.
 #[derive(Debug, Clone, Default)]
 pub struct LiveTickExtras {
     pub dock_status: Option<Value>,
     pub flight_input: Option<Value>,
     pub cast_status: Option<Value>,
     pub abilities: Option<Value>,
+    pub beam_state: Option<Value>,
 }
 
 /// Staggered cache for heavy and static client-side lookups (`list_nearby`, `list_cargo`,
@@ -928,9 +929,10 @@ impl SafetyVerdict {
     }
 }
 
-/// Reads the 9 core 1 Hz telemetry polls in ONE `call_batch` RPC so shadow/guard loops run at
-/// ~1 Hz (~150 ms/tick) and emit `get_flight_input` / `get_dock_status` / `get_cast_status` /
-/// `list_abilities` alongside core ship state, temperature, shell, vitals, and ships.
+/// Reads the 10 core 1 Hz telemetry polls in ONE `call_batch` RPC so shadow/guard/arbiter loops
+/// run at ~1 Hz (~150 ms/tick) and emit `get_flight_input` / `get_dock_status` / `get_cast_status`
+/// / `list_abilities` / `get_beam_state` alongside core ship state, temperature, shell, vitals,
+/// and ships.
 pub async fn read_live_tick_batch(
     client: &mut impl GhostClient,
     limits: &SafetyLimits,
@@ -946,6 +948,7 @@ pub async fn read_live_tick_batch(
             ("get_flight_input", json!({})),
             ("get_cast_status", json!({})),
             ("list_abilities", json!({})),
+            ("get_beam_state", json!({})),
         ])
         .await
         .context("reading 1 Hz live telemetry batch")?;
@@ -977,6 +980,7 @@ pub async fn read_live_tick_batch(
         flight_input: iter.next().and_then(Result::ok),
         cast_status: iter.next().and_then(Result::ok),
         abilities: iter.next().and_then(Result::ok),
+        beam_state: iter.next().and_then(Result::ok),
     };
 
     Ok((

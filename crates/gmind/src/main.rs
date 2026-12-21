@@ -670,6 +670,9 @@ enum DaemonCommand {
         /// Optional local atlas.json path (defaults to GMIND_ATLAS or user config atlas.json).
         #[arg(long)]
         atlas: Option<PathBuf>,
+        /// Optional local overlay.toml path (watched for mtime hot-reloads; defaults to GMIND_OVERLAY or user config overlay.toml).
+        #[arg(long)]
+        overlay: Option<PathBuf>,
         /// External JSON plugin hook as EVENT=CMD (repeatable, e.g. contact_open=/path/to/alert.sh).
         #[arg(long = "hook", value_name = "EVENT=CMD")]
         hooks: Vec<String>,
@@ -699,6 +702,9 @@ enum DaemonCommand {
         /// Optional local atlas.json path (defaults to GMIND_ATLAS or user config atlas.json).
         #[arg(long)]
         atlas: Option<PathBuf>,
+        /// Optional local overlay.toml path (watched for mtime hot-reloads; defaults to GMIND_OVERLAY or user config overlay.toml).
+        #[arg(long)]
+        overlay: Option<PathBuf>,
         /// Optional duration limit in seconds (omit to run until interrupted or daemon stop).
         #[arg(long)]
         duration: Option<u64>,
@@ -958,6 +964,7 @@ async fn rt_dispatch(
                     DaemonCommand::Shadow {
                         log,
                         atlas,
+                        overlay,
                         duration,
                         control,
                         json: as_json,
@@ -969,6 +976,7 @@ async fn rt_dispatch(
                     pid,
                     &log,
                     atlas,
+                    overlay,
                     duration,
                     control,
                     as_json,
@@ -982,6 +990,7 @@ async fn rt_dispatch(
                         control,
                         status,
                         atlas,
+                        overlay,
                         hooks,
                         detour_hook,
                         detour_hook_timeout_ms,
@@ -998,6 +1007,7 @@ async fn rt_dispatch(
                     control,
                     status,
                     atlas,
+                    overlay,
                     &hooks,
                     detour_hook.as_deref(),
                     detour_hook_timeout_ms,
@@ -2891,11 +2901,16 @@ async fn cmd_daemon_shadow(
     pid: Option<u64>,
     log_path: &Path,
     atlas: Option<PathBuf>,
+    overlay_path: Option<PathBuf>,
     duration_s: Option<u64>,
     control: Option<PathBuf>,
     as_json: bool,
 ) -> Result<()> {
-    let overlay = load_default_overlay()?;
+    let resolved_overlay_path = overlay_path.or_else(|| default_overlay_path().ok());
+    let overlay = match resolved_overlay_path.as_deref() {
+        Some(p) if p.exists() => load_overlay_from(p)?,
+        _ => load_default_overlay()?,
+    };
     let sink = LogSink::spawn(log_path, "gmind-shadow")?;
     let signals = EventSignals::new();
 
@@ -2923,6 +2938,7 @@ async fn cmd_daemon_shadow(
 
     let cfg = ShadowConfig {
         atlas_path: atlas.or_else(|| default_atlas_path().ok()),
+        overlay_path: resolved_overlay_path,
         tick_interval: std::time::Duration::from_secs(1),
         max_ticks: 0,
         max_duration: duration_s.map(std::time::Duration::from_secs),
@@ -2961,6 +2977,7 @@ async fn cmd_daemon_run(
     control: Option<PathBuf>,
     status: Option<PathBuf>,
     atlas: Option<PathBuf>,
+    overlay_path: Option<PathBuf>,
     hook_specs: &[String],
     detour_hook_spec: Option<&str>,
     detour_hook_timeout_ms: u64,
@@ -2978,6 +2995,9 @@ async fn cmd_daemon_run(
     if let Some(a) = atlas {
         cfg.atlas_path = Some(a);
     }
+    if let Some(o) = overlay_path {
+        cfg.overlay_path = Some(o);
+    }
     for spec in hook_specs {
         cfg.hooks.push(PluginHook::parse_spec(spec)?);
     }
@@ -2988,7 +3008,10 @@ async fn cmd_daemon_run(
         );
     }
 
-    let overlay = load_default_overlay()?;
+    let overlay = match cfg.overlay_path.as_deref() {
+        Some(p) if p.exists() => load_overlay_from(p)?,
+        _ => load_default_overlay()?,
+    };
     let sink = log_path
         .map(|p| LogSink::spawn(p, "gmind-daemon"))
         .transpose()?;

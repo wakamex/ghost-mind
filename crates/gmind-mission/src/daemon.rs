@@ -5,7 +5,7 @@
 
 use crate::exec::nav::WaypointDetourHook;
 use crate::guard::{evaluate_guard_chain, execute_guard_escape};
-use crate::overlay::{LocalOverlay, PilotThreatAction, default_atlas_path};
+use crate::overlay::{LocalOverlay, PilotThreatAction, default_atlas_path, load_overlay_from};
 use crate::runner::{LeaseKeeper, RunOptions};
 use crate::safety::{
     SafetyLimits, SafetySnapshot, SafetyVerdict, StaggeredPollCache,
@@ -253,6 +253,9 @@ impl MissionCheckpoint {
 #[derive(Debug, Clone)]
 pub struct ShadowConfig {
     pub atlas_path: Option<PathBuf>,
+    /// Optional local `overlay.toml` path watched for mtime hot-reloads (for example from a
+    /// periodic on-chain hunter/intel exporter).
+    pub overlay_path: Option<PathBuf>,
     pub tick_interval: Duration,
     /// Optional cap on total shadow ticks (`0` = run until interrupted).
     pub max_ticks: u64,
@@ -510,7 +513,12 @@ pub async fn run_shadow_session(
         .as_deref()
         .and_then(|p| Atlas::load(p).ok())
         .unwrap_or_default();
-    let limits = overlay.tighten_limits(SafetyLimits::default());
+    let mut live_overlay = overlay.clone();
+    let mut last_overlay_mtime = config
+        .overlay_path
+        .as_deref()
+        .and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
+    let mut limits = live_overlay.tighten_limits(SafetyLimits::default());
     let cal = SafetyCalibration::default();
     let env = RiskEnvelope::default();
 
@@ -542,6 +550,16 @@ pub async fn run_shadow_session(
 
         let tick_started = Instant::now();
         ticks += 1;
+        if let Some(ref ov_path) = config.overlay_path
+            && let Ok(mtime) = std::fs::metadata(ov_path).and_then(|m| m.modified())
+            && last_overlay_mtime != Some(mtime)
+        {
+            last_overlay_mtime = Some(mtime);
+            if let Ok(reloaded) = load_overlay_from(ov_path) {
+                live_overlay = reloaded;
+                limits = live_overlay.tighten_limits(SafetyLimits::default());
+            }
+        }
         if signals.take_object_changed() {
             poll_cache.notify_object_event();
         }
@@ -564,7 +582,7 @@ pub async fn run_shadow_session(
         }
 
         let mut ws =
-            build_live_world_state_from_tick(client, &snap, &extras, overlay, &mut poll_cache)
+            build_live_world_state_from_tick(client, &snap, &extras, &live_overlay, &mut poll_cache)
                 .await;
         atlas.populate_world_state(snap.solar_system_id, &mut ws);
 
@@ -580,7 +598,7 @@ pub async fn run_shadow_session(
             ws.threats.hull_damage_rose = true;
         }
 
-        contacts_seen += contacts.evaluate_tick(&snap, &limits, overlay, &mut ws, Some(sink));
+        contacts_seen += contacts.evaluate_tick(&snap, &limits, &live_overlay, &mut ws, Some(sink));
 
         let state = chain(&ws, &env, &cal);
         let chain_key = match &state {
@@ -752,6 +770,8 @@ pub struct DaemonConfig {
     pub control_file: PathBuf,
     pub status_file: PathBuf,
     pub atlas_path: Option<PathBuf>,
+    /// Optional local `overlay.toml` path watched for mtime hot-reloads without restarting.
+    pub overlay_path: Option<PathBuf>,
     pub hooks: Vec<PluginHook>,
     pub detour_hook: Option<WaypointDetourHook>,
     pub tick_interval: Duration,
@@ -767,6 +787,7 @@ impl DaemonConfig {
             control_file: base.join("daemon.control.json"),
             status_file: base.join("daemon.status.json"),
             atlas_path: default_atlas_path().ok(),
+            overlay_path: crate::overlay::default_overlay_path().ok(),
             hooks: Vec::new(),
             detour_hook: None,
             tick_interval: Duration::from_millis(500),
@@ -1250,6 +1271,7 @@ mod tests {
             control_file: control.clone(),
             status_file: status.clone(),
             atlas_path: Some(dir.join("atlas.json")),
+            overlay_path: None,
             hooks: Vec::new(),
             detour_hook: None,
             tick_interval: Duration::ZERO,
@@ -1329,6 +1351,7 @@ mod tests {
             control_file: dir.join("daemon.control.json"),
             status_file: dir.join("daemon.status.json"),
             atlas_path: Some(atlas_path.clone()),
+            overlay_path: None,
             hooks: Vec::new(),
             detour_hook: None,
             tick_interval: Duration::ZERO,
@@ -1430,6 +1453,7 @@ mod tests {
         let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
         let cfg = ShadowConfig {
             atlas_path: None,
+            overlay_path: None,
             tick_interval: Duration::ZERO,
             max_ticks: 3,
             max_duration: None,
