@@ -2199,89 +2199,11 @@ async fn run_arbiter_daemon_session_inner(
             ws.threats.hull_damage_rose = true;
         }
 
-        let active_parked_ok = active_step_parked_ok(&state.goals);
-        let mut tick_limits = limits.clone();
-        tick_limits.parked_ok_limit = active_parked_ok;
-        let _ = contacts.evaluate_tick(
-            &snap,
-            &tick_limits,
-            &live_overlay,
-            &mut ws,
-            base_options.log.as_ref(),
-        );
-
-        // Maintain bounded 15-minute anti-repeat memory (`recent_contacts` and
-        // `recent_escape_occluders`) so `ghost_world::safety_filter` avoids reusing the same
-        // shade rock or revisiting recent hostile contact positions while staying 100% replayable.
-        let now_inst = Instant::now();
-        recent_escape_occluders
-            .retain(|(_, ts)| ts.elapsed().as_secs_f64() <= RECENT_ESCAPE_MEMORY_S);
-        recent_contacts.retain(|(_, ts)| ts.elapsed().as_secs_f64() <= RECENT_ESCAPE_MEMORY_S);
-        for pl in &ws.nearby_players {
-            record_recent_contact_pos(&mut recent_contacts, pl.pos, now_inst);
-        }
-        if let Some(pos) = ws.threats.attacker_pos {
-            record_recent_contact_pos(&mut recent_contacts, pos, now_inst);
-        }
-        if let Some(pos) = ws.threats.known_hostile_pos {
-            record_recent_contact_pos(&mut recent_contacts, pos, now_inst);
-        }
-        ws.recent_escape_occluders = recent_escape_occluders
-            .iter()
-            .map(|(id, ts)| (id.clone(), ts.elapsed().as_secs_f64()))
-            .collect();
-        ws.recent_contacts = recent_contacts
-            .iter()
-            .map(|(pos, ts)| (*pos, ts.elapsed().as_secs_f64()))
-            .collect();
-
-        // Refresh fitted Leap/miner IDs from shared `ghost_world::wire` parsers (live `list_modules`
-        // preferred, with `list_abilities` `modules` / `abilities` fallback).
-        if ticks == 1 || fitted_leap_id.is_none() || fitted_weapon_id.is_none() {
-            if fitted_leap_id.is_none() {
-                fitted_leap_id = poll_cache.leap_module_id();
-                if fitted_leap_id.is_none()
-                    && let Some(ref ab) = extras.abilities
-                {
-                    fitted_leap_id = ghost_world::wire::parse_abilities(ab).leap_module_id;
-                }
-            }
-            if fitted_miner_id.is_none() {
-                fitted_miner_id = poll_cache.beam_module_id().cloned();
-            }
-            if fitted_weapon_id.is_none() {
-                let (wid, wrange) = poll_cache.weapon_module();
-                fitted_weapon_id = wid;
-                fitted_weapon_range_m = wrange;
-            }
-        }
-
-        // Persist verified shade observations (< 50 K) into local Atlas automatically.
-        if snap.solar_system_id != 0
-            && snap.external_k < CRAFT_VERIFIED_SHADE_K
-            && let Some(pos) = snap.position
-        {
-            let sys = atlas.system_mut(snap.solar_system_id);
-            if !ws.suns.is_empty() {
-                sys.record_stars(&ws.suns, now_ms());
-            }
-            sys.record_verified_shade(ghost_world::atlas::AtlasShade {
-                point: pos,
-                occluder_ball_id: String::new(),
-                occluder_type_name: "verified_shade".into(),
-                external_k: snap.external_k,
-                verified_ms: now_ms(),
-                notes: "arbiter".into(),
-            });
-            if let Some(ref ap) = config.atlas_path {
-                let _ = atlas.save(ap);
-            }
-        }
-
-        // Declarative hot-reload of stack.toml into ArbiterState.goals: removes goals dropped from
-        // stack.toml (or replaced with a new mission SHA), prunes dropped entries from
-        // `completed_missions` so emptying and re-adding the same mission ID re-runs it, and adds
-        // new uncompleted entries.
+        // Declarative hot-reload of stack.toml into ArbiterState.goals BEFORE ContactTracker runs,
+        // so any active step's `parked_ok` exception applies on tick 1 instead of firing a spurious
+        // pre-hit escape before the mission loads. Removes goals dropped from stack.toml (or
+        // replaced with a new mission SHA), prunes dropped entries from `completed_missions` so
+        // emptying and re-adding the same mission ID re-runs it, and adds new uncompleted entries.
         if config.stack_file.exists()
             && let Ok(raw) = std::fs::read_to_string(&config.stack_file)
             && last_stack_raw.as_deref() != Some(raw.as_str())
@@ -2370,6 +2292,85 @@ async fn run_arbiter_daemon_session_inner(
                         );
                     }
                 }
+            }
+        }
+
+        let active_parked_ok = active_step_parked_ok(&state.goals);
+        let mut tick_limits = limits.clone();
+        tick_limits.parked_ok_limit = active_parked_ok;
+        let _ = contacts.evaluate_tick(
+            &snap,
+            &tick_limits,
+            &live_overlay,
+            &mut ws,
+            base_options.log.as_ref(),
+        );
+
+        // Maintain bounded 15-minute anti-repeat memory (`recent_contacts` and
+        // `recent_escape_occluders`) so `ghost_world::safety_filter` avoids reusing the same
+        // shade rock or revisiting recent hostile contact positions while staying 100% replayable.
+        let now_inst = Instant::now();
+        recent_escape_occluders
+            .retain(|(_, ts)| ts.elapsed().as_secs_f64() <= RECENT_ESCAPE_MEMORY_S);
+        recent_contacts.retain(|(_, ts)| ts.elapsed().as_secs_f64() <= RECENT_ESCAPE_MEMORY_S);
+        for pl in &ws.nearby_players {
+            record_recent_contact_pos(&mut recent_contacts, pl.pos, now_inst);
+        }
+        if let Some(pos) = ws.threats.attacker_pos {
+            record_recent_contact_pos(&mut recent_contacts, pos, now_inst);
+        }
+        if let Some(pos) = ws.threats.known_hostile_pos {
+            record_recent_contact_pos(&mut recent_contacts, pos, now_inst);
+        }
+        ws.recent_escape_occluders = recent_escape_occluders
+            .iter()
+            .map(|(id, ts)| (id.clone(), ts.elapsed().as_secs_f64()))
+            .collect();
+        ws.recent_contacts = recent_contacts
+            .iter()
+            .map(|(pos, ts)| (*pos, ts.elapsed().as_secs_f64()))
+            .collect();
+
+        // Refresh fitted Leap/miner IDs from shared `ghost_world::wire` parsers (live `list_modules`
+        // preferred, with `list_abilities` `modules` / `abilities` fallback).
+        if ticks == 1 || fitted_leap_id.is_none() || fitted_weapon_id.is_none() {
+            if fitted_leap_id.is_none() {
+                fitted_leap_id = poll_cache.leap_module_id();
+                if fitted_leap_id.is_none()
+                    && let Some(ref ab) = extras.abilities
+                {
+                    fitted_leap_id = ghost_world::wire::parse_abilities(ab).leap_module_id;
+                }
+            }
+            if fitted_miner_id.is_none() {
+                fitted_miner_id = poll_cache.beam_module_id().cloned();
+            }
+            if fitted_weapon_id.is_none() {
+                let (wid, wrange) = poll_cache.weapon_module();
+                fitted_weapon_id = wid;
+                fitted_weapon_range_m = wrange;
+            }
+        }
+
+        // Persist verified shade observations (< 50 K) into local Atlas automatically.
+        if snap.solar_system_id != 0
+            && snap.external_k < CRAFT_VERIFIED_SHADE_K
+            && let Some(pos) = snap.position
+        {
+            let sys = atlas.system_mut(snap.solar_system_id);
+            if !ws.suns.is_empty() {
+                sys.record_stars(&ws.suns, now_ms());
+            }
+            sys.record_verified_shade(ghost_world::atlas::AtlasShade {
+                point: pos,
+                occluder_ball_id: String::new(),
+                occluder_type_name: "verified_shade".into(),
+                external_k: snap.external_k,
+                verified_ms: now_ms(),
+                notes: "arbiter".into(),
+            });
+            if let Some(ref ap) = config.atlas_path {
+                let _ = atlas.save(ap);
             }
         }
 
@@ -3722,11 +3723,7 @@ fn sync_recent_escape_points(state: &mut ArbiterState) {
 
 fn current_step_parked_ok(kind: &GoalKind) -> Option<usize> {
     match kind {
-        GoalKind::DelegatedStep {
-            completed: false,
-            parked_ok,
-            ..
-        } => *parked_ok,
+        GoalKind::DelegatedStep { parked_ok, .. } => *parked_ok,
         GoalKind::Sequence { steps, cursor } => {
             steps.get(*cursor).and_then(current_step_parked_ok)
         }
@@ -5377,31 +5374,69 @@ mod tests {
             other => panic!("expected Active escape tick, got {other:?}"),
         }
 
-        // Tick 2: ship has Leaped past 12 km (now 15 km from attacker, leaping=true) ->
+        // Tick 2: ship has Leaped past 15 km FCU range (now 18 km from attacker, leaping=true) ->
         // must deactivate Leap and immediately EscapeCast!
-        let mut world2 = world1;
+        let mut world2 = world1.clone();
         world2.tick = 2;
         world2.now_ms = 12_500;
-        world2.ws.pos = [-10_000.0, 0.0, 0.0];
+        world2.ws.pos = [-13_000.0, 0.0, 0.0];
         world2.ws.leaping = true;
-        world2.ws.threats.nearest_player_m = Some(15_000.0);
-        world2.snap.position = Some([-10_000.0, 0.0, 0.0]);
+        world2.ws.threats.nearest_player_m = Some(18_000.0);
+        world2.snap.position = Some([-13_000.0, 0.0, 0.0]);
         match esc.tick(&world2, 0.0, &opts) {
             EscapeTick::Active { proposals, .. } => {
                 assert!(
                     proposals
                         .iter()
                         .any(|p| matches!(p.command, ShipCommand::DeactivateLeap)),
-                    "expected DeactivateLeap once past 12 km: {proposals:?}"
+                    "expected DeactivateLeap once past 15 km: {proposals:?}"
                 );
                 assert!(
                     proposals
                         .iter()
                         .any(|p| matches!(p.command, ShipCommand::EscapeCast)),
-                    "expected EscapeCast once past 12 km: {proposals:?}"
+                    "expected EscapeCast once past 15 km: {proposals:?}"
                 );
             }
             other => panic!("expected Active escape tick, got {other:?}"),
+        }
+
+        // Pre-hit FCU quad-laser guard: a hostile/unknown sighted at 14 km BEFORE any combat hit
+        // (known_hostile_evade=true, attacking_me=false, under_active_fire=false) MUST Leap clear
+        // immediately on tick 1 instead of attempting a stationary 12 s Cast.
+        let mut pre_hit = world1;
+        pre_hit.tick = 1;
+        pre_hit.ws.pos = [0.0, 0.0, 0.0];
+        pre_hit.snap.position = Some([0.0, 0.0, 0.0]);
+        pre_hit.snap.aggressors.clear();
+        pre_hit.ws.threats.under_active_fire = false;
+        pre_hit.ws.threats.attacking_me = false;
+        pre_hit.ws.threats.targeting_me = false;
+        pre_hit.ws.threats.attacker_pos = None;
+        pre_hit.ws.threats.known_hostile_evade = true;
+        pre_hit.ws.threats.known_hostile_pos = Some([14_000.0, 0.0, 0.0]);
+        pre_hit.ws.threats.nearest_player_m = Some(14_000.0);
+        let mut esc_pre = EscapeMode::default();
+        match esc_pre.tick(&pre_hit, 0.0, &opts) {
+            EscapeTick::Active { proposals, .. } => {
+                assert!(
+                    !proposals
+                        .iter()
+                        .any(|p| matches!(p.command, ShipCommand::EscapeCast)),
+                    "must NOT stationary-cast inside 15 km pre-hit against FCU threat: {proposals:?}"
+                );
+                assert!(
+                    proposals.iter().any(|p| matches!(
+                        p.command,
+                        ShipCommand::FlyToPoint {
+                            activate_leap: true,
+                            ..
+                        }
+                    )),
+                    "expected immediate pre-hit Leap clear past 15 km: {proposals:?}"
+                );
+            }
+            other => panic!("expected Active escape tick for pre-hit 14 km threat, got {other:?}"),
         }
     }
 

@@ -16,8 +16,9 @@ use crate::safety::{
 };
 use anyhow::{Result, bail};
 pub use ghost_world::cast::{
-    LASER_KILL_RANGE_M, MAX_UNPROVEN_HEAT_SHADE_M, close_armed_attacker_needs_leap_first,
-    point_within_a_leap, shade_within_a_leap, should_cast_for_escape, should_cast_out_of_heat,
+    FCU_LEAP_CLEAR_RANGE_M, LASER_KILL_RANGE_M, MAX_UNPROVEN_HEAT_SHADE_M,
+    close_armed_attacker_needs_leap_first, point_within_a_leap, shade_within_a_leap,
+    should_cast_for_escape, should_cast_out_of_heat,
 };
 use ghost_world::leap::simulate_leap_leg;
 use ghost_world::safety_filter::{

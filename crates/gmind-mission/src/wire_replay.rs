@@ -909,6 +909,7 @@ pub fn replay_wire_logs(
     let mut escape = EscapeMode::default();
     let mut fight_val = FightReplayValidation::default();
     let mut fight_active = config.duel_policy.is_some();
+    let mut pre_hit_escape: Option<(u64, String, String)> = None;
     let mut last_prog_lens: Option<String> = None;
     let mut last_prog_gate: Option<bool> = None;
     let mut last_fly_proposal: Option<(Vec3, Vec3, Vec3, u64)> = None;
@@ -1476,9 +1477,11 @@ pub fn replay_wire_logs(
                     match escape.tick(&world, base_hull, &base_options) {
                         EscapeTick::Nominal => {
                             last_fly_proposal = None;
+                            pre_hit_escape = None;
                         }
                         EscapeTick::Resolved { .. } => {
                             last_fly_proposal = None;
+                            pre_hit_escape = None;
                         }
                         EscapeTick::Active {
                             proposals,
@@ -1490,6 +1493,28 @@ pub fn replay_wire_logs(
                                 .escape_ticks_by_contact
                                 .entry(contact_label.clone())
                                 .or_insert(0) += 1;
+
+                            if fight_val.first_combat_hit_ts_ms.is_none()
+                                && pre_hit_escape.is_none()
+                                && let Some(first_prop) = proposals.first()
+                            {
+                                pre_hit_escape = Some((
+                                    tick_now,
+                                    command_label(&first_prop.command).to_owned(),
+                                    first_prop.reason.clone(),
+                                ));
+                            }
+                            if fight_active
+                                && fight_val.first_response_ts_ms.is_none()
+                                && fight_val.first_combat_hit_ts_ms.is_some()
+                                && let Some((pre_ts, ref pre_label, ref pre_reason)) =
+                                    pre_hit_escape
+                            {
+                                fight_val.first_response_ts_ms = Some(pre_ts);
+                                fight_val.first_response_latency_ms = Some(0);
+                                fight_val.first_response_action =
+                                    Some(format!("{pre_label}: {pre_reason} (pre-hit)"));
+                            }
 
                             let mut proposed_cast = false;
                             let mut proposed_leap_fly = false;
@@ -2406,7 +2431,9 @@ mod tests {
         assert_eq!(fv.combat_hits_taken, 2);
         assert_eq!(fv.cutting_laser_hits_taken, 2);
         assert_eq!(fv.first_combat_hit_ts_ms, Some(10_500));
-        assert_eq!(fv.first_response_latency_ms, Some(700));
+        // FCU 15 km pre-hit guard: Raider Heavy at 3.4 km at ts=10_200 triggers Leap escape
+        // BEFORE hit #1 lands at ts=10_500 -> 0 ms post-hit response latency.
+        assert_eq!(fv.first_response_latency_ms, Some(0));
         assert!(fv.attackers_seen.iter().any(|a| a == "Raider Heavy"), "{:?}", fv.attackers_seen);
         assert_eq!(fv.final_gate_verdict.as_deref(), Some("escape"));
         assert!(

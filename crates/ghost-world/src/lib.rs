@@ -15,11 +15,12 @@ pub use atlas::{
     ATLAS_SCHEMA_VERSION, Atlas, AtlasLanding, AtlasShade, AtlasZone, SystemAtlas,
 };
 pub use cast::{
-    CastProgress, CastQuote, CastQuoteVerdict, CastStatus, HOP_MIN_M, MAX_UNPROVEN_HEAT_SHADE_M,
-    StargatePromptSafety, cast_arrival_failure_reason, classify_stargate_jump_prompt,
-    evaluate_cast_quote, evaluate_hop_quote, hop_cast_plot_args, next_cast_action,
-    parse_cast_quote, parse_cast_status, point_within_a_leap, shade_within_a_leap,
-    should_cast_for_escape, should_cast_out_of_heat, sun_dogleg_waypoint,
+    CastProgress, CastQuote, CastQuoteVerdict, CastStatus, FCU_LEAP_CLEAR_RANGE_M, HOP_MIN_M,
+    LASER_KILL_RANGE_M, MAX_UNPROVEN_HEAT_SHADE_M, StargatePromptSafety,
+    cast_arrival_failure_reason, classify_stargate_jump_prompt,
+    close_armed_attacker_needs_leap_first, evaluate_cast_quote, evaluate_hop_quote,
+    hop_cast_plot_args, next_cast_action, parse_cast_quote, parse_cast_status, point_within_a_leap,
+    shade_within_a_leap, should_cast_for_escape, should_cast_out_of_heat, sun_dogleg_waypoint,
     sun_in_cast_gabriel_sphere,
 };
 pub use decision_replay::{

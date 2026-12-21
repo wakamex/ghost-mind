@@ -854,14 +854,21 @@ pub fn should_cast_out_of_heat(state: &WorldState, plan: &BackupPlan) -> bool {
 }
 
 /// Cutting Laser weapon range ceiling (m) under EVE Frontier 0.8.3.1 where high-tier lenses
-/// (Radiantium, Luminalis, Gravionite, Eclipsite) can kill a 2,100 HP hull in 10-12 s, faster
-/// than a stationary 12 s Cast align+charge. Inside this range of an armed non-NPC attacker,
-/// leap out past `LASER_KILL_RANGE_M` (~2.2 s on Twin Boosters) BEFORE plotting a Cast.
+/// (Radiantium, Luminalis, Gravionite, Eclipsite) and Fire Control Unit (FCU) linked quad-laser
+/// batteries (2x Handling Room + 1x FCU = 4 synchronized lasers, ~456 DPS M-Lens / ~1,260 DPS
+/// Eclipsite -> ~4.6 s / ~1.7 s TTK on a 2,100 HP hull) are lethal inside 12 km.
 pub const LASER_KILL_RANGE_M: f64 = 12_000.0;
 
-/// Returns `true` when an armed non-NPC attacker or known hostile is within `LASER_KILL_RANGE_M`
-/// (12 km) AND the ship has online Leap + >= 40 MJ capacitor to open range first (~2.2 s) instead
-/// of sitting stationary through a ~12 s cast charge that Eclipsite/Radiantium lenses can lethal.
+/// Pre-hit FCU quad-laser Leap-clear standoff range (m). Waiting for a first combat hit inside
+/// 12 km is fatal against an FCU 4x Cutting Laser battery (~1.7-4.6 s TTK); for any hostile,
+/// hunter, or threatening unknown player inside 15 km (before first hit), Leap clear past 15 km
+/// immediately (~2-3 s on Twin Boosters) BEFORE plotting a stationary Cast.
+pub const FCU_LEAP_CLEAR_RANGE_M: f64 = 15_000.0;
+
+/// Returns `true` when an armed non-NPC attacker, known hostile, or threatening unknown player is
+/// within `FCU_LEAP_CLEAR_RANGE_M` (15 km) AND the ship has online Leap + >= 40 MJ capacitor to
+/// open range first (~2-3 s) instead of sitting stationary through a ~12 s cast charge that
+/// FCU-linked Cutting Laser batteries kill in 1.7-4.6 s.
 pub fn close_armed_attacker_needs_leap_first(ws: &WorldState, has_aggressors: bool) -> bool {
     if !ws.ship_params.has_online_leap || ws.cap_mj < 40.0 {
         return false;
@@ -882,19 +889,19 @@ pub fn close_armed_attacker_needs_leap_first(ws: &WorldState, has_aggressors: bo
     let attacker_close = ws
         .threats
         .attacker_pos
-        .is_some_and(|p| norm(sub(p, ws.pos)) <= LASER_KILL_RANGE_M);
+        .is_some_and(|p| norm(sub(p, ws.pos)) <= FCU_LEAP_CLEAR_RANGE_M);
     let hostile_close = ws
         .threats
         .known_hostile_pos
-        .is_some_and(|p| norm(sub(p, ws.pos)) <= LASER_KILL_RANGE_M);
+        .is_some_and(|p| norm(sub(p, ws.pos)) <= FCU_LEAP_CLEAR_RANGE_M);
     let player_close = ws
         .threats
         .nearest_player_m
-        .is_some_and(|d| d <= LASER_KILL_RANGE_M)
+        .is_some_and(|d| d <= FCU_LEAP_CLEAR_RANGE_M)
         || ws
             .nearby_players
             .iter()
-            .any(|p| norm(sub(p.pos, ws.pos)) <= LASER_KILL_RANGE_M);
+            .any(|p| norm(sub(p.pos, ws.pos)) <= FCU_LEAP_CLEAR_RANGE_M);
     attacker_close || hostile_close || player_close
 }
 
@@ -1239,13 +1246,27 @@ mod tests {
         ws.threats.attacker_pos = Some([6_000.0, 0.0, 0.0]);
         ws.threats.nearest_player_m = Some(6_000.0);
 
-        // Inside 12 km with online Leap + cap >= 40 MJ: must Leap clear first, never stationary cast.
+        // Inside 15 km FCU quad-laser range with online Leap + cap >= 40 MJ: must Leap clear
+        // first, never stationary cast, even before first hit (14 km known_hostile_evade).
         assert!(close_armed_attacker_needs_leap_first(&ws, true));
         assert!(!should_cast_for_escape(&ws, None, true, true));
 
-        // Once Leaped past 12 km (e.g. 15 km): direct cast is immediately allowed.
-        ws.pos = [-9_000.0, 0.0, 0.0];
-        ws.threats.nearest_player_m = Some(15_000.0);
+        let mut pre_hit = WorldState {
+            pos: [0.0, 0.0, 0.0],
+            cap_mj: 200.0,
+            fuel_kg: 400.0,
+            internal_k: 120.0,
+            ..WorldState::default()
+        };
+        pre_hit.threats.known_hostile_evade = true;
+        pre_hit.threats.known_hostile_pos = Some([14_000.0, 0.0, 0.0]);
+        pre_hit.threats.nearest_player_m = Some(14_000.0);
+        assert!(close_armed_attacker_needs_leap_first(&pre_hit, false));
+        assert!(!should_cast_for_escape(&pre_hit, None, true, false));
+
+        // Once Leaped past 15 km (e.g. 18 km): direct cast is immediately allowed.
+        ws.pos = [-12_000.0, 0.0, 0.0];
+        ws.threats.nearest_player_m = Some(18_000.0);
         assert!(!close_armed_attacker_needs_leap_first(&ws, true));
         assert!(should_cast_for_escape(&ws, None, true, true));
 

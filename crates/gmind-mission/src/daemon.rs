@@ -1084,6 +1084,8 @@ impl ContactTracker {
                     }
                 }
                 PilotThreatAction::Ignore => {
+                    let is_explicit_neutral =
+                        profile.is_some_and(|p| p.tier == crate::overlay::PilotThreatTier::Neutral);
                     if ship.attacking_me || ship.targeting_me {
                         (
                             ContactLevel::Evade,
@@ -1097,10 +1099,18 @@ impl ContactTracker {
                             true,
                         )
                     } else if in_clearance {
-                        let fast_or_closing = closing
-                            || effective_speed_mps >= 25.0
-                            || (ship.distance_m <= 5_000.0 && limits.parked_ok_limit.is_none());
-                        if fast_or_closing {
+                        // FCU quad Cutting Laser lethality guard (~1.7-4.6 s TTK inside 12 km):
+                        // any fast/closing unknown player inside clearance, or any unprofiled
+                        // non-neutral unknown inside 15 km when parked_ok is not set, triggers
+                        // known_hostile_evade immediately so the ship Leaps clear past 15 km
+                        // BEFORE first hit instead of waiting for combat damage.
+                        let fast_or_closing =
+                            !is_explicit_neutral && (closing || effective_speed_mps >= 25.0);
+                        let close_unknown_fcu = !is_explicit_neutral
+                            && ship.distance_m <= ghost_world::cast::FCU_LEAP_CLEAR_RANGE_M
+                            && limits.parked_ok_limit.is_none()
+                            && overlay.parked_ok != Some(true);
+                        if fast_or_closing || close_unknown_fcu {
                             (
                                 ContactLevel::Evade,
                                 "evade",
@@ -1112,7 +1122,7 @@ impl ContactTracker {
                                     effective_speed_mps,
                                     closing_mps
                                 ),
-                                false,
+                                true,
                             )
                         } else {
                             (
@@ -1135,6 +1145,21 @@ impl ContactTracker {
 
             if mark_hostile_evade {
                 ws.threats.known_hostile_evade = true;
+                if let Some(pos) = resolved_pos.or_else(|| {
+                    ws.nearby_players
+                        .iter()
+                        .find(|n| n.ball_id == ship.ball_id)
+                        .map(|n| n.pos)
+                }) {
+                    let here = snap.position.unwrap_or(ws.pos);
+                    let closer = ws.threats.known_hostile_pos.is_none_or(|cur| {
+                        ghost_world::shapes::norm(ghost_world::shapes::sub(pos, here))
+                            < ghost_world::shapes::norm(ghost_world::shapes::sub(cur, here))
+                    });
+                    if closer {
+                        ws.threats.known_hostile_pos = Some(pos);
+                    }
+                }
             }
 
             let is_first_or_escalated = match prev {
@@ -2925,11 +2950,11 @@ mod tests {
             "get_vitals",
             json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
         );
-        // Tick 1: unprofiled nearby pilot parked at 14 km (watch).
+        // Tick 1: unprofiled nearby pilot parked at 18 km (outside 15 km FCU range -> watch).
         // Tick 2: same pilot accelerates and closes to 12 km at 900 m/s (evade escalation!).
         raw.push_reply(
             "list_ships",
-            json!({"ships": [{"ball_id": "p-unk", "npc": false, "pilot_name": "ScoutAnon", "distance": 14_000.0, "speed": 0.0}]}),
+            json!({"ships": [{"ball_id": "p-unk", "npc": false, "pilot_name": "ScoutAnon", "distance": 18_000.0, "speed": 0.0}]}),
         );
         raw.set_default(
             "list_ships",
@@ -3321,5 +3346,92 @@ mod tests {
         assert_eq!(sys_name.as_deref(), Some("System Alpha"));
         assert_eq!(sec, Some(json!(-0.5)));
         assert_eq!(status.as_deref(), Some("PRISTINE"));
+    }
+
+    #[test]
+    fn contact_tracker_triggers_pre_hit_evade_and_hostile_pos_inside_15km_fcu_range() {
+        let mut tracker = ContactTracker::default();
+        let limits = SafetyLimits::default();
+        let mut overlay = LocalOverlay::default();
+        overlay.pilot_profiles.push(crate::overlay::PilotProfile {
+            name: "NeutralCarebear".into(),
+            tier: crate::overlay::PilotThreatTier::Neutral,
+            cast_ability: crate::overlay::CastCapability::NonCaster,
+            parked_radius_m: None,
+            notes: String::new(),
+        });
+
+        let make_snap = |name: &str, ball_id: &str, dist: f64, speed: f64| {
+            let ship = crate::safety::NearbyShipSummary {
+                ball_id: ball_id.into(),
+                name: name.into(),
+                type_name: "Hull".into(),
+                distance_m: dist,
+                speed_mps: speed,
+                speed_known: true,
+                position: Some([dist, 0.0, 0.0]),
+                npc: false,
+                attacking_me: false,
+                targeting_me: false,
+            };
+            SafetySnapshot {
+                in_space: true,
+                ship_ball_id: Some("self-1".into()),
+                ship_name: "Self".into(),
+                ship_type: "Hull".into(),
+                solar_system_id: 1,
+                position: Some([0.0, 0.0, 0.0]),
+                speed: 0.0,
+                external_k: 2.7,
+                internal_k: 40.0,
+                overheat_at_k: 500.0,
+                shell_points: 0.0,
+                shell_points_cap: 100.0,
+                heat_grace: 0.0,
+                heat_triggered: false,
+                heat_immune: false,
+                strain_grace: 0.0,
+                strain_armed: false,
+                strain_triggered: false,
+                corruption_grace: 0.0,
+                corruption_armed: false,
+                corruption_triggered: false,
+                corruption_immune: false,
+                hull_hp: 2100.0,
+                hull_damage: 0.0,
+                capacitor: 250.0,
+                capacitor_capacity: 257.0,
+                fuel: 500.0,
+                nearby_players: vec![ship.clone()],
+                all_players: vec![ship],
+                aggressors: Vec::new(),
+            }
+        };
+
+        // 1. Explicit Neutral at 14 km stays Watch (never triggers hostile evade).
+        let snap_neutral = make_snap("NeutralCarebear", "p-neutral", 14_000.0, 0.0);
+        let mut ws_neutral = ghost_world::WorldState::default();
+        tracker.evaluate_tick(&snap_neutral, &limits, &overlay, &mut ws_neutral, None);
+        assert!(!ws_neutral.threats.known_hostile_evade);
+
+        // 2. Unprofiled unknown at 14 km (no hit yet, strict mode) triggers immediate evade + pos
+        //    so EscapeMode Leaps clear past 15 km before an FCU quad-laser battery fires.
+        let snap_unk = make_snap("UnknownHunter", "p-unk-1", 14_000.0, 0.0);
+        let mut ws_unk = ghost_world::WorldState::default();
+        tracker.evaluate_tick(&snap_unk, &limits, &overlay, &mut ws_unk, None);
+        assert!(ws_unk.threats.known_hostile_evade);
+        assert_eq!(ws_unk.threats.known_hostile_pos, Some([14_000.0, 0.0, 0.0]));
+
+        // 3. Even with overlay.parked_ok = true, a moving unknown player at 14 km triggers evade.
+        let mut parked_overlay = overlay.clone();
+        parked_overlay.parked_ok = Some(true);
+        let snap_moving = make_snap("FastUnknown", "p-unk-2", 14_000.0, 60.0);
+        let mut ws_moving = ghost_world::WorldState::default();
+        tracker.evaluate_tick(&snap_moving, &limits, &parked_overlay, &mut ws_moving, None);
+        assert!(ws_moving.threats.known_hostile_evade);
+        assert_eq!(
+            ws_moving.threats.known_hostile_pos,
+            Some([14_000.0, 0.0, 0.0])
+        );
     }
 }

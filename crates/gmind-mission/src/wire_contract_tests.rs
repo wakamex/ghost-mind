@@ -1090,23 +1090,24 @@ fn sigils_contact_tracker_derives_speed_when_list_ships_omits_other_ship_speed()
     let shell = json!({"shell_points": 0.0, "shell_points_cap": 100.0});
     let vitals = json!({"hull_hp": 2000.0, "hull_damage": 0.0});
 
-    // Tick 1: other player at 15 km, `speed` omitted (Sigils 0.8.3.0), resolved 3D pos [0, 15000, 0].
+    // Tick 1: other player at 18 km (inside 25 km clearance, outside 15 km FCU immediate-evade),
+    // `speed` omitted (Sigils 0.8.3.0), resolved 3D pos [0, 18000, 0].
     let ships1 = json!({
         "ships": [
-            {"ball_id": "p-moving", "npc": false, "pilot_name": "Rover", "distance": 15_000.0}
+            {"ball_id": "p-moving", "npc": false, "pilot_name": "Rover", "distance": 18_000.0}
         ]
     });
     let snap1 = snapshot_from_values(&ship_state, &temp, &shell, &vitals, &ships1, &limits);
     assert!(!snap1.all_players[0].speed_known);
     let mut ws1 = snap1.to_world_state(&[]);
-    ws1.nearby_players[0].pos = [0.0, 15_000.0, 0.0];
+    ws1.nearby_players[0].pos = [0.0, 18_000.0, 0.0];
     let emitted1 = tracker.evaluate_tick(&snap1, &limits, &overlay, &mut ws1, None);
     assert_eq!(emitted1, 1);
 
-    // Tick 2: same 15 km radial distance (moving tangentially!) -> 3D pos moved 400 m laterally.
+    // Tick 2: same 18 km radial distance (moving tangentially!) -> 3D pos moved 400 m laterally.
     let snap2 = snapshot_from_values(&ship_state, &temp, &shell, &vitals, &ships1, &limits);
     let mut ws2 = snap2.to_world_state(&[]);
-    ws2.nearby_players[0].pos = [400.0, 15_000.0, 0.0];
+    ws2.nearby_players[0].pos = [400.0, 18_000.0, 0.0];
     let emitted2 = tracker.evaluate_tick(&snap2, &limits, &overlay, &mut ws2, None);
     assert!(
         ws2.nearby_players[0].speed_mps >= 25.0,
