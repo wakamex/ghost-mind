@@ -13,7 +13,8 @@ use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, find_nearest_occluder, resolve_ability,
 };
 use crate::runner::{
-    BackupExecution, LeaseKeeper, RunOptions, find_cargo_item, wait_for_flight_unsuppressed,
+    BackupExecution, CAST_WAY_BLOCKED, LeaseKeeper, RunOptions, find_cargo_item,
+    wait_for_flight_unsuppressed,
 };
 use crate::safety::{
     SafetySnapshot, StaggeredPollCache, build_live_world_state, build_live_world_state_cached,
@@ -749,7 +750,10 @@ pub async fn cast_to_cold_space(
                 "distance": distance,
                 "align": true,
             });
-            execute_escape_cast(client, plot, options).await?;
+            match execute_escape_cast(client, plot, options).await {
+                Err(err) if err.to_string().contains(CAST_WAY_BLOCKED) => continue,
+                cast => cast?,
+            }
             record_recent_escape_point(pt);
             return Ok(pt);
         }
@@ -1575,6 +1579,42 @@ mod tests {
         assert!(norm(sub(p1, p2)) >= MIN_COLD_ESCAPE_REPEAT_M);
         assert!(norm(sub(p2, p3)) >= MIN_COLD_ESCAPE_REPEAT_M);
         assert!(norm(sub(p1, p3)) >= MIN_COLD_ESCAPE_REPEAT_M);
+    }
+
+    #[tokio::test]
+    async fn an_escape_cast_that_would_break_gives_way_to_the_next_candidate() {
+        let mut client = MockClient::new();
+        client.set_default(
+            "get_cast_quote",
+            json!({"castable": true, "arrival": 1.0, "landing_spread": 5000.0, "fuel_short": false}),
+        );
+        for command in ["cast_plot", "cast_abort", "cast_commit"] {
+            client.set_default(command, json!({"ok": true}));
+        }
+        for (arrival, break_chance) in [(0.0, 1.0), (1.0, 0.0)] {
+            let quote = json!({"castable": true, "arrival": arrival, "break_chance": break_chance});
+            client.push_reply(
+                "get_cast_status",
+                json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 0.0001, "quote": quote}}),
+            );
+        }
+        client.push_reply(
+            "get_cast_status",
+            json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}),
+        );
+        let ws = WorldState {
+            pos: [-8_000_000_000_000.0, 15_000.0, -4_000_000_000_000.0],
+            ..WorldState::default()
+        };
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let landed = cast_to_cold_space(&mut client, &ws, &opts).await.unwrap();
+        let named = |name: &str| {
+            client.history().iter().filter(|c| c.command == name).collect::<Vec<_>>()
+        };
+        let plots = named("cast_plot");
+        assert_eq!((plots.len(), named("cast_commit").len()), (2, 1));
+        assert_ne!(plots[0].arguments["x"], landed[0]);
+        assert_eq!(plots[1].arguments["x"], landed[0]);
     }
 
     #[test]

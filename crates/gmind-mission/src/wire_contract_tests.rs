@@ -1889,6 +1889,10 @@ async fn cast_refuses_unreachable_arrival_zero_destination_and_enforces_split_fu
     );
     blocked_client.set_default(
         "get_cast_quote",
+        json!({"castable": true, "arrival": 1.0, "fuel_kg": 163.0, "fuel_held_kg": 1400.0}),
+    );
+    blocked_client.push_reply(
+        "get_cast_quote",
         json!({
             "castable": true,
             "arrival": 0.0,

@@ -12,8 +12,8 @@ use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, WaypointDetourHook, travel_point_multihop};
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, Trend, arrival_due, up_to, wait_for};
 use crate::guard::{
-    RecoverablePreemption, cool_and_wait_for_closed_chain, evaluate_guard_chain,
-    execute_guard_escape,
+    RecoverablePreemption, cast_to_cold_space, cool_and_wait_for_closed_chain,
+    evaluate_guard_chain, execute_guard_escape,
 };
 use crate::overlay::AvoidZone;
 use crate::resolve::{
@@ -1672,6 +1672,10 @@ const MIN_SPLITTABLE_HOP_M: f64 = 4_000.0;
 const MAX_SPLIT_TOTAL_FUEL_KG: f64 = 500.0;
 /// Minimum fuel (kg) that must remain in the fuel bays after a 2-leg split hop for emergency escape.
 const SPLIT_FUEL_RESERVE_KG: f64 = 200.0;
+/// How far ahead to look for something in the way of a cast. Inside any system.
+const NEARER_POINT_M: f64 = 15.0e9;
+/// Error of a cast that was not committed because it was sure to break.
+pub(crate) const CAST_WAY_BLOCKED: &str = "the way of the cast is blocked";
 
 pub(crate) async fn execute_cast(
     client: &mut impl GhostClient,
@@ -1755,6 +1759,21 @@ async fn execute_cast_depth(
         lease.tick(client).await;
         quote = client.call("get_cast_quote", quote_args.clone()).await?;
         let parsed = parse_cast_quote(&quote).context("malformed get_cast_quote reply")?;
+        let distance_m = quote["distance"].as_f64().unwrap_or(hop_dist);
+        let breaks_in_reach = parsed.is_sure_to_break()
+            && parsed.min_reach_m.is_none_or(|reach| distance_m < reach);
+        if split_depth == 0 && breaks_in_reach && way_is_blocked(client, here, dest_pos).await {
+            let by_open_space = cast_by_open_space(
+                client,
+                gate_to,
+                point,
+                target_id,
+                do_refuel,
+                baseline_hull_damage,
+                options,
+            );
+            return Box::pin(by_open_space).await;
+        }
         let verdict = if dest_pos.is_some() {
             evaluate_hop_quote(&parsed, 0.95, false)
         } else {
@@ -1820,12 +1839,10 @@ async fn execute_cast_depth(
                     && split_depth < MAX_POINT_HOP_SPLIT_DEPTH =>
             {
                 // A quote with `arrival == 0.0` or `break_chance == 1.0` inside ship reach (or
-                // without reaches exceeding distance) indicates an unreachable destination itself
-                // (e.g. a Stargate exclusion zone), not a distance curve -- refuse immediately
-                // without burning fuel on half-hops.
-                if parsed.is_sure_to_break()
-                    && parsed.min_reach_m.is_none_or(|reach| hop_dist < reach)
-                {
+                // without reaches exceeding distance) on a clear way indicates an unreachable
+                // destination itself (e.g. a Stargate exclusion zone), not a distance curve --
+                // refuse immediately without burning fuel on half-hops.
+                if breaks_in_reach {
                     bail!(
                         "cast destination unreachable for {label}: arrival={:.2}, break_chance={:.2} inside ship reach (do not split; use gate_to or target_id instead of point)",
                         parsed.arrival,
@@ -1864,28 +1881,10 @@ async fn execute_cast_depth(
                         mid_risk * 100.0,
                     );
                 }
-                // Enforce split fuel budget before committing leg 1 so splitting never drains the
-                // bays below emergency escape reserve.
                 let leg_fuel_kg = mid_parsed.fuel_kg.or(parsed.fuel_kg).unwrap_or(0.0);
-                let total_split_fuel_kg = leg_fuel_kg * 2.0;
-                if total_split_fuel_kg > MAX_SPLIT_TOTAL_FUEL_KG {
-                    bail!(
-                        "cast split refused for {label}: 2-leg fuel cost {total_split_fuel_kg:.0} kg exceeds {MAX_SPLIT_TOTAL_FUEL_KG:.0} kg split budget"
-                    );
-                }
-                let held_fuel_kg = mid_parsed
-                    .fuel_held_kg
-                    .or(parsed.fuel_held_kg)
-                    .unwrap_or(snap.fuel);
-                if total_split_fuel_kg > 0.0
-                    && held_fuel_kg > 0.0
-                    && held_fuel_kg - total_split_fuel_kg < SPLIT_FUEL_RESERVE_KG
-                {
-                    bail!(
-                        "cast split refused for {label}: 2-leg fuel cost {total_split_fuel_kg:.0} kg would leave {:.0} kg (< {SPLIT_FUEL_RESERVE_KG:.0} kg escape reserve)",
-                        (held_fuel_kg - total_split_fuel_kg).max(0.0)
-                    );
-                }
+                let held_fuel_kg =
+                    mid_parsed.fuel_held_kg.or(parsed.fuel_held_kg).unwrap_or(snap.fuel);
+                ensure_fuel_for_two_legs(&label, leg_fuel_kg, held_fuel_kg)?;
 
                 let leg1 = Box::pin(execute_cast_depth(
                     client,
@@ -2012,6 +2011,19 @@ async fn execute_cast_depth(
             let cur = read_safety_snapshot(client, &options.limits).await?;
             return Err(handle_inflight_abort(client, &cur, &context, &reasons, options).await);
         }
+        CastAlignOutcome::Blocked if split_depth == 0 => {
+            let by_open_space = cast_by_open_space(
+                client,
+                gate_to,
+                point,
+                target_id,
+                do_refuel,
+                baseline_hull_damage,
+                options,
+            );
+            return Box::pin(by_open_space).await;
+        }
+        CastAlignOutcome::Blocked => bail!("{CAST_WAY_BLOCKED} for {label}"),
     };
 
     let pre_commit = read_safety_snapshot(client, &options.limits).await?;
@@ -2047,8 +2059,90 @@ async fn execute_cast_depth(
     }))
 }
 
+/// Keeps two casts in place of one from draining the bays below what an escape takes.
+fn ensure_fuel_for_two_legs(label: &str, leg_kg: f64, held_kg: f64) -> Result<()> {
+    let total_kg = leg_kg * 2.0;
+    if total_kg > MAX_SPLIT_TOTAL_FUEL_KG {
+        bail!(
+            "cast split refused for {label}: 2-leg fuel cost {total_kg:.0} kg exceeds {MAX_SPLIT_TOTAL_FUEL_KG:.0} kg split budget"
+        );
+    }
+    if total_kg > 0.0 && held_kg > 0.0 && held_kg - total_kg < SPLIT_FUEL_RESERVE_KG {
+        bail!(
+            "cast split refused for {label}: 2-leg fuel cost {total_kg:.0} kg would leave {:.0} kg (< {SPLIT_FUEL_RESERVE_KG:.0} kg escape reserve)",
+            (held_kg - total_kg).max(0.0)
+        );
+    }
+    Ok(())
+}
+
+/// Whether something right beside the ship is in the way of a cast that is sure to break, such as the
+/// rock it hides behind. Then a nearer point in the same direction is out of reach as well, which it
+/// is not when the destination itself is forbidden. Sites and gates (no `to`) never are.
+async fn way_is_blocked(
+    client: &mut impl GhostClient,
+    here: [f64; 3],
+    to: Option<[f64; 3]>,
+) -> bool {
+    let Some(to) = to else {
+        return true;
+    };
+    let way = sub(to, here);
+    let distance = norm(way);
+    let nearer_m = (distance * 0.5).min(NEARER_POINT_M);
+    let nearer = add(here, scale(way, nearer_m / distance.max(1.0)));
+    let args = json!({
+        "target_id": 0, "x": nearer[0], "y": nearer[1], "z": nearer[2], "distance": nearer_m,
+    });
+    let quote = client.call("get_cast_quote", args).await.unwrap_or_default();
+    parse_cast_quote(&quote).is_some_and(|nearer| nearer.is_sure_to_break())
+}
+
+/// Casts to open space first, because the direct way is blocked beside the ship. Which ways are clear
+/// is known only from quotes: the game does not list everything that can block one.
+async fn cast_by_open_space(
+    client: &mut impl GhostClient,
+    gate_to: Option<&str>,
+    point: Option<[f64; 3]>,
+    target_id: Option<u64>,
+    do_refuel: bool,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<Value> {
+    let snap = read_safety_snapshot(client, &options.limits).await?;
+    let going_home = options.exempt_from_bingo
+        || options.fuel_policy.is_at_home_point(snap.solar_system_id, point);
+    if !going_home {
+        let per_cast_kg = options.fuel_policy.effective_per_cast_kg();
+        ensure_fuel_for_two_legs("a blocked way", per_cast_kg, snap.fuel)?;
+    }
+    let world = build_live_world_state(client, &snap, &options.avoid_zones).await;
+    let via = cast_to_cold_space(client, &world, options)
+        .await
+        .with_context(|| format!("{CAST_WAY_BLOCKED}, and open space is out of reach"))?;
+    if let Some(ref sink) = options.log {
+        sink.write("decision", "cast_way_blocked", json!({"via": via}));
+    }
+    let mut cast = execute_cast_depth(
+        client,
+        gate_to,
+        point,
+        target_id,
+        do_refuel,
+        baseline_hull_damage,
+        options,
+        1,
+    )
+    .await?;
+    cast["legs"] = json!(cast["legs"].as_u64().unwrap_or(1) + 1);
+    cast["via"] = json!(via);
+    Ok(cast)
+}
+
 enum CastAlignOutcome {
     Aligned { prior_arrival: Option<Value> },
+    /// The latest quote says that the cast is sure to break.
+    Blocked,
     Stopped(String),
     Preempted { context: String, reasons: Vec<String> },
 }
@@ -2124,6 +2218,11 @@ async fn align_cast_plot(
         match next_cast_action(&parsed, false, None) {
             CastProgress::Stopped => bail!("cast aborted while aligning for {label}"),
             CastProgress::ReadyToCommit => {
+                // The status quotes the cast afresh from where the ship is now.
+                if parse_cast_quote(&st["plot"]["quote"]).is_some_and(|q| q.is_sure_to_break()) {
+                    let _ = client.call("cast_abort", json!({})).await;
+                    return Ok(CastAlignOutcome::Blocked);
+                }
                 let prior_arrival = st.get("arrival").filter(|a| !a.is_null()).cloned();
                 return Ok(CastAlignOutcome::Aligned { prior_arrival });
             }
@@ -2413,6 +2512,7 @@ pub(crate) async fn execute_cast_escape_sequence(
             )
             .await
         }
+        CastAlignOutcome::Blocked => bail!("{CAST_WAY_BLOCKED} for {label}"),
         CastAlignOutcome::Stopped(reason) => bail!("escape cast stopped: {reason}"),
         CastAlignOutcome::Preempted { context, .. } => bail!("{context}"),
     }
@@ -3446,6 +3546,35 @@ mod tests {
         assert!((left_m - 100.0).abs() < 60.0, "{left_m:.0} m left");
         let took_s = game.time_s - game.landed_s;
         assert!(took_s < 28.0, "at the point {took_s:.1} s after the landing");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cast_with_its_way_blocked_goes_by_open_space_and_never_commits_to_break() {
+        const CAST: &str = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
+        let cast = parse_mission_str(CAST).unwrap();
+        let (here, home) = ([172.0e9, 0.0, 0.0], [82.0e9, 0.0, 0.0]);
+        // Something 5 km ahead hides the ship, or will once the ship has drifted 60 m further.
+        for (drift_mps, edge_m, plots) in [(0.0, -2_000.0, 2), (88.0, 60.0, 3)] {
+            let mut game = LeapGame::new(here, home, 40.0);
+            game.velocity = [0.0, drift_mps, 0.0];
+            game.cover = Some((add(here, [-5_000.0, 6_000.0 + edge_m, 0.0]), 6_000.0));
+            let report = run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap();
+            assert_eq!((game.casts.len(), game.casts[1]), (2, home), "edge at {edge_m} m");
+            assert_eq!(game.plots.len(), plots, "edge at {edge_m} m");
+            assert_eq!(report.steps[0].detail["legs"], 2);
+        }
+
+        // Too little fuel for two casts and an escape: the ship stays where it is.
+        let mut game = LeapGame::new(here, home, 40.0);
+        game.cover = Some((add(here, [-5_000.0, 0.0, 0.0]), 2_000.0));
+        game.fuel_kg = 500.0;
+        let refused = run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap_err();
+        assert!(format!("{refused:#}").contains("escape reserve"), "{refused:#}");
+        assert_eq!((game.plots.len(), game.position), (0, here));
+        // Going home needs no reserve.
+        let options = RunOptions { exempt_from_bingo: true, ..RunOptions::default() };
+        run_mission(&mut game, &cast, &options).await.unwrap();
+        assert_eq!(game.position, home);
     }
 
     #[tokio::test]

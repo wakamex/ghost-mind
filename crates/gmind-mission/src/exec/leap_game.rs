@@ -72,8 +72,11 @@ pub(crate) struct LeapGame {
     pub looted: Vec<&'static str>,
     /// Closest the ship has come to a wreck.
     pub closest_m: f64,
-    /// Points cast to, in order.
+    /// Points plotted and points cast to, in order.
+    pub plots: Vec<Vec3>,
     pub casts: Vec<Vec3>,
+    /// Centre and radius of something the game does not list, which breaks every cast through it.
+    pub cover: Option<(Vec3, f64)>,
     /// Time between each cast being lined up and committed.
     pub commit_delays_s: Vec<f64>,
     /// Scans and flights ordered while the game had the ship.
@@ -157,7 +160,9 @@ impl LeapGame {
             hidden: Vec::new(),
             looted: Vec::new(),
             closest_m: f64::INFINITY,
+            plots: Vec::new(),
             casts: Vec::new(),
+            cover: None,
             commit_delays_s: Vec::new(),
             too_early: 0,
             landed_s: f64::NEG_INFINITY,
@@ -189,6 +194,24 @@ impl LeapGame {
 
     fn off_line_rad(&self) -> f64 {
         TURN_RAD_S * (self.lined_up_s - self.time_s).max(0.0)
+    }
+
+    fn quote(&self, to: Vec3) -> Value {
+        let way = normalize(sub(to, self.position)).unwrap();
+        let blocked = self.cover.is_some_and(|(centre, radius)| {
+            let from_ship = sub(centre, self.position);
+            let along = dot(from_ship, way);
+            along > 0.0 && norm(sub(from_ship, scale(way, along))) < radius
+        });
+        json!({
+            "arrival": if blocked { 0.0 } else { 1.0 },
+            "break_chance": blocked.then_some(1.0),
+            "break_warning": blocked,
+            "castable": true, "cooldown_s": 0.0, "landing_spread": 8.2,
+            "distance": norm(sub(to, self.position)),
+            "fuel_kg": CAST_FUEL_KG, "fuel_held_kg": self.fuel_kg, "fuel_short": false,
+            "reaches": {"charge": 4.1e16, "fathom": 1.7e16}
+        })
     }
 
     /// Whether the mining beam is on its rock, when it is on.
@@ -377,10 +400,7 @@ impl LeapGame {
                 {"label": "Mass", "value": self.mass_kg},
                 {"label": "Inertia Modifier", "value": 2.1}
             ]}]}),
-            "get_cast_quote" => json!({
-                "arrival": 1.0, "castable": true, "cooldown_s": 0.0, "landing_spread": 8.2,
-                "fuel_kg": CAST_FUEL_KG, "fuel_held_kg": self.fuel_kg, "fuel_short": false
-            }),
+            "get_cast_quote" => self.quote([at("x"), at("y"), at("z")]),
             "directional_scan" if self.scan_ends_s.is_some() => {
                 return Some(Err(anyhow!(GameError::new(-32000, "busy", "module busy"))));
             }
@@ -395,6 +415,7 @@ impl LeapGame {
             }
             "cast_plot" => {
                 self.plotted = Some([at("x"), at("y"), at("z")]);
+                self.plots.extend(self.plotted);
                 self.lined_up_s = self.time_s + 3.0;
                 self.landed = false;
                 json!({"aligning": true})
@@ -402,6 +423,7 @@ impl LeapGame {
             "cast_commit" => {
                 assert!(self.off_line_rad() <= CIRCLE_RAD, "committed before the cast was lined up");
                 let point = self.plotted.take().expect("a cast is plotted before it is committed");
+                assert_eq!(self.quote(point)["arrival"], 1.0, "committed a cast that will break");
                 let lined_up_s = self.lined_up_s - CIRCLE_RAD / TURN_RAD_S;
                 self.commit_delays_s.push(self.time_s - lined_up_s);
                 self.landing = Some((self.time_s + CAST_S, point));
@@ -409,11 +431,16 @@ impl LeapGame {
                 self.casts.push(point);
                 json!({"committed": true, "charge_s": 13.9})
             }
+            "cast_abort" => {
+                self.plotted = None;
+                json!({"aborted": true})
+            }
             "get_cast_status" => json!({
                 "arrival": self.landed.then(|| json!({"outcome": "arrived", "off_m": 0.0})),
                 "charging": self.landing.is_some(),
                 "phase": self.landing.map(|_| json!({"name": "charge"})),
-                "plot": self.plotted.map(|_| json!({
+                "plot": self.plotted.map(|point| json!({
+                    "quote": self.quote(point),
                     "aligned": self.off_line_rad() <= CIRCLE_RAD,
                     "off_rad": self.off_line_rad(),
                     "circle_rad": CIRCLE_RAD
