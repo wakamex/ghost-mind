@@ -194,14 +194,17 @@ impl LeapLeg {
     }
 
     /// Lets go of a held Leap. `deactivate_module` alone can leave it engaged, so `stop` follows.
-    pub(crate) async fn release(&mut self, client: &mut impl GhostClient) {
-        if self.phase == Phase::Hold {
+    /// Returns whether it did, since the game accepts one `stop` per second.
+    pub(crate) async fn release(&mut self, client: &mut impl GhostClient) -> bool {
+        let held = self.phase == Phase::Hold;
+        if held {
             let _ = client
                 .call("deactivate_module", json!({"module_id": self.module_id}))
                 .await;
             let _ = client.call("stop", json!({})).await;
             self.enter(Phase::Coast);
         }
+        held
     }
 
     /// Flies the leg with nothing else to watch, until it is over or, with `until_released`, until

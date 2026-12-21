@@ -4,16 +4,17 @@
 //! point (checking fuel reserve and refueling when enabled), directional-scans each beacon, locks
 //! newly discovered Spawn Container 3D positions via `get_direction`, ranks wrecks by expected
 //! salvage yield per minute, skips wrecks guarded by NPC raiders within 40 km, frees cargo room
-//! from cheap junk via `make_loot_room`, and returns to `return_to`.
+//! from cheap junk via `make_loot_room`, and returns to `return_to`. Any of these legs that is
+//! longer than `cast_over_m` goes by cast, and the ship flies only what is left after landing.
 
 use crate::exec::ExecContext;
 use crate::exec::dock::{execute_refuel, loot_with_room};
 use crate::exec::nav::{safe_unit_toward, travel_point_multihop};
 use crate::resolve::parse_vec3;
-use crate::runner::handle_inflight_abort;
+use crate::runner::{RunOptions, execute_cast, handle_inflight_abort};
 use crate::safety::{SafetyVerdict, evaluate_inflight, read_safety_snapshot};
 use crate::step::WreckLookout;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ghost_world::shapes::{Vec3, add, norm, scale, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
@@ -164,6 +165,40 @@ pub struct WreckRoundParams<'a> {
     pub skip_ids: &'a [String],
 }
 
+/// When and how `go_to` casts instead of flying.
+struct CastLegs<'a> {
+    over_m: f64,
+    refuel: bool,
+    options: &'a RunOptions,
+}
+
+/// Goes to within `gap_m` of `point`, by cast first when it is farther than `casts.over_m`.
+async fn go_to(
+    client: &mut impl GhostClient,
+    point: Vec3,
+    gap_m: f64,
+    stop_when_shaded: bool,
+    casts: &CastLegs<'_>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    let ship = client.call("get_ship_state", json!({})).await?;
+    let here = parse_vec3(&ship["position"]).context("ship position unavailable")?;
+    if norm(sub(point, here)) > casts.over_m {
+        Box::pin(execute_cast(
+            client,
+            None,
+            Some(point),
+            None,
+            casts.refuel,
+            ctx.baseline_hull_damage,
+            casts.options,
+        ))
+        .await?;
+    }
+    travel_point_multihop(client, point, gap_m, stop_when_shaded, ctx).await?;
+    Ok(())
+}
+
 /// Executes `Step::WreckRound`.
 pub async fn execute_wreck_round(
     client: &mut impl GhostClient,
@@ -177,6 +212,7 @@ pub async fn execute_wreck_round(
     let min_fd_per_min = params.min_fd_per_min.unwrap_or(0.0);
     let cast_over_m = params.cast_over_m.unwrap_or(DEFAULT_CAST_OVER_M);
     let nearby_m = params.nearby_m.unwrap_or(DEFAULT_NEARBY_WRECK_SWEEP_M);
+    let casts = CastLegs { over_m: cast_over_m, refuel: refuel_enabled, options: ctx.options };
 
     for sid in params.skip_ids {
         ctx.emptied_containers.insert(sid.clone());
@@ -240,7 +276,7 @@ pub async fn execute_wreck_round(
             break;
         }
 
-        let _ = travel_point_multihop(client, lookout.point, 2_000.0, false, ctx).await?;
+        go_to(client, lookout.point, 2_000.0, false, &casts, ctx).await?;
         if let Some(ref sid) = scanner_id {
             let here = client
                 .call("get_ship_state", json!({}))
@@ -288,7 +324,7 @@ pub async fn execute_wreck_round(
         };
         found.remove(&id);
 
-        let _ = travel_point_multihop(client, pos, standoff_m, false, ctx).await?;
+        go_to(client, pos, standoff_m, false, &casts, ctx).await?;
 
         if nearby_raider_within(client, WRECK_RAIDER_SKIP_RANGE_M)
             .await
@@ -309,7 +345,9 @@ pub async fn execute_wreck_round(
 
     let mut returned = false;
     if let Some(ret) = params.return_to {
-        let _ = travel_point_multihop(client, ret, 500.0, true, ctx).await?;
+        let home_options = RunOptions { exempt_from_bingo: true, ..ctx.options.clone() };
+        let casts = CastLegs { options: &home_options, ..casts };
+        go_to(client, ret, 500.0, true, &casts, ctx).await?;
         returned = true;
     }
 
@@ -325,9 +363,48 @@ pub async fn execute_wreck_round(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runner::RunOptions;
+    use crate::exec::leap_game::LeapGame;
     use gmind_client::MockClient;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn wreck_round_casts_to_far_lookouts_and_wrecks_and_home_below_the_fuel_floor() {
+        let home = [500_000.0, 0.0, 0.0];
+        let garden = [128.0e9, 0.0, 0.0];
+        let second = add(garden, [0.0, 0.0, 836_000.0]);
+        let wreck = add(garden, [0.0, 0.0, -250_000.0]);
+        let mut game = LeapGame::new(home, garden, 72.0);
+        game.wreck = Some(wreck);
+        // Three casts leave 605 kg, and the floor (530 kg) would stop a fourth unless it goes home.
+        game.fuel_kg = 1_100.0;
+        let mut opts = RunOptions::default();
+        opts.fuel_policy.bingo_enforce = Some(true);
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let lookouts = [garden, second]
+            .map(|point| WreckLookout { point, beacons: vec![add(point, [0.0, 90_000.0, 0.0])] });
+        let out = execute_wreck_round(
+            &mut game,
+            &WreckRoundParams {
+                lookouts: &lookouts,
+                return_to: Some(home),
+                room: None,
+                standoff_m: None,
+                refuel: None,
+                fuel_floor_kg: None,
+                min_fd_per_min: None,
+                cast_over_m: None,
+                nearby_m: None,
+                scanner_id: None,
+                skip_ids: &[],
+            },
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!((&out["total_looted"], &out["returned"]), (&json!(1), &json!(true)), "{out}");
+        assert_eq!(game.casts, [garden, second, wreck, home]);
+        assert!(game.longest_flight_m <= DEFAULT_CAST_OVER_M, "{} m flown", game.longest_flight_m);
+    }
 
     #[tokio::test]
     async fn wreck_round_scans_lookout_skips_raider_guarded_wreck_loots_safe_wreck_and_returns() {

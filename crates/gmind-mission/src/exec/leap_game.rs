@@ -1,4 +1,4 @@
-//! Test double for flying: a ship that moves the way the live one was measured to move.
+//! Test double for flying: a ship that moves the way the live one was measured to move, and casts.
 //!
 //! It turns onto a `fly_to` point in about 4 s, pushes along its nose at full from the first moment,
 //! and gains and loses speed with a time constant of mass times inertia (3.7 s at 1,750 t). A Leap ends the guided flight, holds the nose
@@ -14,6 +14,7 @@ use std::time::Duration;
 const CRUISE_MPS: f64 = 77.7;
 const TURN_RAD_S: f64 = 0.7;
 const STEP_S: f64 = 0.01;
+const CAST_FUEL_KG: f64 = 165.0;
 pub(crate) const LEAP_ID: u64 = 102;
 
 pub(crate) struct LeapGame {
@@ -36,6 +37,17 @@ pub(crate) struct LeapGame {
     pub released: Vec<(f64, Vec3)>,
     pub stops: usize,
     pub refused_flights: usize,
+    /// Length of the longest flight ordered.
+    pub longest_flight_m: f64,
+    pub fuel_kg: f64,
+    /// A wreck to find and loot.
+    pub wreck: Option<Vec3>,
+    /// Points cast to, in order.
+    pub casts: Vec<Vec3>,
+    /// Control file in which someone asks for a stop as soon as a Leap engages.
+    pub stop_file: Option<std::path::PathBuf>,
+    plotted: Option<Vec3>,
+    landed: bool,
     guided: Option<(Vec3, f64)>,
     last_end: Value,
 }
@@ -54,7 +66,8 @@ impl LeapGame {
         for (command, reply) in [
             ("list_ships", json!({"ships": []})),
             ("get_dock_status", json!({"docked": false, "docking_mode": false})),
-            ("get_cast_status", json!({"arrival": null, "charging": false, "phase": null, "plot": null})),
+            ("directional_scan", json!({"issued": true})),
+            ("loot", json!({"contents": ["Feral Data"]})),
             ("list_cargo", json!({"items": []})),
             ("list_overview", json!({"objects": []})),
             ("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]})),
@@ -62,7 +75,8 @@ impl LeapGame {
             ("list_modules", json!({"modules": [
                 {"module_id": LEAP_ID, "type_name": "Leap", "online": true, "slot_online": true},
                 {"module_id": 103, "type_name": "Leap Twin Booster", "online": true, "slot_online": true},
-                {"module_id": 104, "type_name": "Leap Twin Booster", "online": true, "slot_online": true}
+                {"module_id": 104, "type_name": "Leap Twin Booster", "online": true, "slot_online": true},
+                {"module_id": 105, "type_name": "Directional Scanner", "online": true, "slot_online": true}
             ]})),
         ] {
             mock.set_default(command, reply);
@@ -83,6 +97,13 @@ impl LeapGame {
             released: Vec::new(),
             stops: 0,
             refused_flights: 0,
+            longest_flight_m: 0.0,
+            fuel_kg: 900.0,
+            wreck: None,
+            casts: Vec::new(),
+            stop_file: None,
+            plotted: None,
+            landed: false,
             guided: None,
             last_end: Value::Null,
         }
@@ -146,8 +167,17 @@ impl LeapGame {
         }
     }
 
+    /// Where a ball is, and its radius.
+    fn ball(&self, id: &str) -> Option<(Vec3, f64)> {
+        match id {
+            "rock-1" => self.rock,
+            _ => self.wreck.map(|position| (position, 0.0)),
+        }
+    }
+
     fn reply(&mut self, command: &str, args: &Value) -> Option<Result<Value>> {
         let ship_speed = norm(self.velocity);
+        let at = |axis: &str| args[axis].as_f64().unwrap();
         Some(Ok(match command {
             "fly_to" => {
                 if self.leaping() {
@@ -158,11 +188,10 @@ impl LeapGame {
                         "The Leap is engaged: release it with stop or deactivate_module",
                     ))));
                 }
-                let at = |axis: &str| args[axis].as_f64().unwrap();
-                self.guided = Some((
-                    [at("x"), at("y"), at("z")],
-                    args["distance"].as_f64().filter(|d| *d > 0.0).unwrap_or(500.0),
-                ));
+                let point = [at("x"), at("y"), at("z")];
+                self.longest_flight_m = self.longest_flight_m.max(norm(sub(point, self.position)));
+                let gap = args["distance"].as_f64().filter(|d| *d > 0.0).unwrap_or(500.0);
+                self.guided = Some((point, gap));
                 self.last_end = Value::Null;
                 json!({"issued": true})
             }
@@ -170,6 +199,9 @@ impl LeapGame {
                 assert_eq!(args["module_id"], json!(LEAP_ID));
                 self.end_flight("leap engaged: the Leap holds the throttle at full; release it with deactivate_module or stop");
                 self.engaged.push((self.time_s, self.position));
+                if let Some(ref file) = self.stop_file {
+                    crate::daemon::write_stop_request(file, "test").unwrap();
+                }
                 json!({"active": true, "issued": true})
             }
             "deactivate_module" => {
@@ -206,8 +238,30 @@ impl LeapGame {
                 {"label": "Mass", "value": self.mass_kg},
                 {"label": "Inertia Modifier", "value": 2.1}
             ]}]}),
+            "get_cast_quote" => json!({
+                "arrival": 1.0, "castable": true, "cooldown_s": 0.0, "landing_spread": 8.2,
+                "fuel_kg": CAST_FUEL_KG, "fuel_held_kg": self.fuel_kg, "fuel_short": false
+            }),
+            "cast_plot" => {
+                self.plotted = Some([at("x"), at("y"), at("z")]);
+                self.landed = false;
+                json!({"aligning": true})
+            }
+            "cast_commit" => {
+                let point = self.plotted.take().expect("a cast is plotted before it is committed");
+                (self.position, self.velocity, self.landed) = (point, [0.0; 3], true);
+                self.fuel_kg -= CAST_FUEL_KG;
+                self.casts.push(point);
+                json!({"committed": true, "charge_s": 13.9})
+            }
+            "get_cast_status" => json!({
+                "arrival": self.landed.then(|| json!({"outcome": "arrived", "off_m": 0.0})),
+                "charging": false,
+                "phase": null,
+                "plot": self.plotted.map(|_| json!({"aligned": true, "off_rad": 0.0}))
+            }),
             "get_vitals" => json!({
-                "hull_hp": 2_100.0, "hull_damage": 0.0, "fuel": 900.0,
+                "hull_hp": 2_100.0, "hull_damage": 0.0, "fuel": self.fuel_kg,
                 "capacitor": self.capacitor_mj, "capacitor_capacity": 250.0
             }),
             "get_temperature" if self.shaded() => {
@@ -215,14 +269,20 @@ impl LeapGame {
             }
             "get_temperature" => json!({"external": 560.0, "internal": 480.0, "overheat_at": 500.0}),
             "list_nearby" => {
-                let rocks: Vec<Value> = self.rock.iter().map(|(centre, radius)| json!({
-                    "ball_id": "rock-1", "category_name": "Asteroid", "type_name": "Silicate",
-                    "distance": norm(sub(*centre, self.position)) - radius
-                })).collect();
-                json!({"objects": rocks})
+                let near = [("rock-1", "Asteroid", "Silicate"), ("wreck-1", "Spawn Container", "Miner Wreck")]
+                    .into_iter()
+                    .filter_map(|(id, group, kind)| {
+                        let (centre, radius) = self.ball(id)?;
+                        let distance = norm(sub(centre, self.position)) - radius;
+                        (distance <= args["distance"].as_f64()?).then(|| json!({
+                            "ball_id": id, "category_name": group, "group_name": group,
+                            "type_name": kind, "distance": distance
+                        }))
+                    });
+                json!({"objects": near.collect::<Vec<Value>>()})
             }
             "get_direction" => {
-                let (centre, radius) = self.rock.unwrap();
+                let (centre, radius) = self.ball(args["ball_id"].as_str().unwrap()).unwrap();
                 let to = sub(centre, self.position);
                 json!({"direction": normalize(to), "centre_distance": norm(to), "distance": norm(to) - radius})
             }

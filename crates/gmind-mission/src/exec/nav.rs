@@ -132,6 +132,22 @@ pub const BACKTRACK_SHORTCUT_EDGE_M: f64 = 400.0;
 pub const BACKTRACK_FLY_TO_DISTANCE_M: f64 = 40.0;
 /// Minimum distance (m) at which multi-hop Leap flight activates the Leap drive.
 pub const MULTIHOP_LEAP_MIN_M: f64 = 12_000.0;
+/// Farthest point a ship flies to: about 5 minutes at 7 km/s. Another place in the system is far
+/// beyond this and needs a cast.
+pub const TRAVEL_MAX_M: f64 = 2_000_000.0;
+
+/// Refuses a point too far to fly to, before the ship moves. A Leap toward one would not end: it
+/// can run for an hour on its fuel.
+pub(crate) fn ensure_within_travel(distance_m: f64) -> Result<()> {
+    if distance_m > TRAVEL_MAX_M {
+        bail!(
+            "the point is {:.0} km away and travel covers {:.0} km at most: cast closer first",
+            distance_m / 1_000.0,
+            TRAVEL_MAX_M / 1_000.0
+        );
+    }
+    Ok(())
+}
 
 /// Acceptance radius (m) for one waypoint in `fly_rock_waypoints`.
 /// Intermediate waypoints scale with ship radius and leg length (40 to 120 m) so a heavy ship
@@ -345,7 +361,8 @@ pub async fn fly_to_retry_for(
 /// - For distances `>= MULTIHOP_LEAP_MIN_M` when an online Leap module is available and the
 ///   capacitor covers the leg, flies one Leap leg that ends a few km short (`LeapLeg`).
 /// - Re-reads the remaining distance after each leg and finishes the final approach sublight.
-/// - Fails when it is still `MULTIHOP_LEAP_MIN_M` or more away after its last leg.
+/// - Refuses a destination beyond `TRAVEL_MAX_M` before moving, and fails when it is still
+///   `MULTIHOP_LEAP_MIN_M` or more away after its last leg.
 pub async fn travel_point_multihop(
     client: &mut impl GhostClient,
     destination: Vec3,
@@ -385,6 +402,7 @@ pub async fn travel_point_multihop(
                 "shaded": snap.is_shaded(ctx.options.limits.sunlit_k),
             }));
         }
+        ensure_within_travel(dist)?;
         if hops >= max_hops {
             let _ = client.call("stop", json!({})).await;
             if dist >= MULTIHOP_LEAP_MIN_M {
@@ -540,10 +558,13 @@ impl TravelLeg {
         }
         for _ in 0..options.max_flight_polls.clamp(1, 120) {
             if let Some((is_stop, reason)) = crate::runner::check_stop_or_combat_signal(options) {
-                if let Some(ref mut leap) = self.leap {
-                    leap.release(client).await;
+                let stopped = match self.leap {
+                    Some(ref mut leap) => leap.release(client).await,
+                    None => false,
+                };
+                if !stopped {
+                    let _ = client.call("stop", json!({})).await;
                 }
-                let _ = client.call("stop", json!({})).await;
                 if is_stop {
                     bail!("multi-hop travel stopped cleanly: {reason}");
                 }
@@ -1587,6 +1608,31 @@ mod tests {
         let done = travel_point_multihop(&mut game, target, 1_500.0, false, &mut ctx).await.unwrap();
         assert_eq!(done["leaps_used"], json!(1), "{done}");
         assert!(game.time_s < 150.0, "took {:.0} s", game.time_s);
+    }
+
+    #[tokio::test]
+    async fn travel_refuses_a_point_out_of_reach_before_the_ship_moves() {
+        let target = [128.0e9, 0.0, 0.0];
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], target, 0.0);
+        let opts = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = travel_point_multihop(&mut game, target, 1_500.0, false, &mut ctx).await.unwrap_err();
+        assert!(err.to_string().contains("cast closer first"), "{err}");
+        assert_eq!((game.longest_flight_m, game.engaged.len()), (0.0, 0));
+    }
+
+    #[tokio::test]
+    async fn travel_stopped_in_the_middle_of_a_leap_lets_it_go_with_one_stop() {
+        let target = [668_000.0, 0.0, 0.0];
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], target, 0.0);
+        let file = std::env::temp_dir().join(format!("gmind_leap_stop_{}.json", std::process::id()));
+        game.stop_file = Some(file.clone());
+        let opts = RunOptions { control_file: Some(file.clone()), ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = travel_point_multihop(&mut game, target, 1_500.0, false, &mut ctx).await.unwrap_err();
+        let _ = std::fs::remove_file(&file);
+        assert!(err.to_string().contains("stopped cleanly"), "{err}");
+        assert_eq!((game.stops, game.leaping()), (1, false));
     }
 
     #[tokio::test]

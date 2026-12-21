@@ -28,7 +28,7 @@ use crate::duel::{
     normalize_attacker_name,
 };
 use crate::exec::leap::{LeapLeg, LegState};
-use crate::exec::nav::{DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M};
+use crate::exec::nav::{DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M, ensure_within_travel};
 use crate::fuel::{
     FUEL_HEADROOM_LOG_INTERVAL, RECIPE_FIELD_FUEL_ID, RECIPE_OXIDISER_ID, compute_fuel_headroom,
 };
@@ -3580,6 +3580,9 @@ async fn execute_arbiter_command(
             go_around,
             activate_leap: _,
         } => {
+            if let Some(here) = world.snap.position {
+                ensure_within_travel(norm(sub(*point, here)))?;
+            }
             client
                 .call(
                     "fly_to",
@@ -6163,8 +6166,14 @@ mod tests {
         }
     }
 
-    /// Ticks the daemon once a second against `game`, with `mission` (if any) on its stack.
-    async fn watch_game(game: &mut LeapGame, tag: &str, max_ticks: u64, mission: Option<&str>) {
+    /// Ticks the daemon once a second against `game`, with `mission` (if any) on its stack, and
+    /// returns the state it saved.
+    async fn watch_game(
+        game: &mut LeapGame,
+        tag: &str,
+        max_ticks: u64,
+        mission: Option<&str>,
+    ) -> ArbiterState {
         let dir = temp_dir(tag);
         game.tick_s = 1.0;
         if let Some(steps) = mission {
@@ -6207,7 +6216,9 @@ mod tests {
         )
         .await
         .unwrap();
+        let state = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+        state
     }
 
     /// Hot in sunlight with no cast drive, and a 6 km rock 60 km off that casts the only shade.
@@ -6238,6 +6249,16 @@ mod tests {
         assert_eq!((game.engaged.len(), game.refused_flights), (1, 0));
         let left = norm(sub(target, game.position));
         assert!(left < 1_600.0, "ended {left:.0} m from the point");
+    }
+
+    #[tokio::test]
+    async fn daemon_drops_a_route_out_of_reach_without_moving_the_ship() {
+        let start = [500_000.0, 0.0, 0.0];
+        let mut game = LeapGame::new(start, [128.0e9, 0.0, 0.0], 0.0);
+        let route = r#"[{"do": "route", "point": [128000000000.0, 0.0, 0.0]}]"#;
+        let state = watch_game(&mut game, "far_route", 12, Some(route)).await;
+        assert!(state.goals.is_empty(), "{:?}", state.goals);
+        assert_eq!((game.position, game.engaged.len()), (start, 0));
     }
 
     #[tokio::test]

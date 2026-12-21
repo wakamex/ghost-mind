@@ -1643,7 +1643,7 @@ const MAX_SPLIT_TOTAL_FUEL_KG: f64 = 500.0;
 /// Minimum fuel (kg) that must remain in the fuel bays after a 2-leg split hop for emergency escape.
 const SPLIT_FUEL_RESERVE_KG: f64 = 200.0;
 
-async fn execute_cast(
+pub(crate) async fn execute_cast(
     client: &mut impl GhostClient,
     gate_to: Option<&str>,
     point: Option<[f64; 3]>,
