@@ -20,8 +20,8 @@ use crate::safety::{
     player_refusal_reason, read_safety_snapshot,
 };
 use ghost_world::cast::{
-    CastProgress, CastQuoteVerdict, evaluate_cast_quote, next_cast_action, parse_cast_quote,
-    parse_cast_status,
+    CastProgress, CastQuoteVerdict, evaluate_cast_quote, evaluate_hop_quote, next_cast_action,
+    parse_cast_quote, parse_cast_status,
 };
 use crate::step::{MissionStep, ModuleTarget, Step, Target, TypeTarget};
 use crate::telemetry::LogSink;
@@ -263,10 +263,15 @@ pub async fn run_mission(
                 ms.step.kind()
             );
         }
-        if matches!(ms.step, Step::Call { .. }) && !options.allow_raw_call {
-            bail!(
-                "step {idx} uses raw `call`; pass --allow-raw-call to run untyped catalog calls"
-            );
+        if let Step::Call { command, .. } = &ms.step {
+            if crate::lint::is_forbidden_raw_command(command) {
+                bail!("step {idx} uses forbidden command `{command}`; unconditionally refused");
+            }
+            if !options.allow_raw_call {
+                bail!(
+                    "step {idx} uses raw `call`; pass --allow-raw-call to run untyped catalog calls"
+                );
+            }
         }
     }
 
@@ -1317,20 +1322,25 @@ pub(crate) async fn execute_step(
         }
         Step::Call {
             command, arguments, ..
-        } => match client.call(command, arguments.clone()).await {
-            Ok(result) => json!({"command": command, "result": result}),
-            Err(err)
-                if command == "collect_output"
-                    && is_no_active_job_error(&err.to_string()) =>
-            {
-                json!({
-                    "command": command,
-                    "skipped": true,
-                    "reason": err.to_string(),
-                })
+        } => {
+            if crate::lint::is_forbidden_raw_command(command) {
+                bail!("raw command `{command}` is unconditionally refused by gmind");
             }
-            Err(err) => return Err(err),
-        },
+            match client.call(command, arguments.clone()).await {
+                Ok(result) => json!({"command": command, "result": result}),
+                Err(err)
+                    if command == "collect_output"
+                        && is_no_active_job_error(&err.to_string()) =>
+                {
+                    json!({
+                        "command": command,
+                        "skipped": true,
+                        "reason": err.to_string(),
+                    })
+                }
+                Err(err) => return Err(err),
+            }
+        }
     };
 
     Ok(StepOutcome {
@@ -1518,6 +1528,12 @@ async fn count_cargo_qty(client: &mut impl GhostClient, type_name: &str) -> Resu
     Ok(total)
 }
 
+/// Maximum midpoint split depth for long in-system point hops with material miss/arrival risk
+/// (Sigils 0.8.3.0+: depth 3 => up to 8 shorter legs).
+const MAX_POINT_HOP_SPLIT_DEPTH: u8 = 3;
+/// Minimum total hop distance (m) eligible for midpoint splitting so each leg stays >= 2,000 m.
+const MIN_SPLITTABLE_HOP_M: f64 = 4_000.0;
+
 async fn execute_cast(
     client: &mut impl GhostClient,
     gate_to: Option<&str>,
@@ -1527,8 +1543,33 @@ async fn execute_cast(
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<Value> {
+    execute_cast_depth(
+        client,
+        gate_to,
+        point,
+        target_id,
+        do_refuel,
+        baseline_hull_damage,
+        options,
+        0,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_cast_depth(
+    client: &mut impl GhostClient,
+    gate_to: Option<&str>,
+    point: Option<[f64; 3]>,
+    target_id: Option<u64>,
+    do_refuel: bool,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+    split_depth: u8,
+) -> Result<Value> {
     let snap = read_safety_snapshot(client, &options.limits).await?;
-    let (plot_args, quote_args, dest_pos, label) = if let Some(g) = gate_to {
+    let here = snap.position.unwrap_or([0.0; 3]);
+    let (plot_args, quote_args, dest_pos, hop_dist, label) = if let Some(g) = gate_to {
         let gate = resolve_stargate(client, g).await?;
         let tid = gate
             .target_id
@@ -1537,15 +1578,16 @@ async fn execute_cast(
             json!({"target_id": tid, "align": true}),
             json!({"target_id": tid}),
             None,
+            0.0,
             format!("gate_to:{g}"),
         )
     } else if let Some(p) = point {
-        let here = snap.position.unwrap_or([0.0; 3]);
         let dist = norm(sub(p, here));
         (
             json!({"target_id": 0, "x": p[0], "y": p[1], "z": p[2], "distance": dist, "align": true}),
             json!({"target_id": 0, "x": p[0], "y": p[1], "z": p[2], "distance": dist}),
             Some(p),
+            dist,
             "point".to_owned(),
         )
     } else if let Some(tid) = target_id {
@@ -1553,6 +1595,7 @@ async fn execute_cast(
             json!({"target_id": tid, "align": true}),
             json!({"target_id": tid}),
             None,
+            0.0,
             format!("target_id:{tid}"),
         )
     } else {
@@ -1571,7 +1614,12 @@ async fn execute_cast(
         lease.tick(client).await;
         quote = client.call("get_cast_quote", quote_args.clone()).await?;
         let parsed = parse_cast_quote(&quote).context("malformed get_cast_quote reply")?;
-        match evaluate_cast_quote(&parsed, 0.95) {
+        let verdict = if dest_pos.is_some() {
+            evaluate_hop_quote(&parsed, 0.95, false)
+        } else {
+            evaluate_cast_quote(&parsed, 0.95)
+        };
+        match verdict {
             CastQuoteVerdict::Ready => {
                 quote_ready = true;
                 break;
@@ -1623,6 +1671,49 @@ async fn execute_cast(
                         .await);
                     }
                 }
+            }
+            CastQuoteVerdict::LowArrivalRisk { .. }
+            | CastQuoteVerdict::MissRisk { caustics: false, .. }
+                if dest_pos.is_some()
+                    && hop_dist >= MIN_SPLITTABLE_HOP_M
+                    && split_depth < MAX_POINT_HOP_SPLIT_DEPTH =>
+            {
+                let p = dest_pos.expect("checked is_some");
+                let mid = [
+                    (here[0] + p[0]) * 0.5,
+                    (here[1] + p[1]) * 0.5,
+                    (here[2] + p[2]) * 0.5,
+                ];
+                let leg1 = Box::pin(execute_cast_depth(
+                    client,
+                    None,
+                    Some(mid),
+                    None,
+                    false,
+                    baseline_hull_damage,
+                    options,
+                    split_depth + 1,
+                ))
+                .await?;
+                let leg2 = Box::pin(execute_cast_depth(
+                    client,
+                    None,
+                    Some(p),
+                    None,
+                    do_refuel,
+                    baseline_hull_damage,
+                    options,
+                    split_depth + 1,
+                ))
+                .await?;
+                let legs = leg1["legs"].as_u64().unwrap_or(1) + leg2["legs"].as_u64().unwrap_or(1);
+                return Ok(json!({
+                    "destination": label,
+                    "arrival": leg2["arrival"],
+                    "landing_spread_m": leg2["landing_spread_m"],
+                    "split": true,
+                    "legs": legs,
+                }));
             }
             other => {
                 bail!("cast quote refused for {label}: {other:?}");
@@ -1684,6 +1775,7 @@ async fn execute_cast(
         "destination": label,
         "arrival": arrival,
         "landing_spread_m": spread,
+        "legs": 1,
     }))
 }
 
@@ -1705,7 +1797,10 @@ async fn align_cast_plot(
 ) -> Result<CastAlignOutcome> {
     let mut lease = LeaseKeeper::for_options(options);
     lease.tick(client).await;
-    client.call("cast_plot", plot_args.clone()).await?;
+    let plot_res = client.call("cast_plot", plot_args.clone()).await?;
+    if plot_res["shielded"] == true {
+        bail!("cast_plot refused for {label}: ship held by active Displacement Shield");
+    }
 
     let poll_wait = options.poll_interval.min(Duration::from_secs(2));
     let max_align_polls = options.max_flight_polls.clamp(1, 60);
@@ -1713,6 +1808,7 @@ async fn align_cast_plot(
     let mut best_off = f64::INFINITY;
     let mut last_turn_progress = Instant::now();
     let mut replotted = false;
+    let mut not_aligning_polls = 0u32;
 
     for _ in 0..max_align_polls {
         if check_inflight && let Some((is_stop, reason)) = check_stop_or_combat_signal(options) {
@@ -1730,6 +1826,10 @@ async fn align_cast_plot(
         let Some(parsed) = parse_cast_status(&st) else {
             continue;
         };
+        if parsed.shielded {
+            let _ = client.call("cast_abort", json!({})).await;
+            bail!("cast aborted while aligning for {label}: ship held by active Displacement Shield");
+        }
         match next_cast_action(&parsed, false, None) {
             CastProgress::Stopped => bail!("cast aborted while aligning for {label}"),
             CastProgress::ReadyToCommit => return Ok(CastAlignOutcome::Aligned),
@@ -1744,6 +1844,22 @@ async fn align_cast_plot(
             _ => {
                 if align_started.elapsed() >= CAST_ALIGN_TIMEOUT {
                     break;
+                }
+                // Sigils 0.8.3.0+: a plotted cast reports whether the ship is really aligning.
+                if parsed.aligning == Some(false) {
+                    not_aligning_polls += 1;
+                    if !replotted {
+                        replotted = true;
+                        last_turn_progress = Instant::now();
+                        let _ = client.call("cast_plot", plot_args.clone()).await;
+                    } else if not_aligning_polls >= 3 {
+                        let _ = client.call("cast_abort", json!({})).await;
+                        bail!(
+                            "cast plot is not aligning for {label} (plot.aligning=false after replot)"
+                        );
+                    }
+                } else {
+                    not_aligning_polls = 0;
                 }
                 if let Some(off) = parsed.off_rad {
                     if off < best_off - 0.01 {

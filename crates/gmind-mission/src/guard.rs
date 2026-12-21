@@ -39,6 +39,15 @@ const MIN_OFFGRID_CAST_M: f64 = 100_000_000.0;
 pub const COLD_SPACE_CAST_DIST_M: f64 = 300_000_000_000.0;
 /// Shorter cold-space fallback distance (m) if the 300 Gm quote has high spread or low arrival.
 const COLD_SPACE_FALLBACK_DIST_M: f64 = 200_000_000_000.0;
+/// Inner cold-space rings tried when 300/200 Gm cross a small system's edge (Sigils 0.8.3.0+)
+/// or exceed fit accuracy without entering the Caustics.
+const COLD_SPACE_RING_DISTANCES_M: [f64; 5] = [
+    COLD_SPACE_CAST_DIST_M,
+    COLD_SPACE_FALLBACK_DIST_M,
+    100_000_000_000.0,
+    50_000_000_000.0,
+    15_000_000_000.0,
+];
 /// Hard ceiling (m) on any single escape Leap target to reject stale cross-system coordinates.
 pub const MAX_ESCAPE_LEAP_M: f64 = 2_000_000.0;
 
@@ -180,7 +189,7 @@ pub fn cold_space_cast_candidates(state: &WorldState) -> Vec<Vec3> {
             .fold(f64::INFINITY, f64::min)
     };
     let mut out = Vec::new();
-    for dist_m in [COLD_SPACE_CAST_DIST_M, COLD_SPACE_FALLBACK_DIST_M] {
+    for dist_m in COLD_SPACE_RING_DISTANCES_M {
         let mut ring: Vec<(Vec3, f64, bool)> = dirs
             .iter()
             .enumerate()
@@ -208,7 +217,12 @@ pub fn cold_space_cast_candidates(state: &WorldState) -> Vec<Vec3> {
         } else {
             ring.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.total_cmp(&a.1)));
         }
-        out.extend(ring.into_iter().map(|(pt, _, _)| pt));
+        let limit = if dist_m >= COLD_SPACE_FALLBACK_DIST_M {
+            ring.len()
+        } else {
+            2
+        };
+        out.extend(ring.into_iter().take(limit).map(|(pt, _, _)| pt));
     }
     out
 }
@@ -308,7 +322,24 @@ async fn execute_escape_cast(
     .await
 }
 
-/// Casts 300 Gm (or 200 Gm fallback) outward into cold open space away from every star.
+/// Checks whether a parsed cast quote is clean and safe to commit (ready verdict under
+/// `evaluate_hop_quote` / `evaluate_cast_quote`, no miss/Caustics/system-edge risk, and landing
+/// spread <= 500 km).
+fn quote_is_clean(quote: &Value, is_point_hop: bool) -> bool {
+    let Some(parsed) = ghost_world::cast::parse_cast_quote(quote) else {
+        return false;
+    };
+    let verdict = if is_point_hop {
+        ghost_world::cast::evaluate_hop_quote(&parsed, 0.95, false)
+    } else {
+        ghost_world::cast::evaluate_cast_quote(&parsed, 0.95)
+    };
+    verdict == ghost_world::cast::CastQuoteVerdict::Ready && parsed.landing_spread_m <= 500_000.0
+}
+
+/// Casts 300 Gm (falling back through 200 / 100 / 50 / 15 Gm rings when a smaller system's edge
+/// or fit accuracy would otherwise risk the Caustics) outward into cold open space away from every
+/// star.
 ///
 /// If a cold open-space quote reports `castable == false` solely because post-cast cooldown or
 /// settle is still running (`cooldown_s > 0` / `settle_left_s > 0`), waits out up to 25 s of
@@ -319,18 +350,31 @@ pub async fn cast_to_cold_space(
     state: &WorldState,
     options: &RunOptions,
 ) -> Result<Vec3> {
-    let clean = |quote: &Value| {
-        quote["castable"] == true
-            && quote["arrival"].as_f64().unwrap_or(0.0) >= 0.95
-            && quote["landing_spread"]
-                .as_f64()
-                .is_some_and(|m| m <= 500_000.0)
-            && quote["fuel_short"] != true
-    };
     let mut refueled = false;
     let mut waited_cooldown_polls = 0usize;
-    for pt in cold_space_cast_candidates(state).into_iter().take(5) {
+    let mut tried_per_band: std::collections::HashMap<u64, usize> =
+        std::collections::HashMap::new();
+    let mut skipped_bands: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut total_tried = 0usize;
+
+    for pt in cold_space_cast_candidates(state) {
+        if total_tried >= 10 {
+            break;
+        }
         let distance = norm(sub(pt, state.pos));
+        // Bucket candidates by 10 Gm distance ring so we try at most 2 directions per ring and
+        // immediately step down to closer rings when a ring crosses the system edge or misses.
+        let band = (distance / 10_000_000_000.0).round() as u64;
+        if skipped_bands.contains(&band) {
+            continue;
+        }
+        let count = tried_per_band.entry(band).or_insert(0);
+        if *count >= 2 {
+            continue;
+        }
+        *count += 1;
+        total_tried += 1;
+
         let req = json!({
             "target_id": 0,
             "x": pt[0],
@@ -342,21 +386,26 @@ pub async fn cast_to_cold_space(
             .call("get_cast_quote", req.clone())
             .await
             .unwrap_or_default();
+
         // Wait out brief post-cast cooldown/settle on cold open-space candidates instead of
-        // burning through all 5 candidates during cooldown and landing on a sunlit fallback site.
-        while !clean(&quote) && waited_cooldown_polls < 25 {
+        // burning through candidates during cooldown and landing on a sunlit fallback site.
+        while !quote_is_clean(&quote, true) && waited_cooldown_polls < 25 {
             if let Some(ref ctrl) = options.control_file
                 && crate::daemon::stop_requested(ctrl).is_some()
             {
                 break;
             }
-            let parsed = ghost_world::cast::parse_cast_quote(&quote);
-            let wait_s = parsed.as_ref().map_or(0.0, |q| {
-                q.cooldown_s.max(q.settle_left_s).max(q.wait_after_s)
-            });
-            if wait_s <= 0.0 || parsed.as_ref().is_some_and(|q| q.arrival < 0.95) {
+            let Some(parsed) = ghost_world::cast::parse_cast_quote(&quote) else {
                 break;
+            };
+            if parsed.shielded {
+                bail!("cannot cast to cold space while Displacement Shield is active");
             }
+            let wait_s = match ghost_world::cast::evaluate_hop_quote(&parsed, 0.95, false) {
+                ghost_world::cast::CastQuoteVerdict::WaitCooldown { seconds }
+                | ghost_world::cast::CastQuoteVerdict::WaitSettle { seconds } => seconds,
+                _ => break,
+            };
             waited_cooldown_polls += 1;
             if let Some(ref hb) = options.heartbeat {
                 hb.beat();
@@ -372,12 +421,24 @@ pub async fn cast_to_cold_space(
                 .await
                 .unwrap_or_default();
         }
-        if quote["fuel_short"] == true && !refueled {
-            refueled = true;
-            let _ = crate::exec::dock::refuel_bays_from_cargo(client, None, None, None, None, options).await;
-            quote = client.call("get_cast_quote", req).await.unwrap_or_default();
+        if let Some(parsed) = ghost_world::cast::parse_cast_quote(&quote) {
+            if parsed.shielded {
+                bail!("cannot cast to cold space while Displacement Shield is active");
+            }
+            if matches!(
+                ghost_world::cast::evaluate_hop_quote(&parsed, 0.95, false),
+                ghost_world::cast::CastQuoteVerdict::Refuel { .. }
+            ) && !refueled
+            {
+                refueled = true;
+                let _ = crate::exec::dock::refuel_bays_from_cargo(
+                    client, None, None, None, None, options,
+                )
+                .await;
+                quote = client.call("get_cast_quote", req).await.unwrap_or_default();
+            }
         }
-        if clean(&quote) {
+        if quote_is_clean(&quote, true) {
             let plot = json!({
                 "target_id": 0,
                 "x": pt[0],
@@ -389,32 +450,43 @@ pub async fn cast_to_cold_space(
             execute_escape_cast(client, plot, options).await?;
             return Ok(pt);
         }
+        // If this distance ring crosses the system edge or carries miss/Caustics risk, skip the
+        // rest of this ring and step down to a closer ring immediately.
+        if let Some(parsed) = ghost_world::cast::parse_cast_quote(&quote)
+            && matches!(
+                ghost_world::cast::evaluate_hop_quote(&parsed, 0.95, false),
+                ghost_world::cast::CastQuoteVerdict::LeavesSystem { .. }
+                    | ghost_world::cast::CastQuoteVerdict::MissRisk { .. }
+                    | ghost_world::cast::CastQuoteVerdict::LowArrivalRisk { .. }
+            )
+        {
+            skipped_bands.insert(band);
+        }
     }
     bail!("no cold open-space cast destination quoted clean")
 }
 
-/// Casts away from danger: tries 300 Gm cold open space first, then safe remembered `atlas_shades`
-/// (> 1 Gm), then `list_cast_targets` preferring non-sites (stargates/celestials) before sites.
+/// Casts away from danger: tries cold open space first (stepping inward from 300 Gm to 15 Gm so
+/// small systems stay inside the system edge), then safe remembered `atlas_shades` (> 1 Gm), then
+/// `list_cast_targets` preferring non-sites (stargates/celestials) before sites.
 pub async fn cast_away(
     client: &mut impl GhostClient,
     state: &WorldState,
     options: &RunOptions,
 ) -> Result<String> {
-    if let Ok(pt) = cast_to_cold_space(client, state, options).await {
-        return Ok(format!(
-            "CastToColdSpace [{:.0}, {:.0}, {:.0}]",
-            pt[0], pt[1], pt[2]
-        ));
+    match cast_to_cold_space(client, state, options).await {
+        Ok(pt) => {
+            return Ok(format!(
+                "CastToColdSpace [{:.0}, {:.0}, {:.0}]",
+                pt[0], pt[1], pt[2]
+            ));
+        }
+        Err(err) if err.to_string().contains("Displacement Shield") => {
+            return Err(err);
+        }
+        Err(_) => {}
     }
 
-    let clean = |quote: &Value| {
-        quote["castable"] == true
-            && quote["arrival"].as_f64().unwrap_or(0.0) >= 0.95
-            && quote["landing_spread"]
-                .as_f64()
-                .is_some_and(|m| m <= 500_000.0)
-            && quote["fuel_short"] != true
-    };
     let mut refueled = false;
 
     // 2. Remembered safe atlas shades (> 1 Gm).
@@ -436,12 +508,17 @@ pub async fn cast_away(
             .call("get_cast_quote", req.clone())
             .await
             .unwrap_or_default();
+        if let Some(parsed) = ghost_world::cast::parse_cast_quote(&quote)
+            && parsed.shielded
+        {
+            bail!("cannot cast away while Displacement Shield is active");
+        }
         if quote["fuel_short"] == true && !refueled {
             refueled = true;
             let _ = crate::exec::dock::refuel_bays_from_cargo(client, None, None, None, None, options).await;
             quote = client.call("get_cast_quote", req).await.unwrap_or_default();
         }
-        if clean(&quote) {
+        if quote_is_clean(&quote, true) {
             let plot = json!({"target_id": 0, "x": pt[0], "y": pt[1], "z": pt[2], "distance": distance, "align": true});
             execute_escape_cast(client, plot, options).await?;
             return Ok(format!("CastToShade [{:.0}, {:.0}, {:.0}]", pt[0], pt[1], pt[2]));
@@ -481,12 +558,17 @@ pub async fn cast_away(
             .call("get_cast_quote", req.clone())
             .await
             .unwrap_or_default();
+        if let Some(parsed) = ghost_world::cast::parse_cast_quote(&quote)
+            && parsed.shielded
+        {
+            bail!("cannot cast away while Displacement Shield is active");
+        }
         if quote["fuel_short"] == true && !refueled {
             refueled = true;
             let _ = crate::exec::dock::refuel_bays_from_cargo(client, None, None, None, None, options).await;
             quote = client.call("get_cast_quote", req).await.unwrap_or_default();
         }
-        if clean(&quote) {
+        if quote_is_clean(&quote, false) {
             let dest_temp = quote["external_k"]
                 .as_f64()
                 .or_else(|| quote["destination_external_k"].as_f64())

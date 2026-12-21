@@ -8,6 +8,12 @@ use crate::mission::{Mission, check_mission_permissions};
 use crate::step::{MissionStep, Step, parse_mission_str};
 use serde::Serialize;
 
+/// Commands that gmind unconditionally forbids in raw `{"do": "call", ...}` steps even when
+/// `--allow-raw-call` is enabled (for example Sigils 0.8.3.0's `self_destruct`).
+pub fn is_forbidden_raw_command(command: &str) -> bool {
+    command.trim().eq_ignore_ascii_case("self_destruct")
+}
+
 /// Diagnostic severity emitted by the mission linter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -409,6 +415,15 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                         step: Some(idx),
                         code: "call_empty_command".into(),
                         message: "call step requires a non-empty command name".into(),
+                    });
+                } else if is_forbidden_raw_command(command) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "forbidden_command".into(),
+                        message: format!(
+                            "raw call \"{command}\" is unconditionally forbidden by gmind"
+                        ),
                     });
                 }
                 diagnostics.push(Diagnostic {

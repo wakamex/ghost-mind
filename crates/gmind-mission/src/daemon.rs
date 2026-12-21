@@ -309,13 +309,16 @@ enum ContactLevel {
 #[derive(Debug, Clone, Copy)]
 struct TrackedContact {
     last_distance_m: f64,
+    last_pos: Option<[f64; 3]>,
     last_seen: Instant,
     last_level: ContactLevel,
 }
 
 /// Tracks every observed player across ticks (profiled and unprofiled), computing closing speed
+/// and (when `list_ships` omits other ships' speed on Sigils 0.8.3.0+) deriving observed speed
+/// from consecutive 3D world-frame positions or distance deltas, updating `ws.nearby_players`
 /// and emitting `decision/contact` on first sighting and on escalation (`watch` -> `closing` ->
-/// `evade`) so external alarms fire identically to live guard runs.
+/// `evade`).
 #[derive(Debug, Default)]
 pub(crate) struct ContactTracker {
     seen: HashMap<String, TrackedContact>,
@@ -342,16 +345,51 @@ impl ContactTracker {
         let mut emitted = 0u64;
         for ship in players {
             let prev = self.seen.get(&ship.ball_id).copied();
-            let (closing, closing_mps) = match prev {
+            // Extract real world-frame 3D position resolved via `get_direction` (skipping the
+            // synthetic `[ship_pos[0] + dist, ship_pos[1], ship_pos[2]]` fallback).
+            let resolved_pos = ship.position.or_else(|| {
+                let np = ws.nearby_players.iter().find(|n| n.ball_id == ship.ball_id)?;
+                let is_synthetic = snap.position.is_some_and(|sp| {
+                    (np.pos[0] - (sp[0] + ship.distance_m)).abs() < 1e-3
+                        && (np.pos[1] - sp[1]).abs() < 1e-3
+                        && (np.pos[2] - sp[2]).abs() < 1e-3
+                });
+                (!is_synthetic).then_some(np.pos)
+            });
+
+            let (closing, closing_mps, observed_speed_mps) = match prev {
                 Some(p) => {
                     let dt = now.duration_since(p.last_seen).as_secs_f64().max(0.1);
                     let delta = p.last_distance_m - ship.distance_m;
                     let rate = (delta / dt).max(0.0);
                     let is_closing = delta > 50.0 || rate >= 25.0;
-                    (is_closing, rate)
+                    let derived_speed = if let (Some(a), Some(b)) = (p.last_pos, resolved_pos) {
+                        ghost_world::shapes::norm(ghost_world::shapes::sub(b, a)) / dt
+                    } else if snap.speed < crate::safety::CRAFT_PARKED_SPEED_MPS {
+                        delta.abs() / dt
+                    } else {
+                        (rate - snap.speed).max(0.0)
+                    };
+                    (is_closing, rate, derived_speed)
                 }
-                None => (false, 0.0),
+                None => (false, 0.0, 0.0),
             };
+
+            let effective_speed_mps = if ship.speed_known {
+                ship.speed_mps
+            } else {
+                observed_speed_mps
+            };
+            if !ship.speed_known
+                && let Some(np) = ws
+                    .nearby_players
+                    .iter_mut()
+                    .find(|n| n.ball_id == ship.ball_id)
+            {
+                np.speed_mps = effective_speed_mps;
+            }
+            let mut effective_ship = ship.clone();
+            effective_ship.speed_mps = effective_speed_mps;
 
             let profile = overlay.find_pilot_profile(&ship.name);
             let tier_str = if let Some(p) = profile {
@@ -371,7 +409,7 @@ impl ContactTracker {
                 .unwrap_or("unknown");
 
             let in_clearance = ship.distance_m <= limits.player_clearance_m;
-            let overlay_action = overlay.evaluate_pilot_threat(ship, closing);
+            let overlay_action = overlay.evaluate_pilot_threat(&effective_ship, closing);
 
             let (level, action_taken, prefer_cast, reason, mark_hostile_evade) = match overlay_action
             {
@@ -413,7 +451,7 @@ impl ContactTracker {
                         )
                     } else if in_clearance {
                         let fast_or_closing = closing
-                            || ship.speed_mps >= 25.0
+                            || effective_speed_mps >= 25.0
                             || ship.distance_m <= 5_000.0;
                         if fast_or_closing {
                             (
@@ -424,7 +462,7 @@ impl ContactTracker {
                                     "player \"{}\" within {:.1} km (speed {:.0} m/s, closing {:.0} m/s)",
                                     ship.name,
                                     ship.distance_m / 1000.0,
-                                    ship.speed_mps,
+                                    effective_speed_mps,
                                     closing_mps
                                 ),
                                 false,
@@ -461,6 +499,7 @@ impl ContactTracker {
                 ship.ball_id.clone(),
                 TrackedContact {
                     last_distance_m: ship.distance_m,
+                    last_pos: resolved_pos,
                     last_seen: now,
                     last_level: prev
                         .map(|p| p.last_level.max(level))
@@ -496,7 +535,8 @@ impl ContactTracker {
                             "pilot": ship.name,
                             "ball_id": ship.ball_id,
                             "distance_m": ship.distance_m.round(),
-                            "speed_mps": (ship.speed_mps * 10.0).round() / 10.0,
+                            "speed_mps": (effective_speed_mps * 10.0).round() / 10.0,
+                            "speed_derived": !ship.speed_known,
                             "closing_mps": (closing_mps * 10.0).round() / 10.0,
                             "closing": closing,
                             "tier": tier_str,

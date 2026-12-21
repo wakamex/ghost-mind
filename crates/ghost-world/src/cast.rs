@@ -49,6 +49,27 @@ pub struct CastQuote {
     pub no_generator: bool,
     pub over_capacity: bool,
     pub why_not: Option<String>,
+    /// Whether the cast destination stays inside the current solar system (Sigils 0.8.3.0+).
+    #[serde(default)]
+    pub within_system: Option<bool>,
+    /// True when the cast crosses the current system's edge (Sigils 0.8.3.0+).
+    #[serde(default)]
+    pub leaves_system: bool,
+    /// True when the destination itself lies in the Caustics (Sigils 0.8.3.0+).
+    #[serde(default)]
+    pub caustics: bool,
+    /// Probability `[0.0, 1.0]` of missing the destination (into the Caustics on 0.8.3.0+).
+    #[serde(default)]
+    pub miss_chance: Option<f64>,
+    /// Probability `[0.0, 1.0]` of a partial cast / mid-transit break (Sigils 0.8.3.0+).
+    #[serde(default)]
+    pub partial_chance: Option<f64>,
+    /// Human-readable warning(s) from the game (e.g. sure-to-break or Caustics warning).
+    #[serde(default)]
+    pub warning: Option<String>,
+    /// True when an active Displacement Shield blocks plotting or charging a cast (0.8.3.0+).
+    #[serde(default)]
+    pub shielded: bool,
 }
 
 /// Parses a live `get_cast_quote` JSON response (either unwrapped result or `{"result": ...}`).
@@ -62,17 +83,117 @@ pub fn parse_cast_quote(v: &Value) -> Option<CastQuote> {
             .and_then(Value::as_f64)
             .filter(|x| x.is_finite())
     };
+    let prob_opt = |k: &str| {
+        f64_opt(k)
+            .filter(|&x| x >= 0.0)
+            .map(|x| if x > 1.0 && x <= 100.0 { x / 100.0 } else { x })
+    };
+    let bool_any = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| root.get(*k).and_then(Value::as_bool))
+    };
+    let limit = root
+        .get("limit")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let why_not = root
+        .get("why_not")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let warning = root
+        .get("warning")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            let joined: Vec<&str> = root
+                .get("warnings")
+                .and_then(Value::as_array)?
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .collect();
+            (!joined.is_empty()).then(|| joined.join("; "))
+        });
+
+    let within_system = bool_any(&["within_system", "in_system"]);
+    let dest_hint = [
+        root.get("destination").and_then(Value::as_str),
+        root.get("destination_name").and_then(Value::as_str),
+        root.get("destination_kind").and_then(Value::as_str),
+        root.get("where").and_then(Value::as_str),
+        root.get("outcome").and_then(Value::as_str),
+        Some(limit.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::to_ascii_lowercase)
+    .collect::<Vec<_>>()
+    .join(" ");
+    let text_hint = [
+        why_not.as_deref(),
+        warning.as_deref(),
+        Some(limit.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::to_ascii_lowercase)
+    .collect::<Vec<_>>()
+    .join(" ");
+
+    let leaves_system = bool_any(&[
+        "leaves_system",
+        "exits_system",
+        "past_system_edge",
+        "beyond_edge",
+        "outside_system",
+    ])
+    .unwrap_or(false)
+        || dest_hint.contains("outside_system")
+        || dest_hint.contains("system_edge")
+        || text_hint.contains("system edge")
+        || text_hint.contains("system's edge")
+        || text_hint.contains("beyond the edge")
+        || text_hint.contains("leaves system")
+        || text_hint.contains("leave the system");
+
+    let miss_chance = prob_opt("miss_chance")
+        .or_else(|| prob_opt("miss"))
+        .or_else(|| prob_opt("miss_prob"))
+        .or_else(|| prob_opt("miss_probability"))
+        .or_else(|| prob_opt("caustics_chance"));
+    let partial_chance = prob_opt("partial_chance")
+        .or_else(|| prob_opt("partial"))
+        .or_else(|| prob_opt("partial_prob"))
+        .or_else(|| prob_opt("partial_probability"))
+        .or_else(|| prob_opt("break_chance"));
+
+    let caustics = bool_any(&[
+        "caustics",
+        "lands_in_caustics",
+        "in_caustics",
+        "destination_caustics",
+    ])
+    .unwrap_or(false)
+        || dest_hint.contains("caustic")
+        || (miss_chance.is_none()
+            && (text_hint.contains("lands in the caustic")
+                || text_hint.contains("land in the caustic")
+                || text_hint.contains("into the caustic")));
+
+    let shielded = bool_any(&["shielded", "displacement_shield"]).unwrap_or(false)
+        || text_hint.contains("displacement shield")
+        || text_hint.contains("shielded");
+
     Some(CastQuote {
         target_id: root.get("target_id").and_then(Value::as_u64).unwrap_or(0),
         castable: root
             .get("castable")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        limit: root
-            .get("limit")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
+        limit,
         distance_m: f64_opt("distance")
             .or_else(|| f64_opt("distance_m"))
             .unwrap_or(0.0),
@@ -114,11 +235,14 @@ pub fn parse_cast_quote(v: &Value) -> Option<CastQuote> {
             .get("over_capacity")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        why_not: root
-            .get("why_not")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned),
+        why_not,
+        within_system,
+        leaves_system,
+        caustics,
+        miss_chance,
+        partial_chance,
+        warning,
+        shielded,
     })
 }
 
@@ -143,20 +267,43 @@ pub enum CastQuoteVerdict {
         need_kg: f64,
         held_kg: f64,
     },
-    /// Game reports `castable: true`, but `arrival` is below `min_arrival_prob`.
+    /// Game reports `castable: true`, but `arrival` is below `min_arrival_prob` (or `partial_chance`
+    /// exceeds `1.0 - min_arrival_prob`).
     LowArrivalRisk { arrival: f64, min_arrival_prob: f64 },
-    /// Non-transient refusal (power wall, no generator, over capacity, out of range, etc.).
+    /// Material miss/Caustics risk or sure-to-break warning (Sigils 0.8.3.0+): refuse or split
+    /// long point hops into shorter legs instead of risking a Caustics landing.
+    MissRisk {
+        miss_chance: f64,
+        max_miss_prob: f64,
+        caustics: bool,
+        detail: String,
+    },
+    /// In-system hop crosses the current system's edge (Sigils 0.8.3.0+), which would leave the
+    /// system or drop into the Caustics.
+    LeavesSystem { reason: String },
+    /// Non-transient refusal (power wall, shielded, no generator, over capacity, out of range, etc.).
     Refused { reason: String },
 }
 
 /// Evaluates a live `CastQuote` before calling `cast_plot` / `cast_commit`.
 ///
-/// Explicitly guards the case where `castable: true` ignores `arrival` (so a cast with low
-/// `arrival` would commit and break mid-transit).
+/// Explicitly guards the case where `castable: true` ignores `arrival`, `partial_chance`,
+/// `miss_chance`, `caustics`, or sure-to-break warnings (so a cast that would break mid-transit
+/// or miss into the Caustics is refused or split instead of committed).
 pub fn evaluate_cast_quote(quote: &CastQuote, min_arrival_prob: f64) -> CastQuoteVerdict {
+    let max_miss_prob = (1.0 - min_arrival_prob).clamp(0.0, 1.0);
     if quote.settle_left_s > 0.0 {
         return CastQuoteVerdict::WaitSettle {
             seconds: quote.settle_left_s,
+        };
+    }
+    if quote.shielded {
+        return CastQuoteVerdict::Refused {
+            reason: quote
+                .why_not
+                .clone()
+                .or_else(|| quote.warning.clone())
+                .unwrap_or_else(|| "ship is held still by an active Displacement Shield".to_owned()),
         };
     }
     if quote.no_generator {
@@ -176,6 +323,18 @@ pub fn evaluate_cast_quote(quote: &CastQuote, min_arrival_prob: f64) -> CastQuot
     if quote.over_capacity {
         return CastQuoteVerdict::Refused {
             reason: "bubble over payload capacity (carry less or fit more Cast Torches)".to_owned(),
+        };
+    }
+    if quote.caustics {
+        return CastQuoteVerdict::MissRisk {
+            miss_chance: quote.miss_chance.unwrap_or(1.0),
+            max_miss_prob,
+            caustics: true,
+            detail: quote
+                .warning
+                .clone()
+                .or_else(|| quote.why_not.clone())
+                .unwrap_or_else(|| "cast destination lands in the Caustics".to_owned()),
         };
     }
     if quote.fuel_short {
@@ -206,7 +365,47 @@ pub fn evaluate_cast_quote(quote: &CastQuote, min_arrival_prob: f64) -> CastQuot
             reason: quote
                 .why_not
                 .clone()
+                .or_else(|| quote.warning.clone())
                 .unwrap_or_else(|| format!("not castable (limit={})", quote.limit)),
+        };
+    }
+    if let Some(miss) = quote.miss_chance
+        && miss > max_miss_prob + 1e-9
+    {
+        return CastQuoteVerdict::MissRisk {
+            miss_chance: miss,
+            max_miss_prob,
+            caustics: false,
+            detail: quote.warning.clone().unwrap_or_else(|| {
+                format!(
+                    "cast miss chance {:.1}% exceeds {:.1}% safety floor",
+                    miss * 100.0,
+                    max_miss_prob * 100.0
+                )
+            }),
+        };
+    }
+    if let Some(ref warn) = quote.warning {
+        let low = warn.to_ascii_lowercase();
+        if low.contains("sure to break")
+            || low.contains("will break")
+            || low.contains("certain to break")
+            || low.contains("caustic")
+        {
+            return CastQuoteVerdict::MissRisk {
+                miss_chance: quote.miss_chance.unwrap_or(1.0),
+                max_miss_prob,
+                caustics: low.contains("lands in the caustic") || low.contains("land in the caustic"),
+                detail: warn.clone(),
+            };
+        }
+    }
+    if let Some(partial) = quote.partial_chance
+        && partial > max_miss_prob + 1e-9
+    {
+        return CastQuoteVerdict::LowArrivalRisk {
+            arrival: (1.0 - partial).min(quote.arrival).max(0.0),
+            min_arrival_prob,
         };
     }
     if quote.arrival < min_arrival_prob {
@@ -218,6 +417,26 @@ pub fn evaluate_cast_quote(quote: &CastQuote, min_arrival_prob: f64) -> CastQuot
     CastQuoteVerdict::Ready
 }
 
+/// Evaluates an in-system point-hop quote, refusing casts that cross the current system's edge
+/// (`leaves_system == true` or `within_system == Some(false)`) when `allow_leave_system` is
+/// `false` so hops and emergency cold-space casts never land in the Caustics.
+pub fn evaluate_hop_quote(
+    quote: &CastQuote,
+    min_arrival_prob: f64,
+    allow_leave_system: bool,
+) -> CastQuoteVerdict {
+    if !allow_leave_system && (quote.leaves_system || quote.within_system == Some(false)) {
+        return CastQuoteVerdict::LeavesSystem {
+            reason: quote
+                .warning
+                .clone()
+                .or_else(|| quote.why_not.clone())
+                .unwrap_or_else(|| "hop crosses the current solar system's edge".to_owned()),
+        };
+    }
+    evaluate_cast_quote(quote, min_arrival_prob)
+}
+
 /// Parsed live response from `get_cast_status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CastStatus {
@@ -225,6 +444,12 @@ pub struct CastStatus {
     pub charging: bool,
     pub committed: bool,
     pub aligned: Option<bool>,
+    /// Whether the ship is actively turning/aligning onto the plot vector (Sigils 0.8.3.0+).
+    #[serde(default)]
+    pub aligning: Option<bool>,
+    /// True when the status reports an active Displacement Shield blocking cast alignment/charge.
+    #[serde(default)]
+    pub shielded: bool,
     pub off_rad: Option<f64>,
     pub circle_rad: Option<f64>,
     pub phase_name: Option<String>,
@@ -260,6 +485,22 @@ pub fn parse_cast_status(v: &Value) -> Option<CastStatus> {
         .and_then(Value::as_bool)
         .or_else(|| root.get("aligned").and_then(Value::as_bool))
         .or_else(|| root.get("ready").and_then(Value::as_bool));
+    let aligning = plot
+        .and_then(|p| p.get("aligning"))
+        .and_then(Value::as_bool)
+        .or_else(|| root.get("aligning").and_then(Value::as_bool));
+    let phase_name = phase
+        .and_then(|p| p.get("name"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let shielded = root
+        .get("shielded")
+        .and_then(Value::as_bool)
+        .or_else(|| plot.and_then(|p| p.get("shielded")).and_then(Value::as_bool))
+        .unwrap_or(false)
+        || phase_name
+            .as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case("shielded"));
     let off_rad = plot
         .and_then(|p| p.get("off_rad"))
         .and_then(Value::as_f64)
@@ -275,14 +516,13 @@ pub fn parse_cast_status(v: &Value) -> Option<CastStatus> {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         aligned,
+        aligning,
+        shielded,
         off_rad,
         circle_rad: plot
             .and_then(|p| p.get("circle_rad"))
             .and_then(Value::as_f64),
-        phase_name: phase
-            .and_then(|p| p.get("name"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
+        phase_name,
         phase_left_s: phase.and_then(|p| p.get("left_s")).and_then(Value::as_f64),
         within_system: phase
             .and_then(|p| p.get("within_system"))
@@ -632,6 +872,79 @@ mod tests {
         assert!(matches!(
             evaluate_cast_quote(&low, 0.95),
             CastQuoteVerdict::LowArrivalRisk { .. }
+        ));
+    }
+
+    #[test]
+    fn evaluate_cast_quote_handles_sigils_miss_partial_caustics_edge_and_shield() {
+        let miss = parse_cast_quote(&json!({
+            "castable": true,
+            "arrival": 0.98,
+            "miss_chance": 0.12
+        }))
+        .unwrap();
+        assert!(matches!(
+            evaluate_cast_quote(&miss, 0.95),
+            CastQuoteVerdict::MissRisk {
+                caustics: false,
+                ..
+            }
+        ));
+
+        let caustics = parse_cast_quote(&json!({
+            "castable": true,
+            "arrival": 1.0,
+            "caustics": true
+        }))
+        .unwrap();
+        assert!(matches!(
+            evaluate_cast_quote(&caustics, 0.95),
+            CastQuoteVerdict::MissRisk { caustics: true, .. }
+        ));
+
+        let partial = parse_cast_quote(&json!({
+            "castable": true,
+            "arrival": 0.99,
+            "partial_chance": 0.20
+        }))
+        .unwrap();
+        assert!(matches!(
+            evaluate_cast_quote(&partial, 0.95),
+            CastQuoteVerdict::LowArrivalRisk { .. }
+        ));
+
+        let warning = parse_cast_quote(&json!({
+            "castable": true,
+            "arrival": 1.0,
+            "warning": "This cast is sure to break on the way."
+        }))
+        .unwrap();
+        assert!(matches!(
+            evaluate_cast_quote(&warning, 0.95),
+            CastQuoteVerdict::MissRisk { .. }
+        ));
+
+        let edge = parse_cast_quote(&json!({
+            "castable": true,
+            "arrival": 1.0,
+            "within_system": false
+        }))
+        .unwrap();
+        assert!(matches!(
+            evaluate_hop_quote(&edge, 0.95, false),
+            CastQuoteVerdict::LeavesSystem { .. }
+        ));
+        assert_eq!(evaluate_hop_quote(&edge, 0.95, true), CastQuoteVerdict::Ready);
+
+        let shielded = parse_cast_quote(&json!({
+            "castable": false,
+            "why_not": "Ship held still by Displacement Shield"
+        }))
+        .unwrap();
+        assert!(shielded.shielded);
+        assert!(matches!(
+            evaluate_cast_quote(&shielded, 0.95),
+            CastQuoteVerdict::Refused { .. }
         ));
     }
 

@@ -116,8 +116,13 @@ pub async fn build_plan(
                 ms.step.kind()
             );
         }
-        if matches!(ms.step, Step::Call { .. }) && !options.allow_raw_call {
-            bail!("step {idx} uses raw `call`; forbidden in shared missions");
+        if let Step::Call { command, .. } = &ms.step {
+            if crate::lint::is_forbidden_raw_command(command) {
+                bail!("step {idx} uses forbidden command `{command}`; unconditionally refused");
+            }
+            if !options.allow_raw_call {
+                bail!("step {idx} uses raw `call`; forbidden in shared missions");
+            }
         }
     }
 

@@ -220,20 +220,42 @@ async fn pick_cargo_fuel_args(
         let items = cargo["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         let qty_of = |it: &Value| it["quantity"].as_f64().unwrap_or(1.0);
         let not_skipped = |it: &Value| !skipped.contains(&make_args(it).1);
+        // Prefer higher-impulse refined D-Fuel (21.0) over separately stacked Stellar Array D-Fuel
+        // (12.6, Sigils 0.8.3.0+), falling back cleanly across stacks when bays hold Array fuel.
+        let impulse_rank = |it: &Value| -> (i64, u8, i64) {
+            let imp = it["fuel_impulse"]
+                .as_f64()
+                .or_else(|| it["impulse"].as_f64())
+                .filter(|v| v.is_finite())
+                .map(|v| (v * 100.0).round() as i64)
+                .unwrap_or(0);
+            let name = it["type_name"].as_str().unwrap_or("").to_ascii_lowercase();
+            let refined_hint = if name.contains("array") || name.contains("field") {
+                0u8
+            } else {
+                1u8
+            };
+            let qty = (qty_of(it) * 100.0).round() as i64;
+            (imp, refined_hint, qty)
+        };
 
         let chosen = if let Some(ft) = fuel_type {
-            items.iter().find(|it| {
-                qty_of(it) > 0.0
-                    && it["type_name"]
-                        .as_str()
-                        .is_some_and(|n| n.eq_ignore_ascii_case(ft))
-                    && not_skipped(it)
-            })
-        } else {
-            // Prefer D-Fuel (98667), then C-Fuel (98666), then any remaining `is_fuel` / `*Fuel*` stack.
             items
                 .iter()
-                .find(|it| {
+                .filter(|it| {
+                    qty_of(it) > 0.0
+                        && it["type_name"]
+                            .as_str()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(ft))
+                        && not_skipped(it)
+                })
+                .max_by_key(|it| impulse_rank(it))
+        } else {
+            // Prefer D-Fuel (98667, highest impulse first), then C-Fuel (98666), then any
+            // remaining `is_fuel` / `*Fuel*` stack.
+            items
+                .iter()
+                .filter(|it| {
                     qty_of(it) > 0.0
                         && (it["type_id"].as_u64() == Some(TYPE_ID_D_FUEL)
                             || it["type_name"]
@@ -241,25 +263,32 @@ async fn pick_cargo_fuel_args(
                                 .is_some_and(|n| n.to_ascii_lowercase().contains("d-fuel")))
                         && not_skipped(it)
                 })
+                .max_by_key(|it| impulse_rank(it))
                 .or_else(|| {
-                    items.iter().find(|it| {
-                        qty_of(it) > 0.0
-                            && (it["type_id"].as_u64() == Some(TYPE_ID_C_FUEL)
-                                || it["type_name"]
-                                    .as_str()
-                                    .is_some_and(|n| n.to_ascii_lowercase().contains("c-fuel")))
-                            && not_skipped(it)
-                    })
+                    items
+                        .iter()
+                        .filter(|it| {
+                            qty_of(it) > 0.0
+                                && (it["type_id"].as_u64() == Some(TYPE_ID_C_FUEL)
+                                    || it["type_name"]
+                                        .as_str()
+                                        .is_some_and(|n| n.to_ascii_lowercase().contains("c-fuel")))
+                                && not_skipped(it)
+                        })
+                        .max_by_key(|it| impulse_rank(it))
                 })
                 .or_else(|| {
-                    items.iter().find(|it| {
-                        qty_of(it) > 0.0
-                            && (it["is_fuel"] == true
-                                || it["type_name"]
-                                    .as_str()
-                                    .is_some_and(|n| n.to_ascii_lowercase().contains("fuel")))
-                            && not_skipped(it)
-                    })
+                    items
+                        .iter()
+                        .filter(|it| {
+                            qty_of(it) > 0.0
+                                && (it["is_fuel"] == true
+                                    || it["type_name"]
+                                        .as_str()
+                                        .is_some_and(|n| n.to_ascii_lowercase().contains("fuel")))
+                                && not_skipped(it)
+                        })
+                        .max_by_key(|it| impulse_rank(it))
                 })
         };
 

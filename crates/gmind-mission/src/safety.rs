@@ -71,6 +71,9 @@ pub struct NearbyShipSummary {
     pub distance_m: f64,
     #[serde(default)]
     pub speed_mps: f64,
+    /// False when `list_ships` omits other ships' speed (Sigils 0.8.3.0+), signaling
+    /// `ContactTracker` to derive observed speed from consecutive 3D positions / distance deltas.
+    pub speed_known: bool,
     pub targeting_me: bool,
     pub attacking_me: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1266,7 +1269,9 @@ pub fn snapshot_from_values(
                 || (entry_owner_id == Some(me) && (unpiloted || entry_pilot_id.is_none()))
         });
         let distance_m = entry["distance"].as_f64().unwrap_or(f64::INFINITY);
-        let speed_mps = entry["speed"].as_f64().unwrap_or(0.0);
+        let raw_speed = entry["speed"].as_f64().filter(|v| v.is_finite());
+        let speed_known = raw_speed.is_some();
+        let speed_mps = raw_speed.unwrap_or(0.0);
         let targeting_me = entry["targeting_me"].as_bool().unwrap_or(false);
         let attacking_me = entry["attacking_me"].as_bool().unwrap_or(false);
         let name = entry["pilot_name"]
@@ -1284,6 +1289,7 @@ pub fn snapshot_from_values(
             npc,
             distance_m,
             speed_mps,
+            speed_known,
             targeting_me,
             attacking_me,
             position: None,
@@ -1589,6 +1595,7 @@ mod tests {
             npc: false,
             distance_m: dist,
             speed_mps: speed,
+            speed_known: true,
             targeting_me: false,
             attacking_me: false,
             position: None,

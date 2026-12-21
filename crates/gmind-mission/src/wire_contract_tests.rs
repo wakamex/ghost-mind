@@ -847,3 +847,363 @@ async fn removing_mission_from_stack_manifest_interrupts_running_step_immediatel
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn sigils_point_cast_splits_on_miss_risk_and_refuses_caustics_or_system_edge() {
+    // 1. Long hop with 18% miss risk splits into two shorter midpoint legs that both quote clean.
+    let mut client = MockClient::new();
+    seed_real_stillness_combat_env(&mut client, true);
+    client.set_default("list_ships", json!({"count": 0, "ships": []}));
+    client.set_default(
+        "get_ship_state",
+        json!({
+            "ball_id": "9000000000000000001",
+            "in_space": true,
+            "position": [0.0, 0.0, 0.0],
+            "solar_system_id": 30000001,
+            "speed": 0.0
+        }),
+    );
+    client.push_reply(
+        "get_cast_quote",
+        json!({"castable": true, "arrival": 0.99, "miss_chance": 0.18, "landing_spread": 500.0}),
+    );
+    client.set_default(
+        "get_cast_quote",
+        json!({"castable": true, "arrival": 1.0, "miss_chance": 0.0, "landing_spread": 50.0}),
+    );
+    // Two legs: each aligns then lands.
+    for _ in 0..2 {
+        client.push_reply(
+            "get_cast_status",
+            json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "aligning": true, "off_rad": 0.0001}}),
+        );
+        client.push_reply(
+            "get_cast_status",
+            json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}),
+        );
+    }
+
+    let steps = parse_mission_str(r#"[{"do": "cast", "point": [100000.0, 0.0, 0.0], "refuel": false}]"#).unwrap();
+    let report = run_mission(
+        &mut client,
+        &steps,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            external_lease_renewer: true,
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect("long point hop with miss_chance must split into two clean midpoint legs");
+    assert_eq!(report.steps[0].detail["split"], true);
+    assert_eq!(report.steps[0].detail["legs"], 2);
+    let plots: Vec<_> = client
+        .history()
+        .iter()
+        .filter(|c| c.command == "cast_plot")
+        .collect();
+    assert_eq!(plots.len(), 2, "expected 2 midpoint cast_plot calls");
+    assert!((plots[0].arguments["x"].as_f64().unwrap() - 50_000.0).abs() < 1.0);
+    assert!((plots[1].arguments["x"].as_f64().unwrap() - 100_000.0).abs() < 1.0);
+
+    // 2. Point hop past the system's edge (`within_system: false`) must be refused directly
+    //    without splitting or committing into the Caustics.
+    let mut edge_client = MockClient::new();
+    seed_real_stillness_combat_env(&mut edge_client, true);
+    edge_client.set_default("list_ships", json!({"count": 0, "ships": []}));
+    edge_client.set_default(
+        "get_cast_quote",
+        json!({"castable": true, "arrival": 1.0, "within_system": false, "caustics": true}),
+    );
+    let err = run_mission(
+        &mut edge_client,
+        &steps,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            external_lease_renewer: true,
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect_err("point hop crossing system edge must be refused");
+    assert!(err.to_string().contains("LeavesSystem"), "unexpected error: {err:#}");
+    assert!(
+        !edge_client.history().iter().any(|c| c.command == "cast_plot"),
+        "refused system-edge cast must never call cast_plot"
+    );
+}
+
+#[tokio::test]
+async fn sigils_cold_space_escape_steps_inward_when_outer_rings_cross_system_edge() {
+    use crate::guard::cast_to_cold_space;
+    use ghost_world::safety_filter::WorldState;
+
+    let mut client = MockClient::new();
+    // 300 Gm crosses system edge, 200 Gm has Caustics miss risk, 100 Gm quotes clean.
+    client.push_reply(
+        "get_cast_quote",
+        json!({"castable": true, "arrival": 1.0, "within_system": false, "landing_spread": 500.0}),
+    );
+    client.push_reply(
+        "get_cast_quote",
+        json!({"castable": true, "arrival": 0.99, "miss_chance": 0.25, "landing_spread": 500.0}),
+    );
+    client.set_default(
+        "get_cast_quote",
+        json!({"castable": true, "arrival": 1.0, "within_system": true, "miss_chance": 0.0, "landing_spread": 500.0, "fuel_short": false}),
+    );
+    client.set_default("cast_plot", json!({"aligning": true}));
+    client.set_default("cast_commit", json!({"pending": true}));
+    client.push_reply(
+        "get_cast_status",
+        json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "aligning": true, "off_rad": 0.0001}}),
+    );
+    client.set_default(
+        "get_cast_status",
+        json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}),
+    );
+
+    let ws = WorldState {
+        pos: [10_000.0, 0.0, 0.0],
+        sun_pos: [0.0, 0.0, 0.0],
+        ..WorldState::default()
+    };
+    let pt = cast_to_cold_space(
+        &mut client,
+        &ws,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect("cast_to_cold_space must step down to 100 Gm ring inside system edge");
+
+    let dist = ghost_world::shapes::norm(ghost_world::shapes::sub(pt, ws.pos));
+    assert!(
+        (dist - 100_000_000_000.0).abs() < 1_000_000.0,
+        "expected 100 Gm ring after skipping 300 Gm and 200 Gm bands, got {dist:.0} m"
+    );
+    let quotes = client
+        .history()
+        .iter()
+        .filter(|c| c.command == "get_cast_quote")
+        .count();
+    assert_eq!(
+        quotes, 3,
+        "should skip remaining directions on too-far rings (1 quote per ring: 300 -> 200 -> 100 Gm)"
+    );
+}
+
+#[tokio::test]
+async fn sigils_shielded_and_not_aligning_casts_fail_fast() {
+    use crate::guard::cast_away;
+    use ghost_world::safety_filter::WorldState;
+
+    // 1. Displacement Shield active in get_cast_quote -> cast_away aborts immediately after 1 quote.
+    let mut shielded_client = MockClient::new();
+    shielded_client.set_default(
+        "get_cast_quote",
+        json!({"castable": false, "why_not": "Active Displacement Shield prevents casting"}),
+    );
+    let ws = WorldState {
+        pos: [10_000.0, 0.0, 0.0],
+        sun_pos: [0.0, 0.0, 0.0],
+        ..WorldState::default()
+    };
+    let err = cast_away(
+        &mut shielded_client,
+        &ws,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect_err("shielded cast_away must fail fast");
+    assert!(err.to_string().contains("Displacement Shield"));
+    assert_eq!(
+        shielded_client
+            .history()
+            .iter()
+            .filter(|c| c.command == "get_cast_quote")
+            .count(),
+        1,
+        "must stop immediately on shield refusal instead of probing every fallback target"
+    );
+
+    // 2. `plot.aligning == false` persisting after one replot aborts cleanly instead of spinning 60 polls.
+    let mut stall_client = MockClient::new();
+    seed_real_stillness_combat_env(&mut stall_client, true);
+    stall_client.set_default("list_ships", json!({"count": 0, "ships": []}));
+    stall_client.set_default("cast_abort", json!({"ok": true}));
+    stall_client.set_default(
+        "get_cast_status",
+        json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": false, "aligning": false, "off_rad": 1.2}}),
+    );
+    let steps = parse_mission_str(r#"[{"do": "cast", "point": [50000.0, 0.0, 0.0], "refuel": false}]"#).unwrap();
+    let err = run_mission(
+        &mut stall_client,
+        &steps,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            max_flight_polls: 60,
+            external_lease_renewer: true,
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect_err("persistent aligning=false must abort fast");
+    assert!(err.to_string().contains("not aligning"), "unexpected error: {err:#}");
+    let status_polls = stall_client
+        .history()
+        .iter()
+        .filter(|c| c.command == "get_cast_status")
+        .count();
+    assert!(
+        status_polls <= 4,
+        "must abort after 3 aligning=false polls, polled {status_polls} times"
+    );
+}
+
+#[test]
+fn sigils_contact_tracker_derives_speed_when_list_ships_omits_other_ship_speed() {
+    use crate::daemon::ContactTracker;
+    use crate::safety::snapshot_from_values;
+
+    let limits = SafetyLimits {
+        parked_ok: true,
+        ..SafetyLimits::default()
+    };
+    let overlay = LocalOverlay::default();
+    let mut tracker = ContactTracker::default();
+
+    let ship_state = json!({
+        "in_space": true,
+        "ball_id": "self-1",
+        "position": [0.0, 0.0, 0.0],
+        "speed": 0.0,
+        "solar_system_id": 30000001
+    });
+    let temp = json!({"external": 2.7, "internal": 150.0, "overheat_at": 500.0});
+    let shell = json!({"shell_points": 0.0, "shell_points_cap": 100.0});
+    let vitals = json!({"hull_hp": 2000.0, "hull_damage": 0.0});
+
+    // Tick 1: other player at 15 km, `speed` omitted (Sigils 0.8.3.0), resolved 3D pos [0, 15000, 0].
+    let ships1 = json!({
+        "ships": [
+            {"ball_id": "p-moving", "npc": false, "pilot_name": "Rover", "distance": 15_000.0}
+        ]
+    });
+    let snap1 = snapshot_from_values(&ship_state, &temp, &shell, &vitals, &ships1, &limits);
+    assert!(!snap1.all_players[0].speed_known);
+    let mut ws1 = snap1.to_world_state(&[]);
+    ws1.nearby_players[0].pos = [0.0, 15_000.0, 0.0];
+    let emitted1 = tracker.evaluate_tick(&snap1, &limits, &overlay, &mut ws1, None);
+    assert_eq!(emitted1, 1);
+
+    // Tick 2: same 15 km radial distance (moving tangentially!) -> 3D pos moved 400 m laterally.
+    let snap2 = snapshot_from_values(&ship_state, &temp, &shell, &vitals, &ships1, &limits);
+    let mut ws2 = snap2.to_world_state(&[]);
+    ws2.nearby_players[0].pos = [400.0, 15_000.0, 0.0];
+    let emitted2 = tracker.evaluate_tick(&snap2, &limits, &overlay, &mut ws2, None);
+    assert!(
+        ws2.nearby_players[0].speed_mps >= 25.0,
+        "ContactTracker must derive 3D tangential speed when list_ships omits speed, got {:.1} m/s",
+        ws2.nearby_players[0].speed_mps
+    );
+    assert_eq!(
+        emitted2, 1,
+        "moving player within clearance must escalate from Watch to Evade on tick 2"
+    );
+}
+
+#[tokio::test]
+async fn sigils_refuel_prefers_higher_impulse_d_fuel_and_falls_back_to_array_stack() {
+    use crate::exec::dock::refuel_bays_from_cargo;
+
+    let mut client = MockClient::new();
+    client.set_default("get_vitals", json!({"fuel": 400.0, "fuel_capacity": 1400.0}));
+    client.set_default(
+        "list_cargo",
+        json!({
+            "items": [
+                {"item_id": 1000000000801u64, "type_id": 98667, "type_name": "Array D-Fuel", "fuel_impulse": 12.6, "quantity": 500.0},
+                {"item_id": 1000000000802u64, "type_id": 98667, "type_name": "D-Fuel", "fuel_impulse": 21.0, "quantity": 300.0}
+            ]
+        }),
+    );
+    // Bays currently hold Array D-Fuel, so refined 21.0 stack returns loads: 0; Array stack loads cleanly.
+    client.push_reply("refuel", json!({"loads": 0, "pending": false}));
+    client.push_reply("refuel", json!({"loads": 1, "pending": false}));
+    client.push_reply("get_vitals", json!({"fuel": 400.0, "fuel_capacity": 1400.0}));
+    client.push_reply("get_vitals", json!({"fuel": 400.0, "fuel_capacity": 1400.0}));
+    client.push_reply("get_vitals", json!({"fuel": 400.0, "fuel_capacity": 1400.0}));
+    client.push_reply("get_vitals", json!({"fuel": 1400.0, "fuel_capacity": 1400.0}));
+
+    let res = refuel_bays_from_cargo(
+        &mut client,
+        None,
+        None,
+        None,
+        None,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect("refuel must try refined 21.0 stack first, then fall back to 12.6 Array stack");
+
+    assert_eq!(res["loads"], 1);
+    let refuel_ids: Vec<u64> = client
+        .history()
+        .iter()
+        .filter(|c| c.command == "refuel")
+        .filter_map(|c| c.arguments["item_id"].as_u64())
+        .collect();
+    assert_eq!(
+        refuel_ids,
+        vec![1000000000802u64, 1000000000801u64],
+        "expected refined D-Fuel (21.0) first, then Array D-Fuel (12.6) fallback"
+    );
+}
+
+#[tokio::test]
+async fn sigils_self_destruct_raw_call_is_unconditionally_refused_in_lint_and_runner() {
+    use crate::lint::{LintOptions, lint_steps};
+
+    let steps = parse_mission_str(r#"[{"do": "call", "command": "self_destruct", "arguments": {}}]"#)
+        .unwrap();
+    let report = lint_steps(steps.clone(), LintOptions { strict: false });
+    assert!(
+        report.has_errors()
+            && report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "forbidden_command"),
+        "lint must emit a hard error for self_destruct even without --strict"
+    );
+
+    let mut client = MockClient::new();
+    seed_real_stillness_combat_env(&mut client, true);
+    client.set_default("list_ships", json!({"count": 0, "ships": []}));
+    let err = run_mission(
+        &mut client,
+        &steps,
+        &RunOptions {
+            allow_raw_call: true,
+            poll_interval: Duration::ZERO,
+            external_lease_renewer: true,
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect_err("runner must refuse self_destruct even with allow_raw_call=true");
+    assert!(err.to_string().contains("forbidden command"));
+    assert!(
+        !client.history().iter().any(|c| c.command == "self_destruct"),
+        "self_destruct must never reach GhostClient::call"
+    );
+}
