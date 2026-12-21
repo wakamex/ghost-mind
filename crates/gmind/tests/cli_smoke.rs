@@ -39,6 +39,7 @@ fn help_prints_subcommands() {
         "roster",
         "overlay",
         "plan",
+        "replay",
         "apply",
         "stack",
         "run",

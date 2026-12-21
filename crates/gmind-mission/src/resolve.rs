@@ -38,7 +38,8 @@ pub struct ResolvedAbility {
     pub available: bool,
 }
 
-/// Computed anti-sun shadow point behind a target object.
+/// Computed anti-sun shadow point behind a target object (exact mesh-hull umbra via
+/// `ghost_world::shadow` when `get_collision_shapes` is available, else analytic sphere fallback).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShadeGeometry {
     pub target_ball_id: String,
@@ -46,6 +47,9 @@ pub struct ShadeGeometry {
     pub target_radius_m: f64,
     pub shade_point: [f64; 3],
     pub distance_from_ship_m: f64,
+    /// True when `shade_point` came from exact collision-hull umbra geometry (`get_collision_shapes`
+    /// + `ghost_world::shadow::shadow_candidates_multi_sun`); false for analytic sphere fallback.
+    pub exact_hull: bool,
 }
 
 /// Resolves `target` against live space objects, preferring the nearest match.
@@ -326,18 +330,37 @@ pub async fn compute_anti_sun_shade_point(
     let target_centre = add(here, scale(dir, centre_distance));
 
     let landmarks = client.call("list_landmarks", json!({"kind": "sun"})).await?;
-    let nearest_sun = landmarks["landmarks"]
+    let suns: Vec<[f64; 3]> = landmarks["landmarks"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|l| {
             l["kind"]
                 .as_str()
-                .is_none_or(|k| k.eq_ignore_ascii_case("sun"))
+                .is_none_or(|k| k.eq_ignore_ascii_case("sun") || k.eq_ignore_ascii_case("star"))
         })
         .filter_map(|l| parse_vec3(&l["position"]))
+        .collect();
+    let nearest_sun = suns
+        .iter()
+        .copied()
         .min_by(|a, b| norm(sub(*a, here)).total_cmp(&norm(sub(*b, here))))
         .context("no Sun landmark returned by list_landmarks")?;
+
+    // Prefer exact collision-hull umbra geometry via `ghost_world::shadow` when available.
+    if let Some(exact_pt) =
+        try_exact_hull_shade_point(client, here, &suns, Some(target_ball_id), clearance_m, false)
+            .await
+    {
+        return Ok(ShadeGeometry {
+            target_ball_id: target_ball_id.to_owned(),
+            target_centre,
+            target_radius_m,
+            shade_point: exact_pt,
+            distance_from_ship_m: norm(sub(exact_pt, here)),
+            exact_hull: true,
+        });
+    }
 
     let shade_point = anti_sun_point(target_centre, target_radius_m, nearest_sun, clearance_m)
         .context("target sits directly on the star position")?;
@@ -349,7 +372,42 @@ pub async fn compute_anti_sun_shade_point(
         target_radius_m,
         shade_point,
         distance_from_ship_m,
+        exact_hull: false,
     })
+}
+
+/// Queries `get_collision_shapes` and reuses `ghost_world::shapes::parse_collision_shapes_world`
+/// plus `ghost_world::shadow::shadow_candidates_multi_sun` to compute an exact multi-star umbra
+/// parking point behind solid hulls. Returns `None` when collision shapes are unavailable or empty.
+pub async fn try_exact_hull_shade_point(
+    client: &mut impl GhostClient,
+    ship_pos: [f64; 3],
+    suns: &[[f64; 3]],
+    preferred_ball_id: Option<&str>,
+    clearance_m: f64,
+    measured_sunlit: bool,
+) -> Option<[f64; 3]> {
+    if suns.is_empty() {
+        return None;
+    }
+    let args = match preferred_ball_id {
+        Some(bid) => json!({"ball_id": bid, "reach": 5_000.0}),
+        None => json!({"ball_id": 0, "reach": 5_000.0}),
+    };
+    let raw = client.call("get_collision_shapes", args).await.ok()?;
+    let hulls = ghost_world::shapes::parse_collision_shapes_world(&raw, ship_pos).ok()?;
+    if hulls.is_empty() {
+        return None;
+    }
+    let mut opts = ghost_world::shadow::ShadowOptions::new(clearance_m);
+    opts.measured_sunlit = measured_sunlit;
+    let candidates = ghost_world::shadow::shadow_candidates_multi_sun(suns, ship_pos, &hulls, &opts);
+    if let Some(pref) = preferred_ball_id
+        && let Some(hit) = candidates.iter().find(|c| c.ball_id == pref)
+    {
+        return Some(hit.point);
+    }
+    candidates.first().map(|c| c.point)
 }
 
 /// Pure geometry helper: returns the point `target_radius_m + clearance_m` behind `target_centre`

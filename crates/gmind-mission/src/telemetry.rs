@@ -1,0 +1,343 @@
+//! Channel-decoupled `watch.ndjson` telemetry logger and `LoggingClient` wrapper.
+//!
+//! Emits records matching the `watch.ndjson` v1 schema (`v`, monotonic `seq`, Unix `ts_ms`,
+//! `src`, `kind`, `name`, plus `args`/`result`/`error` for polls and `payload` for meta, event,
+//! and `psf_snapshot` / `psf_calibration` decision records) so logs replay directly through
+//! `ghost_world::decision_replay::{replay_log_files, audit_thermal_logs}`.
+
+use anyhow::{Context, Result};
+use ghost_world::decision_replay::{DecisionSnapshot, SnapshotKind};
+use ghost_world::safety_filter::{ProposedAction, SafetyCalibration, SafetyDecision, WorldState};
+use gmind_client::GhostClient;
+use serde_json::{Value, json};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc;
+
+const DAY_MS: u64 = 86_400_000;
+const QUEUE: usize = 4096;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// `YYYY-MM-DD` for a count of days since 1970-01-01 (proleptic Gregorian).
+fn civil_date(days: u64) -> String {
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn archive(path: &Path, day: u64) -> PathBuf {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("watch");
+    path.with_file_name(format!("{stem}-{}.ndjson", civil_date(day)))
+}
+
+struct Entry {
+    kind: String,
+    name: String,
+    fields: Value,
+}
+
+struct Writer {
+    file: std::fs::File,
+    path: PathBuf,
+    day: u64,
+    start: Option<String>,
+    seq: u64,
+    src: String,
+}
+
+impl Writer {
+    fn open(path: PathBuf, src: String) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let now = now_ms();
+        if let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified()) {
+            let modified_day = modified
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or_default()
+                / DAY_MS;
+            if modified_day < now / DAY_MS {
+                let _ = std::fs::rename(&path, archive(&path, modified_day));
+            }
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        Ok(Self {
+            file,
+            path,
+            day: now / DAY_MS,
+            start: None,
+            seq: 0,
+            src,
+        })
+    }
+
+    fn rotate(&mut self, day: u64) {
+        let archived = archive(&self.path, self.day);
+        self.day = day;
+        if std::fs::rename(&self.path, &archived).is_err() {
+            return;
+        }
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            self.file = file;
+            if let Some(start) = &self.start {
+                let _ = self.file.write_all(start.as_bytes());
+            }
+        }
+    }
+
+    fn write(&mut self, entry: Entry) {
+        self.seq += 1;
+        let ts_ms = now_ms();
+        if ts_ms / DAY_MS != self.day {
+            self.rotate(ts_ms / DAY_MS);
+        }
+        let mut record = json!({
+            "v": 1,
+            "seq": self.seq,
+            "ts_ms": ts_ms,
+            "src": self.src,
+            "kind": entry.kind,
+            "name": entry.name,
+        });
+        if let (Some(record), Some(fields)) = (record.as_object_mut(), entry.fields.as_object()) {
+            record.extend(fields.clone());
+        }
+        let line = record.to_string() + "\n";
+        if entry.kind == "meta" && entry.name == "start" {
+            self.start = Some(line.clone());
+        }
+        let _ = self.file.write_all(line.as_bytes());
+    }
+}
+
+/// Cloneable producer for one NDJSON telemetry log. Writes are best-effort on a background thread
+/// so slow disk I/O never stalls the Ghost Protocol flight loop.
+#[derive(Clone)]
+pub struct LogSink {
+    tx: mpsc::Sender<Entry>,
+}
+
+impl std::fmt::Debug for LogSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogSink").finish_non_exhaustive()
+    }
+}
+
+impl LogSink {
+    pub fn spawn(path: impl AsRef<Path>, src: impl Into<String>) -> Result<Self> {
+        let path = path.as_ref().to_owned();
+        let writer = Writer::open(path, src.into()).context("opening watch.ndjson telemetry log")?;
+        let (tx, mut rx) = mpsc::channel::<Entry>(QUEUE);
+        std::thread::spawn(move || {
+            let mut writer = writer;
+            while let Some(entry) = rx.blocking_recv() {
+                writer.write(entry);
+            }
+        });
+        let sink = Self { tx };
+        sink.write_calibration(&SafetyCalibration::default());
+        Ok(sink)
+    }
+
+    fn send(&self, kind: &str, name: &str, fields: Value) {
+        let _ = self.tx.try_send(Entry {
+            kind: kind.to_owned(),
+            name: name.to_owned(),
+            fields,
+        });
+    }
+
+    /// Writes a meta, event, or decision record whose structured content is `payload`.
+    pub fn write(&self, kind: &str, name: &str, payload: Value) {
+        self.send(kind, name, json!({"payload": payload}));
+    }
+
+    /// Writes a `psf_calibration` record so `ghost_world::decision_replay` reproduces the exact
+    /// calibration constants used during the run.
+    pub fn write_calibration(&self, cal: &SafetyCalibration) {
+        if let Ok(payload) = serde_json::to_value(cal) {
+            self.write("decision", "psf_calibration", payload);
+        }
+    }
+
+    /// Writes a `psf_snapshot` gate decision record replayable by
+    /// `ghost_world::decision_replay::replay_log_files`.
+    pub fn write_gate_snapshot(
+        &self,
+        trigger: &str,
+        step_index: Option<usize>,
+        command: &str,
+        state: &WorldState,
+        action: &ProposedAction,
+        recorded: &SafetyDecision,
+    ) {
+        let snap = DecisionSnapshot {
+            ts_ms: Some(now_ms()),
+            trigger: trigger.to_owned(),
+            step_index,
+            kind: SnapshotKind::Gate {
+                command: command.to_owned(),
+                state: state.clone(),
+                action: action.clone(),
+                recorded: recorded.clone(),
+            },
+        };
+        if let Ok(payload) = serde_json::to_value(snap) {
+            self.write("decision", "psf_snapshot", payload);
+        }
+    }
+
+    pub fn write_poll_ok(&self, name: &str, args: &Value, result: Value) {
+        self.send("poll", name, json!({"args": args, "result": result}));
+    }
+
+    pub fn write_poll_error(
+        &self,
+        name: &str,
+        args: &Value,
+        code: Option<i64>,
+        reason: &str,
+        message: &str,
+    ) {
+        self.send(
+            "poll",
+            name,
+            json!({"args": args, "error": {"code": code, "reason": reason, "message": message}}),
+        );
+    }
+}
+
+/// `GhostClient` wrapper that mirrors every RPC and batch reply into a `LogSink` without altering
+/// call ordering or blocking on disk.
+pub struct LoggingClient<T> {
+    inner: T,
+    log: LogSink,
+}
+
+impl<T> LoggingClient<T> {
+    pub fn new(inner: T, log: LogSink) -> Self {
+        Self { inner, log }
+    }
+
+    pub fn into_inner(self) -> T {
+        self.inner
+    }
+
+    pub fn log(&self) -> &LogSink {
+        &self.log
+    }
+}
+
+impl<T: GhostClient> GhostClient for LoggingClient<T> {
+    async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+        let outcome = self.inner.call(command, arguments.clone()).await;
+        match &outcome {
+            Ok(result) => self.log.write_poll_ok(command, &arguments, result.clone()),
+            Err(error) => {
+                self.log
+                    .write_poll_error(command, &arguments, None, "client", &format!("{error:#}"))
+            }
+        }
+        outcome
+    }
+
+    fn holds_lease(&self) -> bool {
+        self.inner.holds_lease()
+    }
+
+    async fn renew(&mut self, ttl_seconds: u32) -> Result<Value> {
+        self.inner.renew(ttl_seconds).await
+    }
+
+    async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+        self.inner.wait_event(names, timeout).await
+    }
+
+    async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
+        let results = self.inner.call_batch(calls).await?;
+        for ((command, args), outcome) in calls.iter().zip(results.iter()) {
+            match outcome {
+                Ok(result) => self.log.write_poll_ok(command, args, result.clone()),
+                Err(error) => {
+                    self.log
+                        .write_poll_error(command, args, None, "client", &format!("{error:#}"))
+                }
+            }
+        }
+        Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ghost_world::decision_replay::replay_log_files;
+    use ghost_world::safety_filter::evaluate_safety_filter;
+
+    #[test]
+    fn emitted_psf_snapshots_replay_with_zero_diffs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("watch.ndjson");
+        let cal = SafetyCalibration::default();
+        let ws = WorldState {
+            external_k: 90.0,
+            internal_k: 130.0,
+            overheat_at_k: 500.0,
+            hull_hp: 2000.0,
+            hull_max: 2000.0,
+            cap_mj: 200.0,
+            cap_max_mj: 250.0,
+            ..WorldState::default()
+        };
+        let action = ProposedAction::Jump;
+        let decision = evaluate_safety_filter(&ws, &action, &cal);
+
+        {
+            let sink = LogSink::spawn(&path, "gmind-test").unwrap();
+            sink.write_poll_ok("get_temperature", &json!({}), json!({"external": 90.0}));
+            sink.write_gate_snapshot("gate_check", Some(0), "jump_gate", &ws, &action, &decision);
+        }
+
+        // Wait briefly for the background writer thread to flush on drop.
+        for _ in 0..100 {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            if text.lines().count() >= 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let summary = replay_log_files(&[path], None).unwrap();
+        assert_eq!(summary.files_scanned, 1);
+        assert_eq!(summary.calibrations_loaded, 1);
+        assert_eq!(summary.total_snapshots, 1);
+        assert_eq!(summary.exact, 1);
+        assert_eq!(summary.loosening, 0);
+        assert_eq!(summary.tightening, 0);
+        assert_eq!(summary.parse_errors, 0);
+    }
+}

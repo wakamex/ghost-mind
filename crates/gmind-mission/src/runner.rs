@@ -4,19 +4,25 @@
 use crate::overlay::AvoidZone;
 use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, find_nearest_occluder, norm,
-    resolve_mining_module, resolve_module, resolve_stargate, resolve_target, sub,
+    resolve_ability, resolve_mining_module, resolve_module, resolve_stargate, resolve_target, sub,
 };
 use crate::safety::{
     SafetyLimits, SafetySnapshot, SafetyVerdict, build_live_world_state, ensure_certified,
-    evaluate_inflight, evaluate_preflight, read_safety_snapshot, select_backup_plan,
+    evaluate_backup_decision, evaluate_inflight, evaluate_preflight, read_safety_snapshot,
 };
 use crate::step::{MissionStep, ModuleTarget, Step, Target, TypeTarget};
+use crate::telemetry::LogSink;
 use anyhow::{Context, Result, bail};
-use ghost_world::safety_filter::BackupPrimitive;
+use ghost_world::safety_filter::{BackupPrimitive, ProposedAction};
 use gmind_client::GhostClient;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Renew a held writer lease whenever this much time has elapsed inside a long poll loop.
+const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(45);
+/// Minimum leg distance (m) before engaging the Leap module during an emergency escape.
+const BACKUP_LEAP_MIN_DISTANCE_M: f64 = 5_000.0;
 
 /// Default gap (m) when flying to a coordinate or shade point.
 const POINT_GAP_M: f64 = 50.0;
@@ -44,6 +50,10 @@ pub struct RunOptions {
     pub poll_interval: Duration,
     /// Maximum poll iterations for one guided flight leg before timing out.
     pub max_flight_polls: usize,
+    /// Optional `watch.ndjson` telemetry sink for recording `psf_snapshot` certifier decisions.
+    pub log: Option<LogSink>,
+    /// Override interval for periodic writer-lease renewal inside long poll loops (default 45 s).
+    pub lease_renew_interval: Duration,
 }
 
 impl Default for RunOptions {
@@ -56,6 +66,8 @@ impl Default for RunOptions {
             limits: SafetyLimits::default(),
             poll_interval: Duration::from_secs(2),
             max_flight_polls: 180,
+            log: None,
+            lease_renew_interval: LEASE_RENEW_INTERVAL,
         }
     }
 }
@@ -66,8 +78,34 @@ pub struct BackupExecution {
     pub action: String,
     pub thermal_salve_used: bool,
     pub psyche_inoc_used: bool,
+    pub leap_used: bool,
     pub destination: Option<[f64; 3]>,
     pub reached_shade: bool,
+}
+
+/// Renews a held writer lease periodically inside short-poll loops so 120 s leases never expire
+/// mid-flight or mid-craft.
+pub(crate) struct LeaseKeeper {
+    last_renew: Instant,
+    interval: Duration,
+}
+
+impl LeaseKeeper {
+    pub fn new(interval: Duration) -> Self {
+        Self {
+            last_renew: Instant::now(),
+            interval,
+        }
+    }
+
+    pub async fn tick(&mut self, client: &mut impl GhostClient) {
+        if client.holds_lease()
+            && self.last_renew.elapsed() >= self.interval
+            && client.renew(120).await.is_ok()
+        {
+            self.last_renew = Instant::now();
+        }
+    }
 }
 
 /// Outcome recorded for one executed (or dry-run planned) mission step.
@@ -468,7 +506,9 @@ pub(crate) async fn execute_step(
         }
         Step::Recharge { to } => {
             let mut last_cap = 0.0;
+            let mut lease = LeaseKeeper::new(options.lease_renew_interval);
             for _ in 0..options.max_flight_polls {
+                lease.tick(client).await;
                 let snap = read_safety_snapshot(client, &options.limits).await?;
                 if let SafetyVerdict::Refuse(reasons) =
                     evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
@@ -610,9 +650,11 @@ pub(crate) async fn execute_step(
             let total = Duration::from_secs_f64(seconds.max(0.0));
             let mut waited = Duration::ZERO;
             let step_chunk = options.poll_interval.max(Duration::from_millis(1));
+            let mut lease = LeaseKeeper::new(options.lease_renew_interval);
             while waited < total {
                 let slice = (total - waited).min(step_chunk);
                 client.wait_event(&[], slice).await?;
+                lease.tick(client).await;
                 waited += slice;
                 let snap = read_safety_snapshot(client, &options.limits).await?;
                 if let SafetyVerdict::Refuse(reasons) =
@@ -932,8 +974,10 @@ async fn monitor_guided_flight(
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<SafetySnapshot> {
+    let mut lease = LeaseKeeper::new(options.lease_renew_interval);
     for _ in 0..options.max_flight_polls {
         client.wait_event(&[], options.poll_interval).await?;
+        lease.tick(client).await;
         let snap = read_safety_snapshot(client, &options.limits).await?;
         if let SafetyVerdict::Refuse(reasons) =
             evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
@@ -1498,21 +1542,41 @@ pub(crate) async fn handle_inflight_abort(
     }
 }
 
-/// Evaluates `ghost_world::safety_filter` against live telemetry and executes the highest-ranked
-/// emergency backup plan (consumable wrap plus `Shade`, `AwayThenShade`, or `Hold`).
+/// Evaluates `ghost_world::safety_filter` against live telemetry, records a replayable
+/// `psf_snapshot` if telemetry logging is enabled, and executes the highest-ranked emergency
+/// backup plan (cancelling docking/casts, consumable wrap, optional Leap-assisted escape, plus
+/// `Shade`, `AwayThenShade`, or `Hold`).
 pub async fn execute_backup_plan(
     client: &mut impl GhostClient,
     snap: &SafetySnapshot,
     options: &RunOptions,
 ) -> Result<BackupExecution> {
     let ws = build_live_world_state(client, snap, &options.avoid_zones).await;
-    let plan = select_backup_plan(&ws);
+    let (decision, plan) = evaluate_backup_decision(&ws);
+    if let Some(ref sink) = options.log {
+        sink.write_gate_snapshot(
+            "backup_preempt",
+            None,
+            "execute_backup_plan",
+            &ws,
+            &ProposedAction::PreemptibleStep { target_pos: None },
+            &decision,
+        );
+    }
+
+    if ws.cast_plotted {
+        let _ = client.call("cast_abort", json!({})).await;
+    }
+    if ws.docking_mode {
+        let _ = client.call("cancel_docking", json!({})).await;
+    }
 
     let mut thermal_salve_used = false;
     let mut psyche_inoc_used = false;
 
     if let Some(ref backup) = plan {
         if backup.use_thermal_salve
+            && !ws.heat_immune
             && let Ok(Some(item_id)) = find_cargo_item(client, "Thermal Salve").await
             && client.call("use_item", json!({"item_id": item_id})).await.is_ok()
         {
@@ -1526,16 +1590,21 @@ pub async fn execute_backup_plan(
         }
     }
 
+    let ship_pos = snap.position.unwrap_or(ws.pos);
+
     match plan.map(|b| b.primitive) {
         Some(BackupPrimitive::Shade {
             point,
+            use_leap,
             undock_first,
             ..
         }) => {
-            if undock_first {
+            if undock_first || ws.docked {
                 let _ = client.call("undock", json!({})).await;
             }
-            let shaded = fly_backup_leg(client, point, true, options).await;
+            let want_leap = use_leap && norm(sub(point, ship_pos)) >= BACKUP_LEAP_MIN_DISTANCE_M;
+            let (shaded, leap_used) =
+                fly_backup_leg(client, point, true, want_leap, options).await;
             let _ = client.call("stop", json!({})).await;
             Ok(BackupExecution {
                 action: format!(
@@ -1544,6 +1613,7 @@ pub async fn execute_backup_plan(
                 ),
                 thermal_salve_used,
                 psyche_inoc_used,
+                leap_used,
                 destination: Some(point),
                 reached_shade: shaded,
             })
@@ -1554,11 +1624,16 @@ pub async fn execute_backup_plan(
             undock_first,
             ..
         }) => {
-            if undock_first {
+            if undock_first || ws.docked {
                 let _ = client.call("undock", json!({})).await;
             }
-            let _ = fly_backup_leg(client, escape_point, false, options).await;
-            let shaded = fly_backup_leg(client, shade_point, true, options).await;
+            let want_leap_away = norm(sub(escape_point, ship_pos)) >= BACKUP_LEAP_MIN_DISTANCE_M;
+            let (_, leap1) =
+                fly_backup_leg(client, escape_point, false, want_leap_away, options).await;
+            let want_leap_shade =
+                norm(sub(shade_point, escape_point)) >= BACKUP_LEAP_MIN_DISTANCE_M;
+            let (shaded, leap2) =
+                fly_backup_leg(client, shade_point, true, want_leap_shade, options).await;
             let _ = client.call("stop", json!({})).await;
             Ok(BackupExecution {
                 action: format!(
@@ -1572,19 +1647,21 @@ pub async fn execute_backup_plan(
                 ),
                 thermal_salve_used,
                 psyche_inoc_used,
+                leap_used: leap1 || leap2,
                 destination: Some(shade_point),
                 reached_shade: shaded,
             })
         }
         _ => {
-            // If currently sunlit with a nearby occluder, still try anti-sun shade before stopping.
+            // If currently sunlit with a nearby occluder, still try shade before stopping.
             if !snap.is_shaded(options.limits.sunlit_k)
                 && let Ok(occ) = find_nearest_occluder(client, DEFAULT_SHADE_SEARCH_M).await
                 && let Ok(geom) =
                     compute_anti_sun_shade_point(client, &occ.ball_id, DEFAULT_SHADE_CLEARANCE_M)
                         .await
             {
-                let shaded = fly_backup_leg(client, geom.shade_point, true, options).await;
+                let (shaded, leap_used) =
+                    fly_backup_leg(client, geom.shade_point, true, false, options).await;
                 let _ = client.call("stop", json!({})).await;
                 return Ok(BackupExecution {
                     action: format!(
@@ -1596,6 +1673,7 @@ pub async fn execute_backup_plan(
                     ),
                     thermal_salve_used,
                     psyche_inoc_used,
+                    leap_used,
                     destination: Some(geom.shade_point),
                     reached_shade: shaded,
                 });
@@ -1605,6 +1683,7 @@ pub async fn execute_backup_plan(
                 action: "Hold".into(),
                 thermal_salve_used,
                 psyche_inoc_used,
+                leap_used: false,
                 destination: None,
                 reached_shade: snap.is_shaded(options.limits.sunlit_k),
             })
@@ -1616,8 +1695,12 @@ async fn fly_backup_leg(
     client: &mut impl GhostClient,
     point: [f64; 3],
     stop_when_shaded: bool,
+    use_leap: bool,
     options: &RunOptions,
-) -> bool {
+) -> (bool, bool) {
+    // Start guided flight first (`go_around: false` for Leap so the nose aligns cleanly without
+    // detour oscillation), activate the Leap module, and always deactivate Leap on exit so
+    // subsequent casts or stops are never blocked.
     if client
         .call(
             "fly_to",
@@ -1627,36 +1710,60 @@ async fn fly_backup_leg(
                 "y": point[1],
                 "z": point[2],
                 "distance": POINT_GAP_M,
-                "go_around": true,
+                "go_around": !use_leap,
             }),
         )
         .await
         .is_err()
     {
-        return false;
+        return (false, false);
     }
 
+    let mut active_leap_id: Option<Value> = None;
+    if use_leap
+        && let Ok(leap) = resolve_ability(client, "Leap").await
+        && let Some(mid) = leap.module_id
+        && client
+            .call("activate_module", json!({"module_id": mid}))
+            .await
+            .is_ok()
+    {
+        active_leap_id = Some(mid);
+    }
+
+    let mut lease = LeaseKeeper::new(options.lease_renew_interval);
     let max_polls = options.max_flight_polls.clamp(1, 60);
+    let mut shaded = false;
     for _ in 0..max_polls {
         let _ = client.wait_event(&[], options.poll_interval).await;
+        lease.tick(client).await;
         if let Ok(temp) = client.call("get_temperature", json!({})).await {
             let ext = temp["external"].as_f64().unwrap_or(f64::INFINITY);
             if stop_when_shaded && ext < options.limits.sunlit_k {
-                return true;
+                shaded = true;
+                break;
             }
         }
         if let Ok(flight) = client.call("get_flight_input", json!({})).await
             && flight["guided"]["flight"].is_null()
         {
-            return client
+            shaded = client
                 .call("get_temperature", json!({}))
                 .await
                 .ok()
                 .and_then(|t| t["external"].as_f64())
                 .is_some_and(|ext| ext < options.limits.sunlit_k);
+            break;
         }
     }
-    false
+
+    let leap_used = active_leap_id.is_some();
+    if let Some(mid) = active_leap_id {
+        let _ = client
+            .call("deactivate_module", json!({"module_id": mid}))
+            .await;
+    }
+    (shaded, leap_used)
 }
 
 #[cfg(test)]
@@ -2141,5 +2248,130 @@ mod tests {
         assert!(!msg.contains("executed ghost-world backup"), "got: {msg}");
         assert!(!client.history().iter().any(|c| c.command == "fly_to"));
         assert!(client.history().iter().any(|c| c.command == "stop"));
+    }
+
+    #[tokio::test]
+    async fn shade_uses_exact_collision_hull_geometry_via_ghost_world_shadow() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        // Provide a real collision box via `get_collision_shapes` (1000 m ahead along +X, half-size 200 m).
+        client.set_default(
+            "get_collision_shapes",
+            json!({
+                "objects": [{
+                    "ball_id": "ast-1",
+                    "type_name": "Silicate Asteroid",
+                    "spheres": [],
+                    "boxes": [[[1000.0, 0.0, 0.0], [200.0, 0.0, 0.0], [0.0, 200.0, 0.0], [0.0, 0.0, 200.0]]],
+                    "faces": []
+                }]
+            }),
+        );
+        let geom = compute_anti_sun_shade_point(&mut client, "ast-1", 60.0)
+            .await
+            .unwrap();
+        assert!(geom.exact_hull, "expected exact mesh-hull shade point via ghost_world::shadow");
+        // Sun is at [0,0,0], ship at [10000,0,0], box spans X=[10800..11200] -> umbra sits past X=11200.
+        assert!(geom.shade_point[0] > 11_200.0, "got {:?}", geom.shade_point);
+    }
+
+    #[tokio::test]
+    async fn leap_assisted_escape_and_psf_snapshot_telemetry_replay_zero_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("watch.ndjson");
+        let sink = LogSink::spawn(&log_path, "gmind-test").unwrap();
+
+        let mut raw_client = MockClient::new();
+        raw_client.set_holds_lease(true);
+        seed_safe_space(&mut raw_client);
+        // Far occluder 20 km away -> triggers Leap-assisted Shade escape when sunlit and overheating!
+        raw_client.set_default(
+            "list_nearby",
+            json!({
+                "objects": [
+                    {"ball_id": "far-rock", "category_name": "Asteroid", "type_name": "Silicate", "distance": 20_000.0}
+                ]
+            }),
+        );
+        raw_client.set_default(
+            "get_direction",
+            json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 20_300.0, "distance": 20_000.0}),
+        );
+        raw_client.set_default(
+            "list_abilities",
+            json!({"abilities": [{"name": "Leap", "module_id": 42, "available": true}]}),
+        );
+        raw_client.set_default("activate_module", json!({"ok": true}));
+        raw_client.set_default("deactivate_module", json!({"ok": true}));
+        raw_client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        raw_client.set_default("get_cast_status", json!({"plotted": false}));
+        raw_client.set_default(
+            "get_temperature",
+            json!({"external": 80.0, "internal": 150.0, "overheat_at": 500.0}),
+        );
+
+        let mut client = crate::telemetry::LoggingClient::new(raw_client, sink.clone());
+        let hot_snap = SafetySnapshot {
+            in_space: true,
+            ship_ball_id: Some("self-1".into()),
+            ship_name: "Scout".into(),
+            ship_type: "Reflex".into(),
+            solar_system_id: 100,
+            position: Some([10_000.0, 0.0, 0.0]),
+            speed: 0.0,
+            external_k: 650.0,
+            internal_k: 480.0,
+            overheat_at_k: 500.0,
+            shell_points: 8.0,
+            shell_points_cap: 100.0,
+            heat_grace: 0.85,
+            heat_triggered: false,
+            heat_immune: false,
+            strain_grace: 0.0,
+            strain_triggered: false,
+            corruption_grace: 0.0,
+            corruption_triggered: false,
+            hull_hp: 2000.0,
+            hull_damage: 0.0,
+            capacitor: 220.0,
+            capacitor_capacity: 250.0,
+            fuel: 400.0,
+            nearby_players: Vec::new(),
+            aggressors: Vec::new(),
+        };
+
+        let opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            lease_renew_interval: Duration::ZERO,
+            log: Some(sink),
+            ..RunOptions::default()
+        };
+        let exec = execute_backup_plan(&mut client, &hot_snap, &opts)
+            .await
+            .unwrap();
+        assert!(exec.reached_shade);
+        assert!(exec.leap_used, "expected Leap module activation on 20 km escape");
+
+        let inner = client.into_inner();
+        let cmds: Vec<&str> = inner.history().iter().map(|c| c.command.as_str()).collect();
+        let pos_fly = cmds.iter().position(|&c| c == "fly_to").unwrap();
+        let pos_act = cmds.iter().position(|&c| c == "activate_module").unwrap();
+        let pos_deact = cmds.iter().position(|&c| c == "deactivate_module").unwrap();
+        assert!(pos_fly < pos_act && pos_act < pos_deact, "cmds: {cmds:?}");
+        drop(opts);
+
+        // Wait briefly for LogSink writer thread to flush and replay via ghost_world::decision_replay!
+        for _ in 0..100 {
+            let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if text.contains("psf_snapshot") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let summary = ghost_world::decision_replay::replay_log_files(&[log_path], None).unwrap();
+        assert_eq!(summary.total_snapshots, 1);
+        assert_eq!(summary.exact, 1);
+        assert_eq!(summary.loosening, 0);
+        assert_eq!(summary.tightening, 0);
     }
 }

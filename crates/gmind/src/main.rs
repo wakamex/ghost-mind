@@ -7,16 +7,17 @@ use gmind_client::{
     instances, load_token, registry_dir, save_token, scan_registry, select_instance,
 };
 use gmind_mission::{
-    AvoidZone, ExecutionPlan, LintOptions, OfficerKeypair, RunOptions, STEP_DOCS, SafetyLimits,
-    SafetyVerdict, Severity, StackFile, StackFileEntry, StackedMission, StackedPlan, StepLane,
-    TribeRoster, apply_plan, apply_stack_plan, build_officer_entry, build_plan, build_stack_plan,
-    default_overlay_path, default_roster_path, diff_missions, diff_plans, evaluate_preflight,
-    explain_mission, explain_stack, format_mission_diff, format_mission_text, format_plan_diff,
-    lint_mission, load_default_overlay, load_default_roster, load_overlay_from, load_roster_from,
-    load_stack_file, load_stacked_missions_from_file, mission_json_schema, mission_sha256,
-    parse_cli_mission_spec, parse_mission_doc_file, parse_officer_snippet, read_safety_snapshot,
-    run_mission, run_stack_watched, save_overlay_to, save_roster_to, save_stack_file,
-    split_signed_mission_text, starter_overlay_toml, verify_signed_mission_text,
+    AvoidZone, ExecutionPlan, LintOptions, LogSink, LoggingClient, OfficerKeypair, RunOptions,
+    STEP_DOCS, SafetyLimits, SafetyVerdict, Severity, StackFile, StackFileEntry, StackedMission,
+    StackedPlan, StepLane, TribeRoster, apply_plan, apply_stack_plan, build_officer_entry,
+    build_plan, build_stack_plan, default_overlay_path, default_roster_path, diff_missions,
+    diff_plans, evaluate_preflight, explain_mission, explain_stack, format_mission_diff,
+    format_mission_text, format_plan_diff, ghost_world, lint_mission, load_default_overlay,
+    load_default_roster, load_overlay_from, load_roster_from, load_stack_file,
+    load_stacked_missions_from_file, mission_json_schema, mission_sha256, parse_cli_mission_spec,
+    parse_mission_doc_file, parse_officer_snippet, read_safety_snapshot, run_mission,
+    run_stack_watched, save_overlay_to, save_roster_to, save_stack_file, split_signed_mission_text,
+    starter_overlay_toml, verify_signed_mission_text,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -251,6 +252,22 @@ enum Command {
         json: bool,
     },
 
+    /// Replay `psf_snapshot` safety decisions or run thermal audits on `watch.ndjson` logs offline.
+    Replay {
+        /// One or more `.ndjson` telemetry log files produced by `--log`.
+        #[arg(long = "logs", required = true)]
+        logs: Vec<PathBuf>,
+        /// Run thermal model audit instead of safety-decision replay.
+        #[arg(long)]
+        thermal: bool,
+        /// Exit non-zero if any decision differs (loosening, tightening, or detail change).
+        #[arg(long)]
+        zero_diff: bool,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Execute a saved plan file produced by `gmind plan` after checking hash and state drift.
     Apply {
         /// Path to the saved plan JSON file from `gmind plan --out`.
@@ -258,6 +275,9 @@ enum Command {
         /// Stop in place on in-flight safety aborts instead of executing ghost-world shade escape.
         #[arg(long)]
         stop_only: bool,
+        /// Optional `watch.ndjson` telemetry log path (records polls and `psf_snapshot` decisions).
+        #[arg(long)]
+        log: Option<PathBuf>,
         /// Output the run report as JSON.
         #[arg(long)]
         json: bool,
@@ -286,6 +306,9 @@ enum Command {
         /// Stop in place on in-flight safety aborts instead of executing ghost-world shade escape.
         #[arg(long)]
         stop_only: bool,
+        /// Optional `watch.ndjson` telemetry log path (records polls and `psf_snapshot` decisions).
+        #[arg(long)]
+        log: Option<PathBuf>,
         /// Output the run report as JSON.
         #[arg(long)]
         json: bool,
@@ -327,6 +350,9 @@ enum StackCommand {
         /// Stop in place on in-flight safety aborts instead of executing ghost-world shade escape.
         #[arg(long)]
         stop_only: bool,
+        /// Optional `watch.ndjson` telemetry log path.
+        #[arg(long)]
+        log: Option<PathBuf>,
         /// Output the run report as JSON.
         #[arg(long)]
         json: bool,
@@ -339,6 +365,9 @@ enum StackCommand {
         /// Stop in place on in-flight safety aborts instead of executing ghost-world shade escape.
         #[arg(long)]
         stop_only: bool,
+        /// Optional `watch.ndjson` telemetry log path.
+        #[arg(long)]
+        log: Option<PathBuf>,
         /// Output the run report as JSON.
         #[arg(long)]
         json: bool,
@@ -591,9 +620,16 @@ async fn run() -> Result<()> {
             )
             .await
         }
+        Command::Replay {
+            logs,
+            thermal,
+            zero_diff,
+            json: as_json,
+        } => cmd_replay(&logs, thermal, zero_diff, as_json),
         Command::Apply {
             plan,
             stop_only,
+            log,
             json: as_json,
         } => {
             cmd_apply(
@@ -602,6 +638,7 @@ async fn run() -> Result<()> {
                 cli.pid,
                 &plan,
                 stop_only,
+                log.as_deref(),
                 as_json,
             )
             .await
@@ -615,6 +652,7 @@ async fn run() -> Result<()> {
             dry_run,
             allow_raw_call,
             stop_only,
+            log,
             json: as_json,
         } => {
             cmd_run(
@@ -626,6 +664,7 @@ async fn run() -> Result<()> {
                 dry_run,
                 allow_raw_call,
                 stop_only,
+                log.as_deref(),
                 as_json,
             )
             .await
@@ -1727,12 +1766,63 @@ fn cmd_overlay(action: OverlayCommand) -> Result<()> {
     }
 }
 
+fn cmd_replay(logs: &[PathBuf], thermal: bool, zero_diff: bool, as_json: bool) -> Result<()> {
+    if thermal {
+        let cal = ghost_world::safety_filter::SafetyCalibration::default();
+        let report = ghost_world::decision_replay::audit_thermal_logs(logs, &cal, false)?;
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            println!(
+                "Thermal audit: {} file(s), {} temp records, {} shell records, {} heating samples, {} cooling samples",
+                report.files_scanned,
+                report.temp_records,
+                report.shell_records,
+                report.heating_samples,
+                report.cooling_samples
+            );
+        }
+        return Ok(());
+    }
+    let summary = ghost_world::decision_replay::replay_log_files(logs, None)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        println!(
+            "Replay: {} file(s), {} snapshot(s) ({} exact, {} loosening, {} tightening, {} detail_changed, {} parse_errors)",
+            summary.files_scanned,
+            summary.total_snapshots,
+            summary.exact,
+            summary.loosening,
+            summary.tightening,
+            summary.detail_changed,
+            summary.parse_errors
+        );
+    }
+    if zero_diff
+        && (summary.loosening > 0
+            || summary.tightening > 0
+            || summary.detail_changed > 0
+            || summary.parse_errors > 0)
+    {
+        bail!(
+            "zero-diff replay failed: {} loosening, {} tightening, {} detail_changed, {} parse_errors",
+            summary.loosening,
+            summary.tightening,
+            summary.detail_changed,
+            summary.parse_errors
+        );
+    }
+    Ok(())
+}
+
 async fn cmd_apply(
     program: &str,
     character: Option<&str>,
     pid: Option<u64>,
     plan_path: &Path,
     stop_only: bool,
+    log_path: Option<&Path>,
     as_json: bool,
 ) -> Result<()> {
     let raw = std::fs::read_to_string(plan_path)
@@ -1746,11 +1836,22 @@ async fn cmd_apply(
         .await
         .context("claiming Ghost Protocol writer lease")?;
 
+    let sink = log_path
+        .map(|p| LogSink::spawn(p, "gmind-apply"))
+        .transpose()?;
     let opts = RunOptions {
         auto_escape: !stop_only,
+        log: sink.clone(),
         ..RunOptions::default()
     };
-    let result = apply_plan(&mut client, &plan, &overlay, &opts).await;
+    let result = if let Some(s) = sink {
+        let mut logged = LoggingClient::new(client, s);
+        let r = apply_plan(&mut logged, &plan, &overlay, &opts).await;
+        client = logged.into_inner();
+        r
+    } else {
+        apply_plan(&mut client, &plan, &overlay, &opts).await
+    };
     let _ = client.release().await;
 
     let report = result?;
@@ -1775,6 +1876,7 @@ async fn cmd_run(
     dry_run: bool,
     allow_raw_call: bool,
     stop_only: bool,
+    log_path: Option<&Path>,
     as_json: bool,
 ) -> Result<()> {
     let params = parse_cli_params(params_raw)?;
@@ -1808,15 +1910,26 @@ async fn cmd_run(
             .context("claiming Ghost Protocol writer lease")?;
     }
 
+    let sink = log_path
+        .map(|p| LogSink::spawn(p, "gmind-run"))
+        .transpose()?;
     let options = RunOptions {
         dry_run,
         allow_raw_call,
         auto_escape: !stop_only,
         avoid_zones: overlay.avoid_zones.clone(),
         limits: overlay.tighten_limits(SafetyLimits::default()),
+        log: sink.clone(),
         ..RunOptions::default()
     };
-    let result = run_mission(&mut client, &lint.steps, &options).await;
+    let result = if let Some(s) = sink {
+        let mut logged = LoggingClient::new(client, s);
+        let r = run_mission(&mut logged, &lint.steps, &options).await;
+        client = logged.into_inner();
+        r
+    } else {
+        run_mission(&mut client, &lint.steps, &options).await
+    };
 
     if !dry_run {
         let _ = client.release().await;
@@ -1928,6 +2041,7 @@ async fn cmd_stack(
         StackCommand::Apply {
             plan: plan_path,
             stop_only,
+            log,
             json: as_json,
         } => {
             let raw = std::fs::read_to_string(&plan_path)
@@ -1941,11 +2055,23 @@ async fn cmd_stack(
                 .await
                 .context("claiming Ghost Protocol writer lease")?;
 
+            let sink = log
+                .as_deref()
+                .map(|p| LogSink::spawn(p, "gmind-stack-apply"))
+                .transpose()?;
             let opts = RunOptions {
                 auto_escape: !stop_only,
+                log: sink.clone(),
                 ..RunOptions::default()
             };
-            let result = apply_stack_plan(&mut client, &plan, &overlay, &opts).await;
+            let result = if let Some(s) = sink {
+                let mut logged = LoggingClient::new(client, s);
+                let r = apply_stack_plan(&mut logged, &plan, &overlay, &opts).await;
+                client = logged.into_inner();
+                r
+            } else {
+                apply_stack_plan(&mut client, &plan, &overlay, &opts).await
+            };
             let _ = client.release().await;
 
             let report = result?;
@@ -1962,6 +2088,7 @@ async fn cmd_stack(
         StackCommand::Run {
             file,
             stop_only,
+            log,
             json: as_json,
         } => {
             let overlay = load_default_overlay()?;
@@ -1971,11 +2098,23 @@ async fn cmd_stack(
                 .await
                 .context("claiming Ghost Protocol writer lease")?;
 
+            let sink = log
+                .as_deref()
+                .map(|p| LogSink::spawn(p, "gmind-stack-run"))
+                .transpose()?;
             let opts = RunOptions {
                 auto_escape: !stop_only,
+                log: sink.clone(),
                 ..RunOptions::default()
             };
-            let result = run_stack_watched(&mut client, &file, &overlay, &opts).await;
+            let result = if let Some(s) = sink {
+                let mut logged = LoggingClient::new(client, s);
+                let r = run_stack_watched(&mut logged, &file, &overlay, &opts).await;
+                client = logged.into_inner();
+                r
+            } else {
+                run_stack_watched(&mut client, &file, &overlay, &opts).await
+            };
             let _ = client.release().await;
 
             let report = result?;

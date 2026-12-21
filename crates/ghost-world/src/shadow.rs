@@ -75,7 +75,7 @@ pub fn is_in_shadow_all_suns(suns: &[Vec3], point: [f64; 3], hulls: &[Hull]) -> 
 }
 
 /// Returns ranked safe shadow candidates that are dark for EVERY star in `suns` (for binary and
-/// multi-star systems such as G.14G.591 where stars S1 and S2 sit on different bearings).
+/// multi-star systems where stars S1 and S2 sit on different bearings).
 /// Searches both the nearest star's shadow basis and the multi-star anti-sun bisector basis,
 /// keeping only points occluded from every star in `suns`.
 pub fn shadow_candidates_multi_sun(

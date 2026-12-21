@@ -10,6 +10,7 @@ pub mod safety;
 pub mod signature;
 pub mod stack;
 pub mod step;
+pub mod telemetry;
 
 pub use ghost_world;
 pub use lint::{
@@ -32,13 +33,15 @@ pub use plan::{
 pub use resolve::{
     ResolvedAbility, ResolvedGate, ResolvedModule, ResolvedTarget, ShadeGeometry, anti_sun_point,
     compute_anti_sun_shade_point, resolve_ability, resolve_mining_module, resolve_module,
-    resolve_stargate, resolve_target,
+    resolve_stargate, resolve_target, try_exact_hull_shade_point,
 };
 pub use runner::{BackupExecution, RunOptions, RunReport, StepOutcome, execute_backup_plan, run_mission};
 pub use safety::{
     NearbyShipSummary, SafetyLimits, SafetySnapshot, SafetyVerdict, build_live_world_state,
-    evaluate_inflight, evaluate_preflight, read_safety_snapshot, select_backup_plan,
+    evaluate_backup_decision, evaluate_inflight, evaluate_preflight, read_safety_snapshot,
+    select_backup_plan,
 };
+pub use telemetry::{LogSink, LoggingClient};
 pub use signature::{
     ALG_MLDSA44_ED25519, MISSION_SIG_CONTEXT, MissionSignature, OfficerEntry, OfficerKeypair,
     SIG_BLOCK_END, SIG_BLOCK_START, TribeRoster, VerificationResult, build_officer_entry,

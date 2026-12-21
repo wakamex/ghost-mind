@@ -5,7 +5,7 @@
 //! with `ghost_world::safety_filter`, and selects `BackupPlan` escape trajectories when preempted.
 
 use crate::overlay::AvoidZone;
-use crate::resolve::{add, parse_vec3, scale};
+use crate::resolve::{DEFAULT_SHADE_CLEARANCE_M, add, parse_vec3, scale, try_exact_hull_shade_point};
 use anyhow::{Context, Result};
 use ghost_world::safety_filter::{
     BackupPlan, LiveOccluder, NearbyPlayer, NearbyRaider, ProposedAction, SafetyCalibration,
@@ -347,6 +347,13 @@ pub async fn build_live_world_state(
             .collect();
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
 
+        let suns_for_hull: Vec<[f64; 3]> = if ws.suns.is_empty() {
+            vec![ws.sun_pos]
+        } else {
+            ws.suns.clone()
+        };
+        let measured_sunlit = snapshot.external_k >= ghost_world::SHADOW_TEMP_K;
+
         for (dist, ball_id, name, despawnable) in candidates.into_iter().take(6) {
             let Ok(dir_reply) = client
                 .call("get_direction", json!({"ball_id": ball_id}))
@@ -363,6 +370,19 @@ pub async fn build_live_world_state(
             let surface_dist = dir_reply["distance"].as_f64().unwrap_or(dist);
             let radius_m = (centre_dist - surface_dist).max(20.0);
             let pos = add(ship_pos, scale(dir, centre_dist));
+            let exact_shade_point = if surface_dist <= 5_000.0 {
+                try_exact_hull_shade_point(
+                    client,
+                    ship_pos,
+                    &suns_for_hull,
+                    Some(&ball_id),
+                    DEFAULT_SHADE_CLEARANCE_M.min(60.0),
+                    measured_sunlit,
+                )
+                .await
+            } else {
+                None
+            };
             ws.occluders.push(LiveOccluder {
                 ball_id,
                 name,
@@ -370,27 +390,43 @@ pub async fn build_live_world_state(
                 radius_m,
                 despawnable,
                 is_decor: false,
-                exact_shade_point: None,
+                exact_shade_point,
             });
         }
+    }
+
+    if let Ok(dock) = client.call("get_dock_status", json!({})).await {
+        ws.docking_mode = dock["docking_mode"].as_bool().unwrap_or(false);
+        ws.docked = dock["docked"].as_bool().unwrap_or(false);
+    }
+    if let Ok(cast) = client.call("get_cast_status", json!({})).await {
+        ws.cast_plotted = cast["plotted"].as_bool().unwrap_or(false);
     }
 
     ws
 }
 
-/// Evaluates `ghost_world::safety_filter` against `world` and returns the highest-ranked
-/// `BackupPlan` (if any) for live threat or thermal preemption.
-pub fn select_backup_plan(world: &WorldState) -> Option<BackupPlan> {
+/// Evaluates `ghost_world::safety_filter` against `world`, returning both the full
+/// `SafetyDecision` (for `psf_snapshot` telemetry logging) and the highest-ranked `BackupPlan`.
+pub fn evaluate_backup_decision(world: &WorldState) -> (SafetyDecision, Option<BackupPlan>) {
     let cal = SafetyCalibration::default();
-    match evaluate_safety_filter(
+    let decision = evaluate_safety_filter(
         world,
         &ProposedAction::PreemptibleStep { target_pos: None },
         &cal,
-    ) {
-        SafetyDecision::PreemptForBackup { backup, .. } => Some(backup),
-        SafetyDecision::RejectInfeasible { best_backup, .. } => best_backup,
-        SafetyDecision::Allow { best_backup, .. } => Some(best_backup),
-    }
+    );
+    let backup = match &decision {
+        SafetyDecision::PreemptForBackup { backup, .. } => Some(backup.clone()),
+        SafetyDecision::RejectInfeasible { best_backup, .. } => best_backup.clone(),
+        SafetyDecision::Allow { best_backup, .. } => Some(best_backup.clone()),
+    };
+    (decision, backup)
+}
+
+/// Evaluates `ghost_world::safety_filter` against `world` and returns the highest-ranked
+/// `BackupPlan` (if any) for live threat or thermal preemption.
+pub fn select_backup_plan(world: &WorldState) -> Option<BackupPlan> {
+    evaluate_backup_decision(world).1
 }
 
 /// Decision produced by preflight or in-flight safety evaluation.
