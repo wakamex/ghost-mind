@@ -38,13 +38,14 @@ Run the binary via `cargo run --bin gmind -- ...` or copy `target/release/gmind`
 
 ## 3. Verify the running client
 
-Confirm that `gmind` sees your running EVE Frontier instance:
+Confirm that `gmind` sees your running EVE Frontier instance and can complete a handshake:
 
 ```bash
 gmind instances
+gmind doctor
 ```
 
-You should see your character name, process ID (PID), heartbeat age, and the Unix socket path (or Windows named pipe).
+You should see your character name, process ID (PID), heartbeat age, and the Unix socket path (or Windows named pipe). Pass `gmind instances --all` to inspect stale or dead registry entries if no live client appears, and run `gmind doctor` to check directory permissions, handshake, ping, and token setup step by step.
 
 ## 4. Pair with your character
 
@@ -72,11 +73,12 @@ Read ship state, thermal status, shell injuries, vitals, nearby threats, and fit
 gmind status
 ```
 
-You can also inspect the game's command catalog or run a single read-only command:
+You can also inspect the game's command catalog, run a single read-only command, or stream live Ghost Protocol events:
 
 ```bash
 gmind catalog --filter temperature
 gmind call get_temperature
+gmind events --limit 10
 ```
 
 ## 6. Lint and dry-run a safe mission
@@ -97,10 +99,12 @@ Missions are bare JSON arrays of `{"do": ...}` step objects. The starter mission
 ]
 ```
 
-Check a mission offline before connecting to the game:
+Check a mission offline before connecting to the game, list every supported step kind, or export a JSON Schema for editor validation:
 
 ```bash
 gmind lint --strict missions/nearest-asteroid-shade.json
+gmind steps
+gmind steps --schema > gmind-mission.schema.json
 ```
 
 `lint` refuses unknown step kinds and unknown fields (catching typos immediately). With `--strict`, it also rejects hardcoded ball or module IDs, raw `call` steps, and risk-override fields.
@@ -139,4 +143,5 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run --bin gmind -- lint --strict missions/nearest-asteroid-shade.json
 cargo run --bin gmind -- lint --strict missions/seek-shade.json
+cargo run --bin gmind -- lint --strict missions/recharge-in-shade.json
 ```

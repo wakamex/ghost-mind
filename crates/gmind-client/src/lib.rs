@@ -14,8 +14,8 @@ pub mod transport;
 pub use client::{CTL_VERSION, Client, DEFAULT_SCOPES, VALID_SCOPES};
 pub use mock::{MockCallRecord, MockClient};
 pub use registry::{
-    Endpoint, Instance, STALE_HEARTBEAT_SECS, app_root, instances, instances_in, registry_dir,
-    select_instance,
+    Endpoint, Instance, InstanceStatus, RegistryEntry, STALE_HEARTBEAT_SECS, app_root, instances,
+    instances_in, registry_dir, scan_registry, scan_registry_in, select_instance,
 };
 pub use token_store::{TokenRecord, default_token_dir, load_token, save_token};
 pub use traits::{GameError, GhostClient, MAX_BATCH_CALLS, rate_limit_wait};

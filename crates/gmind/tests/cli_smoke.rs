@@ -19,9 +19,48 @@ fn help_prints_subcommands() {
     let out = Command::new(gmind_bin()).arg("--help").output().unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    for cmd in ["instances", "pair", "status", "catalog", "call", "lint", "run"] {
+    for cmd in [
+        "instances",
+        "doctor",
+        "pair",
+        "status",
+        "events",
+        "steps",
+        "catalog",
+        "call",
+        "lint",
+        "run",
+    ] {
         assert!(stdout.contains(cmd), "missing subcommand {cmd} in --help");
     }
+}
+
+#[test]
+fn steps_and_doctor_run_offline() {
+    let steps = Command::new(gmind_bin())
+        .args(["steps", "--json"])
+        .output()
+        .unwrap();
+    assert!(steps.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&steps.stdout).unwrap();
+    assert!(parsed.as_array().is_some_and(|a| a.len() >= 15));
+
+    let schema = Command::new(gmind_bin())
+        .args(["steps", "--schema"])
+        .output()
+        .unwrap();
+    assert!(schema.status.success());
+    let schema_json: serde_json::Value = serde_json::from_slice(&schema.stdout).unwrap();
+    assert_eq!(schema_json["type"], "array");
+    assert!(schema_json["items"]["oneOf"].as_array().is_some_and(|a| a.len() >= 15));
+
+    let doc = Command::new(gmind_bin())
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(doc.status.success());
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc.stdout).unwrap();
+    assert!(doc_json["checks"].as_array().is_some_and(|c| !c.is_empty()));
 }
 
 #[test]
@@ -30,6 +69,7 @@ fn lint_strict_accepts_bundled_missions() {
     for file in [
         "missions/nearest-asteroid-shade.json",
         "missions/seek-shade.json",
+        "missions/recharge-in-shade.json",
     ] {
         let out = Command::new(gmind_bin())
             .args(["lint", "--strict"])

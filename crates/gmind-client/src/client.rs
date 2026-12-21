@@ -603,4 +603,94 @@ mod unix_tests {
         drop(client);
         server.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn unix_socket_subscribes_and_streams_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("events.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let hs = read_frame(&mut stream).await.unwrap();
+            write_frame(
+                &mut stream,
+                &json!({"jsonrpc": "2.0", "id": hs["id"], "result": {"protocol": 1}}),
+            )
+            .await;
+
+            let sub = read_frame(&mut stream).await.unwrap();
+            assert_eq!(sub["method"], "subscribe");
+            write_frame(
+                &mut stream,
+                &json!({"jsonrpc": "2.0", "id": sub["id"], "result": {"events": ["temperature_changed", "flight_ended"]}}),
+            )
+            .await;
+
+            write_frame(
+                &mut stream,
+                &json!({"jsonrpc": "2.0", "method": "event", "params": {"event": "temperature_changed", "external": 115.0}}),
+            )
+            .await;
+            write_frame(
+                &mut stream,
+                &json!({"jsonrpc": "2.0", "method": "event", "params": {"event": "flight_ended", "reason": "arrived"}}),
+            )
+            .await;
+        });
+
+        let mut client = Client::connect_unix(&sock_path).await.unwrap();
+        client.login("DemoPilot", "demo_token");
+        let (names, mut rx) = client
+            .into_events(Some(vec!["temperature_changed".into(), "flight_ended".into()]))
+            .await
+            .unwrap();
+        assert_eq!(names, vec!["temperature_changed", "flight_ended"]);
+
+        let ev1 = rx.recv().await.unwrap();
+        assert_eq!(ev1["params"]["event"], "temperature_changed");
+        let ev2 = rx.recv().await.unwrap();
+        assert_eq!(ev2["params"]["event"], "flight_ended");
+        assert!(rx.recv().await.is_none());
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unix_socket_enforces_frame_size_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("bounds.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let hs = read_frame(&mut stream).await.unwrap();
+            write_frame(
+                &mut stream,
+                &json!({"jsonrpc": "2.0", "id": hs["id"], "result": {"protocol": 1}}),
+            )
+            .await;
+
+            // Client tries an oversized request (rejected client-side, never reaches server), then
+            // sends a valid ping to which we reply with an illegal > 1 MiB frame header.
+            let ping = read_frame(&mut stream).await.unwrap();
+            assert_eq!(ping["method"], "ping");
+            let too_big = ((crate::transport::MAX_REPLY_FRAME_BYTES as u32) + 1).to_be_bytes();
+            stream.write_all(&too_big).await.unwrap();
+            stream.flush().await.unwrap();
+        });
+
+        let mut client = Client::connect_unix(&sock_path).await.unwrap();
+        let huge = "x".repeat(crate::transport::MAX_REQUEST_FRAME_BYTES + 10);
+        let send_err = client
+            .request("call", json!({"command": "note", "arguments": {"pad": huge}}))
+            .await
+            .unwrap_err();
+        assert!(send_err.to_string().contains("exceeding the 65536 byte limit"));
+
+        let recv_err = client.ping().await.unwrap_err();
+        assert!(recv_err.to_string().contains("exceeding the 1048576 byte limit"));
+
+        server.await.unwrap();
+    }
 }

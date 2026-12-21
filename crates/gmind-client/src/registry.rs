@@ -33,6 +33,22 @@ impl std::fmt::Display for Endpoint {
     }
 }
 
+/// Liveness state of a registry entry on disk.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InstanceStatus {
+    Live,
+    StaleHeartbeat { age_s: f64 },
+    DeadProcess,
+}
+
+/// One parsed registry JSON file together with its path and liveness status.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegistryEntry {
+    pub file: PathBuf,
+    pub instance: Instance,
+    pub status: InstanceStatus,
+}
+
 /// One running game client described by its registry JSON file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Instance {
@@ -102,11 +118,23 @@ pub fn instances() -> Result<Vec<Instance>> {
     instances_in(&dir, now, true)
 }
 
-/// Lists running game clients from `dir`.
-///
-/// When `check_pid` is true, entries whose PID is no longer alive are skipped. Entries whose
-/// `heartbeat` is older than `STALE_HEARTBEAT_SECS` relative to `now_epoch_secs` are skipped.
-pub fn instances_in(dir: &Path, now_epoch_secs: f64, check_pid: bool) -> Result<Vec<Instance>> {
+/// Scans the default OS registry folder and returns every parseable entry, including stale or
+/// dead entries, so diagnostic commands (`gmind doctor`, `gmind instances --all`) can report why
+/// an entry was skipped.
+pub fn scan_registry() -> Result<Vec<RegistryEntry>> {
+    let dir = registry_dir()?;
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    scan_registry_in(&dir, now_epoch_secs(), true)
+}
+
+/// Scans `dir` and classifies every parseable `.json` registry entry.
+pub fn scan_registry_in(
+    dir: &Path,
+    now_epoch_secs: f64,
+    check_pid: bool,
+) -> Result<Vec<RegistryEntry>> {
     let mut found = Vec::new();
     let entries = std::fs::read_dir(dir)
         .with_context(|| format!("reading Ghost Protocol registry at {}", dir.display()))?;
@@ -122,13 +150,35 @@ pub fn instances_in(dir: &Path, now_epoch_secs: f64, check_pid: bool) -> Result<
         let Ok(entry) = serde_json::from_slice::<Value>(&bytes) else {
             continue;
         };
-        let Some(instance) = parse_entry(&entry, now_epoch_secs, check_pid) else {
+        let Some((instance, status)) = parse_entry_with_status(&entry, now_epoch_secs, check_pid)
+        else {
             continue;
         };
-        found.push(instance);
+        found.push(RegistryEntry {
+            file: path,
+            instance,
+            status,
+        });
     }
-    found.sort_by_key(|inst| (inst.character_name.clone().unwrap_or_default(), inst.pid));
+    found.sort_by_key(|e| {
+        (
+            e.instance.character_name.clone().unwrap_or_default(),
+            e.instance.pid,
+        )
+    });
     Ok(found)
+}
+
+/// Lists running game clients from `dir`.
+///
+/// When `check_pid` is true, entries whose PID is no longer alive are skipped. Entries whose
+/// `heartbeat` is older than `STALE_HEARTBEAT_SECS` relative to `now_epoch_secs` are skipped.
+pub fn instances_in(dir: &Path, now_epoch_secs: f64, check_pid: bool) -> Result<Vec<Instance>> {
+    Ok(scan_registry_in(dir, now_epoch_secs, check_pid)?
+        .into_iter()
+        .filter(|e| e.status == InstanceStatus::Live)
+        .map(|e| e.instance)
+        .collect())
 }
 
 /// Selects one instance from `instances`, filtering by optional character name (case-insensitive)
@@ -190,24 +240,31 @@ pub fn select_instance<'a>(
     }
 }
 
-fn parse_entry(entry: &Value, now_epoch_secs: f64, check_pid: bool) -> Option<Instance> {
+fn parse_entry_with_status(
+    entry: &Value,
+    now_epoch_secs: f64,
+    check_pid: bool,
+) -> Option<(Instance, InstanceStatus)> {
     let pid = entry["pid"].as_u64()?;
     if pid == 0 {
         return None;
     }
+    let endpoint = parse_endpoint(entry)?;
     let heartbeat = entry["heartbeat"].as_f64();
-    if let Some(hb) = heartbeat
+
+    let status = if check_pid && !process_alive(pid) {
+        InstanceStatus::DeadProcess
+    } else if let Some(hb) = heartbeat
         && (now_epoch_secs - hb) > STALE_HEARTBEAT_SECS
     {
-        return None;
-    }
-    if check_pid && !process_alive(pid) {
-        return None;
-    }
+        InstanceStatus::StaleHeartbeat {
+            age_s: (now_epoch_secs - hb).max(0.0),
+        }
+    } else {
+        InstanceStatus::Live
+    };
 
-    let endpoint = parse_endpoint(entry)?;
-
-    Some(Instance {
+    let instance = Instance {
         schema: entry["schema"].as_u64(),
         instance_id: entry["instance_id"].as_str().map(str::to_owned),
         pid,
@@ -221,7 +278,9 @@ fn parse_entry(entry: &Value, now_epoch_secs: f64, check_pid: bool) -> Option<In
             .map(str::to_owned),
         solar_system_id: parse_optional_u64(&entry["solar_system_id"]),
         ship_item_id: parse_optional_u64(&entry["ship_item_id"]),
-    })
+    };
+
+    Some((instance, status))
 }
 
 fn parse_endpoint(entry: &Value) -> Option<Endpoint> {
@@ -344,6 +403,12 @@ mod tests {
             list[0].endpoint,
             Endpoint::UnixSocket(PathBuf::from("/tmp/aabbccdd.sock"))
         );
+
+        let scanned = scan_registry_in(dir.path(), now, false).unwrap();
+        assert_eq!(scanned.len(), 2);
+        assert!(scanned
+            .iter()
+            .any(|e| matches!(e.status, InstanceStatus::StaleHeartbeat { age_s } if age_s >= 49.0)));
 
         let picked = select_instance(&list, Some("pilotone"), None).unwrap();
         assert_eq!(picked.pid, 1234);

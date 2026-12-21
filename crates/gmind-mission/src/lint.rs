@@ -376,7 +376,11 @@ fn ends_in_safe_cover(steps: &[MissionStep]) -> bool {
             Step::Shade { .. } => shaded = true,
             Step::Travel { shade, .. } => shaded = *shade == Some(true),
             Step::Dock { stay, .. } => shaded = *stay,
-            Step::Wait { .. } | Step::Use { .. } | Step::Refuel { .. } | Step::SetModuleOnline { .. } => {}
+            Step::Wait { .. }
+            | Step::Recharge { .. }
+            | Step::Use { .. }
+            | Step::Refuel { .. }
+            | Step::SetModuleOnline { .. } => {}
             _ => shaded = false,
         }
     }

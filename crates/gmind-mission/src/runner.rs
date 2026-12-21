@@ -163,11 +163,58 @@ async fn plan_step_dry_run(
             point: Some(point),
             gap,
             ..
-        } => json!({
+        }
+        | Step::Route { point, gap } => json!({
             "action": "fly_to_point",
             "point": point,
             "gap_m": gap.unwrap_or(POINT_GAP_M),
         }),
+        Step::Recharge { to } => {
+            let vitals = client.call("get_vitals", json!({})).await?;
+            let current = vitals["capacitor"].as_f64().unwrap_or(0.0);
+            json!({"action": "recharge", "current_mj": current, "target_mj": to})
+        }
+        Step::TakeNearby {
+            object_type,
+            count,
+            radius,
+        } => {
+            let r = radius.unwrap_or(30_000.0);
+            let limit = count.unwrap_or(1);
+            let nearby = client
+                .call("list_nearby", json!({"distance": r, "skip_category_ids": [2]}))
+                .await?;
+            let found: Vec<String> = nearby["objects"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|o| {
+                    o["type_name"]
+                        .as_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(object_type))
+                })
+                .filter_map(|o| {
+                    o["ball_id"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| o["ball_id"].as_u64().map(|n| n.to_string()))
+                })
+                .take(limit)
+                .collect();
+            json!({"action": "take_nearby", "type": object_type, "matched": found.len(), "targets": found})
+        }
+        Step::LootNearby {
+            object_type,
+            radius,
+            ..
+        } => {
+            let r = radius.unwrap_or(30_000.0);
+            let nearby = client
+                .call("list_nearby", json!({"distance": r, "skip_category_ids": [2]}))
+                .await?;
+            let found = matching_loot_targets(&nearby, object_type.as_deref());
+            json!({"action": "loot_nearby", "type": object_type, "matched": found.len(), "targets": found})
+        }
         Step::Shade { radius, clearance } => {
             let temp = client.call("get_temperature", json!({})).await?;
             let ext = temp["external"].as_f64().unwrap_or(0.0);
@@ -299,7 +346,8 @@ async fn execute_step(
             point: Some(point),
             gap,
             ..
-        } => {
+        }
+        | Step::Route { point, gap } => {
             let arrival = fly_point_guarded(
                 client,
                 *point,
@@ -310,6 +358,108 @@ async fn execute_step(
             )
             .await?;
             json!({"point": point, "external_k": arrival.external_k})
+        }
+        Step::Recharge { to } => {
+            let mut last_cap = 0.0;
+            for _ in 0..options.max_flight_polls {
+                let snap = read_safety_snapshot(client, &options.limits).await?;
+                if let SafetyVerdict::Refuse(reasons) =
+                    evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
+                {
+                    let _ = client.call("stop", json!({})).await;
+                    bail!("aborted during recharge: {}", reasons.join("; "));
+                }
+                last_cap = snap.capacitor;
+                if snap.capacitor >= *to {
+                    return Ok(StepOutcome {
+                        index: idx,
+                        step: step.kind().into(),
+                        status: "ok".into(),
+                        detail: json!({"capacitor_mj": snap.capacitor, "target_mj": to}),
+                    });
+                }
+                client.wait_event(&[], options.poll_interval).await?;
+            }
+            bail!(
+                "capacitor did not reach {to:.1} MJ before timeout (last reading {last_cap:.1} MJ)"
+            );
+        }
+        Step::TakeNearby {
+            object_type,
+            count,
+            radius,
+        } => {
+            let r = radius.unwrap_or(30_000.0);
+            let limit = count.unwrap_or(1);
+            let nearby = client
+                .call("list_nearby", json!({"distance": r, "skip_category_ids": [2]}))
+                .await?;
+            let targets: Vec<String> = nearby["objects"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|o| {
+                    o["type_name"]
+                        .as_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(object_type))
+                })
+                .filter_map(|o| {
+                    o["ball_id"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| o["ball_id"].as_u64().map(|n| n.to_string()))
+                })
+                .take(limit)
+                .collect();
+            if targets.is_empty() {
+                bail!(
+                    "no \"{object_type}\" found within {:.0} km",
+                    r / 1000.0
+                );
+            }
+            let mut taken = 0usize;
+            for ball_id in &targets {
+                let dist = client
+                    .call("get_direction", json!({"ball_id": ball_id}))
+                    .await
+                    .ok()
+                    .and_then(|d| d["distance"].as_f64())
+                    .unwrap_or(0.0);
+                if dist > 1_500.0 {
+                    fly_object_guarded(client, ball_id, 1_000.0, baseline_hull_damage, options)
+                        .await?;
+                }
+                client.call("take", json!({"ball_id": ball_id})).await?;
+                taken += 1;
+            }
+            json!({"type": object_type, "taken": taken})
+        }
+        Step::LootNearby {
+            object_type,
+            radius,
+            ..
+        } => {
+            let r = radius.unwrap_or(30_000.0);
+            let nearby = client
+                .call("list_nearby", json!({"distance": r, "skip_category_ids": [2]}))
+                .await?;
+            let targets = matching_loot_targets(&nearby, object_type.as_deref());
+            let mut looted = 0usize;
+            for ball_id in &targets {
+                let dist = client
+                    .call("get_direction", json!({"ball_id": ball_id}))
+                    .await
+                    .ok()
+                    .and_then(|d| d["distance"].as_f64())
+                    .unwrap_or(0.0);
+                if dist > 2_000.0 {
+                    fly_object_guarded(client, ball_id, 1_500.0, baseline_hull_damage, options)
+                        .await?;
+                }
+                client.call("loot", json!({"ball_id": ball_id})).await?;
+                looted += 1;
+            }
+            json!({"type": object_type, "looted": looted})
         }
         Step::Travel {
             target: None,
@@ -576,6 +726,36 @@ async fn monitor_guided_flight(
     bail!("guided flight did not finish before safety poll timeout")
 }
 
+fn matching_loot_targets(nearby: &Value, object_type: Option<&str>) -> Vec<String> {
+    nearby["objects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|o| {
+            object_type.is_none_or(|want| {
+                o["type_name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(want))
+            })
+        })
+        .filter(|o| {
+            o["group_name"].as_str() == Some("Spawn Container")
+                || o["type_name"].as_str().is_some_and(|n| {
+                    n.contains("Container")
+                        || n.contains("Cache")
+                        || n.contains("Locker")
+                        || n.contains("Tank")
+                })
+        })
+        .filter_map(|o| {
+            o["ball_id"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| o["ball_id"].as_u64().map(|n| n.to_string()))
+        })
+        .collect()
+}
+
 async fn find_cargo_item(client: &mut impl GhostClient, type_name: &str) -> Result<Option<Value>> {
     let cargo = client.call("list_cargo", json!({})).await?;
     Ok(cargo["items"]
@@ -767,5 +947,94 @@ mod tests {
         .unwrap_err();
         assert!(format!("{err:#}").contains("aborted flight for safety"));
         assert!(client.history().iter().any(|c| c.command == "stop"));
+    }
+
+    #[tokio::test]
+    async fn recharge_waits_until_target_mj_and_route_flies_to_point() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        client.set_default(
+            "get_temperature",
+            json!({"external": 90.0, "internal": 120.0, "overheat_at": 500.0}),
+        );
+        // Preflight reads 120 MJ, first recharge poll 150 MJ, second poll 210 MJ.
+        client.push_reply(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 120.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+        );
+        client.push_reply(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 150.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+        );
+        client.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 210.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+        );
+
+        let steps = parse_mission_str(
+            r#"[
+                {"do": "route", "point": [10500.0, 200.0, 0.0], "gap": 40},
+                {"do": "recharge", "to": 200}
+            ]"#,
+        )
+        .unwrap();
+
+        let report = run_mission(
+            &mut client,
+            &steps,
+            &RunOptions {
+                poll_interval: Duration::ZERO,
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.steps.len(), 2);
+        assert_eq!(report.steps[1].detail["capacitor_mj"], json!(210.0));
+    }
+
+    #[tokio::test]
+    async fn take_and_loot_nearby_resolve_objects_and_call_commands() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        client.set_default(
+            "get_temperature",
+            json!({"external": 85.0, "internal": 110.0, "overheat_at": 500.0}),
+        );
+        client.set_default(
+            "list_nearby",
+            json!({
+                "objects": [
+                    {"ball_id": "loose-1", "type_name": "Salvage Crate", "distance": 900.0},
+                    {"ball_id": "box-1", "group_name": "Spawn Container", "type_name": "C-Container", "distance": 1200.0}
+                ]
+            }),
+        );
+        client.set_default("get_direction", json!({"distance": 900.0}));
+        client.set_default("take", json!({"ok": true}));
+        client.set_default("loot", json!({"ok": true}));
+
+        let steps = parse_mission_str(
+            r#"[
+                {"do": "take_nearby", "type": "Salvage Crate", "count": 1},
+                {"do": "loot_nearby", "type": "C-Container"}
+            ]"#,
+        )
+        .unwrap();
+
+        let report = run_mission(
+            &mut client,
+            &steps,
+            &RunOptions {
+                poll_interval: Duration::ZERO,
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.steps[0].detail["taken"], json!(1));
+        assert_eq!(report.steps[1].detail["looted"], json!(1));
+        assert!(client.history().iter().any(|c| c.command == "take"));
+        assert!(client.history().iter().any(|c| c.command == "loot"));
     }
 }

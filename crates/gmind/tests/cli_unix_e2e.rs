@@ -1,0 +1,432 @@
+//! End-to-end CLI tests exercising the compiled `gmind` binary against a real framed Unix domain
+//! socket server (instances, pair, doctor, status, events, run --dry-run, and live run).
+
+#![cfg(unix)]
+
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixListener;
+
+fn gmind_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_gmind")
+}
+
+fn registry_path_under(home: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        home.join("Library")
+            .join("Application Support")
+            .join("frontier-client-api")
+            .join("registry")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        home.join(".local")
+            .join("share")
+            .join("frontier-client-api")
+            .join("registry")
+    }
+}
+
+async fn read_frame(stream: &mut tokio::net::UnixStream) -> Option<Value> {
+    let mut hdr = [0u8; 4];
+    stream.read_exact(&mut hdr).await.ok()?;
+    let len = u32::from_be_bytes(hdr) as usize;
+    let mut buf = vec![0u8; len];
+    stream.read_exact(&mut buf).await.ok()?;
+    serde_json::from_slice(&buf).ok()
+}
+
+async fn write_frame(stream: &mut tokio::net::UnixStream, value: &Value) {
+    let bytes = serde_json::to_vec(value).unwrap();
+    let len = (bytes.len() as u32).to_be_bytes();
+    stream.write_all(&len).await.unwrap();
+    stream.write_all(&bytes).await.unwrap();
+    stream.flush().await.unwrap();
+}
+
+fn handle_catalog_call(cmd: &str, shaded: &Arc<AtomicBool>) -> Value {
+    match cmd {
+        "get_ship_state" => json!({
+            "in_space": true,
+            "ball_id": "self-1",
+            "ship_name": "E2E Scout",
+            "type_name": "Reflex",
+            "solar_system_id": 30000001,
+            "position": [10_000.0, 0.0, 0.0],
+            "speed": 0.0
+        }),
+        "get_temperature" => {
+            let ext = if shaded.load(Ordering::SeqCst) {
+                95.0
+            } else {
+                540.0
+            };
+            json!({"external": ext, "internal": 150.0, "overheat_at": 500.0})
+        }
+        "get_shell_status" => json!({"shell_points": 3.0, "shell_points_cap": 100.0}),
+        "get_vitals" => json!({
+            "hull_hp": 2000.0,
+            "hull_damage": 0.0,
+            "capacitor": 240.0,
+            "capacitor_capacity": 250.0,
+            "fuel": 500.0
+        }),
+        "list_ships" => json!({"ships": []}),
+        "list_modules" => json!({
+            "modules": [
+                {"module_id": 1, "type_name": "Emergency Printer", "group_name": "Printer", "online": true}
+            ]
+        }),
+        "list_nearby" => json!({
+            "objects": [
+                {"ball_id": "ast-e2e", "category_name": "Asteroid", "type_name": "Silicate", "distance": 1_800.0}
+            ]
+        }),
+        "get_direction" => json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 2_000.0, "distance": 1_800.0}),
+        "list_landmarks" => json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}),
+        "fly_to" => {
+            shaded.store(true, Ordering::SeqCst);
+            json!({"ok": true})
+        }
+        "stop" => json!({"ok": true}),
+        "get_flight_input" => json!({"guided": {"flight": null}}),
+        other => json!({"echo": other}),
+    }
+}
+
+#[tokio::test]
+async fn end_to_end_cli_over_framed_unix_socket() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let unique = format!("gmind-e2e-{}", std::process::id());
+    let home = std::env::temp_dir().join(&unique);
+    let _ = std::fs::remove_dir_all(&home);
+    let reg_dir = registry_path_under(&home);
+    std::fs::create_dir_all(&reg_dir).unwrap();
+    std::fs::set_permissions(&reg_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Keep the Unix socket path short so macOS's 103-byte sun_path limit is never exceeded.
+    let sock_path = PathBuf::from(format!("/tmp/{unique}.sock"));
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let token_dir = home.join("tokens");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+
+    let reg_entry = json!({
+        "schema": 1,
+        "instance_id": "client-e2e-aabbccdd",
+        "pid": std::process::id(),
+        "socket_path": sock_path.to_str().unwrap(),
+        "started_at": now - 5.0,
+        "heartbeat": now,
+        "character_id": 1001,
+        "character_name": "MacPilot",
+        "solar_system_id": 30000001
+    });
+    std::fs::write(reg_dir.join("client-e2e-aabbccdd.json"), reg_entry.to_string()).unwrap();
+
+    let shaded = Arc::new(AtomicBool::new(false));
+    let fly_seen = Arc::new(AtomicBool::new(false));
+    let lease_released = Arc::new(AtomicBool::new(false));
+
+    let shaded_srv = shaded.clone();
+    let fly_srv = fly_seen.clone();
+    let rel_srv = lease_released.clone();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let shaded_c = shaded_srv.clone();
+            let fly_c = fly_srv.clone();
+            let rel_c = rel_srv.clone();
+            tokio::spawn(async move {
+                while let Some(msg) = read_frame(&mut stream).await {
+                    if let Some(batch) = msg.as_array() {
+                        let replies: Vec<Value> = batch
+                            .iter()
+                            .map(|item| {
+                                let id = item["id"].as_u64().unwrap();
+                                let cmd = item["params"]["command"].as_str().unwrap();
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": handle_catalog_call(cmd, &shaded_c)
+                                })
+                            })
+                            .collect();
+                        write_frame(&mut stream, &Value::Array(replies)).await;
+                        continue;
+                    }
+
+                    let id = msg["id"].as_u64().unwrap();
+                    let method = msg["method"].as_str().unwrap();
+                    let params = &msg["params"];
+
+                    match method {
+                        "handshake" => {
+                            write_frame(
+                                &mut stream,
+                                &json!({"jsonrpc": "2.0", "id": id, "result": {"protocol": 1}}),
+                            )
+                            .await;
+                        }
+                        "ping" => {
+                            write_frame(
+                                &mut stream,
+                                &json!({"jsonrpc": "2.0", "id": id, "result": {"pong": true}}),
+                            )
+                            .await;
+                        }
+                        "pair" => {
+                            write_frame(
+                                &mut stream,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "token": "e2e_token_43_chars_long_1234567890123456789",
+                                        "program": params["program"],
+                                        "character": params["character"],
+                                        "scopes": params["scopes"],
+                                        "created": "2026-12-21T00:00:00Z"
+                                    }
+                                }),
+                            )
+                            .await;
+                        }
+                        "control_claim" => {
+                            write_frame(
+                                &mut stream,
+                                &json!({"jsonrpc": "2.0", "id": id, "result": {"lease": "e2e-lease-1", "ttl_seconds": 120}}),
+                            )
+                            .await;
+                        }
+                        "control_renew" => {
+                            write_frame(
+                                &mut stream,
+                                &json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}}),
+                            )
+                            .await;
+                        }
+                        "control_release" => {
+                            rel_c.store(true, Ordering::SeqCst);
+                            write_frame(
+                                &mut stream,
+                                &json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}}),
+                            )
+                            .await;
+                        }
+                        "subscribe" => {
+                            write_frame(
+                                &mut stream,
+                                &json!({"jsonrpc": "2.0", "id": id, "result": {"events": ["temp", "nav"]}}),
+                            )
+                            .await;
+                            write_frame(
+                                &mut stream,
+                                &json!({"jsonrpc": "2.0", "method": "event", "params": {"event": "temp", "external": 100.0}}),
+                            )
+                            .await;
+                            write_frame(
+                                &mut stream,
+                                &json!({"jsonrpc": "2.0", "method": "event", "params": {"event": "nav", "speed": 0.0}}),
+                            )
+                            .await;
+                            break;
+                        }
+                        "call" => {
+                            let cmd = params["command"].as_str().unwrap();
+                            if cmd == "fly_to" {
+                                fly_c.store(true, Ordering::SeqCst);
+                            }
+                            let result = handle_catalog_call(cmd, &shaded_c);
+                            write_frame(
+                                &mut stream,
+                                &json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                            )
+                            .await;
+                        }
+                        _ => {
+                            write_frame(
+                                &mut stream,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {"code": -32601, "message": "unknown", "data": {"code": "unknown"}}
+                                }),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // 1. instances sees our live MacPilot entry.
+    let out = tokio::task::spawn_blocking({
+        let home = home.clone();
+        let token_dir = token_dir.clone();
+        move || {
+            Command::new(gmind_bin())
+                .args(["instances", "--json"])
+                .env("HOME", &home)
+                .env("GMIND_TOKEN_DIR", &token_dir)
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "instances failed: {}", String::from_utf8_lossy(&out.stderr));
+    let inst_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(inst_json["instances"][0]["character_name"], "MacPilot");
+
+    // 2. pair saves token privately without printing the token value.
+    let out = tokio::task::spawn_blocking({
+        let home = home.clone();
+        let token_dir = token_dir.clone();
+        move || {
+            Command::new(gmind_bin())
+                .args(["pair"])
+                .env("HOME", &home)
+                .env("GMIND_TOKEN_DIR", &token_dir)
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "pair failed: {}", String::from_utf8_lossy(&out.stderr));
+    let pair_stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!pair_stdout.contains("e2e_token_43_chars"));
+
+    // 3. doctor passes handshake, ping, token, and authenticated read.
+    let out = tokio::task::spawn_blocking({
+        let home = home.clone();
+        let token_dir = token_dir.clone();
+        move || {
+            Command::new(gmind_bin())
+                .args(["doctor", "--json"])
+                .env("HOME", &home)
+                .env("GMIND_TOKEN_DIR", &token_dir)
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success());
+    let doc_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let checks = doc_json["checks"].as_array().unwrap();
+    assert!(checks.iter().any(|c| c["check"] == "handshake" && c["status"] == "PASS"));
+    assert!(checks.iter().any(|c| c["check"] == "auth_read" && c["status"] == "PASS"));
+
+    // 4. status returns safe preflight and fitted module.
+    let out = tokio::task::spawn_blocking({
+        let home = home.clone();
+        let token_dir = token_dir.clone();
+        move || {
+            Command::new(gmind_bin())
+                .args(["status", "--json"])
+                .env("HOME", &home)
+                .env("GMIND_TOKEN_DIR", &token_dir)
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "status failed: {}", String::from_utf8_lossy(&out.stderr));
+    let status_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status_json["preflight_safe"], true);
+    assert_eq!(status_json["modules"][0]["type_name"], "Emergency Printer");
+
+    // 5. events streams 2 events and exits cleanly.
+    let out = tokio::task::spawn_blocking({
+        let home = home.clone();
+        let token_dir = token_dir.clone();
+        move || {
+            Command::new(gmind_bin())
+                .args(["events", "--limit", "2", "--json"])
+                .env("HOME", &home)
+                .env("GMIND_TOKEN_DIR", &token_dir)
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "events failed: {}", String::from_utf8_lossy(&out.stderr));
+    let lines: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+    assert_eq!(lines.len(), 2);
+
+    // 6. run --dry-run plans asteroid shade without calling fly_to.
+    let mission_path = home.join("test-mission.json");
+    std::fs::write(
+        &mission_path,
+        r#"[{"do": "travel", "target": {"category": "Asteroid"}, "shade": true}]"#,
+    )
+    .unwrap();
+    let out = tokio::task::spawn_blocking({
+        let home = home.clone();
+        let token_dir = token_dir.clone();
+        let m = mission_path.clone();
+        move || {
+            Command::new(gmind_bin())
+                .args(["run", "--dry-run", "--json"])
+                .arg(&m)
+                .env("HOME", &home)
+                .env("GMIND_TOKEN_DIR", &token_dir)
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "dry-run failed: {}", String::from_utf8_lossy(&out.stderr));
+    let dry_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["steps"][0]["detail"]["target_ball_id"], "ast-e2e");
+    assert!(!fly_seen.load(Ordering::SeqCst));
+
+    // 7. live run claims lease, flies into shade, and releases lease.
+    let out = tokio::task::spawn_blocking({
+        let home = home.clone();
+        let token_dir = token_dir.clone();
+        let m = mission_path.clone();
+        move || {
+            Command::new(gmind_bin())
+                .args(["run", "--json"])
+                .arg(&m)
+                .env("HOME", &home)
+                .env("GMIND_TOKEN_DIR", &token_dir)
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "live run failed: {}", String::from_utf8_lossy(&out.stderr));
+    let live_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(live_json["dry_run"], false);
+    assert_eq!(live_json["steps"][0]["detail"]["shaded"], true);
+    assert!(fly_seen.load(Ordering::SeqCst));
+    assert!(lease_released.load(Ordering::SeqCst));
+
+    server.abort();
+    let _ = std::fs::remove_file(&sock_path);
+    let _ = std::fs::remove_dir_all(&home);
+}

@@ -457,6 +457,432 @@ impl Serialize for MissionStep {
     }
 }
 
+/// Self-documenting summary for one mission step kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct StepDoc {
+    pub kind: &'static str,
+    pub executable: bool,
+    pub fields: &'static str,
+    pub summary: &'static str,
+}
+
+/// Reference list of all typed mission step kinds accepted by `gmind-mission`.
+pub const STEP_DOCS: &[StepDoc] = &[
+    StepDoc {
+        kind: "travel",
+        executable: true,
+        fields: "target ({type|category|ball_id}) OR point [x,y,z], gap?, shade?, expect?, fallback?",
+        summary: "Fly to a target object, anti-sun shade point behind it (shade: true), or coordinate",
+    },
+    StepDoc {
+        kind: "route",
+        executable: true,
+        fields: "point [x,y,z], gap?",
+        summary: "Guided flight to a 3D coordinate with obstacle avoidance",
+    },
+    StepDoc {
+        kind: "shade",
+        executable: true,
+        fields: "radius?, clearance?",
+        summary: "If sunlit, fly to the anti-sun shadow behind the nearest asteroid or large occluder",
+    },
+    StepDoc {
+        kind: "wait",
+        executable: true,
+        fields: "seconds",
+        summary: "Hold position for N seconds while renewing lease and monitoring safety",
+    },
+    StepDoc {
+        kind: "recharge",
+        executable: true,
+        fields: "to",
+        summary: "Wait until capacitor charge reaches `to` MJ while monitoring safety",
+    },
+    StepDoc {
+        kind: "use",
+        executable: true,
+        fields: "type",
+        summary: "Use a consumable item from cargo by type name",
+    },
+    StepDoc {
+        kind: "refuel",
+        executable: true,
+        fields: "amount?, fuel_type?, floor_kg?, to_kg?",
+        summary: "Load fuel from cargo into the ship's fuel bay",
+    },
+    StepDoc {
+        kind: "take_nearby",
+        executable: true,
+        fields: "type, count?, radius?",
+        summary: "Fly within reach of loose objects of `type` and pick them up whole",
+    },
+    StepDoc {
+        kind: "loot_nearby",
+        executable: true,
+        fields: "type?, radius?, room?",
+        summary: "Fly within reach of nearby containers or wrecks and loot them",
+    },
+    StepDoc {
+        kind: "dock",
+        executable: true,
+        fields: "target, take?, stay?",
+        summary: "Dock at a station or assembly; undocks afterward unless stay: true",
+    },
+    StepDoc {
+        kind: "undock",
+        executable: true,
+        fields: "(none)",
+        summary: "Undock from the current station or assembly",
+    },
+    StepDoc {
+        kind: "install",
+        executable: true,
+        fields: "type",
+        summary: "Fit an interior module from cargo by type name",
+    },
+    StepDoc {
+        kind: "install_exterior",
+        executable: true,
+        fields: "type, facing?",
+        summary: "Fit an exterior module from cargo by type name on an optional hull facing",
+    },
+    StepDoc {
+        kind: "uninstall",
+        executable: true,
+        fields: "type",
+        summary: "Uninstall a fitted module back to cargo by type name",
+    },
+    StepDoc {
+        kind: "set_module_online",
+        executable: true,
+        fields: "module (type name or {type}), online?",
+        summary: "Bring a fitted module online or offline by type name",
+    },
+    StepDoc {
+        kind: "call",
+        executable: true,
+        fields: "command, arguments?",
+        summary: "Run a raw catalog command (requires --allow-raw-call; rejected by lint --strict)",
+    },
+    StepDoc {
+        kind: "craft",
+        executable: false,
+        fields: "module (type name or {type}) | module_id, recipe_id, runs?, keep?, fit?",
+        summary: "Parsed and linted; executed by downstream industrial controller",
+    },
+    StepDoc {
+        kind: "finish_orders",
+        executable: false,
+        fields: "among_players?",
+        summary: "Parsed and linted; executed by downstream industrial controller",
+    },
+    StepDoc {
+        kind: "cast",
+        executable: false,
+        fields: "gate_to? | point? | target_id?, refuel?, exit_candidates?",
+        summary: "Parsed and linted; requires full thermal certifier before execution",
+    },
+    StepDoc {
+        kind: "static_cast",
+        executable: false,
+        fields: "target",
+        summary: "Parsed and linted; requires full thermal certifier before execution",
+    },
+    StepDoc {
+        kind: "jump",
+        executable: false,
+        fields: "gate_to? | target?",
+        summary: "Parsed and linted; requires full thermal certifier before execution",
+    },
+    StepDoc {
+        kind: "scout_system",
+        executable: false,
+        fields: "expect_system?, refuel?",
+        summary: "Parsed and linted; executed by downstream scout controller",
+    },
+    StepDoc {
+        kind: "backtrack",
+        executable: false,
+        fields: "distance?, log_path?",
+        summary: "Parsed and linted; executed by downstream flight controller",
+    },
+    StepDoc {
+        kind: "creche_exit",
+        executable: false,
+        fields: "(none)",
+        summary: "Parsed and linted; executed by downstream recovery controller",
+    },
+    StepDoc {
+        kind: "harvest",
+        executable: false,
+        fields: "kind, stock, yields, target?, room?, max_cuts?, cut_s?, max_rock_s?, only_wanted?",
+        summary: "Parsed and linted; executed by downstream mining controller",
+    },
+    StepDoc {
+        kind: "extract",
+        executable: false,
+        fields: "want?, seconds?, return_to?, cast_to?, cast_target_id?, cast_away?",
+        summary: "Parsed and linted; executed by downstream extraction controller",
+    },
+];
+
+/// Returns a JSON Schema (Draft 2020-12) describing the bare JSON array mission format accepted
+/// by `gmind-mission`, suitable for editor validation and autocompletion.
+pub fn mission_json_schema() -> Value {
+    use serde_json::json;
+
+    let vec3 = json!({
+        "type": "array",
+        "items": { "type": "number" },
+        "minItems": 3,
+        "maxItems": 3
+    });
+
+    let target_ref = json!({ "$ref": "#/$defs/target" });
+    let module_target_ref = json!({ "$ref": "#/$defs/module_target" });
+
+    let step_variants = vec![
+        json!({
+            "type": "object",
+            "required": ["do"],
+            "properties": {
+                "do": { "const": "travel" },
+                "target": target_ref,
+                "point": vec3,
+                "gap": { "type": "number", "minimum": 0 },
+                "shade": { "type": "boolean" },
+                "expect": { "type": "string" },
+                "fallback": vec3,
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "required": ["do", "point"],
+            "properties": {
+                "do": { "const": "route" },
+                "point": vec3,
+                "gap": { "type": "number", "minimum": 0 },
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "required": ["do"],
+            "properties": {
+                "do": { "const": "shade" },
+                "radius": { "type": "number", "exclusiveMinimum": 0 },
+                "clearance": { "type": "number", "minimum": 0 },
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "required": ["do", "seconds"],
+            "properties": {
+                "do": { "const": "wait" },
+                "seconds": { "type": "number", "minimum": 0 },
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "required": ["do", "to"],
+            "properties": {
+                "do": { "const": "recharge" },
+                "to": { "type": "number", "exclusiveMinimum": 0 },
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "required": ["do", "type"],
+            "properties": {
+                "do": { "const": "use" },
+                "type": { "type": "string" },
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "required": ["do"],
+            "properties": {
+                "do": { "const": "refuel" },
+                "amount": { "type": "integer", "minimum": 0 },
+                "fuel_type": { "type": "string" },
+                "floor_kg": { "type": "number", "minimum": 0 },
+                "to_kg": { "type": "number", "minimum": 0 },
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "required": ["do", "target"],
+            "properties": {
+                "do": { "const": "dock" },
+                "target": target_ref,
+                "take": { "type": "boolean" },
+                "stay": { "type": "boolean" },
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "required": ["do"],
+            "properties": {
+                "do": { "const": "undock" },
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "required": ["do", "type"],
+            "properties": {
+                "do": { "const": "install" },
+                "type": { "type": "string" },
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "required": ["do", "type"],
+            "properties": {
+                "do": { "const": "install_exterior" },
+                "type": { "type": "string" },
+                "facing": { "type": "string", "enum": ["x+", "x-", "y+", "y-", "up", "down"] },
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "required": ["do", "type"],
+            "properties": {
+                "do": { "const": "uninstall" },
+                "type": { "type": "string" },
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "required": ["do", "module"],
+            "properties": {
+                "do": { "const": "set_module_online" },
+                "module": module_target_ref,
+                "online": { "type": "boolean" },
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "required": ["do", "type"],
+            "properties": {
+                "do": { "const": "take_nearby" },
+                "type": { "type": "string" },
+                "count": { "type": "integer", "minimum": 1 },
+                "radius": { "type": "number", "exclusiveMinimum": 0 },
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "required": ["do"],
+            "properties": {
+                "do": { "const": "loot_nearby" },
+                "type": { "type": "string" },
+                "radius": { "type": "number", "exclusiveMinimum": 0 },
+                "room": { "type": "number", "minimum": 0 },
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "required": ["do", "command"],
+            "properties": {
+                "do": { "const": "call" },
+                "command": { "type": "string" },
+                "arguments": { "type": "object" },
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+    ];
+
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "gmind mission",
+        "description": "Portable EVE Frontier Ghost Protocol mission array",
+        "type": "array",
+        "minItems": 1,
+        "items": {
+            "oneOf": step_variants
+        },
+        "$defs": {
+            "target": {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "required": ["type"],
+                        "properties": {
+                            "type": { "type": "string" },
+                            "max_distance": { "type": "number", "exclusiveMinimum": 0 }
+                        },
+                        "additionalProperties": false
+                    },
+                    {
+                        "type": "object",
+                        "required": ["category"],
+                        "properties": {
+                            "category": { "type": "string" },
+                            "max_distance": { "type": "number", "exclusiveMinimum": 0 }
+                        },
+                        "additionalProperties": false
+                    },
+                    {
+                        "type": "string",
+                        "description": "Explicit ball_id (discouraged in portable missions)"
+                    }
+                ]
+            },
+            "module_target": {
+                "oneOf": [
+                    {
+                        "type": "string",
+                        "description": "Module type or group name, such as Emergency Printer"
+                    },
+                    {
+                        "type": "object",
+                        "required": ["type"],
+                        "properties": {
+                            "type": { "type": "string" }
+                        },
+                        "additionalProperties": false
+                    },
+                    {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Legacy numeric module_id (discouraged in portable missions)"
+                    }
+                ]
+            }
+        }
+    })
+}
+
 /// Parses a bare JSON array of mission steps, refusing unknown step kinds and unknown fields.
 pub fn parse_mission_str(input: &str) -> Result<Vec<MissionStep>> {
     let raw: Value = serde_json::from_str(input).context("mission is not valid JSON")?;
