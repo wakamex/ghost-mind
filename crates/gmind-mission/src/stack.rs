@@ -1312,6 +1312,366 @@ async fn maybe_install_collected(client: &mut impl GhostClient, collected: &Valu
     }
 }
 
+/// One live hot-reload event recorded while watching a `stack.toml` manifest during execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HotReloadEvent {
+    pub kind: String,
+    pub mission_id: String,
+    pub priority: Option<u32>,
+    pub detail: String,
+}
+
+/// Execution report returned by `run_stack_watched`.
+#[derive(Debug, Clone, Serialize)]
+pub struct WatchedStackReport {
+    pub preflight: SafetySnapshot,
+    pub hot_reloads: Vec<HotReloadEvent>,
+    pub steps: Vec<StepOutcome>,
+}
+
+/// Runs a `stack.toml` manifest live while watching it between every step so newly added missions
+/// (for example via `gmind stack add stack.toml --priority 2 missions/craft-salves.gmind`) join
+/// the active queue without stopping the runner or releasing the writer lease.
+///
+/// Hot-added missions must still pass strict lint, `requires`, and `LocalOverlay` checks; invalid
+/// additions are recorded in `hot_reloads` as `rejected` without disturbing running missions.
+pub async fn run_stack_watched(
+    client: &mut impl GhostClient,
+    stack_path: &Path,
+    overlay: &LocalOverlay,
+    options: &RunOptions,
+) -> Result<WatchedStackReport> {
+    run_stack_watched_with_hook(client, stack_path, overlay, options, |_| {}).await
+}
+
+async fn run_stack_watched_with_hook<F>(
+    client: &mut impl GhostClient,
+    stack_path: &Path,
+    overlay: &LocalOverlay,
+    options: &RunOptions,
+    mut after_step_hook: F,
+) -> Result<WatchedStackReport>
+where
+    F: FnMut(usize),
+{
+    let initial = load_stacked_missions_from_file(stack_path)?;
+    let limits = overlay.tighten_limits(options.limits);
+    let preflight = read_safety_snapshot(client, &limits).await?;
+
+    if let SafetyVerdict::Refuse(reasons) = evaluate_preflight(&preflight, &limits) {
+        bail!(
+            "watched stack refused by safety preflight: {}",
+            reasons.join("; ")
+        );
+    }
+    let overlay_refusals = overlay.check_snapshot(&preflight);
+    if !overlay_refusals.is_empty() {
+        bail!(
+            "watched stack refused by local overlay: {}",
+            overlay_refusals.join("; ")
+        );
+    }
+
+    let mut exec_opts = options.clone();
+    exec_opts.dry_run = false;
+    exec_opts.limits = limits;
+    exec_opts.avoid_zones = overlay.avoid_zones.clone();
+
+    let baseline_hull_damage = preflight.hull_damage;
+    let mut known_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut active_ids: BTreeSet<String> = BTreeSet::new();
+    let mut pending: Vec<MergedStep> = Vec::new();
+    let mut active_jobs: Vec<ActiveCraftJob> = Vec::new();
+    let mut hot_reloads: Vec<HotReloadEvent> = Vec::new();
+    let mut outcomes: Vec<StepOutcome> = Vec::new();
+
+    // Seed initial schedule.
+    let init_plan = build_stack_plan(client, &initial, overlay, &exec_opts).await?;
+    for m in &init_plan.missions {
+        known_keys.insert((m.id.clone(), m.mission_sha256.clone()));
+        active_ids.insert(m.id.clone());
+    }
+    pending.extend(init_plan.steps);
+
+    let mut last_raw = std::fs::read_to_string(stack_path).unwrap_or_default();
+    let mut step_counter = 0usize;
+
+    while !pending.is_empty() {
+        // 1. Check `stack.toml` for hot-added or removed missions before starting the next op.
+        if let Ok(cur_raw) = std::fs::read_to_string(stack_path)
+            && cur_raw != last_raw
+        {
+            last_raw = cur_raw;
+            match load_stacked_missions_from_file(stack_path) {
+                Ok(reloaded) => {
+                    let current_ids: BTreeSet<String> =
+                        reloaded.iter().map(|m| m.id.clone()).collect();
+                    // Cancel unstarted steps of removed missions (keeping already-started craft
+                    // collections safe so output is not orphaned).
+                    let removed_ids: Vec<String> = active_ids
+                        .difference(&current_ids)
+                        .cloned()
+                        .collect();
+                    for rem_id in removed_ids {
+                        let before = pending.len();
+                        pending.retain(|s| {
+                            s.mission_id != rem_id
+                                || matches!(s.action, ScheduledAction::CraftCollect { .. })
+                        });
+                        active_ids.remove(&rem_id);
+                        if pending.len() < before {
+                            hot_reloads.push(HotReloadEvent {
+                                kind: "removed".into(),
+                                mission_id: rem_id,
+                                priority: None,
+                                detail: "cancelled unstarted steps from active queue".into(),
+                            });
+                        }
+                    }
+
+                    // Admit any newly added (or updated) missions after strict lint + overlay +
+                    // live resolution.
+                    let mut newly_added: Vec<StackedMission> = Vec::new();
+                    for sm in reloaded {
+                        let Ok(sha) = mission_sha256(&sm.mission) else {
+                            continue;
+                        };
+                        let key = (sm.id.clone(), sha);
+                        if known_keys.contains(&key) {
+                            continue;
+                        }
+                        match build_stack_plan(client, std::slice::from_ref(&sm), overlay, &exec_opts)
+                            .await
+                        {
+                            Ok(sub_plan) => {
+                                known_keys.insert(key);
+                                active_ids.insert(sm.id.clone());
+                                hot_reloads.push(HotReloadEvent {
+                                    kind: "added".into(),
+                                    mission_id: sm.id.clone(),
+                                    priority: Some(sm.priority),
+                                    detail: format!(
+                                        "admitted {} op(s) into live queue at P{}",
+                                        sub_plan.steps.len(),
+                                        sm.priority
+                                    ),
+                                });
+                                pending.extend(sub_plan.steps);
+                                newly_added.push(sm);
+                            }
+                            Err(err) => {
+                                hot_reloads.push(HotReloadEvent {
+                                    kind: "rejected".into(),
+                                    mission_id: sm.id.clone(),
+                                    priority: Some(sm.priority),
+                                    detail: format!("{err:#}"),
+                                });
+                            }
+                        }
+                    }
+
+                    // Re-order pending ops so newly admitted non-blocking CraftStart ops kick off
+                    // ahead of remaining foreground work, and higher-priority missions lead.
+                    if !newly_added.is_empty() {
+                        reorder_pending_queue(&mut pending);
+                    }
+                }
+                Err(err) => {
+                    hot_reloads.push(HotReloadEvent {
+                        kind: "rejected".into(),
+                        mission_id: "<stack.toml>".into(),
+                        priority: None,
+                        detail: format!("failed to parse updated stack file: {err:#}"),
+                    });
+                }
+            }
+        }
+
+        if pending.is_empty() {
+            break;
+        }
+
+        // 2. Opportunistically collect any ready background craft jobs in priority order.
+        poll_and_collect_ready_jobs(client, &mut active_jobs).await;
+
+        let item = pending.remove(0);
+        let outcome = execute_merged_step(
+            client,
+            step_counter,
+            &item,
+            baseline_hull_damage,
+            &exec_opts,
+            &mut active_jobs,
+        )
+        .await?;
+        outcomes.push(outcome);
+        after_step_hook(step_counter);
+        step_counter += 1;
+    }
+
+    Ok(WatchedStackReport {
+        preflight,
+        hot_reloads,
+        steps: outcomes,
+    })
+}
+
+fn reorder_pending_queue(pending: &mut [MergedStep]) {
+    // Stable priority key:
+    // 0: non-blocking CraftStart (by priority)
+    // 1: regular foreground / quick steps (by priority)
+    // 2: CraftCollect (by priority)
+    pending.sort_by_key(|step| {
+        let phase = match step.action {
+            ScheduledAction::CraftStart { .. } => 0u8,
+            ScheduledAction::Step { .. } => 1u8,
+            ScheduledAction::CraftCollect { .. } => 2u8,
+        };
+        (phase, step.priority)
+    });
+}
+
+async fn execute_merged_step(
+    client: &mut impl GhostClient,
+    out_index: usize,
+    item: &MergedStep,
+    baseline_hull_damage: f64,
+    exec_opts: &RunOptions,
+    active_jobs: &mut Vec<ActiveCraftJob>,
+) -> Result<StepOutcome> {
+    match &item.action {
+        ScheduledAction::Step { step } => {
+            let mut res =
+                execute_step(client, out_index, step, baseline_hull_damage, exec_opts).await?;
+            res.step = format!("[P{} {}] {}", item.priority, item.mission_id, res.step);
+            Ok(res)
+        }
+        ScheduledAction::CraftStart {
+            module,
+            module_id,
+            recipe_id,
+            runs,
+            fit,
+            machine_key,
+        } => {
+            let cur = read_safety_snapshot(client, &exec_opts.limits).await?;
+            if let SafetyVerdict::Refuse(reasons) =
+                evaluate_inflight(&cur, baseline_hull_damage, &exec_opts.limits)
+            {
+                return Err(handle_inflight_abort(
+                    client,
+                    &cur,
+                    "aborted before craft_start for safety",
+                    &reasons,
+                    exec_opts,
+                )
+                .await);
+            }
+            let target = module
+                .clone()
+                .or_else(|| module_id.map(ModuleTarget::ById))
+                .context("craft_start missing module")?;
+            let resolved = resolve_module(client, &target).await?;
+            let ind = client.call("list_industry", json!({})).await?;
+            if let Some(state) = module_job_state(&ind, &resolved.module_id)
+                && state == "ready"
+            {
+                let _ = client
+                    .call(
+                        "collect_output",
+                        json!({"module_id": resolved.module_id, "destination_id": 0}),
+                    )
+                    .await?;
+            }
+            let mut start_args = json!({
+                "module_id": resolved.module_id,
+                "recipe_id": recipe_id,
+            });
+            if let Some(r) = runs {
+                start_args["runs"] = json!(r);
+            }
+            client.call("start_job", start_args).await?;
+            active_jobs.push(ActiveCraftJob {
+                machine_key: machine_key.clone(),
+                mission_id: item.mission_id.clone(),
+                priority: item.priority,
+                module_id: resolved.module_id.clone(),
+                module_name: resolved.type_name.clone(),
+                recipe_id: *recipe_id,
+                fit: *fit,
+                collected: false,
+            });
+            Ok(StepOutcome {
+                index: out_index,
+                step: format!("[P{} {}] craft_start", item.priority, item.mission_id),
+                status: "started".into(),
+                detail: json!({
+                    "machine": machine_key,
+                    "module": resolved.type_name,
+                    "module_id": resolved.module_id,
+                    "recipe_id": recipe_id,
+                    "runs": runs,
+                }),
+            })
+        }
+        ScheduledAction::CraftCollect {
+            module,
+            module_id,
+            recipe_id,
+            fit,
+            machine_key,
+        } => {
+            if let Some(job) = active_jobs.iter().find(|j| {
+                j.machine_key == *machine_key
+                    && j.mission_id == item.mission_id
+                    && j.recipe_id == *recipe_id
+                    && j.collected
+            }) {
+                return Ok(StepOutcome {
+                    index: out_index,
+                    step: format!("[P{} {}] craft_collect", item.priority, item.mission_id),
+                    status: "already_collected".into(),
+                    detail: json!({
+                        "machine": machine_key,
+                        "module": job.module_name,
+                        "recipe_id": recipe_id,
+                        "note": "collected opportunistically while foreground mission ran",
+                    }),
+                });
+            }
+            let target = module
+                .clone()
+                .or_else(|| module_id.map(ModuleTarget::ById))
+                .context("craft_collect missing module")?;
+            let resolved = resolve_module(client, &target).await?;
+            let collected = wait_and_collect_job(
+                client,
+                &resolved.module_id,
+                &resolved.type_name,
+                *recipe_id,
+                *fit,
+                baseline_hull_damage,
+                exec_opts,
+            )
+            .await?;
+            for job in active_jobs.iter_mut() {
+                if job.machine_key == *machine_key
+                    && job.mission_id == item.mission_id
+                    && job.recipe_id == *recipe_id
+                {
+                    job.collected = true;
+                }
+            }
+            Ok(StepOutcome {
+                index: out_index,
+                step: format!("[P{} {}] craft_collect", item.priority, item.mission_id),
+                status: "ok".into(),
+                detail: collected,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1537,5 +1897,151 @@ craft "Emergency Printer" recipe=68 runs=2
         let pos_collect = history.iter().position(|&c| c == "collect_output").unwrap();
         assert!(pos_start < pos_fly, "start_job should fire before foreground fly_to");
         assert!(pos_fly < pos_collect, "collect_output should happen after fly_to completes");
+    }
+
+    #[tokio::test]
+    async fn run_stack_watched_picks_up_hot_added_mission_without_restarting() {
+        let dir = tempfile::tempdir().unwrap();
+        let shade_path = dir.path().join("shade.gmind");
+        let craft_path = dir.path().join("craft.gmind");
+        let stack_path = dir.path().join("stack.toml");
+
+        std::fs::write(
+            &shade_path,
+            r#"mission "Shade Travel"
+format 1
+allow scopes observe, nav
+allow actions travel, wait
+---
+travel category:Asteroid shade
+wait 1s
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &craft_path,
+            r#"mission "Hot Craft"
+format 1
+allow scopes observe, nav, cargo, industry
+allow actions craft
+require module "Emergency Printer"
+---
+craft "Emergency Printer" recipe=68 runs=1
+"#,
+        )
+        .unwrap();
+
+        let initial_stack = StackFile {
+            format: 1,
+            missions: vec![StackFileEntry {
+                id: "shade".into(),
+                priority: 1,
+                path: shade_path.display().to_string(),
+                params: BTreeMap::new(),
+            }],
+        };
+        save_stack_file(&stack_path, &initial_stack).unwrap();
+
+        let mut client = MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "ship-1", "ship_name": "Scout", "type_name": "Reflex", "solar_system_id": 100, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default(
+            "get_temperature",
+            json!({"external": 80.0, "internal": 120.0, "overheat_at": 500.0}),
+        );
+        client.set_default(
+            "get_shell_status",
+            json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+        );
+        client.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 200.0, "capacitor_capacity": 200.0, "fuel": 400.0}),
+        );
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "ast-1", "category_name": "Asteroid", "type_name": "Silicate", "distance": 1_500.0}]}),
+        );
+        client.set_default(
+            "get_direction",
+            json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 1_700.0, "distance": 1_500.0}),
+        );
+        client.set_default(
+            "list_landmarks",
+            json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}),
+        );
+        client.set_default(
+            "list_modules",
+            json!({"modules": [{"module_id": 7, "type_name": "Emergency Printer", "group_name": "Printer", "online": true}]}),
+        );
+        client.set_default("fly_to", json!({"ok": true}));
+        client.set_default("stop", json!({"ok": true}));
+        client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        client.set_default("start_job", json!({"ok": true}));
+        client.push_reply(
+            "list_industry",
+            json!({"modules": [{"module_id": 7, "job": {"state": "idle"}}]}),
+        );
+        client.set_default(
+            "list_industry",
+            json!({"modules": [{"module_id": 7, "job": {"state": "ready"}}]}),
+        );
+        client.set_default(
+            "collect_output",
+            json!({"items": [{"type_name": "Thermal Salve", "quantity": 1.0}]}),
+        );
+
+        let stack_path_clone = stack_path.clone();
+        let craft_path_clone = craft_path.clone();
+        let shade_path_clone = shade_path.clone();
+
+        let report = run_stack_watched_with_hook(
+            &mut client,
+            &stack_path,
+            &LocalOverlay::default(),
+            &RunOptions {
+                poll_interval: Duration::ZERO,
+                ..RunOptions::default()
+            },
+            move |step_idx| {
+                // Mid-run after step 0 (travel), hot-add the P2 craft mission into stack.toml!
+                if step_idx == 0 {
+                    let updated = StackFile {
+                        format: 1,
+                        missions: vec![
+                            StackFileEntry {
+                                id: "shade".into(),
+                                priority: 1,
+                                path: shade_path_clone.display().to_string(),
+                                params: BTreeMap::new(),
+                            },
+                            StackFileEntry {
+                                id: "hot-craft".into(),
+                                priority: 2,
+                                path: craft_path_clone.display().to_string(),
+                                params: BTreeMap::new(),
+                            },
+                        ],
+                    };
+                    save_stack_file(&stack_path_clone, &updated).unwrap();
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            report
+                .hot_reloads
+                .iter()
+                .any(|e| e.kind == "added" && e.mission_id == "hot-craft"),
+            "expected hot-craft to be admitted mid-run, got: {:?}",
+            report.hot_reloads
+        );
+        assert!(client.history().iter().any(|c| c.command == "start_job"));
+        assert!(client.history().iter().any(|c| c.command == "collect_output"));
+        assert_eq!(report.steps.len(), 4);
     }
 }

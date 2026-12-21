@@ -588,6 +588,156 @@ pub async fn apply_plan(
     })
 }
 
+/// Per-step difference between two concrete `ExecutionPlan`s.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StepPlanDiff {
+    pub index: usize,
+    pub change: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_delta_m: Option<f64>,
+}
+
+/// Structured diff between an old and a new `ExecutionPlan` (`gmind plan --diff OLD.plan.json`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PlanDiff {
+    pub identical_plan: bool,
+    pub mission_changed: bool,
+    pub overlay_changed: bool,
+    pub scopes_added: Vec<String>,
+    pub scopes_removed: Vec<String>,
+    pub actions_added: Vec<String>,
+    pub actions_removed: Vec<String>,
+    pub step_diffs: Vec<StepPlanDiff>,
+}
+
+/// Compares two resolved `ExecutionPlan`s, surfacing scope changes, overlay changes, and concrete
+/// resolved destination or target deltas before applying.
+pub fn diff_plans(old: &ExecutionPlan, new: &ExecutionPlan) -> PlanDiff {
+    use std::collections::BTreeSet;
+    let old_scopes: BTreeSet<&str> = old.allowed_scopes.iter().map(String::as_str).collect();
+    let new_scopes: BTreeSet<&str> = new.allowed_scopes.iter().map(String::as_str).collect();
+    let old_actions: BTreeSet<&str> = old.allowed_actions.iter().map(String::as_str).collect();
+    let new_actions: BTreeSet<&str> = new.allowed_actions.iter().map(String::as_str).collect();
+
+    let scopes_added: Vec<String> = new_scopes
+        .difference(&old_scopes)
+        .map(|s| (*s).to_owned())
+        .collect();
+    let scopes_removed: Vec<String> = old_scopes
+        .difference(&new_scopes)
+        .map(|s| (*s).to_owned())
+        .collect();
+    let actions_added: Vec<String> = new_actions
+        .difference(&old_actions)
+        .map(|s| (*s).to_owned())
+        .collect();
+    let actions_removed: Vec<String> = old_actions
+        .difference(&new_actions)
+        .map(|s| (*s).to_owned())
+        .collect();
+
+    let mut step_diffs = Vec::new();
+    let max_len = old.steps.len().max(new.steps.len());
+    for i in 0..max_len {
+        match (old.steps.get(i), new.steps.get(i)) {
+            (Some(a), Some(b)) => {
+                let delta_m = match (a.destination, b.destination) {
+                    (Some(pa), Some(pb)) => {
+                        let d = norm(sub(pb, pa));
+                        (d > 1.0).then_some(d)
+                    }
+                    _ => None,
+                };
+                if a.original_kind != b.original_kind || a.step != b.step || delta_m.is_some() {
+                    let mut msg = format!(
+                        "~ step {}: {} ({}) -> {} ({})",
+                        i + 1,
+                        a.original_kind,
+                        a.detail,
+                        b.original_kind,
+                        b.detail
+                    );
+                    if let Some(d) = delta_m {
+                        msg.push_str(&format!(" [destination shifted {:.0} m]", d));
+                    }
+                    step_diffs.push(StepPlanDiff {
+                        index: i,
+                        change: msg,
+                        destination_delta_m: delta_m,
+                    });
+                }
+            }
+            (None, Some(b)) => step_diffs.push(StepPlanDiff {
+                index: i,
+                change: format!("+ step {}: {} ({})", i + 1, b.original_kind, b.detail),
+                destination_delta_m: None,
+            }),
+            (Some(a), None) => step_diffs.push(StepPlanDiff {
+                index: i,
+                change: format!("- step {}: {} ({})", i + 1, a.original_kind, a.detail),
+                destination_delta_m: None,
+            }),
+            (None, None) => {}
+        }
+    }
+
+    PlanDiff {
+        identical_plan: old.plan_sha256 == new.plan_sha256,
+        mission_changed: old.mission_sha256 != new.mission_sha256,
+        overlay_changed: old.overlay_sha256 != new.overlay_sha256,
+        scopes_added,
+        scopes_removed,
+        actions_added,
+        actions_removed,
+        step_diffs,
+    }
+}
+
+/// Renders a `PlanDiff` into concise plain text for `gmind plan --diff`.
+pub fn format_plan_diff(diff: &PlanDiff) -> String {
+    let mut out = String::new();
+    if diff.identical_plan {
+        out.push_str("Plan diff: identical (no changes).\n");
+        return out;
+    }
+    out.push_str(&format!(
+        "Plan diff (mission_changed={}, overlay_changed={}):\n",
+        diff.mission_changed, diff.overlay_changed
+    ));
+    if !diff.scopes_added.is_empty() {
+        out.push_str(&format!(
+            "  ATTENTION - scopes added: {}\n",
+            diff.scopes_added.join(", ")
+        ));
+    }
+    if !diff.scopes_removed.is_empty() {
+        out.push_str(&format!(
+            "  Scopes removed: {}\n",
+            diff.scopes_removed.join(", ")
+        ));
+    }
+    if !diff.actions_added.is_empty() {
+        out.push_str(&format!(
+            "  ATTENTION - actions added: {}\n",
+            diff.actions_added.join(", ")
+        ));
+    }
+    if !diff.actions_removed.is_empty() {
+        out.push_str(&format!(
+            "  Actions removed: {}\n",
+            diff.actions_removed.join(", ")
+        ));
+    }
+    if diff.step_diffs.is_empty() {
+        out.push_str("  Steps: unchanged (metadata or ship timestamp changed).\n");
+    } else {
+        for sd in &diff.step_diffs {
+            out.push_str(&format!("  {}\n", sd.change));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

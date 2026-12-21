@@ -7,14 +7,16 @@ use gmind_client::{
     instances, load_token, registry_dir, save_token, scan_registry, select_instance,
 };
 use gmind_mission::{
-    ExecutionPlan, LintOptions, OfficerKeypair, RunOptions, STEP_DOCS, SafetyLimits, SafetyVerdict,
-    Severity, StackFile, StackFileEntry, StackedMission, StackedPlan, StepLane, apply_plan,
-    apply_stack_plan, build_plan, build_stack_plan, default_roster_path, evaluate_preflight,
-    explain_mission, explain_stack, format_mission_text, lint_mission, load_default_overlay,
-    load_default_roster, load_roster_from, load_stack_file, load_stacked_missions_from_file,
-    mission_json_schema, mission_sha256, parse_cli_mission_spec, parse_mission_doc_file,
-    read_safety_snapshot, run_mission, save_stack_file, split_signed_mission_text,
-    verify_signed_mission_text,
+    AvoidZone, ExecutionPlan, LintOptions, OfficerKeypair, RunOptions, STEP_DOCS, SafetyLimits,
+    SafetyVerdict, Severity, StackFile, StackFileEntry, StackedMission, StackedPlan, StepLane,
+    TribeRoster, apply_plan, apply_stack_plan, build_officer_entry, build_plan, build_stack_plan,
+    default_overlay_path, default_roster_path, diff_missions, diff_plans, evaluate_preflight,
+    explain_mission, explain_stack, format_mission_diff, format_mission_text, format_plan_diff,
+    lint_mission, load_default_overlay, load_default_roster, load_overlay_from, load_roster_from,
+    load_stack_file, load_stacked_missions_from_file, mission_json_schema, mission_sha256,
+    parse_cli_mission_spec, parse_mission_doc_file, parse_officer_snippet, read_safety_snapshot,
+    run_mission, run_stack_watched, save_overlay_to, save_roster_to, save_stack_file,
+    split_signed_mission_text, starter_overlay_toml, verify_signed_mission_text,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -205,6 +207,32 @@ enum Command {
         json: bool,
     },
 
+    /// Compare two mission files offline (highlighting added scopes, actions, params, and steps).
+    Diff {
+        /// Path to the previous mission file (.gmind or .json).
+        old_mission: PathBuf,
+        /// Path to the updated mission file (.gmind or .json).
+        new_mission: PathBuf,
+        /// Parameter bindings as KEY=VALUE (repeatable).
+        #[arg(long = "param", value_name = "KEY=VALUE")]
+        params: Vec<String>,
+        /// Output diff as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Manage the local tribe officer roster (roster.toml) used by `gmind verify`.
+    Roster {
+        #[command(subcommand)]
+        action: RosterCommand,
+    },
+
+    /// Manage the local private pilot overlay (overlay.toml: tighter limits and avoid zones).
+    Overlay {
+        #[command(subcommand)]
+        action: OverlayCommand,
+    },
+
     /// Resolve a mission read-only against live space and local overlay, saving a hashed plan.
     Plan {
         /// Path to the mission file (.gmind or .json).
@@ -212,6 +240,9 @@ enum Command {
         /// Parameter bindings as KEY=VALUE (repeatable).
         #[arg(long = "param", value_name = "KEY=VALUE")]
         params: Vec<String>,
+        /// Compare the new plan against a previously saved plan JSON file.
+        #[arg(long = "diff")]
+        diff_against: Option<PathBuf>,
         /// Write the concrete hashed plan JSON to this file for `gmind apply`.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -301,6 +332,18 @@ enum StackCommand {
         json: bool,
     },
 
+    /// Run a stack.toml manifest live while watching for hot-added or removed missions mid-run.
+    Run {
+        /// Path to the TOML stack manifest file (stack.toml).
+        file: PathBuf,
+        /// Stop in place on in-flight safety aborts instead of executing ghost-world shade escape.
+        #[arg(long)]
+        stop_only: bool,
+        /// Output the run report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Add (or update) a prioritized mission entry inside a TOML stack manifest file.
     Add {
         /// Path to the stack manifest file (created if missing).
@@ -324,6 +367,110 @@ enum StackCommand {
         file: PathBuf,
         /// Mission identifier to remove.
         id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum RosterCommand {
+    /// List officers in the local tribe roster.
+    List {
+        /// Path to roster.toml (defaults to GMIND_ROSTER or config roster.toml).
+        #[arg(long)]
+        roster: Option<PathBuf>,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Add or update an officer entry from a `gmind keygen` TOML snippet or explicit flags.
+    Add {
+        /// Path to roster.toml (created if missing).
+        #[arg(long)]
+        roster: Option<PathBuf>,
+        /// Read officer TOML snippet from file (or `-` for stdin).
+        #[arg(long = "from-file")]
+        from_file: Option<PathBuf>,
+        /// Officer handle (when not using --from-file).
+        #[arg(long)]
+        name: Option<String>,
+        /// Officer role label (default: officer).
+        #[arg(long, default_value = "officer")]
+        role: String,
+        /// Algorithm tag (default: mldsa44-ed25519).
+        #[arg(long)]
+        alg: Option<String>,
+        /// Optional 16-hex key ID (derived automatically from public key if omitted).
+        #[arg(long)]
+        kid: Option<String>,
+        /// Unpadded base64url hybrid public key (when not using --from-file).
+        #[arg(long = "public-key")]
+        public_key: Option<String>,
+    },
+
+    /// Mark an officer as revoked by kid or name in the local tribe roster.
+    Revoke {
+        /// Path to roster.toml.
+        #[arg(long)]
+        roster: Option<PathBuf>,
+        /// Officer kid or exact name to revoke.
+        target: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum OverlayCommand {
+    /// Create a starter local overlay.toml file if missing.
+    Init {
+        /// Path to overlay.toml (defaults to GMIND_OVERLAY or config overlay.toml).
+        #[arg(long)]
+        overlay: Option<PathBuf>,
+        /// Overwrite an existing overlay.toml file.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Show effective tightened limits, avoid zones, and SHA-256 of the local overlay.
+    Show {
+        /// Path to overlay.toml.
+        #[arg(long)]
+        overlay: Option<PathBuf>,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Add (or replace) a private 3D avoid zone in overlay.toml.
+    AddAvoid {
+        /// Path to overlay.toml.
+        #[arg(long)]
+        overlay: Option<PathBuf>,
+        /// Label for this avoid zone.
+        #[arg(long)]
+        name: String,
+        /// Optional solar_system_id restriction (omit to apply in any system).
+        #[arg(long)]
+        system: Option<u64>,
+        /// X coordinate (m).
+        #[arg(long, allow_hyphen_values = true)]
+        x: f64,
+        /// Y coordinate (m).
+        #[arg(long, allow_hyphen_values = true)]
+        y: f64,
+        /// Z coordinate (m).
+        #[arg(long, allow_hyphen_values = true)]
+        z: f64,
+        /// Avoidance radius (m).
+        #[arg(long)]
+        radius: f64,
+    },
+
+    /// Remove a private avoid zone by label from overlay.toml.
+    RemoveAvoid {
+        /// Path to overlay.toml.
+        #[arg(long)]
+        overlay: Option<PathBuf>,
+        /// Label of the avoid zone to remove.
+        name: String,
     },
 }
 
@@ -417,9 +564,18 @@ async fn run() -> Result<()> {
             roster,
             json: as_json,
         } => cmd_verify(&mission, roster.as_deref(), as_json),
+        Command::Diff {
+            old_mission,
+            new_mission,
+            params,
+            json: as_json,
+        } => cmd_diff(&old_mission, &new_mission, &params, as_json),
+        Command::Roster { action } => cmd_roster(action),
+        Command::Overlay { action } => cmd_overlay(action),
         Command::Plan {
             mission,
             params,
+            diff_against,
             out,
             json: as_json,
         } => {
@@ -429,6 +585,7 @@ async fn run() -> Result<()> {
                 cli.pid,
                 &mission,
                 &params,
+                diff_against.as_deref(),
                 out.as_deref(),
                 as_json,
             )
@@ -1245,6 +1402,7 @@ async fn cmd_plan(
     pid: Option<u64>,
     path: &Path,
     params_raw: &[String],
+    diff_against: Option<&Path>,
     out_path: Option<&Path>,
     as_json: bool,
 ) -> Result<()> {
@@ -1263,13 +1421,27 @@ async fn cmd_plan(
     let (_inst, mut client) = connect_authenticated(program, character, pid).await?;
     let plan = build_plan(&mut client, &mission, &overlay, &RunOptions::default()).await?;
 
+    let diff_opt = if let Some(old_path) = diff_against {
+        let raw_old = std::fs::read_to_string(old_path)
+            .with_context(|| format!("reading baseline plan {}", old_path.display()))?;
+        let old_plan: ExecutionPlan = serde_json::from_str(&raw_old)
+            .with_context(|| format!("parsing baseline plan {}", old_path.display()))?;
+        Some(diff_plans(&old_plan, &plan))
+    } else {
+        None
+    };
+
     if let Some(dest) = out_path {
         std::fs::write(dest, serde_json::to_string_pretty(&plan)?)
             .with_context(|| format!("writing plan file {}", dest.display()))?;
     }
 
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&plan)?);
+        if let Some(diff) = diff_opt {
+            println!("{}", serde_json::to_string_pretty(&json!({"plan": plan, "diff": diff}))?);
+        } else {
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+        }
         return Ok(());
     }
 
@@ -1283,10 +1455,276 @@ async fn cmd_plan(
     for step in &plan.steps {
         println!("  [{}] {} -> {}", step.index, step.original_kind, step.detail);
     }
+    if let Some(diff) = diff_opt {
+        print!("{}", format_plan_diff(&diff));
+    }
     if let Some(dest) = out_path {
         println!("Saved plan to {}. Run `gmind apply {}` to execute.", dest.display(), dest.display());
     }
     Ok(())
+}
+
+fn cmd_diff(
+    old_path: &Path,
+    new_path: &Path,
+    params_raw: &[String],
+    as_json: bool,
+) -> Result<()> {
+    let params = parse_cli_params(params_raw)?;
+    let old_m = parse_mission_doc_file(old_path, &params)?;
+    let new_m = parse_mission_doc_file(new_path, &params)?;
+    let diff = diff_missions(&old_m, &new_m)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&diff)?);
+        return Ok(());
+    }
+    print!("{}", format_mission_diff(&diff));
+    Ok(())
+}
+
+fn cmd_roster(action: RosterCommand) -> Result<()> {
+    match action {
+        RosterCommand::List {
+            roster: roster_path,
+            json: as_json,
+        } => {
+            let path = match roster_path {
+                Some(p) => p,
+                None => default_roster_path()?,
+            };
+            let roster = if path.exists() {
+                load_roster_from(&path)?
+            } else {
+                TribeRoster::default()
+            };
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "path": path.display().to_string(),
+                        "officers": roster.officers,
+                    }))?
+                );
+                return Ok(());
+            }
+            println!("Roster: {} ({} officer(s))", path.display(), roster.officers.len());
+            for o in &roster.officers {
+                let state = if o.revoked { "REVOKED" } else { "active" };
+                println!(
+                    "  - [{}] {} ({}) alg={} kid={}",
+                    state, o.name, o.role, o.alg, o.kid
+                );
+            }
+            Ok(())
+        }
+        RosterCommand::Add {
+            roster: roster_path,
+            from_file,
+            name,
+            role,
+            alg,
+            kid,
+            public_key,
+        } => {
+            let path = match roster_path {
+                Some(p) => p,
+                None => default_roster_path()?,
+            };
+            let mut roster = if path.exists() {
+                load_roster_from(&path)?
+            } else {
+                TribeRoster::default()
+            };
+
+            let incoming = if let Some(src_path) = from_file {
+                let raw = if src_path == Path::new("-") {
+                    let mut buf = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut buf)
+                        .context("reading officer snippet from stdin")?;
+                    buf
+                } else {
+                    std::fs::read_to_string(&src_path)
+                        .with_context(|| format!("reading snippet {}", src_path.display()))?
+                };
+                parse_officer_snippet(&raw)?
+            } else {
+                let name = name.context("pass --from-file SNIPPET or --name + --public-key")?;
+                let pk = public_key.context("pass --public-key BASE64URL or --from-file SNIPPET")?;
+                vec![build_officer_entry(name, role, alg, kid, pk)?]
+            };
+
+            let count = incoming.len();
+            for entry in incoming {
+                roster
+                    .officers
+                    .retain(|o| !o.kid.eq_ignore_ascii_case(&entry.kid));
+                println!(
+                    "Added officer \"{}\" ({}) alg={} kid={}",
+                    entry.name, entry.role, entry.alg, entry.kid
+                );
+                roster.officers.push(entry);
+            }
+            save_roster_to(&path, &roster)?;
+            println!("Saved {count} officer(s) to {}", path.display());
+            Ok(())
+        }
+        RosterCommand::Revoke {
+            roster: roster_path,
+            target,
+        } => {
+            let path = match roster_path {
+                Some(p) => p,
+                None => default_roster_path()?,
+            };
+            let mut roster = load_roster_from(&path)?;
+            let mut matched = 0usize;
+            for o in &mut roster.officers {
+                if o.kid.eq_ignore_ascii_case(&target) || o.name.eq_ignore_ascii_case(&target) {
+                    o.revoked = true;
+                    println!("Revoked officer \"{}\" (kid {})", o.name, o.kid);
+                    matched += 1;
+                }
+            }
+            if matched == 0 {
+                bail!("no officer matching \"{target}\" found in {}", path.display());
+            }
+            save_roster_to(&path, &roster)?;
+            Ok(())
+        }
+    }
+}
+
+fn cmd_overlay(action: OverlayCommand) -> Result<()> {
+    match action {
+        OverlayCommand::Init {
+            overlay: overlay_path,
+            force,
+        } => {
+            let path = match overlay_path {
+                Some(p) => p,
+                None => default_overlay_path()?,
+            };
+            if path.exists() && !force {
+                bail!(
+                    "overlay file already exists at {} (pass --force to overwrite)",
+                    path.display()
+                );
+            }
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, starter_overlay_toml())
+                .with_context(|| format!("writing starter overlay {}", path.display()))?;
+            println!("Created starter local overlay at {}", path.display());
+            Ok(())
+        }
+        OverlayCommand::Show {
+            overlay: overlay_path,
+            json: as_json,
+        } => {
+            let path = match overlay_path {
+                Some(p) => p,
+                None => default_overlay_path()?,
+            };
+            let exists = path.exists();
+            let overlay = load_overlay_from(&path)?;
+            let effective = overlay.tighten_limits(SafetyLimits::default());
+            let sha = overlay.sha256()?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "path": path.display().to_string(),
+                        "exists": exists,
+                        "sha256": sha,
+                        "effective_limits": {
+                            "player_clearance_m": effective.player_clearance_m,
+                            "max_shell_injuries": effective.max_shell_injuries,
+                            "overheat_margin_k": effective.overheat_margin_k,
+                        },
+                        "overlay": overlay,
+                    }))?
+                );
+                return Ok(());
+            }
+            println!(
+                "Overlay: {} ({}, sha256 {})",
+                path.display(),
+                if exists { "loaded" } else { "default/empty" },
+                &sha[..12]
+            );
+            println!(
+                "Effective tightened limits: player_clearance={:.0} m, max_shell={:.1}, overheat_margin={:.1} K",
+                effective.player_clearance_m, effective.max_shell_injuries, effective.overheat_margin_k
+            );
+            println!("Avoid systems: {:?}", overlay.avoid_systems);
+            println!("Avoid pilots: {:?}", overlay.avoid_pilots);
+            println!("Avoid zones: {}", overlay.avoid_zones.len());
+            for z in &overlay.avoid_zones {
+                println!(
+                    "  - \"{}\" sys={:?} pos=[{:.0}, {:.0}, {:.0}] radius={:.0} m",
+                    z.name, z.solar_system_id, z.position[0], z.position[1], z.position[2], z.radius_m
+                );
+            }
+            Ok(())
+        }
+        OverlayCommand::AddAvoid {
+            overlay: overlay_path,
+            name,
+            system,
+            x,
+            y,
+            z,
+            radius,
+        } => {
+            if !radius.is_finite() || radius <= 0.0 {
+                bail!("avoid zone radius must be positive");
+            }
+            let path = match overlay_path {
+                Some(p) => p,
+                None => default_overlay_path()?,
+            };
+            let mut overlay = load_overlay_from(&path)?;
+            overlay
+                .avoid_zones
+                .retain(|zone| !zone.name.eq_ignore_ascii_case(&name));
+            overlay.avoid_zones.push(AvoidZone {
+                name: name.clone(),
+                solar_system_id: system,
+                position: [x, y, z],
+                radius_m: radius,
+            });
+            save_overlay_to(&path, &overlay)?;
+            println!(
+                "Saved avoid zone \"{name}\" ([{x:.0}, {y:.0}, {z:.0}], r={radius:.0} m) to {}",
+                path.display()
+            );
+            Ok(())
+        }
+        OverlayCommand::RemoveAvoid {
+            overlay: overlay_path,
+            name,
+        } => {
+            let path = match overlay_path {
+                Some(p) => p,
+                None => default_overlay_path()?,
+            };
+            let mut overlay = load_overlay_from(&path)?;
+            let before = overlay.avoid_zones.len();
+            overlay
+                .avoid_zones
+                .retain(|zone| !zone.name.eq_ignore_ascii_case(&name));
+            if overlay.avoid_zones.len() == before {
+                bail!("no avoid zone named \"{name}\" found in {}", path.display());
+            }
+            save_overlay_to(&path, &overlay)?;
+            println!("Removed avoid zone \"{name}\" from {}", path.display());
+            Ok(())
+        }
+    }
 }
 
 async fn cmd_apply(
@@ -1516,6 +1954,42 @@ async fn cmd_stack(
                 return Ok(());
             }
             println!("STACK APPLIED: {}", plan_path.display());
+            for step in &report.steps {
+                println!("  [{}] {} -> {} {}", step.index, step.step, step.status, step.detail);
+            }
+            Ok(())
+        }
+        StackCommand::Run {
+            file,
+            stop_only,
+            json: as_json,
+        } => {
+            let overlay = load_default_overlay()?;
+            let (_inst, mut client) = connect_authenticated(program, character, pid).await?;
+            client
+                .claim("gmind-cli", 120)
+                .await
+                .context("claiming Ghost Protocol writer lease")?;
+
+            let opts = RunOptions {
+                auto_escape: !stop_only,
+                ..RunOptions::default()
+            };
+            let result = run_stack_watched(&mut client, &file, &overlay, &opts).await;
+            let _ = client.release().await;
+
+            let report = result?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            println!("STACK WATCH RUN COMPLETE: {}", file.display());
+            for ev in &report.hot_reloads {
+                println!(
+                    "  [reload:{}] {} ({:?}): {}",
+                    ev.kind, ev.mission_id, ev.priority, ev.detail
+                );
+            }
             for step in &report.steps {
                 println!("  [{}] {} -> {} {}", step.index, step.step, step.status, step.detail);
             }

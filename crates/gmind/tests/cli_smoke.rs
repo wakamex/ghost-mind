@@ -35,6 +35,9 @@ fn help_prints_subcommands() {
         "keygen",
         "sign",
         "verify",
+        "diff",
+        "roster",
+        "overlay",
         "plan",
         "apply",
         "stack",
@@ -234,6 +237,119 @@ fn keygen_sign_and_verify_cli_round_trip_file_and_stdin() {
         .output()
         .unwrap();
     assert!(!bad_verify.status.success());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn diff_roster_and_overlay_cli_helpers_work_offline() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let tmp = std::env::temp_dir().join(format!("gmind-helpers-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Offline mission diff catches newly added scopes and actions.
+    let shade = workspace_root().join("missions/nearest-asteroid-shade.gmind");
+    let mine = workspace_root().join("missions/mine-and-shade.gmind");
+    let diff_out = Command::new(gmind_bin())
+        .args(["diff"])
+        .arg(&shade)
+        .arg(&mine)
+        .output()
+        .unwrap();
+    assert!(diff_out.status.success(), "{}", String::from_utf8_lossy(&diff_out.stderr));
+    let diff_text = String::from_utf8_lossy(&diff_out.stdout);
+    assert!(diff_text.contains("scopes added: cargo, industry"), "got: {diff_text}");
+
+    // 2. Roster CLI: keygen -> roster add --from-file - -> roster list -> roster revoke.
+    let key_path = tmp.join("officer.key.json");
+    let roster_path = tmp.join("roster.toml");
+    let keygen = Command::new(gmind_bin())
+        .args(["keygen", "--name", "Quartermaster", "--role", "logistics", "--out"])
+        .arg(&key_path)
+        .output()
+        .unwrap();
+    assert!(keygen.status.success());
+
+    let mut add_child = Command::new(gmind_bin())
+        .args(["roster", "add", "--roster"])
+        .arg(&roster_path)
+        .args(["--from-file", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    add_child.stdin.as_mut().unwrap().write_all(&keygen.stdout).unwrap();
+    let add_out = add_child.wait_with_output().unwrap();
+    assert!(add_out.status.success(), "{}", String::from_utf8_lossy(&add_out.stderr));
+
+    let list_out = Command::new(gmind_bin())
+        .args(["roster", "list", "--roster"])
+        .arg(&roster_path)
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    assert!(String::from_utf8_lossy(&list_out.stdout).contains("[active] Quartermaster"));
+
+    let revoke_out = Command::new(gmind_bin())
+        .args(["roster", "revoke", "--roster"])
+        .arg(&roster_path)
+        .arg("Quartermaster")
+        .output()
+        .unwrap();
+    assert!(revoke_out.status.success(), "{}", String::from_utf8_lossy(&revoke_out.stderr));
+
+    let list_after = Command::new(gmind_bin())
+        .args(["roster", "list", "--roster"])
+        .arg(&roster_path)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&list_after.stdout).contains("[REVOKED] Quartermaster"));
+
+    // 3. Overlay CLI: init -> add-avoid -> show --json -> remove-avoid.
+    let overlay_path = tmp.join("overlay.toml");
+    let init_out = Command::new(gmind_bin())
+        .args(["overlay", "init", "--overlay"])
+        .arg(&overlay_path)
+        .output()
+        .unwrap();
+    assert!(init_out.status.success(), "{}", String::from_utf8_lossy(&init_out.stderr));
+
+    let avoid_out = Command::new(gmind_bin())
+        .args(["overlay", "add-avoid", "--overlay"])
+        .arg(&overlay_path)
+        .args([
+            "--name", "Hostile Camp",
+            "--system", "30000001",
+            "--x", "-15000",
+            "--y", "200",
+            "--z", "0",
+            "--radius", "25000",
+        ])
+        .output()
+        .unwrap();
+    assert!(avoid_out.status.success(), "{}", String::from_utf8_lossy(&avoid_out.stderr));
+
+    let show_out = Command::new(gmind_bin())
+        .args(["overlay", "show", "--overlay"])
+        .arg(&overlay_path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(show_out.status.success());
+    let show_json: serde_json::Value = serde_json::from_slice(&show_out.stdout).unwrap();
+    assert_eq!(show_json["overlay"]["avoid_zones"][0]["name"], "Hostile Camp");
+
+    let rm_avoid = Command::new(gmind_bin())
+        .args(["overlay", "remove-avoid", "--overlay"])
+        .arg(&overlay_path)
+        .arg("Hostile Camp")
+        .output()
+        .unwrap();
+    assert!(rm_avoid.status.success(), "{}", String::from_utf8_lossy(&rm_avoid.stderr));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

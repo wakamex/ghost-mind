@@ -115,18 +115,24 @@ gmind steps --schema > gmind-mission.schema.json
 Optionally sign and verify tribe missions offline with post-quantum hybrid `mldsa44-ed25519` keys (finalized [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final) ML-DSA-44 + [RFC 8032](https://www.rfc-editor.org/rfc/rfc8032) Ed25519, both halves required to verify, against a local `roster.toml` with no online certificate authority):
 
 ```bash
-gmind keygen --name FleetLead --role fc --out ~/.config/gmind/officer.key.json >> ~/.config/gmind/roster.toml
+gmind keygen --name FleetLead --role fc --out ~/.config/gmind/officer.key.json | gmind roster add --from-file -
+gmind roster list
 gmind sign missions/nearest-asteroid-shade.gmind --key ~/.config/gmind/officer.key.json --out shade.signed.gmind
 gmind verify shade.signed.gmind
 gmind verify - < message.txt
+gmind diff old.gmind new.gmind
 ```
 
 Signatures prove authorship only; they never bypass strict lint, the top `allow` block, your local `overlay.toml`, or `ghost-world` safety checks.
 
-Preview what a mission will do against live space telemetry and your private local overlay (`~/.config/gmind/overlay.toml` on Linux, `~/Library/Application Support/gmind/overlay.toml` on macOS, `%LOCALAPPDATA%\gmind\overlay.toml` on Windows) without claiming a writer lease or moving the ship:
+Manage your private local overlay (`~/.config/gmind/overlay.toml` on Linux, `~/Library/Application Support/gmind/overlay.toml` on macOS, `%LOCALAPPDATA%\gmind\overlay.toml` on Windows) without hand-editing TOML, then preview (or diff) what a mission will do against live space telemetry without claiming a writer lease or moving the ship:
 
 ```bash
+gmind overlay init
+gmind overlay show
+gmind overlay add-avoid --name "Hostile Camp" --x 12000 --y 0 --z 0 --radius 25000
 gmind plan missions/nearest-asteroid-shade.gmind --param wait_s=20 --out run.plan.json
+gmind plan missions/nearest-asteroid-shade.gmind --param wait_s=45 --diff run.plan.json
 ```
 
 You can also run a quick one-step preview with `gmind run --dry-run missions/nearest-asteroid-shade.json`.
@@ -156,7 +162,7 @@ gmind stack plan \
 gmind stack apply stack.plan.json
 ```
 
-You can also keep a persistent `stack.toml` manifest with `gmind stack add stack.toml --priority 2 missions/craft-salves.gmind` and `gmind stack remove stack.toml <id>`. Background `craft` jobs start asynchronously before foreground travel or harvest steps and collect ready output automatically; when two missions contend for the writer lease, hull, printer/refinery machine, capacitor, or material, the higher priority wins and the conflict resolution is shown in `stack explain` and `stack plan`.
+You can also keep a persistent `stack.toml` manifest with `gmind stack add stack.toml --priority 2 missions/craft-salves.gmind` and `gmind stack remove stack.toml <id>`, or run `gmind stack run stack.toml` to watch `stack.toml` live between steps so hot-added background missions join without restarting or dropping the writer lease. Background `craft` jobs start asynchronously before foreground travel or harvest steps and collect ready output automatically; when two missions contend for the writer lease, hull, printer/refinery machine, capacitor, or material, the higher priority wins and the conflict resolution is shown in `stack explain` and `stack plan`.
 
 ## Safety checks and current limits
 

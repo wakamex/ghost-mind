@@ -16,15 +16,19 @@ pub use lint::{
     Diagnostic, LintOptions, LintReport, Severity, lint_mission, lint_steps, lint_str,
 };
 pub use mission::{
-    Mission, ParamSpec, ParamType, PermissionBlock, Requirements, check_mission_permissions,
-    derive_mission_permissions, explain_mission, format_mission_text, mission_sha256,
-    parse_mission_doc_file, parse_mission_doc_str, parse_mission_with_params, step_required_scopes,
-    verify_safe_ascii,
+    Mission, MissionDiff, ParamSpec, ParamType, PermissionBlock, Requirements,
+    check_mission_permissions, derive_mission_permissions, diff_missions, explain_mission,
+    format_mission_diff, format_mission_text, mission_sha256, parse_mission_doc_file,
+    parse_mission_doc_str, parse_mission_with_params, step_required_scopes, verify_safe_ascii,
 };
 pub use overlay::{
     AvoidZone, LocalOverlay, default_overlay_path, load_default_overlay, load_overlay_from,
+    save_overlay_to, starter_overlay_toml,
 };
-pub use plan::{ExecutionPlan, MAX_APPLY_DRIFT_M, PlannedStep, apply_plan, build_plan};
+pub use plan::{
+    ExecutionPlan, MAX_APPLY_DRIFT_M, PlanDiff, PlannedStep, StepPlanDiff, apply_plan, build_plan,
+    diff_plans, format_plan_diff,
+};
 pub use resolve::{
     ResolvedAbility, ResolvedGate, ResolvedModule, ResolvedTarget, ShadeGeometry, anti_sun_point,
     compute_anti_sun_shade_point, resolve_ability, resolve_mining_module, resolve_module,
@@ -37,15 +41,17 @@ pub use safety::{
 };
 pub use signature::{
     ALG_MLDSA44_ED25519, MISSION_SIG_CONTEXT, MissionSignature, OfficerEntry, OfficerKeypair,
-    SIG_BLOCK_END, SIG_BLOCK_START, TribeRoster, VerificationResult, compute_kid,
-    default_roster_path, format_signature_block, load_default_roster, load_roster_from,
-    split_signed_mission_text, verify_signed_mission_text,
+    SIG_BLOCK_END, SIG_BLOCK_START, TribeRoster, VerificationResult, build_officer_entry,
+    compute_kid, default_roster_path, format_signature_block, load_default_roster,
+    load_roster_from, parse_officer_snippet, save_roster_to, split_signed_mission_text,
+    validate_officer_entry, verify_signed_mission_text,
 };
 pub use stack::{
-    MergedStep, ResourceClaim, ResourceConflict, ScheduledAction, StackFile, StackFileEntry,
-    StackRunReport, StackedMission, StackedMissionSummary, StackedPlan, StepLane, apply_stack_plan,
-    build_stack_plan, explain_stack, load_stack_file, load_stacked_missions_from_file,
-    merge_mission_stack, parse_cli_mission_spec, save_stack_file, step_lane_and_resources,
+    HotReloadEvent, MergedStep, ResourceClaim, ResourceConflict, ScheduledAction, StackFile,
+    StackFileEntry, StackRunReport, StackedMission, StackedMissionSummary, StackedPlan, StepLane,
+    WatchedStackReport, apply_stack_plan, build_stack_plan, explain_stack, load_stack_file,
+    load_stacked_missions_from_file, merge_mission_stack, parse_cli_mission_spec,
+    run_stack_watched, save_stack_file, step_lane_and_resources,
 };
 pub use step::{
     MissionStep, ModuleTarget, RiskOverrides, STEP_DOCS, Step, StepDoc, Target, WreckLookout,

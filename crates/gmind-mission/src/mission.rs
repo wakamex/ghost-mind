@@ -1655,6 +1655,127 @@ fn describe_step(step: &Step) -> String {
     }
 }
 
+/// Structured offline diff between two mission documents (for reviewing tribe mission updates).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MissionDiff {
+    pub identical: bool,
+    pub old_sha256: String,
+    pub new_sha256: String,
+    pub scopes_added: Vec<String>,
+    pub scopes_removed: Vec<String>,
+    pub actions_added: Vec<String>,
+    pub actions_removed: Vec<String>,
+    pub params_changed: Vec<String>,
+    pub step_changes: Vec<String>,
+}
+
+/// Compares two normalized `Mission` documents offline, highlighting permission escalations,
+/// parameter changes, and step diffs.
+pub fn diff_missions(old: &Mission, new: &Mission) -> Result<MissionDiff> {
+    let old_sha = mission_sha256(old)?;
+    let new_sha = mission_sha256(new)?;
+    let (old_scopes, old_actions) = derive_mission_permissions(&old.steps);
+    let (new_scopes, new_actions) = derive_mission_permissions(&new.steps);
+
+    let scopes_added: Vec<String> = new_scopes.difference(&old_scopes).cloned().collect();
+    let scopes_removed: Vec<String> = old_scopes.difference(&new_scopes).cloned().collect();
+    let actions_added: Vec<String> = new_actions.difference(&old_actions).cloned().collect();
+    let actions_removed: Vec<String> = old_actions.difference(&new_actions).cloned().collect();
+
+    let mut params_changed = Vec::new();
+    for (k, v) in &new.params {
+        match old.params.get(k) {
+            None => params_changed.push(format!("+ param {k}: {:?} (default={:?})", v.kind, v.default)),
+            Some(ov) if ov != v => params_changed.push(format!(
+                "~ param {k}: {:?} -> {:?}",
+                ov.default, v.default
+            )),
+            _ => {}
+        }
+    }
+    for k in old.params.keys() {
+        if !new.params.contains_key(k) {
+            params_changed.push(format!("- param {k}"));
+        }
+    }
+
+    let mut step_changes = Vec::new();
+    let max_len = old.steps.len().max(new.steps.len());
+    for i in 0..max_len {
+        match (old.steps.get(i), new.steps.get(i)) {
+            (Some(a), Some(b)) if a != b => {
+                step_changes.push(format!(
+                    "~ step {}: {} -> {}",
+                    i + 1,
+                    describe_step(&a.step),
+                    describe_step(&b.step)
+                ));
+            }
+            (None, Some(b)) => {
+                step_changes.push(format!("+ step {}: {}", i + 1, describe_step(&b.step)));
+            }
+            (Some(a), None) => {
+                step_changes.push(format!("- step {}: {}", i + 1, describe_step(&a.step)));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(MissionDiff {
+        identical: old_sha == new_sha,
+        old_sha256: old_sha,
+        new_sha256: new_sha,
+        scopes_added,
+        scopes_removed,
+        actions_added,
+        actions_removed,
+        params_changed,
+        step_changes,
+    })
+}
+
+/// Formats a `MissionDiff` into concise plain text for review before adopting a mission update.
+pub fn format_mission_diff(diff: &MissionDiff) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Mission diff: {} -> {}\n",
+        &diff.old_sha256[..12],
+        &diff.new_sha256[..12]
+    ));
+    if diff.identical {
+        out.push_str("No semantic differences.\n");
+        return out;
+    }
+    if !diff.scopes_added.is_empty() {
+        out.push_str(&format!(
+            "ATTENTION - scopes added: {}\n",
+            diff.scopes_added.join(", ")
+        ));
+    }
+    if !diff.scopes_removed.is_empty() {
+        out.push_str(&format!("Scopes removed: {}\n", diff.scopes_removed.join(", ")));
+    }
+    if !diff.actions_added.is_empty() {
+        out.push_str(&format!(
+            "ATTENTION - actions added: {}\n",
+            diff.actions_added.join(", ")
+        ));
+    }
+    if !diff.actions_removed.is_empty() {
+        out.push_str(&format!(
+            "Actions removed: {}\n",
+            diff.actions_removed.join(", ")
+        ));
+    }
+    for p in &diff.params_changed {
+        out.push_str(&format!("  {p}\n"));
+    }
+    for s in &diff.step_changes {
+        out.push_str(&format!("  {s}\n"));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

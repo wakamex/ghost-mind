@@ -186,6 +186,41 @@ pub fn load_default_overlay() -> Result<LocalOverlay> {
     load_overlay_from(&path)
 }
 
+/// Saves `overlay` to `path` as TOML, creating parent directories if needed.
+pub fn save_overlay_to(path: &Path, overlay: &LocalOverlay) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating overlay directory {}", parent.display()))?;
+    }
+    let text = toml::to_string_pretty(overlay).context("serializing local overlay")?;
+    std::fs::write(path, text)
+        .with_context(|| format!("writing local overlay {}", path.display()))
+}
+
+/// Returns a commented starter `overlay.toml` template that pilots can customize locally.
+pub fn starter_overlay_toml() -> &'static str {
+    "# Local private gmind overlay (never shared or touched by mission import).\n\
+     # This file can only tighten compiled safety limits, never loosen them.\n\
+     \n\
+     # min_player_clearance_m = 25000.0\n\
+     # max_shell_injuries = 30.0\n\
+     # min_overheat_margin_k = 50.0\n\
+     \n\
+     # Scopes considered routine by `gmind explain` (higher scopes are highlighted).\n\
+     routine_scopes = [\"observe\", \"nav\"]\n\
+     \n\
+     # avoid_pilots = []\n\
+     # avoid_systems = []\n\
+     \n\
+     # [[avoid_zones]]\n\
+     # name = \"Example Hazard\"\n\
+     # solar_system_id = 30000001\n\
+     # position = [0.0, 0.0, 0.0]\n\
+     # radius_m = 25000.0\n"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

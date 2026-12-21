@@ -648,6 +648,95 @@ pub fn load_default_roster() -> Result<TribeRoster> {
     load_roster_from(&path)
 }
 
+/// Saves `roster` to `path` as TOML, creating parent directories if needed.
+pub fn save_roster_to(path: &Path, roster: &TribeRoster) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating roster directory {}", parent.display()))?;
+    }
+    let text = toml::to_string_pretty(roster).context("serializing tribe roster")?;
+    std::fs::write(path, text).with_context(|| format!("writing tribe roster {}", path.display()))
+}
+
+/// Validates an `OfficerEntry` before adding it to a roster: verifies supported algorithm,
+/// exact hybrid public key length, and that `kid` matches `SHA-256(public_key)[..8]`.
+pub fn validate_officer_entry(entry: &OfficerEntry) -> Result<()> {
+    if entry.name.trim().is_empty() {
+        bail!("officer entry requires a non-empty name");
+    }
+    if entry.alg != ALG_MLDSA44_ED25519 {
+        bail!(
+            "unsupported officer algorithm \"{}\"; expected \"{}\"",
+            entry.alg,
+            ALG_MLDSA44_ED25519
+        );
+    }
+    let pk_bytes = decode_b64url_ws(&entry.public_key).context("decoding officer public_key")?;
+    if pk_bytes.len() != HYBRID_PK_LEN {
+        bail!(
+            "invalid public_key length {} (expected {HYBRID_PK_LEN})",
+            pk_bytes.len()
+        );
+    }
+    let derived = compute_kid(&pk_bytes);
+    if !derived.eq_ignore_ascii_case(&entry.kid) {
+        bail!(
+            "officer kid \"{}\" does not match SHA-256(public_key) \"{derived}\"",
+            entry.kid
+        );
+    }
+    Ok(())
+}
+
+/// Parses one or more `OfficerEntry` items from a `gmind keygen` TOML snippet (`[[officers]]`) or
+/// a single officer table.
+pub fn parse_officer_snippet(toml_text: &str) -> Result<Vec<OfficerEntry>> {
+    if let Ok(roster) = toml::from_str::<TribeRoster>(toml_text)
+        && !roster.officers.is_empty()
+    {
+        for o in &roster.officers {
+            validate_officer_entry(o)?;
+        }
+        return Ok(roster.officers);
+    }
+    let single: OfficerEntry = toml::from_str(toml_text)
+        .context("parsing officer TOML snippet (expected `[[officers]]` or single officer table)")?;
+    validate_officer_entry(&single)?;
+    Ok(vec![single])
+}
+
+/// Builds a validated `OfficerEntry` from raw fields, deriving `kid` automatically from
+/// `public_key` when omitted.
+pub fn build_officer_entry(
+    name: String,
+    role: String,
+    alg: Option<String>,
+    kid: Option<String>,
+    public_key: String,
+) -> Result<OfficerEntry> {
+    let pk_bytes = decode_b64url_ws(&public_key).context("decoding public_key")?;
+    if pk_bytes.len() != HYBRID_PK_LEN {
+        bail!(
+            "invalid public_key length {} (expected {HYBRID_PK_LEN})",
+            pk_bytes.len()
+        );
+    }
+    let derived_kid = compute_kid(&pk_bytes);
+    let final_kid = kid.unwrap_or_else(|| derived_kid.clone());
+    let entry = OfficerEntry {
+        name,
+        role,
+        alg: alg.unwrap_or_else(|| ALG_MLDSA44_ED25519.into()),
+        kid: final_kid,
+        public_key: URL_SAFE_NO_PAD.encode(&pk_bytes),
+        revoked: false,
+    };
+    validate_officer_entry(&entry)?;
+    Ok(entry)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
