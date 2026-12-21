@@ -833,7 +833,7 @@ pub async fn build_stack_plan(
     options: &RunOptions,
 ) -> Result<StackedPlan> {
     let (summaries, mut merged, conflicts) = merge_mission_stack(missions)?;
-    let limits = overlay.tighten_limits(options.limits);
+    let limits = overlay.tighten_limits(options.limits.clone());
     let snap = read_safety_snapshot(client, &limits).await?;
 
     if let SafetyVerdict::Refuse(reasons) = evaluate_preflight(&snap, &limits) {
@@ -992,7 +992,7 @@ pub async fn apply_stack_plan(
         );
     }
 
-    let limits = overlay.tighten_limits(options.limits);
+    let limits = overlay.tighten_limits(options.limits.clone());
     let snap = read_safety_snapshot(client, &limits).await?;
 
     if let SafetyVerdict::Refuse(reasons) = evaluate_preflight(&snap, &limits) {
@@ -1384,7 +1384,7 @@ where
     F: FnMut(usize),
 {
     let initial = load_stacked_missions_from_file(stack_path)?;
-    let limits = overlay.tighten_limits(options.limits);
+    let limits = overlay.tighten_limits(options.limits.clone());
     let preflight = read_safety_snapshot(client, &limits).await?;
 
     if let SafetyVerdict::Refuse(reasons) = evaluate_preflight(&preflight, &limits) {

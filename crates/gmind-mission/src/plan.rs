@@ -121,7 +121,7 @@ pub async fn build_plan(
         }
     }
 
-    let limits = overlay.tighten_limits(options.limits);
+    let limits = overlay.tighten_limits(options.limits.clone());
     let snap = read_safety_snapshot(client, &limits).await?;
 
     let mut refusals = match evaluate_preflight(&snap, &limits) {
@@ -607,7 +607,10 @@ pub(crate) async fn resolve_step_for_plan(
             )
         }
         Step::Jump { gate_to, target } => {
-            ensure_certified("jump", snap.certify_jump(&overlay.avoid_zones))?;
+            ensure_certified(
+                "jump",
+                crate::safety::certify_jump_live(client, snap, &overlay.avoid_zones).await,
+            )?;
             let (ball_id, label) = if let Some(g) = gate_to {
                 let gate = resolve_stargate(client, g).await?;
                 let bid = gate
@@ -648,7 +651,14 @@ pub(crate) async fn resolve_step_for_plan(
             };
             ensure_certified(
                 "harvest",
-                snap.certify_start_mining(&rock.ball_id, None, &overlay.avoid_zones),
+                crate::safety::certify_start_mining_live(
+                    client,
+                    snap,
+                    &rock.ball_id,
+                    None,
+                    &overlay.avoid_zones,
+                )
+                .await,
             )?;
             (
                 step.clone(),
@@ -716,7 +726,7 @@ pub async fn apply_plan(
         bail!("local overlay changed since plan was created; re-run `gmind plan` before applying");
     }
 
-    let limits = overlay.tighten_limits(options.limits);
+    let limits = overlay.tighten_limits(options.limits.clone());
     let snap = read_safety_snapshot(client, &limits).await?;
 
     if snap.solar_system_id != plan.solar_system_id {

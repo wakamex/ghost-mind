@@ -309,6 +309,11 @@ async fn execute_escape_cast(
 }
 
 /// Casts 300 Gm (or 200 Gm fallback) outward into cold open space away from every star.
+///
+/// If a cold open-space quote reports `castable == false` solely because post-cast cooldown or
+/// settle is still running (`cooldown_s > 0` / `settle_left_s > 0`), waits out up to 25 s of
+/// cooldown and re-quotes before falling back to system sites (preventing fallback onto a sunlit
+/// site right as cooldown expires).
 pub async fn cast_to_cold_space(
     client: &mut impl GhostClient,
     state: &WorldState,
@@ -323,6 +328,7 @@ pub async fn cast_to_cold_space(
             && quote["fuel_short"] != true
     };
     let mut refueled = false;
+    let mut waited_cooldown_polls = 0usize;
     for pt in cold_space_cast_candidates(state).into_iter().take(5) {
         let distance = norm(sub(pt, state.pos));
         let req = json!({
@@ -336,6 +342,36 @@ pub async fn cast_to_cold_space(
             .call("get_cast_quote", req.clone())
             .await
             .unwrap_or_default();
+        // Wait out brief post-cast cooldown/settle on cold open-space candidates instead of
+        // burning through all 5 candidates during cooldown and landing on a sunlit fallback site.
+        while !clean(&quote) && waited_cooldown_polls < 25 {
+            if let Some(ref ctrl) = options.control_file
+                && crate::daemon::stop_requested(ctrl).is_some()
+            {
+                break;
+            }
+            let parsed = ghost_world::cast::parse_cast_quote(&quote);
+            let wait_s = parsed.as_ref().map_or(0.0, |q| {
+                q.cooldown_s.max(q.settle_left_s).max(q.wait_after_s)
+            });
+            if wait_s <= 0.0 || parsed.as_ref().is_some_and(|q| q.arrival < 0.95) {
+                break;
+            }
+            waited_cooldown_polls += 1;
+            if let Some(ref hb) = options.heartbeat {
+                hb.beat();
+            }
+            let sleep_d = if options.poll_interval.is_zero() {
+                std::time::Duration::ZERO
+            } else {
+                std::time::Duration::from_secs_f64(wait_s.clamp(0.5, 2.0))
+            };
+            let _ = client.wait_event(&[], sleep_d).await;
+            quote = client
+                .call("get_cast_quote", req.clone())
+                .await
+                .unwrap_or_default();
+        }
         if quote["fuel_short"] == true && !refueled {
             refueled = true;
             let _ = crate::exec::dock::refuel_bays_from_cargo(client, None, None, None, None, options).await;
@@ -438,6 +474,7 @@ pub async fn cast_away(
         })
         .collect();
     candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+    let mut sunlit_fallback: Option<(u64, String)> = None;
     for (_, _, id, name) in candidates {
         let req = json!({"target_id": id});
         let mut quote = client
@@ -450,9 +487,23 @@ pub async fn cast_away(
             quote = client.call("get_cast_quote", req).await.unwrap_or_default();
         }
         if clean(&quote) {
+            let dest_temp = quote["external_k"]
+                .as_f64()
+                .or_else(|| quote["destination_external_k"].as_f64())
+                .or_else(|| quote["temperature_k"].as_f64());
+            if dest_temp.is_some_and(|t| t >= ghost_world::SHADOW_TEMP_K) {
+                if sunlit_fallback.is_none() {
+                    sunlit_fallback = Some((id, name));
+                }
+                continue;
+            }
             execute_escape_cast(client, json!({"target_id": id, "align": true}), options).await?;
             return Ok(format!("CastAway to \"{name}\" (target_id {id})"));
         }
+    }
+    if let Some((id, name)) = sunlit_fallback {
+        execute_escape_cast(client, json!({"target_id": id, "align": true}), options).await?;
+        return Ok(format!("CastAway to \"{name}\" (target_id {id})"));
     }
     bail!("no safe destination available for cast_away")
 }
@@ -543,9 +594,15 @@ pub async fn execute_guard_escape(
 
     let ship_pos = snap.position.unwrap_or(ws.pos);
 
-    // Under raider/hostile fire, strain, Hold, or shade outside Leap range with casting gear ->
-    // cast away immediately instead of crawling or staying inside weapon falloff.
-    if should_cast_for_escape(ws, plan, casts, !snap.aggressors.is_empty())
+    // Under raider/hostile fire, close player company (<= 5 km, e.g. crowded mining rock),
+    // strain, Hold, or shade outside Leap range with casting gear -> cast away immediately instead
+    // of crawling or hiding beside the crowded rock.
+    let close_player_crowd = snap
+        .nearby_players
+        .iter()
+        .any(|p| p.distance_m <= crate::safety::PARKED_OK_CLOSE_FLOOR_M);
+    if (should_cast_for_escape(ws, plan, casts, !snap.aggressors.is_empty())
+        || (casts && close_player_crowd && ws.internal_k < 800.0))
         && let Ok(label) = cast_away(client, ws, options).await
     {
         let _ = client.call("stop", json!({})).await;

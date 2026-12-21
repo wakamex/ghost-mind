@@ -572,3 +572,237 @@ async fn jump_gate_60km_away_waits_for_suppression_uses_multihop_and_jumps_clean
         "must execute jump once within 2,500 m"
     );
 }
+
+#[test]
+fn parked_ok_watches_parked_non_hostile_at_13km_but_refuses_hostiles_movers_and_within_5km() {
+    use crate::overlay::{CastCapability, PilotProfile, PilotThreatTier};
+    use crate::safety::{SafetyVerdict, evaluate_inflight, snapshot_from_values};
+
+    let ship = json!({"in_space": true, "ball_id": "9000000000000000001", "position": [0.0, 0.0, 0.0], "speed": 0.0, "solar_system_id": 30000001});
+    let temp = json!({"external": 2.7, "internal": 300.0, "overheat_at": 500.0});
+    let shell = json!({"shell_points": 5.0, "shell_points_cap": 100.0});
+    let vitals = json!({"capacitor": 200.0, "capacitor_capacity": 250.0, "fuel": 1000.0, "hull_damage": 0.0, "hull_hp": 2100.0});
+
+    let limits = SafetyLimits {
+        parked_ok: true,
+        avoid_pilots: vec!["Known Raider".into()],
+        pilot_profiles: vec![PilotProfile {
+            name: "Ganker One".into(),
+            tier: PilotThreatTier::Hunter,
+            cast_ability: CastCapability::Casts,
+            parked_radius_m: None,
+            notes: String::new(),
+        }],
+        ..SafetyLimits::default()
+    };
+
+    // 1. Parked non-hostile at 13 km (gate traffic): allowed (watch-only).
+    let parked_13km = snapshot_from_values(
+        &ship,
+        &temp,
+        &shell,
+        &vitals,
+        &json!({"ships": [{"ball_id": "9000000000000000101", "pilot_id": 1000010, "pilot_name": "Neutral Gate", "npc": false, "distance": 13_000.0, "speed": 0.0}]}),
+        &limits,
+    );
+    assert_eq!(evaluate_inflight(&parked_13km, 0.0, &limits), SafetyVerdict::Safe);
+
+    // 2. Parked non-hostile within 1 km (under 5 km close floor): refused.
+    let parked_1km = snapshot_from_values(
+        &ship,
+        &temp,
+        &shell,
+        &vitals,
+        &json!({"ships": [{"ball_id": "9000000000000000102", "pilot_id": 1000011, "pilot_name": "Close Miner", "npc": false, "distance": 1_000.0, "speed": 0.0}]}),
+        &limits,
+    );
+    assert!(!evaluate_inflight(&parked_1km, 0.0, &limits).is_safe());
+
+    // 3. Moving pilot at 13 km: refused.
+    let moving_13km = snapshot_from_values(
+        &ship,
+        &temp,
+        &shell,
+        &vitals,
+        &json!({"ships": [{"ball_id": "9000000000000000103", "pilot_id": 1000012, "pilot_name": "Fast Pilot", "npc": false, "distance": 13_000.0, "speed": 65.0}]}),
+        &limits,
+    );
+    assert!(!evaluate_inflight(&moving_13km, 0.0, &limits).is_safe());
+
+    // 4. Parked Hunter at 60 km (beyond 25 km clearance): still refused via tiered profile.
+    let hunter_60km = snapshot_from_values(
+        &ship,
+        &temp,
+        &shell,
+        &vitals,
+        &json!({"ships": [{"ball_id": "9000000000000000104", "pilot_id": 1000013, "pilot_name": "Ganker One", "npc": false, "distance": 60_000.0, "speed": 0.0}]}),
+        &limits,
+    );
+    assert!(!evaluate_inflight(&hunter_60km, 0.0, &limits).is_safe());
+}
+
+#[tokio::test]
+async fn sunlit_jump_with_salves_certifies_and_zero_salve_uncertified_reports_exact_cause() {
+    use crate::safety::{certify_jump_live, ensure_certified, snapshot_from_values};
+
+    let ship = json!({"in_space": true, "ball_id": "9000000000000000001", "position": [10_000.0, 0.0, 0.0], "speed": 0.0, "solar_system_id": 30000001});
+    let temp = json!({"external": 695.0, "internal": 340.0, "overheat_at": 500.0});
+    let shell = json!({"shell_points": 5.0, "shell_points_cap": 100.0});
+    let vitals = json!({"capacitor": 240.0, "capacitor_capacity": 257.0, "fuel": 1200.0, "hull_damage": 0.0, "hull_hp": 2100.0});
+    let ships = json!({"ships": []});
+    let snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, &SafetyLimits::default());
+
+    let mut client = MockClient::new();
+    seed_real_stillness_combat_env(&mut client, true);
+    client.set_default("list_nearby", json!({"objects": []}));
+
+    // With 12 Thermal Salves in cargo, sunlit Stargate jump certifies cleanly.
+    let decision_ok = certify_jump_live(&mut client, &snap, &[]).await;
+    assert!(
+        ensure_certified("jump", decision_ok).is_ok(),
+        "sunlit jump with 12 Thermal Salves aboard must certify"
+    );
+
+    // With 0 Thermal Salves and 0 occluders in 695 K sunlight, rejection explains exact failing condition.
+    client.set_default("list_cargo", json!({"items": []}));
+    let decision_err = certify_jump_live(&mut client, &snap, &[]).await;
+    let err_msg = ensure_certified("jump", decision_err).unwrap_err().to_string();
+    assert!(
+        err_msg.contains("external=695 K") && err_msg.contains("occluders=0") && err_msg.contains("thermal_salves=0"),
+        "uncertified rejection must report exact failing condition, got: {err_msg}"
+    );
+}
+
+#[tokio::test]
+async fn sunlit_goal_failed_seeks_shade_automatically_never_parks_sunlit() {
+    let dir = temp_dir("goal_failed_shade");
+    let stack_path = dir.join("stack.toml");
+    let bad_mission = dir.join("bad_cast.json");
+    std::fs::write(&bad_mission, r#"[{"do": "cast", "point": [100000.0, 0.0, 0.0]}]"#).unwrap();
+    crate::stack::save_stack_file(
+        &stack_path,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![crate::stack::StackFileEntry {
+                id: "fail-sunlit".into(),
+                priority: 1,
+                path: bad_mission.to_string_lossy().into_owned(),
+                params: std::collections::BTreeMap::new(),
+            }],
+        },
+    )
+    .unwrap();
+
+    let mut client = MockClient::new();
+    seed_real_stillness_combat_env(&mut client, true);
+    // Sunlit (695 K external, 340 K internal -> safe for now, no P0 heat trigger yet),
+    // nearby rock occluder at 5 km for certified shade, and a fatal invalid_params on get_cast_quote.
+    client.set_default("list_ships", json!({"count": 0, "ships": []}));
+    client.set_default(
+        "get_temperature",
+        json!({"external": 695.0, "internal": 340.0, "overheat_at": 500.0, "state": "normal"}),
+    );
+    client.set_default(
+        "get_vitals",
+        json!({"capacitor": 240.0, "capacitor_capacity": 257.0, "fuel": 1200.0, "hull_damage": 0.0, "hull_hp": 2100.0}),
+    );
+    client.set_default(
+        "get_cast_status",
+        json!({"arrival": null, "charging": false, "phase": null, "plot": null}),
+    );
+    client.set_default(
+        "list_nearby",
+        json!({"objects": [{"ball_id": "9000000000000000501", "type_name": "Grist", "category_name": "Asteroid", "distance": 5_000.0}]}),
+    );
+    client.set_default(
+        "get_direction",
+        json!({"direction": [1.0, 0.0, 0.0], "distance": 5_000.0, "centre_distance": 5_200.0}),
+    );
+    client.push_error(
+        "get_cast_quote",
+        gmind_client::GameError::new(-32602, "invalid_params", "synthetic fatal mission error"),
+    );
+
+    let mut cfg = DaemonConfig::with_defaults(stack_path).unwrap();
+    cfg.control_file = dir.join("control.json");
+    cfg.status_file = dir.join("status.json");
+    cfg.tick_interval = Duration::ZERO;
+    cfg.max_ticks = 2;
+
+    let _ = run_arbiter_daemon_session(
+        &mut client,
+        &cfg,
+        &LocalOverlay::default(),
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            limits: SafetyLimits {
+                self_character_id: Some(1000001),
+                ..SafetyLimits::default()
+            },
+            ..RunOptions::default()
+        },
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        client.history().iter().any(|c| c.command == "fly_to"),
+        "after sunlit goal_failed, arbiter must immediately fly toward certified shade"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cast_away_waits_out_cooldown_on_cold_space_before_falling_back_to_sunlit_site() {
+    use crate::guard::cast_away;
+    use ghost_world::safety_filter::WorldState;
+
+    let mut client = MockClient::new();
+    // First cold-space quote fails due to post-cast cooldown; second succeeds after wait.
+    client.push_reply(
+        "get_cast_quote",
+        json!({"castable": false, "arrival": 1.0, "cooldown_s": 2.0, "landing_spread": 1000.0}),
+    );
+    client.set_default(
+        "get_cast_quote",
+        json!({"castable": true, "arrival": 1.0, "cooldown_s": 0.0, "landing_spread": 1000.0, "fuel_short": false}),
+    );
+    client.set_default("cast_plot", json!({"aligning": true}));
+    client.set_default("cast_commit", json!({"pending": true}));
+    client.push_reply(
+        "get_cast_status",
+        json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 0.0001}}),
+    );
+    client.set_default(
+        "get_cast_status",
+        json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}),
+    );
+
+    let ws = WorldState {
+        pos: [10_000.0, 0.0, 0.0],
+        sun_pos: [0.0, 0.0, 0.0],
+        ..WorldState::default()
+    };
+    let label = cast_away(
+        &mut client,
+        &ws,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect("cast_away must wait out cooldown and succeed on cold open space");
+
+    assert!(
+        label.starts_with("CastToColdSpace"),
+        "must pick CastToColdSpace after cooldown wait instead of falling back to system sites, got: {label}"
+    );
+    assert!(
+        !client.history().iter().any(|c| c.command == "list_cast_targets"),
+        "must not query fallback list_cast_targets when cold space clears after cooldown"
+    );
+}

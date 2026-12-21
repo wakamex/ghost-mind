@@ -4,7 +4,7 @@
 //! `ghost_world::WorldState`, checks preflight and in-flight safety invariants, certifies actions
 //! with `ghost_world::safety_filter`, and selects `BackupPlan` escape trajectories when preempted.
 
-use crate::overlay::{AvoidZone, LocalOverlay};
+use crate::overlay::{AvoidZone, LocalOverlay, PilotProfile, PilotThreatAction};
 use crate::resolve::{DEFAULT_SHADE_CLEARANCE_M, add, parse_vec3, scale, try_exact_hull_shade_point};
 use anyhow::{Context, Result};
 use ghost_world::safety_filter::{
@@ -16,8 +16,12 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
+/// Close-range hard clearance floor (m) enforced even when `parked_ok` is enabled (matching
+/// `ghost-world`'s 5 km beam-fire mask and `ContactTracker`'s close-range evade floor).
+pub const PARKED_OK_CLOSE_FLOOR_M: f64 = 5_000.0;
+
 /// Safety thresholds enforced before and during a mission.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SafetyLimits {
     /// Minimum distance in metres to any other player ship.
     pub player_clearance_m: f64,
@@ -31,6 +35,15 @@ pub struct SafetyLimits {
     /// ship reporting `pilot_id == self_character_id` or `owner_id == self_character_id`) are
     /// never mistaken for another player.
     pub self_character_id: Option<u64>,
+    /// When `true`, flights, casts, and jumps tolerate parked non-hostile pilots
+    /// (`speed_mps < CRAFT_PARKED_SPEED_MPS`) beyond `PARKED_OK_CLOSE_FLOOR_M` (5 km), while
+    /// still refusing hostiles (`avoid_pilots` / `pilot_profiles`), moving/closing pilots,
+    /// attackers/targeters, and any player within 5 km.
+    pub parked_ok: bool,
+    /// Hostile pilot handles mirrored from `LocalOverlay::avoid_pilots` for tiered company checks.
+    pub avoid_pilots: Vec<String>,
+    /// Tiered pilot profiles mirrored from `LocalOverlay::pilot_profiles`.
+    pub pilot_profiles: Vec<PilotProfile>,
 }
 
 impl Default for SafetyLimits {
@@ -41,6 +54,9 @@ impl Default for SafetyLimits {
             sunlit_k: 300.0,
             overheat_margin_k: 50.0,
             self_character_id: None,
+            parked_ok: false,
+            avoid_pilots: Vec::new(),
+            pilot_profiles: Vec::new(),
         }
     }
 }
@@ -544,6 +560,72 @@ impl SafetySnapshot {
         };
         evaluate_safety_filter(&ws, &action, &cal)
     }
+}
+
+async fn count_salves_quick(client: &mut impl GhostClient) -> u32 {
+    let Ok(cargo) = client.call("list_cargo", json!({})).await else {
+        return 0;
+    };
+    let mut salves = 0u64;
+    for item in cargo["items"].as_array().into_iter().flatten() {
+        let name = item["type_name"].as_str().unwrap_or("");
+        if name.eq_ignore_ascii_case("Thermal Salve") {
+            salves = salves.saturating_add(item["quantity"].as_f64().unwrap_or(0.0).max(0.0) as u64);
+        }
+    }
+    u32::try_from(salves).unwrap_or(u32::MAX)
+}
+
+/// Runs the shared `ghost_world::safety_filter` certifier on a Stargate jump.
+///
+/// Fast-paths when shaded (0 extra RPCs); when sunlit, reads live `list_cargo` Thermal Salves
+/// first (1 RPC) and falls back to `build_live_world_state` only when salves alone cannot carry
+/// sunlit space so steady-state RPC traffic stays minimal.
+pub async fn certify_jump_live(
+    client: &mut impl GhostClient,
+    snapshot: &SafetySnapshot,
+    avoid_zones: &[AvoidZone],
+) -> SafetyDecision {
+    let cal = SafetyCalibration::default();
+    let mut ws = snapshot.to_world_state(avoid_zones);
+    if snapshot.external_k >= ghost_world::SHADOW_TEMP_K {
+        ws.thermal_salves = count_salves_quick(client).await;
+        let first = evaluate_safety_filter(&ws, &ProposedAction::Jump, &cal);
+        if matches!(first, SafetyDecision::Allow { .. }) {
+            return first;
+        }
+        ws = build_live_world_state(client, snapshot, avoid_zones).await;
+    }
+    evaluate_safety_filter(&ws, &ProposedAction::Jump, &cal)
+}
+
+/// Runs the shared `ghost_world::safety_filter` certifier on `StartMining`.
+///
+/// Fast-paths when shaded (0 extra RPCs); when sunlit, reads live `list_cargo` Thermal Salves
+/// first (1 RPC) and falls back to `build_live_world_state` only when salves alone cannot carry
+/// sunlit space.
+pub async fn certify_start_mining_live(
+    client: &mut impl GhostClient,
+    snapshot: &SafetySnapshot,
+    target_ball_id: &str,
+    target_pos: Option<[f64; 3]>,
+    avoid_zones: &[AvoidZone],
+) -> SafetyDecision {
+    let cal = SafetyCalibration::default();
+    let action = ProposedAction::StartMining {
+        target_ball_id: target_ball_id.to_owned(),
+        target_pos,
+    };
+    let mut ws = snapshot.to_world_state(avoid_zones);
+    if snapshot.external_k >= ghost_world::SHADOW_TEMP_K {
+        ws.thermal_salves = count_salves_quick(client).await;
+        let first = evaluate_safety_filter(&ws, &action, &cal);
+        if matches!(first, SafetyDecision::Allow { .. }) {
+            return first;
+        }
+        ws = build_live_world_state(client, snapshot, avoid_zones).await;
+    }
+    evaluate_safety_filter(&ws, &action, &cal)
 }
 
 /// Converts a `ghost_world::SafetyDecision` into an `anyhow::Result<()>`, returning an error
@@ -1302,25 +1384,84 @@ pub fn snapshot_from_values(
     }
 }
 
+/// Evaluates one observed player ship against `limits` (tiered `avoid_pilots` / `pilot_profiles`
+/// plus `parked_ok` gate/traffic tolerance), returning `Some(reason)` when the ship must refuse
+/// or abort flight, or `None` when the contact is watch-only.
+pub fn player_refusal_reason(
+    player: &NearbyShipSummary,
+    limits: &SafetyLimits,
+) -> Option<String> {
+    let label = if !player.name.is_empty() {
+        player.name.as_str()
+    } else if !player.type_name.is_empty() {
+        player.type_name.as_str()
+    } else {
+        "unknown ship"
+    };
+
+    if player.attacking_me || player.targeting_me {
+        return Some(format!(
+            "player ship \"{label}\" ({:.1} km) is attacking/targeting your ship",
+            player.distance_m / 1000.0
+        ));
+    }
+
+    if !limits.avoid_pilots.is_empty() || !limits.pilot_profiles.is_empty() {
+        let ov = LocalOverlay {
+            avoid_pilots: limits.avoid_pilots.clone(),
+            pilot_profiles: limits.pilot_profiles.clone(),
+            ..LocalOverlay::default()
+        };
+        let moving = player.speed_mps >= CRAFT_PARKED_SPEED_MPS;
+        match ov.evaluate_pilot_threat(player, moving) {
+            PilotThreatAction::Evade { reason, .. } => return Some(reason),
+            PilotThreatAction::Watch { .. } => {
+                if player.distance_m <= PARKED_OK_CLOSE_FLOOR_M {
+                    return Some(format!(
+                        "player ship \"{label}\" is {:.1} km away (within {:.0} km close-range floor)",
+                        player.distance_m / 1000.0,
+                        PARKED_OK_CLOSE_FLOOR_M / 1000.0
+                    ));
+                }
+                return None;
+            }
+            PilotThreatAction::Ignore => {}
+        }
+    }
+
+    if player.distance_m > limits.player_clearance_m {
+        return None;
+    }
+
+    if limits.parked_ok {
+        let parked = player.speed_mps < CRAFT_PARKED_SPEED_MPS;
+        if parked && player.distance_m > PARKED_OK_CLOSE_FLOOR_M {
+            return None;
+        }
+    }
+
+    Some(format!(
+        "player ship \"{label}\" is {:.1} km away (clearance {:.0} km)",
+        player.distance_m / 1000.0,
+        limits.player_clearance_m / 1000.0
+    ))
+}
+
 /// Evaluates whether it is safe to start a mission.
 pub fn evaluate_preflight(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> SafetyVerdict {
     let mut reasons = Vec::new();
     if !snapshot.in_space {
         reasons.push("ship is not in space".into());
     }
-    for player in &snapshot.nearby_players {
-        let label = if !player.name.is_empty() {
-            player.name.as_str()
-        } else if !player.type_name.is_empty() {
-            player.type_name.as_str()
-        } else {
-            "unknown ship"
-        };
-        reasons.push(format!(
-            "player ship \"{label}\" is {:.1} km away (clearance {:.0} km)",
-            player.distance_m / 1000.0,
-            limits.player_clearance_m / 1000.0
-        ));
+    let players = if snapshot.all_players.is_empty() {
+        &snapshot.nearby_players
+    } else {
+        &snapshot.all_players
+    };
+    for player in players {
+        if let Some(reason) = player_refusal_reason(player, limits) {
+            reasons.push(reason);
+        }
     }
     for agg in &snapshot.aggressors {
         let action = if agg.attacking_me {

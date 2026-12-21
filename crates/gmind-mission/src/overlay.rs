@@ -112,6 +112,11 @@ pub struct LocalOverlay {
     pub max_shell_injuries: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_overheat_margin_k: Option<f64>,
+    /// When `true`, flights, casts, and jumps watch parked non-hostile pilots beyond 5 km instead
+    /// of aborting (matching `ContactTracker` tiered company rules for parked gate traffic).
+    /// Setting `false` restores strict 25 km refusal on all parked players.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked_ok: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_ship_name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -147,6 +152,11 @@ impl LocalOverlay {
         {
             base.overheat_margin_k = base.overheat_margin_k.max(margin);
         }
+        if let Some(parked_ok) = self.parked_ok {
+            base.parked_ok = parked_ok;
+        }
+        base.avoid_pilots = self.avoid_pilots.clone();
+        base.pilot_profiles = self.pilot_profiles.clone();
         base
     }
 

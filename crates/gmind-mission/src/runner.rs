@@ -15,8 +15,9 @@ use crate::resolve::{
     sub,
 };
 use crate::safety::{
-    SafetyLimits, SafetySnapshot, SafetyVerdict, build_live_world_state, ensure_certified,
-    evaluate_backup_decision, evaluate_inflight, evaluate_preflight, read_safety_snapshot,
+    SafetyLimits, SafetySnapshot, SafetyVerdict, build_live_world_state, certify_jump_live,
+    ensure_certified, evaluate_backup_decision, evaluate_inflight, evaluate_preflight,
+    player_refusal_reason, read_safety_snapshot,
 };
 use ghost_world::cast::{
     CastProgress, CastQuoteVerdict, evaluate_cast_quote, next_cast_action, parse_cast_quote,
@@ -1889,7 +1890,10 @@ async fn execute_jump(
     options: &RunOptions,
 ) -> Result<Value> {
     let snap = read_safety_snapshot(client, &options.limits).await?;
-    ensure_certified("jump", snap.certify_jump(&options.avoid_zones))?;
+    ensure_certified(
+        "jump",
+        certify_jump_live(client, &snap, &options.avoid_zones).await,
+    )?;
     let start_system = snap.solar_system_id;
 
     let (ball_id, label) = if let Some(g) = gate_to {
@@ -1950,7 +1954,10 @@ async fn execute_jump(
     }
 
     let pre = read_safety_snapshot(client, &options.limits).await?;
-    ensure_certified("jump", pre.certify_jump(&options.avoid_zones))?;
+    ensure_certified(
+        "jump",
+        certify_jump_live(client, &pre, &options.avoid_zones).await,
+    )?;
     client.call("jump", json!({"ball_id": ball_id})).await?;
 
     let mut lease = LeaseKeeper::for_options(options);
@@ -2215,7 +2222,10 @@ async fn handle_inflight_abort_inner(
     }
 
     let (ws, chain_state) = evaluate_guard_chain(client, snap, snap.hull_damage, None, options).await;
-    let hard_threat = !snap.nearby_players.is_empty()
+    let hard_threat = snap
+        .nearby_players
+        .iter()
+        .any(|p| player_refusal_reason(p, &options.limits).is_some())
         || !snap.aggressors.is_empty()
         || reasons.iter().any(|r| r.contains("hull damage"));
 

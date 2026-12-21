@@ -1482,12 +1482,14 @@ async fn run_arbiter_daemon_session_inner(
     }
     let mut limits = live_overlay.tighten_limits(SafetyLimits {
         self_character_id: self_char_id,
+        parked_ok: true,
         ..SafetyLimits::default()
     });
     let env = RiskEnvelope::default();
     let cal = SafetyCalibration::default();
 
     let mut exec_options = base_options.clone();
+    exec_options.limits = limits.clone();
     exec_options.external_lease_renewer = true;
     exec_options.heartbeat = Some(Arc::clone(&heartbeat));
     if exec_options.control_file.is_none() {
@@ -1617,8 +1619,10 @@ async fn run_arbiter_daemon_session_inner(
                 live_overlay = reloaded;
                 limits = live_overlay.tighten_limits(SafetyLimits {
                     self_character_id: self_char_id,
+                    parked_ok: true,
                     ..SafetyLimits::default()
                 });
+                exec_options.limits = limits.clone();
             }
         }
         if signals.take_object_changed() {
@@ -1965,7 +1969,7 @@ async fn run_arbiter_daemon_session_inner(
         let explicit_park = park_requested(&config.control_file);
         if explicit_park.is_none()
             && seek_shade_after_failure.is_some()
-            && (!state.goals.is_empty() || world.snap.is_shaded(limits.sunlit_k))
+            && world.snap.is_shaded(limits.sunlit_k)
         {
             seek_shade_after_failure = None;
         }
@@ -2372,6 +2376,9 @@ async fn run_arbiter_daemon_session_inner(
                         let count = *attempts;
                         let fatal_params = err_text.contains("invalid_params")
                             || err_text.contains("-32602");
+                        let displaced_by_escape_cast = err_text.contains("CastToColdSpace")
+                            || err_text.contains("CastToShade")
+                            || err_text.contains("CastAway");
                         if let Some(ref sink) = base_options.log {
                             sink.write(
                                 "decision",
@@ -2383,7 +2390,10 @@ async fn run_arbiter_daemon_session_inner(
                                 }),
                             );
                         }
-                        if fatal_params || count >= MAX_GOAL_CONSECUTIVE_FAILURES {
+                        if fatal_params
+                            || displaced_by_escape_cast
+                            || count >= MAX_GOAL_CONSECUTIVE_FAILURES
+                        {
                             if let Some(pos) =
                                 state.goals.iter().position(|g| g.id == win.goal_id)
                             {
@@ -2402,13 +2412,14 @@ async fn run_arbiter_daemon_session_inner(
                                 "goal_id": win.goal_id,
                                 "attempts": count,
                                 "fatal_invalid_params": fatal_params,
+                                "displaced_by_escape_cast": displaced_by_escape_cast,
                                 "error": err_text,
                             });
                             if let Some(ref sink) = base_options.log {
                                 sink.write("decision", "goal_failed", payload.clone());
                             }
                             dispatch_hooks(&config.hooks, "goal_failed", &payload);
-                            if state.goals.is_empty() && !world.snap.is_shaded(limits.sunlit_k) {
+                            if !world.snap.is_shaded(limits.sunlit_k) {
                                 seek_shade_after_failure =
                                     Some(format!("post-failure shade seek ({})", win.goal_id));
                             }

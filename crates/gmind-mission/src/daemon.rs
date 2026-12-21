@@ -1485,7 +1485,7 @@ async fn run_daemon_session_with_signals_inner(
 
             let mut run_opts = base_options.clone();
             run_opts.avoid_zones = overlay.avoid_zones.clone();
-            run_opts.limits = limits;
+            run_opts.limits = limits.clone();
             run_opts.atlas = Some(atlas.clone());
             match run_stack_watched(client, &config.stack_file, overlay, &run_opts).await {
                 Ok(rep) => {

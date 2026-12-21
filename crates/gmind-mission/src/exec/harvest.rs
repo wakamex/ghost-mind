@@ -8,7 +8,10 @@ use crate::exec::ExecContext;
 use crate::exec::nav::cast_out_cold_space;
 use crate::resolve::{parse_vec3, resolve_mining_module, resolve_target};
 use crate::runner::handle_inflight_abort;
-use crate::safety::{SafetyVerdict, ensure_certified, evaluate_inflight, read_safety_snapshot};
+use crate::safety::{
+    SafetyVerdict, certify_start_mining_live, ensure_certified, evaluate_inflight,
+    read_safety_snapshot,
+};
 use crate::step::Target;
 use anyhow::{Context, Result, bail};
 use ghost_world::shapes::{add, scale};
@@ -438,7 +441,14 @@ pub async fn execute_harvest(
         };
         ensure_certified(
             "harvest",
-            snap.certify_start_mining(&ball_id, target_pos, &ctx.options.avoid_zones),
+            certify_start_mining_live(
+                client,
+                &snap,
+                &ball_id,
+                target_pos,
+                &ctx.options.avoid_zones,
+            )
+            .await,
         )?;
 
         let mut started_cut = false;

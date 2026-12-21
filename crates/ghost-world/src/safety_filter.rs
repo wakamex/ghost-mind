@@ -3046,13 +3046,38 @@ pub fn evaluate_safety_filter(
 
     // Veto-not-plan: re-test the proposed action from a rested state (full cap, zero grace).
     let rested = rested_world_state(state);
+    let mut rested_fail_detail: Option<String> = None;
     let rested_certified = match project_after_commit(&rested, action, cal) {
         Ok((r_post, true)) => {
             let r_backups = enumerate_backups(&r_post, cal);
-            r_backups.first().is_some_and(|b| b.outcome.certified)
-                && passes_n_minus_1_rule(&r_backups)
+            let best_ok = r_backups.first().is_some_and(|b| b.outcome.certified);
+            let n1_ok = passes_n_minus_1_rule(&r_backups);
+            if !(best_ok && n1_ok) {
+                rested_fail_detail = Some(describe_uncertified_state(
+                    &r_post,
+                    true,
+                    &r_backups,
+                    n1_ok,
+                    cal,
+                ));
+            }
+            best_ok && n1_ok
         }
-        _ => false,
+        Ok((r_post, false)) => {
+            let r_backups = enumerate_backups(&r_post, cal);
+            rested_fail_detail = Some(describe_uncertified_state(
+                &r_post,
+                false,
+                &r_backups,
+                passes_n_minus_1_rule(&r_backups),
+                cal,
+            ));
+            false
+        }
+        Err(err) => {
+            rested_fail_detail = Some(err);
+            false
+        }
     };
 
     if rested_certified
@@ -3070,14 +3095,81 @@ pub fn evaluate_safety_filter(
         };
     }
 
+    let detail = rested_fail_detail.unwrap_or_else(|| {
+        describe_uncertified_state(
+            &post_state,
+            commit_ok,
+            &post_backups,
+            passes_n_minus_1_rule(&post_backups),
+            cal,
+        )
+    });
+
     SafetyDecision::RejectInfeasible {
         best_backup: if is_in_safe_set(state, cal) {
             None
         } else {
             best_non_hold_escape(&current_backups).or(best_current)
         },
-        reason: "proposed action uncertified even from rested state (replan required)".to_owned(),
+        reason: format!(
+            "proposed action uncertified even from rested state: {detail} (replan required)"
+        ),
     }
+}
+
+fn describe_uncertified_state(
+    post_state: &WorldState,
+    commit_ok: bool,
+    backups: &[BackupPlan],
+    n_minus_1_ok: bool,
+    cal: &SafetyCalibration,
+) -> String {
+    let mut parts = Vec::new();
+    if !commit_ok {
+        parts.push(format!(
+            "commit_ok=false (temp={:.0} K, heat_grace={:.2}, heat_triggered={}, shell={:.1}/{:.1}, hull={:.0})",
+            post_state.internal_k,
+            post_state.heat_grace,
+            post_state.heat_triggered,
+            post_state.shell_points,
+            post_state.shell_points_cap,
+            post_state.hull_hp
+        ));
+    }
+    let min_salves = post_state
+        .min_salves_explore
+        .unwrap_or(SALVES_TO_EXPLORE);
+    parts.push(format!(
+        "external={:.0} K, occluders={}, thermal_salves={} (need {} to carry sunlit space), shell={:.1}",
+        post_state.external_k,
+        post_state.occluders.len(),
+        post_state.thermal_salves,
+        min_salves,
+        post_state.shell_points
+    ));
+    if let Some(best) = backups.first() {
+        let o = &best.outcome;
+        parts.push(format!(
+            "best_backup={:?}(certified={}, survived={}, in_kill_zone={}, peak_temp={:.0} K, peak_grace={:.2}, new_injuries={:.1}, end_cap={:.0} MJ)",
+            best.primitive,
+            o.certified,
+            o.survived_to_safe,
+            o.in_kill_zone,
+            o.peak_internal_k,
+            o.peak_heat_grace,
+            o.new_shell_injuries,
+            o.end_cap_mj
+        ));
+    } else {
+        parts.push("no backup candidates".to_owned());
+    }
+    if !n_minus_1_ok {
+        parts.push(format!(
+            "n-1 cover rule failed (grace_margin={:.2})",
+            cal.grace_margin
+        ));
+    }
+    parts.join("; ")
 }
 
 /// Resume predicate (R6): a preempted step resumes as soon as the pending action certifies
