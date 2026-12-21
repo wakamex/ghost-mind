@@ -97,8 +97,11 @@ pub struct RunOptions {
     /// Optional `stack.toml` manifest path monitored while a mission step is running so removing
     /// `active_goal_id` from the manifest interrupts the running step immediately.
     pub stack_file: Option<PathBuf>,
-    /// Mission ID in `stack_file` currently executing this delegated step.
+    /// Mission ID in `stack_file` currently executing this delegated step. Leave unset for goals
+    /// that are never listed there, such as the daemon's own `bingo-home` return.
     pub active_goal_id: Option<String>,
+    /// Lets casts commit below the bingo-fuel floor because they are part of the trip home.
+    pub exempt_from_bingo: bool,
     /// Optional local `ghost.duel_policy.v1` uncertainty-band duel policy.
     pub duel_policy: Option<Arc<DuelPolicy>>,
     /// Strictly opt-in toggle for policy-gated fight-back in `EscapeMode` (default `false`).
@@ -129,6 +132,7 @@ impl Default for RunOptions {
             heartbeat: None,
             stack_file: None,
             active_goal_id: None,
+            exempt_from_bingo: false,
             duel_policy: None,
             fight_back: false,
             fuel_policy: FuelPolicy::default(),
@@ -1326,7 +1330,7 @@ pub(crate) async fn execute_step(
             refuel,
             shade,
         } => {
-            execute_go_home(
+            Box::pin(execute_go_home(
                 client,
                 *system_id,
                 system_name.as_deref(),
@@ -1335,7 +1339,7 @@ pub(crate) async fn execute_step(
                 *shade,
                 baseline_hull_damage,
                 options,
-            )
+            ))
             .await?
         }
         Step::CrecheExit {} => {
@@ -1907,8 +1911,9 @@ async fn execute_cast_depth(
 
     // Bingo fuel check: before committing any non-home outbound cast, verify bays + cargo D-Fuel
     // + producible D-Fuel can cover this cast plus trip home from the landing point plus one
-    // escape-cast reserve. Never blocks the automatic `bingo-home` mission or direct casts to home.
-    let casting_to_home = options.active_goal_id.as_deref() == Some("bingo-home")
+    // escape-cast reserve. Never blocks `go_home`, the automatic `bingo-home` mission, or direct
+    // casts to home.
+    let casting_to_home = options.exempt_from_bingo
         || options
             .fuel_policy
             .is_at_home_point(snap.solar_system_id, dest_pos);
@@ -2583,7 +2588,7 @@ async fn execute_go_home(
     }
 
     let mut home_opts = options.clone();
-    home_opts.active_goal_id = Some("bingo-home".into());
+    home_opts.exempt_from_bingo = true;
 
     let mut route_taken: Vec<String> = Vec::new();
     let mut snap = read_safety_snapshot(client, &home_opts.limits).await?;
@@ -4300,8 +4305,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn go_home_routes_two_gate_hops_via_list_known_systems_and_casts_to_home_point() {
+    /// Scripted trip home for `go_home`: two Stargate hops, then a cast to `home_point`.
+    fn two_hop_trip_home() -> (MockClient, RunOptions) {
         let mut client = MockClient::new();
         client.set_default(
             "get_temperature",
@@ -4376,15 +4381,12 @@ mod tests {
         let sys2 = json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_002, "position": [0.0, 0.0, 0.0], "speed": 0.0});
         let sys1_far = json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_001, "position": [500_000.0, 0.0, 0.0], "speed": 0.0});
         let sys1_home = json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_001, "position": [10_000.0, 0.0, 0.0], "speed": 0.0});
-        for _ in 0..4 {
-            client.push_reply("get_ship_state", sys3.clone());
+        // Ship reads per leg: each jump moves the ship one system on, and the last cast takes it home.
+        for (state, reads) in [(sys3, 5), (sys2, 6), (sys1_far, 4)] {
+            for _ in 0..reads {
+                client.push_reply("get_ship_state", state.clone());
+            }
         }
-        for _ in 0..5 {
-            client.push_reply("get_ship_state", sys2.clone());
-        }
-        client.push_reply("get_ship_state", sys1_far.clone());
-        client.push_reply("get_ship_state", sys1_far.clone());
-        client.push_reply("get_ship_state", sys1_far);
         client.set_default("get_ship_state", sys1_home);
 
         let mut opts = RunOptions {
@@ -4395,6 +4397,12 @@ mod tests {
         opts.fuel_policy.home_system_name = Some("SYS-HOME".into());
         opts.fuel_policy.home_point = Some([10_000.0, 0.0, 0.0]);
         opts.fuel_policy.bingo_enforce = Some(true);
+        (client, opts)
+    }
+
+    #[tokio::test]
+    async fn go_home_routes_two_gate_hops_via_list_known_systems_and_casts_to_home_point() {
+        let (mut client, opts) = two_hop_trip_home();
 
         let out = execute_go_home(&mut client, None, None, None, false, true, 0.0, &opts)
             .await
@@ -4410,6 +4418,60 @@ mod tests {
             .map(|c| c.arguments["ball_id"].as_str().unwrap_or(""))
             .collect();
         assert_eq!(jumps, vec!["gate-mid", "gate-home"]);
+        let last_plot = client.history().iter().rfind(|c| c.command == "cast_plot").unwrap();
+        assert_eq!(last_plot.arguments["x"], json!(10_000.0), "the last cast must aim at home_point");
+    }
+
+    #[tokio::test]
+    async fn go_home_in_a_stack_mission_casts_home_while_listed_and_stops_once_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let stack_path = dir.path().join("stack.toml");
+        let list_only = |id: &str| {
+            crate::stack::save_stack_file(
+                &stack_path,
+                &crate::stack::StackFile {
+                    format: 1,
+                    missions: vec![crate::stack::StackFileEntry {
+                        id: id.into(),
+                        priority: 1,
+                        path: "trip.json".into(),
+                        params: std::collections::BTreeMap::new(),
+                    }],
+                },
+            )
+            .unwrap();
+        };
+        let calls = |client: &MockClient, command: &str| {
+            client.history().iter().filter(|c| c.command == command).count()
+        };
+
+        // The manifest lists the mission that is running go_home: every cast must go through.
+        list_only("home-run");
+        let (mut client, mut opts) = two_hop_trip_home();
+        opts.stack_file = Some(stack_path.clone());
+        opts.active_goal_id = Some("home-run".into());
+        let out = execute_go_home(&mut client, None, None, None, false, true, 0.0, &opts)
+            .await
+            .expect("go_home must finish while its mission is in the manifest");
+        assert_eq!(out["final_system_id"], json!(30_000_001));
+        assert_eq!(calls(&client, "cast_commit"), 3, "two gate casts and one to home_point");
+        assert_eq!(calls(&client, "cast_abort"), 0);
+
+        // Once that mission leaves the manifest, the first cast is dropped before it commits.
+        list_only("another-mission");
+        let (mut client, mut opts) = two_hop_trip_home();
+        opts.stack_file = Some(stack_path.clone());
+        opts.active_goal_id = Some("home-run".into());
+        let err = execute_go_home(&mut client, None, None, None, false, true, 0.0, &opts)
+            .await
+            .expect_err("removing the running mission must interrupt go_home");
+        assert!(
+            format!("{err:#}").contains("mission \"home-run\" removed from stack manifest"),
+            "{err:#}"
+        );
+        assert_eq!(calls(&client, "cast_commit"), 0);
+        assert_eq!(calls(&client, "cast_abort"), 1);
+        assert_eq!(calls(&client, "stop"), 1);
     }
 
     #[tokio::test]

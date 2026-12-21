@@ -3115,7 +3115,13 @@ async fn run_arbiter_daemon_session_inner(
 
             let mut step_options = exec_options.clone();
             step_options.atlas = Some(atlas.clone());
-            if !win.goal_id.starts_with("P0:") && !win.goal_id.starts_with("P1:") {
+            // The daemon queues `bingo-home` and P0/P1 goals itself, so having no entry in the stack
+            // manifest must not interrupt them.
+            step_options.exempt_from_bingo = win.goal_id == "bingo-home";
+            if !step_options.exempt_from_bingo
+                && !win.goal_id.starts_with("P0:")
+                && !win.goal_id.starts_with("P1:")
+            {
                 step_options.active_goal_id = Some(win.goal_id.clone());
             }
 
@@ -5871,6 +5877,171 @@ mod tests {
             "expected bingo-home GoHome goal in daemon_state.json: {:?}",
             st.goals
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Scripted game that aligns every plot at once and lands every committed cast at `home`.
+    struct CastingGame {
+        mock: MockClient,
+        home: Value,
+    }
+
+    impl GhostClient for CastingGame {
+        async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+            match command {
+                "cast_plot" => {
+                    self.mock.set_default(
+                        "get_cast_status",
+                        json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 0.0001}}),
+                    );
+                }
+                "cast_commit" => {
+                    self.mock.set_default(
+                        "get_cast_status",
+                        json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}),
+                    );
+                    self.mock.set_default("get_ship_state", self.home.clone());
+                }
+                _ => {}
+            }
+            self.mock.call(command, arguments).await
+        }
+
+        fn holds_lease(&self) -> bool {
+            self.mock.holds_lease()
+        }
+
+        async fn renew(&mut self, ttl_seconds: u32) -> Result<Value> {
+            self.mock.renew(ttl_seconds).await
+        }
+
+        async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+            self.mock.wait_event(names, timeout).await
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_bingo_home_casts_home_while_the_stack_file_lists_only_other_missions() {
+        let dir = temp_dir("bingo_home_cast");
+        let survey_path = dir.join("survey.json");
+        let home_path = dir.join("home.json");
+        std::fs::write(&survey_path, r#"[{"do": "cast", "target_id": 600001}]"#).unwrap();
+        std::fs::write(&home_path, r#"[{"do": "cast", "target_id": 600002}]"#).unwrap();
+
+        for (form, home_mission) in [("route", "route".to_owned()), ("file", home_path.display().to_string())] {
+            let run_dir = dir.join(form);
+            std::fs::create_dir_all(&run_dir).unwrap();
+            let log_path = run_dir.join("watch.ndjson");
+            let stack_path = run_dir.join("stack.toml");
+            crate::stack::save_stack_file(
+                &stack_path,
+                &crate::stack::StackFile {
+                    format: 1,
+                    missions: vec![crate::stack::StackFileEntry {
+                        id: "survey-1".into(),
+                        priority: 2,
+                        path: survey_path.display().to_string(),
+                        params: BTreeMap::new(),
+                    }],
+                },
+            )
+            .unwrap();
+
+            let ship_at = |x: f64| {
+                json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_001, "position": [x, 0.0, 0.0], "speed": 0.0})
+            };
+            let mut mock = MockClient::new();
+            mock.set_default("get_ship_state", ship_at(500_000.0));
+            mock.set_default(
+                "get_temperature",
+                json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            );
+            mock.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+            // 500 kg minus a 170 kg cast is under the 370 kg floor (one 170 kg cast home + 200 kg).
+            mock.set_default(
+                "get_vitals",
+                json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 257.0, "fuel": 500.0}),
+            );
+            mock.set_default("list_ships", json!({"ships": []}));
+            mock.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+            mock.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+            mock.set_default("get_cast_status", json!({"plotted": false}));
+            mock.set_default("list_abilities", json!({"ship_powered": true, "modules": []}));
+            mock.set_default("list_modules", json!({"modules": []}));
+            mock.set_default("list_cargo", json!({"items": []}));
+            mock.set_default("list_overview", json!({"objects": []}));
+            mock.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+            mock.set_default("list_nearby", json!({"objects": []}));
+            mock.set_default(
+                "get_cast_quote",
+                json!({"castable": true, "arrival": 1.0, "fuel_kg": 170.0, "landing_spread": 50.0, "external_k": 2.7}),
+            );
+            for command in ["cast_plot", "cast_commit", "cast_abort", "stop"] {
+                mock.set_default(command, json!({"ok": true}));
+            }
+            let mut game = CastingGame { mock, home: ship_at(10_000.0) };
+
+            let mut overlay = LocalOverlay::default();
+            overlay.fuel.home_system_id = Some(30_000_001);
+            overlay.fuel.home_point = Some([10_000.0, 0.0, 0.0]);
+            overlay.fuel.home_mission = Some(home_mission);
+
+            let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+            let cfg = DaemonConfig {
+                stack_file: stack_path,
+                control_file: run_dir.join("daemon.control.json"),
+                status_file: run_dir.join("daemon.status.json"),
+                atlas_path: Some(run_dir.join("atlas.json")),
+                overlay_path: None,
+                duel_policy_path: None,
+                fight_back: false,
+                hooks: Vec::new(),
+                detour_hook: None,
+                tick_interval: Duration::ZERO,
+                max_ticks: 4,
+            };
+            run_arbiter_daemon_session(
+                &mut game,
+                &cfg,
+                &overlay,
+                &RunOptions {
+                    external_lease_renewer: true,
+                    poll_interval: Duration::ZERO,
+                    log: Some(sink.clone()),
+                    ..RunOptions::default()
+                },
+                0,
+                EventSignals::new(),
+                LeaseHeartbeat::new(),
+            )
+            .await
+            .unwrap();
+            sink.flush();
+            drop(sink);
+
+            let body = std::fs::read_to_string(&log_path).unwrap();
+            let decisions: Vec<String> = body
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .filter(|r| r["kind"] == "decision")
+                .map(|r| format!("{} {}", r["name"].as_str().unwrap_or(""), r["payload"]))
+                .collect();
+            let logged = |name: &str| decisions.iter().any(|d| d.starts_with(name));
+            assert!(logged("bingo_home_queued"), "{form}: {decisions:#?}");
+            assert!(!logged("goal_removed"), "{form}: {decisions:#?}");
+            let status = crate::daemon::read_daemon_status(&cfg.status_file).unwrap().unwrap();
+            assert_eq!(
+                status.last_event.as_deref(),
+                Some("goal_done: bingo-home"),
+                "{form}: {decisions:#?}"
+            );
+            let calls = |command: &str| {
+                game.mock.history().iter().filter(|c| c.command == command).count()
+            };
+            assert_eq!(calls("cast_commit"), 1, "{form}: only the trip home may cast");
+            assert_eq!(calls("cast_abort"), 0, "{form}");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

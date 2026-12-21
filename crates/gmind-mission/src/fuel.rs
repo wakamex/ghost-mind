@@ -49,12 +49,13 @@ pub const FUEL_HEADROOM_LOG_INTERVAL: Duration = Duration::from_secs(180);
 /// Qualifying Combustible input materials for `r300` Field Fuel (`type_id`, `type_name`).
 const COMBUSTIBLE_TYPES: &[(u64, &str)] = &[(96697, "Organics"), (96709, "Light Volatiles")];
 
-/// Qualifying Electrolysis input materials for `r73` Oxidiser (`type_id`, `type_name`).
+/// Materials every stack of which qualifies as `r73` Oxidiser input (`type_id`, `type_name`).
+/// Salts are left out: the game accepts some stacks and refuses others depending on the ore they
+/// were refined from, which `list_cargo` does not show.
 const ELECTROLYSIS_TYPES: &[(u64, &str)] = &[
     (96701, "Carbon Dioxide"),
     (96717, "Water"),
     (97997, "Magnetite"),
-    (97999, "Salts"),
 ];
 
 /// Local pilot fuel-safety policy configured in `[fuel]` of `overlay.toml`.
@@ -496,17 +497,39 @@ mod tests {
             "items": [
                 {"type_name": "Organics", "quantity": 500.0},
                 {"type_name": "Water", "quantity": 1200.0},
-                {"type_name": "Salts", "quantity": 900.0}
+                {"type_name": "Magnetite", "quantity": 900.0}
             ]
         });
         let hr2 = compute_fuel_headroom(350.0, Some(&ox_limited), 170.0, 4, 200.0);
         assert_eq!(hr2.direct_r300_runs, 0);
-        assert_eq!(hr2.producible_oxidiser_runs, 1, "Salts 900 < 1125 so only Water yields 1 r73 run");
+        assert_eq!(hr2.producible_oxidiser_runs, 1, "Magnetite 900 < 1125 so only Water yields 1 r73 run");
         assert_eq!(hr2.total_r300_runs, 5);
         assert_eq!(
             hr2.recommended_print,
             Some(PreemptivePrintAction::StartOxidiser { runs: 1 })
         );
+    }
+
+    #[test]
+    fn salts_never_count_toward_oxidiser_or_producible_fuel() {
+        // Enough Salts for two r73 runs by mass, while Water and Carbon Dioxide are each short of
+        // one 1,125 kg run.
+        let cargo = json!({
+            "items": [
+                {"type_name": "Organics", "quantity": 5_000.0},
+                {"type_name": "Salts", "type_id": 97999, "quantity": 3_000.0},
+                {"type_name": "Water", "quantity": 900.0},
+                {"type_name": "Carbon Dioxide", "quantity": 900.0}
+            ]
+        });
+        let hr = compute_fuel_headroom(800.0, Some(&cargo), 170.0, 4, 200.0);
+        assert_eq!(hr.electrolysis_kg, 1_800.0);
+        assert!(!hr.electrolysis_by_type.contains_key("Salts"));
+        assert_eq!(hr.producible_oxidiser_runs, 0);
+        assert_eq!(hr.producible_dfuel_kg, 0.0);
+        assert!(hr.below_bingo, "800 kg ready and nothing producible is under the 880 kg floor");
+        assert!(hr.below_preemptive_threshold);
+        assert_eq!(hr.recommended_print, None);
     }
 
     #[test]
