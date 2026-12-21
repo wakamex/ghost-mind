@@ -1239,10 +1239,26 @@ pub async fn run_daemon_session_with_signals(
     reconnects: u64,
     signals: Arc<EventSignals>,
 ) -> Result<DaemonReport> {
-    let mut lease = LeaseKeeper::with_enabled(
-        base_options.lease_renew_interval,
-        !base_options.external_lease_renewer,
-    );
+    Box::pin(run_daemon_session_with_signals_inner(
+        client,
+        config,
+        overlay,
+        base_options,
+        reconnects,
+        signals,
+    ))
+    .await
+}
+
+async fn run_daemon_session_with_signals_inner(
+    client: &mut impl GhostClient,
+    config: &DaemonConfig,
+    overlay: &LocalOverlay,
+    base_options: &RunOptions,
+    reconnects: u64,
+    signals: Arc<EventSignals>,
+) -> Result<DaemonReport> {
+    let mut lease = LeaseKeeper::for_options(base_options);
     let mut poll_cache = StaggeredPollCache::new();
     let mut contacts = ContactTracker::default();
     let mut atlas = config

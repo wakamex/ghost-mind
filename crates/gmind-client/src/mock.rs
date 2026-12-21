@@ -119,10 +119,44 @@ fn validate_command_arguments(
     };
 
     match command {
-        "start_job" => check(
-            &["module_id", "recipe_id"],
-            &["module_id", "recipe_id", "runs", "item_ids"],
-        ),
+        "activate_module" | "deactivate_module" | "stop_mining" | "list_charges" => {
+            check(&["module_id"], &["module_id"])
+        }
+        "answer_prompt" => check(&["prompt_id", "option"], &["prompt_id", "option"]),
+        "cancel_docking"
+        | "cast_abort"
+        | "cast_commit"
+        | "get_cast_status"
+        | "get_character_sheet"
+        | "get_dock_status"
+        | "get_flight_input"
+        | "get_shell_status"
+        | "get_ship_state"
+        | "get_temperature"
+        | "get_vitals"
+        | "list_abilities"
+        | "list_cargo"
+        | "list_industry"
+        | "list_modules"
+        | "list_prompts"
+        | "stop"
+        | "undock" => check(&[], &[]),
+        "cast_plot" => {
+            check(
+                &["target_id"],
+                &["target_id", "x", "y", "z", "distance", "align"],
+            )?;
+            if arguments["target_id"].as_u64() == Some(0)
+                && arguments["distance"].as_f64().unwrap_or(0.0) <= 0.0
+            {
+                return Err(GameError::new(
+                    -32000,
+                    "refused",
+                    "cast_plot: target_id 0 requires positive distance (RefuseNeedsDistance)",
+                ));
+            }
+            Ok(())
+        }
         "collect_output" => {
             check(&["module_id"], &["module_id", "destination_id"])?;
             if let Some(dest) = arguments.get("destination_id")
@@ -136,23 +170,50 @@ fn validate_command_arguments(
             }
             Ok(())
         }
-        "get_beam_state" => check(&["module_id"], &["module_id", "failures_since"]),
-        "start_mining" => check(&["module_id", "ball_id"], &["module_id", "ball_id"]),
-        "stop_mining" => check(&["module_id"], &["module_id"]),
-        "set_ship_power" => check(&["on"], &["on"]),
-        "activate_module" | "deactivate_module" => check(&["module_id"], &["module_id"]),
-        "cast_plot" => check(
-            &["target_id"],
-            &["target_id", "x", "y", "z", "distance", "align"],
-        ),
-        "cast_commit" | "cast_abort" | "stop" | "undock" | "cancel_docking" => check(&[], &[]),
         "dock" => check(&["ball_id"], &["ball_id", "ship_port", "target_port"]),
-        "jump" => check(&["ball_id"], &["ball_id"]),
-        "use_item" => check(&["item_id"], &["item_id"]),
         "fly_to" => check(
             &["ball_id"],
             &["ball_id", "x", "y", "z", "distance", "go_around"],
         ),
+        "get_beam_state" => check(&["module_id"], &["module_id", "failures_since"]),
+        "get_cast_quote" => check(
+            &[],
+            &["target_id", "x", "y", "z", "distance", "lanterns"],
+        ),
+        "get_collision_shapes" => check(
+            &[],
+            &["ball_id", "max_triangles", "reach", "skip_triangles"],
+        ),
+        "get_direction" | "initiate_static_cast" | "jump" | "loot" | "take" => {
+            check(&["ball_id"], &["ball_id"])
+        }
+        "jettison" => check(&[], &["item_id", "item_ids"]),
+        "list_cast_targets" => check(&[], &["offset"]),
+        "list_landmarks" => check(&[], &["kind"]),
+        "list_nearby" => check(
+            &[],
+            &[
+                "category_ids",
+                "distance",
+                "group_ids",
+                "mine",
+                "skip_category_ids",
+                "skip_group_ids",
+            ],
+        ),
+        "list_overview" => check(
+            &[],
+            &[
+                "ball_id",
+                "ball_ids",
+                "limit",
+                "lootable_only",
+                "offset",
+                "query",
+                "ships_first",
+            ],
+        ),
+        "list_ships" => check(&[], &["distance"]),
         "refuel" => {
             check(&[], &["amount", "item_id", "type_id"])?;
             if let Some(amt) = arguments.get("amount")
@@ -181,6 +242,16 @@ fn validate_command_arguments(
             Ok(())
         }
         "rename_ship" => check(&["name"], &["name"]),
+        "set_ship_power" => check(&["on"], &["on"]),
+        "start_job" => check(
+            &["module_id", "recipe_id"],
+            &["module_id", "recipe_id", "runs", "item_ids"],
+        ),
+        "start_mining" => check(
+            &["module_id", "ball_id"],
+            &["module_id", "ball_id", "x", "y", "z"],
+        ),
+        "use_item" => check(&["item_id"], &["item_id"]),
         _ => Ok(()),
     }
 }
@@ -341,6 +412,13 @@ mod tests {
         assert!(
             client
                 .call("cast_plot", json!({"target_id": 0, "x": 1.0, "y": 2.0, "z": 3.0, "align": true}))
+                .await
+                .is_err(),
+            "hop cast_plot with target_id 0 must require positive distance (RefuseNeedsDistance)"
+        );
+        assert!(
+            client
+                .call("cast_plot", json!({"target_id": 0, "x": 1.0, "y": 2.0, "z": 3.0, "distance": 5000.0, "align": true}))
                 .await
                 .is_ok()
         );

@@ -1,7 +1,7 @@
 //! Safe mission runner with `--dry-run`, anti-sun shade parking, continuous threat checks,
 //! and live `ghost-world` backup execution (escape to shade / consumable wrap on preemption).
 
-use crate::daemon::{EventSignals, LeaseHeartbeat, stop_requested};
+use crate::daemon::{EventSignals, LeaseHeartbeat, park_requested, stop_requested, swap_requested};
 use crate::exec::nav::WaypointDetourHook;
 use crate::guard::{
     RecoverablePreemption, cool_and_wait_for_closed_chain, evaluate_guard_chain,
@@ -15,6 +15,10 @@ use crate::resolve::{
 use crate::safety::{
     SafetyLimits, SafetySnapshot, SafetyVerdict, build_live_world_state, ensure_certified,
     evaluate_backup_decision, evaluate_inflight, evaluate_preflight, read_safety_snapshot,
+};
+use ghost_world::cast::{
+    CastProgress, CastQuoteVerdict, evaluate_cast_quote, next_cast_action, parse_cast_quote,
+    parse_cast_status,
 };
 use crate::step::{MissionStep, ModuleTarget, Step, Target, TypeTarget};
 use crate::telemetry::LogSink;
@@ -108,16 +112,31 @@ impl Default for RunOptions {
     }
 }
 
-/// Checks whether a manual `--stop` control file or Pipe 1 combat event requires immediate
-/// preemption during an active mission or stack run.
+/// Hard timeout waiting for `cast_plot` alignment before aborting and failing cleanly.
+const CAST_ALIGN_TIMEOUT: Duration = Duration::from_secs(60);
+/// Time without angular alignment progress before re-issuing `cast_plot` once.
+const CAST_TURN_STALL_TIMEOUT: Duration = Duration::from_secs(12);
+/// Hard timeout after `cast_commit` for charging/transit to begin (on-chain fuel reads take 5-18 s).
+const CAST_CHARGE_START_TIMEOUT: Duration = Duration::from_secs(30);
+/// Hard timeout after `cast_commit` for landing to complete.
+const CAST_LAND_TIMEOUT: Duration = Duration::from_secs(240);
+
+/// Checks whether a manual `--stop`/`--park` control file or Pipe 1 combat event requires
+/// immediate preemption during an active mission or stack run, and beats the F Prime heartbeat.
 pub(crate) fn check_stop_or_combat_signal(options: &RunOptions) -> Option<(bool, String)> {
     if let Some(ref hb) = options.heartbeat {
         hb.beat();
     }
-    if let Some(ref ctrl) = options.control_file
-        && let Some(reason) = stop_requested(ctrl)
-    {
-        return Some((true, format!("daemon stop requested: {reason}")));
+    if let Some(ref ctrl) = options.control_file {
+        if let Some(reason) = stop_requested(ctrl) {
+            return Some((true, format!("daemon stop requested: {reason}")));
+        }
+        if let Some(reason) = swap_requested(ctrl) {
+            return Some((true, format!("daemon swap requested: {reason}")));
+        }
+        if let Some(reason) = park_requested(ctrl) {
+            return Some((true, format!("daemon park requested: {reason}")));
+        }
     }
     if let Some(ref sig) = options.signals {
         if sig.take_under_fire() {
@@ -144,28 +163,29 @@ pub struct BackupExecution {
 }
 
 /// Renews a held writer lease periodically inside short-poll loops for standalone `run`/`apply`
-/// invocations. Disabled when `external_lease_renewer` is true (daemon mode) so the Pipe 2
-/// F Prime heartbeat watchdog stays the single lease-renewal owner.
+/// invocations, and beats any attached daemon `LeaseHeartbeat` on every tick so Pipe 2 keeps
+/// renewing the 30 s writer lease throughout long delegated steps.
 pub(crate) struct LeaseKeeper {
     last_renew: Instant,
     interval: Duration,
     enabled: bool,
+    heartbeat: Option<Arc<LeaseHeartbeat>>,
 }
 
 impl LeaseKeeper {
-    pub fn new(interval: Duration) -> Self {
-        Self::with_enabled(interval, true)
-    }
-
-    pub fn with_enabled(interval: Duration, enabled: bool) -> Self {
+    pub fn for_options(options: &RunOptions) -> Self {
         Self {
             last_renew: Instant::now(),
-            interval,
-            enabled,
+            interval: options.lease_renew_interval,
+            enabled: !options.external_lease_renewer,
+            heartbeat: options.heartbeat.clone(),
         }
     }
 
     pub async fn tick(&mut self, client: &mut impl GhostClient) {
+        if let Some(ref hb) = self.heartbeat {
+            hb.beat();
+        }
         if !self.enabled {
             return;
         }
@@ -691,8 +711,22 @@ pub(crate) async fn execute_step(
         }
         Step::Recharge { to } => {
             let mut last_cap = 0.0;
-            let mut lease = LeaseKeeper::new(options.lease_renew_interval);
+            let mut lease = LeaseKeeper::for_options(options);
             for _ in 0..options.max_flight_polls {
+                if let Some((is_stop, reason)) = check_stop_or_combat_signal(options) {
+                    if is_stop {
+                        bail!("recharge stopped cleanly: {reason}");
+                    }
+                    let snap = read_safety_snapshot(client, &options.limits).await?;
+                    return Err(handle_inflight_abort(
+                        client,
+                        &snap,
+                        "aborted during recharge",
+                        &[reason],
+                        options,
+                    )
+                    .await);
+                }
                 lease.tick(client).await;
                 let snap = read_safety_snapshot(client, &options.limits).await?;
                 if let SafetyVerdict::Refuse(reasons) =
@@ -838,8 +872,22 @@ pub(crate) async fn execute_step(
             let total = Duration::from_secs_f64(seconds.max(0.0));
             let mut waited = Duration::ZERO;
             let step_chunk = options.poll_interval.max(Duration::from_millis(1));
-            let mut lease = LeaseKeeper::new(options.lease_renew_interval);
+            let mut lease = LeaseKeeper::for_options(options);
             while waited < total {
+                if let Some((is_stop, reason)) = check_stop_or_combat_signal(options) {
+                    if is_stop {
+                        bail!("wait stopped cleanly: {reason}");
+                    }
+                    let snap = read_safety_snapshot(client, &options.limits).await?;
+                    return Err(handle_inflight_abort(
+                        client,
+                        &snap,
+                        "aborted during wait",
+                        &[reason],
+                        options,
+                    )
+                    .await);
+                }
                 let slice = (total - waited).min(step_chunk);
                 client.wait_event(&[], slice).await?;
                 lease.tick(client).await;
@@ -1019,7 +1067,7 @@ pub(crate) async fn execute_step(
             refuel,
             ..
         } => {
-            execute_cast(
+            Box::pin(execute_cast(
                 client,
                 gate_to.as_deref(),
                 *point,
@@ -1027,7 +1075,7 @@ pub(crate) async fn execute_step(
                 *refuel == Some(true),
                 baseline_hull_damage,
                 options,
-            )
+            ))
             .await?
         }
         Step::Jump { gate_to, target } => {
@@ -1053,7 +1101,7 @@ pub(crate) async fn execute_step(
             ..
         } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            crate::exec::harvest::execute_harvest(
+            Box::pin(crate::exec::harvest::execute_harvest(
                 client,
                 &crate::exec::harvest::HarvestParams {
                     kind,
@@ -1067,7 +1115,7 @@ pub(crate) async fn execute_step(
                     require_clear_exit: require_clear_exit.as_deref(),
                 },
                 &mut ctx,
-            )
+            ))
             .await?
         }
         Step::Craft {
@@ -1325,8 +1373,23 @@ async fn monitor_guided_flight(
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<SafetySnapshot> {
-    let mut lease = LeaseKeeper::new(options.lease_renew_interval);
+    let mut lease = LeaseKeeper::for_options(options);
     for _ in 0..options.max_flight_polls {
+        if let Some((is_stop, reason)) = check_stop_or_combat_signal(options) {
+            let _ = client.call("stop", json!({})).await;
+            if is_stop {
+                bail!("guided flight stopped cleanly: {reason}");
+            }
+            let snap = read_safety_snapshot(client, &options.limits).await?;
+            return Err(handle_inflight_abort(
+                client,
+                &snap,
+                "aborted flight for combat signal",
+                &[reason],
+                options,
+            )
+            .await);
+        }
         client.wait_event(&[], options.poll_interval).await?;
         lease.tick(client).await;
         let snap = read_safety_snapshot(client, &options.limits).await?;
@@ -1439,19 +1502,85 @@ async fn execute_cast(
     };
 
     if do_refuel {
-        let _ = crate::exec::dock::refuel_bays_from_cargo(client, None, None, None, None).await?;
+        let _ = crate::exec::dock::refuel_bays_from_cargo(client, None, None, None, None, options)
+            .await?;
     }
 
-    let quote = client.call("get_cast_quote", quote_args).await?;
+    let mut quote = Value::Null;
+    let mut quote_ready = false;
+    let mut lease = LeaseKeeper::for_options(options);
+    for attempt in 0..12 {
+        lease.tick(client).await;
+        quote = client.call("get_cast_quote", quote_args.clone()).await?;
+        let parsed = parse_cast_quote(&quote).context("malformed get_cast_quote reply")?;
+        match evaluate_cast_quote(&parsed, 0.95) {
+            CastQuoteVerdict::Ready => {
+                quote_ready = true;
+                break;
+            }
+            CastQuoteVerdict::WaitSettle { seconds }
+            | CastQuoteVerdict::WaitCooldown { seconds }
+                if attempt < 11 =>
+            {
+                let wait_total = if options.poll_interval.is_zero() {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs_f64(seconds.clamp(1.0, 60.0))
+                };
+                let slice =
+                    options
+                        .poll_interval
+                        .clamp(Duration::from_millis(1), Duration::from_secs(2));
+                let mut waited = Duration::ZERO;
+                while waited < wait_total {
+                    if let Some((is_stop, reason)) = check_stop_or_combat_signal(options) {
+                        if is_stop {
+                            bail!("cast cooldown wait stopped cleanly: {reason}");
+                        }
+                        let cur = read_safety_snapshot(client, &options.limits).await?;
+                        return Err(handle_inflight_abort(
+                            client,
+                            &cur,
+                            "aborted during cast cooldown wait",
+                            &[reason],
+                            options,
+                        )
+                        .await);
+                    }
+                    let step = (wait_total - waited).min(slice);
+                    client.wait_event(&[], step).await?;
+                    lease.tick(client).await;
+                    waited += step;
+                    let cur = read_safety_snapshot(client, &options.limits).await?;
+                    if let SafetyVerdict::Refuse(reasons) =
+                        evaluate_inflight(&cur, baseline_hull_damage, &options.limits)
+                    {
+                        return Err(handle_inflight_abort(
+                            client,
+                            &cur,
+                            "aborted during cast cooldown wait for safety",
+                            &reasons,
+                            options,
+                        )
+                        .await);
+                    }
+                }
+            }
+            other => {
+                bail!("cast quote refused for {label}: {other:?}");
+            }
+        }
+    }
+    if !quote_ready {
+        bail!(
+            "cast quote remained unready after cooldown retries for {label}: castable={}, arrival={:.2}",
+            quote["castable"],
+            quote["arrival"].as_f64().unwrap_or(0.0)
+        );
+    }
     let arrival = quote["arrival"].as_f64().unwrap_or(0.0);
     let spread = quote["landing_spread"].as_f64().unwrap_or(0.0);
     let dest_k = quote["external_k"].as_f64().unwrap_or(snap.external_k);
-    if quote["castable"] == false || arrival < 0.95 {
-        bail!(
-            "cast quote refused for {label}: castable={}, arrival={arrival:.2}",
-            quote["castable"]
-        );
-    }
 
     let salves = count_cargo_qty(client, "Thermal Salve")
         .await
@@ -1462,59 +1591,254 @@ async fn execute_cast(
         snap.certify_cast(dest_pos, spread, dest_k, salves, &options.avoid_zones),
     )?;
 
-    client.call("cast_plot", plot_args).await?;
-
-    // Wait for alignment while watching threats; abort plot if safety refuses before commit.
-    for _ in 0..options.max_flight_polls {
-        let st = client.call("get_cast_status", json!({})).await?;
-        let aligned = st["aligned"] == true || st["ready"] == true;
-        if aligned {
-            break;
-        }
-        client.wait_event(&[], options.poll_interval).await?;
-        let cur = read_safety_snapshot(client, &options.limits).await?;
-        if let SafetyVerdict::Refuse(reasons) =
-            evaluate_inflight(&cur, baseline_hull_damage, &options.limits)
-        {
+    match align_cast_plot(
+        client,
+        &plot_args,
+        &label,
+        true,
+        baseline_hull_damage,
+        options,
+    )
+    .await?
+    {
+        CastAlignOutcome::Aligned => {}
+        CastAlignOutcome::Stopped(reason) => {
             let _ = client.call("cast_abort", json!({})).await;
-            return Err(handle_inflight_abort(
-                client,
-                &cur,
-                "cast aborted before commit for safety",
-                &reasons,
-                options,
-            )
-            .await);
+            let _ = client.call("stop", json!({})).await;
+            bail!("cast stopped cleanly before commit: {reason}");
+        }
+        CastAlignOutcome::Preempted { context, reasons } => {
+            let _ = client.call("cast_abort", json!({})).await;
+            let cur = read_safety_snapshot(client, &options.limits).await?;
+            return Err(handle_inflight_abort(client, &cur, &context, &reasons, options).await);
         }
     }
 
-    // Re-certify immediately prior to irreversible cast_commit.
     let pre_commit = read_safety_snapshot(client, &options.limits).await?;
     ensure_certified(
         "cast_commit",
         pre_commit.certify_cast(dest_pos, spread, dest_k, salves, &options.avoid_zones),
     )?;
-    client.call("cast_commit", json!({})).await?;
 
-    // Wait for landing.
-    for _ in 0..options.max_flight_polls {
-        client.wait_event(&[], options.poll_interval).await?;
-        let st = client.call("get_cast_status", json!({})).await?;
-        let phase = &st["phase"];
-        if phase["name"] == "stopped" {
-            bail!("cast charge stopped before landing");
+    commit_and_land_cast(client, &label, options).await?;
+
+    Ok(json!({
+        "destination": label,
+        "arrival": arrival,
+        "landing_spread_m": spread,
+    }))
+}
+
+enum CastAlignOutcome {
+    Aligned,
+    Stopped(String),
+    Preempted { context: String, reasons: Vec<String> },
+}
+
+/// Plots a cast and waits for alignment (`plot.aligned == true`) while beating `LeaseHeartbeat`,
+/// re-plotting once on turn stall, and enforcing a hard alignment timeout so a cast never hangs.
+async fn align_cast_plot(
+    client: &mut impl GhostClient,
+    plot_args: &Value,
+    label: &str,
+    check_inflight: bool,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<CastAlignOutcome> {
+    let mut lease = LeaseKeeper::for_options(options);
+    lease.tick(client).await;
+    client.call("cast_plot", plot_args.clone()).await?;
+
+    let poll_wait = options.poll_interval.min(Duration::from_secs(2));
+    let max_align_polls = options.max_flight_polls.clamp(1, 60);
+    let align_started = Instant::now();
+    let mut best_off = f64::INFINITY;
+    let mut last_turn_progress = Instant::now();
+    let mut replotted = false;
+
+    for _ in 0..max_align_polls {
+        if check_inflight && let Some((is_stop, reason)) = check_stop_or_combat_signal(options) {
+            if is_stop {
+                return Ok(CastAlignOutcome::Stopped(reason));
+            }
+            return Ok(CastAlignOutcome::Preempted {
+                context: "cast aborted before commit by Pipe 1 combat signal".into(),
+                reasons: vec![reason],
+            });
         }
-        if (phase["name"] == "landing" && phase["left_s"].as_f64().unwrap_or(1.0) <= 0.0)
-            || (st["charging"] == false && st["plotted"] == false)
-        {
-            return Ok(json!({
-                "destination": label,
-                "arrival": arrival,
-                "landing_spread_m": spread,
-            }));
+        lease.tick(client).await;
+
+        let st = client.call("get_cast_status", json!({})).await?;
+        let Some(parsed) = parse_cast_status(&st) else {
+            continue;
+        };
+        match next_cast_action(&parsed, false, None) {
+            CastProgress::Stopped => bail!("cast aborted while aligning for {label}"),
+            CastProgress::ReadyToCommit => return Ok(CastAlignOutcome::Aligned),
+            CastProgress::NeedPlot => {
+                if !replotted {
+                    replotted = true;
+                    let _ = client.call("cast_plot", plot_args.clone()).await;
+                } else {
+                    break;
+                }
+            }
+            _ => {
+                if align_started.elapsed() >= CAST_ALIGN_TIMEOUT {
+                    break;
+                }
+                if let Some(off) = parsed.off_rad {
+                    if off < best_off - 0.01 {
+                        best_off = off;
+                        last_turn_progress = Instant::now();
+                    } else if !replotted && last_turn_progress.elapsed() >= CAST_TURN_STALL_TIMEOUT
+                    {
+                        replotted = true;
+                        last_turn_progress = Instant::now();
+                        let _ = client.call("cast_plot", plot_args.clone()).await;
+                    }
+                }
+            }
+        }
+
+        client.wait_event(&["cast_stopped"], poll_wait).await?;
+        lease.tick(client).await;
+
+        if check_inflight {
+            let cur = read_safety_snapshot(client, &options.limits).await?;
+            if let SafetyVerdict::Refuse(reasons) =
+                evaluate_inflight(&cur, baseline_hull_damage, &options.limits)
+            {
+                return Ok(CastAlignOutcome::Preempted {
+                    context: "cast aborted before commit for safety".into(),
+                    reasons,
+                });
+            }
         }
     }
-    bail!("cast did not complete landing before timeout")
+
+    let _ = client.call("cast_abort", json!({})).await;
+    bail!(
+        "cast did not align within {}s for {label} (best_off_rad={best_off:.3})",
+        align_started.elapsed().as_secs()
+    );
+}
+
+/// Commits an aligned cast once (honoring `pending: true` without double-committing) and waits
+/// for landing while beating `LeaseHeartbeat` on every poll and enforcing charge-start and landing
+/// timeouts.
+async fn commit_and_land_cast(
+    client: &mut impl GhostClient,
+    label: &str,
+    options: &RunOptions,
+) -> Result<()> {
+    let mut lease = LeaseKeeper::for_options(options);
+    lease.tick(client).await;
+
+    let commit_res = client.call("cast_commit", json!({})).await?;
+    let commit_pending = commit_res["pending"] == true;
+    let poll_wait = options.poll_interval.min(Duration::from_secs(2));
+    let commit_started = Instant::now();
+    let max_land_polls = options.max_flight_polls.clamp(1, 150);
+    let mut saw_active_charge = false;
+    let mut cleared_without_arrival_polls = 0u32;
+
+    for _ in 0..max_land_polls {
+        lease.tick(client).await;
+        client
+            .wait_event(&["cast_landed", "cast_stopped"], poll_wait)
+            .await?;
+        lease.tick(client).await;
+
+        let st = client.call("get_cast_status", json!({})).await?;
+        let Some(parsed) = parse_cast_status(&st) else {
+            continue;
+        };
+        let phase_name = parsed.phase_name.as_deref().unwrap_or("");
+        let has_arrival = parsed.arrival_present || parsed.arrival_outcome.is_some();
+
+        match next_cast_action(&parsed, commit_pending, None) {
+            CastProgress::Stopped => bail!("cast charge stopped before landing for {label}"),
+            CastProgress::WaitTransit if parsed.charging || matches!(phase_name, "charge" | "formation" | "transit") => {
+                saw_active_charge = true;
+                cleared_without_arrival_polls = 0;
+                continue;
+            }
+            CastProgress::Landed { .. } => {
+                if !poll_wait.is_zero() {
+                    let _ = client
+                        .wait_event(&["object_added"], Duration::from_millis(2500))
+                        .await;
+                    lease.tick(client).await;
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        // On live Stillness, `plotted == false && charging == false` can appear ~1.5 s before
+        // `arrival` and destination grid objects load; when we observed charging, wait for
+        // `arrival` (with a 3-poll grace fallback so synthetic mocks never hang).
+        let landed_by_clear = if !parsed.plotted && !parsed.charging && !parsed.committed {
+            if has_arrival || !saw_active_charge {
+                !commit_pending || has_arrival
+            } else {
+                cleared_without_arrival_polls += 1;
+                cleared_without_arrival_polls >= 3
+            }
+        } else {
+            false
+        };
+        if landed_by_clear {
+            if !poll_wait.is_zero() {
+                let _ = client
+                    .wait_event(&["object_added"], Duration::from_millis(2500))
+                    .await;
+                lease.tick(client).await;
+            }
+            return Ok(());
+        }
+        if !saw_active_charge
+            && !parsed.charging
+            && parsed.plotted
+            && phase_name.is_empty()
+            && commit_started.elapsed() >= CAST_CHARGE_START_TIMEOUT
+        {
+            let _ = client.call("cast_abort", json!({})).await;
+            bail!(
+                "cast did not start charging within {}s after commit for {label}",
+                CAST_CHARGE_START_TIMEOUT.as_secs()
+            );
+        }
+        if commit_started.elapsed() >= CAST_LAND_TIMEOUT {
+            bail!(
+                "cast did not complete landing within {}s for {label}",
+                CAST_LAND_TIMEOUT.as_secs()
+            );
+        }
+    }
+
+    if !saw_active_charge {
+        let _ = client.call("cast_abort", json!({})).await;
+        bail!("cast never entered charge/transit phase for {label}");
+    }
+    bail!("cast did not complete landing before timeout for {label}")
+}
+
+/// Shared non-recursive escape cast helper (`cast_plot` -> align -> `cast_commit` -> land) used
+/// by `guard::execute_escape_cast`, `exec/harvest` rift-extract escape, and
+/// `arbiter::ShipCommand::CastToPoint`.
+pub(crate) async fn execute_cast_escape_sequence(
+    client: &mut impl GhostClient,
+    plot_args: Value,
+    label: &str,
+    options: &RunOptions,
+) -> Result<()> {
+    match align_cast_plot(client, &plot_args, label, false, 0.0, options).await? {
+        CastAlignOutcome::Aligned => commit_and_land_cast(client, label, options).await,
+        CastAlignOutcome::Stopped(reason) => bail!("escape cast stopped: {reason}"),
+        CastAlignOutcome::Preempted { context, .. } => bail!("{context}"),
+    }
 }
 
 async fn execute_jump(
@@ -1555,8 +1879,11 @@ async fn execute_jump(
     ensure_certified("jump", pre.certify_jump(&options.avoid_zones))?;
     client.call("jump", json!({"ball_id": ball_id})).await?;
 
+    let mut lease = LeaseKeeper::for_options(options);
     for _ in 0..options.max_flight_polls.min(30) {
+        lease.tick(client).await;
         client.wait_event(&[], options.poll_interval).await?;
+        lease.tick(client).await;
         if let Ok(state) = client.call("get_ship_state", json!({})).await {
             let new_sys = state["solar_system_id"].as_u64().unwrap_or(start_system);
             if new_sys != 0 && new_sys != start_system {
@@ -1776,6 +2103,19 @@ pub(crate) async fn execute_step_with_guard_resume(
 }
 
 pub(crate) async fn handle_inflight_abort(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    label: &str,
+    reasons: &[String],
+    options: &RunOptions,
+) -> anyhow::Error {
+    Box::pin(handle_inflight_abort_inner(
+        client, snap, label, reasons, options,
+    ))
+    .await
+}
+
+async fn handle_inflight_abort_inner(
     client: &mut impl GhostClient,
     snap: &SafetySnapshot,
     label: &str,
@@ -2541,9 +2881,17 @@ mod tests {
         );
         client.set_default("cast_plot", json!({"ok": true}));
         client.set_default("cast_commit", json!({"ok": true}));
+        client.push_reply(
+            "get_cast_status",
+            json!({"arrival": null, "charging": false, "phase": null, "plot": null}),
+        );
+        client.push_reply(
+            "get_cast_status",
+            json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 0.0001}}),
+        );
         client.set_default(
             "get_cast_status",
-            json!({"plotted": false, "committed": false, "aligned": true}),
+            json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}),
         );
         // Preflight clean; first wait poll has an attacking raider -> Hit/Company drops mission.
         client.push_reply("list_ships", json!({"ships": []}));
@@ -2639,5 +2987,255 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(report.steps[0].detail["skipped"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn execute_cast_handles_live_nested_plot_aligned_pending_commit_and_beats_heartbeat() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        client.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 1490.0, "fuel_capacity": 1498.4}),
+        );
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default(
+            "get_cast_quote",
+            json!({"castable": true, "arrival": 1.0, "landing_spread": 50_000.0, "external_k": 2.7}),
+        );
+        client.set_default("cast_plot", json!({"aligning": true}));
+        client.set_default("cast_commit", json!({"pending": true}));
+        // Real live Stillness get_cast_status sequence (no top-level "plotted" or "aligned" keys):
+        client.push_reply(
+            "get_cast_status",
+            json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": false, "off_rad": 1.12}}),
+        );
+        client.push_reply(
+            "get_cast_status",
+            json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 5.7e-6}}),
+        );
+        client.push_reply(
+            "get_cast_status",
+            json!({"arrival": null, "charging": true, "phase": {"name": "charge", "left_s": 10.0}, "plot": {"aligned": true}}),
+        );
+        client.set_default(
+            "get_cast_status",
+            json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}),
+        );
+
+        let hb = LeaseHeartbeat::new();
+        let steps = parse_mission_str(
+            r#"[{"do": "cast", "point": [1000000000.0, 0.0, 0.0], "refuel": true}]"#,
+        )
+        .unwrap();
+        let report = run_mission(
+            &mut client,
+            &steps,
+            &RunOptions {
+                poll_interval: Duration::ZERO,
+                external_lease_renewer: true,
+                heartbeat: Some(Arc::clone(&hb)),
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .expect("cast must commit on nested plot.aligned and land cleanly");
+        assert_eq!(report.steps[0].status, "ok");
+        assert_eq!(
+            client
+                .history()
+                .iter()
+                .filter(|c| c.command == "cast_commit")
+                .count(),
+            1,
+            "must commit exactly once even when commit returns pending: true"
+        );
+        assert!(hb.is_alive(Duration::from_secs(5)));
+    }
+
+    #[tokio::test]
+    async fn execute_cast_aborts_and_fails_instead_of_hanging_when_unaligned_or_not_charging() {
+        // Case 1: never aligns -> aborts plot and fails without calling cast_commit.
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default(
+            "get_cast_quote",
+            json!({"castable": true, "arrival": 1.0, "landing_spread": 50_000.0, "external_k": 2.7}),
+        );
+        client.set_default("cast_plot", json!({"aligning": true}));
+        client.set_default("cast_abort", json!({"ok": true}));
+        client.set_default(
+            "get_cast_status",
+            json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": false, "off_rad": 0.9}}),
+        );
+
+        let steps = parse_mission_str(
+            r#"[{"do": "cast", "point": [1000000000.0, 0.0, 0.0], "refuel": false}]"#,
+        )
+        .unwrap();
+        let err = run_mission(
+            &mut client,
+            &steps,
+            &RunOptions {
+                poll_interval: Duration::ZERO,
+                max_flight_polls: 3,
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .expect_err("unaligned cast must fail instead of hanging or committing");
+        assert!(err.to_string().contains("did not align"), "{err:#}");
+        assert!(client.history().iter().any(|c| c.command == "cast_abort"));
+        assert!(!client.history().iter().any(|c| c.command == "cast_commit"));
+
+        // Case 2: aligns and commits, but never enters charging/transit -> aborts and fails.
+        let mut client2 = MockClient::new();
+        seed_safe_space(&mut client2);
+        client2.set_default("list_cargo", json!({"items": []}));
+        client2.set_default(
+            "get_cast_quote",
+            json!({"castable": true, "arrival": 1.0, "landing_spread": 50_000.0, "external_k": 2.7}),
+        );
+        client2.set_default("cast_plot", json!({"aligning": true}));
+        client2.set_default("cast_commit", json!({"pending": true}));
+        client2.set_default("cast_abort", json!({"ok": true}));
+        client2.set_default(
+            "get_cast_status",
+            json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 0.0001}}),
+        );
+        let err2 = run_mission(
+            &mut client2,
+            &steps,
+            &RunOptions {
+                poll_interval: Duration::ZERO,
+                max_flight_polls: 3,
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .expect_err("cast that never enters charge phase must abort and fail");
+        assert!(
+            err2.to_string().contains("never entered charge/transit"),
+            "{err2:#}"
+        );
+        assert!(client2.history().iter().any(|c| c.command == "cast_abort"));
+    }
+
+    #[tokio::test]
+    async fn execute_cast_aborts_uncommitted_plot_on_daemon_swap_or_stop_control_file() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default(
+            "get_cast_quote",
+            json!({"castable": true, "arrival": 1.0, "landing_spread": 50_000.0, "external_k": 2.7}),
+        );
+        client.set_default("cast_plot", json!({"aligning": true}));
+        client.set_default("cast_abort", json!({"ok": true}));
+        client.set_default(
+            "get_cast_status",
+            json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": false, "off_rad": 0.9}}),
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "gmind-cast-swap-ctrl-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctrl = dir.join("control.json");
+        crate::daemon::write_swap_request(&ctrl, "upgrade binary").unwrap();
+
+        let err = execute_cast(
+            &mut client,
+            None,
+            Some([1_000_000_000.0, 0.0, 0.0]),
+            None,
+            false,
+            0.0,
+            &RunOptions {
+                poll_interval: Duration::ZERO,
+                control_file: Some(ctrl),
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .expect_err("swap control file must abort uncommitted cast cleanly");
+        assert!(err.to_string().contains("daemon swap requested"), "{err:#}");
+        assert!(client.history().iter().any(|c| c.command == "cast_plot"));
+        assert!(client.history().iter().any(|c| c.command == "cast_abort"));
+        assert!(!client.history().iter().any(|c| c.command == "cast_commit"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn execute_cast_waits_out_post_cast_cooldown_and_waits_for_arrival_after_charge() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        client.set_default("list_cargo", json!({"items": []}));
+        // First quote reports post-cast cooldown; second quote succeeds.
+        client.push_reply(
+            "get_cast_quote",
+            json!({"castable": false, "arrival": 1.0, "cooldown_s": 12.0, "landing_spread": 20.0, "external_k": 2.7}),
+        );
+        client.set_default(
+            "get_cast_quote",
+            json!({"castable": true, "arrival": 1.0, "cooldown_s": 0.0, "landing_spread": 20.0, "external_k": 2.7}),
+        );
+        client.set_default("cast_plot", json!({"aligning": true}));
+        client.set_default("cast_commit", json!({"pending": false}));
+        // Align -> Charge -> early plotted=false/charging=false with arrival=null -> real arrival!
+        client.push_reply(
+            "get_cast_status",
+            json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 0.0001}}),
+        );
+        client.push_reply(
+            "get_cast_status",
+            json!({"arrival": null, "charging": true, "phase": {"name": "charge", "left_s": 5.0}, "plot": {"aligned": true}}),
+        );
+        client.push_reply(
+            "get_cast_status",
+            json!({"arrival": null, "charging": false, "phase": null, "plot": null}),
+        );
+        client.set_default(
+            "get_cast_status",
+            json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}),
+        );
+
+        let steps = parse_mission_str(
+            r#"[{"do": "cast", "point": [1000000000.0, 0.0, 0.0], "refuel": false}]"#,
+        )
+        .unwrap();
+        let report = run_mission(
+            &mut client,
+            &steps,
+            &RunOptions {
+                poll_interval: Duration::ZERO,
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .expect("cast must wait out cooldown and wait for arrival before returning");
+        assert_eq!(report.steps[0].status, "ok");
+        assert_eq!(
+            client
+                .history()
+                .iter()
+                .filter(|c| c.command == "get_cast_quote")
+                .count(),
+            2,
+            "must re-quote after cooldown_s > 0"
+        );
+        assert_eq!(
+            client
+                .history()
+                .iter()
+                .filter(|c| c.command == "get_cast_status")
+                .count(),
+            4,
+            "must not exit early on plotted=false/charging=false before arrival populates"
+        );
     }
 }

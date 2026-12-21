@@ -180,6 +180,21 @@ async fn approach_object_for_harvest(
 
     let max_polls = ctx.options.max_flight_polls.max(1);
     for _ in 0..max_polls {
+        if let Some((is_stop, reason)) = crate::runner::check_stop_or_combat_signal(ctx.options) {
+            let _ = client.call("stop", json!({})).await;
+            if is_stop {
+                bail!("harvest approach stopped cleanly: {reason}");
+            }
+            let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+            return Err(handle_inflight_abort(
+                client,
+                &snap,
+                "aborted while approaching harvest target",
+                &[reason],
+                ctx.options,
+            )
+            .await);
+        }
         let _ = client.wait_event(&["came_to_rest"], ctx.options.poll_interval).await;
         ctx.lease.tick(client).await;
 
@@ -213,6 +228,80 @@ async fn approach_object_for_harvest(
             .is_some_and(|fi| fi["guided"]["flight"].is_null());
         if guided_done && snap.speed <= 2.0 {
             return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Waits for tractor-pulled `take` pieces to disappear from `list_nearby` (enter cargo) so
+/// `cargo_yield_worth` reads the real haul and the ship never casts away mid-pull.
+async fn wait_for_taken_pieces(
+    client: &mut impl GhostClient,
+    taken_ids: &[String],
+    max_wait_s: u64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    let wait_step = ctx.options.poll_interval.min(std::time::Duration::from_secs(2));
+    let max_polls = ((max_wait_s / 2).max(1) as usize).min(ctx.options.max_flight_polls.max(1));
+    let started = std::time::Instant::now();
+    let deadline = std::time::Duration::from_secs(max_wait_s.max(1));
+
+    for _ in 0..max_polls {
+        if let Some((is_stop, reason)) = crate::runner::check_stop_or_combat_signal(ctx.options) {
+            if is_stop {
+                bail!("harvest take wait stopped cleanly: {reason}");
+            }
+            let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+            return Err(handle_inflight_abort(
+                client,
+                &snap,
+                "aborted while collecting tractor-pulled pieces",
+                &[reason],
+                ctx.options,
+            )
+            .await);
+        }
+        ctx.lease.tick(client).await;
+
+        let still_in_space = client
+            .call(
+                "list_nearby",
+                json!({"distance": 4_000.0, "skip_category_ids": [2]}),
+            )
+            .await
+            .ok()
+            .is_some_and(|nearby| {
+                nearby["objects"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|o| {
+                        o["ball_id"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .or_else(|| o["ball_id"].as_u64().map(|n| n.to_string()))
+                    })
+                    .any(|id| taken_ids.iter().any(|wanted| wanted == &id))
+            });
+        if !still_in_space || started.elapsed() >= deadline {
+            break;
+        }
+
+        let _ = client.wait_event(&["object_removed"], wait_step).await;
+        ctx.lease.tick(client).await;
+
+        let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+        if let SafetyVerdict::Refuse(reasons) =
+            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.options.limits)
+        {
+            return Err(handle_inflight_abort(
+                client,
+                &snap,
+                "aborted while collecting tractor-pulled pieces",
+                &reasons,
+                ctx.options,
+            )
+            .await);
         }
     }
     Ok(())
@@ -257,6 +346,7 @@ pub async fn execute_harvest(
     let mut last_ball_id = String::new();
     let cut_duration = params.cut_s.unwrap_or(DEFAULT_CUT_S).max(1);
 
+    let mut empty_nearby_retries = 0u32;
     while another_cut_with_cap(cuts, gained, by_products, params.max_cuts) {
         if let Some(limit_s) = params.max_rock_s
             && started.elapsed() >= Duration::from_secs(limit_s)
@@ -276,6 +366,31 @@ pub async fn execute_harvest(
             pick = find_harvest_target(&overview, params.kind, explicit_ball_id.as_deref(), &spent);
         }
         let Some(target_obj) = pick else {
+            // Immediately after landing from a cast, grid objects can take a few seconds to load.
+            if cuts == 0 && empty_nearby_retries < 3 {
+                empty_nearby_retries += 1;
+                if let Some((is_stop, reason)) =
+                    crate::runner::check_stop_or_combat_signal(ctx.options)
+                {
+                    if is_stop {
+                        bail!("harvest stopped cleanly: {reason}");
+                    }
+                    let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+                    return Err(handle_inflight_abort(
+                        client,
+                        &snap,
+                        "aborted while waiting for harvest grid",
+                        &[reason],
+                        ctx.options,
+                    )
+                    .await);
+                }
+                let _ = client
+                    .wait_event(&["object_added"], ctx.options.poll_interval)
+                    .await;
+                ctx.lease.tick(client).await;
+                continue;
+            }
             break;
         };
         let ball_id = target_obj["ball_id"]
@@ -326,17 +441,88 @@ pub async fn execute_harvest(
             snap.certify_start_mining(&ball_id, target_pos, &ctx.options.avoid_zones),
         )?;
 
-        client
-            .call(
-                "start_mining",
-                json!({"module_id": laser.module_id, "ball_id": ball_id}),
-            )
-            .await
-            .context("start_mining failed")?;
+        let mut started_cut = false;
+        let mut last_mine_err: Option<anyhow::Error> = None;
+        for attempt in 0..4 {
+            match client
+                .call(
+                    "start_mining",
+                    json!({"module_id": laser.module_id, "ball_id": ball_id}),
+                )
+                .await
+            {
+                Ok(_) => {
+                    started_cut = true;
+                    break;
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}").to_ascii_lowercase();
+                    let retryable = msg.contains("cooldown")
+                        || msg.contains("active")
+                        || msg.contains("cannot activate")
+                        || msg.contains("cannotactivate");
+                    if retryable && attempt < 3 {
+                        if msg.contains("active") {
+                            let _ = client
+                                .call("stop_mining", json!({"module_id": laser.module_id}))
+                                .await;
+                        }
+                        if let Some((is_stop, reason)) =
+                            crate::runner::check_stop_or_combat_signal(ctx.options)
+                        {
+                            if is_stop {
+                                bail!("harvest stopped cleanly: {reason}");
+                            }
+                            let poll_snap =
+                                read_safety_snapshot(client, &ctx.options.limits).await?;
+                            return Err(handle_inflight_abort(
+                                client,
+                                &poll_snap,
+                                "aborted while waiting for mining module cooldown",
+                                &[reason],
+                                ctx.options,
+                            )
+                            .await);
+                        }
+                        let wait = ctx
+                            .options
+                            .poll_interval
+                            .min(Duration::from_secs(3));
+                        let _ = client.wait_event(&[], wait).await;
+                        ctx.lease.tick(client).await;
+                        last_mine_err = Some(err);
+                        continue;
+                    }
+                    return Err(err).context("start_mining failed");
+                }
+            }
+        }
+        if !started_cut {
+            return Err(last_mine_err.unwrap_or_else(|| anyhow::anyhow!("start_mining failed")))
+                .context("start_mining failed");
+        }
         cuts += 1;
 
         let ticks = (cut_duration / 2).clamp(1, ctx.options.max_flight_polls.max(1) as u64);
         for _ in 0..ticks {
+            if let Some((is_stop, reason)) = crate::runner::check_stop_or_combat_signal(ctx.options)
+            {
+                let _ = client
+                    .call("stop_mining", json!({"module_id": laser.module_id}))
+                    .await;
+                if is_stop {
+                    bail!("harvest stopped cleanly: {reason}");
+                }
+                let poll_snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+                return Err(handle_inflight_abort(
+                    client,
+                    &poll_snap,
+                    "aborted during harvest by Pipe 1 combat signal",
+                    &[reason],
+                    ctx.options,
+                )
+                .await);
+            }
             let _ = client.wait_event(&[], ctx.options.poll_interval).await;
             ctx.lease.tick(client).await;
             let poll_snap = read_safety_snapshot(client, &ctx.options.limits).await?;
@@ -361,7 +547,7 @@ pub async fn execute_harvest(
             .await;
 
         // Collect dropped pieces around the rock.
-        let mut cut_pieces = 0usize;
+        let mut taken_ids: Vec<String> = Vec::new();
         if let Ok(after_nearby) = client
             .call(
                 "list_nearby",
@@ -396,10 +582,15 @@ pub async fn execute_harvest(
                     approach_object_for_harvest(client, &pid, 1_800.0, 2_400.0, ctx).await?;
                 }
                 if client.call("take", json!({"ball_id": pid})).await.is_ok() {
-                    cut_pieces += 1;
                     pieces_taken += 1;
+                    taken_ids.push(pid);
                 }
             }
+        }
+        let cut_pieces = taken_ids.len();
+        if !taken_ids.is_empty() {
+            let max_take_wait_s = params.max_rock_s.unwrap_or(25).min(25);
+            wait_for_taken_pieces(client, &taken_ids, max_take_wait_s, ctx).await?;
         }
         by_products |= cut_pieces > 0;
         let now_worth = cargo_yield_worth(client, params.yields)
@@ -412,6 +603,13 @@ pub async fn execute_harvest(
         if is_debris || cut_pieces == 0 {
             spent.insert(ball_id);
         }
+    }
+
+    if cuts == 0 && gained == 0.0 {
+        bail!(
+            "no harvestable \"{}\" targets found nearby (0 cuts, 0 stock gained)",
+            params.kind
+        );
     }
 
     Ok(json!({
@@ -586,19 +784,28 @@ pub async fn execute_extract(
     let mut cast_escaped = false;
     if cast_away != Some(false) {
         if let Some(tid) = cast_target_id {
-            client
-                .call("cast_plot", json!({"target_id": tid, "align": true}))
-                .await?;
-            client.call("cast_commit", json!({})).await?;
+            crate::runner::execute_cast_escape_sequence(
+                client,
+                json!({"target_id": tid, "align": true}),
+                &format!("rift_extract:target_id:{tid}"),
+                ctx.options,
+            )
+            .await?;
             cast_escaped = true;
         } else if let Some(pt) = return_to.or(cast_to) {
-            client
-                .call(
-                    "cast_plot",
-                    json!({"target_id": 0, "x": pt[0], "y": pt[1], "z": pt[2], "align": true}),
-                )
-                .await?;
-            client.call("cast_commit", json!({})).await?;
+            let here = read_safety_snapshot(client, &ctx.options.limits)
+                .await
+                .ok()
+                .and_then(|s| s.position)
+                .unwrap_or([0.0; 3]);
+            let dist = ghost_world::shapes::norm(ghost_world::shapes::sub(pt, here));
+            crate::runner::execute_cast_escape_sequence(
+                client,
+                json!({"target_id": 0, "x": pt[0], "y": pt[1], "z": pt[2], "distance": dist, "align": true}),
+                "rift_extract:point",
+                ctx.options,
+            )
+            .await?;
             cast_escaped = true;
         } else if cast_out_cold_space(client, ctx).await.is_ok() {
             cast_escaped = true;
@@ -835,6 +1042,14 @@ mod tests {
         );
         client.set_default("cast_plot", json!({"ok": true}));
         client.set_default("cast_commit", json!({"ok": true}));
+        client.push_reply(
+            "get_cast_status",
+            json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 0.001}}),
+        );
+        client.set_default(
+            "get_cast_status",
+            json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}),
+        );
 
         let opts = fast_opts();
         let mut ctx = ExecContext::new(0.0, &opts);
@@ -855,5 +1070,170 @@ mod tests {
         assert_eq!(out["crude_matter"], json!(30.0));
         assert_eq!(out["cast_escaped"], json!(true));
         assert!(client.history().iter().any(|c| c.command == "cast_commit"));
+    }
+
+    #[tokio::test]
+    async fn harvest_waits_for_tractor_pulled_pieces_to_leave_space_before_counting_cargo() {
+        let mut client = MockClient::new();
+        seed_clean(&mut client);
+        client.set_default(
+            "list_modules",
+            json!({"modules": [{"module_id": "laser-1", "type_name": "Cutting Laser", "online": true}]}),
+        );
+        client.set_default("list_charges", json!({"loaded": {"type_name": "Lens"}, "available": []}));
+        client.set_default("start_mining", json!({"ok": true}));
+        client.set_default("stop_mining", json!({"ok": true}));
+        client.set_default("take", json!({"ok": true}));
+
+        // 1. Initial rock search -> rock at 1,500 m (already in laser range).
+        client.push_reply(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "rock-1", "type_name": "Grist", "group_name": "Asteroid", "distance": 1_500.0}]}),
+        );
+        // 2. Post-cut nearby -> dropped piece ore-1 at 900 m.
+        client.push_reply(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "ore-1", "type_name": "Grist Ore", "group_name": "Ore", "distance": 900.0}]}),
+        );
+        // 3. First tractor-pull poll -> ore-1 still being pulled in space.
+        client.push_reply(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "ore-1", "type_name": "Grist Ore", "group_name": "Ore", "distance": 300.0}]}),
+        );
+        // 4. Second tractor-pull poll -> ore-1 entered cargo (gone from space).
+        client.set_default("list_nearby", json!({"objects": []}));
+
+        client.push_reply("list_cargo", json!({"items": []}));
+        client.set_default(
+            "list_cargo",
+            json!({"items": [{"type_name": "Grist Ore", "quantity": 12.0}]}),
+        );
+
+        let mut yields = BTreeMap::new();
+        yields.insert("Grist Ore".into(), 10.0);
+        let opts = fast_opts();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let out = execute_harvest(
+            &mut client,
+            &HarvestParams {
+                target: None,
+                kind: "Grist",
+                stock: 100.0,
+                yields: &yields,
+                max_cuts: Some(2),
+                cut_s: Some(2),
+                max_rock_s: Some(20),
+                only_wanted: true,
+                require_clear_exit: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["pieces_taken"], json!(1));
+        assert_eq!(out["gained_stock"], json!(120.0));
+        let nearby_calls_after_take = client
+            .history()
+            .iter()
+            .skip_while(|c| c.command != "take")
+            .filter(|c| c.command == "list_nearby")
+            .count();
+        assert_eq!(
+            nearby_calls_after_take, 2,
+            "must poll list_nearby until tractor-pulled piece disappears from space"
+        );
+    }
+
+    #[tokio::test]
+    async fn harvest_bails_on_zero_rocks_and_retries_start_mining_cooldown() {
+        // Case 1: 0 matching rocks -> must bail instead of returning silent Ok(cuts=0).
+        let mut empty_client = MockClient::new();
+        seed_clean(&mut empty_client);
+        empty_client.set_default(
+            "list_modules",
+            json!({"modules": [{"module_id": "laser-1", "type_name": "Cutting Laser", "online": true}]}),
+        );
+        empty_client.set_default("list_charges", json!({"loaded": {"type_name": "Lens"}, "available": []}));
+        empty_client.set_default("list_nearby", json!({"objects": []}));
+        empty_client.set_default("list_overview", json!({"objects": []}));
+        empty_client.set_default("list_cargo", json!({"items": []}));
+        let mut yields = BTreeMap::new();
+        yields.insert("Grist Ore".into(), 10.0);
+        let opts = fast_opts();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = execute_harvest(
+            &mut empty_client,
+            &HarvestParams {
+                target: None,
+                kind: "Grist",
+                stock: 100.0,
+                yields: &yields,
+                max_cuts: Some(2),
+                cut_s: Some(2),
+                max_rock_s: Some(20),
+                only_wanted: true,
+                require_clear_exit: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .expect_err("harvest with 0 matching rocks must fail instead of silent Ok");
+        assert!(err.to_string().contains("no harvestable"), "{err:#}");
+
+        // Case 2: start_mining hits module cooldown once, retries, and completes cut.
+        let mut cd_client = MockClient::new();
+        seed_clean(&mut cd_client);
+        cd_client.set_default(
+            "list_modules",
+            json!({"modules": [{"module_id": "laser-1", "type_name": "Cutting Laser", "online": true}]}),
+        );
+        cd_client.set_default("list_charges", json!({"loaded": {"type_name": "Lens"}, "available": []}));
+        cd_client.push_reply(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "rock-1", "type_name": "Grist", "group_name": "Asteroid", "distance": 1_200.0}]}),
+        );
+        cd_client.set_default("list_nearby", json!({"objects": []}));
+        cd_client.push_error(
+            "start_mining",
+            gmind_client::GameError::new(
+                -32000,
+                "game_error",
+                "No fitted module can mine right now: module 123 cooldown",
+            ),
+        );
+        cd_client.set_default("start_mining", json!({"ok": true}));
+        cd_client.set_default("stop_mining", json!({"ok": true}));
+        cd_client.push_reply("list_cargo", json!({"items": []}));
+        cd_client.set_default(
+            "list_cargo",
+            json!({"items": [{"type_name": "Grist Ore", "quantity": 15.0}]}),
+        );
+        let mut ctx2 = ExecContext::new(0.0, &opts);
+        let out = execute_harvest(
+            &mut cd_client,
+            &HarvestParams {
+                target: None,
+                kind: "Grist",
+                stock: 100.0,
+                yields: &yields,
+                max_cuts: Some(2),
+                cut_s: Some(2),
+                max_rock_s: Some(20),
+                only_wanted: true,
+                require_clear_exit: None,
+            },
+            &mut ctx2,
+        )
+        .await
+        .expect("start_mining cooldown must retry cleanly");
+        assert_eq!(out["cuts"], json!(1));
+        assert_eq!(
+            cd_client
+                .history()
+                .iter()
+                .filter(|c| c.command == "start_mining")
+                .count(),
+            2
+        );
     }
 }

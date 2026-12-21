@@ -15,6 +15,10 @@ use crate::safety::{
     read_safety_snapshot,
 };
 use anyhow::{Result, bail};
+pub use ghost_world::cast::{
+    MAX_UNPROVEN_HEAT_SHADE_M, point_within_a_leap, shade_within_a_leap, should_cast_for_escape,
+    should_cast_out_of_heat,
+};
 use ghost_world::leap::simulate_leap_leg;
 use ghost_world::safety_filter::{
     BACKUP_LEAP_MIN_DISTANCE_M, BackupPlan, BackupPrimitive, ChainState, RiskEnvelope,
@@ -31,9 +35,6 @@ const DIRECT_CAST_CLEAR_M: f64 = 25_000.0;
 /// Minimum distance (m) considered safely off-grid for fallback `cast_away` destinations.
 const FAR_M: f64 = 1.0e9;
 const MIN_OFFGRID_CAST_M: f64 = 100_000_000.0;
-/// Maximum distance (m) to trust an unproven live rock shadow in >= 500 K heat when casting gear
-/// is fitted: farther than this, casting 300 Gm outward to cold open space beats a long sunlit Leap.
-pub const MAX_UNPROVEN_HEAT_SHADE_M: f64 = 150_000.0;
 /// Primary outward cast distance (m) into cold open space away from every star.
 pub const COLD_SPACE_CAST_DIST_M: f64 = 300_000_000_000.0;
 /// Shorter cold-space fallback distance (m) if the 300 Gm quote has high spread or low arrival.
@@ -102,35 +103,6 @@ fn threat_origin(state: &WorldState) -> Option<Vec3> {
         .or(state.threats.hazard_source_pos)
 }
 
-/// Whether `point` can be reached in one Leap with the capacitor aboard (or sublight when close).
-pub fn point_within_a_leap(point: Vec3, state: &WorldState) -> bool {
-    let d = norm(sub(point, state.pos));
-    if d < BACKUP_LEAP_MIN_DISTANCE_M {
-        return true;
-    }
-    if !state.ship_params.has_online_leap
-        || state.ship_params.leap_speed_mps <= state.ship_params.cruise_speed_mps * 2.0
-    {
-        return false;
-    }
-    let leg = simulate_leap_leg(&state.ship_params, d, 1_500.0, 0.8, false);
-    leg.cap_used_mj <= state.cap_mj + 0.5
-}
-
-/// Whether the backup plan's shade destination can be reached in one Leap (or after its recharge).
-pub fn shade_within_a_leap(plan: &BackupPlan, state: &WorldState) -> bool {
-    if plan.recharge_to_mj.is_some() {
-        return true;
-    }
-    match &plan.primitive {
-        BackupPrimitive::Hold => false,
-        BackupPrimitive::Shade { point, .. } => point_within_a_leap(*point, state),
-        BackupPrimitive::AwayThenShade { shade_point, .. } => {
-            point_within_a_leap(*shade_point, state)
-        }
-    }
-}
-
 /// Guards a single escape Leap target against cross-system stale coordinates or capacitor infeasibility.
 pub fn ensure_leap_reachable(point: Vec3, from: Vec3, state: &WorldState) -> Result<()> {
     let dist = norm(sub(point, from));
@@ -153,42 +125,6 @@ pub fn ensure_leap_reachable(point: Vec3, from: Vec3, state: &WorldState) -> Res
         }
     }
     Ok(())
-}
-
-/// True when the ship is in >= overheat heat, cool enough inside to cast (< 795 K), and has no
-/// proven shade within a reasonable Leap so casting 300 Gm outward to cold open space is safer.
-pub fn should_cast_out_of_heat(state: &WorldState, plan: &BackupPlan) -> bool {
-    if state.external_k < state.overheat_at_k
-        || state.internal_k >= ghost_world::thermal::CAST_HEAT_LIMIT_K - 5.0
-    {
-        return false;
-    }
-    if state.external_k > ghost_world::safety_filter::EXTREME_HEAT_EXTERNAL_K
-        && state.internal_k > ghost_world::safety_filter::EXTREME_HEAT_CAST_INTERNAL_K
-    {
-        return true;
-    }
-    match &plan.primitive {
-        BackupPrimitive::Hold => true,
-        BackupPrimitive::Shade {
-            point,
-            from_atlas_fallback,
-            in_kill_zone,
-            despawnable,
-            ..
-        } => {
-            if *in_kill_zone || !shade_within_a_leap(plan, state) {
-                return true;
-            }
-            if *from_atlas_fallback {
-                return false;
-            }
-            state.failed_shades_in_system > 0
-                || *despawnable
-                || norm(sub(*point, state.pos)) > MAX_UNPROVEN_HEAT_SHADE_M
-        }
-        BackupPrimitive::AwayThenShade { .. } => false,
-    }
 }
 
 /// Candidate cold open-space cast destinations 300 Gm (and 200 Gm fallback) outward away from
@@ -394,34 +330,13 @@ async fn execute_escape_cast(
     plot_args: Value,
     options: &RunOptions,
 ) -> Result<()> {
-    client.call("cast_plot", plot_args).await?;
-    let mut lease = LeaseKeeper::new(options.lease_renew_interval);
-    for _ in 0..options.max_flight_polls.clamp(1, 60) {
-        let st = client.call("get_cast_status", json!({})).await?;
-        if st["aligned"] == true || st["ready"] == true {
-            break;
-        }
-        let _ = client.wait_event(&[], options.poll_interval).await;
-        lease.tick(client).await;
-    }
-    client.call("cast_commit", json!({})).await?;
-    for _ in 0..options.max_flight_polls.clamp(1, 60) {
-        let _ = client.wait_event(&[], options.poll_interval).await;
-        lease.tick(client).await;
-        let st = client.call("get_cast_status", json!({})).await?;
-        let phase = &st["phase"];
-        if phase["name"] == "stopped" {
-            bail!("escape cast stopped before landing");
-        }
-        if (phase["name"] == "landing" && phase["left_s"].as_f64().unwrap_or(1.0) <= 0.0)
-            || (st["plotted"].as_bool() == Some(false)
-                && !st["charging"].as_bool().unwrap_or(false)
-                && !st["committed"].as_bool().unwrap_or(false))
-        {
-            return Ok(());
-        }
-    }
-    bail!("escape cast did not finish landing before timeout")
+    Box::pin(crate::runner::execute_cast_escape_sequence(
+        client,
+        plot_args,
+        "escape_cast",
+        options,
+    ))
+    .await
 }
 
 /// Casts 300 Gm (or 200 Gm fallback) outward into cold open space away from every star.
@@ -454,7 +369,7 @@ pub async fn cast_to_cold_space(
             .unwrap_or_default();
         if quote["fuel_short"] == true && !refueled {
             refueled = true;
-            let _ = crate::exec::dock::refuel_bays_from_cargo(client, None, None, None, None).await;
+            let _ = crate::exec::dock::refuel_bays_from_cargo(client, None, None, None, None, options).await;
             quote = client.call("get_cast_quote", req).await.unwrap_or_default();
         }
         if clean(&quote) {
@@ -518,7 +433,7 @@ pub async fn cast_away(
             .unwrap_or_default();
         if quote["fuel_short"] == true && !refueled {
             refueled = true;
-            let _ = crate::exec::dock::refuel_bays_from_cargo(client, None, None, None, None).await;
+            let _ = crate::exec::dock::refuel_bays_from_cargo(client, None, None, None, None, options).await;
             quote = client.call("get_cast_quote", req).await.unwrap_or_default();
         }
         if clean(&quote) {
@@ -562,7 +477,7 @@ pub async fn cast_away(
             .unwrap_or_default();
         if quote["fuel_short"] == true && !refueled {
             refueled = true;
-            let _ = crate::exec::dock::refuel_bays_from_cargo(client, None, None, None, None).await;
+            let _ = crate::exec::dock::refuel_bays_from_cargo(client, None, None, None, None, options).await;
             quote = client.call("get_cast_quote", req).await.unwrap_or_default();
         }
         if clean(&quote) {
@@ -574,8 +489,9 @@ pub async fn cast_away(
 }
 
 /// Executes a full `ghost-world` guard escape from `(snap, ws, plan)`: restores ship power if off,
-/// clears casts/docking, wraps consumables, runs `cast_to_cold_space` / `cast_away` when no safe
-/// shade sits within Leap range, or flies `Shade` / `AwayThenShade` with optional Leap.
+/// clears casts/docking, wraps consumables, runs `cast_to_cold_space` / `cast_away` on combat,
+/// raider fire, heat, strain, or when no safe shade sits within Leap range, or flies `Shade` /
+/// `AwayThenShade` with Leap.
 pub async fn execute_guard_escape(
     client: &mut impl GhostClient,
     snap: &SafetySnapshot,
@@ -658,20 +574,11 @@ pub async fn execute_guard_escape(
 
     let ship_pos = snap.position.unwrap_or(ws.pos);
 
-    // If plan is Hold (or shade is unreachable by Leap / in a kill zone) and casting gear is
-    // fitted, cast away instead of sitting in the sun or under fire.
-    let need_cast_away = casts
-        && match plan.map(|p| &p.primitive) {
-            None | Some(BackupPrimitive::Hold) => true,
-            Some(BackupPrimitive::Shade { .. }) => {
-                let p = plan.unwrap();
-                p.outcome.in_kill_zone || !shade_within_a_leap(p, ws)
-            }
-            Some(BackupPrimitive::AwayThenShade { escape_point, .. }) => {
-                !point_within_a_leap(*escape_point, ws)
-            }
-        };
-    if need_cast_away && let Ok(label) = cast_away(client, ws, options).await {
+    // Under raider/hostile fire, strain, Hold, or shade outside Leap range with casting gear ->
+    // cast away immediately instead of crawling or staying inside weapon falloff.
+    if should_cast_for_escape(ws, plan, casts, !snap.aggressors.is_empty())
+        && let Ok(label) = cast_away(client, ws, options).await
+    {
         let _ = client.call("stop", json!({})).await;
         return Ok(BackupExecution {
             action: label,
@@ -801,7 +708,7 @@ pub async fn cool_and_wait_for_closed_chain(
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<()> {
-    let mut lease = LeaseKeeper::new(options.lease_renew_interval);
+    let mut lease = LeaseKeeper::for_options(options);
     let mut poll_cache = StaggeredPollCache::new();
     let max_polls = options.max_flight_polls.clamp(1, 120);
     for _ in 0..max_polls {
@@ -873,7 +780,7 @@ async fn fly_backup_leg(
         active_leap_id = Some(mid);
     }
 
-    let mut lease = LeaseKeeper::new(options.lease_renew_interval);
+    let mut lease = LeaseKeeper::for_options(options);
     let max_polls = options.max_flight_polls.clamp(1, 60);
     let mut shaded = false;
     for _ in 0..max_polls {

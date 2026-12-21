@@ -604,9 +604,41 @@ fn public_hygiene_rejects_private_paths_and_internal_client_refs() {
         ("client code archive ref", format!("{}.{}", "code", "ccp")),
         ("client frontier path", format!("{}/", "frontier")),
         ("client dogma path", format!("{}/", "dogma")),
-        ("real 19-digit ball id", format!("{}{}", "922337", "203684")),
+        ("real 19-digit ball id", format!("{}{}", "922337", "20368")),
         ("em dash", "\u{2014}".to_owned()),
     ];
+
+    fn check_live_game_ids(line: &str) -> Option<&'static str> {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_digit() {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let run = &line[start..i];
+                if run.len() == 13
+                    && let Some(tail) = run.strip_prefix("100000")
+                    && tail.parse::<u64>().is_ok_and(|n| n >= 1_000_000)
+                {
+                    return Some("real 13-digit live item/module id");
+                }
+                if run.len() == 8
+                    && run.starts_with("300")
+                    && run.parse::<u64>().is_ok_and(|n| n >= 30_001_000)
+                {
+                    return Some("real 8-digit live solar_system_id");
+                }
+                if run.len() == 10 && run.starts_with("211") {
+                    return Some("real 10-digit live character_id");
+                }
+            } else {
+                i += 1;
+            }
+        }
+        None
+    }
 
     fn walk(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
         let Ok(rd) = std::fs::read_dir(dir) else {
@@ -630,7 +662,7 @@ fn public_hygiene_rejects_private_paths_and_internal_client_refs() {
             files.push(p);
         }
     }
-    for sub in ["crates", "missions", "packaging"] {
+    for sub in ["crates", "missions", "packaging", "release-notes"] {
         walk(&root.join(sub), &mut files);
     }
 
@@ -648,6 +680,13 @@ fn public_hygiene_rejects_private_paths_and_internal_client_refs() {
                         line_no + 1
                     ));
                 }
+            }
+            if let Some(label) = check_live_game_ids(line) {
+                violations.push(format!(
+                    "{}:{} matched {label}",
+                    path.strip_prefix(&root).unwrap_or(&path).display(),
+                    line_no + 1
+                ));
             }
         }
     }

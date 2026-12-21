@@ -249,19 +249,30 @@ fn fuel_bays_full(vitals: &Value) -> bool {
     cap > 0.0 && cur >= cap * 0.98
 }
 
+fn is_refuel_full_refusal(err_text: &str) -> bool {
+    let lower = err_text.to_ascii_lowercase();
+    lower.contains("customnotify")
+        || lower.contains("already full")
+        || lower.contains("fuel bay is full")
+        || lower.contains("no space")
+}
+
 /// Shared refuel helper used by pre-cast/scout/escape refuels (`runner.rs`, `exec/nav.rs`,
 /// `guard.rs`). Skips immediately if fuel bays are already >= 98% full, picks a D-Fuel (or
-/// C-Fuel / `is_fuel`) stack from `list_cargo`, and repeats `refuel` until bays are full or cargo
-/// fuel is exhausted.
+/// C-Fuel / `is_fuel`) stack from `list_cargo`, waits briefly for `pending: true` loads to settle,
+/// and stops cleanly if a follow-up `refuel` returns `CustomNotify` after loading fuel.
 pub async fn refuel_bays_from_cargo(
     client: &mut impl GhostClient,
     fuel_type: Option<&str>,
     amount: Option<u64>,
     floor_kg: Option<f64>,
     to_kg: Option<f64>,
+    options: &crate::runner::RunOptions,
 ) -> Result<Value> {
+    let mut initial_fuel = None;
     if let Ok(v) = client.call("get_vitals", json!({})).await {
         let cur = v["fuel"].as_f64().unwrap_or(0.0);
+        initial_fuel = Some(cur);
         if let Some(floor) = floor_kg
             && cur >= floor
         {
@@ -277,16 +288,22 @@ pub async fn refuel_bays_from_cargo(
         }
     }
 
+    let settle_step = options.poll_interval.min(std::time::Duration::from_secs(1));
     let mut loads_total = 0u64;
     let max_rounds = if amount.is_some() { 1 } else { 12 };
     let mut last_res = Value::Null;
     for _ in 0..max_rounds {
+        if let Some(ref hb) = options.heartbeat {
+            hb.beat();
+        }
+        let mut before_round_fuel = initial_fuel.unwrap_or(0.0);
         if let Ok(v) = client.call("get_vitals", json!({})).await {
+            before_round_fuel = v["fuel"].as_f64().unwrap_or(before_round_fuel);
             if fuel_bays_full(&v) {
                 break;
             }
             if let Some(goal) = to_kg
-                && v["fuel"].as_f64().unwrap_or(0.0) >= goal
+                && before_round_fuel >= goal
             {
                 break;
             }
@@ -294,7 +311,24 @@ pub async fn refuel_bays_from_cargo(
         let Some(args) = pick_cargo_fuel_args(client, fuel_type, amount).await else {
             break;
         };
-        let res = client.call("refuel", args).await?;
+        let res = match client.call("refuel", args).await {
+            Ok(v) => v,
+            Err(err) if is_refuel_full_refusal(&format!("{err:#}")) => {
+                if loads_total > 0 {
+                    break;
+                }
+                if let Ok(v) = client.call("get_vitals", json!({})).await
+                    && (fuel_bays_full(&v)
+                        || initial_fuel.is_some_and(|start| {
+                            v["fuel"].as_f64().unwrap_or(0.0) > start + 0.5
+                        }))
+                {
+                    break;
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
         let loads = res["loads"].as_u64().unwrap_or(0);
         let pending = res["pending"].as_bool().unwrap_or(false);
         loads_total += loads;
@@ -304,6 +338,21 @@ pub async fn refuel_bays_from_cargo(
         }
         if !pending && amount.is_some() {
             break;
+        }
+        if pending && !settle_step.is_zero() {
+            // Wait up to ~4 s for the async fuel transfer to apply before polling the next round.
+            for _ in 0..4 {
+                let _ = client.wait_event(&["game_message"], settle_step).await;
+                if let Some(ref hb) = options.heartbeat {
+                    hb.beat();
+                }
+                if let Ok(v) = client.call("get_vitals", json!({})).await {
+                    let cur = v["fuel"].as_f64().unwrap_or(0.0);
+                    if fuel_bays_full(&v) || cur > before_round_fuel + 0.5 {
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -374,7 +423,13 @@ pub async fn execute_refuel(
         let Some(args) = pick_cargo_fuel_args(client, fuel_type, amount).await else {
             break;
         };
-        let res = client.call("refuel", args).await?;
+        let res = match client.call("refuel", args).await {
+            Ok(v) => v,
+            Err(err) if is_refuel_full_refusal(&format!("{err:#}")) && loads_total > 0 => {
+                break;
+            }
+            Err(err) => return Err(err),
+        };
         let loads = res["loads"].as_u64().unwrap_or(0);
         let pending = res["pending"].as_bool().unwrap_or(false);
         loads_total += loads;
@@ -385,8 +440,23 @@ pub async fn execute_refuel(
         if !pending && amount.is_some() {
             break;
         }
-        let _ = client.wait_event(&[], ctx.options.poll_interval).await;
-        ctx.lease.tick(client).await;
+        let settle_step = ctx.options.poll_interval.min(std::time::Duration::from_secs(1));
+        if pending && !settle_step.is_zero() {
+            let before_fuel = snap.fuel;
+            for _ in 0..4 {
+                let _ = client.wait_event(&["game_message"], settle_step).await;
+                ctx.lease.tick(client).await;
+                if let Ok(v) = client.call("get_vitals", json!({})).await {
+                    let cur = v["fuel"].as_f64().unwrap_or(0.0);
+                    if fuel_bays_full(&v) || cur > before_fuel + 0.5 {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let _ = client.wait_event(&[], ctx.options.poll_interval).await;
+            ctx.lease.tick(client).await;
+        }
     }
 
     Ok(json!({
@@ -578,5 +648,40 @@ mod tests {
             .find(|c| c.command == "jettison")
             .unwrap();
         assert_eq!(call.arguments["item_ids"], json!(["junk-1"]));
+    }
+
+    #[tokio::test]
+    async fn refuel_bays_treats_followup_custom_notify_after_pending_load_as_full() {
+        let mut client = MockClient::new();
+        client.set_default(
+            "get_vitals",
+            json!({"fuel": 1468.0, "fuel_capacity": 1498.4}),
+        );
+        client.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 1000000000001u64, "type_id": 98667, "type_name": "D-Fuel", "quantity": 30.0}]}),
+        );
+        client.push_reply(
+            "refuel",
+            json!({"issued": true, "loads": 1, "pending": true, "requested": 30}),
+        );
+        client.push_error(
+            "refuel",
+            gmind_client::GameError::new(
+                -32000,
+                "game_error",
+                "The game refused it (CustomNotify); the same call fails again until the situation changes",
+            ),
+        );
+
+        let opts = fast_opts();
+        let out = refuel_bays_from_cargo(&mut client, None, None, None, None, &opts)
+            .await
+            .expect("follow-up CustomNotify after a successful refuel load must stop cleanly");
+        assert_eq!(out["loads"], json!(1));
+        assert_eq!(
+            client.history().iter().filter(|c| c.command == "refuel").count(),
+            2
+        );
     }
 }

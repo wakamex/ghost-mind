@@ -1,0 +1,416 @@
+//! Sanitized real-Stillness wire-contract and live-incident replay tests.
+//!
+//! Every mock reply in this module matches the real Ghost Protocol JSON layout observed on live
+//! servers (with 100% synthetic IDs, positions, and names):
+//! - `list_abilities` uses `{"modules": [...], "ship_powered": ...}` (no top-level `"abilities"`),
+//! - `get_cast_status` nests `plot.aligned` / `plot.off_rad` with `plot: null` when unplotted (no
+//!   top-level `"plotted"` or `"aligned"` keys),
+//! - `list_modules` carries online `Leap`, `Leap Booster`, `Torchlighter`, `Cast Torch`, and
+//!   `Cutting Laser` entries,
+//! - `list_ships` includes own-character parked hulls (`pilot_id == self_character_id`) and
+//!   unpiloted hulls (`pilot_id: null`),
+//! - `MockClient` enforces the authoritative 44-command Ghost Protocol argument schema.
+
+use crate::arbiter::run_arbiter_daemon_session;
+use crate::daemon::{DaemonConfig, EventSignals, LeaseHeartbeat};
+use crate::step::parse_mission_str;
+use crate::overlay::LocalOverlay;
+use crate::runner::{RunOptions, run_mission};
+use crate::safety::SafetyLimits;
+use gmind_client::MockClient;
+use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "gmind_wire_contract_{tag}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn real_stillness_modules(cast_gear_online: bool) -> serde_json::Value {
+    json!({
+        "modules": [
+            {"module_id": 1000000000101u64, "type_name": "Fuel Bay", "online": true, "slot_online": true},
+            {"module_id": 1000000000102u64, "type_name": "Leap", "online": true, "slot_online": true},
+            {"module_id": 1000000000103u64, "type_name": "Leap Booster", "online": true, "slot_online": true},
+            {"module_id": 1000000000104u64, "type_name": "Leap Booster", "online": true, "slot_online": true},
+            {"module_id": 1000000000105u64, "type_name": "Torchlighter", "online": cast_gear_online, "slot_online": cast_gear_online},
+            {"module_id": 1000000000106u64, "type_name": "Cast Torch", "online": cast_gear_online, "slot_online": cast_gear_online},
+            {"module_id": 1000000000107u64, "type_name": "Cutting Laser", "online": true, "slot_online": true}
+        ]
+    })
+}
+
+fn real_stillness_abilities() -> serde_json::Value {
+    json!({
+        "ship_powered": true,
+        "modules": [
+            {
+                "module_id": 1000000000101u64,
+                "name": "Fuel Bay",
+                "online": true,
+                "abilities": [{"ability": "offline", "usable": true}]
+            },
+            {
+                "module_id": 1000000000102u64,
+                "name": "Leap",
+                "online": true,
+                "abilities": [{"ability": "activate", "usable": true}]
+            }
+        ]
+    })
+}
+
+fn seed_real_stillness_combat_env(client: &mut MockClient, cast_gear_online: bool) {
+    client.set_default("get_character_sheet", json!({"character_id": 1000001}));
+    client.set_default(
+        "get_ship_state",
+        json!({
+            "ball_id": "9000000000000000001",
+            "berthed": false,
+            "in_space": true,
+            "max_speed": 77.7,
+            "mode_name": "manual",
+            "position": [10_000.0, 0.0, 0.0],
+            "radius": 28.3,
+            "ship_item_id": 1000000000099u64,
+            "ship_name": "Test Hull",
+            "solar_system_id": 30000001,
+            "speed": 10.0,
+            "velocity": [0.0, 0.0, -10.0]
+        }),
+    );
+    client.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 371.1, "overheat_at": 500.0, "state": "normal"}),
+    );
+    client.set_default(
+        "get_shell_status",
+        json!({"shell_points": 22.0, "shell_points_cap": 100.0}),
+    );
+    client.set_default(
+        "get_vitals",
+        json!({
+            "capacitor": 257.15,
+            "capacitor_capacity": 257.16,
+            "cargo_capacity": 362.1,
+            "cargo_used": 165.2,
+            "fuel": 1473.6,
+            "fuel_capacity": 1498.4,
+            "hull_damage": 418.3,
+            "hull_hp": 1681.7
+        }),
+    );
+    // 4 attacking NPC drones + own parked hull + unpiloted empty hull.
+    client.set_default(
+        "list_ships",
+        json!({
+            "count": 6,
+            "ships": [
+                {"ball_id": "9000000000000000011", "name": "Frail Mycena", "npc": true, "distance": 795.0, "speed": 60.0, "attacking_me": true, "targeting_me": true},
+                {"ball_id": "9000000000000000012", "name": "Frail Mycena", "npc": true, "distance": 819.0, "speed": 60.0, "attacking_me": true, "targeting_me": true},
+                {"ball_id": "9000000000000000013", "name": "Frail Mycena", "npc": true, "distance": 1508.0, "speed": 60.0, "attacking_me": true, "targeting_me": true},
+                {"ball_id": "9000000000000000014", "name": "Frail Mycena", "npc": true, "distance": 2075.0, "speed": 60.0, "attacking_me": true, "targeting_me": true},
+                {"ball_id": "9000000000000000020", "name": "Own Parked Hull", "npc": false, "owner_id": 1000001, "pilot_id": 1000001, "pilot_name": "Self Pilot", "distance": 2400.0, "speed": 0.0, "attacking_me": false, "targeting_me": false},
+                {"ball_id": "9000000000000000021", "name": "Empty Hull", "npc": false, "owner_id": 1000002, "pilot_id": null, "distance": 300.0, "speed": 0.0, "attacking_me": false, "targeting_me": false}
+            ]
+        }),
+    );
+    client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    client.set_default("list_abilities", real_stillness_abilities());
+    client.set_default("list_modules", real_stillness_modules(cast_gear_online));
+    client.set_default("get_beam_state", json!({"firing": false, "range": 2500.0}));
+    client.set_default("list_cargo", json!({"items": [{"item_id": 1000000000201u64, "type_name": "Thermal Salve", "quantity": 12.0}]}));
+    client.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+    client.set_default(
+        "list_nearby",
+        json!({"objects": [{"ball_id": "9000000000000000030", "type_name": "Grist", "category_name": "Asteroid", "distance": 250_000.0}]}),
+    );
+    client.set_default("list_overview", json!({"objects": []}));
+    client.set_default("get_direction", json!({"direction": [1.0, 0.0, 0.0], "distance": 250_000.0, "centre_distance": 250_200.0}));
+    client.set_default("get_collision_shapes", json!({"shapes": []}));
+    client.set_default("use_item", json!({"ok": true}));
+    client.set_default("fly_to", json!({"issued": true}));
+    client.set_default("activate_module", json!({"ok": true}));
+    client.set_default("stop", json!({"ok": true}));
+    client.set_default(
+        "get_cast_quote",
+        json!({"arrival": 1.0, "castable": true, "cooldown_s": 0.0, "landing_spread": 10.0, "fuel_short": false}),
+    );
+    client.set_default("cast_plot", json!({"aligning": true}));
+    client.set_default("cast_commit", json!({"pending": true}));
+}
+
+#[tokio::test]
+async fn live_wire_replay_frail_mycena_arbiter_casts_away_with_real_stillness_payloads() {
+    let dir = temp_dir("frail_cast");
+    let mut client = MockClient::new();
+    seed_real_stillness_combat_env(&mut client, true);
+    // Tick 1 observation: no cast plotted; then EscapeCast aligns and lands with real nested plot.
+    client.push_reply(
+        "get_cast_status",
+        json!({"arrival": null, "charging": false, "phase": null, "plot": null}),
+    );
+    client.push_reply(
+        "get_cast_status",
+        json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": false, "off_rad": 0.9}}),
+    );
+    client.push_reply(
+        "get_cast_status",
+        json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 5.7e-6}}),
+    );
+    client.push_reply(
+        "get_cast_status",
+        json!({"arrival": null, "charging": true, "phase": {"name": "charge", "left_s": 12.0}, "plot": {"aligned": true}}),
+    );
+    client.set_default(
+        "get_cast_status",
+        json!({"arrival": {"outcome": "arrived", "off_m": 8.0}, "charging": false, "phase": null, "plot": null}),
+    );
+
+    let mut cfg = DaemonConfig::with_defaults(dir.join("stack.toml")).unwrap();
+    cfg.control_file = dir.join("control.json");
+    cfg.status_file = dir.join("status.json");
+    cfg.tick_interval = Duration::ZERO;
+    cfg.max_ticks = 1;
+    let opts = RunOptions {
+        poll_interval: Duration::ZERO,
+        limits: SafetyLimits {
+            self_character_id: Some(1000001),
+            ..SafetyLimits::default()
+        },
+        ..RunOptions::default()
+    };
+
+    let rep = run_arbiter_daemon_session(
+        &mut client,
+        &cfg,
+        &LocalOverlay::default(),
+        &opts,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.guard_escapes, 1);
+    assert!(
+        client.history().iter().any(|c| c.command == "cast_commit"),
+        "arbiter must EscapeCast immediately on 4-Frail-Mycena attack with real Stillness list_modules"
+    );
+    assert!(
+        !client.history().iter().any(|c| c.command == "fly_to"),
+        "arbiter must not sublight fly_to when EscapeCast succeeds"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn live_wire_replay_frail_mycena_without_cast_gear_activates_real_leap_module() {
+    let dir = temp_dir("frail_leap");
+    let mut client = MockClient::new();
+    seed_real_stillness_combat_env(&mut client, false);
+    client.set_default(
+        "get_cast_status",
+        json!({"arrival": null, "charging": false, "phase": null, "plot": null}),
+    );
+
+    let mut cfg = DaemonConfig::with_defaults(dir.join("stack.toml")).unwrap();
+    cfg.control_file = dir.join("control.json");
+    cfg.status_file = dir.join("status.json");
+    cfg.tick_interval = Duration::ZERO;
+    cfg.max_ticks = 1;
+    let opts = RunOptions {
+        poll_interval: Duration::ZERO,
+        limits: SafetyLimits {
+            self_character_id: Some(1000001),
+            ..SafetyLimits::default()
+        },
+        ..RunOptions::default()
+    };
+
+    let rep = run_arbiter_daemon_session(
+        &mut client,
+        &cfg,
+        &LocalOverlay::default(),
+        &opts,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.guard_escapes, 1);
+    let act = client
+        .history()
+        .iter()
+        .find(|c| c.command == "activate_module")
+        .expect("without cast gear, arbiter must activate the online Leap module from list_modules");
+    assert_eq!(act.arguments["module_id"], json!(1000000000102u64));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn live_wire_replay_mission1_refuel_cast_harvest_and_cooldown_return_cast() {
+    let mut client = MockClient::new();
+    client.set_default(
+        "get_ship_state",
+        json!({
+            "ball_id": "9000000000000000001",
+            "in_space": true,
+            "position": [10_000.0, 0.0, 0.0],
+            "speed": 0.0,
+            "solar_system_id": 30000001
+        }),
+    );
+    client.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 75.0, "overheat_at": 500.0}),
+    );
+    client.set_default(
+        "get_shell_status",
+        json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+    );
+    client.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 257.0, "capacitor_capacity": 257.2, "fuel": 1468.0, "fuel_capacity": 1498.4}),
+    );
+    client.set_default("list_ships", json!({"ships": []}));
+    client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    client.set_default("list_abilities", real_stillness_abilities());
+    client.set_default("list_modules", real_stillness_modules(true));
+    client.set_default("list_charges", json!({"loaded": {"type_name": "Lens"}, "available": []}));
+    client.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+    client.set_default("list_overview", json!({"objects": []}));
+    client.set_default("get_direction", json!({"direction": [1.0, 0.0, 0.0], "distance": 1_200.0, "centre_distance": 1_300.0}));
+    client.set_default("get_collision_shapes", json!({"shapes": []}));
+
+    // Step 0 pre-cast refuel: first load pending: true, second hits CustomNotify (bays now full).
+    client.push_reply(
+        "refuel",
+        json!({"issued": true, "item_id": 1000000000301u64, "loads": 1, "pending": true, "requested": 30}),
+    );
+    client.push_error(
+        "refuel",
+        gmind_client::GameError::new(-32000, "game_error", "The game refused it (CustomNotify)"),
+    );
+
+    // Cast quotes: step 0 ready immediately; step 2 hits post-cast cooldown_s first then ready.
+    client.push_reply(
+        "get_cast_quote",
+        json!({"arrival": 1.0, "castable": true, "cooldown_s": 0.0, "landing_spread": 8.2, "external_k": 2.7}),
+    );
+    client.push_reply(
+        "get_cast_quote",
+        json!({"arrival": 1.0, "castable": false, "cooldown_s": 18.0, "landing_spread": 8.2, "external_k": 2.7}),
+    );
+    client.set_default(
+        "get_cast_quote",
+        json!({"arrival": 1.0, "castable": true, "cooldown_s": 0.0, "landing_spread": 8.2, "external_k": 2.7}),
+    );
+    client.set_default("cast_plot", json!({"aligning": true}));
+    client.set_default("cast_commit", json!({"pending": true}));
+
+    // Step 0 cast status sequence (nested plot.aligned + charge + early clear + arrival).
+    client.push_reply("get_cast_status", json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": false, "off_rad": 1.1}}));
+    client.push_reply("get_cast_status", json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 5.0e-6}}));
+    client.push_reply("get_cast_status", json!({"arrival": null, "charging": true, "phase": {"name": "charge", "left_s": 10.0}, "plot": {"aligned": true}}));
+    client.push_reply("get_cast_status", json!({"arrival": null, "charging": false, "phase": null, "plot": null}));
+    client.push_reply("get_cast_status", json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}));
+    // Step 2 return cast status sequence.
+    client.push_reply("get_cast_status", json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 1.0e-5}}));
+    client.push_reply("get_cast_status", json!({"arrival": null, "charging": true, "phase": {"name": "charge", "left_s": 10.0}, "plot": {"aligned": true}}));
+    client.set_default("get_cast_status", json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}));
+
+    // Step 1 harvest: empty post-cast grid once -> rock appears -> start_mining cooldown -> ore piece -> tractor pull completes.
+    client.push_reply("list_nearby", json!({"objects": []}));
+    client.push_reply(
+        "list_nearby",
+        json!({"objects": [{"ball_id": "9000000000000000040", "type_name": "Grist", "group_name": "Asteroid", "distance": 1_200.0}]}),
+    );
+    client.push_reply(
+        "list_nearby",
+        json!({"objects": [{"ball_id": "9000000000000000041", "type_name": "Grist Ore", "group_name": "Ore", "distance": 800.0}]}),
+    );
+    client.push_reply(
+        "list_nearby",
+        json!({"objects": [{"ball_id": "9000000000000000041", "type_name": "Grist Ore", "group_name": "Ore", "distance": 250.0}]}),
+    );
+    client.set_default("list_nearby", json!({"objects": []}));
+
+    client.push_error(
+        "start_mining",
+        gmind_client::GameError::new(-32000, "game_error", "No fitted module can mine right now: module cooldown"),
+    );
+    client.set_default("start_mining", json!({"ok": true}));
+    client.set_default("stop_mining", json!({"ok": true}));
+    client.set_default("take", json!({"ok": true}));
+
+    // Cargo sequence: D-Fuel for pre-cast refuel + salves, then Grist Ore after tractor pull.
+    let base_cargo = json!({
+        "items": [
+            {"item_id": 1000000000301u64, "type_id": 98667, "type_name": "D-Fuel", "is_fuel": true, "quantity": 30.0},
+            {"item_id": 1000000000302u64, "type_name": "Thermal Salve", "quantity": 10.0}
+        ]
+    });
+    for _ in 0..4 {
+        client.push_reply("list_cargo", base_cargo.clone());
+    }
+    client.set_default(
+        "list_cargo",
+        json!({
+            "items": [
+                {"item_id": 1000000000301u64, "type_id": 98667, "type_name": "D-Fuel", "is_fuel": true, "quantity": 20.0},
+                {"item_id": 1000000000302u64, "type_name": "Thermal Salve", "quantity": 10.0},
+                {"item_id": 1000000000303u64, "type_name": "Grist Ore", "quantity": 12.0}
+            ]
+        }),
+    );
+
+    let mission = parse_mission_str(
+        r#"[
+            {"do": "cast", "point": [130000000000.0, 0.0, 0.0], "refuel": true},
+            {"do": "harvest", "kind": "Grist", "stock": 100.0, "yields": {"Grist Ore": 10.0}, "max_cuts": 2, "cut_s": 2, "max_rock_s": 20},
+            {"do": "cast", "point": [250000000000.0, 0.0, 0.0], "refuel": false}
+        ]"#,
+    )
+    .unwrap();
+
+    let hb = LeaseHeartbeat::new();
+    let report = run_mission(
+        &mut client,
+        &mission,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            external_lease_renewer: true,
+            heartbeat: Some(Arc::clone(&hb)),
+            ..RunOptions::default()
+        },
+    )
+    .await
+    .expect("full Mission 1 live-wire replay must complete end-to-end");
+
+    assert_eq!(report.steps.len(), 3);
+    assert_eq!(report.steps[1].detail["cuts"], json!(1));
+    assert_eq!(report.steps[1].detail["pieces_taken"], json!(1));
+    assert_eq!(
+        client
+            .history()
+            .iter()
+            .filter(|c| c.command == "cast_commit")
+            .count(),
+        2,
+        "both outbound and return casts must commit once each"
+    );
+    assert!(hb.is_alive(Duration::from_secs(5)));
+}

@@ -23,7 +23,9 @@ use crate::daemon::{
     write_daemon_status,
 };
 use crate::exec::nav::{DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M};
-use crate::guard::{cold_space_cast_candidates, should_cast_out_of_heat};
+use crate::guard::{
+    cast_away, cold_space_cast_candidates, should_cast_for_escape, should_cast_out_of_heat,
+};
 use crate::mission::mission_sha256;
 use crate::overlay::{LocalOverlay, load_overlay_from};
 use crate::resolve::{anti_sun_point, parse_vec3};
@@ -102,6 +104,9 @@ pub enum ShipCommand {
     CastToPoint {
         point: Vec3,
     },
+    /// Emergency escape cast via `guard::cast_away` (300/200 Gm cold open space with auto-refuel,
+    /// then safe atlas shades > 1 Gm, then `list_cast_targets`).
+    EscapeCast,
     StartCraft {
         machine_key: String,
         recipe_id: u64,
@@ -189,6 +194,7 @@ pub struct ArbiterWorld {
     pub cargo_counts: HashMap<String, u64>,
     pub fitted_leap_id: Option<Value>,
     pub fitted_miner_id: Option<Value>,
+    pub has_cast_gear: bool,
     pub craft_held_reason: Option<String>,
 }
 
@@ -836,6 +842,19 @@ pub struct EscapeMode {
     pub last_contact: Option<String>,
     pub salve_used_ms: u64,
     pub psyche_used_ms: u64,
+    /// Backoff timestamp after an `EscapeCast` failure (e.g. cast cooldown or >800 K heat) so the
+    /// next tick falls back immediately to a Leap escape instead of stalling.
+    pub cast_backoff_until_ms: u64,
+    /// Debounces redundant `fly_to` calls to the same escape point while the ship is already
+    /// accelerating away so EVE Frontier guidance does not reset thrust to 4-11 m/s.
+    pub last_escape_fly: Option<(Vec3, u64)>,
+}
+
+impl EscapeMode {
+    /// Records an `EscapeCast` failure so subsequent ticks fall back to Leap escape for 15 s.
+    pub fn note_cast_failed(&mut self, now_ms: u64) {
+        self.cast_backoff_until_ms = now_ms.saturating_add(15_000);
+    }
 }
 
 /// Result of one tick of `EscapeMode`.
@@ -940,9 +959,13 @@ impl EscapeMode {
             }
 
             let backup: Option<BackupPlan> = plan.or_else(|| evaluate_backup_decision(&world.ws).1);
-            let want_cast = backup
-                .as_ref()
-                .is_some_and(|b| should_cast_out_of_heat(&world.ws, b));
+            let want_cast = world.now_ms >= self.cast_backoff_until_ms
+                && should_cast_for_escape(
+                    &world.ws,
+                    backup.as_ref(),
+                    world.has_cast_gear,
+                    !world.snap.aggressors.is_empty(),
+                );
 
             // 2. Cancel active docking or conflicting cast plot.
             if world.ws.docking_mode {
@@ -1001,44 +1024,88 @@ impl EscapeMode {
                 }
             }
 
-            // 4. Emit the non-blocking escape actuator command for this tick.
+            // 4. Emit the escape actuator command for this tick.
             if want_cast {
-                let cands = cold_space_cast_candidates(&world.ws);
-                if let Some(&pt) = cands.first() {
-                    proposals.push(CommandProposal {
-                        priority: 0,
-                        goal_id: "P0:safety".into(),
-                        resource: ResourceSlot::CastSlot,
-                        command: ShipCommand::CastToPoint { point: pt },
-                        reason: format!("cast to 300 Gm cold space ({contact_label})"),
-                        non_idempotent_op: None,
-                    });
-                }
+                self.last_escape_fly = None;
+                proposals.push(CommandProposal {
+                    priority: 0,
+                    goal_id: "P0:safety".into(),
+                    resource: ResourceSlot::CastSlot,
+                    command: ShipCommand::EscapeCast,
+                    reason: format!("escape cast away ({contact_label})"),
+                    non_idempotent_op: None,
+                });
             } else if let Some(ref b) = backup {
+                let here = world.snap.position.unwrap_or(world.ws.pos);
                 let dest = match b.primitive {
                     BackupPrimitive::Shade { point, .. } => Some(point),
-                    BackupPrimitive::AwayThenShade { shade_point, .. } => Some(shade_point),
+                    BackupPrimitive::AwayThenShade {
+                        escape_point,
+                        shade_point,
+                        ..
+                    } => {
+                        // Fly away from attackers first while threats are close, then shade.
+                        if norm(sub(escape_point, here)) > 2_000.0
+                            && (world.ws.threats.under_active_fire
+                                || world.ws.threats.attacking_me
+                                || !world.snap.aggressors.is_empty())
+                        {
+                            Some(escape_point)
+                        } else {
+                            Some(shade_point)
+                        }
+                    }
                     BackupPrimitive::Hold => world.nearest_shade_point(),
                 };
-                if let Some(point) = dest {
-                    let here = world.snap.position.unwrap_or(world.ws.pos);
+                if let Some(candidate_point) = dest {
+                    // Latch the active escape destination for up to 15 s (until within 1.5 km) so
+                    // oscillating backup candidates cannot flip the ship 90 degrees every tick.
+                    let (point, freshly_latched) = match self.last_escape_fly {
+                        Some((latched_pt, ts))
+                            if world.now_ms.saturating_sub(ts) < 15_000
+                                && norm(sub(latched_pt, here)) > 1_500.0 =>
+                        {
+                            (latched_pt, false)
+                        }
+                        _ => {
+                            self.last_escape_fly = Some((candidate_point, world.now_ms));
+                            (candidate_point, true)
+                        }
+                    };
                     let dist = norm(sub(point, here));
-                    let activate_leap =
-                        dist >= BACKUP_LEAP_MIN_DISTANCE_M && should_use_leap(world, dist);
-                    proposals.push(CommandProposal {
-                        priority: 0,
-                        goal_id: "P0:safety".into(),
-                        resource: ResourceSlot::HullMotion,
-                        command: ShipCommand::FlyToPoint {
-                            point,
-                            distance: 50.0,
-                            go_around: !activate_leap,
-                            activate_leap,
-                        },
-                        reason: format!("escape toward shade ({:.0} m, {contact_label})", dist),
-                        non_idempotent_op: None,
-                    });
+                    // Under P0 emergency escape, engage Leap whenever fitted and cap >= 40 MJ
+                    // (or normal should_use_leap), never sublight crawling 50-250 km under fire.
+                    let emergency_leap = dist >= BACKUP_LEAP_MIN_DISTANCE_M
+                        && world.fitted_leap_id.is_some()
+                        && (should_use_leap(world, dist) || world.ws.cap_mj >= 40.0);
+                    let need_reissue = freshly_latched
+                        || (emergency_leap && !world.ws.leaping)
+                        || (!world.ws.leaping
+                            && world.snap.speed < 15.0
+                            && self
+                                .last_escape_fly
+                                .is_some_and(|(_, ts)| world.now_ms.saturating_sub(ts) >= 3_000));
+                    if need_reissue {
+                        self.last_escape_fly = Some((point, world.now_ms));
+                        proposals.push(CommandProposal {
+                            priority: 0,
+                            goal_id: "P0:safety".into(),
+                            resource: ResourceSlot::HullMotion,
+                            command: ShipCommand::FlyToPoint {
+                                point,
+                                distance: 50.0,
+                                go_around: !emergency_leap,
+                                activate_leap: emergency_leap,
+                            },
+                            reason: format!(
+                                "escape toward shade ({:.0} m, leap={emergency_leap}, {contact_label})",
+                                dist
+                            ),
+                            non_idempotent_op: None,
+                        });
+                    }
                 } else {
+                    self.last_escape_fly = None;
                     proposals.push(CommandProposal {
                         priority: 0,
                         goal_id: "P0:safety".into(),
@@ -1064,6 +1131,7 @@ impl EscapeMode {
             let cool = world.snap.internal_k <= world.snap.overheat_at_k - 50.0;
             if shaded && cool {
                 self.active = false;
+                self.last_escape_fly = None;
                 let drop_fg = !self.recoverable;
                 self.recoverable = false;
                 return EscapeTick::Resolved {
@@ -1362,6 +1430,27 @@ pub async fn run_arbiter_daemon_session(
     signals: Arc<EventSignals>,
     heartbeat: Arc<LeaseHeartbeat>,
 ) -> Result<DaemonReport> {
+    Box::pin(run_arbiter_daemon_session_inner(
+        client,
+        config,
+        overlay,
+        base_options,
+        reconnects,
+        signals,
+        heartbeat,
+    ))
+    .await
+}
+
+async fn run_arbiter_daemon_session_inner(
+    client: &mut impl GhostClient,
+    config: &DaemonConfig,
+    overlay: &LocalOverlay,
+    base_options: &RunOptions,
+    reconnects: u64,
+    signals: Arc<EventSignals>,
+    heartbeat: Arc<LeaseHeartbeat>,
+) -> Result<DaemonReport> {
     let state_path = config.status_file.with_file_name("daemon_state.json");
     let mut state = ArbiterState::load(&state_path).unwrap_or_default();
     let mut poll_cache = StaggeredPollCache::new();
@@ -1391,6 +1480,16 @@ pub async fn run_arbiter_daemon_session(
     });
     let env = RiskEnvelope::default();
     let cal = SafetyCalibration::default();
+
+    let mut exec_options = base_options.clone();
+    exec_options.external_lease_renewer = true;
+    exec_options.heartbeat = Some(Arc::clone(&heartbeat));
+    if exec_options.control_file.is_none() {
+        exec_options.control_file = Some(config.control_file.clone());
+    }
+    if exec_options.signals.is_none() {
+        exec_options.signals = Some(Arc::clone(&signals));
+    }
 
     let mut ticks = 0u64;
     let mut guard_escapes = 0u64;
@@ -1567,18 +1666,14 @@ pub async fn run_arbiter_daemon_session(
             base_options.log.as_ref(),
         );
 
-        // Refresh fitted Leap/miner IDs once (or after dock_changed).
+        // Refresh fitted Leap/miner IDs from shared `ghost_world::wire` parsers (live `list_modules`
+        // preferred, with `list_abilities` `modules` / `abilities` fallback).
         if ticks == 1 || fitted_leap_id.is_none() {
-            if let Some(ref ab) = extras.abilities
-                && let Some(arr) = ab["abilities"].as_array()
-                && let Some(leap) = arr.iter().find(|a| {
-                    a["name"]
-                        .as_str()
-                        .or_else(|| a["type_name"].as_str())
-                        .is_some_and(|n| n.to_ascii_lowercase().contains("leap"))
-                })
+            fitted_leap_id = poll_cache.leap_module_id();
+            if fitted_leap_id.is_none()
+                && let Some(ref ab) = extras.abilities
             {
-                fitted_leap_id = leap.get("module_id").cloned().filter(|v| !v.is_null());
+                fitted_leap_id = ghost_world::wire::parse_abilities(ab).leap_module_id;
             }
             if fitted_miner_id.is_none() {
                 fitted_miner_id = poll_cache.beam_module_id().cloned();
@@ -1721,6 +1816,7 @@ pub async fn run_arbiter_daemon_session(
             cargo_counts: cargo_counts.clone(),
             fitted_leap_id: fitted_leap_id.clone(),
             fitted_miner_id: fitted_miner_id.clone(),
+            has_cast_gear: poll_cache.has_casting_gear(),
             craft_held_reason,
         };
 
@@ -2124,8 +2220,14 @@ pub async fn run_arbiter_daemon_session(
                 let _ = state.save(&state_path);
             }
 
-            let exec_res =
-                execute_arbiter_command(client, &world, &win.command, base_hull, base_options).await;
+            let exec_res = Box::pin(execute_arbiter_command(
+                client,
+                &world,
+                &win.command,
+                base_hull,
+                &exec_options,
+            ))
+            .await;
 
             match exec_res {
                 Ok(()) => {
@@ -2202,7 +2304,16 @@ pub async fn run_arbiter_daemon_session(
                 }
                 Err(err) => {
                     let err_text = format!("{err:#}");
-                    if !win.goal_id.starts_with("P0:") && !win.goal_id.starts_with("P1:") {
+                    if matches!(win.command, ShipCommand::EscapeCast) {
+                        escape.note_cast_failed(world.now_ms);
+                    }
+                    let interrupted_by_control = stop_requested(&config.control_file).is_some()
+                        || swap_requested(&config.control_file).is_some()
+                        || park_requested(&config.control_file).is_some();
+                    if !interrupted_by_control
+                        && !win.goal_id.starts_with("P0:")
+                        && !win.goal_id.starts_with("P1:")
+                    {
                         let attempts = goal_failures
                             .entry(win.goal_id.clone())
                             .and_modify(|c| *c = c.saturating_add(1))
@@ -2321,10 +2432,19 @@ async fn execute_arbiter_command(
                 .await?;
             if *activate_leap
                 && let Some(ref mid) = world.fitted_leap_id
-            {
-                let _ = client
+                && let Err(err) = client
                     .call("activate_module", json!({"module_id": mid}))
-                    .await;
+                    .await
+                && let Some(ref sink) = options.log
+            {
+                sink.write(
+                    "decision",
+                    "leap_activate_error",
+                    json!({
+                        "module_id": mid,
+                        "error": format!("{err:#}"),
+                    }),
+                );
             }
             Ok(())
         }
@@ -2337,19 +2457,27 @@ async fn execute_arbiter_command(
             Ok(())
         }
         ShipCommand::CastToPoint { point } => {
-            client
-                .call(
-                    "cast_plot",
-                    json!({
-                        "target_id": 0,
-                        "x": point[0],
-                        "y": point[1],
-                        "z": point[2],
-                        "align": true,
-                    }),
-                )
-                .await?;
-            client.call("cast_commit", json!({})).await?;
+            let here = world.snap.position.unwrap_or([0.0; 3]);
+            let dist = norm(sub(*point, here));
+            Box::pin(crate::runner::execute_cast_escape_sequence(
+                client,
+                json!({
+                    "target_id": 0,
+                    "x": point[0],
+                    "y": point[1],
+                    "z": point[2],
+                    "distance": dist,
+                    "align": true,
+                }),
+                "arbiter_cast_to_point",
+                options,
+            ))
+            .await?;
+            Ok(())
+        }
+        ShipCommand::EscapeCast => {
+            Box::pin(cast_away(client, &world.ws, options)).await?;
+            let _ = client.call("stop", json!({})).await;
             Ok(())
         }
         ShipCommand::StartCraft {
@@ -2423,9 +2551,15 @@ async fn execute_arbiter_command(
                 floor_kg: None,
                 to_kg: None,
             };
-            execute_step_with_guard_resume(client, 0, &step, baseline_hull_damage, options)
-                .await
-                .map(|_| ())
+            Box::pin(execute_step_with_guard_resume(
+                client,
+                0,
+                &step,
+                baseline_hull_damage,
+                options,
+            ))
+            .await
+            .map(|_| ())
         }
         ShipCommand::JumpGate {
             target_ball_id,
@@ -2435,15 +2569,25 @@ async fn execute_arbiter_command(
                 target: target_ball_id.clone().map(Target::ByBallId),
                 gate_to: gate_to.clone(),
             };
-            execute_step_with_guard_resume(client, 0, &step, baseline_hull_damage, options)
-                .await
-                .map(|_| ())
+            Box::pin(execute_step_with_guard_resume(
+                client,
+                0,
+                &step,
+                baseline_hull_damage,
+                options,
+            ))
+            .await
+            .map(|_| ())
         }
-        ShipCommand::ExecuteStep { step } => {
-            execute_step_with_guard_resume(client, 0, step, baseline_hull_damage, options)
-                .await
-                .map(|_| ())
-        }
+        ShipCommand::ExecuteStep { step } => Box::pin(execute_step_with_guard_resume(
+            client,
+            0,
+            step,
+            baseline_hull_damage,
+            options,
+        ))
+        .await
+        .map(|_| ()),
     }
 }
 
@@ -3120,6 +3264,14 @@ mod tests {
         ] {
             client.set_default(cmd, json!({"ok": true}));
         }
+        client.push_reply(
+            "get_cast_status",
+            json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 0.001}}),
+        );
+        client.set_default(
+            "get_cast_status",
+            json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}),
+        );
 
         let mut industry = HashMap::new();
         industry.insert(
@@ -3152,6 +3304,7 @@ mod tests {
             cargo_counts: HashMap::new(),
             fitted_leap_id: Some(json!(22)),
             fitted_miner_id: Some(json!(55)),
+            has_cast_gear: false,
             craft_held_reason: None,
         };
         let opts = RunOptions::default();
@@ -3243,9 +3396,14 @@ mod tests {
         assert_eq!(args_of("start_mining"), json!({"module_id": 55, "ball_id": "rock-9"}));
         assert_eq!(args_of("stop_mining"), json!({"module_id": 55}));
         assert_eq!(args_of("set_ship_power"), json!({"on": true}));
-        assert_eq!(
-            args_of("cast_plot"),
-            json!({"target_id": 0, "x": 100.0, "y": 200.0, "z": 300.0, "align": true})
+        let plot_args = args_of("cast_plot");
+        assert_eq!(plot_args["target_id"], json!(0));
+        assert_eq!(plot_args["x"], json!(100.0));
+        assert_eq!(plot_args["y"], json!(200.0));
+        assert_eq!(plot_args["z"], json!(300.0));
+        assert_eq!(plot_args["align"], json!(true));
+        assert!(
+            (plot_args["distance"].as_f64().unwrap() - (100.0f64 * 100.0 + 200.0 * 200.0 + 300.0 * 300.0).sqrt()).abs() < 1e-6
         );
     }
 
@@ -3282,6 +3440,7 @@ mod tests {
             cargo_counts: HashMap::new(),
             fitted_leap_id: None,
             fitted_miner_id: None,
+            has_cast_gear: false,
             craft_held_reason: None,
         };
         let mut escape = EscapeMode::default();
@@ -3290,6 +3449,120 @@ mod tests {
             matches!(tick, EscapeTick::Nominal),
             "EscapeMode must stay Nominal for parked neutral pilot when chain is Closed"
         );
+    }
+
+    #[test]
+    fn frail_mycena_attack_replay_casts_away_with_cast_gear_and_leaps_without_cast_gear() {
+        // Reproduces live 2:25 AM EST incident: 4 NPC Frail Mycena attacking at 0.8-2.0 km with
+        // external_k 2.7 K (in shade), internal_k 371 K, cap 257 MJ, hull damage rising.
+        let limits = SafetyLimits::default();
+        let snap = crate::safety::snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30000001, "position": [0.0, 0.0, 0.0], "speed": 10.0}),
+            &json!({"external": 2.7, "internal": 371.1, "overheat_at": 500.0}),
+            &json!({"shell_points": 22.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 1681.7, "hull_damage": 418.3, "capacitor": 257.15, "capacitor_capacity": 257.16, "fuel": 1473.6}),
+            &json!({"ships": [
+                {"ball_id": "m1", "npc": true, "name": "Frail Mycena", "distance": 795.0, "speed": 60.0, "attacking_me": true, "targeting_me": true},
+                {"ball_id": "m2", "npc": true, "name": "Frail Mycena", "distance": 819.0, "speed": 60.0, "attacking_me": true, "targeting_me": true},
+                {"ball_id": "m3", "npc": true, "name": "Frail Mycena", "distance": 1508.0, "speed": 60.0, "attacking_me": true, "targeting_me": true},
+                {"ball_id": "m4", "npc": true, "name": "Frail Mycena", "distance": 2075.0, "speed": 60.0, "attacking_me": true, "targeting_me": true}
+            ]}),
+            &limits,
+        );
+        let mut ws = snap.to_world_state(&[]);
+        ws.suns = vec![[100_000_000.0, 0.0, 0.0]];
+        ws.sun_pos = [100_000_000.0, 0.0, 0.0];
+        ws.ship_params.has_online_leap = true;
+        ws.ship_params.leap_speed_mps = 2_078.0;
+        ws.threats.npc_fire_only = true;
+        ws.threats.attacking_me = true;
+        ws.threats.targeting_me = true;
+        ws.threats.under_active_fire = true;
+        ws.threats.hull_damage_rose = true;
+        ws.atlas_shades = vec![[250_000.0, 0.0, 0.0]];
+        let cal = SafetyCalibration::default();
+        let env = RiskEnvelope::default();
+        let chain_state = chain(&ws, &env, &cal);
+        assert!(matches!(chain_state, ChainState::Open { .. }));
+
+        // Case 1: Torchlighter + Cast Torch fitted -> MUST propose ShipCommand::EscapeCast, NEVER sublight FlyToPoint!
+        let world_cast = ArbiterWorld {
+            tick: 1,
+            now_ms: 10_000,
+            snap: snap.clone(),
+            ws: ws.clone(),
+            chain_state: chain_state.clone(),
+            industry: HashMap::new(),
+            cargo_counts: HashMap::new(),
+            fitted_leap_id: Some(json!(22)),
+            fitted_miner_id: None,
+            has_cast_gear: true,
+            craft_held_reason: None,
+        };
+        let mut escape = EscapeMode::default();
+        match escape.tick(&world_cast, 298.0, &RunOptions::default()) {
+            EscapeTick::Active { proposals, .. } => {
+                assert!(
+                    proposals.iter().any(|p| matches!(p.command, ShipCommand::EscapeCast)),
+                    "with casting gear under Frail Mycena fire, must EscapeCast immediately: {proposals:?}"
+                );
+                assert!(
+                    !proposals.iter().any(|p| matches!(p.command, ShipCommand::FlyToPoint { activate_leap: false, .. })),
+                    "must never sublight crawl under fire: {proposals:?}"
+                );
+            }
+            other => panic!("expected EscapeTick::Active, got {other:?}"),
+        }
+
+        // Case 2: cast on backoff (or no cast gear) -> MUST engage Leap (activate_leap: true), NEVER sublight crawl!
+        escape.note_cast_failed(10_000);
+        let world_leap = ArbiterWorld {
+            tick: 2,
+            now_ms: 11_000,
+            has_cast_gear: false,
+            ..world_cast
+        };
+        match escape.tick(&world_leap, 298.0, &RunOptions::default()) {
+            EscapeTick::Active { proposals, .. } => {
+                let fly = proposals.iter().find_map(|p| match &p.command {
+                    ShipCommand::FlyToPoint {
+                        point,
+                        activate_leap,
+                        ..
+                    } => Some((*point, *activate_leap)),
+                    _ => None,
+                });
+                let (latched_pt, used_leap) = fly.expect("expected FlyToPoint");
+                assert!(
+                    used_leap,
+                    "without cast gear under fire, must engage Leap (activate_leap=true), never sublight crawl: {proposals:?}"
+                );
+                // Tick 3: even if an orthogonal shade candidate appears 1 s later while leaping,
+                // EscapeMode must stay latched and not spam fly_to or flip targets.
+                let mut ws3 = world_leap.ws.clone();
+                ws3.leaping = true;
+                ws3.atlas_shades = vec![[0.0, 250_000.0, 0.0]];
+                let world_leap3 = ArbiterWorld {
+                    tick: 3,
+                    now_ms: 12_000,
+                    ws: ws3,
+                    ..world_leap
+                };
+                match escape.tick(&world_leap3, 298.0, &RunOptions::default()) {
+                    EscapeTick::Active {
+                        proposals: props3, ..
+                    } => {
+                        assert!(
+                            !props3.iter().any(|p| matches!(p.command, ShipCommand::FlyToPoint { .. })),
+                            "must stay latched while leaping instead of flipping orthogonal targets: {props3:?}"
+                        );
+                        assert_eq!(escape.last_escape_fly.map(|(p, _)| p), Some(latched_pt));
+                    }
+                    other => panic!("expected EscapeTick::Active, got {other:?}"),
+                }
+            }
+            other => panic!("expected EscapeTick::Active, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -3426,6 +3699,7 @@ mod tests {
             cargo_counts: HashMap::new(),
             fitted_leap_id: Some(json!(22)),
             fitted_miner_id: None,
+            has_cast_gear: false,
             craft_held_reason: None,
         };
         assert!(should_use_leap(&world, 98_000.0), "98 km dropped Leap in sunlight must resume at 175 MJ");

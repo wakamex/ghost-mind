@@ -173,6 +173,21 @@ impl StaggeredPollCache {
         self.cached_beam_module_id.as_ref()
     }
 
+    /// Returns the cached online `"Leap"` engine `module_id` from `list_modules`, if any.
+    pub fn leap_module_id(&self) -> Option<Value> {
+        self.cached_modules
+            .as_ref()
+            .and_then(|m| ghost_world::wire::parse_fitted_modules(m).leap_module_id)
+    }
+
+    /// Returns true when the cached `list_modules` snapshot contains both `"Torchlighter"` and
+    /// `"Cast Torch"` online (matching live casting capability).
+    pub fn has_casting_gear(&self) -> bool {
+        self.cached_modules
+            .as_ref()
+            .is_some_and(|m| ghost_world::wire::parse_fitted_modules(m).has_casting_gear)
+    }
+
     /// Returns total fuel (kg) currently in cargo from the most recent cached `list_cargo` reply
     /// (`None` if `list_cargo` has not been polled yet).
     pub fn cached_cargo_fuel_kg(&self) -> Option<f64> {
@@ -899,7 +914,8 @@ async fn build_live_world_state_inner(
         None => client.call("get_cast_status", json!({})).await.ok(),
     };
     if let Some(cast) = cast_val {
-        ws.cast_plotted = cast["plotted"].as_bool().unwrap_or(false);
+        ws.cast_plotted = ghost_world::cast::parse_cast_status(&cast)
+            .is_some_and(|st| st.plotted);
     }
 
     let abilities_val = match extras.and_then(|e| e.abilities.clone()) {
@@ -908,17 +924,12 @@ async fn build_live_world_state_inner(
         None => client.call("list_abilities", json!({})).await.ok(),
     };
     if let Some(abilities) = abilities_val {
-        if let Some(powered) = abilities["ship_powered"].as_bool() {
+        let parsed = ghost_world::wire::parse_abilities(&abilities);
+        if let Some(powered) = parsed.ship_powered {
             ws.ship_powered = powered;
         }
-        if let Some(arr) = abilities["abilities"].as_array() {
-            ws.ship_params.has_online_leap = arr.iter().any(|a| {
-                a["name"]
-                    .as_str()
-                    .or_else(|| a["type_name"].as_str())
-                    .is_some_and(|n| n.to_ascii_lowercase().contains("leap"))
-                    && a["available"].as_bool().unwrap_or(true)
-            });
+        if let Some(has_leap) = parsed.has_online_leap {
+            ws.ship_params.has_online_leap = has_leap;
         }
     }
 
@@ -936,38 +947,16 @@ async fn build_live_world_state_inner(
     } else {
         cache.as_deref().and_then(|c| c.cached_modules.clone())
     };
-    if let Some(mods) = mods_val
-        && let Some(arr) = mods["modules"].as_array()
-    {
-        let twin_boosters = arr
-            .iter()
-            .filter(|m| {
-                m["online"] == true
-                    && m["type_name"]
-                        .as_str()
-                        .is_some_and(|n| n.eq_ignore_ascii_case("Leap Twin Booster"))
-            })
-            .count();
-        let boosters = arr
-            .iter()
-            .filter(|m| {
-                m["online"] == true
-                    && m["type_name"]
-                        .as_str()
-                        .is_some_and(|n| n.to_ascii_lowercase().contains("leap booster"))
-            })
-            .count();
-        let est_speed = if twin_boosters >= 2 {
-            6_500.0
-        } else if twin_boosters == 1 {
-            4_000.0
-        } else if boosters >= 2 {
-            (1_000.0 * boosters as f64).min(6_000.0)
-        } else {
-            0.0
-        };
-        if est_speed > ws.ship_params.leap_speed_mps {
-            ws.ship_params.leap_speed_mps = est_speed;
+    if let Some(mods) = mods_val {
+        let parsed = ghost_world::wire::parse_fitted_modules(&mods);
+        if parsed.has_online_leap {
+            ws.ship_params.has_online_leap = true;
+        }
+        if parsed.online_boosters > 0 {
+            ws.ship_params.online_boosters = parsed.online_boosters;
+        }
+        if parsed.estimated_leap_speed_mps > ws.ship_params.leap_speed_mps {
+            ws.ship_params.leap_speed_mps = parsed.estimated_leap_speed_mps;
         }
     }
 

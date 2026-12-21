@@ -16,6 +16,8 @@ pub mod signature;
 pub mod stack;
 pub mod step;
 pub mod telemetry;
+#[cfg(test)]
+mod wire_contract_tests;
 
 pub use arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, EscapeMode, EscapeTick, GoalKind,

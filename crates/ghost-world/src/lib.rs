@@ -2,15 +2,24 @@
 //! and decision snapshot replay for EVE Frontier Ghost Protocol tools.
 
 pub mod atlas;
+pub mod cast;
 pub mod decision_replay;
 pub mod leap;
 pub mod safety_filter;
 pub mod shadow;
 pub mod shapes;
 pub mod thermal;
+pub mod wire;
 
 pub use atlas::{
     ATLAS_SCHEMA_VERSION, Atlas, AtlasLanding, AtlasShade, AtlasZone, SystemAtlas,
+};
+pub use cast::{
+    CastProgress, CastQuote, CastQuoteVerdict, CastStatus, HOP_MIN_M, MAX_UNPROVEN_HEAT_SHADE_M,
+    StargatePromptSafety, classify_stargate_jump_prompt, evaluate_cast_quote, hop_cast_plot_args,
+    next_cast_action, parse_cast_quote, parse_cast_status, point_within_a_leap,
+    shade_within_a_leap, should_cast_for_escape, should_cast_out_of_heat, sun_dogleg_waypoint,
+    sun_in_cast_gabriel_sphere,
 };
 pub use decision_replay::{
     DecisionSnapshot, FlipClass, ReplayFlip, ReplaySummary, SnapshotKind, ThermalAuditReport,
@@ -28,3 +37,4 @@ pub use safety_filter::{
 };
 pub use shapes::{Hull, HullClass, Vec3, add, cross, dot, norm, normalize, scale, sub};
 pub use thermal::{MAX_SAFE_LEAP_INTERNAL_K, SHADOW_TEMP_K, SHIP_CRITICAL_TEMP_K};
+pub use wire::{AbilitiesSummary, FittedModulesSummary, parse_abilities, parse_fitted_modules};

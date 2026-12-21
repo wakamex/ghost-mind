@@ -1,0 +1,188 @@
+//! Shared Ghost Protocol wire-response parsers for fitted modules and ship abilities.
+//!
+//! Live Ghost Protocol returns `list_abilities` as `{"modules": [...], "ship_powered": ...}` and
+//! `list_modules` as `{"modules": [{"module_id": ..., "type_name": ..., "online": ...}, ...]}`.
+//! Centralizing these parsers in `ghost-world` prevents drift between `gmind-mission` and other
+//! tools consuming the same telemetry.
+
+use serde_json::Value;
+
+/// Extracted capability and module ID summary from a `list_modules` response.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FittedModulesSummary {
+    pub leap_module_id: Option<Value>,
+    pub laser_module_id: Option<Value>,
+    pub has_online_leap: bool,
+    pub online_boosters: usize,
+    pub estimated_leap_speed_mps: f64,
+    pub has_casting_gear: bool,
+}
+
+fn is_leap_engine_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "leap" || (lower.contains("leap") && !lower.contains("booster"))
+}
+
+fn is_mining_beam_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "cutting laser"
+        || lower.contains("mining laser")
+        || lower.contains("crude matter extractor")
+}
+
+/// Parses a `list_modules` response into fitted Leap, booster, mining beam, and casting gear state.
+pub fn parse_fitted_modules(modules_val: &Value) -> FittedModulesSummary {
+    let root = modules_val.get("result").unwrap_or(modules_val);
+    let Some(arr) = root.get("modules").and_then(Value::as_array) else {
+        return FittedModulesSummary::default();
+    };
+
+    let mut summary = FittedModulesSummary::default();
+    let mut twin_boosters = 0usize;
+    let mut plain_boosters = 0usize;
+    let mut has_torchlighter = false;
+    let mut has_cast_torch = false;
+
+    for m in arr {
+        let ty = m["type_name"].as_str().unwrap_or("");
+        let online = m["online"].as_bool().unwrap_or(true);
+        let mid = m.get("module_id").filter(|v| !v.is_null()).cloned();
+
+        if online && is_leap_engine_name(ty) {
+            summary.has_online_leap = true;
+            if summary.leap_module_id.is_none() || ty.eq_ignore_ascii_case("Leap") {
+                summary.leap_module_id = mid.clone();
+            }
+        }
+        if online && is_mining_beam_name(ty) && summary.laser_module_id.is_none() {
+            summary.laser_module_id = mid.clone();
+        }
+        if online && ty.eq_ignore_ascii_case("Leap Twin Booster") {
+            twin_boosters += 1;
+        } else if online && ty.to_ascii_lowercase().contains("leap booster") {
+            plain_boosters += 1;
+        }
+        if online && ty.eq_ignore_ascii_case("Torchlighter") {
+            has_torchlighter = true;
+        }
+        if online && ty.eq_ignore_ascii_case("Cast Torch") {
+            has_cast_torch = true;
+        }
+    }
+
+    summary.online_boosters = twin_boosters + plain_boosters;
+    summary.estimated_leap_speed_mps = if twin_boosters >= 2 {
+        6_500.0
+    } else if twin_boosters == 1 {
+        4_000.0
+    } else if plain_boosters >= 2 {
+        (1_000.0 * plain_boosters as f64).min(6_000.0)
+    } else {
+        0.0
+    };
+    summary.has_casting_gear = has_torchlighter && has_cast_torch;
+    summary
+}
+
+/// Extracted power and Leap summary from a `list_abilities` response.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AbilitiesSummary {
+    pub ship_powered: Option<bool>,
+    pub has_online_leap: Option<bool>,
+    pub leap_module_id: Option<Value>,
+}
+
+/// Parses a `list_abilities` response, supporting both the real live `{"modules": [...]}` layout
+/// and legacy `{"abilities": [...]}` mock fixtures.
+pub fn parse_abilities(abilities_val: &Value) -> AbilitiesSummary {
+    let root = abilities_val.get("result").unwrap_or(abilities_val);
+    let mut summary = AbilitiesSummary {
+        ship_powered: root.get("ship_powered").and_then(Value::as_bool),
+        has_online_leap: None,
+        leap_module_id: None,
+    };
+    let Some(arr) = root
+        .get("modules")
+        .and_then(Value::as_array)
+        .or_else(|| root.get("abilities").and_then(Value::as_array))
+    else {
+        return summary;
+    };
+
+    let mut found_leap = false;
+    for entry in arr {
+        let name = entry["name"]
+            .as_str()
+            .or_else(|| entry["type_name"].as_str())
+            .unwrap_or("");
+        if !is_leap_engine_name(name) {
+            continue;
+        }
+        let online = entry["online"]
+            .as_bool()
+            .or_else(|| entry["available"].as_bool())
+            .unwrap_or(true);
+        if online {
+            found_leap = true;
+            if summary.leap_module_id.is_none() || name.eq_ignore_ascii_case("Leap") {
+                summary.leap_module_id = entry.get("module_id").filter(|v| !v.is_null()).cloned();
+            }
+        }
+    }
+    summary.has_online_leap = Some(found_leap);
+    summary
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_real_live_list_modules_and_list_abilities_shapes() {
+        let mods = json!({
+            "modules": [
+                {"module_id": 1001, "type_name": "Fuel Bay", "online": true},
+                {"module_id": 1002, "type_name": "Leap", "online": true},
+                {"module_id": 1003, "type_name": "Leap Booster", "online": true},
+                {"module_id": 1004, "type_name": "Leap Booster", "online": true},
+                {"module_id": 1005, "type_name": "Torchlighter", "online": true},
+                {"module_id": 1006, "type_name": "Cast Torch", "online": true},
+                {"module_id": 1007, "type_name": "Cutting Laser", "online": true}
+            ]
+        });
+        let parsed = parse_fitted_modules(&mods);
+        assert_eq!(parsed.leap_module_id, Some(json!(1002)));
+        assert_eq!(parsed.laser_module_id, Some(json!(1007)));
+        assert!(parsed.has_online_leap);
+        assert_eq!(parsed.online_boosters, 2);
+        assert!(parsed.has_casting_gear);
+
+        let abilities = json!({
+            "ship_powered": true,
+            "modules": [
+                {"module_id": 1001, "name": "Fuel Bay", "online": true, "abilities": []},
+                {"module_id": 1002, "name": "Leap", "online": true, "abilities": [{"ability": "activate"}]}
+            ]
+        });
+        let ab = parse_abilities(&abilities);
+        assert_eq!(ab.ship_powered, Some(true));
+        assert_eq!(ab.has_online_leap, Some(true));
+        assert_eq!(ab.leap_module_id, Some(json!(1002)));
+    }
+
+    #[test]
+    fn offline_cast_gear_or_leap_booster_only_does_not_fake_ready_capability() {
+        let mods = json!({
+            "modules": [
+                {"module_id": 1003, "type_name": "Leap Booster", "online": true},
+                {"module_id": 1005, "type_name": "Torchlighter", "online": true},
+                {"module_id": 1006, "type_name": "Cast Torch", "online": false}
+            ]
+        });
+        let parsed = parse_fitted_modules(&mods);
+        assert!(!parsed.has_online_leap);
+        assert!(parsed.leap_module_id.is_none());
+        assert!(!parsed.has_casting_gear);
+    }
+}

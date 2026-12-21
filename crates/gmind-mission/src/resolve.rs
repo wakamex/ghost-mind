@@ -157,11 +157,10 @@ pub async fn resolve_ability(
     name: &str,
 ) -> Result<ResolvedAbility> {
     if let Ok(abilities) = client.call("list_abilities", json!({})).await {
-        for item in abilities["abilities"]
+        let items = abilities["modules"]
             .as_array()
-            .into_iter()
-            .flatten()
-        {
+            .or_else(|| abilities["abilities"].as_array());
+        for item in items.into_iter().flatten() {
             let label = item["name"]
                 .as_str()
                 .or_else(|| item["type_name"].as_str())
@@ -170,7 +169,10 @@ pub async fn resolve_ability(
                 return Ok(ResolvedAbility {
                     name: label.to_owned(),
                     module_id: item.get("module_id").filter(|v| !v.is_null()).cloned(),
-                    available: item["available"].as_bool().unwrap_or(true),
+                    available: item["online"]
+                        .as_bool()
+                        .or_else(|| item["available"].as_bool())
+                        .unwrap_or(true),
                 });
             }
         }

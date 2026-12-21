@@ -33,10 +33,7 @@ impl<'a> ExecContext<'a> {
         Self {
             baseline_hull_damage,
             options,
-            lease: LeaseKeeper::with_enabled(
-                options.lease_renew_interval,
-                !options.external_lease_renewer,
-            ),
+            lease: LeaseKeeper::for_options(options),
             poll_cache: StaggeredPollCache::new(),
             track: Vec::new(),
             emptied_containers: HashSet::new(),
