@@ -945,7 +945,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
         }
         "craft" => {
             if tokens.len() < 3 {
-                bail!("craft requires module type and recipe=ID (for example `craft \"Emergency Printer\" recipe=68 runs=1`)");
+                bail!("craft requires module type and recipe=ID (for example `craft \"Emergency Printer\" recipe=121 runs=1`)");
             }
             let module = Some(ModuleTarget::ByName(tokens[1].clone()));
             let mut recipe_id: Option<u64> = None;
@@ -973,6 +973,173 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 runs,
                 keep: Vec::new(),
                 fit,
+            })
+        }
+        "finish_orders" => {
+            let mut among_players = false;
+            for tok in &tokens[1..] {
+                match tok.as_str() {
+                    "among_players" => among_players = true,
+                    other => bail!("unknown finish_orders token \"{other}\""),
+                }
+            }
+            Ok(Step::FinishOrders { among_players })
+        }
+        "creche_exit" => {
+            if tokens.len() != 1 {
+                bail!("creche_exit takes no arguments");
+            }
+            Ok(Step::CrecheExit {})
+        }
+        "static_cast" => {
+            if tokens.len() != 2 {
+                bail!("static_cast requires target (for example `static_cast type:\"Static Caster\"`)");
+            }
+            let target = if let Some(ty) = tokens[1].strip_prefix("type:") {
+                Target::ByType(TypeTarget {
+                    type_name: ty.to_owned(),
+                    max_distance: None,
+                })
+            } else if let Some(cat) = tokens[1].strip_prefix("category:") {
+                Target::ByCategory(CategoryTarget {
+                    category: cat.to_owned(),
+                    max_distance: None,
+                })
+            } else {
+                bail!("static_cast target must use type:... or category:...");
+            };
+            Ok(Step::StaticCast { target })
+        }
+        "scout_system" => {
+            let mut expect_system = None;
+            let mut refuel = None;
+            for tok in &tokens[1..] {
+                if let Some(v) = tok.strip_prefix("expect_system=") {
+                    expect_system = Some(v.to_owned());
+                } else if tok == "refuel" {
+                    refuel = Some(true);
+                } else if let Some(v) = tok.strip_prefix("refuel=") {
+                    refuel = Some(v.parse().context("invalid refuel boolean")?);
+                } else {
+                    bail!("unknown scout_system token \"{tok}\"");
+                }
+            }
+            Ok(Step::ScoutSystem {
+                expect_system,
+                refuel,
+            })
+        }
+        "backtrack" => {
+            let mut distance = None;
+            for tok in &tokens[1..] {
+                if let Some(v) = tok.strip_prefix("distance=") {
+                    distance = Some(v.parse().context("invalid distance")?);
+                } else {
+                    bail!("unknown backtrack token \"{tok}\"");
+                }
+            }
+            Ok(Step::Backtrack {
+                distance,
+                log_path: None,
+            })
+        }
+        "kite_drill" => {
+            let mut weapon = None;
+            let mut types = Vec::new();
+            let mut frail_only = None;
+            let mut max_shots = None;
+            let mut max_kills = None;
+            let mut loot_kills = false;
+            let mut room = None;
+            let mut slug_speed_mps = None;
+            let mut search_range_m = None;
+            let mut scan_angle_deg = None;
+            let mut rescan_before_shot = false;
+            let mut leap_backoff = None;
+            let mut cruise_backoff = false;
+            let mut offline_after = false;
+            let mut abort_other_m = None;
+            let mut break_on_lock = None;
+            let mut hop_trigger_m = None;
+            let mut min_range_m = None;
+            let mut max_range_m = None;
+            for tok in &tokens[1..] {
+                if let Some(v) = tok.strip_prefix("weapon=") {
+                    weapon = Some(v.to_owned());
+                } else if let Some(v) = tok.strip_prefix("types=") {
+                    types = v
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                } else if tok == "frail_only" {
+                    frail_only = Some(true);
+                } else if let Some(v) = tok.strip_prefix("frail_only=") {
+                    frail_only = Some(v.parse().context("invalid frail_only boolean")?);
+                } else if let Some(v) = tok.strip_prefix("max_shots=") {
+                    max_shots = Some(v.parse().context("invalid max_shots")?);
+                } else if let Some(v) = tok.strip_prefix("max_kills=") {
+                    max_kills = Some(v.parse().context("invalid max_kills")?);
+                } else if tok == "loot_kills" {
+                    loot_kills = true;
+                } else if let Some(v) = tok.strip_prefix("room=") {
+                    room = Some(v.parse().context("invalid room")?);
+                } else if let Some(v) = tok.strip_prefix("slug_speed_mps=") {
+                    slug_speed_mps = Some(v.parse().context("invalid slug_speed_mps")?);
+                } else if let Some(v) = tok.strip_prefix("search_range_m=") {
+                    search_range_m = Some(v.parse().context("invalid search_range_m")?);
+                } else if let Some(v) = tok.strip_prefix("scan_angle_deg=") {
+                    scan_angle_deg = Some(v.parse().context("invalid scan_angle_deg")?);
+                } else if tok == "rescan_before_shot" {
+                    rescan_before_shot = true;
+                } else if tok == "leap_backoff" {
+                    leap_backoff = Some(true);
+                } else if let Some(v) = tok.strip_prefix("leap_backoff=") {
+                    leap_backoff = Some(v.parse().context("invalid leap_backoff boolean")?);
+                } else if tok == "cruise_backoff" {
+                    cruise_backoff = true;
+                } else if tok == "offline_after" {
+                    offline_after = true;
+                } else if let Some(v) = tok.strip_prefix("abort_other_m=") {
+                    abort_other_m = Some(v.parse().context("invalid abort_other_m")?);
+                } else if tok == "break_on_lock" {
+                    break_on_lock = Some(true);
+                } else if let Some(v) = tok.strip_prefix("break_on_lock=") {
+                    break_on_lock = Some(v.parse().context("invalid break_on_lock boolean")?);
+                } else if let Some(v) = tok.strip_prefix("hop_trigger_m=") {
+                    hop_trigger_m = Some(v.parse().context("invalid hop_trigger_m")?);
+                } else if let Some(v) = tok.strip_prefix("min_range_m=") {
+                    min_range_m = Some(v.parse().context("invalid min_range_m")?);
+                } else if let Some(v) = tok.strip_prefix("max_range_m=") {
+                    max_range_m = Some(v.parse().context("invalid max_range_m")?);
+                } else {
+                    bail!("unknown kite_drill token \"{tok}\"");
+                }
+            }
+            Ok(Step::KiteDrill {
+                weapon,
+                types,
+                frail_only,
+                target_ball_id: None,
+                max_shots,
+                max_kills,
+                loot_kills,
+                room,
+                slug_speed_mps,
+                search_range_m,
+                scan_point: None,
+                search_point: None,
+                scan_angle_deg,
+                rescan_before_shot,
+                leap_backoff,
+                cruise_backoff,
+                offline_after,
+                abort_other_m,
+                break_on_lock,
+                hop_trigger_m,
+                min_range_m,
+                max_range_m,
             })
         }
         "call" => bail!("plain-text shared missions forbid raw `call`"),
@@ -1420,6 +1587,125 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if *fit {
                 s.push_str(" fit");
+            }
+            Ok(s)
+        }
+        Step::FinishOrders { among_players } => {
+            if *among_players {
+                Ok("finish_orders among_players".into())
+            } else {
+                Ok("finish_orders".into())
+            }
+        }
+        Step::CrecheExit {} => Ok("creche_exit".into()),
+        Step::StaticCast { target } => Ok(format!("static_cast {}", format_plain_target(target)?)),
+        Step::ScoutSystem {
+            expect_system,
+            refuel,
+        } => {
+            let mut s = "scout_system".to_owned();
+            if let Some(sys) = expect_system {
+                s.push_str(&format!(" expect_system=\"{sys}\""));
+            }
+            if let Some(r) = refuel {
+                s.push_str(&format!(" refuel={r}"));
+            }
+            Ok(s)
+        }
+        Step::Backtrack { distance, log_path } => {
+            if log_path.is_some() {
+                bail!("cannot format local backtrack log_path into portable plain text");
+            }
+            let mut s = "backtrack".to_owned();
+            if let Some(d) = distance {
+                s.push_str(&format!(" distance={d}"));
+            }
+            Ok(s)
+        }
+        Step::KiteDrill {
+            weapon,
+            types,
+            frail_only,
+            target_ball_id,
+            max_shots,
+            max_kills,
+            loot_kills,
+            room,
+            slug_speed_mps,
+            search_range_m,
+            scan_point,
+            search_point,
+            scan_angle_deg,
+            rescan_before_shot,
+            leap_backoff,
+            cruise_backoff,
+            offline_after,
+            abort_other_m,
+            break_on_lock,
+            hop_trigger_m,
+            min_range_m,
+            max_range_m,
+        } => {
+            if target_ball_id.is_some() || scan_point.is_some() || search_point.is_some() {
+                bail!("cannot format hardcoded kite_drill ball_id or coordinates into portable plain text");
+            }
+            let mut s = "kite_drill".to_owned();
+            if let Some(w) = weapon {
+                s.push_str(&format!(" weapon=\"{w}\""));
+            }
+            if !types.is_empty() {
+                s.push_str(&format!(" types=\"{}\"", types.join(",")));
+            }
+            if let Some(v) = frail_only {
+                s.push_str(&format!(" frail_only={v}"));
+            }
+            if let Some(v) = max_shots {
+                s.push_str(&format!(" max_shots={v}"));
+            }
+            if let Some(v) = max_kills {
+                s.push_str(&format!(" max_kills={v}"));
+            }
+            if *loot_kills {
+                s.push_str(" loot_kills");
+            }
+            if let Some(v) = room {
+                s.push_str(&format!(" room={v}"));
+            }
+            if let Some(v) = slug_speed_mps {
+                s.push_str(&format!(" slug_speed_mps={v}"));
+            }
+            if let Some(v) = search_range_m {
+                s.push_str(&format!(" search_range_m={v}"));
+            }
+            if let Some(v) = scan_angle_deg {
+                s.push_str(&format!(" scan_angle_deg={v}"));
+            }
+            if *rescan_before_shot {
+                s.push_str(" rescan_before_shot");
+            }
+            if let Some(v) = leap_backoff {
+                s.push_str(&format!(" leap_backoff={v}"));
+            }
+            if *cruise_backoff {
+                s.push_str(" cruise_backoff");
+            }
+            if *offline_after {
+                s.push_str(" offline_after");
+            }
+            if let Some(v) = abort_other_m {
+                s.push_str(&format!(" abort_other_m={v}"));
+            }
+            if let Some(v) = break_on_lock {
+                s.push_str(&format!(" break_on_lock={v}"));
+            }
+            if let Some(v) = hop_trigger_m {
+                s.push_str(&format!(" hop_trigger_m={v}"));
+            }
+            if let Some(v) = min_range_m {
+                s.push_str(&format!(" min_range_m={v}"));
+            }
+            if let Some(v) = max_range_m {
+                s.push_str(&format!(" max_range_m={v}"));
             }
             Ok(s)
         }
@@ -1876,5 +2162,30 @@ shade
         assert!(explanation.contains("Approach and jump Stargate to \"System Beta\""));
         assert!(explanation.contains("Mine \"Bone\" asteroids"));
         assert!(explanation.contains("Craft recipe 68 on module \"Emergency Printer\""));
+    }
+
+    #[test]
+    fn round_trips_creche_exit_static_cast_kite_drill_and_finish_orders_plain_text() {
+        let src = r#"
+mission "Creche and Raider Drill"
+format 1
+allow scopes observe, nav, ship, cargo, industry, combat
+allow actions creche_exit, static_cast, scout_system, backtrack, kite_drill, finish_orders, shade
+---
+creche_exit
+static_cast type:"Static Caster"
+scout_system expect_system="System Alpha" refuel
+backtrack distance=15000
+kite_drill weapon="Railgun" types="Frail Mycena" frail_only max_shots=6 max_kills=2 loot_kills offline_after min_range_m=6000 max_range_m=15000
+finish_orders
+shade
+"#;
+        let m = parse_mission_doc_str(src).unwrap();
+        assert_eq!(m.steps.len(), 7);
+        assert!(check_mission_permissions(&m).is_empty());
+
+        let formatted = format_mission_text(&m).unwrap();
+        let reparsed = parse_mission_doc_str(&formatted).unwrap();
+        assert_eq!(mission_sha256(&m).unwrap(), mission_sha256(&reparsed).unwrap());
     }
 }
