@@ -982,8 +982,8 @@ async fn sigils_cold_space_escape_steps_inward_when_outer_rings_cross_system_edg
 
     let dist = ghost_world::shapes::norm(ghost_world::shapes::sub(pt, ws.pos));
     assert!(
-        (dist - 100_000_000_000.0).abs() < 1_000_000.0,
-        "expected 100 Gm ring after skipping 300 Gm and 200 Gm bands, got {dist:.0} m"
+        (72_000_000_000.0..=118_000_000_000.0).contains(&dist),
+        "expected varied 100 Gm ring (72..=118 Gm) after skipping 300 Gm and 200 Gm bands, got {dist:.0} m"
     );
     let quotes = client
         .history()

@@ -21,12 +21,17 @@ pub use ghost_world::cast::{
 };
 use ghost_world::leap::simulate_leap_leg;
 use ghost_world::safety_filter::{
-    BACKUP_LEAP_MIN_DISTANCE_M, BackupPlan, BackupPrimitive, ChainState, RiskEnvelope,
-    SafetyCalibration, SafetyContact, WorldState, chain, point_in_hazard_zone, point_in_kill_zone,
+    BACKUP_LEAP_MIN_DISTANCE_M, BackupPlan, BackupPrimitive, ChainState, PLAYER_HUNTER_CLEAR_M,
+    RiskEnvelope, SafetyCalibration, SafetyContact, WorldState, chain, point_in_hazard_zone,
+    point_in_kill_zone,
 };
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Default clearance (m) when flying to a backup point.
 const POINT_GAP_M: f64 = 50.0;
@@ -50,6 +55,90 @@ const COLD_SPACE_RING_DISTANCES_M: [f64; 5] = [
 ];
 /// Hard ceiling (m) on any single escape Leap target to reject stale cross-system coordinates.
 pub const MAX_ESCAPE_LEAP_M: f64 = 2_000_000.0;
+/// Minimum separation (m) from recent cold-space/atlas escape points so repeated escapes do not
+/// revisit predictable coordinates.
+pub const MIN_COLD_ESCAPE_REPEAT_M: f64 = 20_000_000_000.0;
+/// Minimum separation (m) from recent `AwayThenShade` sublight/Leap escape points.
+pub const MIN_AWAY_ESCAPE_REPEAT_M: f64 = 25_000.0;
+/// Maximum number of recent escape points remembered in-process for anti-repeat filtering.
+const MAX_RECENT_ESCAPE_POINTS: usize = 12;
+/// Golden angle (rad) for well-distributed azimuth sampling around an escape cone.
+const GOLDEN_ANGLE_RAD: f64 = 2.399_963_229_728_653;
+
+static ESCAPE_RNG_COUNTER: AtomicU64 = AtomicU64::new(1);
+static RECENT_ESCAPE_POINTS: OnceLock<Mutex<VecDeque<Vec3>>> = OnceLock::new();
+
+fn recent_escape_store() -> &'static Mutex<VecDeque<Vec3>> {
+    RECENT_ESCAPE_POINTS.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_RECENT_ESCAPE_POINTS)))
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn u64_unit_f64(x: u64) -> f64 {
+    ((x >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+}
+
+/// Returns a fresh per-escape entropy seed from wall clock, process ID, and monotonic counter.
+pub fn next_escape_seed() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let pid = std::process::id() as u64;
+    let seq = ESCAPE_RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
+    splitmix64(
+        nanos
+            ^ pid.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ seq.wrapping_mul(0xbf58_476d_1ce4_e5b9),
+    )
+}
+
+/// Records an escape destination in the process-wide anti-repeat ring buffer.
+pub fn record_recent_escape_point(point: Vec3) {
+    if !point.iter().all(|c| c.is_finite()) {
+        return;
+    }
+    if let Ok(mut guard) = recent_escape_store().lock() {
+        guard.push_back(point);
+        while guard.len() > MAX_RECENT_ESCAPE_POINTS {
+            guard.pop_front();
+        }
+    }
+}
+
+/// Returns the most recently used escape points (oldest to newest).
+pub fn recent_escape_points() -> Vec<Vec3> {
+    recent_escape_store()
+        .lock()
+        .map(|g| g.iter().copied().collect())
+        .unwrap_or_default()
+}
+
+/// Seeds the process-wide recent-escape ring buffer from persisted state (e.g. `daemon_state.json`).
+pub fn seed_recent_escape_points(points: &[Vec3]) {
+    if points.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = recent_escape_store().lock() {
+        for &pt in points {
+            if !pt.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            if guard.iter().all(|&existing| norm(sub(existing, pt)) > 1.0) {
+                guard.push_back(pt);
+            }
+        }
+        while guard.len() > MAX_RECENT_ESCAPE_POINTS {
+            guard.pop_front();
+        }
+    }
+}
 
 /// Error returned inside the runner when a recoverable safety-chain contact (`Heat` or
 /// `StrainAndCorruption`, where `contact.drops_mission() == false`) preempted a step and
@@ -227,6 +316,206 @@ pub fn cold_space_cast_candidates(state: &WorldState) -> Vec<Vec3> {
     out
 }
 
+fn cold_space_cast_candidates_varied_ringed(
+    state: &WorldState,
+    recent: &[Vec3],
+    seed: u64,
+) -> Vec<(usize, Vec3)> {
+    let suns = state.effective_suns();
+    let nearest = state.nearest_sun(state.pos);
+    let primary = normalize(sub(state.pos, nearest)).unwrap_or([1.0, 0.0, 0.0]);
+    let ref_up = if primary[1].abs() < 0.9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let u = normalize(cross(primary, ref_up)).unwrap_or([0.0, 1.0, 0.0]);
+    let v = normalize(cross(primary, u)).unwrap_or([0.0, 0.0, 1.0]);
+    let min_star_dist = |pt: Vec3| -> f64 {
+        suns.iter()
+            .map(|&s| norm(sub(pt, s)))
+            .fold(f64::INFINITY, f64::min)
+    };
+
+    let mut rng = splitmix64(seed);
+    let mut fresh_out: Vec<(usize, Vec3)> = Vec::new();
+    let mut stale_fallback: Vec<(usize, Vec3)> = Vec::new();
+
+    for (ring_idx, &base_dist) in COLD_SPACE_RING_DISTANCES_M.iter().enumerate() {
+        rng = splitmix64(rng ^ (ring_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let base_phi = u64_unit_f64(rng) * std::f64::consts::TAU;
+        let mut ring_fresh: Vec<Vec3> = Vec::new();
+        let mut ring_stale: Vec<Vec3> = Vec::new();
+
+        for k in 0..8usize {
+            rng = splitmix64(rng);
+            let u_theta = u64_unit_f64(rng);
+            rng = splitmix64(rng);
+            let u_dist = u64_unit_f64(rng);
+
+            let phi = base_phi + (k as f64) * GOLDEN_ANGLE_RAD;
+            // Stay in the outward anti-sun hemisphere (20 to 72 deg off primary) while spreading
+            // broadly across 3D bearings so repeated escapes from the same gate/hideout never
+            // converge on a predictable straight-line ray.
+            let theta = 0.35 + u_theta * 0.90;
+            let dist_m = (base_dist * (0.72 + u_dist * 0.46)).max(10_000_000_000.0);
+
+            let lateral = add(scale(u, phi.cos()), scale(v, phi.sin()));
+            let dir = normalize(add(
+                scale(primary, theta.cos()),
+                scale(lateral, theta.sin()),
+            ))
+            .unwrap_or(primary);
+            let pt = add(state.pos, scale(dir, dist_m));
+
+            if min_star_dist(pt) < dist_m * 0.75
+                || point_in_kill_zone(pt, &state.kill_zones)
+                || point_in_hazard_zone(pt, &state.hazard_zones)
+            {
+                continue;
+            }
+            let far_from_recent = recent
+                .iter()
+                .all(|&r| norm(sub(pt, r)) >= MIN_COLD_ESCAPE_REPEAT_M);
+            let far_from_picked = ring_fresh
+                .iter()
+                .all(|&p| norm(sub(pt, p)) >= MIN_COLD_ESCAPE_REPEAT_M);
+            if far_from_recent && far_from_picked {
+                ring_fresh.push(pt);
+                if ring_fresh.len() >= 2 {
+                    break;
+                }
+            } else if ring_stale.len() < 2 {
+                ring_stale.push(pt);
+            }
+        }
+
+        for pt in ring_fresh {
+            fresh_out.push((ring_idx, pt));
+        }
+        for pt in ring_stale {
+            stale_fallback.push((ring_idx, pt));
+        }
+    }
+
+    fresh_out.extend(stale_fallback);
+    // Append deterministic fallback candidates last so escape never fails solely because every
+    // varied sample was excluded.
+    for pt in cold_space_cast_candidates(state) {
+        let d = norm(sub(pt, state.pos));
+        let ring_idx = COLD_SPACE_RING_DISTANCES_M
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (d - *a).abs().total_cmp(&(d - *b).abs()))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        fresh_out.push((ring_idx, pt));
+    }
+    fresh_out
+}
+
+/// Varied cold open-space cast destinations across the 300 -> 15 Gm rings: varies bearing and
+/// ring distance within the certified anti-sun hemisphere and avoids repeating any destination in
+/// `recent` within `MIN_COLD_ESCAPE_REPEAT_M` (20 Gm).
+pub fn cold_space_cast_candidates_varied(
+    state: &WorldState,
+    recent: &[Vec3],
+    seed: u64,
+) -> Vec<Vec3> {
+    cold_space_cast_candidates_varied_ringed(state, recent, seed)
+        .into_iter()
+        .map(|(_, pt)| pt)
+        .collect()
+}
+
+/// Varies an `AwayThenShade` escape point's bearing (14 to 34 deg off the baseline vector, keeping
+/// `dot >= 0.82` so motion remains strictly away from threats) and distance (90% to 120% within
+/// Leap reach) while avoiding kill zones, hazard zones, close threat re-entry, and recent escape
+/// points within `MIN_AWAY_ESCAPE_REPEAT_M` (25 km). Falls back to `escape_point` unchanged if no
+/// varied point passes every safety check.
+pub fn vary_away_escape_point(
+    escape_point: Vec3,
+    from: Vec3,
+    state: &WorldState,
+    recent: &[Vec3],
+    seed: u64,
+) -> Vec3 {
+    let orig_vec = sub(escape_point, from);
+    let orig_dist = norm(orig_vec);
+    if !orig_dist.is_finite() || orig_dist < 1_000.0 {
+        return escape_point;
+    }
+    let orig_dir = scale(orig_vec, 1.0 / orig_dist);
+    let ref_up = if orig_dir[1].abs() < 0.9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let u = normalize(cross(orig_dir, ref_up)).unwrap_or([0.0, 1.0, 0.0]);
+    let v = normalize(cross(orig_dir, u)).unwrap_or([0.0, 0.0, 1.0]);
+
+    let threat = threat_origin(state);
+    let orig_threat_dist = threat.map(|t| norm(sub(escape_point, t)));
+    let from_threat_dist = threat.map(|t| norm(sub(from, t)));
+    let orig_clears_hunter = orig_threat_dist.is_some_and(|d| d >= PLAYER_HUNTER_CLEAR_M);
+    let orig_moves_away = match (orig_threat_dist, from_threat_dist) {
+        (Some(od), Some(fd)) => od > fd + 1_000.0,
+        _ => false,
+    };
+
+    let mut rng = splitmix64(seed);
+    let base_phi = u64_unit_f64(rng) * std::f64::consts::TAU;
+    let mut fallback_varied: Option<Vec3> = None;
+
+    for k in 0..12usize {
+        rng = splitmix64(rng);
+        let u_theta = u64_unit_f64(rng);
+        rng = splitmix64(rng);
+        let u_dist = u64_unit_f64(rng);
+
+        let phi = base_phi + (k as f64) * GOLDEN_ANGLE_RAD;
+        let theta = 0.24 + u_theta * 0.35; // ~14 to 34 deg -> cos(theta) >= 0.829
+        let dist_m = (orig_dist * (0.90 + u_dist * 0.30)).min(MAX_ESCAPE_LEAP_M);
+        let lateral = add(scale(u, phi.cos()), scale(v, phi.sin()));
+        let dir = normalize(add(
+            scale(orig_dir, theta.cos()),
+            scale(lateral, theta.sin()),
+        ))
+        .unwrap_or(orig_dir);
+        let cand = add(from, scale(dir, dist_m));
+
+        if point_in_kill_zone(cand, &state.kill_zones)
+            || point_in_hazard_zone(cand, &state.hazard_zones)
+            || ensure_leap_reachable(cand, from, state).is_err()
+        {
+            continue;
+        }
+        if let Some(t) = threat {
+            let cand_td = norm(sub(cand, t));
+            if orig_clears_hunter && cand_td < PLAYER_HUNTER_CLEAR_M {
+                continue;
+            }
+            if orig_moves_away
+                && let Some(fd) = from_threat_dist
+                && cand_td < fd + orig_dist * 0.5
+            {
+                continue;
+            }
+        }
+        let far_from_recent = recent
+            .iter()
+            .all(|&r| norm(sub(cand, r)) >= MIN_AWAY_ESCAPE_REPEAT_M);
+        if far_from_recent {
+            return cand;
+        }
+        if fallback_varied.is_none() {
+            fallback_varied = Some(cand);
+        }
+    }
+
+    fallback_varied.unwrap_or(escape_point)
+}
+
 /// Restores ship power via `set_ship_power {"on": true}` if `list_abilities` reports power is off.
 pub async fn ensure_ship_power(client: &mut impl GhostClient, state_powered: bool) -> bool {
     let needs_power = if !state_powered {
@@ -352,23 +641,22 @@ pub async fn cast_to_cold_space(
 ) -> Result<Vec3> {
     let mut refueled = false;
     let mut waited_cooldown_polls = 0usize;
-    let mut tried_per_band: std::collections::HashMap<u64, usize> =
+    let mut tried_per_ring: std::collections::HashMap<usize, usize> =
         std::collections::HashMap::new();
-    let mut skipped_bands: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut skipped_rings: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut total_tried = 0usize;
+    let recent = recent_escape_points();
+    let seed = next_escape_seed();
 
-    for pt in cold_space_cast_candidates(state) {
+    for (ring_idx, pt) in cold_space_cast_candidates_varied_ringed(state, &recent, seed) {
         if total_tried >= 10 {
             break;
         }
         let distance = norm(sub(pt, state.pos));
-        // Bucket candidates by 10 Gm distance ring so we try at most 2 directions per ring and
-        // immediately step down to closer rings when a ring crosses the system edge or misses.
-        let band = (distance / 10_000_000_000.0).round() as u64;
-        if skipped_bands.contains(&band) {
+        if skipped_rings.contains(&ring_idx) {
             continue;
         }
-        let count = tried_per_band.entry(band).or_insert(0);
+        let count = tried_per_ring.entry(ring_idx).or_insert(0);
         if *count >= 2 {
             continue;
         }
@@ -448,6 +736,7 @@ pub async fn cast_to_cold_space(
                 "align": true,
             });
             execute_escape_cast(client, plot, options).await?;
+            record_recent_escape_point(pt);
             return Ok(pt);
         }
         // If this distance ring crosses the system edge or carries miss/Caustics risk, skip the
@@ -460,7 +749,7 @@ pub async fn cast_to_cold_space(
                     | ghost_world::cast::CastQuoteVerdict::LowArrivalRisk { .. }
             )
         {
-            skipped_bands.insert(band);
+            skipped_rings.insert(ring_idx);
         }
     }
     bail!("no cold open-space cast destination quoted clean")
@@ -492,19 +781,35 @@ pub async fn cast_away(
 
     let mut refueled = false;
 
-    // 2. Remembered safe atlas shades (> 1 Gm).
-    let mut shades: Vec<Vec3> = state
-        .atlas_shades
-        .iter()
-        .copied()
-        .filter(|pt| {
-            !point_in_kill_zone(*pt, &state.kill_zones)
-                && !point_in_hazard_zone(*pt, &state.hazard_zones)
-        })
-        .filter(|pt| norm(sub(*pt, state.pos)) > FAR_M)
-        .collect();
-    shades.sort_by(|a, b| norm(sub(*b, state.pos)).total_cmp(&norm(sub(*a, state.pos))));
-    for pt in shades.into_iter().take(10) {
+    // 2. Remembered safe atlas shades (> 1 Gm), preferring shades not recently used.
+    let recent = recent_escape_points();
+    let mut fresh_shades: Vec<Vec3> = Vec::new();
+    let mut stale_shades: Vec<Vec3> = Vec::new();
+    for &pt in &state.atlas_shades {
+        if point_in_kill_zone(pt, &state.kill_zones)
+            || point_in_hazard_zone(pt, &state.hazard_zones)
+            || norm(sub(pt, state.pos)) <= FAR_M
+        {
+            continue;
+        }
+        if recent
+            .iter()
+            .all(|&r| norm(sub(pt, r)) >= MIN_COLD_ESCAPE_REPEAT_M)
+        {
+            fresh_shades.push(pt);
+        } else {
+            stale_shades.push(pt);
+        }
+    }
+    // Rotate fresh shades using escape entropy so multiple safe shades are varied instead of
+    // always picking the single farthest entry.
+    if fresh_shades.len() > 1 {
+        let rot = (next_escape_seed() as usize) % fresh_shades.len();
+        fresh_shades.rotate_left(rot);
+    }
+    stale_shades.sort_by(|a, b| norm(sub(*b, state.pos)).total_cmp(&norm(sub(*a, state.pos))));
+    fresh_shades.extend(stale_shades);
+    for pt in fresh_shades.into_iter().take(10) {
         let distance = norm(sub(pt, state.pos));
         let req = json!({"target_id": 0, "x": pt[0], "y": pt[1], "z": pt[2], "distance": distance});
         let mut quote = client
@@ -524,6 +829,7 @@ pub async fn cast_away(
         if quote_is_clean(&quote, true) {
             let plot = json!({"target_id": 0, "x": pt[0], "y": pt[1], "z": pt[2], "distance": distance, "align": true});
             execute_escape_cast(client, plot, options).await?;
+            record_recent_escape_point(pt);
             return Ok(format!("CastToShade [{:.0}, {:.0}, {:.0}]", pt[0], pt[1], pt[2]));
         }
     }
@@ -718,6 +1024,7 @@ pub async fn execute_guard_escape(
             let (shaded, leap_used) =
                 fly_backup_leg(client, *point, true, want_leap, options).await;
             let _ = client.call("stop", json!({})).await;
+            record_recent_escape_point(*point);
             Ok(BackupExecution {
                 action: format!(
                     "Shade to [{:.0}, {:.0}, {:.0}]",
@@ -741,21 +1048,30 @@ pub async fn execute_guard_escape(
             if *undock_first || ws.docked {
                 let _ = client.call("undock", json!({})).await;
             }
-            let _ = ensure_leap_reachable(*escape_point, ship_pos, ws);
-            let want_leap_away = norm(sub(*escape_point, ship_pos)) >= BACKUP_LEAP_MIN_DISTANCE_M;
+            let varied_escape = vary_away_escape_point(
+                *escape_point,
+                ship_pos,
+                ws,
+                &recent_escape_points(),
+                next_escape_seed(),
+            );
+            let _ = ensure_leap_reachable(varied_escape, ship_pos, ws);
+            let want_leap_away =
+                norm(sub(varied_escape, ship_pos)) >= BACKUP_LEAP_MIN_DISTANCE_M;
             let (_, leap1) =
-                fly_backup_leg(client, *escape_point, false, want_leap_away, options).await;
+                fly_backup_leg(client, varied_escape, false, want_leap_away, options).await;
+            record_recent_escape_point(varied_escape);
             let want_leap_shade =
-                norm(sub(*shade_point, *escape_point)) >= BACKUP_LEAP_MIN_DISTANCE_M;
+                norm(sub(*shade_point, varied_escape)) >= BACKUP_LEAP_MIN_DISTANCE_M;
             let (shaded, leap2) =
                 fly_backup_leg(client, *shade_point, true, want_leap_shade, options).await;
             let _ = client.call("stop", json!({})).await;
             Ok(BackupExecution {
                 action: format!(
                     "AwayThenShade via [{:.0}, {:.0}, {:.0}] to [{:.0}, {:.0}, {:.0}]",
-                    escape_point[0],
-                    escape_point[1],
-                    escape_point[2],
+                    varied_escape[0],
+                    varied_escape[1],
+                    varied_escape[2],
                     shade_point[0],
                     shade_point[1],
                     shade_point[2]
@@ -1063,5 +1379,120 @@ mod tests {
         let pos_dock = cmds.iter().position(|&c| c == "cancel_docking").unwrap();
         let pos_commit = cmds.iter().position(|&c| c == "cast_commit").unwrap();
         assert!(pos_power < pos_dock && pos_dock < pos_commit, "cmds: {cmds:?}");
+    }
+
+    #[test]
+    fn cold_space_candidates_varied_differ_across_seeds_and_avoid_recent_points() {
+        let ws = WorldState {
+            pos: [-8_000_000_000_000.0, 15_000.0, -4_000_000_000_000.0],
+            sun_pos: [0.0, 0.0, 0.0],
+            suns: vec![[0.0, 0.0, 0.0]],
+            ..WorldState::default()
+        };
+        let mut chosen: Vec<Vec3> = Vec::new();
+        for seed in [101u64, 202, 303, 404, 505, 606] {
+            let cands = cold_space_cast_candidates_varied(&ws, &chosen, seed);
+            assert!(cands.len() >= 8);
+            let first = cands[0];
+            // Distance varies within the 300 Gm ring band (0.72..=1.18 * 300 Gm).
+            let dist = norm(sub(first, ws.pos));
+            assert!(
+                (215_000_000_000.0..=355_000_000_000.0).contains(&dist),
+                "unexpected ring distance {dist}"
+            );
+            // Must stay clear of every previously chosen point by at least 20 Gm.
+            for prev in &chosen {
+                assert!(
+                    norm(sub(first, *prev)) >= MIN_COLD_ESCAPE_REPEAT_M,
+                    "repeated escape point too close: {} m",
+                    norm(sub(first, *prev))
+                );
+            }
+            // Must stay in the outward anti-sun hemisphere.
+            let outward = normalize(sub(ws.pos, ws.sun_pos)).unwrap();
+            let dir = normalize(sub(first, ws.pos)).unwrap();
+            assert!(dot(dir, outward) > 0.25, "bearing not outward: {}", dot(dir, outward));
+            chosen.push(first);
+        }
+        // Distances and bearings should genuinely vary, not lock onto one fixed radius.
+        let dists: Vec<f64> = chosen.iter().map(|&p| norm(sub(p, ws.pos))).collect();
+        let min_d = dists.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_d = dists.iter().copied().fold(0.0_f64, f64::max);
+        assert!(max_d - min_d > 10_000_000_000.0, "distances did not vary: {dists:?}");
+    }
+
+    #[tokio::test]
+    async fn consecutive_cast_to_cold_space_calls_pick_distinct_destinations() {
+        let mut client = MockClient::new();
+        client.set_default(
+            "get_cast_quote",
+            json!({"castable": true, "arrival": 1.0, "landing_spread": 5000.0, "fuel_short": false}),
+        );
+        client.set_default("cast_plot", json!({"ok": true}));
+        for _ in 0..3 {
+            client.push_reply(
+                "get_cast_status",
+                json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 0.0001}}),
+            );
+            client.push_reply(
+                "get_cast_status",
+                json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}),
+            );
+        }
+        client.set_default("cast_commit", json!({"ok": true}));
+
+        let ws = WorldState {
+            pos: [-8_000_000_000_000.0, 15_000.0, -4_000_000_000_000.0],
+            sun_pos: [0.0, 0.0, 0.0],
+            ..WorldState::default()
+        };
+        let opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        };
+        let p1 = cast_to_cold_space(&mut client, &ws, &opts).await.unwrap();
+        let p2 = cast_to_cold_space(&mut client, &ws, &opts).await.unwrap();
+        let p3 = cast_to_cold_space(&mut client, &ws, &opts).await.unwrap();
+        assert!(norm(sub(p1, p2)) >= MIN_COLD_ESCAPE_REPEAT_M);
+        assert!(norm(sub(p2, p3)) >= MIN_COLD_ESCAPE_REPEAT_M);
+        assert!(norm(sub(p1, p3)) >= MIN_COLD_ESCAPE_REPEAT_M);
+    }
+
+    #[test]
+    fn vary_away_escape_point_varies_safely_away_from_threat_and_recent_points() {
+        let from = [0.0, 0.0, 0.0];
+        let attacker = [-5_000.0, 0.0, 0.0];
+        let base_escape = [150_000.0, 0.0, 0.0];
+        let mut ws = WorldState {
+            pos: from,
+            ..WorldState::default()
+        };
+        ws.threats.under_active_fire = true;
+        ws.threats.attacker_pos = Some(attacker);
+
+        let mut recent: Vec<Vec3> = Vec::new();
+        let orig_dir = normalize(sub(base_escape, from)).unwrap();
+        for seed in [11u64, 22, 33, 44, 55] {
+            let varied = vary_away_escape_point(base_escape, from, &ws, &recent, seed);
+            let dir = normalize(sub(varied, from)).unwrap();
+            assert!(
+                dot(dir, orig_dir) >= 0.80,
+                "varied away escape deflected too far: dot={}",
+                dot(dir, orig_dir)
+            );
+            assert!(
+                norm(sub(varied, attacker)) >= PLAYER_HUNTER_CLEAR_M,
+                "varied away escape too close to threat"
+            );
+            assert!(ensure_leap_reachable(varied, from, &ws).is_ok());
+            for prev in &recent {
+                assert!(
+                    norm(sub(varied, *prev)) >= MIN_AWAY_ESCAPE_REPEAT_M,
+                    "varied away escape repeated within 25 km: {} m",
+                    norm(sub(varied, *prev))
+                );
+            }
+            recent.push(varied);
+        }
     }
 }

@@ -41,10 +41,13 @@ pub use exec::nav::{
 };
 pub use ghost_world;
 pub use guard::{
-    COLD_SPACE_CAST_DIST_M, MAX_ESCAPE_LEAP_M, MAX_UNPROVEN_HEAT_SHADE_M, cast_away,
-    cast_to_cold_space, clear_for_direct_cast, cold_space_cast_candidates,
+    COLD_SPACE_CAST_DIST_M, MAX_ESCAPE_LEAP_M, MAX_UNPROVEN_HEAT_SHADE_M,
+    MIN_AWAY_ESCAPE_REPEAT_M, MIN_COLD_ESCAPE_REPEAT_M, cast_away, cast_to_cold_space,
+    clear_for_direct_cast, cold_space_cast_candidates, cold_space_cast_candidates_varied,
     cool_and_wait_for_closed_chain, ensure_leap_reachable, ensure_ship_power, evaluate_guard_chain,
-    execute_guard_escape, point_within_a_leap, shade_within_a_leap, should_cast_out_of_heat,
+    execute_guard_escape, next_escape_seed, point_within_a_leap, recent_escape_points,
+    record_recent_escape_point, seed_recent_escape_points, shade_within_a_leap,
+    should_cast_out_of_heat, vary_away_escape_point,
 };
 pub use lint::{
     Diagnostic, LintOptions, LintReport, Severity, lint_mission, lint_steps, lint_str,

@@ -23,7 +23,11 @@ use crate::daemon::{
     write_daemon_status,
 };
 use crate::exec::nav::{DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M};
-use crate::guard::{cast_away, should_cast_for_escape, should_cast_out_of_heat};
+use crate::guard::{
+    cast_away, next_escape_seed, recent_escape_points, record_recent_escape_point,
+    seed_recent_escape_points, should_cast_for_escape, should_cast_out_of_heat,
+    vary_away_escape_point,
+};
 use crate::mission::mission_sha256;
 use crate::overlay::{LocalOverlay, load_overlay_from};
 use crate::resolve::{anti_sun_point, parse_vec3};
@@ -41,7 +45,8 @@ use anyhow::{Context, Result};
 use ghost_world::atlas::Atlas;
 use ghost_world::safety_filter::{
     BACKUP_LEAP_MIN_DISTANCE_M, BackupPlan, BackupPrimitive, ChainState, ProposedAction,
-    RiskEnvelope, SafetyCalibration, SafetyDecision, WorldState, chain, evaluate_safety_filter,
+    RECENT_ESCAPE_MEMORY_S, RiskEnvelope, SafetyCalibration, SafetyDecision, WorldState, chain,
+    evaluate_safety_filter,
 };
 use ghost_world::shapes::{Vec3, norm, sub};
 use gmind_client::GhostClient;
@@ -1057,8 +1062,8 @@ impl EscapeMode {
                 });
             } else if let Some(ref b) = backup {
                 let here = world.snap.position.unwrap_or(world.ws.pos);
-                let dest = match b.primitive {
-                    BackupPrimitive::Shade { point, .. } => Some(point),
+                let (dest, is_away_leg) = match b.primitive {
+                    BackupPrimitive::Shade { point, .. } => (Some(point), false),
                     BackupPrimitive::AwayThenShade {
                         escape_point,
                         shade_point,
@@ -1070,12 +1075,12 @@ impl EscapeMode {
                                 || world.ws.threats.attacking_me
                                 || !world.snap.aggressors.is_empty())
                         {
-                            Some(escape_point)
+                            (Some(escape_point), true)
                         } else {
-                            Some(shade_point)
+                            (Some(shade_point), false)
                         }
                     }
-                    BackupPrimitive::Hold => world.nearest_shade_point(),
+                    BackupPrimitive::Hold => (world.nearest_shade_point(), false),
                 };
                 let fallback_latched = self.last_escape_fly.and_then(|(pt, ts)| {
                     (world.now_ms.saturating_sub(ts) < 15_000 && norm(sub(pt, here)) > 150.0)
@@ -1084,7 +1089,9 @@ impl EscapeMode {
                 if let Some(candidate_point) = dest.or(fallback_latched) {
                     // Latch the active escape destination for up to 15 s (until within 150 m) so
                     // oscillating backup candidates cannot flip the ship or spam fly_to during the
-                    // final 1.5 km approach into shade.
+                    // final 1.5 km approach into shade. When latching a fresh `AwayThenShade` leg,
+                    // vary its bearing/distance within the certified safe band so repeated escapes
+                    // do not fly to a predictable point.
                     let (point, freshly_latched, since_issue_ms) = match self.last_escape_fly {
                         Some((latched_pt, ts))
                             if world.now_ms.saturating_sub(ts) < 15_000
@@ -1098,8 +1105,21 @@ impl EscapeMode {
                             (candidate_point, false, world.now_ms.saturating_sub(ts))
                         }
                         _ => {
-                            self.last_escape_fly = Some((candidate_point, world.now_ms));
-                            (candidate_point, true, 0)
+                            let chosen = if is_away_leg {
+                                let varied = vary_away_escape_point(
+                                    candidate_point,
+                                    here,
+                                    &world.ws,
+                                    &recent_escape_points(),
+                                    next_escape_seed(),
+                                );
+                                record_recent_escape_point(varied);
+                                varied
+                            } else {
+                                candidate_point
+                            };
+                            self.last_escape_fly = Some((chosen, world.now_ms));
+                            (chosen, true, 0)
                         }
                     };
                     let dist = norm(sub(point, here));
@@ -1237,6 +1257,10 @@ pub struct ArbiterState {
     pub active_jobs: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_intent: Option<PendingIntent>,
+    /// Most recently used escape coordinates (persisted across restarts/swaps so cold-space and
+    /// `AwayThenShade` escapes do not repeat predictable destinations).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_escape_points: Vec<Vec3>,
     pub updated_ms: u64,
 }
 
@@ -1249,6 +1273,7 @@ impl Default for ArbiterState {
             delivered: BTreeMap::new(),
             active_jobs: BTreeMap::new(),
             pending_intent: None,
+            recent_escape_points: Vec::new(),
             updated_ms: now_ms(),
         }
     }
@@ -1502,6 +1527,7 @@ async fn run_arbiter_daemon_session_inner(
 ) -> Result<DaemonReport> {
     let state_path = config.status_file.with_file_name("daemon_state.json");
     let mut state = ArbiterState::load(&state_path).unwrap_or_default();
+    seed_recent_escape_points(&state.recent_escape_points);
     let mut poll_cache = StaggeredPollCache::new();
     let mut contacts = ContactTracker::default();
     let mut escape = EscapeMode::default();
@@ -1565,6 +1591,9 @@ async fn run_arbiter_daemon_session_inner(
     let mut prev_solar_system_id: Option<u64> = None;
     let mut last_jump_at: Option<Instant> = None;
     let mut last_chain_key: Option<String> = None;
+    let mut recent_escape_occluders: Vec<(String, Instant)> = Vec::new();
+    let mut recent_contacts: Vec<(Vec3, Instant)> = Vec::new();
+    let mut active_escape_occluder: Option<String> = None;
 
     if let Some(ref sink) = base_options.log {
         sink.write(
@@ -1768,6 +1797,31 @@ async fn run_arbiter_daemon_session_inner(
             &mut ws,
             base_options.log.as_ref(),
         );
+
+        // Maintain bounded 15-minute anti-repeat memory (`recent_contacts` and
+        // `recent_escape_occluders`) so `ghost_world::safety_filter` avoids reusing the same
+        // shade rock or revisiting recent hostile contact positions while staying 100% replayable.
+        let now_inst = Instant::now();
+        recent_escape_occluders
+            .retain(|(_, ts)| ts.elapsed().as_secs_f64() <= RECENT_ESCAPE_MEMORY_S);
+        recent_contacts.retain(|(_, ts)| ts.elapsed().as_secs_f64() <= RECENT_ESCAPE_MEMORY_S);
+        for pl in &ws.nearby_players {
+            record_recent_contact_pos(&mut recent_contacts, pl.pos, now_inst);
+        }
+        if let Some(pos) = ws.threats.attacker_pos {
+            record_recent_contact_pos(&mut recent_contacts, pos, now_inst);
+        }
+        if let Some(pos) = ws.threats.known_hostile_pos {
+            record_recent_contact_pos(&mut recent_contacts, pos, now_inst);
+        }
+        ws.recent_escape_occluders = recent_escape_occluders
+            .iter()
+            .map(|(id, ts)| (id.clone(), ts.elapsed().as_secs_f64()))
+            .collect();
+        ws.recent_contacts = recent_contacts
+            .iter()
+            .map(|(pos, ts)| (*pos, ts.elapsed().as_secs_f64()))
+            .collect();
 
         // Refresh fitted Leap/miner IDs from shared `ghost_world::wire` parsers (live `list_modules`
         // preferred, with `list_abilities` `modules` / `abilities` fallback).
@@ -2001,6 +2055,21 @@ async fn run_arbiter_daemon_session_inner(
                         &json!({"contact": contact_label, "reason": reason}),
                     );
                 }
+                if let ChainState::Open { plan: Some(ref p), .. } = world.chain_state {
+                    let occ = match &p.primitive {
+                        BackupPrimitive::Shade {
+                            occluder_ball_id, ..
+                        } if !occluder_ball_id.is_empty() => Some(occluder_ball_id.clone()),
+                        BackupPrimitive::AwayThenShade {
+                            shade_occluder_id: Some(id),
+                            ..
+                        } if !id.is_empty() => Some(id.clone()),
+                        _ => None,
+                    };
+                    if let Some(id) = occ {
+                        active_escape_occluder = Some(id);
+                    }
+                }
                 // Emit `decision/heat_guard` when sunlit and no backup/salve can resolve heat,
                 // matching external alarm consumers (`ghost-alarm`'s `guard` alarm).
                 let no_backup = matches!(
@@ -2027,6 +2096,10 @@ async fn run_arbiter_daemon_session_inner(
             }
             EscapeTick::Resolved { drop_foreground } => {
                 heat_guard_reported = false;
+                if let Some(occ_id) = active_escape_occluder.take() {
+                    record_recent_escape_occluder(&mut recent_escape_occluders, occ_id, Instant::now());
+                }
+                sync_recent_escape_points(&mut state);
                 status.last_event = Some(if drop_foreground {
                     "escape_resolved_dropped_foreground".into()
                 } else {
@@ -2034,8 +2107,8 @@ async fn run_arbiter_daemon_session_inner(
                 });
                 if drop_foreground {
                     state.goals.retain(|g| g.background);
-                    let _ = state.save(&state_path);
                 }
+                let _ = state.save(&state_path);
                 dispatch_hooks(
                     &config.hooks,
                     "guard_escape",
@@ -2491,6 +2564,10 @@ async fn run_arbiter_daemon_session_inner(
                                 );
                             }
                         }
+                        ShipCommand::EscapeCast => {
+                            sync_recent_escape_points(&mut state);
+                            let _ = state.save(&state_path);
+                        }
                         ShipCommand::CastToPoint { .. }
                         | ShipCommand::ExecuteStep { .. }
                         | ShipCommand::Refuel { .. } => {
@@ -2704,8 +2781,11 @@ async fn execute_arbiter_command(
             Ok(())
         }
         ShipCommand::EscapeCast => {
-            Box::pin(cast_away(client, &world.ws, options)).await?;
+            let label = Box::pin(cast_away(client, &world.ws, options)).await?;
             let _ = client.call("stop", json!({})).await;
+            if let Some(ref sink) = options.log {
+                sink.write("decision", "escape_cast", json!({"action": label}));
+            }
             Ok(())
         }
         ShipCommand::StartCraft {
@@ -2828,6 +2908,47 @@ async fn execute_arbiter_command(
             .map(|_| ())
         }
     }
+}
+
+fn record_recent_contact_pos(entries: &mut Vec<(Vec3, Instant)>, pos: Vec3, now: Instant) {
+    if !pos.iter().all(|c| c.is_finite()) {
+        return;
+    }
+    if let Some((_, ts)) = entries.iter_mut().find(|(p, _)| norm(sub(*p, pos)) < 5_000.0) {
+        *ts = now;
+        return;
+    }
+    entries.push((pos, now));
+    if entries.len() > 32 {
+        entries.remove(0);
+    }
+}
+
+fn record_recent_escape_occluder(
+    entries: &mut Vec<(String, Instant)>,
+    occluder_id: String,
+    now: Instant,
+) {
+    if occluder_id.is_empty() {
+        return;
+    }
+    if let Some((_, ts)) = entries.iter_mut().find(|(id, _)| *id == occluder_id) {
+        *ts = now;
+        return;
+    }
+    entries.push((occluder_id, now));
+    if entries.len() > 16 {
+        entries.remove(0);
+    }
+}
+
+fn sync_recent_escape_points(state: &mut ArbiterState) {
+    let mut pts = recent_escape_points();
+    if pts.len() > 8 {
+        let drop_n = pts.len() - 8;
+        pts.drain(0..drop_n);
+    }
+    state.recent_escape_points = pts;
 }
 
 fn current_step_parked_ok(kind: &GoalKind) -> Option<usize> {
@@ -4190,5 +4311,152 @@ mod tests {
         drop(logged);
         drop(sink);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arbiter_state_persists_recent_escape_points_and_defaults_on_legacy_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "gmind_arbiter_recent_pts_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("daemon_state.json");
+
+        // Legacy JSON without `recent_escape_points` deserializes cleanly.
+        let legacy = json!({
+            "version": 1,
+            "goals": [],
+            "updated_ms": 1000
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+        let loaded_legacy = ArbiterState::load(&path).unwrap();
+        assert!(loaded_legacy.recent_escape_points.is_empty());
+
+        // Round-trip persistence of recent escape points.
+        let mut st = ArbiterState {
+            recent_escape_points: vec![
+                [250_000_000_000.0, 10_000.0, -120_000_000_000.0],
+                [-180_000_000_000.0, 40_000_000_000.0, 210_000_000_000.0],
+            ],
+            ..ArbiterState::default()
+        };
+        st.save(&path).unwrap();
+        let loaded = ArbiterState::load(&path).unwrap();
+        assert_eq!(loaded.recent_escape_points, st.recent_escape_points);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escape_mode_varies_away_then_shade_on_latch_and_holds_hysteresis() {
+        let base_escape = [150_000.0, 0.0, 0.0];
+        let shade_pt = [160_000.0, 10_000.0, 0.0];
+        let mut ws = WorldState {
+            pos: [0.0, 0.0, 0.0],
+            ..WorldState::default()
+        };
+        ws.threats.under_active_fire = true;
+        ws.threats.attacker_pos = Some([-5_000.0, 0.0, 0.0]);
+        let plan = BackupPlan {
+            primitive: BackupPrimitive::AwayThenShade {
+                escape_point: base_escape,
+                shade_occluder_id: Some("occ-1".into()),
+                shade_point: shade_pt,
+                in_kill_zone: false,
+                undock_first: false,
+            },
+            use_thermal_salve: false,
+            use_psyche_inoc: false,
+            recharge_to_mj: None,
+            outcome: ghost_world::safety_filter::RolloutOutcome {
+                survived_to_safe: true,
+                survival_time_s: 30.0,
+                new_shell_injuries: 0.0,
+                hull_lost_frac: 0.0,
+                in_kill_zone: false,
+                from_atlas_fallback: false,
+                is_hold: false,
+                salves_used: 0,
+                time_to_safe_s: 30.0,
+                peak_heat_grace: 0.1,
+                peak_internal_k: 200.0,
+                end_cap_mj: 200.0,
+                certified: true,
+            },
+        };
+        let snap = SafetySnapshot {
+            in_space: true,
+            ship_ball_id: Some("self-1".into()),
+            ship_name: "Scout".into(),
+            ship_type: "Reflex".into(),
+            solar_system_id: 30_000_001,
+            position: Some([0.0, 0.0, 0.0]),
+            speed: 0.0,
+            external_k: 650.0,
+            internal_k: 200.0,
+            overheat_at_k: 500.0,
+            shell_points: 0.0,
+            shell_points_cap: 100.0,
+            heat_grace: 0.0,
+            heat_triggered: false,
+            heat_immune: false,
+            strain_grace: 0.0,
+            strain_armed: false,
+            strain_triggered: false,
+            corruption_grace: 0.0,
+            corruption_armed: false,
+            corruption_triggered: false,
+            corruption_immune: false,
+            hull_hp: 2100.0,
+            hull_damage: 0.0,
+            capacitor: 200.0,
+            capacitor_capacity: 250.0,
+            fuel: 400.0,
+            nearby_players: Vec::new(),
+            all_players: Vec::new(),
+            aggressors: Vec::new(),
+        };
+        let world1 = ArbiterWorld {
+            tick: 1,
+            now_ms: 10_000,
+            snap: snap.clone(),
+            ws: ws.clone(),
+            chain_state: ChainState::Open {
+                contact: ghost_world::safety_filter::SafetyContact::Hit,
+                reason: "under fire".into(),
+                plan: Some(plan.clone()),
+            },
+            industry: HashMap::new(),
+            cargo_counts: HashMap::new(),
+            fitted_leap_id: Some(json!(101)),
+            fitted_miner_id: None,
+            has_cast_gear: false,
+            craft_held_reason: None,
+        };
+
+        let opts = RunOptions::default();
+        let mut esc = EscapeMode::default();
+        let t1 = esc.tick(&world1, 0.0, &opts);
+        let first_pt = match t1 {
+            EscapeTick::Active { proposals, .. } => proposals
+                .iter()
+                .find_map(|p| match p.command {
+                    ShipCommand::FlyToPoint { point, .. } => Some(point),
+                    _ => None,
+                })
+                .expect("expected FlyToPoint escape proposal"),
+            other => panic!("expected Active escape tick, got {other:?}"),
+        };
+        // Varied away from the exact baseline coordinate while staying strictly away from threat.
+        assert!(norm(sub(first_pt, base_escape)) > 5_000.0);
+        assert!(norm(sub(first_pt, [-5_000.0, 0.0, 0.0])) >= 60_000.0);
+        assert_eq!(esc.last_escape_fly.map(|(p, _)| p), Some(first_pt));
+
+        // On the next tick 1 s later, hysteresis keeps the exact same latched coordinate.
+        let mut world2 = world1.clone();
+        world2.tick = 2;
+        world2.now_ms = 11_000;
+        let _ = esc.tick(&world2, 0.0, &opts);
+        assert_eq!(esc.last_escape_fly.map(|(p, _)| p), Some(first_pt));
     }
 }
