@@ -242,6 +242,11 @@ impl StaggeredPollCache {
             .is_some_and(|m| ghost_world::wire::parse_fitted_modules(m).has_casting_gear)
     }
 
+    /// Returns the cached `list_cargo` payload, if already fetched.
+    pub fn cached_cargo(&self) -> Option<&Value> {
+        self.cached_cargo.as_ref()
+    }
+
     /// Returns total fuel (kg) currently in cargo from the most recent cached `list_cargo` reply
     /// (`None` if `list_cargo` has not been polled yet).
     pub fn cached_cargo_fuel_kg(&self) -> Option<f64> {

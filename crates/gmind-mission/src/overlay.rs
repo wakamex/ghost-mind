@@ -4,6 +4,7 @@
 //! forbidden solar systems, and local coordinate bookmarks. The overlay can only tighten
 //! compiled safety limits; it can never loosen them.
 
+use crate::fuel::FuelPolicy;
 use crate::resolve::{norm, sub};
 use crate::safety::{NearbyShipSummary, SafetyLimits, SafetySnapshot};
 use anyhow::{Context, Result};
@@ -125,6 +126,9 @@ pub struct LocalOverlay {
     /// Opt-in toggle for policy-gated fight-back in `EscapeMode` (default `false`: always escape).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fight_back: Option<bool>,
+    /// Optional bingo-fuel, home-return, and pre-emptive D-Fuel/Oxidiser printing policy (`[fuel]`).
+    #[serde(default, skip_serializing_if = "is_default_fuel_policy")]
+    pub fuel: FuelPolicy,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_zones: Vec<AvoidZone>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -137,6 +141,10 @@ pub struct LocalOverlay {
     pub routine_scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bookmarks: BTreeMap<String, [f64; 3]>,
+}
+
+fn is_default_fuel_policy(p: &FuelPolicy) -> bool {
+    *p == FuelPolicy::default()
 }
 
 impl LocalOverlay {

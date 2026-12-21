@@ -28,8 +28,9 @@ const ROUND_CUTS: usize = 3;
 const DEFAULT_CUT_S: u64 = 20;
 /// Default Crude Matter Extractor range (m).
 const EXTRACTOR_RANGE_M: f64 = 15_000.0;
-/// Default maximum search/scan range (m) for belt rocks in `Step::Harvest` (150 km).
-pub const DEFAULT_HARVEST_SEARCH_RANGE_M: f64 = 150_000.0;
+/// Default maximum search/scan range (m) for belt rocks in `Step::Harvest` (500 km; covers
+/// real asteroid belt rings whose unresolved signature clusters sit 216-391 km from site landing).
+pub const DEFAULT_HARVEST_SEARCH_RANGE_M: f64 = 500_000.0;
 /// Maximum `directional_scan` invocations per harvest belt search to bound capacitor/time cost.
 const MAX_BELT_SCANS: usize = 8;
 /// Maximum `directional_scan` cone angle accepted by Ghost Protocol (degrees).
@@ -288,6 +289,7 @@ struct BeltScanSummary {
     scans_run: usize,
     signatures_seen: usize,
     signatures_within_range: usize,
+    nearest_signature_m: Option<f64>,
 }
 
 /// Chooses directional scan cone angle (degrees) based on signature distance: wider sweeps up close
@@ -315,7 +317,7 @@ async fn scan_harvest_belt_signatures(
     let mut summary = BeltScanSummary::default();
     let mut last_nearby = json!({"objects": []});
     let mut last_overview: Option<Value> = None;
-    let mut scan_attempts_id: BTreeMap<u64, u8> = BTreeMap::new();
+    let mut scan_attempts_id: BTreeMap<i64, u8> = BTreeMap::new();
     let mut scan_attempts_dir: BTreeMap<[i32; 3], u8> = BTreeMap::new();
     let mut scanner_id_cache: Option<Option<Value>> = None;
 
@@ -337,12 +339,16 @@ async fn scan_harvest_belt_signatures(
             .unwrap_or_default();
         if pass == 0 {
             summary.signatures_seen = sig_entries.len();
+            summary.nearest_signature_m = sig_entries
+                .iter()
+                .filter_map(|s| s["distance"].as_f64().filter(|d| d.is_finite() && *d >= 0.0))
+                .min_by(f64::total_cmp);
         }
 
         struct BeltScanCandidate {
             prior_attempts: u8,
             distance_m: f64,
-            scan_id: Option<u64>,
+            scan_id: Option<i64>,
             direction: Option<[f64; 3]>,
         }
         let mut targets_to_scan: Vec<BeltScanCandidate> = sig_entries
@@ -355,11 +361,14 @@ async fn scan_harvest_belt_signatures(
                 if s["resolved"] == true {
                     return None;
                 }
+                // Live Stillness returns signed 64-bit `scan_id` values as JSON strings (often
+                // negative, e.g. `"-1000000000000000042"`). Parse as `i64` with `id != 0`.
                 let scan_id = s["scan_id"]
-                    .as_u64()
-                    .or_else(|| s["id"].as_u64())
-                    .or_else(|| s["scan_id"].as_str().and_then(|v| v.parse().ok()))
-                    .filter(|&id| id > 0);
+                    .as_i64()
+                    .or_else(|| s["id"].as_i64())
+                    .or_else(|| s["scan_id"].as_str().and_then(|v| v.parse::<i64>().ok()))
+                    .or_else(|| s["id"].as_str().and_then(|v| v.parse::<i64>().ok()))
+                    .filter(|&id| id != 0);
                 let dir = parse_vec3(&s["direction"]).or_else(|| parse_vec3(&s["world_direction"]));
                 if scan_id.is_none() && dir.is_none() {
                     return None;
@@ -468,7 +477,22 @@ async fn scan_harvest_belt_signatures(
             break;
         };
 
-        if client.call("directional_scan", req).await.is_ok() {
+        let mut scan_ok = client.call("directional_scan", req).await.is_ok();
+        if !scan_ok
+            && chosen.scan_id.is_some()
+            && let Some(d) = chosen.direction
+        {
+            // Fallback to world-direction vector if a negative or stale `scan_id` was rejected.
+            let dir_req = json!({
+                "module_id": scanner_id,
+                "angle": angle,
+                "x": d[0],
+                "y": d[1],
+                "z": d[2],
+            });
+            scan_ok = client.call("directional_scan", dir_req).await.is_ok();
+        }
+        if scan_ok {
             summary.scans_run += 1;
             let _ = client.wait_event(&["scan_finished"], scan_wait).await;
             if !ctx.options.poll_interval.is_zero() {
@@ -883,6 +907,7 @@ pub async fn execute_harvest(
                         "rocks_by_type": last_rocks_by_type,
                         "signatures_seen": last_scan_summary.signatures_seen,
                         "signatures_within_range": last_scan_summary.signatures_within_range,
+                        "nearest_signature_m": last_scan_summary.nearest_signature_m,
                         "scanner_used": last_scan_summary.scanner_used,
                         "scans_run": last_scan_summary.scans_run,
                     }),
@@ -915,6 +940,7 @@ pub async fn execute_harvest(
                     "rocks_by_type": last_rocks_by_type,
                     "signatures_seen": last_scan_summary.signatures_seen,
                     "signatures_within_range": last_scan_summary.signatures_within_range,
+                    "nearest_signature_m": last_scan_summary.nearest_signature_m,
                     "scanner_used": last_scan_summary.scanner_used,
                     "scans_run": last_scan_summary.scans_run,
                 }),
@@ -1303,13 +1329,18 @@ pub async fn execute_harvest(
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let nearest_sig_note = last_scan_summary
+            .nearest_signature_m
+            .map(|d| format!(", nearest_sig={:.1} km", d / 1_000.0))
+            .unwrap_or_default();
         bail!(
-            "no harvestable \"{}\" targets found within {:.0} km (saw {}; scans={}, unresolved_sigs={})",
+            "no harvestable \"{}\" targets found within {:.0} km (saw {}; scans={}, unresolved_sigs={}/{}{nearest_sig_note})",
             params.kind,
             search_range_m / 1_000.0,
             seen_summary,
             last_scan_summary.scans_run,
             last_scan_summary.signatures_within_range,
+            last_scan_summary.signatures_seen,
         );
     }
     if params.stock > 0.0 && !params.yields.is_empty() && gained <= 0.0 {
@@ -2022,7 +2053,8 @@ mod tests {
             "list_charges",
             json!({"loaded": {"type_name": "Eclipsite Mining Lens", "health": 0.92}, "available": []}),
         );
-        // Initial nearby has only 1 Grist rock (0 Ingots); after directional_scan an Ingot resolves 65 km away.
+        // Initial nearby has only 1 Grist rock (0 Ingots); after directional_scan on a signed
+        // negative 64-bit string scan_id at 320 km (within default 500 km search_range_m), an Ingot resolves.
         client.push_reply(
             "list_nearby",
             json!({"objects": [{"ball_id": "grist-1", "type_name": "Grist", "group_name": "Asteroid", "distance": 5_000.0}]}),
@@ -2030,7 +2062,7 @@ mod tests {
         client.set_default("list_overview", json!({"objects": []}));
         client.set_default(
             "list_signatures",
-            json!({"signatures": [{"scan_id": 42, "title": "Belt Blob", "distance": 65_000.0, "direction": [1.0, 0.0, 0.0]}]}),
+            json!({"signatures": [{"scan_id": "-1000000000000000042", "title": "Belt Blob", "distance": 320_000.0, "direction": [1.0, 0.0, 0.0]}]}),
         );
         client.set_default("directional_scan", json!({"ok": true}));
         client.push_reply(
@@ -2082,7 +2114,7 @@ mod tests {
                 cut_s: Some(2),
                 max_rock_s: Some(20),
                 only_wanted: true,
-                search_range_m: Some(150_000.0),
+                search_range_m: None,
                 require_clear_exit: None,
             },
             &mut ctx,
@@ -2093,8 +2125,9 @@ mod tests {
         assert!(
             client.history().iter().any(|c| c.command == "directional_scan"
                 && c.arguments["module_id"] == json!(9001)
+                && c.arguments["scan_id"] == json!(-1000000000000000042_i64)
                 && c.arguments["angle"].as_f64().is_some_and(|a| a <= 45.0)),
-            "expected directional_scan with scanner module_id 9001 and angle <= 45"
+            "expected directional_scan with scanner module_id 9001, signed i64 scan_id, and angle <= 45"
         );
         sink.flush();
         let log_body = std::fs::read_to_string(&log_path).unwrap();

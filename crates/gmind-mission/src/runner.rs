@@ -7,6 +7,7 @@ use crate::daemon::{
 };
 use crate::duel::DuelPolicy;
 use crate::exec::ExecContext;
+use crate::fuel::{FuelPolicy, check_bingo_fuel_for_cast, compute_fuel_headroom};
 use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, WaypointDetourHook, travel_point_multihop};
 use crate::guard::{
     RecoverablePreemption, cool_and_wait_for_closed_chain, evaluate_guard_chain,
@@ -102,6 +103,8 @@ pub struct RunOptions {
     pub duel_policy: Option<Arc<DuelPolicy>>,
     /// Strictly opt-in toggle for policy-gated fight-back in `EscapeMode` (default `false`).
     pub fight_back: bool,
+    /// Local bingo-fuel, home-return, and pre-emptive fuel-printing policy from `overlay.toml`.
+    pub fuel_policy: FuelPolicy,
 }
 
 impl Default for RunOptions {
@@ -128,6 +131,7 @@ impl Default for RunOptions {
             active_goal_id: None,
             duel_policy: None,
             fight_back: false,
+            fuel_policy: FuelPolicy::default(),
         }
     }
 }
@@ -1675,6 +1679,7 @@ async fn execute_cast_depth(
 
     let mut quote = Value::Null;
     let mut parsed_arrival = 1.0_f64;
+    let mut parsed_fuel_kg: Option<f64> = None;
     let mut quote_ready = false;
     let mut lease = LeaseKeeper::for_options(options);
     for attempt in 0..12 {
@@ -1689,6 +1694,7 @@ async fn execute_cast_depth(
         match verdict {
             CastQuoteVerdict::Ready => {
                 parsed_arrival = parsed.arrival;
+                parsed_fuel_kg = parsed.fuel_kg;
                 quote_ready = true;
                 break;
             }
@@ -1863,6 +1869,50 @@ async fn execute_cast_depth(
     let arrival = parsed_arrival;
     let spread = quote["landing_spread"].as_f64().unwrap_or(0.0);
     let dest_k = quote["external_k"].as_f64().unwrap_or(snap.external_k);
+
+    // Bingo fuel check: before committing any non-home outbound cast, verify bays + cargo D-Fuel
+    // + producible D-Fuel can cover this cast plus trip home from the landing point plus one
+    // escape-cast reserve. Never blocks the automatic `bingo-home` mission or direct casts to home.
+    let casting_to_home = options.active_goal_id.as_deref() == Some("bingo-home")
+        || options
+            .fuel_policy
+            .is_at_home_point(snap.solar_system_id, dest_pos);
+    if options.fuel_policy.bingo_enforced() && !casting_to_home {
+        let live_per_cast = parsed_fuel_kg
+            .filter(|&k| k > 10.0)
+            .unwrap_or_else(|| options.fuel_policy.effective_per_cast_kg());
+        let this_cast_kg = parsed_fuel_kg.unwrap_or(live_per_cast);
+        let return_casts = options.fuel_policy.estimate_return_casts(
+            snap.solar_system_id,
+            dest_pos.or(snap.position),
+            gate_to.is_some(),
+        );
+        let cargo_val = client.call("list_cargo", json!({})).await.ok();
+        let cur_snap = read_safety_snapshot(client, &options.limits).await.unwrap_or_else(|_| snap.clone());
+        let headroom = compute_fuel_headroom(
+            cur_snap.fuel,
+            cargo_val.as_ref(),
+            live_per_cast,
+            return_casts,
+            options.fuel_policy.effective_escape_reserve_kg(),
+        );
+        if let Err(reason) = check_bingo_fuel_for_cast(&headroom, this_cast_kg, &label) {
+            if let Some(ref sink) = options.log {
+                sink.write(
+                    "decision",
+                    "bingo_fuel",
+                    json!({
+                        "destination": label,
+                        "this_cast_kg": this_cast_kg,
+                        "post_cast_total_kg": (headroom.total_fuel_kg - this_cast_kg).max(0.0),
+                        "headroom": headroom,
+                        "reason": reason,
+                    }),
+                );
+            }
+            bail!("{reason}");
+        }
+    }
 
     let salves = count_cargo_qty(client, "Thermal Salve")
         .await

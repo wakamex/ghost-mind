@@ -28,6 +28,9 @@ use crate::duel::{
     normalize_attacker_name,
 };
 use crate::exec::nav::{DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M};
+use crate::fuel::{
+    FUEL_HEADROOM_LOG_INTERVAL, RECIPE_FIELD_FUEL_ID, RECIPE_OXIDISER_ID, compute_fuel_headroom,
+};
 use crate::guard::{
     LASER_KILL_RANGE_M, cast_away, close_armed_attacker_needs_leap_first, next_escape_seed,
     open_range_escape_point, recent_escape_points, record_recent_escape_point,
@@ -1774,6 +1777,7 @@ async fn run_arbiter_daemon_session_inner(
 
     let mut exec_options = base_options.clone();
     exec_options.limits = limits.clone();
+    exec_options.fuel_policy = live_overlay.fuel.clone();
     exec_options.external_lease_renewer = true;
     exec_options.heartbeat = Some(Arc::clone(&heartbeat));
     exec_options.stack_file = Some(config.stack_file.clone());
@@ -1797,6 +1801,10 @@ async fn run_arbiter_daemon_session_inner(
     let mut heat_guard_reported = false;
     let mut fuel_low_reported = false;
     let mut last_auto_refuel_tick = 0u64;
+    let mut last_auto_print_tick = 0u64;
+    let mut last_fuel_headroom_at: Option<Instant> = None;
+    let mut last_below_bingo: Option<bool> = None;
+    let mut auto_fuel_printer_job: Option<(String, u64)> = None;
     let mut goal_failures: HashMap<String, u32> = HashMap::new();
     let mut industry_slots: HashMap<String, IndustrySlot> = HashMap::new();
     let mut cargo_counts: HashMap<String, u64> = HashMap::new();
@@ -1930,6 +1938,7 @@ async fn run_arbiter_daemon_session_inner(
                     ..SafetyLimits::default()
                 });
                 exec_options.limits = limits.clone();
+                exec_options.fuel_policy = live_overlay.fuel.clone();
             }
         }
         if let Some(ref dp_path) = duel_policy_path
@@ -2264,9 +2273,14 @@ async fn run_arbiter_daemon_session_inner(
                         }
                     }
                     let before_len = state.goals.len();
-                    state.goals.retain(|g| match desired.get(&g.id) {
-                        Some(sha) => g.mission_sha256.as_deref() == Some(sha.as_str()),
-                        None => false,
+                    state.goals.retain(|g| {
+                        if g.id == "bingo-home" {
+                            return true;
+                        }
+                        match desired.get(&g.id) {
+                            Some(sha) => g.mission_sha256.as_deref() == Some(sha.as_str()),
+                            None => false,
+                        }
                     });
                     if state.goals.len() != before_len {
                         goal_failures.retain(|id, _| desired.contains_key(id));
@@ -2335,11 +2349,36 @@ async fn run_arbiter_daemon_session_inner(
             }
         }
 
+        // Compute live fuel + production headroom from bays and cached cargo so both periodic
+        // `decision/fuel_headroom` telemetry and pre-emptive Emergency Printer fuel synthesis
+        // (`r300` Field Fuel / `r73` Oxidiser) have up-to-date numbers without extra cargo RPCs.
+        let tick_return_casts =
+            live_overlay
+                .fuel
+                .estimate_return_casts(snap.solar_system_id, snap.position, false);
+        let tick_headroom = poll_cache.cached_cargo().map(|cargo| {
+            compute_fuel_headroom(
+                snap.fuel,
+                Some(cargo),
+                live_overlay.fuel.effective_per_cast_kg(),
+                tick_return_casts,
+                live_overlay.fuel.effective_escape_reserve_kg(),
+            )
+        });
+        let want_auto_fuel_print = live_overlay.fuel.effective_auto_print()
+            && (tick_headroom
+                .as_ref()
+                .is_some_and(|h| h.recommended_print.is_some())
+                || auto_fuel_printer_job.is_some());
+
         // Refresh industry job states on tick 1, industry_job_ready event, or every 30 s when
-        // any CraftOrder goal is active.
+        // any CraftOrder goal or pre-emptive fuel print is active.
         let has_craft = state.goals.iter().any(|g| goal_contains_craft(&g.goal));
-        if has_craft
-            && (ticks == 1 || industry_wakeup || ticks.saturating_sub(last_industry_tick) >= 30)
+        if (has_craft || want_auto_fuel_print)
+            && (ticks == 1
+                || industry_wakeup
+                || last_industry_tick == 0
+                || ticks.saturating_sub(last_industry_tick) >= 30)
             && let Ok(ind) = client.call("list_industry", json!({})).await
         {
             last_industry_tick = ticks;
@@ -2717,10 +2756,14 @@ async fn run_arbiter_daemon_session_inner(
             }
         }
 
-        // 2.7 FUEL & POWER WATCH (P1): keeps fuel bays topped up from cargo D-Fuel while idle or
-        //     guarding, restores ship power if bays ran dry and dropped modules offline, and emits
-        //     `decision/fuel_low` + `fuel_low` hook when combined bay + cargo fuel cannot cover
-        //     the next cast reserve.
+        // 2.7 FUEL, PRODUCTION HEADROOM & POWER WATCH (P1):
+        //     - Keeps fuel bays topped up from cargo D-Fuel and restores ship power if bays ran dry.
+        //     - Emits periodic `decision/fuel_headroom` (every 3 min or on bingo state change) and
+        //       fires `decision/fuel_low` + `fuel_low` hook when total ready + producible headroom
+        //       drops below the trip-home + escape reserve floor.
+        //     - Pre-emptively queues `r300` Field Fuel (D-Fuel) or `r73` Oxidiser prints on an idle
+        //       Emergency Printer in the background during flight or waits when ready fuel falls
+        //       below 1.5x trip-home estimate (respecting the 5-runs-per-job cap).
         if !escape.active {
             let cargo_fuel = poll_cache.cached_cargo_fuel_kg();
             if !world.ws.ship_powered && world.snap.fuel > 10.0 {
@@ -2772,17 +2815,39 @@ async fn run_arbiter_daemon_session_inner(
                 }
             }
 
-            if let Some(cf) = cargo_fuel {
-                let total_fuel = world.snap.fuel + cf;
-                if total_fuel < FUEL_CAST_RESERVE_KG {
+            if let Some(ref headroom) = tick_headroom {
+                let bingo_changed = last_below_bingo != Some(headroom.below_bingo);
+                let due_headroom_log = bingo_changed
+                    || last_fuel_headroom_at
+                        .is_none_or(|t| t.elapsed() >= FUEL_HEADROOM_LOG_INTERVAL);
+                if due_headroom_log {
+                    last_fuel_headroom_at = Some(Instant::now());
+                    last_below_bingo = Some(headroom.below_bingo);
+                    if let Some(ref sink) = base_options.log {
+                        sink.write("decision", "fuel_headroom", json!(headroom));
+                    }
+                }
+
+                // Trigger `fuel_low` when total headroom (ready + producible) drops below the
+                // bingo floor (trip home + escape reserve) OR below legacy next-cast reserve when
+                // no producible fuel is aboard.
+                let low_headroom = headroom.below_bingo
+                    || (headroom.total_fuel_kg < FUEL_CAST_RESERVE_KG);
+                if low_headroom {
                     if !fuel_low_reported {
                         fuel_low_reported = true;
                         let payload = json!({
-                            "fuel_kg": world.snap.fuel,
-                            "cargo_fuel_kg": cf,
-                            "total_fuel_kg": total_fuel,
-                            "reserve_kg": FUEL_CAST_RESERVE_KG,
-                            "reason": "total bay + cargo fuel below next-cast reserve",
+                            "fuel_kg": headroom.bay_fuel_kg,
+                            "cargo_fuel_kg": headroom.cargo_dfuel_kg,
+                            "ready_fuel_kg": headroom.ready_fuel_kg,
+                            "producible_dfuel_kg": headroom.producible_dfuel_kg,
+                            "total_fuel_kg": headroom.total_fuel_kg,
+                            "trip_home_kg": headroom.trip_home_kg,
+                            "escape_reserve_kg": headroom.escape_reserve_kg,
+                            "bingo_floor_kg": headroom.bingo_floor_kg,
+                            "total_casts": headroom.total_casts,
+                            "casts_above_bingo": headroom.casts_above_bingo,
+                            "reason": "total ready + producible fuel headroom below trip-home bingo floor",
                         });
                         if let Some(ref sink) = base_options.log {
                             sink.write("decision", "fuel_low", payload.clone());
@@ -2791,6 +2856,85 @@ async fn run_arbiter_daemon_session_inner(
                     }
                 } else {
                     fuel_low_reported = false;
+                }
+
+                // Background pre-emptive Emergency Printer fuel synthesis on free `Printer` slot.
+                if live_overlay.fuel.effective_auto_print()
+                    && let Some(slot) = world.find_printer("type:emergency printer")
+                {
+                    let machine_key = format!("type:{}", slot.type_name.to_ascii_lowercase());
+                    let active_fuel_recipe = auto_fuel_printer_job
+                        .as_ref()
+                        .filter(|(k, _)| k == &machine_key)
+                        .map(|(_, rid)| *rid)
+                        .or_else(|| {
+                            state
+                                .active_jobs
+                                .get(&machine_key)
+                                .copied()
+                                .filter(|&rid| rid == RECIPE_FIELD_FUEL_ID || rid == RECIPE_OXIDISER_ID)
+                        });
+                    if slot.state == IndustryJobState::Ready
+                        && let Some(rid) = active_fuel_recipe
+                    {
+                        proposals.push(CommandProposal {
+                            priority: 1,
+                            goal_id: "P1:fuel_print".into(),
+                            resource: ResourceSlot::Printer {
+                                key: machine_key.clone(),
+                            },
+                            command: ShipCommand::CollectCraft {
+                                machine_key,
+                                recipe_id: rid,
+                                fit: false,
+                            },
+                            reason: format!(
+                                "collect pre-emptive fuel print (recipe {rid})"
+                            ),
+                            non_idempotent_op: None,
+                        });
+                    } else if slot.state == IndustryJobState::Idle
+                        && let Some(action) = headroom.recommended_print
+                        && (last_auto_print_tick == 0
+                            || ticks.saturating_sub(last_auto_print_tick) >= 10)
+                    {
+                        last_auto_print_tick = ticks;
+                        let rid = action.recipe_id();
+                        let runs = action.runs();
+                        proposals.push(CommandProposal {
+                            priority: 1,
+                            goal_id: "P1:fuel_print".into(),
+                            resource: ResourceSlot::Printer {
+                                key: machine_key.clone(),
+                            },
+                            command: ShipCommand::StartCraft {
+                                machine_key: machine_key.clone(),
+                                recipe_id: rid,
+                                runs,
+                            },
+                            reason: format!(
+                                "pre-emptive fuel print r{rid} x{runs} (ready {:.0} kg < trigger {:.0} kg)",
+                                headroom.ready_fuel_kg, headroom.preemptive_trigger_kg
+                            ),
+                            non_idempotent_op: Some(format!("start_job:{machine_key}:{rid}")),
+                        });
+                        if let Some(ref sink) = base_options.log {
+                            sink.write(
+                                "decision",
+                                "fuel_print",
+                                json!({
+                                    "machine": machine_key,
+                                    "recipe_id": rid,
+                                    "runs": runs,
+                                    "ready_fuel_kg": headroom.ready_fuel_kg,
+                                    "preemptive_trigger_kg": headroom.preemptive_trigger_kg,
+                                    "oxidiser_units": headroom.oxidiser_units,
+                                    "combustible_kg": headroom.combustible_kg,
+                                    "electrolysis_kg": headroom.electrolysis_kg,
+                                }),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -2898,6 +3042,12 @@ async fn run_arbiter_daemon_session_inner(
                             ..
                         } => {
                             state.active_jobs.remove(machine_key);
+                            if auto_fuel_printer_job
+                                .as_ref()
+                                .is_some_and(|(k, _)| k == machine_key)
+                            {
+                                auto_fuel_printer_job = None;
+                            }
                             mark_craft_batch_collected(
                                 &mut state.goals,
                                 &win.goal_id,
@@ -2934,6 +3084,9 @@ async fn run_arbiter_daemon_session_inner(
                             runs,
                         } => {
                             state.active_jobs.insert(machine_key.clone(), *recipe_id);
+                            if win.goal_id == "P1:fuel_print" {
+                                auto_fuel_printer_job = Some((machine_key.clone(), *recipe_id));
+                            }
                             let started_mid = industry_slots
                                 .get(machine_key)
                                 .map(|s| s.module_id.clone());
@@ -3025,12 +3178,14 @@ async fn run_arbiter_daemon_session_inner(
                             .and_modify(|c| *c = c.saturating_add(1))
                             .or_insert(1);
                         let count = *attempts;
+                        let is_bingo_fuel = err_text.contains("bingo_fuel:");
                         let fatal_params = err_text.contains("invalid_params")
                             || err_text.contains("-32602")
                             || err_text.contains("refuel loaded 0 kg across")
                             || err_text.contains("cast destination unreachable")
                             || err_text.contains("cast split refused")
-                            || err_text.contains("cast quote refused");
+                            || err_text.contains("cast quote refused")
+                            || is_bingo_fuel;
                         let displaced_by_escape_cast = err_text.contains("CastToColdSpace")
                             || err_text.contains("CastToShade")
                             || err_text.contains("CastAway");
@@ -3074,6 +3229,57 @@ async fn run_arbiter_daemon_session_inner(
                                 sink.write("decision", "goal_failed", payload.clone());
                             }
                             dispatch_hooks(&config.hooks, "goal_failed", &payload);
+                            if is_bingo_fuel {
+                                dispatch_hooks(&config.hooks, "bingo_fuel", &payload);
+                                if let Some(ref home_path) = live_overlay.fuel.home_mission
+                                    && !state.goals.iter().any(|g| g.id == "bingo-home")
+                                {
+                                    match crate::mission::parse_mission_doc_file(
+                                        Path::new(home_path),
+                                        &BTreeMap::new(),
+                                    ) {
+                                        Ok(doc) => {
+                                            let sha = mission_sha256(&doc).unwrap_or_default();
+                                            if let Some(home_goal) = mission_to_active_goal(
+                                                "bingo-home",
+                                                1,
+                                                &sha,
+                                                &doc.steps,
+                                            ) {
+                                                state.goals.push(home_goal);
+                                                state.goals.sort_by_key(|g| g.priority);
+                                                let _ = state.save(&state_path);
+                                                status.last_event = Some(format!(
+                                                    "bingo_home_queued: {home_path}"
+                                                ));
+                                                if let Some(ref sink) = base_options.log {
+                                                    sink.write(
+                                                        "decision",
+                                                        "bingo_home_queued",
+                                                        json!({
+                                                            "triggered_by_goal": win.goal_id,
+                                                            "home_mission": home_path,
+                                                            "error": err_text,
+                                                        }),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Err(home_err) => {
+                                            if let Some(ref sink) = base_options.log {
+                                                sink.write(
+                                                    "decision",
+                                                    "bingo_home_error",
+                                                    json!({
+                                                        "home_mission": home_path,
+                                                        "error": format!("{home_err:#}"),
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if !world.snap.is_shaded(limits.sunlit_k) {
                                 seek_shade_after_failure =
                                     Some(format!("post-failure shade seek ({})", win.goal_id));
@@ -5038,5 +5244,216 @@ mod tests {
             }
             other => panic!("expected Active escape tick, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn arbiter_preemptively_prints_field_fuel_and_logs_fuel_headroom() {
+        let dir = temp_dir("preemptive_fuel");
+        let log_path = dir.join("watch.ndjson");
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+
+        let mut raw = MockClient::new();
+        raw.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_002, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        raw.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        raw.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+        raw.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 257.0, "fuel": 350.0}),
+        );
+        raw.set_default("list_ships", json!({"ships": []}));
+        raw.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        raw.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        raw.set_default("get_cast_status", json!({"plotted": false}));
+        raw.set_default("list_abilities", json!({"ship_powered": true, "modules": []}));
+        raw.set_default("list_modules", json!({"modules": []}));
+        raw.set_default(
+            "list_cargo",
+            json!({"items": [
+                {"type_name": "D-Fuel", "type_id": 98667, "is_fuel": true, "quantity": 100.0},
+                {"type_name": "Oxidiser", "type_id": 98215, "quantity": 45.0},
+                {"type_name": "Organics", "type_id": 96697, "quantity": 600.0}
+            ]}),
+        );
+        raw.push_reply(
+            "list_industry",
+            json!({"modules": [{"module_id": 88, "type_name": "Emergency Printer", "job": {"state": "idle"}}]}),
+        );
+        raw.set_default(
+            "list_industry",
+            json!({"modules": [{"module_id": 88, "type_name": "Emergency Printer", "job": {"state": "ready"}}]}),
+        );
+        raw.set_default("list_overview", json!({"objects": []}));
+        raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+        raw.set_default("list_nearby", json!({"objects": []}));
+        raw.set_default("start_job", json!({"ok": true}));
+        raw.set_default("collect_output", json!({"ok": true}));
+
+        let mut overlay = LocalOverlay::default();
+        overlay.fuel.home_system_id = Some(30_000_001);
+        overlay.fuel.return_casts_from_away = Some(4);
+        overlay.fuel.per_cast_fuel_kg = Some(170.0);
+        overlay.fuel.escape_reserve_kg = Some(200.0);
+
+        let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
+        let cfg = DaemonConfig {
+            stack_file: dir.join("missing.toml"),
+            control_file: dir.join("daemon.control.json"),
+            status_file: dir.join("daemon.status.json"),
+            atlas_path: Some(dir.join("atlas.json")),
+            overlay_path: None,
+            duel_policy_path: None,
+            fight_back: false,
+            hooks: Vec::new(),
+            detour_hook: None,
+            tick_interval: Duration::ZERO,
+            max_ticks: 2,
+        };
+        let signals = EventSignals::new();
+        let _rep = run_arbiter_daemon_session(
+            &mut logged,
+            &cfg,
+            &overlay,
+            &RunOptions {
+                external_lease_renewer: true,
+                poll_interval: Duration::ZERO,
+                log: Some(sink.clone()),
+                ..RunOptions::default()
+            },
+            0,
+            signals,
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap();
+        sink.flush();
+        let inner = logged.into_inner();
+        drop(sink);
+
+        assert!(
+            inner.history().iter().any(|c| c.command == "start_job"
+                && c.arguments["module_id"] == json!(88)
+                && c.arguments["recipe_id"] == json!(RECIPE_FIELD_FUEL_ID)
+                && c.arguments["runs"].as_u64().is_some_and(|r| (1..=5).contains(&r))),
+            "expected pre-emptive r300 Field Fuel print on Emergency Printer: {:?}",
+            inner.history()
+        );
+        let body = std::fs::read_to_string(&log_path).unwrap();
+        assert!(body.contains("\"name\":\"fuel_headroom\""), "{body}");
+        assert!(body.contains("\"name\":\"fuel_print\""), "{body}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bingo_fuel_refuses_outbound_cast_and_auto_queues_configured_home_mission() {
+        let dir = temp_dir("bingo_home");
+        let log_path = dir.join("watch.ndjson");
+        let stack_path = dir.join("stack.toml");
+        let survey_path = dir.join("survey.json");
+        let home_path = dir.join("home.json");
+        std::fs::write(&survey_path, r#"[{"do": "cast", "target_id": 600001}]"#).unwrap();
+        std::fs::write(&home_path, r#"[{"do": "wait", "seconds": 1}]"#).unwrap();
+        crate::stack::save_stack_file(
+            &stack_path,
+            &crate::stack::StackFile {
+                format: 1,
+                missions: vec![crate::stack::StackFileEntry {
+                    id: "survey-1".into(),
+                    priority: 2,
+                    path: survey_path.display().to_string(),
+                    params: BTreeMap::new(),
+                }],
+            },
+        )
+        .unwrap();
+
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+        let mut raw = MockClient::new();
+        raw.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_002, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        raw.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        raw.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+        // Away system with 700 kg fuel (0 cargo): 4 return casts * 170 + 200 escape = 880 kg floor.
+        raw.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 257.0, "fuel": 700.0}),
+        );
+        raw.set_default("list_ships", json!({"ships": []}));
+        raw.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        raw.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        raw.set_default("get_cast_status", json!({"plotted": false}));
+        raw.set_default("list_abilities", json!({"ship_powered": true, "modules": []}));
+        raw.set_default("list_modules", json!({"modules": []}));
+        raw.set_default("list_cargo", json!({"items": []}));
+        raw.set_default("list_overview", json!({"objects": []}));
+        raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+        raw.set_default("list_nearby", json!({"objects": []}));
+        raw.set_default(
+            "get_cast_quote",
+            json!({"castable": true, "arrival": 1.0, "fuel_kg": 170.0, "landing_spread": 50.0, "external_k": 2.7}),
+        );
+        raw.set_default("cast_plot", json!({"ok": true}));
+
+        let mut overlay = LocalOverlay::default();
+        overlay.fuel.home_system_id = Some(30_000_001);
+        overlay.fuel.home_mission = Some(home_path.display().to_string());
+        overlay.fuel.return_casts_from_away = Some(4);
+        overlay.fuel.escape_reserve_kg = Some(200.0);
+
+        let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
+        let cfg = DaemonConfig {
+            stack_file: stack_path,
+            control_file: dir.join("daemon.control.json"),
+            status_file: dir.join("daemon.status.json"),
+            atlas_path: Some(dir.join("atlas.json")),
+            overlay_path: None,
+            duel_policy_path: None,
+            fight_back: false,
+            hooks: Vec::new(),
+            detour_hook: None,
+            tick_interval: Duration::ZERO,
+            max_ticks: 2,
+        };
+        let _rep = run_arbiter_daemon_session(
+            &mut logged,
+            &cfg,
+            &overlay,
+            &RunOptions {
+                external_lease_renewer: true,
+                poll_interval: Duration::ZERO,
+                log: Some(sink.clone()),
+                ..RunOptions::default()
+            },
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap();
+        sink.flush();
+        let inner = logged.into_inner();
+        drop(sink);
+
+        // Cast MUST NOT have been plotted (refused at bingo_fuel before cast_plot!).
+        assert!(
+            !inner.history().iter().any(|c| c.command == "cast_plot"),
+            "bingo fuel must refuse outbound cast before cast_plot"
+        );
+        let body = std::fs::read_to_string(&log_path).unwrap();
+        assert!(body.contains("\"name\":\"bingo_fuel\""), "{body}");
+        assert!(body.contains("\"name\":\"bingo_home_queued\""), "{body}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

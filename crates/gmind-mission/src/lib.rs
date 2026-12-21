@@ -11,6 +11,7 @@ pub mod arbiter;
 pub mod daemon;
 pub mod duel;
 pub mod exec;
+pub mod fuel;
 pub mod guard;
 pub mod lint;
 pub mod mission;
@@ -57,6 +58,15 @@ pub use duel::{
 pub use exec::ExecContext;
 pub use exec::nav::{
     DEFAULT_DETOUR_HOOK_TIMEOUT, DetourQuery, DetourReply, WaypointDetourHook, leap_resume_cap_mj,
+};
+pub use fuel::{
+    DEFAULT_ESCAPE_CAST_RESERVE_KG, DEFAULT_HOME_RETURN_CASTS_AWAY,
+    DEFAULT_HOME_RETURN_CASTS_IN_HOME, DEFAULT_PER_CAST_FUEL_KG,
+    FIELD_FUEL_COMBUSTIBLE_KG_PER_RUN, FIELD_FUEL_MAX_RUNS_PER_JOB, FIELD_FUEL_OUTPUT_KG_PER_RUN,
+    FIELD_FUEL_OXIDISER_PER_RUN, FUEL_HEADROOM_LOG_INTERVAL, FuelHeadroom, FuelPolicy,
+    HOME_ARRIVAL_RADIUS_M, OXIDISER_ELECTROLYSIS_KG_PER_RUN, OXIDISER_MAX_RUNS_PER_JOB,
+    OXIDISER_OUTPUT_UNITS_PER_RUN, PREEMPTIVE_PRINT_TRIGGER_FACTOR, PreemptivePrintAction,
+    RECIPE_FIELD_FUEL_ID, RECIPE_OXIDISER_ID, check_bingo_fuel_for_cast, compute_fuel_headroom,
 };
 pub use ghost_world;
 pub use guard::{
