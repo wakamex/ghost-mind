@@ -21,6 +21,7 @@ Each archive contains the `gmind` binary (`gmind.exe` on Windows) and `LICENSE`.
 3. Push `main` without tags and wait for `release-eligible / validate` to pass on that commit.
 4. Create an annotated tag `git tag -a vX.Y.Z -m "Release vX.Y.Z"` on that exact commit and push only the tag (`git push origin vX.Y.Z`).
 5. `.github/workflows/publish.yml` verifies the tag and notes, reruns `.github/workflows/validation.yml`, builds all three target archives on clean runners, and hands the combined artifact to `wakamex/release-actions/.github/workflows/binary-release.yml@stable` to generate `SHA256SUMS`, attest and verify every asset, and create the immutable GitHub Release.
+6. After the GitHub Release exists, check out the release tag and run `packaging/sync-package-repos.sh vX.Y.Z --push` to render and push `Formula/gmind.rb` to `wakamex/homebrew-tap` and `bucket/gmind.json` to `wakamex/scoop-bucket` from the published `SHA256SUMS`.
 
 ## Verifying downloaded release assets
 

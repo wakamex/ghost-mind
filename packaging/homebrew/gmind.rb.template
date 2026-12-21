@@ -1,0 +1,29 @@
+# Rendered by packaging/sync-package-repos.sh from the tagged gmind release; do not edit.
+class Gmind < Formula
+  desc "Cross-platform Rust toolkit for EVE Frontier Ghost Protocol"
+  homepage "https://github.com/wakamex/gmind"
+  version "@VERSION@"
+  license "MIT"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/wakamex/gmind/releases/download/@TAG@/gmind-@TAG@-aarch64-apple-darwin.tar.gz"
+      sha256 "@MACOS_ARM64_SHA256@"
+    end
+  end
+
+  on_linux do
+    on_intel do
+      url "https://github.com/wakamex/gmind/releases/download/@TAG@/gmind-@TAG@-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "@LINUX_X64_SHA256@"
+    end
+  end
+
+  def install
+    bin.install "gmind"
+  end
+
+  test do
+    assert_match "gmind #{version}", shell_output("#{bin}/gmind --version")
+  end
+end
