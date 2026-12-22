@@ -571,6 +571,10 @@ pub struct ThreatSnapshot {
     pub known_hostile_evade: bool,
     /// Position of the nearest known hostile requiring evasion.
     pub known_hostile_pos: Option<Vec3>,
+    /// True when players who may still be out of reach could kill the ship while it sat still for a cast,
+    /// and a Leap gets it away.
+    #[serde(default)]
+    pub leap_first: bool,
     /// Distance to the nearest non-self piloted player ship (m), for the 5 km beam-fire mask.
     pub nearest_player_m: Option<f64>,
     /// True if any ship in `list_ships` reports `attacking_me == true`.

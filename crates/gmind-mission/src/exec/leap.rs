@@ -22,6 +22,9 @@ const AWAY_COS: f64 = 0.5;
 /// Looks to give the turn before giving up. A turn from 150 degrees off takes about 4 s.
 const TURN_LOOKS: usize = 12;
 const TURN_LOOK: Duration = Duration::from_millis(500);
+/// Looks, one every `SOON`, to give the game until it lets go of the ship. After a landing it has held a
+/// ship for up to 19 s.
+const HELD_LOOKS: usize = 120;
 /// Time between looks from engaging the Leap until the ship reports the Leap's speed limit.
 const FIRST_LOOK: Duration = Duration::from_millis(200);
 const COAST_LOOK: Duration = Duration::from_secs(1);
@@ -84,6 +87,7 @@ pub(crate) struct LeapLeg {
     tau_s: f64,
     phase: Phase,
     looks: u32,
+    held: Patience,
     patience: Patience,
     turn: Trend,
     /// The flight that turns the ship was ordered a second time.
@@ -111,6 +115,7 @@ impl LeapLeg {
             tau_s,
             phase: Phase::Turn,
             looks: 0,
+            held: Patience::new(HELD_LOOKS, SOON),
             patience: Patience::new(TURN_LOOKS, TURN_LOOK),
             turn: Trend::default(),
             sent_again: false,
@@ -174,22 +179,27 @@ impl LeapLeg {
         self.looks += 1;
 
         match self.phase {
+            // The game takes no order while it holds the ship, as it does for some seconds after a
+            // landing, and nothing tells when it lets go.
+            Phase::Turn if input["suppressed"] == true => Ok(if self.held.lasts(SOON) {
+                LegState::Flying(SOON)
+            } else {
+                LegState::Over
+            }),
             Phase::Turn => {
                 let off = normalize(to_target)
                     .map_or(std::f64::consts::PI, |line| dot(forward, line).clamp(-1.0, 1.0).acos());
                 let left = off - self.min_cos.acos();
                 if left > 0.0 {
-                    // The game ends a flight that is ordered while it still has the ship, as it does
-                    // for some seconds after a landing. Nothing turns the ship until the next order.
-                    let taken = input["suppressed"] == true;
-                    if !taken && input["guided"]["flight"].is_null() && !self.sent_again {
+                    // The game ended a flight that was ordered while it held the ship.
+                    if input["guided"]["flight"].is_null() && !self.sent_again {
                         let [x, y, z] = self.target;
                         let gap_m = self.gap_m.max(50.0);
                         let flight = json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": gap_m, "go_around": false});
                         client.call("fly_to", flight).await?;
                         self.sent_again = true;
                     }
-                    let wait = if taken { SOON } else { self.turn.due(left, TURN_LOOK) };
+                    let wait = self.turn.due(left, TURN_LOOK);
                     return Ok(if self.patience.lasts(wait) {
                         LegState::Flying(wait)
                     } else {

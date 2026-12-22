@@ -1308,7 +1308,7 @@ pub fn replay_wire_logs(
                     });
                     let mut snap = snapshot_from_values(ship, temp, shell, vitals, ships, &limits);
                     if let (Some(abilities), Some(dock)) = (&state.abilities, &state.dock_status) {
-                        snap.danger = group_fire(&snap, &limits, abilities, dock);
+                        snap.danger = group_fire(&snap, &limits, abilities, dock, None);
                     }
 
                     // Verify own-character and unpiloted hull filtering on real live list_ships.

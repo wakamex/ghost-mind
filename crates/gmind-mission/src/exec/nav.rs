@@ -1730,7 +1730,7 @@ mod tests {
     async fn a_leap_to_a_wreck_ends_short_unless_the_way_is_known_to_be_clear() {
         let game = leap_to_a_wreck("no-answer", 80_000.0, 1_750_000.0, 0.11).await;
         let from_m: Vec<_> =
-            game.flown_from.iter().map(|&from| norm(sub(game.wrecks[0].2, from))).collect();
+            game.flown_from.iter().map(|(_, from)| norm(sub(game.wrecks[0].2, *from))).collect();
         assert!(from_m.len() == 2 && from_m[1] > 3_900.0, "flights began at {from_m:?} m");
     }
 

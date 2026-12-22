@@ -142,7 +142,7 @@ pub fn craft_player_hold(
         }
     }
     if let Some(danger) = &snapshot.danger {
-        let nearest = danger.in_reach.first().filter(|_| danger.must_leave());
+        let nearest = danger.to_leave().next().filter(|_| danger.must_leave());
         let held = nearest.map(|p| (p.distance_m, "players who could kill the ship before it gets away"));
         return worst.or(held);
     }
@@ -963,8 +963,8 @@ async fn build_live_world_state_inner(
         None => (true, true),
     };
 
-    // 1. Resolve real 3D positions for nearby players (within clearance), those whose weapon reaches the
-    //    ship from farther away, and tracked overlay pilots
+    // 1. Resolve real 3D positions for nearby players (within clearance), those who could hit the ship
+    //    from farther away before it got away, and tracked overlay pilots
     //    (hunters/opportunists/armed_unknown/avoid_pilots at any range) in one batch.
     if let Some(ship_pos) = snapshot.position {
         let mut to_resolve: Vec<&NearbyShipSummary> = Vec::new();
@@ -982,8 +982,8 @@ async fn build_live_world_state_inner(
                 .iter()
                 .any(|n| n.ball_id == p.ball_id);
             let tracked = overlay.is_some_and(|ov| ov.is_tracked_pilot(&p.name));
-            let reaches = snapshot.danger.as_ref().is_some_and(|danger| danger.reached_by(&p.ball_id));
-            if in_nearby || reaches || tracked || p.attacking_me || p.targeting_me {
+            let counts = snapshot.danger.as_ref().is_some_and(|danger| danger.counts(&p.ball_id));
+            if in_nearby || counts || tracked || p.attacking_me || p.targeting_me {
                 to_resolve.push(p);
             }
         }
@@ -1455,7 +1455,7 @@ pub async fn read_live_tick_batch(
     let temp = read_temperature(client, &ship, &ships, limits).await?;
     let mut snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
     if let (Some(abilities), Some(dock)) = (&cache.cached_abilities, &cache.cached_dock_status) {
-        snap.danger = group_fire(&snap, limits, abilities, dock);
+        snap.danger = group_fire(&snap, limits, abilities, dock, client.since_landing());
     }
     report_group_fire(client, &snap);
     cache.last_speed_mps = snap.speed;
@@ -1471,7 +1471,7 @@ pub async fn read_live_tick_batch(
 }
 
 /// Reads ship state, shell status, vitals, and nearby ships in one batch, the temperature when it can
-/// have changed, and whether the Leap can start when another player is near enough for it to matter.
+/// have changed, and whether the Leap can start when another player is around.
 pub async fn read_safety_snapshot(
     client: &mut impl GhostClient,
     limits: &SafetyLimits,
@@ -1506,14 +1506,11 @@ pub async fn read_safety_snapshot(
 
     let temp = read_temperature(client, &ship, &ships, limits).await?;
     let mut snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
-    let matters = |p: &NearbyShipSummary| {
-        p.distance_m <= CRAFT_CLEAR_M || player_refusal_reason(p, limits).is_some()
-    };
-    if snap.all_players.iter().any(matters) {
+    if !snap.all_players.is_empty() {
         let asked = [("list_abilities", json!({})), ("get_dock_status", json!({}))];
         let mut replies = client.call_batch(&asked).await.unwrap_or_default().into_iter();
         if let (Some(Ok(abilities)), Some(Ok(dock))) = (replies.next(), replies.next()) {
-            snap.danger = group_fire(&snap, limits, &abilities, &dock);
+            snap.danger = group_fire(&snap, limits, &abilities, &dock, client.since_landing());
         }
     }
     report_group_fire(client, &snap);
@@ -1530,28 +1527,30 @@ fn leap_out_now(abilities: &Value, dock: &Value, capacitor_mj: f64) -> Option<f6
         .then(|| group_fire::leap_out_mps(top_mps))
 }
 
-/// [`SafetySnapshot::danger`] for a ship with these abilities and dock.
+/// [`SafetySnapshot::danger`] for a ship with these abilities and dock that landed `since_landing` ago.
 pub(crate) fn group_fire(
     snapshot: &SafetySnapshot,
     limits: &SafetyLimits,
     abilities: &Value,
     dock: &Value,
+    since_landing: Option<Duration>,
 ) -> Option<Exposure> {
     let leap_out_mps =
         leap_out_now(abilities, dock, snapshot.capacitor).filter(|_| !limits.keep_distance)?;
     let hull_left = snapshot.hull_hp - snapshot.hull_damage;
-    Some(Exposure::new(&snapshot.all_players, &limits.arms, hull_left, leap_out_mps))
+    let held_s = group_fire::hold_left_s(since_landing);
+    Some(Exposure::new(&snapshot.all_players, &limits.arms, hull_left, leap_out_mps, held_s))
 }
 
-/// Tells the log when the verdict on the players around the ship changes, or who is in their reach.
+/// Tells the log when the verdict on the players around the ship changes, or who could hit it.
 fn report_group_fire(client: &mut impl GhostClient, snapshot: &SafetySnapshot) {
     let (verdict, numbers) = match &snapshot.danger {
         Some(danger) if danger.must_leave() => ("leave", json!(danger)),
         Some(danger) => ("stay", json!(danger)),
-        None if snapshot.nearby_players.is_empty() => ("stay", json!({"in_reach": []})),
+        None if snapshot.nearby_players.is_empty() => ("stay", json!({"attackers": []})),
         None => ("by_distance", json!({})),
     };
-    let mut who: Vec<&str> = numbers["in_reach"]
+    let mut who: Vec<&str> = numbers["attackers"]
         .as_array()
         .into_iter()
         .flatten()
@@ -1569,14 +1568,15 @@ fn report_group_fire(client: &mut impl GhostClient, snapshot: &SafetySnapshot) {
     client.log_change("group_fire", &key, record);
 }
 
-/// Marks the nearest player in reach as hostile when the ship has to leave, which opens the safety chain
-/// and makes the escape Leap away from a laser before anything else.
+/// Marks the nearest player to leave behind as hostile when the ship has to leave, which opens the safety
+/// chain and makes the escape Leap away from a laser before anything else.
 pub(crate) fn mark_group_fire(world: &mut WorldState, snapshot: &SafetySnapshot) {
     if let Some(danger) = snapshot.danger.as_ref().filter(|danger| danger.must_leave()) {
-        let nearest = danger.in_reach.first();
+        let nearest = danger.to_leave().next();
         let nearest = world.nearby_players.iter().find(|p| Some(&p.ball_id) == nearest.map(|n| &n.ball_id));
         world.threats.known_hostile_pos = nearest.map(|p| p.pos);
         world.threats.known_hostile_evade = true;
+        world.threats.leap_first = true;
     }
 }
 
@@ -2038,7 +2038,8 @@ mod tests {
 
     fn judge(snap: &mut SafetySnapshot, limits: &SafetyLimits, leap_usable: bool) {
         let undocked = json!({"docked": false, "docking_mode": false});
-        snap.danger = group_fire(snap, limits, &abilities(leap_usable, "Leap Twin Booster"), &undocked);
+        let abilities = abilities(leap_usable, "Leap Twin Booster");
+        snap.danger = group_fire(snap, limits, &abilities, &undocked, None);
     }
 
     /// A ship with players at these distances, all of them drifting by.
@@ -2077,7 +2078,8 @@ mod tests {
                 (&[22.9][..], true),
                 (&[1.0], true),
                 (&[3.0, 3.0], false),
-                (&[12.1, 12.1, 12.1, 12.1, 12.1], true),
+                (&[12.1, 12.1, 12.1, 12.1, 12.1], false),
+                (&[24.9, 24.9, 24.9, 24.9, 24.9], true),
             ] {
                 let mut snap = among(km);
                 judge(&mut snap, &limits, true);
@@ -2087,19 +2089,19 @@ mod tests {
                 assert_eq!(held.is_none(), safe, "{km:?} km: {held:?}");
             }
             let mut damaged = among(&[3.0]);
-            damaged.hull_damage = 1_600.0;
+            damaged.hull_damage = 1_800.0;
             judge(&mut damaged, &limits, true);
             let verdict = evaluate_preflight(&damaged, &limits);
             assert!(!verdict.is_safe());
             let reason = &verdict.reasons()[0];
             assert!(reason.contains("\"Stranger 0\" 3.0 km"), "{reason}");
-            assert!(reason.contains("on 500 hull points"), "{reason}");
+            assert!(reason.contains("on 300 hull points"), "{reason}");
             assert!(reason.contains("(100% chance of dying)"), "{reason}");
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_ship_has_to_leave_the_nearest_player_in_reach_even_beyond_25_km() {
+    async fn the_ship_has_to_leave_a_player_who_reaches_it_before_a_nearer_one_who_does_not() {
         let here = [500_000.0, 0.0, 0.0];
         let mut game = LeapGame::new(here, [0.0; 3], 0.0);
         let gunner = [500_000.0, 0.0, 30_000.0];
@@ -2173,21 +2175,12 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_look_asks_about_the_leap_only_with_a_player_near_enough_to_matter() {
-        let far_hunter =
-            SafetyLimits { avoid_pilots: vec!["Drifter".into()], ..SafetyLimits::default() };
-        for (km, limits, asked) in [
-            (None, SafetyLimits::default(), 0),
-            (Some(140.0), SafetyLimits::default(), 0),
-            (Some(140.0), far_hunter, 1),
-            // Near enough to hold a craft where distances decide.
-            (Some(60.0), SafetyLimits::default(), 1),
-            (Some(22.9), SafetyLimits::default(), 1),
-        ] {
+    async fn a_look_asks_about_the_leap_only_with_a_player_around() {
+        for (km, asked) in [(None, 0), (Some(140.0), 1), (Some(22.9), 1)] {
             let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
             let beside = |km: f64| ("Drifter", [500_000.0, km * 1_000.0, 0.0], [0.0; 3]);
             game.players = km.map(beside).into_iter().collect();
-            let snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
+            let snap = read_safety_snapshot(&mut game, &SafetyLimits::default()).await.unwrap();
             let calls = game.calls.get("list_abilities").copied().unwrap_or_default();
             assert_eq!(calls, asked, "{km:?} km");
             assert_eq!(snap.danger.is_some(), asked > 0, "{km:?} km");
@@ -2280,12 +2273,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_temperature_is_read_again_only_when_it_can_have_changed() {
-        /// Temperature readings in five ticks of a second.
-        async fn readings(game: &mut LeapGame) -> usize {
+        /// Temperature readings in five looks, `every_s` apart.
+        async fn readings(game: &mut LeapGame, every_s: f64) -> usize {
             let count = |game: &LeapGame| game.calls.get("get_temperature").copied().unwrap_or(0);
             let before = count(game);
             let mut cache = StaggeredPollCache::new();
             for _ in 0..5 {
+                game.pass(every_s).await;
                 read_live_tick_batch(game, &SafetyLimits::default(), &mut cache).await.unwrap();
             }
             count(game) - before
@@ -2295,29 +2289,27 @@ mod tests {
         };
 
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
-        game.tick_s = 0.95;
-        assert_eq!(readings(&mut game).await, 1, "at rest in the shade");
-        assert_eq!(readings(&mut game).await, 0, "still there");
-        assert_eq!(readings(&mut game).await, 1, "still there after 10 s");
+        assert_eq!(readings(&mut game, 0.95).await, 1, "at rest in the shade");
+        assert_eq!(readings(&mut game, 0.95).await, 0, "still there");
+        assert_eq!(readings(&mut game, 0.95).await, 1, "still there after 10 s");
         // A cast or a jump has brought the ship elsewhere.
         game.position[1] += 9e9;
-        assert_eq!(readings(&mut game).await, 1, "at rest somewhere else");
+        assert_eq!(readings(&mut game, 0.95).await, 1, "at rest somewhere else");
         game.mock.set_default("list_ships", ship("raider-1", false));
-        assert_eq!(readings(&mut game).await, 0, "watched");
+        assert_eq!(readings(&mut game, 0.95).await, 0, "watched");
         game.mock.set_default("list_ships", ship("raider-1", true));
-        assert_eq!(readings(&mut game).await, 5, "attacked");
+        assert_eq!(readings(&mut game, 0.95).await, 5, "attacked");
         game.mock.set_default("list_ships", ship("raider-1", false));
         // The only rock is far away, so the ship is in sunlight.
         game.position[1] += 9e9;
         game.rock = Some(([400_000.0, 0.0, 0.0], 300.0));
-        assert_eq!(readings(&mut game).await, 5, "in sunlight");
+        assert_eq!(readings(&mut game, 0.95).await, 5, "in sunlight");
 
         // A ship on its way has a reading a second, however often it looks.
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
         game.call("fly_to", json!({"x": 0.0, "y": 0.0, "z": 0.0, "distance": 50.0})).await.unwrap();
         game.pass(5.0).await;
-        game.tick_s = 0.2;
-        assert_eq!(readings(&mut game).await, 2, "under way");
+        assert_eq!(readings(&mut game, 0.2).await, 2, "under way");
         // Where it comes to rest, a reading from the way no longer counts.
         let on_the_way = game.calls["get_temperature"];
         game.call("stop", json!({})).await.unwrap();

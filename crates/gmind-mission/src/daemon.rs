@@ -243,11 +243,9 @@ impl EventSignals {
     }
 
     /// Wakes the owner loop immediately when a Pipe 1 event arrives, or returns after `timeout`.
-    pub async fn wait_or_timeout(&self, timeout: Duration) {
-        if timeout.is_zero() {
-            return;
-        }
-        let _ = tokio::time::timeout(timeout, self.wake.notified()).await;
+    /// Whether an event came.
+    pub async fn wait_or_timeout(&self, timeout: Duration) -> bool {
+        !timeout.is_zero() && tokio::time::timeout(timeout, self.wake.notified()).await.is_ok()
     }
 
     /// Consumes the one-shot `industry_job_ready` wakeup flag.
@@ -1002,8 +1000,8 @@ struct TrackedContact {
 #[derive(Debug, Default)]
 pub(crate) struct ContactTracker {
     seen: HashMap<String, TrackedContact>,
-    /// Whether the ship is leaving the players around it, which it does until none is within the usual
-    /// distance, so that it does not stop at the edge of their reach.
+    /// Whether the ship is leaving the players around it, which it does until none of them could hit it
+    /// any more, so that it does not stop as soon as the danger is just small enough to stay.
     leaving: bool,
 }
 
@@ -1025,9 +1023,9 @@ impl ContactTracker {
         let active_ids: HashSet<&str> = players.iter().map(|p| p.ball_id.as_str()).collect();
         self.seen.retain(|id, _| active_ids.contains(id.as_str()));
         self.leaving = snap.danger.as_ref().is_some_and(|danger| {
-            let near = players.iter().any(|p| p.distance_m <= limits.player_clearance_m);
-            danger.must_leave() || (self.leaving && near)
+            danger.must_leave() || (self.leaving && !danger.attackers.is_empty())
         });
+        ws.threats.leap_first = self.leaving;
 
         let mut emitted = 0u64;
         for ship in players {
@@ -1096,11 +1094,12 @@ impl ContactTracker {
                 .unwrap_or("unknown");
 
             let in_clearance = ship.distance_m <= limits.player_clearance_m;
-            let near = in_clearance
-                || snap.danger.as_ref().is_some_and(|danger| danger.reached_by(&ship.ball_id));
+            let counts = snap.danger.as_ref().is_some_and(|danger| danger.counts(&ship.ball_id));
             let overlay_action = match &snap.danger {
                 None => overlay.evaluate_pilot_threat(&effective_ship, closing),
-                Some(danger) if self.leaving && near => PilotThreatAction::Evade {
+                Some(danger)
+                    if self.leaving && danger.to_leave().any(|p| p.ball_id == ship.ball_id) =>
+                    PilotThreatAction::Evade {
                     prefer_cast: false,
                     reason: if danger.must_leave() {
                         danger.reason()
@@ -1108,7 +1107,7 @@ impl ContactTracker {
                         "still leaving the players around the ship".into()
                     },
                 },
-                Some(_) if near || tier_str != "unknown" => PilotThreatAction::Watch {
+                Some(_) if counts || in_clearance || tier_str != "unknown" => PilotThreatAction::Watch {
                     reason: format!(
                         "player \"{}\" sighted at {:.1} km, not enough to keep the ship from getting away",
                         ship.name,
@@ -3527,15 +3526,15 @@ mod tests {
 
         // 4. With a Leap ready to get the ship away, none of them is a reason to leave.
         for mut snap in [snap_unk, snap_moving] {
-            snap.danger = Some(Exposure::new(&snap.all_players, &limits.arms, 2_100.0, 4_000.0));
+            snap.danger = Some(Exposure::new(&snap.all_players, &limits.arms, 2_100.0, 4_000.0, 0.0));
             let mut ws = ghost_world::WorldState::default();
             ContactTracker::default().evaluate_tick(&snap, &limits, &overlay, &mut ws, None);
             assert!(!ws.threats.known_hostile_evade, "{:?}", snap.nearby_players);
         }
 
-        // 5. Three within reach are, until none of them is near.
+        // 5. Three within reach are, until none of them could come in time.
         let mut tracker = ContactTracker::default();
-        for (dist, leave) in [(3_000.0, true), (14_000.0, true), (26_000.0, false), (14_000.0, false)] {
+        for (dist, leave) in [(3_000.0, true), (20_000.0, true), (36_000.0, false), (20_000.0, false)] {
             let mut snap = make_snap("Stranger", "p-0", dist, 0.0);
             let more = ["p-1", "p-2"].map(|id| {
                 let mut ship = snap.all_players[0].clone();
@@ -3544,7 +3543,7 @@ mod tests {
                 ship
             });
             snap.all_players.extend(more);
-            snap.danger = Some(Exposure::new(&snap.all_players, &limits.arms, 2_100.0, 4_000.0));
+            snap.danger = Some(Exposure::new(&snap.all_players, &limits.arms, 2_100.0, 4_000.0, 0.0));
             let mut ws = ghost_world::WorldState::default();
             tracker.evaluate_tick(&snap, &limits, &overlay, &mut ws, None);
             assert_eq!(ws.threats.known_hostile_evade, leave, "{dist} m");

@@ -446,6 +446,10 @@ impl GhostClient for Client {
         Some(&mut self.temperature)
     }
 
+    fn since_landing(&self) -> Option<Duration> {
+        self.events.as_ref()?.since_landing()
+    }
+
     /// Waits until one of the named events or an urgent one arrives on the feed this client follows,
     /// or until `timeout`. An event that came since the last wait ends it at once. Long waits send
     /// keepalive `ping`s and renew the writer lease if held.

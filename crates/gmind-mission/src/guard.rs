@@ -1400,11 +1400,11 @@ mod tests {
         };
         let err = crate::runner::run_mission(&mut game, &wait, &options).await.unwrap_err();
         let err = format!("{err:#}");
-        assert!(err.contains("if every player in reach fired"), "{err}");
+        assert!(err.contains("if every player attacked now"), "{err}");
         assert_eq!(game.engaged.len(), 1, "{err}");
         let (seconds, place) = game.engaged[0];
         let range = norm(sub(place, [500_000.0, 3_000.0, 20_000.0 - 500.0 * seconds]));
-        assert!(range < 12_500.0, "it left {range:.0} m from them already");
+        assert!(range > 12_000.0, "it left {range:.0} m from them, when they could fire already");
         assert!(game.plots.is_empty() || game.released[0].0 > seconds, "{err}");
     }
 

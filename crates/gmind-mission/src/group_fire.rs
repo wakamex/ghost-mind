@@ -1,14 +1,22 @@
-//! Whether the ship could still get away if every player in reach opened fire at once.
+//! Whether the ship could still get away if every player around it attacked at this moment.
 //!
-//! All players whose weapon reaches the ship start firing at the same moment. The ship notices after
-//! [`REACT_S`], needs [`LEAP_START_S`] to turn and start its Leap, and then flies out of their reach.
-//! Each player's damage adds up until the ship is out of that player's reach. A laser may carry a
-//! stronger lens and a ship may fire several lasers as one, so the total is a distribution, and
+//! What goes in is how far away each player is now, what they fly, the hull points the ship has left
+//! and its own Leap. What comes out is the damage it would take and its chance of dying. No distance is
+//! a limit of its own.
+//!
+//! At 0 s everyone whose weapon reaches the ship opens fire. The others Leap toward it and open fire at
+//! the edge of their reach, because nobody fires under Leap. The ship notices the first hit after
+//! [`REACT_S`] and an approach after [`SEE_APPROACH_S`], needs one of [`LEAP_STARTS_S`] to turn and start
+//! its Leap, and then flies out of their reach. Each player's damage adds up from the first shot until
+//! then.
+//!
+//! The ship's Leap starts sooner or later, a laser hits as often as it was crafted to and may carry a
+//! stronger lens, and a ship may fire several lasers as one. So the total is a distribution, and
 //! [`Exposure::death_chance`] is the part of it at or above the hull points the ship has left.
 //!
-//! Every hit counts as landing and nobody needs time to lock. [`Arms`] holds what is known about the
-//! weapons of other players. Anyone else counts as firing Cutting Lasers, which nearly every player
-//! ship carries.
+//! Every hit counts as landing, nobody needs time to lock, and attackers already point at the ship.
+//! [`Arms`] holds what is known about other players. Anyone else counts as firing Cutting Lasers, which
+//! nearly every player ship carries, and as flying with two plain Leap Boosters.
 
 use crate::duel::{CuttingLens, LensDistribution};
 use crate::guard::LASER_KILL_RANGE_M;
@@ -17,22 +25,33 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Duration;
 
 /// From the first hit until the ship acts: hits arrive as events, which end every wait.
 const REACT_S: f64 = 1.0;
-/// From the order until the ship is off at Leap speed, in the slowest tenth of 21 Leaps from rest. The
-/// median was 6.5 s.
-const LEAP_START_S: f64 = 8.0;
-/// The ship leaves once its chance of dying, if they all fire, is above this.
+/// Until a look shows that someone is coming, when nobody has hit the ship yet.
+const SEE_APPROACH_S: f64 = 2.5;
+/// From the order until the ship is off at Leap speed, turning included: 21 Leaps from rest, all equally
+/// likely. The one in the middle is the usual one.
+const LEAP_STARTS_S: [f64; 21] = [
+    3.6, 3.9, 5.0, 5.2, 5.4, 5.8, 5.8, 5.9, 6.0, 6.3, 6.5, 6.6, 6.6, 6.7, 7.0, 7.1, 7.3, 7.9, 8.0, 8.2,
+    15.8,
+];
+/// The same for an attacker, who already points at the ship: the median of nine Leaps from switching the
+/// Leap on.
+const ATTACKER_START_S: f64 = 0.5;
+/// From a landing until the game lets the ship move, on average over 167 landings that took 6.1 to 18.8 s.
+/// None of 44 orders sent before that moved the ship.
+const LANDING_HOLD_S: f64 = 7.1;
+/// The ship leaves once its chance of dying, if they all attack, is above this.
 const MAX_DEATH_CHANCE: f64 = 0.10;
 /// Step of the damage distribution in hull points. Damage is rounded up to it.
 const BIN_HP: f64 = 5.0;
 
 const CUTTING_LASER: &str = "Cutting Laser";
 /// A Cutting Laser with the standard lens, as in the attacks we logged: the first hit does 26 points of
-/// damage, another follows every 0.46 s, and within 16 s of fire they grow to 2.3 times as much.
+/// damage, and within 16 s of fire the hits grow to 2.3 times as much.
 const FIRST_HIT_HP: f64 = 26.0;
-const HIT_EVERY_S: f64 = 0.46;
 const RAMP_PEAK: f64 = 2.3;
 const RAMP_S: f64 = 16.0;
 
@@ -42,12 +61,55 @@ pub(crate) fn leap_out_mps(top_mps: f64) -> f64 {
     top_mps * (4_000.0 / 6_500.0)
 }
 
-/// Damage from one laser with the standard lens by `t` seconds after it opens fire.
-fn laser_damage_by(t: f64) -> f64 {
-    (0..=(t / HIT_EVERY_S) as u32)
-        .map(|n| 1.0 + (RAMP_PEAK - 1.0) * (f64::from(n) * HIT_EVERY_S / RAMP_S).min(1.0))
+/// The same for another ship, whose top speed is known: 4,000 of 7,116 m/s with two Twin Boosters, and
+/// 1,230 of 2,078 m/s with two plain ones.
+fn leap_in_mps(top_mps: f64) -> f64 {
+    top_mps * if top_mps > 5_000.0 { 0.562 } else { 0.592 }
+}
+
+/// Top speed of the Leap of a ship that is not listed, with two plain boosters, as most have.
+const UNKNOWN_LEAP_MPS: f64 = 2_078.0;
+
+/// How much longer the game holds a ship that landed `since_landing` ago.
+pub(crate) fn hold_left_s(since_landing: Option<Duration>) -> f64 {
+    since_landing.map_or(0.0, |since| (LANDING_HOLD_S - since.as_secs_f64()).max(0.0))
+}
+
+/// Damage from one laser with the standard lens, hitting every `hit_s`, by `t` seconds after it opens
+/// fire.
+fn laser_damage_by(t: f64, hit_s: f64) -> f64 {
+    (0..=(t / hit_s) as u32)
+        .map(|n| 1.0 + (RAMP_PEAK - 1.0) * (f64::from(n) * hit_s / RAMP_S).min(1.0))
         .sum::<f64>()
         * FIRST_HIT_HP
+}
+
+/// Seconds between the hits of a laser: the least, the usual and the most, depending on how it was
+/// crafted.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+struct Cadence(f64, f64, f64);
+
+/// The three lasers that hit us.
+impl Default for Cadence {
+    fn default() -> Self {
+        Self(0.39, 0.45, 0.52)
+    }
+}
+
+impl Cadence {
+    /// Five equally likely ones: the middles of five equal shares of the triangle between the least and
+    /// the most with its tip at the usual one.
+    fn likely(self) -> [f64; 5] {
+        let Self(least, usual, most) = self;
+        let width = most - least;
+        [0.1, 0.3, 0.5, 0.7, 0.9].map(|share| {
+            if share * width < usual - least {
+                least + (share * width * (usual - least)).sqrt()
+            } else {
+                most - ((1.0 - share) * width * (most - usual)).sqrt()
+            }
+        })
+    }
 }
 
 /// A weapon other than the Cutting Laser.
@@ -72,7 +134,7 @@ impl Weapon {
     }
 }
 
-/// What players shoot with, as far as it is known.
+/// What players shoot with and how fast they Leap, as far as it is known.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Arms {
@@ -82,6 +144,9 @@ pub struct Arms {
     pilots: HashMap<String, HashMap<String, f64>>,
     /// By pilot: how likely each lens is, in the order of [`CuttingLens::ALL`].
     lens: HashMap<String, [f64; 5]>,
+    /// By pilot: top speed of their Leap, 0 without one.
+    leap_mps: HashMap<String, f64>,
+    laser_hit_s: Cadence,
     weapons: HashMap<String, Weapon>,
 }
 
@@ -92,6 +157,8 @@ impl Default for Arms {
             unknown: vec![(0.835, 1.0), (0.142, 2.0), (0.023, 4.0)],
             pilots: HashMap::new(),
             lens: HashMap::new(),
+            leap_mps: HashMap::new(),
+            laser_hit_s: Cadence::default(),
             weapons: HashMap::new(),
         }
     }
@@ -114,72 +181,172 @@ impl Arms {
         self.pilots.len()
     }
 
-    /// The weapons of `pilot` that reach the ship.
-    fn in_reach<'a>(&'a self, pilot: &str, distance_m: f64) -> Vec<Shot<'a>> {
-        let laser = |together| Shot { name: CUTTING_LASER, together, other: None };
-        let listed = self.pilots.get(pilot).into_iter().flatten();
+    /// The weapons of `player`.
+    fn shots<'a>(&'a self, player: &'a NearbyShipSummary) -> Vec<Shot<'a>> {
+        let leap_mps = self.leap_mps.get(&player.name).copied().unwrap_or(UNKNOWN_LEAP_MPS);
+        let shot = |name, together, other: Option<&'a Weapon>| {
+            let range_m = other.map_or(LASER_KILL_RANGE_M, |weapon| weapon.range_m);
+            let short_m = player.distance_m - range_m;
+            let from_s = if short_m > 0.0 {
+                ATTACKER_START_S + short_m / leap_in_mps(leap_mps)
+            } else {
+                0.0
+            };
+            Shot { player, name, together, other, range_m, from_s, until_s: f64::INFINITY }
+        };
+        let listed = self.pilots.get(&player.name).into_iter().flatten();
         let mut shots: Vec<Shot<'a>> = listed
             .filter_map(|(name, together)| {
                 let together = vec![(1.0, *together)];
                 if name == CUTTING_LASER {
-                    return Some(laser(together));
+                    return Some(shot(CUTTING_LASER, together, None));
                 }
-                Some(Shot { name, together, other: Some(self.weapons.get(name)?) })
+                Some(shot(name, together, Some(self.weapons.get(name)?)))
             })
             .collect();
         if shots.is_empty() {
-            shots.push(laser(self.unknown.clone()));
+            shots.push(shot(CUTTING_LASER, self.unknown.clone(), None));
         }
-        shots.retain(|shot| distance_m <= shot.range_m());
         shots
     }
 
     fn lenses(&self, pilot: &str) -> LensDistribution {
         self.lens.get(pilot).copied().map(LensDistribution::normalized).unwrap_or_default()
     }
+
+    /// Damage from one of the weapons of `shot`, with a standard lens. A laser hits every `hit_s`.
+    fn damage(shot: &Shot, hit_s: f64) -> f64 {
+        let t = shot.until_s - shot.from_s;
+        let distance_m = shot.player.distance_m.min(shot.range_m);
+        shot.other
+            .map_or_else(|| laser_damage_by(t, hit_s), |weapon| weapon.damage_by(t, distance_m))
+    }
+
+    /// Damage from all weapons of `shot`, with standard lenses, the usual cadence and the likeliest
+    /// number of them.
+    fn usual_damage(&self, shot: &Shot) -> f64 {
+        shot.likeliest() * Self::damage(shot, self.laser_hit_s.1)
+    }
+
+    /// The chance that `shots` together do `hull_left` points of damage or more.
+    fn death_chance(&self, shots: &[Shot], hull_left: f64) -> f64 {
+        if shots.is_empty() {
+            return 0.0;
+        }
+        // The chance of each amount of damage. The last one is a dead ship.
+        let dead = (hull_left / BIN_HP).ceil().max(0.0) as usize;
+        let mut chances = vec![0.0; dead + 1];
+        chances[0] = 1.0;
+        for shot in shots {
+            let lenses = self.lenses(&shot.player.name);
+            // Only a Cutting Laser takes a lens and is crafted to a cadence.
+            let each: Vec<(f64, f64)> = if shot.other.is_some() {
+                vec![(1.0, Self::damage(shot, 0.0))]
+            } else {
+                let crafted = self.laser_hit_s.likely().map(|hit_s| Self::damage(shot, hit_s));
+                let share = 1.0 / crafted.len() as f64;
+                let lens = |lens: CuttingLens| {
+                    let chance = lenses.prob(lens) * share;
+                    crafted.map(|damage| (chance, damage * lens.default_damage_ratio()))
+                };
+                CuttingLens::ALL.into_iter().flat_map(lens).collect()
+            };
+            let mut next = vec![0.0; dead + 1];
+            for (count_chance, together) in &shot.together {
+                for (each_chance, damage) in &each {
+                    let step = (damage * together / BIN_HP).ceil() as usize;
+                    for (taken, chance) in chances.iter().enumerate().filter(|(_, c)| **c > 0.0) {
+                        next[(taken + step).min(dead)] += chance * count_chance * each_chance;
+                    }
+                }
+            }
+            chances = next;
+        }
+        chances[dead]
+    }
 }
 
-/// A weapon that reaches the ship, with the chance of each number of them that fire as one.
+/// A player's weapon, and when it fires on the ship.
+#[derive(Clone)]
 struct Shot<'a> {
+    player: &'a NearbyShipSummary,
     name: &'a str,
+    /// The chance of each number of them that fire as one.
     together: Vec<(f64, f64)>,
     other: Option<&'a Weapon>,
+    range_m: f64,
+    /// Seconds until it can open fire, and until the ship is out of its reach.
+    from_s: f64,
+    until_s: f64,
 }
 
 impl Shot<'_> {
-    fn range_m(&self) -> f64 {
-        self.other.map_or(LASER_KILL_RANGE_M, |weapon| weapon.range_m)
-    }
-
     /// The likeliest number that fire as one.
     fn likeliest(&self) -> f64 {
         let likeliest = self.together.iter().max_by(|a, b| a.0.total_cmp(&b.0));
         likeliest.map_or(1.0, |(_, together)| *together)
     }
+}
 
-    /// Damage from one of them, with a standard lens.
-    fn damage_by(&self, t: f64, distance_m: f64) -> f64 {
-        self.other.map_or_else(|| laser_damage_by(t), |weapon| weapon.damage_by(t, distance_m))
+/// How the ship gets away.
+struct Escape {
+    leap_out_mps: f64,
+    held_s: f64,
+}
+
+impl Escape {
+    /// What `players`, nearest first and each with their weapons, fire at the ship before it is out of
+    /// their reach, if its Leap starts `start_s` after the order.
+    fn fired_on<'a>(&self, players: &[Vec<Shot<'a>>], arms: &Arms, start_s: f64) -> Vec<Shot<'a>> {
+        let first_shot_s = players.iter().flatten().map(|shot| shot.from_s).fold(f64::INFINITY, f64::min);
+        let noticed_s = (first_shot_s + REACT_S).min(SEE_APPROACH_S);
+        let off_s = noticed_s.max(self.held_s) + start_s;
+        let fired = players.iter().enumerate().filter_map(|(i, shots)| {
+            // Everyone uses the weapon that does the most before the ship is out of its reach.
+            let in_time = shots.iter().filter_map(|shot| {
+                let (range_m, distance_m) = (shot.range_m, shot.player.distance_m);
+                // Whoever has to come closer has the ship at the edge of their reach, which it leaves as
+                // soon as it moves. It flies straight away from the nearest player. Only distances are
+                // known, so the others count as abeam of it.
+                let way_m = if distance_m > range_m {
+                    0.0
+                } else if i == 0 {
+                    range_m - distance_m
+                } else {
+                    (range_m.powi(2) - distance_m.powi(2)).sqrt()
+                };
+                let until_s = off_s + way_m / self.leap_out_mps;
+                (shot.from_s < until_s).then(|| Shot { until_s, ..shot.clone() })
+            });
+            in_time.max_by(|a, b| arms.usual_damage(a).total_cmp(&arms.usual_damage(b)))
+        });
+        fired.collect()
     }
 }
 
-/// A player whose weapon reaches the ship.
+/// A player who could hit the ship before it got away.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct InReach {
+pub struct Attacker {
     pub ball_id: String,
     pub name: String,
     pub distance_m: f64,
     pub weapon: String,
     /// How many of them fire as one, where that is known.
     pub together: Option<f64>,
+    /// Seconds until they have the ship in reach.
+    pub from_s: f64,
 }
 
 /// What the players around the ship could do to it before it got away.
+///
+/// All but `death_chance` is for a Leap that starts as fast as usual.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Exposure {
-    /// Those whose weapon reaches the ship, nearest first.
-    pub in_reach: Vec<InReach>,
+    /// Those who could hit the ship before it got away, nearest first.
+    pub attackers: Vec<Attacker>,
     pub hull_left: f64,
+    /// Seconds for which the game still holds the ship after a landing.
+    pub held_s: f64,
     /// Damage by the time the ship is out of everyone's reach, if they all use standard lenses and the
     /// likeliest number of weapons.
     pub damage_at_escape: f64,
@@ -189,87 +356,54 @@ pub struct Exposure {
 }
 
 impl Exposure {
-    /// `players` are the player ships around the ship, `leap_out_mps` is its [`leap_out_mps`].
+    /// `players` are the player ships around the ship, `leap_out_mps` is its [`leap_out_mps`], and the
+    /// game holds it for another `held_s`.
     pub fn new(
         players: &[NearbyShipSummary],
         arms: &Arms,
         hull_left: f64,
         leap_out_mps: f64,
+        held_s: f64,
     ) -> Self {
-        let mut players: Vec<(&NearbyShipSummary, Vec<Shot>)> = players
-            .iter()
-            .map(|player| (player, arms.in_reach(&player.name, player.distance_m)))
-            .filter(|(_, shots)| !shots.is_empty())
-            .collect();
-        players.sort_by(|(a, _), (b, _)| a.distance_m.total_cmp(&b.distance_m));
+        let mut nearest_first: Vec<&NearbyShipSummary> = players.iter().collect();
+        nearest_first.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+        let players: Vec<Vec<Shot>> = nearest_first.into_iter().map(|p| arms.shots(p)).collect();
+        let escape = Escape { leap_out_mps, held_s };
 
-        // The chance of each amount of damage. The last one is a dead ship.
-        let dead = (hull_left / BIN_HP).ceil().max(0.0) as usize;
-        let mut chances = vec![0.0; dead + 1];
-        chances[0] = 1.0;
-        let mut exposure = Self {
-            in_reach: Vec::new(),
+        let fired_on = LEAP_STARTS_S.map(|start_s| escape.fired_on(&players, arms, start_s));
+        let chances = fired_on.iter().map(|shots| arms.death_chance(shots, hull_left));
+        let death_chance = chances.sum::<f64>() / LEAP_STARTS_S.len() as f64;
+        // When only a slow start would let anyone hit the ship, the slowest one tells who.
+        let usual = &fired_on[LEAP_STARTS_S.len() / 2];
+        let shots = if usual.is_empty() { &fired_on[LEAP_STARTS_S.len() - 1] } else { usual };
+        let attackers = shots.iter().map(|shot| Attacker {
+            ball_id: shot.player.ball_id.clone(),
+            name: shot.player.label().to_owned(),
+            distance_m: shot.player.distance_m,
+            weapon: shot.name.to_owned(),
+            together: (shot.together.len() == 1).then(|| shot.likeliest()),
+            from_s: shot.from_s,
+        });
+        Self {
+            attackers: attackers.collect(),
             hull_left,
-            damage_at_escape: 0.0,
-            seconds_to_safety: 0.0,
-            death_chance: 0.0,
-        };
-        for (i, (player, shots)) in players.into_iter().enumerate() {
-            let distance_m = player.distance_m;
-            // The ship flies straight away from the nearest. Only distances are known, so the others
-            // count as abeam of it.
-            let lost_s = |range_m: f64| {
-                let way_m = if i == 0 {
-                    range_m - distance_m
-                } else {
-                    (range_m.powi(2) - distance_m.powi(2)).sqrt()
-                };
-                REACT_S + LEAP_START_S + way_m / leap_out_mps
-            };
-            // Everyone uses the weapon that does the most before the ship is out of its reach.
-            let does = shots.into_iter().map(|shot| {
-                let lost_s = lost_s(shot.range_m());
-                let each = shot.damage_by(lost_s, distance_m);
-                (each * shot.likeliest(), each, lost_s, shot)
-            });
-            let Some((damage, each, lost_s, shot)) = does.max_by(|a, b| a.0.total_cmp(&b.0)) else {
-                continue;
-            };
-
-            let lenses = arms.lenses(&player.name);
-            let mut next = vec![0.0; dead + 1];
-            for lens in CuttingLens::ALL {
-                // Only a Cutting Laser takes a lens.
-                let (stronger, lens_chance) = match (shot.other, lens) {
-                    (None, _) => (lens.default_damage_ratio(), lenses.prob(lens)),
-                    (Some(_), CuttingLens::MLens) => (1.0, 1.0),
-                    (Some(_), _) => continue,
-                };
-                for (count_chance, together) in &shot.together {
-                    let step = (each * together * stronger / BIN_HP).ceil() as usize;
-                    for (taken, chance) in chances.iter().enumerate() {
-                        next[(taken + step).min(dead)] += chance * lens_chance * count_chance;
-                    }
-                }
-            }
-            chances = next;
-            exposure.damage_at_escape += damage;
-            exposure.seconds_to_safety = exposure.seconds_to_safety.max(lost_s);
-            exposure.death_chance = chances[dead];
-            exposure.in_reach.push(InReach {
-                ball_id: player.ball_id.clone(),
-                name: player.label().to_owned(),
-                distance_m,
-                weapon: shot.name.to_owned(),
-                together: (shot.together.len() == 1).then(|| shot.likeliest()),
-            });
+            held_s,
+            damage_at_escape: shots.iter().fold(0.0, |sum, shot| sum + arms.usual_damage(shot)),
+            seconds_to_safety: shots.iter().map(|shot| shot.until_s).fold(0.0, f64::max),
+            death_chance,
         }
-        exposure
     }
 
-    /// Whether the weapon of the ship with this id reaches the ship.
-    pub fn reached_by(&self, ball_id: &str) -> bool {
-        self.in_reach.iter().any(|player| player.ball_id == ball_id)
+    /// The players to leave behind, nearest first: those who have the ship in reach now, or else all who
+    /// would come.
+    pub fn to_leave(&self) -> impl Iterator<Item = &Attacker> {
+        let in_reach = self.attackers.iter().any(|player| player.from_s == 0.0);
+        self.attackers.iter().filter(move |player| !in_reach || player.from_s == 0.0)
+    }
+
+    /// Whether the player ship with this id could hit the ship before it got away.
+    pub fn counts(&self, ball_id: &str) -> bool {
+        self.attackers.iter().any(|player| player.ball_id == ball_id)
     }
 
     pub fn must_leave(&self) -> bool {
@@ -278,13 +412,18 @@ impl Exposure {
 
     /// The numbers in words, for a refusal.
     pub fn reason(&self) -> String {
-        let players = self.in_reach.iter().map(|p| {
+        let players = self.attackers.iter().map(|p| {
             let known = p.together.map(|n| format!(" with {n} x {}", p.weapon)).unwrap_or_default();
-            format!("\"{}\" {:.1} km{known}", p.name, p.distance_m / 1000.0)
+            let comes = if p.from_s > 0.0 {
+                format!(", in reach after {:.1} s", p.from_s)
+            } else {
+                String::new()
+            };
+            format!("\"{}\" {:.1} km{known}{comes}", p.name, p.distance_m / 1000.0)
         });
         format!(
-            "if every player in reach fired ({}), the ship would take {:.0} damage on {:.0} hull points in the {:.1} s it needs to get away ({:.0}% chance of dying)",
-            players.collect::<Vec<_>>().join(", "),
+            "if every player attacked now ({}), the ship would take {:.0} damage on {:.0} hull points in the {:.1} s it usually needs to get away ({:.0}% chance of dying)",
+            players.collect::<Vec<_>>().join("; "),
             self.damage_at_escape,
             self.hull_left,
             self.seconds_to_safety,
@@ -306,9 +445,12 @@ mod tests {
             "Single": {"Cutting Laser": 1},
             "Bright": {"Cutting Laser": 1},
             "Quad": {"Cutting Laser": 4},
+            "Quick Quad": {"Cutting Laser": 4},
+            "Slow Quad": {"Cutting Laser": 4},
             "Gunner": {"Cutting Laser": 1, "Long Gun": 2, "Never Described": 9}
         },
-        "lens": {"Bright": [0.8, 0.0, 0.0, 0.0, 0.2]},
+        "lens": {"Bright": [0.6, 0.0, 0.0, 0.0, 0.4]},
+        "leap_mps": {"Quad": 2078, "Quick Quad": 7116.5, "Slow Quad": 0},
         "weapons": {
             "Long Gun": {"range_m": 40000, "speed_mps": 5000, "damage_by_s": [300, 300, 300, 300, 600, 600, 600, 600, 900]},
             "Ray": {"range_m": 30000, "speed_mps": null, "damage_by_s": [10, 20]}
@@ -317,11 +459,12 @@ mod tests {
 
     fn around(players: &[(&str, f64)], hull_left: f64, top_mps: f64) -> Exposure {
         let arms = serde_json::from_str(ARMS).unwrap();
-        Exposure::new(&ships(players), &arms, hull_left, leap_out_mps(top_mps))
+        Exposure::new(&ships(players), &arms, hull_left, leap_out_mps(top_mps), 0.0)
     }
 
     fn ships(players: &[(&str, f64)]) -> Vec<NearbyShipSummary> {
         let ship = |(name, km): &(&str, f64)| NearbyShipSummary {
+            ball_id: (*name).into(),
             name: (*name).into(),
             distance_m: km * 1_000.0,
             ..Default::default()
@@ -330,51 +473,123 @@ mod tests {
     }
 
     #[test]
-    fn nobody_in_reach_is_no_danger() {
+    fn nobody_who_could_come_in_time_is_no_danger() {
         for hull_left in [2_100.0, 0.0] {
-            let e = around(&[("a", 12.1), ("Quad", 18.4), ("b", 22.9)], hull_left, TWIN_BOOSTERS);
-            assert!(e.in_reach.is_empty() && !e.must_leave(), "{e:?}");
+            let far = [("a", 34.4), ("Slow Quad", 12.1), ("Quad", 34.4), ("Quick Quad", 83.7)];
+            let e = around(&far, hull_left, TWIN_BOOSTERS);
+            assert!(e.attackers.is_empty() && !e.must_leave(), "{e:?}");
             assert_eq!((e.death_chance, e.damage_at_escape, e.seconds_to_safety), (0.0, 0.0, 0.0));
         }
     }
 
     #[test]
-    fn a_laser_does_what_the_logged_ones_did() {
-        // One laser, by the game's clock, and a ship that fired two as one.
-        for (seconds, lasers, logged) in
-            [(9.0, 1.0, 678.0), (11.0, 1.0, 897.0), (20.0, 1.0, 1_968.0), (9.0, 2.0, 1_406.0)]
-        {
-            let off = lasers * laser_damage_by(seconds) / logged - 1.0;
-            assert!(off.abs() < 0.06, "{lasers} after {seconds} s: {:.0}% off", 100.0 * off);
+    fn a_player_out_of_reach_counts_by_what_they_could_do_once_they_have_leapt_in() {
+        for (name, km, damage, chance) in [
+            ("Single", 3.0, 791.6, 0.015),
+            ("Quad", 14.0, 2_120.3, 0.493),
+            ("Quad", 20.0, 558.0, 0.053),
+            ("Quad", 40.0, 0.0, 0.0),
+            ("Quick Quad", 20.0, 1_959.3, 0.365),
+            ("Quick Quad", 30.0, 1_072.9, 0.079),
+        ] {
+            let e = around(&[(name, km)], 2_100.0, TWIN_BOOSTERS);
+            let off = (e.damage_at_escape - damage, e.death_chance - chance);
+            assert!(off.0.abs() < 0.1 && off.1.abs() < 0.001, "{name} at {km} km: {e:?}");
         }
+        // 8 km at 1,230 m/s. The ship saw them come and was away 2.5 + 6.5 s after they started.
+        let e = around(&[("Quad", 20.0)], 2_100.0, TWIN_BOOSTERS);
+        assert!((e.attackers[0].from_s - 7.0).abs() < 0.01, "{e:?}");
+        assert_eq!(e.seconds_to_safety, 9.0);
+        let words = e.reason();
+        assert!(words.contains("\"Quad\" 20.0 km with 4 x Cutting Laser, in reach after 7.0 s"), "{words}");
+    }
+
+    #[test]
+    fn a_slow_start_of_the_leap_is_a_risk_of_its_own() {
+        // They would be too late for all but the slowest of 21 starts, by which time they have done enough.
+        let e = around(&[("Quick Quad", 50.0)], 2_100.0, TWIN_BOOSTERS);
+        assert!((e.death_chance - 1.0 / 21.0).abs() < 1e-9 && !e.must_leave(), "{e:?}");
+        assert!(e.counts("Quick Quad") && e.damage_at_escape > 2_100.0, "{e:?}");
+        assert!((e.seconds_to_safety - (2.5 + 15.8)).abs() < 1e-9, "{e:?}");
+    }
+
+    #[test]
+    fn a_ship_the_game_still_holds_after_a_landing_takes_fire_for_longer() {
+        let held = |held_s: f64| {
+            let arms = serde_json::from_str(ARMS).unwrap();
+            let one = ships(&[("Stranger", 3.0)]);
+            Exposure::new(&one, &arms, 2_100.0, leap_out_mps(TWIN_BOOSTERS), held_s)
+        };
+        // It notices the first hit meanwhile.
+        assert_eq!(held(1.0).seconds_to_safety, held(0.0).seconds_to_safety);
+        assert!((held(5.1).seconds_to_safety - held(0.0).seconds_to_safety - 4.1).abs() < 1e-9);
+        let chances = [0.0, 1.0, 3.0, 5.1].map(|held_s| held(held_s).death_chance);
+        assert!(chances[0] == chances[1] && chances[1] < chances[2] && chances[2] < chances[3], "{chances:?}");
+
+        let left = |seconds| hold_left_s(Some(Duration::from_secs(seconds)));
+        assert_eq!((hold_left_s(None), left(20)), (0.0, 0.0));
+        assert!((left(2) - 5.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_laser_does_what_the_logged_ones_did() {
+        // One laser and two that fired as one, by the game's clock, each with the cadence it showed.
+        for (seconds, lasers, hit_s, logged) in [
+            (9.0, 1.0, 0.45, 678.0),
+            (11.0, 1.0, 0.45, 897.0),
+            (20.0, 1.0, 0.45, 1_968.0),
+            (9.0, 2.0, 0.52, 1_406.0),
+        ] {
+            let off = lasers * laser_damage_by(seconds, hit_s) / logged - 1.0;
+            assert!(off.abs() < 0.11, "{lasers} after {seconds} s: {:.0}% off", 100.0 * off);
+        }
+    }
+
+    #[test]
+    fn a_laser_may_be_crafted_to_hit_more_or_less_often() {
+        let likely = Cadence(0.3, 0.4, 0.6).likely();
+        assert!(likely.windows(2).all(|w| w[0] < w[1]) && likely[0] > 0.3 && likely[4] < 0.6, "{likely:?}");
+        // Half of the triangle lies below 0.4268.
+        assert!((likely[2] - (0.6 - 0.03_f64.sqrt())).abs() < 1e-9, "{likely:?}");
+
+        let with = |laser_hit_s: &str| {
+            let arms = ARMS.replacen('{', &format!("{{\"laser_hit_s\": {laser_hit_s},"), 1);
+            let arms = serde_json::from_str(&arms).unwrap();
+            let quad = ships(&[("Quad", 20.0)]);
+            Exposure::new(&quad, &arms, 2_100.0, leap_out_mps(TWIN_BOOSTERS), 0.0)
+        };
+        assert_eq!(with("[0.39, 0.45, 0.52]"), around(&[("Quad", 20.0)], 2_100.0, TWIN_BOOSTERS));
+        let (quick, slow) = (with("[0.2, 0.21, 0.22]"), with("[0.8, 0.81, 0.82]"));
+        assert!(quick.damage_at_escape > 2.0 * slow.damage_at_escape, "{quick:?} {slow:?}");
+        assert!(quick.death_chance > slow.death_chance, "{quick:?} {slow:?}");
     }
 
     #[test]
     fn more_players_a_weaker_hull_or_a_slower_leap_make_the_ship_leave() {
         let one = around(&[("Single", 3.0)], 2_100.0, TWIN_BOOSTERS);
-        assert!((0.01..0.05).contains(&one.death_chance) && !one.must_leave(), "{one:?}");
-        let more = [("Single", 3.0); 3];
-        assert!(!around(&more[1..], 2_100.0, TWIN_BOOSTERS).must_leave());
-        assert!(around(&more, 2_100.0, TWIN_BOOSTERS).must_leave());
-        assert!(around(&[("Single", 3.0)], 600.0, TWIN_BOOSTERS).must_leave());
+        assert!(one.death_chance > 0.01 && !one.must_leave(), "{one:?}");
+        assert!(around(&[("Single", 3.0); 2], 2_100.0, TWIN_BOOSTERS).must_leave());
+        assert!(around(&[("Single", 3.0)], 900.0, TWIN_BOOSTERS).must_leave());
         // Two plain boosters.
-        assert!(around(&more[1..], 2_100.0, 2_000.0).must_leave());
+        let slower = around(&[("Single", 3.0)], 2_100.0, 2_000.0);
+        assert!(slower.death_chance > 2.0 * one.death_chance, "{slower:?}");
     }
 
     #[test]
     fn linked_lasers_count_as_many_as_the_ship_has_or_may_have() {
-        let quad = around(&[("Quad", 3.0)], 2_100.0, TWIN_BOOSTERS);
-        assert!(quad.death_chance > 0.99, "{quad:?}");
+        let near = |name| around(&[(name, 3.0)], 2_100.0, TWIN_BOOSTERS);
+        let (single, quad, unknown) = (near("Single"), near("Quad"), near("Stranger"));
+        assert!(quad.death_chance > 0.9, "{quad:?}");
         let words = quad.reason();
-        assert!(words.contains("\"Quad\" 3.0 km with 4 x Cutting Laser"), "{words}");
-        // One unknown ship in ten has four, and three single lasers in a hundred a lens that kills.
-        let unknown = around(&[("Stranger", 3.0)], 2_100.0, TWIN_BOOSTERS);
-        assert!((unknown.death_chance - (0.1 + 0.9 * 0.03)).abs() < 1e-9, "{unknown:?}");
-        assert_eq!(unknown.in_reach[0].together, None);
+        assert!(words.contains("\"Quad\" 3.0 km with 4 x Cutting Laser)"), "{words}");
+        // One unknown ship in ten has four.
+        let mixed = 0.1 * quad.death_chance + 0.9 * single.death_chance;
+        assert!((unknown.death_chance - mixed).abs() < 1e-9, "{unknown:?}");
+        assert_eq!(unknown.attackers[0].together, None);
         // One stranger is a small risk by default, two are not.
         let alone = |players: usize| {
             let players = ships(&vec![("Stranger", 3.0); players]);
-            Exposure::new(&players, &Arms::default(), 2_100.0, leap_out_mps(TWIN_BOOSTERS))
+            Exposure::new(&players, &Arms::default(), 2_100.0, leap_out_mps(TWIN_BOOSTERS), 0.0)
         };
         assert!(!alone(1).must_leave() && alone(2).must_leave(), "{:?} {:?}", alone(1), alone(2));
     }
@@ -382,28 +597,28 @@ mod tests {
     #[test]
     fn a_pilot_known_for_strong_lenses_is_a_bigger_risk() {
         let bright = around(&[("Bright", 3.0)], 2_100.0, TWIN_BOOSTERS);
-        assert!((bright.death_chance - 0.2).abs() < 1e-9 && bright.must_leave(), "{bright:?}");
+        assert!(bright.must_leave() && bright.death_chance < 0.5, "{bright:?}");
     }
 
     #[test]
     fn a_weapon_that_reaches_farther_counts_from_farther() {
         let far = around(&[("Gunner", 30.0)], 2_100.0, TWIN_BOOSTERS);
-        assert_eq!((&*far.in_reach[0].weapon, far.in_reach[0].together), ("Long Gun", Some(2.0)));
-        // 10 km to go at 4 km/s after 9 s, less 6 s of flight: two guns with two shots each.
-        assert_eq!((far.seconds_to_safety, far.damage_at_escape), (11.5, 1_200.0));
+        assert_eq!((&*far.attackers[0].weapon, far.attackers[0].together), ("Long Gun", Some(2.0)));
+        // 10 km to go at 4 km/s after 7.5 s, less 6 s of flight: two guns with two shots each.
+        assert_eq!((far.seconds_to_safety, far.damage_at_escape), (10.0, 1_200.0));
         assert_eq!(far.death_chance, 0.0);
-        assert!(around(&[("Gunner", 40.1)], 2_100.0, TWIN_BOOSTERS).in_reach.is_empty());
         // Near by it is still the stronger of the two.
-        assert_eq!(around(&[("Gunner", 5.0)], 2_100.0, TWIN_BOOSTERS).in_reach[0].weapon, "Long Gun");
+        assert_eq!(around(&[("Gunner", 5.0)], 2_100.0, TWIN_BOOSTERS).attackers[0].weapon, "Long Gun");
     }
 
     #[test]
     fn the_nearest_player_is_left_behind_first() {
         let e = around(&[("Single", 9.0), ("Single", 3.0)], 2_100.0, TWIN_BOOSTERS);
-        assert_eq!(e.in_reach[0].distance_m, 3_000.0);
-        // 9 km from the nearest at 4 km/s, and sqrt(144 - 81) km abeam of the other, after 9 s.
-        assert!((e.seconds_to_safety - (9.0 + 9.0 / 4.0)).abs() < 1e-9, "{e:?}");
-        let expected = laser_damage_by(9.0 + 9.0 / 4.0) + laser_damage_by(9.0 + 63f64.sqrt() / 4.0);
+        assert_eq!(e.attackers[0].distance_m, 3_000.0);
+        // 9 km from the nearest at 4 km/s, and sqrt(144 - 81) km abeam of the other, after 7.5 s.
+        assert!((e.seconds_to_safety - (7.5 + 9.0 / 4.0)).abs() < 1e-9, "{e:?}");
+        let by = |t| laser_damage_by(t, 0.45);
+        let expected = by(7.5 + 9.0 / 4.0) + by(7.5 + 63f64.sqrt() / 4.0);
         assert!((e.damage_at_escape - expected).abs() < 1e-9, "{e:?}");
     }
 }

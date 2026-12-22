@@ -2035,7 +2035,7 @@ async fn cmd_status(
         snap.aggressors.len()
     );
     if let Some(danger) = &snap.danger
-        && !danger.in_reach.is_empty()
+        && !danger.attackers.is_empty()
     {
         println!("Risk: {}", danger.reason());
     }

@@ -68,7 +68,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// Minimum fuel bay level (kg) before the idle/P1 fuel guard automatically refuels from cargo.
 pub const FUEL_GUARD_LOW_KG: f64 = 150.0;
@@ -1864,8 +1865,7 @@ async fn run_arbiter_daemon_session_inner(
     let mut industry_slots: HashMap<String, IndustrySlot> = HashMap::new();
     let mut cargo_counts: HashMap<String, u64> = HashMap::new();
     let mut fitted_leap_id: Option<Value> = None;
-    // The Leap under way and the goal it belongs to.
-    let mut leap_leg: Option<(String, LeapLeg)> = None;
+    let mut leap_leg: Option<LeapUnderWay> = None;
     let mut fitted_miner_id: Option<Value> = None;
     let mut fitted_weapon_id: Option<Value> = None;
     let mut fitted_weapon_range_m: f64 = 0.0;
@@ -2038,15 +2038,8 @@ async fn run_arbiter_daemon_session_inner(
         let industry_wakeup = signals.take_industry_job_ready();
 
         // Engage or release the Leap under way first, because at 7 km/s a late release overshoots.
-        if let Some((_, leg)) = leap_leg.as_mut() {
-            match leg.look(client).await {
-                Ok(LegState::Flying(_) | LegState::Coasting(_)) => {}
-                ended => {
-                    log_leap_refusal(base_options, &ended);
-                    leg.release(client).await;
-                    leap_leg = None;
-                }
-            }
+        if let Some(leap) = leap_leg.take() {
+            leap_leg = leap.look(client, base_options).await;
         }
 
         // 1. OBSERVE: one batched 1 Hz telemetry RPC + cached static occluders + 3D player coords.
@@ -3190,7 +3183,7 @@ async fn run_arbiter_daemon_session_inner(
 
         // 5. ACTUATE: execute winning commands sequentially on our single owner pipe.
         for win in winners {
-            if let Some((owner, leg)) = leap_leg.as_mut() {
+            if let Some(leap) = leap_leg.as_mut() {
                 let moves_ship = matches!(
                     win.resource,
                     ResourceSlot::HullMotion | ResourceSlot::CastSlot
@@ -3199,11 +3192,13 @@ async fn run_arbiter_daemon_session_inner(
                     ShipCommand::ExecuteStep { .. } | ShipCommand::Refuel { .. }
                 );
                 // The goal that started the Leap repeats its fly_to every tick until it arrives.
-                if *owner == win.goal_id && matches!(win.command, ShipCommand::FlyToPoint { .. }) {
+                if leap.goal_id == win.goal_id
+                    && matches!(win.command, ShipCommand::FlyToPoint { .. })
+                {
                     continue;
                 }
                 if moves_ship {
-                    leg.release(client).await;
+                    leap.leg.release(client).await;
                     leap_leg = None;
                 }
             }
@@ -3351,16 +3346,14 @@ async fn run_arbiter_daemon_session_inner(
                                     &world.ws,
                                     !world.snap.aggressors.is_empty(),
                                 );
-                                let mut leg = if under_fire {
+                                let leg = if under_fire {
                                     LeapLeg::away(client, id, *point).await
                                 } else {
                                     LeapLeg::toward(client, id, *point, *distance).await
                                 };
-                                let first = leg.look(client).await;
-                                log_leap_refusal(base_options, &first);
-                                if matches!(first, Ok(LegState::Flying(_))) {
-                                    leap_leg = Some((win.goal_id.clone(), leg));
-                                }
+                                let goal_id = win.goal_id.clone();
+                                let leap = LeapUnderWay { goal_id, leg, due: Instant::now() };
+                                leap_leg = leap.look(client, base_options).await;
                             }
                         }
                         ShipCommand::SetShipPower { powered: true } => {
@@ -3593,10 +3586,49 @@ async fn run_arbiter_daemon_session_inner(
 
         write_daemon_status(&config.status_file, &status);
 
-        // Wait up to tick_interval (default 1 s) or wake in <1 ms on urgent Pipe 1 events.
-        let remaining = config.tick_interval.saturating_sub(tick_started.elapsed());
-        if remaining > Duration::ZERO {
-            signals.wait_or_timeout(remaining).await;
+        // Wait up to tick_interval (default 1 s) or wake in <1 ms on urgent Pipe 1 events. A Leap under
+        // way gets its looks on time meanwhile, and the next tick starts at once when it is over.
+        let tick_ends = tick_started + config.tick_interval;
+        loop {
+            let due = leap_leg.as_ref().map_or(tick_ends, |leap| leap.due.min(tick_ends));
+            let woken = signals.wait_or_timeout(due - Instant::now()).await;
+            if woken || Instant::now() >= tick_ends {
+                break;
+            }
+            let Some(leap) = leap_leg.take() else { break };
+            leap_leg = leap.look(client, base_options).await;
+            if leap_leg.is_none() {
+                break;
+            }
+        }
+    }
+}
+
+/// A Leap the daemon is flying.
+struct LeapUnderWay {
+    /// The goal it belongs to.
+    goal_id: String,
+    leg: LeapLeg,
+    /// When the leg wants its next look.
+    due: Instant,
+}
+
+impl LeapUnderWay {
+    /// Engages or releases the Leap when a look is due. `None` once the leg is over.
+    async fn look(mut self, client: &mut impl GhostClient, options: &RunOptions) -> Option<Self> {
+        if Instant::now() < self.due {
+            return Some(self);
+        }
+        match self.leg.look(client).await {
+            Ok(LegState::Flying(wait) | LegState::Coasting(wait)) => {
+                self.due = Instant::now() + wait;
+                Some(self)
+            }
+            ended => {
+                log_leap_refusal(options, &ended);
+                self.leg.release(client).await;
+                None
+            }
         }
     }
 }
@@ -6144,6 +6176,10 @@ mod tests {
             None
         }
 
+        fn since_landing(&self) -> Option<Duration> {
+            None
+        }
+
         fn holds_lease(&self) -> bool {
             self.mock.holds_lease()
         }
@@ -6271,7 +6307,6 @@ mod tests {
         overlay_path: Option<std::path::PathBuf>,
     ) -> (ArbiterState, Vec<Value>) {
         let dir = temp_dir(tag);
-        game.tick_s = 1.0;
         if let Some(steps) = mission {
             let path = dir.join("mission.json");
             std::fs::write(&path, steps).unwrap();
@@ -6294,7 +6329,7 @@ mod tests {
             fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
-            tick_interval: Duration::ZERO,
+            tick_interval: Duration::from_secs(1),
             max_ticks,
         };
         let log_path = dir.join("watch.ndjson");
@@ -6308,7 +6343,6 @@ mod tests {
             &LocalOverlay::default(),
             &RunOptions {
                 external_lease_renewer: true,
-                poll_interval: Duration::ZERO,
                 log: Some(sink.clone()),
                 ..RunOptions::default()
             },
@@ -6355,13 +6389,36 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn daemon_escape_after_a_landing_starts_once_the_game_gives_the_ship_back() {
-        let (mut game, _) = game_with_far_shade();
-        game.landed_s = 0.0;
-        watch_game(&mut game, "escape_after_landing", 14, None).await;
-        assert_eq!(game.too_early, 1, "the escape did not begin while the game had the ship");
-        let engaged_s = game.engaged.first().map(|engaged| engaged.0);
-        assert!(engaged_s.is_some_and(|s| s < 13.0), "Leap at {engaged_s:?} s, ship free at 6.1 s");
+    async fn daemon_escape_after_a_landing_starts_the_moment_the_game_gives_the_ship_back() {
+        for hold_s in [6.13, 17.41] {
+            let (mut game, _) = game_with_far_shade();
+            (game.landed_s, game.hold_s) = (0.0, hold_s);
+            watch_game(&mut game, "escape_after_landing", 26, None).await;
+            assert_eq!(game.too_early, 1, "the escape did not begin while the game had the ship");
+            let (flown_s, engaged_s) = (game.flown_from[0].0, game.engaged[0].0);
+            assert!(flown_s - hold_s < 0.7, "free at {hold_s} s, off at {flown_s:.2} s");
+            // The nose is 102 degrees off the line to the shade, which it turns within 2.6 s.
+            assert!(engaged_s - flown_s < 3.0, "off at {flown_s:.2} s, Leap at {engaged_s:.2} s");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_that_lands_beside_a_group_is_off_the_moment_the_game_gives_it_back() {
+        let hold_s = 17.41;
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        (game.landed_s, game.hold_s) = (0.0, hold_s);
+        let place = |km: f64| [500_000.0, km * 1_000.0, 0.0];
+        game.players = [("First", 3.0), ("Second", 4.0), ("Third", 5.0)]
+            .map(|(name, km)| (name, place(km), [0.0; 3]))
+            .into();
+        let (_, log) = watch_game(&mut game, "landing_beside_a_group", 26, None).await;
+        let verdict = &named(&log, "group_fire")[0];
+        assert_eq!(verdict["verdict"], "leave");
+        assert!(verdict["held_s"].as_f64().unwrap() > 6.0, "{verdict}");
+        let (flown_s, engaged_s) = (game.flown_from[0].0, game.engaged[0].0);
+        assert!(flown_s - hold_s < 0.7, "free at {hold_s} s, off at {flown_s:.2} s");
+        // The nose is 90 degrees off the way out, and the Leap may start at 60.
+        assert!(engaged_s - flown_s < 1.3, "off at {flown_s:.2} s, Leap at {engaged_s:.2} s");
     }
 
     fn named(log: &[Value], name: &str) -> Vec<Value> {
@@ -6405,10 +6462,10 @@ mod tests {
         let verdicts = named(&log, "group_fire");
         let told: Vec<_> = verdicts
             .iter()
-            .map(|v| (v["verdict"].as_str().unwrap(), v["in_reach"].as_array().unwrap().len()))
+            .map(|v| (v["verdict"].as_str().unwrap(), v["attackers"].as_array().unwrap().len()))
             .collect();
         assert_eq!((told[0], told[told.len() - 1]), (("leave", 3), ("stay", 0)), "{told:?}");
-        assert!(verdicts[0]["death_chance"].as_f64().unwrap() > 0.99);
+        assert!(verdicts[0]["death_chance"].as_f64().unwrap() > 0.5);
         assert!(verdicts[0]["damage_at_escape"].as_f64().unwrap() > 2_100.0);
         assert!(verdicts[0]["seconds_to_safety"].as_f64().unwrap() > 9.0);
     }
@@ -6428,7 +6485,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&beside);
 
             let verdicts = named(&log, "group_fire");
-            let told = |i: usize| (&verdicts[i]["verdict"], &verdicts[i]["in_reach"][0]["together"]);
+            let told = |i: usize| (&verdicts[i]["verdict"], &verdicts[i]["attackers"][0]["together"]);
             assert_eq!(told(0), (&json!("stay"), &Value::Null), "{tag}");
             if leaves {
                 assert_eq!(told(1), (&json!("leave"), &json!(4.0)));
@@ -6583,6 +6640,10 @@ mod tests {
         }
 
         fn kept_temperature(&mut self) -> Option<&mut Option<gmind_client::KeptReply>> {
+            None
+        }
+
+        fn since_landing(&self) -> Option<Duration> {
             None
         }
 

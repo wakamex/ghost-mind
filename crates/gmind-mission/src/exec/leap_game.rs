@@ -6,10 +6,11 @@
 //! makes the game refuse `fly_to`, and its speed limit shows a second late. A read takes 0.05 s and an
 //! order 0.25 s. Wrecks show within 300 km until they are looted, from 2.5 km.
 //!
-//! After a landing the game lists what is around the ship 0.3 to 1 s later, and has the ship for 6.1 s:
-//! until then it ends flights at once and refuses scans. A scan takes 7.2 s. The game takes 20 requests
-//! a second and up to 40 at once, and a test that sends more fails. Tests that use the ship run on a
-//! paused clock, which follows its time.
+//! After a landing the game lists what is around the ship 0.3 to 1 s later, and has the ship for 6.1 s
+//! or more: until then it ends flights at once and refuses scans. A scan takes 7.2 s and shows what it
+//! finds after 1.1 s, some of it for 3.3 s only. The game takes 20 requests a second and up to 40 at
+//! once, and a test that sends more fails. Tests that use the ship run on a paused clock, which goes on
+//! with every request and which the ship follows when something else waits.
 //!
 //! A jump takes 6 s. Then the game names the next system while the ship still has its old id and place,
 //! then gives neither and refuses to list ships, and then has the ship there, under some Strain.
@@ -20,6 +21,7 @@ use gmind_client::{GameError, GhostClient, KeptReply, MockClient};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::Duration;
+use tokio::time::Instant;
 
 const CRUISE_MPS: f64 = 77.7;
 const TURN_RAD_S: f64 = 0.7;
@@ -30,12 +32,16 @@ const REQUESTS_AT_ONCE: f64 = 40.0;
 const CAST_FUEL_KG: f64 = 165.0;
 /// Time from the commit of a cast to its landing.
 const CAST_S: f64 = 20.0;
-/// Time the game has the ship after a landing.
-const TAKEN_S: f64 = 6.1;
 /// Times after a landing at which the objects around the ship are listed, in two batches.
 const LISTED_S: [f64; 2] = [0.31, 0.96];
 const SCAN_S: f64 = 7.2;
+/// Time from the start of a scan until what it finds is listed.
+const FOUND_S: f64 = 1.1;
+/// Time after which some of that is gone again.
+const FLEETING_S: f64 = 3.3;
 const SHOWN_M: f64 = 300_000.0;
+/// How close the ship has to come to what only a scan shows from afar.
+const HIDDEN_SHOWN_M: f64 = 67_000.0;
 /// A plotted cast can be committed when the nose is this close to its line.
 const CIRCLE_RAD: f64 = 0.242;
 const LOOT_REACH_M: f64 = 2_500.0;
@@ -54,8 +60,6 @@ pub(crate) struct LeapGame {
     pub leap_mps: f64,
     pub mass_kg: f64,
     pub capacitor_mj: f64,
-    /// Time the daemon waits between ticks, charged to the reading each tick starts with.
-    pub tick_s: f64,
     /// The game holds the ship, as it does for a while after a cast lands: it does not turn.
     pub held: bool,
     /// Centre and radius of a rock that casts a shadow away from a sun at the origin.
@@ -65,8 +69,8 @@ pub(crate) struct LeapGame {
     pub released: Vec<(f64, Vec3)>,
     pub stops: usize,
     pub refused_flights: usize,
-    /// Where the ship was when each flight was ordered.
-    pub flown_from: Vec<Vec3>,
+    /// Time and position of every flight ordered.
+    pub flown_from: Vec<(f64, Vec3)>,
     /// Length of the longest flight ordered.
     pub longest_flight_m: f64,
     pub fuel_kg: f64,
@@ -74,8 +78,9 @@ pub(crate) struct LeapGame {
     pub order_s: f64,
     /// Id, group and place of the wrecks to find and loot.
     pub wrecks: Vec<(&'static str, &'static str, Vec3)>,
-    /// Ids of the wrecks that show only after a scan.
+    /// Ids of the wrecks that only a scan shows from afar, and of those it shows for `FLEETING_S`.
     pub hidden: Vec<&'static str>,
+    pub fleeting: Vec<&'static str>,
     /// Ids looted, in order.
     pub looted: Vec<&'static str>,
     /// Closest the ship has come to a wreck.
@@ -92,8 +97,9 @@ pub(crate) struct LeapGame {
     pub commit_delays_s: Vec<f64>,
     /// Scans and flights ordered while the game had the ship.
     pub too_early: usize,
-    /// When the last cast landed.
+    /// When the last cast landed, and for how long the game has the ship after that.
     pub landed_s: f64,
+    pub hold_s: f64,
     /// Times, from the start of a cut, between which the mining beam misses its rock.
     pub beam_misses_s: (f64, f64),
     /// How long each cut lasted.
@@ -116,7 +122,9 @@ pub(crate) struct LeapGame {
     landing: Option<(f64, Vec3)>,
     landed: bool,
     beam_since_s: Option<f64>,
-    scan_ends_s: Option<f64>,
+    /// When the last scan started, and whether it is still under way.
+    scan_since_s: f64,
+    scanning: bool,
     /// Whether the ship has been fast since it last came to rest.
     fast: bool,
     /// Events since the last wait.
@@ -126,6 +134,8 @@ pub(crate) struct LeapGame {
     guided: Option<(Vec3, f64)>,
     last_end: Value,
     temperature: Option<KeptReply>,
+    /// The clock at `time_s`.
+    clock: Instant,
 }
 
 impl LeapGame {
@@ -172,7 +182,6 @@ impl LeapGame {
             leap_mps: 6_996.0,
             mass_kg: 1_750_000.0,
             capacitor_mj: 250.0,
-            tick_s: 0.0,
             held: false,
             rock: None,
             engaged: Vec::new(),
@@ -185,6 +194,7 @@ impl LeapGame {
             order_s: 0.25,
             wrecks: Vec::new(),
             hidden: Vec::new(),
+            fleeting: Vec::new(),
             looted: Vec::new(),
             closest_m: f64::INFINITY,
             plots: Vec::new(),
@@ -195,6 +205,7 @@ impl LeapGame {
             commit_delays_s: Vec::new(),
             too_early: 0,
             landed_s: f64::NEG_INFINITY,
+            hold_s: 6.1,
             beam_misses_s: (f64::INFINITY, f64::INFINITY),
             cuts_s: Vec::new(),
             gate: None,
@@ -207,13 +218,15 @@ impl LeapGame {
             landing: None,
             landed: false,
             beam_since_s: None,
-            scan_ends_s: None,
+            scan_since_s: f64::NEG_INFINITY,
+            scanning: false,
             fast: false,
             events: Vec::new(),
             requests_left: REQUESTS_AT_ONCE,
             guided: None,
             last_end: Value::Null,
             temperature: None,
+            clock: Instant::now(),
         }
     }
 
@@ -223,7 +236,7 @@ impl LeapGame {
 
     /// Whether the game has the ship, as it does for a while after a landing.
     fn taken(&self) -> bool {
-        self.time_s < self.landed_s + TAKEN_S
+        self.time_s < self.landed_s + self.hold_s
     }
 
     /// How many of the `JUMP_S` have passed.
@@ -261,10 +274,16 @@ impl LeapGame {
     }
 
     fn shows(&self, wreck: &(&'static str, &'static str, Vec3)) -> bool {
-        norm(sub(wreck.2, self.position)) <= SHOWN_M
-            && self.time_s >= self.landed_s + LISTED_S[1]
-            && !self.hidden.contains(&wreck.0)
-            && !self.looted.contains(&wreck.0)
+        let distance_m = norm(sub(wreck.2, self.position));
+        let in_view = if self.hidden.contains(&wreck.0) {
+            let shown_s = self.time_s - self.scan_since_s - FOUND_S;
+            let fleeting = self.fleeting.contains(&wreck.0);
+            distance_m <= HIDDEN_SHOWN_M
+                || (shown_s >= 0.0 && (!fleeting || shown_s < FLEETING_S))
+        } else {
+            distance_m <= SHOWN_M
+        };
+        in_view && self.time_s >= self.landed_s + LISTED_S[1] && !self.looted.contains(&wreck.0)
     }
 
     fn shaded(&self) -> bool {
@@ -364,11 +383,12 @@ impl LeapGame {
                 self.events.push("beam_hit_changed");
             }
         }
-        if self.scan_ends_s.take_if(|at| self.time_s >= *at).is_some() {
-            let (wrecks, here) = (&self.wrecks, self.position);
-            self.hidden.retain(|id| {
-                wrecks.iter().any(|w| w.0 == *id && norm(sub(w.2, here)) > SHOWN_M)
-            });
+        let scanned_s = self.time_s - self.scan_since_s;
+        if (scanned_s - FOUND_S).abs() < STEP_S / 2.0 {
+            self.events.extend(self.hidden.iter().map(|_| "object_added"));
+        }
+        if self.scanning && scanned_s >= SCAN_S {
+            self.scanning = false;
             self.events.push("scan_finished");
         }
     }
@@ -413,7 +433,7 @@ impl LeapGame {
                     Some(id) => self.ball(id).unwrap(),
                     None => ([at("x"), at("y"), at("z")], 0.0),
                 };
-                self.flown_from.push(self.position);
+                self.flown_from.push((self.time_s, self.position));
                 self.longest_flight_m = self.longest_flight_m.max(norm(sub(point, self.position)));
                 let gap = args["distance"].as_f64().filter(|d| *d > 0.0).unwrap_or(500.0);
                 self.guided = Some((point, radius + gap));
@@ -497,7 +517,7 @@ impl LeapGame {
                 {"label": "Inertia Modifier", "value": 2.1}
             ]}]}),
             "get_cast_quote" => self.quote([at("x"), at("y"), at("z")]),
-            "directional_scan" if self.scan_ends_s.is_some() => {
+            "directional_scan" if self.scanning => {
                 return Some(Err(anyhow!(GameError::new(-32000, "busy", "module busy"))));
             }
             "directional_scan" => {
@@ -505,7 +525,7 @@ impl LeapGame {
                     self.too_early += 1;
                     self.events.push("scan_finished");
                 } else {
-                    self.scan_ends_s = Some(self.time_s + SCAN_S);
+                    (self.scan_since_s, self.scanning) = (self.time_s, true);
                 }
                 json!({"issued": true})
             }
@@ -618,11 +638,19 @@ fn turned(from: Vec3, to: Vec3, angle: f64) -> Vec3 {
 
 impl LeapGame {
     pub async fn pass(&mut self, seconds: f64) {
-        self.advance(seconds);
         tokio::time::advance(Duration::from_secs_f64(seconds)).await;
+        self.catch_up();
+    }
+
+    /// Brings the ship up to the clock.
+    fn catch_up(&mut self) {
+        let steps = (self.clock.elapsed().as_secs_f64() / STEP_S + 1e-3).floor();
+        self.clock += Duration::from_secs_f64(steps * STEP_S);
+        self.advance(steps * STEP_S);
     }
 
     fn take_requests(&mut self, count: usize) {
+        self.catch_up();
         self.requests_left -= count as f64;
         assert!(self.requests_left >= 0.0, "more requests than the game takes at {} s", self.time_s);
     }
@@ -641,9 +669,8 @@ impl GhostClient for LeapGame {
     }
 
     async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
-        let starts_tick = calls.iter().any(|(command, _)| *command == "get_vitals");
         self.take_requests(calls.len());
-        self.pass(if starts_tick { READ_S + self.tick_s } else { READ_S }).await;
+        self.pass(READ_S).await;
         let mut replies = Vec::new();
         for (command, arguments) in calls {
             *self.calls.entry(command.to_string()).or_default() += 1;
@@ -659,6 +686,10 @@ impl GhostClient for LeapGame {
         Some(&mut self.temperature)
     }
 
+    fn since_landing(&self) -> Option<Duration> {
+        Duration::try_from_secs_f64(self.time_s - self.landed_s).ok()
+    }
+
     fn holds_lease(&self) -> bool {
         self.mock.holds_lease()
     }
@@ -668,10 +699,11 @@ impl GhostClient for LeapGame {
     }
 
     async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+        self.catch_up();
         let until_s = self.time_s + timeout.as_secs_f64();
         loop {
             let news = std::mem::take(&mut self.events);
-            if let Some(name) = news.iter().find(|name| names.contains(name)) {
+            if let Some(name) = names.iter().find(|name| news.contains(name)) {
                 return Ok(Some(json!({"event": name, "payload": {}})));
             }
             if self.time_s + STEP_S / 2.0 >= until_s {

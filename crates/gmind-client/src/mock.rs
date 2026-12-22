@@ -330,6 +330,10 @@ impl GhostClient for MockClient {
         None
     }
 
+    fn since_landing(&self) -> Option<Duration> {
+        None
+    }
+
     fn holds_lease(&self) -> bool {
         self.holds_lease
     }

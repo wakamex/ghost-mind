@@ -346,6 +346,10 @@ impl<T: GhostClient> GhostClient for LoggingClient<T> {
         self.inner.kept_temperature()
     }
 
+    fn since_landing(&self) -> Option<Duration> {
+        self.inner.since_landing()
+    }
+
     fn holds_lease(&self) -> bool {
         self.inner.holds_lease()
     }
@@ -399,10 +403,10 @@ mod tests {
         let path = dir.path().join("watch.ndjson");
         let sink = LogSink::spawn(&path, "gmind-test").unwrap();
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
-        // It passes 5 km away and is within 12 km for 44 s.
+        // It passes 5 km away and is too far off to come in time after 100 s.
         game.players = vec![("Passer", [500_000.0, 5_000.0, 15_000.0], [0.0, 0.0, -500.0])];
         let mut client = LoggingClient::new(game, sink.clone());
-        for _ in 0..40 {
+        for _ in 0..60 {
             read_safety_snapshot(&mut client, &SafetyLimits::default()).await.unwrap();
             client.wait_event(&[], Duration::from_secs(2)).await.unwrap();
         }
@@ -411,7 +415,7 @@ mod tests {
         let records = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
         let verdicts: Vec<_> = records
             .filter(|r| r["name"] == "group_fire" && r["kind"] == "decision")
-            .map(|r| (r["payload"]["verdict"].clone(), r["payload"]["in_reach"][0]["name"].clone()))
+            .map(|r| (r["payload"]["verdict"].clone(), r["payload"]["attackers"][0]["name"].clone()))
             .collect();
         assert_eq!(verdicts, [(json!("stay"), json!("Passer")), (json!("stay"), Value::Null)]);
     }

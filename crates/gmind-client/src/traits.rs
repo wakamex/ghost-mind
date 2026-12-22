@@ -64,8 +64,9 @@ pub trait GhostClient {
     async fn renew(&mut self, ttl_seconds: u32) -> Result<Value>;
 
     /// Waits up to `timeout` for one of the named game events, keeping the connection and lease
-    /// alive. Any combat event ends the wait too. Returning `Ok(None)` means no such event arrived
-    /// before `timeout` (or this connection has no event feed).
+    /// alive. Any combat event ends the wait too. When several came, the one named first counts and the
+    /// others are over. Returning `Ok(None)` means no such event arrived before `timeout` (or this
+    /// connection has no event feed).
     async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>>;
 
     /// Runs 1 to `MAX_BATCH_CALLS` (16) read commands. Defaults to sequential calls; live clients
@@ -93,6 +94,10 @@ pub trait GhostClient {
     /// A client without such room has the temperature read at every look. There is no default, because a
     /// wrapper that forgets to pass this on would go unnoticed.
     fn kept_temperature(&mut self) -> Option<&mut Option<KeptReply>>;
+
+    /// Time since the ship last landed from a cast, after which the game keeps hold of it for some
+    /// seconds. `None` when this client has heard of no landing. No default either, for the same reason.
+    fn since_landing(&self) -> Option<Duration>;
 }
 
 /// Parses a transient Ghost Protocol throttle or rate-limit refusal into a retry delay.

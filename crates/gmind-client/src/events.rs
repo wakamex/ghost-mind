@@ -7,7 +7,9 @@
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 /// Events kept for a wait that starts after they arrived.
 const KEPT: usize = 256;
@@ -23,6 +25,8 @@ pub struct EventFeed {
 struct EventLog {
     count: u64,
     latest: VecDeque<Event>,
+    /// When the ship last landed from a cast.
+    landed: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -41,12 +45,22 @@ impl EventFeed {
             log.latest.pop_front();
         }
         log.latest.push_back(Event { name: name.to_owned(), urgent, body });
+        if name == "cast_arrived" {
+            log.landed = Some(Instant::now());
+        }
         drop(log);
         self.arrived.notify_waiters();
     }
 
+    /// Time since the ship last landed from a cast, if it has.
+    pub fn since_landing(&self) -> Option<Duration> {
+        let log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+        log.landed.map(|at| at.elapsed())
+    }
+
     /// Waits for an event that is urgent or has one of `names`, counting those that came since
-    /// `seen`, and moves `seen` up to now. A burst of events therefore ends one wait, not many.
+    /// `seen`, and moves `seen` up to now. A burst of events therefore ends one wait, not many, and the
+    /// one named first in `names` counts.
     pub async fn next(&self, seen: &mut u64, names: &[&str]) -> Value {
         loop {
             let arrived = self.arrived.notified();
@@ -63,11 +77,16 @@ impl EventFeed {
         let log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
         let fresh = usize::try_from(log.count - *seen).unwrap_or(KEPT).min(log.latest.len());
         *seen = log.count;
+        let rank = |event: &Event| {
+            let named = names.iter().position(|name| *name == event.name);
+            if event.urgent { Some(0) } else { named }
+        };
         log.latest
             .iter()
             .skip(log.latest.len() - fresh)
-            .find(|event| event.urgent || names.contains(&event.name.as_str()))
-            .map(|event| event.body.clone())
+            .filter_map(|event| Some((rank(event)?, event)))
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, event)| event.body.clone())
     }
 }
 
@@ -105,6 +124,32 @@ mod tests {
         }
         assert!(next(&feed, &mut seen, &["object_added"]).await.is_some());
         assert!(next(&feed, &mut seen, &["object_added"]).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_burst_ends_a_wait_with_the_event_named_first() {
+        let feed = EventFeed::default();
+        let mut seen = 0;
+        for name in ["object_added", "scan_finished", "object_added"] {
+            feed.push(name, json!(name), false);
+        }
+        let names = ["scan_finished", "object_added"];
+        assert_eq!(next(&feed, &mut seen, &names).await, Some(json!("scan_finished")));
+        assert_eq!(next(&feed, &mut seen, &names).await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_time_since_a_landing_outlasts_the_events_that_follow_it() {
+        let feed = EventFeed::default();
+        assert_eq!(feed.since_landing(), None);
+        feed.push("cast_arrived", json!("landed"), false);
+        for _ in 0..2 * KEPT {
+            feed.push("object_added", Value::Null, false);
+        }
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert_eq!(feed.since_landing(), Some(Duration::from_secs(3)));
+        feed.push("cast_arrived", json!("again"), false);
+        assert_eq!(feed.since_landing(), Some(Duration::ZERO));
     }
 
     #[tokio::test]

@@ -869,9 +869,10 @@ pub const FCU_LEAP_CLEAR_RANGE_M: f64 = 15_000.0;
 pub const ESCAPE_LEAP_MIN_CAP_MJ: f64 = 40.0;
 
 /// Returns `true` when an armed non-NPC attacker, known hostile, or threatening unknown player is
-/// within `FCU_LEAP_CLEAR_RANGE_M` (15 km) AND the ship has online Leap + >= 40 MJ capacitor to
-/// open range first (~2-3 s) instead of sitting stationary through a ~12 s cast charge that
-/// FCU-linked Cutting Laser batteries kill in 1.7-4.6 s.
+/// within `FCU_LEAP_CLEAR_RANGE_M` (15 km), or `leap_first` says that players farther away are as
+/// dangerous, AND the ship has online Leap + >= 40 MJ capacitor to open range first (~2-3 s) instead
+/// of sitting stationary through a ~12 s cast charge that FCU-linked Cutting Laser batteries kill in
+/// 1.7-4.6 s.
 pub fn close_armed_attacker_needs_leap_first(ws: &WorldState, has_aggressors: bool) -> bool {
     if !ws.ship_params.has_online_leap || ws.cap_mj < ESCAPE_LEAP_MIN_CAP_MJ {
         return false;
@@ -905,7 +906,7 @@ pub fn close_armed_attacker_needs_leap_first(ws: &WorldState, has_aggressors: bo
             .nearby_players
             .iter()
             .any(|p| norm(sub(p.pos, ws.pos)) <= FCU_LEAP_CLEAR_RANGE_M);
-    attacker_close || hostile_close || player_close
+    attacker_close || hostile_close || player_close || ws.threats.leap_first
 }
 
 /// Shared combat/thermal/strain cast-escape decision.
