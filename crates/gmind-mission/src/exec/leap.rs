@@ -111,6 +111,8 @@ pub(crate) struct LeapLeg {
     target: Vec3,
     gap_m: f64,
     stop_short_m: f64,
+    /// So near to `target` the leg is over once the Leap is let go, however fast the ship still coasts.
+    done_within_m: f64,
     spare_s: f64,
     /// The leg only opens range.
     is_away: bool,
@@ -145,6 +147,7 @@ impl LeapLeg {
             target,
             gap_m,
             stop_short_m: (gap_m + 1_500.0).max(2_000.0),
+            done_within_m: 0.0,
             spare_s: RELEASE_SPARE_S,
             is_away: false,
             min_cos: ON_LINE_COS,
@@ -163,15 +166,18 @@ impl LeapLeg {
     }
 
     /// A leg that comes to rest `stop_short_m` short of `target`, as exactly as releases take effect.
-    /// A late one runs on along the line, so the line has to pass beside whatever is there.
+    /// A late one runs on along the line, so the line has to pass beside whatever is there. The leg is over
+    /// before that when the coasting ship comes within `done_within_m` of `target`.
     pub(crate) async fn resting(
         client: &mut impl GhostClient,
         module_id: Value,
         target: Vec3,
         stop_short_m: f64,
+        done_within_m: f64,
     ) -> Self {
         Self {
             stop_short_m,
+            done_within_m,
             spare_s: 0.0,
             ..Self::toward(client, module_id, target, 0.0).await
         }
@@ -305,7 +311,11 @@ impl LeapLeg {
                 } else {
                     coast_due(speed, COASTED_MPS, self.tau_s, COAST_LOOK)
                 };
-                Ok(if speed < self.coasted_mps() || !self.patience.lasts(wait) {
+                // On its way a coasting ship loses that way over `tau_s` of its speed.
+                let left_m = norm(to_target) - self.done_within_m;
+                let then_mps = (speed - left_m / self.tau_s).max(1.0);
+                let wait = wait.min(coast_due(speed, then_mps, self.tau_s, COAST_LOOK));
+                Ok(if left_m <= 0.0 || speed < self.coasted_mps() || !self.patience.lasts(wait) {
                     LegState::Over
                 } else {
                     LegState::Coasting(wait)
@@ -427,6 +437,22 @@ mod tests {
                     assert!(engaged_s < 4.0 && turns <= 2, "{case}: {turns} turns, engaged after {engaged_s:.1} s");
                 }
             }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_leg_is_over_the_moment_the_coasting_ship_comes_within_reach() {
+        let start = [500_000.0, 0.0, 0.0];
+        for away_m in [40_000.0, 71_000.0, 102_000.0, 133_000.0, 164_000.0] {
+            let target = add(start, [away_m, 0.0, 0.0]);
+            let mut game = LeapGame::new(start, target, 60.0);
+            let flight = json!({"ball_id": 0, "x": target[0], "y": 0.0, "z": 0.0, "distance": 50.0, "go_around": false});
+            order_flight(&mut game, flight).await.unwrap();
+            let mut leg = LeapLeg::resting(&mut game, json!(LEAP_ID), target, 0.0, 4_000.0).await;
+            let mut lease = LeaseKeeper::for_options(&RunOptions::default());
+            assert!(leg.fly(&mut game, &mut lease, false).await);
+            let left_m = norm(sub(target, game.position));
+            assert!((3_600.0..=4_000.0).contains(&left_m), "{away_m} m: over {left_m:.0} m before the target");
         }
     }
 

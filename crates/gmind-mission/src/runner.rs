@@ -18,7 +18,7 @@ use crate::exec::laid_cast::execute_laid_cast;
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
     MULTIHOP_LEAP_MIN_M, NoWay, WaypointDetourHook, ensure_arrived, fly_into_shade, fly_point, order_flight,
-    travel_near, travel_point_multihop,
+    travel_near, travel_point_multihop, travel_to_gate,
 };
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, Trend, arrival_due, up_to, wait_for};
 use crate::exec::pickup::{come_into_reach, reel_in};
@@ -32,7 +32,7 @@ use crate::group_fire::Exposure;
 use crate::overlay::{AvoidZone, CrechePlan, avoided};
 use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, add, compute_anti_sun_shade_point, find_nearest_occluder, norm,
-    parse_vec3, resolve_mining_module, resolve_module, resolve_stargate, resolve_target, scale,
+    parse_vec3, place_told, resolve_mining_module, resolve_module, resolve_stargate, resolve_target, scale,
     sub,
 };
 use crate::safety::{
@@ -2886,8 +2886,8 @@ async fn execute_go_home(
 
 /// Maximum Stargate surface distance (m) accepted by `jump`.
 const JUMP_RANGE_M: f64 = 2_500.0;
-/// Target distance (m) we close to before calling `jump` (200 m margin inside 2,500 m).
-const JUMP_APPROACH_TARGET_M: f64 = 2_300.0;
+/// Target distance (m) we close to before calling `jump` (50 m margin inside 2,500 m).
+const JUMP_APPROACH_TARGET_M: f64 = 2_450.0;
 /// Guided `fly_to` gap (m) used during normal Stargate approach.
 const JUMP_APPROACH_GAP_M: f64 = 1_500.0;
 /// Tighter guided `fly_to` gap (m) used if `jump` still reports out-of-range.
@@ -2983,19 +2983,14 @@ async fn execute_jump(
         );
     }
 
-    // Long Stargate approaches (e.g. landing 12-500 km off-gate after a site cast) use multi-hop
-    // Leap travel first so the ship closes in ~30 s instead of crawling sublight for minutes and
-    // timing out `max_flight_polls`. The flight after the Leap ends 2.2 km from the gate, in range.
+    // Long Stargate approaches (e.g. landing 12-500 km off-gate after a site cast) go by Leap first, instead of
+    // crawling sublight for minutes and timing out `max_flight_polls`.
     if dist >= MULTIHOP_LEAP_MIN_M
-        && let (Some(ship_pos), Some(dir)) = (
-            snap.position,
-            dir_reply.as_ref().and_then(|d| parse_vec3(&d["direction"])),
-        )
+        && let Some(ball) = snap.position.zip(dir_reply.as_ref()).and_then(|(here, way)| place_told(way, here))
     {
         wait_for_flight_unsuppressed(client, options).await;
-        let approach_point = add(ship_pos, scale(dir, (dist - 1_800.0).max(0.0)));
         let mut exec_ctx = ExecContext::new(baseline_hull_damage, options);
-        let _ = travel_point_multihop(client, approach_point, 400.0, &mut exec_ctx).await?;
+        travel_to_gate(client, &ball, JUMP_APPROACH_TARGET_M - 50.0, &mut exec_ctx).await?;
         dist = client
             .call("get_direction", json!({"ball_id": ball_id}))
             .await
@@ -3004,7 +2999,7 @@ async fn execute_jump(
             .unwrap_or(0.0);
     }
 
-    // Close within JUMP_APPROACH_TARGET_M (2,300 m) with a progress-checked loop so transient
+    // Close within JUMP_APPROACH_TARGET_M (2,450 m) with a progress-checked loop so transient
     // early `fly_to` terminations (such as post-cast suppression or "pilot took control" while
     // the ship is still closing) continue approaching instead of firing an out-of-range `jump`.
     if dist > JUMP_APPROACH_TARGET_M {
@@ -3859,6 +3854,86 @@ mod tests {
         run_mission(&mut game, &jump, &RunOptions::default()).await.unwrap();
         assert_eq!((game.engaged.len(), game.flown_from.len()), (1, 2), "one Leap, one flight more");
         assert_eq!(game.jump_stage(), 3, "ended {:.1} s after the order", game.time_s - game.jumped_s.unwrap());
+    }
+
+    #[cfg(unix)]
+    const CLEAR: &str = r#"echo {"kind":"clear"}"#;
+
+    /// Jumps through a gate whose ball has this radius and is so far away, with a detour hook that runs `hook`.
+    #[cfg(unix)]
+    async fn jump_with(
+        hook: &str,
+        radius_m: f64,
+        away_m: f64,
+        set: impl FnOnce(&mut LeapGame, &mut RunOptions),
+    ) -> LeapGame {
+        let gate = [500_000.0, 0.0, 0.0];
+        let mut game = LeapGame::new(add(gate, [0.0, 0.0, radius_m + away_m]), gate, 140.0);
+        game.gate = Some((gate, radius_m));
+        let detour_hook = Some(WaypointDetourHook::parse_spec(hook).unwrap());
+        let mut options = RunOptions { detour_hook, ..RunOptions::default() };
+        set(&mut game, &mut options);
+        let jump = parse_mission_str(r#"[{"do": "jump", "gate_to": "SYS-B"}]"#).unwrap();
+        run_mission(&mut game, &jump, &options).await.unwrap();
+        assert_eq!((game.engaged.len(), game.jump_stage()), (1, 3), "{away_m} m from a ball of {radius_m} m");
+        game
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_leap_to_a_gate_passes_beside_its_ball_and_the_ship_jumps_while_it_coasts() {
+        for radius_m in [18_200.0, 6_000.0] {
+            for away_m in [14_000.0, 76_000.0, 330_000.0] {
+                let game = jump_with(CLEAR, radius_m, away_m, |_, _| ()).await;
+                let case = format!("{away_m} m from a ball of {radius_m} m");
+                assert_eq!(game.flown_from.len(), 1, "{case}: only the flight that turns the ship");
+                let after_s = game.jumped_s.unwrap() - game.released[0].0;
+                assert!(after_s < 12.0, "{case}: jumped {after_s:.1} s after the Leap");
+                assert!((1_950.0..2_450.0).contains(&game.closest_m), "{case}: passed at {:.0} m", game.closest_m);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_leap_that_runs_far_past_the_gate_never_comes_nearer_and_the_ship_flies_back() {
+        for order_s in [0.5, 1.2, 2.5] {
+            let game = jump_with(CLEAR, 18_200.0, 76_000.0, |game, _| game.order_s = order_s).await;
+            assert!(game.closest_m > 1_950.0, "let go after {order_s} s: passed at {:.0} m", game.closest_m);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_leap_ends_short_of_a_gate_when_the_ship_cannot_go_or_stay_beside_it() {
+        let gate = [500_000.0, 0.0, 0.0];
+        let dir = tempfile::tempdir().unwrap();
+        // The way beside the gate leads to a place some 20 km aside, the straight one does not.
+        let hook = dir.path().join("hook.sh");
+        let script = r#"case "$(cat)" in *'"to":[51'*) echo '{"kind":"shut"}';; *) echo '{"kind":"clear"}';; esac"#;
+        std::fs::write(&hook, script).unwrap();
+        let only_straight = format!("sh {}", hook.display());
+        let beside = add(gate, [20_200.0, 0.0, 4_000.0]);
+        let zone = AvoidZone { name: "Den".into(), solar_system_id: None, position: beside, radius_m: 9_000.0 };
+        let still = |name, out_m| (name, add(beside, [out_m, 0.0, 0.0]), [0.0; 3]);
+        let players = vec![still("First", 4_500.0), still("Second", 5_000.0)];
+        for (case, hook, zones, players) in [
+            ("the way is not clear", only_straight.as_str(), vec![], vec![]),
+            ("the hook does not answer", "false", vec![], vec![]),
+            ("the place is one to avoid", CLEAR, vec![zone], vec![]),
+            ("players are beside the place", CLEAR, vec![], players),
+        ] {
+            let game = jump_with(hook, 18_200.0, 76_000.0, |game, options| {
+                (game.players, options.avoid_zones) = (players, zones);
+            })
+            .await;
+            assert_eq!(game.flown_from.len(), 2, "{case}: one flight more after the Leap");
+            let (rest_at, from) = game.flown_from[1];
+            let short_m = norm(sub(from, gate)) - 18_200.0;
+            assert!((3_000.0..6_000.0).contains(&short_m), "{case}: the Leap ended {short_m:.0} m from the gate");
+            let rest_s = game.jumped_s.unwrap() - rest_at;
+            assert!(rest_s < 32.0, "{case}: {rest_s:.0} s for the rest of the way");
+        }
     }
 
     #[tokio::test(start_paused = true)]

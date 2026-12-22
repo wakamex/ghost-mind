@@ -217,7 +217,7 @@ pub(crate) struct LeapGame {
     junk: Vec<u64>,
     /// What was thrown out, and where.
     pub cans: Vec<(String, Vec3)>,
-    /// Closest the ship has come to a wreck.
+    /// Closest the ship has come to a wreck or to the ball of the gate.
     pub closest_m: f64,
     /// Points plotted and points cast to, in order.
     pub plots: Vec<Vec3>,
@@ -845,8 +845,8 @@ impl LeapGame {
                     );
                 }
             }
-            for (_, _, wreck) in &self.wrecks {
-                self.closest_m = self.closest_m.min(norm(sub(*wreck, self.position)));
+            for (centre, radius) in self.wrecks.iter().map(|wreck| (wreck.2, 0.0)).chain(self.gate) {
+                self.closest_m = self.closest_m.min(norm(sub(centre, self.position)) - radius);
             }
             self.happen();
         }

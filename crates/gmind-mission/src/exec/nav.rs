@@ -423,6 +423,9 @@ pub(crate) async fn ensure_arrived(client: &mut impl GhostClient) -> Result<()> 
 /// How far beside an object a Leap passes it. Leaps keep to their line within 30 m, so one that is released
 /// late goes by at this distance instead of hitting.
 const PASS_BESIDE_M: f64 = 1_000.0;
+/// The same for the ball of a Stargate, beside which the ship also comes to rest. A jump works from 2.5 km, so a
+/// ship that is up to 4 km too far or not far enough along the line can still jump from there.
+const PASS_GATE_M: f64 = 2_000.0;
 
 /// Where in a reach of `gap_m` to come to rest. A Leap released 0.12 s early or 0.5 s late still ends
 /// within reach from here.
@@ -430,15 +433,37 @@ pub(crate) fn rest_in_reach_m(gap_m: f64) -> f64 {
     0.7 * gap_m
 }
 
-/// Where to aim a Leap that should rest within `gap_m` of `destination`, and how far short of that
-/// aim it has to stop. `None` when the gap leaves no room to pass beside.
-fn aim_beside(here: Vec3, destination: Vec3, gap_m: f64) -> Option<(Vec3, f64)> {
-    let side = square_to(normalize(sub(destination, here))?)?;
-    let rest_m = rest_in_reach_m(gap_m);
-    (rest_m > PASS_BESIDE_M).then(|| {
-        let short_m = (rest_m * rest_m - PASS_BESIDE_M * PASS_BESIDE_M).sqrt();
-        (add(destination, scale(side, PASS_BESIDE_M)), short_m)
-    })
+/// How a Leap goes beside the body it is meant for, all distances from the body's surface.
+#[derive(Debug, Clone, Copy)]
+struct Pass {
+    /// Where its line runs.
+    beside_m: f64,
+    /// Where the ship comes to rest.
+    rest_m: f64,
+    /// From where on the coasting ship has arrived at any speed.
+    reach_m: Option<f64>,
+}
+
+/// A Leap that passes beside a body.
+#[derive(Debug, Clone, Copy)]
+struct Beside {
+    /// The point of its line that is nearest to the body.
+    aim: Vec3,
+    /// How far before that point the ship comes to rest.
+    short_m: f64,
+    /// How far from that point the ship has arrived at any speed.
+    done_within_m: f64,
+}
+
+/// Where to aim a Leap that passes `body`. `None` when the ship is too close to it for such a line, or when the
+/// ship cannot come to rest so near to it.
+fn aim_beside(here: Vec3, body: &Sphere, pass: Pass) -> Option<Beside> {
+    let near_m = body.radius + pass.beside_m;
+    let along_m = |out_m: f64| (body.radius + out_m).powi(2) - near_m.powi(2);
+    let short_m = along_m(pass.rest_m);
+    let aim = past(here, sub(body.center, here), body.center, near_m)?;
+    let done_within_m = pass.reach_m.map_or(0.0, |reach_m| along_m(reach_m).max(0.0).sqrt());
+    (short_m >= 0.0).then(|| Beside { aim, short_m: short_m.sqrt(), done_within_m })
 }
 
 fn square_to(line: Vec3) -> Option<Vec3> {
@@ -458,12 +483,21 @@ fn aim_past(here: Vec3, destination: Vec3, body: &Sphere) -> Option<Vec3> {
     if !in_between || norm(sub(to_body, scale(line, level_m))) >= keep_m {
         return Some(destination);
     }
+    past(here, way, body.center, keep_m)
+}
+
+/// The point next to the end of `way` on the line that passes `keep_m` beside `center`, on the side where the
+/// way leads. `None` when the ship is nearer to it than that.
+fn past(here: Vec3, way: Vec3, center: Vec3, keep_m: f64) -> Option<Vec3> {
+    let to_body = sub(center, here);
     let sine = keep_m / norm(to_body);
     let ahead = normalize(to_body)?;
-    let aside = normalize(sub(way, scale(ahead, dot(way, ahead)))).or_else(|| square_to(ahead))?;
+    let off = sub(way, scale(ahead, dot(way, ahead)));
+    // Of a way straight through the body only rounding is left, which points anywhere.
+    let aside = if norm(off) > 1e-6 * norm(way) { normalize(off) } else { square_to(ahead) }?;
     (sine < 1.0).then(|| {
-        let past = add(scale(ahead, (1.0 - sine * sine).sqrt()), scale(aside, sine));
-        add(here, scale(past, dot(way, past)))
+        let line = add(scale(ahead, (1.0 - sine * sine).sqrt()), scale(aside, sine));
+        add(here, scale(line, dot(way, line)))
     })
 }
 
@@ -495,7 +529,25 @@ pub(crate) async fn travel_into_reach(
     gap_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    travel(client, destination, gap_m, true, None, ctx).await
+    let pass = Pass { beside_m: PASS_BESIDE_M, rest_m: rest_in_reach_m(gap_m), reach_m: None };
+    travel(client, &spot(destination), gap_m, Some(pass), None, ctx).await
+}
+
+/// Travel to within `gap_m` of the ball of a Stargate, from where the ship can jump at any speed. A Leap passes
+/// beside the ball when the detour hook knows the way to be clear, and otherwise ends short of it as usual.
+pub(crate) async fn travel_to_gate(
+    client: &mut impl GhostClient,
+    ball: &Sphere,
+    gap_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    let pass = Pass { beside_m: PASS_GATE_M, rest_m: PASS_GATE_M, reach_m: Some(gap_m) };
+    travel(client, ball, gap_m, Some(pass), None, ctx).await
+}
+
+/// A place without a size.
+fn spot(center: Vec3) -> Sphere {
+    Sphere { center, radius: 0.0 }
 }
 
 /// Goes to `wanted` beside an object, or to the safest place within `reach_m` of it when players make that
@@ -526,7 +578,7 @@ pub(crate) async fn go_beside(
     }
     let place = place.map_err(|danger| NoWay::too_close(&danger))?;
     if place != wanted {
-        travel(client, place, POINT_GAP_M, false, Some(&body), ctx).await?;
+        travel(client, &spot(place), POINT_GAP_M, None, Some(&body), ctx).await?;
     }
     Ok(place != wanted)
 }
@@ -560,7 +612,7 @@ pub(crate) async fn fly_into_shade(
 ) -> Result<Value> {
     let body = Sphere { center: place.target_centre, radius: place.target_radius_m };
     if place.distance_from_ship_m >= MULTIHOP_LEAP_MIN_M {
-        travel(client, place.shade_point, gap_m, false, Some(&body), ctx).await?;
+        travel(client, &spot(place.shade_point), gap_m, None, Some(&body), ctx).await?;
         // The game gives the shape of an object, and with it the exact place, only from close by.
         place = compute_anti_sun_shade_point(client, &place.target_ball_id, clearance_m).await?;
     }
@@ -581,15 +633,16 @@ pub async fn travel_point_multihop(
     gap_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    travel(client, destination, gap_m, false, None, ctx).await
+    travel(client, &spot(destination), gap_m, None, None, ctx).await
 }
 
-/// Goes to `destination` as [`travel_point_multihop`] says, past the body that it is `around`.
+/// Goes to within `gap_m` of the surface of `to` as [`travel_point_multihop`] says, past the body that it is
+/// `around`. With a `pass`, a Leap goes beside `to` where the detour hook knows the way to be clear.
 async fn travel(
     client: &mut impl GhostClient,
-    destination: Vec3,
+    to: &Sphere,
     gap_m: f64,
-    leap_into_reach: bool,
+    pass: Option<Pass>,
     around: Option<&Sphere>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
@@ -626,19 +679,20 @@ async fn travel(
             )
             .await);
         }
-        let here = snap.position.unwrap_or(destination);
-        let dist = norm(sub(destination, here));
+        let here = snap.position.unwrap_or(to.center);
+        let dist = norm(sub(to.center, here)) - to.radius;
         if dist <= gap_m + 50.0 {
             let _ = client.call("stop", json!({})).await;
             return Ok(report(&snap, hops, leaps_used, dist));
         }
         ensure_within_travel(dist)?;
+        let out = normalize(sub(here, to.center)).unwrap_or_default();
+        let destination = add(to.center, scale(out, to.radius));
         ctx.options.check_destination(snap.solar_system_id, destination)?;
-        if let Some(company) = Box::pin(see_company(client, &snap, &ctx.limits)).await {
-            let danger = company.danger_at(destination);
-            if danger.must_leave() {
-                return Err(NoWay::too_close(&danger).into());
-            }
+        let company = Box::pin(see_company(client, &snap, &ctx.limits)).await;
+        let danger_at = |place: Vec3| company.as_ref().map(|c| c.danger_at(place)).filter(Exposure::must_leave);
+        if let Some(danger) = danger_at(destination) {
+            return Err(NoWay::too_close(&danger).into());
         }
         if hops == 0 {
             wait_for_flight_unsuppressed(client, ctx.options).await;
@@ -660,26 +714,26 @@ async fn travel(
         hops += 1;
         (leg_from_m, leg_since) = (dist, tokio::time::Instant::now());
 
-        let mut beside = (leap_into_reach && dist >= MULTIHOP_LEAP_MIN_M)
-            .then(|| aim_beside(here, destination, gap_m))
-            .flatten();
-        let mut known_clear = false;
+        // Consult optional external local collision/octree detour hook (strictly timed).
+        let ask_hook = |to: Vec3| {
+            let solar_system_id = snap.solar_system_id;
+            let way = DetourQuery { solar_system_id, from: here, to, ship_radius_m: 30.0, surroundings: None };
+            ctx.options.detour_hook.as_ref()?.query(&way).ok()
+        };
+        let beside = pass.filter(|_| dist >= MULTIHOP_LEAP_MIN_M).and_then(|pass| aim_beside(here, to, pass));
+        let beside = beside.filter(|Beside { aim, .. }| {
+            ctx.options.check_destination(snap.solar_system_id, *aim).is_ok()
+                && danger_at(*aim).is_none()
+                && matches!(ask_hook(*aim), Some(DetourReply::Clear))
+        });
         // A guided flight goes around what is in the way. A Leap has to be aimed past it.
         let mut leg_target = destination;
         let mut aim = around.map_or(Some(destination), |body| aim_past(here, destination, body));
-
-        // Consult optional external local collision/octree detour hook (strictly timed).
-        if let Some(ref hook) = ctx.options.detour_hook
-            && let Ok(reply) = hook.query(&DetourQuery {
-                solar_system_id: snap.solar_system_id,
-                from: here,
-                to: beside.map(|(aim, _)| aim).or(aim).unwrap_or(destination),
-                ship_radius_m: 30.0,
-                surroundings: None,
-            })
-        {
+        if let Some(Beside { aim: clear, .. }) = beside {
+            aim = Some(clear);
+        } else if let Some(reply) = ask_hook(aim.unwrap_or(destination)) {
             match reply {
-                DetourReply::Clear => known_clear = true,
+                DetourReply::Clear => {}
                 DetourReply::Shut => {
                     let _ = client.call("stop", json!({})).await;
                     return Err(NoWay("detour hook reported destination corridor shut".into()).into());
@@ -735,9 +789,8 @@ async fn travel(
         }
 
         let use_leap = leap_id.is_some();
-        beside = beside.filter(|_| use_leap && known_clear);
         if use_leap {
-            leg_target = beside.map(|(aim, _)| aim).or(aim).unwrap_or(destination);
+            leg_target = aim.unwrap_or(destination);
         }
         let flight = json!({
             "ball_id": 0,
@@ -750,7 +803,9 @@ async fn travel(
         order_flight(client, flight).await.context("fly_to multi-hop leg failed")?;
 
         let leap = match (leap_id, beside) {
-            (Some(id), Some((aim, short_m))) => Some(LeapLeg::resting(client, id, aim, short_m).await),
+            (Some(id), Some(Beside { aim, short_m, done_within_m })) => {
+                Some(LeapLeg::resting(client, id, aim, short_m, done_within_m).await)
+            }
             (Some(id), None) => Some(LeapLeg::toward(client, id, leg_target, gap_m).await),
             (None, _) => None,
         };
@@ -758,7 +813,8 @@ async fn travel(
             Some(ref leap) => leap.tau_s,
             None => coast_tau_s(client).await,
         };
-        let mut leg = TravelLeg { leap, target: leg_target, destination, gap_m, recharging_for_mps, tau_s };
+        let to = to.clone();
+        let mut leg = TravelLeg { leap, target: leg_target, to, gap_m, recharging_for_mps, tau_s };
         let flown = leg.fly(client, ctx).await;
         if let Some(ref mut leap) = leg.leap {
             leap.release(client).await;
@@ -772,7 +828,8 @@ async fn travel(
 struct TravelLeg {
     leap: Option<LeapLeg>,
     target: Vec3,
-    destination: Vec3,
+    /// Where the travel leads.
+    to: Sphere,
     gap_m: f64,
     /// Leap speed to resume at once the capacitor covers the distance left.
     recharging_for_mps: Option<f64>,
@@ -846,7 +903,7 @@ impl TravelLeg {
             if !self.leap.as_ref().is_some_and(LeapLeg::leaping)
                 && let Some(pos) = snap.position
             {
-                let to_go_m = norm(sub(self.destination, pos)) - self.gap_m;
+                let to_go_m = norm(sub(self.to.center, pos)) - self.to.radius - self.gap_m;
                 if to_go_m <= 50.0 {
                     return Ok(());
                 }
@@ -1664,6 +1721,13 @@ mod tests {
             let off_m = norm(sub(aim, place));
             assert!(off_m < 1_550.0, "{deg} degrees: aimed {off_m:.0} m beside the place");
         }
+        for (x, y, z) in [(0.6, 0.0, -0.8), (0.3, -0.7, 0.2), (-0.1, 0.45, 0.9)] {
+            let far = add(body.center, scale([x, y, z], -70_123.4));
+            let behind = add(body.center, scale([x, y, z], 9_876.5));
+            let line = normalize(sub(aim_past(far, behind, &body).unwrap(), far)).unwrap();
+            let beside_m = norm(cross(sub(body.center, far), line));
+            assert!((beside_m - 1_500.0).abs() < 1.0, "straight behind the body: passes at {beside_m:.0} m");
+        }
         assert_eq!(aim_past([-1_000.0, 0.0, 0.0], place, &body), None, "no such line from so close");
         let onward = [60_000.0, 0.0, 0.0];
         assert_eq!(aim_past(place, onward, &body), Some(onward), "the body is behind the ship");
@@ -1712,6 +1776,18 @@ mod tests {
         let from_m: Vec<_> =
             game.flown_from.iter().map(|(_, from)| norm(sub(game.wrecks[0].2, *from))).collect();
         assert!(from_m.len() == 2 && from_m[1] > 3_900.0, "flights began at {from_m:?} m");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn travel_does_not_start_when_the_hook_calls_the_way_shut() {
+        let (start, place) = ([500_000.0, 0.0, 0.0], [500_000.0, 0.0, 60_000.0]);
+        let detour_hook = Some(WaypointDetourHook::parse_spec(r#"echo {"kind":"shut"}"#).unwrap());
+        let opts = RunOptions { detour_hook, ..RunOptions::default() };
+        let mut game = LeapGame::new(start, place, 30.0);
+        let went = travel_into_reach(&mut game, place, 2_400.0, &mut ExecContext::new(0.0, &opts)).await;
+        assert!(went.unwrap_err().is::<NoWay>());
+        assert_eq!((game.flown_from.len(), game.engaged.len()), (0, 0));
     }
 
     #[tokio::test(start_paused = true)]
