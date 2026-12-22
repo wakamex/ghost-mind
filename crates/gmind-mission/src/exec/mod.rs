@@ -27,8 +27,8 @@ use crate::runner::{
     LeaseKeeper, RunOptions, check_stop_or_combat_signal, handle_inflight_abort,
 };
 use crate::safety::{
-    ObservedShipSample, SafetySnapshot, SafetyVerdict, StaggeredPollCache, evaluate_inflight,
-    read_safety_snapshot,
+    ObservedShipSample, SafetyLimits, SafetySnapshot, SafetyVerdict, StaggeredPollCache,
+    evaluate_inflight, read_safety_snapshot,
 };
 use anyhow::{Result, bail};
 use ghost_world::shapes::{Vec3, norm, sub};
@@ -42,6 +42,8 @@ use tokio::time::Instant;
 pub struct ExecContext<'a> {
     pub baseline_hull_damage: f64,
     pub options: &'a RunOptions,
+    /// The limits of `options`, which a step can tighten for a while.
+    pub limits: SafetyLimits,
     pub(crate) lease: LeaseKeeper,
     pub poll_cache: StaggeredPollCache,
     /// Chronological `(solar_system_id, position)` breadcrumbs recorded during this run for `Backtrack`.
@@ -60,6 +62,7 @@ impl<'a> ExecContext<'a> {
         Self {
             baseline_hull_damage,
             options,
+            limits: options.limits.clone(),
             lease: LeaseKeeper::for_options(options),
             poll_cache: StaggeredPollCache::new(),
             track: Vec::new(),
@@ -83,14 +86,14 @@ impl<'a> ExecContext<'a> {
             bail!("{doing} stopped cleanly: {reason}");
         }
         self.lease.tick(client).await;
-        let snap = read_safety_snapshot(client, &options.limits).await?;
+        let snap = read_safety_snapshot(client, &self.limits).await?;
         self.looked = Instant::now();
         if let Some(position) = snap.position {
             self.record_position(snap.solar_system_id, position);
         }
         let mut reasons: Vec<String> = signal.into_iter().map(|(_, reason)| reason).collect();
         if let SafetyVerdict::Refuse(more) =
-            evaluate_inflight(&snap, self.baseline_hull_damage, &options.limits)
+            evaluate_inflight(&snap, self.baseline_hull_damage, &self.limits)
         {
             reasons.extend(more);
         }

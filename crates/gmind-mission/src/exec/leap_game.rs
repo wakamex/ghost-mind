@@ -283,6 +283,8 @@ pub(crate) struct LeapGame {
     /// Name of each player ship around, where it is at the start, and its velocity, which the game does
     /// not give.
     pub players: Vec<(&'static str, Vec3, Vec3)>,
+    /// The kind of each raider around, like `players`.
+    pub raiders: Vec<(&'static str, Vec3, Vec3)>,
     /// Names of those who shoot at the ship.
     pub attackers: Vec<&'static str>,
     /// Control file in which someone asks for a stop as soon as a Leap engages.
@@ -507,6 +509,7 @@ impl LeapGame {
             jumped_s: None,
             gate_loads_s: VecDeque::new(),
             players: Vec::new(),
+            raiders: Vec::new(),
             attackers: Vec::new(),
             stop_file: None,
             then: None,
@@ -949,8 +952,11 @@ impl LeapGame {
     }
 
     fn players_now(&self) -> impl Iterator<Item = (&'static str, Vec3)> {
-        let players = self.players.iter();
-        players.map(|(name, start, velocity)| (*name, add(*start, scale(*velocity, self.time_s))))
+        self.now_at(&self.players)
+    }
+
+    fn now_at(&self, ships: &[(&'static str, Vec3, Vec3)]) -> impl Iterator<Item = (&'static str, Vec3)> {
+        ships.iter().map(|(name, start, velocity)| (*name, add(*start, scale(*velocity, self.time_s))))
     }
 
     /// Where a ball is, and its radius.
@@ -1086,7 +1092,7 @@ impl LeapGame {
                 let why = "The ship is not in space";
                 return Some(Err(anyhow!(GameError::new(-32000, "not_in_space", why))));
             }
-            "list_ships" if !(self.players.is_empty() && self.laid.hulls.is_empty()) => {
+            "list_ships" if !(self.players.is_empty() && self.raiders.is_empty() && self.laid.hulls.is_empty()) => {
                 let players = self.players_now().map(|(name, place)| {
                     let distance = norm(sub(place, self.position));
                     json!({"ball_id": name, "pilot_name": name, "npc": false, "distance": distance,
@@ -1096,7 +1102,12 @@ impl LeapGame {
                     json!({"ball_id": name, "name": name, "pilot_name": null, "npc": false,
                         "distance": distance, "speed": 0.0, "attacking_me": false, "type_name": "Assembly"})
                 });
-                json!({"ships": players.chain(hulls).collect::<Vec<_>>()})
+                let raiders = self.now_at(&self.raiders).map(|(kind, place)| {
+                    let distance = norm(sub(place, self.position));
+                    json!({"ball_id": kind, "type_name": kind, "pilot_name": null, "npc": true, "distance": distance,
+                        "speed": null, "attacking_me": self.attackers.contains(&kind)})
+                });
+                json!({"ships": players.chain(hulls).chain(raiders).collect::<Vec<_>>()})
             }
             "get_map_info" | "list_known_systems" if self.laid.unread == command => {
                 let why = "Its detail has not loaded yet: try again";

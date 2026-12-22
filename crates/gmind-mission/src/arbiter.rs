@@ -5444,6 +5444,7 @@ mod tests {
             stranded: false,
             nearby_players: Vec::new(),
             all_players: Vec::new(),
+            raider: None,
             aggressors: Vec::new(),
         };
         let world1 = ArbiterWorld {
@@ -5541,6 +5542,7 @@ mod tests {
             stranded: false,
             nearby_players: Vec::new(),
             all_players: Vec::new(),
+            raider: None,
             aggressors: Vec::new(),
         };
 

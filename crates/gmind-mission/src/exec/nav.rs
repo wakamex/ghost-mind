@@ -261,7 +261,7 @@ pub async fn fly_rock_waypoints(
                 if is_stop {
                     bail!("rock waypoint flight stopped cleanly: {reason}");
                 }
-                let poll_snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+                let poll_snap = read_safety_snapshot(client, &ctx.limits).await?;
                 return Err(handle_inflight_abort(
                     client,
                     &poll_snap,
@@ -276,12 +276,12 @@ pub async fn fly_rock_waypoints(
             }
             ctx.lease.tick(client).await;
 
-            let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+            let snap = read_safety_snapshot(client, &ctx.limits).await?;
             if let Some(pos) = snap.position {
                 ctx.record_position(snap.solar_system_id, pos);
             }
             if let SafetyVerdict::Refuse(reasons) =
-                evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.options.limits)
+                evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
             {
                 return Err(handle_inflight_abort(
                     client,
@@ -509,7 +509,7 @@ pub(crate) async fn go_beside(
     ctx: &mut ExecContext<'_>,
 ) -> Result<bool> {
     let snap = ctx.look(client, "choosing a place beside an object").await?;
-    let Some(company) = see_company(client, &snap, &ctx.options.limits).await else {
+    let Some(company) = see_company(client, &snap, &ctx.limits).await else {
         return Ok(false);
     };
     let way = client.call("get_direction", json!({"ball_id": ball_id})).await?;
@@ -593,7 +593,7 @@ async fn travel(
     around: Option<&Sphere>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    let sunlit_k = ctx.options.limits.sunlit_k;
+    let sunlit_k = ctx.limits.sunlit_k;
     let report = |snap: &SafetySnapshot, hops: usize, leaps_used: usize, left_m: f64| {
         json!({
             "hops": hops,
@@ -610,12 +610,12 @@ async fn travel(
     let mut leg_since = tokio::time::Instant::now();
 
     loop {
-        let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+        let snap = read_safety_snapshot(client, &ctx.limits).await?;
         if let Some(pos) = snap.position {
             ctx.record_position(snap.solar_system_id, pos);
         }
         if let SafetyVerdict::Refuse(reasons) =
-            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.options.limits)
+            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
         {
             return Err(handle_inflight_abort(
                 client,
@@ -634,7 +634,7 @@ async fn travel(
         }
         ensure_within_travel(dist)?;
         ctx.options.check_destination(snap.solar_system_id, destination)?;
-        if let Some(company) = Box::pin(see_company(client, &snap, &ctx.options.limits)).await {
+        if let Some(company) = Box::pin(see_company(client, &snap, &ctx.limits)).await {
             let danger = company.danger_at(destination);
             if danger.must_leave() {
                 return Err(NoWay::too_close(&danger).into());
@@ -804,7 +804,7 @@ impl TravelLeg {
                 if is_stop {
                     bail!("multi-hop travel stopped cleanly: {reason}");
                 }
-                let snap = read_safety_snapshot(client, &options.limits).await?;
+                let snap = read_safety_snapshot(client, &ctx.limits).await?;
                 return Err(handle_inflight_abort(
                     client,
                     &snap,
@@ -822,12 +822,12 @@ impl TravelLeg {
             }
             ctx.lease.tick(client).await;
 
-            let snap = read_safety_snapshot(client, &options.limits).await?;
+            let snap = read_safety_snapshot(client, &ctx.limits).await?;
             if let Some(pos) = snap.position {
                 ctx.record_position(snap.solar_system_id, pos);
             }
             if let SafetyVerdict::Refuse(reasons) =
-                evaluate_inflight(&snap, ctx.baseline_hull_damage, &options.limits)
+                evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
             {
                 if let Some(ref mut leap) = self.leap {
                     leap.release(client).await;
@@ -1123,7 +1123,7 @@ pub async fn execute_backtrack(
                 if is_stop {
                     bail!("backtrack flight stopped cleanly: {reason}");
                 }
-                let poll_snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+                let poll_snap = read_safety_snapshot(client, &ctx.limits).await?;
                 return Err(handle_inflight_abort(
                     client,
                     &poll_snap,
@@ -1137,9 +1137,9 @@ pub async fn execute_backtrack(
                 break;
             }
             ctx.lease.tick(client).await;
-            let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+            let snap = read_safety_snapshot(client, &ctx.limits).await?;
             if let SafetyVerdict::Refuse(reasons) =
-                evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.options.limits)
+                evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
             {
                 return Err(handle_inflight_abort(
                     client,
@@ -1286,12 +1286,12 @@ pub async fn execute_static_cast(
     target: &Target,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
-    if snap.shell_points > ctx.options.limits.max_shell_injuries {
+    let snap = read_safety_snapshot(client, &ctx.limits).await?;
+    if snap.shell_points > ctx.limits.max_shell_injuries {
         bail!(
             "static_cast refused: shell injuries {:.1} exceed limit {:.1}",
             snap.shell_points,
-            ctx.options.limits.max_shell_injuries
+            ctx.limits.max_shell_injuries
         );
     }
     let cargo = client.call("list_cargo", json!({})).await.unwrap_or_default();
@@ -1344,9 +1344,9 @@ pub async fn execute_static_cast(
     let mut flying = false;
     let mut ready = false;
     loop {
-        let poll_snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+        let poll_snap = read_safety_snapshot(client, &ctx.limits).await?;
         if let SafetyVerdict::Refuse(reasons) =
-            evaluate_inflight(&poll_snap, ctx.baseline_hull_damage, &ctx.options.limits)
+            evaluate_inflight(&poll_snap, ctx.baseline_hull_damage, &ctx.limits)
         {
             let _ = client.call("cast_abort", json!({})).await;
             return Err(handle_inflight_abort(
@@ -1431,7 +1431,7 @@ pub async fn cast_out_cold_space(
     client: &mut impl GhostClient,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Vec3> {
-    let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+    let snap = read_safety_snapshot(client, &ctx.limits).await?;
     let ws = crate::safety::build_live_world_state(client, &snap, &ctx.options.avoid_zones).await;
     cast_to_cold_space(client, &ws, ctx.options).await
 }

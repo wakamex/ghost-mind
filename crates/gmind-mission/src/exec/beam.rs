@@ -311,11 +311,11 @@ impl Beam<'_> {
             bail!("harvest stopped cleanly: {reason}");
         }
         ctx.lease.tick(client).await;
-        let mut snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+        let mut snap = read_safety_snapshot(client, &ctx.limits).await?;
         tell_parked_from_moving(client, &mut snap, ctx).await;
         let mut reasons: Vec<String> = signal.into_iter().map(|(_, reason)| reason).collect();
         if let SafetyVerdict::Refuse(more) =
-            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.options.limits)
+            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
         {
             reasons.extend(more);
         }

@@ -534,7 +534,7 @@ async fn scan_harvest_belt_signatures(
             if is_stop {
                 bail!("harvest belt scan stopped cleanly: {reason}");
             }
-            let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+            let snap = read_safety_snapshot(client, &ctx.limits).await?;
             return Err(handle_inflight_abort(
                 client,
                 &snap,
@@ -544,9 +544,9 @@ async fn scan_harvest_belt_signatures(
             )
             .await);
         }
-        let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+        let snap = read_safety_snapshot(client, &ctx.limits).await?;
         if let SafetyVerdict::Refuse(reasons) =
-            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.options.limits)
+            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
         {
             return Err(handle_inflight_abort(
                 client,
@@ -720,7 +720,7 @@ pub(super) async fn tell_parked_from_moving(
     snap: &mut SafetySnapshot,
     ctx: &mut ExecContext<'_>,
 ) {
-    if ctx.options.limits.parked_ok
+    if ctx.limits.parked_ok
         && snap.nearby_players.iter().any(|p| !p.speed_known)
         && snap.danger.is_none()
     {
@@ -762,7 +762,7 @@ pub(crate) async fn approach_object_for_harvest(
             if is_stop {
                 bail!("harvest approach stopped cleanly: {reason}");
             }
-            let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+            let snap = read_safety_snapshot(client, &ctx.limits).await?;
             return Err(handle_inflight_abort(
                 client,
                 &snap,
@@ -778,10 +778,10 @@ pub(crate) async fn approach_object_for_harvest(
         }
         ctx.lease.tick(client).await;
 
-        let mut snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+        let mut snap = read_safety_snapshot(client, &ctx.limits).await?;
         tell_parked_from_moving(client, &mut snap, ctx).await;
         if let SafetyVerdict::Refuse(reasons) =
-            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.options.limits)
+            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
         {
             return Err(handle_inflight_abort(
                 client,
@@ -838,7 +838,7 @@ async fn get_into_reach(
     if left_m <= arrive_range_m {
         return Ok(());
     }
-    let sunlit_k = ctx.options.limits.sunlit_k;
+    let sunlit_k = ctx.limits.sunlit_k;
     let snap = ctx.look(client, "choosing a side of the rock").await?;
     // Where the sun is hot, the shaded side first, so that the ship arrives in cover.
     let shade = if is_debris || snap.is_in_mild_sun(sunlit_k) {
@@ -870,15 +870,24 @@ async fn get_into_reach(
     Ok(())
 }
 
+/// A harvest does not start with a raider this near, and leaves for one that comes this near before the first
+/// cut. Raiders make for a ship that has just landed: some 42 km away were at 6 km 19 s later and fired within a
+/// minute, while others 94 km away left the ship alone. Of 83 harvests in two days, ten had a raider this near
+/// before the first cut, and those brought 9 of the 296 pieces.
+const RAIDER_CLEARANCE_M: f64 = 45_000.0;
+
 /// Executes `Step::Harvest`: checks lens & optional clear exit, approaches rocks into laser range,
 /// certifies beam corridor through `ghost_world::safety_filter`, cuts rocks across up to
 /// `max_cuts` / `ROUND_CUTS` until `stock` is reached or `max_rock_s` expires, and approaches/takes
-/// dropped ore pieces.
+/// dropped ore pieces. Casts away from a raider nearby until it begins to cut, and then only from one that
+/// attacks.
 pub async fn execute_harvest(
     client: &mut impl GhostClient,
     params: &HarvestParams<'_>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
+    ctx.limits.raider_clearance_m = RAIDER_CLEARANCE_M;
+    ctx.look(client, "starting a harvest").await?;
     if let Some(cands) = params.require_clear_exit
         && !verify_clear_exit(client, cands).await?
     {
@@ -1049,7 +1058,7 @@ pub async fn execute_harvest(
                     if is_stop {
                         bail!("harvest stopped cleanly: {reason}");
                     }
-                    let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+                    let snap = read_safety_snapshot(client, &ctx.limits).await?;
                     return Err(handle_inflight_abort(
                         client,
                         &snap,
@@ -1130,10 +1139,10 @@ pub async fn execute_harvest(
             continue;
         }
 
-        let mut snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+        let mut snap = read_safety_snapshot(client, &ctx.limits).await?;
         tell_parked_from_moving(client, &mut snap, ctx).await;
         if let SafetyVerdict::Refuse(reasons) =
-            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.options.limits)
+            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
         {
             return Err(handle_inflight_abort(
                 client,
@@ -1162,6 +1171,7 @@ pub async fn execute_harvest(
             None
         };
         let length = Duration::from_secs(cut_duration);
+        ctx.limits.raider_clearance_m = ctx.options.limits.raider_clearance_m;
         let cut = cut(client, &laser.module_id, &ball_id, rock, length, &snap, ctx).await?;
         if cut.used_up {
             rocks_seen.forget(&ball_id);
@@ -1404,9 +1414,9 @@ pub async fn execute_extract(
         if Instant::now() >= deadline || want.is_some_and(|w| crude >= w) {
             break;
         }
-        let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+        let snap = read_safety_snapshot(client, &ctx.limits).await?;
         if let SafetyVerdict::Refuse(reasons) =
-            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.options.limits)
+            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
         {
             let _ = client
                 .call("stop_mining", json!({"module_id": extractor}))
@@ -1484,7 +1494,7 @@ pub async fn execute_extract(
             .await?;
             cast_escaped = true;
         } else if let Some(pt) = return_to.or(cast_to) {
-            let here = read_safety_snapshot(client, &ctx.options.limits)
+            let here = read_safety_snapshot(client, &ctx.limits)
                 .await
                 .ok()
                 .and_then(|s| s.position)
@@ -1964,6 +1974,58 @@ mod tests {
                 assert!(game.flown_from.iter().all(|(_, from)| norm(sub(*from, crowded)) > 17_000.0));
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_harvest_casts_away_from_a_raider_nearby_until_it_begins_to_cut() {
+        let (here, rock) = ([440_000.0, 0.0, 0.0], [500_000.0, 0.0, 0.0]);
+        let beside = |kind, place, velocity| {
+            let mut game = LeapGame::new(here, rock, 60.0);
+            (game.rock, game.sunny_k, game.sun_k) = (Some((rock, 500.0)), 200.0, 22.7);
+            game.fit_cast_gear();
+            game.raiders = vec![("Straggler", add(place, [0.0, 400.0, 0.0]), velocity), (kind, place, velocity)];
+            game
+        };
+        // The second one comes near while the ship is in the Leap to the rock.
+        for (kind, place, velocity, flights) in [
+            ("Frail Mycena", [440_000.0, 44_000.0, 0.0], [0.0; 3], 0),
+            ("Mycena", [470_000.0, 60_000.0, 0.0], [0.0, -3_000.0, 0.0], 1),
+        ] {
+            let mut game = beside(kind, place, velocity);
+            let err = cut_one(&mut game).await.unwrap_err().to_string();
+            assert!(err.contains(&format!("raider \"{kind}\" is ")), "{err}");
+            assert!(err.contains(" km away (clearance 45 km); executed ghost-world backup: CastToColdSpace"), "{err}");
+            assert_eq!((game.flown_from.len(), game.released.len()), (flights, flights), "{err}");
+            assert_eq!((game.casts.len(), game.cuts_s.len()), (1, 0), "{err}");
+            assert!(game.released.iter().all(|(_, place)| norm(sub(*place, rock)) > 20_000.0), "{err}");
+        }
+        // Nor does the ship stay beside one when there is nothing to cut, or hide in the shade nearby.
+        for (rock, sun_k) in [(None, 22.7), (Some((rock, 500.0)), 700.0)] {
+            let mut game = beside("Mycena", [440_000.0, 44_000.0, 0.0], [0.0; 3]);
+            (game.rock, game.sun_k) = (rock, sun_k);
+            let err = cut_one(&mut game).await.unwrap_err().to_string();
+            assert!(err.contains("raider \"Mycena\" is 44.0 km away"), "{err}");
+            assert_eq!((game.casts.len(), game.flown_from.len()), (1, 0), "{err}");
+        }
+
+        // The laser of a player who attacks is no less dangerous for it.
+        let mut game = beside("Mycena", [440_000.0, 44_000.0, 0.0], [0.0; 3]);
+        game.players = vec![("Robber", [440_000.0, 5_000.0, 0.0], [0.0; 3])];
+        game.attackers = vec!["Robber"];
+        let err = cut_one(&mut game).await.unwrap_err().to_string();
+        assert!(err.contains("backup: LeapClearThenCast"), "{err}");
+
+        let mut game = beside("Mycena", [470_000.0, 50_000.0, 0.0], [0.0; 3]);
+        cut_one(&mut game).await.unwrap();
+        assert_eq!((game.casts.len(), game.cuts_s.len()), (0, 1));
+
+        // One that comes near during the first of two cuts.
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [502_000.0, 0.0, 0.0], 0.0);
+        game.fit_cast_gear();
+        game.raiders = vec![("Mycena", [500_000.0, 60_000.0, 0.0], [0.0, -1_000.0, 0.0])];
+        cut_for(&mut game, 6.0, 5).await.unwrap();
+        assert!(game.time_s > 60.0, "it was not near before the harvest ended after {:.0} s", game.time_s);
+        assert_eq!((game.casts.len(), game.cuts_s.len()), (0, 2));
     }
 
     #[tokio::test(start_paused = true)]

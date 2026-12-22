@@ -270,7 +270,7 @@ impl Round {
         ctx: &mut ExecContext<'_>,
     ) -> Result<()> {
         while !self.found.is_empty() {
-            let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+            let snap = read_safety_snapshot(client, &ctx.limits).await?;
             let here = snap.position.unwrap_or([0.0; 3]);
             let Some((id, position)) = self.next(here, lookouts_ahead, ctx) else {
                 break;
@@ -368,9 +368,9 @@ pub async fn execute_wreck_round(
         if round.low_fuel {
             break;
         }
-        let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+        let snap = read_safety_snapshot(client, &ctx.limits).await?;
         if let SafetyVerdict::Refuse(reasons) =
-            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.options.limits)
+            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
         {
             return Err(handle_inflight_abort(
                 client,

@@ -544,10 +544,10 @@ pub async fn execute_refuel(
     let mut last_res = Value::Null;
     for _ in 0..max_rounds {
         ctx.lease.tick(client).await;
-        let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+        let snap = read_safety_snapshot(client, &ctx.limits).await?;
         last_fuel = snap.fuel.unwrap_or(last_fuel);
         if let SafetyVerdict::Refuse(reasons) =
-            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.options.limits)
+            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
         {
             return Err(handle_inflight_abort(
                 client,
@@ -812,9 +812,9 @@ pub async fn execute_board_ship(
             .context("approaching assembly to board")?;
     }
 
-    let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+    let snap = read_safety_snapshot(client, &ctx.limits).await?;
     if let SafetyVerdict::Refuse(reasons) =
-        evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.options.limits)
+        evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
     {
         return Err(handle_inflight_abort(
             client,

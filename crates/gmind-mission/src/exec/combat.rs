@@ -322,7 +322,7 @@ pub async fn execute_kite_drill(
     let mut reloading = Patience::new(RELOAD_POLLS, poll);
 
     while shots_fired < params.max_shots.max(1) {
-        let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
+        let snap = read_safety_snapshot(client, &ctx.limits).await?;
         let remaining_hull = (snap.hull_hp - snap.hull_damage).max(0.0);
         if let Some(floor) = params.hull_floor
             && remaining_hull < floor
@@ -351,7 +351,7 @@ pub async fn execute_kite_drill(
             .await);
         }
         if let SafetyVerdict::Refuse(reasons) =
-            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.options.limits)
+            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
             && snap.aggressors.is_empty()
         {
             return Err(handle_inflight_abort(

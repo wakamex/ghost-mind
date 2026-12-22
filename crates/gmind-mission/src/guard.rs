@@ -1639,6 +1639,7 @@ mod tests {
             stranded: false,
             nearby_players: Vec::new(),
             all_players: Vec::new(),
+            raider: None,
             aggressors: Vec::new(),
         };
         let plan = BackupPlan {

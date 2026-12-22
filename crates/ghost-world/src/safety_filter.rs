@@ -3338,10 +3338,11 @@ pub fn chain(
             &ProposedAction::PreemptibleStep { target_pos: None },
             cal,
         ));
+        let who = if world.threats.npc_fire_only { "raider" } else { "player" };
         return ChainState::Open {
             contact: SafetyContact::Company,
             plan,
-            reason: "a player the ship has to leave is near".to_owned(),
+            reason: format!("a {who} the ship has to leave is near"),
         };
     }
     // For `wreck_round` (`raider_15km_guard_only`), a lone passive weak raider (e.g. one Frail
@@ -4103,6 +4104,14 @@ mod tests {
             chain(&st, &RiskEnvelope::default(), &cal),
             ChainState::Open { contact: SafetyContact::Company, .. }
         ));
+
+        // Told to leave someone, it says whom.
+        for (npc_fire_only, who) in [(true, "a raider"), (false, "a player")] {
+            let mut told = st.clone();
+            (told.threats.known_hostile_evade, told.threats.npc_fire_only) = (true, npc_fire_only);
+            let state = chain(&told, &RiskEnvelope::default(), &cal);
+            assert!(matches!(&state, ChainState::Open { reason, .. } if reason.starts_with(who)), "{state:?}");
+        }
 
         // Contact 3: Company on parked_ok crowd or moving player within 25 km.
         st.threats.nearest_raider_m = None;
