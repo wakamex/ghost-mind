@@ -31,6 +31,8 @@
 //! It takes no flight while an axis of the flight input is off zero. A flight that is to go around things is
 //! not steered around them here, but a Leap or a flight straight on into the rock or the gate fails the test.
 //!
+//! An order to a printer takes 1 s to start a job and 2.5 s to collect what one has made.
+//!
 //! The mining beam takes 0.2 s to swing to another aim. It is on the rock when its line passes the centre
 //! within the radius and does not go through where the rock is gone. Every 8 s on rock break off a piece,
 //! and after `bore_s` on one aim the rock is gone within 12 m of it. The laser then cools for 2.3 s.
@@ -105,6 +107,7 @@ const RING_M: f64 = 49.4;
 const HULL_M: f64 = 28.3;
 pub(crate) const LEAP_ID: u64 = 102;
 pub(crate) const LASER_ID: u64 = 106;
+pub(crate) const PRINTER_ID: u64 = 109;
 const SWING_S: f64 = 0.2;
 const HOLE_M: f64 = 12.0;
 const PIECE_S: f64 = 8.0;
@@ -118,6 +121,51 @@ pub(crate) const STUCK: &str = "piece-stuck";
 const FULL_BOX: &str = "message:NotEnoughCargoSpace";
 const LASER_COOLS_S: f64 = 2.3;
 const FUEL_TOLD_S: f64 = 2.4;
+const START_JOB_S: f64 = 1.0;
+const COLLECT_S: f64 = 2.5;
+
+/// The printer of a ship, and the jobs it was given.
+#[derive(Default)]
+pub(crate) struct Printer {
+    /// How long a job takes. Without that the ship has no printer.
+    pub job_s: Option<f64>,
+    /// The recipe of the job in it, and when it is done.
+    job: Option<(u64, f64)>,
+    /// When each job was started, and when its output was collected.
+    pub started: Vec<f64>,
+    pub collected: Vec<f64>,
+}
+
+impl Printer {
+    fn reply(&mut self, command: &str, args: &Value, now_s: f64) -> Option<Result<Value>> {
+        let job_s = self.job_s?;
+        let refused = |why| Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
+        match command {
+            "list_industry" => {
+                let job = self.job.map(|(recipe_id, done_s)| {
+                    json!({"recipe_id": recipe_id, "state": if now_s < done_s { "running" } else { "ready" }})
+                });
+                Some(Ok(json!({"modules": [{"module_id": PRINTER_ID, "name": "Printer", "job": job}]})))
+            }
+            "start_job" => {
+                if self.job.is_some() {
+                    return refused("The printer is busy");
+                }
+                self.job = Some((args["recipe_id"].as_u64().unwrap(), now_s + job_s));
+                self.started.push(now_s);
+                Some(Ok(json!({"started": true})))
+            }
+            "collect_output" => {
+                if self.job.take_if(|(_, done_s)| now_s >= *done_s).is_none() {
+                    return refused("The job is not done");
+                }
+                self.collected.push(now_s);
+                Some(Ok(json!({"collected": true})))
+            }
+            _ => None,
+        }
+    }
+}
 
 /// The mining beam while it is on.
 #[derive(Clone, Copy)]
@@ -329,6 +377,7 @@ pub(crate) struct LeapGame {
     /// Place of a ship with an active Locus, and whether it is ours.
     pub locus: Option<(Vec3, bool)>,
     pub laid: LaidCasts,
+    pub printer: Printer,
     /// Times after `jumped_s` of the steps of a jump, as in `JUMP_S`.
     jump_times: [f64; 4],
     plotted: Option<Vec3>,
@@ -572,6 +621,7 @@ impl LeapGame {
                 unread: "",
                 laid: Vec::new(),
             },
+            printer: Printer::default(),
             jump_times: JUMP_S,
             plotted: None,
             lined_up_s: 0.0,
@@ -1012,6 +1062,10 @@ impl LeapGame {
             let text = format!("{damage} from Frail Mycena - Penetrates");
             self.signal("game_message", json!({"kind": "combat", "text": text}));
         }
+        if self.printer.job.is_some_and(|(_, done_s)| (self.time_s - done_s).abs() < STEP_S / 2.0) {
+            self.events.push("industry_job_ready");
+            self.signal("industry_job_ready", json!({"module_id": PRINTER_ID}));
+        }
         let since_landing = self.time_s - self.landed_s;
         if LISTED_S.iter().any(|at| (at - since_landing).abs() < STEP_S / 2.0) {
             self.events.push("object_added");
@@ -1083,6 +1137,9 @@ impl LeapGame {
         if self.time_s >= self.lost_s {
             let gone = GameError::new(-32000, "no_character", "No character is in session");
             return Some(Err(anyhow!(gone)));
+        }
+        if let Some(reply) = self.printer.reply(command, args, self.time_s) {
+            return Some(reply);
         }
         let leaves = matches!(command, "fly_to" | "activate_module" | "cast_plot");
         assert!(!leaves || self.beam.is_none(), "{command} with the beam on");
@@ -1630,6 +1687,8 @@ impl GhostClient for LeapGame {
             "loot" | "jettison" => CARGO_S,
             "look_around" => READ_S,
             "jump" => self.gate_loads_s.front().copied().unwrap_or(self.order_s),
+            "start_job" => START_JOB_S,
+            "collect_output" => COLLECT_S,
             _ if command.starts_with("get_") || command.starts_with("list_") => READ_S,
             _ => self.order_s,
         };

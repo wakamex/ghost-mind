@@ -3252,6 +3252,10 @@ async fn run_arbiter_daemon_session_inner(
 
         // 5. ACTUATE: execute winning commands sequentially on our single owner pipe.
         for win in winners {
+            // An order to a machine can take seconds, and a Leap has to be let go of on time.
+            if leap_leg.is_some() && matches!(win.resource, ResourceSlot::Printer { .. }) {
+                continue;
+            }
             let mut blocked = None;
             // A goal repeats its flight every tick until it arrives, and each order starts it anew.
             if let ShipCommand::FlyToPoint { point, distance, go_around, into_shade, .. } = win.command {
@@ -4211,7 +4215,7 @@ fn _unused_speed_const() -> f64 {
 mod tests {
     use super::*;
     use crate::daemon::{DAEMON_LEASE_RENEW_S, DEFAULT_DEADMAN_TIMEOUT_S};
-    use crate::exec::leap_game::LeapGame;
+    use crate::exec::leap_game::{LeapGame, PRINTER_ID};
     use crate::telemetry::LoggingClient;
     use ghost_world::shapes::{add, normalize, scale};
     use gmind_client::{GameError, MockClient};
@@ -6718,6 +6722,21 @@ mod tests {
         assert!(!game.leaping(), "the Leap was never let go");
         let left = norm(sub(shade, game.position));
         assert!(left < 5_000.0, "ended {left:.0} m from the shade");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_order_to_a_printer_goes_out_while_the_daemon_flies_a_leap() {
+        let (mut game, shade) = game_with_far_shade();
+        game.printer.job_s = Some(2.0);
+        let print = json!({"do": "craft", "module_id": PRINTER_ID, "recipe_id": 300, "runs": 5});
+        let mission = json!([print, print, print, print, print, print, print, print, print, print]).to_string();
+        watch_game(&mut game, "print_and_leap", 120, Some(&mission)).await;
+        let (turns_s, engaged_s, released_s) = (game.flown_from[0].0, game.engaged[0].0, game.released[0].0);
+        let mut orders = game.printer.started.iter().chain(&game.printer.collected);
+        assert!(orders.all(|at_s| !(turns_s..released_s).contains(at_s)), "{orders:?} between {turns_s} and {released_s} s");
+        assert!(engaged_s - turns_s < 4.0, "turns at {turns_s} s, Leap at {engaged_s} s");
+        assert_eq!(game.printer.collected.len(), 10, "the printer goes on after the Leap");
+        assert!(norm(sub(shade, game.position)) < 5_000.0, "ended at {:?}", game.position);
     }
 
     #[tokio::test(start_paused = true)]
