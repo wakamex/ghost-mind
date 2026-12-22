@@ -9,6 +9,7 @@
 use crate::exec::leap::LeapLeg;
 use crate::exec::nav::{order_flight, safe_unit_toward};
 use crate::exec::pace::{Patience, SOON, Trend, up_to};
+use crate::group_fire::{Company, all_round};
 use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, find_nearest_occluder, resolve_ability,
 };
@@ -18,11 +19,11 @@ use crate::runner::{
 };
 use crate::safety::{
     SafetySnapshot, StaggeredPollCache, build_live_world_state, build_live_world_state_cached,
-    is_cast_plotted, mark_group_fire, read_safety_snapshot,
+    is_cast_plotted, mark_group_fire, read_safety_snapshot, see_company,
 };
 use anyhow::{Result, bail};
 pub use ghost_world::cast::{
-    FCU_LEAP_CLEAR_RANGE_M, LASER_KILL_RANGE_M, MAX_UNPROVEN_HEAT_SHADE_M,
+    ESCAPE_LEAP_MIN_CAP_MJ, FCU_LEAP_CLEAR_RANGE_M, LASER_KILL_RANGE_M, MAX_UNPROVEN_HEAT_SHADE_M,
     close_armed_attacker_needs_leap_first, point_within_a_leap, shade_within_a_leap,
     should_cast_for_escape, should_cast_out_of_heat,
 };
@@ -919,6 +920,60 @@ pub async fn cast_away(
     bail!("no safe destination available for cast_away")
 }
 
+/// Calls off a plotted cast, which keeps the Leap from engaging.
+async fn drop_plotted_cast(client: &mut impl GhostClient) {
+    if is_cast_plotted(client).await {
+        let _ = client.call("cast_abort", json!({})).await;
+    }
+}
+
+/// A place that one Leap from `here` takes the ship to where nobody could hit it before it got away from
+/// there as well: `away`, or one in another direction or a few times as far.
+pub(crate) fn place_aside(company: &Company, ws: &WorldState, here: Vec3, away: Vec3) -> Option<Vec3> {
+    let cap_left_mj =
+        |way_m: f64| ws.cap_mj - simulate_leap_leg(&ws.ship_params, way_m, 0.0, 0.8, false).cap_used_mj;
+    let away = sub(away, here);
+    let far_m = (1..=4).map(|times| f64::from(times) * norm(away));
+    let far_m = far_m.take_while(|way_m| cap_left_mj(*way_m) >= ESCAPE_LEAP_MIN_CAP_MJ);
+    let ways: Vec<Vec3> = normalize(away).into_iter().chain(all_round()).collect();
+    let places = far_m.flat_map(|way_m| ways.iter().map(move |way| add(here, scale(*way, way_m))));
+    company.first_out_of_reach(places.filter(|place| {
+        !point_in_kill_zone(*place, &ws.kill_zones) && !point_in_hazard_zone(*place, &ws.hazard_zones)
+    }))
+}
+
+/// Takes the ship by Leap to the [`place_aside`] from the players around it, and looks at it there. `None`
+/// when there is no such place.
+pub(crate) async fn step_aside(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    ws: &WorldState,
+    options: &RunOptions,
+) -> Option<(BackupExecution, SafetySnapshot)> {
+    let here = snap.position?;
+    let company = see_company(client, snap, &options.limits).await?;
+    let away = open_range_escape_point(ws, here);
+    let away = vary_away_escape_point(away, here, ws, &recent_escape_points(), next_escape_seed());
+    let place = place_aside(&company, ws, here, away)?;
+    drop_plotted_cast(client).await;
+    let (_, leap_used) = fly_backup_leg(client, place, false, true, options).await;
+    record_recent_escape_point(place);
+    let _ = client.call("stop", json!({})).await;
+    let look = read_safety_snapshot(client, &options.limits).await.ok()?;
+    let [x, y, z] = place;
+    let escape = BackupExecution {
+        action: format!("StepAside to [{x:.0}, {y:.0}, {z:.0}]"),
+        thermal_salve_used: false,
+        psyche_inoc_used: false,
+        leap_used,
+        cast_escaped: false,
+        power_restored: false,
+        destination: Some(place),
+        reached_shade: look.is_shaded(options.limits.sunlit_k),
+    };
+    Some((escape, look))
+}
+
 /// Executes a full `ghost-world` guard escape from `(snap, ws, plan)`: restores ship power if off,
 /// clears casts/docking, wraps consumables, runs `cast_to_cold_space` / `cast_away` on combat,
 /// raider fire, heat, strain, or when no safe shade sits within Leap range, or flies `Shade` /
@@ -932,9 +987,7 @@ pub async fn execute_guard_escape(
 ) -> Result<BackupExecution> {
     let power_restored = ensure_ship_power(client, ws.ship_powered).await;
 
-    if is_cast_plotted(client).await {
-        let _ = client.call("cast_abort", json!({})).await;
-    }
+    drop_plotted_cast(client).await;
     if ws.docking_mode {
         let _ = client.call("cancel_docking", json!({})).await;
     }
@@ -1378,30 +1431,114 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_step_leaps_away_from_a_group_before_it_does_anything_else() {
+    async fn a_step_leaps_away_from_a_group_and_goes_on_there_unless_someone_hits_the_ship() {
+        // One hit does no damage.
+        for hits in [vec![], vec![(9.0, 26.0)], vec![(9.0, 0.0)]] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            // Three ships that come from 20 km and pass 3 km beside the ship.
+            let theirs = |seconds: f64| [500_000.0, 3_000.0, 20_000.0 - 500.0 * seconds];
+            game.players =
+                ["First", "Second", "Third"].map(|name| (name, theirs(0.0), [0.0, 0.0, -500.0])).into();
+            game.fit_cast_gear();
+            let is_hit = !hits.is_empty();
+            game.hits = hits;
+            let wait = crate::step::parse_mission_str(r#"[{"do": "wait", "seconds": 60}]"#).unwrap();
+            let options = RunOptions {
+                limits: crate::safety::SafetyLimits {
+                    sunlit_k: 600.0,
+                    overheat_margin_k: 0.0,
+                    ..Default::default()
+                },
+                signals: Some(std::sync::Arc::clone(&game.signals)),
+                ..RunOptions::default()
+            };
+            let run = crate::runner::run_mission(&mut game, &wait, &options).await;
+            let (seconds, place) = game.engaged[0];
+            let range = norm(sub(place, theirs(seconds)));
+            assert!(range > 12_000.0, "it left {range:.0} m from them, when they could fire already");
+            if is_hit {
+                let err = format!("{:#}", run.unwrap_err());
+                assert!(err.contains("CastToColdSpace"), "{err}");
+                assert!(game.released[0].0 > seconds && game.plots.len() == 1, "{err}");
+            } else {
+                let report = run.unwrap();
+                assert!(report.steps[0].detail["guard_resumes"].as_u64() > Some(0), "{report:?}");
+                assert!(game.plots.is_empty(), "cast away from ships that did nothing");
+                let range = norm(sub(game.position, theirs(game.time_s)));
+                assert!(range > 17_000.0, "it waited {range:.0} m from them");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_under_attack_does_not_just_step_aside() {
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
-        // Three ships that come from 20 km and pass 3 km beside the ship.
-        game.players = ["First", "Second", "Third"]
-            .map(|name| (name, [500_000.0, 3_000.0, 20_000.0], [0.0, 0.0, -500.0]))
-            .into();
+        // They are too near from one moment to the next, when one of them hits the ship.
+        let coming = ([500_000.0, 3_000.0, 100_000.0], [0.0, 0.0, -20_000.0]);
+        game.players = ["First", "Second", "Third"].map(|name| (name, coming.0, coming.1)).into();
+        game.hits = vec![(4.2, 26.0)];
         game.fit_cast_gear();
         let wait = crate::step::parse_mission_str(r#"[{"do": "wait", "seconds": 60}]"#).unwrap();
         let options = RunOptions {
-            limits: crate::safety::SafetyLimits {
-                sunlit_k: 600.0,
-                overheat_margin_k: 0.0,
-                ..Default::default()
-            },
+            signals: Some(std::sync::Arc::clone(&game.signals)),
             ..RunOptions::default()
         };
         let err = crate::runner::run_mission(&mut game, &wait, &options).await.unwrap_err();
-        let err = format!("{err:#}");
-        assert!(err.contains("if every player attacked now"), "{err}");
-        assert_eq!(game.engaged.len(), 1, "{err}");
-        let (seconds, place) = game.engaged[0];
-        let range = norm(sub(place, [500_000.0, 3_000.0, 20_000.0 - 500.0 * seconds]));
-        assert!(range > 12_000.0, "it left {range:.0} m from them, when they could fire already");
-        assert!(game.plots.is_empty() || game.released[0].0 > seconds, "{err}");
+        assert!(format!("{err:#}").contains("LeapClearThenCast"), "{err:#}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cast_that_a_group_interrupts_is_made_from_where_they_are_no_danger() {
+        let (start, there) = ([500_000.0, 0.0, 0.0], [128.0e9, 0.0, 0.0]);
+        let mut game = LeapGame::new(start, there, 72.0);
+        let coming = ([500_000.0, 3_000.0, 18_000.0], [0.0, 0.0, -500.0]);
+        game.players = ["First", "Second", "Third"].map(|name| (name, coming.0, coming.1)).into();
+        game.fit_cast_gear();
+        let cast = r#"[{"do": "cast", "point": [128000000000.0, 0.0, 0.0]}]"#;
+        let cast = crate::step::parse_mission_str(cast).unwrap();
+        let report = crate::runner::run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap();
+        assert_eq!(report.steps[0].detail["guard_resumes"], 1, "{report:?}");
+        assert_eq!((game.casts, game.plots.len(), game.engaged.len()), (vec![there], 2, 1));
+    }
+
+    #[test]
+    fn the_ship_steps_aside_to_a_place_out_of_everyones_reach() {
+        let players = |players: &[(&str, Vec3)]| -> Company {
+            let player = |(name, km): &(&str, Vec3)| crate::safety::NearbyShipSummary {
+                name: (*name).into(),
+                distance_m: 1_000.0 * norm(*km),
+                position: Some(scale(*km, 1_000.0)),
+                ..Default::default()
+            };
+            let players: Vec<_> = players.iter().map(player).collect();
+            let arms: crate::group_fire::Arms = serde_json::from_str(
+                r#"{"pilots": {"Sniper": {"Long Gun": 1}},
+                    "weapons": {"Long Gun": {"range_m": 90000, "speed_mps": null, "damage_by_s": [900]}}}"#,
+            )
+            .unwrap();
+            let danger = crate::group_fire::Exposure::new(&players, &arms, 2_100.0, 4_000.0);
+            Company::new([0.0; 3], players, std::sync::Arc::new(arms), &danger)
+        };
+        let mut ws = WorldState { cap_mj: 250.0, ..Default::default() };
+        ws.ship_params.leap_speed_mps = 6_500.0;
+        let away = [-60_000.0, 0.0, 0.0];
+        let one = players(&[("Someone", [3.0, 0.0, 0.0])]);
+        assert_eq!(place_aside(&one, &ws, [0.0; 3], away), Some(away));
+        // Someone else is there.
+        let two = players(&[("Someone", [3.0, 0.0, 0.0]), ("Someone", [-70.0, 0.0, 0.0])]);
+        let place = place_aside(&two, &ws, [0.0; 3], away).unwrap();
+        let clear_m = [3_000.0, -70_000.0].map(|x| norm(sub(place, [x, 0.0, 0.0])));
+        assert!(clear_m[0].min(clear_m[1]) > 34_000.0 && (norm(place) - 60_000.0).abs() < 1.0, "{place:?}");
+        // They reach farther.
+        let sniper = players(&[("Sniper", [3.0, 0.0, 0.0])]);
+        assert_eq!(place_aside(&sniper, &ws, [0.0; 3], away), Some([-120_000.0, 0.0, 0.0]));
+        // Not into a place to keep out of.
+        ws.hazard_zones = vec![(away, 5_000.0)];
+        let place = place_aside(&one, &ws, [0.0; 3], away).unwrap();
+        assert!(norm(sub(place, away)) > 5_000.0, "{place:?}");
+        // The charge has to last for the Leap back out, too.
+        ws.cap_mj = 41.0;
+        assert_eq!(place_aside(&one, &ws, [0.0; 3], away), None);
     }
 
     #[test]

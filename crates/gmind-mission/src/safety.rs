@@ -4,10 +4,10 @@
 //! `ghost_world::WorldState`, checks preflight and in-flight safety invariants, certifies actions
 //! with `ghost_world::safety_filter`, and selects `BackupPlan` escape trajectories when preempted.
 
-use crate::group_fire::{self, Arms, Exposure};
+use crate::group_fire::{self, Arms, Company, Exposure};
 use crate::overlay::{AvoidZone, LocalOverlay, PilotProfile, PilotThreatAction};
 use crate::resolve::{
-    DEFAULT_SHADE_CLEARANCE_M, add, norm, parse_vec3, scale, sub, try_exact_hull_shade_point,
+    DEFAULT_SHADE_CLEARANCE_M, add, norm, parse_vec3, place_told, scale, sub, try_exact_hull_shade_point,
 };
 use anyhow::{Context, Result};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
@@ -15,7 +15,7 @@ use ghost_world::safety_filter::{
     BackupPlan, LiveOccluder, NearbyPlayer, NearbyRaider, ProposedAction, SafetyCalibration,
     SafetyDecision, ThreatSnapshot, WorldState, evaluate_safety_filter,
 };
-use gmind_client::{GameError, GhostClient, KeptReply};
+use gmind_client::{GameError, GhostClient, KeptReply, MAX_BATCH_CALLS};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -1649,6 +1649,39 @@ fn group_fire(
     let hull_left = snapshot.hull_hp - snapshot.hull_damage;
     let danger = Exposure::new(&snapshot.all_players, &limits.arms, hull_left, leap_out_mps);
     Some(Exposure { held_s: group_fire::hold_left_s(since_landing), ..danger })
+}
+
+/// Asks the game where the players around the ship are, to work out the danger at other places. `None` when
+/// the ship has no [`SafetySnapshot::danger`] to go by.
+pub(crate) async fn see_company(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    limits: &SafetyLimits,
+) -> Option<Company> {
+    let (here, danger) = (snap.position?, snap.danger.as_ref()?);
+    let mut players = snap.all_players.clone();
+    players.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+    let near = players.iter().take(MAX_BATCH_CALLS);
+    let asks: Vec<(&str, Value)> = near.map(|p| ("get_direction", json!({"ball_id": p.ball_id}))).collect();
+    let ways = client.call_batch(&asks).await.unwrap_or_default();
+    for (player, way) in players.iter_mut().zip(ways) {
+        player.position = way.ok().and_then(|way| place_told(&way, here)).map(|body| body.center);
+    }
+    Some(Company::new(here, players, limits.arms.clone(), danger))
+}
+
+/// The players around the ship where `world` has them, like [`see_company`] without asking the game.
+pub(crate) fn company_in(
+    world: &WorldState,
+    snap: &SafetySnapshot,
+    limits: &SafetyLimits,
+) -> Option<Company> {
+    let mut players = snap.all_players.clone();
+    for player in &mut players {
+        let known = world.nearby_players.iter().find(|p| p.ball_id == player.ball_id);
+        player.position = known.map(|p| p.pos);
+    }
+    Some(Company::new(snap.position?, players, limits.arms.clone(), snap.danger.as_ref()?))
 }
 
 /// Tells the log when the verdict on the players around the ship changes, or who could hit it.

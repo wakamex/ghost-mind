@@ -4,15 +4,16 @@
 use crate::exec::ExecContext;
 use crate::exec::leap::{LeapLeg, LegState, coast_tau_s};
 use crate::exec::pace::{Patience, SOON, Trend, arrival_due, coast_due};
+use crate::group_fire::Exposure;
 use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
 use crate::resolve::{
-    ShadeGeometry, compute_anti_sun_shade_point, parse_vec3, resolve_ability, resolve_target,
+    ShadeGeometry, compute_anti_sun_shade_point, parse_vec3, place_told, resolve_ability, resolve_target,
 };
 use crate::runner::{
     POINT_GAP_M, RunOptions, fly_object_guarded, fly_point_guarded, handle_inflight_abort,
     surroundings_listed, wait_for_flight_unsuppressed,
 };
-use crate::safety::{SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safety_snapshot};
+use crate::safety::{SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safety_snapshot, see_company};
 use crate::step::Target;
 use anyhow::{Context, Result, bail, ensure};
 use ghost_world::safety_filter::ChainState;
@@ -393,9 +394,16 @@ pub(crate) async fn flight_end(client: &mut impl GhostClient) -> Option<String> 
     guided["flight"].is_null().then(|| guided["last_end"].as_str().unwrap_or_default().to_owned())
 }
 
-/// Why the ship did not get to where it was sent, as when the game finds no way around something.
+/// Why the ship does not get to where a step wants it: the game finds no way around something, or other players
+/// stand so near to it that the ship would have to leave them there.
 #[derive(Debug)]
 pub(crate) struct NoWay(pub String);
+
+impl NoWay {
+    fn too_close(danger: &Exposure) -> Self {
+        Self(format!("other players are too close to it: {}", danger.reason()))
+    }
+}
 
 impl std::fmt::Display for NoWay {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -488,6 +496,39 @@ pub(crate) async fn travel_into_reach(
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     travel(client, destination, gap_m, true, None, ctx).await
+}
+
+/// Goes to `wanted` beside an object, or to the safest place within `reach_m` of it when players make that
+/// one dangerous. False when the ship can go to `wanted` as it does without any players around, and an error
+/// of [`NoWay`] when there is no such place.
+pub(crate) async fn go_beside(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    wanted: impl FnOnce(&Sphere, Vec3) -> Vec3,
+    reach_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<bool> {
+    let snap = ctx.look(client, "choosing a place beside an object").await?;
+    let Some(company) = see_company(client, &snap, &ctx.options.limits).await else {
+        return Ok(false);
+    };
+    let way = client.call("get_direction", json!({"ball_id": ball_id})).await?;
+    let here = snap.position.context("ship position unavailable")?;
+    let body = place_told(&way, here).context("get_direction does not tell the way")?;
+    let wanted = wanted(&body, here);
+    // The flight may end twice its gap from the place.
+    let place = company.place_beside(&body, wanted, reach_m - 2.0 * POINT_GAP_M);
+    if let Some(ref sink) = ctx.options.log {
+        let danger = place.as_ref().map_or_else(Clone::clone, |place| company.danger_at(*place));
+        let (chosen, chance) = (place.as_ref().ok(), danger.death_chance);
+        let record = json!({"ball_id": ball_id, "wanted": wanted, "place": chosen, "death_chance": chance});
+        sink.write("decision", "place_beside", record);
+    }
+    let place = place.map_err(|danger| NoWay::too_close(&danger))?;
+    if place != wanted {
+        travel(client, place, POINT_GAP_M, false, Some(&body), ctx).await?;
+    }
+    Ok(place != wanted)
 }
 
 /// Brings a ship that is far from an object, by Leap when it can, to where a guided flight can take over.
@@ -593,6 +634,12 @@ async fn travel(
         }
         ensure_within_travel(dist)?;
         ctx.options.check_destination(snap.solar_system_id, destination)?;
+        if let Some(company) = Box::pin(see_company(client, &snap, &ctx.options.limits)).await {
+            let danger = company.danger_at(destination);
+            if danger.must_leave() {
+                return Err(NoWay::too_close(&danger).into());
+            }
+        }
         if hops == 0 {
             wait_for_flight_unsuppressed(client, ctx.options).await;
         } else {
@@ -1669,6 +1716,24 @@ mod tests {
         let from_m: Vec<_> =
             game.flown_from.iter().map(|(_, from)| norm(sub(game.wrecks[0].2, *from))).collect();
         assert!(from_m.len() == 2 && from_m[1] > 3_900.0, "flights began at {from_m:?} m");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn travel_does_not_start_to_a_place_beside_players() {
+        let (start, place) = ([500_000.0, 0.0, 0.0], [500_000.0, 0.0, 60_000.0]);
+        for (off_m, goes) in [(30_000.0, true), (5_000.0, false)] {
+            let mut game = LeapGame::new(start, place, 30.0);
+            let beside = |x: f64| add(place, [x, off_m, 0.0]);
+            game.players = vec![("First", beside(0.0), [0.0; 3]), ("Second", beside(500.0), [0.0; 3])];
+            let opts = RunOptions::default();
+            let mut ctx = ExecContext::new(0.0, &opts);
+            let went = travel_point_multihop(&mut game, place, 150.0, &mut ctx).await;
+            assert_eq!(went.is_ok(), goes, "{off_m} m from them: {went:?}");
+            if let Err(err) = went {
+                assert!(err.is::<NoWay>(), "{err:#}");
+                assert_eq!(game.position, start);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

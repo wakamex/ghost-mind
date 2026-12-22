@@ -7,7 +7,9 @@
 use crate::exec::ExecContext;
 use crate::exec::beam::{Rock, cut};
 use crate::exec::leap::coast_tau_s;
-use crate::exec::nav::{NoWay, cast_out_cold_space, fly_into_shade, order_flight, travel_near};
+use crate::exec::nav::{
+    NoWay, cast_out_cold_space, fly_into_shade, go_beside, order_flight, safe_unit_toward, travel_near,
+};
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, arrival_due, up_to};
 use crate::exec::pickup::pick_up;
 use crate::resolve::{
@@ -20,7 +22,7 @@ use crate::safety::{
 };
 use crate::step::Target;
 use anyhow::{Context, Result, bail};
-use ghost_world::shapes::{norm, parse_id_string, sub};
+use ghost_world::shapes::{Sphere, Vec3, add, norm, parse_id_string, scale, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -676,7 +678,8 @@ pub(super) async fn tell_parked_from_moving(
 
 /// Flies toward `ball_id`, most of a long way by Leap, and waits until the ship is within `arrive_range_m`
 /// (or comes to rest), checking in-flight safety and renewing the lease on every poll so `start_mining` and
-/// `take` never fire prematurely from out of range.
+/// `take` never fire prematurely from out of range. Goes to its safest side when players make the near one
+/// dangerous.
 pub(crate) async fn approach_object_for_harvest(
     client: &mut impl GhostClient,
     ball_id: &str,
@@ -684,6 +687,12 @@ pub(crate) async fn approach_object_for_harvest(
     arrive_range_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<()> {
+    let near_side = |body: &Sphere, here: Vec3| {
+        add(body.center, scale(safe_unit_toward(body.center, here), body.radius + fly_gap_m))
+    };
+    if go_beside(client, ball_id, near_side, arrive_range_m, ctx).await? {
+        return Ok(());
+    }
     travel_near(client, ball_id, fly_gap_m, ctx).await?;
     wait_for_flight_unsuppressed(client, ctx.options).await;
     let flight = json!({"ball_id": ball_id, "distance": fly_gap_m, "go_around": true});
@@ -754,6 +763,14 @@ pub(crate) async fn approach_object_for_harvest(
     }
 }
 
+/// Whether `object` is a piece of a container that was cut open.
+fn is_debris(object: &Value) -> bool {
+    object["group_name"] == "Cuttable Container Debris"
+}
+
+/// How near to a rock's surface the ship cuts it, so that it can also take what breaks off.
+pub(crate) const CUT_REACH_M: f64 = 2_500.0;
+
 /// Brings the ship to where it can cut `rock` and take what the cut breaks off, or fails with [`NoWay`].
 async fn get_into_reach(
     client: &mut impl GhostClient,
@@ -762,7 +779,7 @@ async fn get_into_reach(
     ctx: &mut ExecContext<'_>,
 ) -> Result<()> {
     let is_debris = is_debris(rock);
-    let (arrive_range_m, fly_gap_m) = if is_debris { (250.0, 180.0) } else { (2_500.0, 1_500.0) };
+    let (arrive_range_m, fly_gap_m) = if is_debris { (250.0, 180.0) } else { (CUT_REACH_M, 1_500.0) };
     let mut left_m = rock["distance"].as_f64().unwrap_or(0.0);
     if left_m <= arrive_range_m {
         return Ok(());
@@ -776,15 +793,18 @@ async fn get_into_reach(
         compute_anti_sun_shade_point(client, ball_id, ROCK_CLEARANCE_M).await.ok()
     };
     if let Some(place) = shade.filter(|place| place.distance_from_ship_m > 300.0) {
-        // A ship in some other shadow cannot tell how hot the sun is here. When it turns out to be mild, it is
-        // enough to have the rock in reach.
-        let behind_m = norm(sub(place.shade_point, place.target_centre)) - place.target_radius_m;
-        let in_reach_m = arrive_range_m - behind_m - 2.0 * POINT_GAP_M;
-        let gaps_m = [in_reach_m, 150.0].into_iter().skip(usize::from(!snap.is_shaded(sunlit_k)));
-        for gap_m in gaps_m {
-            let flown = fly_into_shade(client, place.clone(), ROCK_CLEARANCE_M, gap_m, ctx).await?;
-            if flown["shaded"] == true {
-                break;
+        let point = place.shade_point;
+        if !go_beside(client, ball_id, |_, _| point, arrive_range_m, ctx).await? {
+            // A ship in some other shadow cannot tell how hot the sun is here. When it turns out to be mild, it
+            // is enough to have the rock in reach.
+            let behind_m = norm(sub(point, place.target_centre)) - place.target_radius_m;
+            let in_reach_m = arrive_range_m - behind_m - 2.0 * POINT_GAP_M;
+            let gaps_m = [in_reach_m, 150.0].into_iter().skip(usize::from(!snap.is_shaded(sunlit_k)));
+            for gap_m in gaps_m {
+                let flown = fly_into_shade(client, place.clone(), ROCK_CLEARANCE_M, gap_m, ctx).await?;
+                if flown["shaded"] == true {
+                    break;
+                }
             }
         }
         let way = client.call("get_direction", json!({"ball_id": ball_id})).await;
@@ -794,11 +814,6 @@ async fn get_into_reach(
         approach_object_for_harvest(client, ball_id, fly_gap_m, arrive_range_m, ctx).await?;
     }
     Ok(())
-}
-
-/// Whether `object` is a piece of a container that was cut open.
-fn is_debris(object: &Value) -> bool {
-    object["group_name"] == "Cuttable Container Debris"
 }
 
 /// Executes `Step::Harvest`: checks lens & optional clear exit, approaches rocks into laser range,
@@ -1027,7 +1042,6 @@ pub async fn execute_harvest(
             );
         }
 
-        let is_debris = is_debris(&target_obj);
         if let Err(err) = get_into_reach(client, &target_obj, &ball_id, ctx).await {
             let Some(why) = err.downcast_ref::<NoWay>().map(NoWay::to_string) else {
                 return Err(err);
@@ -1151,7 +1165,7 @@ pub async fn execute_harvest(
         if gained >= params.stock || hold_full.is_some() {
             break;
         }
-        if is_debris || picked.pieces == 0 {
+        if is_debris(&target_obj) || picked.pieces == 0 {
             spent.insert(ball_id);
         }
     }
@@ -1776,6 +1790,53 @@ mod tests {
             let err = cut_one(&mut game).await.unwrap_err().to_string();
             assert!(err.contains(&format!("1 left out, the last because {why}")), "{err}");
             assert!(game.stops > 0 && game.time_s < within_s, "{why}: gave up after {:.0} s", game.time_s);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rock_beside_players_is_cut_from_its_safe_side() {
+        let rock = [500_000.0, 0.0, 0.0];
+        // Two strangers are too much danger within some 15 km. In the shade the ship would be 11 km from them.
+        let players = |km: f64| vec![
+            ("First", [500_000.0 + 1_000.0 * km, 0.0, 0.0], [0.0; 3]),
+            ("Second", [500_500.0 + 1_000.0 * km, 0.0, 0.0], [0.0; 3]),
+        ];
+        for (km, place) in [(40.0, [501_700.0, 0.0, 0.0]), (13.0, [497_100.0, 0.0, 0.0])] {
+            let mut game = LeapGame::new([480_000.0, 0.0, 0.0], rock, 60.0);
+            (game.rock, game.sunny_k) = (Some((rock, 500.0)), 200.0);
+            game.players = players(km);
+            cut_one(&mut game).await.unwrap();
+            let off_m = norm(sub(place, game.position));
+            let least_m = if km > 20.0 { 210.0 } else { 100.0 };
+            assert!(off_m < least_m, "players {km} km off: cut {off_m:.0} m from the place for it");
+            assert_eq!(game.cuts_s.len(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rock_without_a_safe_side_is_left_for_another() {
+        let here = [500_000.0, 0.0, 0.0];
+        let crowded = [500_000.0, 0.0, 18_000.0];
+        for others in [vec![("rock-2", [500_000.0, 0.0, -25_000.0], 500.0)], vec![]] {
+            let mut game = LeapGame::new(here, crowded, 60.0);
+            (game.rock, game.sunny_k) = (Some((crowded, 500.0)), 200.0);
+            game.players = vec![
+                ("First", [500_000.0, 1_500.0, 18_000.0], [0.0; 3]),
+                ("Second", [500_000.0, -1_500.0, 18_000.0], [0.0; 3]),
+            ];
+            let is_only_one = others.is_empty();
+            game.others = others;
+            let cut = cut_one(&mut game).await;
+            if is_only_one {
+                let err = format!("{:#}", cut.unwrap_err());
+                assert!(err.contains("; 1 left out, the last because other players are too close to it"), "{err}");
+                assert!(err.contains("chance of dying"), "{err}");
+                assert_eq!(game.position, here, "it moved for nothing");
+            } else {
+                cut.unwrap();
+                assert!(game.cut_at.iter().all(|(id, _)| id == "rock-2"), "{:?}", game.cut_at);
+                assert!(game.flown_from.iter().all(|(_, from)| norm(sub(*from, crowded)) > 17_000.0));
+            }
         }
     }
 

@@ -51,7 +51,7 @@ use crate::runner::{
 };
 use crate::safety::{
     CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K, SafetyLimits, SafetySnapshot,
-    Fight, StaggeredPollCache, build_live_world_state_from_tick, craft_player_hold,
+    Fight, StaggeredPollCache, build_live_world_state_from_tick, company_in, craft_player_hold,
     evaluate_backup_decision, hull_base, is_cast_plotted, is_system_loading, read_live_tick_batch,
 };
 use crate::stack::load_stacked_missions_from_file;
@@ -354,32 +354,31 @@ impl ArbiterWorld {
             .find(|s| s.type_name.to_ascii_lowercase().contains(&lower))
     }
 
-    /// Best known shade point from live occluders or atlas shades (used by `SeekShade`).
-    pub fn nearest_shade_point(&self) -> Option<Vec3> {
-        let here = self.snap.position?;
+    /// The shade points of live occluders and those of the atlas, nearest first.
+    fn shade_points(&self) -> Vec<Vec3> {
+        let Some(here) = self.snap.position else {
+            return Vec::new();
+        };
         let sun = self.ws.sun_pos;
-        let mut best: Option<(f64, Vec3)> = None;
-        for occ in &self.ws.occluders {
-            if occ.is_decor {
-                continue;
-            }
-            let pt = occ
-                .exact_shade_point
-                .or_else(|| anti_sun_point(occ.pos, occ.radius_m, sun, 60.0));
-            if let Some(p) = pt {
-                let d = norm(sub(p, here));
-                if best.is_none_or(|(bd, _)| d < bd) {
-                    best = Some((d, p));
-                }
-            }
-        }
-        for &p in &self.ws.atlas_shades {
-            let d = norm(sub(p, here));
-            if best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, p));
-            }
-        }
-        best.map(|(_, p)| p)
+        let rocks = self.ws.occluders.iter().filter(|occ| !occ.is_decor);
+        let live = rocks.filter_map(|occ| {
+            occ.exact_shade_point.or_else(|| anti_sun_point(occ.pos, occ.radius_m, sun, 60.0))
+        });
+        let mut points: Vec<Vec3> = live.chain(self.ws.atlas_shades.iter().copied()).collect();
+        points.sort_by(|a, b| norm(sub(*a, here)).total_cmp(&norm(sub(*b, here))));
+        points
+    }
+
+    /// Best known shade point from live occluders or atlas shades.
+    pub fn nearest_shade_point(&self) -> Option<Vec3> {
+        self.shade_points().first().copied()
+    }
+
+    /// The nearest shade point that the players around the ship leave safe enough to stay at.
+    pub fn place_to_rest(&self, limits: &SafetyLimits) -> Option<Vec3> {
+        let company = company_in(&self.ws, &self.snap, limits);
+        let is_safe = |place: &Vec3| company.as_ref().is_none_or(|c| !c.danger_at(*place).must_leave());
+        self.shade_points().into_iter().find(is_safe)
     }
 }
 
@@ -523,7 +522,7 @@ fn tick_goal_kind(
             if world.snap.external_k < *max_external_k {
                 return GoalTick::Done;
             }
-            if let Some(point) = world.nearest_shade_point() {
+            if let Some(point) = world.place_to_rest(&options.limits) {
                 let here = world.snap.position.unwrap_or(point);
                 let dist = norm(sub(point, here));
                 let activate_leap = should_use_leap(world, dist);
@@ -599,7 +598,7 @@ fn tick_goal_kind(
                 return GoalTick::Done;
             }
             if !world.snap.is_shaded(options.limits.sunlit_k)
-                && let Some(point) = world.nearest_shade_point()
+                && let Some(point) = world.place_to_rest(&options.limits)
             {
                 return GoalTick::Propose(vec![CommandProposal {
                     priority,
@@ -982,6 +981,8 @@ pub struct EscapeMode {
     /// Debounces redundant `fly_to` calls to the same escape point while the ship is already
     /// accelerating away so EVE Frontier guidance does not reset thrust to 4-11 m/s.
     pub last_escape_fly: Option<(Vec3, u64)>,
+    /// Whether this escape is, or was at any time, from players who did nothing.
+    pub stepped_aside: bool,
 }
 
 impl EscapeMode {
@@ -1015,6 +1016,8 @@ pub enum EscapeTick {
     /// Escape just finished (chain closed + cooled in shade); resume or drop foreground goals.
     Resolved {
         drop_foreground: bool,
+        /// Whether the ship got away from players who did nothing, among whom a goal may lead it again.
+        stepped_aside: bool,
         contact_label: String,
     },
 }
@@ -1052,7 +1055,14 @@ impl EscapeMode {
                     true,
                 ),
             };
-            let is_recov = !drops_mission && options.auto_resume;
+            // Players who do nothing only interrupt a goal.
+            let is_attacked = !world.snap.aggressors.is_empty()
+                || world.ws.threats.under_active_fire
+                || world.ws.threats.targeting_me
+                || world.snap.hull_damage > base_hull + 0.5;
+            let steps_aside = world.ws.threats.leap_first && !is_attacked;
+            self.stepped_aside |= steps_aside;
+            let is_recov = options.auto_resume && (!drops_mission || steps_aside);
             if !self.active {
                 self.active = true;
                 self.recoverable = is_recov;
@@ -1414,11 +1424,12 @@ impl EscapeMode {
             };
         }
 
-        // Chain is closed: if we were escaping, wait until shaded and cooled before resolving.
+        // Chain is closed: if we were escaping, wait until shaded and cooled before resolving. Getting away
+        // from players who did nothing needs no shade.
         if self.active {
             let shaded = world.snap.is_shaded(options.limits.sunlit_k);
             let cool = world.snap.internal_k <= world.snap.overheat_at_k - 50.0;
-            if shaded && cool {
+            if cool && (shaded || (self.stepped_aside && self.recoverable)) {
                 self.active = false;
                 self.last_escape_fly = None;
                 let drop_fg = !self.recoverable;
@@ -1429,6 +1440,7 @@ impl EscapeMode {
                     .unwrap_or_else(|| "Safety".into());
                 return EscapeTick::Resolved {
                     drop_foreground: drop_fg,
+                    stepped_aside: std::mem::take(&mut self.stepped_aside),
                     contact_label,
                 };
             }
@@ -2638,6 +2650,7 @@ async fn run_arbiter_daemon_session_inner(
             }
             EscapeTick::Resolved {
                 drop_foreground,
+                stepped_aside,
                 contact_label,
             } => {
                 heat_guard_reported = false;
@@ -2645,19 +2658,15 @@ async fn run_arbiter_daemon_session_inner(
                     record_recent_escape_occluder(&mut recent_escape_occluders, occ_id, Instant::now());
                 }
                 sync_recent_escape_points(&mut state);
-                if drop_foreground {
-                    let mut dropped_fg = Vec::new();
-                    let mut kept = Vec::new();
-                    for g in state.goals.drain(..) {
-                        if g.background {
-                            kept.push(g);
-                        } else {
-                            dropped_fg.push(g);
-                        }
-                    }
+                if drop_foreground || stepped_aside {
+                    let is_dropped = |g: &ActiveGoal| {
+                        !g.background && (drop_foreground || goes_to_a_place(&g.goal))
+                    };
+                    let (dropped_fg, kept): (Vec<_>, Vec<_>) = state.goals.drain(..).partition(is_dropped);
                     state.goals = kept;
                     if dropped_fg.is_empty() {
-                        status.last_event = Some("escape_resolved_dropped_foreground".into());
+                        let what = if drop_foreground { "dropped_foreground" } else { "resuming" };
+                        status.last_event = Some(format!("escape_resolved_{what}"));
                     } else {
                         for dropped in dropped_fg {
                             if let Some(sha) = dropped.mission_sha256 {
@@ -3885,13 +3894,27 @@ fn active_step_parked_ok(goals: &[ActiveGoal]) -> Option<usize> {
         .find_map(|g| current_step_parked_ok(&g.goal))
 }
 
+/// The step that a goal is at.
+fn current_step(goal: &GoalKind) -> Option<&GoalKind> {
+    match goal {
+        GoalKind::Sequence { steps, cursor } => steps.get(*cursor).and_then(current_step),
+        step => Some(step),
+    }
+}
+
 /// Whether the step that the first foreground goal is at keeps the ship inside a structure.
 fn is_indoors(goals: &[ActiveGoal]) -> bool {
-    let mut goal = goals.iter().find(|g| !g.background).map(|g| &g.goal);
-    while let Some(GoalKind::Sequence { steps, cursor }) = goal {
-        goal = steps.get(*cursor);
-    }
-    matches!(goal, Some(GoalKind::DelegatedStep { step, .. }) if step.is_indoors())
+    let step = goals.iter().find(|g| !g.background).and_then(|g| current_step(&g.goal));
+    matches!(step, Some(GoalKind::DelegatedStep { step, .. }) if step.is_indoors())
+}
+
+/// Whether the step that a goal is at can be done in one place only, without looking who is there.
+fn goes_to_a_place(goal: &GoalKind) -> bool {
+    let step = current_step(goal);
+    let to = |step: &GoalKind| {
+        matches!(step, GoalKind::FlyToPoint { .. } | GoalKind::JumpGate { .. } | GoalKind::HarvestQuota { .. })
+    };
+    step.is_some_and(to)
 }
 
 fn goal_pending_harvest_info(goal: &GoalKind) -> Option<(String, f64)> {
@@ -6633,6 +6656,59 @@ mod tests {
         assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_error"));
         let left_m = norm(sub([501_300.0, 0.0, 0.0], game.position));
         assert!(left_m < 110.0, "{left_m:.0} m left");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_goal_goes_on_elsewhere_after_a_group_came_by() {
+        let delegated = r#"[{"do": "wait", "seconds": 90, "parked_ok": 12}]"#;
+        // This wait goes by the time of day, which does not pass here.
+        let own = r#"[{"do": "wait", "seconds": 90}, {"do": "shade"}]"#;
+        let back_to_them = r#"[{"do": "travel", "point": [500000.0, 11000.0, 0.0]}]"#;
+        let hit = vec![(9.0, 26.0)];
+        for (mission, hits, ends) in [
+            (delegated, vec![], [1, 0, 0, 0]),
+            (delegated, hit.clone(), [0, 1, 0, 1]),
+            (own, vec![], [0, 0, 1, 0]),
+            (own, hit, [0, 1, 0, 1]),
+            // Without damage, while it turns to leave them.
+            (own, vec![(7.5, 0.0)], [0, 1, 0, 0]),
+            (back_to_them, vec![], [0, 1, 0, 0]),
+        ] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            let coming = ([500_000.0, 3_000.0, 20_000.0], [0.0, 0.0, -500.0]);
+            game.players = ["First", "Second", "Third"].map(|name| (name, coming.0, coming.1)).into();
+            game.fit_cast_gear();
+            game.hits = hits.clone();
+            let (state, log) = watch_game(&mut game, "a_group", 150, Some(mission)).await;
+            let ended = |name| named(&log, name).len();
+            let failed = named(&log, "goal_failed");
+            let seen = [ended("mission_done"), failed.len(), state.goals.len(), game.plots.len()];
+            assert_eq!(seen, ends, "[done, failed, under way, casts] of {mission}, hits {hits:?}: {failed:?}");
+            assert!(!game.engaged.is_empty(), "{mission} stayed beside them");
+        }
+        // In the sun it does so without looking for shade first, as long as there is some in reach.
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        (game.rock, game.sunny_k) = (Some(([500_000.0, 100_000.0, 0.0], 1_000.0)), 200.0);
+        let beside = |name, y: f64| (name, [500_000.0, y, 0.0], [0.0; 3]);
+        game.players = vec![beside("First", -3_000.0), beside("Second", -4_000.0)];
+        let (_, log) = watch_game(&mut game, "sunny", 60, Some(own)).await;
+        let modes = named(&log, "mode");
+        assert!(modes.contains(&json!({"from": "Escape", "to": "Mission"})), "{modes:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_goal_goes_into_shade_beside_players() {
+        let rock = [520_000.0, 0.0, 0.0];
+        let beside_it = |name, y: f64| (name, [521_000.0, y, 0.0], [0.0; 3]);
+        for players in [vec![], vec![beside_it("First", 1_500.0), beside_it("Second", -1_500.0)]] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], rock, 0.0);
+            (game.rock, game.sunny_k) = (Some((rock, 1_000.0)), 200.0);
+            let is_free = players.is_empty();
+            game.players = players;
+            let (state, log) = watch_game(&mut game, "shade", 60, Some(r#"[{"do": "shade"}]"#)).await;
+            let ends = (named(&log, "mission_done").len(), state.goals.len(), game.flown_from.is_empty());
+            assert_eq!(ends, if is_free { (1, 0, false) } else { (0, 1, true) });
+        }
     }
 
     #[tokio::test(start_paused = true)]

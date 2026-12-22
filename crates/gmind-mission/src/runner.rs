@@ -20,13 +20,14 @@ use crate::exec::nav::{
     travel_near, travel_point_multihop,
 };
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, Trend, arrival_due, up_to, wait_for};
-use crate::exec::pickup::reel_in;
+use crate::exec::pickup::{come_into_reach, reel_in};
 use crate::exec::route::fly_route;
 use crate::exec::wreck::own_objects;
 use crate::guard::{
     RecoverablePreemption, cast_to_cold_space, cool_and_wait_for_closed_chain,
-    evaluate_guard_chain, execute_guard_escape,
+    evaluate_guard_chain, execute_guard_escape, step_aside,
 };
+use crate::group_fire::Exposure;
 use crate::overlay::{AvoidZone, CrechePlan, avoided};
 use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, add, compute_anti_sun_shade_point, find_nearest_occluder, norm,
@@ -45,7 +46,7 @@ use ghost_world::cast::{
 use crate::step::{MissionStep, ModuleTarget, Step, Target, TypeTarget};
 use crate::telemetry::LogSink;
 use anyhow::{Context, Result, bail};
-use ghost_world::safety_filter::{ChainState, ProposedAction};
+use ghost_world::safety_filter::{ChainState, ProposedAction, SafetyContact};
 use ghost_world::shapes::parse_id_string;
 use gmind_client::GhostClient;
 use serde::Serialize;
@@ -185,6 +186,10 @@ const CAST_CHARGE_START_TIMEOUT: Duration = Duration::from_secs(30);
 /// Hard timeout after `cast_commit` for landing to complete.
 const CAST_LAND_TIMEOUT: Duration = Duration::from_secs(240);
 
+/// The reasons to end a step that come from events instead of a look.
+const UNDER_FIRE: &str = "Pipe 1 combat event (under active fire)";
+const LOCKED: &str = "Pipe 1 event (locked by another ship)";
+
 /// Checks whether a manual `--stop`/`--park` control file or Pipe 1 combat event requires
 /// immediate preemption during an active mission or stack run, and beats the F Prime heartbeat.
 pub(crate) fn check_stop_or_combat_signal(options: &RunOptions) -> Option<(bool, String)> {
@@ -214,10 +219,10 @@ pub(crate) fn check_stop_or_combat_signal(options: &RunOptions) -> Option<(bool,
     }
     if let Some(ref sig) = options.signals {
         if sig.take_under_fire() {
-            return Some((false, "Pipe 1 combat event (under active fire)".into()));
+            return Some((false, UNDER_FIRE.into()));
         }
         if sig.take_locked() {
-            return Some((false, "Pipe 1 event (locked by another ship)".into()));
+            return Some((false, LOCKED.into()));
         }
     }
     None
@@ -892,9 +897,9 @@ pub(crate) async fn execute_step(
                     .ok()
                     .and_then(|d| d["distance"].as_f64())
                     .unwrap_or(0.0);
-                if dist > 1_500.0 {
-                    fly_object_guarded(client, ball_id, 1_000.0, baseline_hull_damage, options)
-                        .await?;
+                if let Some(why) = come_into_reach(client, ball_id, dist, &mut ctx).await? {
+                    left = Some(why);
+                    continue;
                 }
                 let reeled = reel_in(client, ball_id, object_type, &mut ctx).await?;
                 taken += usize::from(reeled.units > 0.0);
@@ -918,7 +923,7 @@ pub(crate) async fn execute_step(
                 .await?;
             let targets = matching_loot_targets(&nearby, object_type.as_deref());
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            let mut looted = 0usize;
+            let (mut looted, mut left) = (0usize, None);
             for ball_id in &targets {
                 let dist = client
                     .call("get_direction", json!({"ball_id": ball_id}))
@@ -926,15 +931,15 @@ pub(crate) async fn execute_step(
                     .ok()
                     .and_then(|d| d["distance"].as_f64())
                     .unwrap_or(0.0);
-                if dist > 2_000.0 {
-                    fly_object_guarded(client, ball_id, 1_500.0, baseline_hull_damage, options)
-                        .await?;
+                if let Some(why) = come_into_reach(client, ball_id, dist, &mut ctx).await? {
+                    left = Some(why);
+                    continue;
                 }
                 if crate::exec::dock::loot_with_room(client, ball_id, min_room_m3, &mut ctx).await? {
                     looted += 1;
                 }
             }
-            json!({"type": object_type, "looted": looted})
+            json!({"type": object_type, "looted": looted, "left": left})
         }
         Step::Travel {
             target: None,
@@ -3339,10 +3344,32 @@ async fn handle_inflight_abort_inner(
         return anyhow::anyhow!("{label}: {}", reasons.join("; "));
     }
 
-    let (ws, chain_state) = evaluate_guard_chain(client, snap, snap.hull_damage, None, options).await;
-    let hard_threat = !company_refusals(snap, &options.limits).is_empty()
-        || !snap.aggressors.is_empty()
-        || reasons.iter().any(|r| r.contains("hull damage"));
+    let (mut ws, mut chain_state) =
+        evaluate_guard_chain(client, snap, snap.hull_damage, None, options).await;
+    let attacked = !snap.aggressors.is_empty()
+        || reasons.iter().any(|r| r.contains("hull damage") || r == UNDER_FIRE || r == LOCKED);
+
+    // Players who do nothing are left behind by Leap, and the step goes on from where they are no danger.
+    let beside_them = snap.danger.as_ref().is_some_and(Exposure::must_leave);
+    let mut after = None;
+    if beside_them && !attacked
+        && let Some((escape, look)) = step_aside(client, snap, &ws, options).await
+    {
+        (ws, chain_state) = evaluate_guard_chain(client, &look, snap.hull_damage, None, options).await;
+        let is_safe = chain_state.is_closed()
+            && matches!(evaluate_inflight(&look, snap.hull_damage, &options.limits), SafetyVerdict::Safe);
+        if let Some(ref sink) = options.log {
+            let chance = look.danger.as_ref().map(|danger| danger.death_chance);
+            sink.write("decision", "step_aside", json!({"escape": escape, "is_safe": is_safe, "death_chance": chance}));
+        }
+        if is_safe {
+            let reason = format!("{label}: {}", reasons.join("; "));
+            return RecoverablePreemption { contact: SafetyContact::Company, reason, escape }.into();
+        }
+        after = Some(look);
+    }
+    let snap = after.as_ref().unwrap_or(snap);
+    let hard_threat = attacked || !company_refusals(snap, &options.limits).is_empty();
 
     let (contact_opt, plan_opt) = match &chain_state {
         ChainState::Open { contact, plan, .. } => (Some(*contact), plan.clone()),
@@ -3828,22 +3855,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_jump_waits_for_the_system_behind_the_gate_and_stops_when_a_group_comes() {
+    async fn a_jump_waits_for_the_system_behind_the_gate_and_steps_aside_for_a_group() {
         let (here, gate) = ([500_000.0, 0.0, 20_200.0], [500_000.0, 0.0, 0.0]);
         let jump = parse_mission_str(r#"[{"do": "jump", "gate_to": "SYS-B"}]"#).unwrap();
-        // Three ships, which are 27 to 29 km away after 8 s and 3 to 5 km after 16 s.
-        let come = [("First", 51_000.0), ("Second", 52_000.0), ("Third", 53_000.0)]
-            .map(|(name, away_m)| (name, add(here, [away_m, 0.0, 0.0]), [-3_000.0, 0.0, 0.0]));
+        // Three ships, which are too near only when the second order has been refused, after 16 s.
+        let come = [("First", 334_000.0), ("Second", 334_500.0), ("Third", 335_000.0)]
+            .map(|(name, away_m)| (name, add(here, [away_m, 0.0, 0.0]), [-20_000.0, 0.0, 0.0]));
         // How long each order is held until it is refused, who comes, how many orders there are, and how it ends.
         for (holds_s, players, orders, ends) in [
             (vec![8.0, 6.6, 0.1], vec![], 4, None),
-            (vec![8.0; 40], come.to_vec(), 2, Some("First")),
+            (vec![8.0; 2], come.to_vec(), 3, None),
             (vec![8.0; 40], vec![], 23, Some("SystemCheck_JumpFailed_Loading")),
         ] {
             let mut game = LeapGame::new(here, gate, 0.0);
             game.gate = Some((gate, 18_200.0));
             (game.gate_loads_s, game.players) = (holds_s.into(), players);
             let done = run_mission(&mut game, &jump, &RunOptions::default()).await;
+            // It leaves for the group before the last order.
+            let left_s = game.engaged.first().map(|leap| leap.0);
+            assert_eq!(left_s.is_none(), game.players.is_empty());
+            assert!(left_s.is_none_or(|s| s > 16.0 && s < game.jumped_s.unwrap()), "{left_s:?}");
             assert_eq!(game.calls["jump"], orders, "{ends:?} at {:.1} s", game.time_s);
             assert_eq!(game.jump_stage(), if ends.is_none() { 3 } else { 0 });
             match ends {

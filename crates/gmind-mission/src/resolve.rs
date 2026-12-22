@@ -2,8 +2,16 @@
 
 use crate::step::{ModuleTarget, Target};
 use anyhow::{Context, Result, bail};
+use ghost_world::shapes::{Sphere, Vec3};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
+
+/// Where a `get_direction` reply puts an object for a ship at `here`, and how large it is.
+pub(crate) fn place_told(way: &Value, here: Vec3) -> Option<Sphere> {
+    let (line, centre_m) = parse_vec3(&way["direction"]).zip(way["centre_distance"].as_f64())?;
+    let radius = centre_m - way["distance"].as_f64().unwrap_or(centre_m);
+    Some(Sphere { center: add(here, scale(line, centre_m)), radius })
+}
 
 /// Default search radius (300 km) for resolving spatial targets by type or category.
 pub const DEFAULT_TARGET_SEARCH_M: f64 = 300_000.0;

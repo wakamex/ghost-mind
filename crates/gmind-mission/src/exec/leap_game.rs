@@ -106,6 +106,8 @@ const FUEL_TOLD_S: f64 = 2.4;
 /// The mining beam while it is on.
 #[derive(Clone, Copy)]
 struct Beam {
+    /// Centre and radius of the rock it is on.
+    rock: (Vec3, f64),
     since_s: f64,
     /// Aims as seen from the rock's centre, and when it started from the one to the other.
     from: Vec3,
@@ -272,7 +274,8 @@ pub(crate) struct LeapGame {
     pub stop_file: Option<std::path::PathBuf>,
     /// Something else that happens at this time.
     pub then: Option<(f64, Box<dyn FnOnce()>)>,
-    /// Other objects: id, centre and radius. Events that are still to come.
+    /// Other objects, those named after a rock being more rocks: id, centre and radius. Events that are still
+    /// to come.
     pub others: Vec<(&'static str, Vec3, f64)>,
     pub news: Vec<(f64, &'static str)>,
     /// When the ship is locked and hit, and the damage. The game tells the daemon's `signals` of that
@@ -627,7 +630,8 @@ impl LeapGame {
 
     /// Whether the mining beam is on its rock, when it is on.
     fn beam_hits(&self) -> Option<bool> {
-        let (beam, (centre, radius)) = self.beam.zip(self.rock)?;
+        let beam = self.beam?;
+        let (centre, radius) = beam.rock;
         let (from, to) = self.beam_misses_s;
         let swung = ((self.time_s - beam.moved_s) / SWING_S).min(1.0);
         let sight = normalize(sub(centre, self.position)).unwrap();
@@ -1230,14 +1234,16 @@ impl LeapGame {
                 json!({"objects": ours.chain(locus).collect::<Vec<_>>()})
             }
             "list_nearby" => {
-                let rocks = self.rock.iter().flat_map(|(centre, radius)| {
-                    let centre_m = norm(sub(*centre, self.position));
-                    let parts = std::iter::once(("rock-1", *radius)).chain(self.parts.iter().copied());
-                    parts.map(|(id, radius)| json!({
-                        "ball_id": id, "category_name": "Asteroid", "group_name": "Asteroid",
-                        "type_name": "Silicate", "distance": centre_m - radius
-                    })).collect::<Vec<_>>()
-                });
+                let parts = |centre: Vec3, radius: f64| {
+                    let parts = std::iter::once(("rock-1", radius)).chain(self.parts.iter().copied());
+                    parts.map(move |(id, radius)| (id, centre, radius))
+                };
+                let here = self.rock.into_iter().flat_map(|(centre, radius)| parts(centre, radius));
+                let elsewhere = self.others.iter().copied().filter(|other| other.0.starts_with("rock"));
+                let rocks = here.chain(elsewhere).map(|(id, centre, radius)| json!({
+                    "ball_id": id, "category_name": "Asteroid", "group_name": "Asteroid",
+                    "type_name": "Silicate", "distance": norm(sub(centre, self.position)) - radius
+                }));
                 let pieces = self.loose.iter().map(|(id, units, place)| json!({
                     "ball_id": id, "group_name": "Ore", "type_name": "Silicate Ore",
                     "distance": norm(sub(*place, self.position)) - piece_m(*units)
@@ -1315,8 +1321,12 @@ impl LeapGame {
             "start_mining" => {
                 assert_eq!(args["module_id"], json!(LASER_ID));
                 let aim = [at("x"), at("y"), at("z")];
-                self.cut_at.push((args["ball_id"].as_str().unwrap().into(), aim));
+                let id = args["ball_id"].as_str().unwrap();
+                self.cut_at.push((id.into(), aim));
+                let elsewhere = self.others.iter().find(|other| other.0 == id).map(|other| (other.1, other.2));
+                let rock = elsewhere.or(self.rock).expect("there is a rock to mine");
                 self.beam = Some(Beam {
+                    rock,
                     since_s: self.time_s, from: aim, to: aim, moved_s: self.time_s, hit: None, bored_s: 0.0,
                 });
                 json!({"issued": true})
@@ -1339,7 +1349,7 @@ impl LeapGame {
                 return Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
             }
             "get_beam_state" => {
-                let rock_m = self.rock.map(|(centre, _)| norm(sub(centre, self.position)));
+                let rock_m = self.beam.map(|beam| norm(sub(beam.rock.0, self.position)));
                 let (hits, reach) = match self.beam_hits() {
                     Some(true) => (Some(true), rock_m),
                     Some(false) => (Some(self.wall_m.is_some()), self.wall_m.or(Some(14_049.4))),

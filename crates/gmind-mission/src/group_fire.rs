@@ -17,14 +17,20 @@
 //! Every hit counts as landing, nobody needs time to lock, and attackers already point at the ship.
 //! [`Arms`] holds what is known about other players. Anyone else counts as firing Cutting Lasers, which
 //! nearly every player ship carries, and as flying with two plain Leap Boosters.
+//!
+//! [`Company`] tells the same for other places than the ship's own, so that it can go on working beside
+//! players from a place where they are no danger.
 
 use crate::duel::{CuttingLens, LensDistribution};
 use crate::guard::LASER_KILL_RANGE_M;
 use crate::safety::NearbyShipSummary;
 use anyhow::{Context, Result};
+use ghost_world::shapes::{Sphere, Vec3, add, norm, normalize, scale, sub};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::f64::consts::PI;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// From the first hit until the ship acts: hits arrive as events, which end every wait.
@@ -288,6 +294,13 @@ impl Shot<'_> {
     }
 }
 
+/// The weapons of each player, nearest first.
+fn weapons<'a>(players: &'a [NearbyShipSummary], arms: &'a Arms) -> Vec<Vec<Shot<'a>>> {
+    let mut nearest_first: Vec<&NearbyShipSummary> = players.iter().collect();
+    nearest_first.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+    nearest_first.into_iter().map(|player| arms.shots(player)).collect()
+}
+
 /// What `players`, nearest first and each with their weapons, fire at the ship before it is out of their
 /// reach, if its Leap starts `start_s` after the order.
 fn fired_on<'a>(
@@ -341,6 +354,8 @@ pub struct Exposure {
     /// Those who could hit the ship before it got away, nearest first.
     pub attackers: Vec<Attacker>,
     pub hull_left: f64,
+    /// How fast the ship's Leap would carry it away, in m/s on average.
+    pub leap_out_mps: f64,
     /// Seconds for which the game still holds the ship after a landing. The other numbers leave them out,
     /// because until then the ship can no more leave than decide to stay.
     pub held_s: f64,
@@ -355,10 +370,7 @@ pub struct Exposure {
 impl Exposure {
     /// `players` are the player ships around the ship, and `leap_out_mps` is its [`leap_out_mps`].
     pub fn new(players: &[NearbyShipSummary], arms: &Arms, hull_left: f64, leap_out_mps: f64) -> Self {
-        let mut nearest_first: Vec<&NearbyShipSummary> = players.iter().collect();
-        nearest_first.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
-        let players: Vec<Vec<Shot>> = nearest_first.into_iter().map(|p| arms.shots(p)).collect();
-
+        let players = weapons(players, arms);
         let fired_on = LEAP_STARTS_S.map(|start_s| fired_on(&players, arms, leap_out_mps, start_s));
         let chances = fired_on.iter().map(|shots| arms.death_chance(shots, hull_left));
         let death_chance = chances.sum::<f64>() / LEAP_STARTS_S.len() as f64;
@@ -376,6 +388,7 @@ impl Exposure {
         Self {
             attackers: attackers.collect(),
             hull_left,
+            leap_out_mps,
             held_s: 0.0,
             damage_at_escape: shots.iter().fold(0.0, |sum, shot| sum + arms.usual_damage(shot)),
             seconds_to_safety: shots.iter().map(|shot| shot.until_s).fold(0.0, f64::max),
@@ -423,6 +436,95 @@ impl Exposure {
             self.seconds_to_safety,
             100.0 * self.death_chance,
         )
+    }
+}
+
+/// How far apart the places are at which the danger on a way is worked out.
+const WAY_STEP_M: f64 = 2_000.0;
+
+/// Directions spread evenly all round.
+pub(crate) fn all_round() -> impl Iterator<Item = Vec3> {
+    const COUNT: u32 = 32;
+    let golden_angle = PI * (3.0 - 5f64.sqrt());
+    (0..COUNT).map(f64::from).map(move |n| {
+        let up = 1.0 - (2.0 * n + 1.0) / f64::from(COUNT);
+        let (sin, cos) = (n * golden_angle).sin_cos();
+        let out = (1.0 - up * up).sqrt();
+        [out * cos, up, out * sin]
+    })
+}
+
+/// The players around the ship and where they are, to work out the danger at other places than its own.
+#[derive(Debug, Clone)]
+pub struct Company {
+    here: Vec3,
+    players: Vec<NearbyShipSummary>,
+    arms: Arc<Arms>,
+    hull_left: f64,
+    leap_out_mps: f64,
+}
+
+impl Company {
+    /// `danger` is the danger at `here`, where the ship is. A player without a position counts as being as
+    /// near to any other place as they can be.
+    pub fn new(here: Vec3, players: Vec<NearbyShipSummary>, arms: Arc<Arms>, danger: &Exposure) -> Self {
+        let Exposure { hull_left, leap_out_mps, .. } = *danger;
+        Self { here, players, arms, hull_left, leap_out_mps }
+    }
+
+    /// The danger to the ship at `place` while everyone else stays where they are.
+    pub fn danger_at(&self, place: Vec3) -> Exposure {
+        Exposure::new(&self.seen_from(place), &self.arms, self.hull_left, self.leap_out_mps)
+    }
+
+    /// The danger at `place`, or where the ship would first have to leave on the straight way there.
+    pub fn danger_up_to(&self, place: Vec3) -> Exposure {
+        let way = sub(place, self.here);
+        let steps = (norm(way) / WAY_STEP_M).ceil();
+        let mut on_it = (1..steps as u32).map(|n| add(self.here, scale(way, f64::from(n) / steps)));
+        let first = on_it.find_map(|there| Some(self.danger_at(there)).filter(Exposure::must_leave));
+        first.unwrap_or_else(|| self.danger_at(place))
+    }
+
+    /// The first of `places` where nobody could hit the ship before it got away.
+    pub fn first_out_of_reach(&self, places: impl IntoIterator<Item = Vec3>) -> Option<Vec3> {
+        let slowest_s = LEAP_STARTS_S[LEAP_STARTS_S.len() - 1];
+        places.into_iter().find(|place| {
+            let players = self.seen_from(*place);
+            fired_on(&weapons(&players, &self.arms), &self.arms, self.leap_out_mps, slowest_s).is_empty()
+        })
+    }
+
+    /// Where the ship can go and stay to work on `body`: `wanted`, or else the safest place `gap_m` from its
+    /// surface. When there is none, the danger that keeps the ship from the safest one.
+    pub fn place_beside(&self, body: &Sphere, wanted: Vec3, gap_m: f64) -> Result<Vec3, Exposure> {
+        let is_safe = |place: Vec3| !self.danger_up_to(place).must_leave();
+        if is_safe(wanted) {
+            return Ok(wanted);
+        }
+        let behind = self.players.iter().filter_map(|player| normalize(sub(body.center, player.position?)));
+        let around = behind.chain(all_round()).map(|way| {
+            let place = add(body.center, scale(way, body.radius + gap_m));
+            (self.danger_at(place).death_chance, place)
+        });
+        let mut around: Vec<(f64, Vec3)> = around.collect();
+        around.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let safe = around.iter().take_while(|(chance, _)| *chance <= MAX_DEATH_CHANCE);
+        let place = safe.map(|(_, place)| *place).find(|place| is_safe(*place));
+        place.ok_or_else(|| {
+            let danger = self.danger_at(around[0].1);
+            if danger.must_leave() { danger } else { self.danger_up_to(around[0].1) }
+        })
+    }
+
+    fn seen_from(&self, place: Vec3) -> Vec<NearbyShipSummary> {
+        let way_m = norm(sub(place, self.here));
+        let seen = self.players.iter().map(|player| {
+            let least_m = (player.distance_m - way_m).max(0.0);
+            let distance_m = player.position.map_or(least_m, |at| norm(sub(at, place)));
+            NearbyShipSummary { distance_m, ..player.clone() }
+        });
+        seen.collect()
     }
 }
 
@@ -592,6 +694,67 @@ mod tests {
         assert_eq!(far.death_chance, 0.0);
         // Near by it is still the stronger of the two.
         assert_eq!(around(&[("Gunner", 5.0)], 2_100.0, TWIN_BOOSTERS).attackers[0].weapon, "Long Gun");
+    }
+
+    /// Players at these places, in km from a ship at the origin that has 2,100 hull points left.
+    fn company(players: &[(&str, Vec3)]) -> Company {
+        let arms: Arms = serde_json::from_str(ARMS).unwrap();
+        let ship = |(name, km): &(&str, Vec3)| NearbyShipSummary {
+            position: Some(scale(*km, 1_000.0)),
+            ..ships(&[(*name, norm(*km))]).remove(0)
+        };
+        let players: Vec<_> = players.iter().map(ship).collect();
+        let danger = Exposure::new(&players, &arms, 2_100.0, leap_out_mps(TWIN_BOOSTERS));
+        Company::new([0.0; 3], players, Arc::new(arms), &danger)
+    }
+
+    #[test]
+    fn the_danger_at_another_place_is_that_of_a_ship_there() {
+        let mut company = company(&[("Quad", [30.0, 0.0, 0.0]), ("Single", [0.0, 9.0, 0.0])]);
+        let there = company.danger_at([10_000.0, 0.0, 0.0]);
+        let expected = around(&[("Quad", 20.0), ("Single", 181f64.sqrt())], 2_100.0, TWIN_BOOSTERS);
+        let (Exposure { attackers, .. }, Exposure { attackers: others, .. }) = (&there, &expected);
+        assert_eq!(attackers.len(), others.len());
+        assert!((there.death_chance - expected.death_chance).abs() < 1e-9, "{there:?} {expected:?}");
+        // The game may not tell where someone is. They could be right there.
+        for player in &mut company.players {
+            player.position = None;
+        }
+        let there = company.danger_at([10_000.0, 0.0, 0.0]);
+        let expected = around(&[("Quad", 20.0), ("Single", 0.0)], 2_100.0, TWIN_BOOSTERS);
+        assert!((there.death_chance - expected.death_chance).abs() < 1e-9, "{there:?} {expected:?}");
+    }
+
+    #[test]
+    fn the_ship_works_from_the_side_of_a_rock_where_players_are_no_danger() {
+        // Four lasers in line hit from 12 km, and their Leap is slow.
+        let rock = |km: Vec3| Sphere { center: scale(km, 1_000.0), radius: 500.0 };
+        let beside = |player: Vec3, rock: &Sphere, wanted: Vec3| {
+            company(&[("Quad", player)]).place_beside(rock, scale(wanted, 1_000.0), 2_000.0)
+        };
+        let (near, far) = (rock([5.0, 0.0, 0.0]), [7.5, 0.0, 0.0]);
+        // They are little enough danger from 17 km on.
+        let must_leave = |km: f64| around(&[("Quad", km)], 2_100.0, TWIN_BOOSTERS).must_leave();
+        assert!(must_leave(16.0) && !must_leave(17.0));
+        assert_eq!(beside([26.0, 0.0, 0.0], &near, far).unwrap(), [7_500.0, 0.0, 0.0], "as it wanted to");
+        let place = beside([22.0, 0.0, 0.0], &near, far).unwrap();
+        assert!(norm(sub(place, [2_500.0, 0.0, 0.0])) < 1.0, "{place:?} is not on the far side from them");
+        let danger = beside([18.0, 0.0, 0.0], &near, far).unwrap_err();
+        assert!(danger.must_leave() && (danger.attackers[0].distance_m - 15_500.0).abs() < 1.0, "{danger:?}");
+        // Far enough from them, but the way there leads past them.
+        let danger = beside([20.0, 10.0, 0.0], &rock([40.0, 0.0, 0.0]), [42.5, 0.0, 0.0]).unwrap_err();
+        assert!(danger.must_leave() && danger.attackers[0].distance_m < 17_000.0, "{danger:?}");
+    }
+
+    #[test]
+    fn directions_all_round_leave_no_wide_gap() {
+        let ways: Vec<Vec3> = all_round().collect();
+        assert!(ways.iter().all(|way| (norm(*way) - 1.0).abs() < 1e-9));
+        for to in (0..500).map(|n| f64::from(n) * 0.7).map(|n| [n.sin(), (1.3 * n).cos(), (0.6 * n).sin()]) {
+            let to = normalize(to).unwrap();
+            let nearest = ways.iter().map(|way| norm(sub(*way, to))).fold(f64::INFINITY, f64::min);
+            assert!(nearest < 0.5, "nothing within 29 degrees of {to:?}");
+        }
     }
 
     #[test]

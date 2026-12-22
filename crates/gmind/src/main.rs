@@ -3255,6 +3255,24 @@ fn cmd_replay(
                     who.as_deref().unwrap_or("nobody in time"),
                     v.attacked_by.as_ref().map(|by| format!(", attacked by \"{by}\"")).unwrap_or_default(),
                 );
+                if let Some(aside_m) = v.aside_m {
+                    println!("      goes {:.0} km aside, out of everyone's reach", aside_m / 1_000.0);
+                }
+                if let Some(ref danger) = v.beside_rock {
+                    let what = if danger.must_leave() { "leaves its rock out" } else { "goes on cutting its rock" };
+                    let who = Some(danger.who()).filter(|who| !who.is_empty());
+                    println!(
+                        "      {what}: at best {:.0}% with {}",
+                        100.0 * danger.death_chance,
+                        who.as_deref().unwrap_or("nobody in time"),
+                    );
+                }
+            }
+            if visits.iter().any(|v| v.leaves && v.aside_m.is_none()) {
+                println!(
+                    "  Without a place to go aside to, it leaves the area by cast: it is attacked, its charge is too \
+                     low to get out of reach, or the log does not tell where they are"
+                );
             }
             if visits.iter().any(|v| v.leap_assumed && !v.stranded) {
                 println!(

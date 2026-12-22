@@ -11,19 +11,20 @@ use crate::daemon::{ContactTracker, cast_got_away, is_incoming_combat_hit};
 use crate::duel::{
     DuelPolicy, InFightLensTracker, LensModelConfig, evaluate_duel_gate, update_lens_from_hits,
 };
-use crate::group_fire::{Exposure, leap_out_mps};
-use crate::guard::close_armed_attacker_needs_leap_first;
+use crate::exec::harvest::CUT_REACH_M;
+use crate::group_fire::{Company, Exposure, leap_out_mps};
+use crate::guard::{close_armed_attacker_needs_leap_first, open_range_escape_point, place_aside};
 use crate::overlay::LocalOverlay;
-use crate::resolve::parse_vec3;
-use crate::runner::RunOptions;
+use crate::resolve::{parse_vec3, place_told};
+use crate::runner::{POINT_GAP_M, RunOptions};
 use crate::safety::{
     Fight, SafetyLimits, SafetySnapshot, hull_base, judge_company, snapshot_from_values,
 };
 use anyhow::{Context, Result};
 use ghost_world::safety_filter::{
-    LiveOccluder, RiskEnvelope, SafetyCalibration, chain,
+    LiveOccluder, RiskEnvelope, SafetyCalibration, WorldState, chain,
 };
-use ghost_world::shapes::{Vec3, add, dot, norm, scale, sub};
+use ghost_world::shapes::{Sphere, Vec3, add, dot, norm, normalize, scale, sub};
 use ghost_world::wire::parse_fitted_modules;
 use gmind_client::{CatalogSchema, GhostClient, validate_command_arguments};
 use serde::{Deserialize, Serialize};
@@ -153,6 +154,15 @@ pub struct PlayerVisit {
     pub stranded: bool,
     /// The first player seen attacking the ship.
     pub attacked_by: Option<String>,
+    /// How far a ship that has to leave goes by Leap to be out of everyone's reach. `None` when it leaves the
+    /// area instead: someone attacks it, or its charge is too low to get out of their reach. Also when the
+    /// log does not tell where they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aside_m: Option<f64>,
+    /// The danger at the safest place from which it could go on cutting the rock it was sent to, or on the way
+    /// there. It leaves the rock out when that is too much as well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beside_rock: Option<Exposure>,
 }
 
 /// Full structured report returned by `replay_wire_logs`.
@@ -196,10 +206,12 @@ impl WireReplayReport {
         ts_ms: u64,
         snap: &SafetySnapshot,
         limits: &SafetyLimits,
-        abilities: Option<&Value>,
+        state: &RollingWireState,
+        ws: &WorldState,
     ) {
         let leap_assumed = snap.danger.is_none();
         let danger = snap.danger.clone().unwrap_or_else(|| {
+            let abilities = state.abilities.as_ref();
             let fitted = abilities.map(|a| parse_fitted_modules(a).estimated_leap_speed_mps);
             let top_mps = fitted.filter(|mps| *mps > 0.0).unwrap_or(PLAIN_LEAP_MPS);
             let hull_left = snap.hull_hp - snap.hull_damage;
@@ -219,18 +231,42 @@ impl WireReplayReport {
                 leap_assumed,
                 stranded: snap.stranded,
                 attacked_by: None,
+                aside_m: None,
+                beside_rock: None,
             });
         }
         let visit = self.player_visits.last_mut().expect("one was just added if there was none");
         visit.end_ts_ms = ts_ms;
         let weight = |e: &Exposure| (e.death_chance, e.attackers.len());
-        if weight(&danger) > weight(&visit.worst) {
-            (visit.worst, visit.leap_assumed) = (danger, leap_assumed);
+        let is_worse = weight(&danger) > weight(&visit.worst);
+        if is_worse {
+            (visit.worst, visit.leap_assumed) = (danger.clone(), leap_assumed);
             visit.stranded = snap.stranded;
         }
         visit.leaves = !visit.stranded && visit.worst.must_leave();
         if visit.attacked_by.is_none() {
             visit.attacked_by = attacker.map(|ship| ship.label().to_owned());
+        }
+        let goes_aside = danger.must_leave() && !snap.stranded && attacker.is_none();
+        if let Some(here) = snap.position.filter(|_| goes_aside && (is_worse || visit.aside_m.is_none())) {
+            let mut players = snap.all_players.clone();
+            for player in &mut players {
+                player.position = state.places.get(&player.ball_id).map(|body| body.center);
+            }
+            let company = Company::new(here, players.clone(), limits.arms.clone(), &danger);
+            let Some(aside) = place_aside(&company, ws, here, open_range_escape_point(ws, here)) else {
+                return;
+            };
+            visit.aside_m = Some(norm(sub(aside, here)));
+            // From there it goes on with the rock.
+            let company = Company::new(aside, players, limits.arms.clone(), &danger);
+            if let Some(rock) = state.rock.as_ref().and_then(|id| state.places.get(id)) {
+                let gap_m = CUT_REACH_M - 2.0 * POINT_GAP_M;
+                let line = normalize(sub(aside, rock.center)).unwrap_or([0.0, 1.0, 0.0]);
+                let near_side = add(rock.center, scale(line, rock.radius + gap_m));
+                let place = company.place_beside(rock, near_side, gap_m);
+                visit.beside_rock = Some(place.map_or_else(|danger| danger, |at| company.danger_at(at)));
+            }
         }
     }
 }
@@ -249,7 +285,10 @@ struct RollingWireState {
     cargo: Option<Value>,
     landmarks: Option<Value>,
     nearby: Option<Value>,
-    directions: HashMap<String, Value>,
+    /// Where objects and ships were when the game last told the way to them.
+    places: HashMap<String, Sphere>,
+    /// The rock that a harvest was sent to and is not done with.
+    rock: Option<String>,
     solar_system_id: u64,
     ship_item_id: Option<u64>,
     /// Whether the vitals of the ship just boarded are still to come.
@@ -286,7 +325,7 @@ impl RollingWireState {
             self.solar_system_id = sys;
             self.landmarks = None;
             self.nearby = None;
-            self.directions.clear();
+            self.places.clear();
         }
     }
 
@@ -784,17 +823,11 @@ fn build_replay_world_state(
 ) -> ReplayWorldBuild {
     let mut ws = snap.to_world_state(&overlay.avoid_zones);
 
-    if let Some(ship_pos) = snap.position {
+    if snap.position.is_some() {
         // Resolve 3D player positions from recorded `get_direction` replies.
         for tp in &mut ws.nearby_players {
-            if let Some(dir_reply) = state.directions.get(&tp.ball_id)
-                && let Some(dir) = parse_vec3(&dir_reply["direction"])
-            {
-                let dist = dir_reply["centre_distance"]
-                    .as_f64()
-                    .or_else(|| dir_reply["distance"].as_f64())
-                    .unwrap_or(norm(sub(tp.pos, ship_pos)));
-                tp.pos = add(ship_pos, scale(dir, dist));
+            if let Some(body) = state.places.get(&tp.ball_id) {
+                tp.pos = body.center;
             }
         }
 
@@ -853,20 +886,13 @@ fn build_replay_world_state(
                 })
                 .collect();
             candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-            for (dist, ball_id, name, despawnable) in candidates.into_iter().take(6) {
-                if let Some(dir_reply) = state.directions.get(&ball_id)
-                    && let Some(dir) = parse_vec3(&dir_reply["direction"])
-                {
-                    let centre_dist = dir_reply["centre_distance"]
-                        .as_f64()
-                        .unwrap_or(dist + 120.0);
-                    let surface_dist = dir_reply["distance"].as_f64().unwrap_or(dist);
-                    let radius_m = (centre_dist - surface_dist).max(20.0);
+            for (_, ball_id, name, despawnable) in candidates.into_iter().take(6) {
+                if let Some(body) = state.places.get(&ball_id) {
                     ws.occluders.push(LiveOccluder {
                         ball_id,
                         name,
-                        pos: add(ship_pos, scale(dir, centre_dist)),
-                        radius_m,
+                        pos: body.center,
+                        radius_m: body.radius.max(20.0),
                         despawnable,
                         is_decor: false,
                         exact_shade_point: None,
@@ -1266,6 +1292,16 @@ pub fn replay_wire_logs(
                 continue;
             }
 
+            if kind == "decision" {
+                match name {
+                    "harvest_search" => {
+                        state.rock = rec["payload"]["selected_ball_id"].as_str().map(str::to_owned);
+                    }
+                    "mission_done" | "goal_failed" | "goal_removed" => state.rock = None,
+                    _ => {}
+                }
+            }
+
             if kind != "poll" {
                 continue;
             }
@@ -1349,12 +1385,14 @@ pub fn replay_wire_logs(
                 "list_landmarks" => state.landmarks = Some(result.clone()),
                 "list_nearby" => state.nearby = Some(result.clone()),
                 "get_direction" => {
+                    let here = state.ship.as_ref().and_then(|ship| parse_vec3(&ship["position"]));
                     if let Some(bid) = rec["args"]["ball_id"]
                         .as_str()
                         .map(str::to_owned)
                         .or_else(|| rec["args"]["ball_id"].as_u64().map(|n| n.to_string()))
+                        && let Some(body) = here.and_then(|here| place_told(result, here))
                     {
-                        state.directions.insert(bid, result.clone());
+                        state.places.insert(bid, body);
                     }
                 }
                 "get_ship_state" => {
@@ -1421,7 +1459,6 @@ pub fn replay_wire_logs(
                     if let (Some(abilities), Some(dock)) = (abilities, &state.dock_status) {
                         judge_company(&mut snap, &limits, abilities, dock, None);
                     }
-                    report.note_players(&file_label, tick_now, &snap, &limits, abilities);
 
                     // Verify own-character and unpiloted hull filtering on real live list_ships.
                     if let Some(self_id) = state.self_character_id {
@@ -1526,6 +1563,7 @@ pub fn replay_wire_logs(
                     }
 
                     let _ = contacts.evaluate_tick(&snap, &limits, &config.overlay, &mut ws, None);
+                    report.note_players(&file_label, tick_now, &snap, &limits, &state, &ws);
                     // For manual Cutting Laser attacks that never set `attacking_me` on `list_ships`,
                     // populate `attacker_pos` / `nearest_player_m` from the nearest player ship so
                     // close-range Leap-clear and open-range vectors orient away from the attacker.
@@ -2477,6 +2515,56 @@ mod tests {
         assert!(chances[1] > 0.5 && (0.01..0.1).contains(&chances[2]), "{chances:?}");
     }
 
+    #[test]
+    fn a_replay_tells_where_a_ship_goes_that_has_to_leave() {
+        let leap = json!({"ship_powered": true, "modules": [
+            {"module_id": 102, "name": "Leap", "online": true, "abilities": [
+                {"ability": "activate_effect", "usable": true}
+            ]},
+            {"module_id": 103, "name": "Leap Twin Booster", "online": true, "abilities": []},
+            {"module_id": 104, "name": "Leap Twin Booster", "online": true, "abilities": []}
+        ]});
+        let names = ["First", "Second", "Third"];
+        let around = |attacks: bool| {
+            let ship = |name| json!({"ball_id": name, "pilot_name": name, "npc": false, "distance": 14_000.0,
+                "attacking_me": attacks});
+            poll("list_ships", json!({"ships": names.map(ship)}))
+        };
+        let way = |id: &str, x: f64, left_m: f64, radius_m: f64| {
+            let way = json!({"direction": [x, 0.0, 0.0], "centre_distance": left_m, "distance": left_m - radius_m});
+            ("poll", "get_direction", json!({"args": {"ball_id": id}, "result": way}))
+        };
+        let search = |rock: &str| ("decision", "harvest_search", json!({"payload": {"selected_ball_id": rock}}));
+        // The players are on one side of the ship, 14 km away. One rock is on that side, the other is not.
+        let told = |rock: &str, records: Vec<Record>, attacks: bool| {
+            let start = alone_in_shade().into_iter().chain([
+                hull_damage(0.0),
+                poll("list_abilities", leap.clone()),
+                poll("get_dock_status", json!({"docked": false, "docking_mode": false})),
+                look_from(1),
+                way("near them", 1.0, 5_000.0, 500.0),
+                way("behind us", -1.0, 5_000.0, 500.0),
+                search(rock),
+                around(attacks),
+                look_from(1),
+            ]);
+            let players = names.map(|name| way(name, 1.0, 14_000.0, 0.0));
+            let mut report = replayed(start.chain(records).chain(players).chain([look_from(1)]), 1..);
+            assert_eq!((report.player_visits.len(), report.player_visits[0].leaves), (1, true));
+            report.player_visits.remove(0)
+        };
+        let visit = told("behind us", vec![], false);
+        assert!((50_000.0..300_000.0).contains(&visit.aside_m.unwrap()), "{visit:?}");
+        let danger = visit.beside_rock.unwrap();
+        assert!(!danger.must_leave() && (danger.attackers[0].distance_m - 21_900.0).abs() < 1.0, "{danger:?}");
+        let danger = told("near them", vec![], false).beside_rock.unwrap();
+        assert!(danger.must_leave() && (danger.attackers[0].distance_m - 11_900.0).abs() < 1.0, "{danger:?}");
+        // It has nothing to go on with after the mission, and leaves the area when they attack.
+        let done = ("decision", "mission_done", json!({"payload": {}}));
+        assert_eq!(told("behind us", vec![done], false).beside_rock, None);
+        assert_eq!(told("behind us", vec![], true).aside_m, None);
+    }
+
     type Record = (&'static str, &'static str, Value);
 
     fn poll(name: &'static str, result: Value) -> Record {
@@ -2511,7 +2599,10 @@ mod tests {
         let lines = records.into_iter().zip(times).map(|((kind, name, mut record), at)| {
             record["v"] = json!(1);
             (record["seq"], record["ts_ms"]) = (json!(at), json!(at * 1_000));
-            (record["kind"], record["name"], record["args"]) = (json!(kind), json!(name), json!({}));
+            (record["kind"], record["name"]) = (json!(kind), json!(name));
+            if record["args"].is_null() {
+                record["args"] = json!({});
+            }
             record.to_string()
         });
         let dir = tempfile::tempdir().unwrap();

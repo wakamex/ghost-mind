@@ -9,7 +9,7 @@ use crate::exec::nav::{
     DetourQuery, DetourReply, Surroundings, WaypointDetourHook, ensure_arrived, fly_point, order_flight,
 };
 use crate::exec::pace::{Patience, SOON, arrival_due, coast_due};
-use crate::resolve::parse_vec3;
+use crate::resolve::{parse_vec3, place_told};
 use crate::runner::{fly_point_guarded, steer_to_object, wait_for_flight_unsuppressed};
 use crate::safety::SafetySnapshot;
 use anyhow::{Context, Result, bail};
@@ -93,8 +93,7 @@ pub(crate) async fn fly_near(
 pub(crate) async fn place_of(client: &mut impl GhostClient, ball_id: &str) -> Result<Option<Vec3>> {
     let ship = client.call("get_ship_state", json!({})).await?;
     let way = client.call("get_direction", json!({"ball_id": ball_id})).await?;
-    let to = parse_vec3(&way["direction"]).zip(way["centre_distance"].as_f64());
-    Ok(parse_vec3(&ship["position"]).zip(to).map(|(here, (way, left_m))| add(here, scale(way, left_m))))
+    Ok(parse_vec3(&ship["position"]).and_then(|here| place_told(&way, here)).map(|body| body.center))
 }
 
 /// What came of a flight by the hook's plan.

@@ -104,11 +104,8 @@ pub(crate) async fn pick_up(
         let Some(piece) = next_piece(client, wanted.collect()).await? else {
             return Ok(picked);
         };
-        if piece.distance_m > REACH_M
-            && let Err(err) = approach_object_for_harvest(client, &piece.id, 1_800.0, REACH_M, ctx).await
-        {
-            let no_way = err.downcast::<NoWay>()?;
-            missed.insert(piece.id, no_way.to_string());
+        if let Some(why) = come_into_reach(client, &piece.id, piece.distance_m, ctx).await? {
+            missed.insert(piece.id, why);
             continue;
         }
         let reeled = reel_in(client, &piece.id, &piece.type_name, ctx).await?;
@@ -120,6 +117,23 @@ pub(crate) async fn pick_up(
             }
             missed.insert(piece.id, why);
         }
+    }
+}
+
+/// Flies to where the ship can take or open an object that is `distance_m` away. The reason when it does not get
+/// there.
+pub(crate) async fn come_into_reach(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    distance_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Option<String>> {
+    if distance_m <= REACH_M {
+        return Ok(None);
+    }
+    match Box::pin(approach_object_for_harvest(client, ball_id, 1_800.0, REACH_M, ctx)).await {
+        Err(err) if err.is::<NoWay>() => Ok(Some(err.to_string())),
+        flown => flown.map(|()| None),
     }
 }
 
@@ -205,6 +219,22 @@ mod tests {
         assert_eq!(missed[STUCK], "it did not come");
         assert_eq!(missed[THEIRS], "it was gone, and the hold had gained nothing");
         assert!(game.time_s < 30.0 + 2.0 * REEL_S + 3.0, "{:.1} s", game.time_s);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_piece_that_drifted_toward_players_is_left_to_them() {
+        let mut game = among(&[("near", 5.0, 700.0), ("far", 40.0, 3_600.0)]);
+        // Close enough to be too much danger at the far piece only.
+        let place = |side: f64| add(HERE, [0.0, side, 16_000.0]);
+        game.players = vec![("First", place(200.0), [0.0; 3]), ("Second", place(-200.0), [0.0; 3])];
+        let (picked, missed) = pick(&mut game).await;
+        assert_eq!((picked.pieces, &game.taken), (1, &vec!["near".to_owned()]));
+        assert!(missed["far"].contains("other players are too close to it"), "{missed:?}");
+        let step = r#"[{"do": "take_nearby", "type": "Silicate Ore"}]"#;
+        let steps = crate::step::parse_mission_str(step).unwrap();
+        let err = crate::runner::run_mission(&mut game, &steps, &RunOptions::default()).await.unwrap_err();
+        assert!(format!("{err:#}").contains("took no \"Silicate Ore\": other players are too close"), "{err:#}");
+        assert_eq!(game.position, HERE);
     }
 
     #[tokio::test(start_paused = true)]

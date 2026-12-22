@@ -18,7 +18,7 @@ use crate::exec::ExecContext;
 use crate::exec::dock::{execute_refuel, loot_with_room};
 use crate::exec::harvest::start_scan;
 use crate::exec::nav::{
-    rest_in_reach_m, safe_unit_toward, travel_into_reach, travel_point_multihop,
+    NoWay, rest_in_reach_m, safe_unit_toward, travel_into_reach, travel_point_multihop,
 };
 use crate::resolve::parse_vec3;
 use crate::runner::{RunOptions, execute_cast, handle_inflight_abort};
@@ -169,6 +169,8 @@ struct Round {
     found: BTreeMap<String, Wreck>,
     looted: usize,
     raider_skipped: usize,
+    /// Why each wreck was left out that the ship did not get to.
+    left_out: Vec<String>,
     low_fuel: bool,
 }
 
@@ -285,7 +287,10 @@ impl Round {
             let options = ctx.options;
             cast_if_far(client, position, beside_m, self.cast_over_m, self.refuel, options, ctx)
                 .await?;
-            travel_into_reach(client, position, self.standoff_m, ctx).await?;
+            if let Err(err) = travel_into_reach(client, position, self.standoff_m, ctx).await {
+                self.left_out.push(err.downcast::<NoWay>()?.to_string());
+                continue;
+            }
 
             if nearby_raider_within(client, WRECK_RAIDER_SKIP_RANGE_M).await.is_some() {
                 self.raider_skipped += 1;
@@ -319,6 +324,7 @@ pub async fn execute_wreck_round(
         found: BTreeMap::new(),
         looted: 0,
         raider_skipped: 0,
+        left_out: Vec::new(),
         low_fuel: false,
     };
 
@@ -424,6 +430,7 @@ pub async fn execute_wreck_round(
         "lookouts": params.lookouts.len(),
         "total_looted": round.looted,
         "raider_skipped": round.raider_skipped,
+        "left_out": round.left_out,
         "low_fuel_abort": round.low_fuel,
         "returned": returned,
     }))
@@ -562,6 +569,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn wreck_round_goes_on_after_a_wreck_it_does_not_get_to() {
+        let here = [500_000.0, 0.0, 0.0];
+        let beside = |km: f64| add(here, [0.0, 1_000.0 * km, 0.0]);
+        let players = vec![("First", beside(31.0), [0.0; 3]), ("Second", beside(32.0), [0.0; 3])];
+        for (km, players, blocked, why) in [
+            (30.0, players, 0, "other players are too close to it"),
+            (5.0, vec![], 1, "travel ended 5.0 km short after 1 legs: blocked"),
+        ] {
+            let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+            game.wrecks = vec![("first", "Spawn Container", beside(km)), ("free", "Spawn Container", beside(-35.0))];
+            (game.players, game.blocked) = (players, blocked);
+            let out = round(&mut game, &[], here).await;
+            assert_eq!(game.looted, ["free"], "{out}");
+            let left_out = out["left_out"].as_array().unwrap();
+            assert!(left_out.len() == 1 && left_out[0].as_str().unwrap().starts_with(why), "{out}");
+            assert_eq!(out["returned"], true);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn wreck_round_leaves_out_the_wrecks_in_an_avoid_zone_but_goes_home_into_one() {
         let here = [500_000.0, 0.0, 0.0];
         let den = add(here, [0.0, 90_000.0, 0.0]);
@@ -608,6 +635,7 @@ mod tests {
             ]),
             looted: 0,
             raider_skipped: 0,
+            left_out: Vec::new(),
             low_fuel: false,
         };
         let mut order = Vec::new();
