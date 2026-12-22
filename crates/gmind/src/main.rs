@@ -1288,12 +1288,11 @@ fn run() -> Result<()> {
             as_json,
         ),
 
-        // Online async commands run on a Tokio worker thread with an explicit 8 MiB stack so
-        // debug builds never overflow Windows' 1 MiB default main-thread stack.
+        // Online async commands run on this thread, which has a stack for debug builds (see `main`). The workers
+        // are left to the connections and timers, so a daemon's watchdog goes on while its loop is held up.
         other => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
-                .thread_stack_size(8 * 1024 * 1024)
                 .build()
                 .context("building async runtime")?;
             let program = cli.program;
@@ -1312,148 +1311,123 @@ async fn rt_dispatch(
     pid: Option<u64>,
     command: Command,
 ) -> Result<()> {
-    let handle = tokio::spawn(async move {
-        match command {
-            #[cfg(feature = "comms")]
-            Command::Comms { action } => cmd_comms(action).await,
-            Command::Doctor {
-                probe_live,
-                json: as_json,
-            } => cmd_doctor(&program, character.as_deref(), pid, probe_live, as_json).await,
-            Command::Pair { scopes } => {
-                cmd_pair(&program, character.as_deref(), pid, scopes.as_deref()).await
-            }
-            Command::Status { json: as_json } => {
-                cmd_status(&program, character.as_deref(), pid, as_json).await
-            }
-            Command::Events {
-                filter,
+    match command {
+        #[cfg(feature = "comms")]
+        Command::Comms { action } => cmd_comms(action).await,
+        Command::Doctor {
+            probe_live,
+            json: as_json,
+        } => cmd_doctor(&program, character.as_deref(), pid, probe_live, as_json).await,
+        Command::Pair { scopes } => {
+            cmd_pair(&program, character.as_deref(), pid, scopes.as_deref()).await
+        }
+        Command::Status { json: as_json } => {
+            cmd_status(&program, character.as_deref(), pid, as_json).await
+        }
+        Command::Events {
+            filter,
+            limit,
+            json: as_json,
+        } => {
+            cmd_events(
+                &program,
+                character.as_deref(),
+                pid,
+                filter.as_deref(),
                 limit,
-                json: as_json,
-            } => {
-                cmd_events(
-                    &program,
-                    character.as_deref(),
-                    pid,
-                    filter.as_deref(),
-                    limit,
-                    as_json,
-                )
-                .await
-            }
-            Command::Catalog {
-                filter,
-                json: as_json,
-            } => {
-                cmd_catalog(&program, character.as_deref(), pid, filter.as_deref(), as_json).await
-            }
-            Command::Call {
-                command,
-                arguments,
+                as_json,
+            )
+            .await
+        }
+        Command::Catalog {
+            filter,
+            json: as_json,
+        } => {
+            cmd_catalog(&program, character.as_deref(), pid, filter.as_deref(), as_json).await
+        }
+        Command::Call {
+            command,
+            arguments,
+            claim,
+        } => {
+            cmd_call(
+                &program,
+                character.as_deref(),
+                pid,
+                &command,
+                &arguments,
                 claim,
-            } => {
-                cmd_call(
-                    &program,
-                    character.as_deref(),
-                    pid,
-                    &command,
-                    &arguments,
-                    claim,
-                )
-                .await
-            }
-            Command::Plan {
-                mission,
-                params,
-                diff_against,
-                out,
-                json: as_json,
-            } => {
-                cmd_plan(
-                    &program,
-                    character.as_deref(),
-                    pid,
-                    &mission,
-                    &params,
-                    diff_against.as_deref(),
-                    out.as_deref(),
-                    as_json,
-                )
-                .await
-            }
-            Command::Apply {
-                plan,
+            )
+            .await
+        }
+        Command::Plan {
+            mission,
+            params,
+            diff_against,
+            out,
+            json: as_json,
+        } => {
+            cmd_plan(
+                &program,
+                character.as_deref(),
+                pid,
+                &mission,
+                &params,
+                diff_against.as_deref(),
+                out.as_deref(),
+                as_json,
+            )
+            .await
+        }
+        Command::Apply {
+            plan,
+            stop_only,
+            no_auto_resume,
+            log,
+            json: as_json,
+        } => {
+            cmd_apply(
+                &program,
+                character.as_deref(),
+                pid,
+                &plan,
                 stop_only,
                 no_auto_resume,
-                log,
-                json: as_json,
-            } => {
-                cmd_apply(
-                    &program,
-                    character.as_deref(),
-                    pid,
-                    &plan,
-                    stop_only,
-                    no_auto_resume,
-                    log.as_deref(),
-                    as_json,
-                )
-                .await
-            }
-            Command::Stack { action } => {
-                cmd_stack(&program, character.as_deref(), pid, action).await
-            }
-            Command::Daemon {
-                action:
-                    DaemonCommand::Shadow {
-                        log,
-                        atlas,
-                        overlay,
-                        duration,
-                        control,
-                        json: as_json,
-                    },
-            } => {
-                cmd_daemon_shadow(
-                    &program,
-                    character.as_deref(),
-                    pid,
-                    &log,
+                log.as_deref(),
+                as_json,
+            )
+            .await
+        }
+        Command::Stack { action } => {
+            cmd_stack(&program, character.as_deref(), pid, action).await
+        }
+        Command::Daemon {
+            action:
+                DaemonCommand::Shadow {
+                    log,
                     atlas,
                     overlay,
                     duration,
                     control,
-                    as_json,
-                )
-                .await
-            }
-            Command::Daemon {
-                action:
-                    DaemonCommand::Run {
-                        stack,
-                        control,
-                        status,
-                        atlas,
-                        overlay,
-                        duel_policy,
-                        fight_back,
-                        hooks,
-                        detour_hook,
-                        detour_hook_timeout_ms,
-                        render_off,
-                        deadman_timeout_s,
-                        fallback_cmd,
-                        on_client_exit,
-                        client_exit_after_s,
-                        stop_only,
-                        no_auto_resume,
-                        log,
-                    },
-            } => {
-                cmd_daemon_run(
-                    &program,
-                    character.as_deref(),
-                    pid,
+                    json: as_json,
+                },
+        } => {
+            cmd_daemon_shadow(
+                &program,
+                character.as_deref(),
+                pid,
+                &log,
+                atlas,
+                overlay,
+                duration,
+                control,
+                as_json,
+            )
+            .await
+        }
+        Command::Daemon {
+            action:
+                DaemonCommand::Run {
                     stack,
                     control,
                     status,
@@ -1461,49 +1435,71 @@ async fn rt_dispatch(
                     overlay,
                     duel_policy,
                     fight_back,
-                    &hooks,
-                    detour_hook.as_deref(),
+                    hooks,
+                    detour_hook,
                     detour_hook_timeout_ms,
                     render_off,
                     deadman_timeout_s,
-                    fallback_cmd.as_deref(),
-                    on_client_exit.as_deref(),
+                    fallback_cmd,
+                    on_client_exit,
                     client_exit_after_s,
                     stop_only,
                     no_auto_resume,
-                    log.as_deref(),
-                )
-                .await
-            }
-            Command::Run {
-                mission,
-                params,
+                    log,
+                },
+        } => {
+            cmd_daemon_run(
+                &program,
+                character.as_deref(),
+                pid,
+                stack,
+                control,
+                status,
+                atlas,
+                overlay,
+                duel_policy,
+                fight_back,
+                &hooks,
+                detour_hook.as_deref(),
+                detour_hook_timeout_ms,
+                render_off,
+                deadman_timeout_s,
+                fallback_cmd.as_deref(),
+                on_client_exit.as_deref(),
+                client_exit_after_s,
+                stop_only,
+                no_auto_resume,
+                log.as_deref(),
+            )
+            .await
+        }
+        Command::Run {
+            mission,
+            params,
+            dry_run,
+            allow_raw_call,
+            stop_only,
+            no_auto_resume,
+            log,
+            json: as_json,
+        } => {
+            cmd_run(
+                &program,
+                character.as_deref(),
+                pid,
+                &mission,
+                &params,
                 dry_run,
                 allow_raw_call,
                 stop_only,
                 no_auto_resume,
-                log,
-                json: as_json,
-            } => {
-                cmd_run(
-                    &program,
-                    character.as_deref(),
-                    pid,
-                    &mission,
-                    &params,
-                    dry_run,
-                    allow_raw_call,
-                    stop_only,
-                    no_auto_resume,
-                    log.as_deref(),
-                    as_json,
-                )
-                .await
-            }
-            _ => unreachable!("offline commands are handled synchronously"),
+                log.as_deref(),
+                as_json,
+            )
+            .await
         }
-    });
-    handle.await.context("async command task panicked")?
+        _ => unreachable!("offline commands are handled synchronously"),
+    }
 }
 
 fn cmd_instances(show_all: bool, as_json: bool) -> Result<()> {

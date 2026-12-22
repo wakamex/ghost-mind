@@ -654,15 +654,14 @@ async fn end_to_end_cli_over_framed_unix_socket() {
 /// How the fake game takes control away from a running daemon.
 #[derive(Clone, Copy, PartialEq)]
 enum ControlLoss {
-    /// Reads stop answering for longer than the daemon's watchdog allows, so it hands control over.
-    GameHangs,
+    /// The daemon's loop stands still for a while, so its watchdog hands control over.
+    LoopHangs,
     /// Another program holds the lease when the daemon next renews it.
     TakenOver,
 }
 
 #[derive(Default)]
 struct FakeControl {
-    batches: u32,
     /// Leases granted to the daemon.
     claims: u32,
     /// Set once the daemon lost control: when the other program lets go of it.
@@ -670,20 +669,12 @@ struct FakeControl {
 }
 
 /// Answers one framed message of the daemon's fake game.
-async fn answer_daemon(msg: Value, loss: ControlLoss, control: &Mutex<FakeControl>) -> Value {
+fn answer_daemon(msg: Value, loss: ControlLoss, control: &Mutex<FakeControl>) -> Value {
     let idle = Arc::new(AtomicBool::new(true));
     let read = |params: &Value| {
         handle_catalog_call(params["command"].as_str().unwrap(), &idle, &idle, &idle)
     };
     if let Some(batch) = msg.as_array() {
-        let n = {
-            let mut c = control.lock().unwrap();
-            c.batches += 1;
-            c.batches
-        };
-        if loss == ControlLoss::GameHangs && n == 2 {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        }
         return batch
             .iter()
             .map(|c| json!({"jsonrpc": "2.0", "id": c["id"], "result": read(&c["params"])}))
@@ -768,7 +759,7 @@ async fn daemon_regains_control_after(loss: ControlLoss, name: &str) {
             let game = Arc::clone(&game);
             tokio::spawn(async move {
                 while let Some(msg) = read_frame(&mut stream).await {
-                    let reply = answer_daemon(msg, loss, &game).await;
+                    let reply = answer_daemon(msg, loss, &game);
                     write_frame(&mut stream, &reply).await;
                 }
             });
@@ -783,7 +774,7 @@ async fn daemon_regains_control_after(loss: ControlLoss, name: &str) {
     assert!(gmind().arg("pair").output().unwrap().status.success());
     let log = home.join("watch.ndjson");
     let mut daemon = gmind();
-    daemon.args(["daemon", "run", "--deadman-timeout-s", "1", "--log"]).arg(&log);
+    daemon.args(["daemon", "run", "--deadman-timeout-s", "2", "--log"]).arg(&log);
     for file in ["stack", "control", "status", "atlas", "overlay"] {
         daemon.arg(format!("--{file}")).arg(home.join(file));
     }
@@ -795,6 +786,20 @@ async fn daemon_regains_control_after(loss: ControlLoss, name: &str) {
         records.filter(|r| r["kind"] == "meta" && r["name"] == "start").count()
     };
     let deadline = Instant::now() + Duration::from_secs(25);
+    if loss == ControlLoss::LoopHangs {
+        while Instant::now() < deadline && sessions() < 1 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // The loop reads its control file on every round, and reading from a pipe waits for its writer to end.
+        let pipe = home.join("control");
+        assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let writer = std::fs::OpenOptions::new().write(true).open(&pipe).unwrap();
+        std::fs::remove_file(&pipe).unwrap();
+        while Instant::now() < deadline && control.lock().unwrap().free_at.is_none() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        drop(writer);
+    }
     while Instant::now() < deadline && (sessions() < 2 || control.lock().unwrap().claims < 2) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -809,7 +814,7 @@ async fn daemon_regains_control_after(loss: ControlLoss, name: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn daemon_regains_control_after_its_watchdog_gave_it_up() {
-    daemon_regains_control_after(ControlLoss::GameHangs, "hang").await;
+    daemon_regains_control_after(ControlLoss::LoopHangs, "hang").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
