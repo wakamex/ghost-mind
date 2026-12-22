@@ -363,6 +363,9 @@ pub struct DuelPolicy {
     pub schema: String,
     #[serde(default)]
     pub generated_utc: Option<String>,
+    /// Until when its verdicts hold, as `unix:SECONDS`. They stop holding once a pilot boards another ship.
+    #[serde(default)]
+    pub valid_until_utc: Option<String>,
     #[serde(default)]
     pub us_pilot: Option<String>,
     #[serde(default)]
@@ -400,6 +403,18 @@ impl DuelPolicy {
             );
         }
         Ok(policy)
+    }
+
+    /// Why nobody may be fought by this policy at `now_ms`, if it is past its end or names none.
+    fn expired(&self, now_ms: u64) -> Option<String> {
+        let until = self.valid_until_utc.as_deref().unwrap_or_default();
+        match until.strip_prefix("unix:").and_then(|s| s.parse::<u64>().ok()) {
+            Some(until_s) if now_ms / 1_000 < until_s => None,
+            Some(until_s) => {
+                Some(format!("the duel policy expired {} min ago", (now_ms / 1_000 - until_s) / 60))
+            }
+            None => Some("the duel policy does not say until when it holds (valid_until_utc)".into()),
+        }
     }
 
     /// Resolves `(pilot_policy, matched_name)` case-insensitively, falling back to `default_unknown`.
@@ -670,12 +685,14 @@ pub struct DuelAssessment {
 /// Evaluates the posterior-weighted uncertainty-band duel gate for one live attacker.
 ///
 /// Fails closed (`gate_pass = false`, `action = Escape`/`CastEscape`) if:
+/// - the policy is past its `valid_until_utc` at `now_ms`, or names none,
 /// - the pilot policy's `verdict != "fight"` (including `default_unknown`),
 /// - `hull_frac <= retreat_hp_frac`,
 /// - posterior-weighted `win_p10 < gate.min_p10_win` or `lose_p90 > gate.max_p90_lose`, or
 /// - the range policy explicitly advises `escape` / `cast_escape` at `range_m`.
 pub fn evaluate_duel_gate(
     policy: &DuelPolicy,
+    now_ms: u64,
     attacker_name: Option<&str>,
     attacker_ball_id: Option<String>,
     hits: &[(f64, f64)],
@@ -739,22 +756,26 @@ pub fn evaluate_duel_gate(
     };
     let range_action = range_entry.map(|e| DuelAction::parse(&e.action));
 
-    let policy_allows_fight = pilot.verdict.eq_ignore_ascii_case("fight");
+    let refusal = policy.expired(now_ms).or_else(|| {
+        (!pilot.verdict.eq_ignore_ascii_case("fight")).then(|| {
+            format!(
+                "policy verdict={} (win_p10={:.2}, lose_p90={:.2})",
+                pilot.verdict, posterior_win_p10, posterior_lose_p90
+            )
+        })
+    });
     let posterior_passes = posterior_win_p10 >= policy.gate.min_p10_win
         && posterior_lose_p90 <= policy.gate.max_p90_lose;
     let hull_ok = hull_frac > retreat_hp_frac;
     let range_allows = range_action.is_none_or(|a| a.is_fight());
 
-    let (gate_pass, action, reason) = if !policy_allows_fight {
+    let (gate_pass, action, reason) = if let Some(refusal) = refusal {
         (
             false,
             range_action
                 .filter(|a| !a.is_fight())
                 .unwrap_or(DuelAction::Escape),
-            format!(
-                "policy verdict={} (win_p10={:.2}, lose_p90={:.2})",
-                pilot.verdict, posterior_win_p10, posterior_lose_p90
-            ),
+            refusal,
         )
     } else if !hull_ok {
         (
@@ -1020,10 +1041,14 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// While [`sample_policy`] holds.
+    const NOW_MS: u64 = 1_500_000;
+
     fn sample_policy() -> DuelPolicy {
         let raw = json!({
             "schema": "ghost.duel_policy.v1",
-            "generated_utc": "2026-12-21T17:00:00Z",
+            "generated_utc": "unix:1000",
+            "valid_until_utc": "unix:2800",
             "us_pilot": "TestPilot",
             "us_hull_hp": 2100.0,
             "us_weapon_range_m": 45000.0,
@@ -1112,17 +1137,18 @@ mod tests {
     fn eclipsite_first_hit_immediately_flips_fight_back_gate_to_escape() {
         let policy = sample_policy();
         // Prior (0 hits): Raider Alpha passes gate; inside 15 km recommends open_range, at 22 km recommends hold_fire.
-        let close = evaluate_duel_gate(&policy, Some("Raider Alpha"), Some("b-1".into()), &[], 5_000.0, 1.0);
+        let close = evaluate_duel_gate(&policy, NOW_MS, Some("Raider Alpha"), Some("b-1".into()), &[], 5_000.0, 1.0);
         assert!(close.gate_pass, "{close:?}");
         assert_eq!(close.action, DuelAction::OpenRange);
 
-        let mid = evaluate_duel_gate(&policy, Some("Raider Alpha"), Some("b-1".into()), &[], 22_000.0, 1.0);
+        let mid = evaluate_duel_gate(&policy, NOW_MS, Some("Raider Alpha"), Some("b-1".into()), &[], 22_000.0, 1.0);
         assert!(mid.gate_pass, "{mid:?}");
         assert_eq!(mid.action, DuelAction::HoldFire);
 
         // Two M-Lens hits (26 HP, 28 HP) keep gate passing.
         let m_lens = evaluate_duel_gate(
             &policy,
+            NOW_MS,
             Some("Raider Alpha"),
             Some("b-1".into()),
             &[(0.0, 26.0), (0.6, 28.0)],
@@ -1136,6 +1162,7 @@ mod tests {
         // Surprise Eclipsite hit (80 HP on hit 1, impossible for un-ramped M-Lens) immediately flips to Escape!
         let ecl = evaluate_duel_gate(
             &policy,
+            NOW_MS,
             Some("Raider Alpha"),
             Some("b-1".into()),
             &[(0.0, 80.0), (0.55, 86.0)],
@@ -1165,14 +1192,34 @@ mod tests {
         assert_eq!(upd.best_lens, CuttingLens::MLens);
 
         // Unknown pilot always escapes.
-        let unk = evaluate_duel_gate(&policy, Some("Stranger"), Some("b-2".into()), &[], 25_000.0, 1.0);
+        let unk = evaluate_duel_gate(&policy, NOW_MS, Some("Stranger"), Some("b-2".into()), &[], 25_000.0, 1.0);
         assert!(!unk.gate_pass);
         assert_eq!(unk.action, DuelAction::Escape);
 
         // Low hull (<= retreat_hp_frac) retreats even against a favorable pilot.
-        let low = evaluate_duel_gate(&policy, Some("Raider Alpha"), Some("b-1".into()), &[], 25_000.0, 0.35);
+        let low = evaluate_duel_gate(&policy, NOW_MS, Some("Raider Alpha"), Some("b-1".into()), &[], 25_000.0, 0.35);
         assert!(!low.gate_pass);
         assert_eq!(low.action, DuelAction::Escape);
+    }
+
+    #[test]
+    fn nobody_is_fought_by_a_policy_that_is_past_its_end_or_names_none() {
+        let judge = |until: Option<&str>, now_ms| {
+            let policy = DuelPolicy { valid_until_utc: until.map(str::to_owned), ..sample_policy() };
+            evaluate_duel_gate(&policy, now_ms, Some("Raider Alpha"), None, &[], 22_000.0, 1.0)
+        };
+        let last_moment = judge(Some("unix:2800"), 2_799_999);
+        assert!(last_moment.gate_pass, "{last_moment:?}");
+        for (until, now_ms, reason) in [
+            (Some("unix:2800"), 2_800_000, "expired 0 min ago"),
+            (Some("unix:2800"), 6_400_000, "expired 60 min ago"),
+            (None, 0, "does not say until when it holds"),
+            (Some("2026-12-21T17:30:00Z"), 0, "does not say until when it holds"),
+        ] {
+            let refused = judge(until, now_ms);
+            assert!(!refused.gate_pass && refused.reason.contains(reason), "{refused:?}");
+            assert_eq!((refused.verdict.as_str(), refused.action), ("escape", DuelAction::Escape));
+        }
     }
 
     #[test]

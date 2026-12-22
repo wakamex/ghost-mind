@@ -1083,6 +1083,7 @@ pub fn replay_wire_logs(
                                         if let Some(ref pol) = config.duel_policy {
                                             let assessment = evaluate_duel_gate(
                                                 pol,
+                                                ev_ts,
                                                 Some(&hit.attacker_display),
                                                 None,
                                                 hits_slice,
@@ -1450,7 +1451,7 @@ pub fn replay_wire_logs(
                     let active_duel_assessment = config
                         .duel_policy
                         .as_deref()
-                        .and_then(|p| assess_live_duel(p, &snap, &ws, &lens_tracker));
+                        .and_then(|p| assess_live_duel(p, tick_now, &snap, &ws, &lens_tracker));
                     if let Some(ref duel) = active_duel_assessment {
                         fight_active = true;
                         fight_val.final_gate_verdict = Some(duel.verdict.clone());
@@ -2312,7 +2313,8 @@ mod tests {
     fn test_duel_policy() -> Arc<DuelPolicy> {
         let raw = json!({
             "schema": "ghost.duel_policy.v1",
-            "generated_utc": "2026-12-21T17:00:00Z",
+            "generated_utc": "unix:0",
+            "valid_until_utc": "unix:1800",
             "us_pilot": "TestPilot",
             "us_hull_hp": 2100.0,
             "us_weapon_range_m": 45000.0,
@@ -2502,6 +2504,26 @@ mod tests {
         .unwrap();
         assert!(!esc_only.escape_commands_proposed.contains_key("EngageTarget"));
         assert!(esc_only.behavioral_findings.is_empty(), "{:?}", esc_only.behavioral_findings);
+
+        // The same with fight_back = true once the policy's end has come: 4 s, between the first hit and
+        // the look from 22 km.
+        let past = DuelPolicy {
+            valid_until_utc: Some("unix:4".into()),
+            ..DuelPolicy::clone(&test_duel_policy())
+        };
+        let refused = replay_wire_logs(
+            std::slice::from_ref(&log_path),
+            &WireReplayConfig {
+                duel_policy: Some(Arc::new(past)),
+                fight_back: true,
+                ..WireReplayConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(!refused.escape_commands_proposed.contains_key("EngageTarget"));
+        let gates = refused.fight_validation.unwrap().lens_posterior_progression;
+        assert_eq!(gates.first().and_then(|g| g.gate_pass), Some(true), "{gates:?}");
+        assert_eq!(gates.last().and_then(|g| g.gate_pass), Some(false), "{gates:?}");
 
         // With fight_back = true: opens range inside 15 km (FlyToPoint(leap)), engages at 22 km
         // (EngageTarget), then flips immediately to EscapeCast when Eclipsite hits arrive!

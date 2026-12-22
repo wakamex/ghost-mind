@@ -263,6 +263,7 @@ pub struct ArbiterWorld {
 /// live arbiter loop and offline `wire_replay`.
 pub fn assess_live_duel(
     policy: &DuelPolicy,
+    now_ms: u64,
     snap: &SafetySnapshot,
     ws: &WorldState,
     tracker: &InFightLensTracker,
@@ -316,6 +317,7 @@ pub fn assess_live_duel(
     let hits = tracker.hits_for(attacker_name.as_deref());
     Some(evaluate_duel_gate(
         policy,
+        now_ms,
         attacker_name.as_deref(),
         attacker_ball_id,
         hits,
@@ -2022,6 +2024,7 @@ async fn run_arbiter_daemon_session_inner(
                         "duel_policy_reloaded",
                         json!({
                             "schema": reloaded.schema,
+                            "valid_until_utc": reloaded.valid_until_utc,
                             "pilots": reloaded.pilots.len(),
                             "min_p10_win": reloaded.gate.min_p10_win,
                             "max_p90_lose": reloaded.gate.max_p90_lose,
@@ -2550,7 +2553,7 @@ async fn run_arbiter_daemon_session_inner(
 
         let active_duel_assessment = duel_policy
             .as_deref()
-            .and_then(|p| assess_live_duel(p, &snap, &ws, &lens_tracker));
+            .and_then(|p| assess_live_duel(p, now_ms(), &snap, &ws, &lens_tracker));
         if let Some(ref duel) = active_duel_assessment
             && let Some(ref sink) = base_options.log
         {
@@ -6363,7 +6366,8 @@ mod tests {
             log: Some(sink.clone()),
             ..RunOptions::default()
         };
-        let overlay = LocalOverlay::default();
+        let known = cfg.overlay_path.as_deref().map(|path| load_overlay_from(path).unwrap());
+        let overlay = known.unwrap_or_default();
         let signals = EventSignals::new();
         // Boxed, because the futures of a debug build overflow a small stack.
         let session = Box::pin(run_arbiter_daemon_session(
@@ -6569,6 +6573,30 @@ mod tests {
                 assert_eq!((verdicts.len(), game.engaged.len()), (1, 0));
                 assert_eq!(named(&log, "overlay_refused").len(), 1);
             }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_daemon_fights_by_a_duel_policy_only_until_its_end() {
+        for (tag, holds_s, passes) in [("policy", 3_600, true), ("old_policy", -1, false)] {
+            let beside = temp_dir("duel_policy");
+            let until_s = (now_ms() / 1_000).saturating_add_signed(holds_s);
+            let policy = json!({
+                "schema": "ghost.duel_policy.v1",
+                "valid_until_utc": format!("unix:{until_s}"),
+                "pilots": {"Raider": {"verdict": "fight", "gate_pass": true, "win_p10": 1.0}}
+            });
+            let path = beside.join("policy.json");
+            std::fs::write(&path, policy.to_string()).unwrap();
+            let overlay = beside.join("overlay.toml");
+            std::fs::write(&overlay, format!("duel_policy_path = {path:?}\n")).unwrap();
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            game.players = vec![("Raider", [500_000.0, 0.0, 22_000.0], [0.0; 3])];
+            game.attackers = vec!["Raider"];
+            let (_, log) = watch_game_with(&mut game, tag, 3, None, Some(overlay)).await;
+            let _ = std::fs::remove_dir_all(&beside);
+            let gate = &named(&log, "duel_gate")[0];
+            assert_eq!((&gate["attacker_name"], &gate["gate_pass"]), (&json!("Raider"), &json!(passes)), "{gate}");
         }
     }
 

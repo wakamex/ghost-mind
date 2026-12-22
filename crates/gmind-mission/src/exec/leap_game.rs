@@ -124,6 +124,8 @@ pub(crate) struct LeapGame {
     /// Name of each player ship around, where it is at the start, and its velocity, which the game does
     /// not give.
     pub players: Vec<(&'static str, Vec3, Vec3)>,
+    /// Names of those who shoot at the ship.
+    pub attackers: Vec<&'static str>,
     /// Control file in which someone asks for a stop as soon as a Leap engages.
     pub stop_file: Option<std::path::PathBuf>,
     /// Something else that happens at this time.
@@ -230,6 +232,7 @@ impl LeapGame {
             gate: None,
             jumped_s: None,
             players: Vec::new(),
+            attackers: Vec::new(),
             stop_file: None,
             then: None,
             mute_s: f64::INFINITY,
@@ -500,7 +503,8 @@ impl LeapGame {
             "list_ships" if !self.players.is_empty() => {
                 let ships = self.players_now().map(|(name, place)| {
                     let distance = norm(sub(place, self.position));
-                    json!({"ball_id": name, "pilot_name": name, "npc": false, "distance": distance, "speed": null})
+                    json!({"ball_id": name, "pilot_name": name, "npc": false, "distance": distance,
+                        "speed": null, "attacking_me": self.attackers.contains(&name)})
                 });
                 json!({"ships": ships.collect::<Vec<_>>()})
             }

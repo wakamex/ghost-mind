@@ -944,7 +944,8 @@ enum DaemonCommand {
         /// Optional local overlay.toml path (watched for mtime hot-reloads; defaults to GMIND_OVERLAY or user config overlay.toml).
         #[arg(long)]
         overlay: Option<PathBuf>,
-        /// Optional local `ghost.duel_policy.v1` JSON policy file (hot-reloaded on mtime change).
+        /// Optional local `ghost.duel_policy.v1` JSON policy file (hot-reloaded on mtime change). gmind
+        /// fights nobody by one that is past its `valid_until_utc` or names none.
         #[arg(long = "duel-policy")]
         duel_policy: Option<PathBuf>,
         /// Opt-in policy-gated fight-back in P0 EscapeMode (default false: always escape).
