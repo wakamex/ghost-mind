@@ -6380,7 +6380,7 @@ mod tests {
             let (flown_s, engaged_s) = (game.flown_from[0].0, game.engaged[0].0);
             assert!(flown_s - hold_s < 0.7, "free at {hold_s} s, off at {flown_s:.2} s");
             // The nose is 102 degrees off the line to the shade, which it turns within 2.6 s.
-            assert!(engaged_s - flown_s < 3.0, "off at {flown_s:.2} s, Leap at {engaged_s:.2} s");
+            assert!(engaged_s - flown_s < 3.1, "off at {flown_s:.2} s, Leap at {engaged_s:.2} s");
         }
     }
 

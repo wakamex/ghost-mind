@@ -1018,6 +1018,32 @@ impl LeapGame {
                 "suppressed": self.taken(),
                 "guided": {"flight": self.guided.map(|_| "fly_to"), "last_end": self.last_end}
             }),
+            "look_around" => {
+                let (reach_m, width_m) = (args["reach"].as_f64().unwrap(), args["width"].as_f64().unwrap());
+                let right = normalize(cross(self.nose, [0.0, 1.0, 0.0])).unwrap_or([1.0, 0.0, 0.0]);
+                let up = cross(right, self.nose);
+                let parts = |n: i32| [n / 9 - 1, n / 3 % 3 - 1, n % 3 - 1];
+                let looks = (0..27).map(parts).filter(|parts| *parts != [0; 3]).map(|parts| {
+                    let names = [["behind", "ahead"], ["left", "right"], ["down", "up"]];
+                    let name = |i: usize| (parts[i] != 0).then(|| names[i][usize::from(parts[i] > 0)]);
+                    let along = [self.nose, right, up];
+                    let sum = (0..3).fold([0.0; 3], |sum, i| add(sum, scale(along[i], f64::from(parts[i]))));
+                    let direction = normalize(sum).unwrap();
+                    let hits = self.rock.iter().chain(&self.gate).filter_map(|(centre, radius)| {
+                        let to = sub(*centre, self.position);
+                        let (level, around) = (dot(to, direction), radius + width_m);
+                        let half = around * around - dot(to, to) + level * level;
+                        // The game leaves out what is nearer than the look is wide.
+                        (half > 0.0).then(|| level - half.sqrt()).filter(|m| *m > 0.0 && *m < reach_m)
+                    });
+                    json!({
+                        "name": (0..3).filter_map(name).collect::<Vec<_>>().join("-"),
+                        "direction": direction,
+                        "distance": hits.min_by(f64::total_cmp),
+                    })
+                });
+                json!({"looks": looks.collect::<Vec<_>>()})
+            }
             "get_collision_shapes" if self.rock_hull.is_some() => {
                 let ((centre, radius), (off, hull_m)) = (self.rock.unwrap(), self.rock_hull.unwrap());
                 let [x, y, z] = sub(add(centre, off), self.position);
@@ -1278,6 +1304,7 @@ impl GhostClient for LeapGame {
     async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
         let takes_s = match command {
             "loot" | "jettison" => CARGO_S,
+            "look_around" => READ_S,
             _ if command.starts_with("get_") || command.starts_with("list_") => READ_S,
             _ => self.order_s,
         };

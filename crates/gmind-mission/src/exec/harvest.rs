@@ -1985,10 +1985,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_ship_drifting_by_ends_a_cut_only_while_the_leap_is_not_ready() {
-        let drifter = ("Drifter", [504_000.0, 22_900.0, 0.0], [0.0, -14.2, 0.0]);
+        let drifter = ("Drifter", [500_000.0, 22_900.0, 0.0], [0.0, -14.2, 0.0]);
         let mut alone_s = 0.0;
         for (players, usable) in [(vec![], true), (vec![drifter], true), (vec![drifter], false)] {
-            let mut game = LeapGame::new([504_000.0, 0.0, 0.0], [502_000.0, 0.0, 0.0], 0.0);
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [502_000.0, 0.0, 0.0], 0.0);
             let company = !players.is_empty();
             game.players = players;
             if !usable {
