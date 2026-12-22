@@ -343,6 +343,15 @@ impl LeapGame {
         }
     }
 
+    /// Leaves the ship with nothing but its Thruster, as a new one is.
+    pub fn strip(&mut self) {
+        let thruster = json!({"module_id": 101, "type_name": "Thruster", "online": true, "abilities": []});
+        for command in ["list_modules", "list_abilities"] {
+            let modules = json!({"ship_powered": true, "modules": [thruster]});
+            self.mock.set_default(command, modules);
+        }
+    }
+
     pub fn fit_cast_gear(&mut self) {
         let gear = [(107, "Torchlighter"), (108, "Cast Torch")];
         self.mock.set_default("list_modules", fitted(&gear));

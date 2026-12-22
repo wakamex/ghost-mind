@@ -454,6 +454,10 @@ pub struct SafetySnapshot {
     /// once. `None` where distances decide instead: while the Leap cannot start, when the pilot asked for
     /// more distance than the default, or when nobody is near enough for it to matter.
     pub danger: Option<Exposure>,
+    /// Whether nothing could get the ship away from the players around it, so that it goes on with what
+    /// it does until one of them attacks.
+    #[serde(default)]
+    pub stranded: bool,
     pub nearby_players: Vec<NearbyShipSummary>,
     /// All non-NPC players seen in `list_ships` at any range (sorted by distance).
     #[serde(default)]
@@ -1480,7 +1484,7 @@ pub async fn read_live_tick_batch(
     let temp = read_temperature(client, &ship, &ships, limits).await?;
     let mut snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
     if let (Some(abilities), Some(dock)) = (&cache.cached_abilities, &cache.cached_dock_status) {
-        snap.danger = group_fire(&snap, limits, abilities, dock, client.since_landing());
+        judge_company(&mut snap, limits, abilities, dock, client.since_landing());
     }
     report_group_fire(client, &snap);
     cache.last_speed_mps = snap.speed;
@@ -1535,7 +1539,7 @@ pub async fn read_safety_snapshot(
         let asked = [("list_abilities", json!({})), ("get_dock_status", json!({}))];
         let mut replies = client.call_batch(&asked).await.unwrap_or_default().into_iter();
         if let (Some(Ok(abilities)), Some(Ok(dock))) = (replies.next(), replies.next()) {
-            snap.danger = group_fire(&snap, limits, &abilities, &dock, client.since_landing());
+            judge_company(&mut snap, limits, &abilities, &dock, client.since_landing());
         }
     }
     report_group_fire(client, &snap);
@@ -1552,8 +1556,20 @@ fn leap_out_now(abilities: &Value, dock: &Value, capacitor_mj: f64) -> Option<f6
         .then(|| group_fire::leap_out_mps(top_mps))
 }
 
-/// [`SafetySnapshot::danger`] for a ship with these abilities and dock that landed `since_landing` ago.
-pub(crate) fn group_fire(
+/// Sets [`SafetySnapshot::danger`] and [`SafetySnapshot::stranded`] for a ship with these abilities and
+/// dock that landed `since_landing` ago.
+pub(crate) fn judge_company(
+    snapshot: &mut SafetySnapshot,
+    limits: &SafetyLimits,
+    abilities: &Value,
+    dock: &Value,
+    since_landing: Option<Duration>,
+) {
+    snapshot.stranded = ghost_world::wire::parse_fitted_modules(abilities).stranded;
+    snapshot.danger = group_fire(snapshot, limits, abilities, dock, since_landing);
+}
+
+fn group_fire(
     snapshot: &SafetySnapshot,
     limits: &SafetyLimits,
     abilities: &Value,
@@ -1573,6 +1589,7 @@ fn report_group_fire(client: &mut impl GhostClient, snapshot: &SafetySnapshot) {
         Some(danger) if danger.must_leave() => ("leave", json!(danger)),
         Some(danger) => ("stay", json!(danger)),
         None if snapshot.nearby_players.is_empty() => ("stay", json!({"attackers": []})),
+        None if snapshot.stranded => ("stranded", json!({})),
         None => ("by_distance", json!({})),
     };
     let mut who: Vec<&str> = numbers["attackers"]
@@ -1782,6 +1799,7 @@ pub fn snapshot_from_values(
         capacitor_capacity: vitals["capacitor_capacity"].as_f64().unwrap_or(0.0),
         fuel: vitals["fuel"].as_f64().unwrap_or(0.0),
         danger: None,
+        stranded: false,
         nearby_players,
         all_players,
         aggressors,
@@ -1863,8 +1881,11 @@ pub fn player_refusal_reason(
 }
 
 /// Why the ship must leave or stay away from the players around it: its [`SafetySnapshot::danger`]
-/// decides, or their distance where that does not.
+/// decides, or their distance where that does not. A `stranded` ship cannot.
 pub(crate) fn company_refusals(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> Vec<String> {
+    if snapshot.stranded {
+        return Vec::new();
+    }
     if let Some(danger) = &snapshot.danger {
         return danger.must_leave().then(|| danger.reason()).into_iter().collect();
     }
@@ -1927,6 +1948,32 @@ pub fn evaluate_preflight(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> S
         SafetyVerdict::Safe
     } else {
         SafetyVerdict::Refuse(reasons)
+    }
+}
+
+/// How long nobody may have hit the ship for the fight to be over. Between two hits of one fight there
+/// were up to 34 s, and between two fights more than 1,000 s.
+const FIGHT_OVER: Duration = Duration::from_secs(60);
+
+/// Tells when a fight is over from which no cast took the ship away.
+#[derive(Debug, Default)]
+pub(crate) struct Fight {
+    /// When the ship was last hit, locked or attacked.
+    last: Option<Duration>,
+    /// Its hull damage at the last look.
+    damage: f64,
+}
+
+impl Fight {
+    /// Whether the ship rests in shade and nobody has attacked it for `FIGHT_OVER`. `struck` tells of a
+    /// hit or a lock since the last look, and `now` is the time of this one.
+    pub fn is_over(&mut self, now: Duration, struck: bool, snap: &SafetySnapshot, sunlit_k: f64) -> bool {
+        if struck || !snap.aggressors.is_empty() || snap.hull_damage > self.damage + 0.5 {
+            self.last = Some(now);
+        }
+        self.damage = snap.hull_damage;
+        let rests = snap.speed < CRAFT_PARKED_SPEED_MPS && snap.is_shaded(sunlit_k);
+        rests && self.last.take_if(|last| now.saturating_sub(*last) >= FIGHT_OVER).is_some()
     }
 }
 
@@ -1997,6 +2044,26 @@ mod tests {
         assert_eq!([base_at(5.0, false), base_at(40.0, false), base_at(40.0, false)], [5.0; 3]);
         assert_eq!([base_at(3.0, false), base_at(30.0, false)], [3.0; 2], "after a repair");
         assert_eq!([base_at(60.0, true), base_at(90.0, false)], [60.0; 2], "after a cast");
+    }
+
+    #[test]
+    fn a_fight_is_over_60_s_after_the_last_attack_once_the_ship_rests_in_shade() {
+        let ends = |change: fn(&mut SafetySnapshot)| {
+            let mut fight = Fight::default();
+            let mut look = |at_s: u64, struck: bool, snap: &SafetySnapshot| {
+                fight.is_over(Duration::from_secs(at_s), struck, snap, 300.0)
+            };
+            let resting = safe_snapshot();
+            assert!(!look(0, true, &resting) && !look(59, false, &resting), "too early");
+            let mut changed = safe_snapshot();
+            change(&mut changed);
+            [look(60, false, &changed), look(61, false, &resting), look(120, false, &resting)]
+        };
+        assert_eq!(ends(|_| ()), [true, false, false], "over once");
+        assert_eq!(ends(|snap| snap.speed = 80.0), [false, true, false], "in flight");
+        assert_eq!(ends(|snap| snap.external_k = 560.0), [false, true, false], "in sunlight");
+        assert_eq!(ends(|snap| snap.hull_damage = 30.0), [false, false, true], "a hit nobody told of");
+        assert_eq!(ends(|snap| snap.aggressors = among(&[5.0]).all_players), [false, false, true], "listed");
     }
 
     fn safe_snapshot() -> SafetySnapshot {
@@ -2080,7 +2147,7 @@ mod tests {
     fn judge(snap: &mut SafetySnapshot, limits: &SafetyLimits, leap_usable: bool) {
         let undocked = json!({"docked": false, "docking_mode": false});
         let abilities = abilities(leap_usable, "Leap Twin Booster");
-        snap.danger = group_fire(snap, limits, &abilities, &undocked, None);
+        judge_company(snap, limits, &abilities, &undocked, None);
     }
 
     /// A ship with players at these distances, all of them drifting by.
@@ -2139,6 +2206,19 @@ mod tests {
             assert!(reason.contains("on 300 hull points"), "{reason}");
             assert!(reason.contains("(100% chance of dying)"), "{reason}");
         }
+    }
+
+    #[test]
+    fn a_ship_with_nothing_to_get_away_with_leaves_attackers_only() {
+        let bare = json!({"modules": [{"module_id": 1, "name": "Thruster", "online": true}]});
+        let undocked = json!({"docked": false, "docking_mode": false});
+        let limits = SafetyLimits::default();
+        let mut snap = among(&[1.7, 3.0]);
+        assert!(!evaluate_preflight(&snap, &limits).is_safe());
+        judge_company(&mut snap, &limits, &bare, &undocked, None);
+        assert!(evaluate_preflight(&snap, &limits).is_safe());
+        snap.aggressors = snap.all_players[..1].to_vec();
+        assert!(!evaluate_preflight(&snap, &limits).is_safe());
     }
 
     #[tokio::test(start_paused = true)]

@@ -1018,7 +1018,7 @@ struct TrackedContact {
 /// `evade`).
 ///
 /// A contact is one to evade when the ship has to leave by its [`SafetySnapshot::danger`], or by its
-/// distance, speed and profile where that does not decide.
+/// distance, speed and profile where that does not decide. A `stranded` ship evades attackers only.
 #[derive(Debug, Default)]
 pub(crate) struct ContactTracker {
     seen: HashMap<String, TrackedContact>,
@@ -1118,7 +1118,7 @@ impl ContactTracker {
             let in_clearance = ship.distance_m <= limits.player_clearance_m;
             let counts = snap.danger.as_ref().is_some_and(|danger| danger.counts(&ship.ball_id));
             let overlay_action = match &snap.danger {
-                None => overlay.evaluate_pilot_threat(&effective_ship, closing),
+                None if !snap.stranded => overlay.evaluate_pilot_threat(&effective_ship, closing),
                 Some(danger)
                     if self.leaving && danger.to_leave().any(|p| p.ball_id == ship.ball_id) =>
                     PilotThreatAction::Evade {
@@ -1129,14 +1129,19 @@ impl ContactTracker {
                         "still leaving the players around the ship".into()
                     },
                 },
-                Some(_) if counts || in_clearance || tier_str != "unknown" => PilotThreatAction::Watch {
+                _ if counts || in_clearance || tier_str != "unknown" => PilotThreatAction::Watch {
                     reason: format!(
-                        "player \"{}\" sighted at {:.1} km, not enough to keep the ship from getting away",
+                        "player \"{}\" sighted at {:.1} km, {}",
                         ship.name,
-                        ship.distance_m / 1000.0
+                        ship.distance_m / 1000.0,
+                        if snap.stranded {
+                            "and nothing fitted could get the ship away"
+                        } else {
+                            "not enough to keep the ship from getting away"
+                        }
                     ),
                 },
-                Some(_) => PilotThreatAction::Ignore,
+                _ => PilotThreatAction::Ignore,
             };
 
             let (level, action_taken, prefer_cast, reason, mark_hostile_evade) = match overlay_action
@@ -3549,6 +3554,7 @@ mod tests {
                 capacitor_capacity: 257.0,
                 fuel: 500.0,
                 danger: None,
+                stranded: false,
                 nearby_players: vec![ship.clone()],
                 all_players: vec![ship],
                 aggressors: Vec::new(),
@@ -3589,7 +3595,16 @@ mod tests {
             assert!(!ws.threats.known_hostile_evade, "{:?}", snap.nearby_players);
         }
 
-        // 5. Three within reach are, until none of them could come in time.
+        // 5. Without anything to get away with, only those who attack are.
+        for (attacking, leave) in [(false, false), (true, true)] {
+            let mut snap = make_snap("UnknownHunter", "p-unk-1", 2_000.0, 60.0);
+            (snap.stranded, snap.all_players[0].attacking_me) = (true, attacking);
+            let mut ws = ghost_world::WorldState::default();
+            ContactTracker::default().evaluate_tick(&snap, &limits, &overlay, &mut ws, None);
+            assert_eq!(ws.threats.known_hostile_evade, leave, "attacking: {attacking}");
+        }
+
+        // 6. Three within reach are, until none of them could come in time.
         let mut tracker = ContactTracker::default();
         for (dist, leave) in [(3_000.0, true), (20_000.0, true), (36_000.0, false), (20_000.0, false)] {
             let mut snap = make_snap("Stranger", "p-0", dist, 0.0);

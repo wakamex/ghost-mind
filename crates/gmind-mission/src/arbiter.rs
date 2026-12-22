@@ -50,7 +50,7 @@ use crate::runner::{
 };
 use crate::safety::{
     CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K, SafetyLimits, SafetySnapshot,
-    StaggeredPollCache, build_live_world_state_from_tick, craft_player_hold,
+    Fight, StaggeredPollCache, build_live_world_state_from_tick, craft_player_hold,
     evaluate_backup_decision, hull_base, is_cast_plotted, read_live_tick_batch,
 };
 use crate::stack::load_stacked_missions_from_file;
@@ -1823,7 +1823,9 @@ async fn run_arbiter_daemon_session_inner(
     let mut ticks = 0u64;
     let mut guard_escapes = 0u64;
     let mut stack_runs = 0u64;
+    let started = Instant::now();
     let mut baseline_hull: Option<f64> = None;
+    let mut fight = Fight::default();
     let mut last_stack_raw: Option<String> = None;
     let mut last_industry_tick = 0u64;
     let mut overview_tick = 0u64;
@@ -2144,8 +2146,6 @@ async fn run_arbiter_daemon_session_inner(
             continue;
         }
 
-        let base_hull = hull_base(&mut baseline_hull, snap.hull_damage, signals.take_got_away());
-
         // Staggered `list_overview` (20 s parked / 6 s moving) to keep live dashboard consumers fresh.
         let overview_period = if snap.speed >= CRAFT_PARKED_SPEED_MPS {
             6
@@ -2213,13 +2213,17 @@ async fn run_arbiter_daemon_session_inner(
         }
         lens_tracker.prune_stale(now_ms());
 
-        if signals.take_under_fire() {
+        let (hit, locked) = (signals.take_under_fire(), signals.take_locked());
+        if hit {
             ws.threats.under_active_fire = true;
             ws.threats.attacking_me = true;
         }
-        if signals.take_locked() {
+        if locked {
             ws.threats.targeting_me = true;
         }
+        let over = fight.is_over(started.elapsed(), hit || locked, &snap, limits.sunlit_k);
+        let got_away = signals.take_got_away() || over;
+        let base_hull = hull_base(&mut baseline_hull, snap.hull_damage, got_away);
         if snap.hull_damage > base_hull + 0.5 {
             ws.threats.hull_damage_rose = true;
         }
@@ -2478,7 +2482,7 @@ async fn run_arbiter_daemon_session_inner(
         }
 
         let mut tick_env = env;
-        tick_env.parked_ok = active_parked_ok.filter(|_| snap.danger.is_none());
+        tick_env.parked_ok = active_parked_ok.filter(|_| snap.danger.is_none() && !snap.stranded);
         let chain_state = chain(&ws, &tick_env, &cal);
         if let Some(ref sink) = base_options.log {
             let ck = match &chain_state {
@@ -5385,6 +5389,7 @@ mod tests {
             capacitor_capacity: 250.0,
             fuel: 400.0,
             danger: None,
+            stranded: false,
             nearby_players: Vec::new(),
             all_players: Vec::new(),
             aggressors: Vec::new(),
@@ -5481,6 +5486,7 @@ mod tests {
             capacitor_capacity: 257.0,
             fuel: 400.0,
             danger: None,
+            stranded: false,
             nearby_players: Vec::new(),
             all_players: Vec::new(),
             aggressors: Vec::new(),
@@ -6412,6 +6418,34 @@ mod tests {
             let landed_s = game.landed_s - after.map_or(0.0, |hit| hit.0);
             assert!((10.0..60.0).contains(&landed_s), "{tag}: landed {landed_s:.1} s after the hit");
             assert_eq!(game.casts.len(), casts, "{tag}: {:?}", named(&log, "arbiter"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_with_nothing_to_get_away_with_goes_on_among_strangers() {
+        let place = |z: f64| [4.0e9, 0.0, z];
+        let route = json!([{"do": "travel", "point": place(2_000.0), "gap": 100.0}]).to_string();
+        for (tag, attackers, done) in [("strangers", vec![], 1), ("robber", vec!["Robber"], 0)] {
+            let mut game = LeapGame::new(place(0.0), place(2_000.0), 0.0);
+            game.strip();
+            game.players = vec![("Robber", place(1_000.0), [0.0; 3])];
+            game.attackers = attackers;
+            let (_, log) = watch_game(&mut game, tag, 60, Some(&route)).await;
+            assert_eq!(named(&log, "mission_done").len(), done, "{tag}: {log:#?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fight_ends_without_a_cast_when_nobody_hits_the_resting_ship_any_more() {
+        // Without cast gear. Two hits 30 s apart belong to one fight.
+        for (tag, more, escapes) in [("one_fight", None, 1), ("two_fights", Some((160.0, 16.0)), 2)] {
+            let mut game = LeapGame::new([4.0e9, 0.0, 0.0], [0.0; 3], 0.0);
+            game.hits = [(10.0, 16.0), (40.0, 16.0)].into_iter().chain(more).collect();
+            let (_, log) = watch_game(&mut game, tag, 300, None).await;
+            let modes: Vec<_> = named(&log, "mode").iter().map(|m| m["to"].clone()).collect();
+            let expected = ["Rest"].into_iter().chain([["Escape", "Rest"]; 2].concat());
+            let expected: Vec<_> = expected.take(1 + 2 * escapes).collect();
+            assert_eq!(modes, expected, "{tag}");
         }
     }
 

@@ -16,7 +16,9 @@ use crate::guard::close_armed_attacker_needs_leap_first;
 use crate::overlay::LocalOverlay;
 use crate::resolve::parse_vec3;
 use crate::runner::RunOptions;
-use crate::safety::{SafetyLimits, SafetySnapshot, group_fire, hull_base, snapshot_from_values};
+use crate::safety::{
+    Fight, SafetyLimits, SafetySnapshot, hull_base, judge_company, snapshot_from_values,
+};
 use anyhow::{Context, Result};
 use ghost_world::safety_filter::{
     LiveOccluder, RiskEnvelope, SafetyCalibration, chain,
@@ -31,6 +33,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 const MAX_SAMPLES_PER_BUCKET: usize = 10;
 
@@ -145,6 +148,9 @@ pub struct PlayerVisit {
     /// Whether the log shows no Leap ready to start at that moment. Then a daemon goes by the distance of
     /// the players, and the numbers and the verdict here are for a ship whose Leap is ready.
     pub leap_assumed: bool,
+    /// Whether nothing fitted could get the ship away from them at that moment, so that it stays.
+    #[serde(default)]
+    pub stranded: bool,
     /// The first player seen attacking the ship.
     pub attacked_by: Option<String>,
 }
@@ -211,6 +217,7 @@ impl WireReplayReport {
                 leaves: false,
                 worst: danger.clone(),
                 leap_assumed,
+                stranded: snap.stranded,
                 attacked_by: None,
             });
         }
@@ -219,8 +226,9 @@ impl WireReplayReport {
         let weight = |e: &Exposure| (e.death_chance, e.attackers.len());
         if weight(&danger) > weight(&visit.worst) {
             (visit.worst, visit.leap_assumed) = (danger, leap_assumed);
+            visit.stranded = snap.stranded;
         }
-        visit.leaves = visit.worst.must_leave();
+        visit.leaves = !visit.stranded && visit.worst.must_leave();
         if visit.attacked_by.is_none() {
             visit.attacked_by = attacker.map(|ship| ship.label().to_owned());
         }
@@ -245,6 +253,7 @@ struct RollingWireState {
     solar_system_id: u64,
     self_character_id: Option<u64>,
     baseline_hull: Option<f64>,
+    fight: Fight,
     got_away: bool,
     pending_under_fire: bool,
     pending_locked: bool,
@@ -1391,7 +1400,7 @@ pub fn replay_wire_logs(
                     let tick_now = ts_ms.unwrap_or(report.ticks_evaluated * 1_000);
                     let abilities = state.abilities.as_ref();
                     if let (Some(abilities), Some(dock)) = (abilities, &state.dock_status) {
-                        snap.danger = group_fire(&snap, &limits, abilities, dock, None);
+                        judge_company(&mut snap, &limits, abilities, dock, None);
                     }
                     report.note_players(&file_label, tick_now, &snap, &limits, abilities);
 
@@ -1465,8 +1474,6 @@ pub fn replay_wire_logs(
                         }
                     }
 
-                    let base_hull = hull_base(&mut state.baseline_hull, snap.hull_damage, false);
-
                     let built = build_replay_world_state(
                         &state,
                         &snap,
@@ -1482,6 +1489,10 @@ pub fn replay_wire_logs(
                     if built.synthetic_fit_from_policy {
                         fight_val.synthetic_fit_from_policy = true;
                     }
+                    let struck = state.pending_under_fire || state.pending_locked;
+                    let now = Duration::from_millis(tick_now);
+                    let over = state.fight.is_over(now, struck, &snap, limits.sunlit_k);
+                    let base_hull = hull_base(&mut state.baseline_hull, snap.hull_damage, over);
                     if state.pending_under_fire || tick_now <= state.under_fire_until_ms {
                         ws.threats.under_active_fire = true;
                         ws.threats.attacking_me = true;
@@ -2401,6 +2412,7 @@ mod tests {
             {"module_id": 103, "name": "Leap Twin Booster", "online": true, "abilities": []},
             {"module_id": 104, "name": "Leap Twin Booster", "online": true, "abilities": []}
         ]});
+        let bare = json!({"ship_powered": true, "modules": [{"module_id": 101, "name": "Thruster"}]});
         let temperature = json!({"external": 2.7, "internal": 80.0, "overheat_at": 500.0});
         let vitals = json!({"capacitor": 250.0, "capacitor_capacity": 257.0, "fuel": 1_200.0,
             "hull_damage": 0.0, "hull_hp": 2_100.0});
@@ -2415,6 +2427,8 @@ mod tests {
             look(380_000, &[("First", 3_000.0)], false).to_vec(),
             look(500_001, &[("Raider", 3_000.0)], true).to_vec(),
             look(510_000, &[("Raider", 200_000.0)], true).to_vec(),
+            vec![poll(700_000, "list_abilities", bare)],
+            look(710_000, &[("Last", 3_000.0)], false).to_vec(),
         ];
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("visits.ndjson");
@@ -2427,7 +2441,8 @@ mod tests {
             .iter()
             .map(|v| {
                 let names: Vec<&str> = v.worst.attackers.iter().map(|a| a.name.as_str()).collect();
-                assert_eq!((v.file.as_str(), v.leap_assumed), ("visits.ndjson", names == ["Early"]));
+                assert_eq!((v.file.as_str(), v.stranded), ("visits.ndjson", names == ["Last"]));
+                assert_eq!(v.leap_assumed, matches!(names[..], ["Early"] | ["Last"]));
                 (v.start_ts_ms, v.end_ts_ms, v.leaves, names.join(" "), v.attacked_by.as_deref())
             })
             .collect();
@@ -2436,6 +2451,7 @@ mod tests {
             (1_000, 1_000, true, "Early".into(), None),
             (200_000, 380_000, true, "First Second Third".into(), None),
             (500_001, 510_000, false, "Raider".into(), Some("Raider")),
+            (710_000, 710_000, false, "Last".into(), None),
         ]);
         let chances = report.player_visits.iter().map(|v| v.worst.death_chance);
         let chances: Vec<f64> = chances.collect();
@@ -2443,7 +2459,7 @@ mod tests {
     }
 
     #[test]
-    fn a_replay_sees_an_attack_only_until_the_cast_away_from_it_arrives() {
+    fn a_replay_sees_an_attack_until_the_cast_away_from_it_arrives_or_it_is_long_over() {
         for (outcome, attacked_ticks) in [("arrived", 1), ("broke", 4)] {
             let poll = |name: &str, result: Value| ("poll", name.to_owned(), json!({"result": result}));
             let event = |name: &str, payload: Value| ("event", name.to_owned(), json!({"payload": payload}));
@@ -2467,8 +2483,11 @@ mod tests {
                 vitals(65.3),
                 look(),
                 look(),
+                // More than 60 s after the last hit.
+                look(),
             ];
-            let lines = records.into_iter().zip(1_u64..).map(|((kind, name, mut record), at)| {
+            let times = (1_u64..15).chain([80]);
+            let lines = records.into_iter().zip(times).map(|((kind, name, mut record), at)| {
                 record["v"] = json!(1);
                 (record["seq"], record["ts_ms"]) = (json!(at), json!(at * 1_000));
                 (record["kind"], record["name"], record["args"]) = (json!(kind), json!(name), json!({}));
@@ -2479,7 +2498,7 @@ mod tests {
             std::fs::write(&log, lines.collect::<Vec<_>>().join("\n")).unwrap();
 
             let report = replay_wire_logs(&[log], &WireReplayConfig::default()).unwrap();
-            assert_eq!(report.ticks_evaluated, 5);
+            assert_eq!(report.ticks_evaluated, 6);
             let attacked = BTreeMap::from([("Hit".to_owned(), attacked_ticks)]);
             assert_eq!(report.escape_ticks_by_contact, attacked, "{outcome}");
         }

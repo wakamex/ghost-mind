@@ -3235,6 +3235,7 @@ fn cmd_replay(
                     v.end_ts_ms.abs_diff(v.start_ts_ms) as f64 / 60_000.0,
                     100.0 * v.worst.death_chance,
                     match (v.leaves, v.leap_assumed) {
+                        _ if v.stranded => "cannot",
                         (true, false) => "LEAVE ",
                         (true, true) => "LEAVE*",
                         (false, false) => "stay  ",
@@ -3244,7 +3245,7 @@ fn cmd_replay(
                     v.attacked_by.as_ref().map(|by| format!(", attacked by \"{by}\"")).unwrap_or_default(),
                 );
             }
-            if visits.iter().any(|v| v.leap_assumed) {
+            if visits.iter().any(|v| v.leap_assumed && !v.stranded) {
                 println!(
                     "  (*) the log shows no Leap ready then: a daemon goes by distance, and this is for a ready one"
                 );

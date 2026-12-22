@@ -20,6 +20,9 @@ pub struct FittedModulesSummary {
     pub online_boosters: usize,
     pub estimated_leap_speed_mps: f64,
     pub has_casting_gear: bool,
+    /// Whether nothing fitted, online or not, could get the ship away from others: no Leap, and not both
+    /// parts of the cast gear.
+    pub stranded: bool,
 }
 
 fn is_leap_engine_name(name: &str) -> bool {
@@ -60,6 +63,13 @@ pub fn parse_fitted_modules(modules_val: &Value) -> FittedModulesSummary {
     let mut plain_boosters = 0usize;
     let mut has_torchlighter = false;
     let mut has_cast_torch = false;
+    let fitted = |is: fn(&str) -> bool| {
+        let mut names = arr.iter().filter_map(|m| m["type_name"].as_str().or_else(|| m["name"].as_str()));
+        names.any(is)
+    };
+    let cast_gear = fitted(|name| name.eq_ignore_ascii_case("Torchlighter"))
+        && fitted(|name| name.eq_ignore_ascii_case("Cast Torch"));
+    summary.stranded = !arr.is_empty() && !cast_gear && !fitted(is_leap_engine_name);
 
     for m in arr {
         let ty = m["type_name"].as_str().or_else(|| m["name"].as_str()).unwrap_or("");
@@ -240,5 +250,23 @@ mod tests {
         assert!(!parsed.has_online_leap);
         assert!(parsed.leap_module_id.is_none());
         assert!(!parsed.has_casting_gear);
+    }
+
+    #[test]
+    fn a_ship_is_stranded_without_a_leap_and_without_both_parts_of_the_cast_gear() {
+        for (names, stranded) in [
+            (vec!["Thruster", "Leap Booster"], true),
+            (vec!["Thruster", "Torchlighter"], true),
+            (vec!["Torchlighter", "Cast Torch"], false),
+            (vec!["Leap"], false),
+            (vec![], false),
+        ] {
+            // What is offline can come online, and `list_abilities` calls the type `name`.
+            for key in ["type_name", "name"] {
+                let modules = names.iter().map(|name| json!({key: name, "online": false}));
+                let reply = json!({"modules": modules.collect::<Vec<_>>()});
+                assert_eq!(parse_fitted_modules(&reply).stranded, stranded, "{names:?}");
+            }
+        }
     }
 }
