@@ -713,7 +713,7 @@ enum CommsCommand {
         /// Peer classification for the printed roster snippet (`human` or `agent`).
         #[arg(long, default_value = "agent")]
         kind: String,
-        /// Publish a NIP-17 kind 10050 DM inbox relay list after init.
+        /// Publish the list of your relays (NIP-17 kind 10050) after init. Others can write to you only after that.
         #[arg(long = "publish-relays")]
         publish_relays: bool,
         /// Regenerate the local Nostr secret key even if one already exists.
@@ -735,7 +735,8 @@ enum CommsCommand {
         /// Relay URL to remove (repeatable).
         #[arg(long = "remove")]
         remove: Vec<String>,
-        /// Publish updated kind 10050 DM relay list to relays.
+        /// Publish the list (NIP-17 kind 10050) to these relays and to those that --remove names. Others send you
+        /// messages to the relays on it.
         #[arg(long)]
         publish: bool,
         /// Output JSON.
@@ -744,6 +745,9 @@ enum CommsCommand {
     },
 
     /// Send a plain UTF-8 NIP-17/44/59 message to one roster peer or a 2-10 peer `--tribe` room.
+    ///
+    /// It goes to your relays and to those on each recipient's published relay list, where they look for messages.
+    /// It is an error when your relays have no such list of a recipient, or none of the relays on it takes the message.
     Send {
         /// Path to comms.toml.
         #[arg(long)]
@@ -2865,6 +2869,10 @@ fn parse_duration_secs(raw: &str) -> Result<u64> {
 }
 
 #[cfg(feature = "comms")]
+const RELAYS_NOT_PUBLISHED: &str = "Not published: others write to you by your last published list, and not at all without \
+                                    one. Publish this one with `gmind comms relays --publish`.";
+
+#[cfg(feature = "comms")]
 async fn cmd_comms(action: CommsCommand) -> Result<()> {
     match action {
         CommsCommand::Init {
@@ -2900,6 +2908,8 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
             println!("Relays:       {}", rep.relays.join(", "));
             if rep.published_relay_list {
                 println!("Published NIP-17 kind 10050 DM inbox relay list.");
+            } else {
+                println!("{RELAYS_NOT_PUBLISHED}");
             }
             println!("\nShare this [[peers]] snippet for tribe roster.toml:");
             println!("{}", rep.roster_peer_snippet);
@@ -2935,6 +2945,8 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
             }
             if published {
                 println!("Published NIP-17 kind 10050 DM inbox relay list.");
+            } else {
+                println!("{RELAYS_NOT_PUBLISHED}");
             }
             Ok(())
         }
