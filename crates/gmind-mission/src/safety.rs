@@ -64,6 +64,8 @@ pub struct SafetyLimits {
     pub avoid_pilots: Vec<String>,
     /// Tiered pilot profiles mirrored from `LocalOverlay::pilot_profiles`.
     pub pilot_profiles: Vec<PilotProfile>,
+    /// Whether the ship is inside a structure, through whose walls no Leap gets it away.
+    pub indoors: bool,
 }
 
 impl Default for SafetyLimits {
@@ -80,6 +82,7 @@ impl Default for SafetyLimits {
             arms: Arc::default(),
             avoid_pilots: Vec::new(),
             pilot_profiles: Vec::new(),
+            indoors: false,
         }
     }
 }
@@ -466,6 +469,11 @@ pub struct SafetySnapshot {
 }
 
 impl SafetySnapshot {
+    /// Notes that nothing could get the ship away, so that no company is a reason to leave.
+    pub(crate) fn strand(&mut self) {
+        (self.stranded, self.danger) = (true, None);
+    }
+
     pub fn is_shaded(&self, sunlit_k: f64) -> bool {
         self.external_k < sunlit_k
     }
@@ -1565,8 +1573,10 @@ pub(crate) fn judge_company(
     dock: &Value,
     since_landing: Option<Duration>,
 ) {
-    snapshot.stranded = ghost_world::wire::parse_fitted_modules(abilities).stranded;
     snapshot.danger = group_fire(snapshot, limits, abilities, dock, since_landing);
+    if limits.indoors || ghost_world::wire::parse_fitted_modules(abilities).stranded {
+        snapshot.strand();
+    }
 }
 
 fn group_fire(

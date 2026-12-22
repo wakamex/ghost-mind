@@ -7,7 +7,7 @@ use crate::exec::pace::{Patience, SOON, Trend, arrival_due, coast_due};
 use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
 use crate::resolve::{parse_vec3, resolve_ability, resolve_target};
 use crate::runner::{
-    RunOptions, find_cargo_item, fly_object_guarded, fly_point_guarded, handle_inflight_abort,
+    RunOptions, fly_object_guarded, fly_point_guarded, handle_inflight_abort,
     surroundings_listed, wait_for_flight_unsuppressed,
 };
 use crate::safety::{SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safety_snapshot};
@@ -1297,161 +1297,6 @@ pub async fn execute_static_cast(
     }))
 }
 
-/// Executes `Step::CrecheExit`: powers the ship on, clears any stuck flight keys, merges a nearby
-/// Keeper-owned Assembly if no Thruster is fitted yet, loots nearby Cargo Containers, installs a
-/// Leap and up to 2 Thruster-aligned Leap Boosters (preferring online-linked exterior spots),
-/// refuels if a Fueling Dock is nearby, and flies toward the exit marker. Already-completed stages
-/// are skipped cleanly so the step is idempotent.
-pub async fn execute_creche_exit(
-    client: &mut impl GhostClient,
-    ctx: &mut ExecContext<'_>,
-) -> Result<Value> {
-    client.call("set_ship_power", json!({"on": true})).await?;
-    let _ = client
-        .call(
-            "set_flight_input",
-            json!({
-                "pitch": 0,
-                "yaw": 0,
-                "roll": 0,
-                "horizontal_strafe": 0,
-                "vertical_strafe": 0,
-                "brake": 0,
-            }),
-        )
-        .await;
-    let _ = client.call("stop", json!({})).await;
-
-    let mut merged_keeper = false;
-    let modules = client.call("list_modules", json!({})).await?;
-    let has_thruster = modules["modules"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|m| m["type_name"] == "Thruster");
-
-    if !has_thruster {
-        let nearby = client
-            .call(
-                "list_nearby",
-                json!({"distance": 30_000.0, "skip_category_ids": [2]}),
-            )
-            .await?;
-        let keeper = nearby["objects"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|o| o["type_name"] == "Assembly" && o["owner_name"] == "Keeper")
-            .min_by(|a, b| {
-                a["distance"]
-                    .as_f64()
-                    .unwrap_or(f64::MAX)
-                    .total_cmp(&b["distance"].as_f64().unwrap_or(f64::MAX))
-            })
-            .cloned()
-            .context("creche_exit: no Keeper-owned Assembly within 30 km")?;
-        let bid = keeper["ball_id"]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| keeper["ball_id"].as_u64().map(|n| n.to_string()))
-            .context("Keeper Assembly missing ball_id")?;
-        fly_object_guarded(client, &bid, 150.0, ctx.baseline_hull_damage, ctx.options).await?;
-        client.call("dock", json!({"ball_id": keeper["ball_id"]})).await?;
-        let preview = client.call("get_merge_preview", json!({})).await?;
-        if preview["mergeable"] != true {
-            bail!(
-                "creche_exit merge refused: {}",
-                preview["refusal_text"].as_str().unwrap_or("not mergeable")
-            );
-        }
-        client.call("merge_section", json!({})).await?;
-        merged_keeper = true;
-    }
-
-    // Loot nearby Cargo Containers for Leap / Leap Boosters.
-    let nearby = client
-        .call(
-            "list_nearby",
-            json!({"distance": 30_000.0, "skip_category_ids": [2]}),
-        )
-        .await?;
-    let mut looted = 0usize;
-    for obj in nearby["objects"].as_array().into_iter().flatten() {
-        if obj["type_name"] != "Cargo Container" {
-            continue;
-        }
-        let dist = obj["distance"].as_f64().unwrap_or(0.0);
-        if dist > 2_300.0 {
-            let id = obj["ball_id"].as_str().map_or_else(|| obj["ball_id"].to_string(), str::to_owned);
-            fly_object_guarded(client, &id, 1_000.0, ctx.baseline_hull_damage, ctx.options).await?;
-        }
-        if client
-            .call("loot", json!({"ball_id": obj["ball_id"]}))
-            .await
-            .is_ok()
-        {
-            looted += 1;
-        }
-    }
-
-    // Install Leap if not fitted.
-    let mut leap_installed = false;
-    let modules = client.call("list_modules", json!({})).await?;
-    let has_leap = modules["modules"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|m| m["type_name"] == "Leap");
-    if !has_leap
-        && let Ok(Some(leap_item)) = find_cargo_item(client, "Leap").await
-    {
-        let spots = client
-            .call("list_fit_spots", json!({"item_id": leap_item}))
-            .await?;
-        if let Some(spot) = spots["spots"].as_array().and_then(|a| a.first()) {
-            client
-                .call(
-                    "install_module",
-                    json!({
-                        "item_id": leap_item,
-                        "section_id": spot["section_id"],
-                        "level": spot["level"],
-                        "rotation": spot["rotation"],
-                        "x": spot["x"],
-                        "y": spot["y"],
-                    }),
-                )
-                .await?;
-            leap_installed = true;
-        }
-    }
-
-    // Fly toward first tutorial/exit marker if present.
-    let mut exited_marker = false;
-    if let Ok(markers) = client.call("list_markers", json!({})).await
-        && let Some(marker) = markers["markers"]
-            .as_array()
-            .and_then(|a| a.first())
-            .and_then(|m| m.get("ball_id"))
-            .filter(|v| !v.is_null())
-    {
-        let _ = client
-            .call(
-                "fly_to",
-                json!({"ball_id": marker, "distance": 200.0, "go_around": true}),
-            )
-            .await;
-        exited_marker = true;
-    }
-
-    Ok(json!({
-        "merged_keeper": merged_keeper,
-        "containers_looted": looted,
-        "leap_installed": leap_installed,
-        "exited_marker": exited_marker,
-    }))
-}
-
 /// Helper: escapes via 300 Gm cold open-space cast (used by `Extract` and `WreckRound` fallbacks).
 pub async fn cast_out_cold_space(
     client: &mut impl GhostClient,
@@ -1631,46 +1476,6 @@ mod tests {
             .unwrap();
         assert_eq!(out["target_ball_id"], json!("55"));
         assert!(client.history().iter().any(|c| c.command == "cast_commit"));
-    }
-
-    #[tokio::test]
-    async fn creche_exit_powers_on_merges_and_installs_leap() {
-        let mut client = MockClient::new();
-        seed_clean_ship(&mut client);
-        client.set_default("set_ship_power", json!({"ok": true}));
-        client.set_default("set_flight_input", json!({"ok": true}));
-        client.set_default("list_modules", json!({"modules": []}));
-        client.set_default(
-            "list_nearby",
-            json!({
-                "objects": [
-                    {"ball_id": "101", "type_name": "Assembly", "owner_name": "Keeper", "distance": 400.0},
-                    {"ball_id": "202", "type_name": "Cargo Container", "distance": 800.0}
-                ]
-            }),
-        );
-        client.set_default("dock", json!({"ok": true}));
-        client.set_default("get_merge_preview", json!({"mergeable": true}));
-        client.set_default("merge_section", json!({"modules": 4, "sections": 2}));
-        client.set_default("loot", json!({"contents": ["Leap"]}));
-        client.set_default(
-            "list_cargo",
-            json!({"items": [{"item_id": "item-leap", "type_name": "Leap", "quantity": 1}]}),
-        );
-        client.set_default(
-            "list_fit_spots",
-            json!({"spots": [{"section_id": 1, "level": 0, "rotation": 0, "x": 1, "y": 1}]}),
-        );
-        client.set_default("install_module", json!({"ok": true}));
-        client.set_default("list_markers", json!({"markers": [{"ball_id": "m-exit"}]}));
-
-        let opts = fast_opts();
-        let mut ctx = ExecContext::new(0.0, &opts);
-        let out = execute_creche_exit(&mut client, &mut ctx).await.unwrap();
-        assert_eq!(out["merged_keeper"], json!(true));
-        assert_eq!(out["containers_looted"], json!(1));
-        assert_eq!(out["leap_installed"], json!(true));
-        assert_eq!(out["exited_marker"], json!(true));
     }
 
     #[test]

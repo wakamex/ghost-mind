@@ -9,6 +9,7 @@ use crate::duel::DuelPolicy;
 use crate::exec::ExecContext;
 use crate::exec::beam::Faces;
 use crate::exec::dock::{docked, undock};
+use crate::exec::fit::{fit_collected, fit_inside, fit_outside};
 use crate::fuel::{FuelPolicy, check_bingo_fuel_for_cast, compute_fuel_headroom};
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
@@ -20,7 +21,7 @@ use crate::guard::{
     RecoverablePreemption, cast_to_cold_space, cool_and_wait_for_closed_chain,
     evaluate_guard_chain, execute_guard_escape,
 };
-use crate::overlay::AvoidZone;
+use crate::overlay::{AvoidZone, CrechePlan};
 use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, add, compute_anti_sun_shade_point, find_nearest_occluder, norm,
     parse_vec3, resolve_mining_module, resolve_module, resolve_stargate, resolve_target, scale,
@@ -42,6 +43,7 @@ use ghost_world::safety_filter::{ChainState, ProposedAction};
 use gmind_client::GhostClient;
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -116,6 +118,8 @@ pub struct RunOptions {
     pub fight_back: bool,
     /// Local bingo-fuel, home-return, and pre-emptive fuel-printing policy from `overlay.toml`.
     pub fuel_policy: FuelPolicy,
+    /// Ways through the creches from `overlay.toml`.
+    pub creches: BTreeMap<String, CrechePlan>,
     /// Where the beam last hit each rock. Runs with clones of the same options share it.
     pub faces: Arc<Faces>,
 }
@@ -146,6 +150,7 @@ impl Default for RunOptions {
             duel_policy: None,
             fight_back: false,
             fuel_policy: FuelPolicy::default(),
+            creches: BTreeMap::new(),
             faces: Arc::default(),
         }
     }
@@ -1040,26 +1045,9 @@ pub(crate) async fn execute_step(
             let item_id = find_cargo_item(client, module_type)
                 .await?
                 .with_context(|| format!("no \"{module_type}\" found in cargo"))?;
-            let spots = client
-                .call("list_fit_spots", json!({"item_id": item_id}))
-                .await?;
-            let spot = spots["spots"]
-                .as_array()
-                .and_then(|s| s.first())
+            let result = fit_inside(client, &item_id)
+                .await?
                 .with_context(|| format!("no interior fit spot available for \"{module_type}\""))?;
-            let result = client
-                .call(
-                    "install_module",
-                    json!({
-                        "item_id": item_id,
-                        "section_id": spot["section_id"],
-                        "level": spot["level"],
-                        "rotation": spot["rotation"],
-                        "x": spot["x"],
-                        "y": spot["y"],
-                    }),
-                )
-                .await?;
             json!({"type": module_type, "result": result})
         }
         Step::InstallExterior {
@@ -1069,74 +1057,9 @@ pub(crate) async fn execute_step(
             let item_id = find_cargo_item(client, module_type)
                 .await?
                 .with_context(|| format!("no \"{module_type}\" found in cargo"))?;
-            let online_anchors: Vec<(u64, i64, i64, i64)> = client
-                .call("list_modules", json!({}))
-                .await
-                .ok()
-                .and_then(|v| v["modules"].as_array().cloned())
-                .into_iter()
-                .flatten()
-                .filter(|m| m["online"] == true)
-                .filter_map(|m| {
-                    let p = m.get("placement")?;
-                    Some((
-                        p["section_id"].as_u64()?,
-                        p["level"].as_i64()?,
-                        p["x"].as_i64()?,
-                        p["y"].as_i64()?,
-                    ))
-                })
-                .collect();
-
-            let mut candidates: Vec<Value> = Vec::new();
-            for offset in (0..600).step_by(60) {
-                let page = client
-                    .call("list_exterior_spots", json!({"item_id": item_id, "offset": offset}))
-                    .await?;
-                let spots = page["spots"].as_array().cloned().unwrap_or_default();
-                let count = spots.len();
-                for s in spots {
-                    if facing.as_deref().is_none_or(|f| s["facing"].as_str() == Some(f)) {
-                        candidates.push(s);
-                    }
-                }
-                if count < 60 {
-                    break;
-                }
-            }
-            let spot = candidates
-                .into_iter()
-                .min_by_key(|s| {
-                    let sec = s["section_id"].as_u64().unwrap_or(0);
-                    let lvl = s["level"].as_i64().unwrap_or(0);
-                    let x = s["x"].as_i64().unwrap_or(0);
-                    let y = s["y"].as_i64().unwrap_or(0);
-                    online_anchors
-                        .iter()
-                        .filter(|&&(as_, _, _, _)| as_ == sec)
-                        .map(|&(_, al, ax, ay)| {
-                            let dl = (al - lvl).abs();
-                            let dxy = (ax - x).abs() + (ay - y).abs();
-                            (dl * 100) + dxy
-                        })
-                        .min()
-                        .unwrap_or(i64::MAX)
-                })
+            let (spot, result) = fit_outside(client, &item_id, facing.as_deref())
+                .await?
                 .with_context(|| format!("no exterior fit spot available for \"{module_type}\""))?;
-            let result = client
-                .call(
-                    "install_exterior_module",
-                    json!({
-                        "item_id": item_id,
-                        "section_id": spot["section_id"],
-                        "facing": spot["facing"],
-                        "level": spot["level"],
-                        "quarter_turns": spot["quarter_turns"],
-                        "x": spot["x"],
-                        "y": spot["y"],
-                    }),
-                )
-                .await?;
             json!({"type": module_type, "spot": spot, "result": result})
         }
         Step::Uninstall { module_type } => {
@@ -1325,7 +1248,7 @@ pub(crate) async fn execute_step(
         }
         Step::CrecheExit {} => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            crate::exec::nav::execute_creche_exit(client, &mut ctx).await?
+            crate::exec::creche::execute_creche_exit(client, &mut ctx).await?
         }
         Step::Extract {
             want,
@@ -3172,30 +3095,8 @@ async fn execute_craft(
                     }
                     Err(err) => return Err(err),
                 };
-                if fit
-                    && let Some(first_type) = collected["items"]
-                        .as_array()
-                        .and_then(|a| a.first())
-                        .and_then(|i| i["type_name"].as_str())
-                    && let Some(item_id) = find_cargo_item(client, first_type).await?
-                    && let Ok(spots) = client
-                        .call("list_fit_spots", json!({"item_id": item_id}))
-                        .await
-                    && let Some(spot) = spots["spots"].as_array().and_then(|s| s.first())
-                {
-                    let _ = client
-                        .call(
-                            "install_module",
-                            json!({
-                                "item_id": item_id,
-                                "section_id": spot["section_id"],
-                                "level": spot["level"],
-                                "rotation": spot["rotation"],
-                                "x": spot["x"],
-                                "y": spot["y"],
-                            }),
-                        )
-                        .await?;
+                if fit {
+                    fit_collected(client, &collected).await;
                 }
                 return Ok(json!({
                     "module": resolved.type_name,
@@ -3264,6 +3165,9 @@ pub(crate) async fn execute_step_with_guard_resume(
     } else {
         0
     };
+    let mut indoors = options.clone();
+    indoors.limits.indoors = step.is_indoors();
+    let options = &indoors;
     let mut resumes = 0usize;
     loop {
         match execute_step(client, idx, step, baseline_hull_damage, options).await {

@@ -7,9 +7,11 @@
 
 pub mod beam;
 pub mod combat;
+pub mod creche;
 #[cfg(test)]
 pub(crate) mod creche_game;
 pub mod dock;
+pub(crate) mod fit;
 pub mod harvest;
 pub mod leap;
 #[cfg(test)]

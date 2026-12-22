@@ -109,6 +109,27 @@ pub enum PilotThreatAction {
     Ignore,
 }
 
+/// Where to fly inside one type of creche, for the `creche_exit` step. All places are in one frame of any
+/// kind, and `hull` tells how the copy around the ship lies in it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CrechePlan {
+    /// Three boxes of its collision hull that lie far apart and not on one line.
+    pub hull: [HullBox; 3],
+    /// Points to fly by until one of the Keeper's Assemblies is in sight.
+    pub way_in: Vec<[f64; 3]>,
+    /// Points to fly by from there out of the creche.
+    pub way_out: Vec<[f64; 3]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HullBox {
+    /// Its number, from 0, in the `boxes` that `get_collision_shapes` lists.
+    pub number: usize,
+    pub centre: [f64; 3],
+}
+
 /// Private per-pilot overlay stored locally in `~/.config/gmind/overlay.toml` (or `GMIND_OVERLAY`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -149,6 +170,9 @@ pub struct LocalOverlay {
     pub routine_scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bookmarks: BTreeMap<String, [f64; 3]>,
+    /// Ways through the creches, by the type name of their structure (`[creches."Old Creche"]`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub creches: BTreeMap<String, CrechePlan>,
     /// From the [`WEAPONS_FILE`] beside the overlay file.
     #[serde(skip)]
     pub arms: Arc<Arms>,
@@ -516,6 +540,24 @@ pub fn starter_overlay_toml() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_creche_plan_needs_three_boxes_of_the_hull() {
+        let plan = |hull: &str| {
+            let text = format!(
+                "[creches.\"Old Creche\"]\nhull = [{hull}]\n\
+                 way_in = [[0.0, 0.0, 800.0]]\nway_out = [[2500, -1500, 800], [6000, -1500, 800]]\n"
+            );
+            toml::from_str::<LocalOverlay>(&text)
+        };
+        let boxes = |count: usize| vec!["{ number = 7, centre = [1200, 0, 0] }"; count].join(", ");
+        let read = plan(&boxes(3)).unwrap();
+        let creche = &read.creches["Old Creche"];
+        assert_eq!((creche.hull[2].number, creche.hull[2].centre), (7, [1_200.0, 0.0, 0.0]));
+        assert_eq!((creche.way_in.len(), creche.way_out.len()), (1, 2));
+        assert_eq!(toml::from_str::<LocalOverlay>(&toml::to_string(&read).unwrap()).unwrap(), read);
+        assert!(plan(&boxes(2)).is_err());
+    }
 
     #[test]
     fn overlay_only_tightens_safety_limits_and_blocks_avoid_zones() {

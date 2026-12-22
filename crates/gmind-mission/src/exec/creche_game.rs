@@ -7,6 +7,11 @@
 //!
 //! A large structure, a rock field and a small object stand around the ship. The game gives one piece of
 //! geometry every 2 s, and none to a docked ship.
+//!
+//! With an [`Outfit`] the ship can be fitted out. A merge answers at once, and 33 s later the ship is free
+//! and has the new modules and cargo, which work after 72 s. A module that is fitted shows 0.7 to 2 s later,
+//! under a new id when it came from a stack, and one that is taken off still shows for 5 s. Decks hide
+//! what is farther away than 3 km, and a marker goes out 7 s after the ship has come to it.
 
 use crate::exec::leap_game::LeapGame;
 use anyhow::{Result, anyhow};
@@ -23,6 +28,7 @@ const BLOCKED_S: f64 = 22.0;
 const HOLD_S: f64 = 3.0;
 const FREE_S: f64 = 0.6;
 const GEOMETRY_S: f64 = 2.0;
+const CARGO_S: f64 = 3.0;
 
 pub(crate) struct Dock {
     pub id: &'static str,
@@ -36,6 +42,263 @@ pub(crate) struct Dock {
     pub hold: Vec<&'static str>,
 }
 
+const SEEN_M: f64 = 3_000.0;
+const MERGED_S: f64 = 33.0;
+const POWERED_S: f64 = 72.0;
+const MARKER_S: f64 = 7.0;
+
+/// An Assembly to merge with, or a container.
+pub(crate) struct Find {
+    pub id: &'static str,
+    pub owner: &'static str,
+    pub place: Vec3,
+    /// What comes into the hold with it, and how many.
+    pub cargo: Vec<(&'static str, u64)>,
+    /// What comes with it on the outside of the ship, and on which side.
+    pub outside: Vec<(&'static str, &'static str)>,
+}
+
+struct Module {
+    id: u64,
+    kind: &'static str,
+    side: &'static str,
+    /// Times from when on it shows and works, and from when on it does not show any more.
+    shows_s: f64,
+    works_s: f64,
+    gone_s: f64,
+}
+
+/// What there is to fit the ship with, and how far that has come.
+pub(crate) struct Outfit {
+    pub finds: Vec<Find>,
+    /// The side on which boosters push the right way.
+    pub aft: &'static str,
+    /// What the tutorial marks, in order: Fueling Docks by the ids of docks, and beacons by their places.
+    pub fuel_docks: Vec<&'static str>,
+    pub beacons: Vec<Vec3>,
+    pub merged: Vec<&'static str>,
+    pub looted: Vec<&'static str>,
+    /// Side of each booster that was put on, in order.
+    pub sides_tried: Vec<String>,
+    /// Places of the boxes of the hull.
+    pub hull: Vec<Vec3>,
+    modules: Vec<Module>,
+    hold: Vec<(u64, &'static str, u64, f64)>,
+    last_id: u64,
+    /// When the ship came to the beacon that is marked.
+    at_beacon_s: Option<f64>,
+}
+
+impl Outfit {
+    pub fn new(finds: Vec<Find>) -> Self {
+        let mut outfit = Self {
+            finds,
+            aft: "y-",
+            fuel_docks: Vec::new(),
+            beacons: Vec::new(),
+            merged: Vec::new(),
+            looted: Vec::new(),
+            sides_tried: Vec::new(),
+            hull: Vec::new(),
+            modules: Vec::new(),
+            hold: Vec::new(),
+            last_id: 1_000,
+            at_beacon_s: None,
+        };
+        outfit.fit("Fuel Bay", "", 0.0, 0.0);
+        outfit
+    }
+
+    /// Puts a module on the ship and returns its id.
+    pub fn fit(&mut self, kind: &'static str, side: &'static str, shows_s: f64, works_s: f64) -> u64 {
+        self.last_id += 1;
+        let id = self.last_id;
+        self.modules.push(Module { id, kind, side, shows_s, works_s, gone_s: f64::INFINITY });
+        id
+    }
+
+    /// Types and sides of what is on the ship and works.
+    pub fn working(&self, now_s: f64) -> Vec<(&'static str, &'static str)> {
+        let on = self.modules.iter().filter(|m| self.works(m, now_s) && m.gone_s > now_s);
+        on.map(|m| (m.kind, m.side)).collect()
+    }
+
+    fn works(&self, module: &Module, now_s: f64) -> bool {
+        module.works_s <= now_s && (module.kind != "Leap Booster" || module.side == self.aft)
+    }
+
+    fn listed(&self, now_s: f64) -> Value {
+        let shown = self.modules.iter().filter(|m| m.shows_s <= now_s && now_s < m.gone_s);
+        let modules = shown.map(|m| {
+            let misaligned = m.kind == "Leap Booster" && m.side != self.aft && m.works_s <= now_s;
+            json!({
+                "module_id": m.id, "type_name": m.kind, "name": m.kind, "online": self.works(m, now_s),
+                "offline_reason": misaligned.then_some("Held back: misaligned"),
+                "placement": {"section_id": 7, "level": 3, "x": m.id % 50, "y": 0, "facing": m.side}
+            })
+        });
+        json!({"ship_powered": true, "modules": modules.collect::<Vec<_>>()})
+    }
+
+    /// Takes one thing out of the hold, and tells its type and whether there were more on its stack.
+    fn take_out(&mut self, id: &Value) -> Result<(&'static str, bool)> {
+        let stack = self.hold.iter_mut().find(|stack| *id == json!(stack.0));
+        let stack = stack.ok_or_else(|| refused("unknown_item"))?;
+        stack.2 -= 1;
+        let taken = (stack.1, stack.2 > 0);
+        self.hold.retain(|stack| stack.2 > 0);
+        Ok(taken)
+    }
+
+    fn bring(&mut self, find: usize, now_s: f64) -> Find {
+        let find = self.finds.remove(find);
+        for (kind, count) in &find.cargo {
+            self.last_id += 1;
+            self.hold.push((self.last_id, *kind, *count, now_s));
+        }
+        find
+    }
+
+    fn reply(
+        &mut self,
+        command: &str,
+        args: &Value,
+        ship: &mut LeapGame,
+        docked: &mut Option<(usize, f64)>,
+        docks: &[Dock],
+    ) -> Option<Result<Value>> {
+        let now_s = ship.time_s;
+        let away_m = |place: Vec3| norm(sub(place, ship.position));
+        if self.at_beacon_s.take_if(|since_s| now_s >= *since_s + MARKER_S).is_some() {
+            self.beacons.remove(0);
+        }
+        if self.beacons.first().is_some_and(|place| away_m(*place) < 150.0) {
+            self.at_beacon_s.get_or_insert(now_s);
+        }
+        let dock = docked.map(|(dock, _)| docks[dock].id);
+        let find = |id: &Value| self.finds.iter().position(|find| *id == find.id);
+        Some(Ok(match command {
+            "list_modules" | "list_abilities" => self.listed(now_s),
+            "list_cargo" => {
+                let items = self.hold.iter().filter(|stack| stack.3 <= now_s);
+                let items = items.map(|(id, kind, count, _)| {
+                    json!({"item_id": id, "type_name": kind, "quantity": count})
+                });
+                json!({"items": items.collect::<Vec<_>>()})
+            }
+            "list_nearby" => {
+                assert_eq!(args["skip_category_ids"], json!([2]), "the decks would fill the list");
+                let finds = self.finds.iter().map(|find| {
+                    let kind = if find.outside.is_empty() { "Cargo Container" } else { "Assembly" };
+                    (find.id, kind, find.owner, find.place)
+                });
+                let fuel = docks.iter().filter(|dock| self.fuel_docks.contains(&dock.id));
+                let fuel = fuel.map(|dock| (dock.id, "Fueling Dock", "Unknown", dock.place));
+                let seen = finds.chain(fuel).filter(|thing| away_m(thing.3) <= SEEN_M);
+                let seen = seen.map(|(id, kind, owner, place)| {
+                    json!({"ball_id": id, "type_name": kind, "owner_name": owner, "distance": away_m(place)})
+                });
+                json!({"objects": seen.collect::<Vec<_>>()})
+            }
+            "loot" => {
+                let find = find(&args["ball_id"]).expect("a container to loot");
+                if away_m(self.finds[find].place) > 2_500.0 {
+                    return Some(Err(refused("too_far")));
+                }
+                let looted = self.bring(find, now_s + 2.0);
+                self.looted.push(looted.id);
+                json!({"contents": looted.cargo.len(), "pending": true})
+            }
+            "get_merge_preview" => match find(&json!(dock)) {
+                Some(found) if self.finds[found].owner != "Keeper" => {
+                    json!({"mergeable": false, "refusal_text": "It belongs to somebody else"})
+                }
+                found => json!({"mergeable": found.is_some()}),
+            },
+            "merge_section" => {
+                let merged = self.bring(find(&json!(dock)).expect("docked with it"), now_s + MERGED_S);
+                self.merged.push(merged.id);
+                for (kind, side) in &merged.outside {
+                    self.fit(kind, side, now_s + MERGED_S, now_s + POWERED_S);
+                }
+                // One that stays off for good, and the game gives no reason.
+                self.fit("Spare Gun", "up", now_s + MERGED_S, f64::INFINITY);
+                *docked = None;
+                json!({"merged": merged.id, "modules": self.modules.len(), "sections": 2})
+            }
+            "list_fit_spots" => {
+                json!({"spots": [{"section_id": 7, "level": 2, "rotation": 90, "x": 0, "y": -2}]})
+            }
+            "install_module" => match self.take_out(&args["item_id"]) {
+                Ok((kind, _)) => {
+                    self.fit(kind, "", now_s + 0.7, now_s + 0.7);
+                    json!({"fitted": true})
+                }
+                Err(err) => return Some(Err(err)),
+            },
+            "list_exterior_spots" => {
+                // 60 to a page. The third page has the first ones on the sides y- and x+.
+                let first = args["offset"].as_u64().unwrap();
+                let side = |n: u64| match n {
+                    0..120 => ["up", "down", "x-"][n as usize % 3],
+                    _ => ["y-", "x+"][n as usize % 2],
+                };
+                let spots = (first..(first + 60).min(150)).map(|n| json!({
+                    "section_id": 7, "level": 3, "x": n, "y": 1, "quarter_turns": 0, "facing": side(n)
+                }));
+                json!({"count": 150, "spots": spots.collect::<Vec<_>>()})
+            }
+            "install_exterior_module" => match self.take_out(&args["item_id"]) {
+                Ok((kind, more)) => {
+                    let sides = ["up", "down", "x-", "x+", "y-", "y+"];
+                    let side = sides.into_iter().find(|side| args["facing"] == *side).unwrap();
+                    self.sides_tried.push(side.into());
+                    let id = self.fit(kind, side, now_s + 2.0, now_s + 3.0);
+                    if !more {
+                        self.modules.last_mut().unwrap().id = args["item_id"].as_u64().unwrap();
+                    }
+                    json!({"fitted": false, "message": "Sent, but the module is not fitted yet", "id": id})
+                }
+                Err(err) => return Some(Err(err)),
+            },
+            "uninstall_module" => {
+                let mut modules = self.modules.iter_mut();
+                let module = modules.find(|m| args["module_id"] == json!(m.id) && m.gone_s > now_s);
+                let module = module.expect("a module to take off");
+                module.gone_s = now_s + 5.0;
+                let (id, kind) = (module.id, module.kind);
+                self.hold.push((id, kind, 1, now_s + 1.0));
+                json!({"fitted": true, "message": "Sent, but the module is still fitted"})
+            }
+            "set_module_online" => {
+                let id = &args["module_id"];
+                match self.modules.iter().find(|m| *id == json!(m.id)) {
+                    Some(module) if self.works(module, now_s) => json!({"changed": false}),
+                    _ => return Some(Err(refused("The game refused it"))),
+                }
+            }
+            "list_markers" => {
+                let marker = |id: String, kind: &str| json!({"ball_id": id, "type_name": kind});
+                let mut markers = Vec::new();
+                if ship.fuel_kg < 900.0 && !self.merged.is_empty() {
+                    markers.extend(self.fuel_docks.iter().map(|id| marker((*id).into(), "Fueling Dock")));
+                }
+                if !self.beacons.is_empty() {
+                    let id = format!("beacon-{}", self.beacons.len());
+                    markers.push(marker(id, "Invisible Locator Beacon"));
+                }
+                json!({"markers": markers})
+            }
+            "refuel_at_dock" if dock.is_some_and(|id| self.fuel_docks.contains(&id)) => {
+                ship.fuel_kg = 982.0;
+                json!({"fuel": 982.0, "fuel_capacity": 1_498.0})
+            }
+            "refuel_at_dock" => return Some(Err(refused("not_docked"))),
+            _ => return None,
+        }))
+    }
+}
+
 pub(crate) struct CrecheGame {
     pub ship: LeapGame,
     pub docks: Vec<Dock>,
@@ -46,6 +309,7 @@ pub(crate) struct CrecheGame {
     pub short_flights: usize,
     /// Whether the large structure stands around the ship.
     pub inside: bool,
+    pub outfit: Option<Outfit>,
     /// When the game last gave geometry.
     geometry_s: f64,
     /// The dock the ship flies in to, since when, and whether it will get there.
@@ -76,6 +340,7 @@ impl CrecheGame {
             taken: Vec::new(),
             short_flights: 0,
             inside: true,
+            outfit: None,
             geometry_s: f64::NEG_INFINITY,
             way_in: None,
             docked: None,
@@ -141,6 +406,11 @@ impl CrecheGame {
 
     fn reply(&mut self, command: &str, args: &Value) -> Option<Result<Value>> {
         let now_s = self.ship.time_s;
+        if let Some(outfit) = &mut self.outfit
+            && let Some(reply) = outfit.reply(command, args, &mut self.ship, &mut self.docked, &self.docks)
+        {
+            return Some(reply);
+        }
         let port = |side: &str| args[side].as_array().map(|port| port[1].as_u64().unwrap());
         Some(match command {
             "get_dock_status" => Ok(self.status()),
@@ -201,7 +471,13 @@ impl CrecheGame {
             }
             "get_collision_shapes" => {
                 assert_eq!((&args["ball_id"], &args["max_triangles"]), (&json!("hull"), &json!(100)));
-                self.geometry(json!({"objects": [{"ball_id": "hull"}], "truncated": true}))
+                let place = |at: &Vec3| sub(*at, self.ship.position).map(f64::round);
+                let axes = [[4, 0, 0], [0, 4, 0], [0, 0, 4]];
+                let hull = self.outfit.iter().flat_map(|outfit| &outfit.hull);
+                let boxes: Vec<Value> =
+                    hull.map(|at| json!([place(at), axes[0], axes[1], axes[2]])).collect();
+                let hull = json!({"ball_id": "hull", "type_name": "Old Hull", "boxes": boxes});
+                self.geometry(json!({"objects": [hull], "truncated": true}))
             }
             "look_around" => {
                 // Only a thin look shows a wall close by, and only a wide one what the hull would graze.
@@ -233,7 +509,12 @@ impl GhostClient for CrecheGame {
                 arguments["distance"] = json!(300);
             }
         }
-        let flown = self.ship.call(command, arguments.clone()).await;
+        let flown = if command == "loot" && self.outfit.is_some() {
+            self.ship.pass(CARGO_S).await;
+            Ok(Value::Null)
+        } else {
+            self.ship.call(command, arguments.clone()).await
+        };
         self.settle();
         if let Some((_, since)) = self.docked
             && command == "list_dock_hold"
@@ -242,6 +523,9 @@ impl GhostClient for CrecheGame {
         }
         let Some(reply) = self.reply(command, &arguments) else {
             let mut flown = flown?;
+            if command == "get_vitals" && self.outfit.is_some() {
+                flown["fuel_capacity"] = json!(1_498.0);
+            }
             if command == "get_flight_input"
                 && (self.is_docked() || self.ship.time_s < self.undocked_s + FREE_S)
             {

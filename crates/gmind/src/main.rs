@@ -3571,6 +3571,7 @@ async fn cmd_run(
             ..SafetyLimits::default()
         }),
         fuel_policy: overlay.fuel.clone(),
+        creches: overlay.creches.clone(),
         log: sink.clone(),
         atlas: load_default_atlas().ok(),
         ..RunOptions::default()
@@ -4423,6 +4424,7 @@ async fn cmd_daemon_run(
             avoid_zones: overlay.avoid_zones.clone(),
             limits: overlay.tighten_limits(SafetyLimits::default()),
             fuel_policy: overlay.fuel.clone(),
+            creches: overlay.creches.clone(),
             log: sink.clone(),
             external_lease_renewer: true,
             control_file: Some(cfg.control_file.clone()),

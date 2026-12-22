@@ -10,13 +10,14 @@
 //! strictly by priority, and `build_stack_plan` / `explain_stack` show the exact merged execution
 //! order and conflict resolutions before anything moves.
 
+use crate::exec::fit::fit_collected;
 use crate::lint::{LintOptions, Severity, lint_mission};
 use crate::mission::{Mission, derive_mission_permissions, mission_sha256, parse_mission_doc_file};
 use crate::overlay::LocalOverlay;
 use crate::plan::{MAX_APPLY_DRIFT_M, check_requirements, resolve_step_for_plan};
 use crate::resolve::{norm, resolve_module, sub};
 use crate::runner::{
-    RunOptions, StepOutcome, execute_step_with_guard_resume, find_cargo_item,
+    RunOptions, StepOutcome, execute_step_with_guard_resume,
     handle_inflight_abort, module_job_state,
 };
 use crate::safety::{
@@ -1236,7 +1237,7 @@ async fn poll_and_collect_ready_jobs(
                 .await
         {
             if job.fit {
-                maybe_install_collected(client, &collected).await;
+                fit_collected(client, &collected).await;
             }
             job.collected = true;
         }
@@ -1295,7 +1296,7 @@ async fn wait_and_collect_job(
                     Err(err) => return Err(err),
                 };
                 if fit {
-                    maybe_install_collected(client, &collected).await;
+                    fit_collected(client, &collected).await;
                 }
                 return Ok(json!({
                     "module": module_name,
@@ -1321,33 +1322,6 @@ async fn wait_and_collect_job(
         }
     }
     bail!("craft job on {module_name} did not finish before timeout")
-}
-
-async fn maybe_install_collected(client: &mut impl GhostClient, collected: &Value) {
-    if let Some(first_type) = collected["items"]
-        .as_array()
-        .and_then(|a| a.first())
-        .and_then(|i| i["type_name"].as_str())
-        && let Ok(Some(item_id)) = find_cargo_item(client, first_type).await
-        && let Ok(spots) = client
-            .call("list_fit_spots", json!({"item_id": item_id}))
-            .await
-        && let Some(spot) = spots["spots"].as_array().and_then(|s| s.first())
-    {
-        let _ = client
-            .call(
-                "install_module",
-                json!({
-                    "item_id": item_id,
-                    "section_id": spot["section_id"],
-                    "level": spot["level"],
-                    "rotation": spot["rotation"],
-                    "x": spot["x"],
-                    "y": spot["y"],
-                }),
-            )
-            .await;
-    }
 }
 
 /// One live hot-reload event recorded while watching a `stack.toml` manifest during execution.

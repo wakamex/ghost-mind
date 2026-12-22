@@ -460,6 +460,11 @@ pub enum Step {
 }
 
 impl Step {
+    /// Whether the ship is inside a structure during the whole step.
+    pub(crate) fn is_indoors(&self) -> bool {
+        matches!(self, Step::CrecheExit {})
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Step::Travel { .. } => "travel",
@@ -794,7 +799,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
         kind: "creche_exit",
         executable: true,
         fields: "(none)",
-        summary: "Power on, merge Keeper Assembly, loot/fit Leap, and exit Creche",
+        summary: "Merge with a Keeper's Assembly, fit a Leap and boosters, refuel, and fly out of the creche by the overlay's [creches] points",
     },
     StepDoc {
         kind: "harvest",

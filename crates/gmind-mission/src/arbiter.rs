@@ -1810,6 +1810,7 @@ async fn run_arbiter_daemon_session_inner(
     let mut exec_options = base_options.clone();
     exec_options.limits = limits.clone();
     exec_options.fuel_policy = live_overlay.fuel.clone();
+    exec_options.creches = live_overlay.creches.clone();
     exec_options.external_lease_renewer = true;
     exec_options.heartbeat = Some(Arc::clone(&heartbeat));
     exec_options.stack_file = Some(config.stack_file.clone());
@@ -1979,6 +1980,7 @@ async fn run_arbiter_daemon_session_inner(
                 });
                 exec_options.limits = limits.clone();
                 exec_options.fuel_policy = live_overlay.fuel.clone();
+                exec_options.creches = live_overlay.creches.clone();
             }
         }
         if let Some(ref dp_path) = duel_policy_path
@@ -2021,7 +2023,8 @@ async fn run_arbiter_daemon_session_inner(
         }
 
         // 1. OBSERVE: one batched 1 Hz telemetry RPC + cached static occluders + 3D player coords.
-        let (snap, extras) = read_live_tick_batch(client, &limits, &mut poll_cache).await?;
+        limits.indoors = is_indoors(&state.goals);
+        let (mut snap, extras) = read_live_tick_batch(client, &limits, &mut poll_cache).await?;
         status.ticks = ticks;
         status.updated_ms = now_ms();
         status.solar_system_id = Some(snap.solar_system_id);
@@ -2337,6 +2340,10 @@ async fn run_arbiter_daemon_session_inner(
             }
         }
 
+        // The stack can have named a step inside a structure only now.
+        if is_indoors(&state.goals) {
+            snap.strand();
+        }
         let active_parked_ok = active_step_parked_ok(&state.goals);
         let mut tick_limits = limits.clone();
         tick_limits.parked_ok_limit = active_parked_ok;
@@ -3892,6 +3899,15 @@ fn active_step_parked_ok(goals: &[ActiveGoal]) -> Option<usize> {
         .iter()
         .filter(|g| !g.background)
         .find_map(|g| current_step_parked_ok(&g.goal))
+}
+
+/// Whether the step that the first foreground goal is at keeps the ship inside a structure.
+fn is_indoors(goals: &[ActiveGoal]) -> bool {
+    let mut goal = goals.iter().find(|g| !g.background).map(|g| &g.goal);
+    while let Some(GoalKind::Sequence { steps, cursor }) = goal {
+        goal = steps.get(*cursor);
+    }
+    matches!(goal, Some(GoalKind::DelegatedStep { step, .. }) if step.is_indoors())
 }
 
 fn goal_pending_harvest_info(goal: &GoalKind) -> Option<(String, f64)> {
@@ -6468,6 +6484,24 @@ mod tests {
         // The way out is drawn from 14 to 34 degrees off the line away from them. The Leap may start 60
         // degrees off it, so the ship turns by up to 106 degrees first, which takes it 2.6 s.
         assert!(engaged_s - flown_s < 3.1, "off at {flown_s:.2} s, Leap at {engaged_s:.2} s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_group_in_the_creche_does_not_stop_the_way_out_though_the_ship_has_a_leap() {
+        for (step, begun) in [(r#"{"do": "creche_exit"}"#, true), (r#"{"do": "shade"}"#, false)] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            let beside = |z: f64| [500_000.0, 0.0, z];
+            game.players = [("First", 3_000.0), ("Second", 4_000.0), ("Third", 5_000.0)]
+                .map(|(name, z)| (name, beside(z), [0.0; 3]))
+                .into();
+            let tag = format!("indoors_{begun}");
+            let (_, log) = watch_game(&mut game, &tag, 2, Some(&format!("[{step}]"))).await;
+            let modes: Vec<_> = named(&log, "mode").iter().map(|mode| mode["to"].clone()).collect();
+            assert_eq!(modes.contains(&json!("Escape")), !begun, "{step}: {modes:?}");
+            assert_eq!(game.calls.contains_key("set_ship_power"), begun, "{step}");
+            let verdicts = named(&log, "group_fire");
+            assert_eq!(verdicts.last().unwrap()["verdict"], if begun { "stranded" } else { "leave" });
+        }
     }
 
     #[tokio::test(start_paused = true)]
