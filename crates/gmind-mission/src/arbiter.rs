@@ -1827,6 +1827,8 @@ async fn run_arbiter_daemon_session_inner(
     let mut cargo_counts: HashMap<String, u64> = HashMap::new();
     let mut fitted_leap_id: Option<Value> = None;
     let mut leap_leg: Option<LeapUnderWay> = None;
+    // Where the last guided flight goes, and whether it goes around things.
+    let mut ordered_flight: Option<(Vec3, bool)> = None;
     let mut fitted_miner_id: Option<Value> = None;
     let mut fitted_weapon_id: Option<Value> = None;
     let mut fitted_weapon_range_m: f64 = 0.0;
@@ -3107,23 +3109,22 @@ async fn run_arbiter_daemon_session_inner(
 
         // 5. ACTUATE: execute winning commands sequentially on our single owner pipe.
         for win in winners {
-            if let Some(leap) = leap_leg.as_mut() {
-                let moves_ship = matches!(
-                    win.resource,
-                    ResourceSlot::HullMotion | ResourceSlot::CastSlot
-                ) || matches!(
-                    win.command,
-                    ShipCommand::ExecuteStep { .. } | ShipCommand::Refuel { .. }
-                );
-                // The goal that started the Leap repeats its fly_to every tick until it arrives.
-                if leap.goal_id == win.goal_id
-                    && matches!(win.command, ShipCommand::FlyToPoint { .. })
-                {
+            // A goal repeats its flight every tick until it arrives, and each order starts it anew.
+            if let ShipCommand::FlyToPoint { point, distance, go_around, .. } = win.command {
+                if leap_leg.as_ref().is_some_and(|leap| leap.goal_id == win.goal_id) {
                     continue;
                 }
-                if moves_ship {
+                let same = |to: Vec3, around: bool| around == go_around && norm(sub(point, to)) <= distance;
+                if ordered_flight.is_some_and(|(to, around)| same(to, around)) && in_guided_flight(client).await {
+                    continue;
+                }
+            }
+            let moves_ship = matches!(win.resource, ResourceSlot::HullMotion | ResourceSlot::CastSlot)
+                || matches!(win.command, ShipCommand::ExecuteStep { .. } | ShipCommand::Refuel { .. });
+            if moves_ship {
+                ordered_flight = None;
+                if let Some(mut leap) = leap_leg.take() {
                     leap.leg.release(client).await;
-                    leap_leg = None;
                 }
             }
             if let Some(ref sink) = base_options.log {
@@ -3279,6 +3280,9 @@ async fn run_arbiter_daemon_session_inner(
                                 let leap = LeapUnderWay { goal_id, leg, due: Instant::now() };
                                 leap_leg = leap.look(client, base_options).await;
                             }
+                        }
+                        ShipCommand::FlyToPoint { point, go_around, .. } => {
+                            ordered_flight = Some((*point, *go_around));
                         }
                         ShipCommand::SetShipPower { powered: true } => {
                             poll_cache.invalidate_modules();
@@ -3535,6 +3539,11 @@ async fn wait_for_tick(
         }
         leap_leg = Some(leap_leg?.look(client, options).await?);
     }
+}
+
+async fn in_guided_flight(client: &mut impl GhostClient) -> bool {
+    let input = client.call("get_flight_input", json!({})).await;
+    input.is_ok_and(|input| !input["guided"]["flight"].is_null())
 }
 
 /// A Leap the daemon is flying.
@@ -6312,6 +6321,7 @@ mod tests {
         });
         let options = RunOptions {
             external_lease_renewer: true,
+            allow_raw_call: true,
             log: Some(sink.clone()),
             ..RunOptions::default()
         };
@@ -6781,15 +6791,46 @@ mod tests {
     async fn daemon_route_flies_one_leap_while_its_goal_repeats_the_order_every_tick() {
         let start = [500_000.0, 0.0, 0.0];
         let target = [500_000.0, 0.0, 100_000.0];
-        let mut game = LeapGame::new(start, target, 147.0);
         let route = r#"[{"do": "travel", "point": [500000.0, 0.0, 100000.0], "gap": 1500.0}]"#;
-        let (_, log) = watch_game(&mut game, "route_leap", 80, Some(route)).await;
-        assert_eq!((game.engaged.len(), game.refused_flights), (1, 0));
-        let left = norm(sub(target, game.position));
-        assert!(left < 1_600.0, "ended {left:.0} m from the point");
-        let done = log.iter().filter(|r| r["name"] == "mission_done");
-        let done: Vec<_> = done.map(|r| &r["payload"]).collect();
-        assert_eq!(done, [&json!({"goal_id": "flight"})]);
+        // With an empty capacitor the way begins at sublight speed.
+        for (tag, capacitor_mj, flights) in [("route_leap", 250.0, 1), ("route_leap_later", 5.0, 2)] {
+            let mut game = LeapGame::new(start, target, 147.0);
+            game.capacitor_mj = capacitor_mj;
+            let (_, log) = watch_game(&mut game, tag, 160, Some(route)).await;
+            assert_eq!((game.engaged.len(), game.refused_flights), (1, 0), "{tag}");
+            let left = norm(sub(target, game.position));
+            assert!(left < 1_600.0, "{tag}: ended {left:.0} m from the point");
+            assert!(game.flown_from.len() >= flights, "{tag}: {:?}", game.flown_from);
+            assert_eq!(named(&log, "mission_done"), [json!({"goal_id": "flight"})], "{tag}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_flight_is_ordered_once_also_when_the_ship_looks_round_before_it_sets_off() {
+        let start = [500_000.0, 0.0, 0.0];
+        let stops = [[500_000.0, 0.0, 800.0], [500_000.0, 600.0, 800.0]];
+        let to = |point: Vec3| json!({"do": "travel", "point": point, "gap": 100.0});
+        // Another step's flight, still under way when the ship should go back to the last stop.
+        let away = json!({"x": 540_000.0, "y": 0.0, "z": 0.0, "distance": 50.0});
+        let route = json!([
+            to(stops[0]),
+            to(stops[1]),
+            {"do": "call", "command": "fly_to", "arguments": away},
+            {"do": "wait", "seconds": 9, "parked_ok": 12},
+            to(stops[1]),
+        ]);
+        for (looks_round_s, blocked) in [(0.0, 0), (4.0, 0), (4.0, 1)] {
+            let mut game = LeapGame::new(start, stops[0], 90.0);
+            (game.looks_round_s, game.blocked) = (looks_round_s, blocked);
+            let tag = format!("looks_round_{looks_round_s}_{blocked}");
+            let (_, log) = watch_game(&mut game, &tag, 100, Some(&route.to_string())).await;
+            let flights = game.flown_from.len();
+            assert_eq!((named(&log, "mission_done").len(), flights), (1, 4 + blocked), "{tag}");
+            let ends = [game.flown_from[1 + blocked].1, game.position];
+            let left = [0, 1].map(|i| norm(sub(stops[i], ends[i])));
+            assert!(left.iter().all(|m| *m < 151.0), "{tag}: ended {left:.0?} m from the stops");
+            assert!(left[0] > 110.0, "{tag}: {:.0} m, where the first flight had ended", left[0]);
+        }
     }
 
     #[tokio::test(start_paused = true)]

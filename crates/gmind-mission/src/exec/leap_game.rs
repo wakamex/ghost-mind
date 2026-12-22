@@ -284,6 +284,11 @@ pub(crate) struct LeapGame {
     /// Requests the game would take right now.
     requests_left: f64,
     guided: Option<(Vec3, f64)>,
+    /// How long a flight that goes around things stands and looks round first, as beside another hull.
+    pub looks_round_s: f64,
+    sets_off_s: f64,
+    /// How many of the next flights end where they are, because something is in the way.
+    pub blocked: usize,
     last_end: Value,
     temperature: Option<KeptReply>,
     /// The clock at `time_s`.
@@ -465,6 +470,9 @@ impl LeapGame {
             events: Vec::new(),
             requests_left: REQUESTS_AT_ONCE,
             guided: None,
+            looks_round_s: 0.0,
+            sets_off_s: 0.0,
+            blocked: 0,
             last_end: Value::Null,
             temperature: None,
             clock: Instant::now(),
@@ -636,7 +644,12 @@ impl LeapGame {
                 if self.capacitor_mj <= 0.0 {
                     self.end_leap();
                 }
-            } else if let Some((target, gap)) = self.guided {
+            } else if self.guided.is_some() && self.time_s >= self.sets_off_s && self.blocked > 0 {
+                self.blocked -= 1;
+                self.end_flight("blocked: something is in the way");
+            } else if let Some((target, gap)) = self.guided
+                && self.time_s >= self.sets_off_s
+            {
                 let to = sub(target, self.position);
                 let line = normalize(to).unwrap_or(self.nose);
                 if !self.held {
@@ -831,6 +844,8 @@ impl LeapGame {
                 self.longest_flight_m = self.longest_flight_m.max(norm(sub(point, self.position)));
                 let gap = args["distance"].as_f64().filter(|d| *d > 0.0).unwrap_or(500.0);
                 self.guided = Some((point, radius + gap));
+                let looks = if args["go_around"] == true { self.looks_round_s } else { 0.0 };
+                self.sets_off_s = self.time_s + looks;
                 self.last_end = Value::Null;
                 json!({"issued": true})
             }
