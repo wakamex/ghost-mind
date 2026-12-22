@@ -32,8 +32,10 @@ use crate::safety::{
 use anyhow::{Result, bail};
 use ghost_world::shapes::{Vec3, norm, sub};
 use gmind_client::GhostClient;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// Per-run mutable state passed into modular step executors (replacing global statics).
 pub struct ExecContext<'a> {
@@ -48,6 +50,8 @@ pub struct ExecContext<'a> {
     /// Consecutive position/distance samples for `speed: null` nearby ships (build 3871971+),
     /// used to verify `parked_ok` without re-sleeping on every poll.
     pub observed_ship_samples: HashMap<String, ObservedShipSample>,
+    /// When the step last [looked](Self::look).
+    looked: Instant,
 }
 
 impl<'a> ExecContext<'a> {
@@ -60,6 +64,7 @@ impl<'a> ExecContext<'a> {
             track: Vec::new(),
             emptied_containers: HashSet::new(),
             observed_ship_samples: HashMap::new(),
+            looked: Instant::now(),
         }
     }
 
@@ -78,6 +83,7 @@ impl<'a> ExecContext<'a> {
         }
         self.lease.tick(client).await;
         let snap = read_safety_snapshot(client, &options.limits).await?;
+        self.looked = Instant::now();
         if let Some(position) = snap.position {
             self.record_position(snap.solar_system_id, position);
         }
@@ -92,6 +98,31 @@ impl<'a> ExecContext<'a> {
         }
         let label = format!("aborted while {doing}");
         Err(handle_inflight_abort(client, &snap, &label, &reasons, options).await)
+    }
+
+    /// Waits for one of the events `names`, for at most `longest`, and [looks](Self::look) at the ship and its
+    /// company meanwhile as often as in flight. `None` when none of the events came.
+    pub(crate) async fn watch(
+        &mut self,
+        client: &mut impl GhostClient,
+        names: &[&str],
+        longest: Duration,
+        doing: &str,
+    ) -> Result<Option<Value>> {
+        let ends = Instant::now() + longest;
+        loop {
+            let left = ends.saturating_duration_since(Instant::now());
+            let look_due = self.options.poll_interval.saturating_sub(self.looked.elapsed());
+            let event = client.wait_event(names, left.min(look_due)).await?;
+            // A combat event ends the wait as well.
+            if event.as_ref().is_some_and(|event| names.iter().any(|name| event["event"] == *name)) {
+                return Ok(event);
+            }
+            if left <= look_due && event.is_none() {
+                return Ok(None);
+            }
+            self.look(client, doing).await?;
+        }
     }
 
     /// Appends a ship position sample when the ship moved at least 25 m from the previous breadcrumb

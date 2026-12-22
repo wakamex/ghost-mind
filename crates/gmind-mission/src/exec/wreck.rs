@@ -398,12 +398,12 @@ pub async fn execute_wreck_round(
                 if let Some(longest) = start_scan(client, cone, ctx).await {
                     let ends = Instant::now() + longest;
                     let news = ["scan_finished", "object_added"];
-                    while let Ok(Some(event)) = client.wait_event(&news, ends - Instant::now()).await
+                    while let Some(event) =
+                        ctx.watch(client, &news, ends - Instant::now(), "scanning").await?
                         && event["event"] == "object_added"
                     {
                         round.look_around(client, f64::INFINITY, ctx).await;
                     }
-                    ctx.lease.tick(client).await;
                 }
                 round.look_around(client, f64::INFINITY, ctx).await;
             }
@@ -512,6 +512,7 @@ mod tests {
         assert_eq!(game.too_early, 0, "orders while the game still had the ship");
         let late_s = game.commit_delays_s.iter().copied().fold(0.0, f64::max);
         assert!(late_s < 0.6, "cast {late_s:.1} s after it was lined up");
+        assert!((1.0..2.1).contains(&game.unread_s), "scanned {:.1} s without a look", game.unread_s);
     }
 
     #[tokio::test(start_paused = true)]

@@ -271,6 +271,9 @@ pub(crate) struct LeapGame {
     cut_s: f64,
     /// When the last scan started, and whether it is still under way.
     scan_since_s: f64,
+    /// When the ships around were last read, and the longest time of a scan without that.
+    ships_read_s: f64,
+    pub unread_s: f64,
     scanning: bool,
     /// Whether the ship has been fast since it last came to rest.
     fast: bool,
@@ -453,6 +456,8 @@ impl LeapGame {
             beam: None,
             cut_s: f64::NEG_INFINITY,
             scan_since_s: f64::NEG_INFINITY,
+            ships_read_s: 0.0,
+            unread_s: 0.0,
             scanning: false,
             fast: false,
             events: Vec::new(),
@@ -717,6 +722,7 @@ impl LeapGame {
         let hit = self.hits.iter().find(|(at, _)| (self.time_s - at).abs() < STEP_S / 2.0);
         if let Some(&(_, damage)) = hit {
             self.signal("locked_by", json!({}));
+            self.events.push("locked_by");
             let text = format!("{damage} from Frail Mycena - Penetrates");
             self.signal("game_message", json!({"kind": "combat", "text": text}));
         }
@@ -728,6 +734,9 @@ impl LeapGame {
         let scanned_s = self.time_s - self.scan_since_s;
         if (scanned_s - FOUND_S).abs() < STEP_S / 2.0 {
             self.events.extend(self.hidden.iter().map(|_| "object_added"));
+        }
+        if self.scanning {
+            self.unread_s = self.unread_s.max(scanned_s.min(self.time_s - self.ships_read_s));
         }
         if self.scanning && scanned_s >= SCAN_S {
             self.scanning = false;
@@ -777,6 +786,9 @@ impl LeapGame {
     }
 
     fn reply(&mut self, command: &str, args: &Value) -> Option<Result<Value>> {
+        if command == "list_ships" {
+            self.ships_read_s = self.time_s;
+        }
         if self.time_s >= self.lost_s {
             let gone = GameError::new(-32000, "no_character", "No character is in session");
             return Some(Err(anyhow!(gone)));
@@ -1260,7 +1272,8 @@ impl GhostClient for LeapGame {
         let until_s = self.time_s + timeout.as_secs_f64();
         loop {
             let news = std::mem::take(&mut self.events);
-            if let Some(name) = names.iter().find(|name| news.contains(name)) {
+            // A combat event ends every wait.
+            if let Some(name) = ["locked_by"].iter().chain(names).find(|name| news.contains(name)) {
                 return Ok(Some(json!({"event": name, "payload": {}})));
             }
             if self.time_s + STEP_S / 2.0 >= until_s {

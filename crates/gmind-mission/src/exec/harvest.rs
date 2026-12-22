@@ -527,7 +527,7 @@ async fn scan_harvest_belt_signatures(
             break;
         };
 
-        let mut scan_ok = run_scan(client, req, ctx).await;
+        let mut scan_ok = run_scan(client, req, ctx).await?;
         if !scan_ok
             && chosen.scan_id.is_some()
             && let Some(d) = chosen.direction
@@ -540,7 +540,7 @@ async fn scan_harvest_belt_signatures(
                 "y": d[1],
                 "z": d[2],
             });
-            scan_ok = run_scan(client, dir_req, ctx).await;
+            scan_ok = run_scan(client, dir_req, ctx).await?;
         }
         if scan_ok {
             summary.scans_run += 1;
@@ -634,17 +634,12 @@ pub struct HarvestParams<'a> {
 
 /// Runs a directional scan and returns once it has ended, which takes the game 7.2 s and after which
 /// what it found is listed. False when the game does not take it.
-pub(crate) async fn run_scan(
-    client: &mut impl GhostClient,
-    args: Value,
-    ctx: &mut ExecContext<'_>,
-) -> bool {
+async fn run_scan(client: &mut impl GhostClient, args: Value, ctx: &mut ExecContext<'_>) -> Result<bool> {
     let Some(longest) = start_scan(client, args, ctx).await else {
-        return false;
+        return Ok(false);
     };
-    let _ = client.wait_event(&["scan_finished"], longest).await;
-    ctx.lease.tick(client).await;
-    true
+    ctx.watch(client, &["scan_finished"], longest, "scanning").await?;
+    Ok(true)
 }
 
 /// Starts a directional scan as soon as the game lets the ship, and returns how long to wait for its end
@@ -1541,6 +1536,40 @@ mod tests {
         RunOptions {
             poll_interval: Duration::ZERO,
             ..RunOptions::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_scan_does_not_hide_who_comes_by() {
+        let here = [500_000.0, 0.0, 0.0];
+        for (company, hit) in [(false, false), (true, false), (false, true)] {
+            let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+            let signals = Some(std::sync::Arc::clone(&game.signals));
+            let options = RunOptions { signals, ..RunOptions::default() };
+            if hit {
+                game.hits = vec![(4.5, 16.0)];
+            }
+            if company {
+                // Far off at the first look, and beside the ship at the second, 4 s into the scan.
+                let place = |km: f64| [here[0], 0.0, 1_000.0 * (km - 4.0 * 50.0)];
+                game.players = [("First", 3.0), ("Second", 4.0), ("Third", 5.0)]
+                    .map(|(name, km)| (name, place(km), [0.0, 0.0, 50_000.0]))
+                    .into();
+            }
+            let mut ctx = ExecContext::new(0.0, &options);
+            let scanned = run_scan(&mut game, json!({"module_id": 1, "angle": 45.0}), &mut ctx).await;
+            if !company && !hit {
+                assert!(scanned.unwrap());
+                assert!((7.0..8.0).contains(&game.time_s), "scanned until {:.1} s", game.time_s);
+                continue;
+            }
+            let left = format!("{:#}", scanned.unwrap_err());
+            assert!(left.contains("aborted while scanning"), "{left}");
+            assert_eq!(left.contains("combat event"), hit, "{left}");
+            if company {
+                let off_s = game.flown_from[0].0;
+                assert!((4.0..6.0).contains(&off_s), "off at {off_s:.1} s");
+            }
         }
     }
 
