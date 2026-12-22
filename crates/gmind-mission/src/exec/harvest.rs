@@ -638,16 +638,26 @@ pub(crate) async fn run_scan(
     args: Value,
     ctx: &mut ExecContext<'_>,
 ) -> bool {
-    wait_for_flight_unsuppressed(client, ctx.options).await;
-    let longest = up_to(SCAN_LONGEST, ctx.options.poll_interval);
-    // Forgets a scan that ended before this one.
-    let _ = client.wait_event(&[], Duration::ZERO).await;
-    if client.call("directional_scan", args).await.is_err() {
+    let Some(longest) = start_scan(client, args, ctx).await else {
         return false;
-    }
+    };
     let _ = client.wait_event(&["scan_finished"], longest).await;
     ctx.lease.tick(client).await;
     true
+}
+
+/// Starts a directional scan as soon as the game lets the ship, and returns how long to wait for its end
+/// at most. `None` when the game refuses it.
+pub(crate) async fn start_scan(
+    client: &mut impl GhostClient,
+    args: Value,
+    ctx: &mut ExecContext<'_>,
+) -> Option<Duration> {
+    wait_for_flight_unsuppressed(client, ctx.options).await;
+    // Forgets a scan that ended before this one.
+    let _ = client.wait_event(&[], Duration::ZERO).await;
+    client.call("directional_scan", args).await.ok()?;
+    Some(up_to(SCAN_LONGEST, ctx.options.poll_interval))
 }
 
 /// Tells parked players from moving ones, which takes two looks at ships whose speed the game does not

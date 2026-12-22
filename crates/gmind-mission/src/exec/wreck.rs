@@ -6,10 +6,16 @@
 //! raiders within 40 km are skipped, dead raiders are looted when they lie close by, cheap junk
 //! makes room via `make_loot_room`, and the round ends at `return_to`. A leg longer than
 //! `cast_over_m` goes by cast, and the ship flies only what is left after landing.
+//!
+//! A scan shows wrecks at any distance about 1.1 s after it starts, and may stop showing them 3.3 s
+//! later, long before it ends. So the round looks whenever something comes into view during a scan, and
+//! goes by the place it saw. A cast takes about the same fuel at any distance, so a wreck that takes one
+//! waits until the last lookout has been scanned: then it may be within Leap reach, the lookouts have had
+//! their fuel, and the best of the far ones goes first.
 
 use crate::exec::ExecContext;
 use crate::exec::dock::{execute_refuel, loot_with_room};
-use crate::exec::harvest::run_scan;
+use crate::exec::harvest::start_scan;
 use crate::exec::nav::{
     rest_in_reach_m, safe_unit_toward, travel_into_reach, travel_point_multihop,
 };
@@ -22,6 +28,7 @@ use ghost_world::shapes::{Vec3, add, norm, scale, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use tokio::time::Instant;
 
 /// Default NPC raider skip radius (m) around a wreck inside `WreckRound`.
 pub const WRECK_RAIDER_SKIP_RANGE_M: f64 = 40_000.0;
@@ -211,8 +218,14 @@ impl Round {
         }
     }
 
-    /// The wreck to visit next from `here`: the nearest, with dead raiders only from close by.
-    fn next(&self, here: Vec3, ctx: &ExecContext<'_>) -> Option<(String, Vec3)> {
+    /// The wreck to visit next from `here`: the nearest, with dead raiders only from close by. Those that
+    /// take a cast come last, the best first, and not while there are `lookouts_ahead`.
+    fn next(
+        &self,
+        here: Vec3,
+        lookouts_ahead: bool,
+        ctx: &ExecContext<'_>,
+    ) -> Option<(String, Vec3)> {
         self.found
             .iter()
             .filter(|(id, _)| !ctx.emptied_containers.contains(*id))
@@ -220,24 +233,28 @@ impl Round {
                 let dist = norm(sub(wreck.position, here));
                 let worth = wreck_fd_per_min(&wreck.kind, dist, self.cast_over_m);
                 let behind = if wreck.dead_raider { DEAD_RAIDER_DETOUR_M } else { 0.0 };
+                let by_cast = dist > self.cast_over_m;
                 let wanted = worth >= self.min_fd_per_min
-                    && (!wreck.dead_raider || dist <= DEAD_RAIDER_DETOUR_M);
-                wanted.then(|| (dist + behind, id.clone(), wreck.position))
+                    && (!wreck.dead_raider || dist <= DEAD_RAIDER_DETOUR_M)
+                    && !(by_cast && lookouts_ahead);
+                let value = if by_cast { expected_wreck_yield(&wreck.kind) } else { f64::INFINITY };
+                wanted.then(|| (value, dist + behind, id.clone(), wreck.position))
             })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, id, position)| (id, position))
+            .min_by(|a, b| b.0.total_cmp(&a.0).then(a.1.total_cmp(&b.1)))
+            .map(|(_, _, id, position)| (id, position))
     }
 
     /// Visits and loots the wrecks found so far and those that come into view on the way.
     async fn loot_found(
         &mut self,
         client: &mut impl GhostClient,
+        lookouts_ahead: bool,
         ctx: &mut ExecContext<'_>,
     ) -> Result<()> {
         while !self.found.is_empty() {
             let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
             let here = snap.position.unwrap_or([0.0; 3]);
-            let Some((id, position)) = self.next(here, ctx) else {
+            let Some((id, position)) = self.next(here, lookouts_ahead, ctx) else {
                 break;
             };
             if snap.fuel > 0.0 && snap.fuel < self.fuel_floor_kg {
@@ -321,10 +338,10 @@ pub async fn execute_wreck_round(
 
     if round.nearby_m > 0.0 {
         round.look_around(client, round.nearby_m, ctx).await;
-        round.loot_found(client, ctx).await?;
+        round.loot_found(client, !params.lookouts.is_empty(), ctx).await?;
     }
 
-    for lookout in params.lookouts {
+    for (i, lookout) in params.lookouts.iter().enumerate() {
         if round.low_fuel {
             break;
         }
@@ -361,11 +378,20 @@ pub async fn execute_wreck_round(
                 let aim = safe_unit_toward(here, beacon);
                 let cone =
                     json!({"module_id": sid, "angle": 45.0, "x": aim[0], "y": aim[1], "z": aim[2]});
-                run_scan(client, cone, ctx).await;
-                round.look_around(client, round.nearby_m.max(300_000.0), ctx).await;
+                if let Some(longest) = start_scan(client, cone, ctx).await {
+                    let ends = Instant::now() + longest;
+                    let news = ["scan_finished", "object_added"];
+                    while let Ok(Some(event)) = client.wait_event(&news, ends - Instant::now()).await
+                        && event["event"] == "object_added"
+                    {
+                        round.look_around(client, f64::INFINITY, ctx).await;
+                    }
+                    ctx.lease.tick(client).await;
+                }
+                round.look_around(client, f64::INFINITY, ctx).await;
             }
         }
-        round.loot_found(client, ctx).await?;
+        round.loot_found(client, i + 1 < params.lookouts.len(), ctx).await?;
     }
 
     let mut returned = false;
@@ -431,8 +457,8 @@ mod tests {
         let out = round(&mut game, &[garden, second], home).await;
         assert_eq!((&out["total_looted"], &out["returned"]), (&json!(2), &json!(true)), "{out}");
         assert_eq!(game.casts.len(), 4, "{:?}", game.casts);
-        assert_eq!([game.casts[0], game.casts[2], game.casts[3]], [garden, second, home]);
-        let beside_m = norm(sub(game.casts[1], game.wrecks[1].2));
+        assert_eq!([game.casts[0], game.casts[1], game.casts[3]], [garden, second, home]);
+        let beside_m = norm(sub(game.casts[2], game.wrecks[1].2));
         assert!((beside_m - 1_680.0).abs() < 1.0, "cast to {beside_m:.0} m from the wreck");
         assert!(game.longest_flight_m <= DEFAULT_CAST_OVER_M, "{} m flown", game.longest_flight_m);
     }
@@ -452,7 +478,7 @@ mod tests {
             ("raider close", "Wreck", add(south, [0.0, 8_000.0, 0.0])),
             ("south", "Spawn Container", south),
         ];
-        // Only a scan that has run to its end shows these.
+        // Only a scan shows these from afar.
         game.hidden = vec!["south", "raider close", "beyond"];
         let out = round(&mut game, &[first, second], home).await;
         assert_eq!(game.looted, ["south", "raider close", "between", "beyond"], "{out}");
@@ -460,6 +486,69 @@ mod tests {
         assert_eq!(game.too_early, 0, "orders while the game still had the ship");
         let late_s = game.commit_delays_s.iter().copied().fold(0.0, f64::max);
         assert!(late_s < 0.6, "cast {late_s:.1} s after it was lined up");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wreck_round_visits_what_a_scan_shows_for_a_moment_and_at_any_distance() {
+        let home = [500_000.0, 0.0, 0.0];
+        let first = [128.0e9, 0.0, 0.0];
+        let second = add(first, [0.0, 0.0, 836_000.0]);
+        let mut game = LeapGame::new(home, first, 72.0);
+        game.fuel_kg = 5_000.0;
+        // Seen from the first lookout, of which only the first is within Leap reach. The second lookout
+        // is 339 km from the next.
+        game.wrecks = vec![
+            ("gone before the scan ends", "Spawn Container", add(first, [0.0, 0.0, -286_000.0])),
+            ("near the second", "Spawn Container", add(second, [339_000.0, 0.0, 0.0])),
+            ("far from both", "Spawn Container", add(first, [0.0, -900_000.0, 0.0])),
+        ];
+        game.hidden = game.wrecks.iter().map(|wreck| wreck.0).collect();
+        game.fleeting = game.hidden.clone();
+        let out = round(&mut game, &[first, second], home).await;
+        assert_eq!(game.looted, game.hidden, "{out}");
+        // Both lookouts, the wreck far from both, and home.
+        assert_eq!(game.casts.len(), 4, "{:?}", game.casts);
+        assert_eq!((game.casts[0], game.casts[1], game.casts[3]), (first, second, home));
+    }
+
+    #[test]
+    fn of_the_wrecks_that_take_a_cast_the_best_goes_first_after_the_last_lookout() {
+        let wreck = |kind: &str, km: f64| Wreck {
+            kind: kind.into(),
+            position: [km * 1_000.0, 0.0, 0.0],
+            dead_raider: false,
+        };
+        let options = RunOptions::default();
+        let ctx = ExecContext::new(0.0, &options);
+        let mut round = Round {
+            room_m3: 60.0,
+            standoff_m: DEFAULT_LOOT_STANDOFF_M,
+            refuel: true,
+            fuel_floor_kg: DEFAULT_FUEL_FLOOR_KG,
+            min_fd_per_min: 0.0,
+            cast_over_m: DEFAULT_CAST_OVER_M,
+            nearby_m: DEFAULT_NEARBY_WRECK_SWEEP_M,
+            found: BTreeMap::from([
+                ("freighter".into(), wreck("Freighter Wreck", 400.0)),
+                ("military".into(), wreck("Military Wreck", 1_100.0)),
+                ("farther military".into(), wreck("Military Wreck", 1_200.0)),
+                ("within reach".into(), wreck("Freighter Wreck", 339.0)),
+            ]),
+            looted: 0,
+            raider_skipped: 0,
+            low_fuel: false,
+        };
+        let mut order = Vec::new();
+        for lookouts_ahead in [true, false] {
+            while let Some((id, _)) = round.next([0.0; 3], lookouts_ahead, &ctx) {
+                round.found.remove(&id);
+                order.push((lookouts_ahead, id));
+            }
+        }
+        let order: Vec<_> = order.iter().map(|(ahead, id)| (*ahead, id.as_str())).collect();
+        let expected =
+            [(true, "within reach"), (false, "military"), (false, "farther military"), (false, "freighter")];
+        assert_eq!(order, expected);
     }
 
     #[tokio::test]
