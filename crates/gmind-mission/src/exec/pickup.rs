@@ -7,6 +7,7 @@
 use crate::exec::ExecContext;
 use crate::exec::dock::is_full_hold_error;
 use crate::exec::harvest::approach_object_for_harvest;
+use crate::exec::nav::NoWay;
 use crate::exec::pace::{Patience, up_to};
 use crate::runner::count_cargo_qty;
 use anyhow::Result;
@@ -103,8 +104,12 @@ pub(crate) async fn pick_up(
         let Some(piece) = next_piece(client, wanted.collect()).await? else {
             return Ok(picked);
         };
-        if piece.distance_m > REACH_M {
-            approach_object_for_harvest(client, &piece.id, 1_800.0, REACH_M, ctx).await?;
+        if piece.distance_m > REACH_M
+            && let Err(err) = approach_object_for_harvest(client, &piece.id, 1_800.0, REACH_M, ctx).await
+        {
+            let no_way = err.downcast::<NoWay>()?;
+            missed.insert(piece.id, no_way.to_string());
+            continue;
         }
         let reeled = reel_in(client, &piece.id, &piece.type_name, ctx).await?;
         picked.pieces += usize::from(reeled.units > 0.0);
@@ -179,6 +184,16 @@ mod tests {
         // The way to the far one takes some 20 s.
         assert!((4.0 * REEL_S..4.0 * REEL_S + 26.0).contains(&game.time_s), "{:.1} s", game.time_s);
         assert!((1.0..2.7).contains(&game.unread_s), "ships went unread for {:.1} s", game.unread_s);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_piece_that_the_ship_finds_no_way_to_is_left() {
+        let mut game = among(&[("near", 5.0, 700.0), ("blocked", 40.0, 3_000.0), ("free", 5.0, -3_500.0)]);
+        game.wall = |_, to| to[2] > HERE[2] + 300.0;
+        game.wanders = true;
+        let (picked, missed) = pick(&mut game).await;
+        assert_eq!((picked.pieces, &game.taken), (2, &vec!["near".to_owned(), "free".to_owned()]));
+        assert_eq!(missed["blocked"], "the approach did not end in time");
     }
 
     #[tokio::test(start_paused = true)]
