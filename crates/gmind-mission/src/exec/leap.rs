@@ -14,7 +14,8 @@ use ghost_world::leap::{LeapShipParams, leap_hold_left_s};
 use ghost_world::shapes::{Vec3, add, dot, norm, normalize, scale, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// Nose error allowed when flying to a point: 1 degree, which misses by 3 km over 170 km.
 const ON_LINE_COS: f64 = 0.99985;
@@ -114,7 +115,7 @@ pub(crate) struct LeapLeg {
     /// The leg only opens range.
     is_away: bool,
     min_cos: f64,
-    tau_s: f64,
+    pub(crate) tau_s: f64,
     phase: Phase,
     looks: u32,
     held: Patience,

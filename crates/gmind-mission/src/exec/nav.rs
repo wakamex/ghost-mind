@@ -749,20 +749,16 @@ async fn travel(
         });
         order_flight(client, flight).await.context("fly_to multi-hop leg failed")?;
 
-        let mut leg = TravelLeg {
-            leap: match (leap_id, beside) {
-                (Some(id), Some((aim, short_m))) => {
-                    Some(LeapLeg::resting(client, id, aim, short_m).await)
-                }
-                (Some(id), None) => Some(LeapLeg::toward(client, id, leg_target, gap_m).await),
-                (None, _) => None,
-            },
-            target: leg_target,
-            destination,
-            gap_m,
-            recharging_for_mps,
-            tau_s: coast_tau_s(client).await,
+        let leap = match (leap_id, beside) {
+            (Some(id), Some((aim, short_m))) => Some(LeapLeg::resting(client, id, aim, short_m).await),
+            (Some(id), None) => Some(LeapLeg::toward(client, id, leg_target, gap_m).await),
+            (None, _) => None,
         };
+        let tau_s = match leap {
+            Some(ref leap) => leap.tau_s,
+            None => coast_tau_s(client).await,
+        };
+        let mut leg = TravelLeg { leap, target: leg_target, destination, gap_m, recharging_for_mps, tau_s };
         let flown = leg.fly(client, ctx).await;
         if let Some(ref mut leap) = leg.leap {
             leap.release(client).await;

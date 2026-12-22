@@ -320,6 +320,8 @@ pub(crate) struct LeapGame {
     events: Vec<&'static str>,
     /// Requests the game would take right now.
     requests_left: f64,
+    /// How long requests have waited for room so far.
+    no_room_s: f64,
     guided: Option<(Vec3, f64)>,
     /// How long a flight that goes around things stands and looks round first, as beside another hull.
     pub looks_round_s: f64,
@@ -528,6 +530,7 @@ impl LeapGame {
             fast: false,
             events: Vec::new(),
             requests_left: REQUESTS_AT_ONCE,
+            no_room_s: 0.0,
             guided: None,
             looks_round_s: 0.0,
             sets_off_s: 0.0,
@@ -1221,7 +1224,7 @@ impl LeapGame {
                 "hull_hp": 2_100.0,
                 "fuel": (self.time_s >= self.fuel_unknown_s).then_some(self.fuel_kg),
                 "hull_damage": self.ship.hull_damage
-                    + self.hits.iter().filter(|h| h.0 <= self.time_s).map(|h| h.1).sum::<f64>(),
+                    + self.hits.iter().filter(|h| h.0 < self.time_s + STEP_S / 2.0).map(|h| h.1).sum::<f64>(),
                 "capacitor": self.capacitor_mj, "capacitor_capacity": 250.0
             }),
             "get_temperature" if self.shaded() => {
@@ -1440,10 +1443,14 @@ impl LeapGame {
         Ok(())
     }
 
-    fn take_requests(&mut self, count: usize) {
+    /// Takes `count` requests from what the game allows, after a wait for room as in the client.
+    async fn take_requests(&mut self, count: usize) {
         self.catch_up();
+        let wait_s = (count as f64 - self.requests_left).max(0.0) / REQUESTS_PER_S;
+        self.no_room_s += wait_s;
+        assert!(self.no_room_s < 1.0, "more requests than the game takes at {} s", self.time_s);
+        self.pass(wait_s).await;
         self.requests_left -= count as f64;
-        assert!(self.requests_left >= 0.0, "more requests than the game takes at {} s", self.time_s);
     }
 }
 
@@ -1457,7 +1464,7 @@ impl GhostClient for LeapGame {
             _ => self.order_s,
         };
         *self.calls.entry(command.into()).or_default() += 1;
-        self.take_requests(1);
+        self.take_requests(1).await;
         self.pass(takes_s).await;
         self.answers().await?;
         match self.reply(command, &arguments) {
@@ -1467,9 +1474,10 @@ impl GhostClient for LeapGame {
     }
 
     async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
-        self.take_requests(calls.len());
-        self.pass(READ_S).await;
+        // A batch counts as one request more than it has calls.
+        self.take_requests(calls.len() + 1).await;
         self.answers().await?;
+        // The replies tell how it was when the game got the question.
         let mut replies = Vec::new();
         for (command, arguments) in calls {
             *self.calls.entry(command.to_string()).or_default() += 1;
@@ -1478,6 +1486,7 @@ impl GhostClient for LeapGame {
                 None => self.mock.call(command, arguments.clone()).await,
             });
         }
+        self.pass(READ_S).await;
         Ok(replies)
     }
 

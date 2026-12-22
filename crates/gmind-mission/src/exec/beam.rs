@@ -565,5 +565,7 @@ mod tests {
             from = to;
         }
         assert!((15..35).contains(&game.aims.len()), "{} of 39 aims", game.aims.len());
+        // Each of them is checked with one look at the surroundings.
+        assert!(game.calls["list_nearby"] < 50, "{} looks", game.calls["list_nearby"]);
     }
 }

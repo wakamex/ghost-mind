@@ -20,7 +20,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// Close-range hard clearance floor (m) enforced even when `parked_ok` is enabled (matching
 /// `ghost-world`'s 5 km beam-fire mask and `ContactTracker`'s close-range evade floor).
@@ -748,7 +749,7 @@ pub async fn certify_aim_mining_live(
 
 /// Fast-paths when shaded (0 extra RPCs); when sunlit, reads live `list_cargo` Thermal Salves
 /// first (1 RPC) and falls back to `build_live_world_state` only when salves alone cannot carry
-/// sunlit space.
+/// sunlit space, or when nobody knows yet where a nearby player is.
 async fn certify_beam_live(
     client: &mut impl GhostClient,
     snapshot: &SafetySnapshot,
@@ -756,23 +757,18 @@ async fn certify_beam_live(
     avoid_zones: &[AvoidZone],
 ) -> SafetyDecision {
     let cal = SafetyCalibration::default();
-    let needs_player_positions = snapshot
-        .nearby_players
-        .iter()
-        .any(|p| p.position.is_none());
-    let mut ws = if needs_player_positions {
-        build_live_world_state(client, snapshot, avoid_zones).await
-    } else {
-        snapshot.to_world_state(avoid_zones)
-    };
-    if snapshot.external_k >= ghost_world::SHADOW_TEMP_K {
-        ws.thermal_salves = count_salves_quick(client).await;
+    if snapshot.nearby_players.iter().all(|p| p.position.is_some()) {
+        let mut ws = snapshot.to_world_state(avoid_zones);
+        let sunlit = snapshot.external_k >= ghost_world::SHADOW_TEMP_K;
+        if sunlit {
+            ws.thermal_salves = count_salves_quick(client).await;
+        }
         let first = evaluate_safety_filter(&ws, action, &cal);
-        if matches!(first, SafetyDecision::Allow { .. }) {
+        if !sunlit || matches!(first, SafetyDecision::Allow { .. }) {
             return first;
         }
-        ws = build_live_world_state(client, snapshot, avoid_zones).await;
     }
+    let ws = build_live_world_state(client, snapshot, avoid_zones).await;
     evaluate_safety_filter(&ws, action, &cal)
 }
 
@@ -1446,7 +1442,7 @@ async fn read_temperature(
     let reply =
         client.call("get_temperature", json!({})).await.context("get_temperature failed")?;
     if let Some(kept) = client.kept_temperature() {
-        let at = tokio::time::Instant::now();
+        let at = Instant::now();
         *kept = Some(KeptReply { at, ship_item_id, place, reply: reply.clone() });
     }
     Ok(reply)
