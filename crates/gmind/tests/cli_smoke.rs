@@ -749,13 +749,13 @@ fn public_hygiene_rejects_private_paths_and_internal_client_refs() {
 
     let root = workspace_root();
     let mut files = Vec::new();
-    for top in ["README.md", "AGENTS.md", "RELEASES.md"] {
+    for top in ["README.md", "AGENTS.md", "CONTRIBUTING.md", "RELEASES.md"] {
         let p = root.join(top);
         if p.exists() {
             files.push(p);
         }
     }
-    for sub in ["crates", "missions", "packaging", "release-notes"] {
+    for sub in ["crates", "docs", "missions", "packaging", "release-notes"] {
         walk(&root.join(sub), &mut files);
     }
 

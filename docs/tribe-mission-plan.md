@@ -1,6 +1,6 @@
 # Tribe-scale plain-text mission sharing plan
 
-This plan reworks gmind's mission design around a tribe of pilots sharing plain-text missions in an adversarial MMO, where pilots fly different ships and fits, paste missions in chat, and must assume some shared missions could be authored by spies or compromised accounts.
+This plan reworks ghost-mind's mission design around a tribe of pilots sharing plain-text missions in an adversarial MMO, where pilots fly different ships and fits, paste missions in chat, and must assume some shared missions could be authored by spies or compromised accounts.
 
 ## Design principles
 

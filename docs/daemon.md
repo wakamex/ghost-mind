@@ -1,0 +1,72 @@
+# The daemon
+
+The daemon flies stacked missions unattended and keeps the ship safe between them. [Missions](missions.md) covers what it flies, and [safety](safety.md) when it breaks off.
+
+## Run and control it
+
+For unattended flights, `gmind daemon run` runs a single-owner tick-driven arbiter controller with automatic client reconnect, live `stack.toml` and `overlay.toml` hot-reload, idle fuel and power protection, and level-triggered state persistence (`daemon_state.json`):
+
+```bash
+gmind daemon run --stack stack.toml --overlay overlay.toml --log watch.ndjson
+gmind daemon status --log watch.ndjson --max-stale-s 20
+gmind daemon park --reason "emergency hide"
+gmind daemon park --clear
+gmind daemon swap --wait --replace /path/to/new-gmind --verify
+gmind daemon stop --reason "done for tonight"
+gmind update --check
+gmind update --edge --verify
+gmind doctor --probe-live
+```
+
+Daemon architecture:
+
+- Pipe 1 (read-only subscribed event stream) forwards game events (`game_message` combat hits, `attacked_by`, `locked_by`, `hull_low`, `fuel_low`, `industry_job_ready`, `object_added`, `object_removed`, `dock_changed`) into lock-free signals and wakes the owner loop in under 1 ms on urgent events (with a 1-second tick backstop).
+- Pipe 2 (dead-man lease watchdog) renews the 30-second writer lease, if the daemon holds it, every 4 seconds (`MissedTickBehavior::Delay`) only while the owner loop's heartbeat is fresh (< 10 seconds old). The owner loop beats it in every step, whenever an answer of the game, an event or the end of a wait wakes it, so only a loop that hangs goes silent. A call that the game holds does not silence it: the log names it every 2 seconds for as long as it is open (`slow_answer`), and each has a time limit, the game's own for the command (10 seconds for most, 40 for a jump) and 5 seconds more. Without an answer by then the session ends, and the daemon connects again. If the owner loop or `watch.ndjson` goes silent past `--deadman-timeout-s` (default 20 s), Pipe 2 proactively releases the writer lease and spawns `--fallback-cmd CMD` detached so a standby guard can take over immediately. After a client freeze and re-claim (`control_required`), the owner loop forces one observe-only tick before issuing any mutating command. A session that has lost the lease ends, and the next one claims it again when it has to act.
+- Pipe 3 (single-owner arbiter loop) executes every tick in strict order: Observe (4 core reads every second, the temperature when it can have changed, and staggered secondary reads, about 5 to 6 requests a second in all, per-system cached static occluders/suns/modules, and batched 3D player positions skipping unpiloted and own-character parked hulls) -> P0 Safety Shield (non-blocking `EscapeMode` re-evaluated every tick against `ghost-world::safety_filter::chain`) -> P1 Emergency Park (`gmind daemon park`), Manual Stop (`gmind daemon stop`), and Fuel/Power Watch (auto-refuels from cargo fuel below 150 kg, restores `set_ship_power` when unpowered, and emits `decision/fuel_low` below 500 kg bay plus cargo reserve) -> P2..PN prioritized goals arbitrated per resource slot (`HullMotion`, `MinerOrWeapon`, `CastSlot`, `Printer(key)`, `CargoTransfer`, `ShipSystem`) so foreground flight and background printer crafts run concurrently.
+- Work by hand beside the daemon: the daemon holds the writer lease only while something is under way, that is a mission, an escape, or a flight that one of them began. At rest, and during a mission that only crafts or waits, other programs can act on the ship by single calls, such as `gmind call board_ship '{"ball_id": "..."}'`, or you in the game's window, while the daemon goes on reading, logging and watching for danger, also after you board another ship. When it has to act, for instance to flee, it claims the lease first and other programs are refused with `control_busy`. If another program holds the lease at that moment, the daemon asks again every second, and the log names the holder (`lease`). The game ends a flight together with the lease it was ordered under, so order flights without `--claim`.
+- In danger, a ship that cannot move, as while its Displacement Shield is up, stays where it is, because the game refuses every flight. The log says so (`held_still`), and the lease stays free for you.
+- `gmind daemon park` preempts and clears all active missions, flies or casts to the nearest certified shade, and holds stationary in shade (`parked_in_shade`) across reconnects until cleared (`gmind daemon park --clear`) or stopped.
+- `gmind daemon swap` waits until P0 safety is nominal and no non-idempotent intent is in flight, flushes `daemon_state.json` and `atlas.json`, releases the writer lease, and exits with code 0 so the binary can be replaced (including on Windows) and relaunched cleanly. Passing `--replace PATH` (optionally with `--verify` for a read-only pre-swap shadow and wire-replay check) waits for exit, saves `<target>.bak` for rollback, replaces the binary atomically, and relaunches with the launch arguments recorded in `daemon.status.json`.
+- `gmind update` checks for or downloads a SHA-256 verified binary from the latest GitHub Release (or `--edge` for the latest passing `main` CI artifact via `gh`) and hands it straight to `daemon swap --replace`.
+- `gmind doctor --probe-live` runs a strictly read-only patch-day wire-schema probe across the core telemetry endpoints and flags missing required fields or newly added vitals keys before flying any mission.
+- `gmind daemon status --log watch.ndjson --max-stale-s 20` acts as a host-watcher health gate, exiting 0 only while the daemon is active and both status and log are fresh, and exiting 1 when stopped or stale.
+- `--render-off` stops the client from drawing the game world, once after each connection, because a client that starts again draws again. That saves one or two processor cores on a computer where only programs play. The pairing needs the `ui` scope (`gmind pair --scopes`); a refusal is only logged.
+- `--on-client-exit CMD` (with `--client-exit-after-s`, default 15 s, 120 s cooldown) invokes a configurable relaunch command when the game client pipe remains lost beyond the short reconnect window.
+
+## Shadow mode and replay
+
+To test configuration, overlays, and safety parity side-by-side without claiming a writer lease or moving the ship, run read-only shadow mode:
+
+```bash
+gmind daemon shadow --log shadow-watch.ndjson --overlay overlay.toml --duration 120
+gmind replay --logs shadow-watch.ndjson --zero-diff
+```
+
+`gmind replay --wire --overlay overlay.toml --logs watch.ndjson` runs the decoders, the safety chain and the rule about other players over an old log. It lists each visit by other players: when it began, how long it lasted, the highest chance of dying, whether the ship leaves, and who could have hit it. For a ship that leaves, it also tells how far aside it goes and whether it could go on cutting its rock from a safer side, as far as the log tells where everyone was.
+
+## Alerts from the log
+
+To be told of something instead of looking for it, `gmind when` follows the log. It asks the game for nothing, works on any machine with a copy of the log that grows, and goes on when the daemon or the game client hangs or restarts:
+
+```bash
+gmind when --log watch.ndjson --raider-within 45 --hold "Pyroxenite=60" --nothing-cut-for 3
+gmind when --log watch.ndjson --mission mine --first-cut --within 240 --tell "notify-send gmind"
+gmind when --log watch.ndjson --player-within 100 --repeat --tell "notify-send gmind"
+```
+
+- It prints one line and ends when the first of its conditions comes true: `--raider-within KM`, `--player-within KM`, `--hold ITEM=AMOUNT` (repeatable), `--nothing-cut-for MINUTES` in a harvest, `--first-cut`, `--in-system NAME` once the system has loaded, or `--mission-done`. Only what the daemon writes after the start counts.
+- It also ends when nothing more can come of it: the mission is done, has failed or was replaced, another program has taken over the ship, or nobody has written to the log for 5 minutes. The line then says what is missing and by how much, the last step of the mission and how long ago it began, the system that the ship is in and for how long the game has given it no position there, as while a system loads, and how old the newest line of the log is. The exit code is 0 only when a condition came true.
+- `--within SECONDS` is for what you expect: a hold, a first cut, a system or the end of the mission. When that time is up on the clock, the command ends in the same way, even if the log stands still. `--tell` then runs only if the expected has not happened.
+- `--mission ID` names the mission, by its id or the part of it before a dash. Give it when you launch the mission along with this command, because the one before it may still be flying. If the last one of that name was over before the start and no other has begun 30 seconds later, the command says when and how that one ended, and ends too. Without a name, the mission is the one under way at the start, or else the next to begin.
+- With `--repeat` it goes on until the mission ends and prints a line for each change in raiders or other players that calls for a decision: one that is new, has come twice as near, has locked the ship, attacks it, or has been gone for a minute. A lock or an attack is told at once, anything else at most once a minute, together. A neighbour that stays parked is told of once.
+- `--tell CMD` also runs a command for each line, with the line as its last argument.
+
+## Local configuration and hooks
+
+Private pilot intel, tiered threat rules, and custom routing stay outside the repository via local configuration and external hooks:
+
+- `overlay.toml` supports `preferred_ship_name` (optional startup hull rename), `avoid_zones`, `avoid_pilots`, `avoid_systems`, and `[[pilot_profiles]]` entries (`name`, `tier` = `hunter | opportunist | armed_unknown | neutral`, `cast_ability` = `casts | non_caster | unknown`, optional `parked_radius_m`), hot-reloaded on mtime changes when passed via `--overlay FILE`. No step flies, casts or goes looting to a place inside an avoid zone, and a `wreck_round` with a lookout in one does not start; escapes and the way home go wherever they have to. Listed pilots are treated by their tier only while distance decides about other players, as described under Safety checks.
+- `[creches."TYPE"]` in `overlay.toml` tells the `creche_exit` step where to fly inside a structure of that type name: `hull` names three boxes of its collision hull that lie far apart (`number` in the `boxes` that `get_collision_shapes` lists, and `centre`), `way_in` lists the points to fly by until one of the Keeper's Assemblies is in sight, and `way_out` the points from there by the Fueling Docks to the outside, all in one frame of your choice. The ship flies straight from each point to the next, so nothing may stand between them. ghost-mind finds the three boxes in the copy around the ship and carries the points over. Without an entry the step goes by what the tutorial marks.
+- `gmind-weapons.json` beside `overlay.toml` says what other players shoot with, and is read again when it changes: `{"pilots": {"Example Pilot": {"Cutting Laser": 2, "Long Gun": 1}}, "lens": {"Example Pilot": [0.9, 0.04, 0.03, 0.02, 0.01]}, "leap_mps": {"Example Pilot": 2078}, "laser_hit_s": [0.39, 0.45, 0.52], "weapons": {"Long Gun": {"range_m": 40000, "speed_mps": 5000, "damage_by_s": [300, 300, 300, 600]}}, "unknown": [[0.8, 1], [0.15, 2], [0.05, 4]]}`. `pilots` gives, by exact name, how many of each weapon fire as one, `lens` the odds of the five laser lenses from weakest to strongest, `leap_mps` the top speed of their Leap (0 without one), `laser_hit_s` the least, usual and most seconds between the hits of a Cutting Laser, which depend on how it was crafted, `weapons` the range, shot speed and damage by second of anything other than a Cutting Laser, and `unknown` the odds of one or more linked lasers on a ship that is not listed. A running daemon that cannot read a new version keeps the last good one and logs `overlay_refused`.
+- `--hook EVENT=CMD` passes daemon lifecycle and safety events (`contact_open`, `guard_escape`, `park`, `fuel_low`, `deadman`, `client_exit`, `stack_complete`, `reconnect`, `swap`, `stop`, or `*`) as JSON on stdin to external alarm or notification scripts.
+- `--detour-hook CMD` lets a local collision or octree router answer `DetourQuery` JSON on stdin (`{"solar_system_id", "from", "to", "ship_radius_m"}`) with `DetourReply` JSON on stdout (`{"kind": "clear"}`, `{"kind": "leap_via", "point": [x,y,z]}`, `{"kind": "rock_path", "waypoints": [...]}`, or `{"kind": "shut"}`), enforced with a configurable `--detour-hook-timeout-ms` limit (default 1500 ms) so a hung helper never stalls the controller. When a `route` step has a large structure around it, the query also holds `surroundings`: `objects` as `list_collision_objects` lists them, and `samples` with the reply to `get_collision_shapes` (`max_triangles` 100) for each large one, in metres from the ship at rest in `from`. The hook then has 60 s to plan a way through the inside, and the ship flies straight from one point of a `rock_path` to the next, turning within 18 m of each. A step that is told `shut` ends with an error, and after `clear` the game steers.

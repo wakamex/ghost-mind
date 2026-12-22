@@ -1,8 +1,8 @@
-# Working rules for gmind
+# Working rules for ghost-mind
 
 ## Public-only repository boundary
 
-gmind is a public MIT-licensed toolkit. Never commit private host paths, private tribe intel, live player names, system-specific coordinates, real 19-digit game ball IDs, or game-client internal source paths (client Python paths or extracted collision assets). Keep personal intel in local `overlay.toml`, spatial data in local `atlas.json`, and private collision routers behind `--detour-hook CMD`.
+ghost-mind is a public MIT-licensed toolkit. Never commit private host paths, private tribe intel, live player names, system-specific coordinates, real 19-digit game ball IDs, or game-client internal source paths (client Python paths or extracted collision assets). Keep personal intel in local `overlay.toml`, spatial data in local `atlas.json`, and private collision routers behind `--detour-hook CMD`.
 
 ## Anti-over-engineering rule
 

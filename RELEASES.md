@@ -1,6 +1,6 @@
 # Releases
 
-`gmind` distributes prebuilt binaries through GitHub Releases built from annotated `vX.Y.Z` tags.
+ghost-mind distributes prebuilt binaries through GitHub Releases built from annotated `vX.Y.Z` tags.
 
 ## Version source and targets
 

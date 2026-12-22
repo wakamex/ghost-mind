@@ -1,0 +1,122 @@
+# Missions
+
+A mission is a list of steps, such as "travel to the nearest asteroid's shade, then wait". This page covers the file format, planning, signing, private packs and stacking, and how the larger steps behave. [Safety](safety.md) covers what the ship refuses and when it escapes, and [the daemon](daemon.md) flies missions unattended.
+
+## Format
+
+Missions can be written as bare JSON arrays of `{"do": ...}` steps, `format: 1` JSON envelopes, or strict ASCII plain-text `.gmind` files with a top-of-file `allow` permission/scope block and bounded parameters (`missions/nearest-asteroid-shade.gmind`):
+
+```text
+mission "Nearest Asteroid Shade"
+description "Fly into the anti-sun shadow behind the nearest asteroid and hold"
+format 1
+allow scopes observe, nav
+allow actions travel, wait
+param wait_s: seconds = 30 [5..180]
+---
+travel category:Asteroid shade
+wait $wait_s
+```
+
+Check, explain, hash, or format a mission offline before connecting to the game, list every supported step kind, or export a JSON Schema for editor validation:
+
+```bash
+gmind lint --strict missions/nearest-asteroid-shade.gmind
+gmind explain missions/nearest-asteroid-shade.gmind
+gmind hash missions/nearest-asteroid-shade.gmind
+gmind fmt missions/nearest-asteroid-shade.gmind
+gmind steps
+gmind steps --schema > gmind-mission.schema.json
+```
+
+`lint` refuses unknown step kinds, unknown fields, non-ASCII or Unicode bidirectional override characters, and any step whose required scopes or action exceed the top `allow` block. With `--strict`, it also rejects hardcoded ball or module IDs, raw `call` steps, and risk-override fields.
+
+## Local overlay and planning
+
+Manage your private local overlay (`~/.config/gmind/overlay.toml` on Linux, `~/Library/Application Support/gmind/overlay.toml` on macOS, `%LOCALAPPDATA%\gmind\overlay.toml` on Windows) without hand-editing TOML, then preview (or diff) what a mission will do against live space telemetry without claiming a writer lease or moving the ship:
+
+```bash
+gmind overlay init
+gmind overlay show
+gmind overlay add-avoid --name "Hostile Camp" --x 12000 --y 0 --z 0 --radius 25000
+gmind plan missions/nearest-asteroid-shade.gmind --param wait_s=20 --out run.plan.json
+gmind plan missions/nearest-asteroid-shade.gmind --param wait_s=45 --diff run.plan.json
+```
+
+You can also run a quick one-step preview with `gmind run --dry-run missions/nearest-asteroid-shade.json`.
+
+When `gmind status` reports `Preflight: SAFE` and `gmind plan` shows the expected target asteroid and shade point, apply the exact saved plan (or run directly):
+
+```bash
+gmind apply run.plan.json
+```
+
+`gmind plan` and `gmind apply` enforce pre-apply checks: they verify the plan's SHA-256 hash, confirm your ship state and local overlay have not drifted, reject missions that end sunlit with no certified shade or dock cover, reject cargo-collecting missions that exceed available hold capacity, and reject missions requiring more Thermal Salves than currently aboard. On `apply`, `gmind` claims the character's writer lease, executes the previewed steps under continuous threat and heat monitoring, and releases the writer lease on exit.
+
+## Signatures
+
+Optionally sign and verify tribe missions offline with post-quantum hybrid `mldsa44-ed25519` keys (finalized [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final) ML-DSA-44 + [RFC 8032](https://www.rfc-editor.org/rfc/rfc8032) Ed25519, both halves required to verify, against a local `roster.toml` with no online certificate authority):
+
+```bash
+gmind keygen --name FleetLead --role fc --out ~/.config/gmind/officer.key.json | gmind roster add --from-file -
+gmind roster list
+gmind sign missions/nearest-asteroid-shade.gmind --key ~/.config/gmind/officer.key.json --out shade.signed.gmind
+gmind verify shade.signed.gmind
+gmind verify - < message.txt
+gmind diff old.gmind new.gmind
+```
+
+Signatures prove authorship only; they never bypass strict lint, the top `allow` block, your local `overlay.toml`, or `ghost-world` safety checks.
+
+## Private mission packs
+
+Keep private tribe missions, personal routes, and overlays outside the public `ghost-mind` repository by importing a pack into your per-user missions directory (`~/.config/gmind/missions` on Linux, `~/Library/Application Support/gmind/missions` on macOS, `%LOCALAPPDATA%\gmind\missions` on Windows; override with `GMIND_MISSIONS_DIR`):
+
+```bash
+gmind pack import tribe-missions.zip
+gmind pack import git@github.com:your-org/private-missions.git
+gmind pack import /path/to/local-missions
+gmind pack list
+gmind pack list --dir tribe-missions.zip
+```
+
+`gmind pack import` rejects zip-slip path traversal, strips a single wrapper folder (such as GitHub's "Download ZIP" root directory), updates an already-imported git pack with `git pull --ff-only` using your existing git/SSH credentials, and prints strict lint plus officer signature status for every mission. Once imported, you can reference missions by short name (`<pack>/<mission>` or unique `<mission>`) in `explain`, `lint`, `plan`, `run`, `verify`, and `stack add`:
+
+```bash
+gmind explain tribe-missions/my-mission
+gmind plan tribe-missions/my-mission --out run.plan.json
+gmind apply run.plan.json
+```
+
+## Stacking
+
+Run multiple missions together with explicit priorities (`P1` beats `P2`; `P0` safety always preempts everything) without splicing files or restarting a mission to queue a craft batch:
+
+```bash
+gmind stack explain \
+  --mission 1:missions/nearest-asteroid-shade.gmind \
+  --mission 2:missions/craft-salves.gmind
+gmind stack plan \
+  --mission 1:missions/nearest-asteroid-shade.gmind \
+  --mission 2:missions/craft-salves.gmind \
+  --out stack.plan.json
+gmind stack apply stack.plan.json
+```
+
+You can also keep a persistent `stack.toml` manifest with `gmind stack add stack.toml --priority 2 missions/craft-salves.gmind` and `gmind stack remove stack.toml <id>`, or run `gmind stack run stack.toml` to watch `stack.toml` live between steps so hot-added background missions join without restarting or dropping the writer lease. To fly one step by hand while the daemon runs, give `stack add` the step instead of a file, as in `gmind stack add stack.toml --priority 1 --step creche_exit`: a line of a plain-text mission or a JSON step object, and more than one `--step` for a sequence. The daemon flies it as soon as the step under way is done and before every mission with a larger number, and `gmind daemon status` shows how it ended. What is added this way next takes its place. Background `craft` jobs start asynchronously before foreground travel or harvest steps and collect ready output automatically; when two missions contend for the writer lease, hull, printer/refinery machine, capacitor, or material, the higher priority wins and the conflict resolution is shown in `stack explain` and `stack plan`.
+
+## Harvest
+
+To fill in a `harvest` step, look up which asteroids carry the ore you want, and what it refines into, on the [chemistry page](https://ghost.waka.mx/chemistry/) or in [chemistry.json](https://ghost.waka.mx/chemistry.json), which holds the same data for scripts and agents. Name the asteroid type in the step, and let `yields` say how much one unit of each ore counts toward `stock`: `yields="Lampblack:863,Inkstone:49"` counts the kg of Carbon they refine into. A cut lasts `cut_s` seconds on rock: when the beam has bored through, it moves across the asteroid until it hits rock again, and later cuts start at that point. After each cut the ship takes the loose pieces of the ores that `yields` names aboard one after the other, the biggest first, because the game reels in one at a time, and counts only what the hold has gained. It leaves every other ore, so list a by-product you want as well, with worth 0 if it should not count toward `stock`. The step leaves an asteroid only when no aim at it hits, when a whole cut brought nothing you asked for, when the ship finds no way to it, or when other players are too close to it. The game lists only what the ship has a clear line to, so when the asteroids it wants are no longer listed, the ship flies back to where it last saw them; one that is not listed from there either is gone. It ends early when no hold has room for another unit, and gives the reason as `hold_full`.
+
+## Travel, casts and jumps
+
+- A Leap pushes the ship along its nose, so long travel and escapes first turn the ship toward the target, then hold one Leap and let it go in time to coast the rest. Right before a Leap starts, the ship looks along its nose as far as the leg goes, at most 50 km. When something is in the way, it turns to the free direction nearest to the one it wanted and Leaps there, or the game flies it around. Travel refuses a point more than 2,000 km away, which needs a cast first, and fails the step when it ends short of its target, as when the game finds no way around something. Every step that goes to a far object Leaps most of the way. A `travel` with `shade` goes to the shaded side of its object, and when the object is in the way, the Leap passes it at 1 km. A `wreck_round` casts to any lookout, wreck or `return_to` farther than `cast_over_m` (370 km by default).
+- A cast takes about 160 kg of fuel at any distance, so a `cast` to a point less than 12 km away is flown instead. A cast that our own Locus (a module that catches casts landing near it) catches has arrived: the game sets the ship down about 5 km in front of the ship that carries the Locus, however exact the aim was. Someone else's Locus may be a trap, so a cast that one catches ends the mission with `caught by a Locus that is not ours`. The game does not say whose it was, and ghost-mind goes by the nearest ship.
+- A `laid_cast` lays three Cast Torches from the hold round the ship and casts from them, to another star (`system`) or to a `point`. It takes no fuel and reaches much farther than a fitted cast, but comes down about four times as far off its aim as the game quotes. So the step refuses, before it lays anything, when the ship would come down inside the target system with a chance of less than 95%, or when there would be no way back: no route of Stargates that the game knows, no three more Torches that would hit this system as surely, and the target is not the home system. For a system the pilot has not been to, the mission has to give the size in light seconds (`size_ls`), because until then the star map shows only a guess, which was 2 and 14 times too large for two systems. Once the pilot has been there, the number on the map counts. The Torches take every ship that lies completely inside their ring, and leave one that reaches out of it. A ship within 500 m therefore has to be named in `along`, and when a named one did not come along, the mission ends and says so. A hull merged to the ship is part of it and needs no name. When something is in the line of the cast, such as the Stargate the ship has just come through, the ship flies 50 km aside first, twice at most. The step refuses when the line is blocked from there too, and does not fly aside when a hull is named in `along`, because that would stay behind. The capacitor is empty after the lay, so the ship cannot Leap away for a while. When a cast to another star misses it, the step fails at once, and the daemon tries it again from where the ship came down, with three more Torches.
+- A `laid_cast` to a `point` may also go into the Caustics, the empty space beyond a system's edge. A system ends 2.5 times as far from its star as its outermost Stargate, and a ship that comes down beyond that is in a place of its own with a number for a name, which no Stargate leads to or from. So the step refuses such a point, and one so near the edge that the ship might come down beyond it, unless three more Torches are aboard for the cast back. From out there, as from any system without Stargates, a `laid_cast` goes to every system that it hits surely enough. In case the star map has no answers there, give the `system` of that cast as a number, with its `size_ls`.
+- A `jump` goes to a gate more than 12 km away by Leap. When `--detour-hook` reports the way clear, the Leap passes 2 km beside the gate's ball, whose size the game tells, and the ship jumps while it still coasts, about 7 s after the Leap. Otherwise the Leap ends about 4 km out and the ship flies the rest, which takes about a minute.
+
+## Wreck rounds
+
+A `wreck_round` scans at each lookout and loots what it found there, nearest first, before it goes on to the next. A scan may show a wreck for only 3 s, so the round looks the moment something comes into view and goes by the place it saw. A cast takes about the same fuel at any distance, so a wreck farther than `cast_over_m` waits until the last lookout has been scanned, and then the most valuable goes first. It also loots dead raiders within 40 km. It visits each wreck once, and leaves what it threw out to make room where it is. A Leap to a wreck ends within loot reach, aimed to pass 1 km beside it, when `--detour-hook` reports the way clear; otherwise it ends about 4 km out and the ship flies the rest.
