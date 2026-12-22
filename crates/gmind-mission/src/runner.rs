@@ -1583,8 +1583,12 @@ fn matching_loot_targets(nearby: &Value, object_type: Option<&str>) -> Vec<Strin
 }
 
 pub(crate) async fn count_cargo_qty(client: &mut impl GhostClient, type_name: &str) -> Result<f64> {
-    let cargo = client.call("list_cargo", json!({})).await?;
-    let total = cargo["items"]
+    Ok(cargo_qty(&client.call("list_cargo", json!({})).await?, type_name))
+}
+
+/// How much of an item a reply to `list_cargo` holds.
+pub(crate) fn cargo_qty(cargo: &Value, type_name: &str) -> f64 {
+    cargo["items"]
         .as_array()
         .into_iter()
         .flatten()
@@ -1594,8 +1598,7 @@ pub(crate) async fn count_cargo_qty(client: &mut impl GhostClient, type_name: &s
                 .is_some_and(|n| n.eq_ignore_ascii_case(type_name))
         })
         .map(|i| i["quantity"].as_f64().unwrap_or(0.0))
-        .sum();
-    Ok(total)
+        .fold(0.0, |sum, quantity| sum + quantity) // `sum` makes -0 of nothing
 }
 
 /// Maximum midpoint split depth for long in-system point hops with partial miss/break risk

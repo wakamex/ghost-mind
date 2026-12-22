@@ -15,6 +15,7 @@ use ghost_world::safety_filter::{
     BackupPlan, LiveOccluder, NearbyPlayer, NearbyRaider, ProposedAction, SafetyCalibration,
     SafetyDecision, ThreatSnapshot, WorldState, evaluate_safety_filter,
 };
+use ghost_world::shapes::parse_id_string;
 use gmind_client::{GameError, GhostClient, KeptReply, MAX_BATCH_CALLS};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -115,6 +116,36 @@ pub struct NearbyShipSummary {
     pub attacking_me: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<[f64; 3]>,
+}
+
+impl NearbyShipSummary {
+    /// One entry of a reply to `list_ships`.
+    fn read(entry: &Value) -> Self {
+        let raw_speed = entry["speed"].as_f64().filter(|v| v.is_finite());
+        let name = entry["pilot_name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| entry["name"].as_str().filter(|s| !s.trim().is_empty()))
+            .unwrap_or("");
+        Self {
+            ball_id: parse_id_string(&entry["ball_id"]).unwrap_or_default(),
+            name: name.to_owned(),
+            type_name: entry["type_name"].as_str().unwrap_or("").to_owned(),
+            npc: entry["npc"].as_bool().unwrap_or(false),
+            distance_m: entry["distance"].as_f64().unwrap_or(f64::INFINITY),
+            speed_mps: raw_speed.unwrap_or(0.0),
+            speed_known: raw_speed.is_some(),
+            targeting_me: entry["targeting_me"].as_bool().unwrap_or(false),
+            attacking_me: entry["attacking_me"].as_bool().unwrap_or(false),
+            position: None,
+        }
+    }
+}
+
+/// The raiders in a reply to `list_ships`.
+pub(crate) fn raiders_in(ships: &Value) -> impl Iterator<Item = NearbyShipSummary> {
+    let entries = ships["ships"].as_array().into_iter().flatten();
+    entries.filter(|entry| entry["npc"] == true).map(NearbyShipSummary::read)
 }
 
 /// Default player clearance radius (m) for crafting in sunlit space or with moving players.
@@ -1745,15 +1776,10 @@ pub fn snapshot_from_values(
     let mut aggressors = Vec::new();
 
     for entry in ships["ships"].as_array().into_iter().flatten() {
-        let ball_id = entry["ball_id"]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| entry["ball_id"].as_u64().map(|n| n.to_string()))
-            .unwrap_or_default();
-        if !ball_id.is_empty() && Some(ball_id.as_str()) == ship_ball_id.as_deref() {
+        let summary = NearbyShipSummary::read(entry);
+        if !summary.ball_id.is_empty() && Some(&summary.ball_id) == ship_ball_id.as_ref() {
             continue;
         }
-        let npc = entry["npc"].as_bool().unwrap_or(false);
         // Ignore unpiloted empty hulls (e.g. parked depot hulls with explicit `"pilot_id": null`)
         // and our own second owned hulls (e.g. a parked crowned-Shell hull reporting
         // `pilot_id == self_character_id` or `owner_id == self_character_id`), unless actively
@@ -1769,42 +1795,16 @@ pub fn snapshot_from_values(
             entry_pilot_id == Some(me)
                 || (entry_owner_id == Some(me) && (unpiloted || entry_pilot_id.is_none()))
         });
-        let distance_m = entry["distance"].as_f64().unwrap_or(f64::INFINITY);
-        let raw_speed = entry["speed"].as_f64().filter(|v| v.is_finite());
-        let speed_known = raw_speed.is_some();
-        let speed_mps = raw_speed.unwrap_or(0.0);
-        let targeting_me = entry["targeting_me"].as_bool().unwrap_or(false);
-        let attacking_me = entry["attacking_me"].as_bool().unwrap_or(false);
-        let name = entry["pilot_name"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| entry["name"].as_str().filter(|s| !s.trim().is_empty()))
-            .unwrap_or("")
-            .to_owned();
-        let type_name = entry["type_name"].as_str().unwrap_or("").to_owned();
-
-        let summary = NearbyShipSummary {
-            ball_id,
-            name,
-            type_name,
-            npc,
-            distance_m,
-            speed_mps,
-            speed_known,
-            targeting_me,
-            attacking_me,
-            position: None,
-        };
-
-        if attacking_me || targeting_me {
+        let is_aggressive = summary.attacking_me || summary.targeting_me;
+        if is_aggressive {
             aggressors.push(summary.clone());
         }
         // Treat unknown `npc` (null/absent) conservatively as a potential player ship,
         // but skip unpiloted empty hulls (`pilot_id: null`) and our own character's other hulls
         // when not aggressive.
-        if !npc && ((!unpiloted && !is_own_hull) || attacking_me || targeting_me) {
+        if !summary.npc && ((!unpiloted && !is_own_hull) || is_aggressive) {
             all_players.push(summary.clone());
-            if distance_m <= limits.player_clearance_m {
+            if summary.distance_m <= limits.player_clearance_m {
                 nearby_players.push(summary);
             }
         }

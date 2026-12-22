@@ -43,6 +43,7 @@ fn help_prints_subcommands() {
         "update",
         "plan",
         "replay",
+        "when",
         "apply",
         "stack",
         "run",
@@ -57,6 +58,61 @@ fn help_prints_subcommands() {
         ver_str.starts_with("gmind ") && ver_str.contains('+'),
         "expected git SHA in --version output, got: {ver_str}"
     );
+}
+
+#[test]
+fn when_ends_with_what_a_log_shows_or_at_the_latest_when_its_time_is_up() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let log = std::env::temp_dir().join(format!("gmind-when-test-{}.ndjson", std::process::id()));
+    let line = |kind: &str, name: &str, rest: &str| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+        format!("{{\"kind\":\"{kind}\",\"name\":\"{name}\",\"src\":\"gmind-daemon\",\"ts_ms\":{now},{rest}}}\n")
+    };
+    let hold = |quantity: u64| {
+        let item = format!("{{\"type_name\":\"Ore\",\"quantity\":{quantity}}}");
+        line("poll", "list_cargo", &format!("\"result\":{{\"items\":[{item}]}}"))
+    };
+    let goal = |name: &str| line("decision", name, "\"payload\":{\"goal_id\":\"a\",\"reason\":\"harvest\"}");
+    // A command that fails, and names its last argument.
+    let tell = format!("{} hash", gmind_bin());
+    let met = "UTC: the hold has 5 Ore\n";
+    let over = "UTC: mission a is done, without 1 Gem in the hold";
+    let late = "UTC: 1 s are over, without 1 Gem in the hold";
+    let (five, done) = (|| hold(5), || goal("arbiter") + &hold(4) + &goal("mission_done"));
+    let cases: [(&dyn Fn() -> String, _, _, _, _); 7] = [
+        (&five, vec![], met, 0, false),
+        (&five, vec!["--tell", &tell], met, 1, true),
+        (&five, vec!["--tell", &tell, "--within", "60"], met, 0, false),
+        (&done, vec![], over, 1, false),
+        (&done, vec!["--tell", &tell, "--within", "60"], over, 1, true),
+        // The log goes on, or stands still.
+        (&String::new, vec!["--tell", &tell, "--within", "1"], late, 1, true),
+        (&String::new, vec!["--tell", &tell, "--within", "3"], &late.replace("1 s", "3 s"), 1, true),
+    ];
+    for (new, more, text, code, told) in cases {
+        std::fs::write(&log, hold(9) + &goal("arbiter")).unwrap();
+        let mut command = Command::new(gmind_bin());
+        command.args(["when", "--hold", "Gem=1", "--hold", "Ore=5", "--log"]).arg(&log).args(&more);
+        let started = std::time::Instant::now();
+        let mut when = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        // What is there when it starts is old, so new lines come until it ends.
+        while when.try_wait().unwrap().is_none() {
+            assert!(started.elapsed().as_secs() < 30, "still waits: {more:?}");
+            if !more.contains(&"3") || started.elapsed().as_secs() < 1 {
+                let mut log = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+                log.write_all((hold(4) + &new()).as_bytes()).unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let out = when.wait_with_output().unwrap();
+        let (line, said) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(line.contains(text) && line.lines().count() == 1, "{more:?}: {line}{said}");
+        assert_eq!(out.status.code(), Some(code), "{more:?}: {line}{said}");
+        assert_eq!(said.contains(line.trim_end()), told, "{more:?}: {line}{said}");
+    }
+    let _ = std::fs::remove_file(&log);
 }
 
 #[test]

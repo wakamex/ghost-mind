@@ -3153,6 +3153,13 @@ async fn run_arbiter_daemon_session_inner(
                 }
             }
             if let Some(ref sink) = base_options.log {
+                let goal = state.goals.iter().find(|goal| goal.id == win.goal_id);
+                let (step, steps) = goal
+                    .and_then(|goal| match &goal.goal {
+                        GoalKind::Sequence { steps, cursor } => Some((cursor + 1, steps.len())),
+                        _ => None,
+                    })
+                    .unzip();
                 sink.write(
                     "decision",
                     "arbiter",
@@ -3161,6 +3168,8 @@ async fn run_arbiter_daemon_session_inner(
                         "goal_id": win.goal_id,
                         "resource": win.resource,
                         "reason": win.reason,
+                        "step": step,
+                        "steps": steps,
                     }),
                 );
             }
@@ -7098,6 +7107,31 @@ mod tests {
             assert_eq!(failed[0]["attempts"], attempts, "{tag}");
             assert_eq!(named("mission_done").len(), 0, "{tag}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_log_of_a_harvest_tells_a_watch_what_it_brings_and_when_it_ends() {
+        use crate::when::{Condition, When};
+        let (dir, rock) = (temp_dir("watched"), [500_000.0, 0.0, 0.0]);
+        let mut game = LeapGame::new([501_505.0, 0.0, 0.0], rock, 0.0);
+        game.rock = Some((rock, 325.0));
+        let until = |stock: u32| json!({"do": "harvest", "kind": "Silicate", "stock": stock, "yields": {"Silicate Ore": 1}});
+        put_on_stack(&dir, &json!([until(1), until(6)]).to_string());
+        let (_, decisions) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+        let log = std::fs::read_to_string(dir.join("watch.ndjson")).unwrap();
+        for (condition, text) in [
+            (Condition::FirstCut, " pieces cut so far"),
+            (Condition::Hold { item: "Silicate Ore".into(), amount: 6.0 }, "the hold has 6 Silicate Ore"),
+            (Condition::NothingCutFor { minutes: 0.0 }, "nothing cut for 0 min"),
+            (Condition::MissionDone, "mission flight is done"),
+            (Condition::RaiderWithin { km: 45.0 }, "last step of flight: execute delegated step harvest (2 of 2)"),
+        ] {
+            let mut when = When::new(vec![condition], false, None);
+            when.begin();
+            let news = log.lines().find_map(|line| when.read(line)).map(|news| news.text);
+            assert!(news.as_ref().is_some_and(|news| news.contains(text)), "{news:?}, not {text}: {decisions:#?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

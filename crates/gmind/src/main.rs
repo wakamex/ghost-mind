@@ -7,6 +7,7 @@ use gmind_client::{
     default_token_dir, instances, load_token, registry_dir, save_token, scan_registry,
     select_instance,
 };
+use gmind_mission::when::{Condition, When, follow_log};
 use gmind_mission::{
     AvoidZone, DAEMON_LEASE_RENEW_S, DAEMON_LEASE_TTL_S, DEFAULT_CLIENT_EXIT_AFTER_S,
     DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S, DaemonConfig, EventSignals,
@@ -386,6 +387,56 @@ enum Command {
         /// Output JSON.
         #[arg(long)]
         json: bool,
+    },
+
+    /// Tell when something happens to the ship, from the log of a running daemon.
+    ///
+    /// Prints one line and ends when the first of the given conditions comes true, and also when none can any more:
+    /// when the mission is done, has failed or was replaced, when another program has taken over the ship, or when
+    /// nobody has written to the log for 5 minutes. The exit code is 0 only when a condition came true. A line
+    /// without one also says where the mission stands. Reading the log costs the game no requests.
+    #[command(group(clap::ArgGroup::new("condition").required(true).multiple(true)))]
+    When {
+        /// Log that the daemon writes (`gmind daemon run --log`), or a copy of it that keeps growing.
+        #[arg(long)]
+        log: PathBuf,
+        /// A raider is within this many kilometres.
+        #[arg(long, value_name = "KM", group = "condition")]
+        raider_within: Option<f64>,
+        /// Another player's ship is within this many kilometres. Hulls without a pilot do not count.
+        #[arg(long, value_name = "KM", group = "condition")]
+        player_within: Option<f64>,
+        /// The hold has at least this much of an item, as in "Pyroxenite=60" (repeatable).
+        #[arg(long, value_name = "ITEM=AMOUNT", value_parser = parse_hold, group = "condition")]
+        hold: Vec<(String, f64)>,
+        /// A harvest has brought nothing aboard for this many minutes.
+        #[arg(long, value_name = "MINUTES", group = "condition")]
+        nothing_cut_for: Option<f64>,
+        /// The mission has brought its first piece from a harvest aboard.
+        #[arg(long, group = "condition")]
+        first_cut: bool,
+        /// The ship is in the solar system of this name, and the system has loaded.
+        #[arg(long, value_name = "NAME", group = "condition")]
+        in_system: Option<String>,
+        /// The mission is done.
+        #[arg(long, group = "condition")]
+        mission_done: bool,
+        /// The mission to follow, by its id or the part of it before a dash. It may still be to start, so give it
+        /// when the mission is launched along with this command. By default, the one under way or the next to start.
+        #[arg(long, value_name = "ID")]
+        mission: Option<String>,
+        /// Expect --hold, --first-cut, --in-system or --mission-done within this many seconds from now on the clock,
+        /// even if the log stands still. --tell then runs only if that does not happen.
+        #[arg(long, value_name = "SECONDS", conflicts_with_all = ["raider_within", "player_within", "nothing_cut_for"])]
+        within: Option<u64>,
+        /// Do not end with the first raider or player, but print a line for each change until the mission ends: a
+        /// ship that is new, has come twice as near, has locked the ship, attacks it, or is gone. Changes other
+        /// than a lock or an attack come at most once a minute, together.
+        #[arg(long, conflicts_with_all = ["hold", "nothing_cut_for", "first_cut", "in_system", "mission_done", "within"])]
+        repeat: bool,
+        /// Also run this command for each line, with the line as its last argument, as in "notify-send gmind".
+        #[arg(long, value_name = "CMD")]
+        tell: Option<String>,
     },
 
     /// Execute a saved plan file produced by `gmind plan` after checking hash and state drift.
@@ -1287,6 +1338,33 @@ fn run() -> Result<()> {
             zero_diff,
             as_json,
         ),
+
+        Command::When {
+            log,
+            raider_within,
+            player_within,
+            hold,
+            nothing_cut_for,
+            first_cut,
+            in_system,
+            mission_done,
+            mission,
+            within,
+            repeat,
+            tell,
+        } => {
+            let ships = raider_within.map(|km| Condition::RaiderWithin { km });
+            let conditions = ships
+                .into_iter()
+                .chain(player_within.map(|km| Condition::PlayerWithin { km }))
+                .chain(hold.into_iter().map(|(item, amount)| Condition::Hold { item, amount }))
+                .chain(nothing_cut_for.map(|minutes| Condition::NothingCutFor { minutes }))
+                .chain(first_cut.then_some(Condition::FirstCut))
+                .chain(in_system.map(|system| Condition::InSystem { system }))
+                .chain(mission_done.then_some(Condition::MissionDone))
+                .collect();
+            cmd_when(&log, When::new(conditions, repeat, mission), within, tell.as_deref())
+        }
 
         // Online async commands run on this thread, which has a stack for debug builds (see `main`). The workers
         // are left to the connections and timers, so a daemon's watchdog goes on while its loop is held up.
@@ -3142,6 +3220,34 @@ fn cmd_overlay(action: OverlayCommand) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn parse_hold(spec: &str) -> Result<(String, f64)> {
+    let (item, amount) = spec.rsplit_once('=').context("expected ITEM=AMOUNT, such as Pyroxenite=60")?;
+    Ok((item.trim().to_owned(), amount.trim().parse().context("the amount is not a number")?))
+}
+
+fn cmd_when(log: &Path, when: When, within_s: Option<u64>, tell: Option<&str>) -> Result<()> {
+    let came_true = follow_log(log, when, within_s.map(std::time::Duration::from_secs), |news| {
+        println!("{}", news.text);
+        let as_expected = within_s.is_some() && news.end == Some(true);
+        let tell = tell.filter(|_| !as_expected);
+        let Some((command, args)) = tell.and_then(|tell| tell.split_once(' ').or(Some((tell, "")))) else {
+            return Ok(());
+        };
+        let status = std::process::Command::new(command)
+            .args(args.split_whitespace())
+            .arg(&news.text)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .with_context(|| format!("running {command}"))?;
+        anyhow::ensure!(status.success(), "{command} ended with {status}");
+        Ok(())
+    })?;
+    if !came_true {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

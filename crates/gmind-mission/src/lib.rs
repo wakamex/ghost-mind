@@ -27,6 +27,7 @@ pub mod stack;
 pub mod step;
 pub mod telemetry;
 pub mod update;
+pub mod when;
 pub mod wire_replay;
 #[cfg(test)]
 mod wire_contract_tests;

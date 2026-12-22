@@ -246,6 +246,21 @@ gmind replay --logs shadow-watch.ndjson --zero-diff
 
 `gmind replay --wire --overlay overlay.toml --logs watch.ndjson` runs the decoders, the safety chain and the rule about other players over an old log. It lists each visit by other players: when it began, how long it lasted, the highest chance of dying, whether the ship leaves, and who could have hit it. For a ship that leaves, it also tells how far aside it goes and whether it could go on cutting its rock from a safer side, as far as the log tells where everyone was.
 
+To be told of something instead of looking for it, `gmind when` follows the log. It asks the game for nothing, works on any machine with a copy of the log that grows, and goes on when the daemon or the game client hangs or restarts:
+
+```bash
+gmind when --log watch.ndjson --raider-within 45 --hold "Pyroxenite=60" --nothing-cut-for 3
+gmind when --log watch.ndjson --mission mine --first-cut --within 240 --tell "notify-send gmind"
+gmind when --log watch.ndjson --player-within 100 --repeat --tell "notify-send gmind"
+```
+
+- It prints one line and ends when the first of its conditions comes true: `--raider-within KM`, `--player-within KM`, `--hold ITEM=AMOUNT` (repeatable), `--nothing-cut-for MINUTES` in a harvest, `--first-cut`, `--in-system NAME` once the system has loaded, or `--mission-done`. Only what the daemon writes after the start counts.
+- It also ends when nothing more can come of it: the mission is done, has failed or was replaced, another program has taken over the ship, or nobody has written to the log for 5 minutes. The line then says what is missing and by how much, the last step of the mission and how long ago it began, the system that the ship is in and for how long the game has given it no position there, as while a system loads, and how old the newest line of the log is. The exit code is 0 only when a condition came true.
+- `--within SECONDS` is for what you expect: a hold, a first cut, a system or the end of the mission. When that time is up on the clock, the command ends in the same way, even if the log stands still. `--tell` then runs only if the expected has not happened.
+- `--mission ID` names the mission, by its id or the part of it before a dash. Give it when you launch the mission along with this command, because the one before it may still be flying. Without it, the mission is the one under way at the start, or else the next to begin.
+- With `--repeat` it goes on until the mission ends and prints a line for each change in raiders or other players that calls for a decision: one that is new, has come twice as near, has locked the ship, attacks it, or has been gone for a minute. A lock or an attack is told at once, anything else at most once a minute, together. A neighbour that stays parked is told of once.
+- `--tell CMD` also runs a command for each line, with the line as its last argument.
+
 Private pilot intel, tiered threat rules, and custom routing stay outside the repository via local configuration and external hooks:
 
 - `overlay.toml` supports `preferred_ship_name` (optional startup hull rename), `avoid_zones`, `avoid_pilots`, `avoid_systems`, and `[[pilot_profiles]]` entries (`name`, `tier` = `hunter | opportunist | armed_unknown | neutral`, `cast_ability` = `casts | non_caster | unknown`, optional `parked_radius_m`), hot-reloaded on mtime changes when passed via `--overlay FILE`. No step flies, casts or goes looting to a place inside an avoid zone, and a `wreck_round` with a lookout in one does not start; escapes and the way home go wherever they have to. Listed pilots are treated by their tier only while distance decides about other players, as described under Safety checks.
