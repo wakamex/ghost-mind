@@ -7,12 +7,14 @@
 use crate::exec::ExecContext;
 use crate::exec::dock::{Docking, dock_at, docked, undock};
 use crate::exec::fit::{fit_inside, fit_outside, modules};
+use crate::exec::nav::ensure_arrived;
 use crate::exec::pace::Patience;
-use crate::exec::route::{fly_by, fly_near, place_of, surroundings};
+use crate::exec::route::{MISSED_M, fly_by, fly_near, fly_on, place_of, surroundings};
 use crate::overlay::CrechePlan;
 use crate::resolve::parse_vec3;
 use crate::runner::find_cargo_item;
 use anyhow::{Context, Result, bail};
+use ghost_world::safety_filter::point_to_segment_distance;
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
@@ -51,7 +53,7 @@ pub async fn execute_creche_exit(
     fit_leap(client, ctx).await?;
     let boosters = fit_boosters(client, ctx).await?;
     note(ctx, "fitted", json!({"boosters": boosters}));
-    let fuel = refuel(client, ctx).await?;
+    let fuel = refuel(client, &ways, ctx).await?;
     note(ctx, "fuel", fuel.clone());
     leave(client, &ways, ctx).await?;
     note(ctx, "out", Value::Null);
@@ -133,13 +135,59 @@ fn place(plan: &CrechePlan, centre: impl Fn(usize) -> Option<Vec3>) -> Option<Wa
     Some(Ways { into: carry(&plan.way_in), out: carry(&plan.way_out), unknown: None })
 }
 
-/// The rest of a way for a ship that has come part of it: without the first points that lie farther from
-/// its end than the ship.
-async fn rest_of(client: &mut impl GhostClient, way: &[Vec3]) -> Result<VecDeque<Vec3>> {
-    let ship = client.call("get_ship_state", json!({})).await?;
-    let here = parse_vec3(&ship["position"]).context("ship position unavailable")?;
-    let to_end = |at: Vec3| way.last().map_or(0.0, |&end| norm(sub(end, at)));
-    Ok(way.iter().copied().skip_while(|&point| to_end(point) > to_end(here)).collect())
+/// The numbers of the points in the order of their distances from a place.
+fn nearest_first(points: &[Vec3], place: Vec3) -> Vec<usize> {
+    let away_m = |&point: &usize| norm(sub(points[point], place));
+    let mut order: Vec<usize> = (0..points.len()).collect();
+    order.sort_by(|a, b| away_m(a).total_cmp(&away_m(b)));
+    order
+}
+
+/// A way that the ship goes by, point after point.
+struct Way<'a> {
+    points: &'a [Vec3],
+    /// Ships have flown straight from each point to the next. The game does not find its way between walls.
+    is_flown: bool,
+    next: Option<usize>,
+}
+
+impl<'a> Way<'a> {
+    fn new(points: &'a [Vec3], ways: &Ways) -> Self {
+        Self { points, is_flown: ways.unknown.is_none(), next: None }
+    }
+
+    /// Flies to the next point, and returns false when there is none. A ship that starts in the middle goes
+    /// to the end of the leg that it is on. When it is on none, it tries one point after the other, the
+    /// nearest first, because a deck can stand in between.
+    async fn go_on(&mut self, client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<bool> {
+        let tries = match self.next {
+            Some(next) => (next..self.points.len()).take(1).collect(),
+            None => self.starts(client).await?,
+        };
+        let Some(&first) = tries.first() else {
+            return Ok(false);
+        };
+        let mut reached = None;
+        for point in tries.into_iter().filter(|_| self.is_flown) {
+            if fly_on(client, self.points[point], ctx).await? {
+                reached = Some(point);
+                break;
+            }
+        }
+        if reached.is_none() {
+            fly_by(client, self.points[first], POINT_GAP_M, ctx).await?;
+        }
+        self.next = Some(reached.unwrap_or(first) + 1);
+        Ok(true)
+    }
+
+    async fn starts(&self, client: &mut impl GhostClient) -> Result<Vec<usize>> {
+        let ship = client.call("get_ship_state", json!({})).await?;
+        let here = parse_vec3(&ship["position"]).context("ship position unavailable")?;
+        let is_on = |leg: &[Vec3]| point_to_segment_distance(here, leg[0], leg[1]) <= MISSED_M;
+        let on_leg = self.points.windows(2).rposition(is_on);
+        Ok(on_leg.map_or_else(|| nearest_first(self.points, here), |leg| vec![leg + 1]))
+    }
 }
 
 /// What the ship has, fitted or in its hold, of what it takes to fly on.
@@ -175,7 +223,7 @@ impl Kit {
 /// Merges with Assemblies of the Keeper and empties containers until the ship has what it needs.
 async fn outfit(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContext<'_>) -> Result<()> {
     let poll = ctx.options.poll_interval;
-    let mut way_in = rest_of(client, &ways.into).await?;
+    let mut way_in = Way::new(&ways.into, ways);
     let mut tried = HashSet::new();
     let mut refused = String::new();
     loop {
@@ -217,7 +265,7 @@ async fn outfit(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContex
 /// by the points of the way in until it sees one.
 async fn next_assembly(
     client: &mut impl GhostClient,
-    way_in: &mut VecDeque<Vec3>,
+    way_in: &mut Way<'_>,
     tried: &HashSet<String>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Option<String>> {
@@ -227,10 +275,9 @@ async fn next_assembly(
         if let Some(next) = of_keeper.filter_map(ball_id).find(|id| !tried.contains(id)) {
             return Ok(Some(next));
         }
-        let Some(point) = way_in.pop_front() else {
+        if !way_in.go_on(client, ctx).await? {
             return Ok(None);
-        };
-        fly_by(client, point, POINT_GAP_M, ctx).await?;
+        }
     }
 }
 
@@ -382,9 +429,10 @@ async fn modules_when(
     }
 }
 
-/// Fills up at a Fueling Dock when more than half of the fuel is missing. A structure can block the way
-/// in to one, so the ship tries all that are marked, or all in sight when none is.
-async fn refuel(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<Value> {
+/// Fills up at a Fueling Dock when more than half of the fuel is missing. Decks stand between the docks and
+/// the Assemblies, so the ship goes by the way out as far as its point nearest to the dock. A structure can
+/// block the way in to one, so the ship tries all that are marked, or all in sight when none is.
+async fn refuel(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContext<'_>) -> Result<Value> {
     let vitals = client.call("get_vitals", json!({})).await?;
     let (fuel, room) = (vitals["fuel"].as_f64(), vitals["fuel_capacity"].as_f64());
     if fuel.zip(room).is_some_and(|(fuel, room)| fuel > room / 2.0) {
@@ -396,6 +444,11 @@ async fn refuel(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Res
     }
     let mut refused = json!("no Fueling Dock in sight");
     for dock in docks {
+        let order = place_of(client, &dock).await?.map(|place| nearest_first(&ways.out, place));
+        if let Some(&beside) = order.unwrap_or_default().first() {
+            let mut way = Way::new(&ways.out[..=beside], ways);
+            while way.go_on(client, ctx).await? {}
+        }
         fly_near(client, &dock, BESIDE_M, ctx).await?;
         if let Err(why) = dock_at(client, &dock, ctx).await? {
             refused = json!(why);
@@ -417,9 +470,8 @@ async fn refuel(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Res
 
 /// Flies out by the points of the plan, or by the beacons that the tutorial marks one after another.
 async fn leave(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContext<'_>) -> Result<()> {
-    for point in rest_of(client, &ways.out).await? {
-        fly_by(client, point, POINT_GAP_M, ctx).await?;
-    }
+    let mut way = Way::new(&ways.out, ways);
+    while way.go_on(client, ctx).await? {}
     let Some(why) = &ways.unknown else {
         return Ok(());
     };
@@ -430,6 +482,7 @@ async fn leave(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContext
         let beacons = marked(client, "Invisible Locator Beacon").await?;
         if let Some(next) = beacons.iter().find(|id| !reached.contains(*id)) {
             fly_near(client, next, POINT_GAP_M, ctx).await?;
+            ensure_arrived(client).await?;
             reached.push(next.clone());
             // Its marker goes out some seconds after the ship has come to it, and then the next one shows.
             patience = Patience::new(5, poll);
@@ -479,7 +532,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     const WAY_IN: [Vec3; 2] = [[0.0, 0.0, 800.0], [2_500.0, 0.0, 800.0]];
-    const WAY_OUT: [Vec3; 2] = [[2_500.0, -1_500.0, 800.0], [6_000.0, -1_500.0, 800.0]];
+    const WAY_OUT: [Vec3; 3] = [[2_500.0, -300.0, 800.0], [2_500.0, -1_200.0, 800.0], [15_000.0, -1_200.0, 800.0]];
     const HULL: [(usize, Vec3); 3] =
         [(2, [0.0, 0.0, 0.0]), (5, [1_200.0, 0.0, 0.0]), (9, [300.0, 900.0, 200.0])];
     const BAY: Vec3 = [3_500.0, 0.0, 800.0];
@@ -487,6 +540,11 @@ mod tests {
     /// A place of the plan in the creche around the ship, which is turned and stands elsewhere.
     fn there([x, y, z]: Vec3) -> Vec3 {
         [500_000.0 + z, x, y]
+    }
+
+    /// The deck between the bay and the Fueling Docks, which only a shaft of the way out goes through.
+    fn deck([_, _, from_y]: Vec3, [_, x, y]: Vec3) -> bool {
+        (from_y > -500.0) != (y > -500.0) && (x - 2_500.0).abs() > 200.0
     }
 
     fn options() -> RunOptions {
@@ -510,7 +568,7 @@ mod tests {
         docks.push(dock("fuel-1", there([2_400.0, -1_000.0, 800.0]), "quay", |_| false));
         docks.push(dock("fuel-2", there([2_900.0, -1_000.0, 800.0]), "quay", |_| true));
         let mut ship = LeapGame::new(there([0.0; 3]), there(WAY_IN[0]), 0.0);
-        ship.fuel_kg = 491.0;
+        (ship.fuel_kg, ship.wall) = (491.0, deck);
         for command in [
             "set_ship_power", "merge_section", "get_merge_preview", "list_markers", "list_fit_spots",
             "install_module", "list_exterior_spots", "install_exterior_module", "uninstall_module",
@@ -535,7 +593,7 @@ mod tests {
 
     /// Whether the ship has come to the end, where a beacon of 16 m can stand.
     fn is_out(game: &CrecheGame) -> bool {
-        norm(sub(game.ship.position, there(WAY_OUT[1]))) <= 125.0
+        norm(sub(game.ship.position, there(WAY_OUT[2]))) <= 125.0
     }
 
     /// How many Thrusters, Leaps and boosters work.
@@ -556,10 +614,11 @@ mod tests {
         assert!(is_out(&game), "ended {:?}", game.ship.position);
 
         let flown: Vec<Vec3> = game.ship.flown_from.iter().map(|leg| leg.1).collect();
-        for (turned_at, point) in flown[1..].iter().zip(WAY_IN) {
-            let off_m = norm(sub(*turned_at, there(point)));
-            assert!(off_m <= 110.0, "{off_m} m from {point:?}");
+        for point in WAY_IN.iter().chain(&WAY_OUT[..2]) {
+            let off_m = flown.iter().map(|at| norm(sub(*at, there(*point)))).fold(f64::MAX, f64::min);
+            assert!(off_m <= 18.0, "turned {off_m} m from {point:?}");
         }
+        assert_eq!(flown.len(), 16, "{flown:.0?}");
         assert_eq!(working(&game), (2, 1, 2));
         let outfit = game.outfit.unwrap();
         assert_eq!((outfit.merged, outfit.sides_tried.join(" ")), (vec!["keeper"], "y- y-".into()));
@@ -578,9 +637,38 @@ mod tests {
         assert_eq!(game.call("get_dock_status", json!({})).await.unwrap()["docked"], true);
         exit(&mut game, &options()).await.unwrap();
         assert!(is_out(&game) && !game.is_docked());
-        // The first point of the way out lies behind it.
-        assert_eq!((game.ship.flown_from.len(), game.asked.len()), (1, 1));
+        // By the foot of the shaft, which is nearest.
+        assert_eq!((game.ship.flown_from.len(), game.asked.len()), (2, 1));
         assert!(game.outfit.unwrap().merged.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_joins_the_way_where_it_can() {
+        let options = options();
+        let ways = Ways { out: WAY_OUT.map(there).to_vec(), ..Ways::default() };
+        for (from, flights) in [
+            // In the bay, above the end of the way, which is the nearest point but below the deck.
+            ([14_000.0, 0.0, 800.0], 4),
+            ([3_000.0, 0.0, 800.0], 3),
+            // On its way down the shaft, and out of it.
+            ([2_540.0, -400.0, 800.0], 2),
+            (WAY_OUT[1], 1),
+            ([4_000.0, -1_200.0, 840.0], 1),
+        ] {
+            let mut game = wakes_up(Vec::new());
+            game.ship.position = there(from);
+            let mut way = Way::new(&ways.out, &ways);
+            while way.go_on(&mut game, &mut ExecContext::new(0.0, &options)).await.unwrap() {}
+            assert!(is_out(&game) && !game.ship.goes_around, "from {from:?}");
+            assert_eq!(game.ship.flown_from.len(), flights, "from {from:?}");
+        }
+        // Between walls on all sides it tries every point, and then lets the game steer.
+        let mut game = wakes_up(Vec::new());
+        game.ship.wall = |from, to| from != to;
+        let mut ctx = ExecContext::new(0.0, &options);
+        let failed = Way::new(&ways.out, &ways).go_on(&mut game, &mut ctx).await.unwrap_err();
+        assert_eq!(failed.to_string(), "the flight ended short: blocked: something is in the way");
+        assert_eq!((game.ship.flown_from.len(), game.ship.goes_around), (4, true));
     }
 
     #[tokio::test(start_paused = true)]
@@ -620,24 +708,25 @@ mod tests {
     async fn without_a_plan_the_ship_goes_by_what_the_tutorial_marks() {
         let mut other_hull = options();
         other_hull.creches.get_mut("Old Hull").unwrap().hull[1].centre[0] += 20.0;
-        for (options, why, marked) in [
-            (RunOptions::default(), "the overlay has no way through Old Hull", true),
-            (RunOptions::default(), "the overlay has no way through Old Hull", false),
-            (other_hull, "the hull of Old Hull is not the one in the overlay", false),
+        let blocked = "the flight ended short: blocked: something is in the way";
+        let unknown = |why| format!("no way out is known: {why}, and no beacon is marked");
+        let (no_way, other) = ("the overlay has no way through Old Hull", "the hull of Old Hull is not the one in the overlay");
+        for (options, marked, fails) in [
+            (RunOptions::default(), &WAY_OUT[..], None),
+            (RunOptions::default(), &WAY_OUT[2..], Some(blocked.into())),
+            (RunOptions::default(), &[], Some(unknown(no_way))),
+            (other_hull, &[], Some(unknown(other))),
         ] {
             let mut game = wakes_up(vec![assembly("keeper", "Keeper", BAY, vec![(BOOSTER, 2), (LEAP, 1)])]);
             let mut beacons = vec![there(WAY_IN[1])];
-            if marked {
-                beacons.extend(WAY_OUT.map(there));
-            }
-            let ids = ["beacon-1", "beacon-2", "beacon-3"][..beacons.len()].iter().rev();
+            beacons.extend(marked.iter().copied().map(there));
+            let ids = ["beacon-1", "beacon-2", "beacon-3", "beacon-4"][..beacons.len()].iter().rev();
             game.ship.others.extend(ids.zip(&beacons).map(|(id, place)| (*id, *place, 16.0)));
             game.outfit.as_mut().unwrap().beacons = beacons;
             let out = exit(&mut game, &options).await;
             assert_eq!(working(&game), (2, 1, 2));
-            assert_eq!(is_out(&game), marked);
-            let expected = format!("no way out is known: {why}, and no beacon is marked");
-            assert_eq!(out.map_err(|err| err.to_string()).err(), (!marked).then_some(expected));
+            assert_eq!(is_out(&game), fails.is_none(), "{out:?}");
+            assert_eq!(out.map_err(|err| err.to_string()).err(), fails);
         }
     }
 

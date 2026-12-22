@@ -6,11 +6,11 @@
 use crate::exec::ExecContext;
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
-    DetourQuery, DetourReply, Surroundings, WaypointDetourHook, fly_point, order_flight,
+    DetourQuery, DetourReply, Surroundings, WaypointDetourHook, ensure_arrived, fly_point, order_flight,
 };
 use crate::exec::pace::{Patience, SOON, arrival_due, coast_due};
 use crate::resolve::parse_vec3;
-use crate::runner::{fly_object_guarded, wait_for_flight_unsuppressed};
+use crate::runner::{fly_point_guarded, steer_to_object, wait_for_flight_unsuppressed};
 use crate::safety::SafetySnapshot;
 use anyhow::{Context, Result, bail};
 use ghost_world::shapes::{Vec3, add, norm, scale, sub};
@@ -25,7 +25,7 @@ const ROUTE_TRIES: usize = 6;
 const TURN_M: f64 = 18.0;
 const END_M: f64 = 40.0;
 /// Farther than this from a point, a wall may stand in front of the next one.
-const MISSED_M: f64 = 75.0;
+pub(crate) const MISSED_M: f64 = 75.0;
 const BACK_OFF_M: f64 = 250.0;
 const LOOK_M: f64 = 5_000.0;
 /// A hook takes seconds to plan through a large structure.
@@ -49,7 +49,18 @@ pub(crate) async fn fly_route(
     }
 }
 
-/// Flies to a point like [`fly_route`], but leaves the way to the game also when the hook finds none.
+/// Flies straight to the next point of a way that ships have flown before. False when something stands in it.
+pub(crate) async fn fly_on(
+    client: &mut impl GhostClient,
+    point: Vec3,
+    ctx: &mut ExecContext<'_>,
+) -> Result<bool> {
+    wait_for_flight_unsuppressed(client, ctx.options).await;
+    Ok(fly_straight(client, point, TURN_M, ctx).await? <= MISSED_M)
+}
+
+/// Flies to a point inside a structure like [`fly_route`], but leaves the way to the game also when the hook
+/// finds none, and never Leaps, because no Leap gets through the walls.
 pub(crate) async fn fly_by(
     client: &mut impl GhostClient,
     point: Vec3,
@@ -57,13 +68,14 @@ pub(crate) async fn fly_by(
     ctx: &mut ExecContext<'_>,
 ) -> Result<()> {
     if !matches!(fly_planned(client, point, gap_m, ctx).await?, Flight::Flown(_)) {
-        fly_point(client, point, gap_m, ctx).await?;
+        fly_point_guarded(client, point, gap_m, false, ctx.baseline_hull_damage, ctx.options).await?;
+        ensure_arrived(client).await?;
     }
     Ok(())
 }
 
-/// Flies to an object near or inside a structure: by the hook's plan where there is one, and the rest of
-/// the way, or all of it, by the game's own steering.
+/// Flies to an object inside a structure: by the hook's plan where there is one, and the rest of the way, or
+/// all of it, by the game's own steering.
 pub(crate) async fn fly_near(
     client: &mut impl GhostClient,
     ball_id: &str,
@@ -73,7 +85,7 @@ pub(crate) async fn fly_near(
     if let Some(place) = place_of(client, ball_id).await? {
         fly_planned(client, place, gap_m, ctx).await?;
     }
-    fly_object_guarded(client, ball_id, gap_m, ctx.baseline_hull_damage, ctx.options).await?;
+    steer_to_object(client, ball_id, gap_m, ctx.baseline_hull_damage, ctx.options).await?;
     Ok(())
 }
 
@@ -246,7 +258,7 @@ async fn fly_straight(
     order_flight(client, flight).await.context("fly_to waypoint failed")?;
     let poll = ctx.options.poll_interval;
     let tau_s = coast_tau_s(client).await;
-    let mut patience = Patience::new(60, poll);
+    let mut patience = Patience::new(ctx.options.max_flight_polls, poll);
     let mut wait = SOON.min(poll);
     loop {
         let goes_on = patience.wait(client, &["came_to_rest", "collision"], wait).await;
@@ -397,6 +409,20 @@ mod tests {
         let mut game = ship_in_the_hull();
         fly_by(&mut game, END, 50.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
         assert!(norm(sub(game.ship.position, END)) <= 60.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_leap_starts_inside_a_structure() {
+        let far = add(END, [0.0, 15_000.0, 0.0]);
+        let (opts, _queries) = hook_that_says(vec![DetourReply::Clear, DetourReply::Clear]);
+        let mut game = ship_in_the_hull();
+        game.ship.others.push(("thing", END, 30.0));
+        let mut ctx = ExecContext::new(0.0, &opts);
+        fly_by(&mut game, far, 50.0, &mut ctx).await.unwrap();
+        assert!(norm(sub(game.ship.position, far)) <= 60.0);
+        fly_near(&mut game, "thing", 150.0, &mut ctx).await.unwrap();
+        assert!(norm(sub(game.ship.position, END)) <= 190.0);
+        assert_eq!(game.ship.engaged.len(), 0);
     }
 
     #[tokio::test(start_paused = true)]

@@ -295,7 +295,10 @@ pub(crate) struct LeapGame {
     sets_off_s: f64,
     /// How many of the next flights end where they are, because something is in the way.
     pub blocked: usize,
-    goes_around: bool,
+    /// Whether a wall stands between two places. A flight into one ends there, also one that goes around.
+    pub wall: fn(Vec3, Vec3) -> bool,
+    /// Whether the last flight goes around what is in its way.
+    pub goes_around: bool,
     last_end: Value,
     temperature: Option<KeptReply>,
     /// The clock at `time_s`.
@@ -482,6 +485,7 @@ impl LeapGame {
             looks_round_s: 0.0,
             sets_off_s: 0.0,
             blocked: 0,
+            wall: |_, _| false,
             goes_around: false,
             last_end: Value::Null,
             temperature: None,
@@ -682,7 +686,14 @@ impl LeapGame {
             }
             self.velocity =
                 add(self.velocity, scale(sub(push, self.velocity), STEP_S / tau));
-            self.position = add(self.position, scale(self.velocity, STEP_S));
+            let next = add(self.position, scale(self.velocity, STEP_S));
+            if (self.wall)(self.position, next) {
+                assert!(!self.leaping(), "a Leap into the wall at {next:?}");
+                self.velocity = [0.0; 3];
+                self.end_flight("blocked: something is in the way");
+            } else {
+                self.position = next;
+            }
             if !self.goes_around || self.leaping() || norm(self.velocity) > 2.0 * CRUISE_MPS {
                 for (centre, radius) in self.rock.iter().chain(&self.gate) {
                     let from_centre = norm(sub(self.position, *centre));

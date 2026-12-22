@@ -1436,6 +1436,17 @@ pub(crate) async fn fly_object_guarded(
 ) -> Result<SafetySnapshot> {
     let mut ctx = ExecContext::new(baseline_hull_damage, options);
     Box::pin(travel_near(client, ball_id, gap_m, &mut ctx)).await?;
+    steer_to_object(client, ball_id, gap_m, baseline_hull_damage, options).await
+}
+
+/// Lets the game steer the ship to `gap_m` from an object, and returns once its flight is over.
+pub(crate) async fn steer_to_object(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    gap_m: f64,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<SafetySnapshot> {
     wait_for_flight_unsuppressed(client, options).await;
     for attempt in 0..3 {
         let flight = json!({"ball_id": ball_id, "distance": gap_m, "go_around": true});
@@ -1458,7 +1469,7 @@ pub(crate) async fn fly_object_guarded(
         }
         wait_for_flight_unsuppressed(client, options).await;
     }
-    unreachable!("fly_object_guarded loop returns on attempt 2")
+    unreachable!("the third attempt returns")
 }
 
 #[derive(Clone, Copy)]
