@@ -361,6 +361,9 @@ pub(crate) struct LeapGame {
     pub wall: fn(Vec3, Vec3) -> bool,
     /// Time from one reply of a batch to the next.
     pub reply_gap_s: f64,
+    /// Speed below which the game calls a flight over that brakes into its end. The ship then goes on for up
+    /// to 2 s times that speed.
+    pub arrives_mps: f64,
     /// Whether something stands between a ship and a rock, given by their places, so that the game does not list it.
     pub hides: fn(Vec3, Vec3) -> bool,
     /// Whether the game goes on looking for a way around the wall instead of ending the flight there.
@@ -580,6 +583,7 @@ impl LeapGame {
             wanders: false,
             wall: |_, _| false,
             reply_gap_s: 0.0,
+            arrives_mps: 0.0,
             hides: |_, _| false,
             goes_around: false,
             last_end: Value::Null,
@@ -781,6 +785,15 @@ impl LeapGame {
         let (from_s, until_s) = self.other_writer_s;
         ensure!(self.time_s < from_s || self.time_s >= until_s, "control_busy: writer lease is held by \"other\"");
         Ok(())
+    }
+
+    /// The guided flight under way, or how the last one has ended.
+    fn flight(&self) -> Value {
+        let all_but_there = self.guided.is_some_and(|(target, gap)| {
+            norm(sub(target, self.position)) < gap + 2.0 * self.arrives_mps && norm(self.velocity) < self.arrives_mps
+        });
+        let last_end = if all_but_there { json!("arrived") } else { self.last_end.clone() };
+        json!({"flight": self.guided.filter(|_| !all_but_there).map(|_| "fly_to"), "last_end": last_end})
     }
 
     fn end_flight(&mut self, why: &str) {
@@ -1230,7 +1243,7 @@ impl LeapGame {
                 "forward": self.nose,
                 "velocity": self.velocity,
                 "suppressed": self.taken(),
-                "guided": {"flight": self.guided.map(|_| "fly_to"), "last_end": self.last_end}
+                "guided": self.flight()
             }),
             "look_around" => {
                 let (reach_m, width_m) = (args["reach"].as_f64().unwrap(), args["width"].as_f64().unwrap());

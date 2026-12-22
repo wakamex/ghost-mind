@@ -1548,7 +1548,8 @@ pub fn replay_wire_logs(
                     }
                     let struck = state.pending_under_fire || state.pending_locked;
                     let now = Duration::from_millis(tick_now);
-                    let over = state.fight.is_over(now, struck, &snap, limits.sunlit_k);
+                    let may_rest = snap.is_shaded(limits.sunlit_k) || snap.cannot_move();
+                    let over = state.fight.is_over(now, struck, &snap, may_rest);
                     let base_hull = hull_base(&mut state.baseline_hull, snap.hull_damage, over);
                     if state.pending_under_fire || tick_now <= state.under_fire_until_ms {
                         ws.threats.under_active_fire = true;

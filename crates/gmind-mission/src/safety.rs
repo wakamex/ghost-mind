@@ -2099,15 +2099,15 @@ pub(crate) struct Fight {
 }
 
 impl Fight {
-    /// Whether the ship rests in shade, or cannot get to any, and nobody has attacked it for `FIGHT_OVER`.
+    /// Whether the ship is at rest, and `may_rest` where it is, and nobody has attacked it for `FIGHT_OVER`.
     /// `struck` tells of a hit or a lock since the last look, and `now` is the time of this one.
-    pub fn is_over(&mut self, now: Duration, struck: bool, snap: &SafetySnapshot, sunlit_k: f64) -> bool {
+    pub fn is_over(&mut self, now: Duration, struck: bool, snap: &SafetySnapshot, may_rest: bool) -> bool {
         let last = self.damage.replace(snap.hull_damage);
         let more = last.is_some_and(|last| snap.hull_damage > last + 0.5);
         if struck || more || !snap.aggressors.is_empty() {
             self.last = Some(now);
         }
-        let rests = snap.speed < CRAFT_PARKED_SPEED_MPS && (snap.is_shaded(sunlit_k) || snap.cannot_move());
+        let rests = snap.speed < CRAFT_PARKED_SPEED_MPS && may_rest;
         rests && self.last.take_if(|last| now.saturating_sub(*last) >= FIGHT_OVER).is_some()
     }
 }
@@ -2195,7 +2195,8 @@ mod tests {
         let ends = |change: fn(&mut SafetySnapshot)| {
             let mut fight = Fight::default();
             let mut look = |at_s: u64, struck: bool, snap: &SafetySnapshot| {
-                fight.is_over(Duration::from_secs(at_s), struck, snap, 300.0)
+                let may_rest = snap.is_shaded(300.0) || snap.cannot_move();
+                fight.is_over(Duration::from_secs(at_s), struck, snap, may_rest)
             };
             let resting = safe_snapshot();
             assert!(!look(0, true, &resting) && !look(59, false, &resting), "too early");
@@ -2213,7 +2214,7 @@ mod tests {
 
         let (mut fight, mut worn) = (Fight::default(), safe_snapshot());
         worn.hull_damage = 65.3;
-        let mut look = |at_s| fight.is_over(Duration::from_secs(at_s), false, &worn, 300.0);
+        let mut look = |at_s| fight.is_over(Duration::from_secs(at_s), false, &worn, true);
         assert!(!look(0) && !look(60), "nobody has attacked it");
     }
 
@@ -2691,6 +2692,21 @@ mod tests {
             "10 idle ticks must stay well under Ghost Protocol's 20 req/s cap (~7-8 req/s), got {}",
             client.history().len()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cover_seen_at_the_speed_of_a_leap_is_placed_from_where_the_ship_was_then() {
+        let rock = [500_000.0, 0.0, 40_000.0];
+        let mut game = LeapGame::new([500_000.0, 2_000.0, 0.0], [0.0; 3], 0.0);
+        (game.rock, game.velocity, game.reply_gap_s) = (Some((rock, 60.0)), [0.0, 0.0, 6_000.0], 0.02);
+        let mut cache = StaggeredPollCache::new();
+        let limits = SafetyLimits::default();
+        let (snap, extras) = read_live_tick_batch(&mut game, &limits, &mut cache).await.unwrap();
+        let overlay = LocalOverlay::default();
+        let ws = build_live_world_state_from_tick(&mut game, &snap, &extras, &overlay, &mut cache).await;
+        // From one reply to the next the ship flies 120 m, and more than 400 m since the look before.
+        let off_m = norm(sub(ws.occluders[0].pos, rock));
+        assert!(off_m < 130.0, "{off_m:.0} m off");
     }
 
     #[tokio::test]
