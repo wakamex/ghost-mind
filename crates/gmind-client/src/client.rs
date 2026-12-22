@@ -3,7 +3,7 @@
 use crate::events::EventFeed;
 use crate::registry::Instance;
 use crate::token_store::TokenRecord;
-use crate::traits::{GameError, GhostClient, MAX_BATCH_CALLS, rate_limit_wait};
+use crate::traits::{GameError, GhostClient, KeptReply, MAX_BATCH_CALLS, rate_limit_wait};
 use crate::transport::Transport;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -44,6 +44,7 @@ pub struct Client {
     next_id: u64,
     events: Option<Arc<EventFeed>>,
     events_seen: u64,
+    temperature: Option<KeptReply>,
 }
 
 impl Client {
@@ -68,6 +69,7 @@ impl Client {
             next_id: 1,
             events: None,
             events_seen: 0,
+            temperature: None,
         };
         let reply = client
             .request("handshake", json!({"ctl_version": CTL_VERSION}))
@@ -438,6 +440,10 @@ impl GhostClient for Client {
 
     async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
         Client::call_batch(self, calls).await
+    }
+
+    fn kept_temperature(&mut self) -> Option<&mut Option<KeptReply>> {
+        Some(&mut self.temperature)
     }
 
     /// Waits until one of the named events or an urgent one arrives on the feed this client follows,

@@ -3,6 +3,7 @@
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 use std::time::Duration;
+use tokio::time::Instant;
 
 /// Maximum number of read commands allowed in one Ghost Protocol JSON-RPC batch frame.
 pub const MAX_BATCH_CALLS: usize = 16;
@@ -47,6 +48,14 @@ impl std::fmt::Display for GameError {
 
 impl std::error::Error for GameError {}
 
+/// A reply kept for later looks, with the time it came and the ship's place then.
+#[derive(Debug, Clone)]
+pub struct KeptReply {
+    pub at: Instant,
+    pub place: Option<[f64; 3]>,
+    pub reply: Value,
+}
+
 /// Minimal async client interface shared between live `Client` and offline test clients.
 #[allow(async_fn_in_trait)]
 pub trait GhostClient {
@@ -74,6 +83,12 @@ pub trait GhostClient {
             out.push(self.call(command, arguments.clone()).await);
         }
         Ok(out)
+    }
+
+    /// Room for the last temperature reading, for callers that can do without a new one while it holds.
+    /// A client without such room has the temperature read at every look.
+    fn kept_temperature(&mut self) -> Option<&mut Option<KeptReply>> {
+        None
     }
 }
 

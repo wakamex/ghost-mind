@@ -13,8 +13,9 @@
 
 use anyhow::{Result, anyhow};
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
-use gmind_client::{GameError, GhostClient, MockClient};
+use gmind_client::{GameError, GhostClient, KeptReply, MockClient};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::time::Duration;
 
 const CRUISE_MPS: f64 = 77.7;
@@ -75,6 +76,9 @@ pub(crate) struct LeapGame {
     /// Points plotted and points cast to, in order.
     pub plots: Vec<Vec3>,
     pub casts: Vec<Vec3>,
+    pub aborts: usize,
+    /// How often each command was sent.
+    pub calls: HashMap<String, usize>,
     /// Centre and radius of something the game does not list, which breaks every cast through it.
     pub cover: Option<(Vec3, f64)>,
     /// Time between each cast being lined up and committed.
@@ -105,6 +109,7 @@ pub(crate) struct LeapGame {
     requests_left: f64,
     guided: Option<(Vec3, f64)>,
     last_end: Value,
+    temperature: Option<KeptReply>,
 }
 
 impl LeapGame {
@@ -162,6 +167,8 @@ impl LeapGame {
             closest_m: f64::INFINITY,
             plots: Vec::new(),
             casts: Vec::new(),
+            aborts: 0,
+            calls: HashMap::new(),
             cover: None,
             commit_delays_s: Vec::new(),
             too_early: 0,
@@ -180,6 +187,7 @@ impl LeapGame {
             requests_left: REQUESTS_AT_ONCE,
             guided: None,
             last_end: Value::Null,
+            temperature: None,
         }
     }
 
@@ -357,6 +365,8 @@ impl LeapGame {
                 self.last_end = Value::Null;
                 json!({"issued": true})
             }
+            // A plotted cast keeps the Leap from engaging, without a word.
+            "activate_module" if self.plotted.is_some() => json!({"issued": true}),
             "activate_module" => {
                 assert_eq!(args["module_id"], json!(LEAP_ID));
                 self.end_flight("leap engaged: the Leap holds the throttle at full; release it with deactivate_module or stop");
@@ -432,6 +442,7 @@ impl LeapGame {
                 json!({"committed": true, "charge_s": 13.9})
             }
             "cast_abort" => {
+                self.aborts += 1;
                 self.plotted = None;
                 json!({"aborted": true})
             }
@@ -516,7 +527,7 @@ fn turned(from: Vec3, to: Vec3, angle: f64) -> Vec3 {
 }
 
 impl LeapGame {
-    async fn pass(&mut self, seconds: f64) {
+    pub async fn pass(&mut self, seconds: f64) {
         self.advance(seconds);
         tokio::time::advance(Duration::from_secs_f64(seconds)).await;
     }
@@ -530,6 +541,7 @@ impl LeapGame {
 impl GhostClient for LeapGame {
     async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
         let read = command.starts_with("get_") || command.starts_with("list_");
+        *self.calls.entry(command.into()).or_default() += 1;
         self.take_requests(1);
         self.pass(if read { READ_S } else { self.order_s }).await;
         match self.reply(command, &arguments) {
@@ -544,12 +556,17 @@ impl GhostClient for LeapGame {
         self.pass(if starts_tick { READ_S + self.tick_s } else { READ_S }).await;
         let mut replies = Vec::new();
         for (command, arguments) in calls {
+            *self.calls.entry(command.to_string()).or_default() += 1;
             replies.push(match self.reply(command, arguments) {
                 Some(reply) => reply,
                 None => self.mock.call(command, arguments.clone()).await,
             });
         }
         Ok(replies)
+    }
+
+    fn kept_temperature(&mut self) -> Option<&mut Option<KeptReply>> {
+        Some(&mut self.temperature)
     }
 
     fn holds_lease(&self) -> bool {

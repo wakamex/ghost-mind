@@ -1551,8 +1551,6 @@ async fn post_jump_transient_strain_holds_without_escape_cast_but_high_grace_sti
         json!({"shell_points": 0.0, "shell_points_cap": 100.0, "effects": [{"key": "temporal_drift", "name": "Strain", "armed": true, "grace": 0.35, "triggered": false}]}),
     );
     client2.push_reply("get_cast_status", json!({"arrival": null, "charging": false, "phase": null, "plot": null}));
-    client2.push_reply("get_cast_status", json!({"arrival": null, "charging": false, "phase": null, "plot": null}));
-    client2.push_reply("get_cast_status", json!({"arrival": null, "charging": false, "phase": null, "plot": null}));
     client2.push_reply("get_cast_status", json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "aligning": true, "off_rad": 0.001}}));
     client2.set_default("get_cast_status", json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}));
     cfg.max_ticks = 3;

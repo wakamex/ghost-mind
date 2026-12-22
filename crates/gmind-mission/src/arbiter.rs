@@ -47,7 +47,7 @@ use crate::runner::{
 use crate::safety::{
     CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K, SafetyLimits, SafetySnapshot,
     StaggeredPollCache, build_live_world_state_from_tick, craft_player_hold,
-    evaluate_backup_decision, read_live_tick_batch,
+    evaluate_backup_decision, is_cast_plotted, read_live_tick_batch,
 };
 use crate::stack::load_stacked_missions_from_file;
 use crate::step::{ModuleTarget, Step, Target};
@@ -1007,6 +1007,15 @@ impl EscapeMode {
     }
 }
 
+/// Whether the safety chain, an attack or the heat calls for an escape.
+fn escape_needed(world: &ArbiterWorld, base_hull: f64, limits: &SafetyLimits) -> bool {
+    matches!(world.chain_state, ChainState::Open { .. })
+        || !world.snap.aggressors.is_empty()
+        || world.snap.hull_damage > base_hull + 0.5
+        || (!world.snap.is_shaded(limits.sunlit_k)
+            && world.snap.internal_k >= world.snap.overheat_at_k - limits.overheat_margin_k)
+}
+
 /// Result of one tick of `EscapeMode`.
 #[derive(Debug, Clone)]
 pub enum EscapeTick {
@@ -1040,14 +1049,7 @@ impl EscapeMode {
         base_hull: f64,
         options: &RunOptions,
     ) -> EscapeTick {
-        let combat_or_heat_hazard = !world.snap.aggressors.is_empty()
-            || world.snap.hull_damage > base_hull + 0.5
-            || (!world.snap.is_shaded(options.limits.sunlit_k)
-                && world.snap.internal_k
-                    >= world.snap.overheat_at_k - options.limits.overheat_margin_k);
-        let chain_open = matches!(world.chain_state, ChainState::Open { .. });
-
-        if chain_open || combat_or_heat_hazard {
+        if escape_needed(world, base_hull, &options.limits) {
             let (contact_label, reason, plan, drops_mission) = match &world.chain_state {
                 ChainState::Open {
                     contact,
@@ -1793,6 +1795,7 @@ async fn run_arbiter_daemon_session_inner(
     let mut poll_cache = StaggeredPollCache::new();
     let mut contacts = ContactTracker::default();
     let mut escape = EscapeMode::default();
+    let mut cast_plotted = false;
     let mut atlas = config
         .atlas_path
         .as_deref()
@@ -2567,7 +2570,7 @@ async fn run_arbiter_daemon_session_inner(
         tick_escape_options.duel_policy = duel_policy.clone();
         tick_escape_options.fight_back = effective_fight_back;
 
-        let world = ArbiterWorld {
+        let mut world = ArbiterWorld {
             tick: ticks,
             now_ms: now_ms(),
             snap,
@@ -2594,6 +2597,14 @@ async fn run_arbiter_daemon_session_inner(
         let mut proposals = Vec::new();
         let mut blocked_slots = HashSet::new();
         let was_escaping = escape.active;
+
+        // An escape begins by calling off a plotted cast.
+        if escape_needed(&world, base_hull, &tick_escape_options.limits) {
+            if !was_escaping || cast_plotted {
+                cast_plotted = is_cast_plotted(client).await;
+            }
+            world.ws.cast_plotted = cast_plotted;
+        }
 
         match escape.tick(&world, base_hull, &tick_escape_options) {
             EscapeTick::Nominal => {}
@@ -6307,7 +6318,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn daemon_escape_turns_leaps_and_lets_go_in_the_shade_it_chose() {
         let (mut game, shade) = game_with_far_shade();
+        // Someone has plotted a cast by hand.
+        game.call("cast_plot", json!({"x": 9e9, "y": 0.0, "z": 0.0})).await.unwrap();
         watch_game(&mut game, "escape_leap", 90, None).await;
+        assert_eq!((game.aborts, game.calls["get_cast_status"]), (1, 2));
         assert_eq!((game.engaged.len(), game.refused_flights), (1, 0));
         assert!(!game.leaping(), "the Leap was never let go");
         let left = norm(sub(shade, game.position));

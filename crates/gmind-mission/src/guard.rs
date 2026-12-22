@@ -18,7 +18,7 @@ use crate::runner::{
 };
 use crate::safety::{
     SafetySnapshot, StaggeredPollCache, build_live_world_state, build_live_world_state_cached,
-    read_safety_snapshot,
+    is_cast_plotted, read_safety_snapshot,
 };
 use anyhow::{Result, bail};
 pub use ghost_world::cast::{
@@ -930,7 +930,7 @@ pub async fn execute_guard_escape(
 ) -> Result<BackupExecution> {
     let power_restored = ensure_ship_power(client, ws.ship_powered).await;
 
-    if ws.cast_plotted {
+    if is_cast_plotted(client).await {
         let _ = client.call("cast_abort", json!({})).await;
     }
     if ws.docking_mode {
@@ -1415,6 +1415,10 @@ mod tests {
         client.set_default("cast_plot", json!({"ok": true}));
         client.push_reply(
             "get_cast_status",
+            json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": false, "off_rad": 1.0}}),
+        );
+        client.push_reply(
+            "get_cast_status",
             json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 0.0001}}),
         );
         client.set_default(
@@ -1500,8 +1504,10 @@ mod tests {
         let cmds: Vec<&str> = client.history().iter().map(|c| c.command.as_str()).collect();
         let pos_power = cmds.iter().position(|&c| c == "set_ship_power").unwrap();
         let pos_dock = cmds.iter().position(|&c| c == "cancel_docking").unwrap();
+        let pos_abort = cmds.iter().position(|&c| c == "cast_abort").unwrap();
         let pos_commit = cmds.iter().position(|&c| c == "cast_commit").unwrap();
         assert!(pos_power < pos_dock && pos_dock < pos_commit, "cmds: {cmds:?}");
+        assert!(pos_abort < pos_dock, "cmds: {cmds:?}");
     }
 
     #[test]

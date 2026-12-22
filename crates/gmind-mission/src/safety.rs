@@ -5,13 +5,15 @@
 //! with `ghost_world::safety_filter`, and selects `BackupPlan` escape trajectories when preempted.
 
 use crate::overlay::{AvoidZone, LocalOverlay, PilotProfile, PilotThreatAction};
-use crate::resolve::{DEFAULT_SHADE_CLEARANCE_M, add, parse_vec3, scale, try_exact_hull_shade_point};
+use crate::resolve::{
+    DEFAULT_SHADE_CLEARANCE_M, add, norm, parse_vec3, scale, sub, try_exact_hull_shade_point,
+};
 use anyhow::{Context, Result};
 use ghost_world::safety_filter::{
     BackupPlan, LiveOccluder, NearbyPlayer, NearbyRaider, ProposedAction, SafetyCalibration,
     SafetyDecision, ThreatSnapshot, WorldState, evaluate_safety_filter,
 };
-use gmind_client::GhostClient;
+use gmind_client::{GhostClient, KeptReply};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -164,7 +166,6 @@ struct CachedOccluder {
 pub struct LiveTickExtras {
     pub dock_status: Option<Value>,
     pub flight_input: Option<Value>,
-    pub cast_status: Option<Value>,
     pub abilities: Option<Value>,
     pub beam_state: Option<Value>,
 }
@@ -1211,7 +1212,7 @@ async fn build_live_world_state_inner(
         }
     }
 
-    // 5. Dock, cast, and ability status (reused from batched 1 Hz tick when provided).
+    // 5. Dock and ability status (reused from batched 1 Hz tick when provided).
     let dock_val = match extras.and_then(|e| e.dock_status.clone()) {
         Some(v) => Some(v),
         None if extras.is_some() => None,
@@ -1220,16 +1221,6 @@ async fn build_live_world_state_inner(
     if let Some(dock) = dock_val {
         ws.docking_mode = dock["docking_mode"].as_bool().unwrap_or(false);
         ws.docked = dock["docked"].as_bool().unwrap_or(false);
-    }
-
-    let cast_val = match extras.and_then(|e| e.cast_status.clone()) {
-        Some(v) => Some(v),
-        None if extras.is_some() => None,
-        None => client.call("get_cast_status", json!({})).await.ok(),
-    };
-    if let Some(cast) = cast_val {
-        ws.cast_plotted = ghost_world::cast::parse_cast_status(&cast)
-            .is_some_and(|st| st.plotted);
     }
 
     let abilities_val = match extras.and_then(|e| e.abilities.clone()) {
@@ -1320,11 +1311,61 @@ impl SafetyVerdict {
     }
 }
 
-/// Reads the 6 essential 1 Hz telemetry polls (`get_ship_state`, `get_temperature`,
-/// `get_shell_status`, `get_vitals`, `list_ships`, `get_cast_status`) plus staggered secondary
-/// polls (`get_dock_status`, `get_flight_input`, `list_abilities`, and `get_beam_state` when a
-/// beam `module_id` is cached) in ONE `call_batch` RPC so steady-state Pipe 3 traffic stays at
-/// ~7 req/s, well below Ghost Protocol's ~20 req/s per-connection rate limit.
+/// How long a temperature reading holds for a cool ship that stays at its place in the shade. Full
+/// sunlight warms a ship by up to 13 K/s, so it takes longer than this from 300 K to the usual limit of
+/// 450 K.
+const COOL_READING_HOLDS: Duration = Duration::from_secs(10);
+/// How long a reading holds for any other ship.
+const READING_HOLDS: Duration = Duration::from_secs(1);
+/// Distance within which a ship is still at the place where its temperature was read.
+const SAME_PLACE_M: f64 = 25.0;
+
+/// The temperature for a look at the ship, read again only when it can have changed. It follows the
+/// place and the light, and under attack it has jumped by 115 K in a second, so then every look reads
+/// it. So does the first look after the ship has come to rest somewhere else.
+async fn read_temperature(
+    client: &mut impl GhostClient,
+    ship: &Value,
+    ships: &Value,
+    limits: &SafetyLimits,
+) -> Result<Value> {
+    let place = parse_vec3(&ship["position"]);
+    let moving = ship["speed"].as_f64().unwrap_or(0.0) >= CRAFT_PARKED_SPEED_MPS;
+    let mut others = ships["ships"].as_array().into_iter().flatten();
+    let attacked = others.any(|s| s["attacking_me"] == true || s["targeting_me"] == true);
+    let kept = client.kept_temperature().and_then(|kept| kept.as_ref()).filter(|kept| {
+        let here = match (place, kept.place) {
+            (Some(now), Some(then)) => norm(sub(now, then)) < SAME_PLACE_M,
+            (now, then) => now == then,
+        };
+        let below_sunlit = |key: &str| kept.reply[key].as_f64().is_some_and(|k| k < limits.sunlit_k);
+        let cool = below_sunlit("external") && below_sunlit("internal");
+        let holds = if here && cool { COOL_READING_HOLDS } else { READING_HOLDS };
+        !attacked && (here || moving) && kept.at.elapsed() < holds
+    });
+    if let Some(kept) = kept {
+        return Ok(kept.reply.clone());
+    }
+    let reply =
+        client.call("get_temperature", json!({})).await.context("get_temperature failed")?;
+    if let Some(kept) = client.kept_temperature() {
+        let at = tokio::time::Instant::now();
+        *kept = Some(KeptReply { at, place, reply: reply.clone() });
+    }
+    Ok(reply)
+}
+
+/// Whether a cast is plotted, which keeps the Leap from engaging.
+pub(crate) async fn is_cast_plotted(client: &mut impl GhostClient) -> bool {
+    let status = client.call("get_cast_status", json!({})).await.unwrap_or_default();
+    ghost_world::cast::parse_cast_status(&status).is_some_and(|cast| cast.plotted)
+}
+
+/// Reads what the guard needs every second (`get_ship_state`, `get_shell_status`, `get_vitals`,
+/// `list_ships`) plus staggered secondary polls (`get_dock_status`, `get_flight_input`,
+/// `list_abilities`, and `get_beam_state` when a beam `module_id` is cached) in ONE `call_batch` RPC,
+/// and the temperature when it can have changed, so steady-state Pipe 3 traffic stays at ~5 req/s,
+/// well below Ghost Protocol's ~20 req/s per-connection rate limit.
 pub async fn read_live_tick_batch(
     client: &mut impl GhostClient,
     limits: &SafetyLimits,
@@ -1333,11 +1374,9 @@ pub async fn read_live_tick_batch(
     let (poll_dock, poll_flight, poll_abilities, poll_beam) = cache.plan_secondary_batch_polls();
     let mut calls: Vec<(&str, Value)> = Vec::with_capacity(10);
     calls.push(("get_ship_state", json!({})));
-    calls.push(("get_temperature", json!({})));
     calls.push(("get_shell_status", json!({})));
     calls.push(("get_vitals", json!({})));
     calls.push(("list_ships", json!({})));
-    calls.push(("get_cast_status", json!({})));
     if poll_dock {
         calls.push(("get_dock_status", json!({})));
     }
@@ -1360,10 +1399,6 @@ pub async fn read_live_tick_batch(
         .next()
         .context("missing get_ship_state reply")?
         .context("get_ship_state failed")?;
-    let temp = iter
-        .next()
-        .context("missing get_temperature reply")?
-        .context("get_temperature failed")?;
     let shell = iter
         .next()
         .context("missing get_shell_status reply")?
@@ -1376,7 +1411,6 @@ pub async fn read_live_tick_batch(
         .next()
         .context("missing list_ships reply")?
         .context("list_ships failed")?;
-    let cast_status = iter.next().and_then(Result::ok);
 
     if poll_dock && let Some(v) = iter.next().and_then(Result::ok) {
         cache.cached_dock_status = Some(v);
@@ -1391,13 +1425,13 @@ pub async fn read_live_tick_batch(
         cache.cached_beam_state = Some(v);
     }
 
+    let temp = read_temperature(client, &ship, &ships, limits).await?;
     let snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
     cache.last_speed_mps = snap.speed;
 
     let extras = LiveTickExtras {
         dock_status: cache.cached_dock_status.clone(),
         flight_input: cache.cached_flight_input.clone(),
-        cast_status,
         abilities: cache.cached_abilities.clone(),
         beam_state: cache.cached_beam_state.clone(),
     };
@@ -1405,7 +1439,8 @@ pub async fn read_live_tick_batch(
     Ok((snap, extras))
 }
 
-/// Reads ship state, temperature, shell status, vitals, and nearby ships in one 5-call batch.
+/// Reads ship state, shell status, vitals, and nearby ships in one batch, and the temperature when it
+/// can have changed.
 pub async fn read_safety_snapshot(
     client: &mut impl GhostClient,
     limits: &SafetyLimits,
@@ -1413,7 +1448,6 @@ pub async fn read_safety_snapshot(
     let batch = client
         .call_batch(&[
             ("get_ship_state", json!({})),
-            ("get_temperature", json!({})),
             ("get_shell_status", json!({})),
             ("get_vitals", json!({})),
             ("list_ships", json!({})),
@@ -1426,10 +1460,6 @@ pub async fn read_safety_snapshot(
         .next()
         .context("missing get_ship_state reply")?
         .context("get_ship_state failed")?;
-    let temp = iter
-        .next()
-        .context("missing get_temperature reply")?
-        .context("get_temperature failed")?;
     let shell = iter
         .next()
         .context("missing get_shell_status reply")?
@@ -1443,6 +1473,7 @@ pub async fn read_safety_snapshot(
         .context("missing list_ships reply")?
         .context("list_ships failed")?;
 
+    let temp = read_temperature(client, &ship, &ships, limits).await?;
     Ok(snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits))
 }
 
@@ -1787,6 +1818,7 @@ pub fn evaluate_inflight(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::leap_game::LeapGame;
 
     #[test]
     fn cargo_fuel_counts_only_stacks_the_game_can_load() {
@@ -1957,6 +1989,55 @@ mod tests {
         assert!(woke, "object event must wake list_nearby within 3 ticks");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn the_temperature_is_read_again_only_when_it_can_have_changed() {
+        /// Temperature readings in five ticks of a second.
+        async fn readings(game: &mut LeapGame) -> usize {
+            let count = |game: &LeapGame| game.calls.get("get_temperature").copied().unwrap_or(0);
+            let before = count(game);
+            let mut cache = StaggeredPollCache::new();
+            for _ in 0..5 {
+                read_live_tick_batch(game, &SafetyLimits::default(), &mut cache).await.unwrap();
+            }
+            count(game) - before
+        }
+        let ship = |ball_id: &str, attacking: bool| {
+            json!({"ships": [{"ball_id": ball_id, "npc": true, "attacking_me": attacking}]})
+        };
+
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.tick_s = 0.95;
+        assert_eq!(readings(&mut game).await, 1, "at rest in the shade");
+        assert_eq!(readings(&mut game).await, 0, "still there");
+        assert_eq!(readings(&mut game).await, 1, "still there after 10 s");
+        // A cast or a jump has brought the ship elsewhere.
+        game.position[1] += 9e9;
+        assert_eq!(readings(&mut game).await, 1, "at rest somewhere else");
+        game.mock.set_default("list_ships", ship("raider-1", false));
+        assert_eq!(readings(&mut game).await, 0, "watched");
+        game.mock.set_default("list_ships", ship("raider-1", true));
+        assert_eq!(readings(&mut game).await, 5, "attacked");
+        game.mock.set_default("list_ships", ship("raider-1", false));
+        // The only rock is far away, so the ship is in sunlight.
+        game.position[1] += 9e9;
+        game.rock = Some(([400_000.0, 0.0, 0.0], 300.0));
+        assert_eq!(readings(&mut game).await, 5, "in sunlight");
+
+        // A ship on its way has a reading a second, however often it looks.
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.call("fly_to", json!({"x": 0.0, "y": 0.0, "z": 0.0, "distance": 50.0})).await.unwrap();
+        game.pass(5.0).await;
+        game.tick_s = 0.2;
+        assert_eq!(readings(&mut game).await, 2, "under way");
+        // Where it comes to rest, a reading from the way no longer counts.
+        let on_the_way = game.calls["get_temperature"];
+        game.call("stop", json!({})).await.unwrap();
+        game.velocity = [0.0; 3];
+        game.position[0] -= 100.0;
+        read_safety_snapshot(&mut game, &SafetyLimits::default()).await.unwrap();
+        assert_eq!(game.calls["get_temperature"], on_the_way + 1, "come to rest");
+    }
+
     #[tokio::test]
     async fn staggered_cache_caches_suns_modules_and_occluder_shapes_across_ticks() {
         let mut client = gmind_client::MockClient::new();
@@ -2019,7 +2100,7 @@ mod tests {
 
         let count = |cmd: &str| client.history().iter().filter(|c| c.command == cmd).count();
         assert_eq!(count("get_ship_state"), 10, "core 1 Hz poll runs every tick");
-        assert_eq!(count("get_cast_status"), 10, "core 1 Hz cast poll runs every tick");
+        assert_eq!(count("get_cast_status"), 0, "only an escape needs the cast status");
         assert!(
             (2..=4).contains(&count("get_flight_input")),
             "idle get_flight_input must stagger across 10 ticks, got {}",
