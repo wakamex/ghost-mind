@@ -329,6 +329,15 @@ fn is_refuel_full_refusal(err_text: &str) -> bool {
         || lower.contains("no space")
 }
 
+/// Whether a stack has no more to give: it loaded nothing, or less than was asked for. The cargo list can
+/// show more of a stack than the game finds there, and then every further load only replaces what the
+/// ship has burnt since the last one.
+fn stack_is_spent(reply: &Value) -> bool {
+    let kg = |key: &str| reply[key].as_f64();
+    let fell_short = kg("amount").zip(kg("requested")).is_some_and(|(got, asked)| got < asked - 1.0);
+    reply["pending"] != true && (reply["loads"].as_u64().unwrap_or(0) == 0 || fell_short)
+}
+
 /// Waits until a load the game reports as pending shows in the bays, which over 30 loads took 1 s as
 /// a rule and 2.4 s at most. Other loads show at once.
 async fn wait_for_fuel(
@@ -444,14 +453,14 @@ pub async fn refuel_bays_from_cargo(
         let pending = res["pending"].as_bool().unwrap_or(false);
         loads_total += loads;
         last_res = res;
-        if !pending && loads == 0 {
+        if !pending && loads > 0 && amount.is_some() {
+            break;
+        }
+        if stack_is_spent(&last_res) {
             // Bay rejected this stack/fuel type (e.g. Field Fuel when bays hold D-Fuel): skip it
             // and try the next fuel stack in cargo instead of spinning on the same item_id.
             skipped.insert(stack_key);
             continue;
-        }
-        if !pending && amount.is_some() {
-            break;
         }
         if pending {
             wait_for_fuel(client, before_round_fuel, options).await;
@@ -579,12 +588,12 @@ pub async fn execute_refuel(
         let pending = res["pending"].as_bool().unwrap_or(false);
         loads_total += loads;
         last_res = res;
-        if !pending && loads == 0 {
+        if !pending && loads > 0 && amount.is_some() {
+            break;
+        }
+        if stack_is_spent(&last_res) {
             skipped.insert(stack_key);
             continue;
-        }
-        if !pending && amount.is_some() {
-            break;
         }
         if pending {
             wait_for_fuel(client, snap.fuel, ctx.options).await;
@@ -961,6 +970,44 @@ mod tests {
         execute_refuel(&mut client, None, Some("D-Fuel"), None, None, &mut ctx).await.unwrap();
         refuel_bays_from_cargo(&mut client, None, None, None, None, &opts).await.unwrap();
         assert_eq!(refuels(&client), vec![json!(6000), json!(6000)]);
+    }
+
+    #[tokio::test]
+    async fn refuel_goes_on_with_the_next_stack_when_one_gives_less_than_asked() {
+        let opts = fast_opts();
+        for step in [true, false] {
+            let mut client = MockClient::new();
+            seed_clean(&mut client);
+            client.set_default(
+                "list_cargo",
+                json!({"items": [
+                    {"item_id": 1, "type_id": 98667, "type_name": "D-Fuel", "quantity": 554.9},
+                    {"item_id": 2, "type_id": 98667, "type_name": "D-Fuel", "quantity": 147.0}
+                ]}),
+            );
+            client.push_reply(
+                "refuel",
+                json!({"amount": 66.6, "loads": 2, "pending": false, "requested": 199}),
+            );
+            client.push_reply(
+                "refuel",
+                json!({"amount": 133.0, "loads": 1, "pending": false, "requested": 133}),
+            );
+            client.set_default(
+                "refuel",
+                json!({"amount": 0.03, "loads": 1, "pending": false, "requested": 1}),
+            );
+            if step {
+                let mut ctx = ExecContext::new(0.0, &opts);
+                execute_refuel(&mut client, None, None, None, None, &mut ctx).await.unwrap();
+            } else {
+                refuel_bays_from_cargo(&mut client, None, None, None, None, &opts).await.unwrap();
+            }
+            let calls = client.history().iter().filter(|c| c.command == "refuel");
+            let stacks: Vec<&Value> = calls.map(|c| &c.arguments["item_id"]).collect();
+            assert_eq!(stacks[..2], [&json!(1), &json!(2)]);
+            assert!(stacks[2..].iter().all(|&id| id == &json!(2)), "{stacks:?}");
+        }
     }
 
     #[tokio::test]
