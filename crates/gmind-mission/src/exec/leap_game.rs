@@ -605,6 +605,10 @@ impl LeapGame {
             let now = |at: f64| (self.time_s - jumped_s - at).abs() < STEP_S / 2.0;
             if now(JUMP_S[0]) {
                 self.events.push("jumped");
+                self.signal("jumped", json!({
+                    "from_solar_system_id": 30_000_001, "to_solar_system_id": 30_000_002,
+                    "to_solar_system_name": "SYS-B"
+                }));
             } else if now(JUMP_S[2]) {
                 (self.position, self.velocity) = ([4.0e12, 0.0, 0.0], [0.0; 3]);
             }

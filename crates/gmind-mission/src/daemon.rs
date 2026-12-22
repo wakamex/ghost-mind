@@ -100,6 +100,14 @@ impl LeaseHeartbeat {
     }
 }
 
+/// A jump through a gate, by the ids of the two systems and the name of the second.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateJump {
+    pub from: u64,
+    pub to: u64,
+    pub to_name: Option<String>,
+}
+
 /// Lock-free signal flags populated by Pipe 1 (`into_events`) and consumed by the owner loop /
 /// shadow poller. Includes an immediate `tokio::sync::Notify` wakeup so incoming events cut
 /// tick latency to <1 ms without polling or lock contention.
@@ -112,7 +120,6 @@ pub struct EventSignals {
     pub industry_job_ready: AtomicBool,
     pub object_changed: AtomicBool,
     pub dock_changed: AtomicBool,
-    pub jumped: AtomicBool,
     pub scan_finished: AtomicBool,
     pub cast_arrived: AtomicBool,
     /// Whether a cast has taken the ship to where it was cast.
@@ -120,6 +127,9 @@ pub struct EventSignals {
     pub events_received: AtomicU64,
     /// Counts the events that change what a goal can do, such as an object coming into view.
     pub changes: AtomicU64,
+    gate_jumps: Mutex<Vec<GateJump>>,
+    /// Where the last cast came down. 0 when the ship has jumped since.
+    cast_to: AtomicU64,
     /// Every event, for the client whose waits inside a step end when theirs arrives.
     pub feed: Arc<EventFeed>,
     combat_messages: Mutex<VecDeque<(u64, Value)>>,
@@ -215,7 +225,15 @@ impl EventSignals {
                 urgent_wake = true;
             }
             "jumped" => {
-                self.jumped.store(true, Ordering::Release);
+                let system = |key: &str| payload[key].as_u64().unwrap_or(0);
+                let (from, to) = (system("from_solar_system_id"), system("to_solar_system_id"));
+                // A cast to another system ends with a jump, too.
+                if self.cast_to.swap(0, Ordering::AcqRel) != to
+                    && let Ok(mut jumps) = self.gate_jumps.lock()
+                {
+                    let to_name = payload["to_solar_system_name"].as_str().map(str::to_owned);
+                    jumps.push(GateJump { from, to, to_name });
+                }
                 urgent_wake = true;
             }
             "scan_finished" => {
@@ -224,6 +242,7 @@ impl EventSignals {
             }
             "cast_arrived" => {
                 self.cast_arrived.store(true, Ordering::Release);
+                self.cast_to.store(payload["solar_system_id"].as_u64().unwrap_or(0), Ordering::Release);
                 if cast_got_away(&payload) {
                     // Whoever hit or locked the ship before the cast is not where it is now.
                     for signal in
@@ -275,9 +294,9 @@ impl EventSignals {
         self.dock_changed.swap(false, Ordering::AcqRel)
     }
 
-    /// Consumes the one-shot `jumped` flag (used to detect Stargate jump-in transitions).
-    pub fn take_jumped(&self) -> bool {
-        self.jumped.swap(false, Ordering::AcqRel)
+    /// The gate jumps since the last call.
+    pub fn take_gate_jumps(&self) -> Vec<GateJump> {
+        self.gate_jumps.lock().map(|mut jumps| std::mem::take(&mut *jumps)).unwrap_or_default()
     }
 
     pub fn take_scan_finished(&self) -> bool {
@@ -1482,10 +1501,7 @@ pub async fn run_shadow_session(
         }
 
         // Passive gate jump logging with destination system security/status.
-        let saw_jump = signals.take_jumped();
-        let sys_changed =
-            snap.solar_system_id != 0 && prev_sys.is_some_and(|p| p != snap.solar_system_id);
-        if saw_jump || sys_changed {
+        if let Some(jump) = signals.take_gate_jumps().last() {
             let map_info = client
                 .call("get_map_info", json!({"system": ""}))
                 .await
@@ -1499,8 +1515,8 @@ pub async fn run_shadow_session(
                 "gate_jump",
                 json!({
                     "source": "passive",
-                    "origin_system_id": prev_sys,
-                    "dest_system_id": snap.solar_system_id,
+                    "origin_system_id": jump.from,
+                    "dest_system_id": jump.to,
                     "dest_system_name": dest_name,
                     "dest_security": dest_security,
                     "dest_status": dest_status,
@@ -3019,6 +3035,28 @@ mod tests {
             let changes = signals.changes.load(Ordering::Acquire) - changes;
             assert_eq!(changes, u64::from(change), "{event}");
         }
+    }
+
+    #[test]
+    fn a_jump_goes_through_a_gate_unless_it_ends_a_cast() {
+        let signals = EventSignals::new();
+        let tell = |event: &str, payload: Value| {
+            signals.ingest(&json!({"event": event, "payload": payload}), None);
+        };
+        let cast = |to: u64| tell("cast_arrived", json!({"outcome": "arrived", "solar_system_id": to}));
+        let jump = |from: u64, to: u64| {
+            tell("jumped", json!({"from_solar_system_id": from, "to_solar_system_id": to}));
+        };
+        cast(1);
+        for (from, to) in [(1, 2), (2, 3), (3, 2), (2, 1)] {
+            jump(from, to);
+        }
+        cast(4);
+        jump(1, 4);
+        jump(4, 5);
+        let gates: Vec<_> = signals.take_gate_jumps().iter().map(|jump| (jump.from, jump.to)).collect();
+        assert_eq!(gates, [(1, 2), (2, 3), (3, 2), (2, 1), (4, 5)]);
+        assert_eq!(signals.take_gate_jumps(), []);
     }
 
     #[test]

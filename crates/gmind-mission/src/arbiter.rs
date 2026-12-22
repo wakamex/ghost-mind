@@ -2024,16 +2024,25 @@ async fn run_arbiter_daemon_session_inner(
         status.solar_system_id = Some(snap.solar_system_id);
         status.external_k = Some(snap.external_k);
 
-        let saw_jump_event = signals.take_jumped();
+        let gate_jumps = signals.take_gate_jumps();
         let prev_sys_before_tick = prev_solar_system_id;
         let sys_changed = snap.solar_system_id != 0
             && prev_solar_system_id.is_some_and(|prev| prev != snap.solar_system_id);
         if snap.solar_system_id != 0 {
             prev_solar_system_id = Some(snap.solar_system_id);
         }
-        if saw_jump_event || sys_changed {
+        for jump in &gate_jumps {
+            atlas.record_gate_link(jump.from, None, jump.to, jump.to_name.as_deref(), now_ms());
+        }
+        if let Some(ref path) = config.atlas_path
+            && !gate_jumps.is_empty()
+        {
+            let _ = atlas.save(path);
+        }
+        if sys_changed || !gate_jumps.is_empty() {
             last_jump_at = Some(Instant::now());
             if !escape.active
+                && let Some(jump) = gate_jumps.last()
                 && let Some(ref sink) = base_options.log
             {
                 let map_info = client
@@ -2044,29 +2053,13 @@ async fn run_arbiter_daemon_session_inner(
                     .as_ref()
                     .map(extract_system_security)
                     .unwrap_or((None, None, None));
-                if let Some(prev_id) = prev_sys_before_tick
-                    && prev_id != 0
-                    && snap.solar_system_id != 0
-                    && prev_id != snap.solar_system_id
-                {
-                    atlas.record_gate_link(
-                        prev_id,
-                        None,
-                        snap.solar_system_id,
-                        dest_name.as_deref(),
-                        now_ms(),
-                    );
-                    if let Some(ref ap) = config.atlas_path {
-                        let _ = atlas.save(ap);
-                    }
-                }
                 sink.write(
                     "decision",
                     "gate_jump",
                     json!({
                         "source": "passive",
-                        "origin_system_id": prev_sys_before_tick,
-                        "dest_system_id": snap.solar_system_id,
+                        "origin_system_id": jump.from,
+                        "dest_system_id": jump.to,
                         "dest_system_name": dest_name,
                         "dest_security": dest_security,
                         "dest_status": dest_status,
@@ -6330,7 +6323,7 @@ mod tests {
             stack_file: dir.join("stack.toml"),
             control_file: dir.join("daemon.control.json"),
             status_file: dir.join("daemon.status.json"),
-            atlas_path: None,
+            atlas_path: Some(dir.join("atlas.json")),
             overlay_path,
             duel_policy_path: None,
             fight_back: false,
@@ -6783,8 +6776,13 @@ mod tests {
         let mut game = LeapGame::new([520_000.0, 0.0, 0.0], gate, 0.0);
         game.gate = Some((gate, 18_200.0));
         game.call("jump", json!({"ball_id": "gate-1"})).await.unwrap();
-        let (_, log) = watch_game(&mut game, "jump_by_hand", 20, None).await;
+        let dir = temp_dir("jump_by_hand");
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 20, None)).await.unwrap();
+        let atlas = ghost_world::atlas::Atlas::load(&dir.join("atlas.json")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(game.jump_stage(), 4, "the ticks did not cover the whole jump");
+        let route = atlas.shortest_gate_route(30_000_001, 30_000_002).expect("the atlas knows the gate");
+        assert_eq!(route, [(30_000_002, "SYS-B".to_owned())]);
         let named = |name: &str| log.iter().filter(|r| r["name"] == name).count();
         assert_eq!((named("gate_jump"), named("arbiter"), game.plots.len()), (1, 0, 0), "{log:#?}");
     }
