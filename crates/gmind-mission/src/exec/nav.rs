@@ -14,7 +14,7 @@ use crate::runner::{
 };
 use crate::safety::{SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safety_snapshot};
 use crate::step::Target;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use ghost_world::safety_filter::ChainState;
 use ghost_world::shapes::{Sphere, Vec3, add, cross, dot, norm, normalize, scale, sub};
 use gmind_client::GhostClient;
@@ -386,6 +386,21 @@ pub(crate) async fn order_flight(client: &mut impl GhostClient, args: Value) -> 
     }
 }
 
+/// How the last guided flight ended, or `None` while it is under way.
+pub(crate) async fn flight_end(client: &mut impl GhostClient) -> Option<String> {
+    let input = client.call("get_flight_input", json!({})).await.unwrap_or_default();
+    let guided = &input["guided"];
+    guided["flight"].is_null().then(|| guided["last_end"].as_str().unwrap_or_default().to_owned())
+}
+
+/// Fails when the game says that the last guided flight ended before its end, as when it finds no way
+/// around something.
+pub(crate) async fn ensure_arrived(client: &mut impl GhostClient) -> Result<()> {
+    let end = flight_end(client).await.unwrap_or_default();
+    ensure!(end.is_empty() || end.starts_with("arrived"), "the flight ended short: {end}");
+    Ok(())
+}
+
 /// How far beside an object a Leap passes it. Leaps keep to their line within 30 m, so one that is released
 /// late goes by at this distance instead of hitting.
 const PASS_BESIDE_M: f64 = 1_000.0;
@@ -448,7 +463,9 @@ pub(crate) async fn fly_point(
     }
     let (hull_damage, options) = (ctx.baseline_hull_damage, ctx.options);
     let arrival = fly_point_guarded(client, point, gap_m, false, hull_damage, options).await?;
-    Ok(json!({"point": point, "external_k": arrival.external_k}))
+    ensure_arrived(client).await?;
+    let shaded = arrival.is_shaded(options.limits.sunlit_k);
+    Ok(json!({"point": point, "external_k": arrival.external_k, "shaded": shaded}))
 }
 
 /// Travel to something small in open space, such as a wreck. A Leap comes to rest within `gap_m` of
@@ -495,7 +512,7 @@ pub(crate) async fn fly_into_shade(
         // The game gives the shape of an object, and with it the exact place, only from close by.
         place = compute_anti_sun_shade_point(client, &place.target_ball_id, clearance_m).await?;
     }
-    let mut flown = travel(client, place.shade_point, gap_m, false, Some(&body), ctx).await?;
+    let mut flown = fly_point(client, place.shade_point, gap_m, ctx).await?;
     flown["shade_point"] = json!(place.shade_point);
     Ok(flown)
 }
@@ -504,8 +521,8 @@ pub(crate) async fn fly_into_shade(
 /// - For distances `>= MULTIHOP_LEAP_MIN_M` when an online Leap module is available and the
 ///   capacitor covers the leg, flies one Leap leg that ends a few km short (`LeapLeg`).
 /// - Re-reads the remaining distance after each leg and finishes the final approach sublight.
-/// - Refuses a destination beyond `TRAVEL_MAX_M` before moving, and fails when it is still
-///   `MULTIHOP_LEAP_MIN_M` or more away after its last leg.
+/// - Refuses a destination beyond `TRAVEL_MAX_M` before moving, and fails when a leg is blocked or the
+///   last one ends short.
 pub async fn travel_point_multihop(
     client: &mut impl GhostClient,
     destination: Vec3,
@@ -563,15 +580,14 @@ async fn travel(
         }
         ensure_within_travel(dist)?;
         ctx.options.check_destination(snap.solar_system_id, destination)?;
-        if hops >= max_hops {
-            let _ = client.call("stop", json!({})).await;
-            if dist >= MULTIHOP_LEAP_MIN_M {
-                bail!("travel ended {:.1} km short after {hops} legs", dist / 1_000.0);
-            }
-            return Ok(report(&snap, hops, leaps_used, dist));
-        }
         if hops == 0 {
             wait_for_flight_unsuppressed(client, ctx.options).await;
+        } else {
+            let end = flight_end(client).await.unwrap_or_else(|| "still under way".into());
+            if hops >= max_hops || end.starts_with("blocked") {
+                let _ = client.call("stop", json!({})).await;
+                bail!("travel ended {:.1} km short after {hops} legs: {end}", dist / 1_000.0);
+            }
         }
         hops += 1;
 
@@ -683,18 +699,7 @@ async fn travel(
             leap.release(client).await;
             leaps_used += usize::from(leap.engaged());
         }
-        if flown? {
-            let _ = client.call("stop", json!({})).await;
-            let final_snap = read_safety_snapshot(client, &ctx.options.limits).await?;
-            let rem = final_snap
-                .position
-                .map_or(0.0, |p| norm(sub(destination, p)));
-            // A flight that ended at the aim beside the destination has the last bit still to go.
-            let near = if beside.is_some() { gap_m + 50.0 } else { MULTIHOP_LEAP_MIN_M };
-            if rem < near {
-                return Ok(report(&final_snap, hops, leaps_used, rem));
-            }
-        }
+        flown?;
     }
 }
 
@@ -710,13 +715,13 @@ struct TravelLeg {
 }
 
 impl TravelLeg {
-    /// Flies until the ship arrives or its guided flight ends (`true`), or until the travel should
-    /// choose its next leg (`false`). A Leap may still be held when this returns an error.
+    /// Flies until the ship arrives, its flight ends, or the travel should choose its next leg. A Leap may
+    /// still be held when this returns an error.
     async fn fly(
         &mut self,
         client: &mut impl GhostClient,
         ctx: &mut ExecContext<'_>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let options = ctx.options;
         let poll = options.poll_interval;
         let mut patience = Patience::new(options.max_flight_polls.clamp(1, 120), poll);
@@ -748,7 +753,7 @@ impl TravelLeg {
             if self.leap.is_some() {
                 let _ = client.wait_event(&[], wait).await;
             } else if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
-                return Ok(false);
+                return Ok(());
             }
             ctx.lease.tick(client).await;
 
@@ -778,7 +783,7 @@ impl TravelLeg {
             {
                 let to_go_m = norm(sub(self.destination, pos)) - self.gap_m;
                 if to_go_m <= 50.0 {
-                    return Ok(true);
+                    return Ok(());
                 }
                 wait = arrival_due(to_go_m, 50.0, snap.speed, self.tau_s, poll);
                 let left_m = norm(sub(self.target, pos));
@@ -787,7 +792,7 @@ impl TravelLeg {
                 {
                     let missing_mj = capacitor_missing_mj(&snap, left_m, leap_mps, options);
                     if missing_mj <= 0.0 {
-                        return Ok(false);
+                        return Ok(());
                     }
                     wait = wait.min(recharge.due(missing_mj, poll));
                 }
@@ -795,7 +800,7 @@ impl TravelLeg {
             if let Some(ref mut leap) = self.leap {
                 match leap.look(client).await? {
                     LegState::Flying(next) | LegState::Coasting(next) => wait = next.min(poll),
-                    LegState::Over => return Ok(false),
+                    LegState::Over => return Ok(()),
                     LegState::Refused(err) => {
                         self.leap = None;
                         wait = poll;
@@ -805,7 +810,7 @@ impl TravelLeg {
             } else {
                 let flight = client.call("get_flight_input", json!({})).await?;
                 if flight["guided"]["flight"].is_null() {
-                    return Ok(true);
+                    return Ok(());
                 }
             }
         }
@@ -1691,8 +1696,21 @@ mod tests {
         let err = travel_point_multihop(&mut game, target, 1_500.0, &mut ctx)
             .await
             .unwrap_err();
-        assert_eq!(err.to_string(), "travel ended 168.0 km short after 8 legs");
+        assert_eq!(err.to_string(), "travel ended 168.0 km short after 8 legs: still under way");
         assert!(game.engaged.is_empty(), "a Leap started off the line");
+    }
+
+    #[tokio::test]
+    async fn a_flight_that_ended_in_any_other_way_has_not_arrived() {
+        for (guided, there) in [
+            (json!({"flight": "fly_to", "last_end": null}), true),
+            (json!({"flight": null, "last_end": "arrived: in dock range"}), true),
+            (json!({"flight": null, "last_end": "timed out"}), false),
+        ] {
+            let mut client = MockClient::new();
+            client.set_default("get_flight_input", json!({"guided": guided}));
+            assert_eq!(ensure_arrived(&mut client).await.is_ok(), there, "{guided}");
+        }
     }
 
     #[tokio::test]

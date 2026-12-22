@@ -14,8 +14,8 @@ use crate::fuel::{FuelPolicy, check_bingo_fuel_for_cast, compute_fuel_headroom};
 use crate::exec::laid_cast::execute_laid_cast;
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
-    MULTIHOP_LEAP_MIN_M, WaypointDetourHook, fly_into_shade, fly_point, order_flight, travel_near,
-    travel_point_multihop,
+    MULTIHOP_LEAP_MIN_M, WaypointDetourHook, ensure_arrived, fly_into_shade, fly_point, order_flight,
+    travel_near, travel_point_multihop,
 };
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, Trend, arrival_due, up_to, wait_for};
 use crate::exec::route::fly_route;
@@ -779,6 +779,7 @@ pub(crate) async fn execute_step(
                     options,
                 )
                 .await?;
+                ensure_arrived(client).await?;
                 json!({
                     "target_ball_id": resolved.ball_id,
                     "target_type": resolved.type_name,
@@ -951,12 +952,16 @@ pub(crate) async fn execute_step(
                     options,
                 )
                 .await?;
+                let shaded = arrival.is_shaded(options.limits.sunlit_k);
+                if !shaded {
+                    ensure_arrived(client).await?;
+                }
                 json!({
                     "occluder_ball_id": occluder.ball_id,
                     "occluder_type": occluder.type_name,
                     "shade_point": geom.shade_point,
                     "external_k": arrival.external_k,
-                    "shaded": arrival.is_shaded(options.limits.sunlit_k),
+                    "shaded": shaded,
                 })
             }
         }
@@ -3602,6 +3607,27 @@ mod tests {
                 let detail = &report.steps[0].detail;
                 assert_eq!((&detail["shaded"], game.engaged.len()), (&json!(true), 1), "{way:?}: {detail}");
             }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flight_that_finds_no_way_is_no_arrival() {
+        let to_the_rock = r#""do": "travel", "target": {"category": "Asteroid"}"#;
+        // The start of a Leap orders its flight again while the ship does not turn.
+        for (distance_m, step, orders) in [
+            (5_000.0, format!(r#"{to_the_rock}, "gap": 300.0"#), 1),
+            (60_000.0, format!(r#"{to_the_rock}, "gap": 300.0"#), 2),
+            (5_000.0, format!(r#"{to_the_rock}, "shade": true"#), 1),
+            (5_000.0, r#""do": "travel", "point": [500000.0, 3000.0, 0.0]"#.into(), 1),
+            (5_000.0, r#""do": "route", "point": [500000.0, 3000.0, 0.0]"#.into(), 1),
+            (5_000.0, r#""do": "shade""#.into(), 1),
+        ] {
+            let mut game = beside_a_rock([0.0, 0.0, 1.0], distance_m);
+            (game.blocked, game.sunny_k) = (usize::MAX, 300.0);
+            let fly = parse_mission_str(&format!("[{{{step}}}]")).unwrap();
+            let failed = run_mission(&mut game, &fly, &RunOptions::default()).await.unwrap_err();
+            assert!(format!("{failed:#}").contains("blocked: something is in the way"), "{step}: {failed:#}");
+            assert_eq!(game.flown_from.len(), orders, "{step}, {distance_m} m");
         }
     }
 

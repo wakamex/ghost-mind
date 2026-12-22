@@ -31,7 +31,7 @@ use crate::exec::dock::undock;
 use crate::exec::laid_cast::LEFT_BEHIND;
 use crate::exec::leap::{LeapLeg, LegState};
 use crate::exec::nav::{
-    DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M, ensure_within_travel, order_flight,
+    DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M, ensure_within_travel, flight_end, order_flight,
 };
 use crate::exec::pace::SOON;
 use crate::fuel::{
@@ -56,7 +56,7 @@ use crate::safety::{
 };
 use crate::stack::load_stacked_missions_from_file;
 use crate::step::{ModuleTarget, Step, Target};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use ghost_world::atlas::Atlas;
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use ghost_world::safety_filter::{
@@ -3101,14 +3101,18 @@ async fn run_arbiter_daemon_session_inner(
 
         // 5. ACTUATE: execute winning commands sequentially on our single owner pipe.
         for win in winners {
+            let mut blocked = None;
             // A goal repeats its flight every tick until it arrives, and each order starts it anew.
             if let ShipCommand::FlyToPoint { point, distance, go_around, .. } = win.command {
                 if leap_leg.as_ref().is_some_and(|leap| leap.goal_id == win.goal_id) {
                     continue;
                 }
                 let same = |to: Vec3, around: bool| around == go_around && norm(sub(point, to)) <= distance;
-                if ordered_flight.is_some_and(|(to, around)| same(to, around)) && in_guided_flight(client).await {
-                    continue;
+                if ordered_flight.is_some_and(|(to, around)| same(to, around)) {
+                    match flight_end(client).await {
+                        None => continue,
+                        Some(end) => blocked = Some(end).filter(|end| end.starts_with("blocked")),
+                    }
                 }
             }
             let moves_ship = matches!(win.resource, ResourceSlot::HullMotion | ResourceSlot::CastSlot)
@@ -3152,18 +3156,20 @@ async fn run_arbiter_daemon_session_inner(
                 step_options.active_goal_id = Some(win.goal_id.clone());
             }
 
-            let exec_res = Box::pin(execute_arbiter_command(
-                client,
-                &world,
-                &win.command,
-                base_hull,
-                &step_options,
-            ))
-            .await;
+            let exec_res = match blocked {
+                Some(end) if step_options.active_goal_id.is_some() => Err(anyhow!("the flight ended {end}")),
+                _ => {
+                    Box::pin(execute_arbiter_command(client, &world, &win.command, base_hull, &step_options))
+                        .await
+                }
+            };
 
             match exec_res {
                 Ok(()) => {
-                    goal_failures.remove(&win.goal_id);
+                    // The order of a flight is not its arrival.
+                    if !matches!(win.command, ShipCommand::FlyToPoint { .. }) {
+                        goal_failures.remove(&win.goal_id);
+                    }
                     match &win.command {
                         ShipCommand::CollectCraft {
                             machine_key,
@@ -3531,11 +3537,6 @@ async fn wait_for_tick(
         }
         leap_leg = Some(leap_leg?.look(client, options).await?);
     }
-}
-
-async fn in_guided_flight(client: &mut impl GhostClient) -> bool {
-    let input = client.call("get_flight_input", json!({})).await;
-    input.is_ok_and(|input| !input["guided"]["flight"].is_null())
 }
 
 /// A Leap the daemon is flying.
@@ -6834,6 +6835,17 @@ mod tests {
             assert!(left.iter().all(|m| *m < 151.0), "{tag}: ended {left:.0?} m from the stops");
             assert!(left[0] > 110.0, "{tag}: {:.0} m, where the first flight had ended", left[0]);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_goal_whose_flight_is_blocked_again_ends_with_the_reason() {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [500_000.0, 0.0, 800.0], 90.0);
+        game.blocked = usize::MAX;
+        let fly = r#"[{"do": "travel", "point": [500000.0, 0.0, 800.0]}]"#;
+        let (state, log) = watch_game(&mut game, "blocked_flight", 40, Some(fly)).await;
+        let failed = named(&log, "goal_failed");
+        assert_eq!((failed.len(), state.goals.len(), game.flown_from.len()), (1, 0, 2), "{log:#?}");
+        assert_eq!(failed[0]["error"], "the flight ended blocked: something is in the way");
     }
 
     #[tokio::test(start_paused = true)]
