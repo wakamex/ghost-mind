@@ -25,8 +25,8 @@ use crate::exec::pickup::{come_into_reach, reel_in};
 use crate::exec::route::fly_route;
 use crate::exec::wreck::own_objects;
 use crate::guard::{
-    RecoverablePreemption, cast_to_cold_space, cool_and_wait_for_closed_chain,
-    evaluate_guard_chain, execute_guard_escape, step_aside,
+    NoShade, RecoverablePreemption, cast_to_cold_space, cool_and_wait_for_closed_chain, escape_into_shade,
+    evaluate_guard_chain, step_aside,
 };
 use crate::group_fire::Exposure;
 use crate::overlay::{AvoidZone, CrechePlan, avoided};
@@ -47,7 +47,7 @@ use ghost_world::cast::{
 use crate::step::{MissionStep, ModuleTarget, Step, Target, TypeTarget};
 use crate::telemetry::LogSink;
 use anyhow::{Context, Result, bail};
-use ghost_world::safety_filter::{ChainState, ProposedAction, SafetyContact};
+use ghost_world::safety_filter::{ChainState, ProposedAction, SafetyContact, WorldState};
 use ghost_world::shapes::parse_id_string;
 use gmind_client::GhostClient;
 use serde::Serialize;
@@ -133,6 +133,8 @@ pub struct RunOptions {
     pub faces: Arc<Faces>,
     /// Where the ship last saw each rock from, shared in the same way.
     pub rocks_seen: Arc<RocksSeen>,
+    /// Where the ship was to find shade and stood in the sun, shared in the same way.
+    pub no_shade: Arc<NoShade>,
 }
 
 impl Default for RunOptions {
@@ -164,11 +166,20 @@ impl Default for RunOptions {
             creches: BTreeMap::new(),
             faces: Arc::default(),
             rocks_seen: Arc::default(),
+            no_shade: Arc::default(),
         }
     }
 }
 
 impl RunOptions {
+    /// Adds the shade that the atlas knows of in this system, and leaves out where the ship found none.
+    pub(crate) fn add_known_shade(&self, solar_system_id: u64, ws: &mut WorldState) {
+        if let Some(ref atlas) = self.atlas {
+            atlas.populate_world_state(solar_system_id, ws);
+        }
+        self.no_shade.leave_out(solar_system_id, ws);
+    }
+
     /// Refuses a destination inside one of the `avoid_zones`. The way home stays open, and escapes do not
     /// ask.
     pub(crate) fn check_destination(&self, solar_system_id: u64, point: [f64; 3]) -> Result<()> {
@@ -3394,7 +3405,7 @@ async fn handle_inflight_abort_inner(
         None => evaluate_backup_decision(&ws).1,
     };
 
-    match execute_guard_escape(client, snap, &ws, plan_to_fly.as_ref(), options).await {
+    match escape_into_shade(client, snap, &ws, plan_to_fly.as_ref(), options).await {
         Ok(exec) => {
             if options.auto_resume
                 && !hard_threat
@@ -3431,16 +3442,14 @@ async fn handle_inflight_abort_inner(
 
 /// Evaluates `ghost_world::safety_filter` against live telemetry, records a replayable
 /// `psf_snapshot` if telemetry logging is enabled, and executes the highest-ranked emergency
-/// backup plan via `guard::execute_guard_escape`.
+/// backup plan via `guard::escape_into_shade`.
 pub async fn execute_backup_plan(
     client: &mut impl GhostClient,
     snap: &SafetySnapshot,
     options: &RunOptions,
 ) -> Result<BackupExecution> {
     let mut ws = build_live_world_state(client, snap, &options.avoid_zones).await;
-    if let Some(ref atlas) = options.atlas {
-        atlas.populate_world_state(snap.solar_system_id, &mut ws);
-    }
+    options.add_known_shade(snap.solar_system_id, &mut ws);
     let (decision, plan) = evaluate_backup_decision(&ws);
     if let Some(ref sink) = options.log {
         sink.write_gate_snapshot(
@@ -3452,7 +3461,7 @@ pub async fn execute_backup_plan(
             &decision,
         );
     }
-    execute_guard_escape(client, snap, &ws, plan.as_ref(), options).await
+    escape_into_shade(client, snap, &ws, plan.as_ref(), options).await
 }
 
 #[cfg(test)]
@@ -3476,6 +3485,59 @@ mod tests {
         let steps = parse_mission_str(r#"[{"do": "wait", "seconds": 5}]"#).unwrap();
         let report = run_mission(&mut game, &steps, &RunOptions::default()).await.unwrap();
         assert_eq!(report.steps[0].detail["guard_resumes"], 1, "{:?}", report.steps[0].detail);
+    }
+
+    /// Runs a wait of 5 s with a ship that is too hot for the sun, and returns the report of the step.
+    async fn wait_in_the_sun(game: &mut LeapGame) -> Result<StepOutcome> {
+        for heat in [0.0, 0.92] {
+            let shell = json!({"shell_points": 2.0, "shell_points_cap": 100.0, "effects": [{"key": "heat", "grace": heat}]});
+            game.mock.push_reply("get_shell_status", shell);
+        }
+        let steps = parse_mission_str(r#"[{"do": "wait", "seconds": 5}]"#).unwrap();
+        let mut report = Box::pin(run_mission(game, &steps, &RunOptions::default())).await?;
+        Ok(report.steps.remove(0))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_escape_inside_a_step_goes_on_until_the_ship_is_in_shade() {
+        // At 78 m/s the far one is 3 min away.
+        let far = ("rock-2", [500_000.0, 0.0, -14_000.0], 60.0);
+        let next = ("rock-2", [500_000.0, 0.0, -6_000.0], 60.0);
+        for (tag, mut game, others, flights) in [
+            ("small", LeapGame::with_small_rock(), vec![], 1),
+            ("next", LeapGame::with_deceptive_rock(), vec![next], 2),
+            ("far", LeapGame::with_deceptive_rock(), vec![far], 2),
+        ] {
+            (game.others, game.arrives_mps) = (others, 27.0);
+            if tag == "far" {
+                game.strip();
+            }
+            let waited = wait_in_the_sun(&mut game).await.unwrap();
+            assert_eq!(waited.detail["guard_resumes"], 1, "{tag}: {:?}", game.flown_from);
+            assert!(game.shaded(), "{tag}: {:?} {:?}", game.position, game.flown_from);
+            assert_eq!(game.flown_from.len(), flights, "{tag}: {:?}", game.flown_from);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_escape_inside_a_step_casts_away_when_the_next_shade_is_far() {
+        for (tag, next_m, casts) in [("near", 3_000.0, 0), ("far", -5_000.0, 1)] {
+            let mut game = LeapGame::with_deceptive_rock();
+            game.fit_cast_gear();
+            game.others = vec![("rock-2", [500_000.0, 0.0, next_m], 60.0)];
+            wait_in_the_sun(&mut game).await.unwrap();
+            assert_eq!(game.casts.len(), casts, "{tag}: {:?}", game.flown_from);
+            assert!(game.shaded(), "{tag}: {:?}", game.position);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_step_does_not_wait_in_the_sun_for_the_ship_to_cool_down() {
+        let mut game = LeapGame::with_deceptive_rock();
+        let err = wait_in_the_sun(&mut game).await.unwrap_err().to_string();
+        assert!(err.starts_with("no shade to cool down in") && !game.shaded(), "{err}");
+        let stood_s = game.time_s - game.flown_from.last().unwrap().0;
+        assert!(stood_s < 20.0, "{stood_s:.0} s after its last order: {:?}", game.flown_from);
     }
 
     #[tokio::test(start_paused = true)]

@@ -1947,8 +1947,6 @@ async fn run_arbiter_daemon_session_inner(
     let mut prev_hull_damage: Option<(f64, Instant)> = None;
     let mut last_chain_key: Option<String> = None;
     let mut recent_escape_occluders: Vec<(String, Instant)> = Vec::new();
-    // The system it holds for, and the points there where the ship found no shade.
-    let mut no_shade: (u64, Vec<Vec3>) = (0, Vec::new());
     let mut recent_contacts: Vec<(Vec3, Instant)> = Vec::new();
     let mut active_escape_occluder: Option<String> = None;
 
@@ -2253,12 +2251,14 @@ async fn run_arbiter_daemon_session_inner(
         let mut ws =
             build_live_world_state_from_tick(client, &snap, &extras, &live_overlay, &mut poll_cache)
                 .await;
-        atlas.populate_world_state(snap.solar_system_id, &mut ws);
-        if no_shade.0 != snap.solar_system_id {
-            no_shade = (snap.solar_system_id, Vec::new());
+        base_options.no_shade.leave_out(snap.solar_system_id, &mut ws);
+        if !ws.no_shade.is_empty()
+            && atlas.system_mut(snap.solar_system_id).forget_shades(&ws.no_shade)
+            && let Some(ref path) = config.atlas_path
+        {
+            let _ = atlas.save(path);
         }
-        ws.no_shade.clone_from(&no_shade.1);
-        ws.failed_shades_in_system = no_shade.1.len() as u32;
+        atlas.populate_world_state(snap.solar_system_id, &mut ws);
         ws.leaves_contacts = escape.active && escape.from_someone;
 
         // If ship power just came back online (`false -> true`), invalidate cached modules so
@@ -3269,18 +3269,8 @@ async fn run_arbiter_daemon_session_inner(
                     {
                         // (the game calls a flight over while the ship still does up to 27 m/s)
                         if world.snap.speed < 1.0 {
-                            no_shade.1.push(point);
+                            base_options.no_shade.add(client, Some(&win.goal_id), &world.snap, point, &end);
                             escape.last_escape_fly = None;
-                            if atlas.system_mut(no_shade.0).forget_shade(point)
-                                && let Some(ref path) = config.atlas_path
-                            {
-                                let _ = atlas.save(path);
-                            }
-                            let what = json!({
-                                "goal_id": win.goal_id, "point": point, "end": end,
-                                "external_k": world.snap.external_k, "position": world.snap.position,
-                            });
-                            client.log_change("no_shade", &format!("{point:?}"), what);
                         }
                         continue;
                     }
@@ -6726,17 +6716,10 @@ mod tests {
         assert!(left < 5_000.0, "ended {left:.0} m from the shade");
     }
 
-    /// A ship at rest in the sun, hot and without a cast drive, with a rock 2 km off that gives shade 30 m wide.
-    fn game_with_small_rock() -> LeapGame {
-        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [500_000.0, 0.0, 9e4], 0.0);
-        (game.rock, game.rock_hull) = (Some(([500_000.0, 0.0, 2_000.0], 60.0)), Some(([0.0; 3], 15.0)));
-        game
-    }
-
     #[tokio::test(start_paused = true)]
     async fn an_escape_finds_the_shade_of_what_it_first_saw_at_the_speed_of_a_leap() {
         for speed_mps in [500.0, 2_000.0, 6_000.0] {
-            let mut game = game_with_small_rock();
+            let mut game = LeapGame::with_small_rock();
             (game.velocity, game.reply_gap_s) = ([0.0, 0.0, speed_mps], 0.02);
             // It comes to rest beside the rock, whose outline the game may tell.
             game.position = [499_000.0, 0.0, 2_000.0 - 3.7 * speed_mps];
@@ -6752,7 +6735,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_flight_into_a_small_shade_is_not_given_up_before_the_ship_stands() {
         for start_m in 0..8 {
-            let mut game = game_with_small_rock();
+            let mut game = LeapGame::with_small_rock();
             game.arrives_mps = 27.0;
             game.position[2] = 10.0 * f64::from(start_m);
             let (_, log) = watch_game(&mut game, "small_shade", 90, None).await;
@@ -6763,7 +6746,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_escape_goes_on_to_the_next_shade_when_it_finds_no_way_to_one() {
-        let mut game = game_with_small_rock();
+        let mut game = LeapGame::with_small_rock();
         game.wall = |from, to| (from[2] < 1_000.0) != (to[2] < 1_000.0);
         game.others = vec![("rock-2", [500_000.0, 0.0, -6_000.0], 60.0)];
         let (_, log) = watch_game(&mut game, "blocked_shade", 200, None).await;
@@ -6793,18 +6776,11 @@ mod tests {
         }
     }
 
-    /// The same, but what casts the shadow of the rock is not where its centre is, and the game does not tell.
-    fn game_with_deceptive_rock() -> LeapGame {
-        let mut game = game_with_small_rock();
-        (game.rock_hull, game.tells_hull) = (Some(([0.0, 300.0, 0.0], 60.0)), false);
-        game
-    }
-
     #[tokio::test(start_paused = true)]
     async fn an_escape_flies_straight_to_the_shade_of_the_outline_a_body_has() {
         // The outline is beside the centre, or too thin for a ship, which then goes to the next body.
         for (tag, outline) in [("beside", ([0.0, 300.0, 0.0], 60.0)), ("thin", ([0.0, 30.0, 0.0], 5.0))] {
-            let mut game = game_with_small_rock();
+            let mut game = LeapGame::with_small_rock();
             game.rock_hull = Some(outline);
             game.others = vec![("rock-2", [500_000.0, 0.0, -6_000.0], 60.0)];
             watch_game(&mut game, tag, 200, None).await;
@@ -6818,7 +6794,7 @@ mod tests {
         // Another rock, or a place where the ship once rested in the cold.
         let (centre, cold) = ([500_000.0, 0.0, -6_000.0], [500_148.0, 0.0, -6_000.0]);
         for (tag, id) in [("next_rock", "rock-2"), ("last_cold_place", "hidden")] {
-            let mut game = game_with_deceptive_rock();
+            let mut game = LeapGame::with_deceptive_rock();
             game.others = vec![(id, centre, 60.0)];
             let dir = temp_dir(tag);
             if id == "hidden" {
@@ -6838,7 +6814,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_shade_goal_goes_on_from_a_place_that_is_in_the_sun_after_all() {
-        for (tag, mut game, tried) in [("small", game_with_small_rock(), 0), ("next", game_with_deceptive_rock(), 1)] {
+        for (tag, mut game, tried) in [("small", LeapGame::with_small_rock(), 0), ("next", LeapGame::with_deceptive_rock(), 1)] {
             game.sunny_k = 200.0;
             if tried > 0 {
                 game.others = vec![("rock-2", [500_000.0, 0.0, -6_000.0], 60.0)];
@@ -6854,7 +6830,7 @@ mod tests {
     async fn a_ship_that_found_no_shade_casts_away_when_the_next_one_is_far() {
         // It has more injuries than a goal may cast with.
         for (tag, next_m, casts) in [("near", 3_000.0, 0), ("far", -5_000.0, 1)] {
-            let mut game = game_with_deceptive_rock();
+            let mut game = LeapGame::with_deceptive_rock();
             game.fit_cast_gear();
             game.mock.set_default("get_shell_status", json!({"shell_points": 65.0, "shell_points_cap": 100.0}));
             game.others = vec![("rock-2", [500_000.0, 0.0, next_m], 60.0)];
@@ -6899,7 +6875,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_atlas_forgets_a_shade_that_is_gone() {
-        let mut game = game_with_small_rock();
+        let mut game = LeapGame::with_small_rock();
         (game.rock, game.others) = (Some(([9e8, 0.0, 0.0], 60.0)), Vec::new());
         let dir = temp_dir("shade_gone");
         let path = dir.join("atlas.json");

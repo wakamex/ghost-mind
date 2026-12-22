@@ -592,6 +592,20 @@ impl LeapGame {
         }
     }
 
+    /// A ship at rest in the sun, hot and without a cast drive, with a rock 2 km off that gives shade 30 m wide.
+    pub fn with_small_rock() -> Self {
+        let mut game = Self::new([500_000.0, 0.0, 0.0], [500_000.0, 0.0, 9e4], 0.0);
+        (game.rock, game.rock_hull) = (Some(([500_000.0, 0.0, 2_000.0], 60.0)), Some(([0.0; 3], 15.0)));
+        game
+    }
+
+    /// The same, but what casts the shadow of the rock is not where its centre is, and the game does not tell.
+    pub fn with_deceptive_rock() -> Self {
+        let mut game = Self::with_small_rock();
+        (game.rock_hull, game.tells_hull) = (Some(([0.0, 300.0, 0.0], 60.0)), false);
+        game
+    }
+
     /// Leaves the ship with nothing but its Thruster, as a new one is.
     pub fn strip(&mut self) {
         let thruster = json!({"module_id": 101, "type_name": "Thruster", "online": true, "abilities": []});

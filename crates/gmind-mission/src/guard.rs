@@ -7,7 +7,7 @@
 //! (`Heat`, `StrainAndCorruption`) can auto-resume the interrupted mission step.
 
 use crate::exec::leap::LeapLeg;
-use crate::exec::nav::{order_flight, safe_unit_toward};
+use crate::exec::nav::{flight_end, order_flight, safe_unit_toward};
 use crate::exec::pace::{Patience, SOON, Trend, up_to};
 use crate::group_fire::{Company, all_round};
 use crate::resolve::{
@@ -39,7 +39,7 @@ use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Default clearance (m) when flying to a backup point.
@@ -577,9 +577,7 @@ pub async fn evaluate_guard_chain(
     options: &RunOptions,
 ) -> (WorldState, ChainState) {
     let mut ws = build_live_world_state(client, snap, &options.avoid_zones).await;
-    if let Some(ref atlas) = options.atlas {
-        atlas.populate_world_state(snap.solar_system_id, &mut ws);
-    }
+    options.add_known_shade(snap.solar_system_id, &mut ws);
     if snap.hull_damage > baseline_hull_damage + 0.5 {
         ws.threats.hull_damage_rose = true;
     }
@@ -602,9 +600,7 @@ async fn evaluate_guard_chain_cached(
     cache: &mut StaggeredPollCache,
 ) -> (WorldState, ChainState) {
     let mut ws = build_live_world_state_cached(client, snap, &options.avoid_zones, cache).await;
-    if let Some(ref atlas) = options.atlas {
-        atlas.populate_world_state(snap.solar_system_id, &mut ws);
-    }
+    options.add_known_shade(snap.solar_system_id, &mut ws);
     if snap.hull_damage > baseline_hull_damage + 0.5 {
         ws.threats.hull_damage_rose = true;
     }
@@ -975,6 +971,79 @@ pub(crate) async fn step_aside(
     Some((escape, look))
 }
 
+/// Places in the system of the ship where it was to find shade and stood in the sun, or to which it found no
+/// way.
+#[derive(Debug, Default)]
+pub struct NoShade(Mutex<(u64, Vec<Vec3>)>);
+
+impl NoShade {
+    /// The places in this system. Those in any other are forgotten.
+    fn known_in(&self, solar_system_id: u64) -> MutexGuard<'_, (u64, Vec<Vec3>)> {
+        let mut known = self.0.lock().expect("nothing panics while holding it");
+        if known.0 != solar_system_id {
+            *known = (solar_system_id, Vec::new());
+        }
+        known
+    }
+
+    /// Has `ws` look for shade elsewhere.
+    pub(crate) fn leave_out(&self, solar_system_id: u64, ws: &mut WorldState) {
+        let known = self.known_in(solar_system_id);
+        ws.no_shade.clone_from(&known.1);
+        ws.failed_shades_in_system = known.1.len() as u32;
+    }
+
+    fn has(&self, point: Vec3) -> bool {
+        self.0.lock().expect("nothing panics while holding it").1.contains(&point)
+    }
+
+    /// Adds a place after a flight there is over, which has ended with `end`.
+    pub(crate) fn add(
+        &self,
+        client: &mut impl GhostClient,
+        goal_id: Option<&str>,
+        snap: &SafetySnapshot,
+        point: Vec3,
+        end: &str,
+    ) {
+        self.known_in(snap.solar_system_id).1.push(point);
+        let what = json!({
+            "goal_id": goal_id, "point": point, "end": end, "external_k": snap.external_k,
+            "position": snap.position,
+        });
+        client.log_change("no_shade", &format!("{point:?}"), what);
+    }
+}
+
+/// Escapes as [`execute_guard_escape`] does, and goes on for as long as the place where the ship was to find
+/// shade turns out to be in the sun.
+pub(crate) async fn escape_into_shade(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    ws: &WorldState,
+    plan: Option<&BackupPlan>,
+    options: &RunOptions,
+) -> Result<BackupExecution> {
+    let mut done = execute_guard_escape(client, snap, ws, plan, options).await?;
+    while done.destination.is_some_and(|point| options.no_shade.has(point)) {
+        let look = read_safety_snapshot(client, &options.limits).await?;
+        let (ws, state) = evaluate_guard_chain(client, &look, snap.hull_damage, None, options).await;
+        let plan = match state {
+            ChainState::Open { plan, .. } => plan,
+            ChainState::Closed { best_backup, .. } => Some(best_backup),
+        };
+        let next = execute_guard_escape(client, &look, &ws, plan.as_ref(), options).await?;
+        done = BackupExecution {
+            thermal_salve_used: done.thermal_salve_used || next.thermal_salve_used,
+            psyche_inoc_used: done.psyche_inoc_used || next.psyche_inoc_used,
+            leap_used: done.leap_used || next.leap_used,
+            power_restored: done.power_restored || next.power_restored,
+            ..next
+        };
+    }
+    Ok(done)
+}
+
 /// Executes a full `ghost-world` guard escape from `(snap, ws, plan)`: restores ship power if off,
 /// clears casts/docking, wraps consumables, runs `cast_to_cold_space` / `cast_away` on combat,
 /// raider fire, heat, strain, or when no safe shade sits within Leap range, or flies `Shade` /
@@ -1224,6 +1293,7 @@ pub async fn execute_guard_escape(
                 && let Ok(geom) =
                     compute_anti_sun_shade_point(client, &occ.ball_id, DEFAULT_SHADE_CLEARANCE_M)
                         .await
+                && !ws.gives_no_shade(geom.shade_point)
             {
                 let (shaded, leap_used) =
                     fly_backup_leg(client, geom.shade_point, true, false, options).await;
@@ -1297,6 +1367,12 @@ pub async fn cool_and_wait_for_closed_chain(
             } if contact.drops_mission() => {
                 bail!("mission-dropping contact {contact:?} opened while cooling: {reason}");
             }
+            // The escape has tried all the shade that it knew of.
+            ChainState::Open { contact: SafetyContact::Heat | SafetyContact::Cover, reason, .. }
+                if !snap.is_shaded(options.limits.sunlit_k) =>
+            {
+                bail!("no shade to cool down in: {reason}");
+            }
             ChainState::Open { .. } => {}
         }
         let too_hot_k = snap.internal_k - heat_limit;
@@ -1359,30 +1435,36 @@ async fn fly_backup_leg(
 
     // Nothing tells when the ship crosses into the shade.
     let poll = options.poll_interval;
-    let mut patience = Patience::new(options.max_flight_polls.clamp(1, 60), poll);
-    let mut shaded = false;
+    // A way out does not have to be flown to its end.
+    let polls = if to_shade { options.max_flight_polls } else { options.max_flight_polls.clamp(1, 60) };
+    let mut patience = Patience::new(polls, poll);
     while patience.wait(client, &["came_to_rest"], SOON.min(poll)).await {
         lease.tick(client).await;
-        if let Ok(temp) = client.call("get_temperature", json!({})).await {
-            let ext = temp["external"].as_f64().unwrap_or(f64::INFINITY);
-            if to_shade && ext < options.limits.sunlit_k {
-                shaded = true;
-                break;
-            }
+        let now = client.call("get_temperature", json!({})).await.unwrap_or_default();
+        if to_shade && now["external"].as_f64().is_some_and(|outside_k| outside_k < options.limits.sunlit_k) {
+            return (true, leap_used);
         }
-        if let Ok(flight) = client.call("get_flight_input", json!({})).await
-            && flight["guided"]["flight"].is_null()
-        {
-            shaded = client
-                .call("get_temperature", json!({}))
-                .await
-                .ok()
-                .and_then(|t| t["external"].as_f64())
-                .is_some_and(|ext| ext < options.limits.sunlit_k);
+        let Some(end) = flight_end(client).await else {
+            continue;
+        };
+        let look = read_safety_snapshot(client, &options.limits).await;
+        let Some(look) = look.ok().filter(|_| to_shade) else {
             break;
+        };
+        if look.is_shaded(options.limits.sunlit_k) {
+            return (true, leap_used);
         }
+        let ends_there = end.starts_with("arrived") || end.starts_with("blocked");
+        // (the game calls a flight over while the ship still does up to 27 m/s)
+        if ends_there && look.speed >= 1.0 {
+            continue;
+        }
+        if ends_there {
+            options.no_shade.add(client, options.active_goal_id.as_deref(), &look, point, &end);
+        }
+        break;
     }
-    (shaded, leap_used)
+    (false, leap_used)
 }
 
 #[cfg(test)]
@@ -1391,6 +1473,33 @@ mod tests {
     use crate::exec::leap_game::LeapGame;
     use ghost_world::safety_filter::RolloutOutcome;
     use gmind_client::MockClient;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_way_out_without_a_leap_is_flown_on_through_shade() {
+        let mut game = LeapGame::with_small_rock();
+        game.position = [500_100.0, 0.0, 2_000.0];
+        assert!(game.shaded());
+        let out = [500_100.0, 0.0, 5_000.0];
+        let flown = fly_backup_leg(&mut game, out, false, false, &RunOptions::default()).await;
+        assert_eq!(flown, (false, false));
+        assert!(norm(sub(game.position, out)) < 60.0, "{:?}", game.position);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_place_without_shade_is_forgotten_once_the_ship_is_in_another_system() {
+        let (known, mut game) = (NoShade::default(), LeapGame::with_small_rock());
+        let mut snap = read_safety_snapshot(&mut game, &RunOptions::default().limits).await.unwrap();
+        for system in [1, 2] {
+            snap.solar_system_id = system;
+            known.add(&mut game, None, &snap, [1.0; 3], "arrived");
+        }
+        let left_out = [2, 1, 2].map(|system| {
+            let mut ws = WorldState::default();
+            known.leave_out(system, &mut ws);
+            ws.no_shade.len()
+        });
+        assert_eq!(left_out, [1, 0, 0]);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn backup_leap_reaches_shade_from_a_nose_pointing_away_from_it() {

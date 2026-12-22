@@ -2748,6 +2748,7 @@ async fn run_daemon_session_with_signals_inner(
             build_live_world_state_from_tick(client, &snap, &extras, overlay, &mut poll_cache)
                 .await;
         atlas.populate_world_state(snap.solar_system_id, &mut ws);
+        base_options.no_shade.leave_out(snap.solar_system_id, &mut ws);
         if signals.take_under_fire() {
             ws.threats.under_active_fire = true;
             ws.threats.attacking_me = true;

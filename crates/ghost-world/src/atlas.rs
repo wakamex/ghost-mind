@@ -161,10 +161,10 @@ impl SystemAtlas {
         self.shades.push(shade);
     }
 
-    /// Forgets the shade remembered at `point`, where a ship found none. Returns whether there was any.
-    pub fn forget_shade(&mut self, point: Vec3) -> bool {
+    /// Forgets the shades remembered at `points`, where a ship found none. Returns whether there were any.
+    pub fn forget_shades(&mut self, points: &[Vec3]) -> bool {
         let before = self.shades.len();
-        self.shades.retain(|shade| norm(sub(shade.point, point)) > SAME_SHADE_M);
+        self.shades.retain(|shade| points.iter().all(|&point| norm(sub(shade.point, point)) > SAME_SHADE_M));
         self.shades.len() < before
     }
 
