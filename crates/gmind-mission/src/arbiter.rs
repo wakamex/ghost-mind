@@ -7012,21 +7012,24 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_hot_ship_stays_in_shade_beside_a_group_until_it_has_cooled_down_or_is_hit() {
-        for (tag, hits, in_shade, leaves_s) in [
-            ("cools_down", vec![], true, 10.0..12.0),
-            ("is_hit", vec![(5.0, 26.0)], true, 5.0..6.5),
-            ("in_the_sun", vec![], false, 0.0..1.5),
+    async fn a_ship_the_sun_would_kill_stays_in_shade_beside_a_group_until_it_has_cooled_down_or_is_hit() {
+        for (tag, injuries, hits, in_shade, leaves_s) in [
+            ("few_injuries", 2.0, vec![], true, 0.0..1.5),
+            ("cools_down", 97.0, vec![], true, 10.0..12.0),
+            ("is_hit", 97.0, vec![(5.0, 26.0)], true, 5.0..6.5),
+            ("in_the_sun", 97.0, vec![], false, 0.0..1.5),
         ] {
             let (mut game, _) = if in_shade { game_at_rest() } else { (game_in_sunlight(77.7), [0.0; 3]) };
             game.players = [("First", 3_000.0), ("Second", 4_000.0), ("Third", 5_000.0)]
                 .map(|(name, y)| (name, add(game.position, [0.0, y, 0.0]), [0.0; 3]))
                 .into();
             game.hits = hits;
-            let hot = json!({"shell_points": 97.0, "shell_points_cap": 100.0, "effects": [{"key": "heat", "grace": 0.95}]});
+            game.ship.internal_k = 300.0;
+            let shell = |heat| json!({"shell_points": injuries, "shell_points_cap": 100.0, "effects": [{"key": "heat", "grace": heat}]});
             for _ in 0..10 {
-                game.mock.push_reply("get_shell_status", hot.clone());
+                game.mock.push_reply("get_shell_status", shell(0.95));
             }
+            game.mock.set_default("get_shell_status", shell(0.0));
             let (_, log) = watch_game(&mut game, tag, 30, None).await;
             assert_eq!(named(&log, "group_fire")[0]["verdict"], "leave");
             let flown_s = game.flown_from[0].0;

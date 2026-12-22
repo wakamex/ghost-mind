@@ -3379,11 +3379,12 @@ async fn handle_inflight_abort_inner(
     if beside_them && !attacked && stays_in_shade(&chain_state, snap, &options.limits) {
         let _ = client.call("stop", json!({})).await;
         let reasons = reasons.join("; ");
-        return anyhow::anyhow!("{label}: {reasons}; stays in shade, because the sunlight outside would harm the ship");
+        return anyhow::anyhow!("{label}: {reasons}; stays in shade, because the sunlight outside would kill the ship");
     }
     let mut after = None;
     if beside_them && !attacked
-        && let Some((escape, look)) = step_aside(client, snap, &ws, options).await
+        && let ChainState::Open { plan, .. } = &chain_state
+        && let Some((escape, look)) = step_aside(client, snap, &ws, plan.as_ref(), options).await
     {
         (ws, chain_state) = evaluate_guard_chain(client, &look, snap.hull_damage, None, options).await;
         let is_safe = chain_state.is_closed()

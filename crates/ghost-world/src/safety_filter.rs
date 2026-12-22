@@ -23,6 +23,7 @@ pub const DEFAULT_COVER_RADIUS_M: f64 = 20_000.0;
 
 /// Default exclusion radius around a recorded player-kill zone (m).
 pub const PLAYER_KILL_ZONE_RADIUS_M: f64 = 25_000.0;
+use crate::cast::close_armed_attacker_needs_leap_first;
 use crate::leap::{
     DEFAULT_CAP_RECHARGE_MW, DEFAULT_ESCAPE_LEAP_DISTANCE_M, LeapShipParams,
     escape_leap_cap_reserve_mj, simulate_leap_leg,
@@ -1812,11 +1813,15 @@ fn simulate_backup(
                     0.0,
                     cal,
                 );
-                let settle_ext_k = if shade_occluder_id.is_none()
-                    && state.sunlit_external_k + cal.idle_heat_offset_k < state.overheat_at_k
-                {
+                // In the open the sun shines on the ship until a cast takes it away, or a way back, which lasts
+                // about as long.
+                let settle_ext_k = if shade_occluder_id.is_some() {
+                    SHADOW_TEMP_K
+                } else if state.sunlit_external_k + cal.idle_heat_offset_k < state.overheat_at_k {
                     state.sunlit_external_k
                 } else {
+                    let (sun_k, at_rest_k) = (state.sunlit_external_k, cal.idle_heat_offset_k);
+                    sim.step_segment(CAST_IN_THE_SUN_S, sun_k, at_rest_k, 0.0, 0.0, 0.0, cal);
                     SHADOW_TEMP_K
                 };
                 sim.finish_cooling_in_shade(settle_ext_k, 0.0, cal);
@@ -2284,7 +2289,7 @@ pub fn enumerate_backups(state: &WorldState, cal: &SafetyCalibration) -> Vec<Bac
         || state.threats.known_hostile_evade
         || state.strain_active()
         || state.corruption_active();
-    // The way out into the open, for when none of those into shade does.
+    // The way out into the open, for when none of those that lead on into shade does.
     let mut open_way = None;
     if need_away {
         // When escaping Strain, push >= 105 km clear of EVERY known Rift / Crude Rift object
@@ -2354,7 +2359,11 @@ pub fn enumerate_backups(state: &WorldState, cal: &SafetyCalibration) -> Vec<Bac
         plans
     };
     let mut plans: Vec<BackupPlan> = primitives.into_iter().flat_map(ways).collect();
-    if let Some(open_way) = open_way.filter(|_| !plans.iter().any(|plan| plan.outcome.certified)) {
+    // (a ship that has to leap out of reach first flies none that does not)
+    let is_flown = |plan: &BackupPlan| {
+        !state.threats.leap_first || matches!(plan.primitive, BackupPrimitive::AwayThenShade { .. })
+    };
+    if let Some(open_way) = open_way.filter(|_| !plans.iter().any(|p| is_flown(p) && p.outcome.certified)) {
         plans.extend(ways(open_way));
     }
 
@@ -2953,24 +2962,30 @@ pub fn evaluate_safety_filter(
         };
     }
 
-    // Passive known hostile (not firing): never Leap out of shade into lethal/injurious sunlight
-    // (Observed flight, 2026-12-18 12:01:30 UTC: PilotB at 42.7 km while cooling at grace 1.0 / shell 80).
-    // Leave shade only when a thermally certified zero-injury escape exists and heat is not triggered;
-    // otherwise hold in shade until cool (switching immediately if under_active_fire trips).
+    // Someone the ship has to leave does nothing yet. It leaves by a way that does it no harm, when there is
+    // one. Players who could kill it before it got away from their first hit it leaves also when the sunlight
+    // on the way injures it, since heat kills only when the injuries fill the shell. Otherwise it holds in
+    // shade until it is cool or under fire.
     if state.threats.known_hostile_evade && !matches!(action, ProposedAction::ShadeStep) {
         let in_shade_now =
             state.external_k + cal.idle_heat_offset_k + state.thermal_residual_k < state.overheat_at_k;
-        let clean_escape = current_backups.iter().find(|b| {
-            !matches!(b.primitive, BackupPrimitive::Hold)
-                && b.outcome.certified
-                && b.outcome.new_shell_injuries <= 0.01
-                && !state.heat_triggered
+        let could_be_killed = state.threats.leap_first;
+        // Every way begins with the Leap out of their reach.
+        let leaps_out = could_be_killed && close_armed_attacker_needs_leap_first(state, false);
+        let mut ways_out = current_backups.iter().filter(|b| match b.primitive {
+            BackupPrimitive::Hold => false,
+            BackupPrimitive::Shade { .. } => !leaps_out,
+            BackupPrimitive::AwayThenShade { .. } => true,
         });
-        if let Some(escape) = clean_escape.cloned() {
+        let clean_escape = ways_out.clone().find(|b| {
+            b.outcome.certified && b.outcome.new_shell_injuries <= 0.01 && !state.heat_triggered
+        });
+        let survivable = |b: &&BackupPlan| could_be_killed && b.outcome.survived_to_safe;
+        if let Some(escape) = clean_escape.or_else(|| ways_out.find(survivable)).cloned() {
             return SafetyDecision::PreemptForBackup {
                 backup: escape,
                 can_resume_when_rested: true,
-                reason: "known hostile nearby: executing thermally certified escape".to_owned(),
+                reason: "someone to leave is near: escaping by the way that harms the ship least".to_owned(),
             };
         }
         if in_shade_now
@@ -2982,7 +2997,7 @@ pub fn evaluate_safety_filter(
             return SafetyDecision::PreemptForBackup {
                 backup: hold,
                 can_resume_when_rested: true,
-                reason: "passive known hostile: holding in shade (sunlit escape thermally uncertified)"
+                reason: "someone to leave is near: holding in shade, because every way out would harm the ship more"
                     .to_owned(),
             };
         }
@@ -4959,33 +4974,46 @@ mod tests {
     }
 
     #[test]
-    fn a_ship_leaves_its_shade_for_other_players_only_by_a_way_that_does_not_harm_it() {
+    fn a_ship_leaves_players_who_could_kill_it_unless_every_way_through_the_sun_would() {
         let here = [16.0e9, 0.0, 0.0];
-        let ship = |shade_m: f64, heat_grace: f64, salves: u32| {
-            let mut ship = WorldState {
+        let players = ThreatSnapshot { known_hostile_evade: true, leap_first: true, ..Default::default() };
+        // Beside the ship, so that its own shade is no place to go.
+        let beside = ThreatSnapshot { known_hostile_pos: Some(add(here, [0.0, 3_000.0, 0.0])), ..players.clone() };
+        // Someone to leave who could not kill it so fast.
+        let others = ThreatSnapshot { leap_first: false, ..beside.clone() };
+        for (threats, shades_km, shell_points, heat_grace, thermal_salves, cap_mj, goes) in [
+            (&players, vec![100.0], 2.0, 0.95, 0, 250.0, Some((100.0, false))),
+            (&others, vec![100.0], 2.0, 0.95, 0, 250.0, None),
+            (&others, vec![0.0, 400.0], 2.0, 0.0, 0, 250.0, Some((0.0, false))),
+            (&players, vec![40.0], 80.0, 0.95, 0, 250.0, Some((40.0, false))),
+            // The Leap out of their reach comes first, or else the ship would live.
+            (&players, vec![40.0], 88.0, 0.95, 0, 250.0, None),
+            (&players, vec![20.0], 88.0, 0.95, 0, 30.0, Some((20.0, false))),
+            (&players, vec![40.0], 88.0, 0.95, 4, 250.0, Some((40.0, true))),
+            (&players, vec![40.0], 97.0, 0.95, 4, 250.0, None),
+            (&players, vec![40.0], 97.0, 0.0, 0, 250.0, Some((40.0, false))),
+            // Out in the open it still needs a cast to get out of the sun.
+            (&players, vec![400.0], 2.0, 0.95, 0, 250.0, Some((60.0, false))),
+            (&beside, vec![0.0, 400.0], 84.0, 0.8, 0, 250.0, Some((60.0, false))),
+            (&players, vec![400.0], 84.0, 0.95, 0, 250.0, None),
+        ] {
+            let ship = WorldState {
                 pos: here,
                 external_k: SHADOW_TEMP_K,
                 internal_k: 120.0 + 350.0 * heat_grace,
                 heat_grace,
-                thermal_salves: salves,
-                atlas_shades: vec![add(here, [shade_m, 0.0, 0.0])],
+                shell_points,
+                thermal_salves,
+                cap_mj,
+                atlas_shades: shades_km.iter().map(|km| add(here, [km * 1_000.0, 0.0, 0.0])).collect(),
+                threats: threats.clone(),
                 ..Default::default()
             };
-            ship.threats.known_hostile_evade = true;
-            ship
-        };
-        // Into shade within reach, or else out of their reach for a while, which a salve makes possible longer.
-        for (shade_m, heat_grace, salves, goes) in [
-            (40_000.0, 0.0, 0, Some(40_000.0)),
-            (400_000.0, 0.0, 0, Some(60_000.0)),
-            (100_000.0, 0.8, 0, None),
-            (100_000.0, 0.8, 4, Some(60_000.0)),
-        ] {
-            let ship = ship(shade_m, heat_grace, salves);
             let plan = chain(&ship, &RiskEnvelope::default(), &SafetyCalibration::default());
             let ChainState::Open { plan: Some(plan), .. } = plan else { panic!("nothing to leave") };
-            let flown_m = (!plan.outcome.is_hold).then(|| dist(backup_end_point(&plan, here), here));
-            assert_eq!(flown_m, goes, "{plan:?}");
+            let way_km = dist(backup_end_point(&plan, here), here) / 1_000.0;
+            let flown = (!plan.outcome.is_hold).then_some((way_km, plan.use_thermal_salve));
+            assert_eq!(flown, goes, "{shades_km:?} km, {shell_points} injuries, {plan:?}");
         }
     }
 

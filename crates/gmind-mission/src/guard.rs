@@ -942,12 +942,28 @@ pub(crate) fn place_aside(company: &Company, ws: &WorldState, here: Vec3, away: 
     }))
 }
 
-/// Takes the ship by Leap to the [`place_aside`] from the players around it, and looks at it there. `None`
-/// when there is no such place.
+/// Uses one item of this type from the hold. Returns whether it did.
+async fn use_one(client: &mut impl GhostClient, type_name: &str) -> bool {
+    let Ok(Some(item_id)) = find_cargo_item(client, type_name).await else {
+        return false;
+    };
+    client.call("use_item", json!({"item_id": item_id})).await.is_ok()
+}
+
+/// Uses the Thermal Salve that the plan counts on, unless the ship is still immune to heat.
+async fn use_salve(client: &mut impl GhostClient, ws: &WorldState, plan: Option<&BackupPlan>) -> bool {
+    plan.is_some_and(|plan| plan.use_thermal_salve)
+        && !ws.heat_immune
+        && use_one(client, "Thermal Salve").await
+}
+
+/// Takes the ship by Leap to the [`place_aside`] from the players around it, on a salve if the plan for the
+/// way out counts on one, and looks at it there. `None` when there is no such place.
 pub(crate) async fn step_aside(
     client: &mut impl GhostClient,
     snap: &SafetySnapshot,
     ws: &WorldState,
+    plan: Option<&BackupPlan>,
     options: &RunOptions,
 ) -> Option<(BackupExecution, SafetySnapshot)> {
     let here = snap.position?;
@@ -955,6 +971,7 @@ pub(crate) async fn step_aside(
     let away = open_range_escape_point(ws, here);
     let away = vary_away_escape_point(away, here, ws, &recent_escape_points(), next_escape_seed());
     let place = place_aside(&company, ws, here, away)?;
+    let thermal_salve_used = use_salve(client, ws, plan).await;
     drop_plotted_cast(client).await;
     let (_, leap_used) = fly_backup_leg(client, place, false, true, options).await;
     record_recent_escape_point(place);
@@ -963,7 +980,7 @@ pub(crate) async fn step_aside(
     let [x, y, z] = place;
     let escape = BackupExecution {
         action: format!("StepAside to [{x:.0}, {y:.0}, {z:.0}]"),
-        thermal_salve_used: false,
+        thermal_salve_used,
         psyche_inoc_used: false,
         leap_used,
         cast_escaped: false,
@@ -1065,30 +1082,9 @@ pub async fn execute_guard_escape(
         let _ = client.call("cancel_docking", json!({})).await;
     }
 
-    let mut thermal_salve_used = false;
-    let mut psyche_inoc_used = false;
-
-    if let Some(backup) = plan {
-        if backup.use_thermal_salve
-            && !ws.heat_immune
-            && let Ok(Some(item_id)) = find_cargo_item(client, "Thermal Salve").await
-            && client
-                .call("use_item", json!({"item_id": item_id}))
-                .await
-                .is_ok()
-        {
-            thermal_salve_used = true;
-        }
-        if backup.use_psyche_inoc
-            && let Ok(Some(item_id)) = find_cargo_item(client, "Psyche Inoculation").await
-            && client
-                .call("use_item", json!({"item_id": item_id}))
-                .await
-                .is_ok()
-        {
-            psyche_inoc_used = true;
-        }
-    }
+    let thermal_salve_used = use_salve(client, ws, plan).await;
+    let psyche_inoc_used =
+        plan.is_some_and(|plan| plan.use_psyche_inoc) && use_one(client, "Psyche Inoculation").await;
 
     let casts = has_casting_gear(client).await;
     let heat_cast = casts
@@ -1600,23 +1596,37 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_step_that_a_group_interrupts_leaves_a_hot_ship_in_its_shade() {
+    async fn a_step_that_a_group_interrupts_leaves_a_hot_ship_in_its_shade_only_if_the_sun_would_kill_it() {
         // One hit does no damage.
-        for (heat_grace, hits, stays) in
-            [(0.95, vec![], true), (0.0, vec![], false), (0.95, vec![(7.0, 0.0)], false)]
-        {
+        for (injuries, heat_grace, internal_k, salves, hits, stays) in [
+            (2.0, 0.95, 490.0, 0, vec![], false),
+            (2.0, 0.95, 490.0, 4, vec![], false),
+            (97.0, 0.95, 300.0, 0, vec![], true),
+            (97.0, 0.0, 300.0, 0, vec![], false),
+            (97.0, 0.95, 300.0, 0, vec![(7.0, 0.0)], false),
+        ] {
             let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
             let coming = ([500_000.0, 3_000.0, 20_000.0], [0.0, 0.0, -500.0]);
             game.players = ["First", "Second", "Third"].map(|name| (name, coming.0, coming.1)).into();
             game.hits = hits;
-            let shell = json!({"shell_points": 2.0, "shell_points_cap": 100.0, "effects": [{"key": "heat", "grace": heat_grace}]});
-            game.mock.set_default("get_shell_status", shell);
+            game.ship.internal_k = internal_k;
+            let shell = |heat| json!({"shell_points": injuries, "shell_points_cap": 100.0, "effects": [{"key": "heat", "grace": heat}]});
+            for _ in 0..12 {
+                game.mock.push_reply("get_shell_status", shell(heat_grace));
+            }
+            game.mock.set_default("get_shell_status", shell(0.0));
+            let cargo = json!({"items": [{"item_id": 7, "type_name": "Thermal Salve", "quantity": salves}]});
+            game.mock.set_default("list_cargo", cargo);
             let wait = crate::step::parse_mission_str(r#"[{"do": "wait", "seconds": 60}]"#).unwrap();
-            let options =
-                RunOptions { signals: Some(std::sync::Arc::clone(&game.signals)), ..RunOptions::default() };
+            let options = RunOptions {
+                limits: crate::safety::SafetyLimits { max_shell_injuries: 100.0, ..Default::default() },
+                signals: Some(std::sync::Arc::clone(&game.signals)),
+                ..RunOptions::default()
+            };
             let run = crate::runner::run_mission(&mut game, &wait, &options).await;
             assert_eq!(game.flown_from.is_empty(), stays, "{:?}", game.flown_from);
             assert_eq!(run.is_err_and(|err| format!("{err:#}").contains("stays in shade")), stays);
+            assert_eq!(game.calls.contains_key("use_item"), salves > 0);
         }
     }
 
