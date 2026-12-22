@@ -1582,6 +1582,27 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_step_that_a_group_interrupts_leaves_a_hot_ship_in_its_shade() {
+        // One hit does no damage.
+        for (heat_grace, hits, stays) in
+            [(0.95, vec![], true), (0.0, vec![], false), (0.95, vec![(7.0, 0.0)], false)]
+        {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            let coming = ([500_000.0, 3_000.0, 20_000.0], [0.0, 0.0, -500.0]);
+            game.players = ["First", "Second", "Third"].map(|name| (name, coming.0, coming.1)).into();
+            game.hits = hits;
+            let shell = json!({"shell_points": 2.0, "shell_points_cap": 100.0, "effects": [{"key": "heat", "grace": heat_grace}]});
+            game.mock.set_default("get_shell_status", shell);
+            let wait = crate::step::parse_mission_str(r#"[{"do": "wait", "seconds": 60}]"#).unwrap();
+            let options =
+                RunOptions { signals: Some(std::sync::Arc::clone(&game.signals)), ..RunOptions::default() };
+            let run = crate::runner::run_mission(&mut game, &wait, &options).await;
+            assert_eq!(game.flown_from.is_empty(), stays, "{:?}", game.flown_from);
+            assert_eq!(run.is_err_and(|err| format!("{err:#}").contains("stays in shade")), stays);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_ship_under_attack_does_not_just_step_aside() {
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
         // They are too near from one moment to the next, when one of them hits the ship.

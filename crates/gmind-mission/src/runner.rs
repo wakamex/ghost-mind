@@ -38,7 +38,7 @@ use crate::resolve::{
 use crate::safety::{
     SafetyLimits, SafetySnapshot, SafetyVerdict, build_live_world_state, certify_jump_live,
     company_refusals, ensure_certified, evaluate_backup_decision, evaluate_inflight, evaluate_preflight,
-    read_safety_snapshot,
+    read_safety_snapshot, stays_in_shade,
 };
 use ghost_world::cast::{
     CastProgress, CastQuoteVerdict, CastStatus, HOP_MIN_M, cast_arrival_failure_reason,
@@ -3371,10 +3371,16 @@ async fn handle_inflight_abort_inner(
     let (mut ws, mut chain_state) =
         evaluate_guard_chain(client, snap, snap.hull_damage, None, options).await;
     let attacked = !snap.aggressors.is_empty()
-        || reasons.iter().any(|r| r.contains("hull damage") || r == UNDER_FIRE || r == LOCKED);
+        || reasons.iter().any(|r| r.contains("hull damage") || r == UNDER_FIRE || r == LOCKED)
+        || options.signals.as_ref().is_some_and(|signals| signals.tells_of_attack());
 
     // Players who do nothing are left behind by Leap, and the step goes on from where they are no danger.
     let beside_them = snap.danger.as_ref().is_some_and(Exposure::must_leave);
+    if beside_them && !attacked && stays_in_shade(&chain_state, snap, &options.limits) {
+        let _ = client.call("stop", json!({})).await;
+        let reasons = reasons.join("; ");
+        return anyhow::anyhow!("{label}: {reasons}; stays in shade, because the sunlight outside would harm the ship");
+    }
     let mut after = None;
     if beside_them && !attacked
         && let Some((escape, look)) = step_aside(client, snap, &ws, options).await

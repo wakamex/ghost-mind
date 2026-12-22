@@ -1999,10 +1999,14 @@ mod tests {
             assert_eq!((game.casts.len(), game.cuts_s.len()), (1, 0), "{err}");
             assert!(game.released.iter().all(|(_, place)| norm(sub(*place, rock)) > 20_000.0), "{err}");
         }
-        // Nor does the ship stay beside one when there is nothing to cut, or hide in the shade nearby.
-        for (rock, sun_k) in [(None, 22.7), (Some((rock, 500.0)), 700.0)] {
+        // Nor does the ship stay beside one when there is nothing to cut, to cool down, or to hide in the
+        // shade nearby.
+        for (rock, sun_k, heat_grace) in [(None, 22.7, 0.0), (None, 22.7, 0.95), (Some((rock, 500.0)), 700.0, 0.0)] {
             let mut game = beside("Mycena", [440_000.0, 44_000.0, 0.0], [0.0; 3]);
             (game.rock, game.sun_k) = (rock, sun_k);
+            let heat = json!([{"key": "heat", "grace": heat_grace}]);
+            let shell = json!({"shell_points": 2.0, "shell_points_cap": 100.0, "effects": heat});
+            game.mock.set_default("get_shell_status", shell);
             let err = cut_one(&mut game).await.unwrap_err().to_string();
             assert!(err.contains("raider \"Mycena\" is 44.0 km away"), "{err}");
             assert_eq!((game.casts.len(), game.flown_from.len()), (1, 0), "{err}");

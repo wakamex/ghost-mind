@@ -53,6 +53,7 @@ use crate::safety::{
     CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K, SafetyLimits, SafetySnapshot,
     Fight, StaggeredPollCache, build_live_world_state_from_tick, company_in, craft_player_hold,
     evaluate_backup_decision, hull_base, is_cast_plotted, is_system_loading, read_live_tick_batch,
+    stays_in_shade,
 };
 use crate::stack::load_stacked_missions_from_file;
 use crate::step::{ModuleTarget, Step, Target};
@@ -1353,8 +1354,8 @@ impl EscapeMode {
                     reason: format!("escape cast away ({contact_label})"),
                     non_idempotent_op: None,
                 });
-            } else if self.rests_here {
-                // Nothing to do until the fight counts as over.
+            } else if self.rests_here || stays_in_shade(&world.chain_state, &world.snap, &options.limits) {
+                // Nothing to do until the fight counts as over, or the ship has cooled down.
             } else if backup.is_some() || leap_first_open_range {
                 let here = world.snap.position.unwrap_or(world.ws.pos);
                 let to_open_space = matches!(
@@ -7008,6 +7009,29 @@ mod tests {
         // The way out is drawn from 14 to 34 degrees off the line away from them. The Leap may start 60
         // degrees off it, so the ship turns by up to 106 degrees first, which takes it 2.6 s.
         assert!(engaged_s - flown_s < 3.1, "off at {flown_s:.2} s, Leap at {engaged_s:.2} s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hot_ship_stays_in_shade_beside_a_group_until_it_has_cooled_down_or_is_hit() {
+        for (tag, hits, in_shade, leaves_s) in [
+            ("cools_down", vec![], true, 10.0..12.0),
+            ("is_hit", vec![(5.0, 26.0)], true, 5.0..6.5),
+            ("in_the_sun", vec![], false, 0.0..1.5),
+        ] {
+            let (mut game, _) = if in_shade { game_at_rest() } else { (game_in_sunlight(77.7), [0.0; 3]) };
+            game.players = [("First", 3_000.0), ("Second", 4_000.0), ("Third", 5_000.0)]
+                .map(|(name, y)| (name, add(game.position, [0.0, y, 0.0]), [0.0; 3]))
+                .into();
+            game.hits = hits;
+            let hot = json!({"shell_points": 97.0, "shell_points_cap": 100.0, "effects": [{"key": "heat", "grace": 0.95}]});
+            for _ in 0..10 {
+                game.mock.push_reply("get_shell_status", hot.clone());
+            }
+            let (_, log) = watch_game(&mut game, tag, 30, None).await;
+            assert_eq!(named(&log, "group_fire")[0]["verdict"], "leave");
+            let flown_s = game.flown_from[0].0;
+            assert!(leaves_s.contains(&flown_s), "{tag}: off at {flown_s:.1} s");
+        }
     }
 
     #[tokio::test(start_paused = true)]

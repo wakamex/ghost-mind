@@ -2284,6 +2284,8 @@ pub fn enumerate_backups(state: &WorldState, cal: &SafetyCalibration) -> Vec<Bac
         || state.threats.known_hostile_evade
         || state.strain_active()
         || state.corruption_active();
+    // The way out into the open, for when none of those into shade does.
+    let mut open_way = None;
     if need_away {
         // When escaping Strain, push >= 105 km clear of EVERY known Rift / Crude Rift object
         // (deposit and Rift centre). Otherwise escape straight along the away vector or nose.
@@ -2321,22 +2323,25 @@ pub fn enumerate_backups(state: &WorldState, cal: &SafetyCalibration) -> Vec<Bac
                 }
             }
         }
+        let into_the_open = BackupPrimitive::AwayThenShade {
+            escape_point,
+            shade_occluder_id: None,
+            shade_point: escape_point,
+            in_kill_zone: point_in_kill_zone(escape_point, &state.kill_zones),
+            undock_first,
+        };
         if paired == 0 {
-            primitives.push(BackupPrimitive::AwayThenShade {
-                escape_point,
-                shade_occluder_id: None,
-                shade_point: escape_point,
-                in_kill_zone: point_in_kill_zone(escape_point, &state.kill_zones),
-                undock_first,
-            });
+            primitives.push(into_the_open);
+        } else {
+            open_way = Some(into_the_open);
         }
     }
 
     let can_salve = state.thermal_salves > 0 && state.salve_immune_s < 5.0;
     let need_psyche = state.corruption_grace > 0.05 && state.psyche_inoculations > 0;
 
-    let mut plans = Vec::with_capacity(primitives.len() * 2);
-    for prim in primitives {
+    let ways = |prim: BackupPrimitive| {
+        let mut plans = Vec::with_capacity(2);
         let unwrapped = simulate_backup(state, prim.clone(), false, false, cal);
         if !need_away && !unwrapped.outcome.certified && state.external_k >= state.overheat_at_k {
             plans.extend(on_salves(state, &prim, cal));
@@ -2346,6 +2351,11 @@ pub fn enumerate_backups(state: &WorldState, cal: &SafetyCalibration) -> Vec<Bac
         if needs_salve_wrap {
             plans.push(simulate_backup(state, prim, true, need_psyche, cal));
         }
+        plans
+    };
+    let mut plans: Vec<BackupPlan> = primitives.into_iter().flat_map(ways).collect();
+    if let Some(open_way) = open_way.filter(|_| !plans.iter().any(|plan| plan.outcome.certified)) {
+        plans.extend(ways(open_way));
     }
 
     if player_hazard {
@@ -4946,6 +4956,37 @@ mod tests {
         st.occluders = vec![LiveOccluder { ball_id: "rock".into(), name: "Pitch".into(), pos: [2_000.0, 0.0, 0.0], radius_m: 900.0, despawnable: false, is_decor: false, exact_shade_point: None }];
         st.sun_pos = [-1.0e10, 0.0, 0.0];
         assert!(!allowed(&st));
+    }
+
+    #[test]
+    fn a_ship_leaves_its_shade_for_other_players_only_by_a_way_that_does_not_harm_it() {
+        let here = [16.0e9, 0.0, 0.0];
+        let ship = |shade_m: f64, heat_grace: f64, salves: u32| {
+            let mut ship = WorldState {
+                pos: here,
+                external_k: SHADOW_TEMP_K,
+                internal_k: 120.0 + 350.0 * heat_grace,
+                heat_grace,
+                thermal_salves: salves,
+                atlas_shades: vec![add(here, [shade_m, 0.0, 0.0])],
+                ..Default::default()
+            };
+            ship.threats.known_hostile_evade = true;
+            ship
+        };
+        // Into shade within reach, or else out of their reach for a while, which a salve makes possible longer.
+        for (shade_m, heat_grace, salves, goes) in [
+            (40_000.0, 0.0, 0, Some(40_000.0)),
+            (400_000.0, 0.0, 0, Some(60_000.0)),
+            (100_000.0, 0.8, 0, None),
+            (100_000.0, 0.8, 4, Some(60_000.0)),
+        ] {
+            let ship = ship(shade_m, heat_grace, salves);
+            let plan = chain(&ship, &RiskEnvelope::default(), &SafetyCalibration::default());
+            let ChainState::Open { plan: Some(plan), .. } = plan else { panic!("nothing to leave") };
+            let flown_m = (!plan.outcome.is_hold).then(|| dist(backup_end_point(&plan, here), here));
+            assert_eq!(flown_m, goes, "{plan:?}");
+        }
     }
 
     #[test]

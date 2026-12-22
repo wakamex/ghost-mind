@@ -10,8 +10,8 @@ use crate::resolve::{add, norm, parse_vec3, place_told, scale, shades_behind, su
 use anyhow::{Context, Result};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use ghost_world::safety_filter::{
-    BackupPlan, LiveOccluder, NearbyPlayer, NearbyRaider, ProposedAction, SafetyCalibration,
-    SafetyDecision, ThreatSnapshot, WorldState, evaluate_safety_filter,
+    BackupPlan, ChainState, LiveOccluder, NearbyPlayer, NearbyRaider, ProposedAction, SafetyCalibration,
+    SafetyContact, SafetyDecision, ThreatSnapshot, WorldState, evaluate_safety_filter,
 };
 use ghost_world::shadow::ShadowCandidate;
 use ghost_world::shapes::parse_id_string;
@@ -1778,6 +1778,15 @@ pub(crate) fn mark_group_fire(world: &mut WorldState, snapshot: &SafetySnapshot)
     }
 }
 
+/// Whether a ship stays in its shade among others that it would leave, because every way out through the
+/// sunlight would harm it. An attack drives it out all the same.
+pub(crate) fn stays_in_shade(chain: &ChainState, snapshot: &SafetySnapshot, limits: &SafetyLimits) -> bool {
+    let ChainState::Open { contact: SafetyContact::Company, plan: Some(plan), .. } = chain else {
+        return false;
+    };
+    plan.outcome.is_hold && snapshot.is_shaded(limits.sunlit_k)
+}
+
 /// Constructs a `SafetySnapshot` from raw Ghost Protocol command replies.
 pub fn snapshot_from_values(
     ship: &Value,
@@ -2374,6 +2383,18 @@ mod tests {
             assert!(reason.contains("on 300 hull points"), "{reason}");
             assert!(reason.contains("(100% chance of dying)"), "{reason}");
         }
+    }
+
+    #[test]
+    fn a_ship_that_no_way_leads_out_of_the_heat_stays_among_others_only_in_shade() {
+        let mut snap = among(&[3.0]);
+        (snap.external_k, snap.heat_grace) = (2.7, 0.95);
+        let mut world = snap.to_world_state(&[]);
+        world.threats.known_hostile_evade = true;
+        let chain = ghost_world::chain(&world, &Default::default(), &SafetyCalibration::default());
+        assert!(stays_in_shade(&chain, &snap, &SafetyLimits::default()));
+        snap.external_k = 560.0;
+        assert!(!stays_in_shade(&chain, &snap, &SafetyLimits::default()));
     }
 
     #[test]
