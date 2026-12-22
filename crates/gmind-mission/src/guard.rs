@@ -1384,14 +1384,7 @@ mod tests {
         game.players = ["First", "Second", "Third"]
             .map(|name| (name, [500_000.0, 3_000.0, 20_000.0], [0.0, 0.0, -500.0]))
             .into();
-        let gear = json!({"modules": [
-            {"module_id": 102, "type_name": "Leap", "online": true},
-            {"module_id": 103, "type_name": "Leap Twin Booster", "online": true},
-            {"module_id": 104, "type_name": "Leap Twin Booster", "online": true},
-            {"module_id": 107, "type_name": "Torchlighter", "online": true},
-            {"module_id": 108, "type_name": "Cast Torch", "online": true}
-        ]});
-        game.mock.set_default("list_modules", gear);
+        game.fit_cast_gear();
         let wait = crate::step::parse_mission_str(r#"[{"do": "wait", "seconds": 60}]"#).unwrap();
         let options = RunOptions {
             limits: crate::safety::SafetyLimits {

@@ -7,7 +7,7 @@
 //! silent `None` fallbacks, recorded RPC failures, and P0 safety behavioral regressions offline.
 
 use crate::arbiter::{ArbiterWorld, EscapeMode, EscapeTick, ShipCommand, assess_live_duel};
-use crate::daemon::{ContactTracker, is_incoming_combat_hit};
+use crate::daemon::{ContactTracker, cast_got_away, is_incoming_combat_hit};
 use crate::duel::{
     DuelPolicy, InFightLensTracker, LensModelConfig, evaluate_duel_gate, update_lens_from_hits,
 };
@@ -16,7 +16,7 @@ use crate::guard::close_armed_attacker_needs_leap_first;
 use crate::overlay::LocalOverlay;
 use crate::resolve::parse_vec3;
 use crate::runner::RunOptions;
-use crate::safety::{SafetyLimits, SafetySnapshot, group_fire, snapshot_from_values};
+use crate::safety::{SafetyLimits, SafetySnapshot, group_fire, hull_base, snapshot_from_values};
 use anyhow::{Context, Result};
 use ghost_world::safety_filter::{
     LiveOccluder, RiskEnvelope, SafetyCalibration, chain,
@@ -245,6 +245,7 @@ struct RollingWireState {
     solar_system_id: u64,
     self_character_id: Option<u64>,
     baseline_hull: Option<f64>,
+    got_away: bool,
     pending_under_fire: bool,
     pending_locked: bool,
     under_fire_until_ms: u64,
@@ -1228,6 +1229,12 @@ pub fn replay_wire_logs(
                         if let Some(t) = ts_ms {
                             state.cast_cooldown_until_ms = t.saturating_add(20_000);
                         }
+                        if cast_got_away(payload) {
+                            (state.baseline_hull, state.got_away) = (None, true);
+                            state.pending_under_fire = false;
+                            state.pending_locked = false;
+                            state.under_fire_until_ms = 0;
+                        }
                     }
                     _ => {}
                 }
@@ -1300,7 +1307,13 @@ pub fn replay_wire_logs(
                 }
                 "get_temperature" => state.temp = Some(result.clone()),
                 "get_shell_status" => state.shell = Some(result.clone()),
-                "get_vitals" => state.vitals = Some(result.clone()),
+                "get_vitals" => {
+                    // The first after a cast are also the first to show the last hits before it.
+                    if std::mem::take(&mut state.got_away) {
+                        state.baseline_hull = None;
+                    }
+                    state.vitals = Some(result.clone());
+                }
                 "list_ships" => state.ships = Some(result.clone()),
                 "get_cast_status" => state.cast_status = Some(result.clone()),
                 "get_dock_status" => state.dock_status = Some(result.clone()),
@@ -1452,21 +1465,7 @@ pub fn replay_wire_logs(
                         }
                     }
 
-                    // Lower baseline_hull if hull was repaired so subsequent damage is detected.
-                    let base_hull = match state.baseline_hull {
-                        None => {
-                            state.baseline_hull = Some(snap.hull_damage);
-                            snap.hull_damage
-                        }
-                        Some(prev) => {
-                            if snap.hull_damage < prev {
-                                state.baseline_hull = Some(snap.hull_damage);
-                                snap.hull_damage
-                            } else {
-                                prev
-                            }
-                        }
-                    };
+                    let base_hull = hull_base(&mut state.baseline_hull, snap.hull_damage, false);
 
                     let built = build_replay_world_state(
                         &state,
@@ -2441,6 +2440,49 @@ mod tests {
         let chances = report.player_visits.iter().map(|v| v.worst.death_chance);
         let chances: Vec<f64> = chances.collect();
         assert!(chances[1] > 0.5 && (0.01..0.1).contains(&chances[2]), "{chances:?}");
+    }
+
+    #[test]
+    fn a_replay_sees_an_attack_only_until_the_cast_away_from_it_arrives() {
+        for (outcome, attacked_ticks) in [("arrived", 1), ("broke", 4)] {
+            let poll = |name: &str, result: Value| ("poll", name.to_owned(), json!({"result": result}));
+            let event = |name: &str, payload: Value| ("event", name.to_owned(), json!({"payload": payload}));
+            let vitals = |damage: f64| poll("get_vitals", json!({"capacitor": 250.0,
+                "capacitor_capacity": 257.0, "fuel": 1_200.0, "hull_damage": damage, "hull_hp": 2_100.0}));
+            let look = || poll("get_ship_state", json!({"ball_id": "self", "in_space": true,
+                "position": [0.0, 0.0, 0.0], "speed": 0.0, "solar_system_id": 30_000_001}));
+            let hit = json!({"kind": "combat", "text": "30 from Frail Mycena - Penetrates"});
+            let records = [
+                poll("get_temperature", json!({"external": 2.7, "internal": 80.0, "overheat_at": 500.0})),
+                poll("list_ships", json!({"ships": []})),
+                vitals(0.0),
+                look(),
+                event("game_message", hit.clone()),
+                vitals(16.1),
+                look(),
+                event("locked_by", json!({})),
+                event("game_message", hit),
+                event("cast_arrived", json!({"outcome": outcome})),
+                look(),
+                vitals(65.3),
+                look(),
+                look(),
+            ];
+            let lines = records.into_iter().zip(1_u64..).map(|((kind, name, mut record), at)| {
+                record["v"] = json!(1);
+                (record["seq"], record["ts_ms"]) = (json!(at), json!(at * 1_000));
+                (record["kind"], record["name"], record["args"]) = (json!(kind), json!(name), json!({}));
+                record.to_string()
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("attack.ndjson");
+            std::fs::write(&log, lines.collect::<Vec<_>>().join("\n")).unwrap();
+
+            let report = replay_wire_logs(&[log], &WireReplayConfig::default()).unwrap();
+            assert_eq!(report.ticks_evaluated, 5);
+            let attacked = BTreeMap::from([("Hit".to_owned(), attacked_ticks)]);
+            assert_eq!(report.escape_ticks_by_contact, attacked, "{outcome}");
+        }
     }
 
     fn test_duel_policy() -> Arc<DuelPolicy> {

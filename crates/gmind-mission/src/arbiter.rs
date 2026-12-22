@@ -51,7 +51,7 @@ use crate::runner::{
 use crate::safety::{
     CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K, SafetyLimits, SafetySnapshot,
     StaggeredPollCache, build_live_world_state_from_tick, craft_player_hold,
-    evaluate_backup_decision, is_cast_plotted, read_live_tick_batch,
+    evaluate_backup_decision, hull_base, is_cast_plotted, read_live_tick_batch,
 };
 use crate::stack::load_stacked_missions_from_file;
 use crate::step::{ModuleTarget, Step, Target};
@@ -2144,19 +2144,7 @@ async fn run_arbiter_daemon_session_inner(
             continue;
         }
 
-        // Lower baseline hull damage whenever a repair lowers `snap.hull_damage` so subsequent
-        // combat damage is detected immediately.
-        let base_hull = match baseline_hull {
-            None => {
-                baseline_hull = Some(snap.hull_damage);
-                snap.hull_damage
-            }
-            Some(prev) if snap.hull_damage < prev => {
-                baseline_hull = Some(snap.hull_damage);
-                snap.hull_damage
-            }
-            Some(prev) => prev,
-        };
+        let base_hull = hull_base(&mut baseline_hull, snap.hull_damage, signals.take_got_away());
 
         // Staggered `list_overview` (20 s parked / 6 s moving) to keep live dashboard consumers fresh.
         let overview_period = if snap.speed >= CRAFT_PARKED_SPEED_MPS {
@@ -6310,6 +6298,7 @@ mod tests {
         };
         let log_path = dir.join("watch.ndjson");
         let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+        let signals = Arc::clone(&game.signals);
         let elsewhere = LeapGame::new([1.0, 0.0, 0.0], [0.0; 3], 0.0);
         let mut client = LoggingClient::new(std::mem::replace(game, elsewhere), sink.clone());
         let heartbeat = LeaseHeartbeat::new();
@@ -6327,7 +6316,6 @@ mod tests {
         };
         let known = cfg.overlay_path.as_deref().map(|path| load_overlay_from(path).unwrap());
         let overlay = known.unwrap_or_default();
-        let signals = EventSignals::new();
         // Boxed, because the futures of a debug build overflow a small stack.
         let session = Box::pin(run_arbiter_daemon_session(
             &mut client,
@@ -6390,6 +6378,23 @@ mod tests {
             assert!(flown_s - hold_s < 0.7, "free at {hold_s} s, off at {flown_s:.2} s");
             // The nose is 102 degrees off the line to the shade, which it turns within 2.6 s.
             assert!(engaged_s - flown_s < 3.0, "off at {flown_s:.2} s, Leap at {engaged_s:.2} s");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_escape_cast_that_arrives_ends_the_contact_it_answered() {
+        // Hit by raiders the game does not list, a second time while the cast charges. The last hit
+        // finds the ship long after its landing.
+        let before = [(10.0, 16.1), (20.0, 49.2)];
+        for (tag, after, casts) in [("escape_cast", None, 1), ("escape_again", Some((120.0, 30.0)), 2)] {
+            let mut game = LeapGame::new([4.0e9, 0.0, 0.0], [0.0; 3], 0.0);
+            game.fit_cast_gear();
+            game.hits = before.into_iter().chain(after).collect();
+            let (_, log) = watch_game(&mut game, tag, 240, None).await;
+            assert!(game.time_s > 200.0, "{tag}: watched for only {:.0} s", game.time_s);
+            let landed_s = game.landed_s - after.map_or(0.0, |hit| hit.0);
+            assert!((10.0..60.0).contains(&landed_s), "{tag}: landed {landed_s:.1} s after the hit");
+            assert_eq!(game.casts.len(), casts, "{tag}: {:?}", named(&log, "arbiter"));
         }
     }
 

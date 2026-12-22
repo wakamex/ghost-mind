@@ -1905,6 +1905,13 @@ pub fn evaluate_preflight(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> S
     }
 }
 
+/// The hull damage that is no new hit: the least the ship has had since the start, or since it last
+/// `got_away` from whoever hit it.
+pub(crate) fn hull_base(base: &mut Option<f64>, damage: f64, got_away: bool) -> f64 {
+    let least = base.filter(|_| !got_away).map_or(damage, |base| base.min(damage));
+    *base.insert(least)
+}
+
 /// Evaluates safety during an active flight or wait step.
 pub fn evaluate_inflight(
     snapshot: &SafetySnapshot,
@@ -1956,6 +1963,15 @@ mod tests {
         // Any amount above zero makes the daemon's low-fuel guard start a refuel.
         assert_eq!(fuel_in_cargo(&[0.9; 23]), Some(0.0));
         assert_eq!(fuel_in_cargo(&[0.9, 40.5]), Some(40.5));
+    }
+
+    #[test]
+    fn a_new_hit_is_damage_above_the_least_since_the_last_escape() {
+        let mut base = None;
+        let mut base_at = |damage, got_away| hull_base(&mut base, damage, got_away);
+        assert_eq!([base_at(5.0, false), base_at(40.0, false), base_at(40.0, false)], [5.0; 3]);
+        assert_eq!([base_at(3.0, false), base_at(30.0, false)], [3.0; 2], "after a repair");
+        assert_eq!([base_at(60.0, true), base_at(90.0, false)], [60.0; 2], "after a cast");
     }
 
     fn safe_snapshot() -> SafetySnapshot {

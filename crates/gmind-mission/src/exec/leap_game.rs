@@ -19,11 +19,13 @@
 //!
 //! It takes no flight while an axis of the flight input is off zero.
 
+use crate::daemon::EventSignals;
 use anyhow::{Result, anyhow};
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 use gmind_client::{GameError, GhostClient, KeptReply, MockClient};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -137,6 +139,10 @@ pub(crate) struct LeapGame {
     /// Other objects: id, centre and radius. Events that are still to come.
     pub others: Vec<(&'static str, Vec3, f64)>,
     pub news: Vec<(f64, &'static str)>,
+    /// When the ship is locked and hit, and the damage. The game tells the daemon's `signals` of that
+    /// and of each landing.
+    pub hits: Vec<(f64, f64)>,
+    pub signals: Arc<EventSignals>,
     /// Time from which on the game answers nothing.
     pub mute_s: f64,
     plotted: Option<Vec3>,
@@ -245,6 +251,8 @@ impl LeapGame {
             then: None,
             others: Vec::new(),
             news: Vec::new(),
+            hits: Vec::new(),
+            signals: EventSignals::new(),
             mute_s: f64::INFINITY,
             plotted: None,
             lined_up_s: 0.0,
@@ -261,6 +269,17 @@ impl LeapGame {
             temperature: None,
             clock: Instant::now(),
         }
+    }
+
+    pub fn fit_cast_gear(&mut self) {
+        let gear = json!({"modules": [
+            {"module_id": LEAP_ID, "type_name": "Leap", "online": true},
+            {"module_id": 103, "type_name": "Leap Twin Booster", "online": true},
+            {"module_id": 104, "type_name": "Leap Twin Booster", "online": true},
+            {"module_id": 107, "type_name": "Torchlighter", "online": true},
+            {"module_id": 108, "type_name": "Cast Torch", "online": true}
+        ]});
+        self.mock.set_default("list_modules", gear);
     }
 
     pub fn leaping(&self) -> bool {
@@ -411,6 +430,13 @@ impl LeapGame {
             (self.position, self.velocity, self.landed) = (point, [0.0; 3], true);
             self.landed_s = self.time_s;
             self.events.push("cast_arrived");
+            self.signal("cast_arrived", json!({"outcome": "arrived"}));
+        }
+        let hit = self.hits.iter().find(|(at, _)| (self.time_s - at).abs() < STEP_S / 2.0);
+        if let Some(&(_, damage)) = hit {
+            self.signal("locked_by", json!({}));
+            let text = format!("{damage} from Frail Mycena - Penetrates");
+            self.signal("game_message", json!({"kind": "combat", "text": text}));
         }
         let since_landing = self.time_s - self.landed_s;
         if LISTED_S.iter().any(|at| (at - since_landing).abs() < STEP_S / 2.0) {
@@ -430,6 +456,10 @@ impl LeapGame {
             self.scanning = false;
             self.events.push("scan_finished");
         }
+    }
+
+    fn signal(&self, event: &str, payload: Value) {
+        self.signals.ingest(&json!({"event": event, "payload": payload}), None);
     }
 
     fn players_now(&self) -> impl Iterator<Item = (&'static str, Vec3)> {
@@ -619,7 +649,8 @@ impl LeapGame {
                 }))
             }),
             "get_vitals" => json!({
-                "hull_hp": 2_100.0, "hull_damage": 0.0, "fuel": self.fuel_kg,
+                "hull_hp": 2_100.0, "fuel": self.fuel_kg,
+                "hull_damage": self.hits.iter().filter(|h| h.0 <= self.time_s).map(|h| h.1).sum::<f64>(),
                 "capacitor": self.capacitor_mj, "capacitor_capacity": 250.0
             }),
             "get_temperature" if self.shaded() => {

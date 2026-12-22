@@ -11,7 +11,7 @@ use crate::overlay::{
 use crate::runner::{LeaseKeeper, RunOptions};
 use crate::safety::{
     SafetyLimits, SafetySnapshot, SafetyVerdict, StaggeredPollCache,
-    build_live_world_state_from_tick, evaluate_backup_decision, evaluate_inflight,
+    build_live_world_state_from_tick, evaluate_backup_decision, evaluate_inflight, hull_base,
     read_live_tick_batch,
 };
 use crate::stack::{StackFile, load_stack_file, run_stack_watched};
@@ -115,6 +115,8 @@ pub struct EventSignals {
     pub jumped: AtomicBool,
     pub scan_finished: AtomicBool,
     pub cast_arrived: AtomicBool,
+    /// Whether a cast has taken the ship to where it was cast.
+    pub got_away: AtomicBool,
     pub events_received: AtomicU64,
     /// Counts the events that change what a goal can do, such as an object coming into view.
     pub changes: AtomicU64,
@@ -222,6 +224,15 @@ impl EventSignals {
             }
             "cast_arrived" => {
                 self.cast_arrived.store(true, Ordering::Release);
+                if cast_got_away(&payload) {
+                    // Whoever hit or locked the ship before the cast is not where it is now.
+                    for signal in
+                        [&self.incoming_combat_hit, &self.attacked_by, &self.locked_by, &self.hull_low]
+                    {
+                        signal.store(false, Ordering::Release);
+                    }
+                    self.got_away.store(true, Ordering::Release);
+                }
                 urgent_wake = true;
             }
             "came_to_rest" | "status_effect_armed" | "status_effect_disarmed"
@@ -277,6 +288,10 @@ impl EventSignals {
         self.cast_arrived.swap(false, Ordering::AcqRel)
     }
 
+    pub fn take_got_away(&self) -> bool {
+        self.got_away.swap(false, Ordering::AcqRel)
+    }
+
     /// Feeds the signals from the messages of a subscribed connection until it closes.
     pub fn listen(
         self: &Arc<Self>,
@@ -312,6 +327,12 @@ impl EventSignals {
             Vec::new()
         }
     }
+}
+
+/// Whether a `cast_arrived` event says that the ship came down where it was cast. One that broke or was
+/// caught may have left it beside those it was casting away from.
+pub(crate) fn cast_got_away(payload: &Value) -> bool {
+    matches!(payload["outcome"].as_str(), Some("arrived" | "off_target"))
 }
 
 /// Detects incoming combat hits in `game_message` events (including manual Cutting Laser hits
@@ -1491,17 +1512,7 @@ pub async fn run_shadow_session(
             sink.write("decision", "scan_event", summarize_scan_signatures(&sigs));
         }
 
-        let base_hull = match baseline_hull {
-            None => {
-                baseline_hull = Some(snap.hull_damage);
-                snap.hull_damage
-            }
-            Some(prev) if snap.hull_damage < prev => {
-                baseline_hull = Some(snap.hull_damage);
-                snap.hull_damage
-            }
-            Some(prev) => prev,
-        };
+        let base_hull = hull_base(&mut baseline_hull, snap.hull_damage, signals.take_got_away());
 
         // Staggered `list_overview` (20 s parked / 6 s moving) to match watch.ndjson consumers.
         let overview_period = if snap.speed >= crate::safety::CRAFT_PARKED_SPEED_MPS {
@@ -2656,17 +2667,8 @@ async fn run_daemon_session_with_signals_inner(
 
         // 2. Continuous safety-chain guard evaluation (runs even while idle between missions).
         let (snap, extras) = read_live_tick_batch(client, &limits, &mut poll_cache).await?;
-        let base_hull = match baseline_hull_damage {
-            None => {
-                baseline_hull_damage = Some(snap.hull_damage);
-                snap.hull_damage
-            }
-            Some(prev) if snap.hull_damage < prev => {
-                baseline_hull_damage = Some(snap.hull_damage);
-                snap.hull_damage
-            }
-            Some(prev) => prev,
-        };
+        let base_hull =
+            hull_base(&mut baseline_hull_damage, snap.hull_damage, signals.take_got_away());
         status.ticks = ticks;
         status.updated_ms = now_ms();
         status.solar_system_id = Some(snap.solar_system_id);
@@ -3003,6 +3005,35 @@ mod tests {
             assert_eq!(other.is_ok(), combat, "{event}");
             let changes = signals.changes.load(Ordering::Acquire) - changes;
             assert_eq!(changes, u64::from(change), "{event}");
+        }
+    }
+
+    #[test]
+    fn a_cast_that_arrives_leaves_older_hits_and_locks_behind() {
+        let signals = EventSignals::new();
+        let tell = |event: &str, payload: Value| {
+            signals.ingest(&json!({"event": event, "payload": payload}), None);
+        };
+        let hit = json!({"kind": "combat", "text": "30 from Frail Mycena - Penetrates"});
+        for (outcome, left_behind) in
+            [("arrived", true), ("off_target", true), ("broke", false), ("locus", false)]
+        {
+            for (event, payload) in [
+                ("game_message", hit.clone()),
+                ("attacked_by", json!({})),
+                ("hull_low", json!({})),
+                ("locked_by", json!({})),
+            ] {
+                tell(event, payload.clone());
+                tell("cast_arrived", json!({"outcome": outcome}));
+                let left = (signals.take_got_away(), signals.take_under_fire() || signals.take_locked());
+                assert_eq!(left, (left_behind, !left_behind), "{event}, then {outcome}");
+
+                tell("cast_arrived", json!({"outcome": outcome}));
+                tell(event, payload);
+                assert!(signals.take_under_fire() || signals.take_locked(), "{outcome}, then {event}");
+                signals.take_got_away();
+            }
         }
     }
 
