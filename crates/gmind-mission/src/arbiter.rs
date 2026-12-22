@@ -3586,21 +3586,28 @@ async fn run_arbiter_daemon_session_inner(
 
         write_daemon_status(&config.status_file, &status);
 
-        // Wait up to tick_interval (default 1 s) or wake in <1 ms on urgent Pipe 1 events. A Leap under
-        // way gets its looks on time meanwhile, and the next tick starts at once when it is over.
+        // Wait up to tick_interval (default 1 s) or wake in <1 ms on urgent Pipe 1 events.
         let tick_ends = tick_started + config.tick_interval;
-        loop {
-            let due = leap_leg.as_ref().map_or(tick_ends, |leap| leap.due.min(tick_ends));
-            let woken = signals.wait_or_timeout(due - Instant::now()).await;
-            if woken || Instant::now() >= tick_ends {
-                break;
-            }
-            let Some(leap) = leap_leg.take() else { break };
-            leap_leg = leap.look(client, base_options).await;
-            if leap_leg.is_none() {
-                break;
-            }
+        leap_leg = wait_for_tick(tick_ends, leap_leg, &signals, client, base_options).await;
+    }
+}
+
+/// Waits for the next event, at most until `tick_ends`. A Leap under way gets its looks on time
+/// meanwhile, and the wait ends when it is over.
+async fn wait_for_tick(
+    tick_ends: Instant,
+    mut leap_leg: Option<LeapUnderWay>,
+    signals: &EventSignals,
+    client: &mut impl GhostClient,
+    options: &RunOptions,
+) -> Option<LeapUnderWay> {
+    loop {
+        let due = leap_leg.as_ref().map_or(tick_ends, |leap| leap.due.min(tick_ends));
+        let woken = signals.wait_or_timeout(due - Instant::now()).await;
+        if woken || Instant::now() >= tick_ends {
+            return leap_leg;
         }
+        leap_leg = Some(leap_leg?.look(client, options).await?);
     }
 }
 
@@ -6407,7 +6414,8 @@ mod tests {
         let hold_s = 17.41;
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
         (game.landed_s, game.hold_s) = (0.0, hold_s);
-        let place = |km: f64| [500_000.0, km * 1_000.0, 0.0];
+        // Right before its nose.
+        let place = |km: f64| [500_000.0 - km * 1_000.0, 0.0, 0.0];
         game.players = [("First", 3.0), ("Second", 4.0), ("Third", 5.0)]
             .map(|(name, km)| (name, place(km), [0.0; 3]))
             .into();
@@ -6417,8 +6425,52 @@ mod tests {
         assert!(verdict["held_s"].as_f64().unwrap() > 6.0, "{verdict}");
         let (flown_s, engaged_s) = (game.flown_from[0].0, game.engaged[0].0);
         assert!(flown_s - hold_s < 0.7, "free at {hold_s} s, off at {flown_s:.2} s");
-        // The nose is 90 degrees off the way out, and the Leap may start at 60.
-        assert!(engaged_s - flown_s < 1.3, "off at {flown_s:.2} s, Leap at {engaged_s:.2} s");
+        // The way out is drawn from 14 to 34 degrees off the line away from them. The Leap may start 60
+        // degrees off it, so the ship turns by up to 106 degrees first, which takes it 2.6 s.
+        assert!(engaged_s - flown_s < 3.1, "off at {flown_s:.2} s, Leap at {engaged_s:.2} s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_hold_after_a_landing_is_no_reason_to_leave_a_single_stranger() {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.landed_s = 0.0;
+        game.players = vec![("Stranger", [500_000.0, 3_000.0, 0.0], [0.0; 3])];
+        let (_, log) = watch_game(&mut game, "landing_beside_a_stranger", 12, None).await;
+        let verdicts = named(&log, "group_fire");
+        assert!(verdicts.iter().all(|verdict| verdict["verdict"] == "stay"), "{verdicts:?}");
+        assert!(verdicts[0]["held_s"].as_f64().unwrap() > 6.0, "{verdicts:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_for_the_next_tick_ends_with_an_event_or_with_the_leap() {
+        let (signals, options) = (EventSignals::new(), RunOptions::default());
+        let mut client = MockClient::new();
+        client.set_default("get_ship_state", json!({"position": [1.0e6, 0.0, 0.0], "speed": 0.0}));
+        client.set_default("get_flight_input", json!({"forward": [-1.0, 0.0, 0.0]}));
+        let tick = Duration::from_secs(1);
+        let looks = |client: &MockClient| {
+            client.history().iter().filter(|call| call.command == "get_flight_input").count()
+        };
+
+        let started = Instant::now();
+        let leg = LeapLeg::toward(&mut client, json!(1), [0.0; 3], 0.0).await;
+        let leap = LeapUnderWay { goal_id: "flight".into(), leg, due: started + tick / 2 };
+        let leap = leap.look(&mut client, &options).await;
+        assert_eq!(looks(&client), 0, "it looked before the look was due");
+
+        signals.ingest(&json!({"event": "came_to_rest", "payload": {}}), None);
+        let leap = wait_for_tick(started + tick, leap, &signals, &mut client, &options).await;
+        assert!(leap.is_some() && started.elapsed().is_zero(), "the event did not end the wait");
+
+        // The game refuses the Leap at the first look.
+        client.push_error("activate_module", GameError::new(-32000, "client", "no capacitor"));
+        let leap = wait_for_tick(started + tick, leap, &signals, &mut client, &options).await;
+        assert!(leap.is_none());
+        assert_eq!((looks(&client), started.elapsed()), (1, tick / 2), "the next tick is late");
+
+        let leap = wait_for_tick(started + tick, None, &signals, &mut client, &options).await;
+        assert!(leap.is_none());
+        assert_eq!(started.elapsed(), tick);
     }
 
     fn named(log: &[Value], name: &str) -> Vec<Value> {

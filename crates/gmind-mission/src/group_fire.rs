@@ -288,40 +288,36 @@ impl Shot<'_> {
     }
 }
 
-/// How the ship gets away.
-struct Escape {
+/// What `players`, nearest first and each with their weapons, fire at the ship before it is out of their
+/// reach, if its Leap starts `start_s` after the order.
+fn fired_on<'a>(
+    players: &[Vec<Shot<'a>>],
+    arms: &Arms,
     leap_out_mps: f64,
-    held_s: f64,
-}
-
-impl Escape {
-    /// What `players`, nearest first and each with their weapons, fire at the ship before it is out of
-    /// their reach, if its Leap starts `start_s` after the order.
-    fn fired_on<'a>(&self, players: &[Vec<Shot<'a>>], arms: &Arms, start_s: f64) -> Vec<Shot<'a>> {
-        let first_shot_s = players.iter().flatten().map(|shot| shot.from_s).fold(f64::INFINITY, f64::min);
-        let noticed_s = (first_shot_s + REACT_S).min(SEE_APPROACH_S);
-        let off_s = noticed_s.max(self.held_s) + start_s;
-        let fired = players.iter().enumerate().filter_map(|(i, shots)| {
-            // Everyone uses the weapon that does the most before the ship is out of its reach.
-            let in_time = shots.iter().filter_map(|shot| {
-                let (range_m, distance_m) = (shot.range_m, shot.player.distance_m);
-                // Whoever has to come closer has the ship at the edge of their reach, which it leaves as
-                // soon as it moves. It flies straight away from the nearest player. Only distances are
-                // known, so the others count as abeam of it.
-                let way_m = if distance_m > range_m {
-                    0.0
-                } else if i == 0 {
-                    range_m - distance_m
-                } else {
-                    (range_m.powi(2) - distance_m.powi(2)).sqrt()
-                };
-                let until_s = off_s + way_m / self.leap_out_mps;
-                (shot.from_s < until_s).then(|| Shot { until_s, ..shot.clone() })
-            });
-            in_time.max_by(|a, b| arms.usual_damage(a).total_cmp(&arms.usual_damage(b)))
+    start_s: f64,
+) -> Vec<Shot<'a>> {
+    let first_shot_s = players.iter().flatten().map(|shot| shot.from_s).fold(f64::INFINITY, f64::min);
+    let off_s = (first_shot_s + REACT_S).min(SEE_APPROACH_S) + start_s;
+    let fired = players.iter().enumerate().filter_map(|(i, shots)| {
+        // Everyone uses the weapon that does the most before the ship is out of its reach.
+        let in_time = shots.iter().filter_map(|shot| {
+            let (range_m, distance_m) = (shot.range_m, shot.player.distance_m);
+            // Whoever has to come closer has the ship at the edge of their reach, which it leaves as soon
+            // as it moves. It flies straight away from the nearest player. Only distances are known, so
+            // the others count as abeam of it.
+            let way_m = if distance_m > range_m {
+                0.0
+            } else if i == 0 {
+                range_m - distance_m
+            } else {
+                (range_m.powi(2) - distance_m.powi(2)).sqrt()
+            };
+            let until_s = off_s + way_m / leap_out_mps;
+            (shot.from_s < until_s).then(|| Shot { until_s, ..shot.clone() })
         });
-        fired.collect()
-    }
+        in_time.max_by(|a, b| arms.usual_damage(a).total_cmp(&arms.usual_damage(b)))
+    });
+    fired.collect()
 }
 
 /// A player who could hit the ship before it got away.
@@ -345,7 +341,8 @@ pub struct Exposure {
     /// Those who could hit the ship before it got away, nearest first.
     pub attackers: Vec<Attacker>,
     pub hull_left: f64,
-    /// Seconds for which the game still holds the ship after a landing.
+    /// Seconds for which the game still holds the ship after a landing. The other numbers leave them out,
+    /// because until then the ship can no more leave than decide to stay.
     pub held_s: f64,
     /// Damage by the time the ship is out of everyone's reach, if they all use standard lenses and the
     /// likeliest number of weapons.
@@ -356,21 +353,13 @@ pub struct Exposure {
 }
 
 impl Exposure {
-    /// `players` are the player ships around the ship, `leap_out_mps` is its [`leap_out_mps`], and the
-    /// game holds it for another `held_s`.
-    pub fn new(
-        players: &[NearbyShipSummary],
-        arms: &Arms,
-        hull_left: f64,
-        leap_out_mps: f64,
-        held_s: f64,
-    ) -> Self {
+    /// `players` are the player ships around the ship, and `leap_out_mps` is its [`leap_out_mps`].
+    pub fn new(players: &[NearbyShipSummary], arms: &Arms, hull_left: f64, leap_out_mps: f64) -> Self {
         let mut nearest_first: Vec<&NearbyShipSummary> = players.iter().collect();
         nearest_first.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
         let players: Vec<Vec<Shot>> = nearest_first.into_iter().map(|p| arms.shots(p)).collect();
-        let escape = Escape { leap_out_mps, held_s };
 
-        let fired_on = LEAP_STARTS_S.map(|start_s| escape.fired_on(&players, arms, start_s));
+        let fired_on = LEAP_STARTS_S.map(|start_s| fired_on(&players, arms, leap_out_mps, start_s));
         let chances = fired_on.iter().map(|shots| arms.death_chance(shots, hull_left));
         let death_chance = chances.sum::<f64>() / LEAP_STARTS_S.len() as f64;
         // When only a slow start would let anyone hit the ship, the slowest one tells who.
@@ -387,7 +376,7 @@ impl Exposure {
         Self {
             attackers: attackers.collect(),
             hull_left,
-            held_s,
+            held_s: 0.0,
             damage_at_escape: shots.iter().fold(0.0, |sum, shot| sum + arms.usual_damage(shot)),
             seconds_to_safety: shots.iter().map(|shot| shot.until_s).fold(0.0, f64::max),
             death_chance,
@@ -459,7 +448,7 @@ mod tests {
 
     fn around(players: &[(&str, f64)], hull_left: f64, top_mps: f64) -> Exposure {
         let arms = serde_json::from_str(ARMS).unwrap();
-        Exposure::new(&ships(players), &arms, hull_left, leap_out_mps(top_mps), 0.0)
+        Exposure::new(&ships(players), &arms, hull_left, leap_out_mps(top_mps))
     }
 
     fn ships(players: &[(&str, f64)]) -> Vec<NearbyShipSummary> {
@@ -514,18 +503,7 @@ mod tests {
     }
 
     #[test]
-    fn a_ship_the_game_still_holds_after_a_landing_takes_fire_for_longer() {
-        let held = |held_s: f64| {
-            let arms = serde_json::from_str(ARMS).unwrap();
-            let one = ships(&[("Stranger", 3.0)]);
-            Exposure::new(&one, &arms, 2_100.0, leap_out_mps(TWIN_BOOSTERS), held_s)
-        };
-        // It notices the first hit meanwhile.
-        assert_eq!(held(1.0).seconds_to_safety, held(0.0).seconds_to_safety);
-        assert!((held(5.1).seconds_to_safety - held(0.0).seconds_to_safety - 4.1).abs() < 1e-9);
-        let chances = [0.0, 1.0, 3.0, 5.1].map(|held_s| held(held_s).death_chance);
-        assert!(chances[0] == chances[1] && chances[1] < chances[2] && chances[2] < chances[3], "{chances:?}");
-
+    fn a_landing_holds_the_ship_for_seven_seconds() {
         let left = |seconds| hold_left_s(Some(Duration::from_secs(seconds)));
         assert_eq!((hold_left_s(None), left(20)), (0.0, 0.0));
         assert!((left(2) - 5.1).abs() < 1e-9);
@@ -556,7 +534,7 @@ mod tests {
             let arms = ARMS.replacen('{', &format!("{{\"laser_hit_s\": {laser_hit_s},"), 1);
             let arms = serde_json::from_str(&arms).unwrap();
             let quad = ships(&[("Quad", 20.0)]);
-            Exposure::new(&quad, &arms, 2_100.0, leap_out_mps(TWIN_BOOSTERS), 0.0)
+            Exposure::new(&quad, &arms, 2_100.0, leap_out_mps(TWIN_BOOSTERS))
         };
         assert_eq!(with("[0.39, 0.45, 0.52]"), around(&[("Quad", 20.0)], 2_100.0, TWIN_BOOSTERS));
         let (quick, slow) = (with("[0.2, 0.21, 0.22]"), with("[0.8, 0.81, 0.82]"));
@@ -589,7 +567,7 @@ mod tests {
         // One stranger is a small risk by default, two are not.
         let alone = |players: usize| {
             let players = ships(&vec![("Stranger", 3.0); players]);
-            Exposure::new(&players, &Arms::default(), 2_100.0, leap_out_mps(TWIN_BOOSTERS), 0.0)
+            Exposure::new(&players, &Arms::default(), 2_100.0, leap_out_mps(TWIN_BOOSTERS))
         };
         assert!(!alone(1).must_leave() && alone(2).must_leave(), "{:?} {:?}", alone(1), alone(2));
     }

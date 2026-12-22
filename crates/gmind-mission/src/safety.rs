@@ -1538,8 +1538,8 @@ pub(crate) fn group_fire(
     let leap_out_mps =
         leap_out_now(abilities, dock, snapshot.capacitor).filter(|_| !limits.keep_distance)?;
     let hull_left = snapshot.hull_hp - snapshot.hull_damage;
-    let held_s = group_fire::hold_left_s(since_landing);
-    Some(Exposure::new(&snapshot.all_players, &limits.arms, hull_left, leap_out_mps, held_s))
+    let danger = Exposure::new(&snapshot.all_players, &limits.arms, hull_left, leap_out_mps);
+    Some(Exposure { held_s: group_fire::hold_left_s(since_landing), ..danger })
 }
 
 /// Tells the log when the verdict on the players around the ship changes, or who could hit it.

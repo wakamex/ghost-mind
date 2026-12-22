@@ -3526,7 +3526,7 @@ mod tests {
 
         // 4. With a Leap ready to get the ship away, none of them is a reason to leave.
         for mut snap in [snap_unk, snap_moving] {
-            snap.danger = Some(Exposure::new(&snap.all_players, &limits.arms, 2_100.0, 4_000.0, 0.0));
+            snap.danger = Some(Exposure::new(&snap.all_players, &limits.arms, 2_100.0, 4_000.0));
             let mut ws = ghost_world::WorldState::default();
             ContactTracker::default().evaluate_tick(&snap, &limits, &overlay, &mut ws, None);
             assert!(!ws.threats.known_hostile_evade, "{:?}", snap.nearby_players);
@@ -3543,7 +3543,7 @@ mod tests {
                 ship
             });
             snap.all_players.extend(more);
-            snap.danger = Some(Exposure::new(&snap.all_players, &limits.arms, 2_100.0, 4_000.0, 0.0));
+            snap.danger = Some(Exposure::new(&snap.all_players, &limits.arms, 2_100.0, 4_000.0));
             let mut ws = ghost_world::WorldState::default();
             tracker.evaluate_tick(&snap, &limits, &overlay, &mut ws, None);
             assert_eq!(ws.threats.known_hostile_evade, leave, "{dist} m");
