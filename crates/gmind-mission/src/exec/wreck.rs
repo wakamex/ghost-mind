@@ -227,7 +227,10 @@ impl Round {
             } else {
                 here
             };
-            self.found.insert(id, Wreck { kind: kind.to_owned(), position, dead_raider });
+            let system = ship["solar_system_id"].as_u64().unwrap_or(0);
+            if ctx.options.check_destination(system, position).is_ok() {
+                self.found.insert(id, Wreck { kind: kind.to_owned(), position, dead_raider });
+            }
         }
     }
 
@@ -412,7 +415,8 @@ pub async fn execute_wreck_round(
     if let Some(home) = params.return_to {
         let options = RunOptions { exempt_from_bingo: true, ..ctx.options.clone() };
         cast_if_far(client, home, 0.0, round.cast_over_m, round.refuel, &options, ctx).await?;
-        travel_point_multihop(client, home, 500.0, ctx).await?;
+        let mut ctx = ExecContext::new(ctx.baseline_hull_damage, &options);
+        travel_point_multihop(client, home, 500.0, &mut ctx).await?;
         returned = true;
     }
 
@@ -433,7 +437,15 @@ mod tests {
     use std::time::Duration;
 
     async fn round(game: &mut LeapGame, lookouts: &[Vec3], home: Vec3) -> Value {
-        let mut opts = RunOptions::default();
+        round_with(game, lookouts, home, RunOptions::default()).await
+    }
+
+    async fn round_with(
+        game: &mut LeapGame,
+        lookouts: &[Vec3],
+        home: Vec3,
+        mut opts: RunOptions,
+    ) -> Value {
         opts.fuel_policy.bingo_enforce = Some(true);
         let mut ctx = ExecContext::new(0.0, &opts);
         let lookouts: Vec<_> = lookouts
@@ -546,6 +558,28 @@ mod tests {
         // Shade on the way is no reason to end the way home.
         let left_m = norm(sub(here, game.position));
         assert!(left_m < 600.0, "ended {left_m:.0} m from home");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wreck_round_leaves_out_the_wrecks_in_an_avoid_zone_but_goes_home_into_one() {
+        let here = [500_000.0, 0.0, 0.0];
+        let den = add(here, [0.0, 90_000.0, 0.0]);
+        let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+        game.wrecks = vec![
+            ("in the den", "Spawn Container", add(den, [0.0, 0.0, 9_000.0])),
+            ("beside it", "Spawn Container", add(den, [0.0, 0.0, 11_000.0])),
+        ];
+        let zone = crate::overlay::AvoidZone {
+            name: "Den".into(),
+            solar_system_id: Some(30_000_001),
+            position: den,
+            radius_m: 10_000.0,
+        };
+        let options = RunOptions { avoid_zones: vec![zone], ..RunOptions::default() };
+        let out = round_with(&mut game, &[], den, options).await;
+        assert_eq!((&game.looted[..], &out["returned"]), (&["beside it"][..], &json!(true)));
+        let left_m = norm(sub(den, game.position));
+        assert!(left_m < 600.0, "{left_m:.0} m from home");
     }
 
     #[test]

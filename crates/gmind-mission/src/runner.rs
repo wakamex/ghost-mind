@@ -21,7 +21,7 @@ use crate::guard::{
     RecoverablePreemption, cast_to_cold_space, cool_and_wait_for_closed_chain,
     evaluate_guard_chain, execute_guard_escape,
 };
-use crate::overlay::{AvoidZone, CrechePlan};
+use crate::overlay::{AvoidZone, CrechePlan, avoided};
 use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, add, compute_anti_sun_shade_point, find_nearest_occluder, norm,
     parse_vec3, resolve_mining_module, resolve_module, resolve_stargate, resolve_target, scale,
@@ -152,6 +152,17 @@ impl Default for RunOptions {
             fuel_policy: FuelPolicy::default(),
             creches: BTreeMap::new(),
             faces: Arc::default(),
+        }
+    }
+}
+
+impl RunOptions {
+    /// Refuses a destination inside one of the `avoid_zones`. The way home stays open, and escapes do not
+    /// ask.
+    pub(crate) fn check_destination(&self, solar_system_id: u64, point: [f64; 3]) -> Result<()> {
+        match avoided(&self.avoid_zones, solar_system_id, point) {
+            Some(why) if !self.exempt_from_bingo => bail!(why),
+            _ => Ok(()),
         }
     }
 }
@@ -726,6 +737,16 @@ pub(crate) async fn execute_step(
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<StepOutcome> {
+    let named: Vec<[f64; 3]> = match step {
+        Step::Travel { point: Some(point), .. } | Step::Route { point, .. } => vec![*point],
+        Step::WreckRound { lookouts, .. } => lookouts.iter().map(|lookout| lookout.point).collect(),
+        _ => Vec::new(),
+    };
+    if !named.is_empty() && !options.avoid_zones.is_empty() {
+        let ship = client.call("get_ship_state", json!({})).await?;
+        let system = ship["solar_system_id"].as_u64().unwrap_or(0);
+        named.iter().try_for_each(|point| options.check_destination(system, *point))?;
+    }
     let detail = match step {
         Step::Travel {
             target: Some(target),
@@ -1640,6 +1661,7 @@ async fn execute_cast_depth(
         if let Some(there) = already_there("point", dist, options) {
             return Ok(there);
         }
+        options.check_destination(snap.solar_system_id, p)?;
         (
             json!({"target_id": 0, "x": p[0], "y": p[1], "z": p[2], "distance": dist, "align": true}),
             json!({"target_id": 0, "x": p[0], "y": p[1], "z": p[2], "distance": dist}),
@@ -3522,6 +3544,45 @@ mod tests {
         let options = RunOptions { exempt_from_bingo: true, ..RunOptions::default() };
         run_mission(&mut game, &cast, &options).await.unwrap();
         assert_eq!(game.position, home);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_step_goes_into_an_avoid_zone_of_this_system_but_the_way_home_does() {
+        let den = [900_000.0, 0.0, 0.0];
+        let to_den = r#""point": [900000.0, 0.0, 0.0]"#;
+        for (step, from_m, more) in [
+            ("travel", 400_000.0, to_den.to_owned()),
+            ("travel", 8_000.0, to_den.to_owned()),
+            ("route", 8_000.0, to_den.to_owned()),
+            ("cast", 400_000.0, format!(r#"{to_den}, "refuel": false"#)),
+            ("wreck_round", 90_000.0, format!(r#""lookouts": [{{{to_den}, "beacons": []}}]"#)),
+        ] {
+            let here = [900_000.0 - from_m, 0.0, 0.0];
+            for (system, home, goes) in
+                [(30_000_001, false, false), (30_000_001, true, true), (30_000_002, false, true)]
+            {
+                let zone = AvoidZone {
+                    name: "Den".into(),
+                    solar_system_id: Some(system),
+                    position: add(den, [0.0, 30_000.0, 0.0]),
+                    radius_m: 35_000.0,
+                };
+                let options =
+                    RunOptions { avoid_zones: vec![zone], exempt_from_bingo: home, ..RunOptions::default() };
+                let steps = parse_mission_str(&format!(r#"[{{"do": "{step}", {more}}}]"#)).unwrap();
+                let mut game = LeapGame::new(here, den, 40.0);
+                let ended = Box::pin(run_mission(&mut game, &steps, &options)).await;
+                if goes {
+                    ended.unwrap();
+                    let left_m = norm(sub(den, game.position));
+                    assert!(left_m < 2_100.0, "{step} ended {left_m:.0} m from its destination");
+                } else {
+                    let why = format!("{:#}", ended.unwrap_err());
+                    assert!(why.contains("30.0 km from local avoid zone \"Den\""), "{step}: {why}");
+                    assert_eq!((game.position, game.casts.len()), (here, 0), "{step}");
+                }
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

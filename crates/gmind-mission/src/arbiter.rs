@@ -1793,9 +1793,7 @@ async fn run_arbiter_daemon_session_inner(
     let cal = SafetyCalibration::default();
 
     let mut exec_options = base_options.clone();
-    exec_options.limits = limits.clone();
-    exec_options.fuel_policy = live_overlay.fuel.clone();
-    exec_options.creches = live_overlay.creches.clone();
+    take_overlay(&mut exec_options, &live_overlay, &limits);
     exec_options.external_lease_renewer = true;
     exec_options.heartbeat = Some(Arc::clone(&heartbeat));
     exec_options.stack_file = Some(config.stack_file.clone());
@@ -1963,9 +1961,7 @@ async fn run_arbiter_daemon_session_inner(
                     parked_ok: true,
                     ..SafetyLimits::default()
                 });
-                exec_options.limits = limits.clone();
-                exec_options.fuel_policy = live_overlay.fuel.clone();
-                exec_options.creches = live_overlay.creches.clone();
+                take_overlay(&mut exec_options, &live_overlay, &limits);
             }
         }
         if let Some(ref dp_path) = duel_policy_path
@@ -3621,6 +3617,14 @@ fn log_leap_refusal(options: &RunOptions, outcome: &Result<LegState>) {
     }
 }
 
+/// Lets the steps go by what the overlay says now.
+fn take_overlay(options: &mut RunOptions, overlay: &LocalOverlay, limits: &SafetyLimits) {
+    options.limits = limits.clone();
+    options.avoid_zones = overlay.avoid_zones.clone();
+    options.fuel_policy = overlay.fuel.clone();
+    options.creches = overlay.creches.clone();
+}
+
 async fn execute_arbiter_command(
     client: &mut impl GhostClient,
     world: &ArbiterWorld,
@@ -3663,6 +3667,10 @@ async fn execute_arbiter_command(
         } => {
             if let Some(here) = world.snap.position {
                 ensure_within_travel(norm(sub(*point, here)))?;
+            }
+            // Escapes and the way home fly wherever they have to.
+            if options.active_goal_id.is_some() {
+                options.check_destination(world.snap.solar_system_id, *point)?;
             }
             let flight = json!({
                 "ball_id": 0,
@@ -6654,6 +6662,37 @@ mod tests {
             } else {
                 assert_eq!((verdicts.len(), game.engaged.len()), (1, 0));
                 assert_eq!(named(&log, "overlay_refused").len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mission_keeps_out_of_an_avoid_zone_the_overlay_names_while_the_daemon_runs() {
+        const DEN: &str = "[[avoid_zones]]\nname = \"Den\"\nposition = [900000.0, 0.0, 0.0]\nradius_m = 5000.0\n";
+        let here = [500_000.0, 0.0, 0.0];
+        for step in ["travel", "route", "cast"] {
+            for (written, goes) in [(DEN, false), ("avoid_pilots = []\n\n", true)] {
+                let beside = temp_dir("den");
+                let overlay = beside.join("overlay.toml");
+                std::fs::write(&overlay, "avoid_pilots = []\n").unwrap();
+                let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+                let path = overlay.clone();
+                game.then = Some((2.0, Box::new(move || std::fs::write(path, written).unwrap())));
+                let mission = format!(
+                    r#"[{{"do": "wait", "seconds": 1, "parked_ok": 12}}, {{"do": "wait", "seconds": 1, "parked_ok": 12}},
+                        {{"do": "wait", "seconds": 1, "parked_ok": 12}}, {{"do": "wait", "seconds": 1, "parked_ok": 12}},
+                        {{"do": "{step}", "point": [900000.0, 0.0, 0.0]}}]"#
+                );
+                let (_, log) = watch_game_with(&mut game, step, 130, Some(&mission), Some(overlay)).await;
+                let _ = std::fs::remove_dir_all(&beside);
+                assert_eq!(named(&log, "overlay_reloaded").len(), 1, "{step}");
+                if goes {
+                    assert_eq!(named(&log, "mission_done").len(), 1, "{step}: {:?}", named(&log, "goal_error"));
+                } else {
+                    let why = named(&log, "goal_failed")[0]["error"].to_string();
+                    assert!(why.contains("avoid zone"), "{step}: {why}");
+                    assert_eq!(game.position, here, "{step}");
+                }
             }
         }
     }

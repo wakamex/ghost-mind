@@ -182,6 +182,22 @@ fn is_default_fuel_policy(p: &FuelPolicy) -> bool {
     *p == FuelPolicy::default()
 }
 
+/// Which of these zones a place lies in, in words. `None` when it is in none.
+pub(crate) fn avoided(zones: &[AvoidZone], solar_system_id: u64, point: [f64; 3]) -> Option<String> {
+    for zone in zones {
+        let off_m = norm(sub(point, zone.position));
+        if zone.solar_system_id.is_none_or(|id| id == solar_system_id) && off_m <= zone.radius_m {
+            return Some(format!(
+                "destination is {:.1} km from local avoid zone \"{}\" (radius {:.1} km)",
+                off_m / 1000.0,
+                zone.name,
+                zone.radius_m / 1000.0
+            ));
+        }
+    }
+    None
+}
+
 impl LocalOverlay {
     /// Applies the overlay to `base` limits. Can only tighten limits, never loosen them.
     pub fn tighten_limits(&self, mut base: SafetyLimits) -> SafetyLimits {
@@ -219,23 +235,7 @@ impl LocalOverlay {
                 "solar system {solar_system_id} is listed in local overlay avoid_systems"
             ));
         }
-        for zone in &self.avoid_zones {
-            if let Some(sys) = zone.solar_system_id
-                && sys != solar_system_id
-            {
-                continue;
-            }
-            let d = norm(sub(point, zone.position));
-            if d <= zone.radius_m {
-                return Some(format!(
-                    "destination is {:.1} km from local avoid zone \"{}\" (radius {:.1} km)",
-                    d / 1000.0,
-                    zone.name,
-                    zone.radius_m / 1000.0
-                ));
-            }
-        }
-        None
+        avoided(&self.avoid_zones, solar_system_id, point)
     }
 
     /// Checks a live safety snapshot against forbidden systems and avoid zones. Pilots to avoid are part of
