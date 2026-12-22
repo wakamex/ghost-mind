@@ -629,7 +629,6 @@ pub struct HarvestParams<'a> {
     pub max_cuts: Option<usize>,
     pub cut_s: Option<u64>,
     pub max_rock_s: Option<u64>,
-    pub only_wanted: bool,
     pub search_range_m: Option<f64>,
     pub require_clear_exit: Option<&'a [Value]>,
 }
@@ -1040,11 +1039,8 @@ pub async fn execute_harvest(
         }
 
         let is_piece = |object: &Value| {
-            let group = object["group_name"].as_str().unwrap_or("");
-            let is_ore = ["Ore", "Piece", "Mineral"].iter().any(|name| group.contains(name));
             parse_id_string(&object["ball_id"]).as_deref() != Some(ball_id.as_str())
-                && (object["type_name"].as_str().is_some_and(|name| params.yields.contains_key(name))
-                    || (!params.only_wanted && is_ore))
+                && object["type_name"].as_str().is_some_and(|name| params.yields.contains_key(name))
         };
         let picked = pick_up(client, is_piece, &mut missed, ctx).await?;
         pieces_taken += picked.pieces;
@@ -1537,7 +1533,6 @@ mod tests {
                 max_cuts: Some(2),
                 cut_s: Some(2),
                 max_rock_s: Some(20),
-                only_wanted: true,
                 search_range_m: None,
                 require_clear_exit: None,
             },
@@ -1586,7 +1581,6 @@ mod tests {
                 max_cuts: Some(2),
                 cut_s: Some(2),
                 max_rock_s: Some(20),
-                only_wanted: true,
                 search_range_m: None,
                 require_clear_exit: None,
             },
@@ -1630,7 +1624,6 @@ mod tests {
             max_cuts: Some(max_cuts),
             cut_s: Some(37),
             max_rock_s: None,
-            only_wanted: true,
             search_range_m: None,
             require_clear_exit: None,
         };
@@ -1663,6 +1656,12 @@ mod tests {
         let err = cut_for(&mut game, 50.0, 5).await.unwrap_err();
         assert!(err.to_string().contains("in 0 cut(s): no hold has room"), "{err}");
         assert!(game.cuts_s.is_empty(), "cut for nothing");
+
+        game.ore_room = f64::INFINITY;
+        game.mock.set_default("list_charges", json!({"loaded": null, "available": []}));
+        let err = cut_for(&mut game, 50.0, 5).await.unwrap_err();
+        assert!(err.to_string().contains("no loaded lens"), "{err}");
+        assert!(game.cuts_s.is_empty(), "cut without a lens");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1680,7 +1679,6 @@ mod tests {
                 max_cuts: Some(1),
                 cut_s: Some(10),
                 max_rock_s: None,
-                only_wanted: true,
                 search_range_m: None,
                 require_clear_exit: None,
             };
@@ -1762,7 +1760,6 @@ mod tests {
                 max_cuts: Some(1),
                 cut_s: Some(2),
                 max_rock_s: Some(20),
-                only_wanted: true,
                 search_range_m: None,
                 require_clear_exit: None,
             },
@@ -1771,6 +1768,7 @@ mod tests {
         .await
         .expect_err("harvest with stock > 0 and 0 wanted stock gained must fail");
         assert!(err.to_string().contains("yielded 0 wanted stock"), "{err:#}");
+        assert!(!client.history().iter().any(|c| c.command == "take"), "took a piece that nobody asked for");
     }
 
     #[tokio::test]
@@ -1858,7 +1856,6 @@ mod tests {
                 max_cuts: Some(1),
                 cut_s: Some(2),
                 max_rock_s: Some(20),
-                only_wanted: true,
                 search_range_m: None,
                 require_clear_exit: None,
             },
@@ -1943,7 +1940,6 @@ mod tests {
                 max_cuts: Some(1),
                 cut_s: Some(2),
                 max_rock_s: Some(20),
-                only_wanted: true,
                 search_range_m: Some(150_000.0),
                 require_clear_exit: None,
             },

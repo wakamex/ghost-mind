@@ -338,15 +338,11 @@ pub enum Step {
         stock: f64,
         yields: BTreeMap<String, f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        room: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         max_cuts: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cut_s: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_rock_s: Option<u64>,
-        #[serde(default)]
-        only_wanted: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         search_range_m: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -828,7 +824,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "harvest",
         executable: true,
-        fields: "kind, stock, yields, target?, room?, max_cuts?, cut_s?, max_rock_s?, only_wanted?",
+        fields: "kind, stock, yields, target?, max_cuts?, cut_s?, max_rock_s?, search_range_m?, require_clear_exit?",
         summary: "Mine matching asteroids with lens + ghost-world beam-corridor checks until stock or cut limit",
     },
     StepDoc {
@@ -1115,7 +1111,8 @@ pub fn mission_json_schema() -> Value {
                 "max_cuts": { "type": "integer", "minimum": 1 },
                 "cut_s": { "type": "integer", "minimum": 1 },
                 "max_rock_s": { "type": "integer", "minimum": 1 },
-                "only_wanted": { "type": "boolean" },
+                "search_range_m": { "type": "number", "exclusiveMinimum": 0 },
+                "require_clear_exit": { "type": "array" },
                 "note": { "type": "string" }
             },
             "additionalProperties": false
@@ -1227,16 +1224,41 @@ pub fn mission_json_schema() -> Value {
     })
 }
 
+/// Refuses what a harvest step once took, and says what does its work now.
+pub(crate) fn refuse_old_harvest_field(field: &str) -> Result<()> {
+    let now = match field {
+        "room" => "it ends by itself when no hold has room for another unit, and gives the reason as `hold_full`",
+        "only_wanted" => {
+            "it takes aboard only what `yields` names, so list a by-product you want there, with worth 0 if it should \
+             not count toward `stock`"
+        }
+        _ => return Ok(()),
+    };
+    bail!("a harvest step no longer takes `{field}`: {now}")
+}
+
+fn parse_step(item: &Value) -> Result<MissionStep> {
+    if item["do"] == "harvest" {
+        item.as_object().into_iter().flatten().try_for_each(|(field, _)| refuse_old_harvest_field(field))?;
+    }
+    Ok(serde_json::from_value(item.clone())?)
+}
+
 /// Parses a slice of already-decoded JSON step values, refusing unknown step kinds and unknown
 /// fields.
 pub fn parse_mission_values(items: &[Value]) -> Result<Vec<MissionStep>> {
     let mut steps = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
-        let step: MissionStep = serde_json::from_value(item.clone())
-            .with_context(|| format!("invalid mission step at index {idx}"))?;
+        let step = parse_step(item).with_context(|| format!("invalid mission step at index {idx}"))?;
         steps.push(step);
     }
     Ok(steps)
+}
+
+/// Reads the steps of a mission with the same checks as [`parse_mission_values`].
+pub(crate) fn deserialize_steps<'de, D: serde::Deserializer<'de>>(source: D) -> Result<Vec<MissionStep>, D::Error> {
+    let items = Vec::<Value>::deserialize(source)?;
+    parse_mission_values(&items).map_err(|err| serde::de::Error::custom(format!("{err:#}")))
 }
 
 /// Parses a bare JSON array of mission steps, refusing unknown step kinds and unknown fields.
@@ -1285,6 +1307,24 @@ mod tests {
         let encoded = serde_json::to_string(&steps).unwrap();
         let reparsed = parse_mission_str(&encoded).unwrap();
         assert_eq!(reparsed, steps);
+    }
+
+    #[test]
+    fn a_harvest_step_says_what_does_the_work_of_a_field_it_no_longer_takes() {
+        let read = |mission: &str| crate::mission::parse_mission_doc_str(mission);
+        for (field, value, now) in [("room", "40", "`hold_full`"), ("only_wanted", "false", "`yields`")] {
+            let harvest = r#"{"do": "harvest", "kind": "Grist", "stock": 9, "yields": {"Floe": 1}"#;
+            let steps = format!(r#"[{{"do": "undock"}}, {harvest}, "{field}": {value}}}]"#);
+            let text = format!("harvest Grist stock=9 yields=\"Floe:1\" {field}");
+            for mission in [steps.clone(), format!(r#"{{"format": 1, "steps": {steps}}}"#), text] {
+                let err = format!("{:#}", read(&mission).unwrap_err());
+                let is_told = err.contains(&format!("no longer takes `{field}`")) && err.contains(now);
+                assert!(is_told, "{mission}: {err}");
+                assert_eq!(err.contains("at index 1"), !mission.starts_with("harvest"), "{err}");
+            }
+            read(&steps.replace(&format!(r#", "{field}": {value}"#), "")).unwrap();
+        }
+        read(r#"[{"do": "loot_nearby", "room": 40}]"#).unwrap();
     }
 
     #[test]

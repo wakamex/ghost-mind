@@ -1532,8 +1532,13 @@ impl ArbiterState {
         }
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("reading arbiter state {}", path.display()))?;
-        serde_json::from_str(&raw)
-            .with_context(|| format!("parsing arbiter state {}", path.display()))
+        let parsing = || format!("parsing arbiter state {}", path.display());
+        let mut state: Value = serde_json::from_str(&raw).with_context(parsing)?;
+        // A goal that this version cannot read goes alone, so that the missions that are done stay known.
+        if let Some(goals) = state.get_mut("goals").and_then(Value::as_array_mut) {
+            goals.retain(|goal| ActiveGoal::deserialize(goal).is_ok());
+        }
+        serde_json::from_value(state).with_context(parsing)
     }
 
     pub fn save(&mut self, path: &Path) -> Result<()> {
@@ -5301,6 +5306,19 @@ mod tests {
         st.save(&path).unwrap();
         let loaded = ArbiterState::load(&path).unwrap();
         assert_eq!(loaded.recent_escape_points, st.recent_escape_points);
+
+        // One of two goals has a step with a field that no version knows any more.
+        let steps = crate::step::parse_mission_str(r#"[{"do": "creche_exit"}]"#).unwrap();
+        st.goals = ["old", "new"].map(|id| mission_to_active_goal(id, 1, "sha", &steps).unwrap()).into();
+        st.completed_missions.insert("done:sha".into());
+        let mut saved = serde_json::to_value(&st).unwrap();
+        assert_eq!(saved["goals"][0]["goal"]["step"]["do"], "creche_exit");
+        saved["goals"][0]["goal"]["step"]["by_boat"] = json!(true);
+        std::fs::write(&path, saved.to_string()).unwrap();
+        st.goals.remove(0);
+        assert_eq!(ArbiterState::load(&path).unwrap(), st);
+        std::fs::write(&path, "[]").unwrap();
+        assert!(ArbiterState::load(&path).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

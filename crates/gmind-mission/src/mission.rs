@@ -5,7 +5,7 @@
 use crate::lint::{Diagnostic, Severity};
 use crate::step::{
     AssemblyTarget, CategoryTarget, MissionStep, ModuleTarget, ShipItemIdTarget, Step, Target,
-    TypeTarget, parse_mission_values,
+    TypeTarget, deserialize_steps, parse_mission_values, refuse_old_harvest_field,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -168,6 +168,7 @@ pub struct Mission {
     pub params: BTreeMap<String, ParamSpec>,
     #[serde(default, skip_serializing_if = "Requirements::is_empty")]
     pub requires: Requirements,
+    #[serde(deserialize_with = "deserialize_steps")]
     pub steps: Vec<MissionStep>,
 }
 
@@ -964,7 +965,6 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             let mut max_cuts = None;
             let mut cut_s = None;
             let mut max_rock_s = None;
-            let mut only_wanted = false;
             let mut search_range_m = None;
             for tok in &tokens[2..] {
                 if let Some(v) = tok.strip_prefix("stock=") {
@@ -991,9 +991,8 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     max_rock_s = Some(v.parse().context("invalid max_rock_s")?);
                 } else if let Some(v) = tok.strip_prefix("search_range_m=") {
                     search_range_m = Some(v.parse().context("invalid search_range_m")?);
-                } else if tok == "only_wanted" {
-                    only_wanted = true;
                 } else {
+                    refuse_old_harvest_field(tok)?;
                     bail!("unknown harvest token \"{tok}\"");
                 }
             }
@@ -1003,11 +1002,9 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 target: None,
                 stock,
                 yields,
-                room: None,
                 max_cuts,
                 cut_s,
                 max_rock_s,
-                only_wanted,
                 search_range_m,
                 require_clear_exit: None,
             })
@@ -1774,7 +1771,6 @@ fn format_plain_step(step: &Step) -> Result<String> {
             max_cuts,
             cut_s,
             max_rock_s,
-            only_wanted,
             search_range_m,
             target,
             ..
@@ -1795,9 +1791,6 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if let Some(sr) = search_range_m {
                 s.push_str(&format!(" search_range_m={sr}"));
-            }
-            if *only_wanted {
-                s.push_str(" only_wanted");
             }
             Ok(s)
         }

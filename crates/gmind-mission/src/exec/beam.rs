@@ -365,7 +365,6 @@ mod tests {
             max_cuts: Some(max_cuts),
             cut_s: Some(cut_s),
             max_rock_s: None,
-            only_wanted: true,
             search_range_m: None,
             require_clear_exit: None,
         };
