@@ -9,7 +9,9 @@ use crate::duel::DuelPolicy;
 use crate::exec::ExecContext;
 use crate::exec::beam::Faces;
 use crate::exec::dock::{docked, is_full_hold_error, undock};
-use crate::exec::fit::{fit_collected, fit_inside, fit_outside};
+use crate::exec::fit::{
+    execute_install, execute_install_exterior, execute_set_module_online, fit_collected,
+};
 use crate::fuel::{FuelPolicy, check_bingo_fuel_for_cast, compute_fuel_headroom};
 use crate::exec::laid_cast::execute_laid_cast;
 use crate::exec::leap::coast_tau_s;
@@ -1033,14 +1035,8 @@ pub(crate) async fn execute_step(
             .await?
         }
         Step::SetModuleOnline { module, online } => {
-            let resolved = resolve_module(client, module).await?;
-            let result = client
-                .call(
-                    "set_module_online",
-                    json!({"module_id": resolved.module_id, "online": online}),
-                )
-                .await?;
-            json!({"module": resolved.type_name, "online": online, "result": result})
+            let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            execute_set_module_online(client, module, *online, &mut ctx).await?
         }
         Step::Dock { target, take, stay } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
@@ -1069,25 +1065,15 @@ pub(crate) async fn execute_step(
             .await?
         }
         Step::Install { module_type } => {
-            let item_id = find_cargo_item(client, module_type)
-                .await?
-                .with_context(|| format!("no \"{module_type}\" found in cargo"))?;
-            let result = fit_inside(client, &item_id)
-                .await?
-                .with_context(|| format!("no interior fit spot available for \"{module_type}\""))?;
-            json!({"type": module_type, "result": result})
+            let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            execute_install(client, module_type, &mut ctx).await?
         }
         Step::InstallExterior {
             module_type,
             facing,
         } => {
-            let item_id = find_cargo_item(client, module_type)
-                .await?
-                .with_context(|| format!("no \"{module_type}\" found in cargo"))?;
-            let (spot, result) = fit_outside(client, &item_id, facing.as_deref())
-                .await?
-                .with_context(|| format!("no exterior fit spot available for \"{module_type}\""))?;
-            json!({"type": module_type, "spot": spot, "result": result})
+            let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            execute_install_exterior(client, module_type, facing.as_deref(), &mut ctx).await?
         }
         Step::Uninstall { module_type } => {
             let resolved = resolve_module(
@@ -4480,6 +4466,7 @@ mod tests {
             }),
         );
         client.set_default("install_exterior_module", json!({"ok": true}));
+        client.set_default("show_info", json!({"title": "Leap Booster", "attributes": []}));
 
         let steps =
             parse_mission_str(r#"[{"do": "install_exterior", "type": "Leap Booster", "facing": "aft"}]"#)

@@ -11,7 +11,8 @@
 //! With an [`Outfit`] the ship can be fitted out. A merge answers at once, and 33 s later the ship is free
 //! and has the new modules and cargo, which work after 72 s. A module that is fitted shows 0.7 to 2 s later,
 //! under a new id when it came from a stack, and one that is taken off still shows for 5 s. Decks hide
-//! what is farther away than 3 km, and a marker goes out 7 s after the ship has come to it.
+//! what is farther away than 3 km, and a marker goes out 7 s after the ship has come to it. Nothing may draw
+//! more than the generator gives, and a capacitor that charges takes all that the modules leave.
 
 use crate::exec::leap_game::LeapGame;
 use anyhow::{Result, anyhow};
@@ -58,6 +59,16 @@ pub(crate) struct Find {
     pub outside: Vec<(&'static str, &'static str)>,
 }
 
+/// What a module of this type draws, in MW.
+fn draw_mw(kind: &str) -> f64 {
+    match kind {
+        "Fuel Bay" | "Capacitor" => 0.0,
+        "Extractor" => 0.35,
+        "Railgun" => 2.61,
+        _ => 0.01,
+    }
+}
+
 struct Module {
     id: u64,
     kind: &'static str,
@@ -82,6 +93,8 @@ pub(crate) struct Outfit {
     pub sides_tried: Vec<String>,
     /// Places of the boxes of the hull.
     pub hull: Vec<Vec3>,
+    /// What the generator gives at a time, in MW. Nothing means that the ship's power is off.
+    pub generator: fn(f64) -> f64,
     modules: Vec<Module>,
     hold: Vec<(u64, &'static str, u64, f64)>,
     last_id: u64,
@@ -100,6 +113,7 @@ impl Outfit {
             looted: Vec::new(),
             sides_tried: Vec::new(),
             hull: Vec::new(),
+            generator: |_| 1.85,
             modules: Vec::new(),
             hold: Vec::new(),
             last_id: 1_000,
@@ -115,6 +129,12 @@ impl Outfit {
         let id = self.last_id;
         self.modules.push(Module { id, kind, side, shows_s, works_s, gone_s: f64::INFINITY });
         id
+    }
+
+    /// Puts things into the hold, where they show from a time on.
+    pub fn stow(&mut self, kind: &'static str, count: u64, shows_s: f64) {
+        self.last_id += 1;
+        self.hold.push((self.last_id, kind, count, shows_s));
     }
 
     /// Types and sides of what is on the ship and works.
@@ -133,7 +153,7 @@ impl Outfit {
             let misaligned = m.kind == "Leap Booster" && m.side != self.aft && m.works_s <= now_s;
             json!({
                 "module_id": m.id, "type_name": m.kind, "name": m.kind, "online": self.works(m, now_s),
-                "offline_reason": misaligned.then_some("Held back: misaligned"),
+                "offline_reason": misaligned.then_some("Held back: misaligned"), "power_draw": draw_mw(m.kind),
                 "placement": {"section_id": 7, "level": 3, "x": m.id % 50, "y": 0, "facing": m.side}
             })
         });
@@ -153,8 +173,7 @@ impl Outfit {
     fn bring(&mut self, find: usize, now_s: f64) -> Find {
         let find = self.finds.remove(find);
         for (kind, count) in &find.cargo {
-            self.last_id += 1;
-            self.hold.push((self.last_id, *kind, *count, now_s));
+            self.stow(kind, *count, now_s);
         }
         find
     }
@@ -185,6 +204,17 @@ impl Outfit {
                     json!({"item_id": id, "type_name": kind, "quantity": count})
                 });
                 json!({"items": items.collect::<Vec<_>>()})
+            }
+            "show_info" => {
+                let held = self.hold.iter().map(|stack| (stack.0, stack.1));
+                let mut all = held.chain(self.modules.iter().map(|module| (module.id, module.kind)));
+                let (id, kind) = all.find(|thing| args["item_id"] == json!(thing.0)).expect("an item or a module");
+                let row = |name: &str, value: String| json!({"name": name, "value": value});
+                let mut rows = vec![row("Mass", "9,603 kg".into())];
+                if draw_mw(kind) > 0.0 {
+                    rows.push(row("Powergrid Usage", format!("{} MW", draw_mw(kind))));
+                }
+                json!({"title": kind, "item_id": id, "attributes": rows})
             }
             "list_nearby" => {
                 assert_eq!(args["skip_category_ids"], json!([2]), "the decks would fill the list");
@@ -272,8 +302,12 @@ impl Outfit {
             }
             "set_module_online" => {
                 let id = &args["module_id"];
-                match self.modules.iter().find(|m| *id == json!(m.id)) {
-                    Some(module) if self.works(module, now_s) => json!({"changed": false}),
+                match self.modules.iter().position(|m| *id == json!(m.id)) {
+                    Some(at) if self.works(&self.modules[at], now_s) => json!({"changed": false}),
+                    Some(at) if self.modules[at].works_s.is_infinite() => {
+                        self.modules[at].works_s = now_s + 1.0;
+                        json!({"changed": false, "issued": true, "pending": true})
+                    }
                     _ => return Some(Err(refused("The game refused it"))),
                 }
             }
@@ -349,12 +383,41 @@ impl CrecheGame {
         }
     }
 
+    /// The ship with what there is to fit it with.
+    pub fn with_outfit(mut self, outfit: Outfit) -> Self {
+        for command in [
+            "set_ship_power", "merge_section", "get_merge_preview", "list_markers", "list_fit_spots",
+            "install_module", "list_exterior_spots", "install_exterior_module", "uninstall_module",
+            "set_module_online", "refuel_at_dock", "show_info",
+        ] {
+            self.ship.mock.set_default(command, Value::Null);
+        }
+        self.outfit = Some(outfit);
+        self
+    }
+
     pub fn is_docked(&self) -> bool {
         self.docked.is_some()
     }
 
-    /// Lets a docking that is due happen.
+    /// Adds to a reading of the ship what only its outfit tells.
+    fn complete(&self, command: &str, reading: &mut Value) {
+        if command == "get_vitals"
+            && let Some(outfit) = &self.outfit
+        {
+            let output_mw = json!((outfit.generator)(self.ship.time_s));
+            reading["fuel_capacity"] = json!(1_498.0);
+            (reading["power_load"], reading["power_output"]) = (output_mw.clone(), output_mw);
+        }
+    }
+
+    /// Lets a docking that is due happen, and looks whether the main breaker holds.
     fn settle(&mut self) {
+        if let Some(outfit) = &self.outfit {
+            let (now_s, works) = (self.ship.time_s, outfit.working(self.ship.time_s));
+            let (draws, gives) = (works.iter().map(|m| draw_mw(m.0)).sum::<f64>(), (outfit.generator)(now_s));
+            assert!(gives <= 0.0 || draws <= gives, "the main breaker tripped: {draws} of {gives} MW at {now_s} s");
+        }
         if let Some((dock, _, _)) =
             self.way_in.take_if(|(_, since, closes)| *closes && self.ship.time_s >= *since + DOCKED_S)
         {
@@ -523,9 +586,7 @@ impl GhostClient for CrecheGame {
         }
         let Some(reply) = self.reply(command, &arguments) else {
             let mut flown = flown?;
-            if command == "get_vitals" && self.outfit.is_some() {
-                flown["fuel_capacity"] = json!(1_498.0);
-            }
+            self.complete(command, &mut flown);
             if command == "get_flight_input"
                 && (self.is_docked() || self.ship.time_s < self.undocked_s + FREE_S)
             {
@@ -542,6 +603,8 @@ impl GhostClient for CrecheGame {
         for (reply, (command, arguments)) in replies.iter_mut().zip(calls) {
             if let Some(own) = self.reply(command, arguments) {
                 *reply = own;
+            } else if let Ok(reading) = reply {
+                self.complete(command, reading);
             }
         }
         Ok(replies)

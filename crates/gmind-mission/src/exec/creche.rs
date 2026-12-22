@@ -569,22 +569,13 @@ mod tests {
         docks.push(dock("fuel-2", there([2_900.0, -1_000.0, 800.0]), "quay", |_| true));
         let mut ship = LeapGame::new(there([0.0; 3]), there(WAY_IN[0]), 0.0);
         (ship.fuel_kg, ship.wall) = (491.0, deck);
-        for command in [
-            "set_ship_power", "merge_section", "get_merge_preview", "list_markers", "list_fit_spots",
-            "install_module", "list_exterior_spots", "install_exterior_module", "uninstall_module",
-            "set_module_online", "refuel_at_dock",
-        ] {
-            ship.mock.set_default(command, Value::Null);
-        }
-        let mut game = CrecheGame::new(ship, docks);
         let mut outfit = Outfit::new(finds);
         outfit.hull = (0..12).map(|n| there([40.0 * f64::from(n), 70.0, 10.0])).collect();
         for (number, place) in HULL {
             outfit.hull[number] = there(place);
         }
         outfit.fuel_docks = vec!["fuel-1", "fuel-2"];
-        game.outfit = Some(outfit);
-        game
+        CrecheGame::new(ship, docks).with_outfit(outfit)
     }
 
     async fn exit(game: &mut CrecheGame, options: &RunOptions) -> Result<Value> {
