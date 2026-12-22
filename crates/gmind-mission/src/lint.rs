@@ -289,13 +289,16 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     });
                 }
             }
-            Step::LaidCast { system, point, .. } => {
-                if system.is_some() == point.is_some() {
+            Step::LaidCast { system, point, size_ls, .. } => {
+                if let Some(size) = size_ls {
+                    check_positive(*size, idx, "size_ls", &mut diagnostics);
+                }
+                if system.is_some() == point.is_some() || (size_ls.is_some() && system.is_none()) {
                     diagnostics.push(Diagnostic {
                         severity: Severity::Error,
                         step: Some(idx),
                         code: "laid_cast_destination".into(),
-                        message: "laid_cast step requires either system or point".into(),
+                        message: "laid_cast step requires either system, with or without its size_ls, or point".into(),
                     });
                 }
                 if let Some(p) = point {
@@ -594,7 +597,9 @@ mod tests {
     fn a_laid_cast_goes_to_one_place() {
         for (fields, errors) in [
             (r#""system": "SYS-B""#, 0),
-            (r#""system": "SYS-B", "allow_unknown_size": true"#, 0),
+            (r#""system": "SYS-B", "size_ls": 2500.5"#, 0),
+            (r#""system": "SYS-B", "size_ls": -2500.5"#, 1),
+            (r#""point": [1e9, 0, 0], "size_ls": 2500.5"#, 1),
             (r#""point": [1e9, 0, 0]"#, 0),
             (r#""system": "SYS-B", "point": [1e9, 0, 0]"#, 1),
             (r#""along": ["Barge"]"#, 1),

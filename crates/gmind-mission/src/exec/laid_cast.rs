@@ -60,27 +60,27 @@ struct Goal {
 
 enum Place {
     Point(Vec3),
-    /// The size on the map, and whether the cast may go by it.
-    System { size_m: f64, is_known: bool },
+    /// The size of the system, when it is known.
+    System { size_m: Option<f64> },
 }
 
 /// Casts to another system or to a point in this one from Torches in the hold, and ends when the ship is
 /// there. Flies aside first when something is in the line of the cast. Refuses before it lays the Torches when
 /// the cast would scatter too far, when there is no way back, or when a ship beside this one is not named in
-/// `along`. Refuses a system the pilot has not been to, unless `allow_unknown_size` says to go by the size the
-/// game guesses. Fails when a ship that is named did not come along.
+/// `along`. The star map knows the size of the systems the pilot has been to; for the others `size_ls` has to
+/// give it. Fails when a ship that is named did not come along.
 pub(crate) async fn execute_laid_cast(
     client: &mut impl GhostClient,
     system: Option<&str>,
     point: Option<Vec3>,
+    size_ls: Option<f64>,
     along: &[String],
-    allow_unknown_size: bool,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     let options = ctx.options;
     let mut from = ctx.look(client, "preparing a laid cast").await?;
     let goal = match (system, point) {
-        (Some(system), None) => system_goal(client, system, allow_unknown_size).await?,
+        (Some(system), None) => system_goal(client, system, size_ls).await?,
         (None, Some(point)) => {
             options.check_destination(from.solar_system_id, point)?;
             let here = from.position.context("ship position unavailable")?;
@@ -143,16 +143,19 @@ pub(crate) async fn execute_laid_cast(
 async fn system_goal(
     client: &mut impl GhostClient,
     system: &str,
-    allow_unknown_size: bool,
+    size_ls: Option<f64>,
 ) -> Result<Goal> {
     let map = client.call("get_map_info", json!({"system": system})).await?;
     let system_id = map["system_id"].as_u64().with_context(|| format!("the map has no id for {system}"))?;
-    let size_m = system_size_m(&map).with_context(|| format!("the map gives no size for {system}"))?;
     let label = map["title"].as_str().unwrap_or(system).to_owned();
     // The map lists what is in a system once the pilot has been there. Until then it guesses the size.
     let was_visited = map["celestials"].as_array().is_some_and(|listed| !listed.is_empty());
-    let to = Place::System { size_m, is_known: was_visited || allow_unknown_size };
-    Ok(Goal { label, system_id, to })
+    let size_m = if was_visited {
+        Some(system_size_m(&map).with_context(|| format!("the map gives no size for {system}"))?)
+    } else {
+        size_ls.filter(|size| *size > 0.0).map(|size| size * LIGHT_SECOND_M)
+    };
+    Ok(Goal { label, system_id, to: Place::System { size_m } })
 }
 
 /// How far a system's outermost Stargate is from its star, which the map shows in light seconds. The system
@@ -244,12 +247,10 @@ async fn ready_to_lay(
         }
         // A cast to a star aims before it: four landings give 1.8 sizes, and the system ends at 2.5. So the
         // ship has about one size of room.
-        Place::System { size_m, is_known: true } => (json!({"target_id": goal.system_id}), size_m),
-        Place::System { size_m, .. } => bail!(
-            "laid cast to {label} refused: its size is unknown until the pilot has been there. The {:.0} LS on the \
-             map are a guess, and two such guesses were 2 and 14 times too large. Set `allow_unknown_size` to go \
-             by it",
-            size_m / LIGHT_SECOND_M
+        Place::System { size_m: Some(size_m) } => (json!({"target_id": goal.system_id}), size_m),
+        Place::System { size_m: None } => bail!(
+            "laid cast to {label} refused: its size is unknown. The star map only guesses it until the pilot has \
+             been there, and two such guesses were 2 and 14 times too large. Give the real size in `size_ls`"
         ),
     };
     let (quoted_m, is_clear) = quoted_scatter(client, &order, label, ctx).await?;
@@ -268,8 +269,8 @@ async fn ready_to_lay(
     }
     check_company(client, label, along).await?;
     if is_clear && let Some(ref sink) = ctx.options.log {
-        let plan = json!({"destination": label, "scatter_m": scatter_m, "chance": chance, "torches_left": left,
-            "along": along});
+        let plan = json!({"destination": label, "scatter_m": scatter_m, "room_m": room_m, "chance": chance,
+            "torches_left": left, "along": along});
         sink.write("decision", "laid_cast", plan);
     }
     Ok((order, is_clear))
@@ -457,7 +458,7 @@ mod tests {
         options: &RunOptions,
     ) -> Result<Value> {
         let along: Vec<String> = along.iter().map(|name| (*name).to_owned()).collect();
-        execute_laid_cast(game, to.0, to.1, &along, false, &mut ExecContext::new(0.0, options)).await
+        execute_laid_cast(game, to.0, to.1, None, &along, &mut ExecContext::new(0.0, options)).await
     }
 
     const NEXT: (Option<&str>, Option<Vec3>) = (Some("SYS-B"), None);
@@ -542,17 +543,20 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_guessed_size_takes_a_word_of_the_mission() {
-        for (allowed, size, why) in [
-            (false, "50,000.5 LS", Some("its size is unknown until the pilot has been there. The 50000 LS")),
-            (true, "8,000 LS", Some("is 19%")),
-            (true, "50,000.5 LS", None),
+    async fn the_mission_gives_the_size_of_a_system_only_until_the_pilot_has_been_there() {
+        for (visited, on_the_map, size_ls, why) in [
+            (false, "50,000.5 LS", None, Some("its size is unknown")),
+            (false, "50,000.5 LS", Some(-50_000.0), Some("its size is unknown")),
+            (false, "50,000.5 LS", Some(8_000.0), Some("is 19%")),
+            (false, "8,000 LS", Some(50_000.0), None),
+            (true, "8,000 LS", Some(50_000.0), Some("is 19%")),
+            (true, "50,000.5 LS", Some(8_000.0), None),
         ] {
             let (mut game, options) = (ship(), options());
-            (game.laid.visited, game.laid.sizes[1]) = (false, size);
+            (game.laid.visited, game.laid.sizes[1]) = (visited, on_the_map);
             let mut ctx = ExecContext::new(0.0, &options);
-            let done = execute_laid_cast(&mut game, NEXT.0, NEXT.1, &[], allowed, &mut ctx).await;
-            assert_eq!(game.laid.laid.len(), usize::from(why.is_none()), "{allowed} {size}: {done:?}");
+            let done = execute_laid_cast(&mut game, NEXT.0, NEXT.1, size_ls, &[], &mut ctx).await;
+            assert_eq!(game.laid.laid.len(), usize::from(why.is_none()), "{on_the_map} {size_ls:?}: {done:?}");
             if let Some(why) = why {
                 assert!(done.unwrap_err().to_string().contains(why));
             }

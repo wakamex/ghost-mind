@@ -291,10 +291,11 @@ pub enum Step {
         system: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         point: Option<[f64; 3]>,
+        /// The size of a system the pilot has not been to, where the star map only guesses it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size_ls: Option<f64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         along: Vec<String>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        allow_unknown_size: bool,
     },
     StaticCast { target: Target },
     Jump {
@@ -790,7 +791,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "laid_cast",
         executable: true,
-        fields: "system | point, along?, allow_unknown_size?",
+        fields: "system | point, size_ls?, along?",
         summary: "Lay 3 Cast Torches from the hold round the ship and cast to another system or a point",
     },
     StepDoc {
@@ -1085,8 +1086,8 @@ pub fn mission_json_schema() -> Value {
                 "do": { "const": "laid_cast" },
                 "system": { "type": "string" },
                 "point": vec3,
+                "size_ls": { "type": "number", "exclusiveMinimum": 0 },
                 "along": { "type": "array", "items": { "type": "string" } },
-                "allow_unknown_size": { "type": "boolean" },
                 "note": { "type": "string" }
             },
             "additionalProperties": false

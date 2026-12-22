@@ -917,26 +917,26 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
         }
         "laid_cast" => {
             let (mut system, mut point, mut along) = (None, None, Vec::new());
-            let mut allow_unknown_size = false;
+            let mut size_ls = None;
             let mut i = 1;
             while i < tokens.len() {
                 let tok = tokens[i].as_str();
                 let value = |key: &str| tok.strip_prefix(key).and_then(|rest| rest.strip_prefix(['=', ':']));
                 if let Some(name) = value("system") {
                     system = Some(name.to_owned());
+                } else if let Some(size) = value("size_ls") {
+                    size_ls = Some(size.parse().context("invalid size_ls")?);
                 } else if let Some(name) = value("along") {
                     along.push(name.to_owned());
                 } else if tok == "point" {
                     point = Some(parse_plain_point(&tokens[i + 1..])?);
                     i += 3;
-                } else if tok == "allow_unknown_size" {
-                    allow_unknown_size = true;
                 } else {
                     bail!("unknown laid_cast token \"{tok}\"");
                 }
                 i += 1;
             }
-            Ok(Step::LaidCast { system, point, along, allow_unknown_size })
+            Ok(Step::LaidCast { system, point, size_ls, along })
         }
         "jump" => {
             let mut gate_to = None;
@@ -1830,7 +1830,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
         }
         Step::CrecheExit {} => Ok("creche_exit".into()),
-        Step::LaidCast { system, point, along, allow_unknown_size } => {
+        Step::LaidCast { system, point, size_ls, along } => {
             let mut s = "laid_cast".to_owned();
             if let Some(name) = system {
                 s.push_str(&format!(" system=\"{name}\""));
@@ -1838,11 +1838,11 @@ fn format_plain_step(step: &Step) -> Result<String> {
             if let Some(p) = point {
                 s.push_str(&format!(" point {} {} {}", p[0], p[1], p[2]));
             }
+            if let Some(size) = size_ls {
+                s.push_str(&format!(" size_ls={size}"));
+            }
             for name in along {
                 s.push_str(&format!(" along=\"{name}\""));
-            }
-            if *allow_unknown_size {
-                s.push_str(" allow_unknown_size");
             }
             Ok(s)
         }
@@ -2311,15 +2311,14 @@ fn describe_step(step: &Step) -> String {
             target_id: Some(id),
             ..
         } => format!("Certify and cast to target_id {id}"),
-        Step::LaidCast { system, point, along, allow_unknown_size } => {
+        Step::LaidCast { system, point, along, .. } => {
             let to = match (system, point) {
                 (Some(name), _) => format!("system \"{name}\""),
                 (None, Some(p)) => format!("coordinates [{:.0}, {:.0}, {:.0}]", p[0], p[1], p[2]),
                 (None, None) => "nowhere".into(),
             };
             let with = if along.is_empty() { String::new() } else { format!(" with {}", along.join(" and ")) };
-            let unknown = if *allow_unknown_size { ", even if its size is unknown" } else { "" };
-            format!("Lay 3 Cast Torches and cast to {to}{with}{unknown}")
+            format!("Lay 3 Cast Torches and cast to {to}{with}")
         }
         Step::Jump {
             gate_to: Some(g), ..
@@ -2611,7 +2610,7 @@ allow actions creche_exit, static_cast, laid_cast, scout_system, backtrack, kite
 ---
 creche_exit
 static_cast type:"Static Caster"
-laid_cast system="SYS-B" along="Barge 1" along="Barge 2" allow_unknown_size
+laid_cast system="SYS-B" size_ls=2500.5 along="Barge 1" along="Barge 2"
 laid_cast point 1000000000 0 -2500000
 scout_system expect_system="System Alpha" refuel
 backtrack distance=15000
@@ -2622,7 +2621,7 @@ shade
         let m = parse_mission_doc_str(src).unwrap();
         assert_eq!(m.steps.len(), 9);
         assert!(check_mission_permissions(&m).is_empty());
-        let Step::LaidCast { system, point: None, along, allow_unknown_size: true } = &m.steps[2].step else {
+        let Step::LaidCast { system, point: None, size_ls: Some(2_500.5), along } = &m.steps[2].step else {
             panic!("{:?}", m.steps[2].step);
         };
         assert_eq!((system.as_deref(), along.join(", ")), (Some("SYS-B"), "Barge 1, Barge 2".into()));
