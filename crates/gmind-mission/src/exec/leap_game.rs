@@ -15,7 +15,9 @@
 //! with every request and which the ship follows when something else waits.
 //!
 //! The plot is gone while a cast is under way, and the phase and the outcome of the last cast stay. When
-//! the client loses the server it refuses every call and does not hear of the landing.
+//! the client loses the server it refuses every call and does not hear of the landing. A Locus catches a
+//! cast that lands near it and sets the ship down 5.3 km in front of the ship that carries it, and the game
+//! then calls the cast 0 m off and does not say whose Locus it was.
 //!
 //! A jump takes 6 s. Then the game names the next system while the ship still has its old id and place,
 //! then gives neither and refuses to list ships, and then has the ship there, under some Strain.
@@ -47,6 +49,9 @@ const CAST_FUEL_KG: f64 = 165.0;
 const CAST_S: f64 = 20.0;
 /// The phases of a cast, and how long before the landing each ends.
 const PHASES: [(&str, f64); 3] = [("charge", 11.0), ("formation", 3.0), ("transit", 0.0)];
+/// How far from its target a Locus still catches a cast, and how far in front of it the ship then rests.
+const LOCUS_REACH_M: f64 = 1.0e6;
+const LOCUS_FRONT_M: f64 = 5_342.0;
 /// Times after a landing at which the objects around the ship are listed, in two batches.
 const LISTED_S: [f64; 2] = [0.31, 0.96];
 const SCAN_S: f64 = 7.2;
@@ -215,12 +220,15 @@ pub(crate) struct LeapGame {
     pub phase: Option<&'static str>,
     /// Whether the game takes a commit and then does not charge.
     pub dud: bool,
+    /// Place of a ship with an active Locus, and whether it is ours.
+    pub locus: Option<(Vec3, bool)>,
     plotted: Option<Vec3>,
     /// When the nose will be on the line of the plotted cast.
     lined_up_s: f64,
     /// When and where the cast under way lands.
     landing: Option<(f64, Vec3)>,
-    landed: bool,
+    /// How the last cast ended.
+    outcome: Option<&'static str>,
     beam: Option<Beam>,
     /// When the last cut ended.
     cut_s: f64,
@@ -387,10 +395,11 @@ impl LeapGame {
             lost_s: f64::INFINITY,
             phase: None,
             dud: false,
+            locus: None,
             plotted: None,
             lined_up_s: 0.0,
             landing: None,
-            landed: false,
+            outcome: None,
             beam: None,
             cut_s: f64::NEG_INFINITY,
             scan_since_s: f64::NEG_INFINITY,
@@ -613,12 +622,19 @@ impl LeapGame {
         if (self.time_s - self.lost_s).abs() < STEP_S / 2.0 {
             self.phase = self.cast_phase().map(|(name, _)| name);
         }
-        if let Some((_, point)) = self.landing.take_if(|(at, _)| self.time_s >= *at) {
+        if let Some((_, mut point)) = self.landing.take_if(|(at, _)| self.time_s >= *at) {
+            let near = |(locus, _): &(Vec3, bool)| norm(sub(*locus, point)) < LOCUS_REACH_M;
+            let caught = self.locus.filter(near);
+            if let Some((locus, _)) = caught {
+                let front = normalize(sub(self.position, locus)).unwrap();
+                point = add(locus, scale(front, LOCUS_FRONT_M));
+            }
             (self.position, self.velocity) = (point, [0.0; 3]);
             if self.time_s < self.lost_s {
-                (self.landed, self.landed_s, self.phase) = (true, self.time_s, Some("landing"));
+                let outcome = if caught.is_some() { "locus" } else { "arrived" };
+                (self.outcome, self.landed_s, self.phase) = (Some(outcome), self.time_s, Some("landing"));
                 self.events.push("cast_arrived");
-                self.signal("cast_arrived", json!({"outcome": "arrived"}));
+                self.signal("cast_arrived", json!({"outcome": outcome}));
             }
         }
         let hit = self.hits.iter().find(|(at, _)| (self.time_s - at).abs() < STEP_S / 2.0);
@@ -843,7 +859,10 @@ impl LeapGame {
                 json!({"aborted": true})
             }
             "get_cast_status" => json!({
-                "arrival": self.landed.then(|| json!({"outcome": "arrived", "off_m": 0.0})),
+                "arrival": self.outcome.map(|outcome| json!({
+                    "outcome": outcome, "caught_by": (outcome == "locus").then_some("locus"),
+                    "where": "destination", "off_m": 0.0, "short": 0.0
+                })),
                 "charging": self.landing.is_some() && !matches!(self.cast_phase(), Some(("transit", _))),
                 "phase": self.cast_phase().map(|(name, left_s)| json!({"name": name, "left_s": left_s})),
                 "plotted": self.plotted.is_some(),
@@ -875,7 +894,8 @@ impl LeapGame {
                     json!({"ball_id": id, "group_name": "Cargo Container",
                         "distance": norm(sub(*place, self.position))})
                 });
-                json!({"objects": ours.collect::<Vec<_>>()})
+                let locus = self.locus.filter(|(_, ours)| *ours).map(|_| json!({"ball_id": "locus-1"}));
+                json!({"objects": ours.chain(locus).collect::<Vec<_>>()})
             }
             "list_nearby" => {
                 let rocks = self.rock.iter().flat_map(|(centre, radius)| {
@@ -889,8 +909,13 @@ impl LeapGame {
                 let pieces = self.pieces.iter().map(|id| json!({
                     "ball_id": id, "group_name": "Ore", "type_name": "Silicate Ore", "distance": 800.0
                 }));
+                let locus = self.locus.iter().map(|(place, _)| json!({
+                    "ball_id": "locus-1", "category_name": "Ship", "group_name": "Modular",
+                    "distance": norm(sub(*place, self.position))
+                }));
                 let within_m = args["distance"].as_f64().unwrap();
-                let near = rocks.chain(pieces).filter(|o| o["distance"].as_f64().unwrap() <= within_m);
+                let near = rocks.chain(pieces).chain(locus);
+                let near = near.filter(|o| o["distance"].as_f64().unwrap() <= within_m);
                 json!({"objects": near.collect::<Vec<_>>()})
             }
             "list_overview" => {

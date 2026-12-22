@@ -46,7 +46,7 @@ use crate::mission::mission_sha256;
 use crate::overlay::{LocalOverlay, load_overlay_from, overlay_written};
 use crate::resolve::{anti_sun_point, parse_vec3};
 use crate::runner::{
-    RunOptions, execute_step_with_guard_resume, find_cargo_item, is_no_active_job_error,
+    CAUGHT_BY_OTHERS, RunOptions, execute_step_with_guard_resume, find_cargo_item, is_no_active_job_error,
 };
 use crate::safety::{
     CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K, SafetyLimits, SafetySnapshot,
@@ -1946,6 +1946,7 @@ async fn run_arbiter_daemon_session_inner(
                             "avoid_pilots": reloaded.avoid_pilots.len(),
                             "pilot_profiles": reloaded.pilot_profiles.len(),
                             "known_weapons": reloaded.arms.known_pilots(),
+                            "creches": reloaded.creches.keys().collect::<Vec<_>>(),
                         }),
                     );
                 }
@@ -3402,6 +3403,7 @@ async fn run_arbiter_daemon_session_inner(
                             || err_text.contains("cast split refused")
                             || err_text.contains("cast quote refused")
                             || err_text.contains("no harvestable")
+                            || err_text.contains(CAUGHT_BY_OTHERS)
                             || is_bingo_fuel;
                         let displaced_by_escape_cast = err_text.contains("CastToColdSpace")
                             || err_text.contains("CastToShade")
@@ -6694,6 +6696,21 @@ mod tests {
                     assert_eq!(game.position, here, "{step}");
                 }
             }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_daemon_counts_a_catch_by_our_own_locus_as_arrival_and_ends_a_mission_at_a_strange_one() {
+        let (here, home) = ([172.0e9, 0.0, 0.0], [82.0e9, 0.0, 0.0]);
+        let mission = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
+        for (tag, ours, ended) in [("our_locus", true, "mission_done"), ("trap", false, "goal_failed")] {
+            let mut game = LeapGame::new(here, home, 0.0);
+            game.locus = Some((home, ours));
+            let (_, log) = watch_game(&mut game, tag, 20, Some(mission)).await;
+            let ends = |name: &str| named(&log, name).len();
+            assert_eq!((ends("mission_done"), ends("goal_failed")), (usize::from(ours), usize::from(!ours)));
+            assert_eq!((ends("goal_error"), ends(ended)), (usize::from(!ours), 1), "{tag}");
+            assert_eq!((game.casts.len(), game.flown_from.len()), (1, 0), "{tag}");
         }
     }
 

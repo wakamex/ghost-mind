@@ -109,7 +109,7 @@ async fn nearby_raider_within(client: &mut impl GhostClient, range_m: f64) -> Op
 }
 
 /// Ids of everything around the ship that is ours, or `None` when the game does not say.
-async fn own_objects(client: &mut impl GhostClient) -> Option<HashSet<String>> {
+pub(crate) async fn own_objects(client: &mut impl GhostClient) -> Option<HashSet<String>> {
     let query = json!({"mine": true, "distance": EVERYWHERE_M});
     let ours = client.call("list_nearby", query).await.ok()?;
     Some(ours["objects"].as_array()?.iter().filter_map(|obj| parse_id_string(&obj["ball_id"])).collect())

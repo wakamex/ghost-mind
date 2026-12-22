@@ -17,6 +17,7 @@ use crate::exec::nav::{
 };
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, Trend, arrival_due, up_to, wait_for};
 use crate::exec::route::fly_route;
+use crate::exec::wreck::own_objects;
 use crate::guard::{
     RecoverablePreemption, cast_to_cold_space, cool_and_wait_for_closed_chain,
     evaluate_guard_chain, execute_guard_escape,
@@ -40,6 +41,7 @@ use crate::step::{MissionStep, ModuleTarget, Step, Target, TypeTarget};
 use crate::telemetry::LogSink;
 use anyhow::{Context, Result, bail};
 use ghost_world::safety_filter::{ChainState, ProposedAction};
+use ghost_world::shapes::parse_id_string;
 use gmind_client::GhostClient;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -1585,8 +1587,6 @@ async fn count_cargo_qty(client: &mut impl GhostClient, type_name: &str) -> Resu
 /// Maximum midpoint split depth for long in-system point hops with partial miss/break risk
 /// (depth 1 => at most one midpoint split = 2 total legs; prevents runaway half-hop fuel burn).
 const MAX_POINT_HOP_SPLIT_DEPTH: u8 = 1;
-/// Minimum total hop distance (m) eligible for midpoint splitting so each leg stays >= 2,000 m.
-const MIN_SPLITTABLE_HOP_M: f64 = 4_000.0;
 /// Maximum combined fuel (kg) allowed across a 2-leg split hop.
 const MAX_SPLIT_TOTAL_FUEL_KG: f64 = 500.0;
 /// Minimum fuel (kg) that must remain in the fuel bays after a 2-leg split hop for emergency escape.
@@ -1595,6 +1595,8 @@ const SPLIT_FUEL_RESERVE_KG: f64 = 200.0;
 const NEARER_POINT_M: f64 = 15.0e9;
 /// Error of a cast that was not committed because it was sure to break.
 pub(crate) const CAST_WAY_BLOCKED: &str = "the way of the cast is blocked";
+/// Error of a cast that ended at someone else's Locus, which may be a trap.
+pub(crate) const CAUGHT_BY_OTHERS: &str = "caught by a Locus that is not ours";
 
 pub(crate) async fn execute_cast(
     client: &mut impl GhostClient,
@@ -1631,6 +1633,24 @@ fn already_there(label: &str, left_m: f64, options: &RunOptions) -> Option<Value
     Some(there)
 }
 
+/// Flies to a point that is too near for a cast, which takes about 160 kg of fuel at any distance.
+async fn fly_instead_of_cast(
+    client: &mut impl GhostClient,
+    point: [f64; 3],
+    distance_m: f64,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<Value> {
+    if let Some(ref sink) = options.log {
+        let why = json!({"distance_m": distance_m.round(), "cast_from_m": MULTIHOP_LEAP_MIN_M});
+        sink.write("decision", "cast_too_short", why);
+    }
+    let mut ctx = ExecContext::new(baseline_hull_damage, options);
+    // Near enough that the same step finds itself there when it runs again.
+    let flown = travel_point_multihop(client, point, HOP_MIN_M / 2.0, &mut ctx).await?;
+    Ok(json!({"destination": "point", "flown": flown, "legs": 0}))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_cast_depth(
     client: &mut impl GhostClient,
@@ -1662,6 +1682,10 @@ async fn execute_cast_depth(
             return Ok(there);
         }
         options.check_destination(snap.solar_system_id, p)?;
+        if dist < MULTIHOP_LEAP_MIN_M {
+            let flight = fly_instead_of_cast(client, p, dist, baseline_hull_damage, options);
+            return Box::pin(flight).await;
+        }
         (
             json!({"target_id": 0, "x": p[0], "y": p[1], "z": p[2], "distance": dist, "align": true}),
             json!({"target_id": 0, "x": p[0], "y": p[1], "z": p[2], "distance": dist}),
@@ -1774,9 +1798,7 @@ async fn execute_cast_depth(
             }
             CastQuoteVerdict::LowArrivalRisk { .. }
             | CastQuoteVerdict::MissRisk { caustics: false, .. }
-                if dest_pos.is_some()
-                    && hop_dist >= MIN_SPLITTABLE_HOP_M
-                    && split_depth < MAX_POINT_HOP_SPLIT_DEPTH =>
+                if dest_pos.is_some() && split_depth < MAX_POINT_HOP_SPLIT_DEPTH =>
             {
                 // A quote with `arrival == 0.0` or `break_chance == 1.0` inside ship reach (or
                 // without reaches exceeding distance) on a clear way indicates an unreachable
@@ -2256,10 +2278,34 @@ async fn align_cast_plot(
     );
 }
 
+/// Why a landed cast failed, if it did. A cast that our own Locus caught, or the gate it went to, arrived.
+/// The game does not tell whose Locus it was, but it sets the ship down in front of it, so what caught the
+/// cast is the nearest ship or gate.
+async fn landing_failure(client: &mut impl GhostClient, landed: &CastStatus) -> Option<String> {
+    let reason = cast_arrival_failure_reason(landed)?;
+    if !landed.caught() {
+        return Some(reason);
+    }
+    // Celestials, which gates are, and ships.
+    let query = json!({"distance": 300_000.0, "category_ids": [2, 6]});
+    let nearby = client.call("list_nearby", query).await.unwrap_or_default();
+    let mut objects = nearby["objects"].as_array().into_iter().flatten();
+    let catcher = objects.find(|o| o["category_name"] == "Ship" || o["group_name"] == "Stargate");
+    let ours = match catcher {
+        Some(gate) if gate["group_name"] == "Stargate" => true,
+        Some(ship) => {
+            let ours = own_objects(client).await.unwrap_or_default();
+            parse_id_string(&ship["ball_id"]).is_some_and(|id| ours.contains(&id))
+        }
+        None => false,
+    };
+    (!ours).then(|| format!("{CAUGHT_BY_OTHERS}: {reason}"))
+}
+
 /// Commits an aligned cast once (honoring `pending: true` without double-committing) and waits
-/// for landing while beating `LeaseHeartbeat` on every poll, failing on `outcome: "locus"` or
-/// `"broke"`, enforcing charge-start and landing timeouts, and recording `decision/cast_completed`
-/// with distance in metres, light-seconds, and light-years.
+/// for landing while beating `LeaseHeartbeat` on every poll, failing when the cast broke or someone
+/// else's Locus caught it, enforcing charge-start and landing timeouts, and recording
+/// `decision/cast_completed` with distance in metres, light-seconds, and light-years.
 async fn commit_and_land_cast(
     client: &mut impl GhostClient,
     label: &str,
@@ -2311,7 +2357,7 @@ async fn commit_and_land_cast(
             }
             CastProgress::Landed { .. } => {
                 surroundings_listed(client, options).await;
-                if let Some(reason) = cast_arrival_failure_reason(&parsed) {
+                if let Some(reason) = landing_failure(client, &parsed).await {
                     bail!("cast landing failed for {label}: {reason}");
                 }
                 emit_cast_completed_decision(
@@ -2346,7 +2392,7 @@ async fn commit_and_land_cast(
         if landed_by_clear {
             surroundings_listed(client, options).await;
             if (arrival_is_fresh || saw_active_charge)
-                && let Some(reason) = cast_arrival_failure_reason(&parsed)
+                && let Some(reason) = landing_failure(client, &parsed).await
             {
                 bail!("cast landing failed for {label}: {reason}");
             }
@@ -3515,6 +3561,65 @@ mod tests {
         assert!((left_m - 100.0).abs() < 60.0, "{left_m:.0} m left");
         let took_s = game.time_s - game.landed_s;
         assert!(took_s < 28.0, "at the point {took_s:.1} s after the landing");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cast_that_our_own_locus_catches_has_arrived() {
+        let (here, home) = ([172.0e9, 0.0, 0.0], [82.0e9, 0.0, 0.0]);
+        let cast = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
+        let cast = parse_mission_str(cast).unwrap();
+        for ours in [true, false] {
+            let mut game = LeapGame::new(here, home, 40.0);
+            game.locus = Some((home, ours));
+            let ended = run_mission(&mut game, &cast, &RunOptions::default()).await;
+            let why = ended.as_ref().err().map(|err| format!("{err:#}")).unwrap_or_default();
+            assert_eq!((ended.is_ok(), why.contains(CAUGHT_BY_OTHERS)), (ours, !ours), "{why}");
+            let off_m = norm(sub(game.position, home));
+            assert!((off_m - 5_342.0).abs() < 1.0, "{off_m:.0} m from the Locus");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_nearest_ship_or_gate_is_what_caught_a_cast() {
+        let ship = |id: &str| json!({"ball_id": id, "category_name": "Ship", "group_name": "Modular"});
+        let gate = json!({"ball_id": "3", "category_name": "Celestial", "group_name": "Stargate"});
+        let beacon = json!({"ball_id": "4", "category_name": "Celestial", "group_name": "Cloud"});
+        let (ours, other) = (ship("1"), ship("2"));
+        for (outcome, near, arrived) in [
+            ("locus", vec![beacon.clone(), ours.clone(), other.clone()], true),
+            ("locus", vec![other.clone(), ours.clone()], false),
+            ("locus", vec![gate, other], true),
+            ("locus", vec![beacon], false),
+            ("broke", vec![ours.clone()], false),
+            ("off_target", vec![], true),
+        ] {
+            let mut client = MockClient::new();
+            client.push_reply("list_nearby", json!({"objects": near}));
+            client.push_reply("list_nearby", json!({"objects": [ours]}));
+            let status = json!({"arrival": {"outcome": outcome, "where": "destination"}});
+            let failure = landing_failure(&mut client, &parse_cast_status(&status).unwrap()).await;
+            assert_eq!(failure.is_none(), arrived, "{outcome}, {near:?}: {failure:?}");
+            let trap = failure.is_some_and(|why| why.contains(CAUGHT_BY_OTHERS));
+            assert_eq!(trap, outcome == "locus" && !arrived, "{outcome}, {near:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cast_to_a_point_nearer_than_12_km_is_flown() {
+        for (away_m, casts) in [(5_342.0, 0), (11_900.0, 0), (12_100.0, 1)] {
+            let here = [500_000.0, 0.0, 0.0];
+            let point = add(here, [0.0, 0.0, away_m]);
+            let mut game = LeapGame::new(here, point, 40.0);
+            let step = json!([{"do": "cast", "point": point, "refuel": false}]).to_string();
+            let cast = parse_mission_str(&step).unwrap();
+            for _ in 0..2 {
+                run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap();
+                assert_eq!(game.casts.len(), casts, "{away_m} m");
+                let left_m = norm(sub(point, game.position));
+                assert!(left_m < 700.0, "{left_m:.0} m left of {away_m}");
+            }
+            assert_eq!(game.flown_from.len(), 1 - casts, "a second run of the step finds the ship there");
+        }
     }
 
     #[tokio::test(start_paused = true)]

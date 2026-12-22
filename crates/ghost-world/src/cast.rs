@@ -535,6 +535,12 @@ impl CastStatus {
         let phase = self.phase_name.as_deref().unwrap_or("");
         self.charging || (!self.plotted && matches!(phase, "charge" | "formation" | "transit"))
     }
+
+    /// Whether a Locus, or the Speculum of a gate, caught the last cast.
+    pub fn caught(&self) -> bool {
+        self.arrival_caught_by.is_some()
+            || self.arrival_outcome.as_deref().is_some_and(|outcome| outcome.eq_ignore_ascii_case("locus"))
+    }
 }
 
 /// Parses a live `get_cast_status` JSON response (unwrapped or `{"result": ...}`).
@@ -632,7 +638,7 @@ pub fn parse_cast_status(v: &Value) -> Option<CastStatus> {
 /// where the Aperture broke short of destination). `"arrived"` and `"off_target"` return `None`.
 pub fn cast_arrival_failure_reason(status: &CastStatus) -> Option<String> {
     let outcome = status.arrival_outcome.as_deref().unwrap_or("");
-    if outcome.eq_ignore_ascii_case("locus") || status.arrival_caught_by.is_some() {
+    if status.caught() {
         let catcher = status.arrival_caught_by.as_deref().unwrap_or("locus");
         let where_ = status.arrival_where.as_deref().unwrap_or("unknown");
         let mut msg = format!("cast caught by {catcher} (outcome=locus, where={where_})");
