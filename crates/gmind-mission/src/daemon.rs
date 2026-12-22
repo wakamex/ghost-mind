@@ -2546,11 +2546,26 @@ pub(crate) fn dispatch_hooks(hooks: &[PluginHook], event: &str, payload: &Value)
     }
 }
 
-pub(crate) fn now_ms() -> u64 {
+fn wall_clock_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(not(test))]
+pub(crate) fn now_ms() -> u64 {
+    wall_clock_ms()
+}
+
+/// Moves with the clock of the test's runtime, which stands still but for what the test waits for.
+#[cfg(test)]
+pub(crate) fn now_ms() -> u64 {
+    use tokio::time::Instant;
+    thread_local! {
+        static START: (u64, Instant) = (wall_clock_ms(), Instant::now());
+    }
+    START.with(|(ms, start)| ms + start.elapsed().as_millis() as u64)
 }
 
 /// Summary returned when a daemon session ends cleanly on `--stop` or `max_ticks`.

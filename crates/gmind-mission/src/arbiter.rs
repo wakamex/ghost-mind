@@ -989,6 +989,10 @@ pub struct EscapeMode {
     pub last_escape_fly: Option<(Vec3, u64)>,
     /// Whether this escape is, or was at any time, from players who did nothing.
     pub stepped_aside: bool,
+    /// Whether a Leap has taken the ship away since it was last attacked.
+    pub has_fled: bool,
+    /// Whether it did, and to where the ship is safe but for the damage it has taken.
+    pub rests_here: bool,
 }
 
 impl EscapeMode {
@@ -1307,6 +1311,8 @@ impl EscapeMode {
                     reason: format!("escape cast away ({contact_label})"),
                     non_idempotent_op: None,
                 });
+            } else if self.rests_here {
+                // Nothing to do until the fight counts as over.
             } else if backup.is_some() || leap_first_open_range {
                 let here = world.snap.position.unwrap_or(world.ws.pos);
                 let (dest, is_away_leg) = if leap_first_open_range {
@@ -1443,6 +1449,7 @@ impl EscapeMode {
             if cool && (shaded || world.is_held_still() || (self.stepped_aside && self.recoverable)) {
                 self.active = false;
                 self.last_escape_fly = None;
+                self.has_fled = false;
                 let drop_fg = !self.recoverable;
                 self.recoverable = false;
                 let contact_label = self
@@ -2576,6 +2583,15 @@ async fn run_arbiter_daemon_session_inner(
             world.ws.cast_plotted = cast_plotted;
         }
 
+        if hit || locked || !world.snap.aggressors.is_empty() {
+            escape.has_fled = false;
+        }
+        // The damage that a ship has taken elsewhere does not tell of a danger here.
+        escape.rests_here = escape.has_fled && world.snap.is_shaded(limits.sunlit_k) && {
+            let mut unhurt = world.ws.clone();
+            unhurt.threats.hull_damage_rose = false;
+            chain(&unhurt, &tick_env, &cal).is_closed()
+        };
         match escape.tick(&world, base_hull, &tick_escape_options) {
             EscapeTick::Nominal => {}
             EscapeTick::Active {
@@ -3612,7 +3628,9 @@ async fn run_arbiter_daemon_session_inner(
 
         // Wait up to tick_interval (default 1 s) or wake in <1 ms on urgent Pipe 1 events.
         let tick_ends = tick_started + config.tick_interval;
+        let flees = leap_leg.as_ref().is_some_and(|leap| leap.goal_id == "P0:safety");
         leap_leg = wait_for_tick(tick_ends, leap_leg, &signals, client, base_options).await;
+        escape.has_fled |= flees && leap_leg.is_none();
     }
 }
 
@@ -6663,6 +6681,8 @@ mod tests {
             let expected = ["Rest"].into_iter().chain([["Escape", "Rest"]; 2].concat());
             let expected: Vec<_> = expected.take(1 + 2 * escapes).collect();
             assert_eq!(modes, expected, "{tag}");
+            // It stays where its Leap has taken it, out of reach of whoever hit it.
+            assert_eq!(game.engaged.len(), escapes, "{tag}");
         }
     }
 
@@ -6975,14 +6995,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_goal_goes_on_elsewhere_after_a_group_came_by() {
         let delegated = r#"[{"do": "wait", "seconds": 90, "parked_ok": 12}]"#;
-        // This wait goes by the time of day, which does not pass here.
         let own = r#"[{"do": "wait", "seconds": 90}, {"do": "shade"}]"#;
         let back_to_them = r#"[{"do": "travel", "point": [500000.0, 11000.0, 0.0]}]"#;
         let hit = vec![(9.0, 26.0)];
         for (mission, hits, ends) in [
             (delegated, vec![], [1, 0, 0, 0]),
             (delegated, hit.clone(), [0, 1, 0, 1]),
-            (own, vec![], [0, 0, 1, 0]),
+            (own, vec![], [1, 0, 0, 0]),
             (own, hit, [0, 1, 0, 1]),
             // Without damage, while it turns to leave them.
             (own, vec![(7.5, 0.0)], [0, 1, 0, 0]),
