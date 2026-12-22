@@ -9,6 +9,7 @@ use crate::exec::beam::{Rock, cut};
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
     NoWay, cast_out_cold_space, fly_into_shade, go_beside, order_flight, safe_unit_toward, travel_near,
+    travel_point_multihop,
 };
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, arrival_due, up_to};
 use crate::exec::pickup::pick_up;
@@ -25,8 +26,9 @@ use anyhow::{Context, Result, bail};
 use ghost_world::shapes::{Sphere, Vec3, add, norm, parse_id_string, scale, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 
 /// Default cuts per round before checking cargo/stock.
@@ -186,6 +188,58 @@ async fn has_room(client: &mut impl GhostClient) -> Result<bool> {
     let cargo = client.call("list_cargo", json!({})).await?;
     let is_open = |hold: &Value| hold["dedicated"] != true && hold["free"].as_f64().is_none_or(|free| free >= 1.0);
     Ok(cargo["containers"].as_array().is_none_or(|holds| holds.iter().any(is_open)))
+}
+
+/// Where the ship last saw each rock from. The game lists only what the ship has a clear line to. Neither rocks
+/// nor what hides them move, so a rock that is not listed from the same place again is gone.
+#[derive(Debug, Default)]
+pub struct RocksSeen(Mutex<HashMap<String, RockSeen>>);
+
+#[derive(Debug)]
+struct RockSeen {
+    system: u64,
+    from: Vec3,
+    at: SystemTime,
+    /// The rock as the game listed it.
+    listed: Value,
+}
+
+impl RocksSeen {
+    /// Keeps the rocks in a `listing`, except those that the harvest is done with.
+    fn keep(&self, system: u64, from: Vec3, listing: &Value, spent: &HashSet<String>) {
+        let mut seen = self.0.lock().expect("nothing panics while holding it");
+        let objects = listing["objects"].as_array().into_iter().flatten();
+        for rock in objects.filter(|object| object["category_name"] == "Asteroid") {
+            if let Some(id) = parse_id_string(&rock["ball_id"]).filter(|id| !spent.contains(id)) {
+                seen.insert(id, RockSeen { system, from, at: SystemTime::now(), listed: rock.clone() });
+            }
+        }
+    }
+
+    /// The rocks of this system, with the distance by way of the place that each was seen from.
+    fn listing(&self, system: u64, here: Vec3) -> Value {
+        let seen = self.0.lock().expect("nothing panics while holding it");
+        let today = server_day(SystemTime::now());
+        let known = seen.values().filter(|rock| rock.system == system && server_day(rock.at) == today);
+        let known = known.map(|rock| {
+            let mut listed = rock.listed.clone();
+            let from_there_m = listed["distance"].as_f64().unwrap_or(0.0);
+            listed["distance"] = json!(norm(sub(rock.from, here)) + from_there_m);
+            listed
+        });
+        json!({"objects": known.collect::<Vec<_>>()})
+    }
+
+    fn forget(&self, ball_id: &str) -> Option<Vec3> {
+        let mut seen = self.0.lock().expect("nothing panics while holding it");
+        seen.remove(ball_id).map(|rock| rock.from)
+    }
+}
+
+/// Counts the days from one restart of the server to the next, at 11:00 UTC. All rocks are other ones after it.
+fn server_day(time: SystemTime) -> u64 {
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    since.saturating_sub(Duration::from_secs(11 * 3_600)).as_secs() / 86_400
 }
 
 fn find_harvest_target(
@@ -862,6 +916,7 @@ pub async fn execute_harvest(
     let mut spent: HashSet<String> = HashSet::new();
     let mut used_up: Vec<Rock> = Vec::new();
     let mut left_out: Vec<String> = Vec::new();
+    let rocks_seen = &ctx.options.rocks_seen;
     let mut last_ball_id = String::new();
     let cut_duration = params.cut_s.unwrap_or(DEFAULT_CUT_S).max(1);
     let search_range_m = params
@@ -891,6 +946,11 @@ pub async fn execute_harvest(
                 json!({"distance": search_range_m, "skip_category_ids": [2]}),
             )
             .await?;
+        let ship = client.call("get_ship_state", json!({})).await?;
+        let place = ship["solar_system_id"].as_u64().zip(parse_vec3(&ship["position"]));
+        if let Some((system, here)) = place {
+            rocks_seen.keep(system, here, &nearby, &spent);
+        }
         let mut overview: Option<Value> = None;
         let mut pick = find_harvest_target(
             &nearby,
@@ -910,6 +970,22 @@ pub async fn execute_harvest(
                 search_range_m,
             );
             overview = Some(ov);
+        }
+        if pick.is_none()
+            && let Some((system, here)) = place
+            && let known = rocks_seen.listing(system, here)
+            && let Some(rock) =
+                find_harvest_target(&known, params.kind, explicit_ball_id.as_deref(), &spent, search_range_m)
+            && let Some(ball_id) = parse_id_string(&rock["ball_id"])
+            && let Some(from) = rocks_seen.forget(&ball_id)
+        {
+            if let Some(ref sink) = ctx.options.log {
+                sink.write("decision", "rock_out_of_sight", json!({"ball_id": ball_id, "seen_from": from}));
+            }
+            if let Err(err) = travel_point_multihop(client, from, POINT_GAP_M, ctx).await {
+                left_out.push(err.downcast::<NoWay>()?.to_string());
+            }
+            continue;
         }
         if pick.is_none() && !belt_scanned {
             belt_scanned = true;
@@ -1070,6 +1146,7 @@ pub async fn execute_harvest(
         }
         let rock = Rock::see(client, &ball_id, &snap).await;
         if rock.is_some_and(|rock| used_up.iter().any(|other| other.is_at(&rock))) {
+            rocks_seen.forget(&ball_id);
             spent.insert(ball_id);
             continue;
         }
@@ -1087,6 +1164,7 @@ pub async fn execute_harvest(
         let length = Duration::from_secs(cut_duration);
         let cut = cut(client, &laser.module_id, &ball_id, rock, length, &snap, ctx).await?;
         if cut.used_up {
+            rocks_seen.forget(&ball_id);
             used_up.extend(rock);
         }
         if cut.hit || !cut.used_up {
@@ -1748,6 +1826,10 @@ mod tests {
 
     /// One cut of 10 s into the nearest rock.
     async fn cut_one(game: &mut LeapGame) -> Result<Value> {
+        cut_with(game, &RunOptions::default()).await
+    }
+
+    async fn cut_with(game: &mut LeapGame, opts: &RunOptions) -> Result<Value> {
         let yields = BTreeMap::from([("Silicate Ore".to_owned(), 1.0)]);
         let params = HarvestParams {
             target: None,
@@ -1760,8 +1842,52 @@ mod tests {
             search_range_m: None,
             require_clear_exit: None,
         };
+        execute_harvest(game, &params, &mut ExecContext::new(0.0, opts)).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rock_out_of_sight_is_looked_for_from_where_the_ship_saw_it() {
+        let (rock, near, behind) = ([500_000.0, 0.0, 0.0], [480_000.0, 0.0, 0.0], [530_000.0, 0.0, 0.0]);
         let opts = RunOptions::default();
-        execute_harvest(game, &params, &mut ExecContext::new(0.0, &opts)).await
+        let mut game = LeapGame::new(near, rock, 60.0);
+        (game.rock, game.sunny_k, game.sun_k) = (Some((rock, 500.0)), 200.0, 22.7);
+        game.hides = |ship, rock| ship[0] > rock[0] + 1_000.0;
+        cut_with(&mut game, &opts).await.unwrap();
+        // It counts with the way by where it was seen.
+        let known = opts.rocks_seen.listing(game.ship.solar_system_id, behind);
+        assert_eq!(known["objects"][0]["distance"], 50_000.0 + 19_500.0);
+        game.position = behind;
+        cut_with(&mut game, &opts).await.unwrap();
+        assert_eq!(game.cuts_s.len(), 2);
+        // The way there may be blocked.
+        (game.position, game.blocked) = (add(near, [0.0, 0.0, 8_000.0]), 1);
+        game.hides = |_, _| true;
+        let err = cut_with(&mut game, &opts).await.unwrap_err().to_string();
+        assert!(err.contains("1 left out, the last because travel ended"), "{err}");
+        game.hides = |ship, rock| ship[0] > rock[0] + 1_000.0;
+        game.position = near;
+        cut_with(&mut game, &opts).await.unwrap();
+        // It is gone for the ship when it does not see it from there either.
+        (game.rock, game.position) = (None, behind);
+        let err = cut_with(&mut game, &opts).await.unwrap_err().to_string();
+        assert!(err.contains("no harvestable"), "{err}");
+        assert!(norm(sub(game.position, near)) < 200.0, "it looked from {:?}", game.position);
+        game.position = behind;
+        let flights = game.flown_from.len();
+        cut_with(&mut game, &opts).await.unwrap_err();
+        assert_eq!(game.flown_from.len(), flights, "it looked for it again");
+        // Nor does it look for one in another system, or from before a restart of the server, which brings others.
+        let other = json!({"ball_id": "other", "category_name": "Asteroid", "type_name": "Silicate", "distance": 19_500.0});
+        for (system, age_s) in [(1, 0), (game.ship.solar_system_id, 86_400)] {
+            opts.rocks_seen.keep(system, near, &json!({"objects": [other]}), &HashSet::new());
+            opts.rocks_seen.0.lock().unwrap().get_mut("other").unwrap().at -= Duration::from_secs(age_s);
+            cut_with(&mut game, &opts).await.unwrap_err();
+            assert_eq!(game.flown_from.len(), flights, "it looked for a rock in system {system}, {age_s} s old");
+        }
+        let day = |hour: u64, minute: u64| {
+            server_day(UNIX_EPOCH + Duration::from_secs(86_400 + 3_600 * hour + 60 * minute))
+        };
+        assert_eq!([day(10, 59), day(11, 0), day(34, 59), day(35, 0)], [0, 1, 1, 2]);
     }
 
     #[tokio::test(start_paused = true)]

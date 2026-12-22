@@ -446,12 +446,20 @@ mod tests {
 
         let mut game = asteroid(1_505.0);
         game.gone = vec![([0.0; 3], 1_000.0)];
-        let err = harvest(&mut game, &RunOptions::default(), 5, 35).await.unwrap_err();
+        let opts = RunOptions::default();
+        let err = harvest(&mut game, &opts, 5, 35).await.unwrap_err();
         let err = format!("{err:#}");
         assert!(err.contains("1 place(s) with nothing left to cut"), "{err}");
         assert_eq!(game.cut_at.len(), 1, "the other rocks share the place: {:?}", game.cut_at);
         assert!(game.aims.len() > 30, "gave up after {}", game.aims.len());
         assert!(game.time_s < 60.0, "took {:.0} s", game.time_s);
+        // Later harvests do not come back for it.
+        game.position = add(game.position, [0.0, 40_000.0, 0.0]);
+        (game.sunny_k, game.sun_k, game.hides) = (200.0, 22.7, |_, _| true);
+        let flights = game.flown_from.len();
+        let err = harvest(&mut game, &opts, 5, 35).await.unwrap_err().to_string();
+        assert!(err.contains("(saw none; scans"), "{err}");
+        assert_eq!(game.flown_from.len(), flights);
     }
 
     #[test]

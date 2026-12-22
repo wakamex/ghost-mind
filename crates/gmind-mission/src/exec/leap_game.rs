@@ -328,6 +328,8 @@ pub(crate) struct LeapGame {
     pub blocked: usize,
     /// Whether a wall stands between two places. A flight into one ends there, also one that goes around.
     pub wall: fn(Vec3, Vec3) -> bool,
+    /// Whether something stands between a ship and a rock, given by their places, so that the game does not list it.
+    pub hides: fn(Vec3, Vec3) -> bool,
     /// Whether the game goes on looking for a way around the wall instead of ending the flight there.
     pub wanders: bool,
     /// Whether the last flight goes around what is in its way.
@@ -532,6 +534,7 @@ impl LeapGame {
             blocked: 0,
             wanders: false,
             wall: |_, _| false,
+            hides: |_, _| false,
             goes_around: false,
             last_end: Value::Null,
             temperature: None,
@@ -1240,7 +1243,8 @@ impl LeapGame {
                 };
                 let here = self.rock.into_iter().flat_map(|(centre, radius)| parts(centre, radius));
                 let elsewhere = self.others.iter().copied().filter(|other| other.0.starts_with("rock"));
-                let rocks = here.chain(elsewhere).map(|(id, centre, radius)| json!({
+                let in_sight = here.chain(elsewhere).filter(|rock| !(self.hides)(self.position, rock.1));
+                let rocks = in_sight.map(|(id, centre, radius)| json!({
                     "ball_id": id, "category_name": "Asteroid", "group_name": "Asteroid",
                     "type_name": "Silicate", "distance": norm(sub(centre, self.position)) - radius
                 }));

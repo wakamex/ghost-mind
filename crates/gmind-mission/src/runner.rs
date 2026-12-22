@@ -8,6 +8,7 @@ use crate::daemon::{
 use crate::duel::DuelPolicy;
 use crate::exec::ExecContext;
 use crate::exec::beam::Faces;
+use crate::exec::harvest::RocksSeen;
 use crate::exec::dock::{docked, is_full_hold_error, undock};
 use crate::exec::fit::{
     execute_install, execute_install_exterior, execute_set_module_online, fit_collected,
@@ -130,6 +131,8 @@ pub struct RunOptions {
     pub creches: BTreeMap<String, CrechePlan>,
     /// Where the beam last hit each rock. Runs with clones of the same options share it.
     pub faces: Arc<Faces>,
+    /// Where the ship last saw each rock from, shared in the same way.
+    pub rocks_seen: Arc<RocksSeen>,
 }
 
 impl Default for RunOptions {
@@ -160,6 +163,7 @@ impl Default for RunOptions {
             fuel_policy: FuelPolicy::default(),
             creches: BTreeMap::new(),
             faces: Arc::default(),
+            rocks_seen: Arc::default(),
         }
     }
 }
