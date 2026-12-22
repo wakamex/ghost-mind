@@ -7,8 +7,8 @@ use crate::exec::pace::{Patience, SOON, Trend, arrival_due, coast_due};
 use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
 use crate::resolve::{parse_vec3, resolve_ability, resolve_target};
 use crate::runner::{
-    RunOptions, find_cargo_item, fly_object_guarded, handle_inflight_abort, surroundings_listed,
-    wait_for_flight_unsuppressed,
+    RunOptions, find_cargo_item, fly_object_guarded, fly_point_guarded, handle_inflight_abort,
+    surroundings_listed, wait_for_flight_unsuppressed,
 };
 use crate::safety::{SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safety_snapshot};
 use crate::step::Target;
@@ -31,6 +31,18 @@ pub struct DetourQuery {
     pub from: Vec3,
     pub to: Vec3,
     pub ship_radius_m: f64,
+    /// Set when the way leads near or through a structure, for which the answer may take 60 s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surroundings: Option<Surroundings>,
+}
+
+/// What stands around a ship at rest in `DetourQuery::from`, as the game tells it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Surroundings {
+    /// The `objects` that `list_collision_objects` gives.
+    pub objects: Vec<Value>,
+    /// The replies to `get_collision_shapes` with `max_triangles` 100, one for each large object.
+    pub samples: Vec<Value>,
 }
 
 /// JSON response returned over stdout by an optional private local collision/detour hook.
@@ -395,6 +407,24 @@ fn aim_beside(here: Vec3, destination: Vec3, gap_m: f64) -> Option<(Vec3, f64)> 
     })
 }
 
+/// Flies to a point, from `MULTIHOP_LEAP_MIN_M` on by Leap.
+pub(crate) async fn fly_point(
+    client: &mut impl GhostClient,
+    point: Vec3,
+    gap_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    let ship = client.call("get_ship_state", json!({})).await.unwrap_or_default();
+    let here = parse_vec3(&ship["position"]);
+    if here.is_some_and(|here| norm(sub(point, here)) >= MULTIHOP_LEAP_MIN_M) {
+        let legs = travel_point_multihop(client, point, gap_m, false, ctx).await?;
+        return Ok(json!({"point": point, "multihop": legs}));
+    }
+    let (hull_damage, options) = (ctx.baseline_hull_damage, ctx.options);
+    let arrival = fly_point_guarded(client, point, gap_m, false, hull_damage, options).await?;
+    Ok(json!({"point": point, "external_k": arrival.external_k}))
+}
+
 /// Travel to something small in open space, such as a wreck. A Leap comes to rest within `gap_m` of
 /// it when the detour hook knows the way to be clear, and otherwise ends short as usual.
 pub(crate) async fn travel_into_reach(
@@ -493,6 +523,7 @@ async fn travel(
                 from: here,
                 to: beside.map_or(destination, |(aim, _)| aim),
                 ship_radius_m: 30.0,
+                surroundings: None,
             })
         {
             match reply {
@@ -1851,6 +1882,7 @@ mod tests {
                 from: [0.0, 0.0, 0.0],
                 to: [1_000.0, 0.0, 0.0],
                 ship_radius_m: 30.0,
+                surroundings: None,
             })
             .unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err:#}");

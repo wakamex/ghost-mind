@@ -1,0 +1,336 @@
+//! Ways through the inside of structures, planned by the detour hook and flown point by point.
+//!
+//! The game steers round what it sees from where the ship is, and wanders inside a structure. So the
+//! hook is told what stands around the ship and plans the whole way, and the ship keeps close to it.
+
+use crate::exec::ExecContext;
+use crate::exec::leap::coast_tau_s;
+use crate::exec::nav::{
+    DetourQuery, DetourReply, Surroundings, WaypointDetourHook, fly_point, order_flight,
+};
+use crate::exec::pace::{Patience, SOON, arrival_due, coast_due};
+use crate::resolve::parse_vec3;
+use crate::runner::wait_for_flight_unsuppressed;
+use anyhow::{Context, Result, bail};
+use ghost_world::shapes::{Vec3, add, norm, scale, sub};
+use gmind_client::{GhostClient, rate_limit_wait};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+/// How often to plan a way before giving it up. A ship that missed a point has to plan again.
+const ROUTE_TRIES: usize = 6;
+/// Turning at a point any earlier cuts the corner, and a planned way keeps only some metres off the walls.
+const TURN_M: f64 = 18.0;
+const END_M: f64 = 40.0;
+/// Farther than this from a point, a wall may stand in front of the next one.
+const MISSED_M: f64 = 75.0;
+const BACK_OFF_M: f64 = 250.0;
+const LOOK_M: f64 = 5_000.0;
+/// A hook takes seconds to plan through a large structure.
+const PLAN_TIME: Duration = Duration::from_secs(60);
+const AT_REST_MPS: f64 = 2.0;
+/// An object of more parts than this can have an inside.
+const LARGE_PARTS: u64 = 20;
+
+/// Flies to a point near or inside a structure. Goes by the hook's plan when there is a hook and something
+/// large around, and leaves the way to the game otherwise. Fails when the hook finds no way.
+pub(crate) async fn fly_route(
+    client: &mut impl GhostClient,
+    point: Vec3,
+    gap_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    wait_for_flight_unsuppressed(client, ctx.options).await;
+    for plans in 1..=ROUTE_TRIES {
+        let planned = match &ctx.options.detour_hook {
+            Some(hook) => plan(client, hook, point, ctx).await?,
+            None => None,
+        };
+        let Some(waypoints) = planned else {
+            return fly_point(client, point, gap_m, ctx).await;
+        };
+        if fly_way(client, &waypoints, gap_m, ctx).await? {
+            return Ok(json!({"point": point, "plans": plans, "waypoints": waypoints.len()}));
+        }
+        back_off(client, ctx).await?;
+    }
+    bail!("missed the way to the point {ROUTE_TRIES} times")
+}
+
+/// The way to `point` as the hook plans it, or `None` when nothing large stands around the ship or the
+/// hook knows of nothing in the way.
+async fn plan(
+    client: &mut impl GhostClient,
+    hook: &WaypointDetourHook,
+    point: Vec3,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Option<Vec<Vec3>>> {
+    come_to_rest(client, ctx).await?;
+    let Some(surroundings) = surroundings(client, ctx).await? else {
+        return Ok(None);
+    };
+    // The samples are placed by where the ship is now, for which it has to be at rest.
+    let ship = client.call("get_ship_state", json!({})).await?;
+    let query = DetourQuery {
+        solar_system_id: ship["solar_system_id"].as_u64().unwrap_or(0),
+        from: parse_vec3(&ship["position"]).context("ship position unavailable")?,
+        to: point,
+        ship_radius_m: ship["radius"].as_f64().unwrap_or(30.0),
+        surroundings: Some(surroundings),
+    };
+    // Planning would hold up everything else this thread does.
+    let hook = hook.clone().with_timeout(PLAN_TIME);
+    let mut answer = tokio::task::spawn_blocking(move || hook.query(&query));
+    let reply = loop {
+        match tokio::time::timeout(Duration::from_secs(1), &mut answer).await {
+            Ok(reply) => break reply?.context("planning a way through the structure")?,
+            Err(_) => ctx.look(client, "planning a way").await?,
+        };
+    };
+    match reply {
+        DetourReply::RockPath { waypoints } if !waypoints.is_empty() => Ok(Some(waypoints)),
+        DetourReply::Shut => bail!("no way through the structure to {point:?}"),
+        _ => Ok(None),
+    }
+}
+
+async fn come_to_rest(
+    client: &mut impl GhostClient,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    let poll = ctx.options.poll_interval;
+    let tau_s = coast_tau_s(client).await;
+    let mut patience = Patience::new(15, poll);
+    let mut stopped = false;
+    loop {
+        let speed_mps = ctx.look(client, "stopping before a route").await?.speed;
+        if speed_mps <= AT_REST_MPS {
+            return Ok(());
+        }
+        if !std::mem::replace(&mut stopped, true) {
+            let _ = client.call("stop", json!({})).await;
+        }
+        let slowing = coast_due(speed_mps, AT_REST_MPS, tau_s, poll);
+        if !patience.wait(client, &["came_to_rest"], slowing).await {
+            bail!("the ship did not come to rest: {speed_mps:.0} m/s");
+        }
+    }
+}
+
+/// What the game tells about the objects in reach, with a sample of every large one that shows how it is
+/// turned. `None` when there is no large one.
+async fn surroundings(
+    client: &mut impl GhostClient,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Option<Surroundings>> {
+    let listed = read_geometry(client, "list_collision_objects", json!({}), ctx).await?;
+    let objects = listed["objects"].as_array().cloned().unwrap_or_default();
+    let parts = |object: &Value| ["boxes", "pieces"].iter().filter_map(|part| object[part].as_u64()).sum::<u64>();
+    let mut samples = Vec::new();
+    // Loose rocks are listed as one object, which has no way of being turned.
+    for large in objects.iter().filter(|o| parts(o) > LARGE_PARTS && o["type_name"] != "Dungeon Decor") {
+        let args = json!({"ball_id": large["ball_id"], "max_triangles": 100});
+        samples.push(read_geometry(client, "get_collision_shapes", args, ctx).await?);
+    }
+    Ok((!samples.is_empty()).then_some(Surroundings { objects, samples }))
+}
+
+/// Reads geometry, of which the game gives one piece every 2 s to all the programs on it together.
+async fn read_geometry(
+    client: &mut impl GhostClient,
+    command: &str,
+    args: Value,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    let mut patience = Patience::new(30, ctx.options.poll_interval);
+    loop {
+        ctx.look(client, "reading the structure").await?;
+        let err = match client.call(command, args.clone()).await {
+            Ok(reply) => return Ok(reply),
+            Err(err) => err,
+        };
+        match rate_limit_wait(&err) {
+            Some(wait) if patience.wait(client, &[], wait).await => {}
+            _ => return Err(err),
+        }
+    }
+}
+
+/// Flies straight from point to point. False when the ship ended too far from one to go on.
+async fn fly_way(
+    client: &mut impl GhostClient,
+    waypoints: &[Vec3],
+    gap_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<bool> {
+    for (i, &point) in waypoints.iter().enumerate() {
+        let last = i + 1 == waypoints.len();
+        let near_m = if last { gap_m.max(END_M) } else { TURN_M };
+        if fly_straight(client, point, near_m, ctx).await? > near_m.max(MISSED_M) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Flies straight at a point until the ship is within `near_m` of it or its flight ends, and returns how
+/// far off it is then.
+async fn fly_straight(
+    client: &mut impl GhostClient,
+    point: Vec3,
+    near_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<f64> {
+    let [x, y, z] = point;
+    let flight = json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": 1, "go_around": false});
+    order_flight(client, flight).await.context("fly_to waypoint failed")?;
+    let poll = ctx.options.poll_interval;
+    let tau_s = coast_tau_s(client).await;
+    let mut patience = Patience::new(60, poll);
+    let mut wait = SOON.min(poll);
+    loop {
+        let goes_on = patience.wait(client, &["came_to_rest", "collision"], wait).await;
+        let snap = ctx.look(client, "flying a route").await?;
+        let left_m = snap.position.map_or(f64::INFINITY, |here| norm(sub(point, here)));
+        if left_m <= near_m {
+            return Ok(left_m);
+        }
+        let flight = client.call("get_flight_input", json!({})).await?;
+        if !goes_on || flight["guided"]["flight"].is_null() {
+            let _ = client.call("stop", json!({})).await;
+            return Ok(left_m);
+        }
+        wait = arrival_due(left_m, near_m, snap.speed, tau_s, poll);
+    }
+}
+
+/// Moves a ship that is stuck at a wall to where it has the most room.
+async fn back_off(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<()> {
+    let ship = client.call("get_ship_state", json!({})).await?;
+    let here = parse_vec3(&ship["position"]).context("ship position unavailable")?;
+    let radius_m = ship["radius"].as_f64().unwrap_or(30.0);
+    let mut room: BTreeMap<String, (Vec3, f64)> = BTreeMap::new();
+    // A wide look misses what is closer than its width, and a thin one what the hull would graze.
+    for width in [0.0, radius_m.clamp(8.0, 20.0)] {
+        let args = json!({"directions": "all", "reach": LOOK_M, "width": width});
+        let around = client.call("look_around", args).await?;
+        for look in around["looks"].as_array().into_iter().flatten() {
+            let Some(direction) = parse_vec3(&look["direction"]) else { continue };
+            let free_m = look["distance"].as_f64().unwrap_or(LOOK_M);
+            let name = look["name"].as_str().unwrap_or_default().to_owned();
+            let seen = room.entry(name).or_insert((direction, free_m));
+            seen.1 = seen.1.min(free_m);
+        }
+    }
+    let most = room.into_values().max_by(|a, b| a.1.total_cmp(&b.1));
+    let (direction, free_m) = most.context("look_around shows no direction")?;
+    let open = add(here, scale(direction, (free_m / 2.0).min(BACK_OFF_M)));
+    fly_straight(client, open, END_M, ctx).await.map(drop)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::exec::creche_game::CrecheGame;
+    use crate::exec::leap_game::LeapGame;
+    use crate::runner::RunOptions;
+
+    const START: Vec3 = [500_000.0, 0.0, 0.0];
+    const HALL: Vec3 = [500_000.0, 0.0, 900.0];
+    const DOOR: Vec3 = [500_700.0, 0.0, 900.0];
+    const END: Vec3 = [500_700.0, 800.0, 900.0];
+
+    /// Options with a hook that writes down what it is asked and gives these answers in turn.
+    fn hook_that_says(answers: Vec<DetourReply>) -> (RunOptions, impl Fn() -> Vec<DetourQuery>) {
+        let dir = tempfile::tempdir().unwrap();
+        let answers: Vec<String> = answers.iter().map(|a| serde_json::to_string(a).unwrap()).collect();
+        std::fs::write(dir.path().join("answers"), answers.join("\n") + "\n").unwrap();
+        let asked = dir.path().join("asked");
+        let script = format!(
+            "cd {} && cat >> asked && echo >> asked && sed -n $(wc -l < asked)p answers",
+            dir.path().display()
+        );
+        let command = vec!["sh".into(), "-c".into(), script];
+        let hook = WaypointDetourHook { command, timeout: Duration::from_millis(1) };
+        let opts = RunOptions { detour_hook: Some(hook), ..RunOptions::default() };
+        let queries = move || {
+            let _kept = &dir;
+            let asked = std::fs::read_to_string(&asked).unwrap_or_default();
+            asked.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+        };
+        (opts, queries)
+    }
+
+    fn way(waypoints: &[Vec3]) -> DetourReply {
+        DetourReply::RockPath { waypoints: waypoints.to_vec() }
+    }
+
+    fn ship_in_the_hull() -> CrecheGame {
+        CrecheGame::new(LeapGame::new(START, HALL, 60.0), Vec::new())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_route_goes_from_point_to_point_of_the_way_the_hook_plans() {
+        let (opts, queries) = hook_that_says(vec![way(&[HALL, DOOR, END])]);
+        let mut game = ship_in_the_hull();
+        game.ship.velocity = [0.0, 0.0, 70.0];
+        let mut ctx = ExecContext::new(0.0, &opts);
+        fly_route(&mut game, END, 100.0, &mut ctx).await.unwrap();
+
+        let legs: Vec<Vec3> = game.ship.flown_from.iter().map(|leg| leg.1).collect();
+        assert_eq!(legs.len(), 3);
+        for (turned_at, corner) in legs[1..].iter().zip([HALL, DOOR]) {
+            assert!(norm(sub(*turned_at, corner)) <= 18.0, "{turned_at:?} for {corner:?}");
+        }
+        let left_m = norm(sub(game.ship.position, END));
+        assert!((50.0..=100.0).contains(&left_m), "there at {left_m} m");
+
+        let queries = queries();
+        assert_eq!(queries.len(), 1);
+        // The ship was under way, and the hook has to know where it stands.
+        assert!(norm(sub(queries[0].from, legs[0])) < 1.0, "{:?} and {:?}", queries[0].from, legs[0]);
+        assert_eq!(queries[0].to, END);
+        let around = queries[0].surroundings.as_ref().unwrap();
+        assert_eq!((around.objects.len(), around.samples.len()), (3, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_that_misses_a_point_backs_off_and_plans_again() {
+        let (opts, queries) = hook_that_says(vec![way(&[HALL, DOOR, END]), way(&[DOOR, END])]);
+        let mut game = ship_in_the_hull();
+        game.short_flights = 1;
+        let mut ctx = ExecContext::new(0.0, &opts);
+        fly_route(&mut game, END, 50.0, &mut ctx).await.unwrap();
+        assert!(norm(sub(game.ship.position, END)) <= 50.0);
+        // The first flight ended 300 m short, and there was the most room to the left.
+        let from = queries()[1].from;
+        let missed = game.ship.flown_from[1].1;
+        assert!((250.0..=350.0).contains(&norm(sub(missed, HALL))), "{missed:?}");
+        assert!(norm(sub(from, add(missed, [0.0, 0.0, 250.0]))) <= END_M, "{missed:?}, then {from:?}");
+        assert_eq!(queries().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_route_fails_when_the_hook_finds_no_way() {
+        let (opts, _queries) = hook_that_says(vec![DetourReply::Shut]);
+        let mut game = ship_in_the_hull();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = fly_route(&mut game, END, 50.0, &mut ctx).await.unwrap_err();
+        assert!(err.to_string().contains("no way through"), "{err:#}");
+        assert!(game.ship.flown_from.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_game_steers_where_nothing_large_stands_or_the_hook_knows_of_nothing() {
+        for (inside, asked) in [(false, 0), (true, 1)] {
+            let (opts, queries) = hook_that_says(vec![DetourReply::Clear]);
+            let mut game = ship_in_the_hull();
+            game.inside = inside;
+            let mut ctx = ExecContext::new(0.0, &opts);
+            fly_route(&mut game, END, 50.0, &mut ctx).await.unwrap();
+            assert_eq!((queries().len(), game.ship.flown_from.len()), (asked, 1));
+            assert!(norm(sub(game.ship.position, END)) <= 100.0);
+        }
+    }
+}

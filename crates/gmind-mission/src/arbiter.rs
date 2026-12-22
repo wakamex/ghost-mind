@@ -571,6 +571,7 @@ fn tick_goal_kind(
                     from: here,
                     to: *point,
                     ship_radius_m: world.ws.ship_radius_m.max(28.0),
+                    surroundings: None,
                 })
             {
                 match reply {
@@ -1601,14 +1602,6 @@ pub fn mission_to_active_goal(
                 all_background = false;
                 lifted.push(GoalKind::SeekShade {
                     max_external_k: CRAFT_VERIFIED_SHADE_K,
-                });
-            }
-            Step::Route { point, gap } => {
-                all_background = false;
-                lifted.push(GoalKind::FlyToPoint {
-                    point: *point,
-                    gap_m: gap.unwrap_or(50.0),
-                    stop_when_shaded: false,
                 });
             }
             Step::Wait { seconds } => {
@@ -2864,6 +2857,7 @@ async fn run_arbiter_daemon_session_inner(
                                         from: here,
                                         to: pt,
                                         ship_radius_m: world.ws.ship_radius_m.max(28.0),
+                                        surroundings: None,
                                     }) {
                                     match reply {
                                         DetourReply::LeapVia { point: via } => (via, false),
@@ -4352,13 +4346,14 @@ mod tests {
             {"do": "install_exterior", "type": "Leap Booster"},
             {"do": "finish_orders"},
             {"do": "wreck_round", "lookouts": [{"point": [0.0, 0.0, 0.0]}]},
-            {"do": "dock", "target": "dock-1", "take": true}
+            {"do": "dock", "target": "dock-1", "take": true},
+            {"do": "route", "point": [1000.0, 0.0, 0.0]}
         ]"#;
         let steps = crate::step::parse_mission_str(raw).unwrap();
         let lifted = mission_to_active_goal("multi", 1, "sha123", &steps).unwrap();
         match lifted.goal {
             GoalKind::Sequence { steps: lifted_steps, .. } => {
-                assert_eq!(lifted_steps.len(), 10, "every step family must lift with zero drops");
+                assert_eq!(lifted_steps.len(), 11, "every step family must lift with zero drops");
                 assert!(matches!(lifted_steps[0], GoalKind::Refuel { .. }));
                 assert!(matches!(lifted_steps[1], GoalKind::UseItem { .. }));
                 assert!(matches!(lifted_steps[2], GoalKind::DelegatedStep { .. }));
@@ -4369,6 +4364,7 @@ mod tests {
                 assert!(matches!(lifted_steps[7], GoalKind::FinishOrders));
                 assert!(matches!(lifted_steps[8], GoalKind::DelegatedStep { .. }));
                 assert!(matches!(lifted_steps[9], GoalKind::DelegatedStep { .. }));
+                assert!(matches!(lifted_steps[10], GoalKind::DelegatedStep { .. }));
             }
             other => panic!("expected Sequence, got {other:?}"),
         }
@@ -4925,7 +4921,7 @@ mod tests {
         let status_path = dir.join("daemon.status.json");
         let stack_path = dir.join("stack.toml");
         let travel_path = dir.join("travel.json");
-        std::fs::write(&travel_path, r#"[{"do": "route", "point": [90000.0, 0.0, 0.0]}]"#).unwrap();
+        std::fs::write(&travel_path, r#"[{"do": "travel", "point": [90000.0, 0.0, 0.0]}]"#).unwrap();
         crate::stack::save_stack_file(
             &stack_path,
             &crate::stack::StackFile {
@@ -5158,7 +5154,7 @@ mod tests {
         let bad_cast = dir.join("bad_cast.json");
         let keep_travel = dir.join("keep_travel.json");
         std::fs::write(&bad_cast, r#"[{"do": "cast", "point": [100000.0, 0.0, 0.0]}]"#).unwrap();
-        std::fs::write(&keep_travel, r#"[{"do": "route", "point": [90000.0, 0.0, 0.0]}]"#).unwrap();
+        std::fs::write(&keep_travel, r#"[{"do": "travel", "point": [90000.0, 0.0, 0.0]}]"#).unwrap();
         crate::stack::save_stack_file(
             &stack_path,
             &crate::stack::StackFile {
@@ -6619,7 +6615,7 @@ mod tests {
         let start = [500_000.0, 0.0, 0.0];
         let target = [500_000.0, 0.0, 100_000.0];
         let mut game = LeapGame::new(start, target, 147.0);
-        let route = r#"[{"do": "route", "point": [500000.0, 0.0, 100000.0], "gap": 1500.0}]"#;
+        let route = r#"[{"do": "travel", "point": [500000.0, 0.0, 100000.0], "gap": 1500.0}]"#;
         let (_, log) = watch_game(&mut game, "route_leap", 80, Some(route)).await;
         assert_eq!((game.engaged.len(), game.refused_flights), (1, 0));
         let left = norm(sub(target, game.position));
@@ -6633,7 +6629,7 @@ mod tests {
     async fn daemon_drops_a_route_out_of_reach_without_moving_the_ship() {
         let start = [500_000.0, 0.0, 0.0];
         let mut game = LeapGame::new(start, [128.0e9, 0.0, 0.0], 0.0);
-        let route = r#"[{"do": "route", "point": [128000000000.0, 0.0, 0.0]}]"#;
+        let route = r#"[{"do": "travel", "point": [128000000000.0, 0.0, 0.0]}]"#;
         let (state, _) = watch_game(&mut game, "far_route", 12, Some(route)).await;
         assert!(state.goals.is_empty(), "{:?}", state.goals);
         assert_eq!((game.position, game.engaged.len()), (start, 0));

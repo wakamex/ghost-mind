@@ -4,6 +4,9 @@
 //! ports do not close, the way in ends as blocked after 22 s, the magnet goes on pulling, and the ship
 //! stays in docking mode, in which it must not be flown. The status keeps the last way in for good. The
 //! game tells of a docking, except with an Assembly, and the ship is free 0.6 s after it undocks.
+//!
+//! A large structure, a rock field and a small object stand around the ship. The game gives one piece of
+//! geometry every 2 s, and none to a docked ship.
 
 use crate::exec::leap_game::LeapGame;
 use anyhow::{Result, anyhow};
@@ -19,6 +22,7 @@ const BLOCKED_S: f64 = 22.0;
 /// Time after a docking at which the hold of the port can be read.
 const HOLD_S: f64 = 3.0;
 const FREE_S: f64 = 0.6;
+const GEOMETRY_S: f64 = 2.0;
 
 pub(crate) struct Dock {
     pub id: &'static str,
@@ -40,6 +44,10 @@ pub(crate) struct CrecheGame {
     pub taken: Vec<&'static str>,
     /// How many of the next flights end 300 m early.
     pub short_flights: usize,
+    /// Whether the large structure stands around the ship.
+    pub inside: bool,
+    /// When the game last gave geometry.
+    geometry_s: f64,
     /// The dock the ship flies in to, since when, and whether it will get there.
     way_in: Option<(usize, f64, bool)>,
     docked: Option<(usize, f64)>,
@@ -57,6 +65,7 @@ impl CrecheGame {
         ship.others.extend(docks.iter().map(|dock| (dock.id, dock.place, 0.0)));
         for command in [
             "list_dock_ports", "dock", "cancel_docking", "undock", "list_dock_hold", "take_from_dock",
+            "list_collision_objects", "get_collision_shapes", "look_around",
         ] {
             ship.mock.set_default(command, Value::Null);
         }
@@ -66,6 +75,8 @@ impl CrecheGame {
             asked: Vec::new(),
             taken: Vec::new(),
             short_flights: 0,
+            inside: true,
+            geometry_s: f64::NEG_INFINITY,
             way_in: None,
             docked: None,
             ended: Value::Null,
@@ -113,6 +124,19 @@ impl CrecheGame {
             "approach": approach, "docked": self.is_docked(), "docking_mode": self.way_in.is_some(),
             "magnet": magnet
         })
+    }
+
+    /// Gives a piece of geometry, when the ship is free and the last one is long enough ago.
+    fn geometry(&mut self, piece: Value) -> Result<Value> {
+        if self.is_docked() {
+            return Err(refused("The ship is docked: undock first (undock)"));
+        }
+        let wait_s = self.geometry_s + GEOMETRY_S - self.ship.time_s;
+        if wait_s > 0.0 {
+            return Err(refused(&format!("One read every 2.0 s: wait {wait_s:.1} s")));
+        }
+        self.geometry_s = self.ship.time_s;
+        Ok(piece)
     }
 
     fn reply(&mut self, command: &str, args: &Value) -> Option<Result<Value>> {
@@ -165,6 +189,32 @@ impl CrecheGame {
                 }
                 _ => Err(refused("no_hold")),
             },
+            "list_collision_objects" => {
+                let object = |id: &str, kind: &str, boxes: u64, pieces: u64| {
+                    json!({"ball_id": id, "type_name": kind, "boxes": boxes, "pieces": pieces, "gap": 0.0})
+                };
+                let mut objects = vec![
+                    object("rocks", "Dungeon Decor", 0, 2_128), object("box", "Locker", 1, 0),
+                ];
+                objects.extend(self.inside.then(|| object("hull", "Old Hull", 15, 7_000)));
+                self.geometry(json!({"count": objects.len(), "objects": objects}))
+            }
+            "get_collision_shapes" => {
+                assert_eq!((&args["ball_id"], &args["max_triangles"]), (&json!("hull"), &json!(100)));
+                self.geometry(json!({"objects": [{"ball_id": "hull"}], "truncated": true}))
+            }
+            "look_around" => {
+                // Only a thin look shows a wall close by, and only a wide one what the hull would graze.
+                let thin = args["width"] == 0.0;
+                let look = |name: &str, direction: Vec3, distance: Option<f64>| {
+                    json!({"name": name, "direction": direction, "distance": distance})
+                };
+                Ok(json!({"looks": [
+                    look("ahead", [1.0, 0.0, 0.0], thin.then_some(5.0)),
+                    look("up", [0.0, 1.0, 0.0], Some(if thin { 900.0 } else { 300.0 })),
+                    look("left", [0.0, 0.0, 1.0], Some(600.0))
+                ]}))
+            }
             _ => return None,
         })
     }

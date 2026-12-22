@@ -11,9 +11,10 @@ use crate::exec::dock::{docked, undock};
 use crate::fuel::{FuelPolicy, check_bingo_fuel_for_cast, compute_fuel_headroom};
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
-    MULTIHOP_LEAP_MIN_M, WaypointDetourHook, order_flight, travel_point_multihop,
+    MULTIHOP_LEAP_MIN_M, WaypointDetourHook, fly_point, order_flight, travel_point_multihop,
 };
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, Trend, arrival_due, up_to, wait_for};
+use crate::exec::route::fly_route;
 use crate::guard::{
     RecoverablePreemption, cast_to_cold_space, cool_and_wait_for_closed_chain,
     evaluate_guard_chain, execute_guard_escape,
@@ -766,37 +767,13 @@ pub(crate) async fn execute_step(
             point: Some(point),
             gap,
             ..
+        } => {
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            fly_point(client, *point, gap.unwrap_or(POINT_GAP_M), &mut ctx).await?
         }
-        | Step::Route { point, gap } => {
-            let here = client
-                .call("get_ship_state", json!({}))
-                .await
-                .ok()
-                .and_then(|s| crate::resolve::parse_vec3(&s["position"]));
-            let dist = here.map_or(0.0, |p| ghost_world::shapes::norm(ghost_world::shapes::sub(*point, p)));
-            if dist >= crate::exec::nav::MULTIHOP_LEAP_MIN_M {
-                let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-                let res = crate::exec::nav::travel_point_multihop(
-                    client,
-                    *point,
-                    gap.unwrap_or(POINT_GAP_M),
-                    false,
-                    &mut ctx,
-                )
-                .await?;
-                json!({"point": point, "multihop": res})
-            } else {
-                let arrival = fly_point_guarded(
-                    client,
-                    *point,
-                    gap.unwrap_or(POINT_GAP_M),
-                    false,
-                    baseline_hull_damage,
-                    options,
-                )
-                .await?;
-                json!({"point": point, "external_k": arrival.external_k})
-            }
+        Step::Route { point, gap } => {
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            fly_route(client, *point, gap.unwrap_or(POINT_GAP_M), &mut ctx).await?
         }
         Step::Recharge { to } => {
             let mut lease = LeaseKeeper::for_options(options);
@@ -1455,7 +1432,7 @@ pub(crate) async fn execute_step(
     })
 }
 
-async fn fly_point_guarded(
+pub(crate) async fn fly_point_guarded(
     client: &mut impl GhostClient,
     point: [f64; 3],
     gap_m: f64,

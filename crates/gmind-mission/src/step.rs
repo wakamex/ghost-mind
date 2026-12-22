@@ -644,7 +644,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
         kind: "route",
         executable: true,
         fields: "point [x,y,z], gap?",
-        summary: "Guided flight to a 3D coordinate with obstacle avoidance",
+        summary: "Fly to a coordinate near or inside a structure, by the way the detour hook plans through it",
     },
     StepDoc {
         kind: "shade",
