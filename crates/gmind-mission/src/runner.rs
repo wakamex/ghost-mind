@@ -566,8 +566,9 @@ async fn plan_step_dry_run(
             };
             json!({"action": "cast", "destination": dest, "refuel": refuel})
         }
-        Step::LaidCast { system, point, along } => {
-            json!({"action": "laid_cast", "system": system, "point": point, "along": along})
+        Step::LaidCast { system, point, along, allow_unknown_size } => {
+            json!({"action": "laid_cast", "system": system, "point": point, "along": along,
+                "allow_unknown_size": allow_unknown_size})
         }
         Step::Jump { gate_to, target } => {
             let dest = if let Some(g) = gate_to {
@@ -1104,9 +1105,10 @@ pub(crate) async fn execute_step(
             ))
             .await?
         }
-        Step::LaidCast { system, point, along } => {
+        Step::LaidCast { system, point, along, allow_unknown_size } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
-            Box::pin(execute_laid_cast(client, system.as_deref(), *point, along, &mut ctx)).await?
+            let system = system.as_deref();
+            Box::pin(execute_laid_cast(client, system, *point, along, *allow_unknown_size, &mut ctx)).await?
         }
         Step::Jump { gate_to, target } => {
             execute_jump(

@@ -138,6 +138,8 @@ pub(crate) struct LaidCasts {
     pub settled_s: f64,
     /// Sizes of SYS-A, where the ship is, and of SYS-B as the map shows them, in light seconds.
     pub sizes: [&'static str; 2],
+    /// Whether the pilot has been to SYS-B before.
+    pub visited: bool,
     /// Whether the map knows a route of Stargates to SYS-B, and the way there in a straight line.
     pub by_gates: bool,
     pub star: Vec3,
@@ -490,6 +492,7 @@ impl LeapGame {
                 scatter_m: 1.3e12,
                 settled_s: 0.0,
                 sizes: ["8,000 LS", "50,000.5 LS"],
+                visited: true,
                 by_gates: true,
                 star: [0.0, 0.0, 1.0],
                 hulls: Vec::new(),
@@ -1027,9 +1030,11 @@ impl LeapGame {
                         return Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
                     }
                 };
-                json!({"system_id": id, "title": name, "header": [
-                    {"caption": "", "text": "PRISTINE"}, {"caption": "", "text": size}
-                ]})
+                let star = json!({"item_id": 40, "kind": "stellar_object", "name": "", "warpable": false});
+                let is_charted = id == 30_000_001 || self.laid.visited;
+                json!({"system_id": id, "title": name, "celestials": if is_charted { vec![star] } else { vec![] },
+                    "header": [{"caption": "", "text": "PRISTINE"}, {"caption": "", "text": size}]
+                })
             }
             "list_known_systems" => json!({"here": {"id": 30_000_001, "name": "SYS-A"}, "systems": [
                 {"id": 30_000_003, "name": "SYS-B2", "stargate_jumps": 1},

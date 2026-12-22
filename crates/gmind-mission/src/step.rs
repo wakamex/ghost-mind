@@ -293,6 +293,8 @@ pub enum Step {
         point: Option<[f64; 3]>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         along: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_unknown_size: bool,
     },
     StaticCast { target: Target },
     Jump {
@@ -788,7 +790,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "laid_cast",
         executable: true,
-        fields: "system | point, along?",
+        fields: "system | point, along?, allow_unknown_size?",
         summary: "Lay 3 Cast Torches from the hold round the ship and cast to another system or a point",
     },
     StepDoc {
@@ -1084,6 +1086,7 @@ pub fn mission_json_schema() -> Value {
                 "system": { "type": "string" },
                 "point": vec3,
                 "along": { "type": "array", "items": { "type": "string" } },
+                "allow_unknown_size": { "type": "boolean" },
                 "note": { "type": "string" }
             },
             "additionalProperties": false

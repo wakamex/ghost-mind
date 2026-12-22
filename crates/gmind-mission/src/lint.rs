@@ -594,6 +594,7 @@ mod tests {
     fn a_laid_cast_goes_to_one_place() {
         for (fields, errors) in [
             (r#""system": "SYS-B""#, 0),
+            (r#""system": "SYS-B", "allow_unknown_size": true"#, 0),
             (r#""point": [1e9, 0, 0]"#, 0),
             (r#""system": "SYS-B", "point": [1e9, 0, 0]"#, 1),
             (r#""along": ["Barge"]"#, 1),
