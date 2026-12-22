@@ -15,6 +15,7 @@ use ghost_world::safety_filter::{
 };
 use ghost_world::shadow::ShadowCandidate;
 use ghost_world::shapes::parse_id_string;
+use ghost_world::thermal::is_sunlight;
 use gmind_client::{GameError, GhostClient, KeptReply, MAX_BATCH_CALLS};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -636,12 +637,15 @@ impl SafetySnapshot {
             .map(|r| r.distance_m)
             .fold(f64::INFINITY, f64::min);
 
+        // Shade tells nothing about the sun outside. The atlas does, once a ship has been in it.
+        let sunlit_external_k =
+            if is_sunlight(self.external_k) { self.external_k } else { WorldState::default().sunlit_external_k };
         WorldState {
             pos: self.position.unwrap_or([0.0, 0.0, 0.0]),
             speed_mps: self.speed,
             leaping: self.speed > 500.0,
             external_k: self.external_k,
-            sunlit_external_k: self.external_k.max(ghost_world::SHADOW_TEMP_K),
+            sunlit_external_k,
             internal_k: self.internal_k,
             overheat_at_k: self.overheat_at_k,
             heat_grace: self.heat_grace,
@@ -2369,6 +2373,16 @@ mod tests {
             assert!(reason.contains("\"Stranger 0\" 3.0 km"), "{reason}");
             assert!(reason.contains("on 300 hull points"), "{reason}");
             assert!(reason.contains("(100% chance of dying)"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_ship_in_shade_does_not_take_its_temperature_for_that_of_open_space() {
+        let mut snap = among(&[]);
+        let unknown_k = WorldState::default().sunlit_external_k;
+        for (external_k, sunlit_k) in [(2.7, unknown_k), (40.0, 40.0), (681.0, 681.0)] {
+            snap.external_k = external_k;
+            assert_eq!(snap.to_world_state(&[]).sunlit_external_k, sunlit_k);
         }
     }
 

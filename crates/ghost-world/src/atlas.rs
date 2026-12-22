@@ -10,6 +10,7 @@ use crate::safety_filter::{
     point_in_kill_zone,
 };
 use crate::shapes::{Vec3, norm, sub};
+use crate::thermal::{is_sunlight, star_external_temp_k};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -69,6 +70,15 @@ pub struct AtlasGate {
     pub recorded_ms: u64,
 }
 
+/// How far apart two looks have to be that tell how strong the sunlight is.
+const LIT_LOOKS_APART_M: f64 = 1_000.0;
+
+/// The temperature at `pos` in the light of `suns`, each of which warms a ship to 150 K at `frostline_m`.
+fn sunlight_k(frostline_m: f64, pos: Vec3, suns: &[Vec3]) -> f64 {
+    let light = suns.iter().map(|&sun| (frostline_m, norm(sub(pos, sun)), f64::INFINITY));
+    star_external_temp_k(&light.collect::<Vec<_>>())
+}
+
 /// Persistent spatial knowledge recorded inside one solar system.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SystemAtlas {
@@ -77,6 +87,12 @@ pub struct SystemAtlas {
     pub system_name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stars: Vec<Vec3>,
+    /// How far from each of its stars their light warms a ship to 150 K, by the last measurement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frostline_m: Option<f64>,
+    /// A look in the light that waits for a second one to tell the same: where, and the `frostline_m` it gave.
+    #[serde(skip)]
+    lit_look: Option<(Vec3, f64)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shades: Vec<AtlasShade>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -142,6 +158,26 @@ impl SystemAtlas {
         }
         self.stars = stars.to_vec();
         self.updated_ms = self.updated_ms.max(now_ms);
+    }
+
+    /// Learns from the temperature outside the ship how strong the sunlight is. It takes two looks some way
+    /// apart that tell the same, because the light is weaker at the edge of a shadow, and a station has a
+    /// temperature of its own.
+    pub fn record_sunlight(&mut self, ws: &WorldState) {
+        if !is_sunlight(ws.external_k) {
+            return;
+        }
+        let guess_m = 1e12;
+        let guess_k = sunlight_k(guess_m, ws.pos, &ws.effective_suns());
+        let frostline_m = guess_m * (ws.external_k / guess_k).powi(2);
+        match self.lit_look {
+            Some((there, told_m)) if (frostline_m / told_m - 1.0).abs() < 0.05 => {
+                if norm(sub(ws.pos, there)) > LIT_LOOKS_APART_M {
+                    self.frostline_m = Some(frostline_m);
+                }
+            }
+            _ => self.lit_look = Some((ws.pos, frostline_m)),
+        }
     }
 
     /// Records a verified shade point, updating an existing entry within `SHADE_DEDUP_RADIUS_M`
@@ -437,12 +473,57 @@ impl Atlas {
                 ws.atlas_shades.push(pt);
             }
         }
+        if let Some(frostline_m) = sys.frostline_m.filter(|_| !is_sunlight(ws.external_k)) {
+            ws.sunlit_external_k = sunlight_k(frostline_m, ws.pos, &ws.effective_suns());
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_shade_the_atlas_tells_how_hot_the_sun_is_outside() {
+        const GM: f64 = 1e9;
+        const KM: f64 = 1e-6;
+        // Measured in the light of one star, and between two that shine alike.
+        for (suns, at_gm, external_k, shade_gm, sunlit_k) in [
+            (vec![[0.0; 3]], 16.0, 681.7, 64.0, 340.9),
+            (vec![[0.0; 3], [100.0 * GM, 0.0, 0.0]], 50.0, 300.0, 50.0, 300.0),
+        ] {
+            let mut atlas = Atlas::default();
+            // The sunlight that a ship in shade counts with after looks from these places.
+            let mut after = |looks: &[(f64, f64)]| {
+                let mut told_k = 0.0;
+                for (x_gm, external_k) in looks.iter().copied().chain([(shade_gm, 2.7)]) {
+                    let pos = [x_gm * GM, 0.0, 0.0];
+                    let mut ws = WorldState { pos, suns: suns.clone(), external_k, ..Default::default() };
+                    atlas.system_mut(1).record_sunlight(&ws);
+                    atlas.populate_world_state(1, &mut ws);
+                    told_k = ws.sunlit_external_k;
+                }
+                told_k
+            };
+            let unknown_k = WorldState::default().sunlit_external_k;
+            assert_eq!(after(&[]), unknown_k);
+            let in_a_station = [(at_gm, 1.5 * external_k), (at_gm + 0.5 * KM, 1.5 * external_k)];
+            assert_eq!(after(&in_a_station), unknown_k);
+            let known_k = after(&[(at_gm, external_k), (at_gm + 5.0 * KM, external_k)]);
+            assert!((known_k - sunlit_k).abs() < 0.1, "{known_k}");
+            let past_the_edge = [(at_gm + 9.0 * KM, external_k), (at_gm + 11.0 * KM, 0.3 * external_k)];
+            assert!((after(&past_the_edge) - known_k).abs() < 0.1);
+            assert!((after(&[(shade_gm + 5.0 * KM, 2.7)]) - known_k).abs() < 0.1, "shade tells nothing");
+            let brighter_k = after(&[(at_gm, 1.2 * external_k), (at_gm + 5.0 * KM, 1.2 * external_k)]);
+            assert!((brighter_k - 1.2 * sunlit_k).abs() < 0.1, "{brighter_k}");
+        }
+        // In the sun the ship itself tells.
+        let mut atlas = Atlas::default();
+        atlas.system_mut(1).frostline_m = Some(1e12);
+        let mut ws = WorldState { external_k: 400.0, sunlit_external_k: 400.0, ..Default::default() };
+        atlas.populate_world_state(1, &mut ws);
+        assert_eq!(ws.sunlit_external_k, 400.0);
+    }
 
     #[test]
     fn atlas_persists_deduplicates_shades_and_filters_kill_zones() {

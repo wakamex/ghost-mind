@@ -90,7 +90,7 @@ fn seed_real_stillness_combat_env(client: &mut MockClient, cast_gear_online: boo
     );
     client.set_default(
         "get_temperature",
-        json!({"external": 2.7, "internal": 371.1, "overheat_at": 500.0, "state": "normal"}),
+        json!({"external": 40.0, "internal": 371.1, "overheat_at": 500.0, "state": "normal"}),
     );
     client.set_default(
         "get_shell_status",

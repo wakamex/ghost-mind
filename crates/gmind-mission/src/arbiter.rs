@@ -2258,6 +2258,9 @@ async fn run_arbiter_daemon_session_inner(
         {
             let _ = atlas.save(path);
         }
+        if snap.solar_system_id != 0 {
+            atlas.system_mut(snap.solar_system_id).record_sunlight(&ws);
+        }
         atlas.populate_world_state(snap.solar_system_id, &mut ws);
         ws.leaves_contacts = escape.active && escape.from_someone;
 
@@ -6813,6 +6816,21 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn in_shade_the_ship_knows_how_hot_the_sun_outside_is_even_after_a_restart() {
+        let dir = temp_dir("sunlight");
+        let mut game = LeapGame::with_small_rock();
+        for start in ["in the sun", "in shade"] {
+            let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+            let states = named(&log, "psf_snapshot");
+            let state = &states.last().unwrap()["state"];
+            assert_eq!(state["external_k"], 2.7, "started {start}");
+            let sunlit_k = state["sunlit_external_k"].as_f64().unwrap();
+            assert!((sunlit_k - game.sun_k).abs() < 1.0, "started {start}: {sunlit_k}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_shade_goal_goes_on_from_a_place_that_is_in_the_sun_after_all() {
         for (tag, mut game, tried) in [("small", LeapGame::with_small_rock(), 0), ("next", LeapGame::with_deceptive_rock(), 1)] {
             game.sunny_k = 200.0;
@@ -6955,9 +6973,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_fight_ends_without_a_cast_when_nobody_hits_the_resting_ship_any_more() {
-        // Without cast gear. Two hits 30 s apart belong to one fight.
+        // Without cast gear, in the light of a weak sun. Two hits 30 s apart belong to one fight.
         for (tag, more, escapes) in [("one_fight", None, 1), ("two_fights", Some((160.0, 16.0)), 2)] {
             let mut game = LeapGame::new([4.0e9, 0.0, 0.0], [0.0; 3], 0.0);
+            game.rock = Some(([4.0e9, 0.0, 9.0e9], 1_000.0));
+            (game.sun_k, game.sunny_k) = (40.0, 120.0);
             game.hits = [(10.0, 16.0), (40.0, 16.0)].into_iter().chain(more).collect();
             let (_, log) = watch_game(&mut game, tag, 300, None).await;
             let modes: Vec<_> = named(&log, "mode").iter().map(|m| m["to"].clone()).collect();

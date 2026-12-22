@@ -235,6 +235,11 @@ impl ThermalModel {
     }
 }
 
+/// Whether the temperature outside a ship is that of sunlight, however weak, and not that of shade.
+pub fn is_sunlight(external_k: f64) -> bool {
+    external_k > SHADOW_TEMP_K + 0.5
+}
+
 /// Computes combined external temperature (K) from one or more stars `(frostline_m, distance_m, t_max_k)`
 /// using the radiative equilibrium formula:
 /// `T_i = min(t_max_k, 150 * sqrt(frostline_m / max(1, distance_m)))`,
