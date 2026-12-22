@@ -45,25 +45,37 @@ const LOOKS: usize = 240;
 const JUMP_LOOKS: usize = 20;
 /// Error of a cast after which a ship that was to come along is missing.
 pub(crate) const LEFT_BEHIND: &str = "did not come along";
+/// How far a system goes on, in sizes: from there on a quote asks for the power of a cast to another star. A ship
+/// that comes down beyond the edge of every system is in a place of its own, with a number for a name.
+const EDGE_IN_SIZES: f64 = 2.5;
 
-/// Where a cast goes: to a point in the system the ship is in, or to another system.
+/// Where a cast goes.
 struct Goal {
     label: String,
-    system_id: u64,
     to: Place,
 }
 
 enum Place {
-    Point(Vec3),
-    /// The size of the system, when it is known.
-    System { size_m: Option<f64> },
+    /// A point, and how far from its star the system ends that the ship is in.
+    Point { at: Vec3, edge_m: f64 },
+    /// Another system, with its size when that is known.
+    System { id: u64, size_m: Option<f64> },
 }
 
-/// Casts to another system or to a point in this one from Torches in the hold, and ends when the ship is
-/// there. Flies aside first when something is in the line of the cast. Refuses before it lays the Torches when
-/// the cast would scatter too far, when there is no way back, or when a ship beside this one is not named in
-/// `along`. The star map knows the size of the systems the pilot has been to; for the others `size_ls` has to
-/// give it. Fails when a ship that is named did not come along.
+impl Goal {
+    fn system_id(&self) -> Option<u64> {
+        match self.to {
+            Place::Point { .. } => None,
+            Place::System { id, .. } => Some(id),
+        }
+    }
+}
+
+/// Casts to another system or to a point from Torches in the hold, and ends when the ship is there. The point
+/// may be beyond the edge of the system. Flies aside first when something is in the line of the cast. Refuses
+/// before it lays the Torches when the cast would scatter too far, when there is no way back, or when a ship
+/// beside this one is not named in `along`. The star map knows the size of the systems the pilot has been to; for
+/// the others `size_ls` has to give it. Fails when a ship that is named did not come along.
 pub(crate) async fn execute_laid_cast(
     client: &mut impl GhostClient,
     system: Option<&str>,
@@ -78,18 +90,23 @@ pub(crate) async fn execute_laid_cast(
         (Some(system), None) => system_goal(client, system, size_ls).await?,
         (None, Some(point)) => {
             options.check_destination(from.solar_system_id, point)?;
+            let Some(size_m) = size_here(client).await? else {
+                // A place beyond the edge is there only once a ship has come down in it, so no mission can name a
+                // point in it. The step has run before, and its cast is over.
+                return Ok(json!({"destination": "point", "already_there": true, "legs": 0}));
+            };
             let here = from.position.context("ship position unavailable")?;
             let way_m = norm(sub(point, here));
             if way_m < MULTIHOP_LEAP_MIN_M {
                 let flight = fly_instead_of_cast(client, point, way_m, ctx.baseline_hull_damage, options);
                 return Box::pin(flight).await;
             }
-            Goal { label: "point".into(), system_id: from.solar_system_id, to: Place::Point(point) }
+            Goal { label: "point".into(), to: Place::Point { at: point, edge_m: EDGE_IN_SIZES * size_m } }
         }
         _ => bail!("laid_cast requires either system or point"),
     };
-    let to_system = matches!(goal.to, Place::System { .. });
-    if to_system && goal.system_id == from.solar_system_id {
+    let to_system = goal.system_id();
+    if to_system == Some(from.solar_system_id) {
         return Ok(json!({"destination": goal.label, "already_there": true, "legs": 0}));
     }
     // A step that is run again after its client lost the server may find its cast still under way, or over,
@@ -99,7 +116,7 @@ pub(crate) async fn execute_laid_cast(
     let last = &before["arrival"];
     let looks = match parse_cast_status(&before) {
         Some(cast) if cast.under_way() => LOOKS,
-        _ if to_system && last["solar_system_id"] == goal.system_id => JUMP_LOOKS,
+        _ if to_system.is_some_and(|id| last["solar_system_id"] == id) => JUMP_LOOKS,
         _ => 0,
     };
     if looks == 0 || !comes_down(client, &goal, &from, last, looks, ctx).await? {
@@ -119,7 +136,7 @@ pub(crate) async fn execute_laid_cast(
         from.position,
         Some(from.solar_system_id),
         None,
-        to_system.then_some(goal.system_id),
+        to_system,
         landed.arrival_outcome.as_deref().unwrap_or("arrived"),
         options,
     )
@@ -135,30 +152,62 @@ pub(crate) async fn execute_laid_cast(
     Ok(json!({"destination": goal.label, "along": along, "torches_left": torches_left, "legs": 1}))
 }
 
+/// The system that a mission names. Where the star map cannot be read, as it may be beyond a system's edge, the
+/// number of the system and the size the mission gives have to do.
 async fn system_goal(
     client: &mut impl GhostClient,
     system: &str,
     size_ls: Option<f64>,
 ) -> Result<Goal> {
-    let map = client.call("get_map_info", json!({"system": system})).await?;
-    let system_id = map["system_id"].as_u64().with_context(|| format!("the map has no id for {system}"))?;
+    let told_m = size_ls.filter(|size| *size > 0.0).map(|size| size * LIGHT_SECOND_M);
+    let map = client.call("get_map_info", json!({"system": system})).await;
+    if let (Err(_), Ok(id)) = (&map, system.parse()) {
+        return Ok(Goal { label: system.to_owned(), to: Place::System { id, size_m: told_m } });
+    }
+    let map = map?;
+    let id = map["system_id"].as_u64().with_context(|| format!("the map has no id for {system}"))?;
     let label = map["title"].as_str().unwrap_or(system).to_owned();
     // The map lists what is in a system once the pilot has been there. Until then it guesses the size.
     let was_visited = map["celestials"].as_array().is_some_and(|listed| !listed.is_empty());
     let size_m = if was_visited {
         Some(system_size_m(&map).with_context(|| format!("the map gives no size for {system}"))?)
     } else {
-        size_ls.filter(|size| *size > 0.0).map(|size| size * LIGHT_SECOND_M)
+        told_m
     };
-    Ok(Goal { label, system_id, to: Place::System { size_m } })
+    Ok(Goal { label, to: Place::System { id, size_m } })
 }
 
-/// How far a system's outermost Stargate is from its star, which the map shows in light seconds. The system
-/// goes on to 2.5 times that: from there on a quote asks for the power of a cast to another star.
+/// How far a system's outermost Stargate is from its star, which the map shows in light seconds.
 fn system_size_m(map: &Value) -> Option<f64> {
     let mut chips = map["header"].as_array()?.iter().filter_map(|chip| chip["text"].as_str());
     let light_seconds = chips.find_map(|text| text.strip_suffix(" LS"))?;
     light_seconds.replace(',', "").parse::<f64>().ok().map(|seconds| seconds * LIGHT_SECOND_M)
+}
+
+/// The size of the system the ship is in, or `None` beyond the edge of every system. No Stargate leads anywhere
+/// from there, and the star map gives the place no name but a number, no size, or no entry at all.
+async fn size_here(client: &mut impl GhostClient) -> Result<Option<f64>> {
+    let map = client.call("get_map_info", json!({"system": ""})).await;
+    let charted_m = map.as_ref().ok().and_then(|map| {
+        let has_name = map["title"].as_str().is_some_and(|name| name.contains(char::is_alphabetic));
+        system_size_m(map).filter(|size_m| has_name && *size_m > 0.0)
+    });
+    if charted_m.is_none() {
+        let next_door = by_gates(client, json!({"max_jumps": 1})).await;
+        if next_door.unwrap_or_default().is_empty() {
+            return Ok(None);
+        }
+    }
+    map?;
+    Ok(Some(charted_m.unwrap_or(0.0)))
+}
+
+/// Those of the systems the star map lists for `query` that it knows a way to through Stargates.
+async fn by_gates(client: &mut impl GhostClient, query: Value) -> Result<Vec<u64>> {
+    let known = client.call("list_known_systems", query).await?;
+    let systems = known["systems"].as_array().into_iter().flatten();
+    let reached = systems.filter(|system| system["stargate_jumps"].as_u64().is_some_and(|jumps| jumps > 0));
+    Ok(reached.filter_map(|system| system["id"].as_u64()).collect())
 }
 
 /// Lays the Torches round the ship at rest, once all is known that has to be before they are gone. Flies aside
@@ -236,12 +285,12 @@ async fn ready_to_lay(
     }
     let (order, room_m) = match goal.to {
         // Down at least half way nearer to the point.
-        Place::Point([x, y, z]) => {
-            let way_m = norm(sub([x, y, z], from.position.context("ship position unavailable")?));
-            (json!({"target_id": 0, "x": x, "y": y, "z": z, "distance": way_m}), way_m / 2.0)
+        Place::Point { at, .. } => {
+            let way_m = norm(sub(at, from.position.context("ship position unavailable")?));
+            (json!({"target_id": 0, "x": at[0], "y": at[1], "z": at[2], "distance": way_m}), way_m / 2.0)
         }
-        Place::System { size_m: Some(size_m) } => (json!({"target_id": goal.system_id}), size_m),
-        Place::System { size_m: None } => bail!(
+        Place::System { id, size_m: Some(size_m) } => (json!({"target_id": id}), size_m),
+        Place::System { size_m: None, .. } => bail!(
             "laid cast to {label} refused: its size is unknown. The star map only guesses it until the pilot has \
              been there, and two such guesses were 2 and 14 times too large. Give the real size in `size_ls`"
         ),
@@ -256,7 +305,13 @@ async fn ready_to_lay(
         );
     }
     let left = torches - TORCHES as f64;
-    if matches!(goal.to, Place::System { .. }) {
+    let stays = match goal.to {
+        Place::Point { at, edge_m } => {
+            laid_cast_chance((edge_m - norm(at)).max(0.0), quoted_m) >= LAID_CAST_SURE
+        }
+        Place::System { .. } => false,
+    };
+    if !stays {
         check_way_back(client, goal, from, quoted_m, left, ctx.options).await?;
     }
     check_company(client, label, along).await?;
@@ -302,8 +357,10 @@ async fn quoted_scatter(
     }
 }
 
-/// Refuses a cast to a system the ship might not get back from: without a known route of Stargates, or Torches
-/// that would reach this system as surely, and without the fuel for the way.
+/// Refuses a cast out of the system when the ship might not get back. From another system that takes a known route
+/// of Stargates, or Torches that would reach this system as surely, from beyond the edge Torches for the next
+/// cast, and from both the fuel for the way. From a place that no Stargate leads away from, the ship may go to
+/// any system: this is the cast that those Torches were kept for.
 async fn check_way_back(
     client: &mut impl GhostClient,
     goal: &Goal,
@@ -312,24 +369,37 @@ async fn check_way_back(
     torches_left: f64,
     options: &RunOptions,
 ) -> Result<()> {
-    let (label, policy) = (&goal.label, &options.fuel_policy);
-    if options.exempt_from_bingo || policy.home_system_id == Some(goal.system_id) {
+    let (label, policy, system_id) = (&goal.label, &options.fuel_policy, goal.system_id());
+    if options.exempt_from_bingo || (system_id.is_some() && system_id == policy.home_system_id) {
         return Ok(());
     }
-    let known = client.call("list_known_systems", json!({"query": label})).await?;
-    let mut systems = known["systems"].as_array().into_iter().flatten();
-    if !systems.any(|system| system["id"] == goal.system_id && system["stargate_jumps"].is_u64()) {
-        let here = client.call("get_map_info", json!({"system": ""})).await?;
-        let chance = laid_cast_chance(system_size_m(&here).unwrap_or(0.0), quoted_m);
-        if torches_left < TORCHES as f64 || chance < LAID_CAST_SURE {
-            bail!(
-                "laid cast to {label} refused: no way back is known, neither by Stargates nor with the \
-                 {torches_left:.0} Torches left, which take {TORCHES} and hit this system with a chance of {:.0}%",
-                chance * 100.0
-            );
+    let has_torches = torches_left >= TORCHES as f64;
+    if let Some(id) = system_id {
+        let known = by_gates(client, json!({"query": label})).await;
+        if !known.as_ref().is_ok_and(|ids| ids.contains(&id)) {
+            let next_door = by_gates(client, json!({"max_jumps": 1})).await;
+            let is_cut_off = next_door.is_ok_and(|ids| ids.is_empty());
+            let Some(size_m) = size_here(client).await?.filter(|_| !is_cut_off) else {
+                return Ok(());
+            };
+            known?;
+            let chance = laid_cast_chance(size_m, quoted_m);
+            if !has_torches || chance < LAID_CAST_SURE {
+                bail!(
+                    "laid cast to {label} refused: no way back is known, neither by Stargates nor with the \
+                     {torches_left:.0} Torches left, which take {TORCHES} and hit this system with a chance \
+                     of {:.0}%",
+                    chance * 100.0
+                );
+            }
         }
+    } else if !has_torches {
+        bail!(
+            "laid cast to {label} refused: the ship may come down beyond the system's edge, from where only \
+             another laid cast leads back. That takes {TORCHES} Torches, and {torches_left:.0} would be left"
+        );
     }
-    let casts = policy.estimate_return_casts(goal.system_id, None, false);
+    let casts = policy.estimate_return_casts(system_id.unwrap_or(0), None, system_id.is_none());
     let per_cast_kg = policy.effective_per_cast_kg();
     ensure_fuel_for_return(client, label, 0.0, per_cast_kg, casts, from.fuel, options).await
 }
@@ -377,7 +447,8 @@ async fn comes_down(
     loop {
         ctx.lease.tick(client).await;
         let ship = client.call("get_ship_state", json!({})).await?;
-        if has_come_down(goal, from, &ship) {
+        let is_down = has_come_down(from, &ship);
+        if is_down && goal.system_id().is_none_or(|id| ship["solar_system_id"] == id) {
             return Ok(true);
         }
         // The game refuses this while it loads the next system.
@@ -392,31 +463,36 @@ async fn comes_down(
                 bail!("cast landing failed for {label}: {reason}");
             }
         }
+        if is_down {
+            bail!("laid cast to {label} missed: the ship came down elsewhere");
+        }
         if !patience.wait(client, &["cast_arrived", "jumped"], poll).await {
             return Ok(false);
         }
     }
 }
 
-/// Whether the ship is in the goal's system and no longer where it was. A ship cast to another system first
-/// has that system's id and its old ball id and place, then neither of the two, and then new ones.
-fn has_come_down(goal: &Goal, from: &SafetySnapshot, ship: &Value) -> bool {
-    let moved = parse_vec3(&ship["position"]).is_some_and(|now| {
+/// Whether the ship is no longer where it was. A ship cast to another system first has that system's id and its
+/// old ball id and place, then neither of the two, and then new ones.
+fn has_come_down(from: &SafetySnapshot, ship: &Value) -> bool {
+    parse_vec3(&ship["position"]).is_some_and(|now| {
         parse_id_string(&ship["ball_id"]) != from.ship_ball_id
             || from.position.is_some_and(|before| norm(sub(now, before)) > HOP_MIN_M)
-    });
-    moved && ship["solar_system_id"] == goal.system_id
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::leap_game::LeapGame;
+    use crate::exec::leap_game::{BEYOND, LeapGame, SYS_A, SYS_B};
     use crate::overlay::AvoidZone;
-    use crate::runner::CAUGHT_BY_OTHERS;
+    use crate::runner::{CAUGHT_BY_OTHERS, run_mission};
+    use crate::step::parse_mission_str;
     use std::time::Duration;
 
     const HERE: Vec3 = [2.0e12, 0.0, 0.0];
+    /// Beyond the edge of SYS-A, which is 6.0e12 m from its star.
+    const FAR_OUT: Vec3 = [1.0e14, 0.0, 0.0];
 
     fn options() -> RunOptions {
         RunOptions { poll_interval: Duration::from_secs(1), ..RunOptions::default() }
@@ -670,6 +746,125 @@ mod tests {
         game.laid.scatter_m = 104_000.0;
         cast(&mut game, to, &[], &options).await.unwrap_err();
         assert_eq!(game.laid.torches, 6, "laid for a place to stay away from");
+    }
+
+    /// What the star map says beyond the edge: SYS-B as from anywhere, and `title` and `size` for the place itself.
+    fn map_out_there(args: &Value, title: &str, size: &str) -> Value {
+        let is_sys_b = args["system"] == "30000002";
+        let (id, title, size) = if is_sys_b { (SYS_B, "SYS-B", "50,000 LS") } else { (BEYOND, title, size) };
+        let celestials = if is_sys_b { vec![json!({"kind": "stellar_object"})] } else { Vec::new() };
+        json!({"system_id": id, "title": title, "header": [{"text": size}], "celestials": celestials})
+    }
+
+    /// Answers the game may give beyond the edge.
+    type Answers = fn(&str, &Value) -> Option<Value>;
+    const OUT_THERE: [(&str, Answers); 6] = [
+        ("nothing at all", |_, _| None),
+        ("nothing of the place", |command, args| {
+            (command == "get_map_info" && args["system"] == "30000002").then(|| map_out_there(args, "", ""))
+        }),
+        ("a number and no size", |command, args| match command {
+            "get_ship_state" => Some(json!(BEYOND)),
+            "get_map_info" => Some(map_out_there(args, "1234567", "PRISTINE")),
+            _ => Some(json!({"systems": [{"id": SYS_B, "name": "SYS-B", "stargate_jumps": null}]})),
+        }),
+        ("a number and a size", |command, args| match command {
+            "get_ship_state" => Some(json!(BEYOND)),
+            "get_map_info" => Some(map_out_there(args, "1234567", "9,000 LS")),
+            _ => Some(json!({"here": {"id": BEYOND}, "systems": [{"id": BEYOND, "stargate_jumps": 0}]})),
+        }),
+        ("a name and no size", |command, args| match command {
+            "get_ship_state" => Some(json!(BEYOND)),
+            "get_map_info" => Some(map_out_there(args, "Between the stars", "0 LS")),
+            _ => Some(json!({"systems": []})),
+        }),
+        ("a name and a size", |command, args| match command {
+            "get_ship_state" => Some(json!(BEYOND)),
+            "get_map_info" => Some(map_out_there(args, "Caustic 1234567", "9,000 LS")),
+            _ => Some(json!({"systems": []})),
+        }),
+    ];
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_comes_home_from_beyond_the_edge_whatever_the_game_says_there() {
+        let out = json!({"do": "laid_cast", "point": FAR_OUT});
+        let home = json!({"do": "laid_cast", "system": "30000002", "size_ls": 50_000});
+        let steps = parse_mission_str(&format!("[{out}, {home}]")).unwrap();
+        for (tag, out_there) in OUT_THERE {
+            let mut game = ship();
+            (game.laid.out_there, game.laid.scatter_m) = (out_there, 9.9e9);
+            let done = run_mission(&mut game, &steps, &options()).await;
+            assert!(done.is_ok(), "{tag}: {done:?}");
+            let [(out_s, _, Some(FAR_OUT)), (home_s, _, None)] = game.laid.laid[..] else {
+                panic!("{tag}: laid {:?}", game.laid.laid);
+            };
+            assert!(home_s - out_s < 42.0, "{tag}: laid again after {:.1} s", home_s - out_s);
+            assert_eq!((game.system_id(), game.laid.torches), (SYS_B, 0), "{tag}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cast_that_may_leave_the_system_takes_the_torches_for_the_way_back_along() {
+        let near_the_edge = [0.0, 0.0, 5.5e12];
+        for (point, scatter_m, torches, ends) in [
+            (FAR_OUT, 9.9e9, 5, None),
+            (FAR_OUT, 9.9e9, 6, Some(BEYOND)),
+            (near_the_edge, 104_000.0, 3, Some(SYS_A)),
+            (near_the_edge, 0.2e12, 5, None),
+            (near_the_edge, 0.2e12, 6, Some(SYS_A)),
+        ] {
+            let tag = format!("{point:?} with {torches} Torches");
+            let mut game = ship();
+            (game.laid.scatter_m, game.laid.torches) = (scatter_m, torches);
+            let to = (None, Some(point));
+            let done = cast(&mut game, to, &[], &options()).await;
+            let Some(ends) = ends else {
+                let err = done.unwrap_err().to_string();
+                assert!(err.contains("beyond the system's edge"), "{tag}: {err}");
+                assert_eq!((game.laid.torches, game.system_id()), (torches, SYS_A), "{tag}");
+                continue;
+            };
+            done.unwrap_or_else(|err| panic!("{tag}: {err:#}"));
+            assert_eq!((game.laid.torches, game.system_id()), (torches - 3, ends), "{tag}");
+        }
+
+        let mut options = options();
+        options.fuel_policy.home_system_id = Some(SYS_A);
+        options.fuel_policy.per_cast_fuel_kg = Some(170.0);
+        let mut game = ship();
+        (game.laid.scatter_m, game.fuel_kg) = (9.9e9, 800.0);
+        let err = cast(&mut game, (None, Some(FAR_OUT)), &[], &options).await.unwrap_err();
+        assert!(err.to_string().contains("below bingo floor 880 kg"), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_map_that_cannot_be_read_for_a_moment_is_no_place_beyond_the_edge() {
+        let (map, list) = ("get_map_info", "list_known_systems");
+        let (through, by_number) = ((None, Some([1.0e12, 0.0, 0.0])), (Some("30000002"), None));
+        for (to, unread, by_gates) in [(through, map, true), (by_number, map, false), (by_number, list, true)] {
+            let (mut game, options) = (ship(), options());
+            (game.laid.torches, game.laid.scatter_m) = (3, 104_000.0);
+            (game.laid.unread, game.laid.by_gates) = (unread, by_gates);
+            let size_ls = to.0.map(|_| 50_000.0);
+            let mut ctx = ExecContext::new(0.0, &options);
+            let done = execute_laid_cast(&mut game, to.0, to.1, size_ls, &[], &mut ctx).await;
+            let err = format!("{:#}", done.unwrap_err());
+            assert!(err.contains("has not loaded yet"), "{unread}: {err}");
+            assert_eq!(game.laid.torches, 3, "{unread}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_step_that_runs_again_beyond_the_edge_lays_nothing_more() {
+        // A place with a name and a size is a system, in which the ship may have been sent to a point.
+        for (tag, out_there) in &OUT_THERE[..5] {
+            let mut game = ship();
+            (game.laid.out_there, game.laid.scatter_m, game.laid.torches) = (*out_there, 9.9e9, 9);
+            for already_there in [Value::Null, json!(true)] {
+                let done = cast(&mut game, (None, Some(FAR_OUT)), &[], &options()).await.unwrap();
+                assert_eq!((&done["already_there"], game.laid.torches), (&already_there, 6), "{tag}");
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

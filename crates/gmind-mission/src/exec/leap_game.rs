@@ -85,6 +85,10 @@ const STRAIN_AHEAD_S: f64 = 1.8;
 const LAID_S: f64 = 22.8;
 const LAID_SEEN_S: f64 = 0.5;
 const LAID_JUMP_S: [f64; 4] = [27.1, 29.9, 37.4, 37.4];
+/// The system the ship starts in, the next one, and a place beyond the edge of both.
+pub(crate) const SYS_A: u64 = 30_000_001;
+pub(crate) const SYS_B: u64 = 30_000_002;
+pub(crate) const BEYOND: u64 = 1_234_567;
 const RING_M: f64 = 49.4;
 const HULL_M: f64 = 28.3;
 pub(crate) const LEAP_ID: u64 = 102;
@@ -148,6 +152,13 @@ pub(crate) struct LaidCasts {
     pub hulls: Vec<(&'static str, f64)>,
     /// How a cast ends that does not arrive.
     pub fails: Option<&'static str>,
+    /// How many casts to SYS-B come down beyond its edge.
+    pub misses: usize,
+    /// What the game answers to a read beyond the edge of every system, where it answers at all. Of
+    /// `get_ship_state` this is the id of the place.
+    pub out_there: fn(&str, &Value) -> Option<Value>,
+    /// A read the game refuses for now, wherever the ship is.
+    pub unread: &'static str,
     /// When Torches were laid, at what speed, and for which point, or for SYS-B.
     pub laid: Vec<(f64, f64, Option<Vec3>)>,
 }
@@ -303,8 +314,9 @@ pub(crate) struct LeapGame {
     landing: Option<(f64, Vec3)>,
     /// How the last cast ended.
     pub outcome: Option<&'static str>,
-    /// The system the last cast came to.
+    /// The system the last cast came to, and the one that the cast or jump under way goes to.
     came_to: u64,
+    goes_to: u64,
     beam: Option<Beam>,
     /// When the last cut ended.
     cut_s: f64,
@@ -376,7 +388,7 @@ impl LeapGame {
         game.other_ship = Some(OwnShip {
             id: "ship-2",
             item_id: 2,
-            solar_system_id: 30_000_001,
+            solar_system_id: SYS_A,
             hull_damage: 0.0,
             internal_k: 40.0,
             says,
@@ -415,7 +427,7 @@ impl LeapGame {
         let ship = OwnShip {
             id: "self-1",
             item_id: 1,
-            solar_system_id: 30_000_001,
+            solar_system_id: SYS_A,
             hull_damage: 0.0,
             internal_k: 150.0,
             says: Vec::new(),
@@ -513,6 +525,9 @@ impl LeapGame {
                 star: [0.0, 0.0, 1.0],
                 hulls: Vec::new(),
                 fails: None,
+                misses: 0,
+                out_there: |_, _| None,
+                unread: "",
                 laid: Vec::new(),
             },
             jump_times: JUMP_S,
@@ -520,7 +535,8 @@ impl LeapGame {
             lined_up_s: 0.0,
             landing: None,
             outcome: None,
-            came_to: 30_000_001,
+            came_to: SYS_A,
+            goes_to: SYS_A,
             beam: None,
             cut_s: f64::NEG_INFINITY,
             scan_since_s: f64::NEG_INFINITY,
@@ -574,9 +590,40 @@ impl LeapGame {
         self.jump_times.iter().filter(|at| since >= **at).count()
     }
 
-    /// Whether the cast under way, or the last one, goes to the next system.
-    fn cast_to_next_system(&self) -> bool {
-        self.laid.laid.last().is_some_and(|laid| laid.2.is_none())
+    /// The system the game names as the one the ship is in.
+    pub fn system_id(&self) -> u64 {
+        if self.jump_stage() > 0 { self.goes_to } else { self.ship.solar_system_id }
+    }
+
+    /// The id of the ship's ball, which is a new one after every jump.
+    fn ball_id(&self) -> &'static str {
+        let ids = ["self-1", "self-2", "self-3", "self-4"];
+        let now = ids.iter().position(|id| *id == self.ship.id);
+        now.map_or(self.ship.id, |now| ids[now + usize::from(self.jump_stage() > 2)])
+    }
+
+    /// Starts a cast or a jump to a system from the one the ship is in.
+    fn set_off(&mut self, to: u64, jump_times: [f64; 4]) {
+        if self.jump_stage() > 2 {
+            (self.ship.id, self.ship.solar_system_id) = (self.ball_id(), self.system_id());
+        }
+        let leaves = to != self.ship.solar_system_id || to == BEYOND;
+        (self.goes_to, self.jump_times) = (to, jump_times);
+        self.jumped_s = leaves.then_some(self.time_s);
+    }
+
+    /// The system in which a cast from laid Torches comes down. One to a point stays in this one up to its edge.
+    fn laid_cast_ends(&mut self, point: Option<Vec3>) -> u64 {
+        let Some(point) = point else {
+            let misses = self.laid.misses > 0;
+            self.laid.misses -= usize::from(misses);
+            return if misses { BEYOND } else { SYS_B };
+        };
+        let here = self.system_id();
+        let size = self.laid.sizes[usize::from(here == SYS_B)];
+        let size_ls: f64 = size.trim_end_matches(" LS").replace(',', "").parse().unwrap();
+        let is_inside = here != BEYOND && norm(point) < 2.5 * size_ls * 299_792_458.0;
+        if is_inside { here } else { BEYOND }
     }
 
     /// Whether something is in the line of a cast to a point, or to SYS-B.
@@ -812,11 +859,12 @@ impl LeapGame {
             if now(self.jump_times[0]) {
                 self.events.push("jumped");
                 self.signal("jumped", json!({
-                    "from_solar_system_id": 30_000_001, "to_solar_system_id": 30_000_002,
-                    "to_solar_system_name": "SYS-B"
+                    "from_solar_system_id": self.ship.solar_system_id, "to_solar_system_id": self.goes_to,
+                    "to_solar_system_name": if self.goes_to == BEYOND { "1234567" } else { "SYS-B" }
                 }));
             } else if now(self.jump_times[2]) {
-                (self.position, self.velocity) = ([4.0e12, 0.0, 0.0], [0.0; 3]);
+                let from_star_m = if self.goes_to == BEYOND { 1.0e9 } else { 4.0e12 };
+                (self.position, self.velocity) = ([from_star_m, 0.0, 0.0], [0.0; 3]);
             }
         }
         if let Some((id, _)) = self.reel.take_if(|(_, since_s)| self.time_s >= *since_s + REEL_S) {
@@ -847,7 +895,7 @@ impl LeapGame {
             if self.time_s < self.lost_s {
                 let outcome = if caught.is_some() { "locus" } else { self.laid.fails.unwrap_or("arrived") };
                 (self.outcome, self.landed_s, self.phase) = (Some(outcome), self.time_s, Some("landing"));
-                self.came_to = if self.cast_to_next_system() { 30_000_002 } else { self.ship.solar_system_id };
+                self.came_to = self.goes_to;
                 self.events.push("cast_arrived");
                 self.signal("cast_arrived", json!({"outcome": outcome, "solar_system_id": self.came_to}));
             }
@@ -1009,7 +1057,7 @@ impl LeapGame {
                                the situation changes";
                     return Some(Err(anyhow!(GameError::new(-32000, "client", why))));
                 }
-                self.jumped_s = Some(self.time_s);
+                self.set_off(SYS_B, JUMP_S);
                 self.end_flight("jumping");
                 json!({"issued": true, "gate": "npc"})
             }
@@ -1044,10 +1092,19 @@ impl LeapGame {
                 });
                 json!({"ships": players.chain(hulls).collect::<Vec<_>>()})
             }
+            "get_map_info" | "list_known_systems" if self.laid.unread == command => {
+                let why = "Its detail has not loaded yet: try again";
+                return Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
+            }
+            "get_map_info" | "list_known_systems" if self.system_id() == BEYOND => {
+                let why = "The game knows nothing of this place";
+                let answer = (self.laid.out_there)(command, args);
+                return Some(answer.ok_or_else(|| anyhow!(GameError::new(-32000, "game_error", why))));
+            }
             "get_map_info" => {
-                let id = if self.jump_stage() > 0 { 30_000_002 } else { self.ship.solar_system_id };
+                let id = self.system_id();
                 let (id, name, size) = match args["system"].as_str() {
-                    Some("SYS-B" | "30000002") => (30_000_002, "SYS-B", self.laid.sizes[1]),
+                    Some("SYS-B" | "30000002") => (SYS_B, "SYS-B", self.laid.sizes[1]),
                     Some("") => (id, "SYS-A", self.laid.sizes[0]),
                     other => {
                         let why = format!("No solar system your character knows is called {other:?}");
@@ -1055,14 +1112,14 @@ impl LeapGame {
                     }
                 };
                 let star = json!({"item_id": 40, "kind": "stellar_object", "name": "", "warpable": false});
-                let is_charted = id == 30_000_001 || self.laid.visited;
+                let is_charted = id == SYS_A || self.laid.visited;
                 json!({"system_id": id, "title": name, "celestials": if is_charted { vec![star] } else { vec![] },
                     "header": [{"caption": "", "text": "PRISTINE"}, {"caption": "", "text": size}]
                 })
             }
-            "list_known_systems" => json!({"here": {"id": 30_000_001, "name": "SYS-A"}, "systems": [
+            "list_known_systems" => json!({"here": {"id": SYS_A, "name": "SYS-A"}, "systems": [
                 {"id": 30_000_003, "name": "SYS-B2", "stargate_jumps": 1},
-                {"id": 30_000_002, "name": "SYS-B", "stargate_jumps": self.laid.by_gates.then_some(1)}
+                {"id": SYS_B, "name": "SYS-B", "stargate_jumps": self.laid.by_gates.then_some(1)}
             ]}),
             "list_cargo" if self.laid.torches > 0 => json!({"items": [
                 {"item_id": 5_001, "type_name": "Cast Torch", "quantity": 1, "volume": 20.0},
@@ -1077,19 +1134,21 @@ impl LeapGame {
                 assert!(self.time_s >= self.laid.settled_s, "laid Torches before the Emitters had settled");
                 let point = (args["target_id"] == 0).then(|| [at("x"), at("y"), at("z")]);
                 assert!(!self.is_shut(point), "laid Torches with something in the line");
-                if point.is_none() {
-                    assert_eq!(args["target_id"], 30_000_002);
-                    (self.jumped_s, self.jump_times) = (Some(self.time_s), LAID_JUMP_S);
-                }
+                assert!(point.is_some() || args["target_id"] == SYS_B, "cast to {}", args["target_id"]);
+                let to = self.laid_cast_ends(point);
+                self.set_off(to, LAID_JUMP_S);
                 if self.laid.fails.is_some() {
                     self.jumped_s = None;
                 }
                 self.laid.laid.push((self.time_s, ship_speed, point));
                 self.laid.torches -= self.laid.lays;
-                self.landing = Some((self.time_s + LAID_S, point.unwrap_or(self.position)));
+                // A ship that leaves the system stays where it is until its jump, unless its cast breaks right away.
+                let short = add(self.position, [0.0, 0.0, if self.laid.fails == Some("broke") { 1.0e4 } else { 0.0 }]);
+                let down = point.filter(|_| to == self.ship.solar_system_id).unwrap_or(short);
+                self.landing = Some((self.time_s + LAID_S, down));
                 self.capacitor_mj = 3.0;
                 let ids: Vec<u64> = (0..self.laid.lays as u64).map(|i| 5_003 + i).collect();
-                json!({"laid": true, "lanterns": ids, "target": 30_000_002, "target_id": args["target_id"]})
+                json!({"laid": true, "lanterns": ids, "target": SYS_B, "target_id": args["target_id"]})
             }
             "get_shell_status" if self.jumped_s.is_some() => {
                 let begins = self.jumped_s.unwrap() + self.jump_times[0] - STRAIN_AHEAD_S;
@@ -1101,13 +1160,16 @@ impl LeapGame {
             }
             "get_ship_state" if self.jump_stage() == 2 => json!({
                 "in_space": true, "ball_id": null, "ship_item_id": self.ship.item_id,
-                "solar_system_id": 30_000_002, "position": null
+                "solar_system_id": self.goes_to, "position": null
             }),
             "get_ship_state" => json!({
                 "in_space": true,
-                "ball_id": if self.jump_stage() > 2 { "self-2" } else { self.ship.id },
+                "ball_id": self.ball_id(),
                 "ship_item_id": self.ship.item_id,
-                "solar_system_id": if self.jump_stage() > 0 { 30_000_002 } else { self.ship.solar_system_id },
+                "solar_system_id": match self.system_id() {
+                    BEYOND => (self.laid.out_there)(command, args).unwrap_or_default(),
+                    id => json!(id),
+                },
                 "position": self.position,
                 "velocity": self.velocity,
                 "speed": ship_speed,
@@ -1187,6 +1249,7 @@ impl LeapGame {
                 assert_eq!(self.quote(point)["arrival"], 1.0, "committed a cast that will break");
                 let lined_up_s = self.lined_up_s - CIRCLE_RAD / TURN_RAD_S;
                 self.commit_delays_s.push(self.time_s - lined_up_s);
+                self.set_off(self.system_id(), self.jump_times);
                 self.landing = Some((self.time_s + CAST_S, point));
                 self.fuel_kg -= CAST_FUEL_KG;
                 self.casts.push(point);
@@ -1194,7 +1257,10 @@ impl LeapGame {
             }
             "cast_abort" => {
                 self.aborts += 1;
-                (self.plotted, self.landing, self.jumped_s) = (None, None, None);
+                (self.plotted, self.landing) = (None, None);
+                if self.jump_stage() == 0 {
+                    self.jumped_s = None;
+                }
                 json!({"aborted": true})
             }
             "get_cast_status" => json!({
@@ -1205,7 +1271,7 @@ impl LeapGame {
                 "charging": self.landing.is_some()
                     && matches!(self.cast_phase(), Some(("charge" | "formation", _))),
                 "phase": self.cast_phase().map(|(name, left_s)| json!({
-                    "name": name, "left_s": left_s, "within_system": !self.cast_to_next_system()
+                    "name": name, "left_s": left_s, "within_system": self.goes_to == self.ship.solar_system_id
                 })),
                 "plotted": self.plotted.is_some(),
                 "plot": self.plotted.map(|point| json!({

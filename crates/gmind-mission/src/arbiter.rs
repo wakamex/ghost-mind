@@ -6857,6 +6857,29 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn the_daemon_comes_home_from_beyond_a_systems_edge_though_a_cast_misses() {
+        for (tag, misses) in [("home", 0), ("home_at_last", 1)] {
+            let mut game = LeapGame::new([2.0e12, 0.0, 0.0], [0.0; 3], 0.0);
+            (game.laid.torches, game.laid.scatter_m, game.laid.misses) = (9, 9.9e9, misses);
+            let dir = temp_dir(tag);
+            put_on_stack(&dir, r#"[
+                {"do": "laid_cast", "point": [1.0e14, 0, 0]},
+                {"do": "laid_cast", "system": "30000002", "size_ls": 50000}
+            ]"#);
+            let (_, log) = Box::pin(watch_session(&mut game, &dir, 40, None)).await.unwrap();
+            let atlas = ghost_world::atlas::Atlas::load(&dir.join("atlas.json")).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            let errors = named(&log, "goal_error");
+            assert_eq!((named(&log, "mission_done").len(), errors.len()), (1, misses), "{tag}: {errors:?}");
+            assert_eq!((game.system_id(), game.laid.laid.len()), (30_000_002, 2 + misses), "{tag}");
+            assert_eq!(atlas.shortest_gate_route(30_000_001, 30_000_002), None, "a cast is no gate");
+            let between = game.laid.laid.windows(2).map(|lays| lays[1].0 - lays[0].0);
+            let slowest_s = between.fold(0.0, f64::max);
+            assert!(slowest_s < 42.0, "{tag}: {slowest_s:.1} s from one lay to the next");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_daemon_fights_by_a_duel_policy_only_until_its_end() {
         for (tag, holds_s, passes) in [("policy", 3_600, true), ("old_policy", -1, false)] {
             let beside = temp_dir("duel_policy");
