@@ -6,6 +6,8 @@
 //! runs and prioritized `stack` schedules.
 
 pub mod combat;
+#[cfg(test)]
+pub(crate) mod creche_game;
 pub mod dock;
 pub mod harvest;
 pub mod leap;
@@ -15,9 +17,17 @@ pub mod nav;
 pub(crate) mod pace;
 pub mod wreck;
 
-use crate::runner::{LeaseKeeper, RunOptions};
-use crate::safety::{ObservedShipSample, StaggeredPollCache};
+use crate::runner::{
+    LeaseKeeper, RunOptions, check_stop_or_combat_signal, handle_inflight_abort,
+};
+use crate::safety::{
+    ObservedShipSample, SafetySnapshot, SafetyVerdict, StaggeredPollCache, evaluate_inflight,
+    read_safety_snapshot,
+};
+use anyhow::{Result, bail};
 use ghost_world::shapes::{Vec3, norm, sub};
+use gmind_client::GhostClient;
+use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
 /// Per-run mutable state passed into modular step executors (replacing global statics).
@@ -46,6 +56,37 @@ impl<'a> ExecContext<'a> {
             emptied_containers: HashSet::new(),
             observed_ship_samples: HashMap::new(),
         }
+    }
+
+    /// Looks after the ship while a step waits. Ends the step with an error when a stop was asked for,
+    /// or when the ship is in danger, from which it gets away first. `doing` names the step in it.
+    pub(crate) async fn look(
+        &mut self,
+        client: &mut impl GhostClient,
+        doing: &str,
+    ) -> Result<SafetySnapshot> {
+        let options = self.options;
+        let signal = check_stop_or_combat_signal(options);
+        if let Some((true, reason)) = signal {
+            let _ = client.call("stop", json!({})).await;
+            bail!("{doing} stopped cleanly: {reason}");
+        }
+        self.lease.tick(client).await;
+        let snap = read_safety_snapshot(client, &options.limits).await?;
+        if let Some(position) = snap.position {
+            self.record_position(snap.solar_system_id, position);
+        }
+        let mut reasons: Vec<String> = signal.into_iter().map(|(_, reason)| reason).collect();
+        if let SafetyVerdict::Refuse(more) =
+            evaluate_inflight(&snap, self.baseline_hull_damage, &options.limits)
+        {
+            reasons.extend(more);
+        }
+        if reasons.is_empty() {
+            return Ok(snap);
+        }
+        let label = format!("aborted while {doing}");
+        Err(handle_inflight_abort(client, &snap, &label, &reasons, options).await)
     }
 
     /// Appends a ship position sample when the ship moved at least 25 m from the previous breadcrumb

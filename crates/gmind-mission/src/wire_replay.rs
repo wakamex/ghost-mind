@@ -388,7 +388,6 @@ fn ship_command_to_wire_calls(
             ("select_target", json!({"ball_id": target_ball_id})),
             ("activate_module", json!({"module_id": weapon_module_id})),
         ],
-        ShipCommand::Dock { target_ball_id } => vec![("dock", json!({"ball_id": target_ball_id}))],
         ShipCommand::Undock => vec![("undock", json!({}))],
         ShipCommand::Refuel { .. } => vec![("refuel", json!({"item_id": 1}))],
         ShipCommand::JumpGate {
@@ -422,7 +421,6 @@ fn command_label(cmd: &ShipCommand) -> &'static str {
         ShipCommand::StartMining { .. } => "StartMining",
         ShipCommand::StopMining => "StopMining",
         ShipCommand::EngageTarget { .. } => "EngageTarget",
-        ShipCommand::Dock { .. } => "Dock",
         ShipCommand::Undock => "Undock",
         ShipCommand::Refuel { .. } => "Refuel",
         ShipCommand::JumpGate { .. } => "JumpGate",

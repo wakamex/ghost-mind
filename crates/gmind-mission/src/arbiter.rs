@@ -27,6 +27,7 @@ use crate::duel::{
     DuelAction, DuelAssessment, DuelPolicy, InFightLensTracker, evaluate_duel_gate,
     normalize_attacker_name,
 };
+use crate::exec::dock::undock;
 use crate::exec::leap::{LeapLeg, LegState};
 use crate::exec::nav::{
     DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M, ensure_within_travel, order_flight,
@@ -174,9 +175,6 @@ pub enum ShipCommand {
     EngageTarget {
         target_ball_id: String,
         weapon_module_id: Value,
-    },
-    Dock {
-        target_ball_id: String,
     },
     Undock,
     Refuel {
@@ -428,8 +426,6 @@ pub enum GoalKind {
         #[serde(default)]
         fit: bool,
     },
-    /// Dock at a resolved structure ball ID (done when `ws.docked`).
-    DockAt { target_ball_id: String },
     /// Undock into space (done when `!ws.docked && snap.in_space`).
     Undock,
     /// Level-triggered refuel: done when `completed` or `snap.fuel >= target_kg`.
@@ -754,21 +750,6 @@ fn tick_goal_kind(
                     }])
                 }
             }
-        }
-        GoalKind::DockAt { target_ball_id } => {
-            if world.ws.docked {
-                return GoalTick::Done;
-            }
-            GoalTick::Propose(vec![CommandProposal {
-                priority,
-                goal_id: goal_id.to_owned(),
-                resource: ResourceSlot::HullMotion,
-                command: ShipCommand::Dock {
-                    target_ball_id: target_ball_id.clone(),
-                },
-                reason: format!("dock at {target_ball_id}"),
-                non_idempotent_op: None,
-            }])
         }
         GoalKind::Undock => {
             if !world.ws.docked && world.snap.in_space {
@@ -1664,15 +1645,6 @@ pub fn mission_to_active_goal(
                     completed_batches: 0,
                     batch_started: false,
                     fit: *fit,
-                });
-            }
-            Step::Dock {
-                target: Target::ByBallId(bid),
-                ..
-            } => {
-                all_background = false;
-                lifted.push(GoalKind::DockAt {
-                    target_ball_id: bid.clone(),
                 });
             }
             Step::Undock {} => {
@@ -3819,16 +3791,7 @@ async fn execute_arbiter_command(
                 .await?;
             Ok(())
         }
-        ShipCommand::Dock { target_ball_id } => {
-            client
-                .call("dock", json!({"ball_id": target_ball_id}))
-                .await?;
-            Ok(())
-        }
-        ShipCommand::Undock => {
-            client.call("undock", json!({})).await?;
-            Ok(())
-        }
+        ShipCommand::Undock => undock(client, options).await.map(drop),
         ShipCommand::Refuel {
             amount,
             fuel_type,
@@ -4388,13 +4351,14 @@ mod tests {
             {"do": "loot_nearby", "type": "Wreckage"},
             {"do": "install_exterior", "type": "Leap Booster"},
             {"do": "finish_orders"},
-            {"do": "wreck_round", "lookouts": [{"point": [0.0, 0.0, 0.0]}]}
+            {"do": "wreck_round", "lookouts": [{"point": [0.0, 0.0, 0.0]}]},
+            {"do": "dock", "target": "dock-1", "take": true}
         ]"#;
         let steps = crate::step::parse_mission_str(raw).unwrap();
         let lifted = mission_to_active_goal("multi", 1, "sha123", &steps).unwrap();
         match lifted.goal {
             GoalKind::Sequence { steps: lifted_steps, .. } => {
-                assert_eq!(lifted_steps.len(), 9, "every step family must lift with zero drops");
+                assert_eq!(lifted_steps.len(), 10, "every step family must lift with zero drops");
                 assert!(matches!(lifted_steps[0], GoalKind::Refuel { .. }));
                 assert!(matches!(lifted_steps[1], GoalKind::UseItem { .. }));
                 assert!(matches!(lifted_steps[2], GoalKind::DelegatedStep { .. }));
@@ -4404,6 +4368,7 @@ mod tests {
                 assert!(matches!(lifted_steps[6], GoalKind::DelegatedStep { .. }));
                 assert!(matches!(lifted_steps[7], GoalKind::FinishOrders));
                 assert!(matches!(lifted_steps[8], GoalKind::DelegatedStep { .. }));
+                assert!(matches!(lifted_steps[9], GoalKind::DelegatedStep { .. }));
             }
             other => panic!("expected Sequence, got {other:?}"),
         }

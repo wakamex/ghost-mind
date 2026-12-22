@@ -692,7 +692,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
         kind: "dock",
         executable: true,
         fields: "target, take?, stay?",
-        summary: "Dock at a station or assembly; undocks afterward unless stay: true",
+        summary: "Fly to a station or assembly and dock; take: true empties its hold into the cargo; undocks afterward unless stay: true",
     },
     StepDoc {
         kind: "undock",

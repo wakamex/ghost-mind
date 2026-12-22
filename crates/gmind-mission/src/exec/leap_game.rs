@@ -134,6 +134,9 @@ pub(crate) struct LeapGame {
     pub stop_file: Option<std::path::PathBuf>,
     /// Something else that happens at this time.
     pub then: Option<(f64, Box<dyn FnOnce()>)>,
+    /// Other objects: id, centre and radius. Events that are still to come.
+    pub others: Vec<(&'static str, Vec3, f64)>,
+    pub news: Vec<(f64, &'static str)>,
     /// Time from which on the game answers nothing.
     pub mute_s: f64,
     plotted: Option<Vec3>,
@@ -240,6 +243,8 @@ impl LeapGame {
             attackers: Vec::new(),
             stop_file: None,
             then: None,
+            others: Vec::new(),
+            news: Vec::new(),
             mute_s: f64::INFINITY,
             plotted: None,
             lined_up_s: 0.0,
@@ -382,6 +387,12 @@ impl LeapGame {
         if let Some((_, act)) = self.then.take_if(|(at, _)| self.time_s >= *at) {
             act();
         }
+        let (now_s, events) = (self.time_s, &mut self.events);
+        self.news.retain(|&(at, name)| {
+            let to_come = at > now_s;
+            events.extend((!to_come).then_some(name));
+            to_come
+        });
         if let Some(jumped_s) = self.jumped_s {
             let now = |at: f64| (self.time_s - jumped_s - at).abs() < STEP_S / 2.0;
             if now(JUMP_S[0]) {
@@ -436,7 +447,8 @@ impl LeapGame {
                 .find(|ball| ball.0 == id)
                 .map(|ball| ball.1)
                 .or_else(|| self.cans.iter().find(|can| can.0 == id).map(|can| can.1))
-                .map(|place| (place, 0.0)),
+                .map(|place| (place, 0.0))
+                .or_else(|| self.others.iter().find(|o| o.0 == id).map(|o| (o.1, o.2))),
         }
     }
 

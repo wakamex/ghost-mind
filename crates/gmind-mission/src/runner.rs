@@ -7,6 +7,7 @@ use crate::daemon::{
 };
 use crate::duel::DuelPolicy;
 use crate::exec::ExecContext;
+use crate::exec::dock::{docked, undock};
 use crate::fuel::{FuelPolicy, check_bingo_fuel_for_cast, compute_fuel_headroom};
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
@@ -1032,8 +1033,7 @@ pub(crate) async fn execute_step(
             crate::exec::dock::execute_dock(client, target, *take, *stay, &mut ctx).await?
         }
         Step::Undock {} => {
-            let result = client.call("undock", json!({})).await?;
-            json!({"result": result})
+            json!({"result": undock(client, options).await?})
         }
         Step::BoardShip { target } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
@@ -1478,7 +1478,7 @@ async fn fly_point_guarded(
 }
 
 /// Waits until the game gives the ship back (`suppressed`), which it does 6 s after a landing. Until
-/// then it takes `fly_to` but ends the flight at once, and it refuses scans.
+/// then it takes `fly_to` but ends the flight at once, and it refuses scans. Undocks a docked ship.
 pub(crate) async fn wait_for_flight_unsuppressed(
     client: &mut impl GhostClient,
     options: &RunOptions,
@@ -1486,10 +1486,15 @@ pub(crate) async fn wait_for_flight_unsuppressed(
     let mut lease = LeaseKeeper::for_options(options);
     let mut patience = Patience::new(15, options.poll_interval);
     let look = SOON.min(options.poll_interval);
+    let mut first = true;
     while let Ok(flight) = client.call("get_flight_input", json!({})).await
         && flight["suppressed"].as_bool() == Some(true)
-        && patience.wait(client, &[], look).await
     {
+        if std::mem::take(&mut first) && docked(client).await {
+            let _ = undock(client, options).await;
+        } else if !patience.wait(client, &[], look).await {
+            break;
+        }
         lease.tick(client).await;
     }
 }
@@ -1528,7 +1533,7 @@ pub(crate) async fn fly_object_guarded(
 }
 
 #[derive(Clone, Copy)]
-enum Destination<'a> {
+pub(crate) enum Destination<'a> {
     Point([f64; 3]),
     Object(&'a str),
 }
@@ -1536,7 +1541,7 @@ enum Destination<'a> {
 /// A guided flight this close to its end is over. The last metres take the game several seconds more.
 const ARRIVED_M: f64 = 5.0;
 
-async fn monitor_guided_flight(
+pub(crate) async fn monitor_guided_flight(
     client: &mut impl GhostClient,
     to: Destination<'_>,
     gap_m: f64,

@@ -2024,7 +2024,8 @@ async fn resolve_assembly_by_name_and_ship_item_id_wires_dock_board_panel_steps_
             ]
         }),
     );
-    client.set_default("dock", json!({"ok": true}));
+    client.set_default("dock", json!({"issued": true, "pending": true}));
+    client.set_default("get_dock_status", json!({"docked": true}));
     client.set_default("undock", json!({"ok": true}));
     client.set_default("board_ship", json!({"settled": true}));
     client.set_default("set_assembly_power", json!({"ok": true}));

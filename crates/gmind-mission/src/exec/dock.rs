@@ -2,16 +2,21 @@
 //! `loot_with_room`).
 
 use crate::exec::ExecContext;
+use crate::exec::nav::order_flight;
 use crate::exec::pace::{Patience, SOON};
 use crate::fuel::MIN_LOADABLE_FUEL_STACK_KG;
 use crate::resolve::{ball_id_json_value, resolve_target};
-use crate::runner::{fly_object_guarded, handle_inflight_abort};
+use crate::runner::{
+    Destination, RunOptions, fly_object_guarded, handle_inflight_abort, monitor_guided_flight,
+    wait_for_flight_unsuppressed,
+};
 use crate::safety::{SafetyVerdict, evaluate_inflight, read_safety_snapshot};
 use crate::step::{ModuleTarget, Target};
 use anyhow::{Context, Result, bail};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 /// Strict allowlist of bulky, easily-replaced junk that may be jettisoned to free cargo room for
 /// valuable salvage (rare loot, lenses, salves, fuel, and modules are never on this list).
@@ -622,8 +627,142 @@ pub async fn execute_refuel(
     }))
 }
 
-/// Executes `Step::Dock`: approaches target if out of range, docks with guard/cancel_docking
-/// cleanup, optionally calls `take_from_dock` when `take == true`, and undocks unless `stay == true`.
+/// How often to try a docking before giving it up.
+const DOCK_TRIES: usize = 4;
+/// Refusals that another try can get around, with another pair of ports or from closer by.
+const DOCK_AGAIN: [&str; 6] = [
+    "PortPairBlocked", "Behind port", "port_not_ready", "unknown_port", "too_far", "Get within",
+];
+/// The game tells of a docking at a port, but not of one at an Assembly.
+const DOCK_LOOK: Duration = Duration::from_secs(1);
+
+/// Nothing when the ship is docked, or why it is not.
+pub(crate) type Docking = std::result::Result<(), String>;
+
+/// The pair of ports to ask for when `asked` pairs did not work, or `None` for the game to choose.
+///
+/// The game may change its own choice while the ship flies in, and has then left it hanging in front
+/// of the port. So a pair that is the only one ready is asked for by name, which the game keeps to. Out
+/// of several, the game knows best which ones face each other, and the others are tried after its own.
+fn ports_to_ask(ports: &Value, asked: usize) -> Option<(Value, Value)> {
+    let ready = |lane: &Value, side: &str| -> Vec<Value> {
+        let ports = lane[side].as_array().into_iter().flatten();
+        ports.filter(|port| port["mark"] == "ready").map(|port| port["port"].clone()).collect()
+    };
+    let mut lanes: Vec<&Value> = ports["lanes"].as_array().into_iter().flatten().collect();
+    lanes.sort_by_key(|lane| ["quay", "dock"].iter().position(|kind| lane["kind"] == *kind).unwrap_or(2));
+    let mut pairs = Vec::new();
+    for lane in lanes {
+        for ship_port in ready(lane, "ship_ports") {
+            let target_ports = ready(lane, "target_ports");
+            pairs.extend(target_ports.into_iter().map(|port| (ship_port.clone(), port)));
+        }
+    }
+    let nth = if pairs.len() == 1 { asked } else { asked.checked_sub(1)? };
+    (nth < pairs.len()).then(|| pairs.swap_remove(nth))
+}
+
+/// Flies up to an object, docks with it, and returns once the ship is clamped on or cannot dock.
+pub(crate) async fn dock_at(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Docking> {
+    let again = |refusal: &str| DOCK_AGAIN.iter().any(|reason| refusal.contains(reason));
+    let ball = ball_id_json_value(ball_id);
+    let (hull_damage, options) = (ctx.baseline_hull_damage, ctx.options);
+    let mut asked = 0;
+    let mut docking = Err(String::new());
+    for _ in 0..DOCK_TRIES {
+        // `dock` flies straight at the port, from at most 250 m.
+        wait_for_flight_unsuppressed(client, options).await;
+        let flight = json!({"ball_id": ball, "distance": 1});
+        order_flight(client, flight).await.context("fly_to dock failed")?;
+        let to = Destination::Object(ball_id);
+        monitor_guided_flight(client, to, 1.0, false, hull_damage, options).await?;
+
+        let ports = match client.call("list_dock_ports", json!({"ball_id": ball})).await {
+            Err(err) if again(&err.to_string()) => {
+                docking = Err(err.to_string());
+                continue;
+            }
+            ports => ports.unwrap_or_default(),
+        };
+        let mut order = json!({"ball_id": ball});
+        if let Some((ship_port, target_port)) = ports_to_ask(&ports, asked) {
+            order["ship_port"] = ship_port;
+            order["target_port"] = target_port;
+        }
+        asked += 1;
+        let ended = match client.call("dock", order).await {
+            Ok(_) => docking_ended(client, ctx).await,
+            Err(err) if again(&err.to_string()) => Ok(Err(err.to_string())),
+            Err(err) => return Ok(Err(err.to_string())),
+        };
+        if let Ok(Ok(())) = ended {
+            return ended;
+        }
+        // The ship stays in docking mode when the way in ends, and cannot fly in it.
+        let _ = client.call("cancel_docking", json!({})).await;
+        docking = ended?;
+    }
+    Ok(docking)
+}
+
+async fn docking_ended(
+    client: &mut impl GhostClient,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Docking> {
+    let poll = ctx.options.poll_interval;
+    let mut patience = Patience::new(60, poll);
+    while patience.wait(client, &["dock_changed"], DOCK_LOOK.min(poll)).await {
+        ctx.look(client, "docking").await?;
+        let status = client.call("get_dock_status", json!({})).await?;
+        if status["docked"] == true {
+            return Ok(Ok(()));
+        }
+        // The magnet can go on pulling at a ship that hangs in front of a port and never comes closer.
+        let approach = &status["approach"];
+        let state = approach["state"].as_str().unwrap_or_default();
+        if approach["ended"] == true
+            && !matches!(state, "captured" | "docked")
+            && status["magnet"] != "captured"
+        {
+            return Ok(Err(format!("the way in to the port ended: {state}")));
+        }
+    }
+    Ok(Err("the ship was still on its way in after two minutes".into()))
+}
+
+/// Undocks and returns once the ship is off the port.
+pub(crate) async fn undock(client: &mut impl GhostClient, options: &RunOptions) -> Result<Value> {
+    let result = client.call("undock", json!({})).await?;
+    let mut patience = Patience::new(15, options.poll_interval);
+    let look = SOON.min(options.poll_interval);
+    while patience.wait(client, &["dock_changed"], look).await && docked(client).await {}
+    Ok(result)
+}
+
+pub(crate) async fn docked(client: &mut impl GhostClient) -> bool {
+    let status = client.call("get_dock_status", json!({})).await;
+    status.is_ok_and(|status| status["docked"] == true)
+}
+
+/// Takes everything out of the hold of the port the ship is docked to, and returns what was in it and
+/// what is left.
+async fn take_dock_hold(client: &mut impl GhostClient) -> Result<Value> {
+    // This waits for the hold to come up, which takes some seconds after a docking.
+    let hold = client.call("list_dock_hold", json!({})).await?;
+    if hold["items"].as_array().is_none_or(Vec::is_empty) {
+        return Ok(json!({"items": []}));
+    }
+    client.call("take_from_dock", json!({"item_id": 0})).await?;
+    let left = client.call("list_dock_hold", json!({})).await?;
+    Ok(json!({"items": hold["items"], "left": left["items"]}))
+}
+
+/// Executes `Step::Dock`: flies there, docks, takes what is in the port's hold with `take`, and
+/// undocks again unless `stay` is set.
 pub async fn execute_dock(
     client: &mut impl GhostClient,
     target: &Target,
@@ -632,58 +771,25 @@ pub async fn execute_dock(
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     let resolved = resolve_target(client, target).await?;
-    let bid_val = ball_id_json_value(&resolved.ball_id);
-    if resolved.distance_m > 2_000.0 {
-        let id = &resolved.ball_id;
-        fly_object_guarded(client, id, 500.0, ctx.baseline_hull_damage, ctx.options)
+    let id = &resolved.ball_id;
+    if resolved.distance_m > 250.0 {
+        fly_object_guarded(client, id, 150.0, ctx.baseline_hull_damage, ctx.options)
             .await
             .context("approaching dock target")?;
     }
-
-    let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
-    if let SafetyVerdict::Refuse(reasons) =
-        evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.options.limits)
-    {
-        return Err(handle_inflight_abort(
-            client,
-            &snap,
-            "aborted before dock",
-            &reasons,
-            ctx.options,
-        )
-        .await);
+    if let Err(why) = dock_at(client, id, ctx).await? {
+        bail!("could not dock with {}: {why}", resolved.type_name);
     }
-
-    let dock_res = client
-        .call("dock", json!({"ball_id": bid_val}))
-        .await;
-    if let Err(err) = dock_res {
-        let _ = client.call("cancel_docking", json!({})).await;
-        return Err(err).context("dock command failed");
-    }
-    let dock_res = dock_res?;
-
-    let mut taken = Value::Null;
-    if take {
-        taken = client
-            .call("take_from_dock", json!({"item_id": 0}))
-            .await?;
-    }
-    let mut undocked = false;
+    let taken = if take { take_dock_hold(client).await } else { Ok(Value::Null) };
+    // The guard cannot move a docked ship, so it goes free also when nothing could be taken.
     if !stay {
-        client.call("undock", json!({})).await?;
-        undocked = true;
+        undock(client, ctx.options).await?;
     }
-    if !stay && !undocked {
-        bail!("dock failed to undock");
-    }
-
     Ok(json!({
-        "target_ball_id": resolved.ball_id,
-        "dock": dock_res,
-        "taken": taken,
+        "target_ball_id": id,
+        "taken": taken.context("taking from the dock's hold failed")?,
         "stay": stay,
-        "undocked": undocked,
+        "undocked": !stay,
     }))
 }
 
@@ -866,9 +972,10 @@ pub async fn execute_set_assembly_module_online(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runner::RunOptions;
+    use crate::exec::creche_game::{CrecheGame, Dock};
+    use crate::exec::leap_game::LeapGame;
+    use ghost_world::shapes::{norm, sub};
     use gmind_client::MockClient;
-    use std::time::Duration;
 
     fn fast_opts() -> RunOptions {
         RunOptions {
@@ -1010,30 +1117,99 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn dock_takes_cargo_and_undocks_unless_stay_set() {
-        let mut client = MockClient::new();
-        seed_clean(&mut client);
-        client.set_default(
-            "list_nearby",
-            json!({"objects": [{"ball_id": "dock-1", "type_name": "Access Dock", "distance": 300.0}]}),
-        );
-        client.set_default("dock", json!({"ok": true}));
-        client.set_default("take_from_dock", json!({"items": 2}));
-        client.set_default("undock", json!({"ok": true}));
+    const PLACE: [f64; 3] = [500_000.0, 0.0, 0.0];
 
-        let opts = fast_opts();
+    /// A ship `distance_m` from a dock.
+    fn ship_at_a_dock(distance_m: f64, dock: Dock) -> CrecheGame {
+        let ship = LeapGame::new([PLACE[0], 0.0, -distance_m], PLACE, 60.0);
+        CrecheGame::new(ship, vec![dock])
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dock_step_takes_the_hold_once_docked_and_undocks_unless_it_stays() {
+        let opts = RunOptions::default();
+        let target = Target::ByBallId("dock-1".into());
+        for stay in [false, true] {
+            // Left to itself, the game does not get the ship docked here.
+            let mut game = ship_at_a_dock(1_000.0, Dock {
+                id: "dock-1",
+                place: PLACE,
+                lane: "quay",
+                ready: [1, 1],
+                closes: |pair| pair.is_some(),
+                hold: vec!["Thermal Salve", "Gravity Sensor"],
+            });
+            let mut ctx = ExecContext::new(0.0, &opts);
+            let out = execute_dock(&mut game, &target, true, stay, &mut ctx).await.unwrap();
+            assert_eq!(game.taken, ["Thermal Salve", "Gravity Sensor"]);
+            assert_eq!(out["taken"]["left"], json!([]));
+            assert_eq!((game.asked.len(), game.is_docked()), (1, stay));
+            assert!(game.ship.time_s < 60.0, "{} s", game.ship.time_s);
+
+            // The next flight undocks the ship first.
+            let away = [PLACE[0] + 2_000.0, 0.0, 0.0];
+            crate::exec::nav::travel_point_multihop(&mut game, away, 100.0, false, &mut ctx).await.unwrap();
+            assert!(norm(sub(game.ship.position, away)) < 200.0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_docking_tries_other_ports_when_the_ship_hangs_in_front_of_one() {
+        let opts = RunOptions::default();
+        for (closes, asked) in [
+            ((|pair| pair.is_none()) as fn(Option<[u64; 2]>) -> bool, vec![None]),
+            (|pair| pair == Some([0, 1]), vec![None, Some([0, 0]), Some([0, 1])]),
+            (|_| false, vec![None, Some([0, 0]), Some([0, 1]), Some([1, 0])]),
+        ] {
+            let mut game = ship_at_a_dock(100.0, Dock {
+                id: "assembly-1",
+                place: PLACE,
+                lane: "connect",
+                ready: [2, 2],
+                closes,
+                hold: vec![],
+            });
+            let mut ctx = ExecContext::new(0.0, &opts);
+            let docking = dock_at(&mut game, "assembly-1", &mut ctx).await.unwrap();
+            let pairs: Vec<_> = game.asked.iter().map(|(_, pair)| *pair).collect();
+            assert_eq!((pairs, docking.is_ok()), (asked, game.is_docked()));
+            // A try that hangs is over as soon as the game says so.
+            let tries = game.asked.windows(2).map(|t| t[1].0 - t[0].0);
+            assert!(tries.clone().all(|s| s < 26.0), "{:?} s", tries.collect::<Vec<_>>());
+        }
+    }
+
+    fn quay(closes: fn(Option<[u64; 2]>) -> bool) -> Dock {
+        Dock { id: "dock-1", place: PLACE, lane: "quay", ready: [1, 1], closes, hold: vec![] }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_docking_flies_in_again_after_a_flight_that_ended_too_far_out() {
+        let opts = RunOptions::default();
+        for (short_flights, docked) in [(1, true), (9, false)] {
+            let mut game = ship_at_a_dock(1_000.0, quay(|_| true));
+            game.short_flights = short_flights;
+            let mut ctx = ExecContext::new(0.0, &opts);
+            let docking = dock_at(&mut game, "dock-1", &mut ctx).await.unwrap();
+            assert_eq!((game.is_docked(), docking.is_ok()), (docked, docked));
+            assert_eq!(game.asked.len(), usize::from(docked));
+            let why = docking.err().unwrap_or_default();
+            assert!(docked || why.contains("Get within 250 m"), "{why}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_docking_stops_when_asked_and_leaves_docking_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = dir.path().join("control.json");
+        let opts = RunOptions { control_file: Some(control.clone()), ..RunOptions::default() };
+        let mut game = ship_at_a_dock(100.0, quay(|_| false));
+        let stop = move || crate::daemon::write_stop_request(&control, "test").map(drop).unwrap();
+        game.ship.then = Some((15.0, Box::new(stop)));
         let mut ctx = ExecContext::new(0.0, &opts);
-        let target = Target::ByType(crate::step::TypeTarget {
-            type_name: "Access Dock".into(),
-            max_distance: None,
-        });
-        let out = execute_dock(&mut client, &target, true, false, &mut ctx)
-            .await
-            .unwrap();
-        assert_eq!(out["undocked"], json!(true));
-        assert!(client.history().iter().any(|c| c.command == "take_from_dock"));
-        assert!(client.history().iter().any(|c| c.command == "undock"));
+        let err = dock_at(&mut game, "dock-1", &mut ctx).await.unwrap_err();
+        assert!(err.to_string().starts_with("docking stopped cleanly"), "{err}");
+        assert_eq!(game.call("get_dock_status", json!({})).await.unwrap()["docking_mode"], json!(false));
     }
 
     #[tokio::test]
