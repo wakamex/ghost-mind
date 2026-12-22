@@ -1087,7 +1087,7 @@ pub async fn execute_harvest(
                     None
                 };
                 if let Some(pt) = leap_dest {
-                    let _ = travel_point_multihop(client, pt, 1_500.0, false, ctx).await?;
+                    let _ = travel_point_multihop(client, pt, 1_500.0, ctx).await?;
                     approached_via_multihop = true;
                 }
             } else if let Some(sp) = shade_approach {
@@ -1097,7 +1097,7 @@ pub async fn execute_harvest(
                     .ok()
                     .and_then(|s| parse_vec3(&s["position"]));
                 if cur_pos.is_none_or(|p| norm(sub(sp, p)) > 300.0) {
-                    let _ = travel_point_multihop(client, sp, 150.0, false, ctx).await;
+                    let _ = travel_point_multihop(client, sp, 150.0, ctx).await;
                     approached_via_multihop = true;
                 }
             }

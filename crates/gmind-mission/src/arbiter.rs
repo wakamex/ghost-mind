@@ -388,13 +388,8 @@ impl ArbiterWorld {
 pub enum GoalKind {
     /// Fly into verified shade (`external_k < max_external_k`). Done immediately if already shaded.
     SeekShade { max_external_k: f64 },
-    /// Fly to a 3D coordinate within `gap_m` (or stop early if `stop_when_shaded` and shaded).
-    FlyToPoint {
-        point: Vec3,
-        gap_m: f64,
-        #[serde(default)]
-        stop_when_shaded: bool,
-    },
+    /// Fly to a 3D coordinate within `gap_m`.
+    FlyToPoint { point: Vec3, gap_m: f64 },
     /// Wait until ship capacitor reaches `target_mj` (yields free printer slots while waiting).
     RechargeCap { target_mj: f64 },
     /// Hold until `until_ms` (Unix ms), yielding free printer slots while waiting.
@@ -548,14 +543,7 @@ fn tick_goal_kind(
                 GoalTick::Blocked("no shade occluder in range".into())
             }
         }
-        GoalKind::FlyToPoint {
-            point,
-            gap_m,
-            stop_when_shaded,
-        } => {
-            if *stop_when_shaded && world.snap.is_shaded(options.limits.sunlit_k) {
-                return GoalTick::Done;
-            }
+        GoalKind::FlyToPoint { point, gap_m } => {
             let Some(here) = world.snap.position else {
                 return GoalTick::Blocked("ship position unavailable".into());
             };
@@ -1589,18 +1577,9 @@ pub fn mission_to_active_goal(
                     max_external_k: CRAFT_VERIFIED_SHADE_K,
                 });
             }
-            Step::Travel {
-                point: Some(pt),
-                gap,
-                shade,
-                ..
-            } => {
+            Step::Travel { point: Some(pt), gap, .. } => {
                 all_background = false;
-                lifted.push(GoalKind::FlyToPoint {
-                    point: *pt,
-                    gap_m: gap.unwrap_or(50.0),
-                    stop_when_shaded: shade.unwrap_or(false),
-                });
+                lifted.push(GoalKind::FlyToPoint { point: *pt, gap_m: gap.unwrap_or(50.0) });
             }
             Step::Travel {
                 shade: Some(true), ..
@@ -6592,6 +6571,17 @@ mod tests {
 
     fn named(log: &[Value], name: &str) -> Vec<Value> {
         log.iter().filter(|r| r["name"] == name).map(|r| r["payload"].clone()).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_travel_to_a_point_in_shade_goes_there_from_other_shade() {
+        let point = [500_000.0, 1_500.0, 0.0];
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        let mission = r#"[{"do": "travel", "point": [500000.0, 1500.0, 0.0], "shade": true}]"#;
+        let (_, log) = watch_game(&mut game, "to_shade", 60, Some(mission)).await;
+        assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_error"));
+        let left_m = norm(sub(point, game.position));
+        assert!(left_m < 110.0, "{left_m:.0} m left");
     }
 
     #[tokio::test(start_paused = true)]

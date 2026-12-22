@@ -417,7 +417,7 @@ pub(crate) async fn fly_point(
     let ship = client.call("get_ship_state", json!({})).await.unwrap_or_default();
     let here = parse_vec3(&ship["position"]);
     if here.is_some_and(|here| norm(sub(point, here)) >= MULTIHOP_LEAP_MIN_M) {
-        let legs = travel_point_multihop(client, point, gap_m, false, ctx).await?;
+        let legs = travel_point_multihop(client, point, gap_m, ctx).await?;
         return Ok(json!({"point": point, "multihop": legs}));
     }
     let (hull_damage, options) = (ctx.baseline_hull_damage, ctx.options);
@@ -433,7 +433,7 @@ pub(crate) async fn travel_into_reach(
     gap_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    travel(client, destination, gap_m, false, true, ctx).await
+    travel(client, destination, gap_m, true, ctx).await
 }
 
 /// Leap + sublight travel to `destination` within `gap_m`:
@@ -446,17 +446,15 @@ pub async fn travel_point_multihop(
     client: &mut impl GhostClient,
     destination: Vec3,
     gap_m: f64,
-    stop_when_shaded: bool,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    travel(client, destination, gap_m, stop_when_shaded, false, ctx).await
+    travel(client, destination, gap_m, false, ctx).await
 }
 
 async fn travel(
     client: &mut impl GhostClient,
     destination: Vec3,
     gap_m: f64,
-    stop_when_shaded: bool,
     leap_into_reach: bool,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
@@ -483,7 +481,7 @@ async fn travel(
         }
         let here = snap.position.unwrap_or(destination);
         let dist = norm(sub(destination, here));
-        if dist <= gap_m + 50.0 || (stop_when_shaded && snap.is_shaded(ctx.options.limits.sunlit_k)) {
+        if dist <= gap_m + 50.0 {
             let _ = client.call("stop", json!({})).await;
             return Ok(json!({
                 "hops": hops,
@@ -605,7 +603,6 @@ async fn travel(
             target: leg_target,
             destination,
             gap_m,
-            stop_when_shaded,
             recharging_for_mps,
             tau_s: coast_tau_s(client).await,
         };
@@ -623,7 +620,7 @@ async fn travel(
             let shaded = final_snap.is_shaded(ctx.options.limits.sunlit_k);
             // A flight that ended at the aim beside the destination has the last bit still to go.
             let near = if beside.is_some() { gap_m + 50.0 } else { MULTIHOP_LEAP_MIN_M };
-            if rem < near || (stop_when_shaded && shaded) {
+            if rem < near {
                 return Ok(json!({
                     "hops": hops,
                     "leaps_used": leaps_used,
@@ -641,7 +638,6 @@ struct TravelLeg {
     target: Vec3,
     destination: Vec3,
     gap_m: f64,
-    stop_when_shaded: bool,
     /// Leap speed to resume at once the capacitor covers the distance left.
     recharging_for_mps: Option<f64>,
     tau_s: f64,
@@ -710,27 +706,24 @@ impl TravelLeg {
                 .await);
             }
 
-            // Shade or the destination going by at Leap speed is not an arrival.
-            if !self.leap.as_ref().is_some_and(LeapLeg::leaping) {
-                if self.stop_when_shaded && snap.is_shaded(options.limits.sunlit_k) {
+            // The destination going by at Leap speed is not an arrival.
+            if !self.leap.as_ref().is_some_and(LeapLeg::leaping)
+                && let Some(pos) = snap.position
+            {
+                let to_go_m = norm(sub(self.destination, pos)) - self.gap_m;
+                if to_go_m <= 50.0 {
                     return Ok(true);
                 }
-                if let Some(pos) = snap.position {
-                    let to_go_m = norm(sub(self.destination, pos)) - self.gap_m;
-                    if to_go_m <= 50.0 {
-                        return Ok(true);
+                wait = arrival_due(to_go_m, 50.0, snap.speed, self.tau_s, poll);
+                let left_m = norm(sub(self.target, pos));
+                if let Some(leap_mps) = self.recharging_for_mps
+                    && left_m >= MULTIHOP_LEAP_MIN_M
+                {
+                    let missing_mj = capacitor_missing_mj(&snap, left_m, leap_mps, options);
+                    if missing_mj <= 0.0 {
+                        return Ok(false);
                     }
-                    wait = arrival_due(to_go_m, 50.0, snap.speed, self.tau_s, poll);
-                    let left_m = norm(sub(self.target, pos));
-                    if let Some(leap_mps) = self.recharging_for_mps
-                        && left_m >= MULTIHOP_LEAP_MIN_M
-                    {
-                        let missing_mj = capacitor_missing_mj(&snap, left_m, leap_mps, options);
-                        if missing_mj <= 0.0 {
-                            return Ok(false);
-                        }
-                        wait = wait.min(recharge.due(missing_mj, poll));
-                    }
+                    wait = wait.min(recharge.due(missing_mj, poll));
                 }
             }
             if let Some(ref mut leap) = self.leap {
@@ -1503,7 +1496,7 @@ mod tests {
             let target = add(start, scale([0.6, 0.0, -0.8], distance_m));
             let mut game = LeapGame::new(start, target, off_deg);
             let mut ctx = ExecContext::new(0.0, &opts);
-            let done = travel_point_multihop(&mut game, target, 1_500.0, false, &mut ctx)
+            let done = travel_point_multihop(&mut game, target, 1_500.0, &mut ctx)
                 .await
                 .unwrap();
 
@@ -1569,7 +1562,7 @@ mod tests {
         game.capacitor_mj = 10.0;
         let opts = RunOptions::default();
         let mut ctx = ExecContext::new(0.0, &opts);
-        let done = travel_point_multihop(&mut game, target, 1_500.0, false, &mut ctx).await.unwrap();
+        let done = travel_point_multihop(&mut game, target, 1_500.0, &mut ctx).await.unwrap();
         assert_eq!(done["leaps_used"], json!(1), "{done}");
         assert!(game.time_s < 150.0, "took {:.0} s", game.time_s);
     }
@@ -1580,7 +1573,7 @@ mod tests {
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], target, 0.0);
         let opts = RunOptions::default();
         let mut ctx = ExecContext::new(0.0, &opts);
-        let err = travel_point_multihop(&mut game, target, 1_500.0, false, &mut ctx).await.unwrap_err();
+        let err = travel_point_multihop(&mut game, target, 1_500.0, &mut ctx).await.unwrap_err();
         assert!(err.to_string().contains("cast closer first"), "{err}");
         assert_eq!((game.longest_flight_m, game.engaged.len()), (0.0, 0));
     }
@@ -1593,7 +1586,7 @@ mod tests {
         game.stop_file = Some(file.clone());
         let opts = RunOptions { control_file: Some(file.clone()), ..RunOptions::default() };
         let mut ctx = ExecContext::new(0.0, &opts);
-        let err = travel_point_multihop(&mut game, target, 1_500.0, false, &mut ctx).await.unwrap_err();
+        let err = travel_point_multihop(&mut game, target, 1_500.0, &mut ctx).await.unwrap_err();
         let _ = std::fs::remove_file(&file);
         assert!(err.to_string().contains("stopped cleanly"), "{err}");
         assert_eq!((game.stops, game.leaping()), (1, false));
@@ -1606,7 +1599,7 @@ mod tests {
         game.held = true;
         let opts = RunOptions::default();
         let mut ctx = ExecContext::new(0.0, &opts);
-        let err = travel_point_multihop(&mut game, target, 1_500.0, false, &mut ctx)
+        let err = travel_point_multihop(&mut game, target, 1_500.0, &mut ctx)
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), "travel ended 168.0 km short after 8 legs");
@@ -1644,7 +1637,7 @@ mod tests {
         game.pitch = -0.014;
         let opts = RunOptions::default();
         let mut ctx = ExecContext::new(0.0, &opts);
-        travel_point_multihop(&mut game, target, 500.0, false, &mut ctx).await.unwrap();
+        travel_point_multihop(&mut game, target, 500.0, &mut ctx).await.unwrap();
         assert_eq!((game.refused_flights, game.pitch), (1, 0.0));
 
         // Somebody who goes on holding a key keeps the ship.

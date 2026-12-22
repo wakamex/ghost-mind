@@ -380,7 +380,7 @@ pub async fn execute_wreck_round(
         let options = ctx.options;
         cast_if_far(client, lookout.point, 0.0, round.cast_over_m, round.refuel, options, ctx)
             .await?;
-        travel_point_multihop(client, lookout.point, 2_000.0, false, ctx).await?;
+        travel_point_multihop(client, lookout.point, 2_000.0, ctx).await?;
         if let Some(ref sid) = scanner_id {
             let here = client
                 .call("get_ship_state", json!({}))
@@ -412,7 +412,7 @@ pub async fn execute_wreck_round(
     if let Some(home) = params.return_to {
         let options = RunOptions { exempt_from_bingo: true, ..ctx.options.clone() };
         cast_if_far(client, home, 0.0, round.cast_over_m, round.refuel, &options, ctx).await?;
-        travel_point_multihop(client, home, 500.0, true, ctx).await?;
+        travel_point_multihop(client, home, 500.0, ctx).await?;
         returned = true;
     }
 
@@ -543,6 +543,9 @@ mod tests {
         let out = round(&mut game, &[], here).await;
         assert_eq!(game.looted, ["first", "someone's can", "third", "fourth"], "{out}");
         assert_eq!((&out["total_looted"], game.cans.len()), (&json!(4), 3), "{:?}", game.cans);
+        // Shade on the way is no reason to end the way home.
+        let left_m = norm(sub(here, game.position));
+        assert!(left_m < 600.0, "ended {left_m:.0} m from home");
     }
 
     #[test]

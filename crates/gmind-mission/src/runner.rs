@@ -2748,7 +2748,7 @@ async fn execute_go_home(
             .unwrap_or(0.0);
         if post_dist > 500.0 {
             let mut ctx = ExecContext::new(baseline_hull_damage, &home_opts);
-            let _ = travel_point_multihop(client, hp, 50.0, false, &mut ctx).await?;
+            let _ = travel_point_multihop(client, hp, 50.0, &mut ctx).await?;
             snap = read_safety_snapshot(client, &home_opts.limits).await?;
         }
     }
@@ -2874,7 +2874,7 @@ async fn execute_jump(
         wait_for_flight_unsuppressed(client, options).await;
         let approach_point = add(ship_pos, scale(dir, (dist - 1_800.0).max(0.0)));
         let mut exec_ctx = ExecContext::new(baseline_hull_damage, options);
-        let _ = travel_point_multihop(client, approach_point, 400.0, false, &mut exec_ctx).await?;
+        let _ = travel_point_multihop(client, approach_point, 400.0, &mut exec_ctx).await?;
         dist = client
             .call("get_direction", json!({"ball_id": ball_id}))
             .await

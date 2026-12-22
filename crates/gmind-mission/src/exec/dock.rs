@@ -1148,7 +1148,7 @@ mod tests {
 
             // The next flight undocks the ship first.
             let away = [PLACE[0] + 2_000.0, 0.0, 0.0];
-            crate::exec::nav::travel_point_multihop(&mut game, away, 100.0, false, &mut ctx).await.unwrap();
+            crate::exec::nav::travel_point_multihop(&mut game, away, 100.0, &mut ctx).await.unwrap();
             assert!(norm(sub(game.ship.position, away)) < 200.0);
         }
     }
