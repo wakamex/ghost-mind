@@ -23,17 +23,18 @@ pub use envelope::{
     dispatch_comms_hook, read_inbox_records, split_command_no_shell,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use gmind_client::secret_file::{read_sealed_secret, write_sealed_secret};
 use gmind_mission::{PeerEntry, PeerKind, TribeRoster, load_roster_from};
 pub use nostr::prelude::PublicKey;
 use nostr::nips::nip59::{GiftWrapBuilder, UnwrappedGift};
 use nostr::prelude::{
-    Event, EventBuilder, Filter, FinalizeEvent, FinalizeUnsignedEvent, Keys, Kind,
-    RelayMessage, RelayUrl, SecretKey, Tag, Timestamp, ToBech32, UnsignedEvent,
+    Event, EventBuilder, EventId, Filter, FinalizeEvent, FinalizeUnsignedEvent, Keys, Kind,
+    RelayMessage, RelayUrl, SecretKey, SubscriptionId, Tag, Timestamp, ToBech32, UnsignedEvent,
 };
 use nostr_sdk::prelude::{
-    Client, ClientBuilder, ClientNotification, SignerAuthenticator, StreamExt,
+    Client, ClientBuilder, ClientNotification, Relay, RelayNotification, RelayStatus, SignerAuthenticator,
+    StreamExt,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -63,6 +64,7 @@ pub struct SendReport {
     /// How many of the copies, our own included, at least one relay took.
     pub wraps_published: usize,
     pub self_copy_published: bool,
+    /// Whether this command wrote the message to the inbox file, and not a `watch` that got our own copy of it first.
     pub recorded_outbox: bool,
 }
 
@@ -89,10 +91,20 @@ fn with_reasons(failed: &BTreeMap<RelayUrl, String>) -> String {
     failed.iter().map(|(relay, why)| format!("{relay} ({why})")).collect::<Vec<_>>().join(", ")
 }
 
+/// Output returned by `sync_inbox`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncReport {
+    pub added: usize,
+    /// The relays that did not tell everything, and why. The next sync asks them for the rest.
+    pub not_synced: BTreeMap<RelayUrl, String>,
+}
+
 /// Output returned by `read_inbox`.
 #[derive(Debug, Clone, Serialize)]
 pub struct InboxQueryReport {
     pub synced_new: usize,
+    /// The relays that did not tell everything, and why. The next sync asks them for the rest.
+    pub not_synced: BTreeMap<RelayUrl, String>,
     pub total_lines: u64,
     pub returned: usize,
     pub unread_cursor: Option<u64>,
@@ -117,9 +129,9 @@ pub struct WatchOptions {
     pub inbox_override: Option<PathBuf>,
     pub hook_cmd: Option<String>,
     pub hook_timeout: Duration,
-    /// When `false` (default), pre-existing events fetched during the initial 48-hour lookback
-    /// backfill before relay EOSE are deduplicated and appended to `inbox.ndjson` without firing
-    /// `--hook`, preventing a restart from replaying old hails into an agent harness.
+    /// When `false` (default), messages from before the start that a relay still has are appended to
+    /// `inbox.ndjson` without firing `--hook`, preventing a restart from replaying old hails into an
+    /// agent harness.
     pub wake_on_backfill: bool,
     /// Optional hard duration cap (useful in tests or bounded sessions).
     pub max_duration: Option<Duration>,
@@ -295,7 +307,8 @@ pub async fn publish_dm_relay_list(keys: &Keys, relays: &[String], former: &[Str
     let reached = Relays::reach(keys, &all).await?;
 
     // Relays keep the list with the latest time, so this one is later than the last even if a clock was wrong.
-    let last = reached.lists_of(&[keys.public_key()]).await?.remove(0);
+    let (mut lists, _) = reached.lists_of(&[keys.public_key()]).await;
+    let last = lists.remove(0);
     let now = Timestamp::now();
     let time = last.map_or(now, |last| now.max(last.created_at + 1));
     let tags = listed.iter().map(|relay| Tag::parse(["relay", relay.as_str()])).collect::<Result<Vec<_>, _>>()?;
@@ -350,12 +363,18 @@ impl Relays {
         Ok(())
     }
 
-    /// The newest relay list (kind 10050) of each of these members that the relays have.
-    async fn lists_of(&self, members: &[PublicKey]) -> Result<Vec<Option<Event>>> {
+    /// The newest relay list (kind 10050) of each of these members that the relays have, and which relays did not tell.
+    async fn lists_of(&self, members: &[PublicKey]) -> (Vec<Option<Event>>, BTreeMap<RelayUrl, String>) {
         let wanted = Filter::new().kind(Kind::InboxRelays).authors(members.iter().copied());
-        let found = self.client.fetch_events(wanted).timeout(RELAY_ANSWERS_WITHIN).await;
-        let found: Vec<Event> = found.context("asking the relays for relay lists (kind 10050)")?.into_iter().collect();
-        Ok(members.iter().map(|member| newest_list(&found, member).cloned()).collect())
+        let (mut found, mut silent) = (Vec::new(), self.down.clone());
+        for (url, relay) in self.client.relays().await {
+            let (lists, end) = stored(&relay, wanted.clone()).await;
+            found.extend(lists);
+            if let Err(why) = end {
+                silent.insert(url, format!("{why:#}"));
+            }
+        }
+        (members.iter().map(|member| newest_list(&found, member).cloned()).collect(), silent)
     }
 
     /// Hands an event to these relays, and tells which of them took it.
@@ -374,6 +393,93 @@ impl Relays {
             failed: down.chain(sent.failed).collect(),
         })
     }
+}
+
+/// What a relay has stored for this filter, and whether it said that this was all: the library itself does not tell an
+/// answer that broke off from a whole one.
+async fn stored(relay: &Relay, filter: Filter) -> (Vec<Event>, Result<()>) {
+    let (mut events, id) = (Vec::new(), SubscriptionId::generate());
+    let mut messages = relay.notifications();
+    if let Err(why) = relay.subscribe(filter).with_id(id.clone()).await {
+        return (events, Err(why.into()));
+    }
+    let mut deadline = tokio::time::Instant::now() + RELAY_ANSWERS_WITHIN;
+    let end = loop {
+        let message = match tokio::time::timeout_at(deadline, messages.next()).await {
+            Ok(Some(RelayNotification::Message { message })) => *message,
+            Ok(Some(RelayNotification::AuthenticationFailed)) => break Err(anyhow!("it does not let us in")),
+            Ok(Some(RelayNotification::RelayStatus { status })) if status != RelayStatus::Connected => {
+                break Err(anyhow!("the connection broke"));
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) => break Err(anyhow!("the connection is closed")),
+            Err(_) => break Err(anyhow!("no answer within {} s", RELAY_ANSWERS_WITHIN.as_secs())),
+        };
+        match message {
+            RelayMessage::Event { subscription_id, event } if *subscription_id == id => {
+                events.push(event.into_owned());
+                deadline = tokio::time::Instant::now() + RELAY_ANSWERS_WITHIN;
+            }
+            RelayMessage::EndOfStoredEvents(subscription_id) if *subscription_id == id => break Ok(()),
+            // The library signs in then, and asks again.
+            RelayMessage::Closed { message, .. } if message.starts_with("auth-required") => {}
+            RelayMessage::Closed { subscription_id, message } if *subscription_id == id => break Err(anyhow!("{message}")),
+            _ => {}
+        }
+    };
+    let _ = relay.unsubscribe(&id).await;
+    (events, end)
+}
+
+/// How many messages a relay is asked for at a time. Many send no more at once, and the library drops messages without a
+/// word when more than 2,048 wait to be read.
+const PAGE: usize = 500;
+
+/// The messages to us with a stamp since `since` that a relay has stored, and whether those are all.
+async fn stored_rumors(relay: &Relay, keys: &Keys, since: Option<u64>) -> (Vec<UnsignedEvent>, Result<()>) {
+    let mut wanted = Filter::new().kind(Kind::GiftWrap).pubkey(keys.public_key()).limit(PAGE);
+    if let Some(since) = since {
+        wanted = wanted.since(Timestamp::from(since));
+    }
+    let mut wraps: BTreeMap<EventId, Event> = BTreeMap::new();
+    // A relay sends the newest first, so the next page goes back from the oldest of this one.
+    let end = loop {
+        let (page, end) = stored(relay, wanted.clone()).await;
+        let (known, oldest) = (wraps.len(), page.iter().map(|wrap| wrap.created_at).min());
+        wraps.extend(page.into_iter().map(|wrap| (wrap.id, wrap)));
+        match oldest {
+            Some(oldest) if end.is_ok() && wraps.len() > known => wanted = wanted.until(oldest),
+            _ => break end,
+        }
+    };
+    (wraps.values().filter_map(|wrap| unwrap_gift_wrap_offline(keys, wrap).ok()).collect(), end)
+}
+
+/// What relays have told us.
+struct Told {
+    rumors: Vec<UnsignedEvent>,
+    /// The relays that told everything, and when they were asked.
+    synced: Vec<(RelayUrl, u64)>,
+    /// The other ones, and why.
+    not_synced: BTreeMap<RelayUrl, String>,
+}
+
+/// Asks relays, on connections of its own, for the messages to us that they got since they last told everything. Fails
+/// when it reaches none of them.
+async fn ask_for_untold(keys: &Keys, relays: &[RelayUrl], seen: &SeenRumors) -> Result<Told> {
+    let relays = Relays::reach(keys, relays).await?;
+    let mut told = Told { rumors: Vec::new(), synced: Vec::new(), not_synced: relays.down.clone() };
+    for (url, relay) in relays.client.relays().await {
+        let now_s = now_unix_secs();
+        let (rumors, end) = stored_rumors(&relay, keys, seen.untold_since(&url, now_s)).await;
+        told.rumors.extend(rumors);
+        match end {
+            Ok(()) => told.synced.push((url, now_s)),
+            Err(why) => _ = told.not_synced.insert(url, format!("{why:#}")),
+        }
+    }
+    relays.client.disconnect().await;
+    Ok(told)
 }
 
 /// The newest relay list of a member among these events. A relay may answer with anything that the member has signed,
@@ -546,6 +652,37 @@ pub fn ingest_unwrapped_rumor(
     Ok(IngestOutcome::VerifiedIncoming(rec))
 }
 
+/// Writes those of these messages to the inbox file that are new and come from an active peer or from us, in the order in
+/// which they were written, and notes up to when relays have told everything. Whichever command gets a message first
+/// writes it, and no other.
+fn record(
+    cfg: &CommsConfig,
+    inbox_path: &Path,
+    roster: &TribeRoster,
+    our_pubkey: &PublicKey,
+    mut rumors: Vec<UnsignedEvent>,
+    synced: Vec<(RelayUrl, u64)>,
+) -> Result<Vec<InboxRecord>> {
+    rumors.sort_by_key(|rumor| rumor.created_at);
+    let (our_alias, now_s) = (cfg.name.as_deref().unwrap_or("self"), now_unix_secs());
+    SeenRumors::update(&cfg.dedup_path, DEFAULT_MAX_SEEN_RUMORS, |seen| {
+        let mut added = Vec::new();
+        for rumor in &rumors {
+            match ingest_unwrapped_rumor(our_pubkey, our_alias, rumor, roster, seen, now_s)? {
+                IngestOutcome::VerifiedIncoming(rec) | IngestOutcome::SelfCopy(rec) => {
+                    append_inbox_record(inbox_path, &rec)?;
+                    added.push(rec);
+                }
+                IngestOutcome::DroppedUntrusted | IngestOutcome::Duplicate => {}
+            }
+        }
+        for (relay, time) in synced {
+            seen.note_synced(relay, time);
+        }
+        Ok(added)
+    })
+}
+
 fn find_active_peer_for_pubkey<'a>(
     roster: &'a TribeRoster,
     pubkey: &PublicKey,
@@ -698,12 +835,12 @@ pub async fn send_message(
 
     let ours = parse_relays(&cfg.relays)?;
     let mut relays = Relays::reach(&keys, &ours).await?;
-    let lists = relays.lists_of(&recipient_pks).await?;
+    let (lists, silent) = relays.lists_of(&recipient_pks).await;
     let inboxes: Vec<Vec<RelayUrl>> =
         lists.iter().map(|list| list.as_ref().map(|list| listed_relays(list, &ours)).unwrap_or_default()).collect();
-    let unasked = match relays.down.is_empty() {
+    let silent = match silent.is_empty() {
         true => String::new(),
-        false => format!("; {} cannot be reached", with_reasons(&relays.down)),
+        false => format!("; {} did not tell", with_reasons(&silent)),
     };
     relays.add(inboxes.iter().flatten()).await?;
 
@@ -713,7 +850,7 @@ pub async fn send_message(
     for ((alias, pk), theirs) in targets.iter().zip(&inboxes) {
         if theirs.is_empty() {
             lost.push(format!(
-                "{alias}: no relay of yours has a relay list of theirs, which says where they look for messages{unasked}. \
+                "{alias}: no relay of yours has a relay list of theirs, which says where they look for messages{silent}. \
                  They publish it with `gmind comms relays --publish`, on a relay that you use too"
             ));
             continue;
@@ -747,15 +884,7 @@ pub async fn send_message(
 
     rl.save(&cfg.rate_limit_path)?;
 
-    let mut seen = SeenRumors::load(&cfg.dedup_path, DEFAULT_MAX_SEEN_RUMORS)?;
-    let recorded_outbox = match ingest_unwrapped_rumor(&our_pk, our_alias, &rumor, &roster, &mut seen, now_s)? {
-        IngestOutcome::SelfCopy(rec) => {
-            append_inbox_record(&cfg.inbox_path, &rec)?;
-            seen.save(&cfg.dedup_path)?;
-            true
-        }
-        _ => false,
-    };
+    let recorded_outbox = !record(&cfg, &cfg.inbox_path, &roster, &our_pk, vec![rumor], vec![])?.is_empty();
 
     if !lost.is_empty() {
         bail!("the message does not reach {}. It is on its way to {}", lost.join("; nor "), reached.join(", "));
@@ -770,10 +899,10 @@ pub async fn send_message(
     })
 }
 
-/// Performs a one-shot relay sync fetching kind 1059 gift wraps addressed to our npub within the
-/// NIP-59 48-hour lookback window, verifying against `roster.toml` and appending new records to
-/// `inbox.ndjson`.
-pub async fn sync_inbox(config_path: &Path, roster_path: &Path) -> Result<usize> {
+/// Performs a one-shot relay sync fetching the kind 1059 gift wraps addressed to our npub that each relay
+/// got since it last told everything, verifying against `roster.toml` and appending new records to
+/// `inbox.ndjson`. Fails when no relay can be reached.
+pub async fn sync_inbox(config_path: &Path, roster_path: &Path) -> Result<SyncReport> {
     let cfg = CommsConfig::load(config_path)?;
     if cfg.relays.is_empty() {
         bail!("no relays configured in {}", config_path.display());
@@ -785,46 +914,10 @@ pub async fn sync_inbox(config_path: &Path, roster_path: &Path) -> Result<usize>
     } else {
         TribeRoster::default()
     };
-    let mut seen = SeenRumors::load(&cfg.dedup_path, DEFAULT_MAX_SEEN_RUMORS)?;
-
-    let client = connect_client(&keys, &cfg.relays).await?;
-    let since = Timestamp::from(now_unix_secs().saturating_sub(NIP59_LOOKBACK_SECS));
-    let filter = Filter::new()
-        .kind(Kind::GiftWrap)
-        .pubkey(our_pk)
-        .since(since);
-
-    let events = client
-        .fetch_events(filter)
-        .timeout(Duration::from_secs(10))
-        .await
-        .context("fetching kind 1059 gift wraps from relays")?;
-    client.disconnect().await;
-
-    let mut ordered: Vec<Event> = events.into_iter().collect();
-    ordered.sort_by_key(|e| e.created_at);
-
-    let our_alias = cfg.name.as_deref().unwrap_or("self");
-    let now_s = now_unix_secs();
-    let mut added = 0usize;
-
-    for wrap in &ordered {
-        let Ok(rumor) = unwrap_gift_wrap_offline(&keys, wrap) else {
-            continue;
-        };
-        match ingest_unwrapped_rumor(&our_pk, our_alias, &rumor, &roster, &mut seen, now_s)? {
-            IngestOutcome::VerifiedIncoming(rec) | IngestOutcome::SelfCopy(rec) => {
-                append_inbox_record(&cfg.inbox_path, &rec)?;
-                added += 1;
-            }
-            IngestOutcome::DroppedUntrusted | IngestOutcome::Duplicate => {}
-        }
-    }
-
-    if added > 0 {
-        seen.save(&cfg.dedup_path)?;
-    }
-    Ok(added)
+    let seen = SeenRumors::load(&cfg.dedup_path, DEFAULT_MAX_SEEN_RUMORS)?;
+    let told = ask_for_untold(&keys, &parse_relays(&cfg.relays)?, &seen).await?;
+    let added = record(&cfg, &cfg.inbox_path, &roster, &our_pk, told.rumors, told.synced)?.len();
+    Ok(SyncReport { added, not_synced: told.not_synced })
 }
 
 /// Reads local `inbox.ndjson` (optionally running a one-shot relay sync first), applies
@@ -834,10 +927,10 @@ pub async fn read_inbox(
     roster_path: &Path,
     opts: &InboxQueryOptions,
 ) -> Result<InboxQueryReport> {
-    let synced_new = if opts.sync_first {
+    let synced = if opts.sync_first {
         sync_inbox(config_path, roster_path).await?
     } else {
-        0
+        SyncReport { added: 0, not_synced: BTreeMap::new() }
     };
     let cfg = CommsConfig::load(config_path)?;
     let (all_records, total_lines) = read_inbox_records(&cfg.inbox_path)?;
@@ -889,7 +982,8 @@ pub async fn read_inbox(
 
     let returned = filtered.len();
     Ok(InboxQueryReport {
-        synced_new,
+        synced_new: synced.added,
+        not_synced: synced.not_synced,
         total_lines,
         returned,
         unread_cursor,
@@ -897,10 +991,11 @@ pub async fn read_inbox(
     })
 }
 
-/// Long-lived standalone watcher (`gmind comms watch`) that subscribes to kind 1059 gift wraps
-/// with a 48-hour lookback, reloads `roster.toml` and `comms.toml` on each event, deduplicates on
-/// inner rumor IDs, appends every verified message to `inbox.ndjson`, and invokes `--hook` only
-/// when the local receiver-side `[wake]` policy in `comms.toml` permits it.
+/// Long-lived standalone watcher (`gmind comms watch`) that subscribes to kind 1059 gift wraps,
+/// asks each relay after every new connection for what it got since it last told everything, reloads
+/// `roster.toml` and `comms.toml` on each event, deduplicates on inner rumor IDs, appends every
+/// verified message to `inbox.ndjson`, and invokes `--hook` only when the local receiver-side
+/// `[wake]` policy in `comms.toml` permits it.
 pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
     let initial_cfg = CommsConfig::load(&opts.config_path)?;
     if initial_cfg.relays.is_empty() {
@@ -912,25 +1007,27 @@ pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
         .inbox_override
         .clone()
         .unwrap_or_else(|| initial_cfg.inbox_path.clone());
-    let mut seen = SeenRumors::load(&initial_cfg.dedup_path, DEFAULT_MAX_SEEN_RUMORS)?;
     let mut wake_rl = PerKeyRateLimiter::default();
 
     let client = connect_client(&keys, &initial_cfg.relays).await?;
-    let since = Timestamp::from(now_unix_secs().saturating_sub(NIP59_LOOKBACK_SECS));
+    let mut notifications = client.notifications();
+    let started_s = now_unix_secs();
+    let since = Timestamp::from(started_s.saturating_sub(NIP59_LOOKBACK_SECS));
     let filter = Filter::new()
         .kind(Kind::GiftWrap)
         .pubkey(our_pk)
         .since(since);
-    client
+    let live = client
         .subscribe(filter)
         .await
-        .context("subscribing to kind 1059 gift wraps")?;
+        .context("subscribing to kind 1059 gift wraps")?
+        .value;
 
-    let mut notifications = client.notifications();
     let deadline = opts
         .max_duration
         .map(|d| tokio::time::Instant::now() + d);
-    let mut eose_seen = false;
+    // The relays that have told of everything from before the start.
+    let mut caught_up: BTreeSet<RelayUrl> = BTreeSet::new();
 
     loop {
         let next_notif = if let Some(end) = deadline {
@@ -946,73 +1043,75 @@ pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
             break;
         };
 
-        match notif {
-            ClientNotification::Message { message, .. } => {
-                if matches!(*message, RelayMessage::EndOfStoredEvents(_)) {
-                    eose_seen = true;
+        let (relay_url, rumors, synced) = match notif {
+            // From here on the relay sends every message as it comes in. What it got before, while we were away or the
+            // connection was broken, it has to be asked for. A long answer on this connection would push other
+            // messages out of `notifications`.
+            ClientNotification::Message { relay_url, message }
+                if matches!(&*message, RelayMessage::EndOfStoredEvents(id) if **id == live) =>
+            {
+                let seen = SeenRumors::load(&initial_cfg.dedup_path, DEFAULT_MAX_SEEN_RUMORS)?;
+                let told = ask_for_untold(&keys, std::slice::from_ref(&relay_url), &seen).await;
+                let why = match &told {
+                    Ok(told) => told.not_synced.get(&relay_url).cloned(),
+                    Err(why) => Some(format!("{why:#}")),
+                };
+                if let Some(why) = why {
+                    eprintln!("gmind comms watch: {relay_url} did not tell all it has ({why}). It is asked for the rest \
+                               after the next connection.");
                 }
+                let (rumors, synced) = told.map(|told| (told.rumors, told.synced)).unwrap_or_default();
+                (relay_url, rumors, synced)
             }
-            ClientNotification::Event { event, .. } => {
-                if event.kind != Kind::GiftWrap {
-                    continue;
-                }
-                let Ok(rumor) = unwrap_gift_wrap_offline(&keys, &event) else {
-                    continue;
-                };
-                // Live-reload roster and comms.toml so peer revocations and wake-policy edits take
-                // effect immediately without restarting the watcher.
-                let live_cfg = CommsConfig::load(&opts.config_path).unwrap_or_else(|_| initial_cfg.clone());
-                let live_roster = if opts.roster_path.exists() {
-                    load_roster_from(&opts.roster_path).unwrap_or_default()
-                } else {
-                    TribeRoster::default()
-                };
-                let now_s = now_unix_secs();
-                let our_alias = live_cfg.name.as_deref().unwrap_or("self");
-
-                match ingest_unwrapped_rumor(&our_pk, our_alias, &rumor, &live_roster, &mut seen, now_s)? {
-                    IngestOutcome::DroppedUntrusted | IngestOutcome::Duplicate => continue,
-                    IngestOutcome::SelfCopy(rec) => {
-                        append_inbox_record(&inbox_path, &rec)?;
-                        let _ = seen.save(&live_cfg.dedup_path);
-                        // Self-copies NEVER invoke --hook.
-                    }
-                    IngestOutcome::VerifiedIncoming(rec) => {
-                        append_inbox_record(&inbox_path, &rec)?;
-                        let _ = seen.save(&live_cfg.dedup_path);
-
-                        let is_live_event = eose_seen || opts.wake_on_backfill;
-                        if is_live_event
-                            && let Some(ref hook_cmd) = opts.hook_cmd
-                            && matches!(
-                                live_cfg.wake.evaluate(
-                                    &rec.alias,
-                                    rec.sender_kind,
-                                    &rec.untrusted_body,
-                                    live_cfg.name.as_deref(),
-                                    now_s
-                                ),
-                                WakeDecision::Wake { .. }
-                            )
-                            && wake_rl
-                                .check_and_record(
-                                    &rec.npub,
-                                    live_cfg.wake.max_wakes_per_min_per_sender,
-                                    now_s,
-                                )
-                                .is_ok()
-                            && let Err(err) =
-                                dispatch_comms_hook(hook_cmd, &rec, opts.hook_timeout).await
-                        {
-                            eprintln!(
-                                "gmind comms watch: hook failed for {} ({}): {err}",
-                                rec.alias, rec.rumor_id
-                            );
-                        }
-                    }
+            ClientNotification::Event { relay_url, subscription_id, event } if subscription_id == live => {
+                match unwrap_gift_wrap_offline(&keys, &event) {
+                    Ok(rumor) => (relay_url, vec![rumor], Vec::new()),
+                    Err(_) => continue,
                 }
             }
             ClientNotification::Shutdown => break,
+            _ => continue,
+        };
+
+        // Live-reload roster and comms.toml so peer revocations and wake-policy edits take
+        // effect immediately without restarting the watcher.
+        let live_cfg = CommsConfig::load(&opts.config_path).unwrap_or_else(|_| initial_cfg.clone());
+        let live_roster = if opts.roster_path.exists() {
+            load_roster_from(&opts.roster_path).unwrap_or_default()
+        } else {
+            TribeRoster::default()
+        };
+        let told_all = !synced.is_empty();
+        for rec in record(&live_cfg, &inbox_path, &live_roster, &our_pk, rumors, synced)? {
+            let now_s = now_unix_secs();
+            let is_new = opts.wake_on_backfill || caught_up.contains(&relay_url) || rec.created_at >= started_s;
+            // Self-copies NEVER invoke --hook.
+            if rec.direction == MessageDirection::In
+                && is_new
+                && let Some(ref hook_cmd) = opts.hook_cmd
+                && matches!(
+                    live_cfg.wake.evaluate(
+                        &rec.alias,
+                        rec.sender_kind,
+                        &rec.untrusted_body,
+                        live_cfg.name.as_deref(),
+                        now_s
+                    ),
+                    WakeDecision::Wake { .. }
+                )
+                && wake_rl
+                    .check_and_record(&rec.npub, live_cfg.wake.max_wakes_per_min_per_sender, now_s)
+                    .is_ok()
+                && let Err(err) = dispatch_comms_hook(hook_cmd, &rec, opts.hook_timeout).await
+            {
+                eprintln!(
+                    "gmind comms watch: hook failed for {} ({}): {err}",
+                    rec.alias, rec.rumor_id
+                );
+            }
+        }
+        if told_all {
+            caught_up.insert(relay_url);
         }
     }
 
@@ -1023,10 +1122,11 @@ pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
 async fn connect_client(keys: &Keys, relays: &[String]) -> Result<Client> {
     let client = client_for(keys);
     for url in relays {
-        client
-            .add_relay(url.as_str())
-            .await
-            .with_context(|| format!("adding Nostr relay \"{url}\""))?;
+        let relay = client.add_relay(url.as_str());
+        // The library waits about 10 s before it tries a relay again. Within the same second it would not subscribe again.
+        #[cfg(test)]
+        let relay = relay.retry_interval(Duration::from_secs(1)).adjust_retry_interval(false);
+        relay.await.with_context(|| format!("adding Nostr relay \"{url}\""))?;
     }
     client.connect().await;
     Ok(client)
@@ -1042,9 +1142,17 @@ fn client_for(keys: &Keys) -> Client {
 mod tests {
     use super::*;
     use nostr::message::MachineReadablePrefix;
-    use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilder, WritePolicy, WritePolicyResult};
+    use nostr::nips::nip44;
+    use nostr::nips::nip59::GiftWrapSealBuilder;
+    use nostr_sdk::local_relay::{
+        LocalRelay, LocalRelayBuilder, QueryPolicy, QueryPolicyResult, WritePolicy, WritePolicyResult,
+    };
     use std::net::SocketAddr;
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    #[cfg(unix)]
+    use std::sync::Mutex;
 
     #[tokio::test]
     async fn nip17_gift_wrap_round_trip_roster_gate_revocation_self_copy_and_dedup() {
@@ -1316,7 +1424,30 @@ mod tests {
 
         /// Asks its relays for messages, and tells how many are new.
         async fn syncs(&self) -> usize {
-            sync_inbox(&self.config, &self.roster).await.unwrap()
+            sync_inbox(&self.config, &self.roster).await.unwrap().added
+        }
+
+        /// Makes it so many hours since this relay last told it everything.
+        fn last_synced(&self, relay: &str, hours: u64) {
+            let config = CommsConfig::load(&self.config).unwrap();
+            let (relay, then) = (RelayUrl::parse(relay).unwrap(), now_unix_secs() - hours * 3600);
+            SeenRumors::update(&config.dedup_path, 10, |seen| {
+                seen.note_synced(relay, then);
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        /// Waits until its inbox has so many messages.
+        #[cfg(unix)]
+        async fn gets(&self, messages: usize) {
+            let enough = async {
+                while self.inbox().await.len() < messages {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let in_time = tokio::time::timeout(Duration::from_secs(20), enough).await;
+            assert!(in_time.is_ok(), "{messages} expected: {:?}", self.inbox().await);
         }
 
         /// What it has written and received so far.
@@ -1377,6 +1508,225 @@ mod tests {
         assert_eq!((carol.syncs().await, carol.inbox().await), (1, vec!["fleet up".to_owned()]));
     }
 
+    /// A message that was written and stamped so many hours ago.
+    fn wrap(from: &Member, to: &Member, body: &str, written: u64, stamped: u64) -> Event {
+        let ago = |hours: u64| Timestamp::from(now_unix_secs() - hours * 3600);
+        let (from, to, once) = (from.keys(), to.keys().public_key(), Keys::generate());
+        let rumor = EventBuilder::new(Kind::PrivateDirectMessage, body).tag(Tag::public_key(to));
+        let mut rumor = rumor.custom_created_at(ago(written)).finalize_unsigned(from.public_key());
+        rumor.ensure_id();
+        let seal = GiftWrapSealBuilder::new(rumor, to).finalize(&from).unwrap();
+        let sealed = nip44::encrypt(once.secret_key(), &to, seal.as_json(), nip44::Version::default()).unwrap();
+        let wrap = EventBuilder::new(Kind::GiftWrap, sealed).tag(Tag::public_key(to));
+        wrap.custom_created_at(ago(stamped)).finalize(&once).unwrap()
+    }
+
+    #[tokio::test]
+    async fn whoever_comes_back_after_days_gets_every_message_once_and_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, url) = relay(LocalRelayBuilder::default).await;
+        let alice = Member::new(dir.path(), "alice", &[&url]).await;
+        let bob = Member::new(dir.path(), "bob", &[&url]).await;
+        bob.knows(&[("alice", &alice)]);
+        let send = async |body: &str, written: u64, stamped: u64| {
+            store.add_event(wrap(&alice, &bob, body, written, stamped)).await.unwrap();
+        };
+
+        // The first time, everything is new that the relay has.
+        send("a month ago", 720, 760).await;
+        assert_eq!(bob.syncs().await, 1);
+
+        bob.last_synced(&url, 120);
+        send("just after he left", 119, 167).await;
+        send("now", 0, 47).await;
+        send("an hour ago", 1, 1).await;
+        send("stamped before anything he can have missed", 121, 170).await;
+        assert_eq!(bob.syncs().await, 3);
+        assert_eq!(bob.inbox().await, ["a month ago", "just after he left", "an hour ago", "now"]);
+
+        // Now he has everything up to now.
+        send("stamped before anything he can miss from now on", 1, 50).await;
+        assert_eq!(bob.syncs().await, 0);
+    }
+
+    /// Tells nobody of older messages while it is busy.
+    #[derive(Debug, Clone, Default)]
+    struct Busy(Arc<AtomicBool>);
+
+    impl QueryPolicy for Busy {
+        fn admit_query<'a>(
+            &'a self,
+            query: &'a mut Filter,
+            _: &'a SocketAddr,
+        ) -> Pin<Box<dyn Future<Output = QueryPolicyResult> + Send + 'a>> {
+            let refused = query.until.is_some() && self.0.load(Ordering::Relaxed);
+            Box::pin(async move {
+                match refused {
+                    true => QueryPolicyResult::reject(MachineReadablePrefix::RateLimited, "come back later"),
+                    false => QueryPolicyResult::Accept,
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_tells_a_few_messages_at_a_time_is_asked_until_it_has_told_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let (busy, down) = (Busy::default(), nowhere());
+        let few = || LocalRelayBuilder::default().max_query_results(5).auth_dm(true).query_policy(busy.clone());
+        let (store, url) = relay(few).await;
+        let alice = Member::new(dir.path(), "alice", &[&url]).await;
+        let bob = Member::new(dir.path(), "bob", &[&url, &down]).await;
+        bob.knows(&[("alice", &alice)]);
+        let bodies: Vec<String> = (0..23).map(|n| format!("message {n}")).collect();
+        for (n, body) in bodies.iter().enumerate() {
+            store.add_event(wrap(&alice, &bob, body, 100 - n as u64, 100 - n as u64)).await.unwrap();
+        }
+
+        // What it told before it broke off counts, and so does what it did not tell.
+        busy.0.store(true, Ordering::Relaxed);
+        let first = sync_inbox(&bob.config, &bob.roster).await.unwrap();
+        assert_eq!((first.added, bob.inbox().await), (5, bodies[18..].to_vec()));
+        let not_synced: Vec<(String, String)> = first.not_synced.iter().map(|(url, why)| (url.to_string(), why.clone())).collect();
+        let why = |url: &str| not_synced.iter().find(|(relay, _)| relay == url).map(|(_, why)| why.as_str());
+        assert_eq!(why(&url), Some("rate-limited: come back later"), "{not_synced:?}");
+        assert!(why(&down).is_some() && not_synced.len() == 2, "{not_synced:?}");
+
+        busy.0.store(false, Ordering::Relaxed);
+        let rest = sync_inbox(&bob.config, &bob.roster).await.unwrap();
+        assert_eq!((rest.added, rest.not_synced.len()), (18, 1));
+        assert_eq!(bob.inbox().await, [&bodies[18..], &bodies[..18]].concat());
+
+        let lost = Member::new(dir.path(), "lost", &[&down]).await;
+        let err = sync_inbox(&lost.config, &lost.roster).await.unwrap_err().to_string();
+        assert!(err.contains("no relay can be reached: "), "{err}");
+    }
+
+    /// The way to a relay, which can break.
+    #[cfg(unix)]
+    struct Line {
+        url: String,
+        open: Arc<AtomicBool>,
+        calls: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
+    }
+
+    #[cfg(unix)]
+    impl Line {
+        async fn to(relay: &str) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let (open, calls) = (Arc::new(AtomicBool::new(true)), Arc::new(Mutex::new(Vec::new())));
+            let line = Self { url, open: open.clone(), calls: calls.clone() };
+            let relay = relay.trim_start_matches("ws://").to_owned();
+            tokio::spawn(async move {
+                while let Ok((mut near, _)) = listener.accept().await {
+                    if open.load(Ordering::Relaxed) {
+                        let mut far = tokio::net::TcpStream::connect(&relay).await.unwrap();
+                        let call = async move { tokio::io::copy_bidirectional(&mut near, &mut far).await };
+                        calls.lock().unwrap().push(tokio::spawn(call).abort_handle());
+                    }
+                }
+            });
+            line
+        }
+
+        fn cut(&self) {
+            self.open.store(false, Ordering::Relaxed);
+            self.calls.lock().unwrap().drain(..).for_each(|call| call.abort());
+        }
+
+        fn mend(&self) {
+            self.open.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_watcher_gets_what_came_while_it_was_away_and_wakes_only_for_what_came_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let busy = Busy::default();
+        let few = || LocalRelayBuilder::default().max_query_results(5).query_policy(busy.clone());
+        let (store, url) = relay(few).await;
+        let line = Line::to(&url).await;
+        let alice = Member::new(dir.path(), "alice", &[&url]).await;
+        let bob = Member::new(dir.path(), "bob", &[&line.url]).await;
+        bob.knows(&[("alice", &alice)]);
+        let mut config = CommsConfig::load(&bob.config).unwrap();
+        config.wake = WakePolicy { mode: WakeMode::Always, max_wakes_per_min_per_sender: 0, ..WakePolicy::default() };
+        config.save(&bob.config).unwrap();
+        let send = async |body: &str, written: u64, stamped: u64| {
+            store.add_event(wrap(&alice, &bob, body, written, stamped)).await.unwrap();
+        };
+
+        bob.last_synced(&line.url, 120);
+        for n in 0..8 {
+            send(&format!("away {n}"), 100 - n, 140 - n).await;
+        }
+        busy.0.store(true, Ordering::Relaxed);
+        let (hook, woken) = (dir.path().join("hook.sh"), dir.path().join("woken"));
+        std::fs::write(&hook, format!("cat >> \"{}\"\n", woken.display())).unwrap();
+        let watcher = tokio::spawn(watch_inbox(WatchOptions {
+            roster_path: bob.roster.clone(),
+            config_path: bob.config.clone(),
+            inbox_override: None,
+            hook_cmd: Some(format!("sh \"{}\"", hook.display())),
+            hook_timeout: Duration::from_secs(5),
+            wake_on_backfill: false,
+            max_duration: None,
+        }));
+        // At first the relay tells only the newest five.
+        bob.gets(5).await;
+        send("live", 0, 30).await;
+        bob.gets(6).await;
+
+        line.cut();
+        for n in 0..8 {
+            send(&format!("cut off {n}"), 0, 40 - n).await;
+        }
+        busy.0.store(false, Ordering::Relaxed);
+        line.mend();
+        bob.gets(17).await;
+        send("written before the start and sent only now", 2, 30).await;
+        bob.gets(18).await;
+
+        let since_start = ["live".to_owned(), "written before the start and sent only now".to_owned()].into_iter();
+        let since_start: Vec<String> = since_start.chain((0..8).map(|n| format!("cut off {n}"))).collect();
+        let woken_for = |body: &str| std::fs::read_to_string(&woken).unwrap_or_default().contains(&format!("\"{body}\""));
+        // The hook runs after the message is in the inbox.
+        let hooks = async {
+            while !since_start.iter().all(|body| woken_for(body)) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let in_time = tokio::time::timeout(Duration::from_secs(20), hooks).await;
+        assert!(in_time.is_ok(), "{:?}", std::fs::read_to_string(&woken));
+        assert!(!(0..8).any(|n| woken_for(&format!("away {n}"))), "{:?}", std::fs::read_to_string(&woken));
+        watcher.abort();
+        assert_eq!((bob.syncs().await, bob.inbox().await.len()), (0, 18), "nothing twice");
+    }
+
+    #[tokio::test]
+    async fn a_message_that_several_commands_get_at_once_is_written_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = Member::new(dir.path(), "alice", &["ws://127.0.0.1:9"]).await;
+        let config = CommsConfig::load(&alice.config).unwrap();
+        let us = alice.keys().public_key();
+        let rumors: Vec<UnsignedEvent> =
+            (0..20).map(|n| build_private_message_rumor(us, &[us], &format!("message {n}"), None, None).unwrap()).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for rumor in &rumors {
+                        record(&config, &config.inbox_path, &TribeRoster::default(), &us, vec![rumor.clone()], vec![]).unwrap();
+                    }
+                });
+            }
+        });
+        let mut written = alice.inbox().await;
+        written.sort_by_key(|body| body["message ".len()..].parse::<u32>().unwrap());
+        assert_eq!(written, (0..20).map(|n| format!("message {n}")).collect::<Vec<_>>());
+    }
+
     #[tokio::test]
     async fn a_message_goes_to_the_relays_on_its_receivers_newest_list() {
         let dir = tempfile::tempdir().unwrap();
@@ -1423,7 +1773,7 @@ mod tests {
 
         let err = alice.send(Some("bob"), "hello?").await.unwrap_err().to_string();
         assert!(err.starts_with("the message does not reach bob: no relay of yours has a relay list of theirs"), "{err}");
-        assert!(err.contains(&format!("; {down} (")) && err.contains(") cannot be reached. "), "{err}");
+        assert!(err.contains(&format!("; {down} (")) && err.contains(") did not tell. "), "{err}");
         assert!(err.contains("`gmind comms relays --publish`"), "{err}");
         assert!(alice.inbox().await.is_empty(), "it counts as sent");
         let err = alice.send(None, "all in").await.unwrap_err().to_string();

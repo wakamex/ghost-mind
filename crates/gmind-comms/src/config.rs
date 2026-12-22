@@ -20,8 +20,9 @@ pub const MAX_PLAINTEXT_BYTES: usize = 32 * 1024;
 /// Maximum number of active peers allowed in a v1 multi-recipient `--tribe` room send.
 pub const MAX_ROOM_PEERS: usize = 10;
 
-/// NIP-59 structural lookback window (48 hours) to cover randomized outer kind 1059 timestamps.
-pub const NIP59_LOOKBACK_SECS: u64 = 48 * 3600;
+/// How far back a relay is asked for messages from before the time up to which it has told everything: senders stamp a
+/// kind 1059 gift wrap up to 48 hours into the past (NIP-59), and an hour more covers clocks that disagree.
+pub const NIP59_LOOKBACK_SECS: u64 = 49 * 3600;
 
 /// Uncalibrated initial default: maximum messages per minute sent to a single recipient.
 pub const DEFAULT_SEND_RATE_LIMIT_PER_MIN: u32 = 6;

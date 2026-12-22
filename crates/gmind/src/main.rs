@@ -785,7 +785,7 @@ enum CommsCommand {
         /// Path to roster.toml.
         #[arg(long)]
         roster: Option<PathBuf>,
-        /// Fetch new kind 1059 gift wraps from configured relays before reading.
+        /// Fetch every message that your relays got since they last told all of them, before reading.
         #[arg(long)]
         sync: bool,
         /// Show only messages after the persisted read cursor and advance the cursor.
@@ -806,6 +806,8 @@ enum CommsCommand {
     },
 
     /// Standalone watcher subscribing to kind 1059 gift wraps with local receiver-side wake policy.
+    ///
+    /// It also gets every message that your relays got while it was not running or the connection was broken.
     Watch {
         /// Path to comms.toml.
         #[arg(long)]
@@ -822,7 +824,7 @@ enum CommsCommand {
         /// Hook command timeout in seconds (default 15).
         #[arg(long = "hook-timeout-s", default_value_t = 15)]
         hook_timeout_s: u64,
-        /// Also fire `--hook` for newly discovered backfill messages received before relay EOSE.
+        /// Also fire `--hook` for new messages that were written before the start.
         #[arg(long = "wake-on-backfill")]
         wake_on_backfill: bool,
     },
@@ -3047,6 +3049,9 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
                 "Inbox: {} message(s) (synced {}, total {})",
                 rep.returned, rep.synced_new, rep.total_lines
             );
+            for (relay, why) in &rep.not_synced {
+                println!("{relay} did not tell all it has ({why}). The next sync asks it for the rest.");
+            }
             for rec in &rep.records {
                 let dir = match rec.direction {
                     gmind_comms::MessageDirection::In => "IN ",

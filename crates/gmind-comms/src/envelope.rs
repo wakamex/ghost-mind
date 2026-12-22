@@ -2,11 +2,13 @@
 //! sliding-window rate limits, and safe external hook dispatch (stdin or temp JSON file, never
 //! argv or shell interpolation).
 
-use crate::config::{DEFAULT_MAX_SEEN_RUMORS, now_unix_secs};
+use crate::config::{DEFAULT_MAX_SEEN_RUMORS, NIP59_LOOKBACK_SECS, now_unix_secs};
 use anyhow::{Context, Result, bail};
 use gmind_mission::PeerKind;
+use nostr::prelude::RelayUrl;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::fs::File;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -90,18 +92,21 @@ pub fn read_inbox_records(path: &Path) -> Result<(Vec<InboxRecord>, u64)> {
 }
 
 /// Bounded persistent deduplication set keyed on inner NIP-17 rumor IDs (never outer kind 1059
-/// wrap IDs).
+/// wrap IDs), with the time up to which each relay has told us everything.
 #[derive(Debug, Clone)]
 pub struct SeenRumors {
     order: VecDeque<String>,
     set: HashSet<String>,
     cap: usize,
+    synced: BTreeMap<RelayUrl, u64>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct StoredSeenRumors {
     schema: u32,
     ids: Vec<String>,
+    #[serde(default)]
+    synced: BTreeMap<RelayUrl, u64>,
 }
 
 impl Default for SeenRumors {
@@ -117,7 +122,23 @@ impl SeenRumors {
             order: VecDeque::with_capacity(cap.min(1024)),
             set: HashSet::with_capacity(cap.min(1024)),
             cap,
+            synced: BTreeMap::new(),
         }
+    }
+
+    /// Loads the store, changes it and saves it, while other programs that do the same wait: a `send` and a `watch` get
+    /// hold of the same message at the same moment.
+    pub fn update<T>(path: &Path, cap: usize, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| format!("creating dedup dir {}", parent.display()))?;
+        }
+        let lock = path.with_extension("lock");
+        let locked = File::create(&lock).and_then(|file| file.lock().map(|()| file));
+        let _locked = locked.with_context(|| format!("locking {}", lock.display()))?;
+        let mut store = Self::load(path, cap)?;
+        let changed = change(&mut store)?;
+        store.save(path)?;
+        Ok(changed)
     }
 
     pub fn load(path: &Path, cap: usize) -> Result<Self> {
@@ -132,6 +153,7 @@ impl SeenRumors {
         for id in stored.ids {
             out.insert(id);
         }
+        out.synced = stored.synced;
         Ok(out)
     }
 
@@ -145,6 +167,7 @@ impl SeenRumors {
         let stored = StoredSeenRumors {
             schema: 1,
             ids: self.order.iter().cloned().collect(),
+            synced: self.synced.clone(),
         };
         let bytes = serde_json::to_vec(&stored)?;
         let tmp = path.with_extension("json.tmp");
@@ -180,6 +203,18 @@ impl SeenRumors {
 
     pub fn is_empty(&self) -> bool {
         self.order.is_empty()
+    }
+
+    /// Notes that a relay has told everything that it got until `time` (Unix seconds).
+    pub fn note_synced(&mut self, relay: RelayUrl, time: u64) {
+        self.synced.insert(relay, time);
+    }
+
+    /// The oldest stamp that a message can have of which this relay has not told yet, or `None` when it has to tell
+    /// everything it has. A last time that is still to come is from a clock that was wrong.
+    pub fn untold_since(&self, relay: &RelayUrl, now: u64) -> Option<u64> {
+        let synced = self.synced.get(relay).filter(|synced| **synced <= now)?;
+        Some(synced.saturating_sub(NIP59_LOOKBACK_SECS))
     }
 }
 
@@ -439,6 +474,29 @@ mod tests {
         assert_eq!(reloaded.len(), 3);
         assert!(reloaded.contains("r4"));
         assert!(!reloaded.contains("r1"));
+    }
+
+    #[test]
+    fn a_relay_is_asked_from_two_days_before_it_last_told_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("comms/seen.json");
+        let relay = |url: &str| RelayUrl::parse(url).unwrap();
+        let day = 86_400;
+        SeenRumors::update(&path, 3, |seen| {
+            seen.note_synced(relay("wss://one.example"), 10 * day);
+            Ok(())
+        })
+        .unwrap();
+
+        let seen = SeenRumors::load(&path, 3).unwrap();
+        let since = seen.untold_since(&relay("wss://one.example/"), 15 * day).unwrap();
+        assert!(since < 8 * day && since > 7 * day, "{since}");
+        assert_eq!(seen.untold_since(&relay("wss://two.example"), 15 * day), None, "never asked");
+        assert_eq!(seen.untold_since(&relay("wss://one.example"), 9 * day), None, "the clock was wrong");
+
+        std::fs::write(&path, r#"{"schema":1,"ids":["r1"]}"#).unwrap();
+        let older = SeenRumors::load(&path, 3).unwrap();
+        assert!(older.contains("r1") && older.untold_since(&relay("wss://one.example"), 15 * day).is_none());
     }
 
     #[test]
