@@ -5,16 +5,18 @@ use crate::exec::ExecContext;
 use crate::exec::leap::{LeapLeg, LegState, coast_tau_s};
 use crate::exec::pace::{Patience, SOON, Trend, arrival_due, coast_due};
 use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
-use crate::resolve::{parse_vec3, resolve_ability, resolve_target};
+use crate::resolve::{
+    ShadeGeometry, compute_anti_sun_shade_point, parse_vec3, resolve_ability, resolve_target,
+};
 use crate::runner::{
-    RunOptions, fly_object_guarded, fly_point_guarded, handle_inflight_abort,
+    POINT_GAP_M, RunOptions, fly_object_guarded, fly_point_guarded, handle_inflight_abort,
     surroundings_listed, wait_for_flight_unsuppressed,
 };
 use crate::safety::{SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safety_snapshot};
 use crate::step::Target;
 use anyhow::{Context, Result, bail};
 use ghost_world::safety_filter::ChainState;
-use ghost_world::shapes::{Vec3, add, cross, norm, normalize, scale, sub};
+use ghost_world::shapes::{Sphere, Vec3, add, cross, dot, norm, normalize, scale, sub};
 use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -384,8 +386,8 @@ pub(crate) async fn order_flight(client: &mut impl GhostClient, args: Value) -> 
     }
 }
 
-/// How far beside its destination a Leap is aimed when it ends within reach. Leaps keep to their line
-/// within 30 m, so one that is released late passes by at this distance instead of hitting.
+/// How far beside an object a Leap passes it. Leaps keep to their line within 30 m, so one that is released
+/// late goes by at this distance instead of hitting.
 const PASS_BESIDE_M: f64 = 1_000.0;
 
 /// Where in a reach of `gap_m` to come to rest. A Leap released 0.12 s early or 0.5 s late still ends
@@ -397,13 +399,37 @@ pub(crate) fn rest_in_reach_m(gap_m: f64) -> f64 {
 /// Where to aim a Leap that should rest within `gap_m` of `destination`, and how far short of that
 /// aim it has to stop. `None` when the gap leaves no room to pass beside.
 fn aim_beside(here: Vec3, destination: Vec3, gap_m: f64) -> Option<(Vec3, f64)> {
-    let line = normalize(sub(destination, here))?;
-    let across = if line[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
-    let side = normalize(cross(line, across))?;
+    let side = square_to(normalize(sub(destination, here))?)?;
     let rest_m = rest_in_reach_m(gap_m);
     (rest_m > PASS_BESIDE_M).then(|| {
         let short_m = (rest_m * rest_m - PASS_BESIDE_M * PASS_BESIDE_M).sqrt();
         (add(destination, scale(side, PASS_BESIDE_M)), short_m)
+    })
+}
+
+fn square_to(line: Vec3) -> Option<Vec3> {
+    let across = if line[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+    normalize(cross(line, across))
+}
+
+/// Where to aim a Leap to `destination` so that it passes `body`. This is the destination itself, unless the
+/// body is in the way: then it is the point next to the destination on the line that passes the body on that
+/// side. `None` when the ship is too close to the body for such a line.
+fn aim_past(here: Vec3, destination: Vec3, body: &Sphere) -> Option<Vec3> {
+    let keep_m = body.radius + PASS_BESIDE_M;
+    let (way, to_body) = (sub(destination, here), sub(body.center, here));
+    let line = normalize(way)?;
+    let level_m = dot(to_body, line);
+    let in_between = level_m > 0.0 && level_m < norm(way);
+    if !in_between || norm(sub(to_body, scale(line, level_m))) >= keep_m {
+        return Some(destination);
+    }
+    let sine = keep_m / norm(to_body);
+    let ahead = normalize(to_body)?;
+    let aside = normalize(sub(way, scale(ahead, dot(way, ahead)))).or_else(|| square_to(ahead))?;
+    (sine < 1.0).then(|| {
+        let past = add(scale(ahead, (1.0 - sine * sine).sqrt()), scale(aside, sine));
+        add(here, scale(past, dot(way, past)))
     })
 }
 
@@ -433,7 +459,45 @@ pub(crate) async fn travel_into_reach(
     gap_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    travel(client, destination, gap_m, true, ctx).await
+    travel(client, destination, gap_m, true, None, ctx).await
+}
+
+/// Brings a ship that is far from an object, by Leap when it can, to where a guided flight can take over.
+pub(crate) async fn travel_near(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    gap_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    let way = client.call("get_direction", json!({"ball_id": ball_id})).await.unwrap_or_default();
+    let left_m = way["distance"].as_f64().unwrap_or(0.0) - gap_m;
+    if left_m >= MULTIHOP_LEAP_MIN_M {
+        let ship = client.call("get_ship_state", json!({})).await?;
+        let here = parse_vec3(&ship["position"]).context("ship position unavailable")?;
+        let line = parse_vec3(&way["direction"]).context("get_direction missing direction")?;
+        let front = add(here, scale(line, left_m));
+        travel_point_multihop(client, front, POINT_GAP_M, ctx).await?;
+    }
+    Ok(())
+}
+
+/// Flies to a place in the shade of an object, past the object when that is in the way.
+pub(crate) async fn fly_into_shade(
+    client: &mut impl GhostClient,
+    mut place: ShadeGeometry,
+    clearance_m: f64,
+    gap_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    let body = Sphere { center: place.target_centre, radius: place.target_radius_m };
+    if place.distance_from_ship_m >= MULTIHOP_LEAP_MIN_M {
+        travel(client, place.shade_point, gap_m, false, Some(&body), ctx).await?;
+        // The game gives the shape of an object, and with it the exact place, only from close by.
+        place = compute_anti_sun_shade_point(client, &place.target_ball_id, clearance_m).await?;
+    }
+    let mut flown = travel(client, place.shade_point, gap_m, false, Some(&body), ctx).await?;
+    flown["shade_point"] = json!(place.shade_point);
+    Ok(flown)
 }
 
 /// Leap + sublight travel to `destination` within `gap_m`:
@@ -448,16 +512,28 @@ pub async fn travel_point_multihop(
     gap_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    travel(client, destination, gap_m, false, ctx).await
+    travel(client, destination, gap_m, false, None, ctx).await
 }
 
+/// Goes to `destination` as [`travel_point_multihop`] says, past the body that it is `around`.
 async fn travel(
     client: &mut impl GhostClient,
     destination: Vec3,
     gap_m: f64,
     leap_into_reach: bool,
+    around: Option<&Sphere>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
+    let sunlit_k = ctx.options.limits.sunlit_k;
+    let report = |snap: &SafetySnapshot, hops: usize, leaps_used: usize, left_m: f64| {
+        json!({
+            "hops": hops,
+            "leaps_used": leaps_used,
+            "remaining_m": left_m.round(),
+            "external_k": snap.external_k,
+            "shaded": snap.is_shaded(sunlit_k),
+        })
+    };
     let mut hops = 0usize;
     let mut leaps_used = 0usize;
     let max_hops = 8usize;
@@ -483,25 +559,16 @@ async fn travel(
         let dist = norm(sub(destination, here));
         if dist <= gap_m + 50.0 {
             let _ = client.call("stop", json!({})).await;
-            return Ok(json!({
-                "hops": hops,
-                "leaps_used": leaps_used,
-                "remaining_m": dist.round(),
-                "shaded": snap.is_shaded(ctx.options.limits.sunlit_k),
-            }));
+            return Ok(report(&snap, hops, leaps_used, dist));
         }
         ensure_within_travel(dist)?;
+        ctx.options.check_destination(snap.solar_system_id, destination)?;
         if hops >= max_hops {
             let _ = client.call("stop", json!({})).await;
             if dist >= MULTIHOP_LEAP_MIN_M {
                 bail!("travel ended {:.1} km short after {hops} legs", dist / 1_000.0);
             }
-            return Ok(json!({
-                "hops": hops,
-                "leaps_used": leaps_used,
-                "remaining_m": dist.round(),
-                "shaded": snap.is_shaded(ctx.options.limits.sunlit_k),
-            }));
+            return Ok(report(&snap, hops, leaps_used, dist));
         }
         if hops == 0 {
             wait_for_flight_unsuppressed(client, ctx.options).await;
@@ -512,14 +579,16 @@ async fn travel(
             .then(|| aim_beside(here, destination, gap_m))
             .flatten();
         let mut known_clear = false;
+        // A guided flight goes around what is in the way. A Leap has to be aimed past it.
+        let mut leg_target = destination;
+        let mut aim = around.map_or(Some(destination), |body| aim_past(here, destination, body));
 
         // Consult optional external local collision/octree detour hook (strictly timed).
-        let mut leg_target = destination;
         if let Some(ref hook) = ctx.options.detour_hook
             && let Ok(reply) = hook.query(&DetourQuery {
                 solar_system_id: snap.solar_system_id,
                 from: here,
-                to: beside.map_or(destination, |(aim, _)| aim),
+                to: beside.map(|(aim, _)| aim).or(aim).unwrap_or(destination),
                 ship_radius_m: 30.0,
                 surroundings: None,
             })
@@ -532,6 +601,7 @@ async fn travel(
                 }
                 DetourReply::LeapVia { point } => {
                     leg_target = point;
+                    aim = Some(point);
                 }
                 DetourReply::RockPath { waypoints } if !waypoints.is_empty() => {
                     if fly_rock_waypoints(client, &waypoints, gap_m, ctx).await?
@@ -543,12 +613,12 @@ async fn travel(
                 DetourReply::RockPath { .. } => {}
             }
         }
-        let leg_dist = norm(sub(leg_target, here));
+        let leap_m = aim.map_or(0.0, |aim| norm(sub(aim, here)));
 
         // A long leg goes by Leap when the ship has one online and the capacitor covers the distance.
         let mut leap_id: Option<Value> = None;
         let mut recharging_for_mps: Option<f64> = None;
-        if leg_dist >= MULTIHOP_LEAP_MIN_M {
+        if leap_m >= MULTIHOP_LEAP_MIN_M {
             let (ws, chain_state) =
                 evaluate_guard_chain(client, &snap, ctx.baseline_hull_damage, None, ctx.options)
                     .await;
@@ -565,7 +635,7 @@ async fn travel(
             let leap_mps = ws.ship_params.leap_speed_mps;
             let mut why_not = "no Leap online";
             if ws.ship_params.has_online_leap {
-                if capacitor_missing_mj(&snap, leg_dist, leap_mps, ctx.options) <= 0.0 {
+                if capacitor_missing_mj(&snap, leap_m, leap_mps, ctx.options) <= 0.0 {
                     leap_id = resolve_ability(client, "Leap").await.ok().and_then(|a| a.module_id);
                 } else {
                     recharging_for_mps = Some(leap_mps);
@@ -575,12 +645,14 @@ async fn travel(
             if leap_id.is_none() {
                 log_sublight_leg(ctx.options, &snap, leg_target, why_not);
             }
+        } else if norm(sub(leg_target, here)) >= MULTIHOP_LEAP_MIN_M {
+            log_sublight_leg(ctx.options, &snap, leg_target, "no room to Leap past what is in the way");
         }
 
         let use_leap = leap_id.is_some();
         beside = beside.filter(|_| use_leap && known_clear);
-        if let Some((aim, _)) = beside {
-            leg_target = aim;
+        if use_leap {
+            leg_target = beside.map(|(aim, _)| aim).or(aim).unwrap_or(destination);
         }
         let flight = json!({
             "ball_id": 0,
@@ -617,16 +689,10 @@ async fn travel(
             let rem = final_snap
                 .position
                 .map_or(0.0, |p| norm(sub(destination, p)));
-            let shaded = final_snap.is_shaded(ctx.options.limits.sunlit_k);
             // A flight that ended at the aim beside the destination has the last bit still to go.
             let near = if beside.is_some() { gap_m + 50.0 } else { MULTIHOP_LEAP_MIN_M };
             if rem < near {
-                return Ok(json!({
-                    "hops": hops,
-                    "leaps_used": leaps_used,
-                    "remaining_m": rem.round(),
-                    "shaded": shaded,
-                }));
+                return Ok(report(&final_snap, hops, leaps_used, rem));
             }
         }
     }
@@ -1508,6 +1574,29 @@ mod tests {
             assert!(game.stops <= 3, "{distance_m} m: {} stops", game.stops);
             assert!(game.time_s < 120.0, "{distance_m} m: took {:.0} s", game.time_s);
         }
+    }
+
+    #[test]
+    fn a_leap_is_aimed_past_what_is_in_the_way() {
+        let body = Sphere { center: [0.0; 3], radius: 500.0 };
+        let place = [800.0, 0.0, 0.0];
+        for deg in (0..360).step_by(5) {
+            let (sin, cos) = f64::from(deg).to_radians().sin_cos();
+            let here = [60_000.0 * cos, 0.0, 60_000.0 * sin];
+            let aim = aim_past(here, place, &body).unwrap();
+            if !(90..=270).contains(&deg) {
+                assert_eq!(aim, place, "from {deg} degrees nothing is in the way");
+                continue;
+            }
+            let line = normalize(sub(aim, here)).unwrap();
+            let beside_m = norm(cross(sub(body.center, here), line));
+            assert!((beside_m - 1_500.0).abs() < 1.0, "{deg} degrees: passes at {beside_m:.0} m");
+            let off_m = norm(sub(aim, place));
+            assert!(off_m < 1_550.0, "{deg} degrees: aimed {off_m:.0} m beside the place");
+        }
+        assert_eq!(aim_past([-1_000.0, 0.0, 0.0], place, &body), None, "no such line from so close");
+        let onward = [60_000.0, 0.0, 0.0];
+        assert_eq!(aim_past(place, onward, &body), Some(onward), "the body is behind the ship");
     }
 
     /// Travels to a wreck with a detour hook that answers `reply`.

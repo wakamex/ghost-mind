@@ -18,7 +18,7 @@ use crate::runner::{RunOptions, RunReport, StepOutcome, run_mission};
 use crate::safety::{
     SafetyVerdict, ensure_certified, evaluate_preflight, read_safety_snapshot,
 };
-use crate::step::{MissionStep, Step};
+use crate::step::{MissionStep, Step, Target};
 use anyhow::{Context, Result, bail};
 use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
@@ -448,6 +448,14 @@ pub(crate) async fn resolve_step_for_plan(
             ..
         } => {
             let resolved = resolve_target(client, target).await?;
+            let concrete = Step::Travel {
+                target: Some(Target::ByBallId(resolved.ball_id.clone())),
+                point: None,
+                gap: *gap,
+                shade: *shade,
+                expect: None,
+                fallback: None,
+            };
             if *shade == Some(true) {
                 let geom = compute_anti_sun_shade_point(
                     client,
@@ -459,14 +467,6 @@ pub(crate) async fn resolve_step_for_plan(
                 {
                     bail!("step {idx} destination blocked by local overlay: {reason}");
                 }
-                let concrete = Step::Travel {
-                    target: None,
-                    point: Some(geom.shade_point),
-                    gap: Some(50.0),
-                    shade: Some(true),
-                    expect: None,
-                    fallback: None,
-                };
                 let detail = json!({
                     "action": "fly_to_shade",
                     "target_ball_id": resolved.ball_id,
@@ -476,14 +476,6 @@ pub(crate) async fn resolve_step_for_plan(
                 });
                 (concrete, Some(geom.shade_point), detail)
             } else {
-                let concrete = Step::Travel {
-                    target: Some(crate::step::Target::ByBallId(resolved.ball_id.clone())),
-                    point: None,
-                    gap: *gap,
-                    shade: *shade,
-                    expect: None,
-                    fallback: None,
-                };
                 let detail = json!({
                     "action": "fly_to_object",
                     "target_ball_id": resolved.ball_id,
@@ -503,10 +495,7 @@ pub(crate) async fn resolve_step_for_plan(
                 bail!("step {idx} destination blocked by local overlay: {reason}");
             }
             (
-                Step::Route {
-                    point: *p,
-                    gap: *gap,
-                },
+                step.clone(),
                 Some(*p),
                 json!({"action": "fly_to_point", "point": p, "gap_m": gap.unwrap_or(50.0)}),
             )
@@ -532,9 +521,9 @@ pub(crate) async fn resolve_step_for_plan(
                     bail!("step {idx} shade point blocked by local overlay: {reason}");
                 }
                 let concrete = Step::Travel {
-                    target: None,
-                    point: Some(geom.shade_point),
-                    gap: Some(50.0),
+                    target: Some(Target::ByBallId(occluder.ball_id.clone())),
+                    point: None,
+                    gap: *clearance,
                     shade: Some(true),
                     expect: None,
                     fallback: None,
@@ -1060,6 +1049,25 @@ mod tests {
             .find(|c| c.command == "fly_to")
             .unwrap();
         assert_eq!(fly.arguments["x"], json!(12_200.0));
+    }
+
+    #[tokio::test]
+    async fn a_plan_keeps_the_object_whose_shade_a_step_flies_to_and_a_travel_a_travel() {
+        let mut client = MockClient::new();
+        seed_space(&mut client);
+        let steps = "travel point 20000 0 0\nroute 20000 0 0\nshade clearance=400\ntravel category:Asteroid shade";
+        let mission = format!("mission \"Ways\"\nallow scopes observe, nav\n---\n{steps}\n");
+        let mission = parse_mission_doc_str(&mission).unwrap();
+        let opts = RunOptions::default();
+        let plan = build_plan(&mut client, &mission, &LocalOverlay::default(), &opts).await.unwrap();
+        let ways: Vec<_> = plan.steps.iter().map(|planned| match &planned.step {
+            Step::Travel { target: Some(Target::ByBallId(id)), gap, shade: Some(true), .. } => {
+                format!("shade of {id} at {gap:?}")
+            }
+            Step::Travel { point: Some(_), .. } => "travel".into(),
+            other => other.kind().into(),
+        }).collect();
+        assert_eq!(ways, ["travel", "route", "shade of ast-1 at Some(400.0)", "shade of ast-1 at None"]);
     }
 
     #[tokio::test]

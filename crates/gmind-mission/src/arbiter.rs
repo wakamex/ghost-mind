@@ -1581,14 +1581,6 @@ pub fn mission_to_active_goal(
                 all_background = false;
                 lifted.push(GoalKind::FlyToPoint { point: *pt, gap_m: gap.unwrap_or(50.0) });
             }
-            Step::Travel {
-                shade: Some(true), ..
-            } => {
-                all_background = false;
-                lifted.push(GoalKind::SeekShade {
-                    max_external_k: CRAFT_VERIFIED_SHADE_K,
-                });
-            }
             Step::Wait { seconds } => {
                 lifted.push(GoalKind::WaitUntil {
                     duration_ms: (*seconds * 1000.0).max(0.0) as u64,
@@ -6559,6 +6551,17 @@ mod tests {
         let (_, log) = watch_game(&mut game, "to_shade", 60, Some(mission)).await;
         assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_error"));
         let left_m = norm(sub(point, game.position));
+        assert!(left_m < 110.0, "{left_m:.0} m left");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_travel_to_the_shade_of_an_object_goes_there_from_other_shade() {
+        let mut game = LeapGame::new([508_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.rock = Some(([500_000.0, 0.0, 0.0], 1_000.0));
+        let mission = r#"[{"do": "travel", "target": {"category": "Asteroid"}, "shade": true}]"#;
+        let (_, log) = watch_game(&mut game, "to_its_shade", 60, Some(mission)).await;
+        assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_error"));
+        let left_m = norm(sub([501_300.0, 0.0, 0.0], game.position));
         assert!(left_m < 110.0, "{left_m:.0} m left");
     }
 

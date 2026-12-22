@@ -27,7 +27,8 @@
 //! ends 4.3 s later with a jump that loads for 10.3 s. A hull comes along when all of it is inside the ring,
 //! 49 m round the ship.
 //!
-//! It takes no flight while an axis of the flight input is off zero.
+//! It takes no flight while an axis of the flight input is off zero. A flight that is to go around things is
+//! not steered around them here, but a Leap or a flight straight on into the rock or the gate fails the test.
 //!
 //! The mining beam takes 0.2 s to swing to another aim. It is on the rock when its line passes the centre
 //! within the radius and does not go through where the rock is gone. Every 8 s on rock break off a piece,
@@ -152,6 +153,11 @@ pub(crate) struct LeapGame {
     pub held: bool,
     /// Centre and radius of a rock that casts a shadow away from a sun at the origin.
     pub rock: Option<(Vec3, f64)>,
+    /// What really casts the rock's shadow: a ball this far from the rock's centre, with this radius. The game
+    /// gives it only to a ship near the rock.
+    pub rock_hull: Option<(Vec3, f64)>,
+    /// How warm the ship is outside of that shadow.
+    pub sunny_k: f64,
     /// Time and position of every Leap engagement and release.
     pub engaged: Vec<(f64, Vec3)>,
     pub released: Vec<(f64, Vec3)>,
@@ -289,6 +295,7 @@ pub(crate) struct LeapGame {
     sets_off_s: f64,
     /// How many of the next flights end where they are, because something is in the way.
     pub blocked: usize,
+    goes_around: bool,
     last_end: Value,
     temperature: Option<KeptReply>,
     /// The clock at `time_s`.
@@ -384,6 +391,8 @@ impl LeapGame {
             capacitor_mj: 250.0,
             held: false,
             rock: None,
+            rock_hull: None,
+            sunny_k: 480.0,
             engaged: Vec::new(),
             released: Vec::new(),
             stops: 0,
@@ -473,6 +482,7 @@ impl LeapGame {
             looks_round_s: 0.0,
             sets_off_s: 0.0,
             blocked: 0,
+            goes_around: false,
             last_end: Value::Null,
             temperature: None,
             clock: Instant::now(),
@@ -612,6 +622,8 @@ impl LeapGame {
 
     fn shaded(&self) -> bool {
         self.rock.is_none_or(|(centre, radius)| {
+            let (off, radius) = self.rock_hull.unwrap_or(([0.0; 3], radius));
+            let centre = add(centre, off);
             let away_from_sun = normalize(centre).unwrap();
             let from_rock = sub(self.position, centre);
             let behind = dot(from_rock, away_from_sun);
@@ -671,6 +683,16 @@ impl LeapGame {
             self.velocity =
                 add(self.velocity, scale(sub(push, self.velocity), STEP_S / tau));
             self.position = add(self.position, scale(self.velocity, STEP_S));
+            if !self.goes_around || self.leaping() || norm(self.velocity) > 2.0 * CRUISE_MPS {
+                for (centre, radius) in self.rock.iter().chain(&self.gate) {
+                    let from_centre = norm(sub(self.position, *centre));
+                    assert!(
+                        from_centre > *radius,
+                        "ran into something at {:?} after {:.1} s, {:.0} m/s fast",
+                        self.position, self.time_s, norm(self.velocity)
+                    );
+                }
+            }
             for (_, _, wreck) in &self.wrecks {
                 self.closest_m = self.closest_m.min(norm(sub(*wreck, self.position)));
             }
@@ -846,6 +868,7 @@ impl LeapGame {
                 self.guided = Some((point, radius + gap));
                 let looks = if args["go_around"] == true { self.looks_round_s } else { 0.0 };
                 self.sets_off_s = self.time_s + looks;
+                self.goes_around = args["go_around"] != false;
                 self.last_end = Value::Null;
                 json!({"issued": true})
             }
@@ -984,6 +1007,13 @@ impl LeapGame {
                 "suppressed": self.taken(),
                 "guided": {"flight": self.guided.map(|_| "fly_to"), "last_end": self.last_end}
             }),
+            "get_collision_shapes" if self.rock_hull.is_some() => {
+                let ((centre, radius), (off, hull_m)) = (self.rock.unwrap(), self.rock_hull.unwrap());
+                let [x, y, z] = sub(add(centre, off), self.position);
+                let near = norm(sub(centre, self.position)) - radius <= 5_000.0;
+                let hull = json!({"ball_id": "rock-1", "type_name": "Rock", "spheres": [[x, y, z, hull_m]]});
+                json!({"objects": if near { vec![hull] } else { vec![] }})
+            }
             "get_ship_stats" => json!({"sections": [{"stats": [
                 {"label": "Mass", "value": self.mass_kg},
                 {"label": "Inertia Modifier", "value": 2.1}
@@ -1057,7 +1087,7 @@ impl LeapGame {
             "get_temperature" if self.shaded() => {
                 json!({"external": 2.7, "internal": self.ship.internal_k, "overheat_at": 500.0})
             }
-            "get_temperature" => json!({"external": 560.0, "internal": 480.0, "overheat_at": 500.0}),
+            "get_temperature" => json!({"external": 560.0, "internal": self.sunny_k, "overheat_at": 500.0}),
             "list_nearby" if args["mine"] == true => {
                 let ours = self.cans.iter().map(|(id, place)| {
                     json!({"ball_id": id, "group_name": "Cargo Container",

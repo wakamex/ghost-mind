@@ -14,7 +14,8 @@ use crate::fuel::{FuelPolicy, check_bingo_fuel_for_cast, compute_fuel_headroom};
 use crate::exec::laid_cast::execute_laid_cast;
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
-    MULTIHOP_LEAP_MIN_M, WaypointDetourHook, fly_point, order_flight, travel_point_multihop,
+    MULTIHOP_LEAP_MIN_M, WaypointDetourHook, fly_into_shade, fly_point, order_flight, travel_near,
+    travel_point_multihop,
 };
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, Trend, arrival_due, up_to, wait_for};
 use crate::exec::route::fly_route;
@@ -56,7 +57,7 @@ use tokio::time::Instant;
 const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(45);
 
 /// Default gap (m) when flying to a coordinate or shade point.
-const POINT_GAP_M: f64 = 50.0;
+pub(crate) const POINT_GAP_M: f64 = 50.0;
 /// Default gap (m) when flying to a target object.
 const OBJECT_GAP_M: f64 = 200.0;
 /// Default search radius (m) for the `shade` step.
@@ -762,28 +763,13 @@ pub(crate) async fn execute_step(
         } => {
             let resolved = resolve_target(client, target).await?;
             if *shade == Some(true) {
-                let geom = compute_anti_sun_shade_point(
-                    client,
-                    &resolved.ball_id,
-                    gap.unwrap_or(DEFAULT_SHADE_CLEARANCE_M),
-                )
-                .await?;
-                let arrival = fly_point_guarded(
-                    client,
-                    geom.shade_point,
-                    POINT_GAP_M,
-                    true,
-                    baseline_hull_damage,
-                    options,
-                )
-                .await?;
-                json!({
-                    "target_ball_id": resolved.ball_id,
-                    "target_type": resolved.type_name,
-                    "shade_point": geom.shade_point,
-                    "external_k": arrival.external_k,
-                    "shaded": arrival.is_shaded(options.limits.sunlit_k),
-                })
+                let clearance_m = gap.unwrap_or(DEFAULT_SHADE_CLEARANCE_M);
+                let place = compute_anti_sun_shade_point(client, &resolved.ball_id, clearance_m).await?;
+                let mut ctx = ExecContext::new(baseline_hull_damage, options);
+                let mut flown = fly_into_shade(client, place, clearance_m, POINT_GAP_M, &mut ctx).await?;
+                flown["target_ball_id"] = json!(resolved.ball_id);
+                flown["target_type"] = json!(resolved.type_name);
+                flown
             } else {
                 let arrival = fly_object_guarded(
                     client,
@@ -1435,7 +1421,7 @@ pub(crate) async fn wait_for_flight_unsuppressed(
     }
 }
 
-/// Flies to `gap_m` from an object and returns once the ship is there.
+/// Flies to `gap_m` from an object, most of a long way by Leap, and returns once the ship is there.
 pub(crate) async fn fly_object_guarded(
     client: &mut impl GhostClient,
     ball_id: &str,
@@ -1443,6 +1429,8 @@ pub(crate) async fn fly_object_guarded(
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<SafetySnapshot> {
+    let mut ctx = ExecContext::new(baseline_hull_damage, options);
+    Box::pin(travel_near(client, ball_id, gap_m, &mut ctx)).await?;
     wait_for_flight_unsuppressed(client, options).await;
     for attempt in 0..3 {
         let flight = json!({"ball_id": ball_id, "distance": gap_m, "go_around": true});
@@ -3567,6 +3555,69 @@ mod tests {
         assert_eq!(fly.arguments["go_around"], json!(true));
     }
 
+    const ROCK: [f64; 3] = [500_000.0, 0.0, 0.0];
+
+    /// A ship this far from a rock 1 km in radius, on the side of it that `way` points to. The sun is on the
+    /// side of `[-1, 0, 0]`.
+    fn beside_a_rock(way: [f64; 3], distance_m: f64) -> LeapGame {
+        let here = std::array::from_fn(|i| ROCK[i] + distance_m * way[i]);
+        let mut game = LeapGame::new(here, ROCK, 60.0);
+        (game.rock, game.sunny_k) = (Some((ROCK, 1_000.0)), 200.0);
+        game
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn most_of_the_way_to_a_far_object_goes_by_leap() {
+        let mut game = beside_a_rock([0.6, 0.0, 0.8], 60_000.0);
+        let fly = r#"[{"do": "travel", "target": {"category": "Asteroid"}, "gap": 300.0}]"#;
+        let fly = parse_mission_str(fly).unwrap();
+        run_mission(&mut game, &fly, &RunOptions::default()).await.unwrap();
+        let left_m = norm(sub(ROCK, game.position)) - 1_000.0;
+        assert!((left_m - 300.0).abs() < 60.0, "{left_m:.0} m left");
+        assert_eq!(game.engaged.len(), 1);
+        assert!(game.time_s < 75.0, "there after {:.0} s", game.time_s);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_shaded_side_of_a_rock_is_reached_from_every_side() {
+        let fly = r#"[{"do": "travel", "target": {"category": "Asteroid"}, "shade": true}]"#;
+        let fly = parse_mission_str(fly).unwrap();
+        for way in [[-1.0, 0.0, 0.0], [-0.8, 0.0, 0.6], [0.0, 0.0, 1.0], [0.8, 0.0, 0.6], [1.0, 0.0, 0.0]] {
+            for (distance_m, leaps, longest_s) in [(200_000.0, 1, 110.0), (60_000.0, 1, 90.0), (8_000.0, 0, 150.0)] {
+                let mut game = beside_a_rock(way, distance_m);
+                let report = run_mission(&mut game, &fly, &RunOptions::default()).await.unwrap();
+                let case = format!("{distance_m} m to the side of {way:?}");
+                let left_m = norm(sub([501_300.0, 0.0, 0.0], game.position));
+                assert!(left_m < 110.0, "{case}: {left_m:.0} m left");
+                assert_eq!(report.steps[0].detail["shaded"], true, "{case}");
+                assert_eq!(game.engaged.len(), leaps, "{case}");
+                assert!(game.time_s < longest_s, "{case}: there after {:.0} s", game.time_s);
+            }
+            // A rock so large that a Leap at the place itself would end in it, and one with a shadow that only
+            // its real shape gives away.
+            for (radius_m, hull) in [(4_000.0, None), (1_000.0, Some(([0.0, 1_000.0, 0.0], 700.0)))] {
+                let mut game = beside_a_rock(way, 60_000.0);
+                (game.rock, game.rock_hull) = (Some((ROCK, radius_m)), hull);
+                let report = run_mission(&mut game, &fly, &RunOptions::default()).await.unwrap();
+                let detail = &report.steps[0].detail;
+                assert_eq!((&detail["shaded"], game.engaged.len()), (&json!(true), 1), "{way:?}: {detail}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_travel_leads_to_an_object_in_an_avoid_zone() {
+        let zone = AvoidZone { name: "Ambush".into(), solar_system_id: None, position: ROCK, radius_m: 30_000.0 };
+        let opts = RunOptions { avoid_zones: vec![zone], ..RunOptions::default() };
+        for more in [r#""gap": 300.0"#, r#""shade": true"#] {
+            let mut game = beside_a_rock([0.6, 0.0, 0.8], 60_000.0);
+            let fly = format!(r#"[{{"do": "travel", "target": {{"category": "Asteroid"}}, {more}}}]"#);
+            let refused = run_mission(&mut game, &parse_mission_str(&fly).unwrap(), &opts).await.unwrap_err();
+            assert!(format!("{refused:#}").contains("Ambush"), "{refused:#}");
+            assert_eq!((game.flown_from.len(), game.engaged.len()), (0, 0));
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_cast_ends_with_its_surroundings_listed_and_the_next_flight_waits_for_the_ship() {
         let landing = [900_000.0, 0.0, 0.0];
@@ -4930,10 +4981,11 @@ mod tests {
         );
         client.set_default("fly_to", json!({"issued": true}));
         client.set_default("jump", json!({"issued": true, "gate": "npc"}));
-        // Simulate 3 partial fly_to closes before entering 2,300 m range.
-        client.push_reply("get_direction", json!({"direction": [1.0, 0.0, 0.0], "distance": 5409.5}));
-        client.push_reply("get_direction", json!({"direction": [1.0, 0.0, 0.0], "distance": 4877.5}));
-        client.push_reply("get_direction", json!({"direction": [1.0, 0.0, 0.0], "distance": 3400.0}));
+        // Simulate 3 partial fly_to closes before entering 2,300 m range. The distance is read before and
+        // after each flight.
+        for distance in [5409.5, 5409.5, 4877.5, 4877.5, 3400.0, 3400.0] {
+            client.push_reply("get_direction", json!({"direction": [1.0, 0.0, 0.0], "distance": distance}));
+        }
         client.set_default("get_direction", json!({"direction": [1.0, 0.0, 0.0], "distance": 1950.0}));
 
         let sys_origin = json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_002, "position": [0.0, 0.0, 0.0], "speed": 77.7});

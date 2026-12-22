@@ -1940,6 +1940,10 @@ async fn resolve_assembly_by_name_and_ship_item_id_wires_dock_board_panel_steps_
             ]
         }),
     );
+    client.set_default(
+        "get_direction",
+        json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 1230.0, "distance": 1200.0}),
+    );
     client.set_default("dock", json!({"issued": true, "pending": true}));
     client.set_default("get_dock_status", json!({"docked": true}));
     client.set_default("undock", json!({"ok": true}));

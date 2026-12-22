@@ -7,9 +7,7 @@
 use crate::exec::ExecContext;
 use crate::exec::beam::{Rock, cut};
 use crate::exec::leap::coast_tau_s;
-use crate::exec::nav::{
-    MULTIHOP_LEAP_MIN_M, cast_out_cold_space, order_flight, travel_point_multihop,
-};
+use crate::exec::nav::{cast_out_cold_space, fly_into_shade, order_flight, travel_near};
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, arrival_due, up_to};
 use crate::resolve::{
     compute_anti_sun_shade_point, parse_vec3, resolve_mining_module, resolve_target,
@@ -21,7 +19,6 @@ use crate::safety::{
 };
 use crate::step::Target;
 use anyhow::{Context, Result, bail};
-use ghost_world::shapes::{add, norm, scale, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -42,6 +39,8 @@ const MAX_BELT_SCANS: usize = 8;
 /// Maximum `directional_scan` cone angle accepted by Ghost Protocol (degrees).
 const MAX_DSCAN_ANGLE_DEG: f64 = 45.0;
 
+/// How far behind a rock the ship cuts it from.
+const ROCK_CLEARANCE_M: f64 = 1_200.0;
 /// Longest wait for a scan to end.
 const SCAN_LONGEST: Duration = Duration::from_secs(10);
 
@@ -90,7 +89,6 @@ struct MiningFitInfo {
     laser_module_types: Vec<String>,
     lens_name: Option<String>,
     lens_health: Option<f64>,
-    has_online_leap: bool,
 }
 
 async fn read_mining_fit_info(
@@ -99,15 +97,11 @@ async fn read_mining_fit_info(
     primary_laser_name: &str,
 ) -> MiningFitInfo {
     let mut laser_types: Vec<String> = Vec::new();
-    let mut has_online_leap = false;
     if let Ok(mods) = client.call("list_modules", json!({})).await {
         for m in mods["modules"].as_array().into_iter().flatten() {
             let name = m["type_name"].as_str().unwrap_or("");
             let low = name.to_ascii_lowercase();
             let online = m["online"] != false;
-            if online && low == "leap" {
-                has_online_leap = true;
-            }
             if (low == "cutting laser"
                 || low.contains("mining laser")
                 || low.contains("crude matter extractor"))
@@ -141,7 +135,6 @@ async fn read_mining_fit_info(
         laser_module_types: laser_types,
         lens_name: lens,
         lens_health,
-        has_online_leap,
     }
 }
 
@@ -673,9 +666,9 @@ pub(super) async fn tell_parked_from_moving(
     }
 }
 
-/// Flies toward `ball_id` and waits until the ship is within `arrive_range_m` (or comes to rest),
-/// checking in-flight safety and renewing the lease on every poll so `start_mining` and `take`
-/// never fire prematurely from out of range.
+/// Flies toward `ball_id`, most of a long way by Leap, and waits until the ship is within `arrive_range_m`
+/// (or comes to rest), checking in-flight safety and renewing the lease on every poll so `start_mining` and
+/// `take` never fire prematurely from out of range.
 async fn approach_object_for_harvest(
     client: &mut impl GhostClient,
     ball_id: &str,
@@ -683,6 +676,7 @@ async fn approach_object_for_harvest(
     arrive_range_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<()> {
+    travel_near(client, ball_id, fly_gap_m, ctx).await?;
     wait_for_flight_unsuppressed(client, ctx.options).await;
     let flight = json!({"ball_id": ball_id, "distance": fly_gap_m, "go_around": true});
     order_flight(client, flight).await.context("fly_to harvest object failed")?;
@@ -854,7 +848,6 @@ pub async fn execute_harvest(
         laser_module_types,
         lens_name,
         lens_health,
-        has_online_leap,
     } = read_mining_fit_info(client, &laser.module_id, &laser.type_name).await;
 
     let explicit_ball_id = if let Some(t) = params.target {
@@ -1051,67 +1044,19 @@ pub async fn execute_harvest(
         let arrive_range = if is_debris { 250.0 } else { 2_500.0 };
         let fly_gap = if is_debris { 180.0 } else { 1_500.0 };
         if dist > arrive_range {
-            // For distant rocks (>= 8 km) or sunlit approaches, compute the rock's anti-sun shade
-            // side and Leap/fly there first so we arrive in cover within laser range.
-            let mut approached_via_multihop = false;
-            let shade_approach = if !is_debris {
-                compute_anti_sun_shade_point(client, &ball_id, 1_200.0)
-                    .await
-                    .ok()
-                    .map(|g| g.shade_point)
-            } else {
+            // The shaded side first, so that the ship arrives in cover and within reach of its laser.
+            let shade = if is_debris {
                 None
-            };
-            if dist >= MULTIHOP_LEAP_MIN_M && (has_online_leap || shade_approach.is_some()) {
-                let leap_dest = if let Some(sp) = shade_approach {
-                    Some(sp)
-                } else if let (Ok(st), Ok(dir)) = (
-                    client.call("get_ship_state", json!({})).await,
-                    client
-                        .call("get_direction", json!({"ball_id": ball_id}))
-                        .await,
-                ) && let (Some(ship_pos), Some(u)) =
-                    (parse_vec3(&st["position"]), parse_vec3(&dir["direction"]))
-                {
-                    let d = dir["centre_distance"]
-                        .as_f64()
-                        .or_else(|| dir["distance"].as_f64())
-                        .unwrap_or(dist);
-                    Some(add(ship_pos, scale(u, (d - fly_gap).max(0.0))))
-                } else {
-                    None
-                };
-                if let Some(pt) = leap_dest {
-                    let _ = travel_point_multihop(client, pt, 1_500.0, ctx).await?;
-                    approached_via_multihop = true;
-                }
-            } else if let Some(sp) = shade_approach {
-                let cur_pos = client
-                    .call("get_ship_state", json!({}))
-                    .await
-                    .ok()
-                    .and_then(|s| parse_vec3(&s["position"]));
-                if cur_pos.is_none_or(|p| norm(sub(sp, p)) > 300.0) {
-                    let _ = travel_point_multihop(client, sp, 150.0, ctx).await;
-                    approached_via_multihop = true;
-                }
-            }
-            let need_approach = if approached_via_multihop {
-                let post_dist = client
-                    .call("get_direction", json!({"ball_id": ball_id}))
-                    .await
-                    .ok()
-                    .and_then(|d| {
-                        d["distance"]
-                            .as_f64()
-                            .or_else(|| d["centre_distance"].as_f64())
-                    })
-                    .unwrap_or(dist);
-                post_dist > arrive_range
             } else {
-                true
+                compute_anti_sun_shade_point(client, &ball_id, ROCK_CLEARANCE_M).await.ok()
             };
-            if need_approach {
+            let mut left_m = dist;
+            if let Some(place) = shade.filter(|place| place.distance_from_ship_m > 300.0) {
+                fly_into_shade(client, place, ROCK_CLEARANCE_M, 150.0, ctx).await?;
+                let way = client.call("get_direction", json!({"ball_id": ball_id})).await;
+                left_m = way.ok().and_then(|way| way["distance"].as_f64()).unwrap_or(dist);
+            }
+            if left_m > arrive_range {
                 approach_object_for_harvest(client, &ball_id, fly_gap, arrive_range, ctx).await?;
             }
         }
@@ -1530,6 +1475,7 @@ mod tests {
     use crate::exec::leap_game::LeapGame;
     use crate::runner::RunOptions;
     use crate::safety::SafetyLimits;
+    use ghost_world::shapes::{norm, sub};
     use gmind_client::MockClient;
 
     fn fast_opts() -> RunOptions {
@@ -2011,11 +1957,38 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_far_rock_is_cut_from_its_shaded_side() {
+        let (rock, place) = ([500_000.0, 0.0, 0.0], [501_700.0, 0.0, 0.0]);
+        let yields = BTreeMap::from([("Silicate Ore".to_owned(), 1.0)]);
+        for (here, leaps) in [([440_000.0, 0.0, 0.0], 1), ([500_000.0, 0.0, 60_000.0], 1), ([492_000.0, 0.0, 0.0], 0)] {
+            let mut game = LeapGame::new(here, rock, 60.0);
+            (game.rock, game.sunny_k) = (Some((rock, 500.0)), 200.0);
+            let params = HarvestParams {
+                target: None,
+                kind: "Silicate",
+                stock: 0.0,
+                yields: &yields,
+                max_cuts: Some(1),
+                cut_s: Some(10),
+                max_rock_s: None,
+                only_wanted: true,
+                search_range_m: None,
+                require_clear_exit: None,
+            };
+            let opts = RunOptions::default();
+            execute_harvest(&mut game, &params, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+            let off_m = norm(sub(place, game.position));
+            assert!(off_m < 210.0, "from {here:?}: cut {off_m:.0} m from the place in the shade");
+            assert_eq!((game.engaged.len(), game.cuts_s.len()), (leaps, 1), "from {here:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_ship_drifting_by_ends_a_cut_only_while_the_leap_is_not_ready() {
-        let drifter = ("Drifter", [500_000.0, 22_900.0, 0.0], [0.0, -14.2, 0.0]);
+        let drifter = ("Drifter", [504_000.0, 22_900.0, 0.0], [0.0, -14.2, 0.0]);
         let mut alone_s = 0.0;
         for (players, usable) in [(vec![], true), (vec![drifter], true), (vec![drifter], false)] {
-            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [502_000.0, 0.0, 0.0], 0.0);
+            let mut game = LeapGame::new([504_000.0, 0.0, 0.0], [502_000.0, 0.0, 0.0], 0.0);
             let company = !players.is_empty();
             game.players = players;
             if !usable {
