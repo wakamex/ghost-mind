@@ -1752,8 +1752,8 @@ async fn execute_cast_depth(
             return Ok(there);
         }
         let distance_m = quoted_m.unwrap_or(hop_dist);
-        let breaks_in_reach = parsed.is_sure_to_break()
-            && parsed.min_reach_m.is_none_or(|reach| distance_m < reach);
+        let breaks_in_reach =
+            parsed.may_break() && parsed.min_reach_m.is_none_or(|reach| distance_m < reach);
         if split_depth == 0 && breaks_in_reach && way_is_blocked(client, here, dest_pos).await {
             let by_open_space = cast_by_open_space(
                 client,
@@ -1832,7 +1832,7 @@ async fn execute_cast_depth(
                 // without reaches exceeding distance) on a clear way indicates an unreachable
                 // destination itself (e.g. a Stargate exclusion zone), not a distance curve --
                 // refuse immediately without burning fuel on half-hops.
-                if breaks_in_reach {
+                if breaks_in_reach && parsed.is_sure_to_break() {
                     bail!(
                         "cast destination unreachable for {label}: arrival={:.2}, break_chance={:.2} inside ship reach (do not split; use gate_to or target_id instead of point)",
                         parsed.arrival,
@@ -2083,9 +2083,9 @@ fn ensure_fuel_for_two_legs(label: &str, leg_kg: f64, held_kg: Option<f64>) -> R
     Ok(())
 }
 
-/// Whether something right beside the ship is in the way of a cast that is sure to break, such as the
-/// rock it hides behind. Then a nearer point in the same direction is out of reach as well, which it
-/// is not when the destination itself is forbidden. Sites and gates (no `to`) never are.
+/// Whether something right beside the ship is in the way of a cast that would break, such as the rock it
+/// hides behind. Then a cast to a nearer point in the same direction would break as well, which it would
+/// not when the destination itself is forbidden. Sites and gates (no `to`) never are.
 async fn way_is_blocked(
     client: &mut impl GhostClient,
     here: [f64; 3],
@@ -2102,7 +2102,7 @@ async fn way_is_blocked(
         "target_id": 0, "x": nearer[0], "y": nearer[1], "z": nearer[2], "distance": nearer_m,
     });
     let quote = client.call("get_cast_quote", args).await.unwrap_or_default();
-    parse_cast_quote(&quote).is_some_and(|nearer| nearer.is_sure_to_break())
+    parse_cast_quote(&quote).is_some_and(|nearer| nearer.may_break())
 }
 
 /// Casts to open space first, because the direct way is blocked beside the ship. Which ways are clear
@@ -2148,7 +2148,7 @@ async fn cast_by_open_space(
 
 enum CastAlignOutcome {
     Aligned { prior_arrival: Option<Value> },
-    /// The latest quote says that the cast is sure to break.
+    /// The latest quote says that the cast would break.
     Blocked,
     Stopped(String),
     Preempted { context: String, reasons: Vec<String> },
@@ -2240,7 +2240,7 @@ async fn align_cast_plot(
             CastProgress::Stopped => bail!("cast aborted while aligning for {label}"),
             CastProgress::ReadyToCommit => {
                 // The status quotes the cast afresh from where the ship is now.
-                if parse_cast_quote(&st["plot"]["quote"]).is_some_and(|q| q.is_sure_to_break()) {
+                if parse_cast_quote(&st["plot"]["quote"]).is_some_and(|quote| quote.may_break()) {
                     let _ = client.call("cast_abort", json!({})).await;
                     return Ok(CastAlignOutcome::Blocked);
                 }
@@ -3862,14 +3862,18 @@ mod tests {
         let cast = parse_mission_str(CAST).unwrap();
         let (here, home) = ([172.0e9, 0.0, 0.0], [82.0e9, 0.0, 0.0]);
         // Something 5 km ahead hides the ship, or will once the ship has drifted 60 m further.
+        // Near its edge a cast may still come through.
         for (drift_mps, edge_m, plots) in [(0.0, -2_000.0, 2), (88.0, 60.0, 3)] {
-            let mut game = LeapGame::new(here, home, 40.0);
-            game.velocity = [0.0, drift_mps, 0.0];
-            game.cover = Some((add(here, [-5_000.0, 6_000.0 + edge_m, 0.0]), 6_000.0));
-            let report = run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap();
-            assert_eq!((game.casts.len(), game.casts[1]), (2, home), "edge at {edge_m} m");
-            assert_eq!(game.plots.len(), plots, "edge at {edge_m} m");
-            assert_eq!(report.steps[0].detail["legs"], 2);
+            for cover_breaks in [1.0, 0.88, 0.06] {
+                let mut game = LeapGame::new(here, home, 40.0);
+                game.velocity = [0.0, drift_mps, 0.0];
+                game.cover = Some((add(here, [-5_000.0, 6_000.0 + edge_m, 0.0]), 6_000.0));
+                game.cover_breaks = cover_breaks;
+                let report = run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap();
+                assert_eq!((game.casts.len(), game.casts[1]), (2, home), "edge at {edge_m} m, {cover_breaks}");
+                assert_eq!(game.plots.len(), plots, "edge at {edge_m} m, {cover_breaks}");
+                assert_eq!(report.steps[0].detail["legs"], 2);
+            }
         }
 
         // Too little fuel for two casts and an escape: the ship stays where it is.

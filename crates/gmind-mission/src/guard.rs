@@ -758,14 +758,17 @@ pub async fn cast_to_cold_space(
             return Ok(pt);
         }
         // If this distance ring crosses the system edge or carries miss/Caustics risk, skip the
-        // rest of this ring and step down to a closer ring immediately.
+        // rest of this ring and step down to a closer ring immediately. A cast that breaks within
+        // the ship's reach has something in its way, which another direction may not have.
         if let Some(parsed) = ghost_world::cast::parse_cast_quote(&quote)
-            && matches!(
-                ghost_world::cast::evaluate_hop_quote(&parsed, 0.95, false),
+            && match ghost_world::cast::evaluate_hop_quote(&parsed, 0.95, false) {
                 ghost_world::cast::CastQuoteVerdict::LeavesSystem { .. }
-                    | ghost_world::cast::CastQuoteVerdict::MissRisk { .. }
-                    | ghost_world::cast::CastQuoteVerdict::LowArrivalRisk { .. }
-            )
+                | ghost_world::cast::CastQuoteVerdict::MissRisk { .. } => true,
+                ghost_world::cast::CastQuoteVerdict::LowArrivalRisk { .. } => {
+                    parsed.min_reach_m.is_some_and(|reach| distance >= reach)
+                }
+                _ => false,
+            }
         {
             skipped_rings.insert(ring_idx);
         }
@@ -1578,6 +1581,21 @@ mod tests {
                 let range = norm(sub(game.position, theirs(game.time_s)));
                 assert!(range > 17_000.0, "it waited {range:.0} m from them");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cast_away_tries_other_directions_where_something_is_in_its_way() {
+        for (reach_m, quotes) in [(400.0e9, 10), (10.0e9, 5)] {
+            let mut client = gmind_client::MockClient::new();
+            client.set_default("get_cast_quote", json!({
+                "castable": true, "within_system": true, "arrival": 0.12, "break_chance": 0.88,
+                "break_warning": true, "reaches": {"charge": reach_m},
+            }));
+            let ship = WorldState { pos: [500.0e9, 0.0, 0.0], ..Default::default() };
+            cast_to_cold_space(&mut client, &ship, &RunOptions::default()).await.unwrap_err();
+            let asked = client.history().iter().filter(|call| call.command == "get_cast_quote").count();
+            assert_eq!(asked, quotes, "with a reach of {reach_m:.0} m");
         }
     }
 

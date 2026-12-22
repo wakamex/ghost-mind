@@ -230,8 +230,9 @@ pub(crate) struct LeapGame {
     pub aborts: usize,
     /// How often each command was sent.
     pub calls: HashMap<String, usize>,
-    /// Centre and radius of something the game does not list, which breaks every cast through it.
+    /// Centre and radius of something the game does not list, and the chance that it breaks a cast through it.
     pub cover: Option<(Vec3, f64)>,
+    pub cover_breaks: f64,
     /// Time between each cast being lined up and committed.
     pub commit_delays_s: Vec<f64>,
     /// Scans and flights ordered while the game had the ship.
@@ -495,6 +496,7 @@ impl LeapGame {
             aborts: 0,
             calls: HashMap::new(),
             cover: None,
+            cover_breaks: 1.0,
             commit_delays_s: Vec::new(),
             too_early: 0,
             landed_s: f64::NEG_INFINITY,
@@ -714,11 +716,11 @@ impl LeapGame {
     }
 
     fn quote(&self, to: Vec3) -> Value {
-        let blocked = self.is_shut(Some(to));
+        let breaks = if self.is_shut(Some(to)) { self.cover_breaks } else { 0.0 };
         json!({
-            "arrival": if blocked { 0.0 } else { 1.0 },
-            "break_chance": blocked.then_some(1.0),
-            "break_warning": blocked,
+            "arrival": 1.0 - breaks,
+            "break_chance": (breaks > 0.0).then_some(breaks),
+            "break_warning": breaks > 0.1,
             "castable": true, "cooldown_s": 0.0, "landing_spread": 8.2,
             "distance": norm(sub(to, self.position)),
             "fuel_kg": CAST_FUEL_KG, "fuel_held_kg": self.fuel_kg, "fuel_short": false,

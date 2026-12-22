@@ -109,6 +109,11 @@ impl CastQuote {
     pub fn is_sure_to_break(&self) -> bool {
         self.arrival <= 0.001 || self.break_chance.is_some_and(|b| b >= 0.999)
     }
+
+    /// Whether the cast breaks on the way with a chance above 5%, too high to spend its fuel on.
+    pub fn may_break(&self) -> bool {
+        self.break_chance.unwrap_or(0.0).max(1.0 - self.arrival) > 0.05
+    }
 }
 
 /// Parses a live `get_cast_quote` JSON response (either unwrapped result or `{"result": ...}`).
@@ -994,6 +999,15 @@ pub fn should_cast_for_escape(
 mod tests {
     use super::*;
     use crate::safety_filter::{SafetyCalibration, enumerate_backups};
+
+    #[test]
+    fn a_quote_tells_by_its_arrival_or_its_break_chance_that_the_cast_may_break() {
+        let may_break = |quote| parse_cast_quote(&quote).unwrap().may_break();
+        assert!(may_break(json!({"castable": true, "arrival": 0.12})));
+        assert!(may_break(json!({"castable": true, "arrival": 1.0, "break_chance": 0.88})));
+        assert!(!may_break(json!({"castable": true, "arrival": 0.96, "break_chance": 0.04})));
+        assert!(!may_break(json!({"castable": true})));
+    }
 
     #[test]
     fn parse_cast_status_handles_real_nested_plot_without_top_level_plotted() {
