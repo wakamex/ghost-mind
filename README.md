@@ -8,7 +8,7 @@ ghost-mind is built so that you don't have to trust its author. Every tribe gets
 
 - Open: MIT licensed, and you can build it from source. Release binaries carry an attestation that ties them to the public build.
 - Local: it runs on your machine and talks to your own game client. There is no ghost-mind server or account.
-- Private: missions, avoid lists and pilot intel stay in your own files or your own private repository.
+- Private: your missions and your [threat list](docs/daemon.md#threat-list), which says who is dangerous and what they shoot with, stay in your own files. A tribe can share both through a private git repository.
 - Encrypted messages: `gmind comms` goes through public [Nostr](https://nostr.com/) relays, which you can swap for your own. Relays can't read a message, but they can see [who receives it and when it arrives](docs/comms.md#what-a-relay-can-see).
 - Your call: it updates only when you run `gmind update`. A mission can declare what it may do, and is refused if its steps go beyond that.
 
@@ -114,12 +114,12 @@ gmind plan missions/nearest-asteroid-shade.gmind --out run.plan.json
 gmind apply run.plan.json
 ```
 
-Fly it when `gmind status` reports `Preflight: SAFE` and the plan shows the asteroid and shade point you expect. The mission files are in [missions/](missions) in this repository.
+Fly it when `gmind status` reports `Preflight: SAFE` and the plan shows the asteroid and shade point you expect. The mission files are in [missions/](missions) in this repository. Another one there, `print-fuel.gmind`, empties your printer and prints two batches of fuel, as described under [printing](docs/missions.md#printing).
 
 ## Documentation
 
 - [Missions](docs/missions.md): the file format, planning, signatures, private packs, stacking, and how the steps behave.
-- [Daemon](docs/daemon.md): unattended flying, emergency controls, alerts, local intel files and hooks.
+- [Daemon](docs/daemon.md): unattended flying, emergency controls, alerts, your threat list and hooks.
 - [Messages](docs/comms.md): encrypted messages between tribe members and their agents.
 - [Safety](docs/safety.md): what is checked, when the ship leaves, and current limits.
 - [Contributing](CONTRIBUTING.md): code layout, development checks, and how to get involved.

@@ -61,9 +61,26 @@ gmind when --log watch.ndjson --player-within 100 --repeat --tell "notify-send g
 - With `--repeat` it goes on until the mission ends and prints a line for each change in raiders or other players that calls for a decision: one that is new, has come twice as near, has locked the ship, attacks it, or has been gone for a minute. A lock or an attack is told at once, anything else at most once a minute, together. A neighbour that stays parked is told of once.
 - `--tell CMD` also runs a command for each line, with the line as its last argument.
 
+## Threat list
+
+ghost-mind works out by itself when to leave other players ([safety](safety.md#other-players)), and it does so better the more it knows about them. What you know goes into two local files, which `gmind` sends nowhere:
+
+- `gmind-weapons.json` says what a pilot shoots with and how fast their Leap is. A pilot who is not in it counts as an average stranger.
+- `overlay.toml` has `avoid_pilots` and a tier for each pilot in `[[pilot_profiles]]`. They count while distance decides, as when the Leap is not ready.
+
+To share one list within a tribe, put both files into your private [mission pack](missions.md#private-mission-packs). Each member imports the pack and copies the two files over their own, again after every change:
+
+```bash
+gmind pack import git@github.com:your-org/private-missions.git --name tribe
+cd ~/.config/gmind
+cp missions/tribe/overlay.toml missions/tribe/gmind-weapons.json .
+```
+
+macOS and Windows keep this folder [elsewhere](missions.md#local-overlay-and-planning). A running daemon reads the changed files by itself. Copying replaces your own `overlay.toml`, so if yours has personal settings such as a home point, copy only `gmind-weapons.json` and enter the pilots by hand.
+
 ## Local configuration and hooks
 
-Private pilot intel, tiered threat rules, and custom routing stay outside the repository via local configuration and external hooks:
+Custom routing and everything else that is specific to you stay outside the repository via local configuration and external hooks:
 
 - `overlay.toml` supports `preferred_ship_name` (optional startup hull rename), `avoid_zones`, `avoid_pilots`, `avoid_systems`, and `[[pilot_profiles]]` entries (`name`, `tier` = `hunter | opportunist | armed_unknown | neutral`, `cast_ability` = `casts | non_caster | unknown`, optional `parked_radius_m`), hot-reloaded on mtime changes when passed via `--overlay FILE`. No step flies, casts or goes looting to a place inside an avoid zone, and a `wreck_round` with a lookout in one does not start; escapes and the way home go wherever they have to. Listed pilots are treated by their tier only while distance decides about other players, as described under Safety checks.
 - `[creches."TYPE"]` in `overlay.toml` tells the `creche_exit` step where to fly inside a structure of that type name: `hull` names three boxes of its collision hull that lie far apart (`number` in the `boxes` that `get_collision_shapes` lists, and `centre`), `way_in` lists the points to fly by until one of the Keeper's Assemblies is in sight, and `way_out` the points from there by the Fueling Docks to the outside, all in one frame of your choice. The ship flies straight from each point to the next, so nothing may stand between them. ghost-mind finds the three boxes in the copy around the ship and carries the points over. Without an entry the step goes by what the tutorial marks.

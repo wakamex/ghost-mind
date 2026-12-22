@@ -188,6 +188,7 @@ fn lint_strict_accepts_bundled_missions() {
         "missions/nearest-asteroid-shade.gmind",
         "missions/mine-and-shade.gmind",
         "missions/craft-salves.gmind",
+        "missions/print-fuel.gmind",
         "missions/seek-shade.json",
         "missions/recharge-in-shade.json",
     ] {

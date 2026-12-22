@@ -1,0 +1,12 @@
+mission "Print Fuel"
+description "Collect what the printer has made, then print two batches of D-Fuel into the hold"
+format 1
+allow scopes observe, nav, cargo, industry
+allow actions craft
+param printer: string = "Emergency Printer"
+param runs: integer = 5 [1..5]
+---
+# Each line takes out the finished job, starts Field Fuel, and collects it when it is done.
+# 5 runs turn 500 kg of Organics or Light Volatiles and 45 Oxidiser into 943 kg of D-Fuel in 70 s.
+craft $printer recipe=300 runs=$runs
+craft $printer recipe=300 runs=$runs

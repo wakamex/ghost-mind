@@ -109,6 +109,18 @@ You can also keep a persistent `stack.toml` manifest with `gmind stack add stack
 
 To fill in a `harvest` step, look up which asteroids carry the ore you want, and what it refines into, on the [chemistry page](https://ghost.waka.mx/chemistry/) or in [chemistry.json](https://ghost.waka.mx/chemistry.json), which holds the same data for scripts and agents. Name the asteroid type in the step, and let `yields` say how much one unit of each ore counts toward `stock`: `yields="Lampblack:863,Inkstone:49"` counts the kg of Carbon they refine into. A cut lasts `cut_s` seconds on rock: when the beam has bored through, it moves across the asteroid until it hits rock again, and later cuts start at that point. After each cut the ship takes the loose pieces of the ores that `yields` names aboard one after the other, the biggest first, because the game reels in one at a time, and counts only what the hold has gained. It leaves every other ore, so list a by-product you want as well, with worth 0 if it should not count toward `stock`. The step leaves an asteroid only when no aim at it hits, when a whole cut brought nothing you asked for, when the ship finds no way to it, or when other players are too close to it. The game lists only what the ship has a clear line to, so when the asteroids it wants are no longer listed, the ship flies back to where it last saw them; one that is not listed from there either is gone. It ends early when no hold has room for another unit, and gives the reason as `hold_full`.
 
+## Printing
+
+A `craft` step takes out what the printer has made, or waits for the job it is still working on, then starts its recipe and collects the result. A printer takes one job at a time, and the game limits the runs of each, so a mission repeats the line for more. `missions/print-fuel.gmind` prints two batches of D-Fuel:
+
+```bash
+gmind pair --scopes observe,nav,cargo,ship,industry
+gmind run missions/print-fuel.gmind
+gmind run missions/print-fuel.gmind --param "printer=Printer" --param runs=3
+```
+
+`printer` is the name of the machine, `Emergency Printer` unless you say otherwise. The fuel goes into the hold, and the ship stays where it is. When materials run out or the hold is full, the mission ends with the game's reason, and a batch that did not fit waits in the printer.
+
 ## Travel, casts and jumps
 
 - A Leap pushes the ship along its nose, so long travel and escapes first turn the ship toward the target, then hold one Leap and let it go in time to coast the rest. Right before a Leap starts, the ship looks along its nose as far as the leg goes, at most 50 km. When something is in the way, it turns to the free direction nearest to the one it wanted and Leaps there, or the game flies it around. Travel refuses a point more than 2,000 km away, which needs a cast first, and fails the step when it ends short of its target, as when the game finds no way around something. Every step that goes to a far object Leaps most of the way. A `travel` with `shade` goes to the shaded side of its object, and when the object is in the way, the Leap passes it at 1 km. A `wreck_round` casts to any lookout, wreck or `return_to` farther than `cast_over_m` (370 km by default).

@@ -27,6 +27,7 @@ cargo run --bin gmind -- lint --strict missions/nearest-asteroid-shade.json
 cargo run --bin gmind -- lint --strict missions/nearest-asteroid-shade.gmind
 cargo run --bin gmind -- lint --strict missions/mine-and-shade.gmind
 cargo run --bin gmind -- lint --strict missions/craft-salves.gmind
+cargo run --bin gmind -- lint --strict missions/print-fuel.gmind
 cargo run --bin gmind -- lint --strict missions/seek-shade.json
 cargo run --bin gmind -- lint --strict missions/recharge-in-shade.json
 ```

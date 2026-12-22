@@ -31,9 +31,9 @@ use crate::guard::{
 use crate::group_fire::Exposure;
 use crate::overlay::{AvoidZone, CrechePlan, avoided};
 use crate::resolve::{
-    DEFAULT_SHADE_CLEARANCE_M, add, compute_anti_sun_shade_point, find_nearest_occluder, norm,
-    parse_vec3, place_told, resolve_mining_module, resolve_module, resolve_stargate, resolve_target, scale,
-    sub,
+    DEFAULT_SHADE_CLEARANCE_M, ResolvedModule, add, compute_anti_sun_shade_point,
+    find_nearest_occluder, norm, parse_vec3, place_told, resolve_mining_module, resolve_module,
+    resolve_stargate, resolve_target, scale, sub,
 };
 use crate::safety::{
     SafetyLimits, SafetySnapshot, SafetyVerdict, build_live_world_state, certify_jump_live,
@@ -3158,13 +3158,17 @@ async fn execute_craft(
     }
     let resolved = resolve_module(client, &mtarget).await?;
 
-    // Collect any already-finished job sitting on this module first.
-    if let Ok(ind) = client.call("list_industry", json!({})).await
-        && module_job_state(&ind, &resolved.module_id).as_deref() == Some("ready")
-    {
-        let _ = client
-            .call("collect_output", json!({"module_id": resolved.module_id}))
-            .await?;
+    // A facility takes one job at a time, so what it has made or is still making comes out first.
+    if let Ok(ind) = client.call("list_industry", json!({})).await {
+        match module_job_state(&ind, &resolved.module_id).as_deref() {
+            Some("ready") => {
+                client.call("collect_output", json!({"module_id": resolved.module_id})).await?;
+            }
+            Some("running") => {
+                collect_when_done(client, &resolved, baseline_hull_damage, options).await?;
+            }
+            _ => {}
+        }
     }
 
     let mut args = json!({
@@ -3190,8 +3194,32 @@ async fn execute_craft(
         }
     }
 
-    // Wait for job completion while monitoring safety; wake immediately on `industry_job_ready`
-    // and cap fallback `list_industry` rechecks to 30 s.
+    let Some(collected) = collect_when_done(client, &resolved, baseline_hull_damage, options).await? else {
+        return Ok(json!({
+            "module": resolved.type_name,
+            "recipe_id": recipe_id,
+            "state": "idle",
+        }));
+    };
+    if fit {
+        fit_collected(client, &collected).await;
+    }
+    Ok(json!({
+        "module": resolved.type_name,
+        "recipe_id": recipe_id,
+        "collected": collected,
+    }))
+}
+
+/// Waits for the job that a facility runs, and collects it. `None` when the facility turns out to have none.
+///
+/// Monitors safety meanwhile, wakes at once on `industry_job_ready`, and otherwise looks again within 30 s.
+async fn collect_when_done(
+    client: &mut impl GhostClient,
+    facility: &ResolvedModule,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<Option<Value>> {
     let industry_poll = options.poll_interval.min(Duration::from_secs(30));
     let mut patience = Patience::new(options.max_flight_polls, industry_poll);
     while patience.wait(client, &["industry_job_ready"], industry_poll).await {
@@ -3202,38 +3230,21 @@ async fn execute_craft(
             bail!("craft aborted while waiting on job for safety: {}", reasons.join("; "));
         }
         let ind = client.call("list_industry", json!({})).await?;
-        match module_job_state(&ind, &resolved.module_id).as_deref() {
+        match module_job_state(&ind, &facility.module_id).as_deref() {
             Some("ready") | Some("complete") | Some("done") => {
-                let collected = match client
-                    .call("collect_output", json!({"module_id": resolved.module_id}))
-                    .await
-                {
-                    Ok(v) => v,
+                return match client.call("collect_output", json!({"module_id": facility.module_id})).await {
+                    Ok(v) => Ok(Some(v)),
                     Err(err) if is_no_active_job_error(&err.to_string()) => {
-                        json!({"skipped": true, "reason": err.to_string()})
+                        Ok(Some(json!({"skipped": true, "reason": err.to_string()})))
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => Err(err),
                 };
-                if fit {
-                    fit_collected(client, &collected).await;
-                }
-                return Ok(json!({
-                    "module": resolved.type_name,
-                    "recipe_id": recipe_id,
-                    "collected": collected,
-                }));
             }
-            Some("idle") | None => {
-                return Ok(json!({
-                    "module": resolved.type_name,
-                    "recipe_id": recipe_id,
-                    "state": "idle",
-                }));
-            }
+            Some("idle") | None => return Ok(None),
             _ => {}
         }
     }
-    bail!("craft job on {} did not finish before timeout", resolved.type_name)
+    bail!("craft job on {} did not finish before timeout", facility.type_name)
 }
 
 pub(crate) fn is_no_active_job_error(reason: &str) -> bool {

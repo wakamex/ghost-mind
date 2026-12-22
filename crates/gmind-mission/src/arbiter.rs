@@ -6236,10 +6236,12 @@ mod tests {
         assert_eq!(refuels(&client), sent);
     }
 
-    /// Scripted printer that holds one job at a time, finished by the next time anyone looks.
+    /// Scripted printer that holds one job at a time, finished once somebody has looked `looks` times.
     struct PrinterGame {
         mock: MockClient,
+        name: &'static str,
         job: Option<u64>,
+        looks: u32,
         started: Vec<u64>,
         collected: Vec<u64>,
         /// Each claim of the writer lease, and each time it was given back.
@@ -6249,13 +6251,17 @@ mod tests {
     impl GhostClient for PrinterGame {
         async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
             match command {
-                "list_industry" => Ok(json!({"modules": [{
-                    "job": self.job.map(|recipe| json!({"recipe_id": recipe, "state": "ready"})),
-                    "kind": "printer",
-                    "module_id": 11,
-                    "name": "Emergency Printer",
-                    "online": true
-                }]})),
+                "list_industry" => {
+                    let state = if self.looks == 0 { "ready" } else { "running" };
+                    self.looks = self.looks.saturating_sub(1);
+                    Ok(json!({"modules": [{
+                        "job": self.job.map(|recipe| json!({"recipe_id": recipe, "state": state})),
+                        "kind": "printer",
+                        "module_id": 11,
+                        "name": self.name,
+                        "online": true
+                    }]}))
+                }
                 "start_job" => {
                     assert!(self.mock.holds_lease(), "another program could act now");
                     anyhow::ensure!(self.job.is_none(), "the printer still holds a job");
@@ -6265,6 +6271,7 @@ mod tests {
                     Ok(json!({"started": true}))
                 }
                 "collect_output" => {
+                    anyhow::ensure!(self.looks == 0, "the job is not finished");
                     self.collected.extend(self.job.take());
                     Ok(json!({"collected": true}))
                 }
@@ -6303,6 +6310,99 @@ mod tests {
         }
     }
 
+    impl PrinterGame {
+        /// A ship at rest in the shade whose printer holds a job of recipe `job`.
+        fn holding(name: &'static str, job: u64) -> Self {
+            let mut mock = MockClient::new();
+            mock.set_default(
+                "get_ship_state",
+                json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+            );
+            mock.set_default(
+                "get_temperature",
+                json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            );
+            mock.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+            mock.set_default(
+                "get_vitals",
+                json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 900.0}),
+            );
+            mock.set_default("list_ships", json!({"ships": []}));
+            let module = json!({"module_id": 11, "type_name": name, "group_name": "Manufacturing", "online": true});
+            mock.set_default("list_modules", json!({"modules": [module]}));
+            let (job, looks) = (Some(job), 0);
+            Self { mock, name, job, looks, started: Vec::new(), collected: Vec::new(), leases: Vec::new() }
+        }
+
+        /// Runs the daemon for `max_ticks` on the stack file in `dir`, and returns how many missions it finished.
+        async fn run_daemon(&mut self, dir: &Path, sink: &crate::telemetry::LogSink, max_ticks: u64) -> u64 {
+            let cfg = DaemonConfig {
+                stack_file: dir.join("stack.toml"),
+                control_file: dir.join("daemon.control.json"),
+                status_file: dir.join("daemon.status.json"),
+                atlas_path: None,
+                overlay_path: None,
+                duel_policy_path: None,
+                fight_back: false,
+                hooks: Vec::new(),
+                detour_hook: None,
+                render_off: false,
+                tick_interval: Duration::ZERO,
+                max_ticks,
+            };
+            let options = RunOptions {
+                poll_interval: Duration::ZERO,
+                log: Some(sink.clone()),
+                ..RunOptions::default()
+            };
+            let overlay = LocalOverlay::default();
+            let session = run_arbiter_daemon_session(
+                self,
+                &cfg,
+                &overlay,
+                &options,
+                0,
+                EventSignals::new(),
+                LeaseHeartbeat::new(),
+            );
+            session.await.unwrap().stack_runs
+        }
+    }
+
+    #[tokio::test]
+    async fn the_fuel_mission_empties_the_printer_and_prints_two_batches() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../missions/print-fuel.gmind");
+        for name in ["Emergency Printer", "Printer"] {
+            // The printer is done with the last job, or still at it.
+            for looks in [0, 3] {
+                let params = BTreeMap::from([("printer".to_owned(), name.to_owned())]);
+                let mission = crate::mission::parse_mission_doc_file(&file, &params).unwrap();
+                let mut game = PrinterGame { looks, ..PrinterGame::holding(name, 315) };
+                game.try_claim("test", 30).await.unwrap();
+                let options = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+                crate::runner::run_mission(&mut game, &mission.steps, &options).await.unwrap();
+                assert_eq!((game.collected, game.started), (vec![315, 300, 300], vec![300, 300]), "{name}, {looks}");
+
+                let dir = temp_dir(&format!("fuel_{looks}_{}", name.len()));
+                let entry = crate::stack::StackFileEntry {
+                    id: "fuel".into(),
+                    priority: 2,
+                    path: file.display().to_string(),
+                    params,
+                };
+                let stack = crate::stack::StackFile { format: 1, missions: vec![entry] };
+                crate::stack::save_stack_file(&dir.join("stack.toml"), &stack).unwrap();
+                let sink = crate::telemetry::LogSink::spawn(dir.join("watch.ndjson"), "gmind-daemon").unwrap();
+                let mut game = PrinterGame { looks, ..PrinterGame::holding(name, 315) };
+                let done = game.run_daemon(&dir, &sink, 200).await;
+                assert_eq!((game.collected, game.started), (vec![315, 300, 300], vec![300, 300]), "{name}, {looks}");
+                assert_eq!(done, 1, "{name}, {looks}");
+                sink.flush();
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn craft_goal_counts_only_the_batches_it_started_across_a_restart() {
         // What an earlier mission left in the printer: another recipe, or one of the same kind.
@@ -6327,63 +6427,12 @@ mod tests {
             )
             .unwrap();
 
-            let mut mock = MockClient::new();
-            mock.set_default(
-                "get_ship_state",
-                json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
-            );
-            mock.set_default(
-                "get_temperature",
-                json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
-            );
-            mock.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
-            mock.set_default(
-                "get_vitals",
-                json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 900.0}),
-            );
-            mock.set_default("list_ships", json!({"ships": []}));
-            let mut game = PrinterGame {
-                mock,
-                job: Some(leftover),
-                started: Vec::new(),
-                collected: Vec::new(),
-                leases: Vec::new(),
-            };
-
             // The first session ends while the goal's first batch is still in the printer.
+            let mut game = PrinterGame::holding("Emergency Printer", leftover);
             let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
             let mut goals_done = 0;
             for max_ticks in [5, 80] {
-                let cfg = DaemonConfig {
-                    stack_file: stack_path.clone(),
-                    control_file: dir.join("daemon.control.json"),
-                    status_file: dir.join("daemon.status.json"),
-                    atlas_path: None,
-                    overlay_path: None,
-                    duel_policy_path: None,
-                    fight_back: false,
-                    hooks: Vec::new(),
-                    detour_hook: None,
-                    render_off: false,
-                    tick_interval: Duration::ZERO,
-                    max_ticks,
-                };
-                let report = run_arbiter_daemon_session(
-                    &mut game,
-                    &cfg,
-                    &LocalOverlay::default(),
-                    &RunOptions {
-                        poll_interval: Duration::ZERO,
-                        log: Some(sink.clone()),
-                        ..RunOptions::default()
-                    },
-                    0,
-                    EventSignals::new(),
-                    LeaseHeartbeat::new(),
-                )
-                .await
-                .unwrap();
-                goals_done += report.stack_runs;
+                goals_done += game.run_daemon(&dir, &sink, max_ticks).await;
             }
             sink.flush();
 
