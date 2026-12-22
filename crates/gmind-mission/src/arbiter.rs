@@ -6381,7 +6381,7 @@ mod tests {
             _ = silence => (true, Ok(())),
         };
         *game = client.into_inner();
-        assert_eq!(looked_dead, game.mute_s.is_finite(), "whether the owner loop looked dead");
+        assert!(!looked_dead, "the owner loop looked dead");
         sink.flush();
         ended.map(|()| {
             let state = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
@@ -6825,21 +6825,41 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_long_chain_of_loots_does_not_look_dead_and_a_call_without_an_answer_does() {
+    async fn a_long_chain_of_loots_does_not_look_dead() {
         let here = [500_000.0, 0.0, 0.0];
         let names = ["a", "b", "c", "d", "e", "f"];
-        for (tag, mute_s) in [("chain_of_loots", f64::INFINITY), ("no_answer", 15.0)] {
-            let mut game = LeapGame::new(here, [0.0; 3], 0.0);
-            let beside = |(name, i)| (name, "Spawn Container", add(here, [0.0, 300.0 * i, 0.0]));
-            game.wrecks = names.into_iter().zip([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).map(beside).collect();
-            game.room_m3 = Some(70.0);
+        let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+        let beside = |(name, i)| (name, "Spawn Container", add(here, [0.0, 300.0 * i, 0.0]));
+        game.wrecks = names.into_iter().zip([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).map(beside).collect();
+        game.room_m3 = Some(70.0);
+        let round = r#"[{"do": "wreck_round", "refuel": false}]"#;
+        let (_, log) = watch_game(&mut game, "chain_of_loots", 40, Some(round)).await;
+        assert_eq!((named(&log, "mission_done").len(), &game.looted[..]), (1, &names[..]));
+        assert_eq!(game.flown_from.len(), 0, "a chain without a flight in it");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_stays_open_is_named_and_one_without_an_answer_ends_the_session() {
+        let gate = [500_000.0, 0.0, 0.0];
+        let mission = r#"[{"do": "jump", "gate_to": "SYS-B"}]"#;
+        for (tag, mute_s) in [("held_jump", f64::INFINITY), ("no_answer", 20.0)] {
+            let mut game = LeapGame::new([520_000.0, 0.0, 0.0], gate, 0.0);
+            game.gate = Some((gate, 18_200.0));
+            game.gate_loads_s = [30.0].into();
             game.mute_s = mute_s;
-            let round = r#"[{"do": "wreck_round", "refuel": false}]"#;
-            let (_, log) = watch_game(&mut game, tag, 40, Some(round)).await;
-            let done = usize::from(mute_s.is_infinite());
-            assert_eq!(named(&log, "mission_done").len(), done, "{tag}: {:?}", game.looted);
-            assert_eq!(game.looted == names, done == 1, "{tag}: {:?}", game.looted);
-            assert_eq!(game.flown_from.len(), 0, "a chain without a flight in it");
+            let dir = temp_dir(tag);
+            put_on_stack(&dir, mission);
+            let ended = Box::pin(watch_session(&mut game, &dir, 60, None)).await;
+            let log = decisions(&dir.join("watch.ndjson"));
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(named(&log, "slow_answer")[1], json!({"calls": ["jump"], "waited_s": 4}), "{tag}");
+            match ended {
+                Ok(_) => assert_eq!((tag, named(&log, "mission_done").len()), ("held_jump", 1)),
+                Err(err) => {
+                    assert_eq!((tag, format!("{err:#}").contains("no answer")), ("no_answer", true), "{err:#}");
+                    assert!(game.time_s < 20.0 + 45.0 + 15.0, "ended after {:.0} s", game.time_s);
+                }
+            }
         }
     }
 

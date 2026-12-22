@@ -330,9 +330,27 @@ impl<T> LoggingClient<T> {
     }
 }
 
+/// How long an answer may take before the log names the calls it is for.
+const SLOW_ANSWER: Duration = Duration::from_secs(2);
+
+/// Waits for the answer to `calls` and names them in the log again and again while it is due. That also shows
+/// the daemon's watchdog that its loop is alive, until the client gives up on the answer.
+async fn answer_to<R>(calls: &[&str], log: &LogSink, answer: impl Future<Output = R>) -> R {
+    let mut answer = std::pin::pin!(answer);
+    let asked = tokio::time::Instant::now();
+    loop {
+        if let Ok(answer) = tokio::time::timeout(SLOW_ANSWER, &mut answer).await {
+            return answer;
+        }
+        let waited_s = asked.elapsed().as_secs();
+        log.write("decision", "slow_answer", json!({"calls": calls, "waited_s": waited_s}));
+    }
+}
+
 impl<T: GhostClient> GhostClient for LoggingClient<T> {
     async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
-        let outcome = self.inner.call(command, arguments.clone()).await;
+        let answer = self.inner.call(command, arguments.clone());
+        let outcome = answer_to(&[command], &self.log, answer).await;
         match &outcome {
             Ok(result) => self.log.write_poll_ok(command, &arguments, result.clone()),
             Err(error) => {
@@ -372,7 +390,8 @@ impl<T: GhostClient> GhostClient for LoggingClient<T> {
     }
 
     async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
-        let results = self.inner.call_batch(calls).await?;
+        let names: Vec<_> = calls.iter().map(|(command, _)| *command).collect();
+        let results = answer_to(&names, &self.log, self.inner.call_batch(calls)).await?;
         for ((command, args), outcome) in calls.iter().zip(results.iter()) {
             match outcome {
                 Ok(result) => self.log.write_poll_ok(command, args, result.clone()),

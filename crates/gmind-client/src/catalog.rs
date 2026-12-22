@@ -8,6 +8,36 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Duration;
+
+/// How long to wait for the answer to `asked`, a command or another method. The game's catalog gives most
+/// commands 10 s (`max_duration_s`), and its prompt for a pairing stays open for 60 s. The answer that it ran
+/// out of time takes a moment more.
+pub(crate) fn time_limit(asked: &str) -> Duration {
+    let seconds = match asked {
+        "lock_target" => 12,
+        "load_turret" => 15,
+        "activate_shell" | "add_contact" | "apply_to_tribe" | "berth" | "block_contact" | "board_berthed_ship"
+        | "build_structure" | "buy_from_trader" | "crown_shell" | "delete_crown" | "delete_memory"
+        | "delete_raiment" | "dismantle_structure" | "edit_contact" | "edit_tribe_details" | "edit_tribe_title"
+        | "eject_berthed_ship" | "fit_crown" | "fit_raiment" | "give_money" | "give_shares"
+        | "launch_berthed_ship" | "manage_contact_labels" | "publish_location" | "remove_contact"
+        | "sell_to_trader" | "send_tribe_invitation" | "set_tribe_contact" | "set_tribe_member"
+        | "sign_dapp_message" | "store_shell_in_nest" | "uncrown_shell" | "undock_berth" => 20,
+        "board_ship" | "put_in_storage" | "sell_feral_data" | "set_structure_online" | "take_from_storage" => 25,
+        "activate_trade_protocol" | "answer_tribe_application" | "ascend" | "build_move_call" | "create_crown"
+        | "create_tribe" | "edit_structure_details" | "expel_tribe_member" | "find_services"
+        | "get_chain_account" | "get_structure_chain" | "jettison" | "link_gate" | "quit_tribe"
+        | "set_gate_destination" | "unlink_gate" => 30,
+        "jump" | "jump_drive" | "preview_dapp_transaction" | "read_dapp_page" | "refuel_at_dock" => 40,
+        "jump_gate" => 55,
+        "buy_lenses" | "exchange_currency" | "pair" | "set_structure_extension" | "sign_dapp_transaction" => 60,
+        "publish_move_package" | "self_destruct" => 90,
+        "ask_player" | "create_ghost" => 120,
+        _ => 10,
+    };
+    Duration::from_secs(seconds + 5)
+}
 
 /// Parsed command entry from a Ghost Protocol `catalog --json` document.
 #[derive(Debug, Clone)]
@@ -288,6 +318,12 @@ fn validate_property(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_jump_may_take_longer_than_a_read() {
+        let seconds = ["get_vitals", "jump"].map(|asked| time_limit(asked).as_secs());
+        assert_eq!(seconds, [15, 45]);
+    }
 
     #[test]
     fn catalog_schema_validates_commands_types_and_invariants() {

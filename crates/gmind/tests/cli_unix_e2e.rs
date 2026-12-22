@@ -654,7 +654,7 @@ async fn end_to_end_cli_over_framed_unix_socket() {
 /// How the fake game takes control away from a running daemon.
 #[derive(Clone, Copy, PartialEq)]
 enum ControlLoss {
-    /// Reads stop answering for a while, so the daemon's watchdog hands control over.
+    /// Reads stop answering for longer than the daemon's watchdog allows, so it hands control over.
     GameHangs,
     /// Another program holds the lease when the daemon next renews it.
     TakenOver,
@@ -783,7 +783,7 @@ async fn daemon_regains_control_after(loss: ControlLoss, name: &str) {
     assert!(gmind().arg("pair").output().unwrap().status.success());
     let log = home.join("watch.ndjson");
     let mut daemon = gmind();
-    daemon.args(["daemon", "run", "--deadman-timeout-s", "2", "--log"]).arg(&log);
+    daemon.args(["daemon", "run", "--deadman-timeout-s", "1", "--log"]).arg(&log);
     for file in ["stack", "control", "status", "atlas", "overlay"] {
         daemon.arg(format!("--{file}")).arg(home.join(file));
     }

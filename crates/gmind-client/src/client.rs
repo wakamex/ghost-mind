@@ -1,5 +1,6 @@
 //! High-level Ghost Protocol JSON-RPC 2.0 client.
 
+use crate::catalog::time_limit;
 use crate::events::EventFeed;
 use crate::registry::Instance;
 use crate::token_store::TokenRecord;
@@ -38,7 +39,8 @@ pub const VALID_SCOPES: &[&str] = &[
 
 /// An open, handshaken connection to one running EVE Frontier client.
 pub struct Client {
-    transport: Transport,
+    /// None once an answer has not come in time.
+    transport: Option<Transport>,
     auth: Option<Value>,
     control: Arc<Mutex<Option<Value>>>,
     next_id: u64,
@@ -63,7 +65,7 @@ impl Client {
 
     async fn from_transport(transport: Transport) -> Result<Self> {
         let mut client = Self {
-            transport,
+            transport: Some(transport),
             auth: None,
             control: Arc::default(),
             next_id: 1,
@@ -163,17 +165,38 @@ impl Client {
             "method": method,
             "params": params,
         });
-        self.transport.write_json(&message).await?;
-        loop {
-            let reply = self.transport.read_json().await?;
-            if reply["id"] != id {
-                continue;
-            }
-            if let Some(error) = reply.get("error") {
-                return Err(anyhow!(GameError::from_rpc_error(error)));
-            }
-            return Ok(reply["result"].clone());
+        let asked = message["params"]["command"].as_str().unwrap_or(method);
+        let its_own = |reply: Value| (reply["id"] == id).then_some(reply);
+        let reply = self.exchange(&message, asked, time_limit(asked), its_own).await?;
+        match reply.get("error") {
+            Some(error) => Err(anyhow!(GameError::from_rpc_error(error))),
+            None => Ok(reply["result"].clone()),
         }
+    }
+
+    /// Sends `message` and returns the first reply that `take` accepts, within `limit`. When there is none by
+    /// then, the connection is closed, because whatever is wrong with it holds up the next call as well.
+    async fn exchange<T>(
+        &mut self,
+        message: &Value,
+        asked: &str,
+        limit: Duration,
+        take: impl Fn(Value) -> Option<T>,
+    ) -> Result<T> {
+        let transport = self.transport.as_mut().context(NO_CONNECTION)?;
+        let answer = async {
+            transport.write_json(message).await?;
+            loop {
+                if let Some(answer) = take(transport.read_json().await?) {
+                    return Ok(answer);
+                }
+            }
+        };
+        if let Ok(answer) = tokio::time::timeout(limit, answer).await {
+            return answer;
+        }
+        self.transport = None;
+        bail!("the game gave no answer to {asked} within {} s", limit.as_secs_f64())
     }
 
     /// Runs one catalog command, attaching the held writer lease when present and retrying
@@ -244,16 +267,19 @@ impl Client {
             }));
             self.next_id += 1;
         }
-        self.transport.write_json(&Value::Array(frame)).await?;
-        let replies = loop {
-            match self.transport.read_json().await? {
-                Value::Array(items) => break items,
-                // Without room for even one more request on the connection, the game refuses the batch as a whole.
-                refusal if refusal["id"].is_null() && !refusal["error"].is_null() => {
-                    let refused = || Err(anyhow!(GameError::from_rpc_error(&refusal["error"])));
-                    return Ok(calls.iter().map(|_| refused()).collect());
-                }
-                _ => {}
+        let names: Vec<_> = calls.iter().map(|(command, _)| *command).collect();
+        let limit = names.iter().map(|command| time_limit(command)).max().unwrap_or_default();
+        // Without room for even one more request on the connection, the game refuses the batch as a whole.
+        let its_own = |reply: Value| match reply {
+            Value::Array(replies) => Some(Ok(replies)),
+            refusal if refusal["id"].is_null() && !refusal["error"].is_null() => Some(Err(refusal)),
+            _ => None,
+        };
+        let replies = match self.exchange(&Value::Array(frame), &names.join(", "), limit, its_own).await? {
+            Ok(replies) => replies,
+            Err(refusal) => {
+                let refused = || Err(anyhow!(GameError::from_rpc_error(&refusal["error"])));
+                return Ok(calls.iter().map(|_| refused()).collect());
             }
         };
         let mut by_id: HashMap<u64, Value> = replies
@@ -407,8 +433,9 @@ impl Client {
             .filter_map(|v| v.as_str().map(str::to_owned))
             .collect();
         let (sender, receiver) = tokio::sync::mpsc::channel(256);
+        let mut transport = self.transport.take().context(NO_CONNECTION)?;
         tokio::spawn(async move {
-            while let Ok(message) = self.transport.read_json().await {
+            while let Ok(message) = transport.read_json().await {
                 if message.get("id").is_none() && sender.send(message).await.is_err() {
                     break;
                 }
@@ -423,6 +450,8 @@ impl Client {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
+
+const NO_CONNECTION: &str = "the connection was closed, because the game had not answered a call";
 
 /// Times `call_batch` resends rate-limited reads. A refusal that tells neither a wait nor a rate costs about
 /// 2 s, so three keep a daemon tick well inside its 10 s lease heartbeat.
@@ -850,6 +879,22 @@ mod unix_tests {
         assert_eq!(batches[0], ["get_ship_state", "get_vitals", "list_ships"]);
         assert_eq!(batches[1], ["get_vitals"]);
         assert_eq!(batches.len(), 2 + 1 + BATCH_RATE_LIMIT_RETRIES);
+    }
+
+    #[tokio::test]
+    async fn a_call_without_an_answer_ends_and_closes_the_connection() {
+        let mut client = client_of(|method| match method {
+            "ping" => json!({"result": {"pong": true}}),
+            _ => json!({"method": "event"}),
+        })
+        .await;
+        client.ping().await.unwrap();
+        let jump = json!({"jsonrpc": "2.0", "id": 77, "method": "call"});
+        let limit = Duration::from_millis(50);
+        let err = client.exchange(&jump, "jump", limit, |reply| reply["result"].as_u64()).await.unwrap_err();
+        assert_eq!(err.to_string(), "the game gave no answer to jump within 0.05 s");
+        let err = client.ping().await.unwrap_err();
+        assert_eq!(err.to_string(), NO_CONNECTION);
     }
 
     /// The game takes so many requests at once on a connection, and more at a steady rate. Its answers are those

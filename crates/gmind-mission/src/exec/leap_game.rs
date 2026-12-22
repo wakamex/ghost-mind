@@ -35,7 +35,7 @@
 //! and after `bore_s` on one aim the rock is gone within 12 m of it. The laser then cools for 2.3 s.
 
 use crate::daemon::EventSignals;
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 use gmind_client::{GameError, GhostClient, KeptReply, MockClient};
 use serde_json::{Value, json};
@@ -276,8 +276,9 @@ pub(crate) struct LeapGame {
     /// and of each landing.
     pub hits: Vec<(f64, f64)>,
     pub signals: Arc<EventSignals>,
-    /// Time from which on the game answers nothing.
+    /// Time from which on the game answers nothing, and how long the client waits for the first answer.
     pub mute_s: f64,
+    gives_up_after: Duration,
     /// When the client loses the server.
     pub lost_s: f64,
     /// The phase shown while no cast is under way.
@@ -482,6 +483,7 @@ impl LeapGame {
             hits: Vec::new(),
             signals: EventSignals::new(),
             mute_s: f64::INFINITY,
+            gives_up_after: Duration::from_secs(45),
             lost_s: f64::INFINITY,
             phase: None,
             dud: false,
@@ -1392,7 +1394,7 @@ fn turned(from: Vec3, to: Vec3, angle: f64) -> Vec3 {
 
 impl LeapGame {
     pub async fn pass(&mut self, seconds: f64) {
-        tokio::time::advance(Duration::from_secs_f64(seconds)).await;
+        tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
         self.catch_up();
     }
 
@@ -1401,6 +1403,15 @@ impl LeapGame {
         let steps = (self.clock.elapsed().as_secs_f64() / STEP_S + 1e-3).floor();
         self.clock += Duration::from_secs_f64(steps * STEP_S);
         self.advance(steps * STEP_S);
+    }
+
+    /// Whether the game still answers. The client waits some time for that, but only once.
+    async fn answers(&mut self) -> Result<()> {
+        if self.time_s >= self.mute_s {
+            tokio::time::sleep(std::mem::take(&mut self.gives_up_after)).await;
+            bail!("the game gave no answer");
+        }
+        Ok(())
     }
 
     fn take_requests(&mut self, count: usize) {
@@ -1422,9 +1433,7 @@ impl GhostClient for LeapGame {
         *self.calls.entry(command.into()).or_default() += 1;
         self.take_requests(1);
         self.pass(takes_s).await;
-        if self.time_s >= self.mute_s {
-            std::future::pending::<()>().await;
-        }
+        self.answers().await?;
         match self.reply(command, &arguments) {
             Some(reply) => reply,
             None => self.mock.call(command, arguments).await,
@@ -1434,9 +1443,7 @@ impl GhostClient for LeapGame {
     async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
         self.take_requests(calls.len());
         self.pass(READ_S).await;
-        if self.time_s >= self.mute_s {
-            std::future::pending::<()>().await;
-        }
+        self.answers().await?;
         let mut replies = Vec::new();
         for (command, arguments) in calls {
             *self.calls.entry(command.to_string()).or_default() += 1;
