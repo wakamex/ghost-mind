@@ -2985,13 +2985,10 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
                 return Ok(());
             }
-            println!(
-                "Sent rumor {} to {} ({} gift wrap(s) across {} relay(s))",
-                rep.rumor_id,
-                rep.recipients.join(", "),
-                rep.wraps_published,
-                rep.relays.len()
-            );
+            println!("Sent rumor {}", rep.rumor_id);
+            for delivery in &rep.deliveries {
+                println!("  {delivery}");
+            }
             Ok(())
         }
         CommsCommand::Inbox {

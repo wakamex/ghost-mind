@@ -36,7 +36,8 @@ use nostr_sdk::prelude::{
     Client, ClientBuilder, ClientNotification, SignerAuthenticator, StreamExt,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -58,10 +59,29 @@ pub struct InitReport {
 pub struct SendReport {
     pub rumor_id: String,
     pub recipients: Vec<String>,
+    pub deliveries: Vec<Delivery>,
+    /// How many of the copies, our own included, at least one relay took.
     pub wraps_published: usize,
-    pub relays: Vec<String>,
     pub self_copy_published: bool,
     pub recorded_outbox: bool,
+}
+
+/// What the relays made of one recipient's copy of a message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Delivery {
+    pub recipient: String,
+    pub taken_by: Vec<String>,
+    /// The other relays, and why each did not take it.
+    pub failed: BTreeMap<String, String>,
+}
+
+impl fmt::Display for Delivery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let failed: Vec<String> = self.failed.iter().map(|(relay, why)| format!("{relay} ({why})")).collect();
+        let parts = [("taken by ", self.taken_by.join(", ")), ("not taken by ", failed.join(", "))];
+        let parts = parts.iter().filter(|(_, relays)| !relays.is_empty()).map(|(how, relays)| format!("{how}{relays}"));
+        write!(f, "{}: {}", self.recipient, parts.collect::<Vec<_>>().join("; "))
+    }
 }
 
 /// Output returned by `read_inbox`.
@@ -260,9 +280,10 @@ pub async fn update_relays(
     Ok((cfg.relays, published))
 }
 
-/// Publishes a NIP-17 kind 10050 DM inbox relay list (`["relay", url]` tags) to `relays`.
+/// Publishes a NIP-17 kind 10050 DM inbox relay list (`["relay", url]` tags) to `relays`. Fails when none of
+/// them takes it.
 pub async fn publish_dm_relay_list(keys: &Keys, relays: &[String]) -> Result<String> {
-    let client = connect_client(keys, relays).await?;
+    let relays_reached = Relays::reach(keys, relays).await?;
     let mut tags = Vec::with_capacity(relays.len());
     for r in relays {
         tags.push(Tag::parse(["relay", r.as_str()])?);
@@ -270,12 +291,47 @@ pub async fn publish_dm_relay_list(keys: &Keys, relays: &[String]) -> Result<Str
     let event = EventBuilder::new(Kind::InboxRelays, "")
         .tags(tags)
         .finalize(keys)?;
-    let out = client
-        .send_event(&event)
-        .await
-        .context("publishing NIP-17 kind 10050 DM relay list")?;
-    client.disconnect().await;
-    Ok(out.id().to_hex())
+    let published = relays_reached.publish("relay list", &event).await?;
+    relays_reached.client.disconnect().await;
+    if published.taken_by.is_empty() {
+        bail!("no relay took the NIP-17 kind 10050 {published}");
+    }
+    Ok(event.id.to_hex())
+}
+
+/// How long a relay may take to answer.
+const RELAY_ANSWERS_WITHIN: Duration = Duration::from_secs(10);
+
+/// The relays of one command: the client has those it reached, and `down` tells why it did not reach the others.
+struct Relays {
+    client: Client,
+    down: BTreeMap<String, String>,
+}
+
+impl Relays {
+    /// Tries each relay once, so that one that is down costs the command its time only once.
+    async fn reach(keys: &Keys, relays: &[String]) -> Result<Self> {
+        let client = client_for(keys, relays).await?;
+        let tried = client.try_connect().timeout(RELAY_ANSWERS_WITHIN).await;
+        let mut down = BTreeMap::new();
+        for (relay, why) in tried.failed {
+            client.remove_relay(&relay).force().await?;
+            down.insert(relay.to_string(), why);
+        }
+        Ok(Self { client, down })
+    }
+
+    /// Hands an event to the relays, and tells which of them took it.
+    async fn publish(&self, recipient: &str, event: &Event) -> Result<Delivery> {
+        let (mut taken_by, mut failed) = (Vec::new(), self.down.clone());
+        if !self.client.relays().await.is_empty() {
+            let sent = self.client.send_event(event).await.with_context(|| format!("sending to {recipient}"))?;
+            taken_by.extend(sent.success.keys().map(ToString::to_string));
+            taken_by.sort_unstable();
+            failed.extend(sent.failed.into_iter().map(|(relay, why)| (relay.to_string(), why)));
+        }
+        Ok(Delivery { recipient: recipient.to_owned(), taken_by, failed })
+    }
 }
 
 /// Builds an unsigned NIP-17 kind 14 private direct message rumor with all recipient `p` tags,
@@ -538,6 +594,7 @@ pub fn resolve_recipients(
 
 /// Sends a NIP-17/44/59 plain UTF-8 message to one peer or a 2-10 peer `--tribe` room, enforcing
 /// the 32 KiB plaintext limit, local per-recipient send rate limits, and inter-wrap fan-out pacing.
+/// Fails when no relay took the copy of a recipient, and names those who have theirs.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_message(
     config_path: &Path,
@@ -576,20 +633,23 @@ pub async fn send_message(
             .with_context(|| format!("send rate limit reached for \"{alias}\""))?;
     }
 
-    let client = connect_client(&keys, &cfg.relays).await?;
-    let mut wraps_published = 0usize;
+    let relays = Relays::reach(&keys, &cfg.relays).await?;
+    let mut deliveries = Vec::with_capacity(targets.len());
     let pace = Duration::from_millis(cfg.fanout_pace_ms);
 
-    for (idx, (_, pk)) in targets.iter().enumerate() {
+    for (idx, (alias, pk)) in targets.iter().enumerate() {
         if idx > 0 && !pace.is_zero() {
             tokio::time::sleep(pace).await;
         }
         let wrap = wrap_rumor_for_recipient(&keys, pk, rumor.clone()).await?;
-        client
-            .send_event(&wrap)
-            .await
-            .with_context(|| format!("publishing gift wrap to {}", pk.to_hex()))?;
-        wraps_published += 1;
+        deliveries.push(relays.publish(alias, &wrap).await?);
+    }
+    let (reached, lost): (Vec<&Delivery>, Vec<&Delivery>) =
+        deliveries.iter().partition(|delivery| !delivery.taken_by.is_empty());
+    let lost: Vec<String> = lost.iter().map(ToString::to_string).collect();
+    if reached.is_empty() {
+        relays.client.disconnect().await;
+        bail!("no relay took the message for {}", lost.join(", or for "));
     }
 
     // Publish NIP-17 self-copy so our own Nostr clients display sent history; also record rumor ID
@@ -598,16 +658,14 @@ pub async fn send_message(
         tokio::time::sleep(pace).await;
     }
     let self_wrap = wrap_rumor_for_recipient(&keys, &our_pk, rumor.clone()).await?;
-    let self_copy_published = client.send_event(&self_wrap).await.is_ok();
-    if self_copy_published {
-        wraps_published += 1;
-    }
-    client.disconnect().await;
+    let our_alias = cfg.name.as_deref().unwrap_or("self");
+    let self_copy_published = !relays.publish(our_alias, &self_wrap).await?.taken_by.is_empty();
+    let wraps_published = reached.len() + usize::from(self_copy_published);
+    relays.client.disconnect().await;
 
     rl.save(&cfg.rate_limit_path)?;
 
     let mut seen = SeenRumors::load(&cfg.dedup_path, DEFAULT_MAX_SEEN_RUMORS)?;
-    let our_alias = cfg.name.as_deref().unwrap_or("self");
     let recorded_outbox = match ingest_unwrapped_rumor(&our_pk, our_alias, &rumor, &roster, &mut seen, now_s)? {
         IngestOutcome::SelfCopy(rec) => {
             append_inbox_record(&cfg.inbox_path, &rec)?;
@@ -617,11 +675,15 @@ pub async fn send_message(
         _ => false,
     };
 
+    if !lost.is_empty() {
+        let reached: Vec<&str> = reached.iter().map(|delivery| delivery.recipient.as_str()).collect();
+        bail!("no relay took the message for {}. It is on its way to {}", lost.join(", or for "), reached.join(", "));
+    }
     Ok(SendReport {
         rumor_id,
         recipients: targets.into_iter().map(|(a, _)| a).collect(),
+        deliveries,
         wraps_published,
-        relays: cfg.relays,
         self_copy_published,
         recorded_outbox,
     })
@@ -878,6 +940,12 @@ pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
 }
 
 async fn connect_client(keys: &Keys, relays: &[String]) -> Result<Client> {
+    let client = client_for(keys, relays).await?;
+    client.connect().await;
+    Ok(client)
+}
+
+async fn client_for(keys: &Keys, relays: &[String]) -> Result<Client> {
     let client = ClientBuilder::new()
         .authenticator(SignerAuthenticator::new(keys.clone()))
         .build();
@@ -887,13 +955,16 @@ async fn connect_client(keys: &Keys, relays: &[String]) -> Result<Client> {
             .await
             .with_context(|| format!("adding Nostr relay \"{url}\""))?;
     }
-    client.connect().await;
     Ok(client)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nostr::message::MachineReadablePrefix;
+    use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilder, WritePolicy, WritePolicyResult};
+    use std::net::SocketAddr;
+    use std::pin::Pin;
 
     #[tokio::test]
     async fn nip17_gift_wrap_round_trip_roster_gate_revocation_self_copy_and_dedup() {
@@ -1087,10 +1158,126 @@ mod tests {
         assert_eq!(loaded_keys.public_key().to_bech32().unwrap(), rep.npub);
     }
 
+    /// Refuses every event addressed to one member.
+    #[derive(Debug)]
+    struct Refuses(PublicKey);
+
+    impl WritePolicy for Refuses {
+        fn admit_event<'a>(
+            &'a self,
+            event: &'a Event,
+            _: &'a SocketAddr,
+        ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
+            let refused = event.tags.public_keys().any(|member| member == self.0);
+            Box::pin(async move {
+                match refused {
+                    true => WritePolicyResult::reject(MachineReadablePrefix::Blocked, "not on this relay"),
+                    false => WritePolicyResult::Accept,
+                }
+            })
+        }
+    }
+
+    /// A relay on this machine, with its address. Another program may get its port first, so it tries again.
+    async fn relay(build: impl Fn() -> LocalRelayBuilder) -> (LocalRelay, String) {
+        loop {
+            let relay = build().build();
+            if relay.run().await.is_ok() {
+                let url = relay.url().await.to_string();
+                return (relay, url);
+            }
+        }
+    }
+
+    /// The address of a relay that does not run.
+    fn nowhere() -> String {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        format!("ws://127.0.0.1:{port}")
+    }
+
+    /// A member with these relays, who knows the `others`.
+    struct Member {
+        config: PathBuf,
+        roster: PathBuf,
+        npub: String,
+    }
+
+    impl Member {
+        async fn new(dir: &Path, name: &str, relays: &[&str]) -> Self {
+            let config = dir.join(name).join("comms.toml");
+            let relays = relays.iter().map(ToString::to_string).collect();
+            let report = init_comms(&config, Some(name.into()), relays, PeerKind::Agent, false, false).await.unwrap();
+            Self { roster: dir.join(name).join("roster.toml"), config, npub: report.npub }
+        }
+
+        fn knows(&self, others: &[(&str, &Member)]) {
+            let mut roster = TribeRoster::default();
+            for (alias, other) in others {
+                let (alias, npub) = (alias.to_string(), other.npub.clone());
+                roster.upsert_peer(PeerEntry { alias, npub, kind: PeerKind::Agent, revoked: false });
+            }
+            gmind_mission::save_roster_to(&self.roster, &roster).unwrap();
+        }
+
+        /// Writes to one of them, or to all.
+        async fn send(&self, to: Option<&str>, body: &str) -> Result<SendReport> {
+            send_message(&self.config, &self.roster, to, to.is_none(), body, None, None).await
+        }
+
+        /// What it has written and received so far.
+        async fn inbox(&self) -> Vec<String> {
+            let report = read_inbox(&self.config, &self.roster, &InboxQueryOptions::default()).await.unwrap();
+            report.records.into_iter().map(|record| record.untrusted_body).collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_that_no_relay_takes_is_an_error_and_the_report_names_those_that_took_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (down, bob_id) = (nowhere(), Keys::generate());
+        let (_relay, up) = relay(LocalRelayBuilder::default).await;
+        let refuses = || LocalRelayBuilder::default().write_policy(Refuses(bob_id.public_key()));
+        let (_strict, strict) = relay(refuses).await;
+        let bob = Member { npub: bob_id.public_key().to_bech32().unwrap(), ..Member::new(dir.path(), "bob", &[&up]).await };
+        let carol = Member::new(dir.path(), "carol", &[&up]).await;
+        let alice = |name: &'static str, relays: Vec<String>| {
+            let (dir, bob, carol) = (dir.path(), &bob, &carol);
+            async move {
+                let relays: Vec<&str> = relays.iter().map(String::as_str).collect();
+                let alice = Member::new(dir, name, &relays).await;
+                alice.knows(&[("bob", bob), ("carol", carol)]);
+                alice
+            }
+        };
+
+        let lost = alice("lost", vec![down.clone()]).await;
+        let err = lost.send(Some("bob"), "anyone there?").await.unwrap_err().to_string();
+        assert!(err.contains(&format!("no relay took the message for bob: not taken by {down} (")), "{err}");
+        assert!(lost.inbox().await.is_empty(), "it counts as sent");
+        let keys = load_nostr_keys(&CommsConfig::load(&lost.config).unwrap().key_path).unwrap();
+        let err = publish_dm_relay_list(&keys, std::slice::from_ref(&down)).await.unwrap_err().to_string();
+        assert!(err.contains("no relay took") && err.contains(&down), "{err}");
+
+        let half = alice("half", vec![up.clone(), down.clone()]).await;
+        let began = std::time::Instant::now();
+        let sent = half.send(Some("bob"), "gate clear").await.unwrap();
+        assert!(began.elapsed() < RELAY_ANSWERS_WITHIN, "it waited for the relay that is down");
+        let delivery = &sent.deliveries[0];
+        assert_eq!((delivery.recipient.as_str(), &delivery.taken_by), ("bob", &vec![up.clone()]), "{sent:?}");
+        assert!(delivery.failed.contains_key(&down) && sent.self_copy_published, "{sent:?}");
+        assert_eq!((sent.wraps_published, half.inbox().await), (2, vec!["gate clear".to_owned()]));
+
+        // Carol gets hers, so it counts as sent all the same.
+        let strict_only = alice("strict", vec![strict.clone()]).await;
+        let err = strict_only.send(None, "fleet up").await.unwrap_err().to_string();
+        assert!(err.contains("for bob: not taken by ") && err.contains("not on this relay"), "{err}");
+        assert!(err.ends_with("It is on its way to carol"), "{err}");
+        assert_eq!(strict_only.inbox().await, ["fleet up"]);
+    }
+
     #[tokio::test]
     async fn end_to_end_local_relay_send_sync_unread_cursor_and_roster_drop() {
-        let mock = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
-        let url = mock.url().await.to_string();
+        let (_relay, url) = relay(LocalRelayBuilder::default).await;
 
         let dir = tempfile::tempdir().unwrap();
         let alice_cfg = dir.path().join("alice/comms.toml");
