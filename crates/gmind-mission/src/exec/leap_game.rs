@@ -78,6 +78,8 @@ const GATE_REACH_M: f64 = 2_500.0;
 /// Times after the order to jump at which the game names the next system, has the ship nowhere, and has
 /// it there, and at which its Strain ends.
 const JUMP_S: [f64; 4] = [6.0, 6.7, 8.4, 13.8];
+/// How long before the ship is in the next system the shell can show the Strain of the way there.
+const STRAIN_AHEAD_S: f64 = 1.8;
 /// Time from the lay of the Torches to the end of their cast, and the times of the jump that follows a cast to
 /// the next system, without Strain at its end. The status shows the last cast for a moment after the lay.
 const LAID_S: f64 = 22.8;
@@ -935,7 +937,8 @@ impl LeapGame {
                 json!({"laid": true, "lanterns": ids, "target": 30_000_002, "target_id": args["target_id"]})
             }
             "get_shell_status" if self.jumped_s.is_some() => {
-                let armed = matches!(self.jump_stage(), 2 | 3);
+                let begins = self.jumped_s.unwrap() + self.jump_times[0] - STRAIN_AHEAD_S;
+                let armed = self.time_s >= begins && self.jump_stage() < 4;
                 json!({"shell_points": 2.0, "shell_points_cap": 100.0, "effects": [{
                     "key": "temporal_drift", "name": "Strain", "armed": armed, "triggered": false,
                     "grace": if armed { 0.1 } else { 0.0 }

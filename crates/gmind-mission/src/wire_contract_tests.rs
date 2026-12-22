@@ -1428,67 +1428,8 @@ async fn build_3871971_break_chance_break_warning_held_still_locus_and_other_fue
 }
 
 #[tokio::test]
-async fn post_jump_transient_strain_holds_without_escape_cast_but_high_grace_still_escapes() {
-    let dir = temp_dir("post_jump_strain");
-    let mut client = MockClient::new();
-    seed_real_stillness_combat_env(&mut client, true);
-    client.set_default("list_ships", json!({"count": 0, "ships": []}));
-    client.set_default(
-        "get_vitals",
-        json!({
-            "capacitor": 257.0,
-            "capacitor_capacity": 257.0,
-            "fuel": 1400.0,
-            "fuel_capacity": 1400.0,
-            "hull_damage": 0.0,
-            "hull_hp": 2100.0
-        }),
-    );
-    // Tick 1: system 30000001, no strain.
-    // Tick 2: jumped to system 30000002, transient post-jump Strain (armed=true, grace=0.10) -> MUST hold, 0 escapes!
-    // Tick 3: still in 30000002, high-grace Strain (armed=true, grace=0.35) -> MUST escape immediately!
-    client.push_reply(
-        "get_ship_state",
-        json!({"ball_id": "9000000000000000001", "in_space": true, "position": [10_000.0, 0.0, 0.0], "solar_system_id": 30000001, "speed": 0.0}),
-    );
-    client.set_default(
-        "get_ship_state",
-        json!({"ball_id": "9000000000000000001", "in_space": true, "position": [10_000.0, 0.0, 0.0], "solar_system_id": 30000002, "speed": 0.0}),
-    );
-    client.push_reply(
-        "get_shell_status",
-        json!({"shell_points": 0.0, "shell_points_cap": 100.0, "effects": [{"key": "temporal_drift", "name": "Strain", "armed": false, "grace": 0.0, "triggered": false}]}),
-    );
-    client.push_reply(
-        "get_shell_status",
-        json!({"shell_points": 0.0, "shell_points_cap": 100.0, "effects": [{"key": "temporal_drift", "name": "Strain", "armed": true, "grace": 0.10, "triggered": false}]}),
-    );
-    client.set_default(
-        "get_shell_status",
-        json!({"shell_points": 0.0, "shell_points_cap": 100.0, "effects": [{"key": "temporal_drift", "name": "Strain", "armed": true, "grace": 0.35, "triggered": false}]}),
-    );
-    client.push_reply(
-        "get_cast_status",
-        json!({"arrival": null, "charging": false, "phase": null, "plot": null}),
-    );
-    client.push_reply(
-        "get_cast_status",
-        json!({"arrival": null, "charging": false, "phase": null, "plot": null}),
-    );
-    client.push_reply(
-        "get_cast_status",
-        json!({"arrival": null, "charging": false, "phase": null, "plot": null}),
-    );
-    client.push_reply(
-        "get_cast_status",
-        json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "aligning": true, "off_rad": 0.001}}),
-    );
-    client.set_default(
-        "get_cast_status",
-        json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}),
-    );
-
-    // Part A: 2 ticks (jump + grace 0.10 transient) -> 0 escapes, 0 cast_plot calls.
+async fn strain_is_escaped_only_once_its_grace_outgrows_that_of_a_change_of_system() {
+    let dir = temp_dir("strain");
     let mut cfg = DaemonConfig::with_defaults(dir.join("stack.toml")).unwrap();
     cfg.control_file = dir.join("control.json");
     cfg.status_file = dir.join("status.json");
@@ -1496,82 +1437,57 @@ async fn post_jump_transient_strain_holds_without_escape_cast_but_high_grace_sti
     cfg.max_ticks = 2;
     let opts = RunOptions {
         poll_interval: Duration::ZERO,
-        limits: SafetyLimits {
-            self_character_id: Some(1000001),
-            ..SafetyLimits::default()
-        },
+        limits: SafetyLimits { self_character_id: Some(1000001), ..SafetyLimits::default() },
         ..RunOptions::default()
     };
-    let rep2 = run_arbiter_daemon_session(
-        &mut client,
-        &cfg,
-        &LocalOverlay::default(),
-        &opts,
-        0,
-        EventSignals::new(),
-        LeaseHeartbeat::new(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        rep2.guard_escapes, 0,
-        "transient post-jump Strain (grace 0.10) must hold without firing an escape cast"
-    );
-    assert!(
-        !client.history().iter().any(|c| c.command == "cast_plot"),
-        "transient post-jump Strain must not plot an escape cast"
-    );
-
-    // Part B: 3 ticks on a fresh session where tick 3 raises grace to 0.35 -> MUST escape!
-    let mut client2 = MockClient::new();
-    seed_real_stillness_combat_env(&mut client2, true);
-    client2.set_default("list_ships", json!({"count": 0, "ships": []}));
-    client2.set_default(
-        "get_vitals",
-        json!({"capacitor": 257.0, "capacitor_capacity": 257.0, "fuel": 1400.0, "fuel_capacity": 1400.0, "hull_damage": 0.0, "hull_hp": 2100.0}),
-    );
-    client2.push_reply(
-        "get_ship_state",
-        json!({"ball_id": "9000000000000000001", "in_space": true, "position": [10_000.0, 0.0, 0.0], "solar_system_id": 30000001, "speed": 0.0}),
-    );
-    client2.set_default(
-        "get_ship_state",
-        json!({"ball_id": "9000000000000000001", "in_space": true, "position": [10_000.0, 0.0, 0.0], "solar_system_id": 30000002, "speed": 0.0}),
-    );
-    client2.push_reply(
-        "get_shell_status",
-        json!({"shell_points": 0.0, "shell_points_cap": 100.0, "effects": [{"key": "temporal_drift", "name": "Strain", "armed": false, "grace": 0.0, "triggered": false}]}),
-    );
-    client2.push_reply(
-        "get_shell_status",
-        json!({"shell_points": 0.0, "shell_points_cap": 100.0, "effects": [{"key": "temporal_drift", "name": "Strain", "armed": true, "grace": 0.10, "triggered": false}]}),
-    );
-    client2.set_default(
-        "get_shell_status",
-        json!({"shell_points": 0.0, "shell_points_cap": 100.0, "effects": [{"key": "temporal_drift", "name": "Strain", "armed": true, "grace": 0.35, "triggered": false}]}),
-    );
-    client2.push_reply("get_cast_status", json!({"arrival": null, "charging": false, "phase": null, "plot": null}));
-    client2.push_reply("get_cast_status", json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "aligning": true, "off_rad": 0.001}}));
-    client2.set_default("get_cast_status", json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}));
-    cfg.max_ticks = 3;
-    let rep3 = run_arbiter_daemon_session(
-        &mut client2,
-        &cfg,
-        &LocalOverlay::default(),
-        &opts,
-        0,
-        EventSignals::new(),
-        LeaseHeartbeat::new(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        rep3.guard_escapes, 1,
-        "post-jump Strain reaching grace >= 0.30 must immediately trigger P0 escape cast"
-    );
-    assert!(client2.history().iter().any(|c| c.command == "cast_commit"));
+    for (graces, escapes) in [([0.03, 0.17], 0), ([0.17, 0.30], 1)] {
+        let mut client = MockClient::new();
+        seed_real_stillness_combat_env(&mut client, true);
+        client.set_default("list_ships", json!({"count": 0, "ships": []}));
+        client.set_default(
+            "get_vitals",
+            json!({
+                "capacitor": 257.0, "capacitor_capacity": 257.0, "fuel": 1400.0, "fuel_capacity": 1400.0,
+                "hull_damage": 0.0, "hull_hp": 2100.0
+            }),
+        );
+        client.set_default(
+            "get_ship_state",
+            json!({
+                "ball_id": "9000000000000000001", "in_space": true, "position": [10_000.0, 0.0, 0.0],
+                "solar_system_id": 30000002, "speed": 0.0
+            }),
+        );
+        let strain = graces.map(|grace| {
+            let effect = json!({
+                "key": "temporal_drift", "name": "Strain", "armed": true, "grace": grace, "triggered": false
+            });
+            json!({"shell_points": 0.0, "shell_points_cap": 100.0, "effects": [effect]})
+        });
+        client.push_reply("get_shell_status", strain[0].clone());
+        client.set_default("get_shell_status", strain[1].clone());
+        let lined_up = json!({"aligned": true, "aligning": true, "off_rad": 0.001});
+        client.push_reply("get_cast_status", json!({"arrival": null, "phase": null, "plot": null}));
+        client.push_reply("get_cast_status", json!({"arrival": null, "phase": null, "plot": lined_up}));
+        let arrival = json!({"outcome": "arrived"});
+        client.set_default("get_cast_status", json!({"arrival": arrival, "phase": null, "plot": null}));
+        let report = run_arbiter_daemon_session(
+            &mut client,
+            &cfg,
+            &LocalOverlay::default(),
+            &opts,
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap();
+        let casts = client.history().iter().filter(|c| c.command == "cast_commit").count();
+        assert_eq!((report.guard_escapes, casts as u64), (escapes, escapes), "{graces:?}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
 
 #[tokio::test]
 async fn harvest_parked_ok_verifies_null_speed_ships_and_blocks_movers_or_excess_count() {

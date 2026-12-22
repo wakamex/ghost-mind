@@ -716,10 +716,14 @@ pub struct WorldState {
     pub mission_goal: Option<Vec3>,
 }
 
+/// Grace from which armed Strain is a danger. It grows by 1/30 a second, and Strain begins to harm the
+/// Shell at 1. Every change of system arms it too, for up to 8 s and a grace of up to 0.17.
+const STRAIN_DANGER_GRACE: f64 = 0.30;
+
 impl WorldState {
-    /// True when Rift Strain is armed, triggered, or accumulating grace.
+    /// True when Strain harms the Shell or is on its way there.
     pub fn strain_active(&self) -> bool {
-        self.strain_armed || self.strain_triggered || self.strain_grace > 0.01
+        self.strain_triggered || self.strain_grace >= STRAIN_DANGER_GRACE
     }
 
     /// True when Feral Corruption is armed, triggered, or accumulating grace (unless Psyche immune).
@@ -4321,7 +4325,7 @@ mod tests {
     }
 
     #[test]
-    fn row4_strain_and_corruption_armed_and_triggered_open_contact_and_respect_psyche_immune() {
+    fn row4_strain_and_corruption_open_contact_and_respect_psyche_immune() {
         let cal = SafetyCalibration::default();
         let cover = rock("ingot", [0.0, 20_000.0, 0.0], 400.0, false);
         let base = WorldState {
@@ -4334,7 +4338,7 @@ mod tests {
         };
 
         for (label, mutate) in [
-            ("strain_armed", Box::new(|w: &mut WorldState| w.strain_armed = true) as Box<dyn Fn(&mut WorldState)>),
+            ("strain_grace", Box::new(|w: &mut WorldState| w.strain_grace = 0.3) as Box<dyn Fn(&mut WorldState)>),
             ("strain_triggered", Box::new(|w: &mut WorldState| w.strain_triggered = true)),
             ("corruption_armed", Box::new(|w: &mut WorldState| w.corruption_armed = true)),
             ("corruption_triggered", Box::new(|w: &mut WorldState| w.corruption_triggered = true)),
@@ -4347,6 +4351,12 @@ mod tests {
                 "{label} must open StrainAndCorruption with escape plan, got {res:?}"
             );
         }
+
+        // A change of system arms Strain as well, and takes it back within 8 s.
+        let mut passing = base.clone();
+        passing.strain_armed = true;
+        passing.strain_grace = 0.17;
+        assert!(chain(&passing, &RiskEnvelope::default(), &cal).is_closed());
 
         // Psyche Inoculation immunity suppresses Corruption without suppressing Strain.
         let mut immune = base.clone();
@@ -4935,7 +4945,7 @@ mod tests {
     #[test]
     fn strain_escape_never_hides_behind_fault_and_clears_deposit_and_rift_centre_by_100km() {
         // Reproduces 2026-12-20 05:43:10 UTC in BinarySystem: ship landed 25 km from Rough Young
-        // Fault and 60 km from TestRift at 32.8 K with Strain armed (grace 0.0).
+        // Fault and 60 km from TestRift at 32.8 K with Strain armed, here 9 s later.
         let ship = [500_000_000.0, 0.0, 0.0];
         let fault_pos = add(ship, [23_523.0, -6_922.7, -10_598.6]);
         let rift_centre = add(ship, [-45_000.0, 20_000.0, 34_000.0]);
@@ -4946,7 +4956,7 @@ mod tests {
             sunlit_external_k: 32.8,
             internal_k: 68.8,
             strain_armed: true,
-            strain_grace: 0.0,
+            strain_grace: 0.3,
             // Even if a Rough Young Fault somehow appeared in occluders, it must be rejected.
             occluders: vec![LiveOccluder {
                 ball_id: "fault-1".into(),

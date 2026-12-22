@@ -72,7 +72,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 use tokio::time::Instant;
 
 /// Minimum fuel bay level (kg) before the idle/P1 fuel guard automatically refuels from cargo.
@@ -1706,14 +1705,6 @@ async fn wait_for_system(config: &DaemonConfig, status: &mut DaemonStatus, signa
     signals.wait_or_timeout(SOON.min(config.tick_interval)).await;
 }
 
-/// Hold window after a Stargate jump during which EVE Frontier's transient post-jump
-/// `temporal_drift` ("Strain", observed 5-7 s with grace 0.03-0.15 across 9/9 live gate jumps)
-/// is allowed to disarm in place instead of burning a 300 Gm escape cast on every gate jump.
-const POST_JUMP_STRAIN_HOLD: Duration = Duration::from_secs(15);
-/// Maximum `strain_grace` tolerated during `POST_JUMP_STRAIN_HOLD`; grace >= 0.30 or
-/// `strain_triggered == true` escapes immediately.
-const POST_JUMP_STRAIN_MAX_GRACE: f64 = 0.30;
-
 /// Runs the single-owner tick-driven arbiter daemon session over an authenticated `GhostClient`.
 ///
 /// Replaces blocking inline stack execution with one owner loop:
@@ -1859,7 +1850,6 @@ async fn run_arbiter_daemon_session_inner(
     let mut prev_solar_system_id: Option<u64> = None;
     let mut prev_ship_pos: Option<Vec3> = None;
     let mut prev_hull_damage: Option<(f64, Instant)> = None;
-    let mut last_jump_at: Option<Instant> = None;
     let mut last_chain_key: Option<String> = None;
     let mut recent_escape_occluders: Vec<(String, Instant)> = Vec::new();
     let mut recent_contacts: Vec<(Vec3, Instant)> = Vec::new();
@@ -2040,8 +2030,6 @@ async fn run_arbiter_daemon_session_inner(
 
         let gate_jumps = signals.take_gate_jumps();
         let prev_sys_before_tick = prev_solar_system_id;
-        let sys_changed = snap.solar_system_id != 0
-            && prev_solar_system_id.is_some_and(|prev| prev != snap.solar_system_id);
         if snap.solar_system_id != 0 {
             prev_solar_system_id = Some(snap.solar_system_id);
         }
@@ -2053,33 +2041,30 @@ async fn run_arbiter_daemon_session_inner(
         {
             let _ = atlas.save(path);
         }
-        if sys_changed || !gate_jumps.is_empty() {
-            last_jump_at = Some(Instant::now());
-            if !escape.active
-                && let Some(jump) = gate_jumps.last()
-                && let Some(ref sink) = base_options.log
-            {
-                let map_info = client
-                    .call("get_map_info", json!({"system": ""}))
-                    .await
-                    .ok();
-                let (dest_name, dest_security, dest_status) = map_info
-                    .as_ref()
-                    .map(extract_system_security)
-                    .unwrap_or((None, None, None));
-                sink.write(
-                    "decision",
-                    "gate_jump",
-                    json!({
-                        "source": "passive",
-                        "origin_system_id": jump.from,
-                        "dest_system_id": jump.to,
-                        "dest_system_name": dest_name,
-                        "dest_security": dest_security,
-                        "dest_status": dest_status,
-                    }),
-                );
-            }
+        if !escape.active
+            && let Some(jump) = gate_jumps.last()
+            && let Some(ref sink) = base_options.log
+        {
+            let map_info = client
+                .call("get_map_info", json!({"system": ""}))
+                .await
+                .ok();
+            let (dest_name, dest_security, dest_status) = map_info
+                .as_ref()
+                .map(extract_system_security)
+                .unwrap_or((None, None, None));
+            sink.write(
+                "decision",
+                "gate_jump",
+                json!({
+                    "source": "passive",
+                    "origin_system_id": jump.from,
+                    "dest_system_id": jump.to,
+                    "dest_system_name": dest_name,
+                    "dest_security": dest_security,
+                    "dest_status": dest_status,
+                }),
+            );
         }
 
         if let Some(landed_in) = signals.take_cast_arrived()
@@ -2451,21 +2436,6 @@ async fn run_arbiter_daemon_session_inner(
                     *cargo_counts.entry(name.to_ascii_lowercase()).or_insert(0) += qty;
                 }
             }
-        }
-
-        // Suppress EVE Frontier's 5-7 s transient post-jump Strain arm (`grace < 0.30`,
-        // `triggered == false`, within 15 s of jumping systems) while holding mission execution
-        // until it disarms. Real Rift/mass Strain (outside the jump window, `grace >= 0.30`,
-        // `triggered == true`, or still armed past 15 s) opens `StrainAndCorruption` immediately.
-        let post_jump_strain_hold = last_jump_at
-            .is_some_and(|t| t.elapsed() < POST_JUMP_STRAIN_HOLD)
-            && ws.strain_armed
-            && !ws.strain_triggered
-            && ws.strain_grace < POST_JUMP_STRAIN_MAX_GRACE;
-        if post_jump_strain_hold {
-            ws.strain_armed = false;
-            ws.strain_grace = 0.0;
-            status.last_event = Some("post_jump_strain_settle".into());
         }
 
         let mut tick_env = env;
@@ -3079,7 +3049,7 @@ async fn run_arbiter_daemon_session_inner(
         // 3. P2..PN GOALS: evaluate every active goal in priority order against live ArbiterWorld
         //    (suppressed while emergency park-now hold or post-jump Strain settle hold is active).
         let mut completed_indices = Vec::new();
-        if park_reason.is_none() && !post_jump_strain_hold {
+        if park_reason.is_none() {
             for (idx, g) in state.goals.iter_mut().enumerate() {
                 match g.tick(&world, &state.delivered, base_options) {
                     GoalTick::Propose(mut props) => proposals.append(&mut props),
@@ -4034,6 +4004,7 @@ mod tests {
     use crate::telemetry::LoggingClient;
     use ghost_world::shapes::{add, normalize, scale};
     use gmind_client::{GameError, MockClient};
+    use std::time::Duration;
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
