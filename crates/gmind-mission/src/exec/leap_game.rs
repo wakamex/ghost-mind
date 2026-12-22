@@ -102,8 +102,13 @@ pub(crate) struct LeapGame {
     pub gate: Option<(Vec3, f64)>,
     /// When the ship was sent through the gate.
     pub jumped_s: Option<f64>,
+    /// Name of each player ship around, where it is at the start, and its velocity, which the game does
+    /// not give.
+    pub players: Vec<(&'static str, Vec3, Vec3)>,
     /// Control file in which someone asks for a stop as soon as a Leap engages.
     pub stop_file: Option<std::path::PathBuf>,
+    /// Something else that happens at this time.
+    pub then: Option<(f64, Box<dyn FnOnce()>)>,
     plotted: Option<Vec3>,
     /// When the nose will be on the line of the plotted cast.
     lined_up_s: f64,
@@ -141,7 +146,13 @@ impl LeapGame {
             ("list_charges", json!({"loaded": {"type_name": "Lens"}, "available": []})),
             ("get_collision_shapes", json!({"shapes": []})),
             ("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]})),
-            ("list_abilities", json!({"ship_powered": true, "modules": [{"module_id": LEAP_ID, "name": "Leap", "online": true}]})),
+            ("list_abilities", json!({"ship_powered": true, "modules": [
+                {"module_id": LEAP_ID, "name": "Leap", "online": true, "abilities": [
+                    {"ability": "activate_effect", "commands": ["activate_module"], "usable": true}
+                ]},
+                {"module_id": 103, "name": "Leap Twin Booster", "online": true, "abilities": []},
+                {"module_id": 104, "name": "Leap Twin Booster", "online": true, "abilities": []}
+            ]})),
             ("list_modules", json!({"modules": [
                 {"module_id": LEAP_ID, "type_name": "Leap", "online": true, "slot_online": true},
                 {"module_id": 103, "type_name": "Leap Twin Booster", "online": true, "slot_online": true},
@@ -188,7 +199,9 @@ impl LeapGame {
             cuts_s: Vec::new(),
             gate: None,
             jumped_s: None,
+            players: Vec::new(),
             stop_file: None,
+            then: None,
             plotted: None,
             lined_up_s: 0.0,
             landing: None,
@@ -319,6 +332,9 @@ impl LeapGame {
 
     /// What the game does by itself, with the events that tell of it.
     fn happen(&mut self) {
+        if let Some((_, act)) = self.then.take_if(|(at, _)| self.time_s >= *at) {
+            act();
+        }
         if let Some(jumped_s) = self.jumped_s {
             let now = |at: f64| (self.time_s - jumped_s - at).abs() < STEP_S / 2.0;
             if now(JUMP_S[0]) {
@@ -357,12 +373,20 @@ impl LeapGame {
         }
     }
 
+    fn players_now(&self) -> impl Iterator<Item = (&'static str, Vec3)> {
+        let players = self.players.iter();
+        players.map(|(name, start, velocity)| (*name, add(*start, scale(*velocity, self.time_s))))
+    }
+
     /// Where a ball is, and its radius.
     fn ball(&self, id: &str) -> Option<(Vec3, f64)> {
         match id {
             "rock-1" => self.rock,
             "gate-1" => self.gate,
-            _ => self.wrecks.iter().find(|w| w.0 == id).map(|w| (w.2, 0.0)),
+            _ => (self.wrecks.iter().map(|w| (w.0, w.2)))
+                .chain(self.players_now())
+                .find(|ball| ball.0 == id)
+                .map(|ball| (ball.1, 0.0)),
         }
     }
 
@@ -430,6 +454,13 @@ impl LeapGame {
             "list_ships" if self.jump_stage() == 2 => {
                 let why = "The ship is not in space";
                 return Some(Err(anyhow!(GameError::new(-32000, "not_in_space", why))));
+            }
+            "list_ships" if !self.players.is_empty() => {
+                let ships = self.players_now().map(|(name, place)| {
+                    let distance = norm(sub(place, self.position));
+                    json!({"ball_id": name, "pilot_name": name, "npc": false, "distance": distance, "speed": null})
+                });
+                json!({"ships": ships.collect::<Vec<_>>()})
             }
             "get_shell_status" if self.jumped_s.is_some() => {
                 let armed = matches!(self.jump_stage(), 2 | 3);

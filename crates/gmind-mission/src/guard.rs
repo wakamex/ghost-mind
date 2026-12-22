@@ -18,7 +18,7 @@ use crate::runner::{
 };
 use crate::safety::{
     SafetySnapshot, StaggeredPollCache, build_live_world_state, build_live_world_state_cached,
-    is_cast_plotted, read_safety_snapshot,
+    is_cast_plotted, mark_group_fire, read_safety_snapshot,
 };
 use anyhow::{Result, bail};
 pub use ghost_world::cast::{
@@ -581,6 +581,7 @@ pub async fn evaluate_guard_chain(
     if snap.hull_damage > baseline_hull_damage + 0.5 {
         ws.threats.hull_damage_rose = true;
     }
+    mark_group_fire(&mut ws, snap);
     let env = RiskEnvelope::default();
     let cal = SafetyCalibration::default();
     let state = chain(&ws, &env, &cal);
@@ -605,6 +606,7 @@ async fn evaluate_guard_chain_cached(
     if snap.hull_damage > baseline_hull_damage + 0.5 {
         ws.threats.hull_damage_rose = true;
     }
+    mark_group_fire(&mut ws, snap);
     let env = RiskEnvelope::default();
     let cal = SafetyCalibration::default();
     let state = chain(&ws, &env, &cal);
@@ -1372,6 +1374,40 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_step_leaps_away_from_a_group_before_it_does_anything_else() {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        // Three ships that come from 20 km and pass 3 km beside the ship.
+        game.players = ["First", "Second", "Third"]
+            .map(|name| (name, [500_000.0, 3_000.0, 20_000.0], [0.0, 0.0, -500.0]))
+            .into();
+        let gear = json!({"modules": [
+            {"module_id": 102, "type_name": "Leap", "online": true},
+            {"module_id": 103, "type_name": "Leap Twin Booster", "online": true},
+            {"module_id": 104, "type_name": "Leap Twin Booster", "online": true},
+            {"module_id": 107, "type_name": "Torchlighter", "online": true},
+            {"module_id": 108, "type_name": "Cast Torch", "online": true}
+        ]});
+        game.mock.set_default("list_modules", gear);
+        let wait = crate::step::parse_mission_str(r#"[{"do": "wait", "seconds": 60}]"#).unwrap();
+        let options = RunOptions {
+            limits: crate::safety::SafetyLimits {
+                sunlit_k: 600.0,
+                overheat_margin_k: 0.0,
+                ..Default::default()
+            },
+            ..RunOptions::default()
+        };
+        let err = crate::runner::run_mission(&mut game, &wait, &options).await.unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("if every player in reach fired"), "{err}");
+        assert_eq!(game.engaged.len(), 1, "{err}");
+        let (seconds, place) = game.engaged[0];
+        let range = norm(sub(place, [500_000.0, 3_000.0, 20_000.0 - 500.0 * seconds]));
+        assert!(range < 12_500.0, "it left {range:.0} m from them already");
+        assert!(game.plots.is_empty() || game.released[0].0 > seconds, "{err}");
+    }
+
     #[test]
     fn cold_space_candidates_avoid_stars_and_kill_zones() {
         let ws = WorldState {
@@ -1466,6 +1502,7 @@ mod tests {
             capacitor: 200.0,
             capacitor_capacity: 250.0,
             fuel: 400.0,
+            danger: None,
             nearby_players: Vec::new(),
             all_players: Vec::new(),
             aggressors: Vec::new(),

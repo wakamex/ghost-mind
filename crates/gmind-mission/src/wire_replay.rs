@@ -15,7 +15,7 @@ use crate::guard::close_armed_attacker_needs_leap_first;
 use crate::overlay::LocalOverlay;
 use crate::resolve::parse_vec3;
 use crate::runner::RunOptions;
-use crate::safety::{SafetyLimits, snapshot_from_values};
+use crate::safety::{SafetyLimits, group_fire, snapshot_from_values};
 use anyhow::{Context, Result};
 use ghost_world::safety_filter::{
     LiveOccluder, RiskEnvelope, SafetyCalibration, chain,
@@ -1306,7 +1306,10 @@ pub fn replay_wire_logs(
                         self_character_id: state.self_character_id,
                         ..SafetyLimits::default()
                     });
-                    let snap = snapshot_from_values(ship, temp, shell, vitals, ships, &limits);
+                    let mut snap = snapshot_from_values(ship, temp, shell, vitals, ships, &limits);
+                    if let (Some(abilities), Some(dock)) = (&state.abilities, &state.dock_status) {
+                        snap.danger = group_fire(&snap, &limits, abilities, dock);
+                    }
 
                     // Verify own-character and unpiloted hull filtering on real live list_ships.
                     if let Some(self_id) = state.self_character_id {

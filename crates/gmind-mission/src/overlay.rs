@@ -5,6 +5,7 @@
 //! compiled safety limits; it can never loosen them.
 
 use crate::fuel::FuelPolicy;
+use crate::group_fire::Arms;
 use crate::resolve::{norm, sub};
 use crate::safety::{NearbyShipSummary, SafetyLimits, SafetySnapshot};
 use anyhow::{Context, Result};
@@ -12,6 +13,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+/// File beside the overlay file that says what other players shoot with. See [`Arms`].
+pub const WEAPONS_FILE: &str = "gmind-weapons.json";
 
 /// One private avoid zone (for example a known hostile camp or kill zone).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -113,9 +119,11 @@ pub struct LocalOverlay {
     pub max_shell_injuries: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_overheat_margin_k: Option<f64>,
-    /// When `true`, flights, casts, and jumps watch parked non-hostile pilots beyond 5 km instead
-    /// of aborting (matching `ContactTracker` tiered company rules for parked gate traffic).
-    /// Setting `false` restores strict 25 km refusal on all parked players.
+    /// While the Leap is not ready to get the ship away, distance decides about other players. When
+    /// `true`, flights, casts, and jumps then watch parked non-hostile pilots beyond 5 km instead of
+    /// aborting (matching `ContactTracker` tiered company rules for parked gate traffic). Setting
+    /// `false` keeps strict 25 km refusal on all players at all times, as does a
+    /// `min_player_clearance_m` above 25 km with that distance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_ok: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,6 +149,9 @@ pub struct LocalOverlay {
     pub routine_scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bookmarks: BTreeMap<String, [f64; 3]>,
+    /// From the [`WEAPONS_FILE`] beside the overlay file.
+    #[serde(skip)]
+    pub arms: Arc<Arms>,
 }
 
 fn is_default_fuel_policy(p: &FuelPolicy) -> bool {
@@ -153,6 +164,7 @@ impl LocalOverlay {
         if let Some(clearance) = self.min_player_clearance_m
             && clearance.is_finite()
         {
+            base.keep_distance |= clearance > base.player_clearance_m;
             base.player_clearance_m = base.player_clearance_m.max(clearance);
         }
         if let Some(shell) = self.max_shell_injuries
@@ -167,8 +179,10 @@ impl LocalOverlay {
             base.overheat_margin_k = base.overheat_margin_k.max(margin);
         }
         if let Some(parked_ok) = self.parked_ok {
+            base.keep_distance |= !parked_ok;
             base.parked_ok = parked_ok;
         }
+        base.arms = Arc::clone(&self.arms);
         base.avoid_pilots = self.avoid_pilots.clone();
         base.pilot_profiles = self.pilot_profiles.clone();
         base
@@ -200,7 +214,8 @@ impl LocalOverlay {
         None
     }
 
-    /// Checks a live safety snapshot against forbidden systems, avoid pilots, and avoid zones.
+    /// Checks a live safety snapshot against forbidden systems and avoid zones. Pilots to avoid are part of
+    /// the tightened limits.
     pub fn check_snapshot(&self, snap: &SafetySnapshot) -> Vec<String> {
         let mut reasons = Vec::new();
         if self.avoid_systems.contains(&snap.solar_system_id) {
@@ -213,17 +228,6 @@ impl LocalOverlay {
             && let Some(msg) = self.check_destination(snap.solar_system_id, pos)
         {
             reasons.push(msg);
-        }
-        let players = if snap.all_players.is_empty() {
-            &snap.nearby_players
-        } else {
-            &snap.all_players
-        };
-        for p in players {
-            match self.evaluate_pilot_threat(p, false) {
-                PilotThreatAction::Evade { reason, .. } => reasons.push(reason),
-                PilotThreatAction::Watch { .. } | PilotThreatAction::Ignore => {}
-            }
         }
         reasons
     }
@@ -417,19 +421,29 @@ pub fn default_overlay_path() -> Result<PathBuf> {
     }
 }
 
-/// Loads the local overlay from `path` (TOML or JSON). Returns `Default` when missing.
+/// When the overlay at `path` and the [`WEAPONS_FILE`] beside it were last written, or `None` without an
+/// overlay.
+pub(crate) fn overlay_written(path: &Path) -> Option<(SystemTime, Option<SystemTime>)> {
+    let written = |path: &Path| std::fs::metadata(path).ok()?.modified().ok();
+    Some((written(path)?, written(&path.with_file_name(WEAPONS_FILE))))
+}
+
+/// Loads the local overlay from `path` (TOML or JSON) and the [`WEAPONS_FILE`] beside it. Returns
+/// `Default` when missing.
 pub fn load_overlay_from(path: &Path) -> Result<LocalOverlay> {
     if !path.exists() {
         return Ok(LocalOverlay::default());
     }
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("reading local overlay {}", path.display()))?;
-    if path.extension().and_then(|e| e.to_str()) == Some("json") {
+    let mut overlay: LocalOverlay = if path.extension().and_then(|e| e.to_str()) == Some("json") {
         serde_json::from_str(&text)
-            .with_context(|| format!("parsing JSON overlay {}", path.display()))
+            .with_context(|| format!("parsing JSON overlay {}", path.display()))?
     } else {
-        toml::from_str(&text).with_context(|| format!("parsing TOML overlay {}", path.display()))
-    }
+        toml::from_str(&text).with_context(|| format!("parsing TOML overlay {}", path.display()))?
+    };
+    overlay.arms = Arc::new(Arms::load(&path.with_file_name(WEAPONS_FILE))?);
+    Ok(overlay)
 }
 
 /// Loads the default local overlay if present, else returns an empty default overlay.
@@ -481,6 +495,7 @@ pub fn starter_overlay_toml() -> &'static str {
     "# Local private gmind overlay (never shared or touched by mission import).\n\
      # This file can only tighten compiled safety limits, never loosen them.\n\
      \n\
+     # A larger distance than this also counts while the Leap could get the ship away.\n\
      # min_player_clearance_m = 25000.0\n\
      # max_shell_injuries = 30.0\n\
      # min_overheat_margin_k = 50.0\n\
@@ -525,6 +540,26 @@ radius_m = 25000.0
         let hit = overlay.check_destination(30000001, [12_200.0, 0.0, 0.0]);
         assert!(hit.unwrap().contains("Known Camp"));
         assert!(overlay.check_destination(30000002, [12_200.0, 0.0, 0.0]).is_none());
+    }
+
+    #[test]
+    fn an_overlay_brings_the_weapons_file_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, weapons) = (dir.path().join("overlay.toml"), dir.path().join(WEAPONS_FILE));
+        assert_eq!(overlay_written(&path), None);
+        std::fs::write(&path, "avoid_pilots = []\n").unwrap();
+        let alone = overlay_written(&path);
+        assert_eq!(load_overlay_from(&path).unwrap().arms, Arc::default());
+
+        std::fs::write(&weapons, r#"{"pilots": {"Someone": {"Cutting Laser": 2}}}"#).unwrap();
+        assert_ne!(overlay_written(&path), alone);
+        let overlay = load_overlay_from(&path).unwrap();
+        assert_eq!(overlay.arms.known_pilots(), 1);
+        assert_eq!(overlay.tighten_limits(SafetyLimits::default()).arms, overlay.arms);
+
+        std::fs::write(&weapons, r#"{"pilots": "#).unwrap();
+        let refused = format!("{:#}", load_overlay_from(&path).unwrap_err());
+        assert!(refused.contains(WEAPONS_FILE), "{refused}");
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub mod daemon;
 pub mod duel;
 pub mod exec;
 pub mod fuel;
+pub mod group_fire;
 pub mod guard;
 pub mod lint;
 pub mod mission;

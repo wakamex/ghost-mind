@@ -3333,7 +3333,7 @@ pub fn chain(
         return ChainState::Open {
             contact: SafetyContact::Company,
             plan,
-            reason: "known hostile player in evade range".to_owned(),
+            reason: "a player the ship has to leave is near".to_owned(),
         };
     }
     // For `wreck_round` (`raider_15km_guard_only`), a lone passive weak raider (e.g. one Frail

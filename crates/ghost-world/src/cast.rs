@@ -865,12 +865,15 @@ pub const LASER_KILL_RANGE_M: f64 = 12_000.0;
 /// immediately (~2-3 s on Twin Boosters) BEFORE plotting a stationary Cast.
 pub const FCU_LEAP_CLEAR_RANGE_M: f64 = 15_000.0;
 
+/// Charge (MJ) an escape Leap starts with at least, enough for 20 km even at a starter ship's speed.
+pub const ESCAPE_LEAP_MIN_CAP_MJ: f64 = 40.0;
+
 /// Returns `true` when an armed non-NPC attacker, known hostile, or threatening unknown player is
 /// within `FCU_LEAP_CLEAR_RANGE_M` (15 km) AND the ship has online Leap + >= 40 MJ capacitor to
 /// open range first (~2-3 s) instead of sitting stationary through a ~12 s cast charge that
 /// FCU-linked Cutting Laser batteries kill in 1.7-4.6 s.
 pub fn close_armed_attacker_needs_leap_first(ws: &WorldState, has_aggressors: bool) -> bool {
-    if !ws.ship_params.has_online_leap || ws.cap_mj < 40.0 {
+    if !ws.ship_params.has_online_leap || ws.cap_mj < ESCAPE_LEAP_MIN_CAP_MJ {
         return false;
     }
     // Weak/NPC-only fire (e.g. Frail Mycena at 800 m) does not out-DPS a cast; keep direct cast.

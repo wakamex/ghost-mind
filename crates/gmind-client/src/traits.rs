@@ -85,6 +85,10 @@ pub trait GhostClient {
         Ok(out)
     }
 
+    /// Writes a decision to the log when `key` is not the one last given under this `name`. The first key
+    /// is taken to be empty. A client without a log, as here, drops it.
+    fn log_change(&mut self, _name: &str, _key: &str, _payload: Value) {}
+
     /// Room for the last temperature reading, for callers that can do without a new one while it holds.
     /// A client without such room has the temperature read at every look. There is no default, because a
     /// wrapper that forgets to pass this on would go unnoticed.

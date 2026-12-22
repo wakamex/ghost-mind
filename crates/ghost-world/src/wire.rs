@@ -48,6 +48,7 @@ fn combat_weapon_range_m(name: &str) -> Option<f64> {
 }
 
 /// Parses a `list_modules` response into fitted Leap, booster, mining beam, and casting gear state.
+/// `list_abilities` names the same modules, so its response works too.
 pub fn parse_fitted_modules(modules_val: &Value) -> FittedModulesSummary {
     let root = modules_val.get("result").unwrap_or(modules_val);
     let Some(arr) = root.get("modules").and_then(Value::as_array) else {
@@ -61,7 +62,7 @@ pub fn parse_fitted_modules(modules_val: &Value) -> FittedModulesSummary {
     let mut has_cast_torch = false;
 
     for m in arr {
-        let ty = m["type_name"].as_str().unwrap_or("");
+        let ty = m["type_name"].as_str().or_else(|| m["name"].as_str()).unwrap_or("");
         let online = m["online"].as_bool().unwrap_or(true);
         let mid = m.get("module_id").filter(|v| !v.is_null()).cloned();
 
@@ -114,6 +115,9 @@ pub fn parse_fitted_modules(modules_val: &Value) -> FittedModulesSummary {
 pub struct AbilitiesSummary {
     pub ship_powered: Option<bool>,
     pub has_online_leap: Option<bool>,
+    /// Whether the game would start the Leap now, or it is running. The game refuses it while the ship's
+    /// power is off, the Leap is offline, or it has no booster or no fuel.
+    pub leap_usable: bool,
     pub leap_module_id: Option<Value>,
 }
 
@@ -124,6 +128,7 @@ pub fn parse_abilities(abilities_val: &Value) -> AbilitiesSummary {
     let mut summary = AbilitiesSummary {
         ship_powered: root.get("ship_powered").and_then(Value::as_bool),
         has_online_leap: None,
+        leap_usable: false,
         leap_module_id: None,
     };
     let Some(arr) = root
@@ -149,6 +154,9 @@ pub fn parse_abilities(abilities_val: &Value) -> AbilitiesSummary {
             .unwrap_or(true);
         if online {
             found_leap = true;
+            summary.leap_usable |= entry["abilities"].as_array().into_iter().flatten().any(|a| {
+                a["ability"] == "activate_effect" && (a["usable"] == true || a["reason"] == "active")
+            });
             if summary.leap_module_id.is_none() || name.eq_ignore_ascii_case("Leap") {
                 summary.leap_module_id = entry.get("module_id").filter(|v| !v.is_null()).cloned();
             }
@@ -194,6 +202,29 @@ mod tests {
         assert_eq!(ab.ship_powered, Some(true));
         assert_eq!(ab.has_online_leap, Some(true));
         assert_eq!(ab.leap_module_id, Some(json!(1002)));
+    }
+
+    #[test]
+    fn the_leap_is_usable_while_the_game_would_start_it_or_it_runs() {
+        for (online, usable, reason, expected) in [
+            (true, true, None, true),
+            (true, false, Some("active"), true),
+            (true, false, Some("no_booster"), false),
+            (true, false, Some("no_fuel"), false),
+            (false, false, Some("offline"), false),
+            (false, false, Some("ship_powered_off"), false),
+        ] {
+            let abilities = json!({"ship_powered": true, "modules": [
+                {"module_id": 1002, "name": "Leap", "online": online, "abilities": [
+                    {"ability": "offline", "usable": true},
+                    {"ability": "activate_effect", "usable": usable, "reason": reason}
+                ]},
+                {"module_id": 1003, "name": "Leap Twin Booster", "online": true, "abilities": []},
+                {"module_id": 1004, "name": "Leap Twin Booster", "online": true, "abilities": []}
+            ]});
+            assert_eq!(parse_abilities(&abilities).leap_usable, expected, "{reason:?}");
+            assert_eq!(parse_fitted_modules(&abilities).estimated_leap_speed_mps, 6_500.0);
+        }
     }
 
     #[test]

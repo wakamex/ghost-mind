@@ -40,7 +40,7 @@ use crate::guard::{
     vary_away_escape_point,
 };
 use crate::mission::mission_sha256;
-use crate::overlay::{LocalOverlay, load_overlay_from};
+use crate::overlay::{LocalOverlay, load_overlay_from, overlay_written};
 use crate::resolve::{anti_sun_point, parse_vec3};
 use crate::runner::{
     RunOptions, execute_step_with_guard_resume, find_cargo_item, is_no_active_job_error,
@@ -54,6 +54,7 @@ use crate::stack::load_stacked_missions_from_file;
 use crate::step::{ModuleTarget, Step, Target};
 use anyhow::{Context, Result};
 use ghost_world::atlas::Atlas;
+use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use ghost_world::safety_filter::{
     BACKUP_LEAP_MIN_DISTANCE_M, BackupPlan, BackupPrimitive, ChainState, ProposedAction,
     RECENT_ESCAPE_MEMORY_S, RiskEnvelope, SafetyCalibration, SafetyDecision, WorldState, chain,
@@ -1218,7 +1219,7 @@ impl EscapeMode {
                     let away = open_range_escape_point(&world.ws, here);
                     let dist = norm(sub(away, here));
                     let use_leap =
-                        world.fitted_leap_id.is_some() && world.ws.cap_mj >= 40.0;
+                        world.fitted_leap_id.is_some() && world.ws.cap_mj >= ESCAPE_LEAP_MIN_CAP_MJ;
                     proposals.push(CommandProposal {
                         priority: 0,
                         goal_id: "P0:safety".into(),
@@ -1384,7 +1385,8 @@ impl EscapeMode {
                     // (or normal should_use_leap), never sublight crawling 50-250 km under fire.
                     let emergency_leap = dist >= BACKUP_LEAP_MIN_DISTANCE_M
                         && world.fitted_leap_id.is_some()
-                        && (should_use_leap(world, dist) || world.ws.cap_mj >= 40.0);
+                        && (should_use_leap(world, dist)
+                            || world.ws.cap_mj >= ESCAPE_LEAP_MIN_CAP_MJ);
                     // Wait 5 s for Leap spool-up (0 -> >500 m/s) before re-issuing fly_to +
                     // activate_module so we never spam fly_to every tick while accelerating.
                     let need_reissue = freshly_latched
@@ -1803,10 +1805,7 @@ async fn run_arbiter_daemon_session_inner(
         .and_then(|p| Atlas::load(p).ok())
         .unwrap_or_default();
     let mut live_overlay = overlay.clone();
-    let mut last_overlay_mtime = config
-        .overlay_path
-        .as_deref()
-        .and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
+    let mut last_overlay = config.overlay_path.as_deref().and_then(overlay_written);
     let mut self_char_id = base_options.limits.self_character_id;
     let mut character_sheet_tracker = CharacterSheetTracker::default();
     let mut last_character_sheet_at: Option<Instant> = None;
@@ -1968,11 +1967,15 @@ async fn run_arbiter_daemon_session_inner(
         ticks += 1;
         // Hot-reload local overlay.toml on mtime change (e.g. 5-minute on-chain intel refresh).
         if let Some(ref ov_path) = config.overlay_path
-            && let Ok(mtime) = std::fs::metadata(ov_path).and_then(|m| m.modified())
-            && last_overlay_mtime != Some(mtime)
+            && let written @ Some(_) = overlay_written(ov_path)
+            && last_overlay != written
         {
-            last_overlay_mtime = Some(mtime);
-            if let Ok(reloaded) = load_overlay_from(ov_path) {
+            last_overlay = written;
+            let reloaded = load_overlay_from(ov_path);
+            if let (Err(error), Some(sink)) = (&reloaded, &base_options.log) {
+                sink.write("decision", "overlay_refused", json!({"error": format!("{error:#}")}));
+            }
+            if let Ok(reloaded) = reloaded {
                 if let Some(ref sink) = base_options.log {
                     sink.write(
                         "decision",
@@ -1981,6 +1984,7 @@ async fn run_arbiter_daemon_session_inner(
                             "avoid_zones": reloaded.avoid_zones.len(),
                             "avoid_pilots": reloaded.avoid_pilots.len(),
                             "pilot_profiles": reloaded.pilot_profiles.len(),
+                            "known_weapons": reloaded.arms.known_pilots(),
                         }),
                     );
                 }
@@ -2517,7 +2521,7 @@ async fn run_arbiter_daemon_session_inner(
         }
 
         let mut tick_env = env;
-        tick_env.parked_ok = active_parked_ok;
+        tick_env.parked_ok = active_parked_ok.filter(|_| snap.danger.is_none());
         let chain_state = chain(&ws, &tick_env, &cal);
         if let Some(ref sink) = base_options.log {
             let ck = match &chain_state {
@@ -4023,6 +4027,7 @@ fn _unused_speed_const() -> f64 {
 mod tests {
     use super::*;
     use crate::exec::leap_game::LeapGame;
+    use crate::telemetry::LoggingClient;
     use ghost_world::shapes::{add, normalize, scale};
     use gmind_client::{GameError, MockClient};
 
@@ -5383,6 +5388,7 @@ mod tests {
             capacitor: 200.0,
             capacitor_capacity: 250.0,
             fuel: 400.0,
+            danger: None,
             nearby_players: Vec::new(),
             all_players: Vec::new(),
             aggressors: Vec::new(),
@@ -5478,6 +5484,7 @@ mod tests {
             capacitor: 200.0,
             capacitor_capacity: 257.0,
             fuel: 400.0,
+            danger: None,
             nearby_players: Vec::new(),
             all_players: Vec::new(),
             aggressors: Vec::new(),
@@ -6253,6 +6260,16 @@ mod tests {
         max_ticks: u64,
         mission: Option<&str>,
     ) -> (ArbiterState, Vec<Value>) {
+        watch_game_with(game, tag, max_ticks, mission, None).await
+    }
+
+    async fn watch_game_with(
+        game: &mut LeapGame,
+        tag: &str,
+        max_ticks: u64,
+        mission: Option<&str>,
+        overlay_path: Option<std::path::PathBuf>,
+    ) -> (ArbiterState, Vec<Value>) {
         let dir = temp_dir(tag);
         game.tick_s = 1.0;
         if let Some(steps) = mission {
@@ -6272,7 +6289,7 @@ mod tests {
             control_file: dir.join("daemon.control.json"),
             status_file: dir.join("daemon.status.json"),
             atlas_path: None,
-            overlay_path: None,
+            overlay_path,
             duel_policy_path: None,
             fight_back: false,
             hooks: Vec::new(),
@@ -6282,9 +6299,11 @@ mod tests {
         };
         let log_path = dir.join("watch.ndjson");
         let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+        let elsewhere = LeapGame::new([1.0, 0.0, 0.0], [0.0; 3], 0.0);
+        let mut client = LoggingClient::new(std::mem::replace(game, elsewhere), sink.clone());
         // Boxed, because the futures of a debug build overflow a small stack.
         Box::pin(run_arbiter_daemon_session(
-            game,
+            &mut client,
             &cfg,
             &LocalOverlay::default(),
             &RunOptions {
@@ -6299,6 +6318,7 @@ mod tests {
         ))
         .await
         .unwrap();
+        *game = client.into_inner();
         sink.flush();
         let state = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
         let decisions = decisions(&log_path);
@@ -6342,6 +6362,104 @@ mod tests {
         assert_eq!(game.too_early, 1, "the escape did not begin while the game had the ship");
         let engaged_s = game.engaged.first().map(|engaged| engaged.0);
         assert!(engaged_s.is_some_and(|s| s < 13.0), "Leap at {engaged_s:?} s, ship free at 6.1 s");
+    }
+
+    fn named(log: &[Value], name: &str) -> Vec<Value> {
+        log.iter().filter(|r| r["name"] == name).map(|r| r["payload"].clone()).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_drifting_by_does_not_end_a_step_the_leap_could_leave() {
+        let here = [500_000.0, 0.0, 0.0];
+        let step = r#"{"do": "wait", "seconds": 1, "parked_ok": 12}"#;
+        let mission = format!("[{}]", [step; 8].join(", "));
+        for (tag, leap_online, done) in [("drifter", true, 1), ("drifter_no_leap", false, 0)] {
+            let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+            game.players = vec![("Drifter", [500_000.0, 22_900.0, 0.0], [0.0, -14.2, 0.0])];
+            if !leap_online {
+                let offline = json!({"ship_powered": true, "modules": [
+                    {"module_id": 102, "name": "Leap", "online": false, "abilities": [
+                        {"ability": "activate_effect", "usable": false, "reason": "offline"}
+                    ]}
+                ]});
+                game.mock.set_default("list_abilities", offline);
+            }
+            let (_, log) = watch_game(&mut game, tag, 30, Some(&mission)).await;
+            assert_eq!(named(&log, "mission_done").len(), done, "{tag}: {:?}", named(&log, "contact"));
+            assert_eq!(game.position == here, leap_online, "{tag}: the ship left or stayed");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_daemon_leaps_out_of_a_group_it_could_not_leave_in_time_and_logs_the_verdicts() {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.players = vec![
+            ("First", [500_000.0, 3_000.0, 0.0], [0.0; 3]),
+            ("Second", [500_000.0, 4_000.0, 0.0], [0.0; 3]),
+            ("Third", [500_000.0, 5_000.0, 0.0], [0.0; 3]),
+        ];
+        let (_, log) = watch_game(&mut game, "group", 60, None).await;
+        assert_eq!(game.engaged.len(), 1);
+        let left = norm(sub(game.position, game.players[0].1));
+        assert!(left > 25_000.0, "stopped {left:.0} m from them");
+        let verdicts = named(&log, "group_fire");
+        let told: Vec<_> = verdicts
+            .iter()
+            .map(|v| (v["verdict"].as_str().unwrap(), v["in_reach"].as_array().unwrap().len()))
+            .collect();
+        assert_eq!((told[0], told[told.len() - 1]), (("leave", 3), ("stay", 0)), "{told:?}");
+        assert!(verdicts[0]["death_chance"].as_f64().unwrap() > 0.99);
+        assert!(verdicts[0]["damage_at_escape"].as_f64().unwrap() > 2_100.0);
+        assert!(verdicts[0]["seconds_to_safety"].as_f64().unwrap() > 9.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_daemon_leaves_a_neighbour_once_the_weapons_file_shows_linked_lasers() {
+        const KNOWN: &str = r#"{"pilots": {"Neighbour": {"Cutting Laser": 4}}}"#;
+        for (tag, written, leaves) in [("weapons", KNOWN, true), ("half_a_file", &KNOWN[..20], false)] {
+            let beside = temp_dir("weapons_file");
+            std::fs::write(beside.join("overlay.toml"), "avoid_pilots = []\n").unwrap();
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            game.players = vec![("Neighbour", [500_000.0, 3_000.0, 0.0], [0.0; 3])];
+            let weapons = beside.join(crate::overlay::WEAPONS_FILE);
+            game.then = Some((10.0, Box::new(move || std::fs::write(weapons, written).unwrap())));
+            let overlay_path = Some(beside.join("overlay.toml"));
+            let (_, log) = watch_game_with(&mut game, tag, 40, None, overlay_path).await;
+            let _ = std::fs::remove_dir_all(&beside);
+
+            let verdicts = named(&log, "group_fire");
+            let told = |i: usize| (&verdicts[i]["verdict"], &verdicts[i]["in_reach"][0]["together"]);
+            assert_eq!(told(0), (&json!("stay"), &Value::Null), "{tag}");
+            if leaves {
+                assert_eq!(told(1), (&json!("leave"), &json!(4.0)));
+                assert_eq!(named(&log, "overlay_reloaded")[0]["known_weapons"], 1);
+                let left_s = game.engaged[0].0;
+                assert!((10.0..20.0).contains(&left_s), "left after {left_s:.1} s");
+            } else {
+                assert_eq!((verdicts.len(), game.engaged.len()), (1, 0));
+                assert_eq!(named(&log, "overlay_refused").len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_daemon_leaves_a_gun_that_reaches_it_from_beyond_25_km() {
+        const KNOWN: &str = r#"{
+            "pilots": {"Gunner": {"Long Gun": 2}},
+            "weapons": {"Long Gun": {"range_m": 40000, "damage_by_s": [600, 600, 1200]}}
+        }"#;
+        let beside = temp_dir("long_gun");
+        std::fs::write(beside.join("overlay.toml"), "avoid_pilots = []\n").unwrap();
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.players = vec![("Gunner", [500_000.0, 0.0, 30_000.0], [0.0; 3])];
+        let weapons = beside.join(crate::overlay::WEAPONS_FILE);
+        game.then = Some((5.0, Box::new(move || std::fs::write(weapons, KNOWN).unwrap())));
+        let overlay_path = Some(beside.join("overlay.toml"));
+        let (_, log) = watch_game_with(&mut game, "gunner", 60, None, overlay_path).await;
+        let _ = std::fs::remove_dir_all(&beside);
+        let left = norm(sub(game.position, game.players[0].1));
+        assert!(left > 40_000.0, "stopped {left:.0} m from it: {:?}", named(&log, "contact"));
+        assert_eq!(game.engaged.len(), 1);
     }
 
     #[tokio::test(start_paused = true)]

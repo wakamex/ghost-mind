@@ -5,7 +5,9 @@
 
 use crate::exec::nav::WaypointDetourHook;
 use crate::guard::{evaluate_guard_chain, execute_guard_escape};
-use crate::overlay::{LocalOverlay, PilotThreatAction, default_atlas_path, load_overlay_from};
+use crate::overlay::{
+    LocalOverlay, PilotThreatAction, default_atlas_path, load_overlay_from, overlay_written,
+};
 use crate::runner::{LeaseKeeper, RunOptions};
 use crate::safety::{
     SafetyLimits, SafetySnapshot, SafetyVerdict, StaggeredPollCache,
@@ -994,9 +996,15 @@ struct TrackedContact {
 /// from consecutive 3D world-frame positions or distance deltas, updating `ws.nearby_players`
 /// and emitting `decision/contact` on first sighting and on escalation (`watch` -> `closing` ->
 /// `evade`).
+///
+/// A contact is one to evade when the ship has to leave by its [`SafetySnapshot::danger`], or by its
+/// distance, speed and profile where that does not decide.
 #[derive(Debug, Default)]
 pub(crate) struct ContactTracker {
     seen: HashMap<String, TrackedContact>,
+    /// Whether the ship is leaving the players around it, which it does until none is within the usual
+    /// distance, so that it does not stop at the edge of their reach.
+    leaving: bool,
 }
 
 impl ContactTracker {
@@ -1016,6 +1024,10 @@ impl ContactTracker {
         };
         let active_ids: HashSet<&str> = players.iter().map(|p| p.ball_id.as_str()).collect();
         self.seen.retain(|id, _| active_ids.contains(id.as_str()));
+        self.leaving = snap.danger.as_ref().is_some_and(|danger| {
+            let near = players.iter().any(|p| p.distance_m <= limits.player_clearance_m);
+            danger.must_leave() || (self.leaving && near)
+        });
 
         let mut emitted = 0u64;
         for ship in players {
@@ -1084,7 +1096,27 @@ impl ContactTracker {
                 .unwrap_or("unknown");
 
             let in_clearance = ship.distance_m <= limits.player_clearance_m;
-            let overlay_action = overlay.evaluate_pilot_threat(&effective_ship, closing);
+            let near = in_clearance
+                || snap.danger.as_ref().is_some_and(|danger| danger.reached_by(&ship.ball_id));
+            let overlay_action = match &snap.danger {
+                None => overlay.evaluate_pilot_threat(&effective_ship, closing),
+                Some(danger) if self.leaving && near => PilotThreatAction::Evade {
+                    prefer_cast: false,
+                    reason: if danger.must_leave() {
+                        danger.reason()
+                    } else {
+                        "still leaving the players around the ship".into()
+                    },
+                },
+                Some(_) if near || tier_str != "unknown" => PilotThreatAction::Watch {
+                    reason: format!(
+                        "player \"{}\" sighted at {:.1} km, not enough to keep the ship from getting away",
+                        ship.name,
+                        ship.distance_m / 1000.0
+                    ),
+                },
+                Some(_) => PilotThreatAction::Ignore,
+            };
 
             let (level, action_taken, prefer_cast, reason, mark_hostile_evade) = match overlay_action
             {
@@ -1293,10 +1325,7 @@ pub async fn run_shadow_session(
         .and_then(|p| Atlas::load(p).ok())
         .unwrap_or_default();
     let mut live_overlay = overlay.clone();
-    let mut last_overlay_mtime = config
-        .overlay_path
-        .as_deref()
-        .and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
+    let mut last_overlay = config.overlay_path.as_deref().and_then(overlay_written);
     let mut self_char_id = config.character_id;
     let mut character_sheet_tracker = CharacterSheetTracker::default();
     let mut last_character_sheet_at: Option<Instant> = None;
@@ -1350,10 +1379,10 @@ pub async fn run_shadow_session(
         let tick_started = Instant::now();
         ticks += 1;
         if let Some(ref ov_path) = config.overlay_path
-            && let Ok(mtime) = std::fs::metadata(ov_path).and_then(|m| m.modified())
-            && last_overlay_mtime != Some(mtime)
+            && let written @ Some(_) = overlay_written(ov_path)
+            && last_overlay != written
         {
-            last_overlay_mtime = Some(mtime);
+            last_overlay = written;
             if let Ok(reloaded) = load_overlay_from(ov_path) {
                 sink.write(
                     "decision",
@@ -1362,6 +1391,7 @@ pub async fn run_shadow_session(
                         "avoid_zones": reloaded.avoid_zones.len(),
                         "avoid_pilots": reloaded.avoid_pilots.len(),
                         "pilot_profiles": reloaded.pilot_profiles.len(),
+                        "known_weapons": reloaded.arms.known_pilots(),
                     }),
                 );
                 live_overlay = reloaded;
@@ -2790,6 +2820,7 @@ pub fn session_elapsed(started: Instant) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::group_fire::Exposure;
     use gmind_client::MockClient;
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -3461,6 +3492,7 @@ mod tests {
                 capacitor: 250.0,
                 capacitor_capacity: 257.0,
                 fuel: 500.0,
+                danger: None,
                 nearby_players: vec![ship.clone()],
                 all_players: vec![ship],
                 aggressors: Vec::new(),
@@ -3492,5 +3524,32 @@ mod tests {
             ws_moving.threats.known_hostile_pos,
             Some([14_000.0, 0.0, 0.0])
         );
+
+        // 4. With a Leap ready to get the ship away, none of them is a reason to leave.
+        for mut snap in [snap_unk, snap_moving] {
+            snap.danger = Some(Exposure::new(&snap.all_players, &limits.arms, 2_100.0, 4_000.0));
+            let mut ws = ghost_world::WorldState::default();
+            ContactTracker::default().evaluate_tick(&snap, &limits, &overlay, &mut ws, None);
+            assert!(!ws.threats.known_hostile_evade, "{:?}", snap.nearby_players);
+        }
+
+        // 5. Three within reach are, until none of them is near.
+        let mut tracker = ContactTracker::default();
+        for (dist, leave) in [(3_000.0, true), (14_000.0, true), (26_000.0, false), (14_000.0, false)] {
+            let mut snap = make_snap("Stranger", "p-0", dist, 0.0);
+            let more = ["p-1", "p-2"].map(|id| {
+                let mut ship = snap.all_players[0].clone();
+                (ship.ball_id, ship.distance_m) = (id.into(), dist + 500.0);
+                ship.position = Some([dist + 500.0, 0.0, 0.0]);
+                ship
+            });
+            snap.all_players.extend(more);
+            snap.danger = Some(Exposure::new(&snap.all_players, &limits.arms, 2_100.0, 4_000.0));
+            let mut ws = ghost_world::WorldState::default();
+            tracker.evaluate_tick(&snap, &limits, &overlay, &mut ws, None);
+            assert_eq!(ws.threats.known_hostile_evade, leave, "{dist} m");
+            let nearest = leave.then_some([dist, 0.0, 0.0]);
+            assert_eq!(ws.threats.known_hostile_pos, nearest, "{dist} m");
+        }
     }
 }

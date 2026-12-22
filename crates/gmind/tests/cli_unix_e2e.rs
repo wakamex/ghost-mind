@@ -82,7 +82,10 @@ fn handle_catalog_call(
             "capacitor_capacity": 250.0,
             "fuel": 500.0
         }),
-        "list_ships" => json!({"ships": []}),
+        // Another hull of the same character, parked beside the ship.
+        "list_ships" => json!({"ships": [
+            {"ball_id": "self-2", "pilot_id": 1001, "pilot_name": "MacPilot", "npc": false, "distance": 2_400.0, "speed": 0.0}
+        ]}),
         "list_modules" => json!({
             "modules": [
                 {"module_id": 1, "type_name": "Emergency Printer", "group_name": "Printer", "online": true}

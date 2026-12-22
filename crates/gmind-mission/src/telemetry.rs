@@ -12,6 +12,7 @@ use ghost_world::safety_filter::{
 };
 use gmind_client::{GhostClient, KeptReply};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -302,11 +303,13 @@ impl LogSink {
 pub struct LoggingClient<T> {
     inner: T,
     log: LogSink,
+    /// The last key given to `log_change` under each name.
+    last_keys: HashMap<String, String>,
 }
 
 impl<T> LoggingClient<T> {
     pub fn new(inner: T, log: LogSink) -> Self {
-        Self { inner, log }
+        Self { inner, log, last_keys: HashMap::new() }
     }
 
     pub fn into_inner(self) -> T {
@@ -329,6 +332,14 @@ impl<T: GhostClient> GhostClient for LoggingClient<T> {
             }
         }
         outcome
+    }
+
+    fn log_change(&mut self, name: &str, key: &str, payload: Value) {
+        let last = self.last_keys.entry(name.to_owned()).or_default();
+        if last != key {
+            key.clone_into(last);
+            self.log.write("decision", name, payload);
+        }
     }
 
     fn kept_temperature(&mut self) -> Option<&mut Option<KeptReply>> {
@@ -380,6 +391,29 @@ mod tests {
             read_safety_snapshot(&mut client, &SafetyLimits::default()).await.unwrap();
         }
         assert_eq!(client.into_inner().calls["get_temperature"], 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn looks_in_a_step_log_a_verdict_on_the_players_around_when_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("watch.ndjson");
+        let sink = LogSink::spawn(&path, "gmind-test").unwrap();
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        // It passes 5 km away and is within 12 km for 44 s.
+        game.players = vec![("Passer", [500_000.0, 5_000.0, 15_000.0], [0.0, 0.0, -500.0])];
+        let mut client = LoggingClient::new(game, sink.clone());
+        for _ in 0..40 {
+            read_safety_snapshot(&mut client, &SafetyLimits::default()).await.unwrap();
+            client.wait_event(&[], Duration::from_secs(2)).await.unwrap();
+        }
+        sink.flush();
+        let log = std::fs::read_to_string(&path).unwrap();
+        let records = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+        let verdicts: Vec<_> = records
+            .filter(|r| r["name"] == "group_fire" && r["kind"] == "decision")
+            .map(|r| (r["payload"]["verdict"].clone(), r["payload"]["in_reach"][0]["name"].clone()))
+            .collect();
+        assert_eq!(verdicts, [(json!("stay"), json!("Passer")), (json!("stay"), Value::Null)]);
     }
 
     #[test]

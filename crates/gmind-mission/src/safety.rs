@@ -4,11 +4,13 @@
 //! `ghost_world::WorldState`, checks preflight and in-flight safety invariants, certifies actions
 //! with `ghost_world::safety_filter`, and selects `BackupPlan` escape trajectories when preempted.
 
+use crate::group_fire::{self, Arms, Exposure};
 use crate::overlay::{AvoidZone, LocalOverlay, PilotProfile, PilotThreatAction};
 use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, add, norm, parse_vec3, scale, sub, try_exact_hull_shade_point,
 };
 use anyhow::{Context, Result};
+use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use ghost_world::safety_filter::{
     BackupPlan, LiveOccluder, NearbyPlayer, NearbyRaider, ProposedAction, SafetyCalibration,
     SafetyDecision, ThreatSnapshot, WorldState, evaluate_safety_filter,
@@ -17,6 +19,7 @@ use gmind_client::{GhostClient, KeptReply};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Close-range hard clearance floor (m) enforced even when `parked_ok` is enabled (matching
@@ -24,10 +27,16 @@ use std::time::{Duration, Instant};
 pub const PARKED_OK_CLOSE_FLOOR_M: f64 = 5_000.0;
 
 /// Safety thresholds enforced before and during a mission.
+///
+/// The distances to other players and the parked-player rules decide only where
+/// [`SafetySnapshot::danger`] does not.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SafetyLimits {
     /// Minimum distance in metres to any other player ship.
     pub player_clearance_m: f64,
+    /// Whether distances decide even while the Leap could get the ship away, because the pilot's overlay
+    /// asks for more distance than the default.
+    pub keep_distance: bool,
     /// Maximum tolerated shell injury points before refusing flight.
     pub max_shell_injuries: f64,
     /// External temperature (K) at or above which the ship is treated as sunlit.
@@ -49,6 +58,8 @@ pub struct SafetyLimits {
     /// `PARKED_OK_CLOSE_FLOOR_M` (5 km), while moving players, hostiles, attackers, count > limit,
     /// and 3D beam-corridor violations remain refused.
     pub parked_ok_limit: Option<usize>,
+    /// What other players shoot with, mirrored from `LocalOverlay::arms`.
+    pub arms: Arc<Arms>,
     /// Hostile pilot handles mirrored from `LocalOverlay::avoid_pilots` for tiered company checks.
     pub avoid_pilots: Vec<String>,
     /// Tiered pilot profiles mirrored from `LocalOverlay::pilot_profiles`.
@@ -59,12 +70,14 @@ impl Default for SafetyLimits {
     fn default() -> Self {
         Self {
             player_clearance_m: 25_000.0,
+            keep_distance: false,
             max_shell_injuries: 30.0,
             sunlit_k: 300.0,
             overheat_margin_k: 50.0,
             self_character_id: None,
             parked_ok: false,
             parked_ok_limit: None,
+            arms: Arc::default(),
             avoid_pilots: Vec::new(),
             pilot_profiles: Vec::new(),
         }
@@ -82,7 +95,7 @@ pub struct ObservedShipSample {
 }
 
 /// Summary of another ship observed by `list_ships`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct NearbyShipSummary {
     pub ball_id: String,
     pub name: String,
@@ -111,8 +124,10 @@ pub const CRAFT_VERIFIED_SHADE_K: f64 = 50.0;
 
 /// Returns `Some((distance_m, reason))` when a nearby player contact should hold crafting.
 ///
-/// In verified shade (`external_k < 50 K`) or docked, parked non-hostiles beyond 25 km do not
-/// block crafting; aggressors block at any range; moving players and sunlit space keep 100 km.
+/// Aggressors block at any range. Of the others, those do whom the ship has to leave by its
+/// [`SafetySnapshot::danger`]. Where that does not decide, parked non-hostiles beyond 25 km do not block
+/// crafting in verified shade (`external_k < 50 K`) or docked, and moving players and sunlit space keep
+/// 100 km.
 pub fn craft_player_hold(
     snapshot: &SafetySnapshot,
     docked: bool,
@@ -125,6 +140,11 @@ pub fn craft_player_hold(
         if !agg.npc && worst.is_none_or(|(d, _)| agg.distance_m < d) {
             worst = Some((agg.distance_m, "an aggressive player in range"));
         }
+    }
+    if let Some(danger) = &snapshot.danger {
+        let nearest = danger.in_reach.first().filter(|_| danger.must_leave());
+        let held = nearest.map(|p| (p.distance_m, "players who could kill the ship before it gets away"));
+        return worst.or(held);
     }
 
     for p in &snapshot.nearby_players {
@@ -430,6 +450,10 @@ pub struct SafetySnapshot {
     pub capacitor: f64,
     pub capacitor_capacity: f64,
     pub fuel: f64,
+    /// What the players around the ship could do to it before it got away, if they all opened fire at
+    /// once. `None` where distances decide instead: while the Leap cannot start, when the pilot asked for
+    /// more distance than the default, or when nobody is near enough for it to matter.
+    pub danger: Option<Exposure>,
     pub nearby_players: Vec<NearbyShipSummary>,
     /// All non-NPC players seen in `list_ships` at any range (sorted by distance).
     #[serde(default)]
@@ -939,8 +963,9 @@ async fn build_live_world_state_inner(
         None => (true, true),
     };
 
-    // 1. Resolve real 3D positions for nearby players (within clearance) and tracked overlay
-    //    pilots (hunters/opportunists/armed_unknown/avoid_pilots at any range) in one batch.
+    // 1. Resolve real 3D positions for nearby players (within clearance), those whose weapon reaches the
+    //    ship from farther away, and tracked overlay pilots
+    //    (hunters/opportunists/armed_unknown/avoid_pilots at any range) in one batch.
     if let Some(ship_pos) = snapshot.position {
         let mut to_resolve: Vec<&NearbyShipSummary> = Vec::new();
         let source_players = if snapshot.all_players.is_empty() {
@@ -957,7 +982,8 @@ async fn build_live_world_state_inner(
                 .iter()
                 .any(|n| n.ball_id == p.ball_id);
             let tracked = overlay.is_some_and(|ov| ov.is_tracked_pilot(&p.name));
-            if in_nearby || tracked || p.attacking_me || p.targeting_me {
+            let reaches = snapshot.danger.as_ref().is_some_and(|danger| danger.reached_by(&p.ball_id));
+            if in_nearby || reaches || tracked || p.attacking_me || p.targeting_me {
                 to_resolve.push(p);
             }
         }
@@ -1427,7 +1453,11 @@ pub async fn read_live_tick_batch(
     }
 
     let temp = read_temperature(client, &ship, &ships, limits).await?;
-    let snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
+    let mut snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
+    if let (Some(abilities), Some(dock)) = (&cache.cached_abilities, &cache.cached_dock_status) {
+        snap.danger = group_fire(&snap, limits, abilities, dock);
+    }
+    report_group_fire(client, &snap);
     cache.last_speed_mps = snap.speed;
 
     let extras = LiveTickExtras {
@@ -1440,8 +1470,8 @@ pub async fn read_live_tick_batch(
     Ok((snap, extras))
 }
 
-/// Reads ship state, shell status, vitals, and nearby ships in one batch, and the temperature when it
-/// can have changed.
+/// Reads ship state, shell status, vitals, and nearby ships in one batch, the temperature when it can
+/// have changed, and whether the Leap can start when another player is near enough for it to matter.
 pub async fn read_safety_snapshot(
     client: &mut impl GhostClient,
     limits: &SafetyLimits,
@@ -1475,7 +1505,79 @@ pub async fn read_safety_snapshot(
         .context("list_ships failed")?;
 
     let temp = read_temperature(client, &ship, &ships, limits).await?;
-    Ok(snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits))
+    let mut snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
+    let matters = |p: &NearbyShipSummary| {
+        p.distance_m <= CRAFT_CLEAR_M || player_refusal_reason(p, limits).is_some()
+    };
+    if snap.all_players.iter().any(matters) {
+        let asked = [("list_abilities", json!({})), ("get_dock_status", json!({}))];
+        let mut replies = client.call_batch(&asked).await.unwrap_or_default().into_iter();
+        if let (Some(Ok(abilities)), Some(Ok(dock))) = (replies.next(), replies.next()) {
+            snap.danger = group_fire(&snap, limits, &abilities, &dock);
+        }
+    }
+    report_group_fire(client, &snap);
+    Ok(snap)
+}
+
+/// How fast a Leap started now would carry the ship away from others, in m/s on average, for a ship with
+/// these abilities, dock and charge. `None` while the Leap cannot start.
+fn leap_out_now(abilities: &Value, dock: &Value, capacitor_mj: f64) -> Option<f64> {
+    let held = dock["docked"] == true || dock["docking_mode"] == true;
+    let usable = ghost_world::wire::parse_abilities(abilities).leap_usable;
+    let top_mps = ghost_world::wire::parse_fitted_modules(abilities).estimated_leap_speed_mps;
+    (usable && !held && capacitor_mj >= ESCAPE_LEAP_MIN_CAP_MJ && top_mps > 0.0)
+        .then(|| group_fire::leap_out_mps(top_mps))
+}
+
+/// [`SafetySnapshot::danger`] for a ship with these abilities and dock.
+pub(crate) fn group_fire(
+    snapshot: &SafetySnapshot,
+    limits: &SafetyLimits,
+    abilities: &Value,
+    dock: &Value,
+) -> Option<Exposure> {
+    let leap_out_mps =
+        leap_out_now(abilities, dock, snapshot.capacitor).filter(|_| !limits.keep_distance)?;
+    let hull_left = snapshot.hull_hp - snapshot.hull_damage;
+    Some(Exposure::new(&snapshot.all_players, &limits.arms, hull_left, leap_out_mps))
+}
+
+/// Tells the log when the verdict on the players around the ship changes, or who is in their reach.
+fn report_group_fire(client: &mut impl GhostClient, snapshot: &SafetySnapshot) {
+    let (verdict, numbers) = match &snapshot.danger {
+        Some(danger) if danger.must_leave() => ("leave", json!(danger)),
+        Some(danger) => ("stay", json!(danger)),
+        None if snapshot.nearby_players.is_empty() => ("stay", json!({"in_reach": []})),
+        None => ("by_distance", json!({})),
+    };
+    let mut who: Vec<&str> = numbers["in_reach"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    who.sort_unstable();
+    let key = match (verdict, who.is_empty()) {
+        ("stay", true) => String::new(),
+        _ => format!("{verdict} {}", who.join(", ")),
+    };
+    let mut record = json!({"verdict": verdict});
+    if let (Some(record), Value::Object(numbers)) = (record.as_object_mut(), numbers) {
+        record.extend(numbers);
+    }
+    client.log_change("group_fire", &key, record);
+}
+
+/// Marks the nearest player in reach as hostile when the ship has to leave, which opens the safety chain
+/// and makes the escape Leap away from a laser before anything else.
+pub(crate) fn mark_group_fire(world: &mut WorldState, snapshot: &SafetySnapshot) {
+    if let Some(danger) = snapshot.danger.as_ref().filter(|danger| danger.must_leave()) {
+        let nearest = danger.in_reach.first();
+        let nearest = world.nearby_players.iter().find(|p| Some(&p.ball_id) == nearest.map(|n| &n.ball_id));
+        world.threats.known_hostile_pos = nearest.map(|p| p.pos);
+        world.threats.known_hostile_evade = true;
+    }
 }
 
 /// Constructs a `SafetySnapshot` from raw Ghost Protocol command replies.
@@ -1654,26 +1756,34 @@ pub fn snapshot_from_values(
         capacitor: vitals["capacitor"].as_f64().unwrap_or(0.0),
         capacitor_capacity: vitals["capacitor_capacity"].as_f64().unwrap_or(0.0),
         fuel: vitals["fuel"].as_f64().unwrap_or(0.0),
+        danger: None,
         nearby_players,
         all_players,
         aggressors,
     }
 }
 
-/// Evaluates one observed player ship against `limits` (tiered `avoid_pilots` / `pilot_profiles`
-/// plus `parked_ok` gate/traffic tolerance), returning `Some(reason)` when the ship must refuse
-/// or abort flight, or `None` when the contact is watch-only.
+impl NearbyShipSummary {
+    /// The pilot's name, or else the kind of ship.
+    pub fn label(&self) -> &str {
+        if !self.name.is_empty() {
+            &self.name
+        } else if !self.type_name.is_empty() {
+            &self.type_name
+        } else {
+            "unknown ship"
+        }
+    }
+}
+
+/// Evaluates one observed player ship by distance against `limits` (tiered `avoid_pilots` /
+/// `pilot_profiles` plus `parked_ok` gate/traffic tolerance), returning `Some(reason)` when the ship
+/// must refuse or abort flight, or `None` when the contact is watch-only.
 pub fn player_refusal_reason(
     player: &NearbyShipSummary,
     limits: &SafetyLimits,
 ) -> Option<String> {
-    let label = if !player.name.is_empty() {
-        player.name.as_str()
-    } else if !player.type_name.is_empty() {
-        player.type_name.as_str()
-    } else {
-        "unknown ship"
-    };
+    let label = player.label();
 
     if player.attacking_me || player.targeting_me {
         return Some(format!(
@@ -1727,12 +1837,13 @@ pub fn player_refusal_reason(
     ))
 }
 
-/// Evaluates whether it is safe to start a mission.
-pub fn evaluate_preflight(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> SafetyVerdict {
-    let mut reasons = Vec::new();
-    if !snapshot.in_space {
-        reasons.push("ship is not in space".into());
+/// Why the ship must leave or stay away from the players around it: its [`SafetySnapshot::danger`]
+/// decides, or their distance where that does not.
+pub(crate) fn company_refusals(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> Vec<String> {
+    if let Some(danger) = &snapshot.danger {
+        return danger.must_leave().then(|| danger.reason()).into_iter().collect();
     }
+    let mut reasons = Vec::new();
     let players = if snapshot.all_players.is_empty() {
         &snapshot.nearby_players
     } else {
@@ -1755,19 +1866,27 @@ pub fn evaluate_preflight(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> S
             reasons.push(reason);
         }
     }
+    let threatened = players.iter().any(|p| p.attacking_me || p.targeting_me);
+    if !reasons.is_empty() && !threatened && !limits.keep_distance {
+        reasons.push("the Leap is not ready to get the ship away, so distance decides".into());
+    }
+    reasons
+}
+
+/// Evaluates whether it is safe to start a mission.
+pub fn evaluate_preflight(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> SafetyVerdict {
+    let mut reasons = Vec::new();
+    if !snapshot.in_space {
+        reasons.push("ship is not in space".into());
+    }
+    reasons.extend(company_refusals(snapshot, limits));
     for agg in &snapshot.aggressors {
         let action = if agg.attacking_me {
             "attacking"
         } else {
             "targeting"
         };
-        let label = if !agg.name.is_empty() {
-            agg.name.as_str()
-        } else if !agg.type_name.is_empty() {
-            agg.type_name.as_str()
-        } else {
-            "ship"
-        };
+        let label = agg.label();
         reasons.push(format!(
             "{label} ({:.1} km) is {action} your ship",
             agg.distance_m / 1000.0
@@ -1903,7 +2022,176 @@ mod tests {
         );
         let verdict = evaluate_preflight(&snap, &limits);
         assert!(!verdict.is_safe());
-        assert_eq!(verdict.reasons().len(), 3);
+        // The player, why distance decides, the raider and the shell.
+        assert_eq!(verdict.reasons().len(), 4, "{:?}", verdict.reasons());
+    }
+
+    fn abilities(leap_usable: bool, booster: &str) -> Value {
+        json!({"ship_powered": true, "modules": [
+            {"module_id": 1, "name": "Leap", "online": true, "abilities": [
+                {"ability": "activate_effect", "usable": leap_usable}
+            ]},
+            {"module_id": 2, "name": booster, "online": true},
+            {"module_id": 3, "name": booster, "online": true}
+        ]})
+    }
+
+    fn judge(snap: &mut SafetySnapshot, limits: &SafetyLimits, leap_usable: bool) {
+        let undocked = json!({"docked": false, "docking_mode": false});
+        snap.danger = group_fire(snap, limits, &abilities(leap_usable, "Leap Twin Booster"), &undocked);
+    }
+
+    /// A ship with players at these distances, all of them drifting by.
+    fn among(km: &[f64]) -> SafetySnapshot {
+        let mut snap = safe_snapshot();
+        snap.hull_hp = 2_100.0;
+        snap.all_players = (km.iter().enumerate())
+            .map(|(i, km)| NearbyShipSummary {
+                ball_id: format!("p-{i}"),
+                name: format!("Stranger {i}"),
+                type_name: "Reflex".into(),
+                npc: false,
+                distance_m: km * 1_000.0,
+                speed_mps: 14.2,
+                speed_known: true,
+                targeting_me: false,
+                attacking_me: false,
+                position: None,
+            })
+            .collect();
+        let near = snap.all_players.iter().filter(|p| p.distance_m <= 25_000.0);
+        snap.nearby_players = near.cloned().collect();
+        snap
+    }
+
+    #[test]
+    fn players_count_by_what_they_could_do_before_the_leap_gets_the_ship_away() {
+        let hunters = SafetyLimits {
+            avoid_pilots: vec!["Stranger 0".into()],
+            parked_ok: true,
+            parked_ok_limit: Some(12),
+            ..SafetyLimits::default()
+        };
+        for limits in [SafetyLimits::default(), hunters] {
+            for (km, safe) in [
+                (&[22.9][..], true),
+                (&[1.0], true),
+                (&[3.0, 3.0], false),
+                (&[12.1, 12.1, 12.1, 12.1, 12.1], true),
+            ] {
+                let mut snap = among(km);
+                judge(&mut snap, &limits, true);
+                let verdict = evaluate_inflight(&snap, 0.0, &limits);
+                assert_eq!(verdict.is_safe(), safe, "{km:?} km: {:?}", verdict.reasons());
+                let held = craft_player_hold(&snap, false, &limits.avoid_pilots);
+                assert_eq!(held.is_none(), safe, "{km:?} km: {held:?}");
+            }
+            let mut damaged = among(&[3.0]);
+            damaged.hull_damage = 1_600.0;
+            judge(&mut damaged, &limits, true);
+            let verdict = evaluate_preflight(&damaged, &limits);
+            assert!(!verdict.is_safe());
+            let reason = &verdict.reasons()[0];
+            assert!(reason.contains("\"Stranger 0\" 3.0 km"), "{reason}");
+            assert!(reason.contains("on 500 hull points"), "{reason}");
+            assert!(reason.contains("(100% chance of dying)"), "{reason}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_ship_has_to_leave_the_nearest_player_in_reach_even_beyond_25_km() {
+        let here = [500_000.0, 0.0, 0.0];
+        let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+        let gunner = [500_000.0, 0.0, 30_000.0];
+        game.players = vec![("Neighbour", [500_000.0, 20_000.0, 0.0], [0.0; 3]), ("Gunner", gunner, [0.0; 3])];
+        let arms = r#"{
+            "pilots": {"Gunner": {"Long Gun": 2}},
+            "weapons": {"Long Gun": {"range_m": 40000, "damage_by_s": [600, 600, 1200]}}
+        }"#;
+        let arms = Arc::new(serde_json::from_str(arms).unwrap());
+        let limits = SafetyLimits { arms, ..SafetyLimits::default() };
+        let snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
+        let verdict = evaluate_preflight(&snap, &limits);
+        assert!(verdict.reasons()[0].contains("\"Gunner\" 30.0 km with 2 x Long Gun"), "{verdict:?}");
+        let mut world = build_live_world_state(&mut game, &snap, &[]).await;
+        mark_group_fire(&mut world, &snap);
+        assert!(world.threats.known_hostile_evade);
+        assert!(norm(sub(world.threats.known_hostile_pos.unwrap(), gunner)) < 1.0);
+    }
+
+    #[test]
+    fn an_attack_or_a_lock_counts_however_far_the_ship_could_get() {
+        for (attacking_me, targeting_me) in [(true, false), (false, true)] {
+            let mut snap = among(&[22.9]);
+            snap.all_players[0].attacking_me = attacking_me;
+            snap.all_players[0].targeting_me = targeting_me;
+            snap.aggressors = snap.all_players.clone();
+            let limits = SafetyLimits::default();
+            judge(&mut snap, &limits, true);
+            assert!(!evaluate_inflight(&snap, 0.0, &limits).is_safe());
+            assert!(craft_player_hold(&snap, false, &[]).is_some());
+        }
+    }
+
+    #[test]
+    fn distance_decides_while_the_leap_is_not_ready_or_the_pilot_asks_for_it() {
+        let limits = SafetyLimits::default();
+        let mut not_ready = among(&[22.9]);
+        judge(&mut not_ready, &limits, false);
+        let verdict = evaluate_inflight(&not_ready, 0.0, &limits);
+        assert!(verdict.reasons()[0].contains("(clearance 25 km)"), "{:?}", verdict.reasons());
+        assert!(verdict.reasons()[1].contains("Leap is not ready"), "{:?}", verdict.reasons());
+        assert!(craft_player_hold(&not_ready, false, &[]).is_some());
+
+        for (overlay, refused) in [
+            ("parked_ok = false", true),
+            ("min_player_clearance_m = 30000.0", true),
+            ("min_player_clearance_m = 25000.0", false),
+            ("parked_ok = true", false),
+        ] {
+            let overlay: LocalOverlay = toml::from_str(overlay).unwrap();
+            let limits = overlay.tighten_limits(SafetyLimits::default());
+            let mut snap = among(&[22.9]);
+            judge(&mut snap, &limits, true);
+            let verdict = evaluate_inflight(&snap, 0.0, &limits);
+            assert_eq!(!verdict.is_safe(), refused, "{overlay:?}: {:?}", verdict.reasons());
+        }
+    }
+
+    #[test]
+    fn the_leap_is_ready_when_it_can_start_and_has_the_charge_to_get_clear() {
+        let dock = |docked: bool, docking: bool| json!({"docked": docked, "docking_mode": docking});
+        let (ready, free) = (abilities(true, "Leap Twin Booster"), dock(false, false));
+        assert_eq!(leap_out_now(&ready, &free, 40.0), Some(4_000.0));
+        let slower = leap_out_now(&abilities(true, "Leap Booster"), &free, 40.0).unwrap();
+        assert!((slower - 4_000.0 * 2.0 / 6.5).abs() < 1e-6, "{slower}");
+        assert_eq!(leap_out_now(&ready, &free, 39.0), None);
+        assert_eq!(leap_out_now(&ready, &dock(true, false), 250.0), None);
+        assert_eq!(leap_out_now(&ready, &dock(false, true), 250.0), None);
+        assert_eq!(leap_out_now(&abilities(false, "Leap Twin Booster"), &free, 250.0), None);
+        assert_eq!(leap_out_now(&abilities(true, "Thruster"), &free, 250.0), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_look_asks_about_the_leap_only_with_a_player_near_enough_to_matter() {
+        let far_hunter =
+            SafetyLimits { avoid_pilots: vec!["Drifter".into()], ..SafetyLimits::default() };
+        for (km, limits, asked) in [
+            (None, SafetyLimits::default(), 0),
+            (Some(140.0), SafetyLimits::default(), 0),
+            (Some(140.0), far_hunter, 1),
+            // Near enough to hold a craft where distances decide.
+            (Some(60.0), SafetyLimits::default(), 1),
+            (Some(22.9), SafetyLimits::default(), 1),
+        ] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            let beside = |km: f64| ("Drifter", [500_000.0, km * 1_000.0, 0.0], [0.0; 3]);
+            game.players = km.map(beside).into_iter().collect();
+            let snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
+            let calls = game.calls.get("list_abilities").copied().unwrap_or_default();
+            assert_eq!(calls, asked, "{km:?} km");
+            assert_eq!(snap.danger.is_some(), asked > 0, "{km:?} km");
+        }
     }
 
     #[test]

@@ -23,8 +23,8 @@ use crate::resolve::{
 };
 use crate::safety::{
     SafetyLimits, SafetySnapshot, SafetyVerdict, build_live_world_state, certify_jump_live,
-    ensure_certified, evaluate_backup_decision, evaluate_inflight, evaluate_preflight,
-    player_refusal_reason, read_safety_snapshot,
+    company_refusals, ensure_certified, evaluate_backup_decision, evaluate_inflight, evaluate_preflight,
+    read_safety_snapshot,
 };
 use ghost_world::cast::{
     CastProgress, CastQuoteVerdict, cast_arrival_failure_reason, evaluate_cast_quote,
@@ -3312,10 +3312,7 @@ async fn handle_inflight_abort_inner(
     }
 
     let (ws, chain_state) = evaluate_guard_chain(client, snap, snap.hull_damage, None, options).await;
-    let hard_threat = snap
-        .nearby_players
-        .iter()
-        .any(|p| player_refusal_reason(p, &options.limits).is_some())
+    let hard_threat = !company_refusals(snap, &options.limits).is_empty()
         || !snap.aggressors.is_empty()
         || reasons.iter().any(|r| r.contains("hull damage"));
 
@@ -3396,6 +3393,22 @@ mod tests {
     use crate::exec::leap_game::LeapGame;
     use crate::step::parse_mission_str;
     use gmind_client::MockClient;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_heat_escape_beside_a_ship_that_is_no_danger_comes_back_to_its_step() {
+        let start = [500_000.0, 0.0, 0.0];
+        let rock = [500_000.0, 0.0, 60_000.0];
+        let mut game = LeapGame::new(start, rock, 102.0);
+        game.rock = Some((rock, 6_000.0));
+        game.players = vec![("Neighbour", [500_000.0, 22_900.0, 0.0], [0.0; 3])];
+        for heat in [0.0, 0.92] {
+            let shell = json!({"shell_points": 2.0, "shell_points_cap": 100.0, "effects": [{"key": "heat", "grace": heat}]});
+            game.mock.push_reply("get_shell_status", shell);
+        }
+        let steps = parse_mission_str(r#"[{"do": "wait", "seconds": 5}]"#).unwrap();
+        let report = run_mission(&mut game, &steps, &RunOptions::default()).await.unwrap();
+        assert_eq!(report.steps[0].detail["guard_resumes"], 1, "{:?}", report.steps[0].detail);
+    }
 
     fn seed_safe_space(client: &mut MockClient) {
         client.set_default(
@@ -4028,6 +4041,7 @@ mod tests {
             capacitor: 220.0,
             capacitor_capacity: 250.0,
             fuel: 400.0,
+            danger: None,
             nearby_players: Vec::new(),
             all_players: Vec::new(),
             aggressors: Vec::new(),

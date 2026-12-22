@@ -1978,7 +1978,10 @@ async fn cmd_status(
     as_json: bool,
 ) -> Result<()> {
     let (inst, mut client) = connect_authenticated(program, character, pid).await?;
-    let limits = SafetyLimits::default();
+    let limits = load_default_overlay()?.tighten_limits(SafetyLimits {
+        self_character_id: inst.character_id,
+        ..SafetyLimits::default()
+    });
     let snap = read_safety_snapshot(&mut client, &limits).await?;
     let modules = client
         .call("list_modules", json!({}))
@@ -2031,6 +2034,11 @@ async fn cmd_status(
         limits.player_clearance_m / 1000.0,
         snap.aggressors.len()
     );
+    if let Some(danger) = &snap.danger
+        && !danger.in_reach.is_empty()
+    {
+        println!("Risk: {}", danger.reason());
+    }
 
     if let Some(arr) = modules["modules"].as_array()
         && !arr.is_empty()
@@ -3033,6 +3041,7 @@ fn cmd_overlay(action: OverlayCommand) -> Result<()> {
                         "sha256": sha,
                         "effective_limits": {
                             "player_clearance_m": effective.player_clearance_m,
+                            "keep_distance": effective.keep_distance,
                             "max_shell_injuries": effective.max_shell_injuries,
                             "overheat_margin_k": effective.overheat_margin_k,
                         },
@@ -3048,8 +3057,11 @@ fn cmd_overlay(action: OverlayCommand) -> Result<()> {
                 &sha[..12]
             );
             println!(
-                "Effective tightened limits: player_clearance={:.0} m, max_shell={:.1}, overheat_margin={:.1} K",
-                effective.player_clearance_m, effective.max_shell_injuries, effective.overheat_margin_k
+                "Effective tightened limits: player_clearance={:.0} m ({}), max_shell={:.1}, overheat_margin={:.1} K",
+                effective.player_clearance_m,
+                if effective.keep_distance { "at all times" } else { "while the Leap is not ready" },
+                effective.max_shell_injuries,
+                effective.overheat_margin_k
             );
             println!("Avoid systems: {:?}", overlay.avoid_systems);
             println!("Avoid pilots: {:?}", overlay.avoid_pilots);

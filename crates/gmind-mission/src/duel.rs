@@ -107,9 +107,10 @@ pub struct LensDistribution {
     pub probs: [f64; 5],
 }
 
+/// A pilot nobody knows. That one in twenty carries more than the standard lens is an assumption.
 impl Default for LensDistribution {
     fn default() -> Self {
-        Self::normalized([0.85, 0.05, 0.05, 0.03, 0.02])
+        Self::normalized([0.95, 0.01, 0.01, 0.01, 0.02])
     }
 }
 

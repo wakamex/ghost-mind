@@ -13,7 +13,7 @@ use crate::resolve::{
 };
 use crate::runner::{handle_inflight_abort, wait_for_flight_unsuppressed};
 use crate::safety::{
-    SafetyVerdict, certify_start_mining_live, ensure_certified, evaluate_inflight,
+    SafetySnapshot, SafetyVerdict, certify_start_mining_live, ensure_certified, evaluate_inflight,
     read_safety_snapshot, verify_unknown_player_speeds,
 };
 use crate::step::Target;
@@ -650,6 +650,23 @@ pub(crate) async fn run_scan(
     true
 }
 
+/// Tells parked players from moving ones, which takes two looks at ships whose speed the game does not
+/// give. That matters only where their distance and speed decide.
+async fn tell_parked_from_moving(
+    client: &mut impl GhostClient,
+    snap: &mut SafetySnapshot,
+    ctx: &mut ExecContext<'_>,
+) {
+    if ctx.options.limits.parked_ok
+        && snap.nearby_players.iter().any(|p| !p.speed_known)
+        && snap.danger.is_none()
+    {
+        let sample_wait = up_to(Duration::from_secs(2), ctx.options.poll_interval);
+        verify_unknown_player_speeds(client, snap, &mut ctx.observed_ship_samples, sample_wait).await;
+        ctx.lease.tick(client).await;
+    }
+}
+
 /// Flies toward `ball_id` and waits until the ship is within `arrive_range_m` (or comes to rest),
 /// checking in-flight safety and renewing the lease on every poll so `start_mining` and `take`
 /// never fire prematurely from out of range.
@@ -695,23 +712,7 @@ async fn approach_object_for_harvest(
         ctx.lease.tick(client).await;
 
         let mut snap = read_safety_snapshot(client, &ctx.options.limits).await?;
-        if ctx.options.limits.parked_ok
-            && snap.nearby_players.iter().any(|p| !p.speed_known)
-        {
-            let sample_wait = if ctx.options.poll_interval.is_zero() {
-                Duration::ZERO
-            } else {
-                Duration::from_secs(2)
-            };
-            verify_unknown_player_speeds(
-                client,
-                &mut snap,
-                &mut ctx.observed_ship_samples,
-                sample_wait,
-            )
-            .await;
-            ctx.lease.tick(client).await;
-        }
+        tell_parked_from_moving(client, &mut snap, ctx).await;
         if let SafetyVerdict::Refuse(reasons) =
             evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.options.limits)
         {
@@ -1114,23 +1115,7 @@ pub async fn execute_harvest(
         }
 
         let mut snap = read_safety_snapshot(client, &ctx.options.limits).await?;
-        if ctx.options.limits.parked_ok
-            && snap.nearby_players.iter().any(|p| !p.speed_known)
-        {
-            let sample_wait = if ctx.options.poll_interval.is_zero() {
-                Duration::ZERO
-            } else {
-                Duration::from_secs(2)
-            };
-            verify_unknown_player_speeds(
-                client,
-                &mut snap,
-                &mut ctx.observed_ship_samples,
-                sample_wait,
-            )
-            .await;
-            ctx.lease.tick(client).await;
-        }
+        tell_parked_from_moving(client, &mut snap, ctx).await;
         if let SafetyVerdict::Refuse(reasons) =
             evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.options.limits)
         {
@@ -1264,23 +1249,7 @@ pub async fn execute_harvest(
             }
             ctx.lease.tick(client).await;
             let mut poll_snap = read_safety_snapshot(client, &ctx.options.limits).await?;
-            if ctx.options.limits.parked_ok
-                && poll_snap.nearby_players.iter().any(|p| !p.speed_known)
-            {
-                let sample_wait = if ctx.options.poll_interval.is_zero() {
-                    Duration::ZERO
-                } else {
-                    Duration::from_secs(2)
-                };
-                verify_unknown_player_speeds(
-                    client,
-                    &mut poll_snap,
-                    &mut ctx.observed_ship_samples,
-                    sample_wait,
-                )
-                .await;
-                ctx.lease.tick(client).await;
-            }
+            tell_parked_from_moving(client, &mut poll_snap, ctx).await;
             if let SafetyVerdict::Refuse(reasons) =
                 evaluate_inflight(&poll_snap, ctx.baseline_hull_damage, &ctx.options.limits)
             {
@@ -2102,9 +2071,71 @@ mod tests {
         );
     }
 
+    /// One cut of 37 s into a rock beside the ship, with up to 12 parked players around.
+    async fn cut_once(game: &mut LeapGame) -> Result<Value> {
+        let opts = RunOptions {
+            limits: SafetyLimits {
+                sunlit_k: 600.0,
+                overheat_margin_k: 0.0,
+                parked_ok: true,
+                parked_ok_limit: Some(12),
+                ..SafetyLimits::default()
+            },
+            ..RunOptions::default()
+        };
+        let yields = BTreeMap::from([("Silicate Ore".to_owned(), 1.0)]);
+        let params = HarvestParams {
+            target: None,
+            kind: "Silicate",
+            stock: 0.0,
+            yields: &yields,
+            max_cuts: Some(1),
+            cut_s: Some(37),
+            max_rock_s: None,
+            only_wanted: true,
+            search_range_m: None,
+            require_clear_exit: None,
+        };
+        game.rock = Some(([502_000.0, 0.0, 0.0], 500.0));
+        execute_harvest(game, &params, &mut ExecContext::new(0.0, &opts)).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_drifting_by_ends_a_cut_only_while_the_leap_is_not_ready() {
+        let drifter = ("Drifter", [500_000.0, 22_900.0, 0.0], [0.0, -14.2, 0.0]);
+        let mut alone_s = 0.0;
+        for (players, usable) in [(vec![], true), (vec![drifter], true), (vec![drifter], false)] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [502_000.0, 0.0, 0.0], 0.0);
+            let company = !players.is_empty();
+            game.players = players;
+            if !usable {
+                let offline = json!({"ship_powered": true, "modules": [
+                    {"module_id": 102, "name": "Leap", "online": false, "abilities": [
+                        {"ability": "activate_effect", "usable": false, "reason": "offline"}
+                    ]}
+                ]});
+                game.mock.set_default("list_abilities", offline);
+            }
+            let out = cut_once(&mut game).await;
+            match (company, usable) {
+                (false, _) => alone_s = game.time_s,
+                (true, true) => {
+                    assert_eq!(game.cuts_s.len(), 1, "{out:?}");
+                    assert!((37.0..37.3).contains(&game.cuts_s[0]), "cut of {:.1} s", game.cuts_s[0]);
+                    let longer_s = game.time_s - alone_s;
+                    assert!(longer_s < 1.0, "waited {longer_s:.1} s to see how fast they are");
+                }
+                (true, false) => {
+                    let err = format!("{:#}", out.unwrap_err());
+                    assert!(err.contains("22.9 km away (clearance 25 km)"), "{err}");
+                    assert!(game.cuts_s.is_empty(), "{:?}", game.cuts_s);
+                }
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_cut_ends_when_the_beam_stays_off_its_rock() {
-        let yields = BTreeMap::from([("Silicate Ore".to_owned(), 1.0)]);
         for (beam_misses_s, seconds) in [
             ((f64::INFINITY, f64::INFINITY), 37.0..37.3),
             ((10.0, 13.1), 37.0..37.3),
@@ -2112,30 +2143,8 @@ mod tests {
         ] {
             let ship = [500_000.0, 0.0, 0.0];
             let mut game = LeapGame::new(ship, [502_000.0, 0.0, 0.0], 0.0);
-            game.rock = Some(([502_000.0, 0.0, 0.0], 500.0));
             game.beam_misses_s = beam_misses_s;
-            let opts = RunOptions {
-                limits: SafetyLimits {
-                    sunlit_k: 600.0,
-                    overheat_margin_k: 0.0,
-                    ..SafetyLimits::default()
-                },
-                ..RunOptions::default()
-            };
-            let mut ctx = ExecContext::new(0.0, &opts);
-            let params = HarvestParams {
-                target: None,
-                kind: "Silicate",
-                stock: 0.0,
-                yields: &yields,
-                max_cuts: Some(1),
-                cut_s: Some(37),
-                max_rock_s: None,
-                only_wanted: true,
-                search_range_m: None,
-                require_clear_exit: None,
-            };
-            let out = execute_harvest(&mut game, &params, &mut ctx).await;
+            let out = cut_once(&mut game).await;
             assert_eq!(game.cuts_s.len(), 1, "{out:?}");
             let cut_s = game.cuts_s[0];
             assert!(seconds.contains(&cut_s), "beam off at {beam_misses_s:?}: cut of {cut_s:.1} s");
