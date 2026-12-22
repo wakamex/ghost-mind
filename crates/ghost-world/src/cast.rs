@@ -1,5 +1,5 @@
-//! Shared Ghost Protocol self-cast quote/status parsing, state machine, solar-scatter dogleg
-//! geometry, Stargate prompt classification, and escape-cast policy.
+//! Shared Ghost Protocol self-cast quote/status parsing, state machine, chance of a laid cast,
+//! solar-scatter dogleg geometry, Stargate prompt classification, and escape-cast policy.
 //!
 //! Used by both `gmind-mission` and external consumers so live `get_cast_quote`, `get_cast_status`,
 //! `cast_plot`, `cast_commit`, and combat/thermal escape-cast decisions share one tested source of
@@ -19,6 +19,23 @@ pub const HOP_MIN_M: f64 = 1_000.0;
 /// Maximum distance (m) to trust an unproven live rock shadow in >= 500 K heat when casting gear
 /// is fitted: farther than this, casting outward to cold open space beats a long sunlit Leap.
 pub const MAX_UNPROVEN_HEAT_SHADE_M: f64 = 150_000.0;
+
+/// How much wider casts from laid Torches scatter than the game quotes. Four landings lay 5.1e12 m (rms) off
+/// the line between the stars, at a quote of 1.3e12 m. Fitted casts scatter as quoted.
+const LAID_SCATTER_PER_QUOTED: f64 = 4.0;
+/// The chance a cast from laid Torches has to give of arriving, and of coming down where it should.
+pub const LAID_CAST_SURE: f64 = 0.95;
+
+/// The chance that a cast from three laid Torches comes down within `room_m` of its aim, when the game quotes
+/// `landing_spread_m` for it. Over 224 fitted casts, the distances followed this from the quoted spread, which
+/// for casts from three Torches to other stars was 3 millionths of the way.
+///
+/// A cast to another star has as much room as the size of its system, the distance of the outermost Stargate
+/// from the star. It aims before the star: four landings give 1.8 sizes, and the system ends at 2.5. The star
+/// map shows the size of a system only once the pilot has been there, and guesses it until then.
+pub fn laid_cast_chance(room_m: f64, landing_spread_m: f64) -> f64 {
+    1.0 - (-(room_m / (LAID_SCATTER_PER_QUOTED * landing_spread_m)).powi(2)).exp()
+}
 
 /// Parsed live response from `get_cast_quote`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1268,6 +1285,15 @@ mod tests {
         let mid = sun_dogleg_waypoint(a, b, 50_000_000_000.0).unwrap();
         assert!(!sun_in_cast_gabriel_sphere(a, mid));
         assert!(!sun_in_cast_gabriel_sphere(mid, b));
+    }
+
+    #[test]
+    fn a_laid_cast_is_sure_only_of_a_system_much_wider_than_the_quoted_spread() {
+        let chance = |light_seconds: f64| laid_cast_chance(light_seconds * 299_792_458.0, 1.3e12);
+        assert_eq!(chance(0.0), 0.0);
+        assert!((0.18..0.20).contains(&chance(8_000.0)), "{}", chance(8_000.0));
+        assert!(chance(29_900.0) < LAID_CAST_SURE && chance(30_200.0) > LAID_CAST_SURE);
+        assert!(chance(50_000.0) > 0.99);
     }
 
     #[test]

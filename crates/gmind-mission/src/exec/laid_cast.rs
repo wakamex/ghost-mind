@@ -20,8 +20,8 @@ use crate::runner::{
 use crate::safety::SafetySnapshot;
 use anyhow::{Context, Result, bail};
 use ghost_world::cast::{
-    CastQuoteVerdict, HOP_MIN_M, evaluate_cast_quote, evaluate_hop_quote, parse_cast_quote,
-    parse_cast_status,
+    CastQuoteVerdict, HOP_MIN_M, LAID_CAST_SURE, evaluate_cast_quote, evaluate_hop_quote, laid_cast_chance,
+    parse_cast_quote, parse_cast_status,
 };
 use ghost_world::shapes::{Vec3, add, dot, norm, normalize, parse_id_string, scale, sub};
 use gmind_client::GhostClient;
@@ -30,11 +30,6 @@ use serde_json::{Value, json};
 const TORCH: &str = "Cast Torch";
 /// The game lays up to three. From one Torch, a cast between two stars scatters over the whole way.
 const TORCHES: usize = 3;
-/// How much wider laid casts scatter than the game quotes. Four landings lay 5.1e12 m (rms) off the line
-/// between the stars, at a quote of 1.3e12 m. Fitted casts scatter as quoted.
-const SCATTER_PER_QUOTED: f64 = 4.0;
-/// The chance a cast has to give of arriving, and of coming down where it should.
-const SURE: f64 = 0.95;
 /// A ship nearer than this might lie in the ring: ten times as far as the Torches lay.
 const BESIDE_M: f64 = 500.0;
 /// How often the ship flies aside when something is in the line of its cast, each time as far as the game looks.
@@ -245,8 +240,6 @@ async fn ready_to_lay(
             let way_m = norm(sub([x, y, z], from.position.context("ship position unavailable")?));
             (json!({"target_id": 0, "x": x, "y": y, "z": z, "distance": way_m}), way_m / 2.0)
         }
-        // A cast to a star aims before it: four landings give 1.8 sizes, and the system ends at 2.5. So the
-        // ship has about one size of room.
         Place::System { size_m: Some(size_m) } => (json!({"target_id": goal.system_id}), size_m),
         Place::System { size_m: None } => bail!(
             "laid cast to {label} refused: its size is unknown. The star map only guesses it until the pilot has \
@@ -254,23 +247,22 @@ async fn ready_to_lay(
         ),
     };
     let (quoted_m, is_clear) = quoted_scatter(client, &order, label, ctx).await?;
-    let scatter_m = SCATTER_PER_QUOTED * quoted_m;
-    let chance = chance_within(room_m, scatter_m);
-    if chance < SURE {
+    let chance = laid_cast_chance(room_m, quoted_m);
+    if chance < LAID_CAST_SURE {
         bail!(
-            "laid cast to {label} refused: with a scatter of {scatter_m:.1e} m, the chance to come down within \
-             the {room_m:.1e} m it has is {:.0}%",
+            "laid cast to {label} refused: at a quoted landing spread of {quoted_m:.1e} m, the chance to come \
+             down within the {room_m:.1e} m it has is {:.0}%",
             chance * 100.0
         );
     }
     let left = torches - TORCHES as f64;
     if matches!(goal.to, Place::System { .. }) {
-        check_way_back(client, goal, from, scatter_m, left, ctx.options).await?;
+        check_way_back(client, goal, from, quoted_m, left, ctx.options).await?;
     }
     check_company(client, label, along).await?;
     if is_clear && let Some(ref sink) = ctx.options.log {
-        let plan = json!({"destination": label, "scatter_m": scatter_m, "room_m": room_m, "chance": chance,
-            "torches_left": left, "along": along});
+        let plan = json!({"destination": label, "landing_spread_m": quoted_m, "room_m": room_m,
+            "chance": chance, "torches_left": left, "along": along});
         sink.write("decision", "laid_cast", plan);
     }
     Ok((order, is_clear))
@@ -293,14 +285,14 @@ async fn quoted_scatter(
         let reply = client.call("get_cast_quote", args.clone()).await?;
         let quote = parse_cast_quote(&reply).context("malformed get_cast_quote reply")?;
         let verdict = match order["distance"].is_null() {
-            true => evaluate_cast_quote(&quote, SURE),
-            false => evaluate_hop_quote(&quote, SURE, false),
+            true => evaluate_cast_quote(&quote, LAID_CAST_SURE),
+            false => evaluate_hop_quote(&quote, LAID_CAST_SURE, false),
         };
         let is_clear = match verdict {
             CastQuoteVerdict::Ready => true,
             CastQuoteVerdict::LowArrivalRisk { .. } => false,
             // The ship can fly aside while they settle.
-            CastQuoteVerdict::WaitSettle { .. } if quote.arrival < SURE => false,
+            CastQuoteVerdict::WaitSettle { .. } if quote.arrival < LAID_CAST_SURE => false,
             CastQuoteVerdict::WaitSettle { seconds } | CastQuoteVerdict::WaitCooldown { seconds }
                 if patience.wait(client, &[], due_in(seconds, poll)).await => continue,
             other => bail!("cast quote refused for {label}: {other:?}"),
@@ -310,19 +302,13 @@ async fn quoted_scatter(
     }
 }
 
-/// The chance that a cast comes down within `room_m` of its aim. Over 224 fitted casts, the distances followed
-/// this from the quoted scatter.
-fn chance_within(room_m: f64, scatter_m: f64) -> f64 {
-    1.0 - (-(room_m / scatter_m).powi(2)).exp()
-}
-
 /// Refuses a cast to a system the ship might not get back from: without a known route of Stargates, or Torches
 /// that would reach this system as surely, and without the fuel for the way.
 async fn check_way_back(
     client: &mut impl GhostClient,
     goal: &Goal,
     from: &SafetySnapshot,
-    scatter_m: f64,
+    quoted_m: f64,
     torches_left: f64,
     options: &RunOptions,
 ) -> Result<()> {
@@ -334,8 +320,8 @@ async fn check_way_back(
     let mut systems = known["systems"].as_array().into_iter().flatten();
     if !systems.any(|system| system["id"] == goal.system_id && system["stargate_jumps"].is_u64()) {
         let here = client.call("get_map_info", json!({"system": ""})).await?;
-        let chance = chance_within(system_size_m(&here).unwrap_or(0.0), scatter_m);
-        if torches_left < TORCHES as f64 || chance < SURE {
+        let chance = laid_cast_chance(system_size_m(&here).unwrap_or(0.0), quoted_m);
+        if torches_left < TORCHES as f64 || chance < LAID_CAST_SURE {
             bail!(
                 "laid cast to {label} refused: no way back is known, neither by Stargates nor with the \
                  {torches_left:.0} Torches left, which take {TORCHES} and hit this system with a chance of {:.0}%",
