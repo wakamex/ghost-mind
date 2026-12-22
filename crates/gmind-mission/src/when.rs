@@ -27,6 +27,10 @@ const TOLD_APART_MS: u64 = 60_000;
 const MUCH_CLOSER: f64 = 2.0;
 /// How many times as far as the range a ship that was told of has to be to count as gone.
 const OUT_OF_RANGE: f64 = 1.5;
+/// A mission shows in the log within 10 s of its launch, or as soon as the cast ends that the ship is in. When the
+/// last one of its name was over before the watch began and no other has begun by now, that one was meant, or the
+/// launch was lost.
+const LAUNCHED_MS: u64 = 30_000;
 /// After a jump the game names the new system up to 8 s before it gives the ship a position there. Until then it
 /// gives the old one, which the ship can not have left by this much.
 const SAME_PLACE_M: f64 = 1.0e6;
@@ -90,6 +94,8 @@ pub struct When {
     limits: SafetyLimits,
     /// Whether the lines are new. Old ones only tell what the ship was at.
     live: bool,
+    /// When the first new line was written.
+    began_ms: Option<u64>,
     /// When the newest line was written.
     line_ms: u64,
     our_character: Value,
@@ -102,6 +108,8 @@ pub struct When {
     under_way: BTreeSet<String>,
     /// The missions with which the watch ends: those under way when it began, or else the first to start.
     missions: BTreeSet<String>,
+    /// How and when the last mission of the name given ended, if it was over before the watch began.
+    over_before: Option<(u64, String)>,
     /// Who flies them.
     controller: String,
     /// The last step of a mission, by the id of the mission, what it is, and when it began.
@@ -151,10 +159,26 @@ impl When {
         let (text, end) = match over {
             Some((why, true)) if self.conditions.contains(&Condition::MissionDone) => (why, Some(true)),
             Some((why, _)) => (self.without(&why, self.line_ms), Some(self.repeat)),
-            None if self.repeat => (self.changes(name, what)?, None),
-            None => (self.first_true(name, what)?, Some(true)),
+            None => {
+                let began_ms = *self.began_ms.get_or_insert(self.line_ms);
+                let new = if self.repeat { self.changes(name, what) } else { self.first_true(name, what) };
+                let too_late = self.missions.is_empty()
+                    && self.over_before.is_some()
+                    && self.line_ms >= began_ms + LAUNCHED_MS;
+                match new {
+                    Some(new) => (new, (!self.repeat).then_some(true)),
+                    None if too_late => (self.none_has_begun(), Some(false)),
+                    None => return None,
+                }
+            }
         };
         Some(news(self.line_ms, &text, end))
+    }
+
+    fn none_has_begun(&self) -> String {
+        let name = self.mission.as_ref().map(|name| format!(" {name}")).unwrap_or_default();
+        let since = self.over_before.as_ref().map(|(at_ms, how)| format!(" since {} ({how})", clock(*at_ms)));
+        format!("no mission{name} has begun{}", since.unwrap_or_default())
     }
 
     /// Ends the watch at this time for a reason that is not in the log.
@@ -163,8 +187,7 @@ impl When {
             self.begin();
         }
         if self.missions.is_empty() {
-            let mission = self.mission.as_ref().map(|mission| format!(" {mission}"));
-            why += &format!(", no mission{} has begun", mission.unwrap_or_default());
+            why += &format!(", {}", self.none_has_begun());
         }
         news(now_ms, &self.without(&why, now_ms), Some(false))
     }
@@ -245,9 +268,13 @@ impl When {
                     _ => "is done".to_owned(),
                 };
                 self.under_way.remove(goal);
+                let end = format!("mission {goal} {end}");
                 if self.missions.remove(goal) && self.missions.is_empty() {
                     let done = !matches!(name, "goal_failed" | "goal_removed");
-                    return Some((format!("mission {goal} {end}"), done));
+                    return Some((end, done));
+                }
+                if !self.live && self.mission.is_some() && self.is_about(goal) {
+                    self.over_before = Some((line_ms, end));
                 }
             }
             _ => {}
@@ -380,9 +407,13 @@ impl When {
 }
 
 fn news(at_ms: u64, text: &str, end: Option<bool>) -> News {
+    News { text: format!("{}: {text}", clock(at_ms)), end }
+}
+
+fn clock(at_ms: u64) -> String {
     let seconds = at_ms / 1_000;
     let (hour, minute, second) = (seconds / 3_600 % 24, seconds / 60 % 60, seconds % 60);
-    News { text: format!("{hour:02}:{minute:02}:{second:02} UTC: {text}"), end }
+    format!("{hour:02}:{minute:02}:{second:02} UTC")
 }
 
 fn threat(ship: &NearbyShipSummary) -> usize {
@@ -680,6 +711,47 @@ mod tests {
             let text = told.first().map_or("", |(text, _)| text.as_str());
             assert!(text.contains(ended) && text.is_empty() == ended.is_empty(), "{name:?}: {text}");
         }
+    }
+
+    #[test]
+    fn a_named_mission_that_was_over_before_is_told_unless_another_of_its_name_begins() {
+        let of = |line: &str| {
+            let [at_s, name, id] = line.split(' ').collect::<Vec<_>>()[..] else { panic!("{line}") };
+            goal(at_s.parse().unwrap(), name, id)
+        };
+        // Another mission goes on all the while.
+        let quiet = "100 arbiter other-1, 129 arbiter other-1, 130 arbiter other-1";
+        let next = "100 arbiter other-1, 129 arbiter mine-2, 150 arbiter mine-2, 200 mission_done mine-2";
+        let done = "no mission mine has begun since 00:00:10 UTC (mission mine-1 is done)";
+        let failed = "no mission mine has begun since 00:00:10 UTC (mission mine-1 failed: the rock is gone)";
+        for (name, old, new, text) in [
+            (Some("mine"), "10 mission_done mine-1", quiet, done),
+            (Some("mine-1"), "10 mission_done mine-1", quiet, &done.replacen("mine", "mine-1", 1)),
+            (Some("mine"), "10 goal_failed mine-1", quiet, failed),
+            // The one of today is meant although yesterday's is over, and one that is still under way.
+            (Some("mine"), "10 mission_done mine-1", next, "mission mine-2 is done"),
+            (Some("mine"), "9 arbiter mine-2, 10 mission_done mine-1", next, "mission mine-2 is done"),
+            // Nothing is known of it, so it is to come.
+            (Some("mine"), "10 mission_done other-0", next, "mission mine-2 is done"),
+            (Some("mine"), "10 mission_done other-0", quiet, ""),
+            (None, "10 mission_done mine-1", "100 arbiter P0:safety, 200 arbiter P0:safety", ""),
+        ] {
+            let lines = |all: &str| all.split(", ").map(of).collect::<Vec<_>>();
+            let (before, all) = (lines(old).len(), [lines(old), lines(new)].concat());
+            for repeat in [false, true] {
+                let wanted = if repeat { Condition::RaiderWithin { km: 45.0 } } else { Condition::MissionDone };
+                let told = told(When::new(vec![wanted], repeat, name.map(str::to_owned)), before, &all);
+                let (last, end) = told.first().cloned().unwrap_or_default();
+                assert!(last.contains(text) && last.is_empty() == text.is_empty(), "{old} | {new}: {told:?}");
+                assert_eq!(end, (!text.is_empty()).then(|| !text.starts_with("no mission")), "{old} | {new}");
+                assert!(text != done || last.starts_with("00:02:10 UTC: "), "{last}");
+            }
+        }
+        // Nor does it take a log that goes on.
+        let mut when = When::new(vec![Condition::MissionDone], false, Some("mine".into()));
+        assert_eq!(when.read(&goal(10, "mission_done", "mine-1")), None);
+        let last = when.give_up("60 s are over".into(), 86_500_000).text;
+        assert!(last.starts_with(&format!("00:01:40 UTC: 60 s are over, {done}, without a finished mission")), "{last}");
     }
 
     #[test]

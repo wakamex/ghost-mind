@@ -422,7 +422,8 @@ enum Command {
         #[arg(long, group = "condition")]
         mission_done: bool,
         /// The mission to follow, by its id or the part of it before a dash. It may still be to start, so give it
-        /// when the mission is launched along with this command. By default, the one under way or the next to start.
+        /// when the mission is launched along with this command. If the last one of this name is over already and no
+        /// other begins within 30 s, the watch says how it ended. By default, the one under way or the next to start.
         #[arg(long, value_name = "ID")]
         mission: Option<String>,
         /// Expect --hold, --first-cut, --in-system or --mission-done within this many seconds from now on the clock,
