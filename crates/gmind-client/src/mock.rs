@@ -180,6 +180,7 @@ pub fn validate_command_arguments(
             }
             Ok(())
         }
+        "deploy_cast" => check(&[], &["target_id", "lantern_ids", "x", "y", "z", "distance"]),
         "collect_output" => {
             check(&["module_id"], &["module_id", "destination_id"])?;
             if let Some(dest) = arguments.get("destination_id")

@@ -28,6 +28,7 @@ use crate::duel::{
     normalize_attacker_name,
 };
 use crate::exec::dock::undock;
+use crate::exec::laid_cast::LEFT_BEHIND;
 use crate::exec::leap::{LeapLeg, LegState};
 use crate::exec::nav::{
     DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M, ensure_within_travel, order_flight,
@@ -905,7 +906,7 @@ fn tick_goal_kind(
                 | Step::SetModuleOnline { .. }
                 | Step::SetAssemblyPower { .. }
                 | Step::SetAssemblyModuleOnline { .. } => ResourceSlot::ShipSystem,
-                Step::Cast { .. } | Step::StaticCast { .. } => ResourceSlot::CastSlot,
+                Step::Cast { .. } | Step::LaidCast { .. } | Step::StaticCast { .. } => ResourceSlot::CastSlot,
                 _ => ResourceSlot::HullMotion,
             };
             let op = match step.as_ref() {
@@ -3389,6 +3390,7 @@ async fn run_arbiter_daemon_session_inner(
                             || err_text.contains("cast quote refused")
                             || err_text.contains("no harvestable")
                             || err_text.contains(CAUGHT_BY_OTHERS)
+                            || err_text.contains(LEFT_BEHIND)
                             || is_bingo_fuel;
                         let displaced_by_escape_cast = err_text.contains("CastToColdSpace")
                             || err_text.contains("CastToShade")
@@ -6696,6 +6698,31 @@ mod tests {
             assert_eq!((ends("mission_done"), ends("goal_failed")), (usize::from(ours), usize::from(!ours)));
             assert_eq!((ends("goal_error"), ends(ended)), (usize::from(!ours), 1), "{tag}");
             assert_eq!((game.casts.len(), game.flown_from.len()), (1, 0), "{tag}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_daemon_casts_to_another_star_and_ends_the_mission_when_a_hull_stays_behind() {
+        for (tag, distance_m, fails, lays, end) in [
+            ("star", 15.0, None, 1, "mission_done"),
+            ("left_behind", 44.0, None, 1, "goal_failed"),
+            ("nowhere", 15.0, Some("nowhere"), 2, "goal_failed"),
+        ] {
+            let mut game = LeapGame::new([2.0e12, 0.0, 0.0], [0.0; 3], 0.0);
+            (game.laid.torches, game.laid.hulls, game.laid.fails) = (6, vec![("Barge", distance_m)], fails);
+            let dir = temp_dir(tag);
+            put_on_stack(&dir, r#"[{"do": "laid_cast", "system": "SYS-B", "along": ["Barge"]}]"#);
+            let (_, log) = Box::pin(watch_session(&mut game, &dir, 20, None)).await.unwrap();
+            let atlas = ghost_world::atlas::Atlas::load(&dir.join("atlas.json")).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            let count = |name: &str| named(&log, name).len();
+            assert_eq!((count("mission_done") + count("goal_failed"), count(end)), (1, 1), "{tag}");
+            let there = if fails.is_none() { 4 } else { 0 };
+            assert_eq!((game.laid.laid.len(), game.jump_stage()), (lays, there), "{tag}");
+            assert_eq!(atlas.shortest_gate_route(30_000_001, 30_000_002), None, "a cast is no gate");
+            assert_eq!(count("gate_jump"), 0);
+            let landed = named(&log, "cast_completed");
+            assert!(landed.iter().all(|cast| cast["dest_system_id"] == 30_000_002), "{landed:?}");
         }
     }
 

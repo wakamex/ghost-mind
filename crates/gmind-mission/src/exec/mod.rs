@@ -13,6 +13,7 @@ pub(crate) mod creche_game;
 pub mod dock;
 pub(crate) mod fit;
 pub mod harvest;
+pub(crate) mod laid_cast;
 pub mod leap;
 #[cfg(test)]
 pub(crate) mod leap_game;

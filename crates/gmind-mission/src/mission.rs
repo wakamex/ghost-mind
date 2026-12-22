@@ -900,14 +900,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     refuel = Some(true);
                     i += 1;
                 } else if tok == "point" {
-                    if i + 3 >= tokens.len() {
-                        bail!("cast point requires x y z");
-                    }
-                    point = Some([
-                        tokens[i + 1].parse().context("invalid x")?,
-                        tokens[i + 2].parse().context("invalid y")?,
-                        tokens[i + 3].parse().context("invalid z")?,
-                    ]);
+                    point = Some(parse_plain_point(&tokens[i + 1..])?);
                     i += 4;
                 } else {
                     bail!("unknown cast token \"{tok}\"");
@@ -920,6 +913,26 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 refuel,
                 exit_candidates: None,
             })
+        }
+        "laid_cast" => {
+            let (mut system, mut point, mut along) = (None, None, Vec::new());
+            let mut i = 1;
+            while i < tokens.len() {
+                let tok = tokens[i].as_str();
+                let value = |key: &str| tok.strip_prefix(key).and_then(|rest| rest.strip_prefix(['=', ':']));
+                if let Some(name) = value("system") {
+                    system = Some(name.to_owned());
+                } else if let Some(name) = value("along") {
+                    along.push(name.to_owned());
+                } else if tok == "point" {
+                    point = Some(parse_plain_point(&tokens[i + 1..])?);
+                    i += 3;
+                } else {
+                    bail!("unknown laid_cast token \"{tok}\"");
+                }
+                i += 1;
+            }
+            Ok(Step::LaidCast { system, point, along })
         }
         "jump" => {
             let mut gate_to = None;
@@ -1383,6 +1396,18 @@ fn tokenize(line: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// The three coordinates that follow the word `point`.
+fn parse_plain_point(tokens: &[String]) -> Result<[f64; 3]> {
+    let [x, y, z, ..] = tokens else {
+        bail!("point requires x y z");
+    };
+    Ok([
+        x.parse().context("invalid x")?,
+        y.parse().context("invalid y")?,
+        z.parse().context("invalid z")?,
+    ])
+}
+
 fn parse_comma_list(tokens: &[String]) -> Vec<String> {
     tokens
         .iter()
@@ -1403,6 +1428,7 @@ pub fn step_required_scopes(step: &Step) -> &'static [&'static str] {
         | Step::Dock { .. }
         | Step::Undock {}
         | Step::Cast { .. }
+        | Step::LaidCast { .. }
         | Step::StaticCast { .. }
         | Step::Jump { .. }
         | Step::Backtrack { .. }
@@ -1808,6 +1834,19 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
         }
         Step::CrecheExit {} => Ok("creche_exit".into()),
+        Step::LaidCast { system, point, along } => {
+            let mut s = "laid_cast".to_owned();
+            if let Some(name) = system {
+                s.push_str(&format!(" system=\"{name}\""));
+            }
+            if let Some(p) = point {
+                s.push_str(&format!(" point {} {} {}", p[0], p[1], p[2]));
+            }
+            for name in along {
+                s.push_str(&format!(" along=\"{name}\""));
+            }
+            Ok(s)
+        }
         Step::StaticCast { target } => Ok(format!("static_cast {}", format_plain_target(target)?)),
         Step::ScoutSystem {
             expect_system,
@@ -2273,6 +2312,15 @@ fn describe_step(step: &Step) -> String {
             target_id: Some(id),
             ..
         } => format!("Certify and cast to target_id {id}"),
+        Step::LaidCast { system, point, along } => {
+            let to = match (system, point) {
+                (Some(name), _) => format!("system \"{name}\""),
+                (None, Some(p)) => format!("coordinates [{:.0}, {:.0}, {:.0}]", p[0], p[1], p[2]),
+                (None, None) => "nowhere".into(),
+            };
+            let with = if along.is_empty() { String::new() } else { format!(" with {}", along.join(" and ")) };
+            format!("Lay 3 Cast Torches and cast to {to}{with}")
+        }
         Step::Jump {
             gate_to: Some(g), ..
         } => format!("Approach and jump Stargate to \"{g}\""),
@@ -2559,10 +2607,12 @@ shade
 mission "Creche and Raider Drill"
 format 1
 allow scopes observe, nav, ship, cargo, industry, combat
-allow actions creche_exit, static_cast, scout_system, backtrack, kite_drill, finish_orders, shade
+allow actions creche_exit, static_cast, laid_cast, scout_system, backtrack, kite_drill, finish_orders, shade
 ---
 creche_exit
 static_cast type:"Static Caster"
+laid_cast system="SYS-B" along="Barge 1" along="Barge 2"
+laid_cast point 1000000000 0 -2500000
 scout_system expect_system="System Alpha" refuel
 backtrack distance=15000
 kite_drill weapon="Railgun" types="Frail Mycena" frail_only max_shots=6 max_kills=2 loot_kills offline_after min_range_m=6000 max_range_m=15000
@@ -2570,8 +2620,12 @@ finish_orders
 shade
 "#;
         let m = parse_mission_doc_str(src).unwrap();
-        assert_eq!(m.steps.len(), 7);
+        assert_eq!(m.steps.len(), 9);
         assert!(check_mission_permissions(&m).is_empty());
+        let Step::LaidCast { system, point: None, along } = &m.steps[2].step else {
+            panic!("{:?}", m.steps[2].step);
+        };
+        assert_eq!((system.as_deref(), along.join(", ")), (Some("SYS-B"), "Barge 1, Barge 2".into()));
 
         let formatted = format_mission_text(&m).unwrap();
         let reparsed = parse_mission_doc_str(&formatted).unwrap();

@@ -23,6 +23,10 @@
 //! refuses its vitals and to list ships, then gives neither id nor place, and then has the ship there, under
 //! some Strain.
 //!
+//! A cast from three laid Torches takes the whole capacitor and is over after 22.8 s. One to the next system
+//! ends 4.3 s later with a jump that loads for 10.3 s. A hull comes along when all of it is inside the ring,
+//! 49 m round the ship.
+//!
 //! It takes no flight while an axis of the flight input is off zero.
 //!
 //! The mining beam takes 0.2 s to swing to another aim. It is on the rock when its line passes the centre
@@ -74,6 +78,13 @@ const GATE_REACH_M: f64 = 2_500.0;
 /// Times after the order to jump at which the game names the next system, has the ship nowhere, and has
 /// it there, and at which its Strain ends.
 const JUMP_S: [f64; 4] = [6.0, 6.7, 8.4, 13.8];
+/// Time from the lay of the Torches to the end of their cast, and the times of the jump that follows a cast to
+/// the next system, without Strain at its end. The status shows the last cast for a moment after the lay.
+const LAID_S: f64 = 22.8;
+const LAID_SEEN_S: f64 = 0.5;
+const LAID_JUMP_S: [f64; 4] = [27.1, 29.9, 37.4, 37.4];
+const RING_M: f64 = 49.4;
+const HULL_M: f64 = 28.3;
 pub(crate) const LEAP_ID: u64 = 102;
 pub(crate) const LASER_ID: u64 = 106;
 const SWING_S: f64 = 0.2;
@@ -104,6 +115,26 @@ pub(crate) struct OwnShip {
     pub internal_k: f64,
     /// What the game says of its fittings and hold, by command, once the pilot has boarded it.
     pub says: Vec<(&'static str, Value)>,
+}
+
+/// What the casts from laid Torches go by.
+pub(crate) struct LaidCasts {
+    /// Torches in the hold, and how many the game lays although it quotes three.
+    pub torches: usize,
+    pub lays: usize,
+    /// The scatter the game quotes, and when the Emitters have settled enough for a cast.
+    pub scatter_m: f64,
+    pub settled_s: f64,
+    /// Sizes of SYS-A, where the ship is, and of SYS-B as the map shows them, in light seconds.
+    pub sizes: [&'static str; 2],
+    /// Whether the map knows a route of Stargates to SYS-B.
+    pub by_gates: bool,
+    /// Other ships of the pilot's: name and distance.
+    pub hulls: Vec<(&'static str, f64)>,
+    /// How a cast ends that does not arrive.
+    pub fails: Option<&'static str>,
+    /// When Torches were laid, at what speed, and for which point, or for SYS-B.
+    pub laid: Vec<(f64, f64, Option<Vec3>)>,
 }
 
 pub(crate) struct LeapGame {
@@ -223,13 +254,18 @@ pub(crate) struct LeapGame {
     pub dud: bool,
     /// Place of a ship with an active Locus, and whether it is ours.
     pub locus: Option<(Vec3, bool)>,
+    pub laid: LaidCasts,
+    /// Times after `jumped_s` of the steps of a jump, as in `JUMP_S`.
+    jump_times: [f64; 4],
     plotted: Option<Vec3>,
     /// When the nose will be on the line of the plotted cast.
     lined_up_s: f64,
     /// When and where the cast under way lands.
     landing: Option<(f64, Vec3)>,
     /// How the last cast ended.
-    outcome: Option<&'static str>,
+    pub outcome: Option<&'static str>,
+    /// The system the last cast came to.
+    came_to: u64,
     beam: Option<Beam>,
     /// When the last cut ended.
     cut_s: f64,
@@ -397,10 +433,23 @@ impl LeapGame {
             phase: None,
             dud: false,
             locus: None,
+            laid: LaidCasts {
+                torches: 0,
+                lays: 3,
+                scatter_m: 1.3e12,
+                settled_s: 0.0,
+                sizes: ["8,000 LS", "50,000.5 LS"],
+                by_gates: true,
+                hulls: Vec::new(),
+                fails: None,
+                laid: Vec::new(),
+            },
+            jump_times: JUMP_S,
             plotted: None,
             lined_up_s: 0.0,
             landing: None,
             outcome: None,
+            came_to: 30_000_001,
             beam: None,
             cut_s: f64::NEG_INFINITY,
             scan_since_s: f64::NEG_INFINITY,
@@ -438,15 +487,33 @@ impl LeapGame {
         self.time_s < self.landed_s + self.hold_s
     }
 
-    /// How many of the `JUMP_S` have passed.
+    /// How many of the `jump_times` have passed.
     pub fn jump_stage(&self) -> usize {
         let since = self.time_s - self.jumped_s.unwrap_or(f64::INFINITY);
-        JUMP_S.iter().filter(|at| since >= **at).count()
+        self.jump_times.iter().filter(|at| since >= **at).count()
+    }
+
+    /// Whether the cast under way, or the last one, goes to the next system.
+    fn cast_to_next_system(&self) -> bool {
+        self.laid.laid.last().is_some_and(|laid| laid.2.is_none())
+    }
+
+    fn quote_laid(&self) -> Value {
+        json!({
+            "arrival": 1.0, "castable": true, "charge_need": 88.8, "charge_s": 17.3, "cooldown_s": 0.0,
+            "distance": 4.4e17, "fuel_kg": null, "fuel_held_kg": null, "fuel_short": false, "heat_k": 90.5,
+            "heat_limit_k": 800.0, "landing_spread": self.laid.scatter_m, "limit": "charge",
+            "no_generator": false, "over_capacity": false, "overcharge": 0.0, "temperature_k": 74.5,
+            "reaches": {"charge": 1.3e18, "cistern": 2.6e18, "fathom": 1.2e19}, "transit_s": 15.9,
+            "settle_left_s": (self.laid.settled_s - self.time_s).max(0.0), "walled": false,
+            "what_if_lanterns": 3, "why_not": null
+        })
     }
 
     /// The phase of the cast and the time left in it.
     pub fn cast_phase(&self) -> Option<(&'static str, f64)> {
-        let Some((lands_s, _)) = self.landing else {
+        let seen = self.laid.laid.last().is_none_or(|laid| self.time_s > laid.0 + LAID_SEEN_S);
+        let Some((lands_s, _)) = self.landing.filter(|_| seen) else {
             return self.phase.map(|last| (last, 0.0));
         };
         let left_s = lands_s - self.time_s;
@@ -604,13 +671,13 @@ impl LeapGame {
         });
         if let Some(jumped_s) = self.jumped_s {
             let now = |at: f64| (self.time_s - jumped_s - at).abs() < STEP_S / 2.0;
-            if now(JUMP_S[0]) {
+            if now(self.jump_times[0]) {
                 self.events.push("jumped");
                 self.signal("jumped", json!({
                     "from_solar_system_id": 30_000_001, "to_solar_system_id": 30_000_002,
                     "to_solar_system_name": "SYS-B"
                 }));
-            } else if now(JUMP_S[2]) {
+            } else if now(self.jump_times[2]) {
                 (self.position, self.velocity) = ([4.0e12, 0.0, 0.0], [0.0; 3]);
             }
         }
@@ -635,12 +702,17 @@ impl LeapGame {
                 point = add(locus, scale(front, LOCUS_FRONT_M));
             }
             (self.position, self.velocity) = (point, [0.0; 3]);
+            self.laid.hulls.retain(|(_, distance_m)| distance_m + HULL_M < RING_M);
             if self.time_s < self.lost_s {
-                let outcome = if caught.is_some() { "locus" } else { "arrived" };
+                let outcome = if caught.is_some() { "locus" } else { self.laid.fails.unwrap_or("arrived") };
                 (self.outcome, self.landed_s, self.phase) = (Some(outcome), self.time_s, Some("landing"));
+                self.came_to = if self.cast_to_next_system() { 30_000_002 } else { self.ship.solar_system_id };
                 self.events.push("cast_arrived");
-                self.signal("cast_arrived", json!({"outcome": outcome}));
+                self.signal("cast_arrived", json!({"outcome": outcome, "solar_system_id": self.came_to}));
             }
+        }
+        if self.laid.fails == Some("stopped") && self.laid.laid.last().is_some_and(|l| self.time_s > l.0 + 5.0) {
+            (self.landing, self.phase) = (None, Some("stopped"));
         }
         let hit = self.hits.iter().find(|(at, _)| (self.time_s - at).abs() < STEP_S / 2.0);
         if let Some(&(_, damage)) = hit {
@@ -696,7 +768,11 @@ impl LeapGame {
                 .map(|ball| ball.1)
                 .or_else(|| self.cans.iter().find(|can| can.0 == id).map(|can| can.1))
                 .map(|place| (place, 0.0))
-                .or_else(|| self.others.iter().find(|o| o.0 == id).map(|o| (o.1, o.2))),
+                .or_else(|| self.others.iter().find(|o| o.0 == id).map(|o| (o.1, o.2)))
+                .or_else(|| {
+                    let hull = self.laid.hulls.iter().find(|hull| hull.0 == id)?;
+                    Some((add(self.position, [0.0, hull.1, 0.0]), HULL_M))
+                }),
         }
     }
 
@@ -790,13 +866,61 @@ impl LeapGame {
                 let why = "The ship is not in space";
                 return Some(Err(anyhow!(GameError::new(-32000, "not_in_space", why))));
             }
-            "list_ships" if !self.players.is_empty() => {
-                let ships = self.players_now().map(|(name, place)| {
+            "list_ships" if !(self.players.is_empty() && self.laid.hulls.is_empty()) => {
+                let players = self.players_now().map(|(name, place)| {
                     let distance = norm(sub(place, self.position));
                     json!({"ball_id": name, "pilot_name": name, "npc": false, "distance": distance,
                         "speed": null, "attacking_me": self.attackers.contains(&name)})
                 });
-                json!({"ships": ships.collect::<Vec<_>>()})
+                let hulls = self.laid.hulls.iter().map(|(name, distance)| {
+                    json!({"ball_id": name, "name": name, "pilot_name": null, "npc": false,
+                        "distance": distance, "speed": 0.0, "attacking_me": false, "type_name": "Assembly"})
+                });
+                json!({"ships": players.chain(hulls).collect::<Vec<_>>()})
+            }
+            "get_map_info" => {
+                let id = if self.jump_stage() > 0 { 30_000_002 } else { self.ship.solar_system_id };
+                let (id, name, size) = match args["system"].as_str() {
+                    Some("SYS-B" | "30000002") => (30_000_002, "SYS-B", self.laid.sizes[1]),
+                    Some("") => (id, "SYS-A", self.laid.sizes[0]),
+                    other => {
+                        let why = format!("No solar system your character knows is called {other:?}");
+                        return Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
+                    }
+                };
+                json!({"system_id": id, "title": name, "header": [
+                    {"caption": "", "text": "PRISTINE"}, {"caption": "", "text": size}
+                ]})
+            }
+            "list_known_systems" => json!({"here": {"id": 30_000_001, "name": "SYS-A"}, "systems": [
+                {"id": 30_000_003, "name": "SYS-B2", "stargate_jumps": 1},
+                {"id": 30_000_002, "name": "SYS-B", "stargate_jumps": self.laid.by_gates.then_some(1)}
+            ]}),
+            "list_cargo" if self.laid.torches > 0 => json!({"items": [
+                {"item_id": 5_001, "type_name": "Cast Torch", "quantity": 1, "volume": 20.0},
+                {"item_id": 5_002, "type_name": "Cast Torch", "quantity": self.laid.torches - 1, "volume": 20.0}
+            ]}),
+            "get_cast_quote" if args["lanterns"].is_u64() => {
+                assert_eq!(args["lanterns"], self.laid.torches.min(3), "not the count a deploy lays");
+                self.quote_laid()
+            }
+            "deploy_cast" => {
+                assert!(self.landing.is_none(), "laid Torches while a cast was under way");
+                assert!(self.time_s >= self.laid.settled_s, "laid Torches before the Emitters had settled");
+                let point = (args["target_id"] == 0).then(|| [at("x"), at("y"), at("z")]);
+                if point.is_none() {
+                    assert_eq!(args["target_id"], 30_000_002);
+                    (self.jumped_s, self.jump_times) = (Some(self.time_s), LAID_JUMP_S);
+                }
+                if self.laid.fails.is_some() {
+                    self.jumped_s = None;
+                }
+                self.laid.laid.push((self.time_s, ship_speed, point));
+                self.laid.torches -= self.laid.lays;
+                self.landing = Some((self.time_s + LAID_S, point.unwrap_or(self.position)));
+                self.capacitor_mj = 3.0;
+                let ids: Vec<u64> = (0..self.laid.lays as u64).map(|i| 5_003 + i).collect();
+                json!({"laid": true, "lanterns": ids, "target": 30_000_002, "target_id": args["target_id"]})
             }
             "get_shell_status" if self.jumped_s.is_some() => {
                 let armed = matches!(self.jump_stage(), 2 | 3);
@@ -867,16 +991,19 @@ impl LeapGame {
             }
             "cast_abort" => {
                 self.aborts += 1;
-                self.plotted = None;
+                (self.plotted, self.landing, self.jumped_s) = (None, None, None);
                 json!({"aborted": true})
             }
             "get_cast_status" => json!({
                 "arrival": self.outcome.map(|outcome| json!({
                     "outcome": outcome, "caught_by": (outcome == "locus").then_some("locus"),
-                    "where": "destination", "off_m": 0.0, "short": 0.0
+                    "where": "destination", "off_m": 0.0, "short": 0.0, "solar_system_id": self.came_to
                 })),
-                "charging": self.landing.is_some() && !matches!(self.cast_phase(), Some(("transit", _))),
-                "phase": self.cast_phase().map(|(name, left_s)| json!({"name": name, "left_s": left_s})),
+                "charging": self.landing.is_some()
+                    && matches!(self.cast_phase(), Some(("charge" | "formation", _))),
+                "phase": self.cast_phase().map(|(name, left_s)| json!({
+                    "name": name, "left_s": left_s, "within_system": !self.cast_to_next_system()
+                })),
                 "plotted": self.plotted.is_some(),
                 "plot": self.plotted.map(|point| json!({
                     "quote": self.quote(point),

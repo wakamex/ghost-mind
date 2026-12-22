@@ -386,7 +386,7 @@ pub fn step_lane_and_resources(step: &Step) -> (StepLane, Vec<ResourceClaim>) {
             StepLane::Background
         }
         Step::Wait { .. } => StepLane::Foreground,
-        Step::Cast { .. } | Step::StaticCast { .. } | Step::Harvest { .. } => {
+        Step::Cast { .. } | Step::LaidCast { .. } | Step::StaticCast { .. } | Step::Harvest { .. } => {
             claims.push(ResourceClaim::Hull);
             claims.push(ResourceClaim::Capacitor);
             StepLane::Foreground

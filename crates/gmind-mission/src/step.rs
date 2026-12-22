@@ -286,6 +286,14 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exit_candidates: Option<Vec<Value>>,
     },
+    LaidCast {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        point: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        along: Vec<String>,
+    },
     StaticCast { target: Target },
     Jump {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -494,6 +502,7 @@ impl Step {
             Step::Craft { .. } => "craft",
             Step::FinishOrders { .. } => "finish_orders",
             Step::Cast { .. } => "cast",
+            Step::LaidCast { .. } => "laid_cast",
             Step::StaticCast { .. } => "static_cast",
             Step::Jump { .. } => "jump",
             Step::ScoutSystem { .. } => "scout_system",
@@ -781,6 +790,12 @@ pub const STEP_DOCS: &[StepDoc] = &[
         summary: "Quote, certify with ghost-world safety_filter, plot, commit, and land a cast",
     },
     StepDoc {
+        kind: "laid_cast",
+        executable: true,
+        fields: "system | point, along?",
+        summary: "Lay 3 Cast Torches from the hold round the ship and cast to another system or a point",
+    },
+    StepDoc {
         kind: "static_cast",
         executable: true,
         fields: "target",
@@ -1061,6 +1076,18 @@ pub fn mission_json_schema() -> Value {
                 "point": vec3,
                 "target_id": { "type": "integer", "minimum": 1 },
                 "refuel": { "type": "boolean" },
+                "note": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "required": ["do"],
+            "properties": {
+                "do": { "const": "laid_cast" },
+                "system": { "type": "string" },
+                "point": vec3,
+                "along": { "type": "array", "items": { "type": "string" } },
                 "note": { "type": "string" }
             },
             "additionalProperties": false

@@ -317,7 +317,7 @@ pub(crate) async fn check_pre_apply_safety(
             Step::Use { item_type } if item_type.eq_ignore_ascii_case("Thermal Salve") => {
                 estimated_salves = estimated_salves.saturating_add(1);
             }
-            Step::Jump { .. } | Step::ScoutSystem { .. } | Step::KiteDrill { .. } => {
+            Step::LaidCast { .. } | Step::Jump { .. } | Step::ScoutSystem { .. } | Step::KiteDrill { .. } => {
                 covered = false;
             }
             _ => {

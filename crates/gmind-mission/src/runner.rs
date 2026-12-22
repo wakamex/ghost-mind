@@ -11,6 +11,7 @@ use crate::exec::beam::Faces;
 use crate::exec::dock::{docked, undock};
 use crate::exec::fit::{fit_collected, fit_inside, fit_outside};
 use crate::fuel::{FuelPolicy, check_bingo_fuel_for_cast, compute_fuel_headroom};
+use crate::exec::laid_cast::execute_laid_cast;
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
     MULTIHOP_LEAP_MIN_M, WaypointDetourHook, fly_point, order_flight, travel_point_multihop,
@@ -560,6 +561,9 @@ async fn plan_step_dry_run(
                 json!({"target_id": target_id})
             };
             json!({"action": "cast", "destination": dest, "refuel": refuel})
+        }
+        Step::LaidCast { system, point, along } => {
+            json!({"action": "laid_cast", "system": system, "point": point, "along": along})
         }
         Step::Jump { gate_to, target } => {
             let dest = if let Some(g) = gate_to {
@@ -1114,6 +1118,10 @@ pub(crate) async fn execute_step(
             ))
             .await?
         }
+        Step::LaidCast { system, point, along } => {
+            let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            Box::pin(execute_laid_cast(client, system.as_deref(), *point, along, &mut ctx)).await?
+        }
         Step::Jump { gate_to, target } => {
             execute_jump(
                 client,
@@ -1568,7 +1576,7 @@ fn matching_loot_targets(nearby: &Value, object_type: Option<&str>) -> Vec<Strin
         .collect()
 }
 
-async fn count_cargo_qty(client: &mut impl GhostClient, type_name: &str) -> Result<f64> {
+pub(crate) async fn count_cargo_qty(client: &mut impl GhostClient, type_name: &str) -> Result<f64> {
     let cargo = client.call("list_cargo", json!({})).await?;
     let total = cargo["items"]
         .as_array()
@@ -1634,7 +1642,7 @@ fn already_there(label: &str, left_m: f64, options: &RunOptions) -> Option<Value
 }
 
 /// Flies to a point that is too near for a cast, which takes about 160 kg of fuel at any distance.
-async fn fly_instead_of_cast(
+pub(crate) async fn fly_instead_of_cast(
     client: &mut impl GhostClient,
     point: [f64; 3],
     distance_m: f64,
@@ -1915,31 +1923,10 @@ async fn execute_cast_depth(
             dest_pos.or(snap.position),
             gate_to.is_some(),
         );
-        let cargo_val = client.call("list_cargo", json!({})).await.ok();
         let cur_snap = read_safety_snapshot(client, &options.limits).await.unwrap_or_else(|_| snap.clone());
-        let headroom = compute_fuel_headroom(
-            cur_snap.fuel.or(quote["fuel_held_kg"].as_f64()).unwrap_or(0.0),
-            cargo_val.as_ref(),
-            live_per_cast,
-            return_casts,
-            options.fuel_policy.effective_escape_reserve_kg(),
-        );
-        if let Err(reason) = check_bingo_fuel_for_cast(&headroom, this_cast_kg, &label) {
-            if let Some(ref sink) = options.log {
-                sink.write(
-                    "decision",
-                    "bingo_fuel",
-                    json!({
-                        "destination": label,
-                        "this_cast_kg": this_cast_kg,
-                        "post_cast_total_kg": (headroom.total_fuel_kg - this_cast_kg).max(0.0),
-                        "headroom": headroom,
-                        "reason": reason,
-                    }),
-                );
-            }
-            bail!("{reason}");
-        }
+        let held_kg = cur_snap.fuel.or(quote["fuel_held_kg"].as_f64());
+        ensure_fuel_for_return(client, &label, this_cast_kg, live_per_cast, return_casts, held_kg, options)
+            .await?;
     }
 
     let salves = count_cargo_qty(client, "Thermal Salve")
@@ -2018,6 +2005,42 @@ async fn execute_cast_depth(
         "landing_spread_m": spread,
         "legs": 1,
     }))
+}
+
+/// Refuses a cast that would leave less fuel aboard than the `return_casts` home take and an escape cast.
+pub(crate) async fn ensure_fuel_for_return(
+    client: &mut impl GhostClient,
+    label: &str,
+    this_cast_kg: f64,
+    per_cast_kg: f64,
+    return_casts: u32,
+    held_kg: Option<f64>,
+    options: &RunOptions,
+) -> Result<()> {
+    if !options.fuel_policy.bingo_enforced() {
+        return Ok(());
+    }
+    let cargo = client.call("list_cargo", json!({})).await.ok();
+    let reserve_kg = options.fuel_policy.effective_escape_reserve_kg();
+    let headroom =
+        compute_fuel_headroom(held_kg.unwrap_or(0.0), cargo.as_ref(), per_cast_kg, return_casts, reserve_kg);
+    let Err(reason) = check_bingo_fuel_for_cast(&headroom, this_cast_kg, label) else {
+        return Ok(());
+    };
+    if let Some(ref sink) = options.log {
+        sink.write(
+            "decision",
+            "bingo_fuel",
+            json!({
+                "destination": label,
+                "this_cast_kg": this_cast_kg,
+                "post_cast_total_kg": (headroom.total_fuel_kg - this_cast_kg).max(0.0),
+                "headroom": headroom,
+                "reason": reason,
+            }),
+        );
+    }
+    bail!("{reason}")
 }
 
 /// Keeps two casts in place of one from draining the bays below what an escape takes.
@@ -2281,7 +2304,7 @@ async fn align_cast_plot(
 /// Why a landed cast failed, if it did. A cast that our own Locus caught, or the gate it went to, arrived.
 /// The game does not tell whose Locus it was, but it sets the ship down in front of it, so what caught the
 /// cast is the nearest ship or gate.
-async fn landing_failure(client: &mut impl GhostClient, landed: &CastStatus) -> Option<String> {
+pub(crate) async fn landing_failure(client: &mut impl GhostClient, landed: &CastStatus) -> Option<String> {
     let reason = cast_arrival_failure_reason(landed)?;
     if !landed.caught() {
         return Some(reason);
@@ -2447,7 +2470,7 @@ pub(crate) async fn surroundings_listed(client: &mut impl GhostClient, options: 
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn emit_cast_completed_decision(
+pub(crate) async fn emit_cast_completed_decision(
     client: &mut impl GhostClient,
     label: &str,
     origin_pos: Option<[f64; 3]>,

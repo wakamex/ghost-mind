@@ -289,6 +289,19 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     });
                 }
             }
+            Step::LaidCast { system, point, .. } => {
+                if system.is_some() == point.is_some() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "laid_cast_destination".into(),
+                        message: "laid_cast step requires either system or point".into(),
+                    });
+                }
+                if let Some(p) = point {
+                    check_vec3(p, idx, "point", &mut diagnostics);
+                }
+            }
             Step::Cast {
                 target_id,
                 point,
@@ -575,6 +588,19 @@ mod tests {
 
         let strict = lint_str(raw, LintOptions { strict: true });
         assert!(strict.has_errors());
+    }
+
+    #[test]
+    fn a_laid_cast_goes_to_one_place() {
+        for (fields, errors) in [
+            (r#""system": "SYS-B""#, 0),
+            (r#""point": [1e9, 0, 0]"#, 0),
+            (r#""system": "SYS-B", "point": [1e9, 0, 0]"#, 1),
+            (r#""along": ["Barge"]"#, 1),
+        ] {
+            let raw = format!(r#"[{{"do": "laid_cast", {fields}}}]"#);
+            assert_eq!(lint_str(&raw, LintOptions { strict: true }).error_count(), errors, "{fields}");
+        }
     }
 
     #[test]

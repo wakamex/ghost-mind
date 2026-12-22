@@ -11,6 +11,7 @@ use crate::exec::nav::{
 use crate::exec::pace::{Patience, SOON, arrival_due, coast_due};
 use crate::resolve::parse_vec3;
 use crate::runner::{fly_object_guarded, wait_for_flight_unsuppressed};
+use crate::safety::SafetySnapshot;
 use anyhow::{Context, Result, bail};
 use ghost_world::shapes::{Vec3, add, norm, scale, sub};
 use gmind_client::{GhostClient, rate_limit_wait};
@@ -150,18 +151,19 @@ async fn plan(
     }
 }
 
-async fn come_to_rest(
+pub(crate) async fn come_to_rest(
     client: &mut impl GhostClient,
     ctx: &mut ExecContext<'_>,
-) -> Result<()> {
+) -> Result<SafetySnapshot> {
     let poll = ctx.options.poll_interval;
     let tau_s = coast_tau_s(client).await;
     let mut patience = Patience::new(15, poll);
     let mut stopped = false;
     loop {
-        let speed_mps = ctx.look(client, "stopping before a route").await?.speed;
+        let snap = ctx.look(client, "coming to rest").await?;
+        let speed_mps = snap.speed;
         if speed_mps <= AT_REST_MPS {
-            return Ok(());
+            return Ok(snap);
         }
         if !std::mem::replace(&mut stopped, true) {
             let _ = client.call("stop", json!({})).await;

@@ -15,7 +15,7 @@ pub(crate) const FIRST_OBJECT: Duration = Duration::from_millis(1_100);
 /// Looks are at least this far apart, which is about what a look takes.
 const CLOSEST_S: f64 = 0.1;
 
-fn due_in(seconds: f64, longest: Duration) -> Duration {
+pub(crate) fn due_in(seconds: f64, longest: Duration) -> Duration {
     Duration::try_from_secs_f64(seconds.max(CLOSEST_S)).map_or(longest, |due| due.min(longest))
 }
 
