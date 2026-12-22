@@ -4,7 +4,9 @@
 //! and gains and loses speed with a time constant of mass times inertia (3.7 s at 1,750 t), or twice as
 //! fast when a guided flight brakes. A Leap ends the guided flight, holds the nose where it was and
 //! makes the game refuse `fly_to`, and its speed limit shows a second late. A read takes 0.05 s and an
-//! order 0.25 s. Wrecks show within 300 km until they are looted, from 2.5 km.
+//! order 0.25 s, but one to loot or to throw something out 3 s. Wrecks show within 300 km until they are
+//! looted, from 2.5 km. What is thrown out lies beside the ship as a can, and only `list_nearby` tells
+//! that it is ours.
 //!
 //! After a landing the game lists what is around the ship 0.3 to 1 s later, and has the ship for 6.1 s
 //! or more: until then it ends flights at once and refuses scans. A scan takes 7.2 s and shows what it
@@ -45,6 +47,10 @@ const HIDDEN_SHOWN_M: f64 = 67_000.0;
 /// A plotted cast can be committed when the nose is this close to its line.
 const CIRCLE_RAD: f64 = 0.242;
 const LOOT_REACH_M: f64 = 2_500.0;
+/// Time to loot, or to throw something out, which the game asks to confirm.
+const CARGO_S: f64 = 3.0;
+/// A stack of junk, of which every wreck holds one.
+const JUNK_M3: f64 = 24.0;
 const GATE_REACH_M: f64 = 2_500.0;
 /// Times after the order to jump at which the game names the next system, has the ship nowhere, and has
 /// it there, and at which its Strain ends.
@@ -81,8 +87,15 @@ pub(crate) struct LeapGame {
     /// Ids of the wrecks that only a scan shows from afar, and of those it shows for `FLEETING_S`.
     pub hidden: Vec<&'static str>,
     pub fleeting: Vec<&'static str>,
-    /// Ids looted, in order.
+    /// Ids looted, in order, and those that cannot be, which the game shows all the same.
     pub looted: Vec<&'static str>,
+    pub sealed: Vec<&'static str>,
+    /// Room in the hold with no junk aboard, for a ship that has to throw some out.
+    pub room_m3: Option<f64>,
+    /// Ids of the stacks of junk aboard.
+    junk: Vec<u64>,
+    /// What was thrown out, and where.
+    pub cans: Vec<(String, Vec3)>,
     /// Closest the ship has come to a wreck.
     pub closest_m: f64,
     /// Points plotted and points cast to, in order.
@@ -115,6 +128,8 @@ pub(crate) struct LeapGame {
     pub stop_file: Option<std::path::PathBuf>,
     /// Something else that happens at this time.
     pub then: Option<(f64, Box<dyn FnOnce()>)>,
+    /// Time from which on the game answers nothing.
+    pub mute_s: f64,
     plotted: Option<Vec3>,
     /// When the nose will be on the line of the plotted cast.
     lined_up_s: f64,
@@ -196,6 +211,10 @@ impl LeapGame {
             hidden: Vec::new(),
             fleeting: Vec::new(),
             looted: Vec::new(),
+            sealed: Vec::new(),
+            room_m3: None,
+            junk: Vec::new(),
+            cans: Vec::new(),
             closest_m: f64::INFINITY,
             plots: Vec::new(),
             casts: Vec::new(),
@@ -213,6 +232,7 @@ impl LeapGame {
             players: Vec::new(),
             stop_file: None,
             then: None,
+            mute_s: f64::INFINITY,
             plotted: None,
             lined_up_s: 0.0,
             landing: None,
@@ -406,7 +426,9 @@ impl LeapGame {
             _ => (self.wrecks.iter().map(|w| (w.0, w.2)))
                 .chain(self.players_now())
                 .find(|ball| ball.0 == id)
-                .map(|ball| (ball.1, 0.0)),
+                .map(|ball| ball.1)
+                .or_else(|| self.cans.iter().find(|can| can.0 == id).map(|can| can.1))
+                .map(|place| (place, 0.0)),
         }
     }
 
@@ -571,6 +593,13 @@ impl LeapGame {
                 json!({"external": 2.7, "internal": 150.0, "overheat_at": 500.0})
             }
             "get_temperature" => json!({"external": 560.0, "internal": 480.0, "overheat_at": 500.0}),
+            "list_nearby" if args["mine"] == true => {
+                let ours = self.cans.iter().map(|(id, place)| {
+                    json!({"ball_id": id, "group_name": "Cargo Container",
+                        "distance": norm(sub(*place, self.position))})
+                });
+                json!({"objects": ours.collect::<Vec<_>>()})
+            }
             "list_nearby" => {
                 let near = self.rock.and_then(|(centre, radius)| {
                     let distance = norm(sub(centre, self.position)) - radius;
@@ -582,9 +611,15 @@ impl LeapGame {
                 json!({"objects": near.into_iter().collect::<Vec<Value>>()})
             }
             "list_overview" => {
-                let near = self.wrecks.iter().filter(|wreck| self.shows(wreck)).map(|wreck| {
-                    let &(id, group, position) = wreck;
-                    let kind = if group == "Wreck" { "Spilled Cargo" } else { "Miner Wreck" };
+                let wrecks = self.wrecks.iter().filter(|wreck| self.shows(wreck));
+                let wrecks = wrecks.map(|&(id, group, place)| (id.to_owned(), group, place));
+                let cans = self.cans.iter().map(|(id, place)| (id.clone(), "Cargo Container", *place));
+                let near = wrecks.chain(cans).map(|(id, group, position)| {
+                    let kind = match group {
+                        "Wreck" => "Spilled Cargo",
+                        "Cargo Container" => group,
+                        _ => "Miner Wreck",
+                    };
                     json!({
                         "ball_id": id, "group_name": group, "type_name": kind,
                         "distance": norm(sub(position, self.position)), "lootable": true
@@ -598,12 +633,34 @@ impl LeapGame {
             }
             "loot" => {
                 let id = args["ball_id"].as_str().unwrap();
+                assert!(self.cans.iter().all(|can| can.0 != id), "looted {id}, which we threw out");
                 let &(id, _, position) = self.wrecks.iter().find(|w| w.0 == id).unwrap();
                 if norm(sub(position, self.position)) > LOOT_REACH_M {
                     return Some(Err(anyhow!(GameError::new(-32000, "too_far", "too far to loot"))));
                 }
+                if self.sealed.contains(&id) {
+                    assert_eq!(self.calls.insert(id.into(), 1), None, "went back to {id}");
+                    return Some(Err(anyhow!(GameError::new(-32000, "refused", "The game refused it"))));
+                }
                 self.looted.push(id);
+                self.junk.push(self.looted.len() as u64);
                 json!({"contents": ["Feral Data"]})
+            }
+            "list_cargo" if self.room_m3.is_some() => {
+                let free = self.room_m3.unwrap() - JUNK_M3 * self.junk.len() as f64;
+                let stack = |id| json!({"item_id": id, "container_id": 1, "type_name": "Iron sulfide",
+                    "quantity": 24_000.0, "volume": JUNK_M3});
+                json!({
+                    "containers": [{"container_id": 1, "capacity": 350.0, "free": free, "dedicated": false}],
+                    "items": self.junk.iter().map(stack).collect::<Vec<_>>()
+                })
+            }
+            "jettison" => {
+                let out = args["item_ids"].as_array().unwrap();
+                self.junk.retain(|id| !out.contains(&json!(id)));
+                self.cans.push((format!("can-{}", self.cans.len()), self.position));
+                self.events.push("object_added");
+                json!({"issued": true})
             }
             "start_mining" => {
                 self.beam_since_s = Some(self.time_s);
@@ -658,10 +715,17 @@ impl LeapGame {
 
 impl GhostClient for LeapGame {
     async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
-        let read = command.starts_with("get_") || command.starts_with("list_");
+        let takes_s = match command {
+            "loot" | "jettison" => CARGO_S,
+            _ if command.starts_with("get_") || command.starts_with("list_") => READ_S,
+            _ => self.order_s,
+        };
         *self.calls.entry(command.into()).or_default() += 1;
         self.take_requests(1);
-        self.pass(if read { READ_S } else { self.order_s }).await;
+        self.pass(takes_s).await;
+        if self.time_s >= self.mute_s {
+            std::future::pending::<()>().await;
+        }
         match self.reply(command, &arguments) {
             Some(reply) => reply,
             None => self.mock.call(command, arguments).await,
@@ -671,6 +735,9 @@ impl GhostClient for LeapGame {
     async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
         self.take_requests(calls.len());
         self.pass(READ_S).await;
+        if self.time_s >= self.mute_s {
+            std::future::pending::<()>().await;
+        }
         let mut replies = Vec::new();
         for (command, arguments) in calls {
             *self.calls.entry(command.to_string()).or_default() += 1;

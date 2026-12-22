@@ -61,14 +61,14 @@ pub const LIGHT_YEAR_M: f64 = 9_460_730_472_580_800.0;
 /// so the owner loop re-observes live world state before emitting the next mutating command.
 #[derive(Debug)]
 pub struct LeaseHeartbeat {
-    last_tick_ms: AtomicU64,
+    last_beat: Mutex<tokio::time::Instant>,
     reclaimed: AtomicBool,
 }
 
 impl Default for LeaseHeartbeat {
     fn default() -> Self {
         Self {
-            last_tick_ms: AtomicU64::new(now_ms()),
+            last_beat: Mutex::new(tokio::time::Instant::now()),
             reclaimed: AtomicBool::new(false),
         }
     }
@@ -79,16 +79,14 @@ impl LeaseHeartbeat {
         Arc::new(Self::default())
     }
 
-    /// Records that the owner loop just completed a live tick.
+    /// Records that the owner loop is running.
     pub fn beat(&self) {
-        self.last_tick_ms.store(now_ms(), Ordering::Release);
+        *self.last_beat.lock().expect("nothing panics while holding it") = tokio::time::Instant::now();
     }
 
-    /// Returns true if the owner loop has ticked within `max_age`.
+    /// Returns true if the owner loop has run within `max_age`.
     pub fn is_alive(&self, max_age: Duration) -> bool {
-        let last = self.last_tick_ms.load(Ordering::Acquire);
-        let cur = now_ms();
-        cur.saturating_sub(last) <= max_age.as_millis() as u64
+        self.last_beat.lock().expect("nothing panics while holding it").elapsed() <= max_age
     }
 
     /// Marks that Pipe 2 re-claimed the writer lease after `control_required` (Kleppmann fencing).
@@ -3181,8 +3179,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn lease_heartbeat_tracks_liveness_and_reclaim_fencing() {
+    #[tokio::test(start_paused = true)]
+    async fn lease_heartbeat_tracks_liveness_and_reclaim_fencing() {
         let hb = LeaseHeartbeat::new();
         assert!(hb.is_alive(LEASE_HEARTBEAT_MAX_AGE));
         assert!(!hb.take_reclaimed());
@@ -3190,8 +3188,7 @@ mod tests {
         assert!(hb.take_reclaimed());
         assert!(!hb.take_reclaimed());
         // Simulate stale owner loop heartbeat -> dead-man switch refuses renewal.
-        hb.last_tick_ms
-            .store(now_ms().saturating_sub(30_000), Ordering::Release);
+        tokio::time::advance(Duration::from_secs(30)).await;
         assert!(!hb.is_alive(LEASE_HEARTBEAT_MAX_AGE));
         hb.beat();
         assert!(hb.is_alive(LEASE_HEARTBEAT_MAX_AGE));

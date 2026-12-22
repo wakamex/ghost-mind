@@ -1756,7 +1756,8 @@ const POST_JUMP_STRAIN_MAX_GRACE: f64 = 0.30;
 ///
 /// Replaces blocking inline stack execution with one owner loop:
 /// - Wakes immediately on Pipe 1 events via `EventSignals::wait_or_timeout` (<= 500 ms backstop).
-/// - Beats the F Prime `LeaseHeartbeat` every tick and honors `take_reclaimed()` fencing.
+/// - Beats the F Prime `LeaseHeartbeat` whenever it runs, in whatever step, and honors
+///   `take_reclaimed()` fencing.
 /// - Ends with an error once the client no longer holds the writer lease, so the daemon claims it
 ///   again instead of guarding without control.
 /// - Evaluates P0 Safety Shield (`EscapeMode`), P1 Manual Stop, and P2..PN Goals on every tick.
@@ -1772,15 +1773,21 @@ pub async fn run_arbiter_daemon_session(
     signals: Arc<EventSignals>,
     heartbeat: Arc<LeaseHeartbeat>,
 ) -> Result<DaemonReport> {
-    Box::pin(run_arbiter_daemon_session_inner(
+    let mut owner = Box::pin(run_arbiter_daemon_session_inner(
         client,
         config,
         overlay,
         base_options,
         reconnects,
         signals,
-        heartbeat,
-    ))
+        Arc::clone(&heartbeat),
+    ));
+    // The loop runs when an answer of the game, an event or the end of a wait wakes it. So no step looks
+    // dead for being long, and a call that is never answered does.
+    std::future::poll_fn(|cx| {
+        heartbeat.beat();
+        owner.as_mut().poll(cx)
+    })
     .await
 }
 
@@ -1928,7 +1935,6 @@ async fn run_arbiter_daemon_session_inner(
 
     loop {
         let tick_started = Instant::now();
-        heartbeat.beat();
         anyhow::ensure!(client.holds_lease(), "the writer lease is no longer held");
 
         // P1: Manual stop is checked on EVERY tick before any craft or flight action.
@@ -4065,6 +4071,7 @@ fn _unused_speed_const() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::{DAEMON_LEASE_RENEW_S, DEFAULT_DEADMAN_TIMEOUT_S};
     use crate::exec::leap_game::LeapGame;
     use crate::telemetry::LoggingClient;
     use ghost_world::shapes::{add, normalize, scale};
@@ -6343,23 +6350,37 @@ mod tests {
         let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
         let elsewhere = LeapGame::new([1.0, 0.0, 0.0], [0.0; 3], 0.0);
         let mut client = LoggingClient::new(std::mem::replace(game, elsewhere), sink.clone());
+        let heartbeat = LeaseHeartbeat::new();
+        let watched = Arc::clone(&heartbeat);
+        // Like the task that renews the lease, and gives it up for a silent owner loop.
+        let silence = tokio::spawn(async move {
+            while watched.is_alive(Duration::from_secs(DEFAULT_DEADMAN_TIMEOUT_S)) {
+                tokio::time::sleep(Duration::from_secs(DAEMON_LEASE_RENEW_S)).await;
+            }
+        });
+        let options = RunOptions {
+            external_lease_renewer: true,
+            log: Some(sink.clone()),
+            ..RunOptions::default()
+        };
+        let overlay = LocalOverlay::default();
+        let signals = EventSignals::new();
         // Boxed, because the futures of a debug build overflow a small stack.
-        Box::pin(run_arbiter_daemon_session(
+        let session = Box::pin(run_arbiter_daemon_session(
             &mut client,
             &cfg,
-            &LocalOverlay::default(),
-            &RunOptions {
-                external_lease_renewer: true,
-                log: Some(sink.clone()),
-                ..RunOptions::default()
-            },
+            &overlay,
+            &options,
             0,
-            EventSignals::new(),
-            LeaseHeartbeat::new(),
-        ))
-        .await
-        .unwrap();
+            signals,
+            heartbeat,
+        ));
+        let looked_dead = tokio::select! {
+            ended = session => ended.map(|_| false).unwrap(),
+            _ = silence => true,
+        };
         *game = client.into_inner();
+        assert_eq!(looked_dead, game.mute_s.is_finite(), "whether the owner loop looked dead");
         sink.flush();
         let state = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
         let decisions = decisions(&log_path);
@@ -6569,6 +6590,25 @@ mod tests {
         let left = norm(sub(game.position, game.players[0].1));
         assert!(left > 40_000.0, "stopped {left:.0} m from it: {:?}", named(&log, "contact"));
         assert_eq!(game.engaged.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_chain_of_loots_does_not_look_dead_and_a_call_without_an_answer_does() {
+        let here = [500_000.0, 0.0, 0.0];
+        let names = ["a", "b", "c", "d", "e", "f"];
+        for (tag, mute_s) in [("chain_of_loots", f64::INFINITY), ("no_answer", 15.0)] {
+            let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+            let beside = |(name, i)| (name, "Spawn Container", add(here, [0.0, 300.0 * i, 0.0]));
+            game.wrecks = names.into_iter().zip([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).map(beside).collect();
+            game.room_m3 = Some(70.0);
+            game.mute_s = mute_s;
+            let round = r#"[{"do": "wreck_round", "refuel": false}]"#;
+            let (_, log) = watch_game(&mut game, tag, 40, Some(round)).await;
+            let done = usize::from(mute_s.is_infinite());
+            assert_eq!(named(&log, "mission_done").len(), done, "{tag}: {:?}", game.looted);
+            assert_eq!(game.looted == names, done == 1, "{tag}: {:?}", game.looted);
+            assert_eq!(game.flown_from.len(), 0, "a chain without a flight in it");
+        }
     }
 
     #[tokio::test(start_paused = true)]

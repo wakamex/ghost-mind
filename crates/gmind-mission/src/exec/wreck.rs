@@ -2,10 +2,11 @@
 //!
 //! Loots the wrecks in view within `nearby_m`, then goes from lookout to lookout: at each it scans
 //! every beacon and loots what it has found, nearest first, before moving on. One list holds the
-//! wrecks of the whole round, so one seen from two lookouts is visited once. Wrecks guarded by NPC
+//! wrecks of the whole round, and each is visited once, whatever comes of it. Wrecks guarded by NPC
 //! raiders within 40 km are skipped, dead raiders are looted when they lie close by, cheap junk
-//! makes room via `make_loot_room`, and the round ends at `return_to`. A leg longer than
-//! `cast_over_m` goes by cast, and the ship flies only what is left after landing.
+//! makes room via `make_loot_room` and stays where it was thrown out, and the round ends at
+//! `return_to`. A leg longer than `cast_over_m` goes by cast, and the ship flies only what is left after
+//! landing.
 //!
 //! A scan shows wrecks at any distance about 1.1 s after it starts, and may stop showing them 3.3 s
 //! later, long before it ends. So the round looks whenever something comes into view during a scan, and
@@ -24,10 +25,10 @@ use crate::runner::{RunOptions, execute_cast, handle_inflight_abort};
 use crate::safety::{SafetyVerdict, evaluate_inflight, read_safety_snapshot};
 use crate::step::WreckLookout;
 use anyhow::{Context, Result};
-use ghost_world::shapes::{Vec3, add, norm, scale, sub};
+use ghost_world::shapes::{Vec3, add, norm, parse_id_string, scale, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use tokio::time::Instant;
 
 /// Default NPC raider skip radius (m) around a wreck inside `WreckRound`.
@@ -43,6 +44,8 @@ pub const DEFAULT_LOOT_STANDOFF_M: f64 = 2_400.0;
 /// Farthest a dead raider may lie to be looted, and how much nearer than a wreck of a known type it
 /// has to be to go first.
 const DEAD_RAIDER_DETOUR_M: f64 = 40_000.0;
+/// Farther than anything the game lists around the ship.
+const EVERYWHERE_M: f64 = 1.0e9;
 
 /// Expected salvage score (Feral Data equivalents) by container type name.
 pub fn expected_wreck_yield(type_name: &str) -> f64 {
@@ -103,6 +106,13 @@ async fn nearby_raider_within(client: &mut impl GhostClient, range_m: f64) -> Op
             }
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// Ids of everything around the ship that is ours, or `None` when the game does not say.
+async fn own_objects(client: &mut impl GhostClient) -> Option<HashSet<String>> {
+    let query = json!({"mine": true, "distance": EVERYWHERE_M});
+    let ours = client.call("list_nearby", query).await.ok()?;
+    Some(ours["objects"].as_array()?.iter().filter_map(|obj| parse_id_string(&obj["ball_id"])).collect())
 }
 
 /// Parameters for `execute_wreck_round`.
@@ -183,7 +193,11 @@ impl Round {
         else {
             return;
         };
-        for obj in overview["objects"].as_array().into_iter().flatten() {
+        let objects = overview["objects"].as_array().map(Vec::as_slice).unwrap_or_default();
+        // A can may be one that we threw out ourselves to make room, and the overview does not tell.
+        let is_can = |obj: &Value| obj["group_name"] == "Cargo Container";
+        let ours = if objects.iter().any(is_can) { own_objects(client).await } else { None };
+        for obj in objects {
             let kind = obj["type_name"].as_str().unwrap_or("Spawn Container");
             let dead_raider = obj["group_name"] == "Wreck";
             let is_wreck = dead_raider
@@ -192,14 +206,13 @@ impl Round {
             if !is_wreck || obj["distance"].as_f64().is_none_or(|d| d > range_m) {
                 continue;
             }
-            let Some(id) = obj["ball_id"]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| obj["ball_id"].as_u64().map(|n| n.to_string()))
-            else {
+            let Some(id) = parse_id_string(&obj["ball_id"]) else {
                 continue;
             };
             if ctx.emptied_containers.contains(&id) || self.found.contains_key(&id) {
+                continue;
+            }
+            if is_can(obj) && ours.as_ref().is_none_or(|ours| ours.contains(&id)) {
                 continue;
             }
             let position = if let Ok(d) = client.call("get_direction", json!({"ball_id": id})).await
@@ -262,6 +275,8 @@ impl Round {
                 break;
             }
             self.found.remove(&id);
+            // Never found again, because a wreck that cannot be looted stays in view.
+            ctx.emptied_containers.insert(id.clone());
 
             let beside_m = rest_in_reach_m(self.standoff_m);
             let options = ctx.options;
@@ -270,7 +285,6 @@ impl Round {
             travel_into_reach(client, position, self.standoff_m, ctx).await?;
 
             if nearby_raider_within(client, WRECK_RAIDER_SKIP_RANGE_M).await.is_some() {
-                ctx.emptied_containers.insert(id);
                 self.raider_skipped += 1;
                 continue;
             }
@@ -509,6 +523,26 @@ mod tests {
         // Both lookouts, the wreck far from both, and home.
         assert_eq!(game.casts.len(), 4, "{:?}", game.casts);
         assert_eq!((game.casts[0], game.casts[1], game.casts[3]), (first, second, home));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wreck_round_visits_each_wreck_once_and_none_of_the_cans_it_threw_out() {
+        let here = [500_000.0, 0.0, 0.0];
+        let beside = |km: f64| add(here, [0.0, 1_000.0 * km, 0.0]);
+        let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+        game.wrecks = vec![
+            ("first", "Spawn Container", beside(0.3)),
+            ("sealed", "Spawn Container", beside(0.6)),
+            ("someone's can", "Cargo Container", beside(0.9)),
+            ("third", "Spawn Container", beside(12.0)),
+            ("fourth", "Spawn Container", beside(24.0)),
+        ];
+        game.sealed = vec!["sealed"];
+        // Each one looted takes up the room that the next one needs.
+        game.room_m3 = Some(70.0);
+        let out = round(&mut game, &[], here).await;
+        assert_eq!(game.looted, ["first", "someone's can", "third", "fourth"], "{out}");
+        assert_eq!((&out["total_looted"], game.cans.len()), (&json!(4), 3), "{:?}", game.cans);
     }
 
     #[test]
