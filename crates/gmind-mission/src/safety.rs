@@ -15,7 +15,7 @@ use ghost_world::safety_filter::{
     BackupPlan, LiveOccluder, NearbyPlayer, NearbyRaider, ProposedAction, SafetyCalibration,
     SafetyDecision, ThreatSnapshot, WorldState, evaluate_safety_filter,
 };
-use gmind_client::{GhostClient, KeptReply};
+use gmind_client::{GameError, GhostClient, KeptReply};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -1486,6 +1486,14 @@ pub async fn read_live_tick_batch(
     };
 
     Ok((snap, extras))
+}
+
+/// Whether the game refused to tell about the ship or its company because it still loads the system the
+/// ship has come to. It says this for up to 2 s, before it gives the ship neither id nor place.
+pub(crate) fn is_system_loading(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<GameError>().is_some_and(|err| {
+        ["is still loading", "has not loaded your ship yet"].iter().any(|text| err.message.contains(text))
+    })
 }
 
 /// The batch of [`read_live_tick_batch`]: returns ship state, shell status, vitals and ships, and puts

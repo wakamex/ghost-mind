@@ -19,6 +19,7 @@ use crate::telemetry::LogSink;
 use anyhow::{Context, Result};
 use ghost_world::atlas::Atlas;
 use ghost_world::safety_filter::{ChainState, RiskEnvelope, SafetyCalibration, chain};
+use ghost_world::shapes::{Vec3, norm, sub};
 use gmind_client::{EventFeed, GhostClient};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -121,15 +122,16 @@ pub struct EventSignals {
     pub object_changed: AtomicBool,
     pub dock_changed: AtomicBool,
     pub scan_finished: AtomicBool,
-    pub cast_arrived: AtomicBool,
     /// Whether a cast has taken the ship to where it was cast.
     pub got_away: AtomicBool,
     pub events_received: AtomicU64,
     /// Counts the events that change what a goal can do, such as an object coming into view.
     pub changes: AtomicU64,
     gate_jumps: Mutex<Vec<GateJump>>,
-    /// Where the last cast came down. 0 when the ship has jumped since.
+    /// The system the last cast came down in. 0 when the ship has jumped since.
     cast_to: AtomicU64,
+    /// The same for the owner loop, until it takes it.
+    cast_arrived: Mutex<Option<u64>>,
     /// Every event, for the client whose waits inside a step end when theirs arrives.
     pub feed: Arc<EventFeed>,
     combat_messages: Mutex<VecDeque<(u64, Value)>>,
@@ -241,8 +243,11 @@ impl EventSignals {
                 urgent_wake = true;
             }
             "cast_arrived" => {
-                self.cast_arrived.store(true, Ordering::Release);
-                self.cast_to.store(payload["solar_system_id"].as_u64().unwrap_or(0), Ordering::Release);
+                let landed_in = payload["solar_system_id"].as_u64().unwrap_or(0);
+                self.cast_to.store(landed_in, Ordering::Release);
+                if let Ok(mut arrived) = self.cast_arrived.lock() {
+                    *arrived = Some(landed_in);
+                }
                 if cast_got_away(&payload) {
                     // Whoever hit or locked the ship before the cast is not where it is now.
                     for signal in
@@ -303,8 +308,9 @@ impl EventSignals {
         self.scan_finished.swap(false, Ordering::AcqRel)
     }
 
-    pub fn take_cast_arrived(&self) -> bool {
-        self.cast_arrived.swap(false, Ordering::AcqRel)
+    /// The system a cast has come down in since the last call, 0 when the game did not say.
+    pub fn take_cast_arrived(&self) -> Option<u64> {
+        self.cast_arrived.lock().ok().and_then(|mut arrived| arrived.take())
     }
 
     pub fn take_got_away(&self) -> bool {
@@ -346,6 +352,28 @@ impl EventSignals {
             Vec::new()
         }
     }
+}
+
+/// The record of a cast that has come down, whoever made it, from the system and place of the ship before
+/// and `now`, and the system the game named. A ship cast to another system stays where it was until the jump
+/// that ends the cast.
+pub(crate) fn passive_cast(
+    from: (Option<u64>, Option<Vec3>),
+    landed_in: u64,
+    now: (u64, Option<Vec3>),
+) -> Value {
+    let to = if landed_in == 0 { now.0 } else { landed_in };
+    let within_system = from.0.is_none_or(|system| system == to);
+    let places = from.1.zip(now.1).filter(|_| within_system);
+    let distance_m = places.map(|(from, to)| norm(sub(to, from)));
+    json!({
+        "source": "passive",
+        "origin_system_id": from.0,
+        "dest_system_id": to,
+        "distance_m": distance_m,
+        "distance_ls": distance_m.map(|m| m / LIGHT_SECOND_M),
+        "distance_ly": distance_m.map(|m| m / LIGHT_YEAR_M),
+    })
 }
 
 /// Whether a `cast_arrived` event says that the ship came down where it was cast. One that broke or was
@@ -1476,28 +1504,9 @@ pub async fn run_shadow_session(
         }
         prev_hull_damage = Some((snap.hull_damage, Instant::now()));
 
-        // Passive post-cast distance logging (ls + ly) when Pipe 1 fires `cast_arrived`.
-        if signals.take_cast_arrived() {
-            let dist_m = match (prev_pos, snap.position) {
-                (Some(a), Some(b))
-                    if prev_sys.is_none() || prev_sys == Some(snap.solar_system_id) =>
-                {
-                    Some(ghost_world::shapes::norm(ghost_world::shapes::sub(b, a)))
-                }
-                _ => None,
-            };
-            sink.write(
-                "decision",
-                "cast_completed",
-                json!({
-                    "source": "passive",
-                    "origin_system_id": prev_sys,
-                    "dest_system_id": snap.solar_system_id,
-                    "distance_m": dist_m,
-                    "distance_ls": dist_m.map(|d| d / LIGHT_SECOND_M),
-                    "distance_ly": dist_m.map(|d| d / LIGHT_YEAR_M),
-                }),
-            );
+        if let Some(landed_in) = signals.take_cast_arrived() {
+            let now = (snap.solar_system_id, snap.position);
+            sink.write("decision", "cast_completed", passive_cast((prev_sys, prev_pos), landed_in, now));
         }
 
         // Passive gate jump logging with destination system security/status.
@@ -3051,12 +3060,23 @@ mod tests {
         for (from, to) in [(1, 2), (2, 3), (3, 2), (2, 1)] {
             jump(from, to);
         }
+        assert_eq!(signals.take_cast_arrived(), Some(1));
         cast(4);
         jump(1, 4);
         jump(4, 5);
+        assert_eq!([signals.take_cast_arrived(), signals.take_cast_arrived()], [Some(4), None]);
         let gates: Vec<_> = signals.take_gate_jumps().iter().map(|jump| (jump.from, jump.to)).collect();
         assert_eq!(gates, [(1, 2), (2, 3), (3, 2), (2, 1), (4, 5)]);
         assert_eq!(signals.take_gate_jumps(), []);
+    }
+
+    #[test]
+    fn the_record_of_a_cast_names_the_system_it_came_down_in() {
+        let now = (1, Some([3e8, 0.0, 0.0]));
+        for (landed_in, to, distance_m) in [(2, 2, json!(null)), (1, 1, json!(3e8)), (0, 1, json!(3e8))] {
+            let record = passive_cast((Some(1), Some([0.0; 3])), landed_in, now);
+            assert_eq!((&record["dest_system_id"], &record["distance_m"]), (&json!(to), &distance_m));
+        }
     }
 
     #[test]

@@ -19,9 +19,9 @@
 
 use crate::daemon::{
     CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, ContactTracker, DaemonConfig,
-    DaemonReport, DaemonStatus, EventSignals, LIGHT_SECOND_M, LIGHT_YEAR_M, LeaseHeartbeat,
-    clear_control_file, dispatch_hooks, extract_system_security, now_ms, park_requested,
-    stop_requested, summarize_scan_signatures, swap_requested, write_daemon_status,
+    DaemonReport, DaemonStatus, EventSignals, LeaseHeartbeat, clear_control_file, dispatch_hooks,
+    extract_system_security, now_ms, park_requested, passive_cast, stop_requested,
+    summarize_scan_signatures, swap_requested, write_daemon_status,
 };
 use crate::duel::{
     DuelAction, DuelAssessment, DuelPolicy, InFightLensTracker, evaluate_duel_gate,
@@ -51,7 +51,7 @@ use crate::runner::{
 use crate::safety::{
     CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K, SafetyLimits, SafetySnapshot,
     Fight, StaggeredPollCache, build_live_world_state_from_tick, craft_player_hold,
-    evaluate_backup_decision, hull_base, is_cast_plotted, read_live_tick_batch,
+    evaluate_backup_decision, hull_base, is_cast_plotted, is_system_loading, read_live_tick_batch,
 };
 use crate::stack::load_stacked_missions_from_file;
 use crate::step::{ModuleTarget, Step, Target};
@@ -1698,6 +1698,13 @@ pub fn mission_to_active_goal(
     })
 }
 
+/// Lets a moment pass in which the ship is between two systems and can do nothing.
+async fn wait_for_system(config: &DaemonConfig, status: &mut DaemonStatus, signals: &EventSignals) {
+    status.last_event = Some("system_loading_wait".into());
+    write_daemon_status(&config.status_file, status);
+    signals.wait_or_timeout(SOON.min(config.tick_interval)).await;
+}
+
 /// Hold window after a Stargate jump during which EVE Frontier's transient post-jump
 /// `temporal_drift` ("Strain", observed 5-7 s with grace 0.03-0.15 across 9/9 live gate jumps)
 /// is allowed to disarm in place instead of burning a 300 Gm escape cast on every gate jump.
@@ -2006,7 +2013,13 @@ async fn run_arbiter_daemon_session_inner(
 
         // 1. OBSERVE: one batched 1 Hz telemetry RPC + cached static occluders + 3D player coords.
         limits.indoors = is_indoors(&state.goals);
-        let (mut snap, extras) = read_live_tick_batch(client, &limits, &mut poll_cache).await?;
+        let (mut snap, extras) = match read_live_tick_batch(client, &limits, &mut poll_cache).await {
+            Err(err) if is_system_loading(&err) => {
+                wait_for_system(config, &mut status, &signals).await;
+                continue;
+            }
+            read => read?,
+        };
         // Nothing read from one ship holds for another.
         if extras.new_ship {
             (baseline_hull, fight, prev_hull_damage) = (None, Fight::default(), None);
@@ -2068,31 +2081,12 @@ async fn run_arbiter_daemon_session_inner(
             }
         }
 
-        // Passive post-cast distance logging (ls + ly) when Pipe 1 fires `cast_arrived`.
-        if signals.take_cast_arrived()
+        if let Some(landed_in) = signals.take_cast_arrived()
             && let Some(ref sink) = base_options.log
         {
-            let dist_m = match (prev_ship_pos, snap.position) {
-                (Some(a), Some(b))
-                    if prev_sys_before_tick.is_none()
-                        || prev_sys_before_tick == Some(snap.solar_system_id) =>
-                {
-                    Some(norm(sub(b, a)))
-                }
-                _ => None,
-            };
-            sink.write(
-                "decision",
-                "cast_completed",
-                json!({
-                    "source": "passive",
-                    "origin_system_id": prev_sys_before_tick,
-                    "dest_system_id": snap.solar_system_id,
-                    "distance_m": dist_m,
-                    "distance_ls": dist_m.map(|d| d / LIGHT_SECOND_M),
-                    "distance_ly": dist_m.map(|d| d / LIGHT_YEAR_M),
-                }),
-            );
+            let from = (prev_sys_before_tick, prev_ship_pos);
+            let now = (snap.solar_system_id, snap.position);
+            sink.write("decision", "cast_completed", passive_cast(from, landed_in, now));
         }
         if let Some(p) = snap.position {
             prev_ship_pos = Some(p);
@@ -2130,9 +2124,7 @@ async fn run_arbiter_daemon_session_inner(
         // and `position: null` for 1-3 s while the new solar system loads. Observe-only until
         // the ship's position and ball_id populate so we never act against `[0, 0, 0]`.
         if snap.in_space && snap.ship_ball_id.is_none() && snap.position.is_none() {
-            status.last_event = Some("system_loading_wait".into());
-            write_daemon_status(&config.status_file, &status);
-            signals.wait_or_timeout(SOON.min(config.tick_interval)).await;
+            wait_for_system(config, &mut status, &signals).await;
             continue;
         }
 
@@ -6777,7 +6769,7 @@ mod tests {
         game.gate = Some((gate, 18_200.0));
         game.call("jump", json!({"ball_id": "gate-1"})).await.unwrap();
         let dir = temp_dir("jump_by_hand");
-        let (_, log) = Box::pin(watch_session(&mut game, &dir, 20, None)).await.unwrap();
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 25, None)).await.unwrap();
         let atlas = ghost_world::atlas::Atlas::load(&dir.join("atlas.json")).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(game.jump_stage(), 4, "the ticks did not cover the whole jump");

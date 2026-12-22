@@ -19,8 +19,9 @@
 //! cast that lands near it and sets the ship down 5.3 km in front of the ship that carries it, and the game
 //! then calls the cast 0 m off and does not say whose Locus it was.
 //!
-//! A jump takes 6 s. Then the game names the next system while the ship still has its old id and place,
-//! then gives neither and refuses to list ships, and then has the ship there, under some Strain.
+//! A jump takes 6 s. Then the game names the next system while the ship still has its old id and place, and
+//! refuses its vitals and to list ships, then gives neither id nor place, and then has the ship there, under
+//! some Strain.
 //!
 //! It takes no flight while an axis of the flight input is off zero.
 //!
@@ -778,7 +779,14 @@ impl LeapGame {
                 self.end_flight("jumping");
                 json!({"issued": true, "gate": "npc"})
             }
-            "list_ships" if self.jump_stage() == 2 => {
+            "list_ships" | "get_vitals" if self.jump_stage() == 1 => {
+                let why = match command {
+                    "list_ships" => "The new solar system is still loading after a jump: try again in a few seconds",
+                    _ => "The game has not loaded your ship yet: wait a few seconds after entering space",
+                };
+                return Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
+            }
+            "list_ships" | "get_cast_status" if self.jump_stage() == 2 => {
                 let why = "The ship is not in space";
                 return Some(Err(anyhow!(GameError::new(-32000, "not_in_space", why))));
             }
