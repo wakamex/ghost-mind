@@ -6133,6 +6133,10 @@ mod tests {
             }
         }
 
+        fn kept_temperature(&mut self) -> Option<&mut Option<gmind_client::KeptReply>> {
+            None
+        }
+
         fn holds_lease(&self) -> bool {
             self.mock.holds_lease()
         }
@@ -6458,6 +6462,10 @@ mod tests {
                 _ => {}
             }
             self.mock.call(command, arguments).await
+        }
+
+        fn kept_temperature(&mut self) -> Option<&mut Option<gmind_client::KeptReply>> {
+            None
         }
 
         fn holds_lease(&self) -> bool {

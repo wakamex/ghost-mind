@@ -10,7 +10,7 @@ use ghost_world::decision_replay::{DecisionSnapshot, SnapshotKind};
 use ghost_world::safety_filter::{
     ChainState, ProposedAction, RiskEnvelope, SafetyCalibration, SafetyDecision, WorldState,
 };
-use gmind_client::GhostClient;
+use gmind_client::{GhostClient, KeptReply};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -331,6 +331,10 @@ impl<T: GhostClient> GhostClient for LoggingClient<T> {
         outcome
     }
 
+    fn kept_temperature(&mut self) -> Option<&mut Option<KeptReply>> {
+        self.inner.kept_temperature()
+    }
+
     fn holds_lease(&self) -> bool {
         self.inner.holds_lease()
     }
@@ -361,8 +365,22 @@ impl<T: GhostClient> GhostClient for LoggingClient<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::leap_game::LeapGame;
+    use crate::safety::{SafetyLimits, read_safety_snapshot};
     use ghost_world::decision_replay::replay_log_files;
     use ghost_world::safety_filter::evaluate_safety_filter;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_logged_client_reads_the_temperature_no_more_often_than_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = LogSink::spawn(dir.path().join("watch.ndjson"), "gmind-test").unwrap();
+        let game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        let mut client = LoggingClient::new(game, sink);
+        for _ in 0..3 {
+            read_safety_snapshot(&mut client, &SafetyLimits::default()).await.unwrap();
+        }
+        assert_eq!(client.into_inner().calls["get_temperature"], 1);
+    }
 
     #[test]
     fn emitted_psf_snapshots_replay_with_zero_diffs() {

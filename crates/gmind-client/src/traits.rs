@@ -86,10 +86,9 @@ pub trait GhostClient {
     }
 
     /// Room for the last temperature reading, for callers that can do without a new one while it holds.
-    /// A client without such room has the temperature read at every look.
-    fn kept_temperature(&mut self) -> Option<&mut Option<KeptReply>> {
-        None
-    }
+    /// A client without such room has the temperature read at every look. There is no default, because a
+    /// wrapper that forgets to pass this on would go unnoticed.
+    fn kept_temperature(&mut self) -> Option<&mut Option<KeptReply>>;
 }
 
 /// Parses a transient Ghost Protocol throttle or rate-limit refusal into a retry delay.
