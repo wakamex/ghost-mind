@@ -15,6 +15,11 @@ pub const MAX_REQUEST_FRAME_BYTES: usize = 65_536;
 /// Maximum incoming JSON reply frame size produced by the game client (1 MiB).
 pub const MAX_REPLY_FRAME_BYTES: usize = 1_048_576;
 
+/// How long to wait for a free instance of the game's pipe, all of which can be taken for a moment when several
+/// programs connect at once.
+#[cfg(windows)]
+const PIPE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Connected wire transport to a single Ghost Protocol server.
 pub struct Transport {
     #[cfg(unix)]
@@ -37,7 +42,7 @@ impl Transport {
         }
         #[cfg(windows)]
         match endpoint {
-            Endpoint::NamedPipe(name) => Self::connect_pipe(name),
+            Endpoint::NamedPipe(name) => Self::connect_pipe(name).await,
             Endpoint::UnixSocket(path) => {
                 bail!(
                     "cannot connect to Unix socket {} on Windows",
@@ -59,12 +64,18 @@ impl Transport {
     }
 
     #[cfg(windows)]
-    pub fn connect_pipe(pipe_name: &str) -> Result<Self> {
+    pub async fn connect_pipe(pipe_name: &str) -> Result<Self> {
         use tokio::net::windows::named_pipe::{ClientOptions, PipeMode};
-        let pipe = ClientOptions::new()
-            .pipe_mode(PipeMode::Message)
-            .open(pipe_name)
-            .with_context(|| format!("opening Ghost Protocol pipe {pipe_name}"))?;
+        use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+        let open = || ClientOptions::new().pipe_mode(PipeMode::Message).open(pipe_name);
+        let is_busy = |err: &std::io::Error| err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32);
+        let gives_up = std::time::Instant::now() + PIPE_WAIT;
+        let mut pipe = open();
+        // Another program can be quicker to take the free instance.
+        while pipe.as_ref().is_err_and(is_busy) && free_instance(pipe_name, gives_up).await {
+            pipe = open();
+        }
+        let pipe = pipe.with_context(|| format!("opening Ghost Protocol pipe {pipe_name}"))?;
         Ok(Self {
             pipe,
             buffer: vec![0; 64 * 1024],
@@ -170,5 +181,56 @@ impl Transport {
                 .context("writing message to Ghost Protocol pipe")?;
             Ok(())
         }
+    }
+}
+
+/// Waits until the pipe has a free instance. False when it has none by then.
+#[cfg(windows)]
+async fn free_instance(pipe_name: &str, gives_up: std::time::Instant) -> bool {
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+    let left = gives_up.saturating_duration_since(std::time::Instant::now());
+    let name: Vec<u16> = pipe_name.encode_utf16().chain([0]).collect();
+    // SAFETY: the name ends with a zero and lives as long as the call.
+    let wait = move || unsafe { WaitNamedPipeW(name.as_ptr(), left.as_millis() as u32) != 0 };
+    !left.is_zero() && tokio::task::spawn_blocking(wait).await.unwrap_or(false)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
+
+    /// The only instance of a pipe, and its name.
+    fn only_instance(tag: &str) -> (NamedPipeServer, String) {
+        let name = format!(r"\\.\pipe\gmind-test-{tag}-{}", std::process::id());
+        let server = ServerOptions::new().pipe_mode(PipeMode::Message).max_instances(1).create(&name).unwrap();
+        (server, name)
+    }
+
+    #[tokio::test]
+    async fn a_client_waits_for_an_instance_of_the_pipe_to_be_free() {
+        let (server, name) = only_instance("wait");
+        let first = Transport::connect_pipe(&name).await.unwrap();
+        server.connect().await.unwrap();
+        let second = tokio::spawn(async move { Transport::connect_pipe(&name).await.map(drop) });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!second.is_finished(), "the first still has the only instance");
+        drop(first);
+        server.disconnect().unwrap();
+        let freed = Instant::now();
+        server.connect().await.unwrap();
+        second.await.unwrap().unwrap();
+        assert!(freed.elapsed() < Duration::from_millis(500), "waited {:?}", freed.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_pipe_that_stays_busy_ends_the_wait_with_that_error() {
+        let (_server, name) = only_instance("busy");
+        let _first = Transport::connect_pipe(&name).await.unwrap();
+        let since = Instant::now();
+        let failed = Transport::connect_pipe(&name).await.err().unwrap();
+        assert!(format!("{failed:#}").contains("os error 231"), "{failed:#}");
+        assert!((PIPE_WAIT / 2..PIPE_WAIT * 2).contains(&since.elapsed()), "waited {:?}", since.elapsed());
     }
 }
