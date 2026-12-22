@@ -9,6 +9,7 @@ use crate::exec::beam::{Rock, cut};
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{cast_out_cold_space, fly_into_shade, order_flight, travel_near};
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, arrival_due, up_to};
+use crate::exec::pickup::pick_up;
 use crate::resolve::{
     compute_anti_sun_shade_point, parse_vec3, resolve_mining_module, resolve_target,
 };
@@ -19,6 +20,7 @@ use crate::safety::{
 };
 use crate::step::Target;
 use anyhow::{Context, Result, bail};
+use ghost_world::shapes::parse_id_string;
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -175,6 +177,13 @@ async fn cargo_yield_worth(
         }
     }
     Ok(total)
+}
+
+/// Whether a hold has room for one more unit of ore, which takes up 1 m3.
+async fn has_room(client: &mut impl GhostClient) -> Result<bool> {
+    let cargo = client.call("list_cargo", json!({})).await?;
+    let is_open = |hold: &Value| hold["dedicated"] != true && hold["free"].as_f64().is_none_or(|free| free >= 1.0);
+    Ok(cargo["containers"].as_array().is_none_or(|holds| holds.iter().any(is_open)))
 }
 
 fn find_harvest_target(
@@ -669,7 +678,7 @@ pub(super) async fn tell_parked_from_moving(
 /// Flies toward `ball_id`, most of a long way by Leap, and waits until the ship is within `arrive_range_m`
 /// (or comes to rest), checking in-flight safety and renewing the lease on every poll so `start_mining` and
 /// `take` never fire prematurely from out of range.
-async fn approach_object_for_harvest(
+pub(crate) async fn approach_object_for_harvest(
     client: &mut impl GhostClient,
     ball_id: &str,
     fly_gap_m: f64,
@@ -745,82 +754,6 @@ async fn approach_object_for_harvest(
     }
 }
 
-/// Waits for tractor-pulled `take` pieces to disappear from `list_nearby` (enter cargo) so
-/// `cargo_yield_worth` reads the real haul and the ship never casts away mid-pull.
-async fn wait_for_taken_pieces(
-    client: &mut impl GhostClient,
-    taken_ids: &[String],
-    max_wait_s: u64,
-    ctx: &mut ExecContext<'_>,
-) -> Result<()> {
-    let wait_step = ctx.options.poll_interval.min(std::time::Duration::from_secs(2));
-    let max_polls = ((max_wait_s / 2).max(1) as usize).min(ctx.options.max_flight_polls.max(1));
-    let mut patience = Patience::new(max_polls, wait_step);
-    let started = Instant::now();
-    let deadline = Duration::from_secs(max_wait_s.max(1));
-
-    loop {
-        if let Some((is_stop, reason)) = crate::runner::check_stop_or_combat_signal(ctx.options) {
-            if is_stop {
-                bail!("harvest take wait stopped cleanly: {reason}");
-            }
-            let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
-            return Err(handle_inflight_abort(
-                client,
-                &snap,
-                "aborted while collecting tractor-pulled pieces",
-                &[reason],
-                ctx.options,
-            )
-            .await);
-        }
-        ctx.lease.tick(client).await;
-
-        let still_in_space = client
-            .call(
-                "list_nearby",
-                json!({"distance": 4_000.0, "skip_category_ids": [2]}),
-            )
-            .await
-            .ok()
-            .is_some_and(|nearby| {
-                nearby["objects"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|o| {
-                        o["ball_id"]
-                            .as_str()
-                            .map(str::to_owned)
-                            .or_else(|| o["ball_id"].as_u64().map(|n| n.to_string()))
-                    })
-                    .any(|id| taken_ids.iter().any(|wanted| wanted == &id))
-            });
-        if !still_in_space
-            || started.elapsed() >= deadline
-            || !patience.wait(client, &["object_removed"], wait_step).await
-        {
-            break;
-        }
-        ctx.lease.tick(client).await;
-
-        let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
-        if let SafetyVerdict::Refuse(reasons) =
-            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.options.limits)
-        {
-            return Err(handle_inflight_abort(
-                client,
-                &snap,
-                "aborted while collecting tractor-pulled pieces",
-                &reasons,
-                ctx.options,
-            )
-            .await);
-        }
-    }
-    Ok(())
-}
-
 /// Executes `Step::Harvest`: checks lens & optional clear exit, approaches rocks into laser range,
 /// certifies beam corridor through `ghost_world::safety_filter`, cuts rocks across up to
 /// `max_cuts` / `ROUND_CUTS` until `stock` is reached or `max_rock_s` expires, and approaches/takes
@@ -861,6 +794,8 @@ pub async fn execute_harvest(
     let mut gained = 0.0;
     let mut cuts = 0usize;
     let mut pieces_taken = 0usize;
+    let mut missed: BTreeMap<String, String> = BTreeMap::new();
+    let mut hold_full: Option<String> = None;
     let mut by_products = false;
     let mut spent: HashSet<String> = HashSet::new();
     let mut used_up: Vec<Rock> = Vec::new();
@@ -881,6 +816,10 @@ pub async fn execute_harvest(
         if let Some(limit_s) = params.max_rock_s
             && started.elapsed() >= Duration::from_secs(limit_s)
         {
+            break;
+        }
+        if !has_room(client).await? {
+            hold_full = Some("no hold has room for another unit of ore".to_owned());
             break;
         }
         let mut nearby = client
@@ -1100,52 +1039,16 @@ pub async fn execute_harvest(
             cuts += 1;
         }
 
-        // Collect dropped pieces around the rock.
-        let mut taken_ids: Vec<String> = Vec::new();
-        if let Ok(after_nearby) = client
-            .call(
-                "list_nearby",
-                json!({"distance": 4_000.0, "skip_category_ids": [2]}),
-            )
-            .await
-        {
-            for obj in after_nearby["objects"].as_array().into_iter().flatten() {
-                let ty = obj["type_name"].as_str().unwrap_or("");
-                let grp = obj["group_name"].as_str().unwrap_or("");
-                let wanted = params.yields.contains_key(ty);
-                let is_piece = wanted
-                    || (!params.only_wanted
-                        && (grp.contains("Ore")
-                            || grp.contains("Piece")
-                            || grp.contains("Mineral")));
-                if !is_piece {
-                    continue;
-                }
-                let Some(pid) = obj["ball_id"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .or_else(|| obj["ball_id"].as_u64().map(|n| n.to_string()))
-                else {
-                    continue;
-                };
-                if pid == ball_id {
-                    continue;
-                }
-                let piece_dist = obj["distance"].as_f64().unwrap_or(0.0);
-                if piece_dist > 2_400.0 {
-                    approach_object_for_harvest(client, &pid, 1_800.0, 2_400.0, ctx).await?;
-                }
-                if client.call("take", json!({"ball_id": pid})).await.is_ok() {
-                    pieces_taken += 1;
-                    taken_ids.push(pid);
-                }
-            }
-        }
-        let cut_pieces = taken_ids.len();
-        if !taken_ids.is_empty() {
-            let max_take_wait_s = params.max_rock_s.unwrap_or(25).min(25);
-            wait_for_taken_pieces(client, &taken_ids, max_take_wait_s, ctx).await?;
-        }
+        let is_piece = |object: &Value| {
+            let group = object["group_name"].as_str().unwrap_or("");
+            let is_ore = ["Ore", "Piece", "Mineral"].iter().any(|name| group.contains(name));
+            parse_id_string(&object["ball_id"]).as_deref() != Some(ball_id.as_str())
+                && (object["type_name"].as_str().is_some_and(|name| params.yields.contains_key(name))
+                    || (!params.only_wanted && is_ore))
+        };
+        let picked = pick_up(client, is_piece, &mut missed, ctx).await?;
+        pieces_taken += picked.pieces;
+        hold_full = picked.hold_full;
         if let (Some(sink), Some(before_map)) = (&ctx.options.log, cargo_before_cut) {
             let after_map = cargo_item_totals(client).await;
             let mut ore_extracted: Vec<Value> = Vec::new();
@@ -1197,23 +1100,30 @@ pub async fn execute_harvest(
                     "beam_seconds": cut.seconds,
                     "beam_moves": cut.moves,
                     "used_up": cut.used_up,
-                    "pieces_taken": cut_pieces,
+                    "pieces_taken": picked.pieces,
+                    "pieces_missed": missed,
+                    "hold_full": hold_full,
                 }),
             );
         }
-        by_products |= cut_pieces > 0;
+        by_products |= picked.pieces > 0;
         let now_worth = cargo_yield_worth(client, params.yields)
             .await
             .unwrap_or(before);
         gained = (now_worth - before).max(0.0);
-        if gained >= params.stock {
+        if gained >= params.stock || hold_full.is_some() {
             break;
         }
-        if is_debris || cut_pieces == 0 {
+        if is_debris || picked.pieces == 0 {
             spent.insert(ball_id);
         }
     }
 
+    if gained <= 0.0
+        && let Some(full) = &hold_full
+    {
+        bail!("harvest of \"{}\" brought nothing aboard in {cuts} cut(s): {full}", params.kind);
+    }
     if cuts == 0 && gained == 0.0 {
         let seen_summary = if last_rocks_by_type.is_empty() {
             "none".to_owned()
@@ -1258,6 +1168,7 @@ pub async fn execute_harvest(
         "pieces_taken": pieces_taken,
         "gained_stock": gained,
         "target_stock": params.stock,
+        "hold_full": hold_full,
     }))
 }
 
@@ -1537,166 +1448,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn harvest_multi_cut_reaches_stock_and_checks_lens() {
-        let mut client = MockClient::new();
-        seed_clean(&mut client);
-        client.set_default(
-            "list_modules",
-            json!({"modules": [{"module_id": "laser-1", "type_name": "Cutting Laser", "online": true}]}),
-        );
-        client.set_default(
-            "list_charges",
-            json!({"loaded": {"type_name": "M-Lens"}, "available": []}),
-        );
-        client.set_default(
-            "list_nearby",
-            json!({
-                "objects": [
-                    {"ball_id": "rock-1", "type_name": "Pitch", "category_name": "Asteroid", "distance": 500.0},
-                    {"ball_id": "piece-1", "type_name": "Inkstone", "group_name": "Ore", "distance": 100.0}
-                ]
-            }),
-        );
-        client.set_default(
-            "get_direction",
-            json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 600.0, "distance": 500.0}),
-        );
-        client.set_default("start_mining", json!({"ok": true}));
-        client.set_default("stop_mining", json!({"ok": true}));
-        client.set_default("take", json!({"ok": true}));
-        client.push_reply("list_cargo", json!({"items": []}));
-        client.set_default(
-            "list_cargo",
-            json!({"items": [{"type_name": "Inkstone", "quantity": 10.0}]}),
-        );
-
-        let opts = fast_opts();
-        let mut ctx = ExecContext::new(0.0, &opts);
-        let mut yields = BTreeMap::new();
-        yields.insert("Inkstone".into(), 10.0);
-        let out = execute_harvest(
-            &mut client,
-            &HarvestParams {
-                kind: "Pitch",
-                target: None,
-                stock: 50.0,
-                yields: &yields,
-                max_cuts: Some(2),
-                cut_s: Some(2),
-                max_rock_s: None,
-                only_wanted: true,
-                search_range_m: None,
-                require_clear_exit: None,
-            },
-            &mut ctx,
-        )
-        .await
-        .unwrap();
-        assert_eq!(out["cuts"], json!(1));
-        assert_eq!(out["gained_stock"], json!(100.0));
-        assert!(client.history().iter().any(|c| c.command == "list_charges"));
-    }
-
-    #[tokio::test]
-    async fn harvest_waits_for_rock_approach_and_approaches_distant_ore_before_take() {
-        let mut client = MockClient::new();
-        seed_clean(&mut client);
-        client.set_default(
-            "list_modules",
-            json!({"modules": [{"module_id": 7, "type_name": "Cutting Laser", "online": true}]}),
-        );
-        client.set_default(
-            "list_charges",
-            json!({"loaded": {"type_name": "M-Lens"}, "available": []}),
-        );
-        client.set_default("get_flight_input", json!({"guided": {"flight": {"state": "flying"}}}));
-        client.push_reply(
-            "list_nearby",
-            json!({
-                "objects": [
-                    {"ball_id": "rock-far", "type_name": "Grist", "category_name": "Asteroid", "distance": 12_000.0}
-                ]
-            }),
-        );
-        client.set_default(
-            "list_nearby",
-            json!({
-                "objects": [
-                    {"ball_id": "rock-far", "type_name": "Grist", "category_name": "Asteroid", "distance": 1_800.0},
-                    {"ball_id": "ore-far", "type_name": "Grist Ore", "group_name": "Ore", "distance": 3_200.0}
-                ]
-            }),
-        );
-        // Poll 1: still 8 km out -> must keep waiting; Poll 2: 2.1 km -> in laser range!
-        client.push_reply(
-            "get_direction",
-            json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 8_200.0, "distance": 8_000.0}),
-        );
-        client.push_reply(
-            "get_direction",
-            json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 2_300.0, "distance": 2_100.0}),
-        );
-        // Pre-mining certification get_direction + ore approach get_direction (1.7 km).
-        client.set_default(
-            "get_direction",
-            json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 1_900.0, "distance": 1_700.0}),
-        );
-        client.set_default("fly_to", json!({"ok": true}));
-        client.set_default("start_mining", json!({"ok": true}));
-        client.set_default("stop_mining", json!({"ok": true}));
-        client.set_default("take", json!({"ok": true}));
-        client.push_reply("list_cargo", json!({"items": []}));
-        client.set_default(
-            "list_cargo",
-            json!({"items": [{"type_name": "Grist Ore", "quantity": 5.0}]}),
-        );
-
-        let opts = fast_opts();
-        let mut ctx = ExecContext::new(0.0, &opts);
-        let mut yields = BTreeMap::new();
-        yields.insert("Grist Ore".into(), 10.0);
-        let out = execute_harvest(
-            &mut client,
-            &HarvestParams {
-                kind: "Grist",
-                target: None,
-                stock: 50.0,
-                yields: &yields,
-                max_cuts: Some(1),
-                cut_s: Some(2),
-                max_rock_s: None,
-                only_wanted: true,
-                search_range_m: None,
-                require_clear_exit: None,
-            },
-            &mut ctx,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(out["cuts"], json!(1));
-        assert_eq!(out["pieces_taken"], json!(1));
-        let fly_calls: Vec<_> = client.history().iter().filter(|c| c.command == "fly_to").collect();
-        assert_eq!(fly_calls.len(), 2, "must fly_to distant rock AND distant dropped ore piece");
-        assert_eq!(fly_calls[0].arguments["ball_id"], json!("rock-far"));
-        assert_eq!(fly_calls[1].arguments["ball_id"], json!("ore-far"));
-        let pos_fly_rock = client
-            .history()
-            .iter()
-            .position(|c| c.command == "fly_to" && c.arguments["ball_id"] == "rock-far")
-            .unwrap();
-        let pos_mine = client.history().iter().position(|c| c.command == "start_mining").unwrap();
-        let pos_fly_ore = client
-            .history()
-            .iter()
-            .position(|c| c.command == "fly_to" && c.arguments["ball_id"] == "ore-far")
-            .unwrap();
-        let pos_take = client.history().iter().position(|c| c.command == "take").unwrap();
-        assert!(pos_fly_rock < pos_mine, "must approach rock before start_mining");
-        assert!(pos_fly_ore < pos_take, "must approach distant ore before take");
-    }
-
-    #[tokio::test]
     async fn extract_retries_cannot_activate_and_toohot_stops_at_want_and_casts_away() {
         let mut client = MockClient::new();
         seed_clean(&mut client);
@@ -1757,79 +1508,6 @@ mod tests {
         assert_eq!(out["crude_matter"], json!(30.0));
         assert_eq!(out["cast_escaped"], json!(true));
         assert!(client.history().iter().any(|c| c.command == "cast_commit"));
-    }
-
-    #[tokio::test]
-    async fn harvest_waits_for_tractor_pulled_pieces_to_leave_space_before_counting_cargo() {
-        let mut client = MockClient::new();
-        seed_clean(&mut client);
-        client.set_default(
-            "list_modules",
-            json!({"modules": [{"module_id": "laser-1", "type_name": "Cutting Laser", "online": true}]}),
-        );
-        client.set_default("list_charges", json!({"loaded": {"type_name": "Lens"}, "available": []}));
-        client.set_default("start_mining", json!({"ok": true}));
-        client.set_default("stop_mining", json!({"ok": true}));
-        client.set_default("take", json!({"ok": true}));
-
-        // 1. Initial rock search -> rock at 1,500 m (already in laser range).
-        client.push_reply(
-            "list_nearby",
-            json!({"objects": [{"ball_id": "rock-1", "type_name": "Grist", "group_name": "Asteroid", "distance": 1_500.0}]}),
-        );
-        // 2. Post-cut nearby -> dropped piece ore-1 at 900 m.
-        client.push_reply(
-            "list_nearby",
-            json!({"objects": [{"ball_id": "ore-1", "type_name": "Grist Ore", "group_name": "Ore", "distance": 900.0}]}),
-        );
-        // 3. First tractor-pull poll -> ore-1 still being pulled in space.
-        client.push_reply(
-            "list_nearby",
-            json!({"objects": [{"ball_id": "ore-1", "type_name": "Grist Ore", "group_name": "Ore", "distance": 300.0}]}),
-        );
-        // 4. Second tractor-pull poll -> ore-1 entered cargo (gone from space).
-        client.set_default("list_nearby", json!({"objects": []}));
-
-        client.push_reply("list_cargo", json!({"items": []}));
-        client.set_default(
-            "list_cargo",
-            json!({"items": [{"type_name": "Grist Ore", "quantity": 12.0}]}),
-        );
-
-        let mut yields = BTreeMap::new();
-        yields.insert("Grist Ore".into(), 10.0);
-        let opts = fast_opts();
-        let mut ctx = ExecContext::new(0.0, &opts);
-        let out = execute_harvest(
-            &mut client,
-            &HarvestParams {
-                target: None,
-                kind: "Grist",
-                stock: 100.0,
-                yields: &yields,
-                max_cuts: Some(2),
-                cut_s: Some(2),
-                max_rock_s: Some(20),
-                only_wanted: true,
-                search_range_m: None,
-                require_clear_exit: None,
-            },
-            &mut ctx,
-        )
-        .await
-        .unwrap();
-        assert_eq!(out["pieces_taken"], json!(1));
-        assert_eq!(out["gained_stock"], json!(120.0));
-        let nearby_calls_after_take = client
-            .history()
-            .iter()
-            .skip_while(|c| c.command != "take")
-            .filter(|c| c.command == "list_nearby")
-            .count();
-        assert_eq!(
-            nearby_calls_after_take, 2,
-            "must poll list_nearby until tractor-pulled piece disappears from space"
-        );
     }
 
     #[tokio::test]
@@ -1929,6 +1607,10 @@ mod tests {
 
     /// One cut of 37 s into a rock beside the ship, with up to 12 parked players around.
     async fn cut_once(game: &mut LeapGame) -> Result<Value> {
+        cut_for(game, 0.0, 1).await
+    }
+
+    async fn cut_for(game: &mut LeapGame, stock: f64, max_cuts: usize) -> Result<Value> {
         let opts = RunOptions {
             limits: SafetyLimits {
                 sunlit_k: 600.0,
@@ -1943,9 +1625,9 @@ mod tests {
         let params = HarvestParams {
             target: None,
             kind: "Silicate",
-            stock: 0.0,
+            stock,
             yields: &yields,
-            max_cuts: Some(1),
+            max_cuts: Some(max_cuts),
             cut_s: Some(37),
             max_rock_s: None,
             only_wanted: true,
@@ -1954,6 +1636,33 @@ mod tests {
         };
         game.rock = Some(([502_000.0, 0.0, 0.0], 500.0));
         execute_harvest(game, &params, &mut ExecContext::new(0.0, &opts)).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_harvest_cuts_until_the_hold_has_the_stock_or_is_full() {
+        for (stock, room, cuts, aboard, full) in [
+            // A cut breaks off four or five pieces.
+            (6.0, f64::INFINITY, 2, 9.0, None),
+            (50.0, 3.0, 1, 3.0, Some("message:NotEnoughCargoSpace: 21.00 cargo units would be required")),
+            (50.0, 4.0, 1, 4.0, Some("no hold has room for another unit of ore")),
+        ] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [502_000.0, 0.0, 0.0], 0.0);
+            game.ore_room = room;
+            let out = cut_for(&mut game, stock, 5).await.unwrap();
+            assert_eq!((game.cuts_s.len(), game.aboard), (cuts, aboard), "{out}");
+            assert_eq!((&out["cuts"], &out["gained_stock"]), (&json!(cuts), &json!(aboard)));
+            assert_eq!(out["pieces_taken"], json!(aboard as usize));
+            match full {
+                Some(why) => assert!(out["hold_full"].as_str().is_some_and(|full| full.contains(why)), "{out}"),
+                None => assert_eq!(out["hold_full"], Value::Null),
+            }
+        }
+
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [502_000.0, 0.0, 0.0], 0.0);
+        game.ore_room = 0.6;
+        let err = cut_for(&mut game, 50.0, 5).await.unwrap_err();
+        assert!(err.to_string().contains("in 0 cut(s): no hold has room"), "{err}");
+        assert!(game.cuts_s.is_empty(), "cut for nothing");
     }
 
     #[tokio::test(start_paused = true)]

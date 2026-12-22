@@ -530,7 +530,7 @@ mod tests {
     async fn the_laser_fires_again_once_it_has_cooled() {
         let mut game = asteroid(1_505.0);
         // Too short for a piece to break off, so nothing happens between the cuts.
-        let _ = harvest(&mut game, &RunOptions::default(), 2, 5).await;
+        let _ = harvest(&mut game, &RunOptions::default(), 2, 3).await;
         assert_eq!((game.cuts_s.len(), game.fired_hot), (2, 0));
         let idle_s = game.time_s - game.cuts_s.iter().sum::<f64>();
         assert!((2.3..5.0).contains(&idle_s), "{idle_s:.1} s without the beam");

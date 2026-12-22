@@ -298,7 +298,11 @@ async fn live_wire_replay_mission1_refuel_cast_harvest_and_cooldown_return_cast(
     client.set_default("list_charges", json!({"loaded": {"type_name": "Lens"}, "available": []}));
     client.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
     client.set_default("list_overview", json!({"objects": []}));
+    // The rock, and the piece that is gone when it is aboard.
     client.set_default("get_direction", json!({"direction": [1.0, 0.0, 0.0], "distance": 1_200.0, "centre_distance": 1_300.0}));
+    client.push_reply("get_direction", json!({"direction": [1.0, 0.0, 0.0], "distance": 1_200.0, "centre_distance": 1_300.0}));
+    let gone = gmind_client::GameError::new(-32000, "game_error", "No object 9000000000000000041 near your ship");
+    client.push_error("get_direction", gone);
     client.set_default("get_collision_shapes", json!({"shapes": []}));
 
     // Step 0 pre-cast refuel: first load pending: true, second hits CustomNotify (bays now full).
@@ -338,7 +342,7 @@ async fn live_wire_replay_mission1_refuel_cast_harvest_and_cooldown_return_cast(
     client.push_reply("get_cast_status", json!({"arrival": null, "charging": true, "phase": {"name": "charge", "left_s": 10.0}, "plot": {"aligned": true}}));
     client.set_default("get_cast_status", json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}));
 
-    // Step 1 harvest: empty post-cast grid once -> rock appears -> start_mining cooldown -> ore piece -> tractor pull completes.
+    // Step 1 harvest: empty post-cast grid once -> rock appears -> start_mining cooldown -> ore piece -> aboard.
     client.push_wait("object_added", false).push_wait("object_added", true);
     client.push_reply("list_nearby", json!({"objects": []}));
     client.push_reply(
@@ -348,10 +352,6 @@ async fn live_wire_replay_mission1_refuel_cast_harvest_and_cooldown_return_cast(
     client.push_reply(
         "list_nearby",
         json!({"objects": [{"ball_id": "9000000000000000041", "type_name": "Grist Ore", "group_name": "Ore", "distance": 800.0}]}),
-    );
-    client.push_reply(
-        "list_nearby",
-        json!({"objects": [{"ball_id": "9000000000000000041", "type_name": "Grist Ore", "group_name": "Ore", "distance": 250.0}]}),
     );
     client.set_default("list_nearby", json!({"objects": []}));
 
@@ -363,14 +363,14 @@ async fn live_wire_replay_mission1_refuel_cast_harvest_and_cooldown_return_cast(
     client.set_default("stop_mining", json!({"ok": true}));
     client.set_default("take", json!({"ok": true}));
 
-    // Cargo sequence: D-Fuel for pre-cast refuel + salves, then Grist Ore after tractor pull.
+    // Cargo sequence: D-Fuel for pre-cast refuel + salves, then Grist Ore once the piece is aboard.
     let base_cargo = json!({
         "items": [
             {"item_id": 1000000000301u64, "type_id": 98667, "type_name": "D-Fuel", "is_fuel": true, "quantity": 30.0},
             {"item_id": 1000000000302u64, "type_name": "Thermal Salve", "quantity": 10.0}
         ]
     });
-    for _ in 0..4 {
+    for _ in 0..8 {
         client.push_reply("list_cargo", base_cargo.clone());
     }
     client.set_default(

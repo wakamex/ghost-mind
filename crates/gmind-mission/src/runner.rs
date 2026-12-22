@@ -8,7 +8,7 @@ use crate::daemon::{
 use crate::duel::DuelPolicy;
 use crate::exec::ExecContext;
 use crate::exec::beam::Faces;
-use crate::exec::dock::{docked, undock};
+use crate::exec::dock::{docked, is_full_hold_error, undock};
 use crate::exec::fit::{fit_collected, fit_inside, fit_outside};
 use crate::fuel::{FuelPolicy, check_bingo_fuel_for_cast, compute_fuel_headroom};
 use crate::exec::laid_cast::execute_laid_cast;
@@ -18,6 +18,7 @@ use crate::exec::nav::{
     travel_near, travel_point_multihop,
 };
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, Trend, arrival_due, up_to, wait_for};
+use crate::exec::pickup::reel_in;
 use crate::exec::route::fly_route;
 use crate::exec::wreck::own_objects;
 use crate::guard::{
@@ -870,7 +871,6 @@ pub(crate) async fn execute_step(
                         .map(str::to_owned)
                         .or_else(|| o["ball_id"].as_u64().map(|n| n.to_string()))
                 })
-                .take(limit)
                 .collect();
             if targets.is_empty() {
                 bail!(
@@ -878,8 +878,12 @@ pub(crate) async fn execute_step(
                     r / 1000.0
                 );
             }
-            let mut taken = 0usize;
+            let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            let (mut taken, mut units, mut left) = (0usize, 0.0, None);
             for ball_id in &targets {
+                if taken == limit || left.as_deref().is_some_and(is_full_hold_error) {
+                    break;
+                }
                 let dist = client
                     .call("get_direction", json!({"ball_id": ball_id}))
                     .await
@@ -890,10 +894,15 @@ pub(crate) async fn execute_step(
                     fly_object_guarded(client, ball_id, 1_000.0, baseline_hull_damage, options)
                         .await?;
                 }
-                client.call("take", json!({"ball_id": ball_id})).await?;
-                taken += 1;
+                let reeled = reel_in(client, ball_id, object_type, &mut ctx).await?;
+                taken += usize::from(reeled.units > 0.0);
+                units += reeled.units;
+                left = reeled.left;
             }
-            json!({"type": object_type, "taken": taken})
+            if let Some(why) = left.as_ref().filter(|_| taken == 0) {
+                bail!("took no \"{object_type}\": {why}");
+            }
+            json!({"type": object_type, "taken": taken, "units": units, "left": left})
         }
         Step::LootNearby {
             object_type,
@@ -3403,7 +3412,7 @@ pub async fn execute_backup_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::leap_game::LeapGame;
+    use crate::exec::leap_game::{LeapGame, THEIRS};
     use crate::step::parse_mission_str;
     use gmind_client::MockClient;
 
@@ -3899,6 +3908,33 @@ mod tests {
         assert_eq!(report.steps[1].detail["capacitor_mj"], json!(210.0));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn take_nearby_goes_on_until_as_many_pieces_are_aboard_as_asked_for() {
+        const FULL: &str = "message:NotEnoughCargoSpace: 21.00 cargo units would be required to complete this operation.";
+        const GONE: &str = "it was gone, and the hold had gained nothing";
+        let here = [2.0e12, 0.0, 0.0];
+        for (ids, count, room, tries, taken, left) in [
+            (vec![THEIRS, "one", "two", "three"], 2, f64::INFINITY, 3, 2, None),
+            (vec!["one", "two", "three"], 3, 3.0, 2, 1, Some(FULL)),
+            (vec![THEIRS], 1, f64::INFINITY, 1, 0, Some(GONE)),
+        ] {
+            let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+            let beside = add(here, [0.0, 0.0, 800.0]);
+            game.loose = ids.iter().map(|id| ((*id).to_owned(), 3.0, beside)).collect();
+            game.ore_room = room;
+            let step = json!([{"do": "take_nearby", "type": "Silicate Ore", "count": count}]).to_string();
+            let done = run_mission(&mut game, &parse_mission_str(&step).unwrap(), &RunOptions::default()).await;
+            assert_eq!((game.taken.len(), game.aboard), (tries, 3.0 * f64::from(taken)), "{ids:?}");
+            if taken == 0 {
+                let err = format!("{:#}", done.unwrap_err());
+                assert!(err.contains(&format!("took no \"Silicate Ore\": {GONE}")), "{err}");
+            } else {
+                let all = json!({"type": "Silicate Ore", "taken": taken, "units": game.aboard, "left": left});
+                assert_eq!(done.unwrap().steps[0].detail, all);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn take_and_loot_nearby_resolve_objects_and_call_commands() {
         let mut client = MockClient::new();
@@ -3916,7 +3952,13 @@ mod tests {
                 ]
             }),
         );
+        // The crate is gone when it is aboard.
+        client.push_reply("get_direction", json!({"distance": 900.0}));
+        let gone = gmind_client::GameError::new(-32000, "game_error", "No object loose-1 near your ship");
+        client.push_error("get_direction", gone);
         client.set_default("get_direction", json!({"distance": 900.0}));
+        client.push_reply("list_cargo", json!({"items": []}));
+        client.set_default("list_cargo", json!({"items": [{"type_name": "Salvage Crate", "quantity": 1.0}]}));
         client.set_default("take", json!({"ok": true}));
         client.set_default("loot", json!({"ok": true}));
 
@@ -3938,7 +3980,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(report.steps[0].detail["taken"], json!(1));
+        let took = &report.steps[0].detail;
+        assert_eq!((&took["taken"], &took["units"], &took["left"]), (&json!(1), &json!(1.0), &Value::Null));
         assert_eq!(report.steps[1].detail["looted"], json!(1));
         assert!(client.history().iter().any(|c| c.command == "take"));
         assert!(client.history().iter().any(|c| c.command == "loot"));

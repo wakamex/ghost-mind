@@ -1,0 +1,221 @@
+//! Takes loose pieces aboard, such as the ore that a cut breaks off.
+//!
+//! The game reels in one piece at a time, which takes 4 to 20 s whatever its size. A `take` in between ends the
+//! reel before it, and that piece stays outside. No event tells that a piece has come aboard: it is gone from
+//! space then, but also when it has joined another one or somebody else has taken it. So only the hold tells.
+
+use crate::exec::ExecContext;
+use crate::exec::dock::is_full_hold_error;
+use crate::exec::harvest::approach_object_for_harvest;
+use crate::exec::pace::{Patience, up_to};
+use crate::runner::count_cargo_qty;
+use anyhow::Result;
+use ghost_world::shapes::parse_id_string;
+use gmind_client::{GhostClient, MAX_BATCH_CALLS};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+/// `take` reaches 2.5 km.
+const REACH_M: f64 = 2_400.0;
+/// Time between looks at a piece on its way, and how many there are at most, which is some 30 s.
+const REEL_LOOK: Duration = Duration::from_millis(500);
+const REEL_LOOKS: usize = 50;
+
+/// What came aboard of one piece, and why not all of it did.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Reeled {
+    pub units: f64,
+    pub left: Option<String>,
+}
+
+/// Takes one piece in reach aboard, and waits until it is in.
+pub(crate) async fn reel_in(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    type_name: &str,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Reeled> {
+    let before = count_cargo_qty(client, type_name).await?;
+    // Forgets the boxes that came before.
+    client.wait_event(&[], Duration::ZERO).await?;
+    if let Err(err) = client.call("take", json!({"ball_id": ball_id})).await {
+        return Ok(Reeled { units: 0.0, left: Some(format!("{err:#}")) });
+    }
+    let look = up_to(REEL_LOOK, ctx.options.poll_interval);
+    let mut patience = Patience::new(REEL_LOOKS, look);
+    loop {
+        let news = ctx.watch(client, &["prompt_opened"], look, "reeling in a piece").await?.unwrap_or_default();
+        let text = |field: &str| news["payload"][field].as_str().unwrap_or("");
+        let full = Some(text("prompt_id")).filter(|id| is_full_hold_error(id));
+        // The hold after the piece: one that is gone has come aboard by then.
+        let is_gone = match client.call("get_direction", json!({"ball_id": ball_id})).await {
+            Ok(_) => false,
+            Err(err) if err.to_string().contains("No object") => true,
+            Err(err) => return Err(err),
+        };
+        let units = (count_cargo_qty(client, type_name).await? - before).max(0.0);
+        let left = if let Some(id) = full {
+            let _ = client.call("answer_prompt", json!({"prompt_id": id, "option": "ok"})).await;
+            Some(format!("{id}: {}", text("text")))
+        } else if is_gone {
+            (units <= 0.0).then(|| "it was gone, and the hold had gained nothing".to_owned())
+        } else if patience.lasts(look) {
+            continue;
+        } else if units > 0.0 {
+            Some("not enough cargo room for the rest of it".to_owned())
+        } else {
+            Some("it did not come".to_owned())
+        };
+        return Ok(Reeled { units, left });
+    }
+}
+
+/// What a pickup brought, and the reason when it ended because the hold is full.
+#[derive(Debug, Default)]
+pub(crate) struct Pickup {
+    pub pieces: usize,
+    pub hold_full: Option<String>,
+}
+
+/// Takes the pieces around the ship aboard that `is_wanted` picks, until none is left or the hold is full. Leaves
+/// out those in `missed`, and adds the ones that do not come, with the reason.
+pub(crate) async fn pick_up(
+    client: &mut impl GhostClient,
+    is_wanted: impl Fn(&Value) -> bool,
+    missed: &mut BTreeMap<String, String>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Pickup> {
+    let mut picked = Pickup::default();
+    loop {
+        // Anew after each piece, because small ones that lie close together join.
+        let around = json!({"distance": 4_000.0, "skip_category_ids": [2]});
+        let nearby = client.call("list_nearby", around).await?;
+        let objects = nearby["objects"].as_array().into_iter().flatten();
+        let wanted = objects.filter(|object| is_wanted(object)).filter_map(|object| {
+            let id = parse_id_string(&object["ball_id"]).filter(|id| !missed.contains_key(id))?;
+            Some(Loose {
+                id,
+                type_name: object["type_name"].as_str()?.to_owned(),
+                distance_m: object["distance"].as_f64().unwrap_or(0.0),
+            })
+        });
+        let Some(piece) = next_piece(client, wanted.collect()).await? else {
+            return Ok(picked);
+        };
+        if piece.distance_m > REACH_M {
+            approach_object_for_harvest(client, &piece.id, 1_800.0, REACH_M, ctx).await?;
+        }
+        let reeled = reel_in(client, &piece.id, &piece.type_name, ctx).await?;
+        picked.pieces += usize::from(reeled.units > 0.0);
+        if let Some(why) = reeled.left {
+            if is_full_hold_error(&why) {
+                picked.hold_full = Some(why);
+                return Ok(picked);
+            }
+            missed.insert(piece.id, why);
+        }
+    }
+}
+
+struct Loose {
+    id: String,
+    type_name: String,
+    distance_m: f64,
+}
+
+/// The biggest piece in reach, because it takes no longer than a small one, or else the nearest.
+async fn next_piece(client: &mut impl GhostClient, mut loose: Vec<Loose>) -> Result<Option<Loose>> {
+    loose.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+    let in_reach = loose.iter().take_while(|piece| piece.distance_m <= REACH_M).take(MAX_BATCH_CALLS);
+    let asks: Vec<(&str, Value)> =
+        in_reach.map(|piece| ("get_direction", json!({"ball_id": piece.id}))).collect();
+    if asks.len() < 2 {
+        return Ok(loose.into_iter().next());
+    }
+    let radius_m = |way: Result<Value>| {
+        let way = way.unwrap_or_default();
+        way["centre_distance"].as_f64().unwrap_or(0.0) - way["distance"].as_f64().unwrap_or(0.0)
+    };
+    let sizes: Vec<f64> = client.call_batch(&asks).await?.into_iter().map(radius_m).collect();
+    let biggest = (0..sizes.len()).max_by(|a, b| sizes[*a].total_cmp(&sizes[*b]));
+    Ok(biggest.map(|i| loose.swap_remove(i)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::leap_game::{LeapGame, REEL_S, STUCK, THEIRS};
+    use crate::runner::RunOptions;
+    use ghost_world::shapes::{Vec3, add};
+    use gmind_client::{GameError, MockClient};
+
+    const HERE: Vec3 = [2.0e12, 0.0, 0.0];
+
+    /// A ship at rest with loose pieces around it: id, units and distance.
+    fn among(pieces: &[(&str, f64, f64)]) -> LeapGame {
+        let mut game = LeapGame::new(HERE, [0.0; 3], 0.0);
+        let place = |distance_m: f64| add(HERE, [0.0, 0.0, distance_m]);
+        game.loose = pieces.iter().map(|&(id, units, at_m)| (id.to_owned(), units, place(at_m))).collect();
+        game
+    }
+
+    async fn pick(game: &mut LeapGame) -> (Pickup, BTreeMap<String, String>) {
+        let options = RunOptions::default();
+        let mut missed = BTreeMap::new();
+        let mut ctx = ExecContext::new(0.0, &options);
+        let is_ore = |object: &Value| object["group_name"] == "Ore";
+        let picked = pick_up(game, is_ore, &mut missed, &mut ctx).await.unwrap();
+        (picked, missed)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pieces_come_in_one_after_the_other_the_biggest_first() {
+        let mut game = among(&[("small", 2.0, 100.0), ("big", 18.0, 900.0), ("far", 40.0, 3_600.0), ("mid", 12.0, 300.0)]);
+        let (picked, missed) = pick(&mut game).await;
+        assert_eq!(game.taken, ["big", "mid", "small", "far"]);
+        assert_eq!((picked.pieces, picked.hold_full, missed.len()), (4, None, 0));
+        assert_eq!((game.aboard, game.loose.len()), (72.0, 0));
+        // The way to the far one takes some 20 s.
+        assert!((4.0 * REEL_S..4.0 * REEL_S + 26.0).contains(&game.time_s), "{:.1} s", game.time_s);
+        assert!((1.0..2.7).contains(&game.unread_s), "ships went unread for {:.1} s", game.unread_s);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_piece_that_does_not_come_counts_for_nothing_and_is_left() {
+        let mut game = among(&[(STUCK, 30.0, 700.0), (THEIRS, 20.0, 700.0), ("ours", 5.0, 700.0)]);
+        let (picked, missed) = pick(&mut game).await;
+        assert_eq!(game.taken, [STUCK, THEIRS, "ours"]);
+        assert_eq!((picked.pieces, picked.hold_full, game.aboard), (1, None, 5.0));
+        assert_eq!(missed[STUCK], "it did not come");
+        assert_eq!(missed[THEIRS], "it was gone, and the hold had gained nothing");
+        assert!(game.time_s < 30.0 + 2.0 * REEL_S + 3.0, "{:.1} s", game.time_s);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_hold_ends_the_pickup_and_says_so() {
+        for (room, pieces, aboard, why) in [
+            (18.0, 1, 18.0, "message:NotEnoughCargoSpace: 21.00 cargo units would be required"),
+            (10.0, 1, 10.0, "not enough cargo room for the rest of it"),
+            (0.0, 0, 0.0, "message:NotEnoughCargoSpace"),
+        ] {
+            let mut game = among(&[("big", 18.0, 900.0), ("mid", 12.0, 300.0), ("small", 2.0, 100.0)]);
+            game.ore_room = room;
+            let (picked, missed) = pick(&mut game).await;
+            assert_eq!((picked.pieces, game.aboard, missed.len()), (pieces, aboard, 0), "{room}");
+            assert!(picked.hold_full.as_deref().is_some_and(|full| full.contains(why)), "{:?}", picked.hold_full);
+            assert!(!game.full_box, "left the box open");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_look_does_not_mean_that_the_piece_is_gone() {
+        let mut client = MockClient::new();
+        client.set_default("list_cargo", json!({"items": []})).set_default("take", json!({"issued": true}));
+        client.push_error("get_direction", GameError::new(-32002, "rate_limited", "slow down"));
+        let options = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &options);
+        let err = reel_in(&mut client, "piece-1", "Floe", &mut ctx).await.unwrap_err();
+        assert!(err.to_string().contains("slow down"), "{err}");
+    }
+}

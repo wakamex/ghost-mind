@@ -19,6 +19,7 @@ pub mod leap;
 pub(crate) mod leap_game;
 pub mod nav;
 pub(crate) mod pace;
+pub(crate) mod pickup;
 pub(crate) mod route;
 pub mod wreck;
 

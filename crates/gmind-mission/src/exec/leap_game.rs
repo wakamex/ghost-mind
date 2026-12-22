@@ -93,6 +93,14 @@ pub(crate) const LASER_ID: u64 = 106;
 const SWING_S: f64 = 0.2;
 const HOLE_M: f64 = 12.0;
 const PIECE_S: f64 = 8.0;
+/// How far from the ship it lies then, and how long the game takes to reel one in.
+const PIECE_OFF_M: f64 = 800.0;
+pub(crate) const REEL_S: f64 = 10.0;
+const TAKE_REACH_M: f64 = 2_500.0;
+/// A piece that somebody else takes while this ship reels it in, and one that never comes.
+pub(crate) const THEIRS: &str = "piece-theirs";
+pub(crate) const STUCK: &str = "piece-stuck";
+const FULL_BOX: &str = "message:NotEnoughCargoSpace";
 const LASER_COOLS_S: f64 = 2.3;
 const FUEL_TOLD_S: f64 = 2.4;
 
@@ -221,9 +229,17 @@ pub(crate) struct LeapGame {
     pub aims: Vec<(f64, Vec3)>,
     /// How often the laser was told to fire while it cooled.
     pub fired_hot: usize,
-    /// Pieces of rock beside the ship, and how many were taken aboard.
-    pieces: Vec<String>,
-    pub aboard: usize,
+    /// Loose pieces of ore, with their units and places, and how many a cut has broken off.
+    pub loose: Vec<(String, f64, Vec3)>,
+    pub broken_off: usize,
+    /// The piece on the harpoon, and since when. Every one that was, in order.
+    reel: Option<(String, f64)>,
+    pub taken: Vec<String>,
+    /// Units of ore aboard, and how many more fit in.
+    pub aboard: f64,
+    pub ore_room: f64,
+    /// Whether the box that tells of a full hold is open.
+    pub full_box: bool,
     /// Centre and radius of a stargate to SYS-B, system 30,000,002.
     pub gate: Option<(Vec3, f64)>,
     /// When the ship was sent through the gate.
@@ -280,7 +296,7 @@ pub(crate) struct LeapGame {
     cut_s: f64,
     /// When the last scan started, and whether it is still under way.
     scan_since_s: f64,
-    /// When the ships around were last read, and the longest time of a scan without that.
+    /// When the ships around were last read, and the longest time of a scan or a reel without that.
     ships_read_s: f64,
     pub unread_s: f64,
     scanning: bool,
@@ -439,8 +455,13 @@ impl LeapGame {
             boards_s: Vec::new(),
             fuel_unknown_s: f64::NEG_INFINITY,
             strange_modules: 0,
-            pieces: Vec::new(),
-            aboard: 0,
+            loose: Vec::new(),
+            broken_off: 0,
+            reel: None,
+            taken: Vec::new(),
+            aboard: 0.0,
+            ore_room: f64::INFINITY,
+            full_box: false,
             gate: None,
             jumped_s: None,
             players: Vec::new(),
@@ -618,7 +639,9 @@ impl LeapGame {
         }
         let pieces = |on_rock_s: f64| (on_rock_s / PIECE_S).floor();
         if pieces(self.on_rock_s + STEP_S) > pieces(self.on_rock_s) {
-            self.pieces.push(format!("piece-{}", self.aboard + self.pieces.len()));
+            self.broken_off += 1;
+            let place = add(self.position, [0.0, PIECE_OFF_M, 0.0]);
+            self.loose.push((format!("piece-{}", self.broken_off), 1.0, place));
         }
         self.on_rock_s += STEP_S;
     }
@@ -723,6 +746,22 @@ impl LeapGame {
         }
     }
 
+    /// Brings as much of a piece aboard as fits, or tells by a box that nothing does.
+    fn reeled(&mut self, id: &str) {
+        let Some(piece) = self.loose.iter_mut().find(|piece| piece.0 == id && id != STUCK) else {
+            return;
+        };
+        let units = if id == THEIRS { 0.0 } else { piece.1.min(self.ore_room) };
+        piece.1 -= units;
+        self.aboard += units;
+        self.ore_room -= units;
+        if units <= 0.0 && id != THEIRS {
+            self.full_box = true;
+            self.events.push("prompt_opened");
+        }
+        self.loose.retain(|piece| piece.1 > 0.0 && (piece.0 != id || id != THEIRS));
+    }
+
     /// What the game does by itself, with the events that tell of it.
     fn happen(&mut self) {
         if let Some((_, act)) = self.then.take_if(|(at, _)| self.time_s >= *at) {
@@ -745,6 +784,9 @@ impl LeapGame {
             } else if now(self.jump_times[2]) {
                 (self.position, self.velocity) = ([4.0e12, 0.0, 0.0], [0.0; 3]);
             }
+        }
+        if let Some((id, _)) = self.reel.take_if(|(_, since_s)| self.time_s >= *since_s + REEL_S) {
+            self.reeled(&id);
         }
         if self.boards_s.first().is_some_and(|at| self.time_s >= *at) {
             self.boards_s.remove(0);
@@ -795,8 +837,9 @@ impl LeapGame {
         if (scanned_s - FOUND_S).abs() < STEP_S / 2.0 {
             self.events.extend(self.hidden.iter().map(|_| "object_added"));
         }
-        if self.scanning {
-            self.unread_s = self.unread_s.max(scanned_s.min(self.time_s - self.ships_read_s));
+        let reeling_s = self.reel.as_ref().map(|(_, since_s)| self.time_s - since_s);
+        for busy_s in self.scanning.then_some(scanned_s).into_iter().chain(reeling_s) {
+            self.unread_s = self.unread_s.max(busy_s.min(self.time_s - self.ships_read_s));
         }
         if self.scanning && scanned_s >= SCAN_S {
             self.scanning = false;
@@ -838,6 +881,7 @@ impl LeapGame {
                 .or_else(|| self.cans.iter().find(|can| can.0 == id).map(|can| can.1))
                 .map(|place| (place, 0.0))
                 .or_else(|| self.others.iter().find(|o| o.0 == id).map(|o| (o.1, o.2)))
+                .or_else(|| self.loose.iter().find(|p| p.0 == id).map(|p| (p.2, piece_m(p.1))))
                 .or_else(|| {
                     let hull = self.laid.hulls.iter().find(|hull| hull.0 == id)?;
                     Some((add(self.position, [0.0, hull.1, 0.0]), HULL_M))
@@ -1155,8 +1199,9 @@ impl LeapGame {
                         "type_name": "Silicate", "distance": centre_m - radius
                     })).collect::<Vec<_>>()
                 });
-                let pieces = self.pieces.iter().map(|id| json!({
-                    "ball_id": id, "group_name": "Ore", "type_name": "Silicate Ore", "distance": 800.0
+                let pieces = self.loose.iter().map(|(id, units, place)| json!({
+                    "ball_id": id, "group_name": "Ore", "type_name": "Silicate Ore",
+                    "distance": norm(sub(*place, self.position)) - piece_m(*units)
                 }));
                 let locus = self.locus.iter().map(|(place, _)| json!({
                     "ball_id": "locus-1", "category_name": "Ship", "group_name": "Modular",
@@ -1265,22 +1310,49 @@ impl LeapGame {
             }
             "take" => {
                 let id = args["ball_id"].as_str().unwrap();
-                let piece = self.pieces.iter().position(|piece| piece == id).expect("a piece to take");
-                self.pieces.remove(piece);
-                self.aboard += 1;
+                let Some((_, units, place)) = self.loose.iter().find(|piece| piece.0 == id) else {
+                    return Some(Err(no_object(id)));
+                };
+                if norm(sub(*place, self.position)) - piece_m(*units) > TAKE_REACH_M {
+                    return Some(Err(anyhow!(GameError::new(-32000, "game_error", "too_far"))));
+                }
+                self.taken.push(id.to_owned());
+                self.reel = Some((id.to_owned(), self.time_s));
                 json!({"issued": true})
             }
-            "list_cargo" if self.aboard > 0 => json!({"items": [
-                {"type_name": "Silicate Ore", "quantity": self.aboard, "volume": self.aboard}
-            ]}),
+            "answer_prompt" => {
+                assert_eq!((&args["prompt_id"], &args["option"]), (&json!(FULL_BOX), &json!("ok")));
+                assert!(std::mem::take(&mut self.full_box), "answered a box that was not open");
+                json!({"answered": true})
+            }
+            "list_cargo" if self.aboard > 0.0 || self.ore_room.is_finite() => json!({
+                "containers": [
+                    {"container_id": 1, "free": self.ore_room, "dedicated": false},
+                    {"container_id": 2, "free": 90.0, "dedicated": true}
+                ],
+                "items": [{"type_name": "Silicate Ore", "quantity": self.aboard, "volume": self.aboard}]
+            }),
             "get_direction" => {
-                let (centre, radius) = self.ball(args["ball_id"].as_str().unwrap()).unwrap();
+                let id = args["ball_id"].as_str().unwrap();
+                let Some((centre, radius)) = self.ball(id) else {
+                    return Some(Err(no_object(id)));
+                };
                 let to = sub(centre, self.position);
                 json!({"direction": normalize(to), "centre_distance": norm(to), "distance": norm(to) - radius})
             }
             _ => return None,
         }))
     }
+}
+
+/// How large a loose piece of so many units is.
+fn piece_m(units: f64) -> f64 {
+    5.0 * units.cbrt()
+}
+
+fn no_object(id: &str) -> anyhow::Error {
+    let text = format!("No object {id} near your ship: use a ball_id from list_nearby");
+    anyhow!(GameError::new(-32000, "game_error", text))
 }
 
 /// `from` rotated toward `to` by at most `angle`.
@@ -1373,7 +1445,12 @@ impl GhostClient for LeapGame {
             let news = std::mem::take(&mut self.events);
             // A combat event ends every wait.
             if let Some(name) = ["locked_by"].iter().chain(names).find(|name| news.contains(name)) {
-                return Ok(Some(json!({"event": name, "payload": {}})));
+                let box_of_full_hold = json!({
+                    "options": "ok", "prompt_id": FULL_BOX, "title": "Not Enough Cargo Space",
+                    "text": "21.00 cargo units would be required to complete this operation."
+                });
+                let payload = if *name == "prompt_opened" { box_of_full_hold } else { json!({}) };
+                return Ok(Some(json!({"event": name, "payload": payload})));
             }
             if self.time_s + STEP_S / 2.0 >= until_s {
                 return Ok(None);
