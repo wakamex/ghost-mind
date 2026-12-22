@@ -389,6 +389,7 @@ fn ship_command_to_wire_calls(
             distance,
             go_around,
             activate_leap,
+            into_shade: _,
         } => {
             let mut out = vec![(
                 "fly_to",

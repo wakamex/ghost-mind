@@ -6,7 +6,7 @@
 //! decisions remember proven safe shade cover and avoid recorded kill/hazard zones.
 
 use crate::safety_filter::{
-    DEFAULT_COVER_RADIUS_M, PLAYER_KILL_ZONE_RADIUS_M, WorldState, point_in_hazard_zone,
+    DEFAULT_COVER_RADIUS_M, PLAYER_KILL_ZONE_RADIUS_M, SAME_SHADE_M, WorldState, point_in_hazard_zone,
     point_in_kill_zone,
 };
 use crate::shapes::{Vec3, norm, sub};
@@ -159,6 +159,13 @@ impl SystemAtlas {
             return;
         }
         self.shades.push(shade);
+    }
+
+    /// Forgets the shade remembered at `point`, where a ship found none. Returns whether there was any.
+    pub fn forget_shade(&mut self, point: Vec3) -> bool {
+        let before = self.shades.len();
+        self.shades.retain(|shade| norm(sub(shade.point, point)) > SAME_SHADE_M);
+        self.shades.len() < before
     }
 
     /// Records a kill zone (hostile camp), deduplicating entries within 2 km.

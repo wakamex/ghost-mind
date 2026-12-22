@@ -2,6 +2,7 @@
 
 use crate::step::{ModuleTarget, Target};
 use anyhow::{Context, Result, bail};
+use ghost_world::shadow::{ShadowCandidate, ShadowOptions, shadow_candidates_multi_sun};
 use ghost_world::shapes::{Sphere, Vec3};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
@@ -549,17 +550,16 @@ pub async fn compute_anti_sun_shade_point(
     let target_radius_m = (centre_distance - surface_distance).max(0.0);
     let target_centre = add(here, scale(dir, centre_distance));
 
-    // Prefer exact collision-hull umbra geometry via `ghost_world::shadow` when available.
-    if let Some(exact_pt) =
-        try_exact_hull_shade_point(client, here, &suns, Some(target_ball_id), clearance_m, false)
-            .await
-    {
+    // Prefer the real outline where the game has one.
+    let shades = shades_behind(client, target_ball_id, target_radius_m, here, &suns, clearance_m).await;
+    if let Some(shade) = shades.unwrap_or_default().first() {
+        let shade_point = add(target_centre, shade.point);
         return Ok(ShadeGeometry {
             target_ball_id: target_ball_id.to_owned(),
             target_centre,
             target_radius_m,
-            shade_point: exact_pt,
-            distance_from_ship_m: norm(sub(exact_pt, here)),
+            shade_point,
+            distance_from_ship_m: norm(sub(shade_point, here)),
             exact_hull: true,
         });
     }
@@ -578,38 +578,41 @@ pub async fn compute_anti_sun_shade_point(
     })
 }
 
-/// Queries `get_collision_shapes` and reuses `ghost_world::shapes::parse_collision_shapes_world`
-/// plus `ghost_world::shadow::shadow_candidates_multi_sun` to compute an exact multi-star umbra
-/// parking point behind solid hulls. Returns `None` when collision shapes are unavailable or empty.
-pub async fn try_exact_hull_shade_point(
+/// How far a flight into shade may end from the point it goes to. A ship comes to rest within 3 m of it.
+pub(crate) const SHADE_GAP_M: f64 = 1.0;
+/// How far the shade reaches at least around a point in its deep umbra: past where the flight ends and what a
+/// place read in flight is off.
+const SHADE_MARGIN_M: f64 = 10.0;
+
+/// The shades of a body by its real outline, each `point` from its centre and `clearance_m` behind it, the one
+/// nearest to the body first. `None` when the game has no outline of it. The ship is at `here`, slow or at rest.
+pub(crate) async fn shades_behind(
     client: &mut impl GhostClient,
-    ship_pos: [f64; 3],
-    suns: &[[f64; 3]],
-    preferred_ball_id: Option<&str>,
+    ball_id: &str,
+    radius_m: f64,
+    here: Vec3,
+    suns: &[Vec3],
     clearance_m: f64,
-    measured_sunlit: bool,
-) -> Option<[f64; 3]> {
-    if suns.is_empty() {
-        return None;
-    }
-    let args = match preferred_ball_id {
-        Some(bid) => json!({"ball_id": bid, "reach": 5_000.0}),
-        None => json!({"ball_id": 0, "reach": 5_000.0}),
-    };
+) -> Option<Vec<ShadowCandidate>> {
+    let args = json!({"ball_id": ball_id, "reach": 5_000.0});
     let raw = client.call("get_collision_shapes", args).await.ok()?;
-    let hulls = ghost_world::shapes::parse_collision_shapes_world(&raw, ship_pos).ok()?;
+    let hulls = ghost_world::shapes::parse_collision_shapes_world(&raw, here).ok()?;
     if hulls.is_empty() {
         return None;
     }
-    let mut opts = ghost_world::shadow::ShadowOptions::new(clearance_m);
-    opts.measured_sunlit = measured_sunlit;
-    let candidates = ghost_world::shadow::shadow_candidates_multi_sun(suns, ship_pos, &hulls, &opts);
-    if let Some(pref) = preferred_ball_id
-        && let Some(hit) = candidates.iter().find(|c| c.ball_id == pref)
-    {
-        return Some(hit.point);
-    }
-    candidates.first().map(|c| c.point)
+    // The outline came as seen from the ship, so the centre has to be read as soon after it as can be.
+    let way = client.call("get_direction", json!({"ball_id": ball_id})).await.ok()?;
+    let centre = place_told(&way, here)?.center;
+    let sun = suns.iter().copied().min_by(|a, b| norm(sub(*a, centre)).total_cmp(&norm(sub(*b, centre))))?;
+    // Seen from the sunny side, the nearest shade is the one right behind the body.
+    let before = add(centre, scale(normalize(sub(sun, centre))?, radius_m + 10_000.0));
+    let options = ShadowOptions {
+        ship_radius_m: SHADE_MARGIN_M,
+        measured_sunlit: true,
+        ..ShadowOptions::new(clearance_m)
+    };
+    let shades = shadow_candidates_multi_sun(suns, before, &hulls, &options).into_iter();
+    Some(shades.map(|shade| ShadowCandidate { point: sub(shade.point, centre), ..shade }).collect())
 }
 
 /// Pure geometry helper: returns the point `target_radius_m + clearance_m` behind `target_centre`

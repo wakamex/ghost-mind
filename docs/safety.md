@@ -10,6 +10,7 @@ ghost-mind uses the shared `ghost-world` safety certifier, thermal model, exact 
 
 - Preflight refuses to start if the ship is not in space, the players around it are a reason to leave, any ship is targeting or attacking you, or shell injuries exceed 30.
 - In-flight monitoring cancels any active mining beam or cast plot if the players around the ship become a reason to leave, anything targets or attacks you, hull damage increases, or internal temperature comes within 50 K of overheat while sunlit, then steps aside from players who do not attack, or runs the `ghost-world` guard escape. It resumes the step after stepping aside and after cooling down from heat or strain, unless `--no-auto-resume` or `--stop-only` is passed.
+- The daemon ends an escape in shade, except when it has stepped aside from other players and the mission flies on from there. A place that turns out to be in the sun is ruled out, and the local atlas forgets it. The ship then goes on to the next shade, or to the last place where it rested in the cold, or casts away into cold space when that gets it out of the sun sooner. After leaving other players it goes to no shade near the places where it met them, nor to one behind them.
 
 ## Other players
 

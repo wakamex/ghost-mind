@@ -11,7 +11,8 @@ use crate::exec::nav::{order_flight, safe_unit_toward};
 use crate::exec::pace::{Patience, SOON, Trend, up_to};
 use crate::group_fire::{Company, all_round};
 use crate::resolve::{
-    DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, find_nearest_occluder, resolve_ability,
+    DEFAULT_SHADE_CLEARANCE_M, SHADE_GAP_M, compute_anti_sun_shade_point, find_nearest_occluder,
+    resolve_ability,
 };
 use crate::runner::{
     BackupExecution, CAST_WAY_BLOCKED, LeaseKeeper, RunOptions, find_cargo_item,
@@ -1319,13 +1320,14 @@ async fn fly_backup_leg(
     use_leap: bool,
     options: &RunOptions,
 ) -> (bool, bool) {
+    let gap_m = if to_shade { SHADE_GAP_M } else { POINT_GAP_M };
     let fly_to = |go_around: bool| {
         json!({
             "ball_id": 0,
             "x": point[0],
             "y": point[1],
             "z": point[2],
-            "distance": POINT_GAP_M,
+            "distance": gap_m,
             "go_around": go_around,
         })
     };
@@ -1341,7 +1343,7 @@ async fn fly_backup_leg(
         && let Some(mid) = ability.module_id
     {
         let mut leg = if to_shade {
-            LeapLeg::toward(client, mid, point, POINT_GAP_M).await
+            LeapLeg::toward(client, mid, point, gap_m).await
         } else {
             LeapLeg::away(client, mid, point).await
         };

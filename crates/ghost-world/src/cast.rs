@@ -7,7 +7,8 @@
 
 use crate::leap::simulate_leap_leg;
 use crate::safety_filter::{
-    BACKUP_LEAP_MIN_DISTANCE_M, BackupPlan, BackupPrimitive, WorldState, triggering_company_raider,
+    BACKUP_LEAP_MIN_DISTANCE_M, BackupPlan, BackupPrimitive, WorldState, cast_is_sooner,
+    triggering_company_raider,
 };
 use crate::shapes::{Vec3, norm, sub};
 use crate::thermal::CAST_HEAT_LIMIT_K;
@@ -872,15 +873,12 @@ pub fn should_cast_out_of_heat(state: &WorldState, plan: &BackupPlan) -> bool {
             despawnable,
             ..
         } => {
-            if *in_kill_zone || !shade_within_a_leap(plan, state) {
-                return true;
-            }
-            if *from_atlas_fallback {
-                return false;
-            }
-            state.failed_shades_in_system > 0
-                || *despawnable
-                || norm(sub(*point, state.pos)) > MAX_UNPROVEN_HEAT_SHADE_M
+            let may_be_none = !from_atlas_fallback
+                && (*despawnable || norm(sub(*point, state.pos)) > MAX_UNPROVEN_HEAT_SHADE_M);
+            *in_kill_zone
+                || !shade_within_a_leap(plan, state)
+                || may_be_none
+                || (state.failed_shades_in_system > 0 && cast_is_sooner(state, plan))
         }
         BackupPrimitive::AwayThenShade { .. } => false,
     }
@@ -995,6 +993,7 @@ pub fn should_cast_for_escape(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::safety_filter::{SafetyCalibration, enumerate_backups};
 
     #[test]
     fn parse_cast_status_handles_real_nested_plot_without_top_level_plotted() {
@@ -1294,6 +1293,35 @@ mod tests {
         assert!((0.18..0.20).contains(&chance(8_000.0)), "{}", chance(8_000.0));
         assert!(chance(29_900.0) < LAID_CAST_SURE && chance(30_200.0) > LAID_CAST_SURE);
         assert!(chance(50_000.0) > 0.99);
+    }
+
+    #[test]
+    fn after_a_place_without_shade_the_ship_casts_away_if_the_next_is_farther_than_a_cast() {
+        let mut st = WorldState {
+            sun_pos: [-1.0e10, 0.0, 0.0],
+            external_k: 673.0,
+            sunlit_external_k: 673.0,
+            ..WorldState::default()
+        };
+        let casts = |st: &WorldState, internal_k: f64, shade_m: f64| {
+            let mut st = st.clone();
+            (st.internal_k, st.atlas_shades) = (internal_k, vec![[0.0, shade_m, 0.0]]);
+            let plans = enumerate_backups(&st, &SafetyCalibration::default());
+            let plan = plans.iter().find(|plan| matches!(plan.primitive, BackupPrimitive::Shade { .. }));
+            should_cast_out_of_heat(&st, plan.unwrap())
+        };
+        // Cool enough inside to get to either unharmed, and too hot for that.
+        for internal_k in [300.0, 600.0] {
+            assert_eq!([1_000.0, 7_000.0].map(|shade_m| casts(&st, internal_k, shade_m)), [false; 2]);
+        }
+        st.failed_shades_in_system = 1;
+        for internal_k in [300.0, 600.0] {
+            let seen = [1_000.0, 7_000.0].map(|shade_m| casts(&st, internal_k, shade_m));
+            assert_eq!(seen, [false, true], "{internal_k} K inside");
+        }
+        // Burning already, it would not live to see the end of a cast.
+        (st.heat_grace, st.heat_triggered, st.shell_points) = (1.0, true, 93.0);
+        assert!(!casts(&st, 600.0, 500.0));
     }
 
     #[test]

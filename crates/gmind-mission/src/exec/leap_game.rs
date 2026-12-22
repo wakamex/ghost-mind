@@ -47,6 +47,10 @@ use tokio::time::Instant;
 const TURN_RAD_S: f64 = 0.7;
 const STEP_S: f64 = 0.01;
 const READ_S: f64 = 0.05;
+/// How near to a point a guided flight ends that has no gap to keep.
+const NEAREST_STOP_M: f64 = 2.8;
+/// How far from the star a ship is as cold as in the shade.
+const COLD_BEYOND_M: f64 = 1.0e11;
 const REQUESTS_PER_S: f64 = 20.0;
 const REQUESTS_AT_ONCE: f64 = 40.0;
 const CAST_FUEL_KG: f64 = 165.0;
@@ -182,9 +186,10 @@ pub(crate) struct LeapGame {
     pub held: bool,
     /// Centre and radius of a rock that casts a shadow away from a sun at the origin.
     pub rock: Option<(Vec3, f64)>,
-    /// What really casts the rock's shadow: a ball this far from the rock's centre, with this radius. The game
-    /// gives it only to a ship near the rock.
+    /// What really casts the rock's shadow: a ball this far from the rock's centre, with this radius. Whether
+    /// the game tells that shape, as it does of debris and not of rocks.
     pub rock_hull: Option<(Vec3, f64)>,
+    pub tells_hull: bool,
     /// How warm the ship is outside of that shadow.
     pub sunny_k: f64,
     /// Temperature outside in the sun.
@@ -354,6 +359,8 @@ pub(crate) struct LeapGame {
     pub blocked: usize,
     /// Whether a wall stands between two places. A flight into one ends there, also one that goes around.
     pub wall: fn(Vec3, Vec3) -> bool,
+    /// Time from one reply of a batch to the next.
+    pub reply_gap_s: f64,
     /// Whether something stands between a ship and a rock, given by their places, so that the game does not list it.
     pub hides: fn(Vec3, Vec3) -> bool,
     /// Whether the game goes on looking for a way around the wall instead of ending the flight there.
@@ -459,6 +466,7 @@ impl LeapGame {
             held: false,
             rock: None,
             rock_hull: None,
+            tells_hull: true,
             sunny_k: 480.0,
             sun_k: 560.0,
             engaged: Vec::new(),
@@ -571,6 +579,7 @@ impl LeapGame {
             blocked: 0,
             wanders: false,
             wall: |_, _| false,
+            reply_gap_s: 0.0,
             hides: |_, _| false,
             goes_around: false,
             last_end: Value::Null,
@@ -754,14 +763,14 @@ impl LeapGame {
         in_view && self.time_s >= self.landed_s + LISTED_S[1] && !self.looted.contains(&wreck.0)
     }
 
-    fn shaded(&self) -> bool {
+    pub fn shaded(&self) -> bool {
         let is_behind = |centre: Vec3, radius: f64| {
             let away_from_sun = normalize(centre).unwrap();
             let from_centre = sub(self.position, centre);
             let behind = dot(from_centre, away_from_sun);
             behind > 0.0 && norm(sub(from_centre, scale(away_from_sun, behind))) < radius
         };
-        self.rock.is_none_or(|(centre, radius)| {
+        norm(self.position) > COLD_BEYOND_M || self.rock.is_none_or(|(centre, radius)| {
             let (off, radius) = self.rock_hull.unwrap_or(([0.0; 3], radius));
             is_behind(add(centre, off), radius) || self.others.iter().any(|other| is_behind(other.1, other.2))
         })
@@ -811,7 +820,7 @@ impl LeapGame {
                     self.nose = turned(self.nose, line, TURN_RAD_S * STEP_S);
                 }
                 let closing = dot(self.velocity, line);
-                if norm(to) <= gap + closing.max(0.0) * tau / 2.0 {
+                if norm(to) <= gap.max(NEAREST_STOP_M) + closing.max(0.0) * tau / 2.0 {
                     push = scale(self.velocity, -1.0);
                     if norm(self.velocity) < 1.0 {
                         self.end_flight("arrived");
@@ -1250,11 +1259,11 @@ impl LeapGame {
                 json!({"looks": looks.collect::<Vec<_>>()})
             }
             "get_collision_shapes" if self.rock_hull.is_some() => {
-                let ((centre, radius), (off, hull_m)) = (self.rock.unwrap(), self.rock_hull.unwrap());
+                let ((centre, _), (off, hull_m)) = (self.rock.unwrap(), self.rock_hull.unwrap());
                 let [x, y, z] = sub(add(centre, off), self.position);
-                let near = norm(sub(centre, self.position)) - radius <= 5_000.0;
                 let hull = json!({"ball_id": "rock-1", "type_name": "Rock", "spheres": [[x, y, z, hull_m]]});
-                json!({"objects": if near { vec![hull] } else { vec![] }})
+                let is_told = self.tells_hull && args["ball_id"].as_str().is_none_or(|id| id == "rock-1");
+                json!({"objects": if is_told { vec![hull] } else { vec![] }})
             }
             "get_ship_stats" => json!({"sections": [{"stats": [
                 {"label": "Mass", "value": self.mass_kg},
@@ -1593,6 +1602,9 @@ impl GhostClient for LeapGame {
         // The replies tell how it was when the game got the question.
         let mut replies = Vec::new();
         for (command, arguments) in calls {
+            if self.reply_gap_s > 0.0 && !replies.is_empty() {
+                self.pass(self.reply_gap_s).await;
+            }
             *self.calls.entry(command.to_string()).or_default() += 1;
             replies.push(match self.reply(command, arguments) {
                 Some(reply) => reply,

@@ -45,7 +45,7 @@ use crate::guard::{
 };
 use crate::mission::mission_sha256;
 use crate::overlay::{LocalOverlay, load_overlay_from, overlay_written};
-use crate::resolve::{anti_sun_point, parse_vec3};
+use crate::resolve::{SHADE_GAP_M, anti_sun_point, parse_vec3};
 use crate::runner::{
     CAUGHT_BY_OTHERS, RunOptions, execute_step_with_guard_resume, find_cargo_item, is_no_active_job_error,
 };
@@ -81,6 +81,9 @@ pub const FUEL_CAST_RESERVE_KG: f64 = 500.0;
 /// Maximum consecutive command failures before the arbiter drops a failing mission goal and
 /// emits `decision/goal_failed`. A goal is dropped sooner when another try cannot go better.
 pub const MAX_GOAL_CONSECUTIVE_FAILURES: u32 = 5;
+/// How far the place of a flight may move until it is another flight. Where a body stands is read better the
+/// slower the ship gets, and each new order starts the flight anew.
+const SAME_FLIGHT_M: f64 = 5.0;
 
 /// The last failure of a goal, to tell whether another try can go better.
 struct GoalFailure {
@@ -149,6 +152,8 @@ pub enum ShipCommand {
         distance: f64,
         go_around: bool,
         activate_leap: bool,
+        /// Whether the ship is to find shade there.
+        into_shade: bool,
     },
     DeactivateLeap,
     CastToPoint {
@@ -370,7 +375,8 @@ impl ArbiterWorld {
         let live = rocks.filter_map(|occ| {
             occ.exact_shade_point.or_else(|| anti_sun_point(occ.pos, occ.radius_m, sun, 60.0))
         });
-        let mut points: Vec<Vec3> = live.chain(self.ws.atlas_shades.iter().copied()).collect();
+        let known = live.chain(self.ws.atlas_shades.iter().copied());
+        let mut points: Vec<Vec3> = known.filter(|point| !self.ws.gives_no_shade(*point)).collect();
         points.sort_by(|a, b| norm(sub(*a, here)).total_cmp(&norm(sub(*b, here))));
         points
     }
@@ -538,9 +544,10 @@ fn tick_goal_kind(
                     resource: ResourceSlot::HullMotion,
                     command: ShipCommand::FlyToPoint {
                         point,
-                        distance: 50.0,
+                        distance: SHADE_GAP_M,
                         go_around: !activate_leap,
                         activate_leap,
+                        into_shade: true,
                     },
                     reason: format!("seek shade {:.0} m away", dist),
                     non_idempotent_op: None,
@@ -594,6 +601,7 @@ fn tick_goal_kind(
                     distance: *gap_m,
                     go_around: !activate_leap,
                     activate_leap,
+                    into_shade: false,
                 },
                 reason: format!("fly to waypoint ({:.0} m remaining)", dist),
                 non_idempotent_op: None,
@@ -612,9 +620,10 @@ fn tick_goal_kind(
                     resource: ResourceSlot::HullMotion,
                     command: ShipCommand::FlyToPoint {
                         point,
-                        distance: 50.0,
+                        distance: SHADE_GAP_M,
                         go_around: true,
                         activate_leap: false,
+                        into_shade: true,
                     },
                     reason: "move to shade while recharging capacitor".into(),
                     non_idempotent_op: None,
@@ -989,10 +998,14 @@ pub struct EscapeMode {
     pub last_escape_fly: Option<(Vec3, u64)>,
     /// Whether this escape is, or was at any time, from players who did nothing.
     pub stepped_aside: bool,
+    /// Whether it is, or was, from anyone, and not from heat or Strain alone.
+    pub from_someone: bool,
     /// Whether a Leap has taken the ship away since it was last attacked.
     pub has_fled: bool,
     /// Whether it did, and to where the ship is safe but for the damage it has taken.
     pub rests_here: bool,
+    /// Whether a goal waits for the end of the escape to fly on from wherever the ship is then.
+    pub goal_flies_on: bool,
 }
 
 impl EscapeMode {
@@ -1014,6 +1027,14 @@ fn escape_needed(world: &ArbiterWorld, base_hull: f64, limits: &SafetyLimits) ->
         || world.snap.hull_damage > base_hull + 0.5
         || (!world.snap.is_shaded(limits.sunlit_k)
             && world.snap.internal_k >= world.snap.overheat_at_k - limits.overheat_margin_k)
+}
+
+/// Whether the best the ship can do from here is to fly into shade where nobody was met lately.
+fn leads_to_shade(chain: &ChainState) -> bool {
+    let ChainState::Closed { best_backup, .. } = chain else {
+        return false;
+    };
+    matches!(best_backup.primitive, BackupPrimitive::Shade { in_kill_zone: false, .. })
 }
 
 /// Result of one tick of `EscapeMode`.
@@ -1051,7 +1072,12 @@ impl EscapeMode {
         base_hull: f64,
         options: &RunOptions,
     ) -> EscapeTick {
-        if escape_needed(world, base_hull, &options.limits) {
+        let is_needed = escape_needed(world, base_hull, &options.limits);
+        // Getting away from players who did nothing needs no shade when a goal flies on.
+        let ends_anywhere = self.stepped_aside && self.recoverable && self.goal_flies_on;
+        let in_shade = world.snap.is_shaded(options.limits.sunlit_k);
+        let goes_on = self.active && !in_shade && !ends_anywhere && !world.is_held_still();
+        if is_needed || (goes_on && leads_to_shade(&world.chain_state)) {
             let (contact_label, reason, plan, drops_mission) = match &world.chain_state {
                 ChainState::Open {
                     contact,
@@ -1063,11 +1089,17 @@ impl EscapeMode {
                     plan.clone(),
                     contact.drops_mission(),
                 ),
-                ChainState::Closed { best_backup, .. } => (
+                ChainState::Closed { best_backup, .. } if is_needed => (
                     "Inflight".into(),
                     "in-flight safety limit triggered".into(),
                     Some(best_backup.clone()),
                     true,
+                ),
+                ChainState::Closed { best_backup, .. } => (
+                    self.last_contact.clone().unwrap_or_default(),
+                    "safe but for the sun".into(),
+                    Some(best_backup.clone()),
+                    false,
                 ),
             };
             // Players who do nothing only interrupt a goal.
@@ -1077,6 +1109,7 @@ impl EscapeMode {
                 || world.snap.hull_damage > base_hull + 0.5;
             let steps_aside = world.ws.threats.leap_first && !is_attacked;
             self.stepped_aside |= steps_aside;
+            self.from_someone |= steps_aside || is_attacked;
             let is_recov = options.auto_resume && (!drops_mission || steps_aside);
             if !self.active {
                 self.active = true;
@@ -1236,6 +1269,7 @@ impl EscapeMode {
                             distance: 50.0,
                             go_around: !use_leap,
                             activate_leap: use_leap,
+                            into_shade: false,
                         },
                         reason: format!(
                             "duel open_range past {:.0} m against {} (range={:.0} m, win_p10={:.2}, dist={:.0} m)",
@@ -1315,6 +1349,10 @@ impl EscapeMode {
                 // Nothing to do until the fight counts as over.
             } else if backup.is_some() || leap_first_open_range {
                 let here = world.snap.position.unwrap_or(world.ws.pos);
+                let to_open_space = matches!(
+                    backup.as_ref().map(|b| &b.primitive),
+                    Some(BackupPrimitive::Shade { occluder_ball_id, .. }) if occluder_ball_id.starts_with("cold-space:")
+                );
                 let (dest, is_away_leg) = if leap_first_open_range {
                     // 0.8.3.1 high-tier Cutting Laser defense: open range past 12 km by Leap
                     // immediately instead of hiding behind a close rock or sitting stationary.
@@ -1409,9 +1447,10 @@ impl EscapeMode {
                             resource: ResourceSlot::HullMotion,
                             command: ShipCommand::FlyToPoint {
                                 point,
-                                distance: 50.0,
+                                distance: if is_away_leg { 50.0 } else { SHADE_GAP_M },
                                 go_around: !emergency_leap,
                                 activate_leap: emergency_leap,
+                                into_shade: !is_away_leg && !to_open_space,
                             },
                             reason: format!(
                                 "escape toward shade ({:.0} m, leap={emergency_leap}, {contact_label})",
@@ -1441,15 +1480,14 @@ impl EscapeMode {
             };
         }
 
-        // Chain is closed: if we were escaping, wait until shaded and cooled before resolving. Getting away
-        // from players who did nothing needs no shade, and a ship that cannot move gets to none.
+        // Chain is closed: if we were escaping, wait until the ship has cooled before resolving.
         if self.active {
-            let shaded = world.snap.is_shaded(options.limits.sunlit_k);
             let cool = world.snap.internal_k <= world.snap.overheat_at_k - 50.0;
-            if cool && (shaded || world.is_held_still() || (self.stepped_aside && self.recoverable)) {
+            if cool {
                 self.active = false;
                 self.last_escape_fly = None;
                 self.has_fled = false;
+                self.from_someone = false;
                 let drop_fg = !self.recoverable;
                 self.recoverable = false;
                 let contact_label = self
@@ -1901,6 +1939,8 @@ async fn run_arbiter_daemon_session_inner(
     let mut prev_hull_damage: Option<(f64, Instant)> = None;
     let mut last_chain_key: Option<String> = None;
     let mut recent_escape_occluders: Vec<(String, Instant)> = Vec::new();
+    // The system it holds for, and the points there where the ship found no shade.
+    let mut no_shade: (u64, Vec<Vec3>) = (0, Vec::new());
     let mut recent_contacts: Vec<(Vec3, Instant)> = Vec::new();
     let mut active_escape_occluder: Option<String> = None;
 
@@ -2206,6 +2246,12 @@ async fn run_arbiter_daemon_session_inner(
             build_live_world_state_from_tick(client, &snap, &extras, &live_overlay, &mut poll_cache)
                 .await;
         atlas.populate_world_state(snap.solar_system_id, &mut ws);
+        if no_shade.0 != snap.solar_system_id {
+            no_shade = (snap.solar_system_id, Vec::new());
+        }
+        ws.no_shade.clone_from(&no_shade.1);
+        ws.failed_shades_in_system = no_shade.1.len() as u32;
+        ws.leaves_contacts = escape.active && escape.from_someone;
 
         // If ship power just came back online (`false -> true`), invalidate cached modules so
         // freshly onlined Leap, Torchlighter, Cast Torch, and Cutting Laser IDs refresh immediately
@@ -2419,9 +2465,11 @@ async fn run_arbiter_daemon_session_inner(
             }
         }
 
-        // Persist verified shade observations (< 50 K) into local Atlas automatically.
+        // Persist verified shade observations (< 50 K) into local Atlas automatically. A ship that flies on
+        // is past the place, or past the shade, by the time its temperature is read.
         if snap.solar_system_id != 0
             && snap.external_k < CRAFT_VERIFIED_SHADE_K
+            && snap.speed < CRAFT_PARKED_SPEED_MPS
             && let Some(pos) = snap.position
         {
             let sys = atlas.system_mut(snap.solar_system_id);
@@ -2583,6 +2631,7 @@ async fn run_arbiter_daemon_session_inner(
             world.ws.cast_plotted = cast_plotted;
         }
 
+        escape.goal_flies_on = state.goals.iter().any(|goal| !goal.background && flies_on(&goal.goal));
         if hit || locked || !world.snap.aggressors.is_empty() {
             escape.has_fled = false;
         }
@@ -2888,9 +2937,10 @@ async fn run_arbiter_daemon_session_inner(
                                     resource: ResourceSlot::HullMotion,
                                     command: ShipCommand::FlyToPoint {
                                         point: wp,
-                                        distance: 50.0,
+                                        distance: SHADE_GAP_M,
                                         go_around: go_around && !activate_leap,
                                         activate_leap,
+                                        into_shade: wp == pt,
                                     },
                                     reason: format!("park fly to shade ({dist:.0} m, {reason})"),
                                     non_idempotent_op: None,
@@ -3196,16 +3246,40 @@ async fn run_arbiter_daemon_session_inner(
         for win in winners {
             let mut blocked = None;
             // A goal repeats its flight every tick until it arrives, and each order starts it anew.
-            if let ShipCommand::FlyToPoint { point, distance, go_around, .. } = win.command {
+            if let ShipCommand::FlyToPoint { point, distance, go_around, into_shade, .. } = win.command {
                 if leap_leg.as_ref().is_some_and(|leap| leap.goal_id == win.goal_id) {
                     continue;
                 }
-                let same = |to: Vec3, around: bool| around == go_around && norm(sub(point, to)) <= distance;
+                let gap_m = distance.max(SAME_FLIGHT_M);
+                let same = |to: Vec3, around: bool| around == go_around && norm(sub(point, to)) <= gap_m;
                 if ordered_flight.is_some_and(|(to, around)| same(to, around)) {
-                    match flight_end(client).await {
-                        None => continue,
-                        Some(end) => blocked = Some(end).filter(|end| end.starts_with("blocked")),
+                    let Some(end) = flight_end(client).await else {
+                        continue;
+                    };
+                    let is_blocked = end.starts_with("blocked");
+                    // The ship stands where it was to find shade, or gets no nearer, and is in the sun all the
+                    // same. So the next look has to find it another place.
+                    if into_shade
+                        && (is_blocked || end.starts_with("arrived"))
+                        && !world.snap.is_shaded(limits.sunlit_k)
+                    {
+                        if world.snap.speed < 1.0 && is_in_the_sun(client, &limits).await {
+                            no_shade.1.push(point);
+                            escape.last_escape_fly = None;
+                            if atlas.system_mut(no_shade.0).forget_shade(point)
+                                && let Some(ref path) = config.atlas_path
+                            {
+                                let _ = atlas.save(path);
+                            }
+                            let what = json!({
+                                "goal_id": win.goal_id, "point": point, "end": end,
+                                "external_k": world.snap.external_k, "position": world.snap.position,
+                            });
+                            client.log_change("no_shade", &format!("{point:?}"), what);
+                        }
+                        continue;
                     }
+                    blocked = is_blocked.then_some(end);
                 }
             }
             let moves_ship = matches!(win.resource, ResourceSlot::HullMotion | ResourceSlot::CastSlot)
@@ -3738,7 +3812,7 @@ async fn execute_arbiter_command(
             point,
             distance,
             go_around,
-            activate_leap: _,
+            ..
         } => {
             if let Some(here) = world.snap.position {
                 ensure_within_travel(norm(sub(*point, here)))?;
@@ -4002,6 +4076,20 @@ fn goes_to_a_place(goal: &GoalKind) -> bool {
     step.is_some_and(to)
 }
 
+/// Whether the ship is in the sun this moment. A look at it may take a temperature that is a second old.
+async fn is_in_the_sun(client: &mut impl GhostClient, limits: &SafetyLimits) -> bool {
+    let now = client.call("get_temperature", json!({})).await.unwrap_or_default();
+    now["external"].as_f64().is_some_and(|outside_k| outside_k >= limits.sunlit_k)
+}
+
+/// Whether the step that a goal is at takes the ship on from wherever an escape has left it.
+fn flies_on(goal: &GoalKind) -> bool {
+    let stays = |step: &GoalKind| {
+        matches!(step, GoalKind::CraftOrder { .. } | GoalKind::FinishOrders | GoalKind::WaitUntil { .. })
+    };
+    !goes_to_a_place(goal) && current_step(goal).is_some_and(|step| !stays(step))
+}
+
 fn goal_pending_harvest_info(goal: &GoalKind) -> Option<(String, f64)> {
     match goal {
         GoalKind::DelegatedStep { step, .. } => match step.as_ref() {
@@ -4175,6 +4263,7 @@ mod tests {
                     distance: 50.0,
                     go_around: true,
                     activate_leap: false,
+                    into_shade: false,
                 },
                 reason: "foreground travel".into(),
                 non_idempotent_op: None,
@@ -4220,6 +4309,7 @@ mod tests {
                     distance: 50.0,
                     go_around: true,
                     activate_leap: false,
+                    into_shade: false,
                 },
                 reason: "mission travel".into(),
                 non_idempotent_op: None,
@@ -4233,6 +4323,7 @@ mod tests {
                     distance: 50.0,
                     go_around: true,
                     activate_leap: false,
+                    into_shade: true,
                 },
                 reason: "escape to shade".into(),
                 non_idempotent_op: None,
@@ -6623,6 +6714,149 @@ mod tests {
         assert!(left < 5_000.0, "ended {left:.0} m from the shade");
     }
 
+    /// A ship at rest in the sun, hot and without a cast drive, with a rock of 60 m 2 km off.
+    fn game_with_small_rock() -> LeapGame {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [500_000.0, 0.0, 9e4], 0.0);
+        game.rock = Some(([500_000.0, 0.0, 2_000.0], 60.0));
+        game
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_escape_finds_the_shade_of_what_it_first_saw_at_the_speed_of_a_leap() {
+        for speed_mps in [500.0, 2_000.0, 6_000.0] {
+            let mut game = game_with_small_rock();
+            (game.velocity, game.reply_gap_s) = ([0.0, 0.0, speed_mps], 0.02);
+            // It comes to rest beside the rock, whose outline the game may tell.
+            game.position = [499_000.0, 0.0, 2_000.0 - 3.7 * speed_mps];
+            game.rock_hull = (speed_mps > 1_000.0).then_some(([0.0; 3], 60.0));
+            let (_, log) = watch_game(&mut game, "seen_fast", 120, None).await;
+            assert!(game.shaded(), "{speed_mps} m/s: {:?} {:?}", game.position, game.flown_from);
+            assert_eq!(named(&log, "no_shade").len(), 0, "{speed_mps} m/s");
+        }
+    }
+
+    /// The same, but what casts the shadow of the rock is not where its centre is, and the game does not tell.
+    fn game_with_deceptive_rock() -> LeapGame {
+        let mut game = game_with_small_rock();
+        (game.rock_hull, game.tells_hull) = (Some(([0.0, 300.0, 0.0], 60.0)), false);
+        game
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_escape_flies_straight_to_the_shade_of_the_outline_a_body_has() {
+        // The outline is beside the centre, or too thin for a ship, which then goes to the next body.
+        for (tag, outline) in [("beside", ([0.0, 300.0, 0.0], 60.0)), ("thin", ([0.0; 3], 5.0))] {
+            let mut game = game_with_small_rock();
+            game.rock_hull = Some(outline);
+            game.others = vec![("rock-2", [500_000.0, 0.0, -6_000.0], 60.0)];
+            watch_game(&mut game, tag, 200, None).await;
+            assert!(game.shaded(), "{tag}: {:?}", game.position);
+            assert_eq!(game.flown_from.len(), 1, "{tag}: {:?}", game.flown_from);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_escape_goes_on_from_a_place_that_is_in_the_sun_after_all() {
+        // Another rock, or a place where the ship once rested in the cold.
+        let (centre, cold) = ([500_000.0, 0.0, -6_000.0], [500_148.0, 0.0, -6_000.0]);
+        for (tag, id) in [("next_rock", "rock-2"), ("last_cold_place", "hidden")] {
+            let mut game = game_with_deceptive_rock();
+            game.others = vec![(id, centre, 60.0)];
+            let dir = temp_dir(tag);
+            if id == "hidden" {
+                let mut atlas = Atlas::default();
+                let shade = json!({"point": cold, "external_k": 2.7, "verified_ms": 1});
+                let shade = serde_json::from_value(shade).unwrap();
+                atlas.system_mut(game.system_id()).record_verified_shade(shade);
+                atlas.save(&dir.join("atlas.json")).unwrap();
+            }
+            let (_, log) = Box::pin(watch_session(&mut game, &dir, 200, None)).await.unwrap();
+            let tried = named(&log, "no_shade");
+            assert!(game.shaded(), "{tag}: {:?} {tried:?}", game.position);
+            assert_eq!(tried.len(), 1, "{tag}: {tried:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shade_goal_goes_on_from_a_place_that_is_in_the_sun_after_all() {
+        let mut game = game_with_deceptive_rock();
+        game.sunny_k = 200.0;
+        game.others = vec![("rock-2", [500_000.0, 0.0, -6_000.0], 60.0)];
+        let (_, log) = watch_game(&mut game, "shade_goal", 200, Some(r#"[{"do": "shade"}]"#)).await;
+        assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "arbiter"));
+        assert!(game.shaded(), "{:?}", game.position);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_that_found_no_shade_casts_away_when_the_next_one_is_far() {
+        // It has more injuries than a goal may cast with.
+        for (tag, next_m, casts) in [("near", 3_000.0, 0), ("far", -5_000.0, 1)] {
+            let mut game = game_with_deceptive_rock();
+            game.fit_cast_gear();
+            game.mock.set_default("get_shell_status", json!({"shell_points": 65.0, "shell_points_cap": 100.0}));
+            game.others = vec![("rock-2", [500_000.0, 0.0, next_m], 60.0)];
+            let (_, log) = watch_game(&mut game, tag, 150, None).await;
+            assert_eq!(named(&log, "no_shade").len(), 1, "{tag}");
+            assert_eq!(game.casts.len(), casts, "{tag}: {:?}", named(&log, "arbiter"));
+            assert!(game.shaded(), "{tag}: {:?}", game.position);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_escape_from_company_ends_in_shade_unless_a_goal_flies_on() {
+        // The ship leaves the shade of one rock, and is in the sun when they are out of reach.
+        let (rock, other) = ([500_000.0, 0.0, 68_000.0], [500_000.0, 0.0, 0.0]);
+        let beside = |name, y: f64| (name, [503_000.0, y, 0.0], [0.0; 3]);
+        let goal = r#"[{"do": "wait", "seconds": 40, "parked_ok": 12}]"#;
+        for (tag, mission, ends) in [
+            ("no_goal", None, (vec!["Rest", "Escape", "Rest"], true)),
+            ("goal", Some(goal), (vec!["Rest", "Escape", "Mission", "Rest"], false)),
+        ] {
+            let mut game = LeapGame::new([501_100.0, 0.0, 0.0], [0.0; 3], 0.0);
+            (game.rock, game.others) = (Some((rock, 1_000.0)), vec![("rock-2", other, 1_000.0)]);
+            game.sunny_k = 300.0;
+            game.players = vec![beside("First", 0.0), beside("Second", 500.0), beside("Third", 1_000.0)];
+            let (_, log) = watch_game(&mut game, tag, 90, mission).await;
+            let modes = named(&log, "mode");
+            let modes: Vec<_> = modes.iter().map(|mode| mode["to"].as_str().unwrap()).collect();
+            assert_eq!((modes, game.shaded()), ends, "{tag}: {:?} {:?}", game.position, game.flown_from);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_atlas_forgets_a_shade_that_is_gone() {
+        let mut game = game_with_small_rock();
+        (game.rock, game.others) = (Some(([9e8, 0.0, 0.0], 60.0)), Vec::new());
+        let dir = temp_dir("shade_gone");
+        let path = dir.join("atlas.json");
+        let mut atlas = Atlas::default();
+        for z in [2_000.0, 1e8] {
+            let shade = json!({"point": [500_000.0, 0.0, z], "external_k": 2.7, "verified_ms": 1});
+            atlas.system_mut(game.system_id()).record_verified_shade(serde_json::from_value(shade).unwrap());
+        }
+        atlas.save(&path).unwrap();
+        Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+        let left = &Atlas::load(&path).unwrap().systems[&game.system_id()].shades;
+        assert_eq!(left.iter().map(|shade| shade.point[2]).collect::<Vec<_>>(), [1e8]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_atlas_keeps_no_shade_that_the_ship_only_flew_through() {
+        for (speed_mps, kept) in [(0.0, 1), (400.0, 0)] {
+            let mut game = LeapGame::new([510_000.0, 0.0, -400.0], [0.0; 3], 0.0);
+            (game.rock, game.velocity) = (Some(([500_000.0, 0.0, 0.0], 1_000.0)), [0.0, 0.0, speed_mps]);
+            (game.sunny_k, game.sun_k) = (200.0, 250.0);
+            let dir = temp_dir("flown_through");
+            Box::pin(watch_session(&mut game, &dir, 20, None)).await.unwrap();
+            let atlas = Atlas::load(&dir.join("atlas.json")).unwrap_or_default();
+            let shades = atlas.systems.values().map(|system| system.shades.len()).sum::<usize>();
+            assert_eq!(shades, kept, "{speed_mps} m/s: {:?}", game.position);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn daemon_escape_after_a_landing_starts_the_moment_the_game_gives_the_ship_back() {
         for hold_s in [6.13, 17.41] {
@@ -7019,14 +7253,6 @@ mod tests {
             assert_eq!(seen, ends, "[done, failed, under way, casts] of {mission}, hits {hits:?}: {failed:?}");
             assert!(!game.engaged.is_empty(), "{mission} stayed beside them");
         }
-        // In the sun it does so without looking for shade first, as long as there is some in reach.
-        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
-        (game.rock, game.sunny_k) = (Some(([500_000.0, 100_000.0, 0.0], 1_000.0)), 200.0);
-        let beside = |name, y: f64| (name, [500_000.0, y, 0.0], [0.0; 3]);
-        game.players = vec![beside("First", -3_000.0), beside("Second", -4_000.0)];
-        let (_, log) = watch_game(&mut game, "sunny", 60, Some(own)).await;
-        let modes = named(&log, "mode");
-        assert!(modes.contains(&json!({"from": "Escape", "to": "Mission"})), "{modes:?}");
     }
 
     #[tokio::test(start_paused = true)]

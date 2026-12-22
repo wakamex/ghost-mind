@@ -282,7 +282,7 @@ pub struct LiveOccluder {
     /// True for wrecks, containers, or the asteroid currently being cut by `harvest`.
     /// Permanent non-harvested asteroids and structures have `despawnable == false`.
     pub despawnable: bool,
-    /// True for non-occluding decor (`Dungeon Decor`).
+    /// True for what gives a ship no shade: `Dungeon Decor`, and what is too thin.
     pub is_decor: bool,
     /// Exact hull-derived shade point when within 5 km; otherwise analytic anti-sun point is used.
     pub exact_shade_point: Option<Vec3>,
@@ -663,8 +663,8 @@ pub struct WorldState {
     /// When empty, `effective_suns()` falls back to `[self.sun_pos]`.
     #[serde(default)]
     pub suns: Vec<Vec3>,
-    /// Number of shade escapes that failed with `StillSunlit` in the current system within the
-    /// last 15 minutes. Counts against trusting further unverified rock shadows in that system.
+    /// How many places in the current system were to give the ship shade and did not. Counts against
+    /// trusting further unverified rock shadows there.
     #[serde(default)]
     pub failed_shades_in_system: u32,
     pub occluders: Vec<LiveOccluder>,
@@ -690,11 +690,19 @@ pub struct WorldState {
     pub sunlit_empty_zones: Vec<Vec3>,
     /// Atlas remembered shade points, used ONLY when 0 live occluders exist within 1,000 km.
     pub atlas_shades: Vec<Vec3>,
+    /// Points where the ship was to find shade in this system and did not: it stood there in sunlight, or
+    /// found no way there.
+    #[serde(default)]
+    pub no_shade: Vec<Vec3>,
     /// Positions where players were met lately `(pos, age_s)` within the last 15 minutes.
     /// When a player is the danger, backups ending within 60 km of any recent contact are avoided
     /// unless nothing else survives.
     #[serde(default)]
     pub recent_contacts: Vec<(Vec3, f64)>,
+    /// Whether the ship is still getting away from one of them, though they are no danger from here. Then
+    /// backups that end within 25 km of a contact, or lead past one, are avoided.
+    #[serde(default)]
+    pub leaves_contacts: bool,
     /// Occluder ball IDs used for an escape lately `(ball_id, age_s)` within the last 15 minutes
     /// (matched by base ball_id, stripping any `:deepXXkm` suffix so neither the rock nor its
     /// deep shadow is reused while clean alternatives exist).
@@ -715,6 +723,12 @@ pub struct WorldState {
     #[serde(default)]
     pub mission_goal: Option<Vec3>,
 }
+
+/// How long a ship that casts away stays in the sun, from the order until it lands: 37 to 52 s in 15 of 16
+/// casts.
+const CAST_IN_THE_SUN_S: f64 = 47.0;
+/// How far apart two points are at most that give the same shade.
+pub const SAME_SHADE_M: f64 = 10.0;
 
 /// Grace from which armed Strain is a danger. It grows by 1/30 a second, and Strain begins to harm the
 /// Shell at 1. Every change of system arms it too, for up to 8 s and a grace of up to 0.17.
@@ -739,6 +753,11 @@ impl WorldState {
         } else {
             self.suns.clone()
         }
+    }
+
+    /// Whether the ship has flown to `point`, or as good as there, for shade and found none.
+    pub fn gives_no_shade(&self, point: Vec3) -> bool {
+        self.no_shade.iter().any(|&tried| dist(point, tried) <= SAME_SHADE_M)
     }
 
     /// The star nearest to `point` in the current system.
@@ -824,7 +843,9 @@ impl Default for WorldState {
             rift_hazards: Vec::new(),
             sunlit_empty_zones: Vec::new(),
             atlas_shades: Vec::new(),
+            no_shade: Vec::new(),
             recent_contacts: Vec::new(),
+            leaves_contacts: false,
             recent_escape_occluders: Vec::new(),
             max_salve_shell: None,
             min_salves_explore: None,
@@ -1156,7 +1177,7 @@ pub fn eligible_occluders<'a>(
         .filter(|o| !o.is_decor && !is_rift_occluder_name(&o.name) && o.radius_m >= min_r)
         .filter_map(|o| {
             let pt = o.shade_point_for_suns(&suns, state.ship_radius_m, cal.anti_sun_standoff_m)?;
-            if state.strain_active() && !point_clears_rift_strain(pt, state) {
+            if state.gives_no_shade(pt) || (state.strain_active() && !point_clears_rift_strain(pt, state)) {
                 return None;
             }
             let in_kz = point_in_kill_zone(pt, &state.kill_zones)
@@ -1516,6 +1537,15 @@ pub fn estimate_align_seconds(state: &WorldState, target: Vec3) -> f64 {
         * 1e-6)
         .max(0.2);
     ALIGN_COMMAND_OVERHEAD_S + solve_angular_slew_seconds(theta_eff, omega_max, tau_ang)
+}
+
+/// Whether the ship is out of the sun and cool sooner by a cast from where it is now than by the plan.
+pub fn cast_is_sooner(state: &WorldState, plan: &BackupPlan) -> bool {
+    let cal = SafetyCalibration::default();
+    let mut sim = SimState::from_world(state, &cal, false);
+    sim.step_segment(CAST_IN_THE_SUN_S, state.external_k, cal.idle_heat_offset_k, 0.0, 0.0, 0.0, &cal);
+    sim.finish_cooling_in_shade(SHADOW_TEMP_K, 0.0, &cal);
+    sim.alive && sim.elapsed_s < plan.outcome.time_to_safe_s
 }
 
 /// Evaluates one concrete backup primitive with optional `SalveWrap` from `state`.
@@ -1971,11 +2001,15 @@ pub fn enumerate_backups(state: &WorldState, cal: &SafetyCalibration) -> Vec<Bac
         {
             return true;
         }
-        player_hazard
-            && state
-                .recent_contacts
-                .iter()
-                .any(|&(cpos, age_s)| age_s <= RECENT_ESCAPE_MEMORY_S && dist(pt, cpos) < radius_m)
+        // (the ship may be near one itself, and any way leads past it then)
+        let leads_past = |contact: Vec3| {
+            let clear_m = radius_m.min(dist(state.pos, contact));
+            state.leaves_contacts && point_to_segment_distance(contact, state.pos, pt) < clear_m
+        };
+        (player_hazard || state.leaves_contacts)
+            && state.recent_contacts.iter().any(|&(cpos, age_s)| {
+                age_s <= RECENT_ESCAPE_MEMORY_S && (dist(pt, cpos) < radius_m || leads_past(cpos))
+            })
     };
     let used_recent_rock = |ball_id: &str| -> bool {
         if !player_hazard {
@@ -2229,6 +2263,7 @@ pub fn enumerate_backups(state: &WorldState, cal: &SafetyCalibration) -> Vec<Bac
     // second, and on 2026-12-19 that froze the controller at the Stargate until it was killed)
     shade_targets.retain(|target| {
         dist(state.pos, target.1) <= SHADE_SEARCH_M
+            && !state.gives_no_shade(target.1)
             && (!state.strain_active() || point_clears_rift_strain(target.1, state))
     });
     for (id, pt, from_atlas, in_kz, despawnable) in &shade_targets {
@@ -4650,6 +4685,51 @@ mod tests {
         assert!(matches!(decision, SafetyDecision::Allow { .. }), "{decision:?}");
         assert!(enumerate_backups(&st, &cal).iter().all(|plan| matches!(plan.primitive, BackupPrimitive::Hold)));
         assert!(started.elapsed().as_secs_f64() < 2.0, "{:?}", started.elapsed());
+    }
+
+    /// The places that the backups of a ship in the sun lead to, the best first.
+    fn shades_to_go_to(st: &WorldState) -> Vec<Vec3> {
+        let plans = enumerate_backups(st, &SafetyCalibration::default());
+        let point = |plan: &BackupPlan| match plan.primitive {
+            BackupPrimitive::Shade { point, in_kill_zone: false, .. } => Some(point),
+            _ => None,
+        };
+        let mut places: Vec<Vec3> = plans.iter().filter_map(point).collect();
+        places.dedup();
+        places
+    }
+
+    #[test]
+    fn a_place_that_gave_no_shade_is_left_out_and_so_is_one_near_people_the_ship_leaves() {
+        let mut st = WorldState::default();
+        st.sun_pos = [-1.0e10, 0.0, 0.0];
+        (st.external_k, st.sunlit_external_k, st.internal_k) = (673.0, 673.0, 400.0);
+        st.occluders = (1..=8).map(|n| rock(&format!("rock-{n}"), [0.0, 1_000.0 * f64::from(n), 0.0], 60.0, false)).collect();
+        let remembered = [0.0, -2_000.0, 0.0];
+        st.atlas_shades = vec![remembered];
+        let all = shades_to_go_to(&st);
+        assert!(all.contains(&remembered), "{all:?}");
+        // Another one takes the place of the one ruled out, also among the nearest.
+        st.no_shade = vec![add(all[0], [0.0, 3.0, 0.0]), remembered];
+        let left = shades_to_go_to(&st);
+        assert!(!left.contains(&all[0]) && !left.contains(&remembered), "{left:?}");
+        assert_eq!(left.len(), all.len() - 1, "{left:?}");
+        // All of them are near players it met, which only counts while it gets away from them.
+        st.recent_contacts = vec![([0.0; 3], 60.0)];
+        assert_eq!(shades_to_go_to(&st), left);
+        st.leaves_contacts = true;
+        assert_eq!(shades_to_go_to(&st), Vec::<Vec3>::new());
+        // Nor does it fly past them.
+        st.occluders = vec![rock("far", [0.0, 100_000.0, 0.0], 60.0, false)];
+        for (contact, shades) in [
+            ([10_000.0, 50_000.0, 0.0], 0),
+            ([40_000.0, 50_000.0, 0.0], 1),
+            // Right behind it, so that it only gets away from them.
+            ([0.0, -5_000.0, 0.0], 1),
+        ] {
+            st.recent_contacts = vec![(contact, 60.0)];
+            assert_eq!(shades_to_go_to(&st).len(), shades, "{contact:?}");
+        }
     }
 
     #[test]

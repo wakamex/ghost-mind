@@ -6,15 +6,14 @@
 
 use crate::group_fire::{self, Arms, Company, Exposure};
 use crate::overlay::{AvoidZone, LocalOverlay, PilotProfile, PilotThreatAction};
-use crate::resolve::{
-    DEFAULT_SHADE_CLEARANCE_M, add, norm, parse_vec3, place_told, scale, sub, try_exact_hull_shade_point,
-};
+use crate::resolve::{add, norm, parse_vec3, place_told, scale, shades_behind, sub};
 use anyhow::{Context, Result};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use ghost_world::safety_filter::{
     BackupPlan, LiveOccluder, NearbyPlayer, NearbyRaider, ProposedAction, SafetyCalibration,
     SafetyDecision, ThreatSnapshot, WorldState, evaluate_safety_filter,
 };
+use ghost_world::shadow::ShadowCandidate;
 use ghost_world::shapes::parse_id_string;
 use gmind_client::{GameError, GhostClient, KeptReply, MAX_BATCH_CALLS};
 use serde::Serialize;
@@ -209,15 +208,40 @@ pub fn craft_player_hold(
     worst
 }
 
-/// Static occluder geometry cached per solar system + `ball_id` (asteroids and structures do not
-/// move, so `get_direction` and `get_collision_shapes` are queried once per rock instead of every
-/// 1 Hz safety tick).
+/// Where a cover stands and where it gives shade, kept per solar system because neither changes.
 #[derive(Debug, Clone, PartialEq)]
 struct CachedOccluder {
     pos: [f64; 3],
     radius_m: f64,
-    exact_shade_point: Option<[f64; 3]>,
+    /// How fast the ship flew when it read the place. The game answers one read after the other, so the
+    /// place is off by the way the ship made in between, which at the speed of a Leap is hundreds of metres.
+    read_at_mps: f64,
+    outline: Outline,
 }
+
+impl CachedOccluder {
+    /// Whether a ship this fast can read the place much better than it was read.
+    fn can_be_placed_better(&self, speed_mps: f64) -> bool {
+        self.read_at_mps > PLACE_STANDS_MPS && speed_mps <= self.read_at_mps / 2.0
+    }
+}
+
+/// What the game tells of the real shape of a cover.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Outline {
+    Unread,
+    /// The game has none, as for most rocks, which leaves the radius to go by.
+    Unknown,
+    /// Where it gives shade, from its centre. `None` when it is too thin to give a ship any.
+    Shade(Option<[f64; 3]>),
+}
+
+/// How far behind a cover the ship is sent.
+const SHADE_STANDOFF_M: f64 = 60.0;
+/// Speed below which a ship is still where it was when the game answered the read before.
+const PLACE_STANDS_MPS: f64 = 2.0;
+/// Speed up to which a ship moves by no more than a few metres from one reply to the next.
+const PLACE_HOLDS_MPS: f64 = 100.0;
 
 /// Optional extra replies collected inside the batched 1 Hz live tick RPC (`read_live_tick_batch`)
 /// so steady-state ticks make one 10-call batch instead of separate sequential round-trips.
@@ -1263,87 +1287,70 @@ async fn build_live_world_state_inner(
             })
             .collect();
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let top6: Vec<(f64, String, String, bool)> = candidates.into_iter().take(6).collect();
+        candidates.truncate(6);
 
-        // Batch `get_direction` only for uncached occluders (static asteroids do not move).
-        let missing: Vec<&(f64, String, String, bool)> = top6
+        let looks_again = cache.is_some();
+        let mut only_now = HashMap::new();
+        let covers = cache.as_deref_mut().map_or(&mut only_now, |c| &mut c.cached_occluders);
+
+        let to_place: Vec<&String> = candidates
             .iter()
-            .filter(|(_, bid, _, _)| {
-                cache
-                    .as_deref()
-                    .is_none_or(|c| !c.cached_occluders.contains_key(bid))
-            })
+            .map(|(_, id, _, _)| id)
+            .filter(|id| covers.get(*id).is_none_or(|kept| kept.can_be_placed_better(snapshot.speed)))
             .collect();
-
-        let suns_for_hull: Vec<[f64; 3]> = if ws.suns.is_empty() {
-            vec![ws.sun_pos]
-        } else {
-            ws.suns.clone()
-        };
-        let measured_sunlit = snapshot.external_k >= ghost_world::SHADOW_TEMP_K;
-
-        let mut freshly_resolved: HashMap<String, CachedOccluder> = HashMap::new();
-        if !missing.is_empty() {
-            let dir_calls: Vec<(&str, Value)> = missing
-                .iter()
-                .map(|(_, bid, _, _)| ("get_direction", json!({"ball_id": bid})))
-                .collect();
-            if let Ok(replies) = client.call_batch(&dir_calls).await {
-                for ((dist, bid, _, _), reply) in missing.iter().zip(replies) {
-                    let Ok(dir_reply) = reply else {
-                        continue;
-                    };
-                    let Some(dir) = parse_vec3(&dir_reply["direction"]) else {
-                        continue;
-                    };
-                    let centre_dist = dir_reply["centre_distance"]
-                        .as_f64()
-                        .unwrap_or(*dist + 120.0);
-                    let surface_dist = dir_reply["distance"].as_f64().unwrap_or(*dist);
-                    let radius_m = (centre_dist - surface_dist).max(20.0);
-                    let pos = add(ship_pos, scale(dir, centre_dist));
-                    let exact_shade_point = if surface_dist <= 5_000.0 {
-                        try_exact_hull_shade_point(
-                            client,
-                            ship_pos,
-                            &suns_for_hull,
-                            Some(bid),
-                            DEFAULT_SHADE_CLEARANCE_M.min(60.0),
-                            measured_sunlit,
-                        )
-                        .await
-                    } else {
-                        None
-                    };
-                    let entry = CachedOccluder {
-                        pos,
-                        radius_m,
-                        exact_shade_point,
-                    };
-                    if let Some(c) = cache.as_deref_mut() {
-                        c.cached_occluders.insert(bid.clone(), entry.clone());
-                    }
-                    freshly_resolved.insert(bid.clone(), entry);
-                }
+        if !to_place.is_empty() {
+            let mut calls = vec![("get_ship_state", json!({}))];
+            calls.extend(to_place.iter().map(|id| ("get_direction", json!({"ball_id": id}))));
+            let mut replies = client.call_batch(&calls).await.unwrap_or_default().into_iter();
+            let ship = replies.next().and_then(Result::ok).unwrap_or_default();
+            let here = parse_vec3(&ship["position"]).unwrap_or(ship_pos);
+            let read_at_mps = ship["speed"].as_f64().unwrap_or(snapshot.speed);
+            for (id, way) in to_place.into_iter().zip(replies) {
+                let Some(body) = way.ok().and_then(|way| place_told(&way, here)) else {
+                    continue;
+                };
+                let outline = covers.get(id).map_or(Outline::Unread, |kept| kept.outline);
+                let radius_m = body.radius.max(20.0);
+                covers.insert(id.clone(), CachedOccluder { pos: body.center, radius_m, read_at_mps, outline });
             }
         }
 
-        for (_, ball_id, name, despawnable) in top6 {
-            let geom = cache
-                .as_deref()
-                .and_then(|c| c.cached_occluders.get(&ball_id))
-                .or_else(|| freshly_resolved.get(&ball_id));
-            if let Some(g) = geom {
-                ws.occluders.push(LiveOccluder {
-                    ball_id,
-                    name,
-                    pos: g.pos,
-                    radius_m: g.radius_m,
-                    despawnable,
-                    is_decor: false,
-                    exact_shade_point: g.exact_shade_point,
-                });
-            }
+        // The game gives one outline every 0.5 s. So who looks again reads one at each look, and goes on.
+        let suns = if ws.suns.is_empty() { vec![ws.sun_pos] } else { ws.suns.clone() };
+        let mut unread: Vec<&String> = candidates
+            .iter()
+            .filter(|(distance_m, _, _, _)| looks_again || *distance_m <= 5_000.0)
+            .map(|(_, id, _, _)| id)
+            .filter(|id| covers.get(*id).is_some_and(|kept| kept.outline == Outline::Unread))
+            .collect();
+        if looks_again {
+            unread.truncate(usize::from(snapshot.speed <= PLACE_HOLDS_MPS));
+        }
+        for id in unread {
+            let radius_m = covers[id].radius_m;
+            let shades = shades_behind(client, id, radius_m, ship_pos, &suns, SHADE_STANDOFF_M).await;
+            let deep = |shades: Vec<ShadowCandidate>| shades.into_iter().find(|shade| shade.deep_umbra);
+            let outline = shades.map_or(Outline::Unknown, |shades| Outline::Shade(deep(shades).map(|s| s.point)));
+            covers.entry(id.clone()).and_modify(|kept| kept.outline = outline);
+        }
+
+        for (_, ball_id, name, despawnable) in candidates {
+            let Some(kept) = covers.get(&ball_id) else {
+                continue;
+            };
+            let exact_shade_point = match kept.outline {
+                Outline::Shade(from_centre) => from_centre.map(|from_centre| add(kept.pos, from_centre)),
+                Outline::Unread | Outline::Unknown => None,
+            };
+            ws.occluders.push(LiveOccluder {
+                ball_id,
+                name,
+                pos: kept.pos,
+                radius_m: kept.radius_m,
+                despawnable,
+                is_decor: kept.outline == Outline::Shade(None),
+                exact_shade_point,
+            });
         }
     }
 
@@ -2657,7 +2664,7 @@ mod tests {
         }
 
         let count = |cmd: &str| client.history().iter().filter(|c| c.command == cmd).count();
-        assert_eq!(count("get_ship_state"), 10, "core 1 Hz poll runs every tick");
+        assert_eq!(count("get_ship_state"), 11, "at every tick, and once where the covers were placed");
         assert_eq!(count("get_cast_status"), 0, "only an escape needs the cast status");
         assert!(
             (2..=4).contains(&count("get_flight_input")),

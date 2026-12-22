@@ -613,7 +613,7 @@ pub(crate) async fn fly_into_shade(
     let body = Sphere { center: place.target_centre, radius: place.target_radius_m };
     if place.distance_from_ship_m >= MULTIHOP_LEAP_MIN_M {
         travel(client, &spot(place.shade_point), gap_m, None, Some(&body), ctx).await?;
-        // The game gives the shape of an object, and with it the exact place, only from close by.
+        // What was read in flight is off by how far the ship had flown meanwhile.
         place = compute_anti_sun_shade_point(client, &place.target_ball_id, clearance_m).await?;
     }
     let mut flown = fly_point(client, place.shade_point, gap_m, ctx).await?;

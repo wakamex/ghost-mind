@@ -108,7 +108,6 @@ pub use resolve::{
     ResolvedAbility, ResolvedAssembly, ResolvedGate, ResolvedModule, ResolvedTarget, ShadeGeometry,
     anti_sun_point, ball_id_json_value, compute_anti_sun_shade_point, resolve_ability,
     resolve_assembly, resolve_mining_module, resolve_module, resolve_stargate, resolve_target,
-    try_exact_hull_shade_point,
 };
 pub use runner::{BackupExecution, RunOptions, RunReport, StepOutcome, execute_backup_plan, run_mission};
 pub use safety::{
