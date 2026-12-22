@@ -214,7 +214,7 @@ async fn live_wire_replay_frail_mycena_arbiter_casts_away_with_real_stillness_pa
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn live_wire_replay_frail_mycena_without_cast_gear_activates_real_leap_module() {
     let dir = temp_dir("frail_leap");
     let mut client = MockClient::new();
@@ -224,7 +224,7 @@ async fn live_wire_replay_frail_mycena_without_cast_gear_activates_real_leap_mod
         json!({"arrival": null, "charging": false, "phase": null, "plot": null}),
     );
 
-    // The nose is already on the line the escape takes.
+    // The nose is already on the line the escape takes, which the ship looks at twice.
     client.set_default(
         "get_flight_input",
         json!({"forward": [0.0, 0.0, 1.0], "guided": {"flight": "fly_to"}}),
@@ -233,8 +233,8 @@ async fn live_wire_replay_frail_mycena_without_cast_gear_activates_real_leap_mod
     let mut cfg = DaemonConfig::with_defaults(dir.join("stack.toml")).unwrap();
     cfg.control_file = dir.join("control.json");
     cfg.status_file = dir.join("status.json");
-    cfg.tick_interval = Duration::ZERO;
-    cfg.max_ticks = 1;
+    cfg.tick_interval = Duration::from_secs(1);
+    cfg.max_ticks = 2;
     let opts = RunOptions {
         poll_interval: Duration::ZERO,
         limits: SafetyLimits {
@@ -546,7 +546,7 @@ async fn jump_gate_60km_away_waits_for_suppression_uses_multihop_and_jumps_clean
         "solar_system_id": 30000002
     });
     // Up to and including the look that engages the Leap, then from there to the jump.
-    for _ in 0..5 {
+    for _ in 0..6 {
         client.push_reply("get_ship_state", at_start.clone());
     }
     for _ in 0..6 {

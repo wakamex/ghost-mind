@@ -6874,7 +6874,8 @@ mod tests {
             (game.rock, game.others) = (Some((rock, 1_000.0)), vec![("rock-2", other, 1_000.0)]);
             game.sunny_k = 300.0;
             game.players = vec![beside("First", 0.0), beside("Second", 500.0), beside("Third", 1_000.0)];
-            let (_, log) = watch_game(&mut game, tag, 90, mission).await;
+            // It leaves in a direction of its own each time, and the longest way back into shade takes 130 s.
+            let (_, log) = watch_game(&mut game, tag, 150, mission).await;
             let modes = named(&log, "mode");
             let modes: Vec<_> = modes.iter().map(|mode| mode["to"].as_str().unwrap()).collect();
             assert_eq!((modes, game.shaded()), ends, "{tag}: {:?} {:?}", game.position, game.flown_from);
@@ -6934,8 +6935,8 @@ mod tests {
             assert_eq!(game.too_early, 1, "the escape did not begin while the game had the ship");
             let (flown_s, engaged_s) = (game.flown_from[0].0, game.engaged[0].0);
             assert!(flown_s - hold_s < 0.7, "free at {hold_s} s, off at {flown_s:.2} s");
-            // The nose is 102 degrees off the line to the shade, which it turns within 2.6 s.
-            assert!(engaged_s - flown_s < 3.1, "off at {flown_s:.2} s, Leap at {engaged_s:.2} s");
+            // The nose is 102 degrees off the line to the shade, and comes to rest on it after 3 s.
+            assert!(engaged_s - flown_s < 3.7, "off at {flown_s:.2} s, Leap at {engaged_s:.2} s");
         }
     }
 

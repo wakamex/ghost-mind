@@ -1,12 +1,12 @@
 //! One Leap leg: turn onto the line, hold the Leap, let go in time to coast the rest.
 //!
 //! A Leap pushes along the nose, and engaging it ends the guided flight that was steering the ship.
-//! So the nose has to be on the line before the Leap starts, and the Leap has to be released a
+//! So the nose has to rest on the line before the Leap starts, and the Leap has to be released a
 //! coasting distance before the point. Neither the guided flight ending nor a repeated `fly_to`
 //! (which the game refuses while a Leap runs) says anything about arrival.
 
 use crate::exec::nav::order_flight;
-use crate::exec::pace::{Patience, SOON, Trend, coast_due, wait_out};
+use crate::exec::pace::{Patience, SOON, Trend, coast_due, due_in, wait_out};
 use crate::resolve::parse_vec3;
 use crate::runner::LeaseKeeper;
 use anyhow::{Context, Result, anyhow};
@@ -18,9 +18,13 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 /// Nose error allowed when flying to a point: 1 degree, which misses by 3 km over 170 km.
-const ON_LINE_COS: f64 = 0.99985;
-/// Nose error allowed when only opening range: 60 degrees still leaves at half the Leap's speed.
-const AWAY_COS: f64 = 0.5;
+const ON_LINE_RAD: f64 = 0.0175;
+/// A nose that still turns when the Leap engages swings on by its turn in 0.5 s, or up to 1.7 s when it turns
+/// fast. After that the ship turns back to its line, but at only 6 degrees a second.
+const SWING_S: f64 = 1.0;
+/// How near to its line the nose of a ship that only opens range may swing: 10 degrees. In full turn it does so
+/// from 70 degrees off.
+const AWAY_RAD: f64 = 0.175;
 /// Looks to give the turn before giving up. A turn from 150 degrees off takes about 4 s.
 const TURN_LOOKS: usize = 12;
 const TURN_LOOK: Duration = Duration::from_millis(500);
@@ -32,6 +36,10 @@ const HELD_LOOKS: usize = 120;
 const LANE_M: f64 = 60.0;
 /// The game looks no farther.
 pub(crate) const LONGEST_LOOK_M: f64 = 50_000.0;
+/// Of the directions the ship looks in, only the one straight ahead is this near to its nose.
+const STRAIGHT_AHEAD_RAD: f64 = 0.2;
+/// Something big that reaches into a line, or into where the nose swings onto it, shows in a direction this near.
+const NEAR_WAY_RAD: f64 = 1.05;
 /// Time between looks from engaging the Leap until the ship reports the Leap's speed limit.
 const FIRST_LOOK: Duration = Duration::from_millis(200);
 const COAST_LOOK: Duration = Duration::from_secs(1);
@@ -70,7 +78,6 @@ pub(crate) async fn coast_tau_s(client: &mut impl GhostClient) -> f64 {
 
 /// Which of the 26 directions around the ship are free, and which are not.
 pub(crate) struct Around {
-    pub is_free_ahead: bool,
     pub free: Vec<Vec3>,
     pub blocked: Vec<Vec3>,
 }
@@ -83,11 +90,7 @@ pub(crate) async fn look_around(client: &mut impl GhostClient, distance_m: f64) 
     let looks = around["looks"].as_array().into_iter().flatten();
     let (free, blocked): (Vec<&Value>, Vec<&Value>) = looks.partition(|look| look["distance"].is_null());
     let ways = |looks: &[&Value]| looks.iter().filter_map(|look| parse_vec3(&look["direction"])).collect();
-    Ok(Around {
-        is_free_ahead: blocked.iter().all(|look| look["name"] != "ahead"),
-        free: ways(&free),
-        blocked: ways(&blocked),
-    })
+    Ok(Around { free: ways(&free), blocked: ways(&blocked) })
 }
 
 /// Where a leg stands after a look.
@@ -116,7 +119,8 @@ pub(crate) struct LeapLeg {
     spare_s: f64,
     /// The leg only opens range.
     is_away: bool,
-    min_cos: f64,
+    /// It engages while the nose still turns onto the line.
+    swings_in: bool,
     pub(crate) tau_s: f64,
     /// How many times the ship's inertia the stats gave.
     inertia_times: f64,
@@ -127,6 +131,8 @@ pub(crate) struct LeapLeg {
     held: Patience,
     patience: Patience,
     turn: Trend,
+    /// The heading at the last look.
+    nose: Option<(Instant, Vec3)>,
     /// The flight that turns the ship was ordered a second time.
     sent_again: bool,
     engaged: bool,
@@ -150,7 +156,7 @@ impl LeapLeg {
             done_within_m: 0.0,
             spare_s: RELEASE_SPARE_S,
             is_away: false,
-            min_cos: ON_LINE_COS,
+            swings_in: false,
             tau_s,
             inertia_times: 1.0,
             start: None,
@@ -159,6 +165,7 @@ impl LeapLeg {
             held: Patience::new(HELD_LOOKS, SOON),
             patience: Patience::new(TURN_LOOKS, TURN_LOOK),
             turn: Trend::default(),
+            nose: None,
             sent_again: false,
             engaged: false,
             speed_mps: 0.0,
@@ -183,8 +190,7 @@ impl LeapLeg {
         }
     }
 
-    /// A leg that opens range: it engages on any heading within 60 degrees of `target` and flies the
-    /// same distance along that heading.
+    /// A leg that opens range: it engages while the nose still turns toward `target`, and flies as far as that is.
     pub(crate) async fn away(
         client: &mut impl GhostClient,
         module_id: Value,
@@ -192,7 +198,7 @@ impl LeapLeg {
     ) -> Self {
         Self {
             is_away: true,
-            min_cos: AWAY_COS,
+            swings_in: true,
             ..Self::toward(client, module_id, target, 0.0).await
         }
     }
@@ -232,34 +238,51 @@ impl LeapLeg {
                 LegState::Over
             }),
             Phase::Turn => {
-                let off = normalize(to_target)
-                    .map_or(std::f64::consts::PI, |line| dot(forward, line).clamp(-1.0, 1.0).acos());
-                let left = off - self.min_cos.acos();
-                if left > 0.0 {
-                    // The game ended a flight that was ordered while it held the ship.
-                    if input["guided"]["flight"].is_null() && !self.sent_again {
-                        self.order_turn(client, false).await?;
-                        self.sent_again = true;
-                    }
-                    let wait = self.turn.due(left, TURN_LOOK);
-                    return Ok(if self.patience.lasts(wait) {
-                        LegState::Flying(wait)
-                    } else {
-                        LegState::Over
-                    });
-                }
-                let around = look_around(client, norm(to_target) - self.stop_short_m).await;
-                if let Ok(Around { is_free_ahead: false, free, .. }) = around {
+                let line = normalize(to_target).unwrap_or(scale(forward, -1.0));
+                let off_line = |way: Vec3| dot(line, way).clamp(-1.0, 1.0).acos();
+                let off = off_line(forward);
+                let last_look = self.nose.replace((read_at, forward));
+                // How far off the line the nose would swing if the Leap engaged now.
+                let swing = last_look.map(|(at, before)| {
+                    scale(sub(forward, before), SWING_S / (read_at - at).as_secs_f64().max(0.01))
+                });
+                let swings_off = swing.and_then(|swing| normalize(add(forward, swing))).map_or(off, off_line);
+                let (is_ready, near_rad) = if self.swings_in {
+                    (swings_off <= AWAY_RAD, NEAR_WAY_RAD)
+                } else {
+                    (swing.is_some() && off.max(swings_off) <= ON_LINE_RAD, STRAIGHT_AHEAD_RAD)
+                };
+                // Whoever only opens range does not even turn to a line with something near it.
+                if (is_ready || (self.swings_in && last_look.is_none()))
+                    && let Ok(around) = look_around(client, norm(to_target) - self.stop_short_m).await
+                    && around.blocked.iter().any(|look| off_line(*look) <= near_rad)
+                {
                     let gain_m = |way: &Vec3| dot(to_target, *way);
-                    let aside = free.into_iter().max_by(|a, b| gain_m(a).total_cmp(&gain_m(b)));
+                    let aside = around.free.into_iter().max_by(|a, b| gain_m(a).total_cmp(&gain_m(b)));
                     let Some(aside) = aside.filter(|way| self.is_away || gain_m(way) > self.stop_short_m) else {
                         self.order_turn(client, true).await?;
                         return Ok(LegState::Refused(anyhow!("something is in the way of the Leap")));
                     };
                     self.target = add(position, scale(aside, norm(to_target)));
-                    self.min_cos = ON_LINE_COS;
+                    self.swings_in = false;
                     self.order_turn(client, false).await?;
                     return Ok(if self.patience.lasts(SOON) { LegState::Flying(SOON) } else { LegState::Over });
+                }
+                if !is_ready {
+                    // The game ended a flight that was ordered while it held the ship.
+                    if input["guided"]["flight"].is_null() && !self.sent_again {
+                        self.order_turn(client, false).await?;
+                        self.sent_again = true;
+                    }
+                    let wait = if self.swings_in {
+                        self.turn.due(swings_off - AWAY_RAD, TURN_LOOK)
+                    } else if off <= ON_LINE_RAD {
+                        due_in(0.0, TURN_LOOK)
+                    } else {
+                        // The game brakes a turn evenly, so the root of the angle runs out at an even pace.
+                        self.turn.due(off.sqrt(), TURN_LOOK)
+                    };
+                    return Ok(if self.patience.lasts(wait) { LegState::Flying(wait) } else { LegState::Over });
                 }
                 self.start = Some((Instant::now(), position, speed));
                 if let Err(err) = client
@@ -267,9 +290,6 @@ impl LeapLeg {
                     .await
                 {
                     return Ok(LegState::Refused(err));
-                }
-                if self.min_cos < ON_LINE_COS {
-                    self.target = add(position, scale(forward, norm(to_target)));
                 }
                 self.engaged = true;
                 self.enter(Phase::Hold);
@@ -427,15 +447,33 @@ mod tests {
             for line_deg in [0.0_f64, 30.0, 60.0, 90.0, 180.0] {
                 let (sin, cos) = line_deg.to_radians().sin_cos();
                 let line = [cos, 0.0, sin];
-                for off_deg in [0.0, 50.0, 100.0, 180.0] {
+                // (from 22 and 113 degrees off, no look goes along the line, and the rock shows only after a turn)
+                for off_deg in [0.0, 22.0, 50.0, 113.0, 180.0] {
                     let case = format!("{radius} m, {line_deg} degrees beside it, nose {off_deg} degrees off");
                     // Away from someone 5 km behind.
                     let (game, leaped) = leap_past(centre, radius, add(start, scale(line, 17_000.0)), off_deg, true).await;
                     let range = norm(sub(game.position, add(start, scale(line, -5_000.0))));
                     assert!(leaped && range > 12_000.0, "{case}: {range:.0} m from them");
                     let (engaged_s, turns) = (game.engaged[0].0, game.flown_from.len());
-                    assert!(engaged_s < 4.0 && turns <= 2, "{case}: {turns} turns, engaged after {engaged_s:.1} s");
+                    assert!(engaged_s < 6.5 && turns <= 2, "{case}: {turns} turns, engaged after {engaged_s:.1} s");
                 }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_leap_keeps_to_its_line_from_any_heading_and_one_away_flies_its_whole_way() {
+        let (start, nowhere) = ([500_000.0, 0.0, 0.0], [0.0, 0.0, 9.0e9]);
+        let way = scale([0.6, 0.0, 0.8], 60_000.0);
+        // (from 1 degree off, the first look finds the nose near enough to the line, but turning)
+        for off_deg in [0.0, 1.0, 28.0, 57.0, 90.0, 150.0, 180.0] {
+            for (away, aside_m, shortest_m) in [(false, 150.0, 55_000.0), (true, 3_000.0, 55_000.0)] {
+                let (game, leaped) = leap_past(nowhere, 1.0, add(start, way), off_deg, away).await;
+                let flown = sub(game.position, start);
+                let along_m = dot(flown, way) / norm(way);
+                let off_m = (dot(flown, flown) - along_m * along_m).max(0.0).sqrt();
+                let case = format!("nose {off_deg} degrees off, away: {away}, {along_m:.0} m and {off_m:.0} m aside");
+                assert!(leaped && off_m < aside_m && (shortest_m..60_000.0).contains(&along_m), "{case}");
             }
         }
     }

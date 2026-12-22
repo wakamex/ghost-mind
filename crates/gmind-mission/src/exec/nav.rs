@@ -1761,10 +1761,10 @@ mod tests {
                     let game = leap_to_a_wreck(CLEAR, distance_m, mass_kg, order_s).await;
                     let case = format!("{distance_m} m, {mass_kg} kg, released in {order_s} s");
                     assert_eq!(game.flown_from.len(), 1, "{case}: flew the rest at sublight speed");
-                    assert!(game.closest_m > 950.0, "{case}: came within {:.0} m", game.closest_m);
+                    assert!(game.closest_m > 900.0, "{case}: came within {:.0} m", game.closest_m);
                 }
                 let late = leap_to_a_wreck(CLEAR, distance_m, mass_kg, 0.9).await;
-                assert!(late.closest_m > 950.0, "came within {:.0} m", late.closest_m);
+                assert!(late.closest_m > 900.0, "came within {:.0} m", late.closest_m);
             }
         }
     }

@@ -1,12 +1,13 @@
 //! Test double for flying: a ship that moves the way the live one was measured to move, and casts.
 //!
-//! It turns onto a `fly_to` point in about 4 s, pushes along its nose at full from the first moment,
+//! It turns onto a `fly_to` point in up to 4 s, pushes along its nose at full from the first moment,
 //! and gains and loses speed with a time constant of mass times inertia (3.7 s at 1,750 t), or twice as
-//! fast when a guided flight brakes. A Leap ends the guided flight, holds the nose where it was and
-//! makes the game refuse `fly_to`, and its speed limit shows a second late. A read takes 0.05 s and an
-//! order 0.25 s, but one to loot or to throw something out 3 s. Wrecks show within 300 km until they are
-//! looted, from 2.5 km. What is thrown out lies beside the ship as a can, and only `list_nearby` tells
-//! that it is ours.
+//! fast when a guided flight brakes. A Leap engages the moment it is ordered. It ends the guided flight and
+//! makes the game refuse `fly_to`, and its speed limit shows a second late. The nose swings on by the spin
+//! it has then, and turns onto the line of that flight only slowly while the Leap is held. A read takes
+//! 0.05 s and an order 0.25 s, but one to loot or to throw something out 3 s. Wrecks show within 300 km
+//! until they are looted, from 2.5 km. What is thrown out lies beside the ship as a can, and only
+//! `list_nearby` tells that it is ours.
 //!
 //! After a landing the game lists what is around the ship 0.3 to 1 s later, and has the ship for 6.1 s
 //! or more: until then it ends flights at once and refuses scans. A scan takes 7.2 s and shows what it
@@ -44,7 +45,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
+/// How fast the ship turns onto the line of a cast.
 const TURN_RAD_S: f64 = 0.7;
+/// How fast a guided flight turns the ship at most, and how hard.
+const FLIGHT_TURN_RAD_S: f64 = 1.1;
+const FLIGHT_TURN_RAD_S2: f64 = 0.8;
+/// How fast it still turns during a Leap, and how long the spin lasts that it had before (a fast one longer).
+const LEAP_TURN_RAD_S: f64 = 0.11;
+const SPIN_FADES_S: f64 = 0.6;
 const STEP_S: f64 = 0.01;
 const READ_S: f64 = 0.05;
 /// How near to a point a guided flight ends that has no gap to keep.
@@ -173,6 +181,10 @@ pub(crate) struct LeapGame {
     pub position: Vec3,
     pub velocity: Vec3,
     pub nose: Vec3,
+    /// How the nose turns, in rad/s about this axis.
+    spin: Vec3,
+    /// Where the last guided flight steered the nose.
+    steered_to: Vec3,
     pub leap_mps: f64,
     /// Its top speed without a Leap. At 0 the game refuses to fly it.
     pub cruise_mps: f64,
@@ -461,6 +473,8 @@ impl LeapGame {
             position,
             velocity: [0.0; 3],
             nose: add(scale(line, off.cos()), scale(side, off.sin())),
+            spin: [0.0; 3],
+            steered_to: line,
             leap_mps: 6_996.0,
             cruise_mps: 77.7,
             mass_kg: 1_750_000.0,
@@ -824,6 +838,29 @@ impl LeapGame {
         }
     }
 
+    /// Turns the nose toward `line`.
+    fn steer(&mut self, line: Vec3) {
+        let off = dot(self.nose, line).clamp(-1.0, 1.0).acos();
+        let square_to = |line: Vec3| Some(cross(self.nose, line)).filter(|axis| norm(*axis) > 1e-9);
+        let axis = square_to(line).or_else(|| square_to([0.0, 1.0, 0.0])).unwrap_or([1.0, 0.0, 0.0]);
+        let axis = normalize(axis).unwrap();
+        let leaping = self.leaping();
+        let wanted = if leaping {
+            (off / (4.0 * SPIN_FADES_S)).min(LEAP_TURN_RAD_S)
+        } else {
+            (2.0 * FLIGHT_TURN_RAD_S2 * off).sqrt().min(FLIGHT_TURN_RAD_S)
+        };
+        let change = sub(scale(axis, wanted), self.spin);
+        let share = if leaping {
+            STEP_S / SPIN_FADES_S
+        } else {
+            (FLIGHT_TURN_RAD_S2 * STEP_S / norm(change).max(1e-9)).min(1.0)
+        };
+        self.spin = add(self.spin, scale(change, share));
+        let turned = add(self.nose, scale(cross(self.spin, self.nose), STEP_S));
+        self.nose = normalize(turned).unwrap();
+    }
+
     pub fn advance(&mut self, seconds: f64) {
         let tau = self.mass_kg * 2.1e-6;
         for _ in 0..(seconds / STEP_S).round() as usize {
@@ -832,6 +869,7 @@ impl LeapGame {
             self.requests_left = (self.requests_left + more).min(REQUESTS_AT_ONCE);
             let mut push = [0.0; 3];
             if self.leaping() {
+                self.steer(self.steered_to);
                 push = scale(self.nose, self.leap_mps);
                 self.capacitor_mj -= 2.0 * STEP_S;
                 if self.capacitor_mj <= 0.0 {
@@ -846,7 +884,8 @@ impl LeapGame {
                 let to = sub(target, self.position);
                 let line = normalize(to).unwrap_or(self.nose);
                 if !self.held {
-                    self.nose = turned(self.nose, line, TURN_RAD_S * STEP_S);
+                    self.steered_to = line;
+                    self.steer(line);
                 }
                 let closing = dot(self.velocity, line);
                 if norm(to) <= gap.max(NEAREST_STOP_M) + closing.max(0.0) * tau / 2.0 {
@@ -1552,16 +1591,6 @@ fn no_object(id: &str) -> anyhow::Error {
     anyhow!(GameError::new(-32000, "game_error", text))
 }
 
-/// `from` rotated toward `to` by at most `angle`.
-fn turned(from: Vec3, to: Vec3, angle: f64) -> Vec3 {
-    let off = dot(from, to).clamp(-1.0, 1.0).acos();
-    let across = normalize(sub(to, scale(from, dot(from, to))));
-    match across {
-        Some(across) if off > angle => add(scale(from, angle.cos()), scale(across, angle.sin())),
-        _ => to,
-    }
-}
-
 impl LeapGame {
     pub async fn pass(&mut self, seconds: f64) {
         tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
@@ -1606,7 +1635,9 @@ impl GhostClient for LeapGame {
         };
         *self.calls.entry(command.into()).or_default() += 1;
         self.take_requests(1).await;
-        self.pass(takes_s).await;
+        // A Leap engages at once, and the game answers when the ship shows it.
+        let is_at_once = command == "activate_module";
+        self.pass(if is_at_once { 0.0 } else { takes_s }).await;
         self.answers().await?;
         if takes_s != READ_S && !self.holds_lease() {
             self.busy()?;
@@ -1618,6 +1649,7 @@ impl GhostClient for LeapGame {
             Some(reply) => reply,
             None => self.mock.call(command, arguments).await,
         };
+        self.pass(if is_at_once { takes_s } else { 0.0 }).await;
         if takes_s == self.order_s {
             self.pass(self.late_reply_s).await;
         }
