@@ -8,7 +8,8 @@
 
 use crate::daemon::LIGHT_SECOND_M;
 use crate::exec::ExecContext;
-use crate::exec::nav::MULTIHOP_LEAP_MIN_M;
+use crate::exec::leap::{Around, LONGEST_LOOK_M, look_around};
+use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, travel_point_multihop};
 use crate::exec::pace::{Patience, due_in};
 use crate::exec::route::come_to_rest;
 use crate::resolve::parse_vec3;
@@ -22,7 +23,7 @@ use ghost_world::cast::{
     CastQuoteVerdict, HOP_MIN_M, evaluate_cast_quote, evaluate_hop_quote, parse_cast_quote,
     parse_cast_status,
 };
-use ghost_world::shapes::{Vec3, norm, parse_id_string, sub};
+use ghost_world::shapes::{Vec3, add, dot, norm, normalize, parse_id_string, scale, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 
@@ -36,6 +37,12 @@ const SCATTER_PER_QUOTED: f64 = 4.0;
 const SURE: f64 = 0.95;
 /// A ship nearer than this might lie in the ring: ten times as far as the Torches lay.
 const BESIDE_M: f64 = 500.0;
+/// How often the ship flies aside when something is in the line of its cast, each time as far as the game looks.
+/// Two flights of 50 km clear a ball 36 km wide, the size of a Stargate, wherever the ship is beside it, and after
+/// a jump one nearly always does.
+const FLIGHTS_ASIDE: usize = 2;
+/// How near it comes to the place it flies to.
+const ASIDE_GAP_M: f64 = 2_000.0;
 /// Looks while the Emitters settle, and while the cast is under way.
 const LOOKS: usize = 240;
 /// Looks for the jump that ends a cast to another system: it began 4 s after the arrival, and the ship was
@@ -57,8 +64,9 @@ enum Place {
 }
 
 /// Casts to another system or to a point in this one from Torches in the hold, and ends when the ship is
-/// there. Refuses before it lays them when the cast would scatter too far, when there is no way back, or when
-/// a ship beside this one is not named in `along`. Fails when one that is named did not come along.
+/// there. Flies aside first when something is in the line of the cast. Refuses before it lays the Torches when
+/// the cast would scatter too far, when there is no way back, or when a ship beside this one is not named in
+/// `along`. Fails when one that is named did not come along.
 pub(crate) async fn execute_laid_cast(
     client: &mut impl GhostClient,
     system: Option<&str>,
@@ -98,7 +106,7 @@ pub(crate) async fn execute_laid_cast(
     };
     if looks == 0 || !comes_down(client, &goal, &from, last, looks, ctx).await? {
         from = come_to_rest(client, ctx).await?;
-        lay(client, &goal, &from, along, ctx).await?;
+        from = lay(client, &goal, from, along, ctx).await?;
         if !comes_down(client, &goal, &from, last, LOOKS, ctx).await? {
             bail!("laid cast to {} failed: the ship did not get there", goal.label);
         }
@@ -145,14 +153,74 @@ fn system_size_m(map: &Value) -> Option<f64> {
     light_seconds.replace(',', "").parse::<f64>().ok().map(|seconds| seconds * LIGHT_SECOND_M)
 }
 
-/// Checks what has to be known before the Torches are gone, and lays them round the ship at rest.
+/// Lays the Torches round the ship at rest, once all is known that has to be before they are gone. Flies aside
+/// first when something is in the line of the cast. Returns the state of the ship at the place where it laid them.
 async fn lay(
+    client: &mut impl GhostClient,
+    goal: &Goal,
+    mut from: SafetySnapshot,
+    along: &[String],
+    ctx: &mut ExecContext<'_>,
+) -> Result<SafetySnapshot> {
+    let label = &goal.label;
+    let mut left: Vec<Vec3> = Vec::new();
+    let order = loop {
+        let (order, is_clear) = ready_to_lay(client, goal, &from, along, ctx).await?;
+        if is_clear {
+            break order;
+        }
+        if !along.is_empty() {
+            bail!(
+                "laid cast to {label} refused: something is in its line, and {} would stay behind when the ship \
+                 flies aside",
+                along.join(", ")
+            );
+        }
+        if left.len() == FLIGHTS_ASIDE {
+            bail!("laid cast to {label} refused: something is in its line, also {LONGEST_LOOK_M:.0} m to two sides");
+        }
+        let here = from.position.context("ship position unavailable")?;
+        from = fly_aside(client, here, left.last().copied(), ctx).await?;
+        left.push(here);
+    };
+    let laid = client.call("deploy_cast", order).await?;
+    let count = laid["lanterns"].as_array().map_or(0, Vec::len);
+    if count < TORCHES {
+        let _ = client.call("cast_abort", json!({})).await;
+        bail!("laid cast to {label} aborted: the game laid {count} of {TORCHES} Torches");
+    }
+    Ok(from)
+}
+
+/// Flies as far as the game looks, the free way that is most square to all that stands around the ship and to the
+/// way it came from the place `before`.
+async fn fly_aside(
+    client: &mut impl GhostClient,
+    here: Vec3,
+    before: Option<Vec3>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<SafetySnapshot> {
+    let Around { free, mut blocked, .. } = look_around(client, LONGEST_LOOK_M).await?;
+    blocked.extend(before.and_then(|before| normalize(sub(here, before))));
+    let along_one = |way: &Vec3| blocked.iter().map(|other| dot(*way, *other).abs()).fold(0.0, f64::max);
+    let aside = free.into_iter().min_by(|a, b| along_one(a).total_cmp(&along_one(b)));
+    let place = add(here, scale(aside.context("no way around the ship is free")?, LONGEST_LOOK_M));
+    if let Some(ref sink) = ctx.options.log {
+        sink.write("decision", "cast_way_blocked", json!({"via": place}));
+    }
+    travel_point_multihop(client, place, ASIDE_GAP_M, ctx).await?;
+    come_to_rest(client, ctx).await
+}
+
+/// Checks what has to be known before the Torches are gone. Returns the order that lays them, and whether nothing
+/// is in the line of the cast.
+async fn ready_to_lay(
     client: &mut impl GhostClient,
     goal: &Goal,
     from: &SafetySnapshot,
     along: &[String],
     ctx: &mut ExecContext<'_>,
-) -> Result<()> {
+) -> Result<(Value, bool)> {
     let label = &goal.label;
     let torches = count_cargo_qty(client, TORCH).await?;
     if torches < TORCHES as f64 {
@@ -168,7 +236,8 @@ async fn lay(
         // ship has about one size of room.
         Place::System { size_m } => (json!({"target_id": goal.system_id}), size_m),
     };
-    let scatter_m = SCATTER_PER_QUOTED * quoted_scatter(client, &order, label, ctx).await?;
+    let (quoted_m, is_clear) = quoted_scatter(client, &order, label, ctx).await?;
+    let scatter_m = SCATTER_PER_QUOTED * quoted_m;
     let chance = chance_within(room_m, scatter_m);
     if chance < SURE {
         bail!(
@@ -182,27 +251,22 @@ async fn lay(
         check_way_back(client, goal, from, scatter_m, left, ctx.options).await?;
     }
     check_company(client, label, along).await?;
-    if let Some(ref sink) = ctx.options.log {
+    if is_clear && let Some(ref sink) = ctx.options.log {
         let plan = json!({"destination": label, "scatter_m": scatter_m, "chance": chance, "torches_left": left,
             "along": along});
         sink.write("decision", "laid_cast", plan);
     }
-    let laid = client.call("deploy_cast", order).await?;
-    let count = laid["lanterns"].as_array().map_or(0, Vec::len);
-    if count < TORCHES {
-        let _ = client.call("cast_abort", json!({})).await;
-        bail!("laid cast to {label} aborted: the game laid {count} of {TORCHES} Torches");
-    }
-    Ok(())
+    Ok((order, is_clear))
 }
 
-/// The scatter the game quotes for a laid cast that can go now. Waits until the Emitters have settled.
+/// The scatter the game quotes for a laid cast, and whether nothing is in its line. Waits until a cast with a clear
+/// line can go, which the Emitters take some time for after the last one.
 async fn quoted_scatter(
     client: &mut impl GhostClient,
     order: &Value,
     label: &str,
     ctx: &mut ExecContext<'_>,
-) -> Result<f64> {
+) -> Result<(f64, bool)> {
     let mut args = order.clone();
     args["lanterns"] = json!(TORCHES);
     let poll = ctx.options.poll_interval;
@@ -215,14 +279,17 @@ async fn quoted_scatter(
             true => evaluate_cast_quote(&quote, SURE),
             false => evaluate_hop_quote(&quote, SURE, false),
         };
-        match verdict {
-            CastQuoteVerdict::Ready => {
-                return reply["landing_spread"].as_f64().context("the quote gives no landing_spread");
-            }
+        let is_clear = match verdict {
+            CastQuoteVerdict::Ready => true,
+            CastQuoteVerdict::LowArrivalRisk { .. } => false,
+            // The ship can fly aside while they settle.
+            CastQuoteVerdict::WaitSettle { .. } if quote.arrival < SURE => false,
             CastQuoteVerdict::WaitSettle { seconds } | CastQuoteVerdict::WaitCooldown { seconds }
-                if patience.wait(client, &[], due_in(seconds, poll)).await => {}
+                if patience.wait(client, &[], due_in(seconds, poll)).await => continue,
             other => bail!("cast quote refused for {label}: {other:?}"),
-        }
+        };
+        let quoted_m = reply["landing_spread"].as_f64().context("the quote gives no landing_spread")?;
+        return Ok((quoted_m, is_clear));
     }
 }
 
@@ -359,6 +426,14 @@ mod tests {
         game
     }
 
+    /// The same ship where a jump leaves it, with the Stargate between it and SYS-B.
+    fn beside_a_gate() -> LeapGame {
+        let mut game = ship();
+        game.gate = Some((add(HERE, [-31_000.0, 0.0, 0.0]), 18_200.0));
+        game.laid.star = [-1.0, 0.0, 0.0];
+        game
+    }
+
     async fn cast(
         game: &mut LeapGame,
         to: (Option<&str>, Option<Vec3>),
@@ -448,6 +523,55 @@ mod tests {
             let done = cast(&mut game, NEXT, &[], &options).await;
             assert!(done.is_ok(), "{i}: {done:?}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_beside_a_gate_flies_across_until_its_line_is_clear() {
+        let through = [1.0e12, 0.0, 0.0];
+        for (to, settled_s) in [(NEXT, 0.0), (NEXT, 100.0), ((None, Some(through)), 0.0)] {
+            let mut game = beside_a_gate();
+            (game.laid.settled_s, game.laid.scatter_m) = (settled_s, 104_000.0);
+            cast(&mut game, to, &[], &options()).await.unwrap();
+            let [(laid_s, speed_mps, _)] = game.laid.laid[..] else {
+                panic!("laid {:?}", game.laid.laid);
+            };
+            assert!(laid_s < settled_s.max(80.0) + 1.5, "laid at {laid_s:.1} s");
+            assert!(speed_mps < 2.0, "laid at {speed_mps:.1} m/s");
+            let [(_, [x, ..])] = game.released[..] else {
+                panic!("leapt {:?}", game.released);
+            };
+            assert!((x - HERE[0]).abs() < 1_000.0, "flew {:.0} m away from the gate", x - HERE[0]);
+        }
+
+        let mut game = beside_a_gate();
+        game.laid.star = [1.0, 0.0, 0.0];
+        cast(&mut game, NEXT, &[], &options()).await.unwrap();
+        assert!(game.flown_from.is_empty(), "the line was clear");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_flies_aside_twice_before_the_cast_is_refused() {
+        // Square to the way the ship takes first, so that this alone does not clear it.
+        let star = normalize([1.0, 1.0, 0.0]).unwrap();
+        for (radius_m, laid) in [(60_000.0, 1), (80_000.0, 0)] {
+            let mut game = ship();
+            (game.laid.star, game.cover) = (star, Some((add(HERE, scale(star, 100_000.0)), radius_m)));
+            let done = cast(&mut game, NEXT, &[], &options()).await;
+            assert_eq!((game.laid.laid.len(), game.engaged.len()), (laid, 2), "{radius_m} m: {done:?}");
+            if laid == 0 {
+                let err = done.unwrap_err().to_string();
+                assert!(err.contains("in its line, also 50000 m to two sides"), "{err}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_does_not_fly_aside_from_a_hull_that_should_come_along() {
+        let mut game = beside_a_gate();
+        game.laid.hulls = vec![("Barge", 15.0)];
+        let err = cast(&mut game, NEXT, &["Barge"], &options()).await.unwrap_err();
+        assert!(err.to_string().contains("Barge would stay behind"), "{err}");
+        assert_eq!((game.laid.torches, game.flown_from.len()), (6, 0));
     }
 
     #[tokio::test(start_paused = true)]

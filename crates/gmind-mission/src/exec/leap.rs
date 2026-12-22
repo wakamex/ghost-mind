@@ -30,7 +30,7 @@ const HELD_LOOKS: usize = 120;
 /// keeps to its line within 30 m.
 const LANE_M: f64 = 60.0;
 /// The game looks no farther.
-const LONGEST_LOOK_M: f64 = 50_000.0;
+pub(crate) const LONGEST_LOOK_M: f64 = 50_000.0;
 /// Time between looks from engaging the Leap until the ship reports the Leap's speed limit.
 const FIRST_LOOK: Duration = Duration::from_millis(200);
 const COAST_LOOK: Duration = Duration::from_secs(1);
@@ -67,15 +67,26 @@ pub(crate) async fn coast_tau_s(client: &mut impl GhostClient) -> f64 {
         .map_or(FALLBACK_TAU_S, |ship| ship.tau_s())
 }
 
-/// Whether nothing stands ahead of the ship for this distance, and the directions around it that are free.
-async fn look_ahead(client: &mut impl GhostClient, distance_m: f64) -> (bool, Vec<Vec3>) {
+/// Which of the 26 directions around the ship are free, and which are not.
+pub(crate) struct Around {
+    pub is_free_ahead: bool,
+    pub free: Vec<Vec3>,
+    pub blocked: Vec<Vec3>,
+}
+
+/// Looks for what stands within this distance of the ship.
+pub(crate) async fn look_around(client: &mut impl GhostClient, distance_m: f64) -> Result<Around> {
     let reach = distance_m.clamp(100.0, LONGEST_LOOK_M);
     let args = json!({"directions": "all", "reach": reach, "width": LANE_M});
-    let around = client.call("look_around", args).await.unwrap_or_default();
+    let around = client.call("look_around", args).await?;
     let looks = around["looks"].as_array().into_iter().flatten();
     let (free, blocked): (Vec<&Value>, Vec<&Value>) = looks.partition(|look| look["distance"].is_null());
-    let is_free = blocked.iter().all(|look| look["name"] != "ahead");
-    (is_free, free.iter().filter_map(|look| parse_vec3(&look["direction"])).collect())
+    let ways = |looks: &[&Value]| looks.iter().filter_map(|look| parse_vec3(&look["direction"])).collect();
+    Ok(Around {
+        is_free_ahead: blocked.iter().all(|look| look["name"] != "ahead"),
+        free: ways(&free),
+        blocked: ways(&blocked),
+    })
 }
 
 /// Where a leg stands after a look.
@@ -224,10 +235,10 @@ impl LeapLeg {
                         LegState::Over
                     });
                 }
-                let (is_free, free_ways) = look_ahead(client, norm(to_target) - self.stop_short_m).await;
-                if !is_free {
+                let around = look_around(client, norm(to_target) - self.stop_short_m).await;
+                if let Ok(Around { is_free_ahead: false, free, .. }) = around {
                     let gain_m = |way: &Vec3| dot(to_target, *way);
-                    let aside = free_ways.into_iter().max_by(|a, b| gain_m(a).total_cmp(&gain_m(b)));
+                    let aside = free.into_iter().max_by(|a, b| gain_m(a).total_cmp(&gain_m(b)));
                     let Some(aside) = aside.filter(|way| self.is_away || gain_m(way) > self.stop_short_m) else {
                         self.order_turn(client, true).await?;
                         return Ok(LegState::Refused(anyhow!("something is in the way of the Leap")));

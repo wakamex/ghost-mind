@@ -130,8 +130,9 @@ pub(crate) struct LaidCasts {
     pub settled_s: f64,
     /// Sizes of SYS-A, where the ship is, and of SYS-B as the map shows them, in light seconds.
     pub sizes: [&'static str; 2],
-    /// Whether the map knows a route of Stargates to SYS-B.
+    /// Whether the map knows a route of Stargates to SYS-B, and the way there in a straight line.
     pub by_gates: bool,
+    pub star: Vec3,
     /// Other ships of the pilot's: name and distance.
     pub hulls: Vec<(&'static str, f64)>,
     /// How a cast ends that does not arrive.
@@ -462,6 +463,7 @@ impl LeapGame {
                 settled_s: 0.0,
                 sizes: ["8,000 LS", "50,000.5 LS"],
                 by_gates: true,
+                star: [0.0, 0.0, 1.0],
                 hulls: Vec::new(),
                 fails: None,
                 laid: Vec::new(),
@@ -527,9 +529,24 @@ impl LeapGame {
         self.laid.laid.last().is_some_and(|laid| laid.2.is_none())
     }
 
-    fn quote_laid(&self) -> Value {
+    /// Whether something is in the line of a cast to a point, or to SYS-B.
+    fn is_shut(&self, to: Option<Vec3>) -> bool {
+        let way = to.map_or(self.laid.star, |to| normalize(sub(to, self.position)).unwrap());
+        self.cover.iter().chain(&self.gate).any(|(centre, radius)| {
+            let from_ship = sub(*centre, self.position);
+            let along = dot(from_ship, way);
+            along > 0.0 && norm(sub(from_ship, scale(way, along))) < *radius
+        })
+    }
+
+    fn quote_laid(&self, to: Option<Vec3>) -> Value {
+        let is_shut = self.is_shut(to);
         json!({
-            "arrival": 1.0, "castable": true, "charge_need": 88.8, "charge_s": 17.3, "cooldown_s": 0.0,
+            "arrival": if is_shut { 0.0 } else { 1.0 },
+            "break_chance": is_shut.then_some(1.0),
+            "break_warning": is_shut.then_some(true),
+            "warning": is_shut.then_some("This cast is sure to break on the way (arrival 0.0)"),
+            "castable": true, "charge_need": 88.8, "charge_s": 17.3, "cooldown_s": 0.0,
             "distance": 4.4e17, "fuel_kg": null, "fuel_held_kg": null, "fuel_short": false, "heat_k": 90.5,
             "heat_limit_k": 800.0, "landing_spread": self.laid.scatter_m, "limit": "charge",
             "no_generator": false, "over_capacity": false, "overcharge": 0.0, "temperature_k": 74.5,
@@ -555,12 +572,7 @@ impl LeapGame {
     }
 
     fn quote(&self, to: Vec3) -> Value {
-        let way = normalize(sub(to, self.position)).unwrap();
-        let blocked = self.cover.is_some_and(|(centre, radius)| {
-            let from_ship = sub(centre, self.position);
-            let along = dot(from_ship, way);
-            along > 0.0 && norm(sub(from_ship, scale(way, along))) < radius
-        });
+        let blocked = self.is_shut(Some(to));
         json!({
             "arrival": if blocked { 0.0 } else { 1.0 },
             "break_chance": blocked.then_some(1.0),
@@ -965,12 +977,13 @@ impl LeapGame {
             ]}),
             "get_cast_quote" if args["lanterns"].is_u64() => {
                 assert_eq!(args["lanterns"], self.laid.torches.min(3), "not the count a deploy lays");
-                self.quote_laid()
+                self.quote_laid((args["target_id"] == 0).then(|| [at("x"), at("y"), at("z")]))
             }
             "deploy_cast" => {
                 assert!(self.landing.is_none(), "laid Torches while a cast was under way");
                 assert!(self.time_s >= self.laid.settled_s, "laid Torches before the Emitters had settled");
                 let point = (args["target_id"] == 0).then(|| [at("x"), at("y"), at("z")]);
+                assert!(!self.is_shut(point), "laid Torches with something in the line");
                 if point.is_none() {
                     assert_eq!(args["target_id"], 30_000_002);
                     (self.jumped_s, self.jump_times) = (Some(self.time_s), LAID_JUMP_S);
