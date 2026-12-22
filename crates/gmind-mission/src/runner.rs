@@ -2882,6 +2882,8 @@ const JUMP_APPROACH_TARGET_M: f64 = 2_300.0;
 const JUMP_APPROACH_GAP_M: f64 = 1_500.0;
 /// Tighter guided `fly_to` gap (m) used if `jump` still reports out-of-range.
 const JUMP_RETRY_APPROACH_GAP_M: f64 = 1_000.0;
+/// How long to wait for the system behind a gate to load. The game's reference says to try again in a minute.
+const SYSTEM_LOADS: Duration = Duration::from_secs(180);
 /// Upper bound (m) on how far `execute_jump` will approach on grid without casting closer first.
 const JUMP_MAX_APPROACH_DIST_M: f64 = 500_000.0;
 /// Maximum sublight approach cycles when `fly_to` terminates early while still closing.
@@ -2894,6 +2896,25 @@ fn is_jump_out_of_range_error(msg: &str) -> bool {
         || lower.contains("too_far")
         || lower.contains("out_of_range")
         || lower.contains("out of range")
+}
+
+/// Orders a jump, and orders it again while the server still loads the system on the other side. The game holds
+/// such an order for 5 to 8 s before it refuses it, in which nothing is read, so the ship and what is around it are
+/// looked at before the next one.
+async fn order_jump(client: &mut impl GhostClient, ball_id: &str, ctx: &mut ExecContext<'_>) -> Result<Value> {
+    const DOING: &str = "waiting for the system behind the gate to load";
+    let gives_up = Instant::now() + SYSTEM_LOADS;
+    loop {
+        let ordered = Instant::now();
+        let reply = client.call("jump", json!({"ball_id": ball_id})).await;
+        let is_loading = reply.as_ref().is_err_and(|err| err.to_string().contains("JumpFailed_Loading"));
+        if !is_loading || Instant::now() >= gives_up {
+            return reply;
+        }
+        let pause = ctx.options.poll_interval.saturating_sub(ordered.elapsed());
+        ctx.watch(client, &[], pause, DOING).await?;
+        ctx.look(client, DOING).await?;
+    }
 }
 
 async fn execute_jump(
@@ -3023,7 +3044,8 @@ async fn execute_jump(
         "jump",
         certify_jump_live(client, &pre, &options.avoid_zones).await,
     )?;
-    let jump_reply = match client.call("jump", json!({"ball_id": ball_id})).await {
+    let mut ctx = ExecContext::new(baseline_hull_damage, options);
+    let jump_reply = match Box::pin(order_jump(client, &ball_id, &mut ctx)).await {
         Ok(rep) => rep,
         Err(err) if is_jump_out_of_range_error(&err.to_string()) => {
             fly_object_guarded(
@@ -3039,7 +3061,7 @@ async fn execute_jump(
                 "jump",
                 certify_jump_live(client, &retry_pre, &options.avoid_zones).await,
             )?;
-            client.call("jump", json!({"ball_id": ball_id})).await?
+            Box::pin(order_jump(client, &ball_id, &mut ctx)).await?
         }
         Err(err) => return Err(err),
     };
@@ -3805,6 +3827,36 @@ mod tests {
         run_mission(&mut game, &jump, &RunOptions::default()).await.unwrap();
         assert_eq!((game.engaged.len(), game.flown_from.len()), (1, 2), "one Leap, one flight more");
         assert_eq!(game.jump_stage(), 3, "ended {:.1} s after the order", game.time_s - game.jumped_s.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_jump_waits_for_the_system_behind_the_gate_and_stops_when_a_group_comes() {
+        let (here, gate) = ([500_000.0, 0.0, 20_200.0], [500_000.0, 0.0, 0.0]);
+        let jump = parse_mission_str(r#"[{"do": "jump", "gate_to": "SYS-B"}]"#).unwrap();
+        // Three ships, which are 27 to 29 km away after 8 s and 3 to 5 km after 16 s.
+        let come = [("First", 51_000.0), ("Second", 52_000.0), ("Third", 53_000.0)]
+            .map(|(name, away_m)| (name, add(here, [away_m, 0.0, 0.0]), [-3_000.0, 0.0, 0.0]));
+        // How long each order is held until it is refused, who comes, how many orders there are, and how it ends.
+        for (holds_s, players, orders, ends) in [
+            (vec![8.0, 6.6, 0.1], vec![], 4, None),
+            (vec![8.0; 40], come.to_vec(), 2, Some("First")),
+            (vec![8.0; 40], vec![], 23, Some("SystemCheck_JumpFailed_Loading")),
+        ] {
+            let mut game = LeapGame::new(here, gate, 0.0);
+            game.gate = Some((gate, 18_200.0));
+            (game.gate_loads_s, game.players) = (holds_s.into(), players);
+            let done = run_mission(&mut game, &jump, &RunOptions::default()).await;
+            assert_eq!(game.calls["jump"], orders, "{ends:?} at {:.1} s", game.time_s);
+            assert_eq!(game.jump_stage(), if ends.is_none() { 3 } else { 0 });
+            match ends {
+                // The last order comes 2 s after the one that was refused at once.
+                None => assert!(done.is_ok() && game.jumped_s.unwrap() > 16.6, "{:?}", game.jumped_s),
+                Some(why) => {
+                    let err = format!("{:#}", done.unwrap_err());
+                    assert!(err.contains(why), "{err}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

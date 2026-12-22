@@ -101,13 +101,14 @@ impl GoalFailure {
         };
         // Reasons that pass with time, without anything the game tells us about.
         let passing = [
-            "cooldown", "busy", "TooHot", "NotEnoughEnergy", "capacitor", "cannot cast now",
-            "FlightKeysHeld", "control_", "loading", "in space", "timeout", "aborted", "preempted",
+            "cooldown", "busy", "toohot", "notenoughenergy", "capacitor", "cannot cast now",
+            "flightkeysheld", "control_", "loading", "in space", "timeout", "aborted", "preempted",
         ];
+        let error = self.error.to_ascii_lowercase();
         still
             && self.changes == before.changes
             && self.error == before.error
-            && !passing.iter().any(|reason| self.error.contains(reason))
+            && !passing.iter().any(|reason| error.contains(reason))
     }
 }
 
@@ -6948,7 +6949,7 @@ mod tests {
         assert!(!failure("dock target too far", 7, 0.0).repeats(&before), "another error");
         assert!(!failure("dock target not found", 8, 0.0).repeats(&before), "something changed");
         assert!(!failure("dock target not found", 7, 200.0).repeats(&before), "the ship moved");
-        for passing in ["module on cooldown", "control_draining", "the system is loading"] {
+        for passing in ["module on cooldown", "control_draining", "TooHot", "SystemCheck_JumpFailed_Loading"] {
             let before = failure(passing, 7, 0.0);
             assert!(!failure(passing, 7, 0.0).repeats(&before), "{passing}");
         }

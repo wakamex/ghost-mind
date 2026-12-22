@@ -39,7 +39,7 @@ use anyhow::{Result, anyhow};
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 use gmind_client::{GameError, GhostClient, KeptReply, MockClient};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -244,6 +244,8 @@ pub(crate) struct LeapGame {
     pub gate: Option<(Vec3, f64)>,
     /// When the ship was sent through the gate.
     pub jumped_s: Option<f64>,
+    /// How long each of the next orders to jump is held until it is refused, because SYS-B still loads.
+    pub gate_loads_s: VecDeque<f64>,
     /// The ship the pilot sits in, and another of theirs beside it.
     pub ship: OwnShip,
     pub other_ship: Option<OwnShip>,
@@ -464,6 +466,7 @@ impl LeapGame {
             full_box: false,
             gate: None,
             jumped_s: None,
+            gate_loads_s: VecDeque::new(),
             players: Vec::new(),
             attackers: Vec::new(),
             stop_file: None,
@@ -970,6 +973,11 @@ impl LeapGame {
                     let why = "Get within 2500 m of the gate first";
                     return Some(Err(anyhow!(GameError::new(-32000, "too_far", why))));
                 }
+                if self.gate_loads_s.pop_front().is_some() {
+                    let why = "The game refused it (SystemCheck_JumpFailed_Loading); the same call fails again until \
+                               the situation changes";
+                    return Some(Err(anyhow!(GameError::new(-32000, "client", why))));
+                }
                 self.jumped_s = Some(self.time_s);
                 self.end_flight("jumping");
                 json!({"issued": true, "gate": "npc"})
@@ -1390,6 +1398,7 @@ impl GhostClient for LeapGame {
         let takes_s = match command {
             "loot" | "jettison" => CARGO_S,
             "look_around" => READ_S,
+            "jump" => self.gate_loads_s.front().copied().unwrap_or(self.order_s),
             _ if command.starts_with("get_") || command.starts_with("list_") => READ_S,
             _ => self.order_s,
         };
