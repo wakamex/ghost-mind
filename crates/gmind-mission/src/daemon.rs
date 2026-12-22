@@ -147,10 +147,12 @@ impl EventSignals {
             .get("payload")
             .cloned()
             .unwrap_or_else(|| body.clone());
+        // Seconds by the clock of the game's machine. The message may arrive much later.
+        let game_time = body["time"].as_f64();
 
         self.events_received.fetch_add(1, Ordering::Relaxed);
         if let Some(s) = sink {
-            s.write("event", event_name, payload.clone());
+            s.write_event(event_name, payload.clone(), game_time);
             if let Some(skills_ev) = classify_skills_pipe_event(event_name, &payload) {
                 s.write("decision", "skills_event", skills_ev);
             }
@@ -183,7 +185,8 @@ impl EventSignals {
                         while q.len() >= 128 {
                             q.pop_front();
                         }
-                        q.push_back((now_ms(), payload.clone()));
+                        let hit_ms = game_time.map_or_else(now_ms, |s| (s * 1_000.0) as u64);
+                        q.push_back((hit_ms, payload.clone()));
                     }
                     combat = true;
                 }
@@ -3003,6 +3006,32 @@ mod tests {
             let changes = signals.changes.load(Ordering::Acquire) - changes;
             assert_eq!(changes, u64::from(change), "{event}");
         }
+    }
+
+    #[test]
+    fn a_hit_happened_when_the_game_says_not_when_it_arrives() {
+        let dir = temp_dir("game_time");
+        let log_path = dir.join("watch.ndjson");
+        let sink = LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+        let signals = EventSignals::new();
+        let hit = json!({"kind": "combat", "text": "41 from Raider Alpha - Cutting Laser - Hits"});
+        let arrives_ms = now_ms();
+        for params in [
+            json!({"event": "game_message", "time": 1_000.5, "payload": hit}),
+            json!({"event": "game_message", "payload": hit}),
+        ] {
+            signals.ingest(&json!({"method": "event", "params": params}), Some(&sink));
+        }
+        let at_ms: Vec<u64> = signals.drain_combat_messages().iter().map(|hit| hit.0).collect();
+        assert!(at_ms[0] == 1_000_500 && at_ms[1] >= arrives_ms, "{at_ms:?}");
+        sink.flush();
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        let records = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+        let events: Vec<Value> = records.filter(|record| record["kind"] == "event").collect();
+        assert_eq!((&events[0]["game_time"], &events[0]["payload"]), (&json!(1_000.5), &hit));
+        assert!(events[1].get("game_time").is_none(), "{}", events[1]);
+        drop(sink);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

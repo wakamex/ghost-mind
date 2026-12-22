@@ -60,7 +60,7 @@ pub struct LensProgressionPoint {
     pub attacker: String,
     pub damage: f64,
     pub mode: String,
-    pub fitted_start_rate_dps: Option<f64>,
+    pub fitted_base_hit: Option<f64>,
     pub best_lens: String,
     pub best_prob: f64,
     pub p_upgraded: f64,
@@ -1124,7 +1124,7 @@ pub fn replay_wire_logs(
                                                 attacker: hit.attacker_display,
                                                 damage: hit.damage,
                                                 mode: upd.mode,
-                                                fitted_start_rate_dps: upd.fitted_start_rate_dps,
+                                                fitted_base_hit: upd.fitted_base_hit,
                                                 best_lens: best_lbl,
                                                 best_prob: upd.best_prob,
                                                 p_upgraded: upd.posterior.p_upgraded(),
@@ -2319,7 +2319,7 @@ mod tests {
             "us_leap_speed_mps": 2078.0,
             "gate": { "min_p10_win": 0.90, "max_p90_lose": 0.05 },
             "lens_model": {
-                "m_lens_reference_dps": 28.2,
+                "m_lens_reference_dps": 46.6,
                 "m_lens_reference_hit": 24.5,
                 "lens_dps_ratio": {
                     "m-lens": 1.0,

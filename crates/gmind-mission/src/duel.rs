@@ -205,8 +205,6 @@ impl Default for DuelGate {
 /// Likelihood parameters and population prior for Bayesian in-fight Cutting Laser lens updates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LensModelConfig {
-    #[serde(default = "default_ref_dps")]
-    pub m_lens_reference_dps: f64,
     #[serde(default = "default_ref_hit")]
     pub m_lens_reference_hit: f64,
     #[serde(default = "default_ratio_spread")]
@@ -215,10 +213,6 @@ pub struct LensModelConfig {
     pub lens_dps_ratio: BTreeMap<String, f64>,
     #[serde(default)]
     pub prior: BTreeMap<String, f64>,
-}
-
-fn default_ref_dps() -> f64 {
-    28.2
 }
 
 fn default_ref_hit() -> f64 {
@@ -236,7 +230,6 @@ impl Default for LensModelConfig {
             ratios.insert(lens.key().to_owned(), lens.default_damage_ratio());
         }
         Self {
-            m_lens_reference_dps: default_ref_dps(),
             m_lens_reference_hit: default_ref_hit(),
             ratio_spread: default_ratio_spread(),
             lens_dps_ratio: ratios,
@@ -440,7 +433,7 @@ pub struct LensHitUpdate {
     /// `"prior"` (0 qualifying hits), `"marginal-early"` (1..5 hits), or `"ramp-fit"` (>=6 hits).
     pub mode: String,
     pub hits_used: usize,
-    pub fitted_start_rate_dps: Option<f64>,
+    pub fitted_base_hit: Option<f64>,
     pub prior: LensDistribution,
     pub likelihood: LensDistribution,
     pub posterior: LensDistribution,
@@ -448,11 +441,13 @@ pub struct LensHitUpdate {
     pub best_prob: f64,
 }
 
-/// Fits a Cutting Laser's starting damage rate (DPS at `t = 0`) from incoming `(timestamp_s, damage)`
-/// hits: filters hits with `damage >= 20`, requires at least 6 qualifying hits, fits
-/// `hit = base * (1 + 1.3 * min((t + lead) / 16, 1))` over `lead in 0.0, 0.5, ..., 20.0`, and
-/// divides `base` by the median positive inter-hit interval.
-pub fn fit_laser_start_rate(hits: &[(f64, f64)]) -> Option<f64> {
+/// Fits a Cutting Laser's damage per hit at the start of its ramp from incoming `(timestamp_s, damage)`
+/// hits: keeps hits with `damage >= 20`, requires at least 6, and fits
+/// `hit = base * (1 + 1.3 * min((t + lead) / 16, 1))` over `lead in 0.0, 0.5, ..., 20.0`.
+///
+/// Damage per second would mislead: crafting also sets how often a laser hits, and messages may arrive
+/// late and in bunches.
+pub fn fit_laser_base_hit(hits: &[(f64, f64)]) -> Option<f64> {
     let t0 = hits.first()?.0;
     let pts: Vec<(f64, f64)> = hits
         .iter()
@@ -460,26 +455,6 @@ pub fn fit_laser_start_rate(hits: &[(f64, f64)]) -> Option<f64> {
         .map(|(t, d)| ((*t - t0).max(0.0), *d))
         .collect();
     if pts.len() < 6 {
-        return None;
-    }
-    // Discard sub-100ms gaps (duplicate combat messages emitted on the same server tick, ~0.5 ms
-    // apart) so median inter-hit cadence reflects the real ~0.53 s Cutting Laser tick interval.
-    let mut gaps: Vec<f64> = pts
-        .windows(2)
-        .map(|w| w[1].0 - w[0].0)
-        .filter(|g| *g >= 0.10)
-        .collect();
-    if gaps.is_empty() {
-        return None;
-    }
-    gaps.sort_by(f64::total_cmp);
-    let mid = gaps.len() / 2;
-    let median_gap = if gaps.len().is_multiple_of(2) {
-        0.5 * (gaps[mid - 1] + gaps[mid])
-    } else {
-        gaps[mid]
-    };
-    if median_gap <= 0.0 {
         return None;
     }
 
@@ -509,8 +484,7 @@ pub fn fit_laser_start_rate(hits: &[(f64, f64)]) -> Option<f64> {
             best_base = base;
         }
     }
-    let rate = best_base / median_gap;
-    (rate.is_finite() && rate > 0.0).then_some(rate)
+    (best_base > 0.0).then_some(best_base)
 }
 
 /// Exact Bayesian in-fight Cutting Laser lens posterior update from hit 1 onward:
@@ -518,7 +492,7 @@ pub fn fit_laser_start_rate(hits: &[(f64, f64)]) -> Option<f64> {
 /// - 1..=5 qualifying hits (`mode = "marginal-early"`): hierarchical log-normal marginal
 ///   likelihood over unknown ramp lead time `lead in [0, 16] s` (70% fresh 0..=2 s, 30% uniform
 ///   0..=16 s) and per-fight build/resistance offset `b ~ N(0, spread^2)`.
-/// - 6+ qualifying hits (`mode = "ramp-fit"`): exact ramp-fit start-rate log-normal likelihood.
+/// - 6+ qualifying hits (`mode = "ramp-fit"`): log-normal likelihood of [`fit_laser_base_hit`].
 pub fn update_lens_from_hits(
     model: &LensModelConfig,
     prior: LensDistribution,
@@ -530,7 +504,7 @@ pub fn update_lens_from_hits(
             updated: false,
             mode: "prior".to_owned(),
             hits_used: 0,
-            fitted_start_rate_dps: None,
+            fitted_base_hit: None,
             prior,
             likelihood: LensDistribution::normalized([1.0; 5]),
             posterior: prior,
@@ -550,7 +524,7 @@ pub fn update_lens_from_hits(
             updated: false,
             mode: "prior".to_owned(),
             hits_used: 0,
-            fitted_start_rate_dps: None,
+            fitted_base_hit: None,
             prior,
             likelihood: LensDistribution::normalized([1.0; 5]),
             posterior: prior,
@@ -562,12 +536,12 @@ pub fn update_lens_from_hits(
     let spread = model.ratio_spread.max(0.05);
     let ratios = model.ratio_array();
 
-    if let Some(rate) = fit_laser_start_rate(hits) {
+    if let Some(base_hit) = fit_laser_base_hit(hits) {
         let mut liks = [0.0; 5];
         let mut post = [0.0; 5];
         for (i, (lik_slot, post_slot)) in liks.iter_mut().zip(post.iter_mut()).enumerate() {
-            let expected = (model.m_lens_reference_dps * ratios[i]).max(1e-6);
-            let z = (rate / expected).ln() / spread;
+            let expected = (model.m_lens_reference_hit * ratios[i]).max(1e-6);
+            let z = (base_hit / expected).ln() / spread;
             let lik = (-0.5 * z * z).exp();
             *lik_slot = lik;
             *post_slot = prior.probs[i] * lik;
@@ -579,7 +553,7 @@ pub fn update_lens_from_hits(
             updated: true,
             mode: "ramp-fit".to_owned(),
             hits_used,
-            fitted_start_rate_dps: Some(rate),
+            fitted_base_hit: Some(base_hit),
             prior,
             likelihood,
             posterior,
@@ -627,7 +601,7 @@ pub fn update_lens_from_hits(
         updated: true,
         mode: "marginal-early".to_owned(),
         hits_used,
-        fitted_start_rate_dps: None,
+        fitted_base_hit: None,
         prior,
         likelihood,
         posterior,
@@ -919,7 +893,6 @@ pub struct InFightLensTracker {
     hits_by_attacker: HashMap<String, Vec<(f64, f64)>>,
     display_by_key: HashMap<String, String>,
     last_attacker_key: Option<String>,
-    last_hit_ts_s: f64,
 }
 
 impl InFightLensTracker {
@@ -928,7 +901,6 @@ impl InFightLensTracker {
         self.hits_by_attacker.clear();
         self.display_by_key.clear();
         self.last_attacker_key = None;
-        self.last_hit_ts_s = 0.0;
     }
 
     /// Drops hit histories older than `IN_FIGHT_HIT_WINDOW_S` relative to `now_ms`.
@@ -995,27 +967,17 @@ impl InFightLensTracker {
             entry.sort_by(|a, b| a.0.total_cmp(&b.0));
         }
 
-        // Deduplicate same-tick double-emitted combat messages (e.g. identical damage within 50 ms
-        // on the same server tick) so they do not double-count hits or skew rate fits.
-        if is_cutting_laser
-            && let Some(existing) = self.hits_by_attacker.get(&attacker_key)
-            && existing
-                .last()
-                .is_some_and(|&(prev_t, prev_d)| (ts_s - prev_t).abs() < 0.05 && (prev_d - damage).abs() < 0.5)
-        {
-            return None;
-        }
-
         self.display_by_key
             .insert(attacker_key.clone(), attacker_display.clone());
         self.last_attacker_key = Some(attacker_key.clone());
-        self.last_hit_ts_s = ts_s;
 
         if is_cutting_laser {
-            self.hits_by_attacker
-                .entry(attacker_key.clone())
-                .or_default()
-                .push((ts_s, damage));
+            let hits = self.hits_by_attacker.entry(attacker_key.clone()).or_default();
+            // Two equal hits at one moment tell no more about the lens than one of them.
+            let same = |&(t, d): &(f64, f64)| (ts_s - t).abs() < 0.05 && (d - damage).abs() < 0.5;
+            if !hits.last().is_some_and(same) {
+                hits.push((ts_s, damage));
+            }
         }
 
         Some(RecordedCombatHit {
@@ -1068,7 +1030,7 @@ mod tests {
             "us_leap_speed_mps": 2078.0,
             "gate": { "min_p10_win": 0.90, "max_p90_lose": 0.05 },
             "lens_model": {
-                "m_lens_reference_dps": 28.2,
+                "m_lens_reference_dps": 46.6,
                 "m_lens_reference_hit": 24.5,
                 "lens_dps_ratio": {
                     "m-lens": 1.0,
@@ -1199,7 +1161,7 @@ mod tests {
         ];
         let upd = update_lens_from_hits(&policy.lens_model, policy.lens_model.population_prior(), &hits);
         assert_eq!(upd.mode, "ramp-fit");
-        assert!(upd.fitted_start_rate_dps.is_some());
+        assert!(upd.fitted_base_hit.is_some());
         assert_eq!(upd.best_lens, CuttingLens::MLens);
 
         // Unknown pilot always escapes.
@@ -1211,6 +1173,40 @@ mod tests {
         let low = evaluate_duel_gate(&policy, Some("Raider Alpha"), Some("b-1".into()), &[], 25_000.0, 0.35);
         assert!(!low.gate_pass);
         assert_eq!(low.action, DuelAction::Escape);
+    }
+
+    #[test]
+    fn hits_that_arrive_late_and_in_bunches_tell_the_same_lens() {
+        // The end of a fight we logged against a laser with the standard lens: seconds by the game's clock
+        // and by arrival, and damage. By arrival it seems to hit half as often as it did.
+        const HITS: [(f64, f64, f64); 16] = [
+            (0.00, 0.0, 51.0), (0.54, 0.9, 52.0), (0.54, 0.9, 52.0), (1.06, 1.9, 53.0),
+            (1.55, 3.1, 54.0), (2.11, 3.1, 55.0), (2.62, 3.6, 56.0), (3.71, 7.5, 56.0),
+            (3.71, 8.2, 57.0), (4.25, 8.5, 58.0), (4.75, 8.5, 59.0), (4.75, 8.5, 60.0),
+            (5.25, 8.5, 60.0), (5.75, 8.5, 60.0), (6.25, 8.5, 60.0), (7.36, 8.5, 60.0),
+        ];
+        let model = sample_policy().lens_model;
+        for (ratio, upgraded) in [(1.0, false), (CuttingLens::Eclipsite.default_damage_ratio(), true)] {
+            let by_game = HITS.map(|(at, _, damage)| (at, ratio * damage));
+            let by_arrival = HITS.map(|(_, at, damage)| (at, ratio * damage));
+            for hits in [by_game, by_arrival] {
+                let update = update_lens_from_hits(&model, model.population_prior(), &hits);
+                let base_hit = update.fitted_base_hit.unwrap();
+                assert!((base_hit / ratio - 26.0).abs() < 0.6, "{update:?}");
+                assert_eq!(update.posterior.p_upgraded() > 0.95, upgraded, "{update:?}");
+                assert_eq!(update.posterior.p_upgraded() < 0.05, !upgraded, "{update:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn two_equal_hits_at_one_moment_both_do_damage_but_count_once_for_the_lens() {
+        let mut tracker = InFightLensTracker::default();
+        let text = "41 from Raider Alpha [Assembly] - Cutting Laser - Hits";
+        let hit = json!({"kind": "combat", "text": text});
+        let mut damage = |at_ms| tracker.record_combat_message(at_ms, &hit, None).unwrap().damage;
+        assert_eq!(damage(10_000) + damage(10_001) + damage(10_410), 123.0);
+        assert_eq!(tracker.hits_for(Some("Raider Alpha")), [(10.0, 41.0), (10.41, 41.0)]);
     }
 
     #[test]

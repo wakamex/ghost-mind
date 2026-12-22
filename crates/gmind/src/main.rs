@@ -3234,12 +3234,12 @@ fn cmd_replay(
                 }
                 for pt in &fv.lens_posterior_progression {
                     println!(
-                        "  Lens hit #{}: attacker={} dmg={:.0} mode={} rate={:?} best={} ({:.0}%, p_upg={:.0}%) gate={:?} verdict={:?}",
+                        "  Lens hit #{}: attacker={} dmg={:.0} mode={} base_hit={:?} best={} ({:.0}%, p_upg={:.0}%) gate={:?} verdict={:?}",
                         pt.hit_index,
                         pt.attacker,
                         pt.damage,
                         pt.mode,
-                        pt.fitted_start_rate_dps.map(|r| (r * 10.0).round() / 10.0),
+                        pt.fitted_base_hit.map(|r| (r * 10.0).round() / 10.0),
                         pt.best_lens,
                         pt.best_prob * 100.0,
                         pt.p_upgraded * 100.0,

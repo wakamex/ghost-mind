@@ -218,6 +218,15 @@ impl LogSink {
         self.send(kind, name, json!({"payload": payload}));
     }
 
+    /// Writes an event of the game, with the time the game gave it in seconds.
+    pub fn write_event(&self, name: &str, payload: Value, game_time: Option<f64>) {
+        let mut fields = json!({"payload": payload});
+        if let Some(seconds) = game_time {
+            fields["game_time"] = json!(seconds);
+        }
+        self.send("event", name, fields);
+    }
+
     /// Writes a `psf_calibration` record so `ghost_world::decision_replay` reproduces the exact
     /// calibration constants used during the run.
     pub fn write_calibration(&self, cal: &SafetyCalibration) {
