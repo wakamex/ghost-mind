@@ -7,20 +7,20 @@
 use crate::exec::ExecContext;
 use crate::exec::beam::{Rock, cut};
 use crate::exec::leap::coast_tau_s;
-use crate::exec::nav::{cast_out_cold_space, fly_into_shade, order_flight, travel_near};
+use crate::exec::nav::{NoWay, cast_out_cold_space, fly_into_shade, order_flight, travel_near};
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, arrival_due, up_to};
 use crate::exec::pickup::pick_up;
 use crate::resolve::{
     compute_anti_sun_shade_point, parse_vec3, resolve_mining_module, resolve_target,
 };
-use crate::runner::{handle_inflight_abort, wait_for_flight_unsuppressed};
+use crate::runner::{POINT_GAP_M, handle_inflight_abort, wait_for_flight_unsuppressed};
 use crate::safety::{
     SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safety_snapshot,
     verify_unknown_player_speeds,
 };
 use crate::step::Target;
 use anyhow::{Context, Result, bail};
-use ghost_world::shapes::parse_id_string;
+use ghost_world::shapes::{norm, parse_id_string, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -710,7 +710,8 @@ pub(crate) async fn approach_object_for_harvest(
             .await);
         }
         if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
-            return Ok(());
+            let _ = client.call("stop", json!({})).await;
+            return Err(NoWay("the approach did not end in time".into()).into());
         }
         ctx.lease.tick(client).await;
 
@@ -751,6 +752,53 @@ pub(crate) async fn approach_object_for_harvest(
             return Ok(());
         }
     }
+}
+
+/// Brings the ship to where it can cut `rock` and take what the cut breaks off, or fails with [`NoWay`].
+async fn get_into_reach(
+    client: &mut impl GhostClient,
+    rock: &Value,
+    ball_id: &str,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    let is_debris = is_debris(rock);
+    let (arrive_range_m, fly_gap_m) = if is_debris { (250.0, 180.0) } else { (2_500.0, 1_500.0) };
+    let mut left_m = rock["distance"].as_f64().unwrap_or(0.0);
+    if left_m <= arrive_range_m {
+        return Ok(());
+    }
+    let sunlit_k = ctx.options.limits.sunlit_k;
+    let snap = ctx.look(client, "choosing a side of the rock").await?;
+    // Where the sun is hot, the shaded side first, so that the ship arrives in cover.
+    let shade = if is_debris || snap.is_in_mild_sun(sunlit_k) {
+        None
+    } else {
+        compute_anti_sun_shade_point(client, ball_id, ROCK_CLEARANCE_M).await.ok()
+    };
+    if let Some(place) = shade.filter(|place| place.distance_from_ship_m > 300.0) {
+        // A ship in some other shadow cannot tell how hot the sun is here. When it turns out to be mild, it is
+        // enough to have the rock in reach.
+        let behind_m = norm(sub(place.shade_point, place.target_centre)) - place.target_radius_m;
+        let in_reach_m = arrive_range_m - behind_m - 2.0 * POINT_GAP_M;
+        let gaps_m = [in_reach_m, 150.0].into_iter().skip(usize::from(!snap.is_shaded(sunlit_k)));
+        for gap_m in gaps_m {
+            let flown = fly_into_shade(client, place.clone(), ROCK_CLEARANCE_M, gap_m, ctx).await?;
+            if flown["shaded"] == true {
+                break;
+            }
+        }
+        let way = client.call("get_direction", json!({"ball_id": ball_id})).await;
+        left_m = way.ok().and_then(|way| way["distance"].as_f64()).unwrap_or(left_m);
+    }
+    if left_m > arrive_range_m {
+        approach_object_for_harvest(client, ball_id, fly_gap_m, arrive_range_m, ctx).await?;
+    }
+    Ok(())
+}
+
+/// Whether `object` is a piece of a container that was cut open.
+fn is_debris(object: &Value) -> bool {
+    object["group_name"] == "Cuttable Container Debris"
 }
 
 /// Executes `Step::Harvest`: checks lens & optional clear exit, approaches rocks into laser range,
@@ -798,6 +846,7 @@ pub async fn execute_harvest(
     let mut by_products = false;
     let mut spent: HashSet<String> = HashSet::new();
     let mut used_up: Vec<Rock> = Vec::new();
+    let mut left_out: Vec<String> = Vec::new();
     let mut last_ball_id = String::new();
     let cut_duration = params.cut_s.unwrap_or(DEFAULT_CUT_S).max(1);
     let search_range_m = params
@@ -978,25 +1027,17 @@ pub async fn execute_harvest(
             );
         }
 
-        let is_debris = target_obj["group_name"] == "Cuttable Container Debris";
-        let arrive_range = if is_debris { 250.0 } else { 2_500.0 };
-        let fly_gap = if is_debris { 180.0 } else { 1_500.0 };
-        if dist > arrive_range {
-            // The shaded side first, so that the ship arrives in cover and within reach of its laser.
-            let shade = if is_debris {
-                None
-            } else {
-                compute_anti_sun_shade_point(client, &ball_id, ROCK_CLEARANCE_M).await.ok()
+        let is_debris = is_debris(&target_obj);
+        if let Err(err) = get_into_reach(client, &target_obj, &ball_id, ctx).await {
+            let Some(why) = err.downcast_ref::<NoWay>().map(NoWay::to_string) else {
+                return Err(err);
             };
-            let mut left_m = dist;
-            if let Some(place) = shade.filter(|place| place.distance_from_ship_m > 300.0) {
-                fly_into_shade(client, place, ROCK_CLEARANCE_M, 150.0, ctx).await?;
-                let way = client.call("get_direction", json!({"ball_id": ball_id})).await;
-                left_m = way.ok().and_then(|way| way["distance"].as_f64()).unwrap_or(dist);
+            if let Some(ref sink) = ctx.options.log {
+                sink.write("decision", "rock_left_out", json!({"ball_id": ball_id, "why": why}));
             }
-            if left_m > arrive_range {
-                approach_object_for_harvest(client, &ball_id, fly_gap, arrive_range, ctx).await?;
-            }
+            left_out.push(why);
+            spent.insert(ball_id);
+            continue;
         }
 
         let mut snap = read_safety_snapshot(client, &ctx.options.limits).await?;
@@ -1138,8 +1179,11 @@ pub async fn execute_harvest(
             0 => String::new(),
             n => format!("; {n} place(s) with nothing left to cut"),
         };
+        let left_out_note = left_out.last().map_or_else(String::new, |why| {
+            format!("; {} left out, the last because {why}", left_out.len())
+        });
         bail!(
-            "no harvestable \"{}\" targets found within {:.0} km (saw {}{used_up_note}; scans={}, unresolved_sigs={}/{}{nearest_sig_note})",
+            "no harvestable \"{}\" targets found within {:.0} km (saw {}{used_up_note}{left_out_note}; scans={}, unresolved_sigs={}/{}{nearest_sig_note})",
             params.kind,
             search_range_m / 1_000.0,
             seen_summary,
@@ -1382,7 +1426,7 @@ mod tests {
     use crate::exec::leap_game::LeapGame;
     use crate::runner::RunOptions;
     use crate::safety::SafetyLimits;
-    use ghost_world::shapes::{norm, sub};
+    use ghost_world::shapes::{Vec3, norm, sub};
     use gmind_client::MockClient;
 
     fn fast_opts() -> RunOptions {
@@ -1665,28 +1709,73 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_far_rock_is_cut_from_its_shaded_side() {
+    async fn a_far_rock_is_cut_from_its_shaded_side_where_the_sun_is_hot() {
         let (rock, place) = ([500_000.0, 0.0, 0.0], [501_700.0, 0.0, 0.0]);
+        for (here, leaps) in [
+            ([440_000.0, 0.0, 0.0], 1),
+            ([500_000.0, 0.0, 60_000.0], 1),
+            ([492_000.0, 0.0, 0.0], 0),
+            // In the shadow of something else, where the ship cannot tell how hot the sun is.
+            ([495_000.0, 6_024.0, 0.0], 0),
+        ] {
+            for sun_k in [560.0, 22.7] {
+                let mut game = LeapGame::new(here, rock, 60.0);
+                game.others.push(("hulk", [493_000.0, 6_000.0, 0.0], 500.0));
+                (game.rock, game.sunny_k, game.sun_k) = (Some((rock, 500.0)), 200.0, sun_k);
+                cut_one(&mut game).await.unwrap();
+                let from = format!("from {here:?} in the sun of {sun_k} K");
+                let (off_m, left_m) = (norm(sub(place, game.position)), norm(sub(rock, game.position)) - 500.0);
+                assert!(left_m < 2_500.0, "{from}: cut {left_m:.0} m from the rock");
+                assert_eq!(off_m < 210.0, sun_k == 560.0, "{from}: cut {off_m:.0} m from the place in the shade");
+                assert_eq!((game.engaged.len(), game.cuts_s.len()), (leaps, 1), "{from}");
+            }
+        }
+    }
+
+    /// One cut of 10 s into the nearest rock.
+    async fn cut_one(game: &mut LeapGame) -> Result<Value> {
         let yields = BTreeMap::from([("Silicate Ore".to_owned(), 1.0)]);
-        for (here, leaps) in [([440_000.0, 0.0, 0.0], 1), ([500_000.0, 0.0, 60_000.0], 1), ([492_000.0, 0.0, 0.0], 0)] {
-            let mut game = LeapGame::new(here, rock, 60.0);
-            (game.rock, game.sunny_k) = (Some((rock, 500.0)), 200.0);
-            let params = HarvestParams {
-                target: None,
-                kind: "Silicate",
-                stock: 0.0,
-                yields: &yields,
-                max_cuts: Some(1),
-                cut_s: Some(10),
-                max_rock_s: None,
-                search_range_m: None,
-                require_clear_exit: None,
-            };
-            let opts = RunOptions::default();
-            execute_harvest(&mut game, &params, &mut ExecContext::new(0.0, &opts)).await.unwrap();
-            let off_m = norm(sub(place, game.position));
-            assert!(off_m < 210.0, "from {here:?}: cut {off_m:.0} m from the place in the shade");
-            assert_eq!((game.engaged.len(), game.cuts_s.len()), (leaps, 1), "from {here:?}");
+        let params = HarvestParams {
+            target: None,
+            kind: "Silicate",
+            stock: 0.0,
+            yields: &yields,
+            max_cuts: Some(1),
+            cut_s: Some(10),
+            max_rock_s: None,
+            search_range_m: None,
+            require_clear_exit: None,
+        };
+        let opts = RunOptions::default();
+        execute_harvest(game, &params, &mut ExecContext::new(0.0, &opts)).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rock_that_the_ship_finds_no_way_to_is_left_out() {
+        let rock = [500_000.0, 0.0, 0.0];
+        let wandering = |from_x: f64, sun_k: f64, wall: fn(Vec3, Vec3) -> bool| {
+            let mut game = LeapGame::new([from_x, 0.0, 0.0], rock, 60.0);
+            (game.rock, game.sunny_k, game.sun_k) = (Some((rock, 500.0)), 200.0, sun_k);
+            (game.wall, game.wanders) = (wall, true);
+            game
+        };
+        let behind_it: fn(Vec3, Vec3) -> bool = |_, to| to[0] > 500_600.0;
+        let before_it: fn(Vec3, Vec3) -> bool = |_, to| to[0] > 494_000.0;
+        // Something stands behind the rock. Only in a hot sun the ship has to go there.
+        let mut unhindered = wandering(440_000.0, 22.7, |_, _| false);
+        cut_one(&mut unhindered).await.unwrap();
+        let mut game = wandering(440_000.0, 22.7, behind_it);
+        cut_one(&mut game).await.unwrap();
+        assert_eq!((game.time_s, game.cuts_s.len()), (unhindered.time_s, 1));
+        for (from_x, sun_k, wall, why, within_s) in [
+            (440_000.0, 560.0, behind_it, "travel ended 1.3 km short", 300.0),
+            (440_000.0, 22.7, before_it, "travel ended 4.0 km short", 300.0),
+            (491_000.0, 22.7, before_it, "the approach did not end in time", 400.0),
+        ] {
+            let mut game = wandering(from_x, sun_k, wall);
+            let err = cut_one(&mut game).await.unwrap_err().to_string();
+            assert!(err.contains(&format!("1 left out, the last because {why}")), "{err}");
+            assert!(game.stops > 0 && game.time_s < within_s, "{why}: gave up after {:.0} s", game.time_s);
         }
     }
 

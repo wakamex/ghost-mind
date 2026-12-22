@@ -503,6 +503,12 @@ impl SafetySnapshot {
         self.external_k < sunlit_k
     }
 
+    /// Whether the sun shines on the ship and is too weak to heat it much, so that nothing around needs shade.
+    pub(crate) fn is_in_mild_sun(&self, sunlit_k: f64) -> bool {
+        // The game says 295 K inside a station and for up to 30 s after a landing.
+        self.is_shaded(sunlit_k) && ![ghost_world::SHADOW_TEMP_K, 295.0].contains(&self.external_k)
+    }
+
     /// Projects this live telemetry snapshot (plus optional local overlay avoid zones) into the
     /// shared `ghost_world::WorldState` consumed by `evaluate_safety_filter`.
     pub fn to_world_state(&self, avoid_zones: &[AvoidZone]) -> WorldState {
@@ -2098,6 +2104,15 @@ mod tests {
         // Any amount above zero makes the daemon's low-fuel guard start a refuel.
         assert_eq!(fuel_in_cargo(&[0.9; 23]), Some(0.0));
         assert_eq!(fuel_in_cargo(&[0.9, 40.5]), Some(40.5));
+    }
+
+    #[test]
+    fn only_a_reading_from_the_weak_sun_itself_says_that_the_sun_is_mild() {
+        // In a shadow, in weak sunlight, inside a station or just after a landing, and in a hot sun.
+        for (external_k, mild) in [(2.7, false), (22.7, true), (295.0, false), (560.0, false)] {
+            let snap = SafetySnapshot { external_k, ..safe_snapshot() };
+            assert_eq!(snap.is_in_mild_sun(300.0), mild, "{external_k} K");
+        }
     }
 
     #[test]

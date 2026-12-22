@@ -393,11 +393,22 @@ pub(crate) async fn flight_end(client: &mut impl GhostClient) -> Option<String> 
     guided["flight"].is_null().then(|| guided["last_end"].as_str().unwrap_or_default().to_owned())
 }
 
-/// Fails when the game says that the last guided flight ended before its end, as when it finds no way
-/// around something.
+/// Why the ship did not get to where it was sent, as when the game finds no way around something.
+#[derive(Debug)]
+pub(crate) struct NoWay(pub String);
+
+impl std::fmt::Display for NoWay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoWay {}
+
+/// Fails with [`NoWay`] when the game says that the last guided flight ended before its end.
 pub(crate) async fn ensure_arrived(client: &mut impl GhostClient) -> Result<()> {
     let end = flight_end(client).await.unwrap_or_default();
-    ensure!(end.is_empty() || end.starts_with("arrived"), "the flight ended short: {end}");
+    ensure!(end.is_empty() || end.starts_with("arrived"), NoWay(format!("the flight ended short: {end}")));
     Ok(())
 }
 
@@ -554,6 +565,8 @@ async fn travel(
     let mut hops = 0usize;
     let mut leaps_used = 0usize;
     let max_hops = 8usize;
+    let mut leg_from_m = 0.0;
+    let mut leg_since = tokio::time::Instant::now();
 
     loop {
         let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
@@ -583,13 +596,22 @@ async fn travel(
         if hops == 0 {
             wait_for_flight_unsuppressed(client, ctx.options).await;
         } else {
-            let end = flight_end(client).await.unwrap_or_else(|| "still under way".into());
-            if hops >= max_hops || end.starts_with("blocked") {
+            let end = flight_end(client).await;
+            // A flight that is still under way after twice the time its way takes finds no way there.
+            let wanders = end.is_none() && {
+                let ship = client.call("get_ship_state", json!({})).await.unwrap_or_default();
+                let flown_m = ship["max_speed"].as_f64().unwrap_or(0.0) * leg_since.elapsed().as_secs_f64();
+                flown_m > 2.0 * leg_from_m
+            };
+            let end = end.unwrap_or_else(|| "still under way".into());
+            if hops >= max_hops || wanders || end.starts_with("blocked") {
                 let _ = client.call("stop", json!({})).await;
-                bail!("travel ended {:.1} km short after {hops} legs: {end}", dist / 1_000.0);
+                let why = format!("travel ended {:.1} km short after {hops} legs: {end}", dist / 1_000.0);
+                return Err(NoWay(why).into());
             }
         }
         hops += 1;
+        (leg_from_m, leg_since) = (dist, tokio::time::Instant::now());
 
         let mut beside = (leap_into_reach && dist >= MULTIHOP_LEAP_MIN_M)
             .then(|| aim_beside(here, destination, gap_m))
@@ -613,7 +635,7 @@ async fn travel(
                 DetourReply::Clear => known_clear = true,
                 DetourReply::Shut => {
                     let _ = client.call("stop", json!({})).await;
-                    bail!("detour hook reported destination corridor shut");
+                    return Err(NoWay("detour hook reported destination corridor shut".into()).into());
                 }
                 DetourReply::LeapVia { point } => {
                     leg_target = point;
@@ -1698,6 +1720,17 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.to_string(), "travel ended 168.0 km short after 8 legs: still under way");
         assert!(game.engaged.is_empty(), "a Leap started off the line");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_ship_gets_there_on_its_second_leg() {
+        let target = [511_500.0, 0.0, 0.0];
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], target, 0.0);
+        game.cruise_mps = 30.0;
+        let opts = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let out = travel_point_multihop(&mut game, target, POINT_GAP_M, &mut ctx).await.unwrap();
+        assert_eq!((&out["hops"], game.stops), (&json!(2), 1), "{out}");
     }
 
     #[tokio::test]

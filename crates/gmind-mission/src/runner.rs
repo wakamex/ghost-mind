@@ -16,7 +16,7 @@ use crate::fuel::{FuelPolicy, check_bingo_fuel_for_cast, compute_fuel_headroom};
 use crate::exec::laid_cast::execute_laid_cast;
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
-    MULTIHOP_LEAP_MIN_M, WaypointDetourHook, ensure_arrived, fly_into_shade, fly_point, order_flight,
+    MULTIHOP_LEAP_MIN_M, NoWay, WaypointDetourHook, ensure_arrived, fly_into_shade, fly_point, order_flight,
     travel_near, travel_point_multihop,
 };
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, Trend, arrival_due, up_to, wait_for};
@@ -1505,7 +1505,7 @@ pub(crate) async fn monitor_guided_flight(
         }
         if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
             let _ = client.call("stop", json!({})).await;
-            bail!("guided flight did not finish before safety poll timeout");
+            return Err(NoWay("guided flight did not finish before safety poll timeout".into()).into());
         }
         lease.tick(client).await;
         let snap = read_safety_snapshot(client, &options.limits).await?;

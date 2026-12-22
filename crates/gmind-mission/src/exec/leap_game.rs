@@ -44,7 +44,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
-const CRUISE_MPS: f64 = 77.7;
 const TURN_RAD_S: f64 = 0.7;
 const STEP_S: f64 = 0.01;
 const READ_S: f64 = 0.05;
@@ -158,6 +157,8 @@ pub(crate) struct LeapGame {
     pub velocity: Vec3,
     pub nose: Vec3,
     pub leap_mps: f64,
+    /// Its top speed without a Leap.
+    pub cruise_mps: f64,
     pub mass_kg: f64,
     pub capacitor_mj: f64,
     /// The game holds the ship, as it does for a while after a cast lands: it does not turn.
@@ -169,6 +170,8 @@ pub(crate) struct LeapGame {
     pub rock_hull: Option<(Vec3, f64)>,
     /// How warm the ship is outside of that shadow.
     pub sunny_k: f64,
+    /// Temperature outside in the sun.
+    pub sun_k: f64,
     /// Time and position of every Leap engagement and release.
     pub engaged: Vec<(f64, Vec3)>,
     pub released: Vec<(f64, Vec3)>,
@@ -322,6 +325,8 @@ pub(crate) struct LeapGame {
     pub blocked: usize,
     /// Whether a wall stands between two places. A flight into one ends there, also one that goes around.
     pub wall: fn(Vec3, Vec3) -> bool,
+    /// Whether the game goes on looking for a way around the wall instead of ending the flight there.
+    pub wanders: bool,
     /// Whether the last flight goes around what is in its way.
     pub goes_around: bool,
     last_end: Value,
@@ -415,12 +420,14 @@ impl LeapGame {
             velocity: [0.0; 3],
             nose: add(scale(line, off.cos()), scale(side, off.sin())),
             leap_mps: 6_996.0,
+            cruise_mps: 77.7,
             mass_kg: 1_750_000.0,
             capacitor_mj: 250.0,
             held: false,
             rock: None,
             rock_hull: None,
             sunny_k: 480.0,
+            sun_k: 560.0,
             engaged: Vec::new(),
             released: Vec::new(),
             stops: 0,
@@ -520,6 +527,7 @@ impl LeapGame {
             looks_round_s: 0.0,
             sets_off_s: 0.0,
             blocked: 0,
+            wanders: false,
             wall: |_, _| false,
             goes_around: false,
             last_end: Value::Null,
@@ -672,13 +680,15 @@ impl LeapGame {
     }
 
     fn shaded(&self) -> bool {
+        let is_behind = |centre: Vec3, radius: f64| {
+            let away_from_sun = normalize(centre).unwrap();
+            let from_centre = sub(self.position, centre);
+            let behind = dot(from_centre, away_from_sun);
+            behind > 0.0 && norm(sub(from_centre, scale(away_from_sun, behind))) < radius
+        };
         self.rock.is_none_or(|(centre, radius)| {
             let (off, radius) = self.rock_hull.unwrap_or(([0.0; 3], radius));
-            let centre = add(centre, off);
-            let away_from_sun = normalize(centre).unwrap();
-            let from_rock = sub(self.position, centre);
-            let behind = dot(from_rock, away_from_sun);
-            behind > 0.0 && norm(sub(from_rock, scale(away_from_sun, behind))) < radius
+            is_behind(add(centre, off), radius) || self.others.iter().any(|other| is_behind(other.1, other.2))
         })
     }
 
@@ -725,7 +735,7 @@ impl LeapGame {
                         self.end_flight("arrived");
                     }
                 } else if dot(self.nose, line) > 0.99 {
-                    push = scale(self.nose, CRUISE_MPS);
+                    push = scale(self.nose, self.cruise_mps);
                 }
             }
             if !self.leaping() {
@@ -737,11 +747,13 @@ impl LeapGame {
             if (self.wall)(self.position, next) {
                 assert!(!self.leaping(), "a Leap into the wall at {next:?}");
                 self.velocity = [0.0; 3];
-                self.end_flight("blocked: something is in the way");
+                if !(self.wanders && self.goes_around) {
+                    self.end_flight("blocked: something is in the way");
+                }
             } else {
                 self.position = next;
             }
-            if !self.goes_around || self.leaping() || norm(self.velocity) > 2.0 * CRUISE_MPS {
+            if !self.goes_around || self.leaping() || norm(self.velocity) > 2.0 * self.cruise_mps {
                 for (centre, radius) in self.rock.iter().chain(&self.gate) {
                     let from_centre = norm(sub(self.position, *centre));
                     assert!(
@@ -1092,7 +1104,7 @@ impl LeapGame {
                 "max_speed": if self.leaping() && self.time_s > self.engaged[self.engaged.len() - 1].0 + 1.0 {
                     self.leap_mps
                 } else {
-                    CRUISE_MPS
+                    self.cruise_mps
                 },
                 "radius": 28.3
             }),
@@ -1208,7 +1220,7 @@ impl LeapGame {
             "get_temperature" if self.shaded() => {
                 json!({"external": 2.7, "internal": self.ship.internal_k, "overheat_at": 500.0})
             }
-            "get_temperature" => json!({"external": 560.0, "internal": self.sunny_k, "overheat_at": 500.0}),
+            "get_temperature" => json!({"external": self.sun_k, "internal": self.sunny_k, "overheat_at": 500.0}),
             "list_nearby" if args["mine"] == true => {
                 let ours = self.cans.iter().map(|(id, place)| {
                     json!({"ball_id": id, "group_name": "Cargo Container",
