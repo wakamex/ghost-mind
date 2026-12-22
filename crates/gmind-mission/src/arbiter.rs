@@ -1696,6 +1696,14 @@ pub fn mission_to_active_goal(
     })
 }
 
+/// Stops the client from drawing the game world, which it does again each time it starts. The log has a refusal, and
+/// the ship can be flown either way.
+async fn stop_drawing(client: &mut impl GhostClient) {
+    if client.call("get_render_off", json!({})).await.is_ok_and(|reply| reply["render_off"] == false) {
+        let _ = client.call("set_render_off", json!({"on": true})).await;
+    }
+}
+
 /// Lets a moment pass in which the ship is between two systems and can do nothing.
 async fn wait_for_system(config: &DaemonConfig, status: &mut DaemonStatus, signals: &EventSignals) {
     status.last_event = Some("system_loading_wait".into());
@@ -1802,6 +1810,7 @@ async fn run_arbiter_daemon_session_inner(
     }
 
     let mut ticks = 0u64;
+    let mut stops_drawing = config.render_off;
     let mut guard_escapes = 0u64;
     let mut stack_runs = 0u64;
     let started = Instant::now();
@@ -2112,6 +2121,11 @@ async fn run_arbiter_daemon_session_inner(
         if snap.in_space && snap.ship_ball_id.is_none() && snap.position.is_none() {
             wait_for_system(config, &mut status, &signals).await;
             continue;
+        }
+
+        // The client takes no such order before the ship has loaded.
+        if std::mem::take(&mut stops_drawing) {
+            Box::pin(stop_drawing(client)).await;
         }
 
         // Staggered `list_overview` (20 s parked / 6 s moving) to keep live dashboard consumers fresh.
@@ -4255,6 +4269,7 @@ mod tests {
             fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
+            render_off: false,
             tick_interval: Duration::ZERO,
             max_ticks: 2,
         };
@@ -4411,6 +4426,7 @@ mod tests {
             fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
+            render_off: false,
             tick_interval: Duration::ZERO,
             max_ticks: 10,
         };
@@ -4523,6 +4539,7 @@ mod tests {
             fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
+            render_off: false,
             tick_interval: Duration::ZERO,
             max_ticks: 32,
         };
@@ -4967,6 +4984,7 @@ mod tests {
             fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
+            render_off: false,
             tick_interval: Duration::ZERO,
             max_ticks: 2,
         };
@@ -5092,6 +5110,7 @@ mod tests {
             fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
+            render_off: false,
             tick_interval: Duration::ZERO,
             max_ticks: 2,
         };
@@ -5199,6 +5218,7 @@ mod tests {
             fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
+            render_off: false,
             tick_interval: Duration::ZERO,
             max_ticks: 2,
         };
@@ -5668,6 +5688,7 @@ mod tests {
             fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
+            render_off: false,
             tick_interval: Duration::ZERO,
             max_ticks: 2,
         };
@@ -5779,6 +5800,7 @@ mod tests {
             fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
+            render_off: false,
             tick_interval: Duration::ZERO,
             max_ticks: 2,
         };
@@ -5891,6 +5913,7 @@ mod tests {
             fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
+            render_off: false,
             tick_interval: Duration::ZERO,
             max_ticks: 2,
         };
@@ -5999,6 +6022,7 @@ mod tests {
             fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
+            render_off: false,
             tick_interval: Duration::ZERO,
             max_ticks: 1,
         };
@@ -6071,6 +6095,7 @@ mod tests {
             fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
+            render_off: false,
             tick_interval: Duration::ZERO,
             max_ticks: 1,
         };
@@ -6223,6 +6248,7 @@ mod tests {
                     fight_back: false,
                     hooks: Vec::new(),
                     detour_hook: None,
+                    render_off: false,
                     tick_interval: Duration::ZERO,
                     max_ticks,
                 };
@@ -6315,6 +6341,7 @@ mod tests {
             fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
+            render_off: !game.drawing.is_empty(),
             tick_interval: Duration::from_secs(1),
             max_ticks,
         };
@@ -6974,6 +7001,20 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn the_daemon_stops_a_client_from_drawing_as_soon_as_the_ship_has_loaded() {
+        // What the client does before and after, and how many orders it gets.
+        for (before, after, orders) in [("on", "off", 1), ("off", "off", 0), ("always", "always", 1), ("", "", 0)] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            (game.drawing, game.jumped_s) = (before, Some(-6.2)); // the ship is nowhere until 2.2 s
+            let wait = r#"[{"do": "wait", "seconds": 1, "parked_ok": 12}]"#;
+            let (_, log) = watch_game(&mut game, &format!("drawing_{before}"), 40, Some(wait)).await;
+            assert_eq!((game.drawing, game.calls.get("set_render_off").map_or(0, |n| *n)), (after, orders));
+            assert_eq!(game.calls.contains_key("get_render_off"), !before.is_empty());
+            assert_eq!(named(&log, "mission_done").len(), 1, "{before}: {log:#?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn daemon_that_starts_in_the_middle_of_a_leap_lets_it_go() {
         let (mut game, _) = game_with_far_shade();
         game.call("activate_module", json!({"module_id": 102})).await.unwrap();
@@ -7108,6 +7149,7 @@ mod tests {
                 fight_back: false,
                 hooks: Vec::new(),
                 detour_hook: None,
+                render_off: false,
                 tick_interval: Duration::ZERO,
                 max_ticks: 4,
             };

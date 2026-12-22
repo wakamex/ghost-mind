@@ -967,6 +967,10 @@ enum DaemonCommand {
         /// Timeout in milliseconds for each `--detour-hook` query (default 1500 ms).
         #[arg(long = "detour-hook-timeout-ms", default_value_t = 1500)]
         detour_hook_timeout_ms: u64,
+        /// Stop the client from drawing the game world after each connection to it, which saves one or two processor
+        /// cores where only programs play. Needs the `ui` scope; a refusal is only logged.
+        #[arg(long = "render-off")]
+        render_off: bool,
         /// Dead-man silence timeout in seconds (default 20 s; 0 disables): if the owner loop or
         /// watch.ndjson goes silent for this long, Pipe 2 proactively releases the writer lease
         /// and launches `--fallback-cmd` so a standby guard can take over with no gap.
@@ -1436,6 +1440,7 @@ async fn rt_dispatch(
                         hooks,
                         detour_hook,
                         detour_hook_timeout_ms,
+                        render_off,
                         deadman_timeout_s,
                         fallback_cmd,
                         on_client_exit,
@@ -1459,6 +1464,7 @@ async fn rt_dispatch(
                     &hooks,
                     detour_hook.as_deref(),
                     detour_hook_timeout_ms,
+                    render_off,
                     deadman_timeout_s,
                     fallback_cmd.as_deref(),
                     on_client_exit.as_deref(),
@@ -4391,6 +4397,7 @@ async fn cmd_daemon_run(
     hook_specs: &[String],
     detour_hook_spec: Option<&str>,
     detour_hook_timeout_ms: u64,
+    render_off: bool,
     deadman_timeout_s: u64,
     fallback_cmd: Option<&str>,
     on_client_exit: Option<&str>,
@@ -4416,6 +4423,7 @@ async fn cmd_daemon_run(
         cfg.duel_policy_path = Some(dp);
     }
     cfg.fight_back = fight_back;
+    cfg.render_off = render_off;
     for spec in hook_specs {
         cfg.hooks.push(PluginHook::parse_spec(spec)?);
     }

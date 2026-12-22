@@ -240,6 +240,9 @@ pub(crate) struct LeapGame {
     pub ore_room: f64,
     /// Whether the box that tells of a full hold is open.
     pub full_box: bool,
+    /// Whether the client draws the game world: "on", "off", or "always" when it refuses to stop. The daemon is told
+    /// to stop it unless this is empty.
+    pub drawing: &'static str,
     /// Centre and radius of a stargate to SYS-B, system 30,000,002.
     pub gate: Option<(Vec3, f64)>,
     /// When the ship was sent through the gate.
@@ -464,6 +467,7 @@ impl LeapGame {
             aboard: 0.0,
             ore_room: f64::INFINITY,
             full_box: false,
+            drawing: "",
             gate: None,
             jumped_s: None,
             gate_loads_s: VecDeque::new(),
@@ -981,6 +985,14 @@ impl LeapGame {
                 self.jumped_s = Some(self.time_s);
                 self.end_flight("jumping");
                 json!({"issued": true, "gate": "npc"})
+            }
+            "get_render_off" => json!({"render_off": self.drawing == "off"}),
+            "set_render_off" if self.drawing == "always" || matches!(self.jump_stage(), 1 | 2) => {
+                return Some(Err(anyhow!(GameError::new(-32000, "client", "refused"))));
+            }
+            "set_render_off" => {
+                self.drawing = if args["on"] == true { "off" } else { "on" };
+                json!({"render_off": args["on"]})
             }
             "list_ships" | "get_vitals" if self.jump_stage() == 1 => {
                 let why = match command {

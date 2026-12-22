@@ -578,6 +578,7 @@ fn atlas_and_daemon_cli_helpers_work_offline() {
     assert!(run_help.status.success());
     let run_text = String::from_utf8_lossy(&run_help.stdout);
     assert!(run_text.contains("--detour-hook-timeout-ms"));
+    assert!(run_text.contains("--render-off"));
     assert!(run_text.contains("--overlay"));
     assert!(run_text.contains("--deadman-timeout-s"));
     assert!(run_text.contains("--fallback-cmd"));

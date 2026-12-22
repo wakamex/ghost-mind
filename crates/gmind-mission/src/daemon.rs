@@ -1848,6 +1848,8 @@ pub struct DaemonConfig {
     pub fight_back: bool,
     pub hooks: Vec<PluginHook>,
     pub detour_hook: Option<WaypointDetourHook>,
+    /// Stop the client from drawing the game world after each connection to it.
+    pub render_off: bool,
     pub tick_interval: Duration,
     /// Optional cap on total idle/active ticks (0 = run indefinitely until `--stop`).
     pub max_ticks: u64,
@@ -1866,6 +1868,7 @@ impl DaemonConfig {
             fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
+            render_off: false,
             tick_interval: Duration::from_secs(1),
             max_ticks: 0,
         })
@@ -2907,6 +2910,7 @@ mod tests {
             fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
+            render_off: false,
             tick_interval: Duration::ZERO,
             max_ticks: 10,
         };
@@ -2989,6 +2993,7 @@ mod tests {
             fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
+            render_off: false,
             tick_interval: Duration::ZERO,
             max_ticks: 2,
         };
@@ -3300,6 +3305,7 @@ mod tests {
             fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
+            render_off: false,
             tick_interval: Duration::from_secs(1),
             max_ticks: 12,
         };
