@@ -420,6 +420,33 @@ fn stack_cli_add_explain_and_remove_work_offline() {
         .unwrap();
     assert!(rm.status.success(), "{}", String::from_utf8_lossy(&rm.stderr));
 
+    let by_hand = |args: &[&str]| {
+        let mut add = Command::new(gmind_bin());
+        let out = add.args(["stack", "add"]).arg(&stack_path).args(["--priority", "1"]).args(args).output().unwrap();
+        let stack = std::fs::read_to_string(&stack_path).unwrap();
+        (out.status.success(), stack, String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let steps = || std::fs::read_to_string(tmp.join("by-hand.json")).unwrap();
+    let (added, stack, err) = by_hand(&["--step", "creche_exit"]);
+    assert!(added && stack.contains("\"creche_exit-") && steps().contains("creche_exit"), "{stack}\n{err}");
+    let travel = r#"{"do": "travel", "target": "12345", "gap": 500}"#;
+    let (added, stack, err) = by_hand(&["--step", "undock", "--step", travel]);
+    assert!(added && stack.contains("\"undock-") && !stack.contains("creche_exit"), "{stack}\n{err}");
+    assert!(stack.contains("shade-run"), "the missions stay: {stack}");
+    let flown = steps();
+    assert!(flown.find("undock").unwrap() < flown.find("12345").unwrap(), "{flown}");
+    for (wrong, why) in [
+        (&["--step", "fly there"][..], "unknown plain-text step verb"),
+        (&["--step", r#"{"do": "travel"}"#], "travel_missing_destination"),
+        (&["--step", "# nothing"], "--step holds no step"),
+        (&["--step", "undock", "missions/x.gmind"], "cannot be used with"),
+        (&[], "required arguments"),
+    ] {
+        let (added, now, err) = by_hand(wrong);
+        assert!(!added && err.contains(why), "{wrong:?}: {err}");
+        assert_eq!((now, steps()), (stack.clone(), flown.clone()), "{wrong:?} changed the stack");
+    }
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

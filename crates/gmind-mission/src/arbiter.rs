@@ -6349,6 +6349,29 @@ mod tests {
         records.filter(|record| record["kind"] == "decision").collect()
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_step_added_during_a_flight_goes_first_and_the_mission_then_goes_on() {
+        let dir = temp_dir("by_hand");
+        let entry = |id: &str, priority: u32, point: Vec3| {
+            let path = dir.join(format!("{id}.json"));
+            std::fs::write(&path, json!([{"do": "travel", "point": point, "gap": 100}]).to_string()).unwrap();
+            let (id, path) = (id.to_owned(), path.display().to_string());
+            crate::stack::StackFileEntry { id, priority, path, params: BTreeMap::new() }
+        };
+        let stack = |missions| crate::stack::StackFile { format: 1, missions };
+        let (stack_path, far, side) = (dir.join("stack.toml"), [503_000.0, 0.0, 0.0], [500_000.0, 0.0, 2_000.0]);
+        let (flight, by_hand) = (entry("flight", 2, far), entry("by-hand", 1, side));
+        crate::stack::save_stack_file(&stack_path, &stack(vec![flight.clone()])).unwrap();
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], far, 0.0);
+        let both = stack(vec![by_hand, flight]);
+        game.then = Some((10.0, Box::new(move || crate::stack::save_stack_file(&stack_path, &both).unwrap())));
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 120, None)).await.unwrap();
+        let done: Vec<Value> = named(&log, "mission_done").iter().map(|what| what["goal_id"].clone()).collect();
+        assert_eq!(done, ["by-hand", "flight"], "{:?}", game.flown_from);
+        assert!(norm(sub(game.position, far)) <= 160.0, "ended at {:?}", game.position);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Hot in sunlight with no cast drive, and a 6 km rock 60 km off that casts the only shade.
     fn game_with_far_shade() -> (LeapGame, Vec3) {
         let rock = [500_000.0, 0.0, 60_000.0];

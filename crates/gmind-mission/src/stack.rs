@@ -250,10 +250,13 @@ pub fn load_stack_file(path: &Path) -> Result<StackFile> {
     Ok(sf)
 }
 
-/// Saves a `StackFile` to TOML.
+/// Saves a `StackFile` to TOML. It takes the place of the old file at once: a daemon that read an empty or half
+/// a file would drop the missions it flies.
 pub fn save_stack_file(path: &Path, stack: &StackFile) -> Result<()> {
     let text = toml::to_string_pretty(stack).context("serializing stack file")?;
-    std::fs::write(path, text)
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, text)
+        .and_then(|()| std::fs::rename(&tmp, path))
         .with_context(|| format!("writing stack file {}", path.display()))
 }
 
@@ -1718,6 +1721,22 @@ mod tests {
             source: None,
             mission: parse_mission_doc_str(src).unwrap(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_that_reads_the_stack_while_it_is_saved_sees_the_old_one() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stack.toml");
+        save_stack_file(&path, &StackFile { format: 7, missions: Vec::new() }).unwrap();
+        let mut reader = std::fs::File::open(&path).unwrap();
+        save_stack_file(&path, &StackFile::default()).unwrap();
+        let mut seen = String::new();
+        reader.read_to_string(&mut seen).unwrap();
+        assert!(seen.contains("format = 7"), "{seen:?}");
+        assert_eq!(load_stack_file(&path).unwrap(), StackFile::default());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

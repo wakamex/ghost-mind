@@ -21,7 +21,7 @@ use gmind_mission::{
     ghost_world, import_pack, lint_mission, list_pack_missions, load_default_atlas,
     load_default_overlay, load_default_roster, load_overlay_from, load_roster_from,
     load_stack_file, load_stacked_missions_from_file, mission_json_schema, mission_sha256,
-    parse_cli_mission_spec, parse_mission_doc_file, parse_officer_snippet, probe_live_wire_schema,
+    parse_cli_mission_spec, parse_mission_doc_file, parse_mission_doc_str, parse_officer_snippet, probe_live_wire_schema,
     read_daemon_status, read_safety_snapshot, replay_wire_logs, resolve_mission_path, run_arbiter_daemon_session,
     run_mission, run_shadow_session, run_stack_watched, run_update, save_overlay_to,
     save_roster_to, save_stack_file, spawn_detached_command, split_signed_mission_text,
@@ -518,8 +518,13 @@ enum StackCommand {
         /// Parameter bindings as KEY=VALUE (repeatable).
         #[arg(long = "param", value_name = "KEY=VALUE")]
         params: Vec<String>,
+        /// A step to fly, without a mission file: a line of a plain-text mission or a JSON step object
+        /// (repeatable). Takes the place of what was last added this way.
+        #[arg(long = "step", value_name = "STEP", conflicts_with_all = ["mission", "params"])]
+        steps: Vec<String>,
         /// Path to the mission file to add to the stack.
-        mission: PathBuf,
+        #[arg(required_unless_present = "steps")]
+        mission: Option<PathBuf>,
     },
 
     /// Remove a mission by id from a TOML stack manifest file.
@@ -3625,6 +3630,26 @@ fn load_stack_inputs(
     Ok(missions)
 }
 
+/// Writes the mission that flies these steps beside a stack file. Returns its full path, and the kind of its
+/// first step.
+fn write_steps_by_hand(stack_file: &Path, texts: &[String]) -> Result<(PathBuf, &'static str)> {
+    let mut steps = Vec::new();
+    for text in texts {
+        let is_json = text.trim_start().starts_with('{');
+        let mission = if is_json { format!("[{text}]") } else { text.clone() };
+        steps.extend(parse_mission_doc_str(&mission).with_context(|| format!("step `{text}`"))?.steps);
+    }
+    let kind = steps.first().context("--step holds no step")?.step.kind();
+    let text = serde_json::to_string_pretty(&steps)?;
+    let lint = lint_mission(&parse_mission_doc_str(&text)?, LintOptions { strict: false });
+    if let Some(error) = lint.diagnostics.iter().find(|d| d.severity == Severity::Error) {
+        bail!("lint error ({}): {}", error.code, error.message);
+    }
+    let path = std::path::absolute(stack_file)?.with_file_name("by-hand.json");
+    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    Ok((path, kind))
+}
+
 async fn cmd_stack(
     program: &str,
     character: Option<&str>,
@@ -3813,12 +3838,20 @@ async fn cmd_stack(
             priority,
             id,
             params,
+            steps,
             mission,
         } => {
             if priority == 0 {
                 bail!("priority 0 is reserved for safety; use 1 or higher");
             }
-            let mission = resolve_cli_mission(&mission)?;
+            let (mission, id) = match mission {
+                Some(mission) => (resolve_cli_mission(&mission)?, id),
+                None => {
+                    let (path, kind) = write_steps_by_hand(&file, &steps)?;
+                    // The daemon flies each id only once.
+                    (path, id.or_else(|| Some(format!("{kind}-{}", now_unix_ms() / 1_000))))
+                }
+            };
             let parsed_params = parse_cli_params(&params)?;
             let loaded = parse_mission_doc_file(&mission, &parsed_params)?;
             let entry_id = id
@@ -3835,11 +3868,12 @@ async fn cmd_stack(
             } else {
                 StackFile::default()
             };
-            stack.missions.retain(|m| m.id != entry_id);
+            let path = mission.display().to_string();
+            stack.missions.retain(|m| m.id != entry_id && (steps.is_empty() || m.path != path));
             stack.missions.push(StackFileEntry {
                 id: entry_id.clone(),
                 priority,
-                path: mission.display().to_string(),
+                path,
                 params: parsed_params,
             });
             stack.missions.sort_by_key(|m| m.priority);
