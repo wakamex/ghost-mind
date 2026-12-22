@@ -791,7 +791,7 @@ async fn daemon_regains_control_after(loss: ControlLoss, name: &str) {
     };
     let deadline = Instant::now() + Duration::from_secs(25);
     if loss == ControlLoss::LoopHangs {
-        while Instant::now() < deadline && sessions() < 1 {
+        while Instant::now() < deadline && control.lock().unwrap().claims < 1 {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         // The loop reads its control file on every round, and reading from a pipe waits for its writer to end.
