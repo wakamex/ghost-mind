@@ -35,7 +35,7 @@
 //! and after `bore_s` on one aim the rock is gone within 12 m of it. The laser then cools for 2.3 s.
 
 use crate::daemon::EventSignals;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail, ensure};
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 use gmind_client::{GameError, GhostClient, KeptReply, MockClient};
 use serde_json::{Value, json};
@@ -170,7 +170,7 @@ pub(crate) struct LeapGame {
     pub velocity: Vec3,
     pub nose: Vec3,
     pub leap_mps: f64,
-    /// Its top speed without a Leap.
+    /// Its top speed without a Leap. At 0 the game refuses to fly it.
     pub cruise_mps: f64,
     pub mass_kg: f64,
     /// How many times the ship's real inertia its stats give.
@@ -341,6 +341,12 @@ pub(crate) struct LeapGame {
     /// How long requests have waited for room so far.
     no_room_s: f64,
     guided: Option<(Vec3, f64)>,
+    /// From when to when another program holds the writer lease.
+    pub other_writer_s: (f64, f64),
+    /// When this one was claimed, and when it was given back.
+    pub leases: Vec<(f64, bool)>,
+    /// Whether the last flight or Leap began under it, and so ends with it.
+    leased_flight: bool,
     /// How long a flight that goes around things stands and looks round first, as beside another hull.
     pub looks_round_s: f64,
     sets_off_s: f64,
@@ -557,6 +563,9 @@ impl LeapGame {
             requests_left: REQUESTS_AT_ONCE,
             no_room_s: 0.0,
             guided: None,
+            other_writer_s: (f64::INFINITY, f64::INFINITY),
+            leases: Vec::new(),
+            leased_flight: false,
             looks_round_s: 0.0,
             sets_off_s: 0.0,
             blocked: 0,
@@ -756,6 +765,13 @@ impl LeapGame {
             let (off, radius) = self.rock_hull.unwrap_or(([0.0; 3], radius));
             is_behind(add(centre, off), radius) || self.others.iter().any(|other| is_behind(other.1, other.2))
         })
+    }
+
+    /// The refusal of a claim or an act while another program holds the writer lease.
+    fn busy(&self) -> Result<()> {
+        let (from_s, until_s) = self.other_writer_s;
+        ensure!(self.time_s < from_s || self.time_s >= until_s, "control_busy: writer lease is held by \"other\"");
+        Ok(())
     }
 
     fn end_flight(&mut self, why: &str) {
@@ -1004,6 +1020,10 @@ impl LeapGame {
                         "client",
                         "The Leap is engaged: release it with stop or deactivate_module",
                     ))));
+                }
+                if self.cruise_mps == 0.0 {
+                    self.refused_flights += 1;
+                    return Some(Err(anyhow!(GameError::new(-32000, "can_move", "The ship cannot move: its max speed is 0"))));
                 }
                 if self.pitch != 0.0 {
                     self.refused_flights += 1;
@@ -1550,6 +1570,12 @@ impl GhostClient for LeapGame {
         self.take_requests(1).await;
         self.pass(takes_s).await;
         self.answers().await?;
+        if takes_s != READ_S && !self.holds_lease() {
+            self.busy()?;
+        }
+        if ["fly_to", "activate_module"].contains(&command) {
+            self.leased_flight = self.holds_lease();
+        }
         let reply = match self.reply(command, &arguments) {
             Some(reply) => reply,
             None => self.mock.call(command, arguments).await,
@@ -1589,8 +1615,27 @@ impl GhostClient for LeapGame {
         self.mock.holds_lease()
     }
 
+    async fn try_claim(&mut self, controller_id: &str, ttl_seconds: u32) -> Result<Value> {
+        self.take_requests(1).await;
+        self.pass(READ_S).await;
+        self.busy()?;
+        self.leases.push((self.time_s, true));
+        self.mock.try_claim(controller_id, ttl_seconds).await
+    }
+
     async fn renew(&mut self, ttl_seconds: u32) -> Result<Value> {
         self.mock.renew(ttl_seconds).await
+    }
+
+    async fn release(&mut self) -> Result<()> {
+        self.take_requests(1).await;
+        self.pass(READ_S).await;
+        self.leases.push((self.time_s, false));
+        if std::mem::take(&mut self.leased_flight) {
+            self.end_leap();
+            self.end_flight("stopped");
+        }
+        self.mock.release().await
     }
 
     async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {

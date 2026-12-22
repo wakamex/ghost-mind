@@ -4351,6 +4351,7 @@ mod tests {
             solar_system_id: 100,
             position: Some([10_000.0, 0.0, 0.0]),
             speed: 0.0,
+            max_speed: None,
             external_k: 650.0,
             internal_k: 480.0,
             overheat_at_k: 500.0,

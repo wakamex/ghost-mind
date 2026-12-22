@@ -339,6 +339,16 @@ impl GhostClient for MockClient {
         self.holds_lease
     }
 
+    async fn try_claim(&mut self, _controller_id: &str, _ttl_seconds: u32) -> Result<Value> {
+        self.holds_lease = true;
+        Ok(json!({"ok": true}))
+    }
+
+    async fn release(&mut self) -> Result<()> {
+        self.holds_lease = false;
+        Ok(())
+    }
+
     async fn renew(&mut self, _ttl_seconds: u32) -> Result<Value> {
         if !self.holds_lease {
             return Err(anyhow!(GameError::new(

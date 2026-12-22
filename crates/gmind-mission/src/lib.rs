@@ -38,7 +38,7 @@ pub use arbiter::{
     mission_to_active_goal, run_arbiter_daemon_session,
 };
 pub use daemon::{
-    CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, DAEMON_LEASE_RENEW_S, DAEMON_LEASE_TTL_S,
+    CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, DAEMON_CONTROLLER_ID, DAEMON_LEASE_RENEW_S, DAEMON_LEASE_TTL_S,
     DEFAULT_CLIENT_EXIT_AFTER_S, DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S,
     DaemonConfig, DaemonControl, DaemonHealth, DaemonReport, DaemonStatus, EventSignals,
     LEASE_HEARTBEAT_MAX_AGE, LIGHT_SECOND_M, LIGHT_YEAR_M, LeaseHeartbeat, MissionCheckpoint,

@@ -492,6 +492,7 @@ pub struct SafetySnapshot {
     pub solar_system_id: u64,
     pub position: Option<[f64; 3]>,
     pub speed: f64,
+    pub max_speed: Option<f64>,
     pub external_k: f64,
     pub internal_k: f64,
     pub overheat_at_k: f64,
@@ -540,6 +541,11 @@ impl SafetySnapshot {
 
     pub fn is_shaded(&self, sunlit_k: f64) -> bool {
         self.external_k < sunlit_k
+    }
+
+    /// Whether the ship has no speed to fly at, as while its Displacement Shield is up, or without fuel.
+    pub(crate) fn cannot_move(&self) -> bool {
+        self.max_speed == Some(0.0)
     }
 
     /// Whether the sun shines on the ship and is too weak to heat it much, so that nothing around needs shade.
@@ -1851,6 +1857,7 @@ pub fn snapshot_from_values(
         solar_system_id: ship["solar_system_id"].as_u64().unwrap_or(0),
         position: parse_vec3(&ship["position"]),
         speed: ship["speed"].as_f64().unwrap_or(0.0),
+        max_speed: ship["max_speed"].as_f64(),
         external_k: temp["external"].as_f64().unwrap_or(0.0),
         internal_k: temp["internal"].as_f64().unwrap_or(0.0),
         overheat_at_k: temp["overheat_at"].as_f64().unwrap_or(500.0),
@@ -2085,15 +2092,15 @@ pub(crate) struct Fight {
 }
 
 impl Fight {
-    /// Whether the ship rests in shade and nobody has attacked it for `FIGHT_OVER`. `struck` tells of a
-    /// hit or a lock since the last look, and `now` is the time of this one.
+    /// Whether the ship rests in shade, or cannot get to any, and nobody has attacked it for `FIGHT_OVER`.
+    /// `struck` tells of a hit or a lock since the last look, and `now` is the time of this one.
     pub fn is_over(&mut self, now: Duration, struck: bool, snap: &SafetySnapshot, sunlit_k: f64) -> bool {
         let last = self.damage.replace(snap.hull_damage);
         let more = last.is_some_and(|last| snap.hull_damage > last + 0.5);
         if struck || more || !snap.aggressors.is_empty() {
             self.last = Some(now);
         }
-        let rests = snap.speed < CRAFT_PARKED_SPEED_MPS && snap.is_shaded(sunlit_k);
+        let rests = snap.speed < CRAFT_PARKED_SPEED_MPS && (snap.is_shaded(sunlit_k) || snap.cannot_move());
         rests && self.last.take_if(|last| now.saturating_sub(*last) >= FIGHT_OVER).is_some()
     }
 }
@@ -2192,6 +2199,8 @@ mod tests {
         assert_eq!(ends(|_| ()), [true, false, false], "over once");
         assert_eq!(ends(|snap| snap.speed = 80.0), [false, true, false], "in flight");
         assert_eq!(ends(|snap| snap.external_k = 560.0), [false, true, false], "in sunlight");
+        let sealed = |snap: &mut SafetySnapshot| (snap.external_k, snap.max_speed) = (560.0, Some(0.0));
+        assert_eq!(ends(sealed), [true, false, false], "in sunlight, which it cannot leave");
         assert_eq!(ends(|snap| snap.hull_damage = 30.0), [false, false, true], "a hit nobody told of");
         assert_eq!(ends(|snap| snap.aggressors = among(&[5.0]).all_players), [false, false, true], "listed");
 

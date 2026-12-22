@@ -310,37 +310,23 @@ impl Client {
         self.request("control_status", json!({})).await
     }
 
-    /// Claims the character's writer lease for `ttl_seconds` (5..=120).
-    pub async fn claim(&mut self, controller_id: &str, ttl_seconds: u32) -> Result<Value> {
+    /// Asks once for the character's writer lease for `ttl_seconds` (5..=120). The error names the writer that has it,
+    /// if one does.
+    pub async fn try_claim(&mut self, controller_id: &str, ttl_seconds: u32) -> Result<Value> {
         anyhow::ensure!(
             (5..=120).contains(&ttl_seconds),
             "writer lease ttl_seconds must be between 5 and 120"
         );
         let args = json!({"controller_id": controller_id, "ttl_seconds": ttl_seconds});
-        // No lease outlives this without being renewed.
-        let give_up = Instant::now() + Duration::from_secs(120);
-        let status = loop {
-            match self.request("control_claim", args.clone()).await {
-                // The previous writer's last command is still running.
-                Err(error)
-                    if error.to_string().contains("control_draining")
-                        && Instant::now() < give_up =>
-                {
-                    tokio::time::sleep(CLAIM_AGAIN).await;
-                }
-                // A writer that ended without giving the lease back holds it until it runs out.
-                Err(error) if error.to_string().contains("control_busy") => {
-                    let writer = self.control_status().await.unwrap_or_default()["writer"].take();
-                    let holder = &writer["controller_id"];
-                    if (holder != controller_id && !holder.is_null()) || Instant::now() >= give_up {
-                        return Err(error)
-                            .with_context(|| format!("writer lease is held by {holder}"));
-                    }
-                    let left = writer["seconds_left"].as_f64().unwrap_or(0.0).clamp(0.0, 120.0);
-                    tokio::time::sleep(CLAIM_AGAIN + Duration::from_secs_f64(left)).await;
-                }
-                other => break other?,
+        let status = match self.request("control_claim", args).await {
+            Err(error) if error.to_string().contains("control_busy") => {
+                let writer = self.control_status().await.unwrap_or_default()["writer"].take();
+                return Err(error.context(Writer {
+                    seconds_left: writer["seconds_left"].as_f64().unwrap_or(0.0).clamp(0.0, 120.0),
+                    controller_id: writer["controller_id"].clone(),
+                }));
             }
+            status => status?,
         };
         let lease = status["lease"]
             .as_str()
@@ -349,14 +335,48 @@ impl Client {
         Ok(status)
     }
 
-    /// Waits until no one holds the writer lease, for at most `longest`.
-    pub async fn wait_until_released(&mut self, longest: Duration) {
-        let give_up = Instant::now() + longest;
-        while Instant::now() < give_up
-            && self.control_status().await.is_ok_and(|status| !status["writer"].is_null())
-        {
-            tokio::time::sleep(CLAIM_AGAIN).await;
+    /// Claims the character's writer lease like [`Client::try_claim`], but waits for one that is about to come free.
+    pub async fn claim(&mut self, controller_id: &str, ttl_seconds: u32) -> Result<Value> {
+        // No lease outlives this without being renewed.
+        let give_up = Instant::now() + Duration::from_secs(120);
+        loop {
+            let error = match self.try_claim(controller_id, ttl_seconds).await {
+                Err(error) if Instant::now() < give_up => error,
+                claimed => return claimed,
+            };
+            let left_s = match error.downcast_ref::<Writer>() {
+                // A writer that ended without giving the lease back holds it until it runs out.
+                Some(old) if old.controller_id == controller_id || old.controller_id.is_null() => old.seconds_left,
+                // The previous writer's last command is still running.
+                None if error.to_string().contains("control_draining") => 0.0,
+                _ => return Err(error),
+            };
+            tokio::time::sleep(CLAIM_AGAIN + Duration::from_secs_f64(left_s)).await;
         }
+    }
+
+    /// Renews the lease if one is held, and otherwise only keeps the connection, which the game closes when it is idle
+    /// for 30 s. For a task beside the client that acts and shares its lease with this one. Returns whether the lease
+    /// had run out and is claimed anew. Fails when another writer has taken it, or when the connection is gone.
+    pub async fn keep_alive(&mut self, controller_id: &str, ttl_seconds: u32) -> Result<bool> {
+        let lease = self.lease();
+        let answer = if lease.is_some() { self.renew(ttl_seconds).await } else { self.ping().await };
+        let Err(error) = answer else {
+            return Ok(false);
+        };
+        let refusal = error.downcast_ref::<GameError>().map(|refusal| refusal.reason.contains("control"));
+        let Some(ran_out) = refusal else {
+            return Err(error);
+        };
+        // The client that acts may have given the lease back meanwhile, and may have claimed the next one.
+        if !ran_out || lease.is_none() || self.lease() != lease {
+            return Ok(false);
+        }
+        let claimed = self.claim(controller_id, ttl_seconds).await;
+        if claimed.is_err() {
+            self.forget_lease();
+        }
+        claimed.map(|_| true)
     }
 
     /// Extends the currently held writer lease to `ttl_seconds` from now.
@@ -451,6 +471,19 @@ impl Client {
     }
 }
 
+/// The writer that has the lease.
+#[derive(Debug)]
+struct Writer {
+    controller_id: Value,
+    seconds_left: f64,
+}
+
+impl std::fmt::Display for Writer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "writer lease is held by {}", self.controller_id)
+    }
+}
+
 const NO_CONNECTION: &str = "the connection was closed, because the game had not answered a call";
 
 /// Times `call_batch` resends rate-limited reads. A refusal that tells neither a wait nor a rate costs about
@@ -471,8 +504,16 @@ impl GhostClient for Client {
         Client::holds_lease(self)
     }
 
+    async fn try_claim(&mut self, controller_id: &str, ttl_seconds: u32) -> Result<Value> {
+        Client::try_claim(self, controller_id, ttl_seconds).await
+    }
+
     async fn renew(&mut self, ttl_seconds: u32) -> Result<Value> {
         Client::renew(self, ttl_seconds).await
+    }
+
+    async fn release(&mut self) -> Result<()> {
+        Client::release(self).await
     }
 
     async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
@@ -636,6 +677,82 @@ mod unix_tests {
         let refused = client.claim("gmind-daemon", 30).await.unwrap_err();
         assert!(format!("{refused:#}").contains("held by \"someone-else\""), "{refused:#}");
         assert!(started.elapsed() < Duration::from_millis(1_500), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn one_try_to_claim_names_who_has_the_lease_even_if_it_is_an_earlier_run_of_its_own() {
+        let mut client = client_of(|method| match method {
+            "control_claim" => refusal("control_busy"),
+            _ => json!({"result": {"writer": {"controller_id": "gmind-daemon", "seconds_left": 25.0}}}),
+        })
+        .await;
+        let started = Instant::now();
+        let refused = client.try_claim("gmind-daemon", 30).await.unwrap_err();
+        assert!(format!("{refused:#}").contains("writer lease is held by \"gmind-daemon\""), "{refused:#}");
+        assert!(!client.holds_lease() && started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn keep_alive_renews_the_lease_claims_one_that_ran_out_and_pings_when_there_is_none() {
+        let granted = || json!({"result": {"lease": "next"}});
+        let ran_out = || refusal("control_required");
+        for (held, renewed, claimed, sent, tells) in [
+            (false, granted(), granted(), vec!["ping"], Some(false)),
+            (true, granted(), granted(), vec!["control_renew"], Some(false)),
+            (true, refusal("rate_limited"), granted(), vec!["control_renew"], Some(false)),
+            (true, ran_out(), granted(), vec!["control_renew", "control_claim"], Some(true)),
+            (true, ran_out(), refusal("control_busy"), vec!["control_renew", "control_claim", "control_status"], None),
+        ] {
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let noted = Arc::clone(&asked);
+            let mut client = client_of(move |method| {
+                noted.lock().unwrap().push(method.to_owned());
+                match method {
+                    "control_renew" => renewed.clone(),
+                    "control_claim" => claimed.clone(),
+                    "control_status" => json!({"result": {"writer": {"controller_id": "someone-else"}}}),
+                    _ => json!({"result": {}}),
+                }
+            })
+            .await;
+            if held {
+                client.adopt_lease(json!({"controller_id": "gmind-daemon", "lease": "first"}));
+            }
+            let told = client.keep_alive("gmind-daemon", 30).await.ok();
+            assert_eq!((&*asked.lock().unwrap(), told), (&sent.iter().map(|s| s.to_string()).collect(), tells));
+            let lease = client.lease().map(|lease| lease["lease"].clone());
+            let holds = held.then(|| json!(if tells == Some(true) { "next" } else { "first" }));
+            assert_eq!(lease, holds.filter(|_| tells.is_some()), "{sent:?}");
+        }
+        let mut client = client_of(|_| json!({"result": {}})).await;
+        client.transport = None;
+        assert!(client.keep_alive("gmind-daemon", 30).await.is_err(), "nothing would renew a lease");
+    }
+
+    #[tokio::test]
+    async fn keep_alive_leaves_the_lease_to_the_client_that_acts() {
+        // While a renewal is under way, that client gives the lease back, and perhaps claims the next one.
+        for next in [None, Some(json!({"controller_id": "gmind-daemon", "lease": "second"}))] {
+            let acting: Arc<Mutex<Option<Client>>> = Arc::default();
+            let (worker, taken) = (Arc::clone(&acting), next.clone());
+            let mut client = client_of(move |method| {
+                assert_eq!(method, "control_renew");
+                let mut worker = worker.lock().unwrap();
+                let worker = worker.as_mut().unwrap();
+                match &taken {
+                    None => worker.forget_lease(),
+                    Some(lease) => worker.adopt_lease(lease.clone()),
+                }
+                refusal("control_required")
+            })
+            .await;
+            client.adopt_lease(json!({"controller_id": "gmind-daemon", "lease": "first"}));
+            let mut other = client_of(|_| json!({"result": {}})).await;
+            other.share_lease(&client);
+            *acting.lock().unwrap() = Some(other);
+            assert!(!client.keep_alive("gmind-daemon", 30).await.unwrap());
+            assert_eq!(client.lease(), next);
+        }
     }
 
     #[tokio::test]

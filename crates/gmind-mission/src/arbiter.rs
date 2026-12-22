@@ -18,7 +18,7 @@
 //!   printer job bindings, and a `PendingIntent` fence around non-idempotent commands.
 
 use crate::daemon::{
-    CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, ContactTracker, DaemonConfig,
+    CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, ContactTracker, DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S, DaemonConfig,
     DaemonReport, DaemonStatus, EventSignals, LeaseHeartbeat, clear_control_file, dispatch_hooks,
     extract_system_security, now_ms, park_requested, passive_cast, stop_requested,
     summarize_scan_signatures, swap_requested, write_daemon_status,
@@ -328,6 +328,12 @@ pub fn assess_live_duel(
 }
 
 impl ArbiterWorld {
+    /// Whether the ship has power and cannot move, as while its Displacement Shield is up. It can still cast when only
+    /// its engine is offline.
+    fn is_held_still(&self) -> bool {
+        self.ws.ship_powered && self.snap.cannot_move()
+    }
+
     /// Looks up a fitted printer/refinery by normalized machine key (`type:<name>` or `id:<id>`).
     pub fn find_printer(&self, machine_key: &str) -> Option<&IndustrySlot> {
         if let Some(slot) = self.industry.get(machine_key) {
@@ -990,6 +996,11 @@ impl EscapeMode {
     pub fn note_cast_failed(&mut self, now_ms: u64) {
         self.cast_backoff_until_ms = now_ms.saturating_add(15_000);
     }
+
+    /// Lets the next look give its orders again, because the last ones were not carried out.
+    fn forget_orders(&mut self) {
+        (self.last_escape_fly, self.salve_used_ms, self.psyche_used_ms) = (None, 0, 0);
+    }
 }
 
 /// Whether the safety chain, an attack or the heat calls for an escape.
@@ -1425,11 +1436,11 @@ impl EscapeMode {
         }
 
         // Chain is closed: if we were escaping, wait until shaded and cooled before resolving. Getting away
-        // from players who did nothing needs no shade.
+        // from players who did nothing needs no shade, and a ship that cannot move gets to none.
         if self.active {
             let shaded = world.snap.is_shaded(options.limits.sunlit_k);
             let cool = world.snap.internal_k <= world.snap.overheat_at_k - 50.0;
-            if cool && (shaded || (self.stepped_aside && self.recoverable)) {
+            if cool && (shaded || world.is_held_still() || (self.stepped_aside && self.recoverable)) {
                 self.active = false;
                 self.last_escape_fly = None;
                 let drop_fg = !self.recoverable;
@@ -1716,6 +1727,13 @@ async fn stop_drawing(client: &mut impl GhostClient) {
     }
 }
 
+/// Stops the ship, unless the flight is another program's: the daemon keeps the lease for as long as its own lasts.
+async fn stop_own_flight(client: &mut impl GhostClient) {
+    if client.holds_lease() {
+        let _ = client.call("stop", json!({})).await;
+    }
+}
+
 /// Lets a moment pass in which the ship is between two systems and can do nothing.
 async fn wait_for_system(config: &DaemonConfig, status: &mut DaemonStatus, signals: &EventSignals) {
     status.last_event = Some("system_loading_wait".into());
@@ -1729,8 +1747,9 @@ async fn wait_for_system(config: &DaemonConfig, status: &mut DaemonStatus, signa
 /// - Wakes immediately on Pipe 1 events via `EventSignals::wait_or_timeout` (<= 500 ms backstop).
 /// - Beats the F Prime `LeaseHeartbeat` whenever it runs, in whatever step, and honors
 ///   `take_reclaimed()` fencing.
-/// - Ends with an error once the client no longer holds the writer lease, so the daemon claims it
-///   again instead of guarding without control.
+/// - Holds the writer lease only while something is under way, so that other programs can act on the
+///   ship the rest of the time, and claims it when it has to act. Ends with an error once the lease is
+///   lost in between.
 /// - Evaluates P0 Safety Shield (`EscapeMode`), P1 Manual Stop, and P2..PN Goals on every tick.
 /// - Arbitrates shared resources (`HullMotion`, `MinerOrWeapon`, `CastSlot`, `Printer(key)`) so
 ///   background crafts run concurrently with foreground flight while higher priorities win conflicts.
@@ -1848,6 +1867,8 @@ async fn run_arbiter_daemon_session_inner(
     let mut leap_leg: Option<LeapUnderWay> = None;
     // Where the last guided flight goes, and whether it goes around things.
     let mut ordered_flight: Option<(Vec3, bool)> = None;
+    // Whether the ship was flown under the lease held now. The game ends such a flight with the lease.
+    let mut flown = false;
     let mut fitted_miner_id: Option<Value> = None;
     let mut fitted_weapon_id: Option<Value> = None;
     let mut fitted_weapon_range_m: f64 = 0.0;
@@ -1909,11 +1930,10 @@ async fn run_arbiter_daemon_session_inner(
 
     loop {
         let tick_started = Instant::now();
-        anyhow::ensure!(client.holds_lease(), "the writer lease is no longer held");
 
         // P1: Manual stop is checked on EVERY tick before any craft or flight action.
         if let Some(reason) = stop_requested(&config.control_file) {
-            let _ = client.call("stop", json!({})).await;
+            stop_own_flight(client).await;
             clear_control_file(&config.control_file);
             let _ = state.save(&state_path);
             status.state = "stopped".into();
@@ -2712,7 +2732,7 @@ async fn run_arbiter_daemon_session_inner(
                 && matches!(world.chain_state, ChainState::Closed { .. })
                 && state.pending_intent.is_none();
             if safe_for_swap {
-                let _ = client.call("stop", json!({})).await;
+                stop_own_flight(client).await;
                 clear_control_file(&config.control_file);
                 let _ = state.save(&state_path);
                 if let Some(ref ap) = config.atlas_path {
@@ -2738,11 +2758,12 @@ async fn run_arbiter_daemon_session_inner(
         // 2.6 EMERGENCY PARK-NOW CONTROL (P1) & POST-FAILURE SHADE RECOVERY:
         //     - Explicit `gmind daemon park` preempts all missions, flies to shade, and holds.
         //     - After a `goal_failed` leaves the daemon idle in sunlight, seek shade automatically
-        //       until shaded (clearing once shade is reached so future missions can run).
+        //       until shaded (clearing once shade is reached so future missions can run), unless the
+        //       ship cannot move.
         let explicit_park = park_requested(&config.control_file);
         if explicit_park.is_none()
             && seek_shade_after_failure.is_some()
-            && world.snap.is_shaded(limits.sunlit_k)
+            && (world.snap.is_shaded(limits.sunlit_k) || world.is_held_still())
         {
             seek_shade_after_failure = None;
         }
@@ -3069,6 +3090,17 @@ async fn run_arbiter_daemon_session_inner(
             }
         }
 
+        // The game refuses every flight of a ship that cannot move, so in danger it stays, as behind its shield.
+        let mut stays = "";
+        if world.is_held_still() {
+            let orders = proposals.len();
+            proposals.retain(|order| order.resource != ResourceSlot::HullMotion);
+            if proposals.len() < orders {
+                (stays, escape.last_escape_fly) = ("the ship cannot move and stays where it is", None);
+            }
+        }
+        client.log_change("held_still", stays, json!({"reason": stays}));
+
         // 3. P2..PN GOALS: evaluate every active goal in priority order against live ArbiterWorld
         //    (suppressed while emergency park-now hold or post-jump Strain settle hold is active).
         let mut completed_indices = Vec::new();
@@ -3125,8 +3157,24 @@ async fn run_arbiter_daemon_session_inner(
             current_mode = next_mode;
         }
 
+        // Orders need the lease, and the lease task to keep it. Without one the next session starts over.
+        anyhow::ensure!(!heartbeat.is_lost(), "the writer lease is no longer held");
+
         // 4. ARBITRATE: at most ONE command per ResourceSlot per tick, strict priority order.
-        let winners = arbitrate(proposals, &blocked_slots);
+        let mut winners = arbitrate(proposals, &blocked_slots);
+        let mut under_way = !winners.is_empty();
+        if under_way && !client.holds_lease() {
+            let refused = client.try_claim(DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S).await.err();
+            let why = refused.map(|error| format!("{error:#}")).unwrap_or_default();
+            client.log_change("lease", &why, json!({"claimed": why.is_empty(), "error": why}));
+            // Another program acts on the ship, so the next look decides anew.
+            if !why.is_empty() {
+                status.last_event = Some(format!("waiting to act: {why}"));
+                winners.clear();
+                escape.forget_orders();
+            }
+        }
+        flown |= winners.iter().any(|win| matches!(win.resource, ResourceSlot::HullMotion | ResourceSlot::CastSlot));
 
         // 5. ACTUATE: execute winning commands sequentially on our single owner pipe.
         for win in winners {
@@ -3547,6 +3595,16 @@ async fn run_arbiter_daemon_session_inner(
             if win.non_idempotent_op.is_some() {
                 state.pending_intent = None;
                 let _ = state.save(&state_path);
+            }
+        }
+
+        // While nothing is under way, other programs may act on the ship.
+        under_way |= escape.active && !world.is_held_still();
+        under_way |= leap_leg.is_some() || state.goals.iter().any(|goal| !goal.background);
+        if !under_way && client.holds_lease() {
+            flown = flown && (world.ws.leaping || flight_end(client).await.is_none());
+            if !flown {
+                let _ = client.release().await;
             }
         }
 
@@ -5420,6 +5478,7 @@ mod tests {
             solar_system_id: 30_000_001,
             position: Some([0.0, 0.0, 0.0]),
             speed: 0.0,
+            max_speed: None,
             external_k: 650.0,
             internal_k: 200.0,
             overheat_at_k: 500.0,
@@ -5492,6 +5551,12 @@ mod tests {
         world2.now_ms = 11_000;
         let _ = esc.tick(&world2, 0.0, &opts);
         assert_eq!(esc.last_escape_fly.map(|(p, _)| p), Some(first_pt));
+
+        // The order that restores the power goes out together with the flight.
+        world2.snap.max_speed = Some(0.0);
+        assert!(world2.is_held_still());
+        world2.ws.ship_powered = false;
+        assert!(!world2.is_held_still());
     }
 
     #[test]
@@ -5518,6 +5583,7 @@ mod tests {
             solar_system_id: 30_000_001,
             position: Some([0.0, 0.0, 0.0]),
             speed: 0.0,
+            max_speed: None,
             external_k: 650.0,
             internal_k: 120.0,
             overheat_at_k: 500.0,
@@ -6097,7 +6163,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_ends_without_acting_once_the_writer_lease_is_gone() {
+    async fn a_session_claims_the_lease_to_act_and_ends_without_acting_once_it_is_lost() {
         let dir = temp_dir("lease_gone");
         let mut client = MockClient::new();
         client.set_default(
@@ -6136,7 +6202,8 @@ mod tests {
         let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
         let refuels = |c: &MockClient| c.history().iter().filter(|r| r.command == "refuel").count();
 
-        // With the lease, a ship this low on fuel is refuelled at once.
+        // A ship this low on fuel is refuelled at once.
+        client.set_holds_lease(false);
         run_arbiter_daemon_session(
             &mut client,
             &cfg,
@@ -6149,10 +6216,11 @@ mod tests {
         .await
         .unwrap();
         let sent = refuels(&client);
-        assert!(sent > 0);
+        assert!(sent > 0 && client.holds_lease());
 
-        // Without it the game refuses every command, so the daemon must go and claim it again.
-        client.set_holds_lease(false);
+        // Nothing would renew it any more.
+        let heartbeat = LeaseHeartbeat::new();
+        heartbeat.mark_lost();
         let err = run_arbiter_daemon_session(
             &mut client,
             &cfg,
@@ -6160,7 +6228,7 @@ mod tests {
             &opts,
             0,
             EventSignals::new(),
-            LeaseHeartbeat::new(),
+            heartbeat,
         )
         .await
         .unwrap_err();
@@ -6174,6 +6242,8 @@ mod tests {
         job: Option<u64>,
         started: Vec<u64>,
         collected: Vec<u64>,
+        /// Each claim of the writer lease, and each time it was given back.
+        leases: Vec<bool>,
     }
 
     impl GhostClient for PrinterGame {
@@ -6187,6 +6257,7 @@ mod tests {
                     "online": true
                 }]})),
                 "start_job" => {
+                    assert!(self.mock.holds_lease(), "another program could act now");
                     anyhow::ensure!(self.job.is_none(), "the printer still holds a job");
                     let recipe = arguments["recipe_id"].as_u64().unwrap();
                     self.job = Some(recipe);
@@ -6213,8 +6284,18 @@ mod tests {
             self.mock.holds_lease()
         }
 
+        async fn try_claim(&mut self, controller_id: &str, ttl_seconds: u32) -> Result<Value> {
+            self.leases.push(true);
+            self.mock.try_claim(controller_id, ttl_seconds).await
+        }
+
         async fn renew(&mut self, ttl_seconds: u32) -> Result<Value> {
             self.mock.renew(ttl_seconds).await
+        }
+
+        async fn release(&mut self) -> Result<()> {
+            self.leases.push(false);
+            self.mock.release().await
         }
 
         async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
@@ -6266,6 +6347,7 @@ mod tests {
                 job: Some(leftover),
                 started: Vec::new(),
                 collected: Vec::new(),
+                leases: Vec::new(),
             };
 
             // The first session ends while the goal's first batch is still in the printer.
@@ -6382,6 +6464,7 @@ mod tests {
         let log_path = dir.join("watch.ndjson");
         let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
         let signals = Arc::clone(&game.signals);
+        game.mock.set_holds_lease(false);
         let elsewhere = LeapGame::new([1.0, 0.0, 0.0], [0.0; 3], 0.0);
         let mut client = LoggingClient::new(std::mem::replace(game, elsewhere), sink.clone());
         let heartbeat = LeaseHeartbeat::new();
@@ -6645,6 +6728,177 @@ mod tests {
 
     fn named(log: &[Value], name: &str) -> Vec<Value> {
         log.iter().filter(|r| r["name"] == name).map(|r| r["payload"].clone()).collect()
+    }
+
+    /// A ship at rest in the shade of a rock, and a point 1.5 km further into that shade.
+    fn game_at_rest() -> (LeapGame, Vec3) {
+        let mut game = LeapGame::new([501_505.0, 0.0, 0.0], [600_000.0, 0.0, 0.0], 0.0);
+        game.rock = Some(([500_000.0, 0.0, 0.0], 325.0));
+        (game, [503_005.0, 0.0, 0.0])
+    }
+
+    /// A ship at rest in sunlight that does not heat it too much.
+    fn game_in_sunlight(cruise_mps: f64) -> LeapGame {
+        let (mut game, _) = game_at_rest();
+        game.rock = Some(([500_000.0, 0.0, 60_000.0], 325.0));
+        (game.sunny_k, game.cruise_mps) = (300.0, cruise_mps);
+        game
+    }
+
+    /// Fills the hold with fuel and leaves so little in the bays that the daemon refuels at once.
+    fn run_low_on_fuel(game: &mut LeapGame) {
+        game.fuel_kg = 100.0;
+        let fuel = json!({"items": [{"item_id": 5001, "type_name": "D-Fuel", "type_id": 98667, "quantity": 100.0}]});
+        game.mock.set_default("list_cargo", fuel);
+        game.mock.set_default("refuel", json!({"loads": 1, "pending": false}));
+    }
+
+    /// Runs the daemon with `steps` put on its stack after 10 s.
+    async fn watch_mission_at_10_s(game: &mut LeapGame, tag: &str, steps: Value) -> Vec<Value> {
+        let dir = temp_dir(tag);
+        let stack = dir.clone();
+        game.then = Some((10.0, Box::new(move || put_on_stack(&stack, &steps.to_string()))));
+        let (_, log) = Box::pin(watch_session(game, &dir, 90, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        log
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_writer_lease_is_held_just_while_the_ship_is_under_way() {
+        let (_, there) = game_at_rest();
+        let raw = json!([{"do": "call", "command": "fly_to", "arguments": {
+            "x": there[0], "y": there[1], "z": there[2], "distance": 100
+        }}]);
+        // The game would end the flight that a mission leaves behind together with the lease.
+        for (tag, steps) in [("leased", json!([{"do": "travel", "point": there, "gap": 100}])), ("leased_raw", raw)] {
+            let (mut game, _) = game_at_rest();
+            let log = watch_mission_at_10_s(&mut game, tag, steps).await;
+            assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_error"));
+            let [(from_s, true), (until_s, false)] = game.leases[..] else { panic!("{tag}: {:?}", game.leases) };
+            assert!((10.0..12.0).contains(&from_s), "{tag}: held from {from_s} s on");
+            assert!((30.0..45.0).contains(&until_s), "{tag}: held until {until_s} s");
+            let left_m = norm(sub(there, game.position));
+            assert!(left_m < 160.0, "{tag}: ended {left_m:.0} m short");
+        }
+        // These waits take no end, because they go by the time of day.
+        let wait = json!({"do": "wait", "seconds": 60});
+        let (mut game, _) = game_at_rest();
+        watch_mission_at_10_s(&mut game, "leased_wait", json!([{"do": "travel", "point": there, "gap": 100}, wait])).await;
+        assert!(matches!(game.leases[..], [(_, true)]), "a mission on its way: {:?}", game.leases);
+        let (mut game, _) = game_at_rest();
+        run_low_on_fuel(&mut game);
+        watch_game(&mut game, "unleased_wait", 9, Some(&json!([wait]).to_string())).await;
+        let only_refuels = matches!(game.leases[..], [(_, true), (_, false)]);
+        assert!(only_refuels, "a mission that only waits keeps no one from acting: {:?}", game.leases);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mission_begins_when_another_program_gives_the_lease_back() {
+        let (mut game, there) = game_at_rest();
+        game.other_writer_s = (5.0, 20.0);
+        let log = watch_mission_at_10_s(&mut game, "lease_taken", json!([{"do": "travel", "point": there, "gap": 100}])).await;
+        let [(from_s, true), (_, false)] = game.leases[..] else { panic!("{:?}", game.leases) };
+        assert!((20.0..21.5).contains(&from_s), "held from {from_s} s on");
+        let told = named(&log, "lease");
+        assert!(told[0]["error"].as_str().unwrap().contains("held by \"other\""), "{told:?}");
+        assert_eq!(told[1..], [json!({"claimed": true, "error": ""})]);
+        assert_eq!((named(&log, "goal_error").len(), named(&log, "mission_done").len()), (0, 1));
+        assert_eq!(game.flown_from.len(), 1, "one flight, ordered when the ship was free: {:?}", game.flown_from);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_escape_flies_off_as_soon_as_another_program_gives_the_lease_back() {
+        let mut game = game_in_sunlight(77.7);
+        game.other_writer_s = (5.0, 16.0);
+        game.raiders = vec![("Frail Mycena", [501_505.0, 9_000.0, 0.0], [0.0; 3])];
+        game.hits = vec![(12.0, 26.0)];
+        watch_game(&mut game, "escape_lease", 25, None).await;
+        let off_s = game.flown_from.first().map(|flight| flight.0);
+        assert!(off_s.is_some_and(|at| (16.0..17.5).contains(&at)), "{:?}, leases {:?}", game.flown_from, game.leases);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_act_in_between_neither_ends_nor_waits_for_the_flight_of_another() {
+        let (mut game, there) = game_at_rest();
+        game.mock.set_holds_lease(false);
+        // Someone flies by hand.
+        game.call("fly_to", json!({"x": there[0], "y": 0.0, "z": 0.0, "distance": 100})).await.unwrap();
+        run_low_on_fuel(&mut game);
+        watch_game(&mut game, "flown_by_hand", 9, None).await;
+        let [(from_s, true), (until_s, false)] = game.leases[..] else { panic!("{:?}", game.leases) };
+        let left_m = norm(sub(there, game.position));
+        assert!(until_s < 10.0 && left_m > 500.0, "held from {from_s} s until {until_s} s, {left_m:.0} m left");
+        game.advance(30.0);
+        assert!(norm(sub(there, game.position)) < 160.0, "stopped at {:?}", game.position);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_told_to_stop_stops_its_own_flight_and_no_other() {
+        type Ask = fn(&Path, &str) -> Result<()>;
+        let asks: [Ask; 2] = [crate::daemon::write_stop_request, crate::daemon::write_swap_request];
+        for (ask, own) in asks.into_iter().flat_map(|ask| [(ask, false), (ask, true)]) {
+            let dir = temp_dir("told_to_stop");
+            let (mut game, there) = game_at_rest();
+            if own {
+                put_on_stack(&dir, &json!([{"do": "travel", "point": there, "gap": 100}]).to_string());
+            } else {
+                game.mock.set_holds_lease(false);
+                game.call("fly_to", json!({"x": there[0], "y": 0.0, "z": 0.0, "distance": 100})).await.unwrap();
+            }
+            let control = dir.join("daemon.control.json");
+            game.then = Some((5.0, Box::new(move || ask(&control, "test").unwrap())));
+            Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+            assert!((5.0..7.0).contains(&game.time_s), "ended at {} s", game.time_s);
+            assert_eq!(game.stops, usize::from(own));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_that_cannot_move_gives_the_lease_back_in_danger() {
+        let mut game = game_in_sunlight(0.0);
+        run_low_on_fuel(&mut game);
+        game.raiders = vec![("Frail Mycena", [501_505.0, 9_000.0, 0.0], [0.0; 3])];
+        game.hits = vec![(5.0, 26.0)];
+        let (_, log) = watch_game(&mut game, "sealed_refuel", 30, None).await;
+        assert_eq!(named(&log, "mode").last().unwrap()["to"], "Escape");
+        let [(_, true), (until_s, false)] = game.leases[..] else { panic!("{:?}", game.leases) };
+        assert!(until_s < 12.0, "held until {until_s} s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_that_cannot_move_stays_behind_its_shield_and_leaves_the_lease_free() {
+        // Shot at in sunlight, where a ship that can move flies off.
+        for (cruise_mps, flies) in [(77.7, true), (0.0, false)] {
+            let mut game = game_in_sunlight(cruise_mps);
+            game.raiders = vec![("Frail Mycena", [501_505.0, 9_000.0, 0.0], [0.0, 1_000.0, 0.0])];
+            game.hits = vec![(12.0, 26.0), (15.0, 26.0)];
+            let (_, log) = watch_game(&mut game, "sealed", 90, None).await;
+            let told: Vec<Value> = named(&log, "held_still").iter().map(|what| what["reason"].clone()).collect();
+            let ordered = game.flown_from.len() + game.refused_flights;
+            assert_eq!((ordered > 0, !game.leases.is_empty()), (flies, flies), "{told:?}");
+            let stays = json!(["the ship cannot move and stays where it is", ""]);
+            assert_eq!(json!(told), if flies { json!([]) } else { stays });
+            let modes: Vec<Value> = named(&log, "mode").iter().map(|mode| mode["to"].clone()).collect();
+            assert!(flies || modes == ["Rest", "Escape", "Rest"], "{modes:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mission_that_failed_aboard_a_ship_that_cannot_move_holds_up_no_other() {
+        let dir = temp_dir("sealed_twice");
+        put_on_stack(&dir, r#"[{"do": "call", "command": "jump", "arguments": {}}]"#);
+        let mut game = game_in_sunlight(0.0);
+        game.gate = Some(([0.0; 3], 18_000.0));
+        let (stack, next) = (dir.join("stack.toml"), dir.join("next.json"));
+        std::fs::write(&next, r#"[{"do": "call", "command": "stop"}]"#).unwrap();
+        let path = next.display().to_string();
+        let entry = crate::stack::StackFileEntry { id: "next".into(), priority: 1, path, params: BTreeMap::new() };
+        let second = crate::stack::StackFile { format: 1, missions: vec![entry] };
+        game.then = Some((20.0, Box::new(move || crate::stack::save_stack_file(&stack, &second).unwrap())));
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 40, None)).await.unwrap();
+        assert_eq!((named(&log, "goal_failed").len(), named(&log, "mission_done").len()), (1, 1));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(start_paused = true)]
@@ -7218,8 +7472,16 @@ mod tests {
             self.mock.holds_lease()
         }
 
+        async fn try_claim(&mut self, controller_id: &str, ttl_seconds: u32) -> Result<Value> {
+            self.mock.try_claim(controller_id, ttl_seconds).await
+        }
+
         async fn renew(&mut self, ttl_seconds: u32) -> Result<Value> {
             self.mock.renew(ttl_seconds).await
+        }
+
+        async fn release(&mut self) -> Result<()> {
+            self.mock.release().await
         }
 
         async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {

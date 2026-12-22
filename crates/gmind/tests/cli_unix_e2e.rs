@@ -723,8 +723,8 @@ fn answer_daemon(msg: Value, loss: ControlLoss, control: &Mutex<FakeControl>) ->
     }
 }
 
-/// Runs the daemon until it loses control, and checks that it claims control again and starts a
-/// fresh session once the other program lets go.
+/// Runs the daemon with a flight that takes no end until it loses control, and checks that it starts a
+/// fresh session and claims control again once the other program lets go.
 async fn daemon_regains_control_after(loss: ControlLoss, name: &str) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -778,6 +778,10 @@ async fn daemon_regains_control_after(loss: ControlLoss, name: &str) {
     for file in ["stack", "control", "status", "atlas", "overlay"] {
         daemon.arg(format!("--{file}")).arg(home.join(file));
     }
+    let flight = r#"[{"do": "travel", "point": [12000.0, 0.0, 0.0], "gap": 100}]"#;
+    std::fs::write(home.join("flight.json"), flight).unwrap();
+    let stack = "format = 1\n[[missions]]\nid = \"flight\"\npriority = 2\npath = \"flight.json\"\n";
+    std::fs::write(home.join("stack"), stack).unwrap();
     let mut daemon = daemon.spawn().unwrap();
 
     let sessions = || {

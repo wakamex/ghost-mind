@@ -381,8 +381,16 @@ impl<T: GhostClient> GhostClient for LoggingClient<T> {
         self.inner.holds_lease()
     }
 
+    async fn try_claim(&mut self, controller_id: &str, ttl_seconds: u32) -> Result<Value> {
+        self.inner.try_claim(controller_id, ttl_seconds).await
+    }
+
     async fn renew(&mut self, ttl_seconds: u32) -> Result<Value> {
         self.inner.renew(ttl_seconds).await
+    }
+
+    async fn release(&mut self) -> Result<()> {
+        self.inner.release().await
     }
 
     async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {

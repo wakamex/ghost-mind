@@ -62,7 +62,12 @@ pub struct KeptReply {
 pub trait GhostClient {
     async fn call(&mut self, command: &str, arguments: Value) -> Result<Value>;
     fn holds_lease(&self) -> bool;
+    /// Asks once for the character's writer lease, which keeps other programs from acting. Fails while one of them
+    /// has it.
+    async fn try_claim(&mut self, controller_id: &str, ttl_seconds: u32) -> Result<Value>;
     async fn renew(&mut self, ttl_seconds: u32) -> Result<Value>;
+    /// Gives the lease back, if this client has it. The game then ends a guided flight begun under it.
+    async fn release(&mut self) -> Result<()>;
 
     /// Waits up to `timeout` for one of the named game events, keeping the connection and lease
     /// alive. Any combat event ends the wait too. When several came, the one named first counts and the

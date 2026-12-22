@@ -35,6 +35,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const DAEMON_HEALTHY_AFTER: Duration = Duration::from_secs(15);
 /// A disconnect/failure faster than this counts toward fast-failure tracking.
 pub const DAEMON_FAST_FAILURE_WITHIN: Duration = Duration::from_secs(5);
+/// The daemon's name as a writer.
+pub const DAEMON_CONTROLLER_ID: &str = "gmind-daemon";
 /// Multi-pipe writer lease TTL (s) with 26 s stall margin on 4 s renew ticks.
 pub const DAEMON_LEASE_TTL_S: u32 = 30;
 /// Multi-pipe lease renewal cadence (s) using `MissedTickBehavior::Delay`.
@@ -59,11 +61,13 @@ pub const LIGHT_YEAR_M: f64 = 9_460_730_472_580_800.0;
 /// F Prime-style dead-man heartbeat shared between the owner loop and the Pipe 2 lease renewer.
 /// Pipe 2 renews the writer lease ONLY while `is_alive(LEASE_HEARTBEAT_MAX_AGE)` is true.
 /// When Pipe 2 has to re-claim after a client freeze (`control_required`), it sets `reclaimed`
-/// so the owner loop re-observes live world state before emitting the next mutating command.
+/// so the owner loop re-observes live world state before emitting the next mutating command. When it cannot
+/// keep the lease, it sets `lost`, which ends the session.
 #[derive(Debug)]
 pub struct LeaseHeartbeat {
     last_beat: Mutex<tokio::time::Instant>,
     reclaimed: AtomicBool,
+    lost: AtomicBool,
 }
 
 impl Default for LeaseHeartbeat {
@@ -71,6 +75,7 @@ impl Default for LeaseHeartbeat {
         Self {
             last_beat: Mutex::new(tokio::time::Instant::now()),
             reclaimed: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
         }
     }
 }
@@ -98,6 +103,16 @@ impl LeaseHeartbeat {
     /// Consumes the `reclaimed` flag so the owner loop forces a fresh observation tick.
     pub fn take_reclaimed(&self) -> bool {
         self.reclaimed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Marks that Pipe 2 has given the lease away, that another writer has taken it, or that its connection is gone,
+    /// without which it could renew none.
+    pub fn mark_lost(&self) {
+        self.lost.store(true, Ordering::Release);
+    }
+
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
     }
 }
 
@@ -3651,6 +3666,7 @@ mod tests {
                 solar_system_id: 1,
                 position: Some([0.0, 0.0, 0.0]),
                 speed: 0.0,
+                max_speed: None,
                 external_k: 2.7,
                 internal_k: 40.0,
                 overheat_at_k: 500.0,

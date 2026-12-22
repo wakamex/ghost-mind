@@ -9,7 +9,7 @@ use gmind_client::{
 };
 use gmind_mission::when::{Condition, When, follow_log};
 use gmind_mission::{
-    AvoidZone, DAEMON_LEASE_RENEW_S, DAEMON_LEASE_TTL_S, DEFAULT_CLIENT_EXIT_AFTER_S,
+    AvoidZone, DAEMON_CONTROLLER_ID, DAEMON_LEASE_RENEW_S, DAEMON_LEASE_TTL_S, DEFAULT_CLIENT_EXIT_AFTER_S,
     DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S, DaemonConfig, EventSignals,
     ExecutionPlan, LEASE_HEARTBEAT_MAX_AGE, LeaseHeartbeat, LintOptions, LogSink, LoggingClient,
     OfficerKeypair, PeerEntry, PeerKind, PluginHook, ReconnectState, RunOptions, STEP_DOCS, SafetyLimits, SafetyVerdict,
@@ -138,7 +138,8 @@ enum Command {
         /// Optional JSON object of arguments (defaults to {}).
         #[arg(default_value = "{}")]
         arguments: String,
-        /// Claim a writer lease before calling and release it afterward (needed for mutating calls).
+        /// Claim the writer lease for this call and release it afterward, so that no other program acts meanwhile. While
+        /// nobody holds it, a call that acts works without it too, and a flight ordered under it ends with it.
         #[arg(long)]
         claim: bool,
     },
@@ -4579,7 +4580,7 @@ async fn cmd_daemon_run(
         // - Pipe 1: subscribed event stream (`into_events`) feeding lock-free `EventSignals` + Notify + `LogSink`.
         // - Pipe 2: F Prime dead-man lease renewer (30 s TTL, 4 s `MissedTickBehavior::Delay`,
         //           renews ONLY while owner loop heartbeat is alive; sets `reclaimed` fence on re-claim).
-        // - Pipe 3: single-owner controller sharing Pipe 2's writer lease.
+        // - Pipe 3: single-owner controller, which claims the lease that Pipe 2 renews while something is under way.
         let signals = EventSignals::new();
         let heartbeat = LeaseHeartbeat::new();
         let base_opts = RunOptions {
@@ -4605,15 +4606,6 @@ async fn cmd_daemon_run(
             (Ok((i1, ev_client)), Ok((_i2, mut lease_client)), Ok((_i3, mut work_client))) => {
                 let mut base_opts = base_opts;
                 base_opts.limits.self_character_id = i1.character_id;
-                if let Err(err) = lease_client.claim("gmind-daemon", DAEMON_LEASE_TTL_S).await {
-                    let wait = reconnect.record_disconnect(started.elapsed());
-                    eprintln!(
-                        "daemon lease unavailable ({err:#}); retrying within {} s",
-                        wait.as_secs()
-                    );
-                    lease_client.wait_until_released(wait).await;
-                    continue;
-                }
                 work_client.share_lease(&lease_client);
                 work_client.follow(Arc::clone(&signals.feed));
                 reconnect.note_connected();
@@ -4648,7 +4640,6 @@ async fn cmd_daemon_run(
                     ));
                     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     interval.tick().await;
-                    let mut deadman_fired = false;
                     loop {
                         tokio::select! {
                             _ = &mut lease_stop_rx => break,
@@ -4660,8 +4651,8 @@ async fn cmd_daemon_run(
                                 });
                                 let hb_deadman = deadman_after
                                     .is_some_and(|limit| !hb_lease.is_alive(limit));
-                                if (hb_deadman || log_silent) && !deadman_fired {
-                                    deadman_fired = true;
+                                if hb_deadman || log_silent {
+                                    hb_lease.mark_lost();
                                     let _ = lease_client.release().await;
                                     let payload = json!({
                                         "reason": if log_silent { "watch_ndjson_silent" } else { "owner_loop_silent" },
@@ -4673,21 +4664,16 @@ async fn cmd_daemon_run(
                                     if let Some(ref cmd) = deadman_fallback {
                                         let _ = spawn_detached_command(cmd, "deadman", &payload);
                                     }
+                                    return;
+                                }
+                                if !hb_lease.is_alive(LEASE_HEARTBEAT_MAX_AGE) {
+                                    // Do not renew a hung controller's lease.
                                     continue;
                                 }
-                                if !hb_lease.is_alive(LEASE_HEARTBEAT_MAX_AGE) || deadman_fired {
-                                    // Dead-man switch tripped: do not renew a hung controller's lease.
-                                    continue;
-                                }
-                                if let Err(err) = lease_client.renew(DAEMON_LEASE_TTL_S).await
-                                    && format!("{err:#}").to_ascii_lowercase().contains("control")
-                                {
-                                    match lease_client.claim("gmind-daemon", DAEMON_LEASE_TTL_S).await {
-                                        Ok(_) => hb_lease.mark_reclaimed(),
-                                        // Another controller has the ship. Dropping the shared lease
-                                        // ends the session, and the daemon goes back to claiming it.
-                                        Err(_) => lease_client.forget_lease(),
-                                    }
+                                match lease_client.keep_alive(DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S).await {
+                                    Ok(false) => {}
+                                    Ok(true) => hb_lease.mark_reclaimed(),
+                                    Err(_) => return hb_lease.mark_lost(),
                                 }
                             }
                         }
