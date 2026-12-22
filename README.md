@@ -243,6 +243,8 @@ gmind daemon shadow --log shadow-watch.ndjson --overlay overlay.toml --duration 
 gmind replay --logs shadow-watch.ndjson --zero-diff
 ```
 
+`gmind replay --wire --overlay overlay.toml --logs watch.ndjson` runs the decoders, the safety chain and the rule about other players over an old log. It lists each visit by other players: when it began, how long it lasted, the highest chance of dying, whether the ship leaves, and who could have hit it.
+
 Private pilot intel, tiered threat rules, and custom routing stay outside the repository via local configuration and external hooks:
 
 - `overlay.toml` supports `preferred_ship_name` (optional startup hull rename), `avoid_zones`, `avoid_pilots`, `avoid_systems`, and `[[pilot_profiles]]` entries (`name`, `tier` = `hunter | opportunist | armed_unknown | neutral`, `cast_ability` = `casts | non_caster | unknown`, optional `parked_radius_m`), hot-reloaded on mtime changes when passed via `--overlay FILE`. Listed pilots are treated by their tier only while distance decides about other players, as described under Safety checks.

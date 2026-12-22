@@ -126,8 +126,9 @@ pub use update::{
     select_release_assets, sha256_file_hex, stable_tag_is_newer, verify_archive_checksum,
 };
 pub use wire_replay::{
-    FightReplayValidation, LensProgressionPoint, LiveWireProbeReport, WireBucket, WireProbeCheck,
-    WireReplayConfig, WireReplayReport, WireSample, probe_live_wire_schema, replay_wire_logs,
+    FightReplayValidation, LensProgressionPoint, LiveWireProbeReport, PlayerVisit, WireBucket,
+    WireProbeCheck, WireReplayConfig, WireReplayReport, WireSample, probe_live_wire_schema,
+    replay_wire_logs,
 };
 pub use signature::{
     ALG_MLDSA44_ED25519, MISSION_SIG_CONTEXT, MissionSignature, OfficerEntry, OfficerKeypair,

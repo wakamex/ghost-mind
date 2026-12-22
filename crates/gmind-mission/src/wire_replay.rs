@@ -11,16 +11,18 @@ use crate::daemon::{ContactTracker, is_incoming_combat_hit};
 use crate::duel::{
     DuelPolicy, InFightLensTracker, LensModelConfig, evaluate_duel_gate, update_lens_from_hits,
 };
+use crate::group_fire::{Exposure, leap_out_mps};
 use crate::guard::close_armed_attacker_needs_leap_first;
 use crate::overlay::LocalOverlay;
 use crate::resolve::parse_vec3;
 use crate::runner::RunOptions;
-use crate::safety::{SafetyLimits, group_fire, snapshot_from_values};
+use crate::safety::{SafetyLimits, SafetySnapshot, group_fire, snapshot_from_values};
 use anyhow::{Context, Result};
 use ghost_world::safety_filter::{
     LiveOccluder, RiskEnvelope, SafetyCalibration, chain,
 };
 use ghost_world::shapes::{Vec3, add, dot, norm, scale, sub};
+use ghost_world::wire::parse_fitted_modules;
 use gmind_client::{CatalogSchema, GhostClient, validate_command_arguments};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -124,6 +126,29 @@ impl WireBucket {
     }
 }
 
+/// Readings further apart than this belong to separate [`PlayerVisit`]s.
+const VISIT_GAP_MS: u64 = 120_000;
+/// Leap speed of our ship where the log does not tell its boosters: with two plain ones.
+const PLAIN_LEAP_MPS: f64 = 2_000.0;
+
+/// A time during which other players could have hit the ship before it got away, or did attack it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayerVisit {
+    /// The log it begins in.
+    pub file: String,
+    pub start_ts_ms: u64,
+    pub end_ts_ms: u64,
+    /// Whether the ship leaves because of them.
+    pub leaves: bool,
+    /// The moment with the highest chance of dying.
+    pub worst: Exposure,
+    /// Whether the log shows no Leap ready to start at that moment. Then a daemon goes by the distance of
+    /// the players, and the numbers and the verdict here are for a ship whose Leap is ready.
+    pub leap_assumed: bool,
+    /// The first player seen attacking the ship.
+    pub attacked_by: Option<String>,
+}
+
 /// Full structured report returned by `replay_wire_logs`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WireReplayReport {
@@ -143,6 +168,7 @@ pub struct WireReplayReport {
     pub emitted_catalog_violations: BTreeMap<String, WireBucket>,
     pub decoder_anomalies: BTreeMap<String, WireBucket>,
     pub escape_ticks_by_contact: BTreeMap<String, u64>,
+    pub player_visits: Vec<PlayerVisit>,
     pub escape_commands_proposed: BTreeMap<String, u64>,
     pub behavioral_findings: BTreeMap<String, WireBucket>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -155,6 +181,49 @@ impl WireReplayReport {
         !self.emitted_catalog_violations.is_empty()
             || !self.decoder_anomalies.is_empty()
             || !self.behavioral_findings.is_empty()
+    }
+
+    /// Adds what the players around the ship could do to it at `ts_ms` to the visits.
+    fn note_players(
+        &mut self,
+        file: &str,
+        ts_ms: u64,
+        snap: &SafetySnapshot,
+        limits: &SafetyLimits,
+        abilities: Option<&Value>,
+    ) {
+        let leap_assumed = snap.danger.is_none();
+        let danger = snap.danger.clone().unwrap_or_else(|| {
+            let fitted = abilities.map(|a| parse_fitted_modules(a).estimated_leap_speed_mps);
+            let top_mps = fitted.filter(|mps| *mps > 0.0).unwrap_or(PLAIN_LEAP_MPS);
+            let hull_left = snap.hull_hp - snap.hull_damage;
+            Exposure::new(&snap.all_players, &limits.arms, hull_left, leap_out_mps(top_mps))
+        });
+        let attacker = snap.aggressors.iter().find(|ship| ship.attacking_me && !ship.npc);
+        if danger.attackers.is_empty() && attacker.is_none() {
+            return;
+        }
+        if self.player_visits.last().is_none_or(|v| ts_ms.abs_diff(v.end_ts_ms) > VISIT_GAP_MS) {
+            self.player_visits.push(PlayerVisit {
+                file: file.to_owned(),
+                start_ts_ms: ts_ms,
+                end_ts_ms: ts_ms,
+                leaves: false,
+                worst: danger.clone(),
+                leap_assumed,
+                attacked_by: None,
+            });
+        }
+        let visit = self.player_visits.last_mut().expect("one was just added if there was none");
+        visit.end_ts_ms = ts_ms;
+        let weight = |e: &Exposure| (e.death_chance, e.attackers.len());
+        if weight(&danger) > weight(&visit.worst) {
+            (visit.worst, visit.leap_assumed) = (danger, leap_assumed);
+        }
+        visit.leaves = visit.worst.must_leave();
+        if visit.attacked_by.is_none() {
+            visit.attacked_by = attacker.map(|ship| ship.label().to_owned());
+        }
     }
 }
 
@@ -685,7 +754,7 @@ struct ReplayWorldBuild {
 
 fn build_replay_world_state(
     state: &RollingWireState,
-    snap: &crate::safety::SafetySnapshot,
+    snap: &SafetySnapshot,
     overlay: &LocalOverlay,
     duel_policy: Option<&DuelPolicy>,
 ) -> ReplayWorldBuild {
@@ -1308,9 +1377,12 @@ pub fn replay_wire_logs(
                         ..SafetyLimits::default()
                     });
                     let mut snap = snapshot_from_values(ship, temp, shell, vitals, ships, &limits);
-                    if let (Some(abilities), Some(dock)) = (&state.abilities, &state.dock_status) {
+                    let tick_now = ts_ms.unwrap_or(report.ticks_evaluated * 1_000);
+                    let abilities = state.abilities.as_ref();
+                    if let (Some(abilities), Some(dock)) = (abilities, &state.dock_status) {
                         snap.danger = group_fire(&snap, &limits, abilities, dock, None);
                     }
+                    report.note_players(&file_label, tick_now, &snap, &limits, abilities);
 
                     // Verify own-character and unpiloted hull filtering on real live list_ships.
                     if let Some(self_id) = state.self_character_id {
@@ -1398,7 +1470,6 @@ pub fn replay_wire_logs(
                         }
                     };
 
-                    let tick_now = ts_ms.unwrap_or(report.ticks_evaluated * 1_000);
                     let built = build_replay_world_state(
                         &state,
                         &snap,
@@ -2308,6 +2379,70 @@ mod tests {
             .checks
             .iter()
             .any(|c| c.endpoint == "get_vitals" && c.unknown_keys == vec!["void_rot"]));
+    }
+
+    #[test]
+    fn a_replay_lists_each_visit_by_other_players_with_the_verdict_on_its_worst_moment() {
+        let poll = |ts_ms: u64, name: &str, result: Value| {
+            json!({"v": 1, "seq": ts_ms, "ts_ms": ts_ms, "src": "gmind-daemon", "kind": "poll",
+                "name": name, "args": {}, "result": result})
+        };
+        let look = |ts_ms: u64, around: &[(&str, f64)], attacks: bool| {
+            let ship = |(name, distance): &(&str, f64)| {
+                json!({"ball_id": name, "pilot_name": name, "npc": false, "distance": distance,
+                    "attacking_me": attacks})
+            };
+            let ships: Vec<Value> = around.iter().map(ship).collect();
+            let at_rest = json!({"ball_id": "self", "in_space": true, "position": [0.0, 0.0, 0.0],
+                "speed": 0.0, "solar_system_id": 30_000_001});
+            [poll(ts_ms - 1, "list_ships", json!({"ships": ships})), poll(ts_ms, "get_ship_state", at_rest)]
+        };
+        let leap = json!({"ship_powered": true, "modules": [
+            {"module_id": 102, "name": "Leap", "online": true, "abilities": [
+                {"ability": "activate_effect", "usable": true}
+            ]},
+            {"module_id": 103, "name": "Leap Twin Booster", "online": true, "abilities": []},
+            {"module_id": 104, "name": "Leap Twin Booster", "online": true, "abilities": []}
+        ]});
+        let temperature = json!({"external": 2.7, "internal": 80.0, "overheat_at": 500.0});
+        let vitals = json!({"capacitor": 250.0, "capacitor_capacity": 257.0, "fuel": 1_200.0,
+            "hull_damage": 0.0, "hull_hp": 2_100.0});
+        let records = [
+            vec![poll(1, "get_temperature", temperature), poll(2, "get_vitals", vitals)],
+            look(1_000, &[("Early", 3_000.0)], false).to_vec(),
+            vec![poll(5_000, "list_abilities", leap)],
+            vec![poll(5_001, "get_dock_status", json!({"docked": false, "docking_mode": false}))],
+            look(190_000, &[("Too Far", 200_000.0)], false).to_vec(),
+            look(200_000, &[("First", 3_000.0)], false).to_vec(),
+            look(260_000, &[("Third", 5_000.0), ("First", 3_000.0), ("Second", 4_000.0)], false).to_vec(),
+            look(380_000, &[("First", 3_000.0)], false).to_vec(),
+            look(500_001, &[("Raider", 3_000.0)], true).to_vec(),
+            look(510_000, &[("Raider", 200_000.0)], true).to_vec(),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("visits.ndjson");
+        let lines: Vec<String> = records.concat().iter().map(Value::to_string).collect();
+        std::fs::write(&log, lines.join("\n")).unwrap();
+
+        let report = replay_wire_logs(&[log], &WireReplayConfig::default()).unwrap();
+        let told: Vec<_> = report
+            .player_visits
+            .iter()
+            .map(|v| {
+                let names: Vec<&str> = v.worst.attackers.iter().map(|a| a.name.as_str()).collect();
+                assert_eq!((v.file.as_str(), v.leap_assumed), ("visits.ndjson", names == ["Early"]));
+                (v.start_ts_ms, v.end_ts_ms, v.leaves, names.join(" "), v.attacked_by.as_deref())
+            })
+            .collect();
+        // The slower Leap that is assumed for the first one gets the ship away later.
+        assert_eq!(told, [
+            (1_000, 1_000, true, "Early".into(), None),
+            (200_000, 380_000, true, "First Second Third".into(), None),
+            (500_001, 510_000, false, "Raider".into(), Some("Raider")),
+        ]);
+        let chances = report.player_visits.iter().map(|v| v.worst.death_chance);
+        let chances: Vec<f64> = chances.collect();
+        assert!(chances[1] > 0.5 && (0.01..0.1).contains(&chances[2]), "{chances:?}");
     }
 
     fn test_duel_policy() -> Arc<DuelPolicy> {

@@ -321,7 +321,7 @@ fn fired_on<'a>(
 }
 
 /// A player who could hit the ship before it got away.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Attacker {
     pub ball_id: String,
     pub name: String,
@@ -336,7 +336,7 @@ pub struct Attacker {
 /// What the players around the ship could do to it before it got away.
 ///
 /// All but `death_chance` is for a Leap that starts as fast as usual.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Exposure {
     /// Those who could hit the ship before it got away, nearest first.
     pub attackers: Vec<Attacker>,
@@ -399,8 +399,8 @@ impl Exposure {
         self.death_chance > MAX_DEATH_CHANCE
     }
 
-    /// The numbers in words, for a refusal.
-    pub fn reason(&self) -> String {
+    /// Who could hit the ship, in words.
+    pub fn who(&self) -> String {
         let players = self.attackers.iter().map(|p| {
             let known = p.together.map(|n| format!(" with {n} x {}", p.weapon)).unwrap_or_default();
             let comes = if p.from_s > 0.0 {
@@ -410,9 +410,14 @@ impl Exposure {
             };
             format!("\"{}\" {:.1} km{known}{comes}", p.name, p.distance_m / 1000.0)
         });
+        players.collect::<Vec<_>>().join("; ")
+    }
+
+    /// The numbers in words, for a refusal.
+    pub fn reason(&self) -> String {
         format!(
             "if every player attacked now ({}), the ship would take {:.0} damage on {:.0} hull points in the {:.1} s it usually needs to get away ({:.0}% chance of dying)",
-            players.collect::<Vec<_>>().join("; "),
+            self.who(),
             self.damage_at_escape,
             self.hull_left,
             self.seconds_to_safety,

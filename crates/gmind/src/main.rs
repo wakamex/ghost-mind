@@ -333,7 +333,9 @@ enum Command {
         /// One or more `.ndjson` telemetry log files produced by `--log`.
         #[arg(long = "logs", required = true)]
         logs: Vec<PathBuf>,
-        /// Run raw wire-decoder, catalog-schema, and P0 arbiter safety replay on recorded polls.
+        /// Run raw wire-decoder, catalog-schema, and P0 arbiter safety replay on recorded polls, and list
+        /// each visit by other players: start, minutes, highest chance of dying, whether the ship leaves,
+        /// and who could hit it.
         #[arg(long)]
         wire: bool,
         /// Optional `gmind catalog --json` file for full 295-command RPC argument validation (`--wire`).
@@ -3215,6 +3217,37 @@ fn cmd_replay(
             if !report.escape_ticks_by_contact.is_empty() {
                 println!("Escape ticks by contact: {:?}", report.escape_ticks_by_contact);
                 println!("Escape commands proposed: {:?}", report.escape_commands_proposed);
+            }
+            let visits = &report.player_visits;
+            if !visits.is_empty() {
+                let left = visits.iter().filter(|v| v.leaves).count();
+                println!("Visits by other players: {}, the ship leaves in {left}", visits.len());
+            }
+            for v in visits {
+                let start_s = v.start_ts_ms / 1_000;
+                let who = Some(v.worst.who()).filter(|who| !who.is_empty());
+                println!(
+                    "  {} {:02}:{:02}:{:02} UTC {:>5.1} min {:>4.0}% {} {}{}",
+                    v.file,
+                    start_s / 3_600 % 24,
+                    start_s / 60 % 60,
+                    start_s % 60,
+                    v.end_ts_ms.abs_diff(v.start_ts_ms) as f64 / 60_000.0,
+                    100.0 * v.worst.death_chance,
+                    match (v.leaves, v.leap_assumed) {
+                        (true, false) => "LEAVE ",
+                        (true, true) => "LEAVE*",
+                        (false, false) => "stay  ",
+                        (false, true) => "stay* ",
+                    },
+                    who.as_deref().unwrap_or("nobody in time"),
+                    v.attacked_by.as_ref().map(|by| format!(", attacked by \"{by}\"")).unwrap_or_default(),
+                );
+            }
+            if visits.iter().any(|v| v.leap_assumed) {
+                println!(
+                    "  (*) the log shows no Leap ready then: a daemon goes by distance, and this is for a ready one"
+                );
             }
             if let Some(ref fv) = report.fight_validation {
                 println!(
