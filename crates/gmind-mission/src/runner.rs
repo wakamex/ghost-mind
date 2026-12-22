@@ -7,6 +7,7 @@ use crate::daemon::{
 };
 use crate::duel::DuelPolicy;
 use crate::exec::ExecContext;
+use crate::exec::beam::Faces;
 use crate::exec::dock::{docked, undock};
 use crate::fuel::{FuelPolicy, check_bingo_fuel_for_cast, compute_fuel_headroom};
 use crate::exec::leap::coast_tau_s;
@@ -114,6 +115,8 @@ pub struct RunOptions {
     pub fight_back: bool,
     /// Local bingo-fuel, home-return, and pre-emptive fuel-printing policy from `overlay.toml`.
     pub fuel_policy: FuelPolicy,
+    /// Where the beam last hit each rock. Runs with clones of the same options share it.
+    pub faces: Arc<Faces>,
 }
 
 impl Default for RunOptions {
@@ -142,6 +145,7 @@ impl Default for RunOptions {
             duel_policy: None,
             fight_back: false,
             fuel_policy: FuelPolicy::default(),
+            faces: Arc::default(),
         }
     }
 }

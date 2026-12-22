@@ -5,6 +5,7 @@
 //! re-entrant, parallel-testable with `MockClient`, and directly callable from both single-mission
 //! runs and prioritized `stack` schedules.
 
+pub mod beam;
 pub mod combat;
 #[cfg(test)]
 pub(crate) mod creche_game;

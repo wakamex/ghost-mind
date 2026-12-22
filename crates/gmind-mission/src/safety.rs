@@ -671,10 +671,6 @@ pub async fn certify_jump_live(
 }
 
 /// Runs the shared `ghost_world::safety_filter` certifier on `StartMining`.
-///
-/// Fast-paths when shaded (0 extra RPCs); when sunlit, reads live `list_cargo` Thermal Salves
-/// first (1 RPC) and falls back to `build_live_world_state` only when salves alone cannot carry
-/// sunlit space.
 pub async fn certify_start_mining_live(
     client: &mut impl GhostClient,
     snapshot: &SafetySnapshot,
@@ -682,11 +678,40 @@ pub async fn certify_start_mining_live(
     target_pos: Option<[f64; 3]>,
     avoid_zones: &[AvoidZone],
 ) -> SafetyDecision {
-    let cal = SafetyCalibration::default();
     let action = ProposedAction::StartMining {
         target_ball_id: target_ball_id.to_owned(),
         target_pos,
     };
+    certify_beam_live(client, snapshot, &action, avoid_zones).await
+}
+
+/// The same for a beam that is on and moves from one point to another.
+pub async fn certify_aim_mining_live(
+    client: &mut impl GhostClient,
+    snapshot: &SafetySnapshot,
+    target_ball_id: &str,
+    prev_aim_pos: [f64; 3],
+    new_aim_pos: [f64; 3],
+    avoid_zones: &[AvoidZone],
+) -> SafetyDecision {
+    let action = ProposedAction::AimMining {
+        target_ball_id: target_ball_id.to_owned(),
+        prev_aim_pos,
+        new_aim_pos,
+    };
+    certify_beam_live(client, snapshot, &action, avoid_zones).await
+}
+
+/// Fast-paths when shaded (0 extra RPCs); when sunlit, reads live `list_cargo` Thermal Salves
+/// first (1 RPC) and falls back to `build_live_world_state` only when salves alone cannot carry
+/// sunlit space.
+async fn certify_beam_live(
+    client: &mut impl GhostClient,
+    snapshot: &SafetySnapshot,
+    action: &ProposedAction,
+    avoid_zones: &[AvoidZone],
+) -> SafetyDecision {
+    let cal = SafetyCalibration::default();
     let needs_player_positions = snapshot
         .nearby_players
         .iter()
@@ -698,13 +723,13 @@ pub async fn certify_start_mining_live(
     };
     if snapshot.external_k >= ghost_world::SHADOW_TEMP_K {
         ws.thermal_salves = count_salves_quick(client).await;
-        let first = evaluate_safety_filter(&ws, &action, &cal);
+        let first = evaluate_safety_filter(&ws, action, &cal);
         if matches!(first, SafetyDecision::Allow { .. }) {
             return first;
         }
         ws = build_live_world_state(client, snapshot, avoid_zones).await;
     }
-    evaluate_safety_filter(&ws, &action, &cal)
+    evaluate_safety_filter(&ws, action, &cal)
 }
 
 /// Resolves 3D positions and derives observed speed for any `nearby_players` whose `speed` was

@@ -5,6 +5,7 @@
 //! automatic lease renewal.
 
 use crate::exec::ExecContext;
+use crate::exec::beam::{Rock, cut};
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
     MULTIHOP_LEAP_MIN_M, cast_out_cold_space, order_flight, travel_point_multihop,
@@ -15,8 +16,8 @@ use crate::resolve::{
 };
 use crate::runner::{handle_inflight_abort, wait_for_flight_unsuppressed};
 use crate::safety::{
-    SafetySnapshot, SafetyVerdict, certify_start_mining_live, ensure_certified, evaluate_inflight,
-    read_safety_snapshot, verify_unknown_player_speeds,
+    SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safety_snapshot,
+    verify_unknown_player_speeds,
 };
 use crate::step::Target;
 use anyhow::{Context, Result, bail};
@@ -43,8 +44,6 @@ const MAX_DSCAN_ANGLE_DEG: f64 = 45.0;
 
 /// Longest wait for a scan to end.
 const SCAN_LONGEST: Duration = Duration::from_secs(10);
-/// A beam that slips off its rock is back on it within 3.1 s (30 cuts), or not at all.
-const BEAM_BACK: Duration = Duration::from_millis(3_500);
 
 /// Whether a harvest round should take another cut.
 pub fn another_cut_with_cap(
@@ -664,7 +663,7 @@ pub(crate) async fn start_scan(
 
 /// Tells parked players from moving ones, which takes two looks at ships whose speed the game does not
 /// give. That matters only where their distance and speed decide.
-async fn tell_parked_from_moving(
+pub(super) async fn tell_parked_from_moving(
     client: &mut impl GhostClient,
     snap: &mut SafetySnapshot,
     ctx: &mut ExecContext<'_>,
@@ -876,6 +875,7 @@ pub async fn execute_harvest(
     let mut pieces_taken = 0usize;
     let mut by_products = false;
     let mut spent: HashSet<String> = HashSet::new();
+    let mut used_up: Vec<Rock> = Vec::new();
     let mut last_ball_id = String::new();
     let cut_duration = params.cut_s.unwrap_or(DEFAULT_CUT_S).max(1);
     let search_range_m = params
@@ -1135,32 +1135,11 @@ pub async fn execute_harvest(
             )
             .await);
         }
-        let target_pos = if let (Some(ship_pos), Ok(dir)) = (
-            snap.position,
-            client
-                .call("get_direction", json!({"ball_id": ball_id}))
-                .await,
-        ) {
-            parse_vec3(&dir["direction"]).map(|d| {
-                add(
-                    ship_pos,
-                    scale(d, dir["centre_distance"].as_f64().unwrap_or(dist)),
-                )
-            })
-        } else {
-            None
-        };
-        ensure_certified(
-            "harvest",
-            certify_start_mining_live(
-                client,
-                &snap,
-                &ball_id,
-                target_pos,
-                &ctx.options.avoid_zones,
-            )
-            .await,
-        )?;
+        let rock = Rock::see(client, &ball_id, &snap).await;
+        if rock.is_some_and(|rock| used_up.iter().any(|other| other.is_at(&rock))) {
+            spent.insert(ball_id);
+            continue;
+        }
 
         let rock_type = target_obj["type_name"]
             .as_str()
@@ -1172,125 +1151,14 @@ pub async fn execute_harvest(
         } else {
             None
         };
-        let beam_started = Instant::now();
-        let mut ready = Patience::new(3, poll.min(Duration::from_secs(3)));
-        loop {
-            match client
-                .call(
-                    "start_mining",
-                    json!({"module_id": laser.module_id, "ball_id": ball_id}),
-                )
-                .await
-            {
-                Ok(_) => break,
-                Err(err) => {
-                    let msg = format!("{err:#}").to_ascii_lowercase();
-                    let retryable = msg.contains("cooldown")
-                        || msg.contains("active")
-                        || msg.contains("cannot activate")
-                        || msg.contains("cannotactivate");
-                    if retryable {
-                        if msg.contains("active") {
-                            let _ = client
-                                .call("stop_mining", json!({"module_id": laser.module_id}))
-                                .await;
-                        }
-                        if let Some((is_stop, reason)) =
-                            crate::runner::check_stop_or_combat_signal(ctx.options)
-                        {
-                            if is_stop {
-                                bail!("harvest stopped cleanly: {reason}");
-                            }
-                            let poll_snap =
-                                read_safety_snapshot(client, &ctx.options.limits).await?;
-                            return Err(handle_inflight_abort(
-                                client,
-                                &poll_snap,
-                                "aborted while waiting for mining module cooldown",
-                                &[reason],
-                                ctx.options,
-                            )
-                            .await);
-                        }
-                        // The game says that the module is not ready, but not for how long.
-                        if ready.wait(client, &[], SOON.min(poll)).await {
-                            ctx.lease.tick(client).await;
-                            continue;
-                        }
-                    }
-                    return Err(err).context("start_mining failed");
-                }
-            }
+        let length = Duration::from_secs(cut_duration);
+        let cut = cut(client, &laser.module_id, &ball_id, rock, length, &snap, ctx).await?;
+        if cut.used_up {
+            used_up.extend(rock);
         }
-        cuts += 1;
-
-        let cut = Duration::from_secs(cut_duration);
-        let ticks = cut_duration.div_ceil(2).clamp(1, ctx.options.max_flight_polls.max(1) as u64);
-        let mut patience = Patience::new(ticks as usize, poll);
-        let mut missing_since: Option<Instant> = None;
-        loop {
-            if let Some((is_stop, reason)) = crate::runner::check_stop_or_combat_signal(ctx.options)
-            {
-                let _ = client
-                    .call("stop_mining", json!({"module_id": laser.module_id}))
-                    .await;
-                if is_stop {
-                    bail!("harvest stopped cleanly: {reason}");
-                }
-                let poll_snap = read_safety_snapshot(client, &ctx.options.limits).await?;
-                return Err(handle_inflight_abort(
-                    client,
-                    &poll_snap,
-                    "aborted during harvest by Pipe 1 combat signal",
-                    &[reason],
-                    ctx.options,
-                )
-                .await);
-            }
-            let wait = missing_since
-                .map_or(poll, |since| BEAM_BACK.saturating_sub(since.elapsed()).min(poll))
-                .min(cut.saturating_sub(beam_started.elapsed()));
-            let beam_events = ["beam_failed", "beam_hit_changed", "module_empty"];
-            if !patience.wait(client, &beam_events, wait).await || beam_started.elapsed() >= cut {
-                break;
-            }
-            ctx.lease.tick(client).await;
-            let mut poll_snap = read_safety_snapshot(client, &ctx.options.limits).await?;
-            tell_parked_from_moving(client, &mut poll_snap, ctx).await;
-            if let SafetyVerdict::Refuse(reasons) =
-                evaluate_inflight(&poll_snap, ctx.baseline_hull_damage, &ctx.options.limits)
-            {
-                let _ = client
-                    .call("stop_mining", json!({"module_id": laser.module_id}))
-                    .await;
-                return Err(handle_inflight_abort(
-                    client,
-                    &poll_snap,
-                    "aborted during harvest",
-                    &reasons,
-                    ctx.options,
-                )
-                .await);
-            }
-            let beam = client
-                .call("get_beam_state", json!({"module_id": laser.module_id}))
-                .await
-                .unwrap_or_default();
-            if beam["hitting"] == false {
-                if missing_since.get_or_insert_with(Instant::now).elapsed() >= BEAM_BACK {
-                    break;
-                }
-            } else {
-                missing_since = None;
-            }
-            if beam["firing"] == false {
-                break;
-            }
+        if cut.hit || !cut.used_up {
+            cuts += 1;
         }
-        let _ = client
-            .call("stop_mining", json!({"module_id": laser.module_id}))
-            .await;
-        let beam_seconds = beam_started.elapsed().as_secs_f64();
 
         // Collect dropped pieces around the rock.
         let mut taken_ids: Vec<String> = Vec::new();
@@ -1386,7 +1254,9 @@ pub async fn execute_harvest(
                     "laser_module_types": laser_module_types,
                     "lens": lens_name,
                     "lens_health": lens_health,
-                    "beam_seconds": beam_seconds,
+                    "beam_seconds": cut.seconds,
+                    "beam_moves": cut.moves,
+                    "used_up": cut.used_up,
                     "pieces_taken": cut_pieces,
                 }),
             );
@@ -1418,8 +1288,12 @@ pub async fn execute_harvest(
             .nearest_signature_m
             .map(|d| format!(", nearest_sig={:.1} km", d / 1_000.0))
             .unwrap_or_default();
+        let used_up_note = match used_up.len() {
+            0 => String::new(),
+            n => format!("; {n} place(s) with nothing left to cut"),
+        };
         bail!(
-            "no harvestable \"{}\" targets found within {:.0} km (saw {}; scans={}, unresolved_sigs={}/{}{nearest_sig_note})",
+            "no harvestable \"{}\" targets found within {:.0} km (saw {}{used_up_note}; scans={}, unresolved_sigs={}/{}{nearest_sig_note})",
             params.kind,
             search_range_m / 1_000.0,
             seen_summary,
@@ -2138,23 +2012,6 @@ mod tests {
                     assert!(game.cuts_s.is_empty(), "{:?}", game.cuts_s);
                 }
             }
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_cut_ends_when_the_beam_stays_off_its_rock() {
-        for (beam_misses_s, seconds) in [
-            ((f64::INFINITY, f64::INFINITY), 37.0..37.3),
-            ((10.0, 13.1), 37.0..37.3),
-            ((10.0, f64::INFINITY), 13.5..14.3),
-        ] {
-            let ship = [500_000.0, 0.0, 0.0];
-            let mut game = LeapGame::new(ship, [502_000.0, 0.0, 0.0], 0.0);
-            game.beam_misses_s = beam_misses_s;
-            let out = cut_once(&mut game).await;
-            assert_eq!(game.cuts_s.len(), 1, "{out:?}");
-            let cut_s = game.cuts_s[0];
-            assert!(seconds.contains(&cut_s), "beam off at {beam_misses_s:?}: cut of {cut_s:.1} s");
         }
     }
 

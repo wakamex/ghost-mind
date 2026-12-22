@@ -18,6 +18,10 @@
 //! then gives neither and refuses to list ships, and then has the ship there, under some Strain.
 //!
 //! It takes no flight while an axis of the flight input is off zero.
+//!
+//! The mining beam takes 0.2 s to swing to another aim. It is on the rock when its line passes the centre
+//! within the radius and does not go through where the rock is gone. Every 8 s on rock break off a piece,
+//! and after `bore_s` on one aim the rock is gone within 12 m of it. The laser then cools for 2.3 s.
 
 use crate::daemon::EventSignals;
 use anyhow::{Result, anyhow};
@@ -60,6 +64,24 @@ const GATE_REACH_M: f64 = 2_500.0;
 /// it there, and at which its Strain ends.
 const JUMP_S: [f64; 4] = [6.0, 6.7, 8.4, 13.8];
 pub(crate) const LEAP_ID: u64 = 102;
+pub(crate) const LASER_ID: u64 = 106;
+const SWING_S: f64 = 0.2;
+const HOLE_M: f64 = 12.0;
+const PIECE_S: f64 = 8.0;
+const LASER_COOLS_S: f64 = 2.3;
+
+/// The mining beam while it is on.
+#[derive(Clone, Copy)]
+struct Beam {
+    since_s: f64,
+    /// Aims as seen from the rock's centre, and when it started from the one to the other.
+    from: Vec3,
+    to: Vec3,
+    moved_s: f64,
+    /// Whether it was on the rock at the last step, and for how long it has been on this aim.
+    hit: Option<bool>,
+    bored_s: f64,
+}
 
 pub(crate) struct LeapGame {
     pub mock: MockClient,
@@ -119,10 +141,26 @@ pub(crate) struct LeapGame {
     /// When the last cast landed, and for how long the game has the ship after that.
     pub landed_s: f64,
     pub hold_s: f64,
+    /// More rocks at the centre of `rock`, by id and radius. Together they are one asteroid.
+    pub parts: Vec<(&'static str, f64)>,
+    /// Points, as seen from that centre, around which the rock is gone, and how far.
+    pub gone: Vec<(Vec3, f64)>,
+    pub bore_s: f64,
+    /// Distance of a wall behind the rock, or in front of it.
+    pub wall_m: Option<f64>,
     /// Times, from the start of a cut, between which the mining beam misses its rock.
     pub beam_misses_s: (f64, f64),
-    /// How long each cut lasted.
+    /// How long each cut lasted, and for how long the beam was on the rock in all of them.
     pub cuts_s: Vec<f64>,
+    pub on_rock_s: f64,
+    /// Rock and aim of each cut, and the time and aim of each move of the beam.
+    pub cut_at: Vec<(String, Vec3)>,
+    pub aims: Vec<(f64, Vec3)>,
+    /// How often the laser was told to fire while it cooled.
+    pub fired_hot: usize,
+    /// Pieces of rock beside the ship, and how many were taken aboard.
+    pieces: Vec<String>,
+    pub aboard: usize,
     /// Centre and radius of a stargate to SYS-B, system 30,000,002.
     pub gate: Option<(Vec3, f64)>,
     /// When the ship was sent through the gate.
@@ -151,7 +189,9 @@ pub(crate) struct LeapGame {
     /// When and where the cast under way lands.
     landing: Option<(f64, Vec3)>,
     landed: bool,
-    beam_since_s: Option<f64>,
+    beam: Option<Beam>,
+    /// When the last cut ended.
+    cut_s: f64,
     /// When the last scan started, and whether it is still under way.
     scan_since_s: f64,
     scanning: bool,
@@ -166,6 +206,19 @@ pub(crate) struct LeapGame {
     temperature: Option<KeptReply>,
     /// The clock at `time_s`.
     clock: Instant,
+}
+
+/// The modules of the ship, which are all online.
+fn fitted(more: &[(u64, &str)]) -> Value {
+    let modules = [
+        (LEAP_ID, "Leap"),
+        (103, "Leap Twin Booster"),
+        (104, "Leap Twin Booster"),
+        (105, "Directional Scanner"),
+        (LASER_ID, "Cutting Laser"),
+    ];
+    let online = |(id, name)| json!({"module_id": id, "type_name": name, "online": true, "slot_online": true});
+    json!({"modules": modules.iter().chain(more).copied().map(online).collect::<Vec<_>>()})
 }
 
 impl LeapGame {
@@ -193,13 +246,7 @@ impl LeapGame {
                 {"module_id": 103, "name": "Leap Twin Booster", "online": true, "abilities": []},
                 {"module_id": 104, "name": "Leap Twin Booster", "online": true, "abilities": []}
             ]})),
-            ("list_modules", json!({"modules": [
-                {"module_id": LEAP_ID, "type_name": "Leap", "online": true, "slot_online": true},
-                {"module_id": 103, "type_name": "Leap Twin Booster", "online": true, "slot_online": true},
-                {"module_id": 104, "type_name": "Leap Twin Booster", "online": true, "slot_online": true},
-                {"module_id": 105, "type_name": "Directional Scanner", "online": true, "slot_online": true},
-                {"module_id": 106, "type_name": "Cutting Laser", "online": true, "slot_online": true}
-            ]})),
+            ("list_modules", fitted(&[])),
         ] {
             mock.set_default(command, reply);
         }
@@ -241,8 +288,18 @@ impl LeapGame {
             too_early: 0,
             landed_s: f64::NEG_INFINITY,
             hold_s: 6.1,
+            parts: Vec::new(),
+            gone: Vec::new(),
+            bore_s: f64::INFINITY,
+            wall_m: None,
             beam_misses_s: (f64::INFINITY, f64::INFINITY),
             cuts_s: Vec::new(),
+            on_rock_s: 0.0,
+            cut_at: Vec::new(),
+            aims: Vec::new(),
+            fired_hot: 0,
+            pieces: Vec::new(),
+            aboard: 0,
             gate: None,
             jumped_s: None,
             players: Vec::new(),
@@ -258,7 +315,8 @@ impl LeapGame {
             lined_up_s: 0.0,
             landing: None,
             landed: false,
-            beam_since_s: None,
+            beam: None,
+            cut_s: f64::NEG_INFINITY,
             scan_since_s: f64::NEG_INFINITY,
             scanning: false,
             fast: false,
@@ -272,14 +330,8 @@ impl LeapGame {
     }
 
     pub fn fit_cast_gear(&mut self) {
-        let gear = json!({"modules": [
-            {"module_id": LEAP_ID, "type_name": "Leap", "online": true},
-            {"module_id": 103, "type_name": "Leap Twin Booster", "online": true},
-            {"module_id": 104, "type_name": "Leap Twin Booster", "online": true},
-            {"module_id": 107, "type_name": "Torchlighter", "online": true},
-            {"module_id": 108, "type_name": "Cast Torch", "online": true}
-        ]});
-        self.mock.set_default("list_modules", gear);
+        let gear = [(107, "Torchlighter"), (108, "Cast Torch")];
+        self.mock.set_default("list_modules", fitted(&gear));
     }
 
     pub fn leaping(&self) -> bool {
@@ -321,8 +373,41 @@ impl LeapGame {
 
     /// Whether the mining beam is on its rock, when it is on.
     fn beam_hits(&self) -> Option<bool> {
+        let (beam, (centre, radius)) = self.beam.zip(self.rock)?;
         let (from, to) = self.beam_misses_s;
-        self.beam_since_s.map(|since| !(from..to).contains(&(self.time_s - since)))
+        let swung = ((self.time_s - beam.moved_s) / SWING_S).min(1.0);
+        let sight = normalize(sub(centre, self.position)).unwrap();
+        let across = |point: Vec3| sub(point, scale(sight, dot(point, sight)));
+        let at = across(add(beam.from, scale(sub(beam.to, beam.from), swung)));
+        let gone = |(hole, wide): &(Vec3, f64)| norm(sub(at, across(*hole))) < *wide;
+        Some(
+            !(from..to).contains(&(self.time_s - beam.since_s))
+                && norm(at) < radius
+                && !self.gone.iter().any(gone),
+        )
+    }
+
+    /// Lets the beam cut for one step.
+    fn burn(&mut self) {
+        let hits = self.beam_hits();
+        let Some(beam) = &mut self.beam else {
+            return;
+        };
+        if std::mem::replace(&mut beam.hit, hits) != hits {
+            self.events.push("beam_hit_changed");
+        }
+        if hits != Some(true) {
+            return;
+        }
+        beam.bored_s += STEP_S;
+        if beam.bored_s >= self.bore_s {
+            self.gone.push((beam.to, HOLE_M));
+        }
+        let pieces = |on_rock_s: f64| (on_rock_s / PIECE_S).floor();
+        if pieces(self.on_rock_s + STEP_S) > pieces(self.on_rock_s) {
+            self.pieces.push(format!("piece-{}", self.aboard + self.pieces.len()));
+        }
+        self.on_rock_s += STEP_S;
     }
 
     fn shows(&self, wreck: &(&'static str, &'static str, Vec3)) -> bool {
@@ -442,12 +527,7 @@ impl LeapGame {
         if LISTED_S.iter().any(|at| (at - since_landing).abs() < STEP_S / 2.0) {
             self.events.push("object_added");
         }
-        if let Some(since) = self.beam_since_s {
-            let (from, to) = self.beam_misses_s;
-            if [from, to].iter().any(|at| (self.time_s - since - at).abs() < STEP_S / 2.0) {
-                self.events.push("beam_hit_changed");
-            }
-        }
+        self.burn();
         let scanned_s = self.time_s - self.scan_since_s;
         if (scanned_s - FOUND_S).abs() < STEP_S / 2.0 {
             self.events.extend(self.hidden.iter().map(|_| "object_added"));
@@ -472,6 +552,10 @@ impl LeapGame {
         match id {
             "rock-1" => self.rock,
             "gate-1" => self.gate,
+            _ if self.parts.iter().any(|part| part.0 == id) => {
+                let radius = self.parts.iter().find(|part| part.0 == id)?.1;
+                self.rock.map(|(centre, _)| (centre, radius))
+            }
             _ => (self.wrecks.iter().map(|w| (w.0, w.2)))
                 .chain(self.players_now())
                 .find(|ball| ball.0 == id)
@@ -483,6 +567,8 @@ impl LeapGame {
     }
 
     fn reply(&mut self, command: &str, args: &Value) -> Option<Result<Value>> {
+        let leaves = matches!(command, "fly_to" | "activate_module" | "cast_plot");
+        assert!(!leaves || self.beam.is_none(), "{command} with the beam on");
         let ship_speed = norm(self.velocity);
         let at = |axis: &str| args[axis].as_f64().unwrap();
         Some(Ok(match command {
@@ -665,14 +751,20 @@ impl LeapGame {
                 json!({"objects": ours.collect::<Vec<_>>()})
             }
             "list_nearby" => {
-                let near = self.rock.and_then(|(centre, radius)| {
-                    let distance = norm(sub(centre, self.position)) - radius;
-                    (distance <= args["distance"].as_f64()?).then(|| json!({
-                        "ball_id": "rock-1", "category_name": "Asteroid", "group_name": "Asteroid",
-                        "type_name": "Silicate", "distance": distance
-                    }))
+                let rocks = self.rock.iter().flat_map(|(centre, radius)| {
+                    let centre_m = norm(sub(*centre, self.position));
+                    let parts = std::iter::once(("rock-1", *radius)).chain(self.parts.iter().copied());
+                    parts.map(|(id, radius)| json!({
+                        "ball_id": id, "category_name": "Asteroid", "group_name": "Asteroid",
+                        "type_name": "Silicate", "distance": centre_m - radius
+                    })).collect::<Vec<_>>()
                 });
-                json!({"objects": near.into_iter().collect::<Vec<Value>>()})
+                let pieces = self.pieces.iter().map(|id| json!({
+                    "ball_id": id, "group_name": "Ore", "type_name": "Silicate Ore", "distance": 800.0
+                }));
+                let within_m = args["distance"].as_f64().unwrap();
+                let near = rocks.chain(pieces).filter(|o| o["distance"].as_f64().unwrap() <= within_m);
+                json!({"objects": near.collect::<Vec<_>>()})
             }
             "list_overview" => {
                 let wrecks = self.wrecks.iter().filter(|wreck| self.shows(wreck));
@@ -726,17 +818,55 @@ impl LeapGame {
                 self.events.push("object_added");
                 json!({"issued": true})
             }
+            "list_abilities" if self.time_s < self.cut_s + LASER_COOLS_S => json!({
+                "ship_powered": true,
+                "modules": [{"module_id": LASER_ID, "name": "Cutting Laser", "online": true, "cooldown": true}]
+            }),
+            "start_mining" if self.time_s < self.cut_s + LASER_COOLS_S => {
+                self.fired_hot += 1;
+                let why = "No fitted module can mine right now: module 106 cooldown";
+                return Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
+            }
             "start_mining" => {
-                self.beam_since_s = Some(self.time_s);
+                assert_eq!(args["module_id"], json!(LASER_ID));
+                let aim = [at("x"), at("y"), at("z")];
+                self.cut_at.push((args["ball_id"].as_str().unwrap().into(), aim));
+                self.beam = Some(Beam {
+                    since_s: self.time_s, from: aim, to: aim, moved_s: self.time_s, hit: None, bored_s: 0.0,
+                });
                 json!({"issued": true})
             }
+            "aim_mining" => {
+                let aim = [at("x"), at("y"), at("z")];
+                let beam = self.beam.as_mut().expect("the beam is on when it is moved");
+                (beam.from, beam.to, beam.moved_s, beam.bored_s) = (beam.to, aim, self.time_s, 0.0);
+                self.aims.push((self.time_s, aim));
+                json!({"aimed": true})
+            }
             "stop_mining" => {
-                self.cuts_s.extend(self.beam_since_s.take().map(|since| self.time_s - since));
+                self.cuts_s.extend(self.beam.take().map(|beam| self.time_s - beam.since_s));
+                self.cut_s = self.time_s;
                 json!({"issued": true})
             }
             "get_beam_state" => {
-                json!({"firing": self.beam_since_s.is_some(), "hitting": self.beam_hits()})
+                let rock_m = self.rock.map(|(centre, _)| norm(sub(centre, self.position)));
+                let (hits, reach) = match self.beam_hits() {
+                    Some(true) => (Some(true), rock_m),
+                    Some(false) => (Some(self.wall_m.is_some()), self.wall_m.or(Some(14_049.4))),
+                    None => (None, None),
+                };
+                json!({"firing": self.beam.is_some(), "hitting": hits, "reach": reach})
             }
+            "take" => {
+                let id = args["ball_id"].as_str().unwrap();
+                let piece = self.pieces.iter().position(|piece| piece == id).expect("a piece to take");
+                self.pieces.remove(piece);
+                self.aboard += 1;
+                json!({"issued": true})
+            }
+            "list_cargo" if self.aboard > 0 => json!({"items": [
+                {"type_name": "Silicate Ore", "quantity": self.aboard, "volume": self.aboard}
+            ]}),
             "get_direction" => {
                 let (centre, radius) = self.ball(args["ball_id"].as_str().unwrap()).unwrap();
                 let to = sub(centre, self.position);
