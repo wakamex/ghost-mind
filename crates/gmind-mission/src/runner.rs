@@ -32,8 +32,8 @@ use crate::safety::{
     read_safety_snapshot,
 };
 use ghost_world::cast::{
-    CastProgress, CastQuoteVerdict, cast_arrival_failure_reason, evaluate_cast_quote,
-    evaluate_hop_quote, next_cast_action, parse_cast_quote, parse_cast_status,
+    CastProgress, CastQuoteVerdict, CastStatus, HOP_MIN_M, cast_arrival_failure_reason,
+    evaluate_cast_quote, evaluate_hop_quote, next_cast_action, parse_cast_quote, parse_cast_status,
 };
 use crate::step::{MissionStep, ModuleTarget, Step, Target, TypeTarget};
 use crate::telemetry::LogSink;
@@ -44,7 +44,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// Renew a held writer lease whenever this much time has elapsed inside a long poll loop.
 const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(45);
@@ -1673,6 +1674,19 @@ pub(crate) async fn execute_cast(
     .await
 }
 
+/// What a cast step returns when the ship is nearer to the target than the shortest hop. A step finds
+/// that when it runs again after its cast landed while the client had lost the server.
+fn already_there(label: &str, left_m: f64, options: &RunOptions) -> Option<Value> {
+    if left_m >= HOP_MIN_M {
+        return None;
+    }
+    let there = json!({"destination": label, "already_there": true, "distance_m": left_m, "legs": 0});
+    if let Some(ref sink) = options.log {
+        sink.write("decision", "cast_already_there", there.clone());
+    }
+    Some(there)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_cast_depth(
     client: &mut impl GhostClient,
@@ -1700,6 +1714,9 @@ async fn execute_cast_depth(
         )
     } else if let Some(p) = point {
         let dist = norm(sub(p, here));
+        if let Some(there) = already_there("point", dist, options) {
+            return Ok(there);
+        }
         (
             json!({"target_id": 0, "x": p[0], "y": p[1], "z": p[2], "distance": dist, "align": true}),
             json!({"target_id": 0, "x": p[0], "y": p[1], "z": p[2], "distance": dist}),
@@ -1733,7 +1750,11 @@ async fn execute_cast_depth(
         lease.tick(client).await;
         quote = client.call("get_cast_quote", quote_args.clone()).await?;
         let parsed = parse_cast_quote(&quote).context("malformed get_cast_quote reply")?;
-        let distance_m = quote["distance"].as_f64().unwrap_or(hop_dist);
+        let quoted_m = quote["distance"].as_f64();
+        if let Some(there) = quoted_m.and_then(|left_m| already_there(&label, left_m, options)) {
+            return Ok(there);
+        }
+        let distance_m = quoted_m.unwrap_or(hop_dist);
         let breaks_in_reach = parsed.is_sure_to_break()
             && parsed.min_reach_m.is_none_or(|reach| distance_m < reach);
         if split_depth == 0 && breaks_in_reach && way_is_blocked(client, here, dest_pos).await {
@@ -2121,6 +2142,18 @@ enum CastAlignOutcome {
     Preempted { context: String, reasons: Vec<String> },
 }
 
+/// What a plotted cast that cannot be committed yet waits for.
+fn awaited(status: &CastStatus) -> String {
+    let left_s = status.phase_left_s.unwrap_or(0.0);
+    match (status.off_rad, status.phase_name.as_deref()) {
+        (_, phase) if status.under_way() => {
+            format!("another cast to end ({}, {left_s:.1} s left)", phase.unwrap_or("charging"))
+        }
+        (Some(off), _) => format!("the ship to turn ({off:.3} rad off)"),
+        (None, _) => "a plot that lines up".into(),
+    }
+}
+
 /// Plots a cast and waits for alignment (`plot.aligned == true`) while beating `LeaseHeartbeat`,
 /// re-plotting once on turn stall, failing fast on `held_still` (Mass Displacement Shield), and
 /// enforcing a hard alignment timeout so a cast never hangs.
@@ -2162,6 +2195,7 @@ async fn align_cast_plot(
     let mut turn = Trend::default();
     let mut last_turn_progress = Instant::now();
     let mut replotted = false;
+    let mut waited_for = "a readable cast status".to_owned();
 
     loop {
         let mut wait = poll_wait;
@@ -2189,6 +2223,7 @@ async fn align_cast_plot(
                 "cast aborted while aligning for {label}: held_still (active Mass Displacement Shield)"
             );
         }
+        waited_for = awaited(&parsed);
         match next_cast_action(&parsed, false, None) {
             CastProgress::Stopped => bail!("cast aborted while aligning for {label}"),
             CastProgress::ReadyToCommit => {
@@ -2269,7 +2304,7 @@ async fn align_cast_plot(
 
     let _ = client.call("cast_abort", json!({})).await;
     bail!(
-        "cast did not align within {}s for {label} (best_off_rad={best_off:.3})",
+        "cast not ready to commit after {}s for {label}: waited for {waited_for}",
         align_started.elapsed().as_secs()
     );
 }
@@ -2313,7 +2348,6 @@ async fn commit_and_land_cast(
         let Some(parsed) = parse_cast_status(&st) else {
             continue;
         };
-        let phase_name = parsed.phase_name.as_deref().unwrap_or("");
         let arrival_is_fresh = parsed.arrival_present
             && (prior_arrival.is_none() || st.get("arrival") != prior_arrival);
         let has_arrival = arrival_is_fresh || (parsed.arrival_present && saw_active_charge);
@@ -2323,7 +2357,7 @@ async fn commit_and_land_cast(
 
         match next_cast_action(&parsed, commit_pending, prior_outcome) {
             CastProgress::Stopped => bail!("cast charge stopped before landing for {label}"),
-            CastProgress::WaitTransit if parsed.charging || matches!(phase_name, "charge" | "formation" | "transit") => {
+            CastProgress::WaitTransit if parsed.under_way() => {
                 saw_active_charge = true;
                 cleared_without_arrival_polls = 0;
                 continue;
@@ -2385,7 +2419,6 @@ async fn commit_and_land_cast(
         if !saw_active_charge
             && !parsed.charging
             && parsed.plotted
-            && phase_name.is_empty()
             && commit_started.elapsed() >= CAST_CHARGE_START_TIMEOUT
         {
             let _ = client.call("cast_abort", json!({})).await;
@@ -4301,41 +4334,75 @@ mod tests {
         assert!(hb.is_alive(Duration::from_secs(5)));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_committed_cast_that_never_charges_is_given_up_whatever_phase_is_shown() {
+        let to = [500_000.0, 0.0, 5.0e10];
+        for phase in ["landing", "formation"] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], to, 0.0);
+            (game.phase, game.dud) = (Some(phase), true);
+            let options = RunOptions::default();
+            let cast = execute_cast(&mut game, None, Some(to), None, false, 0.0, &options);
+            let err = Box::pin(cast).await.unwrap_err().to_string();
+            assert!(err.contains("did not start charging within 30s"), "{phase}: {err}");
+            assert!(game.time_s < 45.0 && game.aborts == 1, "{phase}: after {:.0} s", game.time_s);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cast_to_a_site_the_ship_has_reached_is_done() {
+        let steps = parse_mission_str(r#"[{"do": "cast", "target_id": 600001, "refuel": false}]"#).unwrap();
+        for (left_m, plots) in [(797.0, 0), (1_003.0, 1)] {
+            let mut client = MockClient::new();
+            seed_safe_space(&mut client);
+            client.set_default("list_cargo", json!({"items": []}));
+            let quote = json!({"castable": true, "arrival": 1.0, "distance": left_m, "external_k": 2.7});
+            client.set_default("get_cast_quote", quote);
+            let refusal = gmind_client::GameError::new(-32000, "refused", "no cast in this test");
+            client.push_error("cast_plot", refusal);
+            let ended = run_mission(&mut client, &steps, &RunOptions::default()).await;
+            let plotted = client.history().iter().filter(|c| c.command == "cast_plot").count();
+            assert_eq!((plotted, ended.is_ok()), (plots, plots == 0), "{left_m} m: {ended:?}");
+        }
+    }
+
     #[tokio::test]
     async fn execute_cast_aborts_and_fails_instead_of_hanging_when_unaligned_or_not_charging() {
         // Case 1: never aligns -> aborts plot and fails without calling cast_commit.
-        let mut client = MockClient::new();
-        seed_safe_space(&mut client);
-        client.set_default("list_cargo", json!({"items": []}));
-        client.set_default(
-            "get_cast_quote",
-            json!({"castable": true, "arrival": 1.0, "landing_spread": 50_000.0, "external_k": 2.7}),
-        );
-        client.set_default("cast_plot", json!({"aligning": true}));
-        client.set_default("cast_abort", json!({"ok": true}));
-        client.set_default(
-            "get_cast_status",
-            json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": false, "off_rad": 0.9}}),
-        );
-
         let steps = parse_mission_str(
             r#"[{"do": "cast", "point": [1000000000.0, 0.0, 0.0], "refuel": false}]"#,
         )
         .unwrap();
-        let err = run_mission(
-            &mut client,
-            &steps,
-            &RunOptions {
-                poll_interval: Duration::ZERO,
-                max_flight_polls: 3,
-                ..RunOptions::default()
-            },
-        )
-        .await
-        .expect_err("unaligned cast must fail instead of hanging or committing");
-        assert!(err.to_string().contains("did not align"), "{err:#}");
-        assert!(client.history().iter().any(|c| c.command == "cast_abort"));
-        assert!(!client.history().iter().any(|c| c.command == "cast_commit"));
+        let turning = json!({"charging": false, "phase": null, "plot": {"aligned": false, "off_rad": 0.9}});
+        let casting = json!({"charging": true, "phase": {"name": "formation", "left_s": 4.0}, "plot": null});
+        for (status, waited_for) in [
+            (turning, "waited for the ship to turn (0.900 rad off)"),
+            (casting, "waited for another cast to end (formation, 4.0 s left)"),
+        ] {
+            let mut client = MockClient::new();
+            seed_safe_space(&mut client);
+            client.set_default("list_cargo", json!({"items": []}));
+            client.set_default(
+                "get_cast_quote",
+                json!({"castable": true, "arrival": 1.0, "landing_spread": 50_000.0, "external_k": 2.7}),
+            );
+            client.set_default("cast_plot", json!({"aligning": true}));
+            client.set_default("cast_abort", json!({"ok": true}));
+            client.set_default("get_cast_status", status);
+            let err = run_mission(
+                &mut client,
+                &steps,
+                &RunOptions {
+                    poll_interval: Duration::ZERO,
+                    max_flight_polls: 3,
+                    ..RunOptions::default()
+                },
+            )
+            .await
+            .expect_err("unaligned cast must fail instead of hanging or committing");
+            assert!(err.to_string().ends_with(waited_for), "{err:#}");
+            assert!(client.history().iter().any(|c| c.command == "cast_abort"));
+            assert!(!client.history().iter().any(|c| c.command == "cast_commit"));
+        }
 
         // Case 2: aligns and commits, but never enters charging/transit -> aborts and fails.
         let mut client2 = MockClient::new();

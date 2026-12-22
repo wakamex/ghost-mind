@@ -527,6 +527,16 @@ pub struct CastStatus {
     pub arrival_text: Option<String>,
 }
 
+impl CastStatus {
+    /// Whether a committed cast is charging or flying. The game drops the plot when it commits a cast,
+    /// so a phase beside a plot is left over from an earlier cast. It normally reads `landing`, but it
+    /// stays at `formation` when the client loses the server during that cast.
+    pub fn under_way(&self) -> bool {
+        let phase = self.phase_name.as_deref().unwrap_or("");
+        self.charging || (!self.plotted && matches!(phase, "charge" | "formation" | "transit"))
+    }
+}
+
 /// Parses a live `get_cast_status` JSON response (unwrapped or `{"result": ...}`).
 ///
 /// Handles real live responses where `plot` is an object (`{"aligned": true, "off_rad": ...}`) or
@@ -673,7 +683,7 @@ pub fn next_cast_action(
     if phase == "stopped" {
         return CastProgress::Stopped;
     }
-    if status.charging || matches!(phase, "charge" | "formation" | "transit") {
+    if status.under_way() {
         return CastProgress::WaitTransit;
     }
     if phase == "landing" && status.phase_left_s.unwrap_or(1.0) <= 0.0 && !status.plotted {
@@ -1014,6 +1024,25 @@ mod tests {
                 outcome: "arrived".into()
             }
         );
+    }
+
+    #[test]
+    fn a_phase_beside_a_plot_is_left_over_from_an_earlier_cast() {
+        let action = |charging: bool, phase: &str, left_s: f64, plot: Value| {
+            let status = json!({
+                "arrival": {"outcome": "arrived"}, "charging": charging,
+                "phase": {"name": phase, "left_s": left_s}, "plotted": !plot.is_null(), "plot": plot
+            });
+            next_cast_action(&parse_cast_status(&status).unwrap(), false, None)
+        };
+        let plot = |aligned: bool| json!({"aligned": aligned, "circle_rad": 0.2, "off_rad": 0.0});
+        for phase in ["charge", "formation", "transit", "landing"] {
+            assert_eq!(action(false, phase, 0.0, plot(true)), CastProgress::ReadyToCommit, "{phase}");
+            assert_eq!(action(false, phase, 0.0, plot(false)), CastProgress::WaitAlign, "{phase}");
+        }
+        for (charging, phase) in [(true, "charge"), (true, "formation"), (true, "transit"), (false, "transit")] {
+            assert_eq!(action(charging, phase, 2.0, Value::Null), CastProgress::WaitTransit, "{phase}");
+        }
     }
 
     #[test]

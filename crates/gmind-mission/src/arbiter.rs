@@ -6272,17 +6272,33 @@ mod tests {
     ) -> (ArbiterState, Vec<Value>) {
         let dir = temp_dir(tag);
         if let Some(steps) = mission {
-            let path = dir.join("mission.json");
-            std::fs::write(&path, steps).unwrap();
-            let entry = crate::stack::StackFileEntry {
-                id: "flight".into(),
-                priority: 1,
-                path: path.display().to_string(),
-                params: BTreeMap::new(),
-            };
-            let stack = crate::stack::StackFile { format: 1, missions: vec![entry] };
-            crate::stack::save_stack_file(&dir.join("stack.toml"), &stack).unwrap();
+            put_on_stack(&dir, steps);
         }
+        let watched = Box::pin(watch_session(game, &dir, max_ticks, overlay_path)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        watched
+    }
+
+    fn put_on_stack(dir: &Path, mission: &str) {
+        let path = dir.join("mission.json");
+        std::fs::write(&path, mission).unwrap();
+        let entry = crate::stack::StackFileEntry {
+            id: "flight".into(),
+            priority: 1,
+            path: path.display().to_string(),
+            params: BTreeMap::new(),
+        };
+        let stack = crate::stack::StackFile { format: 1, missions: vec![entry] };
+        crate::stack::save_stack_file(&dir.join("stack.toml"), &stack).unwrap();
+    }
+
+    /// One session of the daemon that keeps its files in `dir`, with all decisions logged there so far.
+    async fn watch_session(
+        game: &mut LeapGame,
+        dir: &Path,
+        max_ticks: u64,
+        overlay_path: Option<std::path::PathBuf>,
+    ) -> Result<(ArbiterState, Vec<Value>)> {
         let cfg = DaemonConfig {
             stack_file: dir.join("stack.toml"),
             control_file: dir.join("daemon.control.json"),
@@ -6326,18 +6342,17 @@ mod tests {
             signals,
             heartbeat,
         ));
-        let looked_dead = tokio::select! {
-            ended = session => ended.map(|_| false).unwrap(),
-            _ = silence => true,
+        let (looked_dead, ended) = tokio::select! {
+            ended = session => (false, ended.map(|_| ())),
+            _ = silence => (true, Ok(())),
         };
         *game = client.into_inner();
         assert_eq!(looked_dead, game.mute_s.is_finite(), "whether the owner loop looked dead");
         sink.flush();
-        let state = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
-        let decisions = decisions(&log_path);
-        drop(sink);
-        let _ = std::fs::remove_dir_all(&dir);
-        (state, decisions)
+        ended.map(|()| {
+            let state = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
+            (state, decisions(&log_path))
+        })
     }
 
     fn decisions(log_path: &Path) -> Vec<Value> {
@@ -6389,6 +6404,8 @@ mod tests {
         for (tag, after, casts) in [("escape_cast", None, 1), ("escape_again", Some((120.0, 30.0)), 2)] {
             let mut game = LeapGame::new([4.0e9, 0.0, 0.0], [0.0; 3], 0.0);
             game.fit_cast_gear();
+            // The client lost the server during an earlier cast.
+            game.phase = Some("formation");
             game.hits = before.into_iter().chain(after).collect();
             let (_, log) = watch_game(&mut game, tag, 240, None).await;
             assert!(game.time_s > 200.0, "{tag}: watched for only {:.0} s", game.time_s);
@@ -6628,6 +6645,33 @@ mod tests {
         let done = log.iter().filter(|r| r["name"] == "mission_done");
         let done: Vec<_> = done.map(|r| &r["payload"]).collect();
         assert_eq!(done, [&json!({"goal_id": "flight"})]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mission_goes_on_after_the_client_loses_the_server_during_a_cast() {
+        let start = [500_000.0, 0.0, 0.0];
+        let stops = [[500_000.0, 0.0, 5.0e10], [500_000.0, 3.0e10, 5.0e10]];
+        let casts = stops.map(|point| json!({"do": "cast", "point": point, "refuel": false}));
+        for (tag, landed) in [("lost_and_landed", true), ("lost_and_broken", false)] {
+            let dir = temp_dir(tag);
+            put_on_stack(&dir, &json!(casts).to_string());
+            let mut game = LeapGame::new(start, stops[0], 0.0);
+            game.lost_s = 15.0;
+            let lost = watch_session(&mut game, &dir, 60, None).await.unwrap_err();
+            assert!(format!("{lost:#}").contains("No character is in session"), "{lost:#}");
+            game.pass(20.0).await;
+            game.lost_s = f64::INFINITY;
+            assert_eq!((&game.casts[..], game.cast_phase()), (&stops[..1], Some(("formation", 0.0))));
+            if !landed {
+                game.position = start;
+            }
+            let (state, log) = watch_session(&mut game, &dir, 120, None).await.unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            let flown = if landed { vec![stops[0], stops[1]] } else { vec![stops[0], stops[0], stops[1]] };
+            assert_eq!((&game.casts, game.position), (&flown, stops[1]), "{tag}: {log:#?}");
+            assert_eq!(named(&log, "cast_already_there").len(), usize::from(landed), "{tag}");
+            assert_eq!(named(&log, "mission_done").len(), 1, "{tag}: {:?}", state.goals);
+        }
     }
 
     #[tokio::test(start_paused = true)]

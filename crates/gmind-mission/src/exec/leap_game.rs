@@ -14,6 +14,9 @@
 //! once, and a test that sends more fails. Tests that use the ship run on a paused clock, which goes on
 //! with every request and which the ship follows when something else waits.
 //!
+//! The plot is gone while a cast is under way, and the phase and the outcome of the last cast stay. When
+//! the client loses the server it refuses every call and does not hear of the landing.
+//!
 //! A jump takes 6 s. Then the game names the next system while the ship still has its old id and place,
 //! then gives neither and refuses to list ships, and then has the ship there, under some Strain.
 //!
@@ -42,6 +45,8 @@ const REQUESTS_AT_ONCE: f64 = 40.0;
 const CAST_FUEL_KG: f64 = 165.0;
 /// Time from the commit of a cast to its landing.
 const CAST_S: f64 = 20.0;
+/// The phases of a cast, and how long before the landing each ends.
+const PHASES: [(&str, f64); 3] = [("charge", 11.0), ("formation", 3.0), ("transit", 0.0)];
 /// Times after a landing at which the objects around the ship are listed, in two batches.
 const LISTED_S: [f64; 2] = [0.31, 0.96];
 const SCAN_S: f64 = 7.2;
@@ -183,6 +188,12 @@ pub(crate) struct LeapGame {
     pub signals: Arc<EventSignals>,
     /// Time from which on the game answers nothing.
     pub mute_s: f64,
+    /// When the client loses the server.
+    pub lost_s: f64,
+    /// The phase shown while no cast is under way.
+    pub phase: Option<&'static str>,
+    /// Whether the game takes a commit and then does not charge.
+    pub dud: bool,
     plotted: Option<Vec3>,
     /// When the nose will be on the line of the plotted cast.
     lined_up_s: f64,
@@ -311,6 +322,9 @@ impl LeapGame {
             hits: Vec::new(),
             signals: EventSignals::new(),
             mute_s: f64::INFINITY,
+            lost_s: f64::INFINITY,
+            phase: None,
+            dud: false,
             plotted: None,
             lined_up_s: 0.0,
             landing: None,
@@ -347,6 +361,16 @@ impl LeapGame {
     pub fn jump_stage(&self) -> usize {
         let since = self.time_s - self.jumped_s.unwrap_or(f64::INFINITY);
         JUMP_S.iter().filter(|at| since >= **at).count()
+    }
+
+    /// The phase of the cast and the time left in it.
+    pub fn cast_phase(&self) -> Option<(&'static str, f64)> {
+        let Some((lands_s, _)) = self.landing else {
+            return self.phase.map(|last| (last, 0.0));
+        };
+        let left_s = lands_s - self.time_s;
+        let now = PHASES.iter().find(|(_, end_s)| left_s > *end_s);
+        now.map(|(name, end_s)| (*name, left_s - end_s))
     }
 
     fn off_line_rad(&self) -> f64 {
@@ -511,11 +535,16 @@ impl LeapGame {
             self.fast = false;
             self.events.push("came_to_rest");
         }
+        if (self.time_s - self.lost_s).abs() < STEP_S / 2.0 {
+            self.phase = self.cast_phase().map(|(name, _)| name);
+        }
         if let Some((_, point)) = self.landing.take_if(|(at, _)| self.time_s >= *at) {
-            (self.position, self.velocity, self.landed) = (point, [0.0; 3], true);
-            self.landed_s = self.time_s;
-            self.events.push("cast_arrived");
-            self.signal("cast_arrived", json!({"outcome": "arrived"}));
+            (self.position, self.velocity) = (point, [0.0; 3]);
+            if self.time_s < self.lost_s {
+                (self.landed, self.landed_s, self.phase) = (true, self.time_s, Some("landing"));
+                self.events.push("cast_arrived");
+                self.signal("cast_arrived", json!({"outcome": "arrived"}));
+            }
         }
         let hit = self.hits.iter().find(|(at, _)| (self.time_s - at).abs() < STEP_S / 2.0);
         if let Some(&(_, damage)) = hit {
@@ -567,6 +596,10 @@ impl LeapGame {
     }
 
     fn reply(&mut self, command: &str, args: &Value) -> Option<Result<Value>> {
+        if self.time_s >= self.lost_s {
+            let gone = GameError::new(-32000, "no_character", "No character is in session");
+            return Some(Err(anyhow!(gone)));
+        }
         let leaves = matches!(command, "fly_to" | "activate_module" | "cast_plot");
         assert!(!leaves || self.beam.is_none(), "{command} with the beam on");
         let ship_speed = norm(self.velocity);
@@ -704,9 +737,9 @@ impl LeapGame {
                 self.plotted = Some([at("x"), at("y"), at("z")]);
                 self.plots.extend(self.plotted);
                 self.lined_up_s = self.time_s + 3.0;
-                self.landed = false;
                 json!({"aligning": true})
             }
+            "cast_commit" if self.dud => json!({"committed": true}),
             "cast_commit" => {
                 assert!(self.off_line_rad() <= CIRCLE_RAD, "committed before the cast was lined up");
                 let point = self.plotted.take().expect("a cast is plotted before it is committed");
@@ -725,8 +758,9 @@ impl LeapGame {
             }
             "get_cast_status" => json!({
                 "arrival": self.landed.then(|| json!({"outcome": "arrived", "off_m": 0.0})),
-                "charging": self.landing.is_some(),
-                "phase": self.landing.map(|_| json!({"name": "charge"})),
+                "charging": self.landing.is_some() && !matches!(self.cast_phase(), Some(("transit", _))),
+                "phase": self.cast_phase().map(|(name, left_s)| json!({"name": name, "left_s": left_s})),
+                "plotted": self.plotted.is_some(),
                 "plot": self.plotted.map(|point| json!({
                     "quote": self.quote(point),
                     "aligned": self.off_line_rad() <= CIRCLE_RAD,
