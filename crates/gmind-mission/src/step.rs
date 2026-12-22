@@ -465,6 +465,15 @@ impl Step {
         matches!(self, Step::CrecheExit {})
     }
 
+    /// Whether the pilot can sit in another ship after this step.
+    pub(crate) fn boards_a_ship(&self) -> bool {
+        match self {
+            Step::BoardShip { .. } => true,
+            Step::Call { command, .. } => command == "board_ship",
+            _ => false,
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Step::Travel { .. } => "travel",

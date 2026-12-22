@@ -74,6 +74,7 @@ const SWING_S: f64 = 0.2;
 const HOLE_M: f64 = 12.0;
 const PIECE_S: f64 = 8.0;
 const LASER_COOLS_S: f64 = 2.3;
+const FUEL_TOLD_S: f64 = 2.4;
 
 /// The mining beam while it is on.
 #[derive(Clone, Copy)]
@@ -86,6 +87,17 @@ struct Beam {
     /// Whether it was on the rock at the last step, and for how long it has been on this aim.
     hit: Option<bool>,
     bored_s: f64,
+}
+
+/// A ship of the pilot's.
+pub(crate) struct OwnShip {
+    pub id: &'static str,
+    pub item_id: u64,
+    pub solar_system_id: u64,
+    pub hull_damage: f64,
+    pub internal_k: f64,
+    /// What the game says of its fittings and hold, by command, once the pilot has boarded it.
+    pub says: Vec<(&'static str, Value)>,
 }
 
 pub(crate) struct LeapGame {
@@ -170,6 +182,15 @@ pub(crate) struct LeapGame {
     pub gate: Option<(Vec3, f64)>,
     /// When the ship was sent through the gate.
     pub jumped_s: Option<f64>,
+    /// The ship the pilot sits in, and another of theirs beside it.
+    pub ship: OwnShip,
+    pub other_ship: Option<OwnShip>,
+    /// When the pilot changes ships by hand.
+    pub boards_s: Vec<f64>,
+    /// Until when the game does not tell the fuel level, because the pilot has just changed ships.
+    fuel_unknown_s: f64,
+    /// How often something was asked of a module that is not on this ship.
+    pub strange_modules: usize,
     /// Name of each player ship around, where it is at the start, and its velocity, which the game does
     /// not give.
     pub players: Vec<(&'static str, Vec3, Vec3)>,
@@ -233,6 +254,34 @@ fn fitted(more: &[(u64, &str)]) -> Value {
 }
 
 impl LeapGame {
+    /// A worn ship that rests in shade with fuel in its hold, and a new one beside it that has nothing
+    /// fitted and an empty hold.
+    pub async fn with_two_ships() -> Self {
+        let mut game = Self::new([502_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.rock = Some(([500_000.0, 0.0, 0.0], 1_000.0));
+        game.ship.hull_damage = 65.3;
+        let fuel = json!({"type_id": 98666, "type_name": "D1 Fuel", "quantity": 16_000.0});
+        game.mock.set_default("list_cargo", json!({"items": [fuel]}));
+        for command in ["list_abilities", "list_modules", "list_cargo"] {
+            game.ship.says.push((command, game.mock.call(command, json!({})).await.unwrap()));
+        }
+        let bare = json!({"ship_powered": true, "modules": []});
+        let says = vec![
+            ("list_abilities", bare.clone()),
+            ("list_modules", bare),
+            ("list_cargo", json!({"items": []})),
+        ];
+        game.other_ship = Some(OwnShip {
+            id: "ship-2",
+            item_id: 2,
+            solar_system_id: 30_000_001,
+            hull_damage: 0.0,
+            internal_k: 40.0,
+            says,
+        });
+        game
+    }
+
     /// A ship at rest at `position`, its nose `off_deg` degrees away from `target`.
     pub fn new(position: Vec3, target: Vec3, off_deg: f64) -> Self {
         let line = normalize(sub(target, position)).unwrap();
@@ -261,6 +310,14 @@ impl LeapGame {
         ] {
             mock.set_default(command, reply);
         }
+        let ship = OwnShip {
+            id: "self-1",
+            item_id: 1,
+            solar_system_id: 30_000_001,
+            hull_damage: 0.0,
+            internal_k: 150.0,
+            says: Vec::new(),
+        };
         Self {
             mock,
             time_s: 0.0,
@@ -309,6 +366,11 @@ impl LeapGame {
             cut_at: Vec::new(),
             aims: Vec::new(),
             fired_hot: 0,
+            ship,
+            other_ship: None,
+            boards_s: Vec::new(),
+            fuel_unknown_s: f64::NEG_INFINITY,
+            strange_modules: 0,
             pieces: Vec::new(),
             aboard: 0,
             gate: None,
@@ -538,6 +600,10 @@ impl LeapGame {
                 (self.position, self.velocity) = ([4.0e12, 0.0, 0.0], [0.0; 3]);
             }
         }
+        if self.boards_s.first().is_some_and(|at| self.time_s >= *at) {
+            self.boards_s.remove(0);
+            self.change_ships();
+        }
         let speed = norm(self.velocity);
         self.fast |= speed > 20.0;
         if self.fast && speed < 2.0 {
@@ -574,6 +640,15 @@ impl LeapGame {
             self.scanning = false;
             self.events.push("scan_finished");
         }
+    }
+
+    /// Puts the pilot into the other ship.
+    pub fn change_ships(&mut self) {
+        std::mem::swap(&mut self.ship, self.other_ship.as_mut().expect("another ship beside this one"));
+        for &(command, ref reply) in &self.ship.says {
+            self.mock.set_default(command, reply.clone());
+        }
+        self.fuel_unknown_s = self.time_s + FUEL_TOLD_S;
     }
 
     fn signal(&self, event: &str, payload: Value) {
@@ -703,12 +778,14 @@ impl LeapGame {
                 }]})
             }
             "get_ship_state" if self.jump_stage() == 2 => json!({
-                "in_space": true, "ball_id": null, "solar_system_id": 30_000_002, "position": null
+                "in_space": true, "ball_id": null, "ship_item_id": self.ship.item_id,
+                "solar_system_id": 30_000_002, "position": null
             }),
             "get_ship_state" => json!({
                 "in_space": true,
-                "ball_id": if self.jump_stage() > 2 { "self-2" } else { "self-1" },
-                "solar_system_id": if self.jump_stage() > 0 { 30_000_002 } else { 30_000_001 },
+                "ball_id": if self.jump_stage() > 2 { "self-2" } else { self.ship.id },
+                "ship_item_id": self.ship.item_id,
+                "solar_system_id": if self.jump_stage() > 0 { 30_000_002 } else { self.ship.solar_system_id },
                 "position": self.position,
                 "velocity": self.velocity,
                 "speed": ship_speed,
@@ -777,13 +854,20 @@ impl LeapGame {
                     "circle_rad": CIRCLE_RAD
                 }))
             }),
+            "board_ship" => {
+                assert_eq!(args["ball_id"], self.other_ship.as_ref().unwrap().item_id);
+                self.change_ships();
+                json!({"issued": true, "settled": true})
+            }
             "get_vitals" => json!({
-                "hull_hp": 2_100.0, "fuel": self.fuel_kg,
-                "hull_damage": self.hits.iter().filter(|h| h.0 <= self.time_s).map(|h| h.1).sum::<f64>(),
+                "hull_hp": 2_100.0,
+                "fuel": (self.time_s >= self.fuel_unknown_s).then_some(self.fuel_kg),
+                "hull_damage": self.ship.hull_damage
+                    + self.hits.iter().filter(|h| h.0 <= self.time_s).map(|h| h.1).sum::<f64>(),
                 "capacitor": self.capacitor_mj, "capacitor_capacity": 250.0
             }),
             "get_temperature" if self.shaded() => {
-                json!({"external": 2.7, "internal": 150.0, "overheat_at": 500.0})
+                json!({"external": 2.7, "internal": self.ship.internal_k, "overheat_at": 500.0})
             }
             "get_temperature" => json!({"external": 560.0, "internal": 480.0, "overheat_at": 500.0}),
             "list_nearby" if args["mine"] == true => {
@@ -890,6 +974,11 @@ impl LeapGame {
                 self.cuts_s.extend(self.beam.take().map(|beam| self.time_s - beam.since_s));
                 self.cut_s = self.time_s;
                 json!({"issued": true})
+            }
+            "get_beam_state" if self.other_ship.is_some() && self.ship.item_id != 1 => {
+                self.strange_modules += 1;
+                let why = "The module is not fitted to your ship";
+                return Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
             }
             "get_beam_state" => {
                 let rock_m = self.rock.map(|(centre, _)| norm(sub(centre, self.position)));

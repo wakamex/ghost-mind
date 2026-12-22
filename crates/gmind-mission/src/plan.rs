@@ -404,14 +404,11 @@ pub(crate) async fn check_requirements(
                 .with_context(|| format!("mission requirement not met: missing module \"{req_mod}\""))?;
         }
     }
+    let fuel = snap.fuel.unwrap_or(0.0);
     if let Some(min_fuel) = mission.requires.min_fuel
-        && snap.fuel < min_fuel
+        && fuel < min_fuel
     {
-        bail!(
-            "mission requirement not met: fuel {:.1} is below required {:.1}",
-            snap.fuel,
-            min_fuel
-        );
+        bail!("mission requirement not met: fuel {fuel:.1} is below required {min_fuel:.1}");
     }
     if let Some(min_salves) = mission.requires.min_salves {
         let cargo = client.call("list_cargo", json!({})).await?;

@@ -251,6 +251,9 @@ struct RollingWireState {
     nearby: Option<Value>,
     directions: HashMap<String, Value>,
     solar_system_id: u64,
+    ship_item_id: Option<u64>,
+    /// Whether the vitals of the ship just boarded are still to come.
+    vitals_due: bool,
     self_character_id: Option<u64>,
     baseline_hull: Option<f64>,
     fight: Fight,
@@ -267,7 +270,7 @@ struct RollingWireState {
 
 impl RollingWireState {
     fn reset_session(&mut self, override_char: Option<u64>) {
-        self.baseline_hull = None;
+        (self.baseline_hull, self.fight) = (None, Fight::default());
         self.pending_under_fire = false;
         self.pending_locked = false;
         self.under_fire_until_ms = 0;
@@ -284,6 +287,19 @@ impl RollingWireState {
             self.landmarks = None;
             self.nearby = None;
             self.directions.clear();
+        }
+    }
+
+    /// Forgets what was read from the ship when the pilot sits in another one.
+    fn set_ship(&mut self, ship: &Value) {
+        let Some(id) = ship["ship_item_id"].as_u64() else {
+            return;
+        };
+        if self.ship_item_id.replace(id).is_some_and(|last| last != id) {
+            (self.baseline_hull, self.fight) = (None, Fight::default());
+            (self.dock_status, self.abilities) = (None, None);
+            (self.modules, self.cargo) = (None, None);
+            self.vitals_due = self.vitals.take().is_some();
         }
     }
 }
@@ -1321,6 +1337,7 @@ pub fn replay_wire_logs(
                     if std::mem::take(&mut state.got_away) {
                         state.baseline_hull = None;
                     }
+                    state.vitals_due = false;
                     state.vitals = Some(result.clone());
                 }
                 "list_ships" => state.ships = Some(result.clone()),
@@ -1344,8 +1361,10 @@ pub fn replay_wire_logs(
                     if let Some(sys) = result["solar_system_id"].as_u64() {
                         state.set_system(sys);
                     }
+                    state.set_ship(result);
                     // Post-jump system-loading tick (`ball_id: null, position: null`): observe-only.
-                    if result["ball_id"].is_null() && parse_vec3(&result["position"]).is_none() {
+                    let loading = result["ball_id"].is_null() && parse_vec3(&result["position"]).is_none();
+                    if loading || state.vitals_due {
                         continue;
                     }
                     state.ship = Some(result.clone());
@@ -2458,46 +2477,92 @@ mod tests {
         assert!(chances[1] > 0.5 && (0.01..0.1).contains(&chances[2]), "{chances:?}");
     }
 
+    type Record = (&'static str, &'static str, Value);
+
+    fn poll(name: &'static str, result: Value) -> Record {
+        ("poll", name, json!({"result": result}))
+    }
+
+    fn event(name: &'static str, payload: Value) -> Record {
+        ("event", name, json!({"payload": payload}))
+    }
+
+    fn hull_damage(damage: f64) -> Record {
+        poll("get_vitals", json!({"capacitor": 250.0, "capacitor_capacity": 257.0, "fuel": 1_200.0,
+            "hull_damage": damage, "hull_hp": 2_100.0}))
+    }
+
+    /// A ship that rests alone in shade, as the first records of a log tell it.
+    fn alone_in_shade() -> [Record; 2] {
+        let cold = json!({"external": 2.7, "internal": 80.0, "overheat_at": 500.0});
+        [poll("get_temperature", cold), poll("list_ships", json!({"ships": []}))]
+    }
+
+    fn look_from(ship_item_id: u64) -> Record {
+        poll("get_ship_state", json!({"ball_id": "self", "ship_item_id": ship_item_id, "in_space": true,
+            "position": [0.0, 0.0, 0.0], "speed": 0.0, "solar_system_id": 30_000_001}))
+    }
+
+    /// The report on a log with these records, one at each of these seconds.
+    fn replayed(
+        records: impl IntoIterator<Item = Record>,
+        times: impl IntoIterator<Item = u64>,
+    ) -> WireReplayReport {
+        let lines = records.into_iter().zip(times).map(|((kind, name, mut record), at)| {
+            record["v"] = json!(1);
+            (record["seq"], record["ts_ms"]) = (json!(at), json!(at * 1_000));
+            (record["kind"], record["name"], record["args"]) = (json!(kind), json!(name), json!({}));
+            record.to_string()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("records.ndjson");
+        std::fs::write(&log, lines.collect::<Vec<_>>().join("\n")).unwrap();
+        replay_wire_logs(&[log], &WireReplayConfig::default()).unwrap()
+    }
+
+    #[test]
+    fn a_replay_does_not_take_the_damage_of_another_ship_for_a_hit() {
+        let (worn, sound) = (|| look_from(1), || look_from(2));
+        let records = alone_in_shade().into_iter().chain([
+            hull_damage(65.3),
+            worn(),
+            sound(),
+            hull_damage(0.0),
+            sound(),
+            worn(),
+            hull_damage(65.3),
+            worn(),
+            worn(),
+            hull_damage(90.0),
+            worn(),
+        ]);
+        let report = replayed(records, 1..);
+        assert_eq!(report.ticks_evaluated, 5);
+        assert_eq!(report.escape_ticks_by_contact, BTreeMap::from([("Hit".to_owned(), 1)]));
+    }
+
     #[test]
     fn a_replay_sees_an_attack_until_the_cast_away_from_it_arrives_or_it_is_long_over() {
         for (outcome, attacked_ticks) in [("arrived", 1), ("broke", 4)] {
-            let poll = |name: &str, result: Value| ("poll", name.to_owned(), json!({"result": result}));
-            let event = |name: &str, payload: Value| ("event", name.to_owned(), json!({"payload": payload}));
-            let vitals = |damage: f64| poll("get_vitals", json!({"capacitor": 250.0,
-                "capacitor_capacity": 257.0, "fuel": 1_200.0, "hull_damage": damage, "hull_hp": 2_100.0}));
-            let look = || poll("get_ship_state", json!({"ball_id": "self", "in_space": true,
-                "position": [0.0, 0.0, 0.0], "speed": 0.0, "solar_system_id": 30_000_001}));
+            let look = || look_from(1);
             let hit = json!({"kind": "combat", "text": "30 from Frail Mycena - Penetrates"});
-            let records = [
-                poll("get_temperature", json!({"external": 2.7, "internal": 80.0, "overheat_at": 500.0})),
-                poll("list_ships", json!({"ships": []})),
-                vitals(0.0),
+            let records = alone_in_shade().into_iter().chain([
+                hull_damage(0.0),
                 look(),
                 event("game_message", hit.clone()),
-                vitals(16.1),
+                hull_damage(16.1),
                 look(),
                 event("locked_by", json!({})),
                 event("game_message", hit),
                 event("cast_arrived", json!({"outcome": outcome})),
                 look(),
-                vitals(65.3),
+                hull_damage(65.3),
                 look(),
                 look(),
                 // More than 60 s after the last hit.
                 look(),
-            ];
-            let times = (1_u64..15).chain([80]);
-            let lines = records.into_iter().zip(times).map(|((kind, name, mut record), at)| {
-                record["v"] = json!(1);
-                (record["seq"], record["ts_ms"]) = (json!(at), json!(at * 1_000));
-                (record["kind"], record["name"], record["args"]) = (json!(kind), json!(name), json!({}));
-                record.to_string()
-            });
-            let dir = tempfile::tempdir().unwrap();
-            let log = dir.path().join("attack.ndjson");
-            std::fs::write(&log, lines.collect::<Vec<_>>().join("\n")).unwrap();
-
-            let report = replay_wire_logs(&[log], &WireReplayConfig::default()).unwrap();
+            ]);
+            let report = replayed(records, (1..15).chain([80]));
             assert_eq!(report.ticks_evaluated, 6);
             let attacked = BTreeMap::from([("Hit".to_owned(), attacked_ticks)]);
             assert_eq!(report.escape_ticks_by_contact, attacked, "{outcome}");

@@ -1435,6 +1435,10 @@ pub async fn run_shadow_session(
         }
 
         let (snap, extras) = read_live_tick_batch(client, &limits, &mut poll_cache).await?;
+        // Nothing read from one ship holds for another.
+        if extras.new_ship {
+            (baseline_hull, prev_hull_damage, prev_pos, prev_sys) = (None, None, None, None);
+        }
         // Passive repair tracking: emit `decision/repair` whenever hull_damage decreases.
         if let Some((prev_hd, prev_at)) = prev_hull_damage
             && snap.hull_damage + 0.05 < prev_hd
@@ -2672,6 +2676,9 @@ async fn run_daemon_session_with_signals_inner(
 
         // 2. Continuous safety-chain guard evaluation (runs even while idle between missions).
         let (snap, extras) = read_live_tick_batch(client, &limits, &mut poll_cache).await?;
+        if extras.new_ship {
+            baseline_hull_damage = None;
+        }
         let base_hull =
             hull_base(&mut baseline_hull_damage, snap.hull_damage, signals.take_got_away());
         status.ticks = ticks;
@@ -2827,6 +2834,7 @@ pub fn session_elapsed(started: Instant) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::leap_game::LeapGame;
     use crate::group_fire::Exposure;
     use gmind_client::MockClient;
 
@@ -3198,6 +3206,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn the_damage_of_a_ship_just_boarded_is_no_hit_and_the_other_ship_was_not_repaired() {
+        let dir = temp_dir("two_ships");
+        let log_path = dir.join("watch.ndjson");
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-shadow").unwrap();
+        let cfg = ShadowConfig {
+            atlas_path: None,
+            overlay_path: None,
+            tick_interval: Duration::from_secs(1),
+            max_ticks: 12,
+            max_duration: None,
+            control_file: None,
+            character_id: None,
+            character_name: None,
+            subscribed_events: Vec::new(),
+        };
+        let overlay = LocalOverlay::default();
+        let mut game = LeapGame::with_two_ships().await;
+        game.boards_s = vec![3.5, 7.5];
+        run_shadow_session(&mut game, &sink, EventSignals::new(), &cfg, &overlay).await.unwrap();
+        assert_eq!((game.ship.item_id, game.boards_s.len()), (1, 0));
+        sink.flush();
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(log.contains("psf_snapshot") && !log.contains(r#""contact":"Hit""#), "{log}");
+        assert!(!log.contains(r#""name":"repair""#), "{log}");
+
+        let cfg = DaemonConfig {
+            stack_file: dir.join("stack.toml"),
+            control_file: dir.join("control.json"),
+            status_file: dir.join("status.json"),
+            atlas_path: None,
+            overlay_path: None,
+            duel_policy_path: None,
+            fight_back: false,
+            hooks: Vec::new(),
+            detour_hook: None,
+            tick_interval: Duration::from_secs(1),
+            max_ticks: 12,
+        };
+        let mut game = LeapGame::with_two_ships().await;
+        game.boards_s = vec![3.5, 7.5];
+        let report = run_daemon_session(&mut game, &cfg, &overlay, &RunOptions::default(), 0).await.unwrap();
+        assert_eq!((game.ship.item_id, game.boards_s.len(), report.guard_escapes), (1, 0, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn mission_checkpoint_round_trips_and_clears() {
         let dir = temp_dir("ckpt");
@@ -3552,7 +3606,7 @@ mod tests {
                 hull_damage: 0.0,
                 capacitor: 250.0,
                 capacitor_capacity: 257.0,
-                fuel: 500.0,
+                fuel: Some(500.0),
                 danger: None,
                 stranded: false,
                 nearby_players: vec![ship.clone()],

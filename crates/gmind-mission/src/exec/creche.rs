@@ -645,8 +645,9 @@ mod tests {
     async fn other_ships_in_the_creche_do_not_hold_up_a_ship_that_has_its_leap() {
         let mut game = wakes_up(vec![assembly("keeper", "Keeper", BAY, vec![(BOOSTER, 2), (LEAP, 1)])]);
         game.ship.players = vec![("Newcomer", there([3_000.0, -700.0, 800.0]), [0.0; 3])];
-        let options = options();
-        let run = execute_step_with_guard_resume(&mut game, 0, &Step::CrecheExit {}, 0.0, &options);
+        let (options, mut hull_damage) = (options(), 0.0);
+        let step = Step::CrecheExit {};
+        let run = execute_step_with_guard_resume(&mut game, 0, &step, &mut hull_damage, &options);
         Box::pin(run).await.unwrap();
         assert!(is_out(&game));
     }

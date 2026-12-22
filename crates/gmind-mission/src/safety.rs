@@ -191,6 +191,9 @@ pub struct LiveTickExtras {
     pub flight_input: Option<Value>,
     pub abilities: Option<Value>,
     pub beam_state: Option<Value>,
+    /// Whether the pilot sits in another ship than at the last look. Nothing remembered of that one, such
+    /// as its hull damage, holds for this one.
+    pub new_ship: bool,
 }
 
 /// Staggered cache for heavy and static client-side lookups (`list_nearby`, `list_cargo`,
@@ -206,6 +209,7 @@ pub struct LiveTickExtras {
 pub struct StaggeredPollCache {
     tick: u64,
     batch_tick: u64,
+    ship_item_id: Option<u64>,
     cached_system_id: Option<u64>,
     last_nearby_tick: Option<u64>,
     last_cargo_tick: Option<u64>,
@@ -310,6 +314,25 @@ impl StaggeredPollCache {
                 self.last_nearby_tick = None;
             }
         }
+    }
+
+    /// Notes which ship the pilot sits in, and returns whether it is another one than before. Then only
+    /// what is known of the place stays.
+    fn set_ship(&mut self, ship: &Value) -> bool {
+        let Some(id) = ship["ship_item_id"].as_u64() else {
+            return false;
+        };
+        let another = self.ship_item_id.replace(id).is_some_and(|last| last != id);
+        if another {
+            *self = Self {
+                ship_item_id: self.ship_item_id,
+                cached_system_id: self.cached_system_id,
+                cached_suns: self.cached_suns.take(),
+                cached_occluders: std::mem::take(&mut self.cached_occluders),
+                ..Self::default()
+            };
+        }
+        another
     }
 
     /// Invalidates cached module/dock/ability state (for example after `dock_changed` or fitting changes).
@@ -452,7 +475,9 @@ pub struct SafetySnapshot {
     pub hull_damage: f64,
     pub capacitor: f64,
     pub capacitor_capacity: f64,
-    pub fuel: f64,
+    /// Fuel in the bays, in kg. `None` for a moment after the pilot has boarded the ship, until the game
+    /// tells it.
+    pub fuel: Option<f64>,
     /// What the players around the ship could do to it before it got away, if they all opened fire at
     /// once. `None` where distances decide instead: while the Leap cannot start, when the pilot asked for
     /// more distance than the default, or when nobody is near enough for it to matter.
@@ -560,7 +585,8 @@ impl SafetySnapshot {
             hull_max: self.hull_hp.max(1.0),
             cap_mj: self.capacitor,
             cap_max_mj: self.capacitor_capacity.max(1.0),
-            fuel_kg: self.fuel,
+            // A level the game has not told yet is no reason to give up a way out.
+            fuel_kg: self.fuel.unwrap_or(WorldState::default().fuel_kg),
             kill_zones,
             nearby_players,
             nearby_raiders,
@@ -1393,6 +1419,7 @@ async fn read_temperature(
     limits: &SafetyLimits,
 ) -> Result<Value> {
     let place = parse_vec3(&ship["position"]);
+    let ship_item_id = ship["ship_item_id"].as_u64();
     let moving = ship["speed"].as_f64().unwrap_or(0.0) >= CRAFT_PARKED_SPEED_MPS;
     let mut others = ships["ships"].as_array().into_iter().flatten();
     let attacked = others.any(|s| s["attacking_me"] == true || s["targeting_me"] == true);
@@ -1404,7 +1431,8 @@ async fn read_temperature(
         let below_sunlit = |key: &str| kept.reply[key].as_f64().is_some_and(|k| k < limits.sunlit_k);
         let cool = below_sunlit("external") && below_sunlit("internal");
         let holds = if here && cool { COOL_READING_HOLDS } else { READING_HOLDS };
-        !attacked && (here || moving) && kept.at.elapsed() < holds
+        let same_ship = kept.ship_item_id == ship_item_id;
+        same_ship && !attacked && (here || moving) && kept.at.elapsed() < holds
     });
     if let Some(kept) = kept {
         return Ok(kept.reply.clone());
@@ -1413,7 +1441,7 @@ async fn read_temperature(
         client.call("get_temperature", json!({})).await.context("get_temperature failed")?;
     if let Some(kept) = client.kept_temperature() {
         let at = tokio::time::Instant::now();
-        *kept = Some(KeptReply { at, place, reply: reply.clone() });
+        *kept = Some(KeptReply { at, ship_item_id, place, reply: reply.clone() });
     }
     Ok(reply)
 }
@@ -1434,6 +1462,38 @@ pub async fn read_live_tick_batch(
     limits: &SafetyLimits,
     cache: &mut StaggeredPollCache,
 ) -> Result<(SafetySnapshot, LiveTickExtras)> {
+    let mut read = read_batch(client, cache).await?;
+    let new_ship = cache.set_ship(&read[0]);
+    if new_ship {
+        read = read_batch(client, cache).await?;
+    }
+    let [ship, shell, vitals, ships] = read;
+
+    let temp = read_temperature(client, &ship, &ships, limits).await?;
+    let mut snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
+    if let (Some(abilities), Some(dock)) = (&cache.cached_abilities, &cache.cached_dock_status) {
+        judge_company(&mut snap, limits, abilities, dock, client.since_landing());
+    }
+    report_group_fire(client, &snap);
+    cache.last_speed_mps = snap.speed;
+
+    let extras = LiveTickExtras {
+        dock_status: cache.cached_dock_status.clone(),
+        flight_input: cache.cached_flight_input.clone(),
+        abilities: cache.cached_abilities.clone(),
+        beam_state: cache.cached_beam_state.clone(),
+        new_ship,
+    };
+
+    Ok((snap, extras))
+}
+
+/// The batch of [`read_live_tick_batch`]: returns ship state, shell status, vitals and ships, and puts
+/// the replies to the secondary polls that are due into the cache.
+async fn read_batch(
+    client: &mut impl GhostClient,
+    cache: &mut StaggeredPollCache,
+) -> Result<[Value; 4]> {
     let (poll_dock, poll_flight, poll_abilities, poll_beam) = cache.plan_secondary_batch_polls();
     let mut calls: Vec<(&str, Value)> = Vec::with_capacity(10);
     calls.push(("get_ship_state", json!({})));
@@ -1488,23 +1548,7 @@ pub async fn read_live_tick_batch(
     if poll_beam.is_some() && let Some(v) = iter.next().and_then(Result::ok) {
         cache.cached_beam_state = Some(v);
     }
-
-    let temp = read_temperature(client, &ship, &ships, limits).await?;
-    let mut snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
-    if let (Some(abilities), Some(dock)) = (&cache.cached_abilities, &cache.cached_dock_status) {
-        judge_company(&mut snap, limits, abilities, dock, client.since_landing());
-    }
-    report_group_fire(client, &snap);
-    cache.last_speed_mps = snap.speed;
-
-    let extras = LiveTickExtras {
-        dock_status: cache.cached_dock_status.clone(),
-        flight_input: cache.cached_flight_input.clone(),
-        abilities: cache.cached_abilities.clone(),
-        beam_state: cache.cached_beam_state.clone(),
-    };
-
-    Ok((snap, extras))
+    Ok([ship, shell, vitals, ships])
 }
 
 /// Reads ship state, shell status, vitals, and nearby ships in one batch, the temperature when it can
@@ -1807,7 +1851,7 @@ pub fn snapshot_from_values(
         hull_damage: vitals["hull_damage"].as_f64().unwrap_or(0.0),
         capacitor: vitals["capacitor"].as_f64().unwrap_or(0.0),
         capacitor_capacity: vitals["capacitor_capacity"].as_f64().unwrap_or(0.0),
-        fuel: vitals["fuel"].as_f64().unwrap_or(0.0),
+        fuel: vitals["fuel"].as_f64(),
         danger: None,
         stranded: false,
         nearby_players,
@@ -1971,24 +2015,25 @@ pub(crate) struct Fight {
     /// When the ship was last hit, locked or attacked.
     last: Option<Duration>,
     /// Its hull damage at the last look.
-    damage: f64,
+    damage: Option<f64>,
 }
 
 impl Fight {
     /// Whether the ship rests in shade and nobody has attacked it for `FIGHT_OVER`. `struck` tells of a
     /// hit or a lock since the last look, and `now` is the time of this one.
     pub fn is_over(&mut self, now: Duration, struck: bool, snap: &SafetySnapshot, sunlit_k: f64) -> bool {
-        if struck || !snap.aggressors.is_empty() || snap.hull_damage > self.damage + 0.5 {
+        let last = self.damage.replace(snap.hull_damage);
+        let more = last.is_some_and(|last| snap.hull_damage > last + 0.5);
+        if struck || more || !snap.aggressors.is_empty() {
             self.last = Some(now);
         }
-        self.damage = snap.hull_damage;
         let rests = snap.speed < CRAFT_PARKED_SPEED_MPS && snap.is_shaded(sunlit_k);
         rests && self.last.take_if(|last| now.saturating_sub(*last) >= FIGHT_OVER).is_some()
     }
 }
 
-/// The hull damage that is no new hit: the least the ship has had since the start, or since it last
-/// `got_away` from whoever hit it.
+/// The hull damage that is no new hit: the least the ship has had since the pilot has been in it, or
+/// since it last `got_away` from whoever hit it.
 pub(crate) fn hull_base(base: &mut Option<f64>, damage: f64, got_away: bool) -> f64 {
     let least = base.filter(|_| !got_away).map_or(damage, |base| base.min(damage));
     *base.insert(least)
@@ -2074,6 +2119,23 @@ mod tests {
         assert_eq!(ends(|snap| snap.external_k = 560.0), [false, true, false], "in sunlight");
         assert_eq!(ends(|snap| snap.hull_damage = 30.0), [false, false, true], "a hit nobody told of");
         assert_eq!(ends(|snap| snap.aggressors = among(&[5.0]).all_players), [false, false, true], "listed");
+
+        let (mut fight, mut worn) = (Fight::default(), safe_snapshot());
+        worn.hull_damage = 65.3;
+        let mut look = |at_s| fight.is_over(Duration::from_secs(at_s), false, &worn, 300.0);
+        assert!(!look(0) && !look(60), "nobody has attacked it");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_look_at_a_ship_just_boarded_tells_its_own_modules_and_temperature() {
+        let mut game = LeapGame::with_two_ships().await;
+        let (limits, mut cache) = (SafetyLimits::default(), StaggeredPollCache::default());
+        for internal_k in [150.0, 40.0, 150.0] {
+            let (look, extras) = read_live_tick_batch(&mut game, &limits, &mut cache).await.unwrap();
+            let abilities = &game.ship.says[0].1;
+            assert_eq!((look.internal_k, extras.abilities.as_ref()), (internal_k, Some(abilities)));
+            game.change_ships();
+        }
     }
 
     fn safe_snapshot() -> SafetySnapshot {

@@ -270,7 +270,7 @@ impl Round {
             let Some((id, position)) = self.next(here, lookouts_ahead, ctx) else {
                 break;
             };
-            if snap.fuel > 0.0 && snap.fuel < self.fuel_floor_kg {
+            if snap.fuel.is_some_and(|kg| kg < self.fuel_floor_kg) {
                 self.low_fuel = true;
                 break;
             }
@@ -372,7 +372,7 @@ pub async fn execute_wreck_round(
             )
             .await);
         }
-        if snap.fuel > 0.0 && snap.fuel < round.fuel_floor_kg {
+        if snap.fuel.is_some_and(|kg| kg < round.fuel_floor_kg) {
             round.low_fuel = true;
             break;
         }

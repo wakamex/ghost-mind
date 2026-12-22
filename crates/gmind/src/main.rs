@@ -2028,8 +2028,12 @@ async fn cmd_status(
         snap.shell_points, snap.shell_points_cap
     );
     println!(
-        "Vitals: hull {:.0} (damage {:.0}), capacitor {:.1}/{:.1} MJ, fuel {:.1}",
-        snap.hull_hp, snap.hull_damage, snap.capacitor, snap.capacitor_capacity, snap.fuel
+        "Vitals: hull {:.0} (damage {:.0}), capacitor {:.1}/{:.1} MJ, fuel {}",
+        snap.hull_hp,
+        snap.hull_damage,
+        snap.capacitor,
+        snap.capacitor_capacity,
+        snap.fuel.map_or("unknown".into(), |kg| format!("{kg:.1}"))
     );
     println!(
         "Threats: {} player(s) within {:.0} km, {} aggressor(s)",

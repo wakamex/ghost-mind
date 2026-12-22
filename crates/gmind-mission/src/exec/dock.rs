@@ -545,7 +545,7 @@ pub async fn execute_refuel(
     for _ in 0..max_rounds {
         ctx.lease.tick(client).await;
         let snap = read_safety_snapshot(client, &ctx.options.limits).await?;
-        last_fuel = snap.fuel;
+        last_fuel = snap.fuel.unwrap_or(last_fuel);
         if let SafetyVerdict::Refuse(reasons) =
             evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.options.limits)
         {
@@ -559,7 +559,7 @@ pub async fn execute_refuel(
             .await);
         }
         if let Some(goal) = to_kg
-            && snap.fuel >= goal
+            && last_fuel >= goal
         {
             break;
         }
@@ -601,7 +601,7 @@ pub async fn execute_refuel(
             continue;
         }
         if pending {
-            wait_for_fuel(client, snap.fuel, ctx.options).await;
+            wait_for_fuel(client, last_fuel, ctx.options).await;
         }
     }
 

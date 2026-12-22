@@ -1057,7 +1057,7 @@ pub async fn apply_stack_plan(
     exec_opts.limits = limits;
     exec_opts.avoid_zones = overlay.avoid_zones.clone();
 
-    let baseline_hull_damage = snap.hull_damage;
+    let mut baseline_hull_damage = snap.hull_damage;
     let mut active_jobs: Vec<ActiveCraftJob> = Vec::new();
     let mut outcomes = Vec::with_capacity(plan.steps.len());
 
@@ -1072,7 +1072,7 @@ pub async fn apply_stack_plan(
                     client,
                     item.index,
                     step,
-                    baseline_hull_damage,
+                    &mut baseline_hull_damage,
                     &exec_opts,
                 )
                 .await?;
@@ -1389,7 +1389,7 @@ where
     exec_opts.limits = limits;
     exec_opts.avoid_zones = overlay.avoid_zones.clone();
 
-    let baseline_hull_damage = preflight.hull_damage;
+    let mut baseline_hull_damage = preflight.hull_damage;
     let mut known_keys: BTreeSet<(String, String)> = BTreeSet::new();
     let mut active_ids: BTreeSet<String> = BTreeSet::new();
     let mut pending: Vec<MergedStep> = Vec::new();
@@ -1528,7 +1528,7 @@ where
             client,
             step_counter,
             &item,
-            baseline_hull_damage,
+            &mut baseline_hull_damage,
             &exec_opts,
             &mut active_jobs,
         )
@@ -1564,7 +1564,7 @@ async fn execute_merged_step(
     client: &mut impl GhostClient,
     out_index: usize,
     item: &MergedStep,
-    baseline_hull_damage: f64,
+    baseline_hull_damage: &mut f64,
     exec_opts: &RunOptions,
     active_jobs: &mut Vec<ActiveCraftJob>,
 ) -> Result<StepOutcome> {
@@ -1591,7 +1591,7 @@ async fn execute_merged_step(
         } => {
             let cur = read_safety_snapshot(client, &exec_opts.limits).await?;
             if let SafetyVerdict::Refuse(reasons) =
-                evaluate_inflight(&cur, baseline_hull_damage, &exec_opts.limits)
+                evaluate_inflight(&cur, *baseline_hull_damage, &exec_opts.limits)
             {
                 return Err(handle_inflight_abort(
                     client,
@@ -1682,7 +1682,7 @@ async fn execute_merged_step(
                 &resolved.type_name,
                 *recipe_id,
                 *fit,
-                baseline_hull_damage,
+                *baseline_hull_damage,
                 exec_opts,
             )
             .await?;

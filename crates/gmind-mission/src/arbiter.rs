@@ -772,7 +772,13 @@ fn tick_goal_kind(
             fuel_type,
             completed,
         } => {
-            if *completed || world.snap.fuel >= *target_kg {
+            if *completed {
+                return GoalTick::Done;
+            }
+            let Some(fuel_kg) = world.snap.fuel else {
+                return GoalTick::Blocked("fuel level unknown".into());
+            };
+            if fuel_kg >= *target_kg {
                 return GoalTick::Done;
             }
             GoalTick::Propose(vec![CommandProposal {
@@ -784,7 +790,7 @@ fn tick_goal_kind(
                     fuel_type: fuel_type.clone(),
                     to_kg: *explicit_to_kg,
                 },
-                reason: format!("refuel {:.0}/{:.0} kg", world.snap.fuel, target_kg),
+                reason: format!("refuel {fuel_kg:.0}/{target_kg:.0} kg"),
                 non_idempotent_op: Some("refuel".into()),
             }])
         }
@@ -2025,6 +2031,18 @@ async fn run_arbiter_daemon_session_inner(
         // 1. OBSERVE: one batched 1 Hz telemetry RPC + cached static occluders + 3D player coords.
         limits.indoors = is_indoors(&state.goals);
         let (mut snap, extras) = read_live_tick_batch(client, &limits, &mut poll_cache).await?;
+        // Nothing read from one ship holds for another.
+        if extras.new_ship {
+            (baseline_hull, fight, prev_hull_damage) = (None, Fight::default(), None);
+            (prev_solar_system_id, prev_ship_pos, leap_leg) = (None, None, None);
+            (fitted_leap_id, fitted_miner_id, fitted_weapon_id) = (None, None, None);
+            fitted_weapon_range_m = 0.0;
+            (last_industry_tick, last_auto_refuel_tick, last_auto_print_tick) = (0, 0, 0);
+            (last_fuel_headroom_at, last_below_bingo, fuel_low_reported) = (None, None, false);
+            auto_fuel_printer_job = None;
+            industry_slots.clear();
+            cargo_counts.clear();
+        }
         status.ticks = ticks;
         status.updated_ms = now_ms();
         status.solar_system_id = Some(snap.solar_system_id);
@@ -2430,9 +2448,9 @@ async fn run_arbiter_daemon_session_inner(
             live_overlay
                 .fuel
                 .estimate_return_casts(snap.solar_system_id, snap.position, false);
-        let tick_headroom = poll_cache.cached_cargo().map(|cargo| {
+        let tick_headroom = snap.fuel.zip(poll_cache.cached_cargo()).map(|(fuel_kg, cargo)| {
             compute_fuel_headroom(
-                snap.fuel,
+                fuel_kg,
                 Some(cargo),
                 live_overlay.fuel.effective_per_cast_kg(),
                 tick_return_casts,
@@ -2923,28 +2941,27 @@ async fn run_arbiter_daemon_session_inner(
         //     - Pre-emptively queues `r300` Field Fuel (D-Fuel) or `r73` Oxidiser prints on an idle
         //       Emergency Printer in the background during flight or waits when ready fuel falls
         //       below 1.5x trip-home estimate (respecting the 5-runs-per-job cap).
-        if !escape.active {
+        if !escape.active
+            && let Some(fuel_kg) = world.snap.fuel
+        {
             let cargo_fuel = poll_cache.cached_cargo_fuel_kg();
-            if !world.ws.ship_powered && world.snap.fuel > 10.0 {
+            if !world.ws.ship_powered && fuel_kg > 10.0 {
                 proposals.push(CommandProposal {
                     priority: 1,
                     goal_id: "P1:fuel_guard".into(),
                     resource: ResourceSlot::ShipSystem,
                     command: ShipCommand::SetShipPower { powered: true },
-                    reason: format!(
-                        "restore ship power (fuel={:.0} kg, ship_powered=false)",
-                        world.snap.fuel
-                    ),
+                    reason: format!("restore ship power (fuel={fuel_kg:.0} kg, ship_powered=false)"),
                     non_idempotent_op: None,
                 });
                 if let Some(ref sink) = base_options.log {
                     sink.write(
                         "decision",
                         "fuel_guard",
-                        json!({"action": "power_on", "fuel_kg": world.snap.fuel}),
+                        json!({"action": "power_on", "fuel_kg": fuel_kg}),
                     );
                 }
-            } else if world.snap.fuel < FUEL_GUARD_LOW_KG
+            } else if fuel_kg < FUEL_GUARD_LOW_KG
                 && cargo_fuel.is_some_and(|cf| cf > 0.0)
                 && (last_auto_refuel_tick == 0 || ticks.saturating_sub(last_auto_refuel_tick) >= 10)
             {
@@ -2960,8 +2977,7 @@ async fn run_arbiter_daemon_session_inner(
                         to_kg: None,
                     },
                     reason: format!(
-                        "auto-refuel bays ({:.0} kg < {:.0} kg; {:.0} kg fuel in cargo)",
-                        world.snap.fuel, FUEL_GUARD_LOW_KG, cf
+                        "auto-refuel bays ({fuel_kg:.0} kg < {FUEL_GUARD_LOW_KG:.0} kg; {cf:.0} kg fuel in cargo)"
                     ),
                     non_idempotent_op: None,
                 });
@@ -2969,7 +2985,7 @@ async fn run_arbiter_daemon_session_inner(
                     sink.write(
                         "decision",
                         "fuel_guard",
-                        json!({"action": "refuel", "fuel_kg": world.snap.fuel, "cargo_fuel_kg": cf}),
+                        json!({"action": "refuel", "fuel_kg": fuel_kg, "cargo_fuel_kg": cf}),
                     );
                 }
             }
@@ -3630,7 +3646,7 @@ async fn execute_arbiter_command(
     client: &mut impl GhostClient,
     world: &ArbiterWorld,
     cmd: &ShipCommand,
-    baseline_hull_damage: f64,
+    mut baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<()> {
     match cmd {
@@ -3800,7 +3816,7 @@ async fn execute_arbiter_command(
                 client,
                 0,
                 &step,
-                baseline_hull_damage,
+                &mut baseline_hull_damage,
                 options,
             ))
             .await
@@ -3818,7 +3834,7 @@ async fn execute_arbiter_command(
                 client,
                 0,
                 &step,
-                baseline_hull_damage,
+                &mut baseline_hull_damage,
                 options,
             ))
             .await
@@ -3834,7 +3850,7 @@ async fn execute_arbiter_command(
                 client,
                 0,
                 step,
-                baseline_hull_damage,
+                &mut baseline_hull_damage,
                 &step_opts,
             ))
             .await
@@ -5403,7 +5419,7 @@ mod tests {
             hull_damage: 0.0,
             capacitor: 200.0,
             capacitor_capacity: 250.0,
-            fuel: 400.0,
+            fuel: Some(400.0),
             danger: None,
             stranded: false,
             nearby_players: Vec::new(),
@@ -5500,7 +5516,7 @@ mod tests {
             hull_damage: 0.0,
             capacitor: 200.0,
             capacitor_capacity: 257.0,
-            fuel: 400.0,
+            fuel: Some(400.0),
             danger: None,
             stranded: false,
             nearby_players: Vec::new(),
@@ -6487,6 +6503,33 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn what_is_known_of_one_ship_does_not_hold_for_another_but_a_hit_on_it_counts() {
+        // The last case is that of a pilot who has died and wakes up in a new ship somewhere else.
+        for (hit, elsewhere) in [(false, false), (true, false), (false, true)] {
+            let mut game = LeapGame::with_two_ships().await;
+            game.boards_s = vec![2.5, 12.5];
+            if hit {
+                game.hits = vec![(16.0, 30.0)];
+            }
+            if elsewhere {
+                game.other_ship.as_mut().unwrap().solar_system_id += 1;
+            }
+            let tag = format!("two_ships_{hit}_{elsewhere}");
+            let (_, log) = watch_game(&mut game, &tag, 20, None).await;
+            assert_eq!((game.ship.item_id, game.boards_s.len()), (1, 0));
+            let modes = named(&log, "mode");
+            assert_eq!(modes.iter().any(|mode| mode["to"] == "Escape"), hit, "{modes:?}");
+            for never in ["repair", "gate_jump"] {
+                assert_eq!(named(&log, never), Vec::<Value>::new(), "{never}");
+            }
+            assert_eq!(named(&log, "fuel_headroom").len(), 3, "once for each ship boarded");
+            assert!(!game.calls.contains_key("refuel"), "both ships have fuel");
+            // The batch of reads that first shows the other ship can still ask for it.
+            assert!(game.strange_modules <= 1, "{} reads of a beam that is not there", game.strange_modules);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_group_in_the_creche_does_not_stop_the_way_out_though_the_ship_has_a_leap() {
         for (step, begun) in [(r#"{"do": "creche_exit"}"#, true), (r#"{"do": "shade"}"#, false)] {
             let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
@@ -6725,7 +6768,7 @@ mod tests {
             put_on_stack(&dir, &json!(casts).to_string());
             let mut game = LeapGame::new(start, stops[0], 0.0);
             game.lost_s = 15.0;
-            let lost = watch_session(&mut game, &dir, 60, None).await.unwrap_err();
+            let lost = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap_err();
             assert!(format!("{lost:#}").contains("No character is in session"), "{lost:#}");
             game.pass(20.0).await;
             game.lost_s = f64::INFINITY;
@@ -6733,7 +6776,7 @@ mod tests {
             if !landed {
                 game.position = start;
             }
-            let (state, log) = watch_session(&mut game, &dir, 120, None).await.unwrap();
+            let (state, log) = Box::pin(watch_session(&mut game, &dir, 120, None)).await.unwrap();
             let _ = std::fs::remove_dir_all(&dir);
             let flown = if landed { vec![stops[0], stops[1]] } else { vec![stops[0], stops[0], stops[1]] };
             assert_eq!((&game.casts, game.position), (&flown, stops[1]), "{tag}: {log:#?}");

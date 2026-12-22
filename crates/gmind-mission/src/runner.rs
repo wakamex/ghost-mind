@@ -311,7 +311,7 @@ pub async fn run_mission(
         );
     }
 
-    let baseline_hull_damage = preflight.hull_damage;
+    let mut baseline_hull_damage = preflight.hull_damage;
     let mut outcomes = Vec::with_capacity(steps.len());
 
     for (idx, ms) in steps.iter().enumerate() {
@@ -335,7 +335,7 @@ pub async fn run_mission(
         let outcome = if options.dry_run {
             plan_step_dry_run(client, idx, &ms.step, options).await?
         } else {
-            execute_step_with_guard_resume(client, idx, &ms.step, baseline_hull_damage, options)
+            execute_step_with_guard_resume(client, idx, &ms.step, &mut baseline_hull_damage, options)
                 .await?
         };
         outcomes.push(outcome);
@@ -1800,8 +1800,7 @@ async fn execute_cast_depth(
                     );
                 }
                 let leg_fuel_kg = mid_parsed.fuel_kg.or(parsed.fuel_kg).unwrap_or(0.0);
-                let held_fuel_kg =
-                    mid_parsed.fuel_held_kg.or(parsed.fuel_held_kg).unwrap_or(snap.fuel);
+                let held_fuel_kg = mid_parsed.fuel_held_kg.or(parsed.fuel_held_kg).or(snap.fuel);
                 ensure_fuel_for_two_legs(&label, leg_fuel_kg, held_fuel_kg)?;
 
                 let leg1 = Box::pin(execute_cast_depth(
@@ -1875,7 +1874,7 @@ async fn execute_cast_depth(
         let cargo_val = client.call("list_cargo", json!({})).await.ok();
         let cur_snap = read_safety_snapshot(client, &options.limits).await.unwrap_or_else(|_| snap.clone());
         let headroom = compute_fuel_headroom(
-            cur_snap.fuel,
+            cur_snap.fuel.or(quote["fuel_held_kg"].as_f64()).unwrap_or(0.0),
             cargo_val.as_ref(),
             live_per_cast,
             return_casts,
@@ -1978,14 +1977,17 @@ async fn execute_cast_depth(
 }
 
 /// Keeps two casts in place of one from draining the bays below what an escape takes.
-fn ensure_fuel_for_two_legs(label: &str, leg_kg: f64, held_kg: f64) -> Result<()> {
+fn ensure_fuel_for_two_legs(label: &str, leg_kg: f64, held_kg: Option<f64>) -> Result<()> {
     let total_kg = leg_kg * 2.0;
     if total_kg > MAX_SPLIT_TOTAL_FUEL_KG {
         bail!(
             "cast split refused for {label}: 2-leg fuel cost {total_kg:.0} kg exceeds {MAX_SPLIT_TOTAL_FUEL_KG:.0} kg split budget"
         );
     }
-    if total_kg > 0.0 && held_kg > 0.0 && held_kg - total_kg < SPLIT_FUEL_RESERVE_KG {
+    if let Some(held_kg) = held_kg
+        && total_kg > 0.0
+        && held_kg - total_kg < SPLIT_FUEL_RESERVE_KG
+    {
         bail!(
             "cast split refused for {label}: 2-leg fuel cost {total_kg:.0} kg would leave {:.0} kg (< {SPLIT_FUEL_RESERVE_KG:.0} kg escape reserve)",
             (held_kg - total_kg).max(0.0)
@@ -3153,11 +3155,12 @@ pub(crate) async fn find_cargo_item(
 /// (`Heat` or `StrainAndCorruption`, where `contact.drops_mission() == false`) preempts the step
 /// and `options.auto_resume` is true, cools in shade until `ghost_world::safety_filter::chain`
 /// closes and automatically resumes the step (up to `options.max_guard_resumes`).
+/// `baseline_hull_damage` is that of the ship the pilot sits in: a step that boards another sets it anew.
 pub(crate) async fn execute_step_with_guard_resume(
     client: &mut impl GhostClient,
     idx: usize,
     step: &Step,
-    baseline_hull_damage: f64,
+    baseline_hull_damage: &mut f64,
     options: &RunOptions,
 ) -> Result<StepOutcome> {
     let max_resumes = if options.auto_escape && options.auto_resume {
@@ -3170,8 +3173,12 @@ pub(crate) async fn execute_step_with_guard_resume(
     let options = &indoors;
     let mut resumes = 0usize;
     loop {
-        match execute_step(client, idx, step, baseline_hull_damage, options).await {
+        match Box::pin(execute_step(client, idx, step, *baseline_hull_damage, options)).await {
             Ok(mut out) => {
+                if step.boards_a_ship() {
+                    let boarded = read_safety_snapshot(client, &options.limits).await?;
+                    *baseline_hull_damage = boarded.hull_damage;
+                }
                 if resumes > 0
                     && let Some(obj) = out.detail.as_object_mut()
                 {
@@ -3190,7 +3197,7 @@ pub(crate) async fn execute_step_with_guard_resume(
                         preempt.reason
                     );
                 }
-                cool_and_wait_for_closed_chain(client, baseline_hull_damage, options).await?;
+                cool_and_wait_for_closed_chain(client, *baseline_hull_damage, options).await?;
                 resumes += 1;
             }
         }
@@ -3319,6 +3326,24 @@ mod tests {
         let steps = parse_mission_str(r#"[{"do": "wait", "seconds": 5}]"#).unwrap();
         let report = run_mission(&mut game, &steps, &RunOptions::default()).await.unwrap();
         assert_eq!(report.steps[0].detail["guard_resumes"], 1, "{:?}", report.steps[0].detail);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_damage_of_a_ship_that_a_mission_boards_is_no_hit() {
+        let by_step = r#"{"do": "board_ship", "target": "1"}"#;
+        let by_call = r#"{"do": "call", "command": "board_ship", "arguments": {"ball_id": 1}}"#;
+        for board in [by_step, by_call] {
+            let mut game = LeapGame::with_two_ships().await;
+            game.boards_s = vec![0.0];
+            game.others = vec![("1", [502_100.0, 0.0, 0.0], 10.0)];
+            game.pass(1.0).await;
+            let mission = format!(r#"[{board}, {{"do": "wait", "seconds": 5}}]"#);
+            let steps = parse_mission_str(&mission).unwrap();
+            let options = RunOptions { allow_raw_call: true, ..RunOptions::default() };
+            let report = run_mission(&mut game, &steps, &options).await.unwrap();
+            assert_eq!((report.preflight.hull_damage, game.ship.hull_damage), (0.0, 65.3));
+            assert_eq!(report.steps[1].detail["guard_resumes"], Value::Null, "{board}");
+        }
     }
 
     fn seed_safe_space(client: &mut MockClient) {
@@ -3951,7 +3976,7 @@ mod tests {
             hull_damage: 0.0,
             capacitor: 220.0,
             capacitor_capacity: 250.0,
-            fuel: 400.0,
+            fuel: Some(400.0),
             danger: None,
             stranded: false,
             nearby_players: Vec::new(),

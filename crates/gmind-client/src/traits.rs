@@ -48,10 +48,11 @@ impl std::fmt::Display for GameError {
 
 impl std::error::Error for GameError {}
 
-/// A reply kept for later looks, with the time it came and the ship's place then.
+/// A reply kept for later looks, with the time it came, the ship and its place then.
 #[derive(Debug, Clone)]
 pub struct KeptReply {
     pub at: Instant,
+    pub ship_item_id: Option<u64>,
     pub place: Option<[f64; 3]>,
     pub reply: Value,
 }

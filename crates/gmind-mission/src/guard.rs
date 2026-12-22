@@ -1497,7 +1497,7 @@ mod tests {
             hull_damage: 0.0,
             capacitor: 200.0,
             capacitor_capacity: 250.0,
-            fuel: 400.0,
+            fuel: Some(400.0),
             danger: None,
             stranded: false,
             nearby_players: Vec::new(),
