@@ -7,6 +7,7 @@
 
 use crate::exec::ExecContext;
 use crate::exec::leap::LeapLeg;
+use crate::exec::nav::order_flight;
 use crate::exec::pace::{Patience, SOON};
 use crate::resolve::{parse_vec3, resolve_ability, resolve_module};
 use crate::runner::handle_inflight_abort;
@@ -416,12 +417,9 @@ pub async fn execute_kite_drill(
             && let Some(mid) = leap.module_id
         {
             let away_pt = add(ship_pos, scale(pulse.heading, pulse.predicted_gain_m + 2_000.0));
-            let _ = client
-                .call(
-                    "fly_to",
-                    json!({"ball_id": 0, "x": away_pt[0], "y": away_pt[1], "z": away_pt[2], "distance": 500.0, "go_around": false}),
-                )
-                .await;
+            let [x, y, z] = away_pt;
+            let flight = json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": 500.0, "go_around": false});
+            let _ = order_flight(client, flight).await;
             let mut leg = LeapLeg::toward(client, mid, away_pt, 500.0).await;
             if leg.fly(client, &mut ctx.lease, true).await {
                 leap_pulses += 1;

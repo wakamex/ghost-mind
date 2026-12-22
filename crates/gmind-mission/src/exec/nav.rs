@@ -223,20 +223,15 @@ pub async fn fly_rock_waypoints(
             let _ = client.wait_event(&[], slowed).await;
         }
 
-        client
-            .call(
-                "fly_to",
-                json!({
-                    "ball_id": 0,
-                    "x": point[0],
-                    "y": point[1],
-                    "z": point[2],
-                    "distance": stop_m,
-                    "go_around": false,
-                }),
-            )
-            .await
-            .context("fly_to rock waypoint failed")?;
+        let flight = json!({
+            "ball_id": 0,
+            "x": point[0],
+            "y": point[1],
+            "z": point[2],
+            "distance": stop_m,
+            "go_around": false,
+        });
+        order_flight(client, flight).await.context("fly_to rock waypoint failed")?;
 
         let mut closest_m = start_dist;
         let mut arrived = false;
@@ -341,31 +336,39 @@ pub fn leap_resume_cap_mj(
     }
 }
 
-/// Issues `fly_to` retrying transient `control_required` errors (up to `max_wait`, capped at 15 s)
-/// without issuing `stop` so a brief lease re-claim after a client freeze does not abort active
-/// travel or escape.
-pub async fn fly_to_retry_for(
-    client: &mut impl GhostClient,
-    args: Value,
-    max_wait: Duration,
-    step: Duration,
-) -> Result<Value> {
-    let started = Instant::now();
-    let cap = max_wait.min(Duration::from_secs(15));
-    let mut attempts = 0usize;
+/// Orders a guided flight.
+///
+/// The game takes none (`FlightKeysHeld`) while an axis of the flight input is off zero. Its own
+/// steering can leave one a little off, and then every flight is refused for up to a minute, an escape
+/// too, so the axes are set back. An order also waits, for up to 15 s, while the lease is claimed again
+/// after a freeze of the game.
+pub(crate) async fn order_flight(client: &mut impl GhostClient, args: Value) -> Result<Value> {
+    let mut tries = 0;
     loop {
-        match client.call("fly_to", args.clone()).await {
-            Ok(v) => return Ok(v),
-            Err(err)
-                if err.to_string().contains("control_required")
-                    && started.elapsed() < cap
-                    && attempts < 60 =>
-            {
-                attempts += 1;
-                let _ = client.wait_event(&[], step.min(SOON)).await;
-            }
-            Err(err) => return Err(err),
+        let err = match client.call("fly_to", args.clone()).await {
+            Ok(reply) => return Ok(reply),
+            Err(err) => err,
+        };
+        let why = err.to_string();
+        let held = why.contains("FlightKeysHeld");
+        let most = if why.contains("control_required") {
+            50
+        } else if held {
+            4
+        } else {
+            0
+        };
+        if tries >= most {
+            return Err(err);
         }
+        tries += 1;
+        if held {
+            let zero = json!({
+                "pitch": 0, "yaw": 0, "roll": 0, "horizontal_strafe": 0, "vertical_strafe": 0, "brake": 0
+            });
+            let _ = client.call("set_flight_input", zero).await;
+        }
+        let _ = client.wait_event(&[], SOON).await;
     }
 }
 
@@ -550,21 +553,15 @@ async fn travel(
         if let Some((aim, _)) = beside {
             leg_target = aim;
         }
-        fly_to_retry_for(
-            client,
-            json!({
-                "ball_id": 0,
-                "x": leg_target[0],
-                "y": leg_target[1],
-                "z": leg_target[2],
-                "distance": gap_m,
-                "go_around": !use_leap,
-            }),
-            Duration::from_secs(15),
-            ctx.options.poll_interval.min(Duration::from_secs(1)),
-        )
-        .await
-        .context("fly_to multi-hop leg failed")?;
+        let flight = json!({
+            "ball_id": 0,
+            "x": leg_target[0],
+            "y": leg_target[1],
+            "z": leg_target[2],
+            "distance": gap_m,
+            "go_around": !use_leap,
+        });
+        order_flight(client, flight).await.context("fly_to multi-hop leg failed")?;
 
         let mut leg = TravelLeg {
             leap: match (leap_id, beside) {
@@ -945,20 +942,15 @@ pub async fn execute_backtrack(
     let tau_s = coast_tau_s(client).await;
     for (idx, &wp) in waypoints.iter().enumerate() {
         ctx.lease.tick(client).await;
-        client
-            .call(
-                "fly_to",
-                json!({
-                    "ball_id": 0,
-                    "x": wp[0],
-                    "y": wp[1],
-                    "z": wp[2],
-                    "distance": dist_m,
-                    "go_around": false,
-                }),
-            )
-            .await
-            .context("backtrack fly_to failed")?;
+        let flight = json!({
+            "ball_id": 0,
+            "x": wp[0],
+            "y": wp[1],
+            "z": wp[2],
+            "distance": dist_m,
+            "go_around": false,
+        });
+        order_flight(client, flight).await.context("backtrack fly_to failed")?;
 
         let poll = ctx.options.poll_interval;
         let mut patience = Patience::new(ctx.options.max_flight_polls.clamp(1, 60), poll);
@@ -1225,7 +1217,7 @@ pub async fn execute_static_cast(
                     "z": centre[2],
                     "distance": 1.0,
                 });
-                flying = client.call("fly_to", to_centre).await.is_ok();
+                flying = order_flight(client, to_centre).await.is_ok();
             }
             let left_m = poll_snap.position.map_or(0.0, |pos| norm(sub(centre, pos)));
             wait = arrival_due(left_m, 1.0, poll_snap.speed, tau_s, poll);
@@ -1786,7 +1778,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fly_to_retry_for_recovers_from_transient_control_required() {
+    async fn a_flight_waits_for_the_lease_to_be_claimed_again() {
         let mut client = MockClient::new();
         client.push_error(
             "fly_to",
@@ -1798,20 +1790,36 @@ mod tests {
         );
         client.push_reply("fly_to", json!({"ok": true}));
 
-        let out = fly_to_retry_for(
-            &mut client,
-            json!({"ball_id": 0, "x": 1.0, "y": 2.0, "z": 3.0}),
-            Duration::from_secs(5),
-            Duration::ZERO,
-        )
-        .await
-        .unwrap();
+        let flight = json!({"ball_id": 0, "x": 1.0, "y": 2.0, "z": 3.0});
+        let out = order_flight(&mut client, flight).await.unwrap();
         assert_eq!(out["ok"], json!(true));
         assert_eq!(
             client.history().iter().filter(|c| c.command == "fly_to").count(),
             2
         );
         assert!(!client.history().iter().any(|c| c.command == "stop"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flight_sets_back_an_axis_that_the_game_left_off_zero() {
+        let start = [500_000.0, 0.0, 0.0];
+        let target = add(start, [0.0, 0.0, 5_000.0]);
+        let mut game = LeapGame::new(start, target, 30.0);
+        game.pitch = -0.014;
+        let opts = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        travel_point_multihop(&mut game, target, 500.0, false, &mut ctx).await.unwrap();
+        assert_eq!((game.refused_flights, game.pitch), (1, 0.0));
+
+        // Somebody who goes on holding a key keeps the ship.
+        let mut client = MockClient::new();
+        for _ in 0..20 {
+            let held = "The game refused it (FlightKeysHeld)";
+            client.push_error("fly_to", gmind_client::GameError::new(-32000, "game_error", held));
+        }
+        let err = order_flight(&mut client, json!({"ball_id": 0})).await.unwrap_err();
+        assert!(err.to_string().contains("FlightKeysHeld"), "{err}");
+        assert_eq!(client.wait_calls().len(), 4);
     }
 
     #[test]

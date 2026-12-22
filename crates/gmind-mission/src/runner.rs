@@ -9,7 +9,9 @@ use crate::duel::DuelPolicy;
 use crate::exec::ExecContext;
 use crate::fuel::{FuelPolicy, check_bingo_fuel_for_cast, compute_fuel_headroom};
 use crate::exec::leap::coast_tau_s;
-use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, WaypointDetourHook, travel_point_multihop};
+use crate::exec::nav::{
+    MULTIHOP_LEAP_MIN_M, WaypointDetourHook, order_flight, travel_point_multihop,
+};
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, Trend, arrival_due, up_to, wait_for};
 use crate::guard::{
     RecoverablePreemption, cast_to_cold_space, cool_and_wait_for_closed_chain,
@@ -1462,20 +1464,15 @@ async fn fly_point_guarded(
     options: &RunOptions,
 ) -> Result<SafetySnapshot> {
     wait_for_flight_unsuppressed(client, options).await;
-    client
-        .call(
-            "fly_to",
-            json!({
-                "ball_id": 0,
-                "x": point[0],
-                "y": point[1],
-                "z": point[2],
-                "distance": gap_m,
-                "go_around": true,
-            }),
-        )
-        .await
-        .context("fly_to point failed")?;
+    let flight = json!({
+        "ball_id": 0,
+        "x": point[0],
+        "y": point[1],
+        "z": point[2],
+        "distance": gap_m,
+        "go_around": true,
+    });
+    order_flight(client, flight).await.context("fly_to point failed")?;
     let to = Destination::Point(point);
     monitor_guided_flight(client, to, gap_m, stop_when_shaded, baseline_hull_damage, options).await
 }
@@ -1507,17 +1504,8 @@ pub(crate) async fn fly_object_guarded(
 ) -> Result<SafetySnapshot> {
     wait_for_flight_unsuppressed(client, options).await;
     for attempt in 0..3 {
-        client
-            .call(
-                "fly_to",
-                json!({
-                    "ball_id": ball_id,
-                    "distance": gap_m,
-                    "go_around": true,
-                }),
-            )
-            .await
-            .context("fly_to target failed")?;
+        let flight = json!({"ball_id": ball_id, "distance": gap_m, "go_around": true});
+        order_flight(client, flight).await.context("fly_to target failed")?;
         let to = Destination::Object(ball_id);
         let snap =
             monitor_guided_flight(client, to, gap_m, false, baseline_hull_damage, options).await?;

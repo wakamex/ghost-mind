@@ -6,7 +6,9 @@
 
 use crate::exec::ExecContext;
 use crate::exec::leap::coast_tau_s;
-use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, cast_out_cold_space, travel_point_multihop};
+use crate::exec::nav::{
+    MULTIHOP_LEAP_MIN_M, cast_out_cold_space, order_flight, travel_point_multihop,
+};
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, arrival_due, up_to};
 use crate::resolve::{
     compute_anti_sun_shade_point, parse_vec3, resolve_mining_module, resolve_target,
@@ -688,13 +690,8 @@ async fn approach_object_for_harvest(
     ctx: &mut ExecContext<'_>,
 ) -> Result<()> {
     wait_for_flight_unsuppressed(client, ctx.options).await;
-    client
-        .call(
-            "fly_to",
-            json!({"ball_id": ball_id, "distance": fly_gap_m, "go_around": true}),
-        )
-        .await
-        .context("fly_to harvest object failed")?;
+    let flight = json!({"ball_id": ball_id, "distance": fly_gap_m, "go_around": true});
+    order_flight(client, flight).await.context("fly_to harvest object failed")?;
 
     let tau_s = coast_tau_s(client).await;
     let poll = ctx.options.poll_interval;

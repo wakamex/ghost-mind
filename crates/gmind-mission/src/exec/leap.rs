@@ -5,6 +5,7 @@
 //! coasting distance before the point. Neither the guided flight ending nor a repeated `fly_to`
 //! (which the game refuses while a Leap runs) says anything about arrival.
 
+use crate::exec::nav::order_flight;
 use crate::exec::pace::{Patience, SOON, Trend, coast_due, wait_out};
 use crate::resolve::parse_vec3;
 use crate::runner::LeaseKeeper;
@@ -196,7 +197,7 @@ impl LeapLeg {
                         let [x, y, z] = self.target;
                         let gap_m = self.gap_m.max(50.0);
                         let flight = json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": gap_m, "go_around": false});
-                        client.call("fly_to", flight).await?;
+                        order_flight(client, flight).await?;
                         self.sent_again = true;
                     }
                     let wait = self.turn.due(left, TURN_LOOK);

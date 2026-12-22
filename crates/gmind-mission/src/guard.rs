@@ -7,7 +7,7 @@
 //! (`Heat`, `StrainAndCorruption`) can auto-resume the interrupted mission step.
 
 use crate::exec::leap::LeapLeg;
-use crate::exec::nav::safe_unit_toward;
+use crate::exec::nav::{order_flight, safe_unit_toward};
 use crate::exec::pace::{Patience, SOON, Trend, up_to};
 use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, find_nearest_occluder, resolve_ability,
@@ -1277,7 +1277,7 @@ async fn fly_backup_leg(
         })
     };
     wait_for_flight_unsuppressed(client, options).await;
-    if client.call("fly_to", fly_to(!use_leap)).await.is_err() {
+    if order_flight(client, fly_to(!use_leap)).await.is_err() {
         return (false, false);
     }
 
@@ -1297,7 +1297,7 @@ async fn fly_backup_leg(
             return (false, leap_used);
         }
         // The Leap ended the guided flight a few km short of the shade.
-        if client.call("fly_to", fly_to(true)).await.is_err() {
+        if order_flight(client, fly_to(true)).await.is_err() {
             return (false, leap_used);
         }
     }
@@ -1343,13 +1343,16 @@ mod tests {
         let start = [500_000.0, 0.0, 0.0];
         let rock = [500_000.0, 0.0, 70_000.0];
         let shade = add(rock, scale(normalize(rock).unwrap(), 7_200.0));
-        let mut game = LeapGame::new(start, shade, 102.0);
-        game.rock = Some((rock, 6_000.0));
-        let (shaded, leaped) =
-            fly_backup_leg(&mut game, shade, true, true, &RunOptions::default()).await;
-        assert!(shaded && leaped, "shaded {shaded}, leaped {leaped}");
-        assert_eq!((game.engaged.len(), game.refused_flights), (1, 0));
-        assert!(norm(sub(shade, game.position)) < 5_000.0);
+        // With an axis off zero, the game refuses the first order.
+        for (pitch, refused) in [(0.0, 0), (0.03, 1)] {
+            let mut game = LeapGame::new(start, shade, 102.0);
+            (game.rock, game.pitch) = (Some((rock, 6_000.0)), pitch);
+            let (shaded, leaped) =
+                fly_backup_leg(&mut game, shade, true, true, &RunOptions::default()).await;
+            assert!(shaded && leaped, "shaded {shaded}, leaped {leaped}");
+            assert_eq!((game.engaged.len(), game.refused_flights), (1, refused));
+            assert!(norm(sub(shade, game.position)) < 5_000.0);
+        }
     }
 
     #[tokio::test(start_paused = true)]

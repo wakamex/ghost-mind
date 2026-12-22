@@ -16,6 +16,8 @@
 //!
 //! A jump takes 6 s. Then the game names the next system while the ship still has its old id and place,
 //! then gives neither and refuses to list ships, and then has the ship there, under some Strain.
+//!
+//! It takes no flight while an axis of the flight input is off zero.
 
 use anyhow::{Result, anyhow};
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
@@ -80,6 +82,8 @@ pub(crate) struct LeapGame {
     /// Length of the longest flight ordered.
     pub longest_flight_m: f64,
     pub fuel_kg: f64,
+    /// What the game's own steering left on the pitch axis.
+    pub pitch: f64,
     /// Time an order takes to reach the ship.
     pub order_s: f64,
     /// Id, group and place of the wrecks to find and loot.
@@ -208,6 +212,7 @@ impl LeapGame {
             flown_from: Vec::new(),
             longest_flight_m: 0.0,
             fuel_kg: 900.0,
+            pitch: 0.0,
             order_s: 0.25,
             wrecks: Vec::new(),
             hidden: Vec::new(),
@@ -448,6 +453,14 @@ impl LeapGame {
                         "The Leap is engaged: release it with stop or deactivate_module",
                     ))));
                 }
+                if self.pitch != 0.0 {
+                    self.refused_flights += 1;
+                    return Some(Err(anyhow!(GameError::new(
+                        -32000,
+                        "game_error",
+                        "The game refused it (FlightKeysHeld); the same call fails again until the situation changes",
+                    ))));
+                }
                 if self.taken() {
                     self.too_early += 1;
                     self.guided = None;
@@ -464,6 +477,10 @@ impl LeapGame {
                 self.guided = Some((point, radius + gap));
                 self.last_end = Value::Null;
                 json!({"issued": true})
+            }
+            "set_flight_input" => {
+                self.pitch = at("pitch");
+                json!({"pitch": self.pitch})
             }
             // A plotted cast keeps the Leap from engaging, without a word.
             "activate_module" if self.plotted.is_some() => json!({"issued": true}),

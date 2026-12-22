@@ -28,7 +28,9 @@ use crate::duel::{
     normalize_attacker_name,
 };
 use crate::exec::leap::{LeapLeg, LegState};
-use crate::exec::nav::{DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M, ensure_within_travel};
+use crate::exec::nav::{
+    DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M, ensure_within_travel, order_flight,
+};
 use crate::exec::pace::SOON;
 use crate::fuel::{
     FUEL_HEADROOM_LOG_INTERVAL, RECIPE_FIELD_FUEL_ID, RECIPE_OXIDISER_ID, compute_fuel_headroom,
@@ -3702,19 +3704,15 @@ async fn execute_arbiter_command(
             if let Some(here) = world.snap.position {
                 ensure_within_travel(norm(sub(*point, here)))?;
             }
-            client
-                .call(
-                    "fly_to",
-                    json!({
-                        "ball_id": 0,
-                        "x": point[0],
-                        "y": point[1],
-                        "z": point[2],
-                        "distance": distance,
-                        "go_around": go_around,
-                    }),
-                )
-                .await?;
+            let flight = json!({
+                "ball_id": 0,
+                "x": point[0],
+                "y": point[1],
+                "z": point[2],
+                "distance": distance,
+                "go_around": go_around,
+            });
+            order_flight(client, flight).await?;
             Ok(())
         }
         ShipCommand::DeactivateLeap => {
