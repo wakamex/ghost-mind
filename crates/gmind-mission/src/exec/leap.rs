@@ -77,6 +77,7 @@ pub(crate) enum LegState {
 pub(crate) struct LeapLeg {
     module_id: Value,
     target: Vec3,
+    gap_m: f64,
     stop_short_m: f64,
     spare_s: f64,
     min_cos: f64,
@@ -85,6 +86,8 @@ pub(crate) struct LeapLeg {
     looks: u32,
     patience: Patience,
     turn: Trend,
+    /// The flight that turns the ship was ordered a second time.
+    sent_again: bool,
     engaged: bool,
     speed_mps: f64,
 }
@@ -101,6 +104,7 @@ impl LeapLeg {
         Self {
             module_id,
             target,
+            gap_m,
             stop_short_m: (gap_m + 1_500.0).max(2_000.0),
             spare_s: RELEASE_SPARE_S,
             min_cos: ON_LINE_COS,
@@ -109,6 +113,7 @@ impl LeapLeg {
             looks: 0,
             patience: Patience::new(TURN_LOOKS, TURN_LOOK),
             turn: Trend::default(),
+            sent_again: false,
             engaged: false,
             speed_mps: 0.0,
         }
@@ -174,7 +179,17 @@ impl LeapLeg {
                     .map_or(std::f64::consts::PI, |line| dot(forward, line).clamp(-1.0, 1.0).acos());
                 let left = off - self.min_cos.acos();
                 if left > 0.0 {
-                    let wait = self.turn.due(left, TURN_LOOK);
+                    // The game ends a flight that is ordered while it still has the ship, as it does
+                    // for some seconds after a landing. Nothing turns the ship until the next order.
+                    let taken = input["suppressed"] == true;
+                    if !taken && input["guided"]["flight"].is_null() && !self.sent_again {
+                        let [x, y, z] = self.target;
+                        let gap_m = self.gap_m.max(50.0);
+                        let flight = json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": gap_m, "go_around": false});
+                        client.call("fly_to", flight).await?;
+                        self.sent_again = true;
+                    }
+                    let wait = if taken { SOON } else { self.turn.due(left, TURN_LOOK) };
                     return Ok(if self.patience.lasts(wait) {
                         LegState::Flying(wait)
                     } else {

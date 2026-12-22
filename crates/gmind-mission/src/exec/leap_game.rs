@@ -10,6 +10,9 @@
 //! until then it ends flights at once and refuses scans. A scan takes 7.2 s. The game takes 20 requests
 //! a second and up to 40 at once, and a test that sends more fails. Tests that use the ship run on a
 //! paused clock, which follows its time.
+//!
+//! A jump takes 6 s. Then the game names the next system while the ship still has its old id and place,
+//! then gives neither and refuses to list ships, and then has the ship there, under some Strain.
 
 use anyhow::{Result, anyhow};
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
@@ -36,6 +39,10 @@ const SHOWN_M: f64 = 300_000.0;
 /// A plotted cast can be committed when the nose is this close to its line.
 const CIRCLE_RAD: f64 = 0.242;
 const LOOT_REACH_M: f64 = 2_500.0;
+const GATE_REACH_M: f64 = 2_500.0;
+/// Times after the order to jump at which the game names the next system, has the ship nowhere, and has
+/// it there, and at which its Strain ends.
+const JUMP_S: [f64; 4] = [6.0, 6.7, 8.4, 13.8];
 pub(crate) const LEAP_ID: u64 = 102;
 
 pub(crate) struct LeapGame {
@@ -91,6 +98,10 @@ pub(crate) struct LeapGame {
     pub beam_misses_s: (f64, f64),
     /// How long each cut lasted.
     pub cuts_s: Vec<f64>,
+    /// Centre and radius of a stargate to SYS-B, system 30,000,002.
+    pub gate: Option<(Vec3, f64)>,
+    /// When the ship was sent through the gate.
+    pub jumped_s: Option<f64>,
     /// Control file in which someone asks for a stop as soon as a Leap engages.
     pub stop_file: Option<std::path::PathBuf>,
     plotted: Option<Vec3>,
@@ -175,6 +186,8 @@ impl LeapGame {
             landed_s: f64::NEG_INFINITY,
             beam_misses_s: (f64::INFINITY, f64::INFINITY),
             cuts_s: Vec::new(),
+            gate: None,
+            jumped_s: None,
             stop_file: None,
             plotted: None,
             lined_up_s: 0.0,
@@ -198,6 +211,12 @@ impl LeapGame {
     /// Whether the game has the ship, as it does for a while after a landing.
     fn taken(&self) -> bool {
         self.time_s < self.landed_s + TAKEN_S
+    }
+
+    /// How many of the `JUMP_S` have passed.
+    pub fn jump_stage(&self) -> usize {
+        let since = self.time_s - self.jumped_s.unwrap_or(f64::INFINITY);
+        JUMP_S.iter().filter(|at| since >= **at).count()
     }
 
     fn off_line_rad(&self) -> f64 {
@@ -300,6 +319,14 @@ impl LeapGame {
 
     /// What the game does by itself, with the events that tell of it.
     fn happen(&mut self) {
+        if let Some(jumped_s) = self.jumped_s {
+            let now = |at: f64| (self.time_s - jumped_s - at).abs() < STEP_S / 2.0;
+            if now(JUMP_S[0]) {
+                self.events.push("jumped");
+            } else if now(JUMP_S[2]) {
+                (self.position, self.velocity) = ([4.0e12, 0.0, 0.0], [0.0; 3]);
+            }
+        }
         let speed = norm(self.velocity);
         self.fast |= speed > 20.0;
         if self.fast && speed < 2.0 {
@@ -334,6 +361,7 @@ impl LeapGame {
     fn ball(&self, id: &str) -> Option<(Vec3, f64)> {
         match id {
             "rock-1" => self.rock,
+            "gate-1" => self.gate,
             _ => self.wrecks.iter().find(|w| w.0 == id).map(|w| (w.2, 0.0)),
         }
     }
@@ -357,11 +385,14 @@ impl LeapGame {
                     self.last_end = json!("the game took the ship (docking, warp or a jump)");
                     return Some(Ok(json!({"issued": true})));
                 }
-                let point = [at("x"), at("y"), at("z")];
+                let (point, radius) = match args["ball_id"].as_str() {
+                    Some(id) => self.ball(id).unwrap(),
+                    None => ([at("x"), at("y"), at("z")], 0.0),
+                };
                 self.flown_from.push(self.position);
                 self.longest_flight_m = self.longest_flight_m.max(norm(sub(point, self.position)));
                 let gap = args["distance"].as_f64().filter(|d| *d > 0.0).unwrap_or(500.0);
-                self.guided = Some((point, gap));
+                self.guided = Some((point, radius + gap));
                 self.last_end = Value::Null;
                 json!({"issued": true})
             }
@@ -386,10 +417,34 @@ impl LeapGame {
                 self.end_flight("stopped");
                 json!({"issued": true})
             }
+            "jump" => {
+                let (centre, radius) = self.gate.unwrap();
+                if norm(sub(centre, self.position)) > radius + GATE_REACH_M {
+                    let why = "Get within 2500 m of the gate first";
+                    return Some(Err(anyhow!(GameError::new(-32000, "too_far", why))));
+                }
+                self.jumped_s = Some(self.time_s);
+                self.end_flight("jumping");
+                json!({"issued": true, "gate": "npc"})
+            }
+            "list_ships" if self.jump_stage() == 2 => {
+                let why = "The ship is not in space";
+                return Some(Err(anyhow!(GameError::new(-32000, "not_in_space", why))));
+            }
+            "get_shell_status" if self.jumped_s.is_some() => {
+                let armed = matches!(self.jump_stage(), 2 | 3);
+                json!({"shell_points": 2.0, "shell_points_cap": 100.0, "effects": [{
+                    "key": "temporal_drift", "name": "Strain", "armed": armed, "triggered": false,
+                    "grace": if armed { 0.1 } else { 0.0 }
+                }]})
+            }
+            "get_ship_state" if self.jump_stage() == 2 => json!({
+                "in_space": true, "ball_id": null, "solar_system_id": 30_000_002, "position": null
+            }),
             "get_ship_state" => json!({
                 "in_space": true,
-                "ball_id": "self-1",
-                "solar_system_id": 30_000_001,
+                "ball_id": if self.jump_stage() > 2 { "self-2" } else { "self-1" },
+                "solar_system_id": if self.jump_stage() > 0 { 30_000_002 } else { 30_000_001 },
                 "position": self.position,
                 "velocity": self.velocity,
                 "speed": ship_speed,
@@ -484,7 +539,11 @@ impl LeapGame {
                         "distance": norm(sub(position, self.position)), "lootable": true
                     })
                 });
-                json!({"objects": near.collect::<Vec<Value>>()})
+                let gate = self.gate.filter(|_| self.jump_stage() == 0).map(|(centre, radius)| json!({
+                    "ball_id": "gate-1", "group_name": "Stargate", "name": "Stargate (SYS-B)",
+                    "item_id": 9, "distance": norm(sub(centre, self.position)) - radius
+                }));
+                json!({"objects": near.chain(gate).collect::<Vec<Value>>()})
             }
             "loot" => {
                 let id = args["ball_id"].as_str().unwrap();

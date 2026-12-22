@@ -29,6 +29,7 @@ use crate::duel::{
 };
 use crate::exec::leap::{LeapLeg, LegState};
 use crate::exec::nav::{DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M, ensure_within_travel};
+use crate::exec::pace::SOON;
 use crate::fuel::{
     FUEL_HEADROOM_LOG_INTERVAL, RECIPE_FIELD_FUEL_ID, RECIPE_OXIDISER_ID, compute_fuel_headroom,
 };
@@ -2166,6 +2167,7 @@ async fn run_arbiter_daemon_session_inner(
         if snap.in_space && snap.ship_ball_id.is_none() && snap.position.is_none() {
             status.last_event = Some("system_loading_wait".into());
             write_daemon_status(&config.status_file, &status);
+            signals.wait_or_timeout(SOON.min(config.tick_interval)).await;
             continue;
         }
 
@@ -6326,6 +6328,28 @@ mod tests {
         assert!(!game.leaping(), "the Leap was never let go");
         let left = norm(sub(shade, game.position));
         assert!(left < 5_000.0, "ended {left:.0} m from the shade");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn daemon_escape_after_a_landing_starts_once_the_game_gives_the_ship_back() {
+        let (mut game, _) = game_with_far_shade();
+        game.landed_s = 0.0;
+        watch_game(&mut game, "escape_after_landing", 14, None).await;
+        assert_eq!(game.too_early, 1, "the escape did not begin while the game had the ship");
+        let engaged_s = game.engaged.first().map(|engaged| engaged.0);
+        assert!(engaged_s.is_some_and(|s| s < 13.0), "Leap at {engaged_s:?} s, ship free at 6.1 s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_jump_neither_ends_the_session_nor_counts_as_strain_to_escape() {
+        let gate = [500_000.0, 0.0, 0.0];
+        let mut game = LeapGame::new([520_000.0, 0.0, 0.0], gate, 0.0);
+        game.gate = Some((gate, 18_200.0));
+        game.call("jump", json!({"ball_id": "gate-1"})).await.unwrap();
+        let (_, log) = watch_game(&mut game, "jump_by_hand", 20, None).await;
+        assert_eq!(game.jump_stage(), 4, "the ticks did not cover the whole jump");
+        let named = |name: &str| log.iter().filter(|r| r["name"] == name).count();
+        assert_eq!((named("gate_jump"), named("arbiter"), game.plots.len()), (1, 0, 0), "{log:#?}");
     }
 
     #[tokio::test(start_paused = true)]

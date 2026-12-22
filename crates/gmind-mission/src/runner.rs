@@ -2932,7 +2932,7 @@ async fn execute_jump(
 
     // Long Stargate approaches (e.g. landing 12-500 km off-gate after a site cast) use multi-hop
     // Leap travel first so the ship closes in ~30 s instead of crawling sublight for minutes and
-    // timing out `max_flight_polls`.
+    // timing out `max_flight_polls`. The flight after the Leap ends 2.2 km from the gate, in range.
     if dist >= MULTIHOP_LEAP_MIN_M
         && let (Some(ship_pos), Some(dir)) = (
             snap.position,
@@ -2942,7 +2942,7 @@ async fn execute_jump(
         wait_for_flight_unsuppressed(client, options).await;
         let approach_point = add(ship_pos, scale(dir, (dist - 1_800.0).max(0.0)));
         let mut exec_ctx = ExecContext::new(baseline_hull_damage, options);
-        let _ = travel_point_multihop(client, approach_point, 1_500.0, false, &mut exec_ctx).await?;
+        let _ = travel_point_multihop(client, approach_point, 400.0, false, &mut exec_ctx).await?;
         dist = client
             .call("get_direction", json!({"ball_id": ball_id}))
             .await
@@ -3028,20 +3028,18 @@ async fn execute_jump(
     let mut patience = Patience::new(options.max_flight_polls.min(30), poll);
     while patience.wait(client, &["jumped"], poll).await {
         lease.tick(client).await;
-        if let Ok(state) = client.call("get_ship_state", json!({})).await {
+        if let Ok(mut state) = client.call("get_ship_state", json!({})).await {
             let new_sys = state["solar_system_id"].as_u64().unwrap_or(start_system);
             if new_sys != 0 && new_sys != start_system {
-                // Wait briefly for the post-jump grid (`position` / `ball_id`) to finish loading
-                // before returning so the next mission step does not read `position: null`.
-                if parse_vec3(&state["position"]).is_none() {
-                    let mut loading = Patience::new(6, poll);
-                    while loading.wait(client, &[], SOON.min(poll)).await {
-                        lease.tick(client).await;
-                        if let Ok(loaded) = client.call("get_ship_state", json!({})).await
-                            && parse_vec3(&loaded["position"]).is_some()
-                        {
-                            break;
-                        }
+                // The game names the new system first, while the ship still has its old id and place.
+                // Then it gives neither, and then the ship is there, with a new id.
+                let mut loading = Patience::new(6, poll);
+                while (state["position"].is_null() || state["ball_id"].as_str() == snap.ship_ball_id.as_deref())
+                    && loading.wait(client, &[], SOON.min(poll)).await
+                {
+                    lease.tick(client).await;
+                    if let Ok(now) = client.call("get_ship_state", json!({})).await {
+                        state = now;
                     }
                 }
                 let map_info = if options.log.is_some() {
@@ -3575,6 +3573,17 @@ mod tests {
         let options = RunOptions { exempt_from_bingo: true, ..RunOptions::default() };
         run_mission(&mut game, &cast, &options).await.unwrap();
         assert_eq!(game.position, home);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_jump_takes_one_flight_after_the_leap_and_ends_with_the_ship_in_the_next_system() {
+        let gate = [500_000.0, 0.0, 0.0];
+        let mut game = LeapGame::new([500_000.0, 0.0, 76_200.0], gate, 140.0);
+        game.gate = Some((gate, 18_200.0));
+        let jump = parse_mission_str(r#"[{"do": "jump", "gate_to": "SYS-B"}]"#).unwrap();
+        run_mission(&mut game, &jump, &RunOptions::default()).await.unwrap();
+        assert_eq!((game.engaged.len(), game.flown_from.len()), (1, 2), "one Leap, one flight more");
+        assert_eq!(game.jump_stage(), 3, "ended {:.1} s after the order", game.time_s - game.jumped_s.unwrap());
     }
 
     #[tokio::test]
@@ -4563,8 +4572,8 @@ mod tests {
             }),
         );
 
-        let sys3 = json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_003, "position": [0.0, 0.0, 0.0], "speed": 0.0});
-        let sys2 = json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_002, "position": [0.0, 0.0, 0.0], "speed": 0.0});
+        let sys3 = json!({"in_space": true, "ball_id": "self-3", "solar_system_id": 30_000_003, "position": [0.0, 0.0, 0.0], "speed": 0.0});
+        let sys2 = json!({"in_space": true, "ball_id": "self-2", "solar_system_id": 30_000_002, "position": [0.0, 0.0, 0.0], "speed": 0.0});
         let sys1_far = json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_001, "position": [500_000.0, 0.0, 0.0], "speed": 0.0});
         let sys1_home = json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_001, "position": [10_000.0, 0.0, 0.0], "speed": 0.0});
         // Ship reads per leg: each jump moves the ship one system on, and the last cast takes it home.

@@ -1407,10 +1407,11 @@ pub async fn read_live_tick_batch(
         .next()
         .context("missing get_vitals reply")?
         .context("get_vitals failed")?;
-    let ships = iter
-        .next()
-        .context("missing list_ships reply")?
-        .context("list_ships failed")?;
+    let ships = match iter.next().context("missing list_ships reply")? {
+        // Between two systems the ship has no place yet, and the game refuses to list ships.
+        Err(_) if ship["in_space"] == true && ship["position"].is_null() => json!({"ships": []}),
+        ships => ships.context("list_ships failed")?,
+    };
 
     if poll_dock && let Some(v) = iter.next().and_then(Result::ok) {
         cache.cached_dock_status = Some(v);
