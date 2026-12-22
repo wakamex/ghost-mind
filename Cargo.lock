@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "ghost-world"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -797,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "gmind"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -810,7 +810,7 @@ dependencies = [
 
 [[package]]
 name = "gmind-client"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "gmind-comms"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "gmind-client",
@@ -840,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "gmind-mission"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64",
