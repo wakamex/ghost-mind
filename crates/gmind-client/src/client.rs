@@ -3,7 +3,7 @@
 use crate::events::EventFeed;
 use crate::registry::Instance;
 use crate::token_store::TokenRecord;
-use crate::traits::{GameError, GhostClient, KeptReply, MAX_BATCH_CALLS, rate_limit_wait};
+use crate::traits::{GameError, GhostClient, KeptReply, MAX_BATCH_CALLS, rate_limit_wait, room_wait};
 use crate::transport::Transport;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -213,7 +213,9 @@ impl Client {
             let Some(wait) = refused.iter().map(|&(_, wait)| wait).max() else {
                 break;
             };
-            tokio::time::sleep(wait).await;
+            // A cooldown ends for all of them at once. Room on the connection comes back call by call.
+            let room = outcomes.iter().filter_map(|r| room_wait(r.as_ref().err()?)).sum();
+            tokio::time::sleep(wait.max(room)).await;
             let again: Vec<_> = refused.iter().map(|&(i, _)| calls[i].clone()).collect();
             for ((i, _), outcome) in refused.into_iter().zip(self.send_batch(&again).await?) {
                 outcomes[i] = outcome;
@@ -244,8 +246,14 @@ impl Client {
         }
         self.transport.write_json(&Value::Array(frame)).await?;
         let replies = loop {
-            if let Value::Array(items) = self.transport.read_json().await? {
-                break items;
+            match self.transport.read_json().await? {
+                Value::Array(items) => break items,
+                // Without room for even one more request on the connection, the game refuses the batch as a whole.
+                refusal if refusal["id"].is_null() && !refusal["error"].is_null() => {
+                    let refused = || Err(anyhow!(GameError::from_rpc_error(&refusal["error"])));
+                    return Ok(calls.iter().map(|_| refused()).collect());
+                }
+                _ => {}
             }
         };
         let mut by_id: HashMap<u64, Value> = replies
@@ -416,8 +424,8 @@ impl Client {
     }
 }
 
-/// Times `call_batch` resends rate-limited reads. A refusal without a stated wait costs about 2 s,
-/// so three keep a daemon tick well inside its 10 s lease heartbeat.
+/// Times `call_batch` resends rate-limited reads. A refusal that tells neither a wait nor a rate costs about
+/// 2 s, so three keep a daemon tick well inside its 10 s lease heartbeat.
 const BATCH_RATE_LIMIT_RETRIES: usize = 3;
 
 /// The game closes a connection that has been idle for 30 s.
@@ -842,6 +850,63 @@ mod unix_tests {
         assert_eq!(batches[0], ["get_ship_state", "get_vitals", "list_ships"]);
         assert_eq!(batches[1], ["get_vitals"]);
         assert_eq!(batches.len(), 2 + 1 + BATCH_RATE_LIMIT_RETRIES);
+    }
+
+    /// The game takes so many requests at once on a connection, and more at a steady rate. Its answers are those
+    /// of the live client, which counts slower: 40 at once and 20 a second.
+    #[tokio::test]
+    async fn requests_over_the_limit_of_a_connection_go_through_when_there_is_room() {
+        const BURST: f64 = 40.0;
+        const RATE_PER_S: f64 = 200.0;
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("game.sock")).unwrap();
+        let game = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (mut room, mut at, mut lone_refusals) = (BURST, Instant::now(), 0);
+            while let Some(message) = read_frame(&mut stream).await {
+                room = (room + at.elapsed().as_secs_f64() * RATE_PER_S).min(BURST);
+                at = Instant::now();
+                let refusal = json!({
+                    "code": -32002,
+                    "message": "Too many requests on this connection",
+                    "data": {"code": "rate_limited", "detail": {"rate_per_s": RATE_PER_S, "burst": 40}}
+                });
+                if message.is_array() && room < 1.0 {
+                    lone_refusals += 1;
+                    write_frame(&mut stream, &json!({"jsonrpc": "2.0", "id": null, "error": refusal})).await;
+                    continue;
+                }
+                let mut answer = |request: &Value| {
+                    if room < 1.0 {
+                        return json!({"jsonrpc": "2.0", "id": request["id"], "error": refusal});
+                    }
+                    room -= 1.0;
+                    let result = json!({"protocol": 1, "command": request["params"]["command"]});
+                    json!({"jsonrpc": "2.0", "id": request["id"], "result": result})
+                };
+                let reply = match &message {
+                    Value::Array(requests) => Value::Array(requests.iter().map(answer).collect()),
+                    request => answer(request),
+                };
+                write_frame(&mut stream, &reply).await;
+            }
+            lone_refusals
+        });
+
+        let mut client = Client::connect_unix(&dir.path().join("game.sock")).await.unwrap();
+        let started = Instant::now();
+        let reads = ["list_ships", "get_vitals"].repeat(5).into_iter().map(|read| (read, json!({}))).collect::<Vec<_>>();
+        for _ in 0..12 {
+            let replies = client.call_batch(&reads).await.unwrap();
+            let told = |reply: &Result<Value>, read: &str| reply.as_ref().is_ok_and(|told| told["command"] == read);
+            assert!(replies.iter().zip(&reads).all(|(reply, read)| told(reply, read.0)), "{replies:?}");
+            assert!(told(&client.call("get_ship_state", json!({})).await, "get_ship_state"));
+        }
+        // 132 requests, of which 40 go at once.
+        let took_s = started.elapsed().as_secs_f64();
+        assert!((0.4..1.5).contains(&took_s), "took {took_s:.2} s");
+        drop(client);
+        assert!(game.await.unwrap() > 0, "no batch was refused as a whole");
     }
 
     #[tokio::test]

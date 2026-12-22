@@ -104,10 +104,12 @@ pub trait GhostClient {
 /// Parses a transient Ghost Protocol throttle or rate-limit refusal into a retry delay.
 ///
 /// Covers server-side `ThrottleGeneric: remainingTime <n>`, which counts in units of 100 ns (a
-/// second `stop` within a second is refused this way), and client-side `rate_limited` /
-/// `"One read every X s: wait Y s"` refusals. A connection takes 20 requests a second and up to 40 at
-/// once, and the refusal of more gives no time: half a second makes room for ten.
+/// second `stop` within a second is refused this way), client-side `rate_limited` /
+/// `"One read every X s: wait Y s"` refusals, and a connection's own limit (see [`room_wait`]).
 pub fn rate_limit_wait(error: &anyhow::Error) -> Option<Duration> {
+    if let Some(wait) = room_wait(error) {
+        return Some(wait);
+    }
     let text = error.to_string();
     if text.contains("ThrottleGeneric") {
         let units: u64 = text
@@ -138,11 +140,17 @@ pub fn rate_limit_wait(error: &anyhow::Error) -> Option<Duration> {
             .nth(1)
             .and_then(|s| s.split(|c: char| !c.is_ascii_digit() && c != '.').next())
             .and_then(|s| s.parse::<f64>().ok());
-        let unstated = if text.contains("on this connection") { 0.35 } else { 2.0 };
-        let secs = data_wait.or(text_wait).unwrap_or(unstated).clamp(0.01, 5.0);
+        let secs = data_wait.or(text_wait).unwrap_or(2.0).clamp(0.01, 5.0);
         return Some(Duration::from_secs_f64(secs + 0.15));
     }
     None
+}
+
+/// Time until a connection has room for one more request, when it refused one because it had taken too many. It
+/// takes 20 a second and up to 40 at once, and the refusal tells the rate.
+pub(crate) fn room_wait(error: &anyhow::Error) -> Option<Duration> {
+    let rate_per_s = error.downcast_ref::<GameError>()?.data["detail"]["rate_per_s"].as_f64()?;
+    Duration::try_from_secs_f64(1.0 / rate_per_s).ok()
 }
 
 #[cfg(test)]
@@ -176,9 +184,13 @@ mod tests {
         let wait2 = rate_limit_wait(&text_only).expect("should parse text wait");
         assert!((wait2.as_secs_f64() - 0.95).abs() < 1e-6);
 
-        let too_many = GameError::new(-32002, "client", "Too many requests on this connection");
-        let error = anyhow!("rate_limited (-32002): {}", too_many.message);
-        assert_eq!(rate_limit_wait(&error), Some(Duration::from_millis(500)));
+        // As the live game refuses the 41st request at once.
+        let too_many = anyhow!(GameError::from_rpc_error(&json!({
+            "code": -32002,
+            "message": "Too many requests on this connection",
+            "data": {"code": "rate_limited", "detail": {"rate_per_s": 20.0, "burst": 40}}
+        })));
+        assert_eq!(rate_limit_wait(&too_many), Some(Duration::from_millis(50)));
     }
 
     #[test]
