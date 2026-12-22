@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 const TORCH: &str = "Cast Torch";
 /// The game lays up to three. From one Torch, a cast between two stars scatters over the whole way.
 const TORCHES: usize = 3;
-/// How much wider laid casts scatter than the game quotes. Three landings lay 5.2e12 m (rms) off the line
+/// How much wider laid casts scatter than the game quotes. Four landings lay 5.1e12 m (rms) off the line
 /// between the stars, at a quote of 1.3e12 m. Fitted casts scatter as quoted.
 const SCATTER_PER_QUOTED: f64 = 4.0;
 /// The chance a cast has to give of arriving, and of coming down where it should.
@@ -137,7 +137,8 @@ async fn system_goal(client: &mut impl GhostClient, system: &str) -> Result<Goal
     Ok(Goal { label, system_id, to: Place::System { size_m } })
 }
 
-/// How far a system's outermost Stargate is from its star, which the map shows in light seconds.
+/// How far a system's outermost Stargate is from its star, which the map shows in light seconds. The system
+/// goes on to 2.5 times that: from there on a quote asks for the power of a cast to another star.
 fn system_size_m(map: &Value) -> Option<f64> {
     let mut chips = map["header"].as_array()?.iter().filter_map(|chip| chip["text"].as_str());
     let light_seconds = chips.find_map(|text| text.strip_suffix(" LS"))?;
@@ -163,6 +164,8 @@ async fn lay(
             let way_m = norm(sub([x, y, z], from.position.context("ship position unavailable")?));
             (json!({"target_id": 0, "x": x, "y": y, "z": z, "distance": way_m}), way_m / 2.0)
         }
+        // A cast to a star aims before it: four landings give 1.8 sizes, and the system ends at 2.5. So the
+        // ship has about one size of room.
         Place::System { size_m } => (json!({"target_id": goal.system_id}), size_m),
     };
     let scatter_m = SCATTER_PER_QUOTED * quoted_scatter(client, &order, label, ctx).await?;
