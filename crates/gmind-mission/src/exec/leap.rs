@@ -116,6 +116,10 @@ pub(crate) struct LeapLeg {
     is_away: bool,
     min_cos: f64,
     pub(crate) tau_s: f64,
+    /// How many times the ship's inertia the stats gave.
+    inertia_times: f64,
+    /// When the Leap was ordered, where, and at what speed.
+    start: Option<(Instant, Vec3, f64)>,
     phase: Phase,
     looks: u32,
     held: Patience,
@@ -145,6 +149,8 @@ impl LeapLeg {
             is_away: false,
             min_cos: ON_LINE_COS,
             tau_s,
+            inertia_times: 1.0,
+            start: None,
             phase: Phase::Turn,
             looks: 0,
             held: Patience::new(HELD_LOOKS, SOON),
@@ -249,6 +255,7 @@ impl LeapLeg {
                     self.order_turn(client, false).await?;
                     return Ok(if self.patience.lasts(SOON) { LegState::Flying(SOON) } else { LegState::Over });
                 }
+                self.start = Some((Instant::now(), position, speed));
                 if let Err(err) = client
                     .call("activate_module", json!({"module_id": self.module_id}))
                     .await
@@ -271,6 +278,7 @@ impl LeapLeg {
                 }
                 let pushing = leap_mps >= LEAPING_MPS && (speed >= LEAPING_MPS || starting);
                 let velocity = parse_vec3(&ship["velocity"]).unwrap_or(scale(forward, speed));
+                self.check_tau(position, speed, leap_mps);
                 let left_s = leap_hold_left_s(
                     sub(to_target, scale(forward, self.stop_short_m)),
                     velocity,
@@ -302,6 +310,21 @@ impl LeapLeg {
                 } else {
                     LegState::Coasting(wait)
                 })
+            }
+        }
+    }
+
+    /// Corrects the coasting constant where the ship's stats give twice or three times its inertia. The way the
+    /// ship has made shows it: it falls behind the speed of the Leap by the constant times the speed it gained.
+    /// The clock runs from before the order until after the reading, so slow replies make the ship seem more
+    /// sluggish, never less: a correction that is not due would let the Leap go too late.
+    fn check_tau(&mut self, position: Vec3, speed: f64, leap_mps: f64) {
+        if let Some((ordered, from, slower)) = self.start {
+            let behind_m = leap_mps * ordered.elapsed().as_secs_f64() - norm(sub(position, from));
+            let times = (self.inertia_times * self.tau_s * (speed - slower) / behind_m).round();
+            if times > self.inertia_times && times <= 3.0 {
+                self.tau_s *= self.inertia_times / times;
+                self.inertia_times = times;
             }
         }
     }
@@ -425,6 +448,34 @@ mod tests {
         let (game, leaped) = leap_past([600_100.0, 0.0, 0.0], 100_000.0, target, 0.0, false).await;
         assert!(!leaped && game.engaged.is_empty(), "{:?}", game.engaged);
         assert_eq!((game.flown_from.len(), game.goes_around), (2, true));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_leg_ends_where_it_should_though_stats_give_a_multiple_of_the_inertia_or_replies_are_slow() {
+        for distance_m in [30_000.0, 58_000.0, 168_000.0] {
+            for mass_kg in [1_690_000.0, 2_338_000.0] {
+                let start = [500_000.0, 0.0, 0.0];
+                let target = add(start, scale([0.6, 0.0, 0.8], distance_m));
+                // On a short way the first look at the pushing Leap is also the last, and shows it less exactly.
+                let longest_m = if distance_m > 40_000.0 { 700.0 } else { 4_000.0 };
+                let mut as_usual_m = None;
+                for (times, late_s) in [(1.0, 0.0), (2.0, 0.0), (3.0, 0.0), (1.0, 0.5), (1.0, 1.0), (1.0, 2.0)] {
+                    let mut game = LeapGame::new(start, target, 53.0);
+                    (game.leap_mps, game.mass_kg) = (6_996.0, mass_kg);
+                    (game.inertia_times, game.late_reply_s) = (times, late_s);
+                    let [x, y, z] = target;
+                    let flight = json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": 50.0});
+                    game.call("fly_to", flight).await.unwrap();
+                    let mut leg = LeapLeg::toward(&mut game, json!(LEAP_ID), target, 50.0).await;
+                    let mut lease = LeaseKeeper::for_options(&RunOptions::default());
+                    assert!(leg.fly(&mut game, &mut lease, false).await);
+                    let left_m = norm(sub(target, game.position));
+                    let short_m = left_m - *as_usual_m.get_or_insert(left_m);
+                    let case = format!("{distance_m} m, {mass_kg} kg, {times} x, {late_s} s late");
+                    assert!((-700.0..longest_m).contains(&short_m), "{case}: {short_m:.0} m short");
+                }
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

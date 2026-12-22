@@ -173,6 +173,10 @@ pub(crate) struct LeapGame {
     /// Its top speed without a Leap.
     pub cruise_mps: f64,
     pub mass_kg: f64,
+    /// How many times the ship's real inertia its stats give.
+    pub inertia_times: f64,
+    /// How long after an order has taken effect its reply arrives.
+    pub late_reply_s: f64,
     pub capacitor_mj: f64,
     /// The game holds the ship, as it does for a while after a cast lands: it does not turn.
     pub held: bool,
@@ -441,6 +445,8 @@ impl LeapGame {
             leap_mps: 6_996.0,
             cruise_mps: 77.7,
             mass_kg: 1_750_000.0,
+            inertia_times: 1.0,
+            late_reply_s: 0.0,
             capacitor_mj: 250.0,
             held: false,
             rock: None,
@@ -1221,7 +1227,7 @@ impl LeapGame {
             }
             "get_ship_stats" => json!({"sections": [{"stats": [
                 {"label": "Mass", "value": self.mass_kg},
-                {"label": "Inertia Modifier", "value": 2.1}
+                {"label": "Inertia Modifier", "value": 2.1 * self.inertia_times}
             ]}]}),
             "get_cast_quote" => self.quote([at("x"), at("y"), at("z")]),
             "directional_scan" if self.scanning => {
@@ -1533,10 +1539,14 @@ impl GhostClient for LeapGame {
         self.take_requests(1).await;
         self.pass(takes_s).await;
         self.answers().await?;
-        match self.reply(command, &arguments) {
+        let reply = match self.reply(command, &arguments) {
             Some(reply) => reply,
             None => self.mock.call(command, arguments).await,
+        };
+        if takes_s == self.order_s {
+            self.pass(self.late_reply_s).await;
         }
+        reply
     }
 
     async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
