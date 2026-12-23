@@ -425,7 +425,10 @@ pub enum Step {
         hop_trigger_m: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_range_m: Option<f64>,
-        /// Distance of the farthest target, by default 43 km, short of the 45 km that a slug flies.
+        /// Distance of the farthest target, by default 43 km, short of the 45 km that a slug flies. A drill that
+        /// leaps back from a close target moves up once to one that the game lists out of reach, within twice
+        /// this distance: to halfway between this and `hop_trigger_m` or `min_range_m`, where no other ship is
+        /// within this distance or `abort_other_m`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_range_m: Option<f64>,
     },
@@ -861,7 +864,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
         kind: "kite_drill",
         executable: true,
         fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, min_range_m?, max_range_m?, hop_trigger_m?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, offline_after?",
-        summary: "ROE-gated NPC kiting drill with Leap pulses, lead ballistics, and player-free line checks",
+        summary: "ROE-gated NPC kiting drill with Leap pulses, a move up to a listed target out of reach, lead ballistics, and player-free line checks",
     },
     StepDoc {
         kind: "go_home",

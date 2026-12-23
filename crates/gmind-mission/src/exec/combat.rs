@@ -9,7 +9,8 @@ use crate::daemon::{now_ms, parse_combat_game_message};
 use crate::exec::ExecContext;
 use crate::exec::escape::{check_stop_or_combat_signal, handle_inflight_abort};
 use crate::exec::leap::LeapLeg;
-use crate::exec::nav::order_flight;
+use crate::exec::nav::{fly_point, order_flight};
+use crate::exec::route::place_of;
 use crate::exec::pace::{Patience, SOON, wait_for};
 use crate::resolve::{ResolvedModule, parse_vec3, resolve_ability, resolve_module};
 use crate::runner::RunOptions;
@@ -62,6 +63,8 @@ const MISFIRES: usize = 3;
 const COAST_TAU_S: f64 = 4.0;
 /// Ships fly no faster than this without a Leap.
 const CRUISE_MPS: f64 = 80.0;
+/// How near a drill has to come to the point from which it shoots at a target that was out of reach.
+const MOVE_UP_GAP_M: f64 = 2_000.0;
 /// Owners with these ids are the game's own factions. An owner that is a player has a larger one.
 const FACTION_IDS: RangeInclusive<u64> = 500_000..=599_999;
 
@@ -303,6 +306,10 @@ struct Drill<'a> {
     target: Option<Value>,
     track: Track,
     others: Vec<Value>,
+    /// The nearest target that the game lists out of reach, but within twice the reach.
+    beyond: Option<Value>,
+    /// How far away the target was that the ship moved up to, which it does once.
+    moved_up_from_m: Option<f64>,
     /// Whether the ship can still back off.
     leaps: bool,
     leap_pulses: usize,
@@ -315,8 +322,9 @@ struct Drill<'a> {
 }
 
 /// Executes `Step::KiteDrill`: brings the weapon online, shoots at one allowed NPC ship after the other
-/// and logs a `drill_shot` for each shot. Its targets may lock the ship and shoot at it. The first damage
-/// ends the drill, as does danger from anyone else, and the ship gets away.
+/// and logs a `drill_shot` for each shot. A drill that leaps back from a close target also moves up once to one
+/// that the game lists out of reach. Its targets may lock the ship and shoot at it. The first damage ends the
+/// drill, as does danger from anyone else, and the ship gets away.
 pub async fn execute_kite_drill(
     client: &mut impl GhostClient,
     params: &KiteDrillParams<'_>,
@@ -337,6 +345,8 @@ pub async fn execute_kite_drill(
         target: None,
         track: Track::default(),
         others: Vec::new(),
+        beyond: None,
+        moved_up_from_m: None,
         leaps: true,
         leap_pulses: 0,
         misfires: Vec::new(),
@@ -357,6 +367,7 @@ pub async fn execute_kite_drill(
         "kills": drill.kills,
         "damage": drill.damage,
         "leap_pulses": drill.leap_pulses,
+        "moved_up_from_m": drill.moved_up_from_m,
         "ended": match &ended { Ok(why) => why.clone(), Err(err) => format!("{err:#}") },
     });
     if let Some(ref sink) = ctx.options.log {
@@ -403,6 +414,12 @@ impl Drill<'_> {
                 return Ok(format!("{label} within {:.0} km", near / 1000.0));
             }
             if self.target.is_none() {
+                let far = self.beyond.take().filter(|_| self.moved_up_from_m.is_none());
+                if let Some(far) = far
+                    && self.move_up(client, &far, ctx).await?
+                {
+                    continue;
+                }
                 let (types, reach_km) = (self.allowed_types, self.params.max_range_m / 1000.0);
                 return Ok(format!("{NO_TARGET} {types:?} within {reach_km:.0} km"));
             }
@@ -513,11 +530,12 @@ impl Drill<'_> {
         let (mut targets, others): (Vec<_>, Vec<_>) =
             listed.into_iter().partition(|ship| is_allowed_drill_target(ship, self.allowed_types));
         self.others = others;
-        let wanted = self.params.target_ball_id;
-        targets.retain(|ship| {
-            within(ship, self.params.max_range_m)
-                && (wanted.is_none() || ship["ball_id"].as_str() == wanted)
-        });
+        let (wanted, reach_m) = (self.params.target_ball_id, self.params.max_range_m);
+        targets.retain(|ship| wanted.is_none() || ship["ball_id"].as_str() == wanted);
+        // A drill moves up no farther than to a target twice its reach away, so that it stays near where the
+        // mission brought the ship.
+        self.beyond = targets.iter().find(|ship| !within(ship, reach_m) && within(ship, 2.0 * reach_m)).cloned();
+        targets.retain(|ship| within(ship, reach_m));
         let last = self.target.take();
         let same = targets.iter().find(|ship| last.as_ref().is_some_and(|last| last["ball_id"] == ship["ball_id"]));
         if same.is_none() {
@@ -527,6 +545,52 @@ impl Drill<'_> {
         self.target = same.or(targets.first()).cloned();
         self.sight(client).await;
         Ok(())
+    }
+
+    /// Flies toward `far`, a target out of reach, to the middle of the distances from which the drill shoots.
+    /// Whether the ship went, which it does only when it may leap back from a close target, and when no other
+    /// ship will be within the drill's reach there, nor within `abort_other_m`.
+    async fn move_up(
+        &mut self,
+        client: &mut impl GhostClient,
+        far: &Value,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<bool> {
+        let (Some(min_m), Some(id)) = (self.params.min_range_m.filter(|_| self.leaps), ball_id_text(&far["ball_id"]))
+        else {
+            return Ok(false);
+        };
+        let ship = client.call("get_ship_state", json!({})).await?;
+        let (Some(here), Some(there)) = (parse_vec3(&ship["position"]), place_of(client, &id).await?) else {
+            return Ok(false);
+        };
+        let Some(back) = normalize(sub(here, there)) else {
+            return Ok(false);
+        };
+        let point = add(there, scale(back, (min_m + self.params.max_range_m) / 2.0));
+        let system = ship["solar_system_id"].as_u64().unwrap_or(0);
+        if ctx.options.check_destination(system, point).is_err() || !self.leaves_out_others(client, here, point).await {
+            return Ok(false);
+        }
+        fly_point(client, point, MOVE_UP_GAP_M, ctx).await?;
+        self.moved_up_from_m = Some(norm(sub(there, here)));
+        Ok(true)
+    }
+
+    /// Whether no other ship is within the drill's reach of `point`, nor within `abort_other_m`. The drill
+    /// chooses to go there, so it keeps away from any company that it might shoot near or be shot by.
+    async fn leaves_out_others(&self, client: &mut impl GhostClient, here: Vec3, point: Vec3) -> bool {
+        let near_m = self.params.max_range_m.max(self.params.abort_other_m.unwrap_or(0.0));
+        let may_be_near = near_m + norm(sub(point, here));
+        for other in self.others.iter().filter(|other| within(other, may_be_near)) {
+            let Some(id) = ball_id_text(&other["ball_id"]) else {
+                return false;
+            };
+            if !place_of(client, &id).await.ok().flatten().is_some_and(|at| norm(sub(at, point)) > near_m) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Whether the ship has slowed down after a Leap and has watched the target for long enough to know its
@@ -1138,6 +1202,47 @@ mod tests {
             let within = if leaps { 21_500.0..30_000.0 } else { 13_900.0..14_100.0 };
             assert!(ranges.clone().all(|m| within.contains(&m)), "{fields}: {:?}", ranges.collect::<Vec<_>>());
             assert!(shots.iter().all(|shot| shot["ship_mps"].as_f64().unwrap() < CRUISE_MPS));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_moves_up_to_a_target_that_the_game_lists_out_of_reach() {
+        // Another ship 40 km away stays 48 km from where the drill shoots from.
+        let mut game = range(&[[49_000.0, 0.0, 0.0], [0.0, 0.0, 40_000.0]]);
+        game.npcs[1].kind = "Heavy Watcher";
+        // The game listed them when they were nearer, before the drill.
+        for npc in &mut game.npcs {
+            npc.seen_s = Some(-10.0);
+        }
+        let fields = json!({"max_shots": 1, "hop_trigger_m": 9_000.0, "max_range_m": 35_000.0});
+        let (out, shots) = drill(&mut game, fields, RunOptions::default()).await;
+        let out = out.unwrap();
+        assert_eq!((shots.len(), &shots[0]["hit"]), (1, &json!(true)), "{out}");
+        let from_m = out["moved_up_from_m"].as_f64().unwrap();
+        assert!((from_m - 49_000.0).abs() < 100.0, "moved up from {from_m:.0} m");
+        let range_m = shots[0]["range_m"].as_f64().unwrap();
+        assert!((15_000.0..29_000.0).contains(&range_m), "shot from {range_m:.0} m");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_does_not_move_up_near_another_ship_or_to_a_target_twice_its_reach_away() {
+        // Another ship 6 km from where the drill would shoot from, and 30 km from the ship.
+        let mut beside = range(&[[49_000.0, 0.0, 0.0], [30_000.0, 5_000.0, 0.0]]);
+        beside.npcs[1].kind = "Heavy Watcher";
+        let mut far = range(&[[71_000.0, 0.0, 0.0]]);
+        let mut still = range(&[[49_000.0, 0.0, 0.0]]);
+        for (game, fields) in [
+            (&mut beside, json!({"max_range_m": 35_000.0, "hop_trigger_m": 9_000.0})),
+            (&mut far, json!({"max_range_m": 35_000.0, "hop_trigger_m": 9_000.0})),
+            (&mut still, json!({"max_range_m": 35_000.0})),
+        ] {
+            for npc in &mut game.npcs {
+                npc.seen_s = Some(-10.0);
+            }
+            let (out, shots) = drill(game, fields, RunOptions::default()).await;
+            let err = format!("{:#}", out.unwrap_err());
+            assert!(err.contains(NO_TARGET) && shots.is_empty(), "{err}");
+            assert!(norm(sub(game.position, SHIP)) < 1_000.0, "the ship moved: {err}");
         }
     }
 
