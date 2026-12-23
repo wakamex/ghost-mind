@@ -1613,6 +1613,7 @@ pub fn replay_wire_logs(
                         fitted_weapon_range_m,
                         has_cast_gear,
                         craft_held_reason: None,
+                        ship_is_busy: false,
                         active_duel_assessment,
                     };
 

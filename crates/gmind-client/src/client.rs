@@ -411,7 +411,17 @@ impl Client {
 
     /// Shares the writer lease slot with another `Client` connection.
     pub fn share_lease(&mut self, other: &Client) {
-        self.control = other.control.clone();
+        self.use_lease_slot(other.lease_slot());
+    }
+
+    /// The slot that holds the writer lease of this connection, for others to share.
+    pub fn lease_slot(&self) -> Arc<Mutex<Option<Value>>> {
+        Arc::clone(&self.control)
+    }
+
+    /// Acts under the lease in `slot` from now on.
+    pub fn use_lease_slot(&mut self, slot: Arc<Mutex<Option<Value>>>) {
+        self.control = slot;
     }
 
     /// Adopts a lease object obtained on another connection.

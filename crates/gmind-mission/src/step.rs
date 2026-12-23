@@ -472,6 +472,11 @@ impl Step {
         matches!(self, Step::CrecheExit {})
     }
 
+    /// Whether this step gives orders to the ship's printers and refineries, or can do so.
+    pub(crate) fn works_machines(&self) -> bool {
+        matches!(self, Step::Craft { .. } | Step::FinishOrders { .. } | Step::Call { .. })
+    }
+
     /// Whether the pilot can sit in another ship after this step.
     pub(crate) fn boards_a_ship(&self) -> bool {
         match self {

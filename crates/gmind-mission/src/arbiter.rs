@@ -43,6 +43,7 @@ use crate::guard::{
     seed_recent_escape_points, should_cast_for_escape, should_cast_out_of_heat,
     vary_away_escape_point,
 };
+use crate::machines::MachineWork;
 use crate::mission::mission_sha256;
 use crate::overlay::{LocalOverlay, load_overlay_from, overlay_written};
 use crate::resolve::{SHADE_GAP_M, anti_sun_point, parse_vec3};
@@ -86,8 +87,11 @@ pub const MAX_GOAL_CONSECUTIVE_FAILURES: u32 = 5;
 /// slower the ship gets, and each new order starts the flight anew.
 const SAME_FLIGHT_M: f64 = 5.0;
 
+/// The printer that the daemon makes fuel in.
+pub(crate) const FUEL_PRINTER: &str = "type:emergency printer";
+
 /// The last failure of a goal, to tell whether another try can go better.
-struct GoalFailure {
+pub(crate) struct GoalFailure {
     attempts: u32,
     error: String,
     /// `EventSignals::changes` at the time.
@@ -127,7 +131,7 @@ pub enum ResourceSlot {
     MinerOrWeapon,
     /// Cast drive plotting, committing, and aborting.
     CastSlot,
-    /// One onboard printer or refinery, keyed by machine name or module ID.
+    /// One onboard printer or refinery, keyed by module ID.
     Printer { key: String },
     /// Cargo loot, take, deposit, or transfer operations.
     CargoTransfer,
@@ -246,6 +250,13 @@ pub struct IndustrySlot {
     pub recipe_id: Option<u64>,
 }
 
+impl IndustrySlot {
+    /// What an order to this machine takes up, by whichever name it calls the machine.
+    fn resource(&self) -> ResourceSlot {
+        ResourceSlot::Printer { key: self.module_id.to_string() }
+    }
+}
+
 /// Immutable canonical world snapshot built once at the start of every arbiter tick.
 #[derive(Debug, Clone)]
 pub struct ArbiterWorld {
@@ -262,6 +273,9 @@ pub struct ArbiterWorld {
     pub fitted_weapon_range_m: f64,
     pub has_cast_gear: bool,
     pub craft_held_reason: Option<String>,
+    /// Whether a step has the ship, so that a goal can only work the machines. What this says of the ship is from
+    /// before that step.
+    pub ship_is_busy: bool,
     pub active_duel_assessment: Option<DuelAssessment>,
 }
 
@@ -334,7 +348,7 @@ pub fn assess_live_duel(
 }
 
 /// The slot of a printer or refinery by its key, as [`ArbiterWorld::find_printer`] takes it.
-fn find_slot<'a>(slots: &'a HashMap<String, IndustrySlot>, machine_key: &str) -> Option<&'a IndustrySlot> {
+pub(crate) fn find_slot<'a>(slots: &'a HashMap<String, IndustrySlot>, machine_key: &str) -> Option<&'a IndustrySlot> {
     if let Some(slot) = slots.get(machine_key) {
         return Some(slot);
     }
@@ -530,6 +544,10 @@ fn tick_goal_kind(
     delivered: &BTreeMap<String, u64>,
     options: &RunOptions,
 ) -> GoalTick {
+    let needs_ship = !matches!(kind, GoalKind::CraftOrder { .. } | GoalKind::FinishOrders | GoalKind::Sequence { .. });
+    if world.ship_is_busy && needs_ship {
+        return GoalTick::Blocked("another goal's step has the ship".into());
+    }
     match kind {
         GoalKind::SeekShade { max_external_k } => {
             if world.snap.external_k < *max_external_k {
@@ -717,9 +735,7 @@ fn tick_goal_kind(
                     GoalTick::Propose(vec![CommandProposal {
                         priority,
                         goal_id: goal_id.to_owned(),
-                        resource: ResourceSlot::Printer {
-                            key: machine_key.clone(),
-                        },
+                        resource: slot.resource(),
                         command: ShipCommand::CollectCraft {
                             machine_key: machine_key.clone(),
                             recipe_id,
@@ -739,9 +755,7 @@ fn tick_goal_kind(
                     GoalTick::Propose(vec![CommandProposal {
                         priority,
                         goal_id: goal_id.to_owned(),
-                        resource: ResourceSlot::Printer {
-                            key: machine_key.clone(),
-                        },
+                        resource: slot.resource(),
                         command: ShipCommand::StartCraft {
                             machine_key: machine_key.clone(),
                             recipe_id: *recipe_id,
@@ -807,7 +821,7 @@ fn tick_goal_kind(
                 return GoalTick::Propose(vec![CommandProposal {
                     priority,
                     goal_id: goal_id.to_owned(),
-                    resource: ResourceSlot::Printer { key: key.clone() },
+                    resource: slot.resource(),
                     command: ShipCommand::CollectCraft {
                         machine_key: key.clone(),
                         recipe_id: slot.recipe_id.unwrap_or(0),
@@ -1808,8 +1822,13 @@ async fn wait_for_system(config: &DaemonConfig, status: &mut DaemonStatus, signa
 /// - Arbitrates shared resources (`HullMotion`, `MinerOrWeapon`, `CastSlot`, `Printer(key)`) so
 ///   background crafts run concurrently with foreground flight while higher priorities win conflicts.
 /// - Persists level-triggered `ArbiterState` (`daemon_state.json`) across restarts and binary swaps.
-pub async fn run_arbiter_daemon_session(
+///
+/// While a step has the ship and `client`, orders to printers and refineries go out on connections that `connect`
+/// opens. Where it fails they wait for the end of the step.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_arbiter_daemon_session<C: GhostClient>(
     client: &mut impl GhostClient,
+    connect: &impl AsyncFn() -> Result<C>,
     config: &DaemonConfig,
     overlay: &LocalOverlay,
     base_options: &RunOptions,
@@ -1819,6 +1838,7 @@ pub async fn run_arbiter_daemon_session(
 ) -> Result<DaemonReport> {
     let mut owner = Box::pin(run_arbiter_daemon_session_inner(
         client,
+        connect,
         config,
         overlay,
         base_options,
@@ -1835,8 +1855,10 @@ pub async fn run_arbiter_daemon_session(
     .await
 }
 
-async fn run_arbiter_daemon_session_inner(
+#[allow(clippy::too_many_arguments)]
+async fn run_arbiter_daemon_session_inner<C: GhostClient>(
     client: &mut impl GhostClient,
+    connect: &impl AsyncFn() -> Result<C>,
     config: &DaemonConfig,
     overlay: &LocalOverlay,
     base_options: &RunOptions,
@@ -1894,6 +1916,8 @@ async fn run_arbiter_daemon_session_inner(
         exec_options.signals = Some(Arc::clone(&signals));
     }
 
+    // The goals that had an order refused beside the last step.
+    let mut refused_beside: HashSet<String> = HashSet::new();
     let mut ticks = 0u64;
     let mut stops_drawing = config.render_off;
     let mut guard_escapes = 0u64;
@@ -2622,6 +2646,7 @@ async fn run_arbiter_daemon_session_inner(
             fitted_weapon_range_m,
             has_cast_gear: poll_cache.has_casting_gear(),
             craft_held_reason,
+            ship_is_busy: false,
             active_duel_assessment,
         };
 
@@ -3085,7 +3110,7 @@ async fn run_arbiter_daemon_session_inner(
 
                 // Background pre-emptive Emergency Printer fuel synthesis on free `Printer` slot.
                 if live_overlay.fuel.effective_auto_print()
-                    && let Some(slot) = world.find_printer("type:emergency printer")
+                    && let Some(slot) = world.find_printer(FUEL_PRINTER)
                 {
                     let machine_key = format!("type:{}", slot.type_name.to_ascii_lowercase());
                     let active_fuel_recipe = auto_fuel_printer_job
@@ -3105,9 +3130,7 @@ async fn run_arbiter_daemon_session_inner(
                         proposals.push(CommandProposal {
                             priority: 1,
                             goal_id: "P1:fuel_print".into(),
-                            resource: ResourceSlot::Printer {
-                                key: machine_key.clone(),
-                            },
+                            resource: slot.resource(),
                             command: ShipCommand::CollectCraft {
                                 machine_key,
                                 recipe_id: rid,
@@ -3129,9 +3152,7 @@ async fn run_arbiter_daemon_session_inner(
                         proposals.push(CommandProposal {
                             priority: 1,
                             goal_id: "P1:fuel_print".into(),
-                            resource: ResourceSlot::Printer {
-                                key: machine_key.clone(),
-                            },
+                            resource: slot.resource(),
                             command: ShipCommand::StartCraft {
                                 machine_key: machine_key.clone(),
                                 recipe_id: rid,
@@ -3250,10 +3271,16 @@ async fn run_arbiter_daemon_session_inner(
         }
         flown |= winners.iter().any(|win| matches!(win.resource, ResourceSlot::HullMotion | ResourceSlot::CastSlot));
 
+        // What the game refused beside a step goes first: only here does a refusal count, so that an order it never
+        // takes ends its goal.
+        winners.sort_by_key(|win| win.priority > 1 && !refused_beside.contains(&win.goal_id));
+        let mut machines_went_on = false;
+
         // 5. ACTUATE: execute winning commands sequentially on our single owner pipe.
         for win in winners {
             // An order to a machine can take seconds, and a Leap has to be let go of on time.
-            if leap_leg.is_some() && matches!(win.resource, ResourceSlot::Printer { .. }) {
+            let has_no_time = leap_leg.is_some() || machines_went_on;
+            if has_no_time && matches!(win.resource, ResourceSlot::Printer { .. }) {
                 continue;
             }
             let mut blocked = None;
@@ -3293,27 +3320,7 @@ async fn run_arbiter_daemon_session_inner(
                     leap.leg.release(client).await;
                 }
             }
-            if let Some(ref sink) = base_options.log {
-                let goal = state.goals.iter().find(|goal| goal.id == win.goal_id);
-                let (step, steps) = goal
-                    .and_then(|goal| match &goal.goal {
-                        GoalKind::Sequence { steps, cursor } => Some((cursor + 1, steps.len())),
-                        _ => None,
-                    })
-                    .unzip();
-                sink.write(
-                    "decision",
-                    "arbiter",
-                    json!({
-                        "priority": win.priority,
-                        "goal_id": win.goal_id,
-                        "resource": win.resource,
-                        "reason": win.reason,
-                        "step": step,
-                        "steps": steps,
-                    }),
-                );
-            }
+            log_order(&state.goals, &win, base_options);
             if let Some(ref op) = win.non_idempotent_op {
                 state.pending_intent = Some(PendingIntent {
                     goal_id: win.goal_id.clone(),
@@ -3338,8 +3345,31 @@ async fn run_arbiter_daemon_session_inner(
             let exec_res = match blocked {
                 Some(end) if step_options.active_goal_id.is_some() => Err(anyhow!("the flight ended {end}")),
                 _ => {
-                    Box::pin(execute_arbiter_command(client, &world, &win.command, base_hull, &step_options))
-                        .await
+                    let command = &win.command;
+                    let step = Box::pin(execute_arbiter_command(client, &world, command, base_hull, &step_options));
+                    // Such a step can keep this loop for minutes, and the machines go on meanwhile.
+                    let is_long = match command {
+                        ShipCommand::JumpGate { .. } => true,
+                        ShipCommand::ExecuteStep { step, .. } => !step.works_machines(),
+                        _ => false,
+                    };
+                    if is_long && step_options.active_goal_id.is_some() {
+                        let work = MachineWork {
+                            state: &mut state,
+                            state_path: &state_path,
+                            failures: &mut goal_failures,
+                            slots: &mut industry_slots,
+                            world: &world,
+                            wants_fuel: want_auto_fuel_print,
+                            options: base_options,
+                            signals: &signals,
+                        };
+                        let flown = Box::pin(work.beside(step, connect)).await;
+                        (machines_went_on, refused_beside) = (flown.looked, flown.refused);
+                        flown.step
+                    } else {
+                        step.await
+                    }
                 }
             };
 
@@ -3374,9 +3404,9 @@ async fn run_arbiter_daemon_session_inner(
                                     !world.snap.aggressors.is_empty(),
                                 );
                                 let leg = if under_fire {
-                                    LeapLeg::away(client, id, *point).await
+                                    LeapLeg::away(client, id, *point, &exec_options).await
                                 } else {
-                                    LeapLeg::toward(client, id, *point, *distance).await
+                                    LeapLeg::toward(client, id, *point, *distance, &exec_options).await
                                 };
                                 let goal_id = win.goal_id.clone();
                                 let leap = LeapUnderWay { goal_id, leg, due: Instant::now() };
@@ -3694,6 +3724,30 @@ fn log_leap_refusal(options: &RunOptions, outcome: &Result<LegState>) {
     }
 }
 
+/// Logs an order before it goes out, with the step of the goal it belongs to.
+pub(crate) fn log_order(goals: &[ActiveGoal], order: &CommandProposal, options: &RunOptions) {
+    let Some(sink) = &options.log else { return };
+    let goal = goals.iter().find(|goal| goal.id == order.goal_id);
+    let (step, steps) = goal
+        .and_then(|goal| match &goal.goal {
+            GoalKind::Sequence { steps, cursor } => Some((cursor + 1, steps.len())),
+            _ => None,
+        })
+        .unzip();
+    sink.write(
+        "decision",
+        "arbiter",
+        json!({
+            "priority": order.priority,
+            "goal_id": order.goal_id,
+            "resource": order.resource,
+            "reason": order.reason,
+            "step": step,
+            "steps": steps,
+        }),
+    );
+}
+
 /// Lets the steps go by what the overlay says now.
 fn take_overlay(options: &mut RunOptions, overlay: &LocalOverlay, limits: &SafetyLimits) {
     options.limits = limits.clone();
@@ -3702,7 +3756,7 @@ fn take_overlay(options: &mut RunOptions, overlay: &LocalOverlay, limits: &Safet
     options.creches = overlay.creches.clone();
 }
 
-async fn execute_arbiter_command(
+pub(crate) async fn execute_arbiter_command(
     client: &mut impl GhostClient,
     world: &ArbiterWorld,
     cmd: &ShipCommand,
@@ -3982,7 +4036,7 @@ fn active_step_parked_ok(goals: &[ActiveGoal]) -> Option<usize> {
 }
 
 /// The step that a goal is at.
-fn current_step(goal: &GoalKind) -> Option<&GoalKind> {
+pub(crate) fn current_step(goal: &GoalKind) -> Option<&GoalKind> {
     match goal {
         GoalKind::Sequence { steps, cursor } => steps.get(*cursor).and_then(current_step),
         step => Some(step),
@@ -4069,7 +4123,7 @@ fn craft_order(goal: &mut ActiveGoal) -> Option<&mut GoalKind> {
 
 /// Books a job that was started, or whose output was collected. The batch counts for the goal that started it,
 /// whoever collects it.
-fn book_craft(
+pub(crate) fn book_craft(
     state: &mut ArbiterState,
     slots: &mut HashMap<String, IndustrySlot>,
     order: &CommandProposal,
@@ -4138,7 +4192,7 @@ fn mark_one_shot_goal_completed(goals: &mut [ActiveGoal], goal_id: &str) {
     }
 }
 
-fn parse_industry_slots(ind: &Value) -> HashMap<String, IndustrySlot> {
+pub(crate) fn parse_industry_slots(ind: &Value) -> HashMap<String, IndustrySlot> {
     let mut map = HashMap::new();
     for m in ind["modules"].as_array().into_iter().flatten() {
         let Some(mid) = m.get("module_id").filter(|v| !v.is_null()).cloned() else {
@@ -4178,6 +4232,12 @@ fn _unused_parse_vec3_check(v: &Value) -> Option<Vec3> {
 #[allow(dead_code)]
 fn _unused_speed_const() -> f64 {
     CRAFT_PARKED_SPEED_MPS
+}
+
+/// For sessions that have one connection only.
+#[cfg(test)]
+pub(crate) async fn no_connection() -> Result<gmind_client::MockClient> {
+    anyhow::bail!("no other connection")
 }
 
 #[cfg(test)]
@@ -4444,6 +4504,7 @@ mod tests {
         // Tick 2: simulate Pipe 1 `industry_job_ready` -> collects craft while continuing travel!
         let rep = run_arbiter_daemon_session(
             &mut client,
+            &no_connection,
             &cfg,
             &LocalOverlay::default(),
             &RunOptions {
@@ -4475,6 +4536,7 @@ mod tests {
         let cfg2 = DaemonConfig { max_ticks: 1, ..cfg };
         let rep2 = run_arbiter_daemon_session(
             &mut client,
+            &no_connection,
             &cfg2,
             &LocalOverlay::default(),
             &RunOptions {
@@ -4597,6 +4659,7 @@ mod tests {
         };
         let rep = run_arbiter_daemon_session(
             &mut client,
+            &no_connection,
             &cfg,
             &LocalOverlay::default(),
             &RunOptions {
@@ -4711,6 +4774,7 @@ mod tests {
         let signals = EventSignals::new();
         let _rep = run_arbiter_daemon_session(
             &mut logged,
+            &no_connection,
             &cfg,
             &LocalOverlay::default(),
             &RunOptions {
@@ -4809,6 +4873,7 @@ mod tests {
             fitted_weapon_range_m: 0.0,
             has_cast_gear: false,
             craft_held_reason: None,
+            ship_is_busy: false,
             active_duel_assessment: None,
         };
         let opts = RunOptions::default();
@@ -4948,6 +5013,7 @@ mod tests {
             fitted_weapon_range_m: 0.0,
             has_cast_gear: false,
             craft_held_reason: None,
+            ship_is_busy: false,
             active_duel_assessment: None,
         };
         let mut escape = EscapeMode::default();
@@ -5007,6 +5073,7 @@ mod tests {
             fitted_weapon_range_m: 0.0,
             has_cast_gear: true,
             craft_held_reason: None,
+            ship_is_busy: false,
             active_duel_assessment: None,
         };
         let mut escape = EscapeMode::default();
@@ -5155,6 +5222,7 @@ mod tests {
         };
         let _rep = run_arbiter_daemon_session(
             &mut client,
+            &no_connection,
             &cfg,
             &LocalOverlay::default(),
             &RunOptions {
@@ -5216,6 +5284,7 @@ mod tests {
             fitted_weapon_range_m: 0.0,
             has_cast_gear: false,
             craft_held_reason: None,
+            ship_is_busy: false,
             active_duel_assessment: None,
         };
         assert!(should_use_leap(&world, 98_000.0), "98 km dropped Leap in sunlight must resume at 175 MJ");
@@ -5281,6 +5350,7 @@ mod tests {
         };
         let _rep = run_arbiter_daemon_session(
             &mut logged,
+            &no_connection,
             &cfg,
             &LocalOverlay::default(),
             &RunOptions {
@@ -5389,6 +5459,7 @@ mod tests {
         };
         let _ = run_arbiter_daemon_session(
             &mut logged,
+            &no_connection,
             &cfg,
             &LocalOverlay::default(),
             &RunOptions {
@@ -5433,6 +5504,7 @@ mod tests {
         .unwrap();
         let _ = run_arbiter_daemon_session(
             &mut logged,
+            &no_connection,
             &cfg,
             &LocalOverlay::default(),
             &RunOptions {
@@ -5599,6 +5671,7 @@ mod tests {
             fitted_weapon_range_m: 0.0,
             has_cast_gear: false,
             craft_held_reason: None,
+            ship_is_busy: false,
             active_duel_assessment: None,
         };
 
@@ -5719,6 +5792,7 @@ mod tests {
             fitted_weapon_range_m: 0.0,
             has_cast_gear: true,
             craft_held_reason: None,
+            ship_is_busy: false,
             active_duel_assessment: None,
         };
         let opts = RunOptions::default();
@@ -5883,6 +5957,7 @@ mod tests {
         let signals = EventSignals::new();
         let _rep = run_arbiter_daemon_session(
             &mut logged,
+            &no_connection,
             &cfg,
             &overlay,
             &RunOptions {
@@ -5994,6 +6069,7 @@ mod tests {
         };
         let _rep = run_arbiter_daemon_session(
             &mut logged,
+            &no_connection,
             &cfg,
             &overlay,
             &RunOptions {
@@ -6107,6 +6183,7 @@ mod tests {
         };
         let _rep = run_arbiter_daemon_session(
             &mut logged,
+            &no_connection,
             &cfg,
             &LocalOverlay::default(),
             &RunOptions {
@@ -6216,6 +6293,7 @@ mod tests {
         };
         let _rep = run_arbiter_daemon_session(
             &mut logged,
+            &no_connection,
             &cfg,
             &overlay,
             &RunOptions {
@@ -6294,6 +6372,7 @@ mod tests {
         client.set_holds_lease(false);
         run_arbiter_daemon_session(
             &mut client,
+            &no_connection,
             &cfg,
             &LocalOverlay::default(),
             &opts,
@@ -6311,6 +6390,7 @@ mod tests {
         heartbeat.mark_lost();
         let err = run_arbiter_daemon_session(
             &mut client,
+            &no_connection,
             &cfg,
             &LocalOverlay::default(),
             &opts,
@@ -6446,6 +6526,7 @@ mod tests {
             let overlay = LocalOverlay::default();
             let session = run_arbiter_daemon_session(
                 self,
+                &no_connection,
                 &cfg,
                 &overlay,
                 &options,
@@ -6565,15 +6646,18 @@ mod tests {
     }
 
     fn put_on_stack(dir: &Path, mission: &str) {
-        let path = dir.join("mission.json");
-        std::fs::write(&path, mission).unwrap();
-        let entry = crate::stack::StackFileEntry {
-            id: "flight".into(),
-            priority: 1,
-            path: path.display().to_string(),
-            params: BTreeMap::new(),
+        put_all_on_stack(dir, &[("flight", mission)]);
+    }
+
+    /// Puts missions on the stack by name, the most urgent one first.
+    fn put_all_on_stack(dir: &Path, missions: &[(&str, &str)]) {
+        let entry = |(priority, (id, mission)): (u32, &(&str, &str))| {
+            let path = dir.join(format!("{id}.json"));
+            std::fs::write(&path, mission).unwrap();
+            let (id, path) = (id.to_string(), path.display().to_string());
+            crate::stack::StackFileEntry { id, priority, path, params: BTreeMap::new() }
         };
-        let stack = crate::stack::StackFile { format: 1, missions: vec![entry] };
+        let stack = crate::stack::StackFile { format: 1, missions: (1..).zip(missions).map(entry).collect() };
         crate::stack::save_stack_file(&dir.join("stack.toml"), &stack).unwrap();
     }
 
@@ -6602,6 +6686,8 @@ mod tests {
         let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
         let signals = Arc::clone(&game.signals);
         game.mock.set_holds_lease(false);
+        let link = game.printer_link();
+        let connect = async || Ok(link.clone());
         let elsewhere = LeapGame::new([1.0, 0.0, 0.0], [0.0; 3], 0.0);
         let mut client = LoggingClient::new(std::mem::replace(game, elsewhere), sink.clone());
         let heartbeat = LeaseHeartbeat::new();
@@ -6623,6 +6709,7 @@ mod tests {
         // Boxed, because the futures of a debug build overflow a small stack.
         let session = Box::pin(run_arbiter_daemon_session(
             &mut client,
+            &connect,
             &cfg,
             &overlay,
             &options,
@@ -6747,29 +6834,203 @@ mod tests {
         let prints = entry("prints", 2, 2, json!({"module": "Printer"}));
         crate::stack::save_stack_file(&stack_path, &stack(vec![prints.clone()])).unwrap();
         let (mut game, _) = game_at_rest();
-        game.printer.job_s = Some(10.0);
+        game.printer.borrow_mut().job_s = Some(10.0);
         // The more urgent mission is there by the time the first batch is done, and so collects it.
         let both = stack(vec![entry("urgent", 1, 1, json!({"module_id": PRINTER_ID})), prints]);
         game.then = Some((5.0, Box::new(move || crate::stack::save_stack_file(&stack_path, &both).unwrap())));
         let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
         let done: Vec<Value> = named(&log, "mission_done").iter().map(|what| what["goal_id"].clone()).collect();
-        assert_eq!(done, ["urgent", "prints"], "{:?}", game.printer.started);
-        assert_eq!((game.printer.started.len(), game.printer.collected.len()), (3, 3), "{:?}", game.printer.started);
+        let printer = game.printer.borrow();
+        assert_eq!(done, ["urgent", "prints"], "{:?}", printer.started);
+        assert_eq!((printer.started.len(), printer.collected.len()), (3, 3), "{:?}", printer.started);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Print steps for the ship's printer, each for a job of its own.
+    fn prints(jobs: usize) -> String {
+        json!(vec![json!({"do": "craft", "module_id": PRINTER_ID, "recipe_id": 300, "runs": 5}); jobs]).to_string()
+    }
+
+    /// One session of the daemon with a mission that flies and one that prints.
+    async fn watch_flight_and_prints(
+        game: &mut LeapGame,
+        tag: &str,
+        max_ticks: u64,
+        [flight, prints]: [&str; 2],
+    ) -> (ArbiterState, Vec<Value>) {
+        let dir = temp_dir(tag);
+        put_all_on_stack(&dir, &[("flight", flight), ("prints", prints)]);
+        let watched = Box::pin(watch_session(game, &dir, max_ticks, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        watched
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_printer_goes_on_while_a_step_has_the_ship() {
+        let wait = r#"[{"do": "wait", "seconds": 90, "parked_ok": 12}]"#;
+        // While the ship is the daemon's and has no charge for a Leap, it starts no job with a neighbour this near.
+        let neighbour = ("Neighbour", [501_505.0, 15_000.0, 0.0], [0.0; 3]);
+        for (has_no_link, players) in [(false, vec![]), (false, vec![neighbour]), (true, vec![])] {
+            let (mut game, _) = game_at_rest();
+            (game.players, game.capacitor_mj) = (players, 0.0);
+            (game.printer.borrow_mut().job_s, game.printer.borrow_mut().has_no_link) = (Some(10.0), has_no_link);
+            let (state, log) = watch_flight_and_prints(&mut game, "print_beside", 100, [wait, &prints(5)]).await;
+            let printer = game.printer.borrow();
+            // A job takes 1 s to start and 2.5 s to collect. Without a connection for it, all of them wait for the step.
+            let expected = if has_no_link { 90.0..165.0 } else { 0.0..70.0 };
+            assert!(expected.contains(&printer.started[0]) && expected.contains(&printer.collected[4]), "{printer:?}");
+            assert_eq!((state.goals.len(), printer.collected.len()), (0, 5), "{printer:?}");
+            let done: Vec<Value> = named(&log, "mission_done").iter().map(|done| done["goal_id"].clone()).collect();
+            assert_eq!(done, if has_no_link { ["flight", "prints"] } else { ["prints", "flight"] });
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_order_to_a_printer_goes_out_during_a_leap_of_a_step_or_once_the_ship_is_attacked() {
+        let (gate, far) = ([500_000.0, 0.0, 0.0], [600_000.0, 0.0, 0.0]);
+        let jump = r#"[{"do": "jump", "gate_to": "SYS-B"}]"#;
+        let cast = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
+        for (tag, flight, hits, orders) in
+            [("jump", jump, vec![], 13), ("cast", cast, vec![], 10), ("hit", cast, vec![(6.0, 5.0)], 3)]
+        {
+            let mut game = LeapGame::new(far, gate, 0.0);
+            game.gate = Some((gate, 18_200.0));
+            game.printer.borrow_mut().job_s = Some(2.0);
+            game.raiders = vec![("Raider", [605_000.0, 0.0, 0.0], [0.0; 3])];
+            game.hits = hits.clone();
+            watch_flight_and_prints(&mut game, tag, 30, [flight, &prints(20)]).await;
+            let quiet = match (game.engaged.first(), hits.first()) {
+                (Some((engaged_s, _)), _) => *engaged_s..game.released[0].0,
+                (_, Some((hit_s, _))) => *hit_s..game.landed_s,
+                _ => 0.0..0.0,
+            };
+            let printer = game.printer.borrow();
+            let sent: Vec<f64> = printer.started.iter().chain(&printer.collected).copied().collect();
+            assert!(!sent.iter().any(|at| quiet.contains(at)), "{tag}: {sent:?}, but quiet in {quiet:?}");
+            let ends_s = game.jumped_s.unwrap_or(game.landed_s);
+            assert_eq!(sent.iter().filter(|at| **at < ends_s).count(), orders, "{tag}: {sent:?} until {ends_s}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_order_the_game_refuses_beside_a_step_is_tried_again_and_ends_its_mission_only_between_steps() {
+        let wait = r#"{"do": "wait", "seconds": 40, "parked_ok": 12}"#;
+        let flight = format!("[{}]", [wait; 5].join(", "));
+        type Lacks = fn(usize) -> bool;
+        let cases: [(Lacks, [usize; 3], &[u64]); 3] = [
+            // Two orders beside the first step, one after it and one beside the second.
+            (|before| before < 4, [3, 0, 2], &[1]),
+            (|_| true, [4, 1, 1], &[1, 2]),
+            // The fourth starts a job, so the count of failed attempts starts over.
+            (|before| before < 6 && before != 3, [3, 0, 2], &[1, 1]),
+        ];
+        for (lacks, ends, attempts) in cases {
+            let (mut game, _) = game_at_rest();
+            (game.printer.borrow_mut().job_s, game.printer.borrow_mut().lacks) = (Some(10.0), Some(lacks));
+            let (_, log) = watch_flight_and_prints(&mut game, "print_later", 30, [&flight, &prints(2)]).await;
+            let names = ["craft_refused", "goal_failed", "mission_done"];
+            let printer = game.printer.borrow();
+            assert_eq!(names.map(|name| named(&log, name).len()), ends, "{printer:?}");
+            assert_eq!(printer.collected.len(), if ends[1] == 0 { 2 } else { 0 }, "{printer:?}");
+            let errors = named(&log, "goal_error");
+            assert_eq!(errors.iter().filter_map(|error| error["attempt"].as_u64()).collect::<Vec<_>>(), attempts);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_printer_goes_on_beside_the_next_step_after_an_attack() {
+        let cast = json!({"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false});
+        let flight = json!([cast, {"do": "wait", "seconds": 60, "parked_ok": 12}]).to_string();
+        let mut game = LeapGame::new([600_000.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
+        (game.printer.borrow_mut().job_s, game.hits) = (Some(10.0), vec![(6.0, 5.0)]);
+        let (_, log) = watch_flight_and_prints(&mut game, "print_after_hit", 30, [&flight, &prints(4)]).await;
+        let done: Vec<Value> = named(&log, "mission_done").iter().map(|done| done["goal_id"].clone()).collect();
+        assert_eq!(done, ["prints", "flight"], "{:?} landed at {} s", game.printer.borrow(), game.landed_s);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_order_to_the_printer_that_is_out_when_a_step_ends_counts_once() {
+        for seconds in (0..32).map(|halves| f64::from(halves) / 2.0) {
+            let (mut game, _) = game_at_rest();
+            game.printer.borrow_mut().job_s = Some(10.0);
+            let wait = json!([{"do": "wait", "seconds": seconds, "parked_ok": 12}]).to_string();
+            let (state, log) = watch_flight_and_prints(&mut game, "print_ends", 40, [&wait, &prints(2)]).await;
+            let printer = game.printer.borrow();
+            let refused = ["craft_refused", "goal_error"].map(|name| named(&log, name).len());
+            assert_eq!((printer.started.len(), printer.collected.len(), refused), (2, 2, [0, 0]), "{seconds} s: {printer:?}");
+            assert_eq!((state.goals.len(), named(&log, "crafted").len()), (0, 2), "{seconds} s");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_step_that_works_the_printer_itself_has_it_alone() {
+        let (mut game, _) = game_at_rest();
+        game.printer.borrow_mut().job_s = Some(10.0);
+        let modules = json!([{"module_id": PRINTER_ID, "name": "Printer", "type_name": "Printer", "online": true}]);
+        game.mock.set_default("list_modules", json!({"modules": modules}));
+        let own = prints(1).replace('}', r#", "parked_ok": 12}"#);
+        let (_, log) = watch_flight_and_prints(&mut game, "print_itself", 60, [&own, &prints(2)]).await;
+        let printer = game.printer.borrow();
+        assert_eq!((printer.collected.len(), named(&log, "goal_error")), (3, vec![]), "{printer:?}");
+        assert_eq!(named(&log, "mission_done").len(), 2);
+        // The step collects what it made, which takes long enough for a record of its own, before the other
+        // mission gives its first order.
+        let first = |name: &str| log.iter().position(|line| line["name"] == name);
+        assert!(first("slow_answer") < first("craft_started"), "{printer:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mission_that_waits_for_the_ship_prints_first_but_flies_only_after_the_other() {
+        let (mut game, there) = game_at_rest();
+        game.printer.borrow_mut().job_s = Some(10.0);
+        let wait = r#"[{"do": "wait", "seconds": 60, "parked_ok": 12}]"#;
+        let mut steps: Vec<Value> = serde_json::from_str(&prints(1)).unwrap();
+        steps.extend([json!({"do": "travel", "point": there, "gap": 100.0}), steps[0].clone()]);
+        let (_, log) = watch_flight_and_prints(&mut game, "print_then_fly", 140, [wait, &json!(steps).to_string()]).await;
+        let printer = game.printer.borrow();
+        let (printed_s, flies_s) = (printer.collected[0], game.flown_from[0].0);
+        assert!(printed_s < 15.0 && 60.0 < flies_s && flies_s < printer.started[1], "{printer:?}, flies at {flies_s} s");
+        assert_eq!(named(&log, "mission_done").len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_emergency_printer_is_left_alone_beside_a_step_while_fuel_runs_short() {
+        let dir = temp_dir("fuel_first");
+        let overlay = dir.join("overlay.toml");
+        let policy = "home_system_id = 30000009\nreturn_casts_from_away = 4\nper_cast_fuel_kg = 170.0\n";
+        std::fs::write(&overlay, format!("[fuel]\n{policy}")).unwrap();
+        let (mut game, _) = game_at_rest();
+        (game.printer.borrow_mut().job_s, game.printer.borrow_mut().is_for_emergencies) = (Some(10.0), true);
+        game.fuel_kg = 350.0;
+        game.mock.set_default("list_cargo", json!({"items": [
+            {"type_name": "D-Fuel", "type_id": 98667, "is_fuel": true, "quantity": 100.0},
+            {"type_name": "Oxidiser", "type_id": 98215, "quantity": 45.0},
+            {"type_name": "Organics", "type_id": 96697, "quantity": 600.0},
+        ]}));
+        let wait = r#"[{"do": "wait", "seconds": 60, "parked_ok": 12}]"#;
+        put_all_on_stack(&dir, &[("flight", wait), ("prints", &prints(4))]);
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, Some(overlay))).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let started: Vec<Value> = named(&log, "craft_started").iter().map(|job| job["goal_id"].clone()).collect();
+        assert_eq!(started[..2], ["P1:fuel_print", "prints"]);
+        let printer = game.printer.borrow();
+        assert!(printer.started[0] < 5.0 && printer.started[1] > 60.0, "{printer:?}");
+        assert_eq!(named(&log, "goal_error"), Vec::<Value>::new());
     }
 
     #[tokio::test(start_paused = true)]
     async fn no_order_to_a_printer_goes_out_while_the_daemon_flies_a_leap() {
         let (mut game, shade) = game_with_far_shade();
-        game.printer.job_s = Some(2.0);
+        game.printer.borrow_mut().job_s = Some(2.0);
         let print = json!({"do": "craft", "module_id": PRINTER_ID, "recipe_id": 300, "runs": 5});
         let mission = json!([print, print, print, print, print, print, print, print, print, print]).to_string();
         watch_game(&mut game, "print_and_leap", 120, Some(&mission)).await;
         let (turns_s, engaged_s, released_s) = (game.flown_from[0].0, game.engaged[0].0, game.released[0].0);
-        let mut orders = game.printer.started.iter().chain(&game.printer.collected);
+        let printer = game.printer.borrow();
+        let mut orders = printer.started.iter().chain(&printer.collected);
         assert!(orders.all(|at_s| !(turns_s..released_s).contains(at_s)), "{orders:?} between {turns_s} and {released_s} s");
         assert!(engaged_s - turns_s < 4.0, "turns at {turns_s} s, Leap at {engaged_s} s");
-        assert_eq!(game.printer.collected.len(), 10, "the printer goes on after the Leap");
+        assert_eq!(printer.collected.len(), 10, "the printer goes on after the Leap");
         assert!(norm(sub(shade, game.position)) < 5_000.0, "ended at {:?}", game.position);
     }
 
@@ -7159,7 +7420,7 @@ mod tests {
         };
 
         let started = Instant::now();
-        let leg = LeapLeg::toward(&mut client, json!(1), [0.0; 3], 0.0).await;
+        let leg = LeapLeg::toward(&mut client, json!(1), [0.0; 3], 0.0, &RunOptions::default()).await;
         let leap = LeapUnderWay { goal_id: "flight".into(), leg, due: started + tick / 2 };
         let leap = leap.look(&mut client, &options).await;
         assert_eq!(looks(&client), 0, "it looked before the look was due");
@@ -8016,6 +8277,7 @@ mod tests {
             };
             run_arbiter_daemon_session(
                 &mut game,
+                &no_connection,
                 &cfg,
                 &overlay,
                 &RunOptions {

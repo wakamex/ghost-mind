@@ -804,9 +804,9 @@ async fn travel(
 
         let leap = match (leap_id, beside) {
             (Some(id), Some(Beside { aim, short_m, done_within_m })) => {
-                Some(LeapLeg::resting(client, id, aim, short_m, done_within_m).await)
+                Some(LeapLeg::resting(client, id, aim, short_m, done_within_m, ctx.options).await)
             }
-            (Some(id), None) => Some(LeapLeg::toward(client, id, leg_target, gap_m).await),
+            (Some(id), None) => Some(LeapLeg::toward(client, id, leg_target, gap_m, ctx.options).await),
             (None, _) => None,
         };
         let tau_s = match leap {

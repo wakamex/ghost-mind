@@ -15,6 +15,7 @@ pub mod fuel;
 pub mod group_fire;
 pub mod guard;
 pub mod lint;
+mod machines;
 pub mod mission;
 pub mod overlay;
 pub mod pack;

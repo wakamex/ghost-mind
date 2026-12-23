@@ -420,7 +420,7 @@ pub async fn execute_kite_drill(
             let [x, y, z] = away_pt;
             let flight = json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": 500.0, "go_around": false});
             let _ = order_flight(client, flight).await;
-            let mut leg = LeapLeg::toward(client, mid, away_pt, 500.0).await;
+            let mut leg = LeapLeg::toward(client, mid, away_pt, 500.0, ctx.options).await;
             if leg.fly(client, &mut ctx.lease, true).await {
                 leap_pulses += 1;
             }

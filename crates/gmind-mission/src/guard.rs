@@ -1418,9 +1418,9 @@ async fn fly_backup_leg(
         && let Some(mid) = ability.module_id
     {
         let mut leg = if to_shade {
-            LeapLeg::toward(client, mid, point, gap_m).await
+            LeapLeg::toward(client, mid, point, gap_m, options).await
         } else {
-            LeapLeg::away(client, mid, point).await
+            LeapLeg::away(client, mid, point, options).await
         };
         leap_used = leg.fly(client, &mut lease, !to_shade).await;
         if !to_shade {

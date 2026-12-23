@@ -139,6 +139,8 @@ pub struct EventSignals {
     pub scan_finished: AtomicBool,
     /// Whether a cast has taken the ship to where it was cast.
     pub got_away: AtomicBool,
+    /// Whether a Leap is under way, from its order until the ship has coasted down.
+    pub(crate) leaping: AtomicBool,
     pub events_received: AtomicU64,
     /// Counts the events that change what a goal can do, such as an object coming into view.
     pub changes: AtomicU64,

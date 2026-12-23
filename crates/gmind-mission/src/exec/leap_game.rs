@@ -31,7 +31,8 @@
 //! It takes no flight while an axis of the flight input is off zero. A flight that is to go around things is
 //! not steered around them here, but a Leap or a flight straight on into the rock or the gate fails the test.
 //!
-//! An order to a printer takes 1 s to start a job and 2.5 s to collect what one has made.
+//! A printer does what it is told at once, but the game answers 1 s after an order to start a job, and 2.5 s after
+//! one to collect what a job has made. It tells of a finished job 0.3 s late.
 //!
 //! The mining beam takes 0.2 s to swing to another aim. It is on the rock when its line passes the centre
 //! within the radius and does not go through where the rock is gone. Every 8 s on rock break off a piece,
@@ -42,7 +43,9 @@ use anyhow::{Result, anyhow, bail, ensure};
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 use gmind_client::{GameError, GhostClient, KeptReply, MockClient};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -123,15 +126,23 @@ const LASER_COOLS_S: f64 = 2.3;
 const FUEL_TOLD_S: f64 = 2.4;
 const START_JOB_S: f64 = 1.0;
 const COLLECT_S: f64 = 2.5;
+/// How long after the end of a job the game tells of it.
+const JOB_TOLD_S: f64 = 0.3;
 
 /// The printer of a ship, and the jobs it was given.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Printer {
     /// How long a job takes. Without that the ship has no printer.
     pub job_s: Option<f64>,
+    /// Whether the material is missing for the job of an order, by how many orders for a job came before it.
+    pub lacks: Option<fn(usize) -> bool>,
+    orders: usize,
+    /// Whether it answers on the ship's own connection only.
+    pub has_no_link: bool,
+    pub is_for_emergencies: bool,
     /// The recipe of the job in it, and when it is done.
     job: Option<(u64, f64)>,
-    /// When each job was started, and when its output was collected.
+    /// When each job was ordered, and when its output was.
     pub started: Vec<f64>,
     pub collected: Vec<f64>,
 }
@@ -145,11 +156,16 @@ impl Printer {
                 let job = self.job.map(|(recipe_id, done_s)| {
                     json!({"recipe_id": recipe_id, "state": if now_s < done_s { "running" } else { "ready" }})
                 });
-                Some(Ok(json!({"modules": [{"module_id": PRINTER_ID, "name": "Printer", "job": job}]})))
+                let name = if self.is_for_emergencies { "Emergency Printer" } else { "Printer" };
+                Some(Ok(json!({"modules": [{"module_id": PRINTER_ID, "name": name, "job": job}]})))
             }
             "start_job" => {
+                self.orders += 1;
                 if self.job.is_some() {
                     return refused("The printer is busy");
+                }
+                if self.lacks.is_some_and(|lacks| lacks(self.orders - 1)) {
+                    return refused("NotEnoughMaterial");
                 }
                 self.job = Some((args["recipe_id"].as_u64().unwrap(), now_s + job_s));
                 self.started.push(now_s);
@@ -164,6 +180,60 @@ impl Printer {
             }
             _ => None,
         }
+    }
+}
+
+/// A connection of its own to the printer of a ship.
+#[derive(Clone)]
+pub(crate) struct PrinterLink {
+    printer: Rc<RefCell<Printer>>,
+    /// The clock at the ship's `time_s` 0.
+    zero: Instant,
+}
+
+impl GhostClient for PrinterLink {
+    async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+        ensure!(!self.printer.borrow().has_no_link, "no connection");
+        // What the game has got it does, whether or not someone still waits for the answer.
+        let reply = self.printer.borrow_mut().reply(command, &arguments, self.zero.elapsed().as_secs_f64());
+        tokio::time::sleep(Duration::from_secs_f64(printer_takes_s(command).unwrap_or(READ_S))).await;
+        reply.unwrap_or_else(|| panic!("{command} on a connection for a printer"))
+    }
+
+    async fn wait_event(&mut self, _names: &[&str], _timeout: Duration) -> Result<Option<Value>> {
+        unreachable!()
+    }
+
+    fn holds_lease(&self) -> bool {
+        true
+    }
+
+    async fn try_claim(&mut self, _controller_id: &str, _ttl_seconds: u32) -> Result<Value> {
+        unreachable!()
+    }
+
+    async fn renew(&mut self, _ttl_seconds: u32) -> Result<Value> {
+        unreachable!()
+    }
+
+    async fn release(&mut self) -> Result<()> {
+        unreachable!()
+    }
+
+    fn kept_temperature(&mut self) -> Option<&mut Option<KeptReply>> {
+        None
+    }
+
+    fn since_landing(&self) -> Option<Duration> {
+        None
+    }
+}
+
+fn printer_takes_s(command: &str) -> Option<f64> {
+    match command {
+        "start_job" => Some(START_JOB_S),
+        "collect_output" => Some(COLLECT_S),
+        _ => None,
     }
 }
 
@@ -377,7 +447,7 @@ pub(crate) struct LeapGame {
     /// Place of a ship with an active Locus, and whether it is ours.
     pub locus: Option<(Vec3, bool)>,
     pub laid: LaidCasts,
-    pub printer: Printer,
+    pub printer: Rc<RefCell<Printer>>,
     /// Times after `jumped_s` of the steps of a jump, as in `JUMP_S`.
     jump_times: [f64; 4],
     plotted: Option<Vec3>,
@@ -621,7 +691,7 @@ impl LeapGame {
                 unread: "",
                 laid: Vec::new(),
             },
-            printer: Printer::default(),
+            printer: Rc::default(),
             jump_times: JUMP_S,
             plotted: None,
             lined_up_s: 0.0,
@@ -1062,7 +1132,8 @@ impl LeapGame {
             let text = format!("{damage} from Frail Mycena - Penetrates");
             self.signal("game_message", json!({"kind": "combat", "text": text}));
         }
-        if self.printer.job.is_some_and(|(_, done_s)| (self.time_s - done_s).abs() < STEP_S / 2.0) {
+        let told_s = self.printer.borrow().job.map(|(_, done_s)| done_s + JOB_TOLD_S);
+        if told_s.is_some_and(|at| (at..at + STEP_S).contains(&self.time_s)) {
             self.events.push("industry_job_ready");
             self.signal("industry_job_ready", json!({"module_id": PRINTER_ID}));
         }
@@ -1138,7 +1209,8 @@ impl LeapGame {
             let gone = GameError::new(-32000, "no_character", "No character is in session");
             return Some(Err(anyhow!(gone)));
         }
-        if let Some(reply) = self.printer.reply(command, args, self.time_s) {
+        let reply = self.printer.borrow_mut().reply(command, args, self.time_s);
+        if let Some(reply) = reply {
             return Some(reply);
         }
         let leaves = matches!(command, "fly_to" | "activate_module" | "cast_plot");
@@ -1654,6 +1726,12 @@ impl LeapGame {
         self.catch_up();
     }
 
+    /// A connection beside this one, to the ship's printer only.
+    pub fn printer_link(&self) -> PrinterLink {
+        let zero = self.clock - Duration::from_secs_f64(self.time_s);
+        PrinterLink { printer: Rc::clone(&self.printer), zero }
+    }
+
     /// Brings the ship up to the clock.
     fn catch_up(&mut self) {
         let steps = (self.clock.elapsed().as_secs_f64() / STEP_S + 1e-3).floor();
@@ -1687,15 +1765,14 @@ impl GhostClient for LeapGame {
             "loot" | "jettison" => CARGO_S,
             "look_around" => READ_S,
             "jump" => self.gate_loads_s.front().copied().unwrap_or(self.order_s),
-            "start_job" => START_JOB_S,
-            "collect_output" => COLLECT_S,
+            "start_job" | "collect_output" => printer_takes_s(command).unwrap(),
             _ if command.starts_with("get_") || command.starts_with("list_") => READ_S,
             _ => self.order_s,
         };
         *self.calls.entry(command.into()).or_default() += 1;
         self.take_requests(1).await;
-        // A Leap engages at once, and the game answers when the ship shows it.
-        let is_at_once = command == "activate_module";
+        // A Leap engages at once, and the game answers when the ship shows it. A printer is as quick.
+        let is_at_once = command == "activate_module" || printer_takes_s(command).is_some();
         self.pass(if is_at_once { 0.0 } else { takes_s }).await;
         self.answers().await?;
         if takes_s != READ_S && !self.holds_lease() {

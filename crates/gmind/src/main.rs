@@ -4698,11 +4698,20 @@ async fn cmd_daemon_run(
                     let _ = lease_client.release().await;
                 });
 
-                // Pipe 3: single-owner arbiter loop (Observe -> P0 Safety -> P1 Stop -> P2..PN Goals).
+                // Pipe 3: single-owner arbiter loop (Observe -> P0 Safety -> P1 Stop -> P2..PN Goals). Beside a step
+                // that has the ship, orders to its machines go out on connections of their own, under the same lease.
+                let lease = work_client.lease_slot();
+                let connect = async || {
+                    let (_, mut client) = connect_authenticated(program, character, pid).await?;
+                    client.use_lease_slot(Arc::clone(&lease));
+                    Ok(client)
+                };
                 let res = if let Some(ref s) = sink {
                     let mut logged = LoggingClient::new(work_client, s.clone());
+                    let connect = async || Ok(LoggingClient::new(connect().await?, s.clone()));
                     let r = run_arbiter_daemon_session(
                         &mut logged,
+                        &connect,
                         &cfg,
                         &overlay,
                         &base_opts,
@@ -4717,6 +4726,7 @@ async fn cmd_daemon_run(
                 } else {
                     run_arbiter_daemon_session(
                         &mut work_client,
+                        &connect,
                         &cfg,
                         &overlay,
                         &base_opts,
