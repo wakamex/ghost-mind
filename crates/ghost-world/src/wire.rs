@@ -120,6 +120,21 @@ pub fn parse_fitted_modules(modules_val: &Value) -> FittedModulesSummary {
     summary
 }
 
+/// The online weapon with the longest range, and that range, if `activate_module` fires it, from `list_modules` and
+/// `list_abilities` responses. One that the player aims has another command.
+pub fn weapon_to_activate(modules_val: &Value, abilities_val: &Value) -> Option<(Value, f64)> {
+    let fitted = parse_fitted_modules(modules_val);
+    let id = fitted.weapon_module_id?;
+    let root = abilities_val.get("result").unwrap_or(abilities_val);
+    let slots = root["modules"].as_array().into_iter().flatten().filter(|slot| slot["module_id"] == id);
+    let mut abilities = slots.filter_map(|slot| slot["abilities"].as_array()).flatten();
+    let takes_it = abilities.any(|ability| {
+        let mut commands = ability["commands"].as_array().into_iter().flatten();
+        ability["ability"] == "activate_effect" && commands.any(|command| command == "activate_module")
+    });
+    takes_it.then_some((id, fitted.weapon_range_m))
+}
+
 /// Extracted power and Leap summary from a `list_abilities` response.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AbilitiesSummary {
@@ -180,6 +195,23 @@ pub fn parse_abilities(abilities_val: &Value) -> AbilitiesSummary {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_weapon_that_the_player_aims_is_none_to_activate() {
+        let modules = json!({"modules": [{"module_id": 4, "type_name": "Railgun", "online": true}]});
+        let abilities = |id, command| {
+            json!({"ship_powered": true, "modules": [
+                {"module_id": 1, "abilities": [{"ability": "activate_effect", "commands": ["activate_module"]}]},
+                {"module_id": id, "abilities": [
+                    {"ability": "offline", "commands": ["set_module_online"]},
+                    {"ability": "activate_effect", "commands": [command]}
+                ]}
+            ]})
+        };
+        let found = |id, command| weapon_to_activate(&modules, &abilities(id, command)).map(|(id, _)| id);
+        assert_eq!(found(4, "activate_module"), Some(json!(4)));
+        assert_eq!((found(4, "fire_weapon"), found(5, "activate_module")), (None, None));
+    }
 
     #[test]
     fn parses_real_live_list_modules_and_list_abilities_shapes() {

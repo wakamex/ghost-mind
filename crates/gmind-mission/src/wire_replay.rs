@@ -963,8 +963,10 @@ fn build_replay_world_state(
             fitted_leap_id = parsed.leap_module_id;
         }
         fitted_miner_id = parsed.laser_module_id;
-        fitted_weapon_id = parsed.weapon_module_id;
-        fitted_weapon_range_m = parsed.weapon_range_m;
+        let abilities = state.abilities.as_ref();
+        if let Some((id, range_m)) = abilities.and_then(|abilities| ghost_world::wire::weapon_to_activate(mods, abilities)) {
+            (fitted_weapon_id, fitted_weapon_range_m) = (Some(id), range_m);
+        }
         has_cast_gear = parsed.has_casting_gear;
     } else if let Some(policy) = duel_policy {
         // Legacy ghost-guard logs omit `poll/list_modules`: when a `--duel-policy` is supplied,
@@ -2824,7 +2826,9 @@ mod tests {
                 {"module_id":105,"type_name":"Torchlighter","online":true},
                 {"module_id":106,"type_name":"Cast Torch","online":true}
             ]}}),
-            json!({"v":1,"seq":3,"ts_ms":1002,"src":"gmind-daemon","kind":"poll","name":"list_abilities","args":{},"result":{"ship_powered":true,"modules":[]}}),
+            json!({"v":1,"seq":3,"ts_ms":1002,"src":"gmind-daemon","kind":"poll","name":"list_abilities","args":{},"result":{"ship_powered":true,"modules":[
+                {"module_id":104,"abilities":[{"ability":"activate_effect","commands":["activate_module"],"usable":true}]}
+            ]}}),
             json!({"v":1,"seq":4,"ts_ms":1003,"src":"gmind-daemon","kind":"poll","name":"get_temperature","args":{},"result":{"external":2.7,"internal":120.0,"overheat_at":500.0}}),
             json!({"v":1,"seq":5,"ts_ms":1004,"src":"gmind-daemon","kind":"poll","name":"get_shell_status","args":{},"result":{"shell_points":5.0,"shell_points_cap":100.0}}),
             json!({"v":1,"seq":6,"ts_ms":1005,"src":"gmind-daemon","kind":"poll","name":"get_vitals","args":{},"result":{"capacitor":250.0,"capacitor_capacity":257.0,"fuel":1200.0,"hull_damage":0.0,"hull_hp":2100.0}}),
@@ -2877,6 +2881,21 @@ mod tests {
         let gates = refused.fight_validation.unwrap().lens_posterior_progression;
         assert_eq!(gates.first().and_then(|g| g.gate_pass), Some(true), "{gates:?}");
         assert_eq!(gates.last().and_then(|g| g.gate_pass), Some(false), "{gates:?}");
+
+        // The same with a weapon that the pilot aims.
+        let aimed_path = dir.join("duel-aimed.ndjson");
+        let aimed = std::fs::read_to_string(&log_path).unwrap().replace("activate_module", "fire_weapon");
+        std::fs::write(&aimed_path, aimed).unwrap();
+        let aimed = replay_wire_logs(
+            &[aimed_path],
+            &WireReplayConfig {
+                duel_policy: Some(test_duel_policy()),
+                fight_back: true,
+                ..WireReplayConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(!aimed.escape_commands_proposed.contains_key("EngageTarget"));
 
         // With fight_back = true: opens range inside 15 km (FlyToPoint(leap)), engages at 22 km
         // (EngageTarget), then flips immediately to EscapeCast when Eclipsite hits arrive!

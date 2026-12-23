@@ -111,6 +111,7 @@ const HULL_M: f64 = 28.3;
 pub(crate) const LEAP_ID: u64 = 102;
 pub(crate) const LASER_ID: u64 = 106;
 pub(crate) const PRINTER_ID: u64 = 109;
+const RAILGUN_ID: u64 = 111;
 const SWING_S: f64 = 0.2;
 const HOLE_M: f64 = 12.0;
 const PIECE_S: f64 = 8.0;
@@ -756,6 +757,17 @@ impl LeapGame {
         }
     }
 
+    /// Fits a Railgun that fires with `command`.
+    pub fn fit_railgun(&mut self, command: &str) {
+        self.mock.set_default("list_modules", fitted(&[(RAILGUN_ID, "Railgun")]));
+        let slots = [(LEAP_ID, "activate_module"), (RAILGUN_ID, command)].map(|(id, command)| {
+            json!({"module_id": id, "online": true, "abilities": [
+                {"ability": "activate_effect", "commands": [command], "usable": true}
+            ]})
+        });
+        self.mock.set_default("list_abilities", json!({"ship_powered": true, "modules": slots}));
+    }
+
     pub fn fit_cast_gear(&mut self) {
         let gear = [(107, "Torchlighter"), (108, "Cast Torch")];
         self.mock.set_default("list_modules", fitted(&gear));
@@ -1274,6 +1286,7 @@ impl LeapGame {
             }
             // A plotted cast keeps the Leap from engaging, without a word.
             "activate_module" if self.plotted.is_some() => json!({"issued": true}),
+            "activate_module" if args["module_id"] == RAILGUN_ID => json!({"active": true, "issued": true}),
             "activate_module" => {
                 assert_eq!(args["module_id"], json!(LEAP_ID));
                 self.end_flight("leap engaged: the Leap holds the throttle at full; release it with deactivate_module or stop");

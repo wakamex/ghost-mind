@@ -312,15 +312,11 @@ impl StaggeredPollCache {
     }
 
     /// Returns `(weapon_module_id, weapon_range_m)` for the longest-range online combat weapon
-    /// (`Railgun`, `Stuttergun`, or `Needle`) from cached `list_modules`.
+    /// (`Railgun`, `Stuttergun`, or `Needle`), or none when it has to be aimed, which the daemon does not do.
     pub fn weapon_module(&self) -> (Option<Value>, f64) {
-        self.cached_modules
-            .as_ref()
-            .map(|m| {
-                let parsed = ghost_world::wire::parse_fitted_modules(m);
-                (parsed.weapon_module_id, parsed.weapon_range_m)
-            })
-            .unwrap_or((None, 0.0))
+        let known = self.cached_modules.as_ref().zip(self.cached_abilities.as_ref());
+        let weapon = known.and_then(|(modules, abilities)| ghost_world::wire::weapon_to_activate(modules, abilities));
+        weapon.map_or((None, 0.0), |(id, range_m)| (Some(id), range_m))
     }
 
     /// Returns true when the cached `list_modules` snapshot contains both `"Torchlighter"` and

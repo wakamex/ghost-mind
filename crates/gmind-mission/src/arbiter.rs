@@ -8195,8 +8195,12 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_daemon_fights_by_a_duel_policy_only_until_its_end() {
-        for (tag, holds_s, passes) in [("policy", 3_600, true), ("old_policy", -1, false)] {
+    async fn the_daemon_fights_by_a_duel_policy_until_its_end_and_not_with_a_gun_to_aim() {
+        for (tag, holds_s, fires_with, passes, leaves) in [
+            ("policy", 3_600, "activate_module", true, false),
+            ("old_policy", -1, "activate_module", false, true),
+            ("aimed", 3_600, "fire_weapon", true, true),
+        ] {
             let beside = temp_dir("duel_policy");
             let until_s = (now_ms() / 1_000).saturating_add_signed(holds_s);
             let policy = json!({
@@ -8207,14 +8211,17 @@ mod tests {
             let path = beside.join("policy.json");
             std::fs::write(&path, policy.to_string()).unwrap();
             let overlay = beside.join("overlay.toml");
-            std::fs::write(&overlay, format!("duel_policy_path = {path:?}\n")).unwrap();
+            std::fs::write(&overlay, format!("fight_back = true\nduel_policy_path = {path:?}\n")).unwrap();
             let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            game.fit_railgun(fires_with);
             game.players = vec![("Raider", [500_000.0, 0.0, 22_000.0], [0.0; 3])];
             game.attackers = vec!["Raider"];
-            let (_, log) = watch_game_with(&mut game, tag, 3, None, Some(overlay)).await;
+            let (_, log) = watch_game_with(&mut game, tag, 60, None, Some(overlay)).await;
             let _ = std::fs::remove_dir_all(&beside);
             let gate = &named(&log, "duel_gate")[0];
             assert_eq!((&gate["attacker_name"], &gate["gate_pass"]), (&json!("Raider"), &json!(passes)), "{gate}");
+            let left_m = norm(sub(game.position, game.players[0].1));
+            assert_eq!(left_m > 25_000.0, leaves, "{tag}: {left_m:.0} m from the attacker");
         }
     }
 
@@ -8391,13 +8398,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_round_that_rests_stays_on_the_stack_when_the_ship_has_to_escape() {
         let here = [500_000.0, 0.0, 0.0];
-        for (hits, modes) in [
-            (vec![(60.0, 300.0)], &["Rest", "Mission", "Rest", "Escape", "Rest"][..]),
-            // The first interrupts the round.
-            (vec![(4.0, 300.0), (200.0, 300.0)], &["Rest", "Mission", "Escape", "Rest", "Escape", "Rest"]),
+        for (away_m, hits, modes) in [
+            (0.0, vec![(60.0, 300.0)], &["Rest", "Mission", "Rest", "Escape", "Rest"][..]),
+            // The first hit interrupts the round.
+            (5_000.0, vec![(10.0, 300.0), (200.0, 300.0)], &["Rest", "Mission", "Escape", "Rest", "Escape", "Rest"]),
         ] {
             let mut game = LeapGame::new(here, [0.0; 3], 0.0);
-            (game.wrecks, game.hits) = (vec![("first", "Spawn Container", here)], hits);
+            (game.wrecks, game.hits) = (vec![("first", "Spawn Container", add(here, [0.0, away_m, 0.0]))], hits);
             let dir = temp_dir("rounds_escape");
             put_on_stack(&dir, ROUNDS);
             let (state, log) = Box::pin(watch_session(&mut game, &dir, 300, None)).await.unwrap();
@@ -8406,6 +8413,7 @@ mod tests {
             assert_eq!(entered, modes);
             let rounds = named(&log, "round_done");
             assert_eq!((rounds.len(), named(&log, "goal_failed").len(), state.goals.len()), (1, 0, 1), "{rounds:?}");
+            assert_eq!(rounds[0]["found"]["errors"].is_array(), away_m > 0.0, "{rounds:?}");
         }
     }
 
