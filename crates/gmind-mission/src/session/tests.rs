@@ -1969,7 +1969,7 @@ async fn no_order_to_a_printer_goes_out_during_a_leap_of_a_step_or_once_the_ship
     let jump = r#"[{"do": "jump", "gate_to": "SYS-B"}]"#;
     let cast = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
     for (tag, flight, hits, orders) in
-        [("jump", jump, vec![], 13), ("cast", cast, vec![], 10), ("hit", cast, vec![(6.0, 5.0)], 3)]
+        [("jump", jump, vec![], 14), ("cast", cast, vec![], 10), ("hit", cast, vec![(6.0, 5.0)], 3)]
     {
         let mut game = LeapGame::new(far, gate, 0.0);
         game.gate = Some((gate, 18_200.0));

@@ -1600,7 +1600,9 @@ impl LeapGame {
                 let right = normalize(cross(self.nose, [0.0, 1.0, 0.0])).unwrap_or([1.0, 0.0, 0.0]);
                 let up = cross(right, self.nose);
                 let parts = |n: i32| [n / 9 - 1, n / 3 % 3 - 1, n % 3 - 1];
-                let looks = (0..27).map(parts).filter(|parts| *parts != [0; 3]).map(|parts| {
+                let sides = |parts: &[i32; 3]| parts.iter().filter(|part| **part != 0).count();
+                let most = if args["directions"] == "all" { 3 } else { 1 };
+                let looks = (0..27).map(parts).filter(|parts| (1..=most).contains(&sides(parts))).map(|parts| {
                     let names = [["behind", "ahead"], ["left", "right"], ["down", "up"]];
                     let name = |i: usize| (parts[i] != 0).then(|| names[i][usize::from(parts[i] > 0)]);
                     let along = [self.nose, right, up];

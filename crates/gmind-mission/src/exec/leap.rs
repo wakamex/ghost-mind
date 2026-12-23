@@ -37,6 +37,8 @@ const HELD_LOOKS: usize = 120;
 const LANE_M: f64 = 60.0;
 /// The game looks no farther.
 pub(crate) const LONGEST_LOOK_M: f64 = 50_000.0;
+/// A leg ends at least this far before what stands in its way.
+const SHORTEST_STOP_M: f64 = 2_000.0;
 /// Of the directions the ship looks in, only the one straight ahead is this near to its nose.
 const STRAIGHT_AHEAD_RAD: f64 = 0.2;
 /// Something big that reaches into a line, or into where the nose swings onto it, shows in a direction this near.
@@ -122,6 +124,8 @@ pub(crate) struct LeapLeg {
     is_away: bool,
     /// It engages while the nose still turns onto the line.
     swings_in: bool,
+    /// The way was seen to be free up to this far from `target`.
+    unseen_m: f64,
     pub(crate) tau_s: f64,
     /// How many times the ship's inertia the stats gave.
     inertia_times: f64,
@@ -157,11 +161,12 @@ impl LeapLeg {
             module_id,
             target,
             gap_m,
-            stop_short_m: (gap_m + 1_500.0).max(2_000.0),
+            stop_short_m: (gap_m + 1_500.0).max(SHORTEST_STOP_M),
             done_within_m: 0.0,
             spare_s: RELEASE_SPARE_S,
             is_away: false,
             swings_in: false,
+            unseen_m: 0.0,
             tau_s,
             inertia_times: 1.0,
             start: None,
@@ -301,6 +306,7 @@ impl LeapLeg {
                     };
                     return Ok(if self.patience.lasts(wait) { LegState::Flying(wait) } else { LegState::Over });
                 }
+                self.unseen_m = norm(to_target) - LONGEST_LOOK_M;
                 self.start = Some((Instant::now(), position, speed));
                 if let Err(err) = client
                     .call("activate_module", json!({"module_id": self.module_id}))
@@ -323,18 +329,22 @@ impl LeapLeg {
                 let pushing = leap_mps >= LEAPING_MPS && (speed >= LEAPING_MPS || starting);
                 let velocity = parse_vec3(&ship["velocity"]).unwrap_or(scale(forward, speed));
                 self.check_tau(position, speed, leap_mps);
-                let left_s = leap_hold_left_s(
-                    sub(to_target, scale(forward, self.stop_short_m)),
-                    velocity,
-                    forward,
-                    leap_mps,
-                    self.tau_s,
-                ) - RELEASE_DELAY_S
-                    - self.spare_s
-                    - read_at.elapsed().as_secs_f64();
-                if pushing && left_s > RELEASE_HORIZON_S {
-                    let next = (left_s / 2.0).min(HOLD_LOOK_S);
-                    return Ok(LegState::Flying(Duration::from_secs_f64(next)));
+                let (tau_s, spare_s) = (self.tau_s, self.spare_s);
+                let left_s = |stop_short_m: f64| {
+                    let way = sub(to_target, scale(forward, stop_short_m));
+                    let hold_s = leap_hold_left_s(way, velocity, forward, leap_mps, tau_s);
+                    hold_s - RELEASE_DELAY_S - spare_s - read_at.elapsed().as_secs_f64()
+                };
+                // What stands beyond the last look around has to show while the ship can still stop before it.
+                if self.is_unseen() && left_s(self.unseen_m + SHORTEST_STOP_M) < RELEASE_HORIZON_S {
+                    self.look_ahead(client, norm(to_target)).await;
+                }
+                let (seen_s, left_s) = (left_s(self.unseen_m + SHORTEST_STOP_M), left_s(self.stop_short_m));
+                let is_unseen = self.is_unseen();
+                let near_s = if is_unseen { 2.0 * SOON.as_secs_f64() } else { RELEASE_HORIZON_S };
+                if pushing && left_s > near_s {
+                    let due_s = if is_unseen { left_s.min(seen_s.max(near_s)) } else { left_s };
+                    return Ok(LegState::Flying(Duration::from_secs_f64((due_s / 2.0).min(HOLD_LOOK_S))));
                 }
                 if pushing && left_s > 0.0 {
                     wait_out(client, Duration::from_secs_f64(left_s)).await;
@@ -360,6 +370,23 @@ impl LeapLeg {
                 })
             }
         }
+    }
+
+    /// Whether a part of the way that the leg flies has not been seen yet.
+    fn is_unseen(&self) -> bool {
+        self.unseen_m > self.stop_short_m
+    }
+
+    /// Looks along the nose, `left_m` from the target, and has the leg end before what stands in its way.
+    async fn look_ahead(&mut self, client: &mut impl GhostClient, left_m: f64) {
+        let args = json!({"reach": LONGEST_LOOK_M, "width": LANE_M});
+        let Ok(around) = client.call("look_around", args).await else { return };
+        let looks = around["looks"].as_array().into_iter().flatten();
+        let ahead_m = looks.filter(|look| look["name"] == "ahead").find_map(|look| look["distance"].as_f64());
+        if let Some(blocked_m) = ahead_m.filter(|m| *m < left_m - self.stop_short_m) {
+            self.stop_short_m = left_m - blocked_m + SHORTEST_STOP_M;
+        }
+        self.unseen_m = left_m - LONGEST_LOOK_M;
     }
 
     /// Corrects the coasting constant where the ship's stats give twice or three times its inertia. The way the
@@ -437,16 +464,20 @@ mod tests {
     async fn leap_past(centre: Vec3, radius: f64, target: Vec3, off_deg: f64, away: bool) -> (LeapGame, bool) {
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], target, off_deg);
         game.rock = Some((centre, radius));
+        let leaped = fly_leg(&mut game, target, away).await;
+        (game, leaped)
+    }
+
+    async fn fly_leg(game: &mut LeapGame, target: Vec3, away: bool) -> bool {
         let [x, y, z] = target;
         let flight = json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": 50.0, "go_around": false});
-        order_flight(&mut game, flight).await.unwrap();
+        order_flight(game, flight).await.unwrap();
         let mut leg = if away {
-            LeapLeg::away(&mut game, json!(LEAP_ID), target, &RunOptions::default()).await
+            LeapLeg::away(game, json!(LEAP_ID), target, &RunOptions::default()).await
         } else {
-            LeapLeg::toward(&mut game, json!(LEAP_ID), target, 50.0, &RunOptions::default()).await
+            LeapLeg::toward(game, json!(LEAP_ID), target, 50.0, &RunOptions::default()).await
         };
-        let leaped = leg.fly(&mut game, false).await;
-        (game, leaped)
+        leg.fly(game, false).await
     }
 
     #[tokio::test(start_paused = true)]
@@ -469,6 +500,41 @@ mod tests {
                     assert!(engaged_s < 6.5 && turns <= 2, "{case}: {turns} turns, engaged after {engaged_s:.1} s");
                 }
             }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_leap_ends_before_what_stands_farther_off_than_the_game_looks() {
+        let start = [500_000.0, 0.0, 0.0];
+        // A heavy ship needs longer to stop, and late answers tell of the rock when it is nearer.
+        let flights = [(1.69e6, 0.0, false), (2.6e6, 0.0, false), (1.69e6, 0.5, false), (1.69e6, 0.0, true)];
+        let short = [5.1e4, 5.4e4, 6.6e4].map(|rock_m| (7e4, rock_m));
+        let long = [5.8e4, 1.2e5, 2.5e5, 2.94e5].map(|rock_m| (3e5, rock_m));
+        for (way_m, rock_m) in short.into_iter().chain(long) {
+            for (mass_kg, late_s, away) in flights {
+                let target = add(start, [way_m, 0.0, 0.0]);
+                let mut game = LeapGame::new(start, target, 40.0);
+                (game.mass_kg, game.late_reply_s) = (mass_kg, late_s);
+                game.rock = Some((add(start, [rock_m + 3_000.0, 0.0, 0.0]), 3_000.0));
+                let leaped = fly_leg(&mut game, target, away).await;
+                let left_m = rock_m - norm(sub(game.position, start));
+                let case = format!("rock after {rock_m} of {way_m} m, {mass_kg} kg, {late_s} s late, away: {away}");
+                assert!(leaped && (2_500.0..4_000.0).contains(&left_m), "{case}: {left_m:.0} m left");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_leap_looks_ahead_until_it_has_seen_the_whole_way() {
+        let start = [500_000.0, 0.0, 0.0];
+        for (way_m, most) in [(50_000.0, 1), (60_000.0, 2), (300_000.0, 26)] {
+            let target = add(start, [way_m, 0.0, 0.0]);
+            let mut game = LeapGame::new(start, target, 40.0);
+            // This stands beside the way where the ship looks for the second time.
+            game.rock = Some((add(start, [14_000.0, 0.0, 12_000.0]), 5_000.0));
+            assert!(fly_leg(&mut game, target, false).await);
+            let (looks, left_m) = (game.calls["look_around"], norm(sub(target, game.position)));
+            assert!(looks <= most && left_m < 5_000.0, "{way_m} m: {looks} looks, {left_m:.0} m left");
         }
     }
 
@@ -518,10 +584,14 @@ mod tests {
             assert_eq!((game.engaged.len(), game.flown_from.len()), (1, 2), "{case}");
         }
         // What stands behind the point is not in the way.
-        let (game, leaped) = leap_past([533_500.0, 0.0, 0.0], 3_000.0, target, 60.0, false).await;
-        let left = norm(sub(target, game.position));
-        assert!(leaped && left < 5_000.0, "{left:.0} m left");
-        assert_eq!(game.flown_from.len(), 1);
+        for (way_m, behind_m) in [(30_000.0, 500.0), (60_000.0, 5_000.0)] {
+            let target = [500_000.0 + way_m, 0.0, 0.0];
+            let centre = add(target, [behind_m + 3_000.0, 0.0, 0.0]);
+            let (game, leaped) = leap_past(centre, 3_000.0, target, 60.0, false).await;
+            let left = target[0] - game.position[0];
+            assert!(leaped && (2_000.0..5_000.0).contains(&left), "{way_m} m: {left:.0} m left");
+            assert_eq!(game.flown_from.len(), 1);
+        }
         // Close to a wall every way on is blocked, and the game has to fly the ship around it.
         let (game, leaped) = leap_past([600_100.0, 0.0, 0.0], 100_000.0, target, 0.0, false).await;
         assert!(!leaped && game.engaged.is_empty(), "{:?}", game.engaged);
