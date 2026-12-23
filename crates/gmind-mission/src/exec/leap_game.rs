@@ -814,10 +814,11 @@ impl LeapGame {
 
     /// Whether something is in the line of a cast to a point, or to SYS-B.
     fn is_shut(&self, to: Option<Vec3>) -> bool {
-        let way = to.map_or(self.laid.star, |to| normalize(sub(to, self.position)).unwrap());
+        let to = to.map(|to| sub(to, self.position));
+        let way = to.map_or(self.laid.star, |to| normalize(to).unwrap());
         self.cover.iter().chain(&self.gate).any(|(centre, radius)| {
             let from_ship = sub(*centre, self.position);
-            let along = dot(from_ship, way);
+            let along = dot(from_ship, way).min(to.map_or(f64::INFINITY, norm));
             along > 0.0 && norm(sub(from_ship, scale(way, along))) < *radius
         })
     }

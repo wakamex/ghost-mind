@@ -7,7 +7,7 @@
 //! (`Heat`, `StrainAndCorruption`) can auto-resume the interrupted mission step.
 
 use crate::exec::leap::LeapLeg;
-use crate::exec::nav::{flight_end, order_flight, safe_unit_toward};
+use crate::exec::nav::{NoWay, flight_end, order_flight, safe_unit_toward};
 use crate::exec::pace::{Patience, SOON, Trend, up_to};
 use crate::group_fire::{Company, all_round};
 use crate::resolve::{
@@ -773,7 +773,7 @@ pub async fn cast_to_cold_space(
             skipped_rings.insert(ring_idx);
         }
     }
-    bail!("no cold open-space cast destination quoted clean")
+    bail!(NoWay("no cold open-space cast destination quoted clean".into()))
 }
 
 /// Casts away from danger: tries cold open space first (stepping inward from 300 Gm to 15 Gm so

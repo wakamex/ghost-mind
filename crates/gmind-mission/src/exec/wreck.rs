@@ -13,6 +13,9 @@
 //! goes by the place it saw. A cast takes about the same fuel at any distance, so a wreck that takes one
 //! waits until the last lookout has been scanned: then it may be within Leap reach, the lookouts have had
 //! their fuel, and the best of the far ones goes first.
+//!
+//! A lookout or wreck that no cast or flight reaches is left out. A round that repeats outlives every other error
+//! and every escape: the daemon keeps what it has found, brings the ship home and flies the next one when it is due.
 
 use crate::exec::ExecContext;
 use crate::exec::dock::{execute_refuel, loot_with_room};
@@ -30,6 +33,7 @@ use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
+use std::sync::{Mutex, MutexGuard};
 use tokio::time::Instant;
 
 /// Default NPC raider skip radius (m) around a wreck inside `WreckRound`.
@@ -136,14 +140,51 @@ pub struct WreckRoundParams<'a> {
     pub scanner_id: Option<u64>,
 }
 
+/// What a round has found.
+#[derive(Debug, Default, Serialize)]
+struct Finds {
+    #[serde(skip)]
+    goal_id: Option<String>,
+    visited: Vec<String>,
+    new_wrecks: usize,
+    total_looted: usize,
+    raider_skipped: usize,
+    /// Why each place was left out that the ship did not get to.
+    left_out: Vec<String>,
+}
+
+/// What the round under way has found so far. An escape or an error can end its step, and the next try leaves out
+/// the wrecks that this one has been to.
+#[derive(Debug, Default)]
+pub struct RoundSoFar(Mutex<Finds>);
+
+impl RoundSoFar {
+    /// The finds of the round that a goal flies. Those for any other are forgotten.
+    fn of(&self, goal_id: Option<&str>) -> MutexGuard<'_, Finds> {
+        let mut finds = self.0.lock().expect("nothing panics while holding it");
+        if finds.goal_id.as_deref() != goal_id {
+            *finds = Finds { goal_id: goal_id.map(str::to_owned), ..Finds::default() };
+        }
+        finds
+    }
+
+    /// Ends the round of a goal, and returns what it has found.
+    pub(crate) fn end(&self, goal_id: Option<&str>) -> Value {
+        json!(std::mem::take(&mut *self.of(goal_id)))
+    }
+}
+
 /// When a round that repeats flies again.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NextRound {
     /// The time (Unix ms) by which the system should have new wrecks.
     pub due_ms: u64,
     pub solar_system_id: u64,
     /// The wrecks that the rounds have been to since the last new ones came, for the next to leave out.
     pub known: Vec<String>,
+    /// What the last round had found when it had to end early, until the ship has come home from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_early: Option<Value>,
 }
 
 impl NextRound {
@@ -161,12 +202,12 @@ impl NextRound {
         while due_ms < soonest_ms {
             due_ms += EXCHANGE_MS;
         }
-        Self { due_ms, solar_system_id, known }
+        Self { due_ms, solar_system_id, known, ended_early: None }
     }
 
-    /// Whether the round can go now, which it cannot from another system.
+    /// Whether the round, or the way home from the last one, can go now, which it cannot from another system.
     pub(crate) fn is_due(&self, now_ms: u64, solar_system_id: u64) -> bool {
-        now_ms >= self.due_ms && solar_system_id == self.solar_system_id
+        (now_ms >= self.due_ms || self.ended_early.is_some()) && solar_system_id == self.solar_system_id
     }
 }
 
@@ -209,13 +250,20 @@ struct Round {
     cast_over_m: f64,
     nearby_m: f64,
     found: BTreeMap<String, Wreck>,
-    visited: Vec<String>,
-    new_wrecks: usize,
-    looted: usize,
-    raider_skipped: usize,
-    /// Why each wreck was left out that the ship did not get to.
-    left_out: Vec<String>,
     low_fuel: bool,
+}
+
+/// Notes a place that the ship could not get to. Any other error ends the round.
+fn leave_out(err: anyhow::Error, ctx: &ExecContext<'_>) -> Result<()> {
+    if !err.is::<NoWay>() {
+        return Err(err);
+    }
+    so_far(ctx).left_out.push(format!("{err:#}"));
+    Ok(())
+}
+
+fn so_far<'a>(ctx: &ExecContext<'a>) -> MutexGuard<'a, Finds> {
+    ctx.options.round_so_far.of(ctx.options.active_goal_id.as_deref())
 }
 
 impl Round {
@@ -325,27 +373,30 @@ impl Round {
                 break;
             }
             if self.found.remove(&id).is_some_and(|wreck| wreck.spawned) {
-                self.new_wrecks += 1;
+                so_far(ctx).new_wrecks += 1;
             }
             // Never found again, because a wreck that cannot be looted stays in view.
             ctx.emptied_containers.insert(id.clone());
-            self.visited.push(id.clone());
+            so_far(ctx).visited.push(id.clone());
 
             let beside_m = rest_in_reach_m(self.standoff_m);
             let options = ctx.options;
-            cast_if_far(client, position, beside_m, self.cast_over_m, self.refuel, options, ctx)
-                .await?;
-            if let Err(err) = travel_into_reach(client, position, self.standoff_m, ctx).await {
-                self.left_out.push(err.downcast::<NoWay>()?.to_string());
+            let mut there =
+                cast_if_far(client, position, beside_m, self.cast_over_m, self.refuel, options, ctx).await;
+            if there.is_ok() {
+                there = travel_into_reach(client, position, self.standoff_m, ctx).await.map(drop);
+            }
+            if let Err(err) = there {
+                leave_out(err, ctx)?;
                 continue;
             }
 
             if nearby_raider_within(client, WRECK_RAIDER_SKIP_RANGE_M).await.is_some() {
-                self.raider_skipped += 1;
+                so_far(ctx).raider_skipped += 1;
                 continue;
             }
             if loot_with_room(client, &id, self.room_m3, ctx).await? {
-                self.looted += 1;
+                so_far(ctx).total_looted += 1;
             }
             if self.nearby_m > 0.0 {
                 self.look_around(client, self.nearby_m, ctx).await;
@@ -370,14 +421,10 @@ pub async fn execute_wreck_round(
         cast_over_m: params.cast_over_m.unwrap_or(DEFAULT_CAST_OVER_M),
         nearby_m: params.nearby_m.unwrap_or(DEFAULT_NEARBY_WRECK_SWEEP_M),
         found: BTreeMap::new(),
-        visited: Vec::new(),
-        new_wrecks: 0,
-        looted: 0,
-        raider_skipped: 0,
-        left_out: Vec::new(),
         low_fuel: false,
     };
     ctx.emptied_containers.extend(ctx.options.known_wrecks.iter().cloned());
+    ctx.emptied_containers.extend(so_far(ctx).visited.iter().cloned());
 
     let scanner_id: Option<Value> = if let Some(id) = params.scanner_id {
         Some(json!(id))
@@ -434,10 +481,14 @@ pub async fn execute_wreck_round(
         }
 
         let options = ctx.options;
-        cast_if_far(client, lookout.point, 0.0, round.cast_over_m, round.refuel, options, ctx)
-            .await?;
-        travel_point_multihop(client, lookout.point, 2_000.0, ctx).await?;
-        if let Some(ref sid) = scanner_id {
+        let mut there =
+            cast_if_far(client, lookout.point, 0.0, round.cast_over_m, round.refuel, options, ctx).await;
+        if there.is_ok() {
+            there = travel_point_multihop(client, lookout.point, 2_000.0, ctx).await.map(drop);
+        }
+        if let Err(err) = there {
+            leave_out(err, ctx)?;
+        } else if let Some(ref sid) = scanner_id {
             let here = client
                 .call("get_ship_state", json!({}))
                 .await
@@ -473,16 +524,11 @@ pub async fn execute_wreck_round(
         returned = true;
     }
 
-    Ok(json!({
-        "lookouts": params.lookouts.len(),
-        "visited": round.visited,
-        "new_wrecks": round.new_wrecks,
-        "total_looted": round.looted,
-        "raider_skipped": round.raider_skipped,
-        "left_out": round.left_out,
-        "low_fuel_abort": round.low_fuel,
-        "returned": returned,
-    }))
+    let mut found = ctx.options.round_so_far.end(ctx.options.active_goal_id.as_deref());
+    found["lookouts"] = json!(params.lookouts.len());
+    found["low_fuel_abort"] = json!(round.low_fuel);
+    found["returned"] = json!(returned);
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -503,7 +549,17 @@ mod tests {
         mut opts: RunOptions,
     ) -> Value {
         opts.fuel_policy.bingo_enforce = Some(true);
-        let mut ctx = ExecContext::new(0.0, &opts);
+        try_round(game, lookouts, home, &opts).await.unwrap()
+    }
+
+    async fn try_round(
+        game: &mut LeapGame,
+        lookouts: &[Vec3],
+        home: Vec3,
+        opts: &RunOptions,
+    ) -> Result<Value> {
+        let hull_damage = game.hits.iter().filter(|(at_s, _)| *at_s < game.time_s).map(|hit| hit.1).sum();
+        let mut ctx = ExecContext::new(hull_damage, opts);
         let lookouts: Vec<_> = lookouts
             .iter()
             .map(|&point| WreckLookout { point, beacons: vec![add(point, [0.0, 90_000.0, 0.0])] })
@@ -520,7 +576,7 @@ mod tests {
             nearby_m: None,
             scanner_id: None,
         };
-        execute_wreck_round(game, &params, &mut ctx).await.unwrap()
+        execute_wreck_round(game, &params, &mut ctx).await
     }
 
     #[tokio::test(start_paused = true)]
@@ -640,7 +696,12 @@ mod tests {
             ("too early", Some(78), 80, 0, 125, vec!["a", "old"]),
             ("too early, the first one", None, 10, 0, 55, vec!["a"]),
         ] {
-            let last = last_due.map(|due| NextRound { due_ms: due * MIN, solar_system_id: 7, known: vec!["old".into()] });
+            let last = last_due.map(|due| NextRound {
+                due_ms: due * MIN,
+                solar_system_id: 7,
+                known: vec!["old".into()],
+                ..NextRound::default()
+            });
             let found = json!({"new_wrecks": new_wrecks, "visited": ["a"]});
             let next = NextRound::after(&found, started * MIN, 7, last);
             assert_eq!((next.due_ms / MIN, next.known.iter().map(String::as_str).collect()), (due, known), "{what}");
@@ -684,6 +745,51 @@ mod tests {
             assert!(left_out.len() == 1 && left_out[0].as_str().unwrap().starts_with(why), "{out}");
             assert_eq!(out["returned"], true);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_tried_again_goes_on_with_what_the_first_try_has_found() {
+        let here = [500_000.0, 0.0, 0.0];
+        let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+        let beside = |km: f64| add(here, [0.0, 1_000.0 * km, 0.0]);
+        game.wrecks = vec![("first", "Spawn Container", here), ("second", "Spawn Container", beside(30.0))];
+        // It cannot be looted, so it stays in view.
+        game.sealed = vec!["first"];
+        game.hits = vec![(8.0, 300.0)];
+        let options = RunOptions { active_goal_id: Some("flight".into()), ..RunOptions::default() };
+        try_round(&mut game, &[], here, &options).await.unwrap_err();
+        assert_eq!(options.round_so_far.of(Some("flight")).visited, ["first", "second"]);
+        game.pass(60.0).await;
+        let out = try_round(&mut game, &[], here, &options).await.unwrap();
+        assert_eq!((&out["visited"], &out["new_wrecks"]), (&json!(["first", "second"]), &json!(2)), "{out}");
+        // What it found is told once, and is nothing to a round of another goal.
+        options.round_so_far.of(Some("flight")).total_looted = 1;
+        for (goal_id, looted) in [("flight", 1), ("flight", 0)] {
+            assert_eq!(options.round_so_far.end(Some(goal_id))["total_looted"], looted);
+        }
+        options.round_so_far.of(Some("flight")).total_looted = 1;
+        assert_eq!(options.round_so_far.end(Some("another"))["total_looted"], 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wreck_round_leaves_out_the_places_that_no_cast_reaches() {
+        let home = [500_000.0, 0.0, 0.0];
+        let garden = [128.0e9, 0.0, 0.0];
+        let shut = add(garden, [0.0, 0.0, 900_000.0]);
+        let mut game = LeapGame::new(home, garden, 72.0);
+        (game.fuel_kg, game.cover) = (5_000.0, Some((shut, 100_000.0)));
+        game.wrecks = vec![
+            ("shut in", "Spawn Container", add(shut, [0.0, 10_000.0, 0.0])),
+            ("far", "Spawn Container", add(garden, [0.0, -500_000.0, 0.0])),
+            ("near", "Spawn Container", add(garden, [0.0, 0.0, -100_000.0])),
+        ];
+        game.hidden = vec!["shut in", "far"];
+        let out = round(&mut game, &[garden, shut], home).await;
+        assert_eq!((&game.looted[..], &out["returned"]), (&["near", "far"][..], &json!(true)), "{out}");
+        let left_out: Vec<_> = out["left_out"].as_array().unwrap().iter().map(|why| why.as_str().unwrap()).collect();
+        assert_eq!(left_out.len(), 2, "the second lookout and the wreck beside it: {out}");
+        assert!(left_out.iter().all(|why| why.contains("unreachable")), "{out}");
+        assert_eq!((game.casts.len(), game.casts[0], game.casts[2]), (3, garden, home), "{:?}", game.casts);
     }
 
     #[tokio::test(start_paused = true)]
@@ -732,11 +838,6 @@ mod tests {
                 ("farther military".into(), wreck("Military Wreck", 1_200.0)),
                 ("within reach".into(), wreck("Freighter Wreck", 339.0)),
             ]),
-            visited: Vec::new(),
-            new_wrecks: 0,
-            looted: 0,
-            raider_skipped: 0,
-            left_out: Vec::new(),
             low_fuel: false,
         };
         let mut order = Vec::new();

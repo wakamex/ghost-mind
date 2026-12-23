@@ -644,6 +644,17 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn the_line_to_a_point_tells_the_ship_which_way_leads_out_of_it() {
+        // The way the ship takes first when it does not know the line.
+        let line = normalize([1.0, -1.0, 1.0]).unwrap();
+        let mut game = ship();
+        game.laid.scatter_m = 104_000.0;
+        game.cover = Some((add(HERE, scale(line, 100_000.0)), 40_000.0));
+        cast(&mut game, (None, Some(add(HERE, scale(line, 1.0e12)))), &[], &options()).await.unwrap();
+        assert_eq!((game.laid.laid.len(), game.engaged.len()), (1, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_ship_does_not_fly_aside_from_a_hull_that_should_come_along() {
         let mut game = beside_a_gate();
         game.laid.hulls = vec![("Barge", 15.0)];

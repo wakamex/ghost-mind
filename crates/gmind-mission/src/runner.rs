@@ -18,12 +18,12 @@ use crate::exec::laid_cast::execute_laid_cast;
 use crate::exec::leap::{LONGEST_LOOK_M, coast_tau_s};
 use crate::exec::nav::{
     FLIGHTS_ASIDE, MULTIHOP_LEAP_MIN_M, NoWay, WaypointDetourHook, ensure_arrived, fly_aside, fly_into_shade,
-    fly_point, order_flight, travel_near, travel_point_multihop, travel_to_gate,
+    fly_point, order_flight, square_to, travel_near, travel_point_multihop, travel_to_gate,
 };
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, Trend, arrival_due, up_to, wait_for};
 use crate::exec::pickup::{come_into_reach, reel_in};
 use crate::exec::route::fly_route;
-use crate::exec::wreck::own_objects;
+use crate::exec::wreck::{RoundSoFar, own_objects};
 use crate::guard::{
     NoShade, RecoverablePreemption, cast_to_cold_space, cool_and_wait_for_closed_chain, escape_into_shade,
     evaluate_guard_chain, step_aside,
@@ -49,7 +49,7 @@ use crate::telemetry::LogSink;
 use anyhow::{Context, Result, bail};
 use ghost_world::leap::simulate_leap_leg;
 use ghost_world::safety_filter::{ChainState, ProposedAction, SafetyCalibration, SafetyContact, WorldState};
-use ghost_world::shapes::{Vec3, normalize, parse_id_string};
+use ghost_world::shapes::{Vec3, cross, normalize, parse_id_string};
 use ghost_world::thermal::predict_temp_after;
 use gmind_client::GhostClient;
 use serde::Serialize;
@@ -139,6 +139,8 @@ pub struct RunOptions {
     pub no_shade: Arc<NoShade>,
     /// The wrecks that a round leaves out, because one before it has been to them.
     pub known_wrecks: Vec<String>,
+    /// What the round under way has found, shared in the same way.
+    pub round_so_far: Arc<RoundSoFar>,
 }
 
 impl Default for RunOptions {
@@ -172,6 +174,7 @@ impl Default for RunOptions {
             rocks_seen: Arc::default(),
             no_shade: Arc::default(),
             known_wrecks: Vec::new(),
+            round_so_far: Arc::default(),
         }
     }
 }
@@ -770,6 +773,12 @@ async fn plan_step_dry_run(
     })
 }
 
+/// Makes the future of a step on the heap. Made in `execute_step` itself, those of all kinds of steps would take their
+/// room on the stack while any step runs.
+fn on_heap<F: Future>(step: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(step())
+}
+
 pub(crate) async fn execute_step(
     client: &mut impl GhostClient,
     idx: usize,
@@ -799,18 +808,19 @@ pub(crate) async fn execute_step(
                 let clearance_m = gap.unwrap_or(DEFAULT_SHADE_CLEARANCE_M);
                 let place = compute_anti_sun_shade_point(client, &resolved.ball_id, clearance_m).await?;
                 let mut ctx = ExecContext::new(baseline_hull_damage, options);
-                let mut flown = fly_into_shade(client, place, clearance_m, POINT_GAP_M, &mut ctx).await?;
+                let flight = on_heap(|| fly_into_shade(client, place, clearance_m, POINT_GAP_M, &mut ctx));
+                let mut flown = flight.await?;
                 flown["target_ball_id"] = json!(resolved.ball_id);
                 flown["target_type"] = json!(resolved.type_name);
                 flown
             } else {
-                let arrival = fly_object_guarded(
+                let arrival = on_heap(|| fly_object_guarded(
                     client,
                     &resolved.ball_id,
                     gap.unwrap_or(OBJECT_GAP_M),
                     baseline_hull_damage,
                     options,
-                )
+                ))
                 .await?;
                 ensure_arrived(client).await?;
                 json!({
@@ -826,11 +836,11 @@ pub(crate) async fn execute_step(
             ..
         } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            fly_point(client, *point, gap.unwrap_or(POINT_GAP_M), &mut ctx).await?
+            on_heap(|| fly_point(client, *point, gap.unwrap_or(POINT_GAP_M), &mut ctx)).await?
         }
         Step::Route { point, gap } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            fly_route(client, *point, gap.unwrap_or(POINT_GAP_M), &mut ctx).await?
+            on_heap(|| fly_route(client, *point, gap.unwrap_or(POINT_GAP_M), &mut ctx)).await?
         }
         Step::Recharge { to } => {
             let mut lease = LeaseKeeper::for_options(options);
@@ -922,11 +932,11 @@ pub(crate) async fn execute_step(
                     .ok()
                     .and_then(|d| d["distance"].as_f64())
                     .unwrap_or(0.0);
-                if let Some(why) = come_into_reach(client, ball_id, dist, &mut ctx).await? {
+                if let Some(why) = on_heap(|| come_into_reach(client, ball_id, dist, &mut ctx)).await? {
                     left = Some(why);
                     continue;
                 }
-                let reeled = reel_in(client, ball_id, object_type, &mut ctx).await?;
+                let reeled = on_heap(|| reel_in(client, ball_id, object_type, &mut ctx)).await?;
                 taken += usize::from(reeled.units > 0.0);
                 units += reeled.units;
                 left = reeled.left;
@@ -956,11 +966,11 @@ pub(crate) async fn execute_step(
                     .ok()
                     .and_then(|d| d["distance"].as_f64())
                     .unwrap_or(0.0);
-                if let Some(why) = come_into_reach(client, ball_id, dist, &mut ctx).await? {
+                if let Some(why) = on_heap(|| come_into_reach(client, ball_id, dist, &mut ctx)).await? {
                     left = Some(why);
                     continue;
                 }
-                if crate::exec::dock::loot_with_room(client, ball_id, min_room_m3, &mut ctx).await? {
+                if on_heap(|| crate::exec::dock::loot_with_room(client, ball_id, min_room_m3, &mut ctx)).await? {
                     looted += 1;
                 }
             }
@@ -984,14 +994,14 @@ pub(crate) async fn execute_step(
                     clearance.unwrap_or(DEFAULT_SHADE_CLEARANCE_M),
                 )
                 .await?;
-                let arrival = fly_point_guarded(
+                let arrival = on_heap(|| fly_point_guarded(
                     client,
                     geom.shade_point,
                     POINT_GAP_M,
                     true,
                     baseline_hull_damage,
                     options,
-                )
+                ))
                 .await?;
                 let shaded = arrival.is_shaded(options.limits.sunlit_k);
                 if !shaded {
@@ -1054,34 +1064,34 @@ pub(crate) async fn execute_step(
             to_kg,
         } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            crate::exec::dock::execute_refuel(
+            on_heap(|| crate::exec::dock::execute_refuel(
                 client,
                 *amount,
                 fuel_type.as_deref(),
                 *floor_kg,
                 *to_kg,
                 &mut ctx,
-            )
+            ))
             .await?
         }
         Step::SetModuleOnline { module, online } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
-            execute_set_module_online(client, module, *online, &mut ctx).await?
+            on_heap(|| execute_set_module_online(client, module, *online, &mut ctx)).await?
         }
         Step::Dock { target, take, stay } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            crate::exec::dock::execute_dock(client, target, *take, *stay, &mut ctx).await?
+            on_heap(|| crate::exec::dock::execute_dock(client, target, *take, *stay, &mut ctx)).await?
         }
         Step::Undock {} => {
             json!({"result": undock(client, options).await?})
         }
         Step::BoardShip { target } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            crate::exec::dock::execute_board_ship(client, target, &mut ctx).await?
+            on_heap(|| crate::exec::dock::execute_board_ship(client, target, &mut ctx)).await?
         }
         Step::SetAssemblyPower { target, on } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            crate::exec::dock::execute_set_assembly_power(client, target, *on, &mut ctx).await?
+            on_heap(|| crate::exec::dock::execute_set_assembly_power(client, target, *on, &mut ctx)).await?
         }
         Step::SetAssemblyModuleOnline {
             target,
@@ -1089,21 +1099,21 @@ pub(crate) async fn execute_step(
             online,
         } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            crate::exec::dock::execute_set_assembly_module_online(
+            on_heap(|| crate::exec::dock::execute_set_assembly_module_online(
                 client, target, module, *online, &mut ctx,
-            )
+            ))
             .await?
         }
         Step::Install { module_type } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
-            execute_install(client, module_type, &mut ctx).await?
+            on_heap(|| execute_install(client, module_type, &mut ctx)).await?
         }
         Step::InstallExterior {
             module_type,
             facing,
         } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
-            execute_install_exterior(client, module_type, facing.as_deref(), &mut ctx).await?
+            on_heap(|| execute_install_exterior(client, module_type, facing.as_deref(), &mut ctx)).await?
         }
         Step::Uninstall { module_type } => {
             let resolved = resolve_module(
@@ -1123,7 +1133,7 @@ pub(crate) async fn execute_step(
             refuel,
             ..
         } => {
-            Box::pin(execute_cast(
+            on_heap(|| execute_cast(
                 client,
                 gate_to.as_deref(),
                 *point,
@@ -1136,16 +1146,16 @@ pub(crate) async fn execute_step(
         }
         Step::LaidCast { system, point, size_ls, along } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
-            Box::pin(execute_laid_cast(client, system.as_deref(), *point, *size_ls, along, &mut ctx)).await?
+            on_heap(|| execute_laid_cast(client, system.as_deref(), *point, *size_ls, along, &mut ctx)).await?
         }
         Step::Jump { gate_to, target } => {
-            execute_jump(
+            on_heap(|| execute_jump(
                 client,
                 gate_to.as_deref(),
                 target.as_ref(),
                 baseline_hull_damage,
                 options,
-            )
+            ))
             .await?
         }
         Step::Harvest {
@@ -1161,22 +1171,18 @@ pub(crate) async fn execute_step(
             ..
         } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            Box::pin(crate::exec::harvest::execute_harvest(
-                client,
-                &crate::exec::harvest::HarvestParams {
-                    kind,
-                    target: target.as_ref(),
-                    stock: *stock,
-                    yields,
-                    max_cuts: *max_cuts,
-                    cut_s: *cut_s,
-                    max_rock_s: *max_rock_s,
-                    search_range_m: *search_range_m,
-                    require_clear_exit: require_clear_exit.as_deref(),
-                },
-                &mut ctx,
-            ))
-            .await?
+            let params = crate::exec::harvest::HarvestParams {
+                kind,
+                target: target.as_ref(),
+                stock: *stock,
+                yields,
+                max_cuts: *max_cuts,
+                cut_s: *cut_s,
+                max_rock_s: *max_rock_s,
+                search_range_m: *search_range_m,
+                require_clear_exit: require_clear_exit.as_deref(),
+            };
+            on_heap(|| crate::exec::harvest::execute_harvest(client, &params, &mut ctx)).await?
         }
         Step::Craft {
             module,
@@ -1186,7 +1192,7 @@ pub(crate) async fn execute_step(
             fit,
             ..
         } => {
-            execute_craft(
+            on_heap(|| execute_craft(
                 client,
                 module.as_ref(),
                 *module_id,
@@ -1195,7 +1201,7 @@ pub(crate) async fn execute_step(
                 *fit,
                 baseline_hull_damage,
                 options,
-            )
+            ))
             .await?
         }
         Step::FinishOrders { .. } => {
@@ -1247,29 +1253,29 @@ pub(crate) async fn execute_step(
         }
         Step::StaticCast { target } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            crate::exec::nav::execute_static_cast(client, target, &mut ctx).await?
+            on_heap(|| crate::exec::nav::execute_static_cast(client, target, &mut ctx)).await?
         }
         Step::ScoutSystem {
             expect_system,
             refuel,
         } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            crate::exec::nav::execute_scout_system(
+            on_heap(|| crate::exec::nav::execute_scout_system(
                 client,
                 expect_system.as_deref(),
                 *refuel == Some(true),
                 &mut ctx,
-            )
+            ))
             .await?
         }
         Step::Backtrack { distance, log_path } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            crate::exec::nav::execute_backtrack(
+            on_heap(|| crate::exec::nav::execute_backtrack(
                 client,
                 *distance,
                 log_path.as_deref(),
                 &mut ctx,
-            )
+            ))
             .await?
         }
         Step::GoHome {
@@ -1279,7 +1285,7 @@ pub(crate) async fn execute_step(
             refuel,
             shade,
         } => {
-            Box::pin(execute_go_home(
+            on_heap(|| execute_go_home(
                 client,
                 *system_id,
                 system_name.as_deref(),
@@ -1293,7 +1299,7 @@ pub(crate) async fn execute_step(
         }
         Step::CrecheExit {} => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            crate::exec::creche::execute_creche_exit(client, &mut ctx).await?
+            on_heap(|| crate::exec::creche::execute_creche_exit(client, &mut ctx)).await?
         }
         Step::Extract {
             want,
@@ -1304,7 +1310,7 @@ pub(crate) async fn execute_step(
             cast_away,
         } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            crate::exec::harvest::execute_extract(
+            on_heap(|| crate::exec::harvest::execute_extract(
                 client,
                 *want,
                 *seconds,
@@ -1313,7 +1319,7 @@ pub(crate) async fn execute_step(
                 *cast_target_id,
                 *cast_away,
                 &mut ctx,
-            )
+            ))
             .await?
         }
         Step::WreckRound {
@@ -1330,23 +1336,19 @@ pub(crate) async fn execute_step(
             ..
         } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            crate::exec::wreck::execute_wreck_round(
-                client,
-                &crate::exec::wreck::WreckRoundParams {
-                    lookouts,
-                    return_to: *return_to,
-                    room: *room,
-                    standoff_m: *standoff_m,
-                    refuel: *refuel,
-                    fuel_floor_kg: *fuel_floor_kg,
-                    min_fd_per_min: *min_fd_per_min,
-                    cast_over_m: *cast_over_m,
-                    nearby_m: *nearby_m,
-                    scanner_id: *scanner_id,
-                },
-                &mut ctx,
-            )
-            .await?
+            let params = crate::exec::wreck::WreckRoundParams {
+                lookouts,
+                return_to: *return_to,
+                room: *room,
+                standoff_m: *standoff_m,
+                refuel: *refuel,
+                fuel_floor_kg: *fuel_floor_kg,
+                min_fd_per_min: *min_fd_per_min,
+                cast_over_m: *cast_over_m,
+                nearby_m: *nearby_m,
+                scanner_id: *scanner_id,
+            };
+            on_heap(|| crate::exec::wreck::execute_wreck_round(client, &params, &mut ctx)).await?
         }
         Step::KiteDrill {
             weapon,
@@ -1632,8 +1634,12 @@ const SPLIT_FUEL_RESERVE_KG: f64 = 200.0;
 const NEARER_POINT_M: f64 = 15.0e9;
 /// How long the ship turns for a Leap aside and for the cast after it.
 const ASIDE_TURNS_S: f64 = 15.0;
-/// Error of a cast that was not committed because it was sure to break.
+/// How far beside a point the ship lands when it cannot cast to the point itself. The rest takes a Leap.
+const LANDS_BESIDE_M: [f64; 2] = [20_000.0, LONGEST_LOOK_M];
+/// Error of a cast that something beside the ship would break.
 pub(crate) const CAST_WAY_BLOCKED: &str = "the way of the cast is blocked";
+/// Error of a cast that would break farther on, at the end of its way.
+const CAST_UNREACHABLE: &str = "cast destination unreachable";
 /// Error of a cast that ended at someone else's Locus, which may be a trap.
 pub(crate) const CAUGHT_BY_OTHERS: &str = "caught by a Locus that is not ours";
 
@@ -1651,7 +1657,7 @@ pub(crate) async fn execute_cast(
     let mut left = Vec::new();
     let mut via = None;
     loop {
-        let cast = execute_cast_depth(
+        let cast = on_heap(|| execute_cast_depth(
             client,
             gate_to,
             point,
@@ -1660,19 +1666,77 @@ pub(crate) async fn execute_cast(
             baseline_hull_damage,
             options,
             0,
-        );
-        match (cast.await, via) {
-            (Err(err), None) if err.to_string().contains(CAST_WAY_BLOCKED) => {
-                via = go_round(client, point, &mut left, &mut ctx).await?;
-            }
+        ));
+        let err = match (cast.await, via) {
+            (Err(err), None) => err,
             (Ok(mut cast), Some(via)) => {
                 cast["legs"] = json!(cast["legs"].as_u64().unwrap_or(1) + 1);
                 cast["via"] = json!(via);
                 return Ok(cast);
             }
             (done, _) => return done,
+        };
+        let (what, is_blocked_here) = (err.to_string(), err.to_string().contains(CAST_WAY_BLOCKED));
+        if !is_blocked_here && !what.contains(CAST_UNREACHABLE) {
+            return Err(err);
+        }
+        let snap = read_safety_snapshot(client, &options.limits).await?;
+        let (world, chain) = evaluate_guard_chain(client, &snap, baseline_hull_damage, None, options).await;
+        if world.ship_params.has_online_leap
+            && let Some(to) = point
+            && let Some(place) = place_beside(client, &snap, to, options).await
+        {
+            return on_heap(|| land_beside(client, place, to, &mut ctx)).await;
+        }
+        if !is_blocked_here {
+            return Err(err);
+        }
+        via = on_heap(|| go_round(client, point, &snap, &world, &chain, &mut left, &mut ctx)).await?;
+    }
+}
+
+/// A place beside `to` that a cast from here reaches although one to `to` itself would break: what is in the way of
+/// that lies on its line, most often close to one of its ends.
+async fn place_beside(
+    client: &mut impl GhostClient,
+    from: &SafetySnapshot,
+    to: Vec3,
+    options: &RunOptions,
+) -> Option<Vec3> {
+    let here = from.position?;
+    let way = sub(to, here);
+    let line = normalize(way)?;
+    let up = square_to(line)?;
+    let right = cross(line, up);
+    for out_m in LANDS_BESIDE_M.into_iter().filter(|out_m| 2.0 * out_m < norm(way)) {
+        for side in [up, right, scale(up, -1.0), scale(right, -1.0)] {
+            let place = add(to, scale(side, out_m));
+            if options.check_destination(from.solar_system_id, place).is_ok()
+                && would_break(client, here, place).await == Some(false)
+            {
+                return Some(place);
+            }
         }
     }
+    None
+}
+
+/// Casts to a `place` beside the point `to` and flies the rest.
+async fn land_beside(
+    client: &mut impl GhostClient,
+    place: Vec3,
+    to: Vec3,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    if let Some(ref sink) = ctx.options.log {
+        sink.write("decision", "cast_way_blocked", json!({"via": place, "by": "landing"}));
+    }
+    let (hull_damage, options) = (ctx.baseline_hull_damage, ctx.options);
+    let depth = MAX_POINT_HOP_SPLIT_DEPTH;
+    let cast = on_heap(|| execute_cast_depth(client, None, Some(place), None, false, hull_damage, options, depth));
+    let mut cast = cast.await?;
+    cast["flown"] = travel_point_multihop(client, to, HOP_MIN_M / 2.0, ctx).await?;
+    Ok(cast)
 }
 
 /// What a cast step returns when the ship is nearer to the target than the shortest hop. A step finds
@@ -1738,8 +1802,7 @@ async fn execute_cast_depth(
         }
         options.check_destination(snap.solar_system_id, p)?;
         if dist < MULTIHOP_LEAP_MIN_M {
-            let flight = fly_instead_of_cast(client, p, dist, baseline_hull_damage, options);
-            return Box::pin(flight).await;
+            return on_heap(|| fly_instead_of_cast(client, p, dist, baseline_hull_damage, options)).await;
         }
         (
             json!({"target_id": 0, "x": p[0], "y": p[1], "z": p[2], "distance": dist, "align": true}),
@@ -1781,8 +1844,11 @@ async fn execute_cast_depth(
         let distance_m = quoted_m.unwrap_or(hop_dist);
         let breaks_in_reach =
             parsed.may_break() && parsed.min_reach_m.is_none_or(|reach| distance_m < reach);
-        if breaks_in_reach && way_is_blocked(client, here, dest_pos).await {
-            bail!("{CAST_WAY_BLOCKED} for {label}");
+        if breaks_in_reach {
+            // Something is on this line, and a stop half way would be on it as well.
+            let is_blocked_here = way_is_blocked(client, here, dest_pos).await;
+            let why = if is_blocked_here { CAST_WAY_BLOCKED } else { CAST_UNREACHABLE };
+            bail!(NoWay(format!("{why} for {label}: arrival {:.2}", parsed.arrival)));
         }
         let verdict = if dest_pos.is_some() {
             evaluate_hop_quote(&parsed, 0.95, false)
@@ -1846,17 +1912,6 @@ async fn execute_cast_depth(
             | CastQuoteVerdict::MissRisk { caustics: false, .. }
                 if dest_pos.is_some() && split_depth < MAX_POINT_HOP_SPLIT_DEPTH =>
             {
-                // A quote with `arrival == 0.0` or `break_chance == 1.0` inside ship reach (or
-                // without reaches exceeding distance) on a clear way indicates an unreachable
-                // destination itself (e.g. a Stargate exclusion zone), not a distance curve --
-                // refuse immediately without burning fuel on half-hops.
-                if breaks_in_reach && parsed.is_sure_to_break() {
-                    bail!(
-                        "cast destination unreachable for {label}: arrival={:.2}, break_chance={:.2} inside ship reach (do not split; use gate_to or target_id instead of point)",
-                        parsed.arrival,
-                        parsed.break_chance.unwrap_or(1.0 - parsed.arrival),
-                    );
-                }
                 let p = dest_pos.expect("checked is_some");
                 let mid = [
                     (here[0] + p[0]) * 0.5,
@@ -1893,7 +1948,7 @@ async fn execute_cast_depth(
                 let held_fuel_kg = mid_parsed.fuel_held_kg.or(parsed.fuel_held_kg).or(snap.fuel);
                 ensure_fuel_for_two_legs(&label, leg_fuel_kg, held_fuel_kg)?;
 
-                let leg1 = Box::pin(execute_cast_depth(
+                let leg1 = on_heap(|| execute_cast_depth(
                     client,
                     None,
                     Some(mid),
@@ -1904,7 +1959,7 @@ async fn execute_cast_depth(
                     split_depth + 1,
                 ))
                 .await?;
-                let leg2 = Box::pin(execute_cast_depth(
+                let leg2 = on_heap(|| execute_cast_depth(
                     client,
                     None,
                     Some(p),
@@ -1916,7 +1971,7 @@ async fn execute_cast_depth(
                 ))
                 .await
                 .map_err(|e| {
-                    anyhow::anyhow!("cast destination unreachable after midpoint split for {label}: {e:#}")
+                    anyhow::anyhow!("{CAST_UNREACHABLE} after midpoint split for {label}: {e:#}")
                 })?;
                 let legs = leg1["legs"].as_u64().unwrap_or(1) + leg2["legs"].as_u64().unwrap_or(1);
                 return Ok(json!({
@@ -1997,7 +2052,7 @@ async fn execute_cast_depth(
             let cur = read_safety_snapshot(client, &options.limits).await?;
             return Err(handle_inflight_abort(client, &cur, &context, &reasons, options).await);
         }
-        CastAlignOutcome::Blocked => bail!("{CAST_WAY_BLOCKED} for {label}"),
+        CastAlignOutcome::Blocked => bail!(NoWay(format!("{CAST_WAY_BLOCKED} for {label}"))),
     };
 
     let pre_commit = read_safety_snapshot(client, &options.limits).await?;
@@ -2104,11 +2159,16 @@ async fn way_is_blocked(
     let distance = norm(way);
     let nearer_m = (distance * 0.5).min(NEARER_POINT_M);
     let nearer = add(here, scale(way, nearer_m / distance.max(1.0)));
+    would_break(client, here, nearer).await == Some(true)
+}
+
+/// Whether a cast from `here` to `place` would probably break, when the game quotes one.
+async fn would_break(client: &mut impl GhostClient, here: Vec3, place: Vec3) -> Option<bool> {
     let args = json!({
-        "target_id": 0, "x": nearer[0], "y": nearer[1], "z": nearer[2], "distance": nearer_m,
+        "target_id": 0, "x": place[0], "y": place[1], "z": place[2], "distance": norm(sub(place, here)),
     });
     let quote = client.call("get_cast_quote", args).await.unwrap_or_default();
-    parse_cast_quote(&quote).is_some_and(|nearer| nearer.may_break())
+    parse_cast_quote(&quote).map(|quote| quote.may_break())
 }
 
 /// Goes to where nothing may be in the way of a cast to `to`. Which ways are clear is known only from quotes: the
@@ -2117,15 +2177,16 @@ async fn way_is_blocked(
 async fn go_round(
     client: &mut impl GhostClient,
     to: Option<Vec3>,
+    snap: &SafetySnapshot,
+    world: &WorldState,
+    chain: &ChainState,
     left: &mut Vec<Vec3>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Option<Vec3>> {
     let options = ctx.options;
-    let snap = read_safety_snapshot(client, &options.limits).await?;
-    let (world, chain) = evaluate_guard_chain(client, &snap, ctx.baseline_hull_damage, None, options).await;
-    if left.len() < FLIGHTS_ASIDE && chain.is_closed() && can_leap_aside(&world, &options.limits) {
+    if left.len() < FLIGHTS_ASIDE && chain.is_closed() && can_leap_aside(world, &options.limits) {
         let line = to.zip(snap.position).and_then(|(to, here)| normalize(sub(to, here)));
-        return match fly_aside(client, &snap, line, left, ctx).await {
+        return match fly_aside(client, snap, line, left, ctx).await {
             Err(err) if !err.is::<NoWay>() => Err(err),
             _ => Ok(None),
         };
@@ -2134,9 +2195,10 @@ async fn go_round(
         options.exempt_from_bingo || options.fuel_policy.is_at_home_point(snap.solar_system_id, to);
     if !going_home {
         let per_cast_kg = options.fuel_policy.effective_per_cast_kg();
-        ensure_fuel_for_two_legs("a blocked way", per_cast_kg, snap.fuel)?;
+        ensure_fuel_for_two_legs("a blocked way", per_cast_kg, snap.fuel)
+            .map_err(|refused| NoWay(format!("{CAST_WAY_BLOCKED}: {refused}")))?;
     }
-    let via = cast_to_cold_space(client, &world, options)
+    let via = cast_to_cold_space(client, world, options)
         .await
         .with_context(|| format!("{CAST_WAY_BLOCKED}, and open space is out of reach"))?;
     if let Some(ref sink) = options.log {
@@ -3906,6 +3968,53 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_ship_lands_beside_a_point_to_which_the_line_is_blocked_and_flies_the_rest() {
+        const HERE: Vec3 = [172.0e9, 0.0, 0.0];
+        const NEAR: Vec3 = [82.0e9 + 500_000.0, 0.0, 0.0];
+        let home = [82.0e9, 0.0, 0.0];
+        let cast = parse_mission_str(CAST_HOME).unwrap();
+        let zone = |z_m: f64| AvoidZone {
+            name: "Den".into(),
+            solar_system_id: None,
+            position: add(home, [0.0, 0.0, z_m]),
+            radius_m: 5_000.0,
+        };
+        // Where something with this radius stands on the line, how far before its end.
+        let cases = [
+            ("near the point", HERE, 10_000.0, 5_000.0, vec![], 20_000.0),
+            ("a wide one", HERE, 100_000.0, 30_000.0, vec![], 50_000.0),
+            ("a small one near the ship", NEAR, 495_000.0, 100.0, vec![], 20_000.0),
+            ("an avoid zone there", HERE, 10_000.0, 5_000.0, vec![zone(20_000.0), zone(-20_000.0)], 20_000.0),
+        ];
+        for (what, here, before_m, radius_m, avoid_zones, beside_m) in cases {
+            let mut game = LeapGame::new(here, home, 40.0);
+            game.ship.internal_k = 40.0;
+            game.cover = Some((add(home, [before_m, 0.0, 0.0]), radius_m));
+            let options = RunOptions { avoid_zones, ..RunOptions::default() };
+            let report = run_mission(&mut game, &cast, &options).await.unwrap();
+            let [landed] = game.casts[..] else { panic!("{what}: cast to {:?}", game.casts) };
+            assert!((norm(sub(landed, home)) - beside_m).abs() < 1.0, "{what}: landed at {landed:?}");
+            assert_eq!(landed[2].abs() > 1.0, options.avoid_zones.is_empty(), "{what}: landed at {landed:?}");
+            let left_m = norm(sub(game.position, home));
+            assert!(left_m < 700.0, "{what}: {left_m:.0} m left");
+            assert_eq!((game.engaged.len(), &report.steps[0].detail["legs"]), (1, &json!(1)), "{what}");
+        }
+
+        // Nothing leads to a point in the middle of something, and no way there is tried.
+        let mut game = LeapGame::new(HERE, home, 40.0);
+        game.cover = Some((home, 80_000.0));
+        let refused = run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap_err();
+        assert!(format!("{refused:#}").contains(CAST_UNREACHABLE), "{refused:#}");
+        assert_eq!((game.plots.len(), game.position), (0, HERE));
+        // Without a Leap the rest would take minutes.
+        let mut game = LeapGame::new(HERE, home, 40.0);
+        game.strip();
+        game.cover = Some((add(home, [10_000.0, 0.0, 0.0]), 5_000.0));
+        run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap_err();
+        assert_eq!((game.plots.len(), game.position), (0, HERE));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_blocked_cast_goes_by_open_space_when_the_ship_cannot_leap_out_of_the_way() {
         const HERE: Vec3 = [60.0e9, 0.0, 0.0];
         let home = [82.0e9, 0.0, 0.0];
@@ -3952,12 +4061,32 @@ mod tests {
         game.cover = Some((ahead(5_000.0), 2_000.0));
         game.fuel_kg = 500.0;
         let refused = run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap_err();
-        assert!(format!("{refused:#}").contains("escape reserve"), "{refused:#}");
+        assert!(refused.is::<NoWay>() && format!("{refused:#}").contains("escape reserve"), "{refused:#}");
         assert_eq!((game.plots.len(), game.position), (0, HERE));
         // Going home needs no reserve.
         let options = RunOptions { exempt_from_bingo: true, ..RunOptions::default() };
         run_mission(&mut game, &cast, &options).await.unwrap();
         assert_eq!(game.position, home);
+
+        const COLD: Vec3 = [172.0e9, 0.0, 0.0];
+        let in_the_cold = |cover| {
+            let mut game = LeapGame::new(COLD, home, 40.0);
+            (game.ship.internal_k, game.cover) = (40.0, Some(cover));
+            game
+        };
+        // A way aside takes minutes when the Leap is offline, also where the sun leaves time for it.
+        let mut game = in_the_cold((add(COLD, [-5_000.0, 0.0, 0.0]), 2_000.0));
+        let module = |(id, name)| json!({"module_id": id, "type_name": name, "online": id != 102});
+        let modules = [(102, "Leap"), (103, "Leap Twin Booster"), (104, "Leap Twin Booster")].map(module);
+        game.mock.set_default("list_modules", json!({"modules": modules}));
+        game.mock.set_default("list_abilities", json!({"ship_powered": true, "modules": []}));
+        run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap();
+        assert_eq!((game.flown_from.len(), game.casts.len()), (0, 2));
+        // A way that is still blocked from open space, wherever that is, is given up.
+        let mut game = in_the_cold((home, 1.0e13));
+        let refused = run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap_err();
+        assert!(format!("{refused:#}").contains(CAST_WAY_BLOCKED), "{refused:#}");
+        assert_eq!((game.engaged.len(), game.casts.len()), (2, 1));
     }
 
     #[tokio::test(start_paused = true)]

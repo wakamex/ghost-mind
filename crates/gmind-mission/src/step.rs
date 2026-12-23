@@ -486,6 +486,15 @@ impl Step {
         matches!(self, Step::WreckRound { repeat: Some(true), .. })
     }
 
+    /// The rest of a round that has to end early: only its way home, if it has one.
+    pub(crate) fn way_home(&self) -> Option<Step> {
+        let mut home = self.clone();
+        let Step::WreckRound { lookouts, return_to: Some(_), nearby_m, .. } = &mut home else { return None };
+        lookouts.clear();
+        *nearby_m = Some(0.0);
+        Some(home)
+    }
+
     /// Whether the pilot can sit in another ship after this step.
     pub(crate) fn boards_a_ship(&self) -> bool {
         match self {
@@ -1311,6 +1320,18 @@ pub fn parse_mission_file(path: &Path) -> Result<Vec<MissionStep>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_way_home_from_a_round_loots_nothing() {
+        let round = |more: &str| {
+            let raw = format!(r#"[{{"do": "wreck_round", "refuel": false, "repeat": true, {more}}}]"#);
+            parse_mission_str(&raw).unwrap().remove(0).step
+        };
+        let lookouts = r#""lookouts": [{"point": [4, 5, 6], "beacons": [[7, 8, 9]]}]"#;
+        let whole = round(&format!(r#""return_to": [1, 2, 3], {lookouts}"#));
+        assert_eq!(whole.way_home(), Some(round(r#""return_to": [1, 2, 3], "nearby_m": 0"#)));
+        assert_eq!(round(lookouts).way_home(), None);
+    }
 
     #[test]
     fn parses_portable_asteroid_shade_mission() {

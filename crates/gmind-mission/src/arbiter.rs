@@ -95,6 +95,8 @@ pub(crate) const FUEL_PRINTER: &str = "type:emergency printer";
 /// The last failure of a goal, to tell whether another try can go better.
 pub(crate) struct GoalFailure {
     attempts: u32,
+    /// When the last attempt began (Unix ms).
+    started_ms: u64,
     error: String,
     /// `EventSignals::changes` at the time.
     changes: u64,
@@ -555,6 +557,11 @@ impl ActiveGoal {
         }
     }
 
+    /// Whether its last round had to end early and the ship has not come home from it yet.
+    fn comes_home(&self) -> bool {
+        self.next_round().is_some_and(|next| next.ended_early.is_some())
+    }
+
     /// When its next round is due (Unix ms), if it waits for that and leaves the ship to the other goals until then.
     pub(crate) fn rests_until(&self, solar_system_id: Option<u64>) -> Option<u64> {
         let next = self.next_round()?;
@@ -987,16 +994,21 @@ fn tick_goal_kind(
                 | Step::Call { .. } => Some(format!("step:{}", step.kind())),
                 _ => None,
             };
+            let ended_early = next.as_ref().is_some_and(|next| next.ended_early.is_some());
+            let (step, reason) = match step.way_home().filter(|_| ended_early) {
+                Some(home) => (Box::new(home), "bring the ship home from a round that ended early".into()),
+                None => (step.clone(), format!("execute delegated step {}", step.kind())),
+            };
             GoalTick::Propose(vec![CommandProposal {
                 priority,
                 goal_id: goal_id.to_owned(),
                 resource,
                 command: ShipCommand::ExecuteStep {
-                    step: step.clone(),
+                    step,
                     parked_ok: *parked_ok,
                     known_wrecks: next.as_ref().map(|next| next.known.clone()).unwrap_or_default(),
                 },
-                reason: format!("execute delegated step {}", step.kind()),
+                reason,
                 non_idempotent_op: op,
             }])
         }
@@ -2714,7 +2726,7 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
                 sync_recent_escape_points(&mut state);
                 if drop_foreground || stepped_aside {
                     let is_dropped = |g: &ActiveGoal| {
-                        !g.background && (drop_foreground || goes_to_a_place(&g.goal))
+                        !g.background && !g.repeats() && (drop_foreground || goes_to_a_place(&g.goal))
                     };
                     let (dropped_fg, kept): (Vec<_>, Vec<_>) = state.goals.drain(..).partition(is_dropped);
                     state.goals = kept;
@@ -2743,6 +2755,15 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
                             }
                             dispatch_hooks(&config.hooks, "goal_failed", &payload);
                         }
+                    }
+                    // A round that comes back is not given up, but one that this has interrupted does not go on.
+                    let flies_out = |g: &&ActiveGoal| drop_foreground && g.repeats() && !g.comes_home();
+                    let rounds: Vec<_> = state.goals.iter().filter(flies_out).map(|g| g.id.clone()).collect();
+                    for id in rounds {
+                        let Some(failure) = goal_failures.remove(&id) else { continue };
+                        let why = format!("displaced by escape {contact_label}");
+                        let system = world.snap.solar_system_id;
+                        book_round(&mut state, &id, Err(&why), failure.started_ms, system, base_options);
                     }
                 } else {
                     status.last_event = Some("escape_resolved_resuming".into());
@@ -3380,7 +3401,7 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
                         }
                         ShipCommand::ExecuteStep { step, .. } if step.repeats() => {
                             let system = world.snap.solar_system_id;
-                            book_round(&mut state, &win, &found, started_ms, system, base_options);
+                            book_round(&mut state, &win.goal_id, Ok(&found), started_ms, system, base_options);
                             status.last_event = Some(format!("round_done: {}", win.goal_id));
                             let _ = state.save(&state_path);
                         }
@@ -3424,6 +3445,7 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
                         let count = before.as_ref().map_or(1, |last| last.attempts + 1);
                         let failure = GoalFailure {
                             attempts: count,
+                            started_ms,
                             error: err_text.clone(),
                             changes: signals.changes.load(Ordering::Acquire),
                             position: world.snap.position,
@@ -3455,13 +3477,19 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
                                 }),
                             );
                         }
-                        if fatal_params
+                        let gives_up = fatal_params
                             || displaced_by_escape_cast
                             || repeats
-                            || count >= MAX_GOAL_CONSECUTIVE_FAILURES
-                        {
-                            if let Some(pos) =
-                                state.goals.iter().position(|g| g.id == win.goal_id)
+                            || count >= MAX_GOAL_CONSECUTIVE_FAILURES;
+                        let system = world.snap.solar_system_id;
+                        let comes_back = gives_up
+                            && book_round(&mut state, &win.goal_id, Err(&err_text), started_ms, system, base_options);
+                        if gives_up {
+                            let what = if comes_back { "round_ended_early" } else { "goal_failed" };
+                            status.last_event = Some(format!("{what}: {}: {err_text}", win.goal_id));
+                            goal_failures.remove(&win.goal_id);
+                            if !comes_back
+                                && let Some(pos) = state.goals.iter().position(|g| g.id == win.goal_id)
                             {
                                 let dropped = state.goals.remove(pos);
                                 if let Some(sha) = dropped.mission_sha256 {
@@ -3470,10 +3498,9 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
                                         .insert(format!("{}:{sha}", dropped.id));
                                 }
                             }
-                            goal_failures.remove(&win.goal_id);
                             let _ = state.save(&state_path);
-                            status.last_event =
-                                Some(format!("goal_failed: {}: {err_text}", win.goal_id));
+                        }
+                        if gives_up && !state.goals.iter().any(|g| g.id == win.goal_id && g.comes_home()) {
                             let payload = json!({
                                 "goal_id": win.goal_id,
                                 "attempts": count,
@@ -3482,10 +3509,12 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
                                 "same_failure_again": repeats,
                                 "error": err_text,
                             });
-                            if let Some(ref sink) = base_options.log {
-                                sink.write("decision", "goal_failed", payload.clone());
+                            if !comes_back {
+                                if let Some(ref sink) = base_options.log {
+                                    sink.write("decision", "goal_failed", payload.clone());
+                                }
+                                dispatch_hooks(&config.hooks, "goal_failed", &payload);
                             }
-                            dispatch_hooks(&config.hooks, "goal_failed", &payload);
                             if is_bingo_fuel {
                                 dispatch_hooks(&config.hooks, "bingo_fuel", &payload);
                                 if live_overlay.fuel.uses_route_home()
@@ -4018,25 +4047,44 @@ fn craft_order(goal: &mut ActiveGoal) -> Option<&mut GoalKind> {
     current_step_mut(&mut goal.goal).filter(|step| matches!(step, GoalKind::CraftOrder { .. }))
 }
 
-/// Books a round that is over and comes back.
+/// Books a round that is over and comes back. It ended with what it found, or early because of an error. From one that
+/// ended early the ship comes home first, and that is booked in the same way. Returns whether the goal is such a round.
 fn book_round(
     state: &mut ArbiterState,
-    order: &CommandProposal,
-    found: &Value,
+    goal_id: &str,
+    end: Result<&Value, &str>,
     started_ms: u64,
     solar_system_id: u64,
     options: &RunOptions,
-) {
-    let goal = state.goals.iter_mut().find(|goal| goal.id == order.goal_id);
+) -> bool {
+    let goal = state.goals.iter_mut().find(|goal| goal.id == goal_id && goal.repeats());
     let step = goal.and_then(|goal| current_step_mut(&mut goal.goal));
-    let Some(GoalKind::DelegatedStep { next, .. }) = step else { return };
-    let after = NextRound::after(found, started_ms, solar_system_id, next.take());
-    if let Some(sink) = &options.log {
+    let Some(GoalKind::DelegatedStep { step, next, .. }) = step else { return false };
+    let so_far = options.round_so_far.end(Some(goal_id));
+    let mut last = next.take();
+    let ended_early = last.as_mut().and_then(|last| last.ended_early.take());
+    let was_way_home = ended_early.is_some();
+    let mut found = ended_early.or(end.ok().cloned()).unwrap_or(so_far);
+    let mut after = match last {
+        Some(booked) if was_way_home => booked,
+        last => NextRound::after(&found, started_ms, solar_system_id, last),
+    };
+    if let Err(why) = end {
+        let mut errors = found["errors"].as_array().cloned().unwrap_or_default();
+        errors.push(json!(why));
+        found["errors"] = json!(errors);
+    }
+    if was_way_home || end.is_err() {
+        found["returned"] = json!(was_way_home && end.is_ok());
+    }
+    if end.is_err() && !was_way_home && step.way_home().is_some() {
+        after.ended_early = Some(found);
+    } else if let Some(sink) = &options.log {
         let next_in_s = after.due_ms.saturating_sub(now_ms()) / 1_000;
-        let told = json!({"goal_id": order.goal_id, "next_in_s": next_in_s, "found": found});
-        sink.write("decision", "round_done", told);
+        sink.write("decision", "round_done", json!({"goal_id": goal_id, "next_in_s": next_in_s, "found": found}));
     }
     *next = Some(after);
+    true
 }
 
 /// The stack file, and what it said when the goals were last set by it.
@@ -7024,7 +7072,7 @@ mod tests {
             let goal = stack.state.goals.iter_mut().find(|goal| goal.id == "round-1").unwrap();
             let GoalKind::Sequence { cursor, steps } = &mut goal.goal else { panic!("{goal:?}") };
             let GoalKind::DelegatedStep { next, .. } = &mut steps[1] else { panic!("{steps:?}") };
-            (*cursor, *next) = (1, Some(NextRound { due_ms, solar_system_id, known: Vec::new() }));
+            (*cursor, *next) = (1, Some(NextRound { due_ms, solar_system_id, ..NextRound::default() }));
             let due_ms = (state == Rests).then_some(due_ms);
             assert_eq!(stack.list()[1], ("round-1".to_owned(), state, 1, due_ms));
         }
@@ -8249,6 +8297,119 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_round_that_fails_brings_the_ship_home_and_flies_again_when_the_next_is_due() {
+        let home = [500_000.0, 0.0, 0.0];
+        let garden = [128.0e9, 0.0, 0.0];
+        let lookout = json!({"point": garden, "beacons": [add(garden, [0.0, 90_000.0, 0.0])]});
+        let round = json!([{
+            "do": "wreck_round", "refuel": false, "repeat": true, "return_to": home, "lookouts": [lookout]
+        }]);
+        let wreck = |id, km: f64| (id, "Spawn Container", add(garden, [0.0, 0.0, 1_000.0 * km]));
+        let attack = || vec![(150.0, 300.0)];
+        let pursuit = vec![(150.0, 300.0), (152.5, 100.0), (155.0, 100.0), (157.5, 100.0)];
+        for (tag, hits, is_home_shut, visited, errors) in [
+            ("attacked", attack(), false, &["first", "second"][..], &["displaced by escape"][..]),
+            // Again and again, also while it turns for its cast home.
+            ("pursued", pursuit, false, &["first", "second"], &["displaced by escape"]),
+            ("home_shut", attack(), true, &["first", "second"], &["displaced by escape", "unreachable"]),
+            ("no_scanner", vec![], false, &[], &["requires an installed Directional Scanner"]),
+        ] {
+            let mut game = LeapGame::new(home, garden, 72.0);
+            (game.fuel_kg, game.hits) = (5_000.0, hits);
+            game.wrecks = vec![wreck("first", 100.0), wreck("second", 200.0), wreck("third", 300.0)];
+            game.cover = is_home_shut.then_some((home, 80_000.0));
+            if visited.is_empty() {
+                game.strip();
+            }
+            let dir = temp_dir(&format!("rounds_{tag}"));
+            put_on_stack(&dir, &round.to_string());
+            let start_ms = now_ms();
+            let (state, log) = Box::pin(watch_session(&mut game, &dir, 150, None)).await.unwrap();
+            let done = named(&log, "round_done");
+            let [done] = &done[..] else { panic!("{tag}: {done:?} {:?}", named(&log, "arbiter")) };
+            let found = &done["found"];
+            assert_eq!((&found["visited"], &found["returned"]), (&json!(visited), &json!(!is_home_shut)), "{tag}: {done}");
+            let told: Vec<_> = found["errors"].as_array().unwrap().iter().map(|why| why.as_str().unwrap()).collect();
+            let are_told = told.iter().zip(errors).all(|(told, why)| told.contains(why));
+            assert!(told.len() == errors.len() && are_told, "{tag}: {told:?}");
+            assert_eq!(norm(sub(game.position, home)) < 700.0, !is_home_shut, "{tag}: at {:?}", game.position);
+            assert_eq!((state.goals.len(), named(&log, "goal_failed").len()), (1, 0), "{tag}");
+            // The next comes at its time, or sooner after one that met no new wrecks.
+            let pace_min = if visited.is_empty() { 45.0 } else { 68.0 };
+            let due_s = (state.goals[0].next_round().unwrap().due_ms - start_ms) as f64 / 1_000.0;
+            assert!((0.0..10.0).contains(&(due_s - pace_min * 60.0)), "{tag}: due after {due_s} s");
+
+            game.cover = None;
+            game.fit_cast_gear();
+            game.pass((pace_min + 1.0) * 60.0 - game.time_s).await;
+            let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!((named(&log, "round_done").len(), game.looted.last()), (2, Some(&"third")), "{tag}");
+            assert!(norm(sub(game.position, home)) < 700.0, "{tag}: at {:?}", game.position);
+        }
+    }
+
+    #[test]
+    fn a_late_way_home_does_not_put_off_the_next_round() {
+        let round = r#"[{"do": "wreck_round", "repeat": true, "return_to": [500000, 0, 0]}]"#;
+        let steps = crate::step::parse_mission_str(round).unwrap();
+        let goals = vec![mission_to_active_goal("rounds", 1, "sha", &steps).unwrap()];
+        let mut state = ArbiterState { goals, ..ArbiterState::default() };
+        let options = RunOptions::default();
+        let start_ms = 1_800_000_000_000;
+        assert!(book_round(&mut state, "rounds", Err("displaced by escape"), start_ms, 7, &options));
+        let booked = state.goals[0].next_round().cloned().unwrap();
+        assert_eq!((booked.due_ms, state.goals[0].comes_home()), (start_ms + 45 * 60_000, true));
+        // The ship hid for half an hour first.
+        assert!(book_round(&mut state, "rounds", Ok(&json!({})), start_ms + 30 * 60_000, 7, &options));
+        assert_eq!(state.goals[0].next_round(), Some(&NextRound { ended_early: None, ..booked }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_that_fails_in_the_sun_ends_in_shade_unless_it_has_a_way_home() {
+        let here = [500_000.0, 0.0, 3_000.0];
+        for (tag, home) in [("stranded", None), ("homeward", Some([500_000.0, 0.0, 9_000.0]))] {
+            let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+            // A sun that heats the ship too little for an escape.
+            (game.rock, game.sun_k, game.sunny_k) = (Some(([500_000.0, 0.0, 0.0], 1_000.0)), 350.0, 200.0);
+            game.strip();
+            let round = json!([{
+                "do": "wreck_round", "refuel": false, "repeat": true, "return_to": home,
+                "lookouts": [{"point": here, "beacons": [add(here, [0.0, 0.0, 90_000.0])]}]
+            }]);
+            let (state, log) = watch_game(&mut game, tag, 90, Some(&round.to_string())).await;
+            let found = &named(&log, "round_done")[0]["found"];
+            assert_eq!((state.goals.len(), &found["returned"]), (1, &json!(home.is_some())), "{tag}: {found}");
+            assert_eq!(found["errors"].as_array().unwrap().len(), 1, "{tag}: {found}");
+            let at = game.position;
+            assert!(home.map_or(game.shaded(), |home| norm(sub(at, home)) < 700.0), "{tag}: at {at:?}");
+            let sought_shade = named(&log, "arbiter").iter().any(|won| won["goal_id"] == "P1:park");
+            assert_eq!(sought_shade, home.is_none(), "{tag}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_that_rests_stays_on_the_stack_when_the_ship_has_to_escape() {
+        let here = [500_000.0, 0.0, 0.0];
+        for (hits, modes) in [
+            (vec![(60.0, 300.0)], &["Rest", "Mission", "Rest", "Escape", "Rest"][..]),
+            // The first interrupts the round.
+            (vec![(4.0, 300.0), (200.0, 300.0)], &["Rest", "Mission", "Escape", "Rest", "Escape", "Rest"]),
+        ] {
+            let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+            (game.wrecks, game.hits) = (vec![("first", "Spawn Container", here)], hits);
+            let dir = temp_dir("rounds_escape");
+            put_on_stack(&dir, ROUNDS);
+            let (state, log) = Box::pin(watch_session(&mut game, &dir, 300, None)).await.unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            let entered: Vec<_> = named(&log, "mode").iter().map(|mode| mode["to"].clone()).collect();
+            assert_eq!(entered, modes);
+            let rounds = named(&log, "round_done");
+            assert_eq!((rounds.len(), named(&log, "goal_failed").len(), state.goals.len()), (1, 0, 1), "{rounds:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_round_that_repeats_does_not_take_the_ship_from_a_mission_that_waits() {
         let here = [500_000.0, 0.0, 0.0];
         let mut game = LeapGame::new(here, [0.0; 3], 0.0);
@@ -8290,7 +8451,7 @@ mod tests {
         assert_eq!((active_step_parked_ok(&goals, 7), is_indoors(&goals, 7)), (Some(3), false));
         for (due_ms, system, rests) in [(now_ms() + 60_000, 7, true), (now_ms(), 8, true), (now_ms(), 7, false)] {
             let GoalKind::DelegatedStep { next, .. } = &mut goals[0].goal else { panic!("{goals:?}") };
-            *next = Some(NextRound { due_ms, solar_system_id: 7, known: Vec::new() });
+            *next = Some(NextRound { due_ms, solar_system_id: 7, ..NextRound::default() });
             let expected = if rests { (None, true) } else { (Some(3), false) };
             assert_eq!((active_step_parked_ok(&goals, system), is_indoors(&goals, system)), expected, "{due_ms} {system}");
         }
@@ -8488,6 +8649,7 @@ mod tests {
     fn a_failure_repeats_only_with_the_ship_and_its_surroundings_unchanged() {
         let failure = |error: &str, changes, x_m| GoalFailure {
             attempts: 1,
+            started_ms: 0,
             error: error.into(),
             changes,
             position: Some([x_m, 0.0, 0.0]),

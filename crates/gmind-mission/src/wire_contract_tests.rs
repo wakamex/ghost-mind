@@ -1225,8 +1225,8 @@ async fn build_3871971_break_chance_break_warning_held_still_locus_and_other_fue
     use crate::guard::cast_away;
     use ghost_world::safety_filter::WorldState;
 
-    // 1. Exact 3871971 `break_chance` + `break_warning: true` splits a long point hop into 2 legs,
-    //    and a self-turning Emitter (`aligning: false` with decreasing `off_rad`) still aligns cleanly.
+    // 1. A miss chance splits a long point hop into 2 legs, and a self-turning Emitter (`aligning: false` with
+    //    decreasing `off_rad`) still aligns cleanly.
     let mut split_client = MockClient::new();
     seed_real_stillness_combat_env(&mut split_client, true);
     split_client.set_default("list_ships", json!({"count": 0, "ships": []}));
@@ -1244,9 +1244,10 @@ async fn build_3871971_break_chance_break_warning_held_still_locus_and_other_fue
         "get_cast_quote",
         json!({
             "castable": true,
-            "arrival": 0.85,
-            "break_chance": 0.15,
-            "break_warning": true,
+            "arrival": 1.0,
+            "miss_chance": 0.15,
+            "break_chance": null,
+            "break_warning": null,
             "landing_spread": 200.0
         }),
     );
@@ -1300,7 +1301,7 @@ async fn build_3871971_break_chance_break_warning_held_still_locus_and_other_fue
         },
     )
     .await
-    .expect("break_chance/break_warning point hop must split and tolerate self-turning emitters");
+    .expect("a point hop that may miss must split and tolerate self-turning emitters");
     assert_eq!(rep.steps[0].detail["split"], true);
     assert_eq!(rep.steps[0].detail["legs"], 2);
 
@@ -1810,28 +1811,28 @@ async fn cast_refuses_unreachable_arrival_zero_destination_and_enforces_split_fu
         "get_ship_state",
         json!({"ball_id": "9000000000000000001", "in_space": true, "position": [0.0, 0.0, 0.0], "solar_system_id": 30000001, "speed": 0.0}),
     );
-    blocked_client.set_default(
+    let blocked = json!({
+        "castable": true,
+        "arrival": 0.0,
+        "break_chance": 1.0,
+        "break_warning": true,
+        "fuel_kg": 163.0,
+        "fuel_held_kg": 1400.0,
+        "reaches": {
+            "charge": 4.1e16,
+            "cistern": 8.9e16,
+            "fathom": 1.7e16,
+            "lantern_rating": 1.5e18
+        },
+        "warning": "This cast is sure to break on the way (arrival 0.0)"
+    });
+    // Only half way there nothing is in the way. The places beside the point are in the same zone.
+    blocked_client.push_reply("get_cast_quote", blocked.clone());
+    blocked_client.push_reply(
         "get_cast_quote",
         json!({"castable": true, "arrival": 1.0, "fuel_kg": 163.0, "fuel_held_kg": 1400.0}),
     );
-    blocked_client.push_reply(
-        "get_cast_quote",
-        json!({
-            "castable": true,
-            "arrival": 0.0,
-            "break_chance": 1.0,
-            "break_warning": true,
-            "fuel_kg": 163.0,
-            "fuel_held_kg": 1400.0,
-            "reaches": {
-                "charge": 4.1e16,
-                "cistern": 8.9e16,
-                "fathom": 1.7e16,
-                "lantern_rating": 1.5e18
-            },
-            "warning": "This cast is sure to break on the way (arrival 0.0)"
-        }),
-    );
+    blocked_client.set_default("get_cast_quote", blocked);
 
     let steps = parse_mission_str(
         r#"[{"do": "cast", "point": [50000000000.0, 0.0, 0.0], "refuel": false}]"#,
@@ -1868,7 +1869,7 @@ async fn cast_refuses_unreachable_arrival_zero_destination_and_enforces_split_fu
     );
     low_fuel_client.push_reply(
         "get_cast_quote",
-        json!({"castable": true, "arrival": 0.80, "break_chance": 0.20, "break_warning": true, "fuel_kg": 165.0, "fuel_held_kg": 500.0}),
+        json!({"castable": true, "arrival": 1.0, "miss_chance": 0.20, "fuel_kg": 165.0, "fuel_held_kg": 500.0}),
     );
     low_fuel_client.set_default(
         "get_cast_quote",

@@ -466,7 +466,8 @@ fn aim_beside(here: Vec3, body: &Sphere, pass: Pass) -> Option<Beside> {
     (short_m >= 0.0).then(|| Beside { aim, short_m: short_m.sqrt(), done_within_m })
 }
 
-fn square_to(line: Vec3) -> Option<Vec3> {
+/// A direction at a right angle to `line`.
+pub(crate) fn square_to(line: Vec3) -> Option<Vec3> {
     let across = if line[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
     normalize(cross(line, across))
 }
