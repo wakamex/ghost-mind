@@ -1572,6 +1572,19 @@ impl EscapeMode {
 
         // Chain is closed: if we were escaping, wait until the ship has cooled before resolving.
         if self.active {
+            let mut blocked = HashSet::new();
+            blocked.insert(ResourceSlot::HullMotion);
+            blocked.insert(ResourceSlot::MinerOrWeapon);
+            blocked.insert(ResourceSlot::CastSlot);
+            // Whether a way into shade leads past those it left shows only from where its Leap has brought it.
+            if world.ws.leaping && !ends_anywhere {
+                return EscapeTick::Active {
+                    proposals: Vec::new(),
+                    blocked_slots: blocked,
+                    contact_label: "Cooldown".into(),
+                    reason: "waiting for the end of the Leap".into(),
+                };
+            }
             let cool = world.snap.internal_k <= world.snap.overheat_at_k - 50.0;
             if cool {
                 self.active = false;
@@ -1591,10 +1604,6 @@ impl EscapeMode {
                     contact_label,
                 };
             }
-            let mut blocked = HashSet::new();
-            blocked.insert(ResourceSlot::HullMotion);
-            blocked.insert(ResourceSlot::MinerOrWeapon);
-            blocked.insert(ResourceSlot::CastSlot);
             return EscapeTick::Active {
                 proposals: vec![CommandProposal {
                     priority: 0,
@@ -5051,30 +5060,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn escape_mode_does_not_trigger_on_passive_parked_neutral_player_when_chain_is_closed() {
-        let limits = SafetyLimits::default();
-        let snap = crate::safety::snapshot_from_values(
-            &json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
-            &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
-            &json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
-            &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
-            &json!({"ships": [
-                {"ball_id": "neutral-1", "npc": false, "pilot_id": 9999, "pilot_name": "HarmlessMiner", "distance": 12_000.0, "speed": 0.0}
-            ]}),
-            &limits,
-        );
-        assert_eq!(snap.nearby_players.len(), 1);
+    /// What a daemon without modules sees when it looks at `snap`.
+    fn world_of(snap: SafetySnapshot) -> ArbiterWorld {
         let ws = snap.to_world_state(&[]);
-        let cal = SafetyCalibration::default();
-        let env = RiskEnvelope::default();
-        let chain_state = chain(&ws, &env, &cal);
-        assert!(
-            matches!(chain_state, ChainState::Closed { .. }),
-            "parked neutral miner at 12 km must keep chain Closed"
-        );
-
-        let world = ArbiterWorld {
+        let chain_state = chain(&ws, &RiskEnvelope::default(), &SafetyCalibration::default());
+        ArbiterWorld {
             tick: 1,
             now_ms: 1000,
             snap,
@@ -5091,7 +5081,55 @@ mod tests {
             craft_held_reason: None,
             ship_is_busy: false,
             active_duel_assessment: None,
+        }
+    }
+
+    #[test]
+    fn an_escape_is_over_only_where_its_leap_has_brought_the_ship() {
+        let speed_after = |speed_mps: f64| {
+            world_of(crate::safety::snapshot_from_values(
+                &json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": speed_mps}),
+                &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+                &json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+                &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+                &json!({"ships": []}),
+                &SafetyLimits::default(),
+            ))
         };
+        let options = RunOptions::default();
+        let escape = EscapeMode { active: true, recoverable: true, ..EscapeMode::default() };
+        let mut waits = escape.clone();
+        match waits.tick(&speed_after(5_900.0), 0.0, &options) {
+            EscapeTick::Active { proposals, .. } => assert!(proposals.is_empty(), "{proposals:?}"),
+            over => panic!("the ship still flies: {over:?}"),
+        }
+        let at_rest = waits.tick(&speed_after(60.0), 0.0, &options);
+        assert!(matches!(at_rest, EscapeTick::Resolved { .. }), "{at_rest:?}");
+        // A goal that flies on takes the ship over at any speed.
+        let mut stepped_aside = EscapeMode { stepped_aside: true, goal_flies_on: true, ..escape };
+        let flies_on = stepped_aside.tick(&speed_after(5_900.0), 0.0, &options);
+        assert!(matches!(flies_on, EscapeTick::Resolved { .. }), "{flies_on:?}");
+    }
+
+    #[test]
+    fn escape_mode_does_not_trigger_on_passive_parked_neutral_player_when_chain_is_closed() {
+        let limits = SafetyLimits::default();
+        let snap = crate::safety::snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+            &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+            &json!({"ships": [
+                {"ball_id": "neutral-1", "npc": false, "pilot_id": 9999, "pilot_name": "HarmlessMiner", "distance": 12_000.0, "speed": 0.0}
+            ]}),
+            &limits,
+        );
+        assert_eq!(snap.nearby_players.len(), 1);
+        let world = world_of(snap);
+        assert!(
+            matches!(world.chain_state, ChainState::Closed { .. }),
+            "parked neutral miner at 12 km must keep chain Closed"
+        );
         let mut escape = EscapeMode::default();
         let tick = escape.tick(&world, 0.0, &RunOptions::default());
         assert!(
