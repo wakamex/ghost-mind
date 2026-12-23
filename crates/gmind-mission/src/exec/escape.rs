@@ -59,7 +59,8 @@ pub(crate) fn check_stop_or_combat_signal(options: &RunOptions) -> Option<(bool,
             format!("mission \"{goal_id}\" removed from stack manifest"),
         ));
     }
-    let signals = options.signals.as_ref()?;
+    // The next look tells whether such an attack is a reason to leave.
+    let signals = options.signals.as_ref().filter(|_| !options.limits.stands_raiders)?;
     // Whoever gets the ship away takes them up. After a step that only stops it, that is the loop.
     let (hit, locked) = if options.auto_escape {
         (signals.take_under_fire(), signals.take_locked())

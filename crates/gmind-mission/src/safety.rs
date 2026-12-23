@@ -42,6 +42,8 @@ pub struct SafetyLimits {
     /// Whether raiders who could kill the ship before a cast gets it away are a reason to leave even before they
     /// attack. Only for a harvest that has not cut anything yet.
     pub flee_raiders: bool,
+    /// Whether raiders who could not are no reason to leave even when they attack. Only for a mission from its drill on.
+    pub stands_raiders: bool,
     /// Maximum tolerated shell injury points before refusing flight.
     pub max_shell_injuries: f64,
     /// External temperature (K) at or above which the ship is treated as sunlit.
@@ -79,6 +81,7 @@ impl Default for SafetyLimits {
             player_clearance_m: 25_000.0,
             keep_distance: false,
             flee_raiders: false,
+            stands_raiders: false,
             max_shell_injuries: 30.0,
             sunlit_k: 300.0,
             overheat_margin_k: 50.0,
@@ -588,8 +591,13 @@ pub struct SafetySnapshot {
     /// All non-NPC players seen in `list_ships` at any range (sorted by distance).
     #[serde(default)]
     pub all_players: Vec<NearbyShipSummary>,
-    /// What the raiders around the ship could do to it, where `SafetyLimits::flee_raiders` asks for it.
+    /// What the raiders around the ship could do to it, where `SafetyLimits::flee_raiders` asks for it, and during an
+    /// attack also where `SafetyLimits::stands_raiders` does.
     pub raid: Option<Raid>,
+    /// Whether an attack is no reason to leave where `SafetyLimits::stands_raiders` says so: the raiders in view could not
+    /// kill the ship, and no other player is there who could have fired the shots.
+    pub stands_raiders: bool,
+    /// Those who attack or lock the ship, unless it stands that.
     pub aggressors: Vec<NearbyShipSummary>,
 }
 
@@ -1875,7 +1883,13 @@ pub fn snapshot_from_values(
     aggressors.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
     let hull_hp = vitals["hull_hp"].as_f64().unwrap_or(0.0);
     let hull_damage = vitals["hull_damage"].as_f64().unwrap_or(0.0);
-    let raid = limits.flee_raiders.then(|| Raid::new(raiders_in(ships), hull_hp - hull_damage));
+    let raid = (limits.flee_raiders || limits.stands_raiders).then(|| Raid::new(raiders_in(ships), hull_hp - hull_damage));
+    let could_kill = raid.as_ref().is_some_and(Raid::must_leave);
+    let stands_raiders = limits.stands_raiders && all_players.is_empty() && !could_kill;
+    let raid = raid.filter(|_| limits.flee_raiders || !aggressors.is_empty());
+    if stands_raiders {
+        aggressors.clear();
+    }
 
     let effect_entry = |needle: &str| -> Option<&Value> {
         shell["effects"].as_array()?.iter().find(|e| {
@@ -1964,6 +1978,7 @@ pub fn snapshot_from_values(
         nearby_players,
         all_players,
         raid,
+        stands_raiders,
         aggressors,
     }
 }
@@ -2158,7 +2173,7 @@ pub fn evaluate_inflight(
         SafetyVerdict::Safe => Vec::new(),
         SafetyVerdict::Refuse(r) => r,
     };
-    if snapshot.hull_damage > baseline_hull_damage + 0.5 {
+    if snapshot.hull_damage > baseline_hull_damage + 0.5 && !snapshot.stands_raiders {
         reasons.push(format!(
             "hull damage increased from {:.1} to {:.1}",
             baseline_hull_damage, snapshot.hull_damage

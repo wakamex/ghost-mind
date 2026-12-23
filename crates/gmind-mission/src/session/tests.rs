@@ -5,6 +5,7 @@ use crate::arbiter::tests::{prints, temp_dir};
 use crate::daemon::{
     DAEMON_LEASE_RENEW_S, DEFAULT_DEADMAN_TIMEOUT_S, PluginHook, write_park_request, write_stop_request,
 };
+use crate::exec::gun_game::{Gun, Npc};
 use crate::exec::leap_game::{Change, LeapGame, PRINTER_ID};
 use crate::overlay::LocalOverlay;
 use crate::runner::{RunReport, run_mission};
@@ -2449,6 +2450,64 @@ async fn a_ship_with_nothing_to_get_away_with_goes_on_among_strangers() {
         game.attackers = attackers;
         let (_, log) = watch_game(&mut game, tag, 60, Some(&route)).await;
         assert_eq!(named(&log, "mission_done").len(), done, "{tag}: {log:#?}");
+    }
+}
+
+/// A ship in a wide shadow with a gun, not fully charged, and a raider 14 km away that attacks it from 5 s on and hits it
+/// three times.
+fn game_beside_a_raider() -> LeapGame {
+    let ship = [500_000.0, 0.0, 0.0];
+    let mut game = LeapGame::new(ship, [0.0; 3], 0.0);
+    game.rock = Some(([410_000.0, 0.0, 0.0], 60_000.0));
+    (game.gun, game.capacitor_mj) = (Some(Gun::default()), 100.0);
+    game.npcs = vec![Npc::new("npc-1", "Frail Mycena", add(ship, [0.0, 14_000.0, 0.0]))];
+    (game.npcs[0].locks_s, game.hits) = (5.0, vec![(8.0, 40.0), (20.0, 40.0), (40.0, 40.0)]);
+    game
+}
+
+#[tokio::test(start_paused = true)]
+async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_the_ship() {
+    // Through the shadow. The raider hits the ship twice while it charges up for the first Leap.
+    let fly = |x: f64| json!({"do": "travel", "point": [x, 0.0, 0.0], "gap": 100});
+    let (wait, drill) = (json!({"do": "wait", "seconds": 20}), json!({"do": "kite_drill", "max_shots": 2}));
+    let ends_with_a_lock = json!({"do": "kite_drill", "max_shots": 2, "break_on_lock": true});
+    let add_stranger = |game: &mut LeapGame| {
+        game.players = vec![("Stranger", [500_000.0, -200_000.0, 0.0], [0.0; 3])];
+    };
+    // They could kill the ship from up to 41.6 km away, but do not attack it.
+    let add_strong_raiders = |game: &mut LeapGame| {
+        game.raiders = vec![("Shambler", [500_000.0, 35_000.0, 0.0], [0.0; 3]); 3];
+    };
+    // These do, also once a Leap has brought it farther away.
+    let add_strong_attackers = |game: &mut LeapGame| {
+        game.raiders = vec![("Shambler", [500_000.0, 35_000.0, 0.0], [0.0; 3]); 3];
+        (game.attackers, game.npcs, game.hits) = (vec!["Shambler"], vec![], vec![]);
+    };
+    let as_it_is = |_: &mut LeapGame| {};
+    for (tag, first, beside, leaves) in [
+        ("raider", &drill, as_it_is as fn(&mut LeapGame), None),
+        ("raider_and_player", &drill, add_stranger, Some(8.0..9.0)),
+        ("strong_raiders", &drill, add_strong_raiders, Some(5.0..7.0)),
+        ("strong_attackers", &drill, add_strong_attackers, Some(0.0..2.0)),
+        ("raider_who_ends_the_drill", &ends_with_a_lock, as_it_is, Some(5.0..7.0)),
+        ("raider_without_drill", &wait, as_it_is, Some(5.0..7.0)),
+    ] {
+        let mut game = game_beside_a_raider();
+        beside(&mut game);
+        let mission = json!([first, fly(800_000.0), fly(700_000.0)]).to_string();
+        let (_, log) = watch_game(&mut game, tag, 160, Some(&mission)).await;
+        // The raider still attacks the ship when the mission is over, and then it leaves.
+        let done_s = told(&log, "mission_done").first().map(|done| done.1);
+        assert_eq!(done_s.is_some(), leaves.is_none(), "{tag}: {:?}", named(&log, "goal_failed"));
+        let errors = named(&log, "goal_error");
+        assert!(leaves.is_some() || errors.is_empty(), "{tag}: {errors:?}");
+        let left_s: Vec<f64> = escapes(&log).iter().map(|span| span.start).collect();
+        let due_s = leaves.unwrap_or_else(|| done_s.unwrap()..done_s.unwrap() + 1.0);
+        assert!(left_s.len() == 1 && due_s.contains(&left_s[0]), "{tag}: left at {left_s:?}, not in {due_s:?}");
+        // It gets away from someone who attacks it, not only from who might.
+        let orders = named(&log, "arbiter");
+        let escape = orders.iter().find(|order| order["goal_id"] == "P0:safety").unwrap();
+        assert!(escape["reason"].as_str().unwrap().contains("Hit"), "{tag}: {escape}");
     }
 }
 

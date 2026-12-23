@@ -564,7 +564,7 @@ pub async fn evaluate_guard_chain(
 ) -> (WorldState, ChainState) {
     let mut ws = build_live_world_state(client, snap, &options.overlay.avoid_zones).await;
     options.add_known_shade(snap.solar_system_id, &mut ws);
-    if snap.hull_damage > baseline_hull_damage + 0.5 {
+    if snap.hull_damage > baseline_hull_damage + 0.5 && !snap.stands_raiders {
         ws.threats.hull_damage_rose = true;
     }
     mark_group_fire(&mut ws, snap);
@@ -1806,6 +1806,7 @@ mod tests {
             nearby_players: Vec::new(),
             all_players: Vec::new(),
             raid: None,
+            stands_raiders: false,
             aggressors: Vec::new(),
         };
         let plan = BackupPlan {

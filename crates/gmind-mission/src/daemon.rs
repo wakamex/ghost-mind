@@ -3299,6 +3299,7 @@ mod tests {
                 nearby_players: vec![ship.clone()],
                 all_players: vec![ship],
                 raid: None,
+                stands_raiders: false,
                 aggressors: Vec::new(),
             }
         };

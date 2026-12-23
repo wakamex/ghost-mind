@@ -16,7 +16,7 @@ use crate::arbiter::{
     GoalTick, IndustryJobState, IndustrySlot, PendingIntent, ResourceSlot, ShipCommand, StackWatch, active_step_parked_ok,
     arbitrate, assess_live_duel, book_craft, book_round, current_step, escape_needed, execute_arbiter_command,
     flees_raiders, flies_on, goal_contains_craft, is_indoors, is_safe_but_hurt, leave_lookout, log_order, mark_one_shot_goal_completed,
-    mission_to_active_goal, parse_industry_slots, progress_of, retire, should_use_leap, want_ship,
+    mission_to_active_goal, parse_industry_slots, progress_of, retire, should_use_leap, stands_raiders, want_ship,
 };
 use crate::daemon::{
     CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, ContactTracker, DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S,
@@ -592,6 +592,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let system = self.ship.system.unwrap_or(0);
         limits.indoors = is_indoors(&self.state.goals, system);
         limits.flee_raiders |= flees_raiders(&self.state.goals, system);
+        // Once the ship gets away from raiders, each who attacks it counts.
+        limits.stands_raiders = !self.escape.active
+            && want_ship(&self.state.goals, system).next().is_some_and(|goal| stands_raiders(&goal.goal));
         let (mut snap, extras) = match read_live_tick_batch(self.client, &limits, &mut self.polls).await {
             Err(err) if is_system_loading(&err) => {
                 self.wait_for_system().await;
@@ -827,8 +830,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         ws
     }
 
-    /// Takes up what the events tell of hits and locks. Returns whether there were any since the last tick, and the hull
-    /// damage that is no new hit.
+    /// Takes up what the events tell of hits and locks. Returns whether there were any since the last tick that count, and
+    /// the hull damage that is no new hit.
     fn note_attacks(&mut self, snap: &SafetySnapshot, ws: &mut WorldState) -> (bool, f64) {
         let nearest = snap
             .all_players
@@ -842,12 +845,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.lens_tracker.prune_stale(now_ms());
 
         let (hit, locked) = (self.signals.take_under_fire(), self.signals.take_locked());
+        let (hit, locked) = (hit && !snap.stands_raiders, locked && !snap.stands_raiders);
         ws.threats.under_active_fire |= hit;
         ws.threats.attacking_me |= hit;
         ws.threats.targeting_me |= locked;
         let may_rest = snap.is_shaded(self.options.limits.sunlit_k) || snap.cannot_move() || self.escape.rests_here;
         let is_over = self.ship.fight.is_over(self.started.elapsed(), hit || locked, snap, may_rest);
-        let got_away = self.signals.take_got_away() || is_over;
+        let got_away = self.signals.take_got_away() || is_over || snap.stands_raiders;
         let base_hull = hull_base(&mut self.ship.base_hull, snap.hull_damage, got_away);
         ws.threats.hull_damage_rose |= snap.hull_damage > base_hull + 0.5;
         (hit || locked, base_hull)
@@ -1502,6 +1506,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if !options.exempt_from_bingo && !is_own(&win.goal_id) {
             options.active_goal_id = Some(win.goal_id.clone());
         }
+        let goal = self.state.goals.iter().find(|goal| goal.id == win.goal_id);
+        options.limits.stands_raiders = goal.is_some_and(|goal| stands_raiders(&goal.goal));
         let before = progress_of(&mut self.state.goals, &win.goal_id).map(|kept| kept.clone()).unwrap_or_default();
         options.progress = Arc::new(Progress::from(before.clone()));
         let started_ms = now_ms();

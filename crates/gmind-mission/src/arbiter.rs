@@ -1677,6 +1677,23 @@ pub(crate) fn flees_raiders(goals: &[ActiveGoal], solar_system_id: u64) -> bool 
     matches!(first_step(goals, solar_system_id), Some(Step::Harvest { .. }))
 }
 
+/// Whether a goal is at its drill or past it, so that raiders who attack the ship are no reason to leave by themselves.
+/// They are for a drill that breaks off when its targets lock the ship, and for what comes after it.
+pub(crate) fn stands_raiders(goal: &GoalKind) -> bool {
+    let flown = match goal {
+        GoalKind::Sequence { steps, cursor } => &steps[..steps.len().min(cursor + 1)],
+        step => std::slice::from_ref(step),
+    };
+    let stands = |step: &GoalKind| match step {
+        GoalKind::DelegatedStep { step, .. } => match **step {
+            Step::KiteDrill { break_on_lock, .. } => Some(break_on_lock != Some(true)),
+            _ => None,
+        },
+        _ => None,
+    };
+    flown.iter().rev().find_map(stands).unwrap_or(false)
+}
+
 /// Whether the step that a goal is at takes the ship on from wherever an escape has left it.
 pub(crate) fn flies_on(goal: &GoalKind) -> bool {
     let stays = |step: &GoalKind| {
@@ -2165,6 +2182,26 @@ pub(crate) mod tests {
         };
         assert_eq!([2, 3].map(has_ship), ["mission", "next"].map(|id| Some(id.to_owned())));
         assert!(!goal_of(r#"[{"do": "wait", "seconds": 5}, {"do": "craft", "recipe_id": 1}]"#).needs_ship());
+    }
+
+    #[test]
+    fn a_goal_stands_raiders_from_a_drill_on_unless_that_breaks_off_when_they_lock_the_ship() {
+        let (wait, drill) = (r#"{"do": "wait", "seconds": 5}"#, r#"{"do": "kite_drill"}"#);
+        let breaks_off = r#"{"do": "kite_drill", "break_on_lock": true}"#;
+        for (steps, expected) in [
+            ([wait, drill, wait], [false, true, true]),
+            ([drill, breaks_off, wait], [true, false, false]),
+            ([breaks_off, wait, drill], [false, false, true]),
+        ] {
+            let stands_at = |done| {
+                let mut goal = goal_of(&format!("[{}]", steps.join(", ")));
+                let GoalKind::Sequence { cursor, .. } = &mut goal.goal else { panic!("{goal:?}") };
+                *cursor = done;
+                stands_raiders(&goal.goal)
+            };
+            assert_eq!([0, 1, 2].map(stands_at), expected, "{steps:?}");
+        }
+        assert!(stands_raiders(&goal_of(&format!("[{drill}]")).goal));
     }
 
     /// A cool ship in shade.
@@ -2800,6 +2837,7 @@ pub(crate) mod tests {
             nearby_players: Vec::new(),
             all_players: Vec::new(),
             raid: None,
+            stands_raiders: false,
             aggressors: Vec::new(),
         };
         let world1 = ArbiterWorld {
@@ -2919,6 +2957,7 @@ pub(crate) mod tests {
             nearby_players: Vec::new(),
             all_players: Vec::new(),
             raid: None,
+            stands_raiders: false,
             aggressors: Vec::new(),
         };
 
