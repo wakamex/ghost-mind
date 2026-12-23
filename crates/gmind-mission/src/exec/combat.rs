@@ -967,7 +967,7 @@ pub(crate) async fn shoot_back(
     if (lead_s - SKILL_SHOT_FIRE_DELAY_S) * DEFAULT_SLUG_SPEED_MPS > SLUG_REACH_M {
         return not_now("the target is beyond the reach of a slug");
     }
-    let ships = client.call("list_ships", json!({})).await?;
+    let ships = list_ships(client).await?;
     let mut others = ships["ships"].as_array().cloned().unwrap_or_default();
     others.retain(|ship| ball_id_text(&ship["ball_id"]).as_deref() != Some(target));
     if !line_is_clear(client, sight.ship, aim, &others).await {

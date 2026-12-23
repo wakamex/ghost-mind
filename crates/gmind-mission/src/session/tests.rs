@@ -3352,6 +3352,17 @@ async fn fight_back_holds_fire_while_another_player_is_near_the_line() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn fight_back_fires_past_an_npc_that_the_game_lists_for_a_while_without_details() {
+    let mut game = attacked("fire_weapon", [0.0; 3]);
+    // Behind the attacker, on the line of fire.
+    game.npcs = vec![Npc::new("npc-1", "Frail Mycena", [500_000.0, 0.0, 30_000.0])];
+    game.later = vec![(6.0, |game| game.untold = Some("npc-1"))];
+    watch_fight(&mut game, "npc_without_details", 3_600, 30).await;
+    let shots = &game.gun.as_ref().unwrap().shots;
+    assert!(shots.iter().any(|shot| shot.0 > 6.0), "{shots:?}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn fight_back_gets_away_when_the_aimed_gun_cannot_fire() {
     for tag in ["out_of_slugs", "short_of_capacitor"] {
         let mut game = attacked("fire_weapon", [0.0; 3]);
