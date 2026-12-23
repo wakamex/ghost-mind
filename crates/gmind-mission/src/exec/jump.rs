@@ -1,14 +1,15 @@
-//! Jumping through a gate: the way to it, and the jump as soon as the ship is near enough.
+//! Jumping through a gate: the way to it, by a cast when it is far, and the jump as soon as the ship is near enough.
 
 use crate::daemon::extract_system_security;
 use crate::exec::ExecContext;
+use crate::exec::cast::{CAST_UNREACHABLE, execute_cast};
 use crate::exec::flight::{fly_object_guarded, wait_for_flight_unsuppressed};
 use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, travel_to_gate};
 use crate::exec::pace::{Patience, SOON};
 use crate::resolve::{place_told, resolve_stargate, resolve_target};
-use crate::runner::RunOptions;
+use crate::runner::{RunOptions, on_heap};
 use crate::safety::{certify_jump_live, ensure_certified, read_safety_snapshot};
-use crate::step::Target;
+use crate::step::{Step, Target};
 use anyhow::{Context, Result, bail};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
@@ -30,7 +31,7 @@ const JUMP_RETRY_APPROACH_GAP_M: f64 = 1_000.0;
 /// How long to wait for the system behind a gate to load. The game's reference says to try again in a minute.
 const SYSTEM_LOADS: Duration = Duration::from_secs(180);
 
-/// Upper bound (m) on how far `execute_jump` will approach on grid without casting closer first.
+/// How far the ship flies to a gate. It casts to one that is farther away, which ends 60 km from the gate.
 const JUMP_MAX_APPROACH_DIST_M: f64 = 500_000.0;
 
 /// Maximum sublight approach cycles when `fly_to` terminates early while still closing.
@@ -43,6 +44,80 @@ fn is_jump_out_of_range_error(msg: &str) -> bool {
         || lower.contains("too_far")
         || lower.contains("out_of_range")
         || lower.contains("out of range")
+}
+
+/// A gate, as the game tells of it from where the ship is.
+pub(crate) struct Gate {
+    pub(crate) label: String,
+    pub(crate) ball_id: Option<String>,
+    /// What a cast to it is ordered with.
+    pub(crate) target_id: Option<u64>,
+    /// The answer to `get_direction`.
+    way: Option<Value>,
+    /// 0 when the game does not tell it. The jump then shows whether the gate is near enough.
+    pub(crate) distance_m: f64,
+}
+
+impl Gate {
+    pub(crate) async fn find(
+        client: &mut impl GhostClient,
+        gate_to: Option<&str>,
+        target: Option<&Target>,
+    ) -> Result<Self> {
+        let (label, ball_id, target_id, listed_m) = if let Some(system) = gate_to {
+            let gate = resolve_stargate(client, system).await?;
+            (format!("gate_to:{system}"), gate.ball_id, gate.target_id, gate.distance_m)
+        } else if let Some(target) = target {
+            let found = resolve_target(client, target).await?;
+            (target.describe(), Some(found.ball_id), None, found.distance_m)
+        } else {
+            bail!("jump requires gate_to or target");
+        };
+        let Some(ball_id) = ball_id else {
+            // Only the list of cast targets has it.
+            return Ok(Self { label, ball_id, target_id, way: None, distance_m: f64::INFINITY });
+        };
+        let way = client.call("get_direction", json!({"ball_id": ball_id})).await.ok();
+        let told_m = way.as_ref().and_then(|way| way["distance"].as_f64());
+        let distance_m = told_m.or(Some(listed_m).filter(|m| m.is_finite())).unwrap_or(0.0);
+        Ok(Self { label, ball_id: Some(ball_id), target_id, way, distance_m })
+    }
+
+    pub(crate) fn is_far(&self) -> bool {
+        self.distance_m > JUMP_MAX_APPROACH_DIST_M
+    }
+
+    /// Whether the ship has to cast to it, which it can only do to a gate given as `gate_to`.
+    pub(crate) fn takes_cast(&self) -> Result<bool> {
+        if self.is_far() && self.target_id.is_none() {
+            bail!(self.too_far());
+        }
+        Ok(self.is_far())
+    }
+
+    fn too_far(&self) -> String {
+        format!(
+            "Stargate {} is {:.1} km away (> {:.0} km max jump approach; cast closer first)",
+            self.label,
+            self.distance_m / 1_000.0,
+            JUMP_MAX_APPROACH_DIST_M / 1_000.0
+        )
+    }
+}
+
+/// Whether a jump casts to its gate, which `is_far` from where the ship is now, after the steps `before` it.
+pub(crate) fn casts_to_gate<'a>(
+    gate_to: Option<&str>,
+    is_far: bool,
+    before: impl DoubleEndedIterator<Item = &'a Step>,
+) -> bool {
+    match before.rev().find(|step| step.goes_far()) {
+        None => is_far,
+        Some(Step::Cast { gate_to: Some(at), .. }) => gate_to.is_some_and(|to| !to.eq_ignore_ascii_case(at)),
+        // An id in front of a jump is that of its gate.
+        Some(Step::Cast { target_id: Some(_), .. }) => false,
+        Some(_) => gate_to.is_some(),
+    }
 }
 
 /// Orders a jump, and orders it again while the server still loads the system on the other side. The game holds
@@ -71,54 +146,27 @@ pub(crate) async fn execute_jump(
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<Value> {
-    let snap = read_safety_snapshot(client, &options.limits).await?;
-    ensure_certified(
-        "jump",
-        certify_jump_live(client, &snap, &options.overlay.avoid_zones).await,
-    )?;
-    let start_system = snap.solar_system_id;
-
-    let (ball_id, label, resolved_dist_m) = if let Some(g) = gate_to {
-        let gate = resolve_stargate(client, g).await?;
-        let bid = gate
-            .ball_id
-            .with_context(|| format!("Stargate to \"{g}\" not visible on local overview"))?;
-        (
-            bid,
-            format!("gate_to:{g}"),
-            gate.distance_m.is_finite().then_some(gate.distance_m),
-        )
-    } else if let Some(t) = target {
-        let resolved = resolve_target(client, t).await?;
-        (
-            resolved.ball_id,
-            t.describe(),
-            resolved
-                .distance_m
-                .is_finite()
-                .then_some(resolved.distance_m),
-        )
-    } else {
-        bail!("jump requires gate_to or target");
+    let mut cast = Value::Null;
+    let (snap, gate) = loop {
+        let snap = read_safety_snapshot(client, &options.limits).await?;
+        ensure_certified(
+            "jump",
+            certify_jump_live(client, &snap, &options.overlay.avoid_zones).await,
+        )?;
+        let gate = Gate::find(client, gate_to, target).await?;
+        if !gate.takes_cast()? {
+            break (snap, gate);
+        }
+        // Another cast would take the same fuel again and end no nearer.
+        if !cast.is_null() {
+            bail!("{CAST_UNREACHABLE}: after a cast, {}", gate.too_far());
+        }
+        // A way through several gates takes more fuel than the tank holds.
+        cast = on_heap(|| execute_cast(client, gate_to, None, None, true, baseline_hull_damage, options)).await?;
     };
-
-    let dir_reply = client
-        .call("get_direction", json!({"ball_id": ball_id}))
-        .await
-        .ok();
-    let mut dist = dir_reply
-        .as_ref()
-        .and_then(|d| d["distance"].as_f64())
-        .or(resolved_dist_m)
-        .unwrap_or(0.0);
-
-    if dist > JUMP_MAX_APPROACH_DIST_M {
-        bail!(
-            "Stargate {label} is {:.1} km away (> {:.0} km max jump approach; cast closer first)",
-            dist / 1_000.0,
-            JUMP_MAX_APPROACH_DIST_M / 1_000.0
-        );
-    }
+    let start_system = snap.solar_system_id;
+    let Gate { label, ball_id, way: dir_reply, distance_m: mut dist, .. } = gate;
+    let ball_id = ball_id.with_context(|| format!("Stargate {label} not visible on local overview"))?;
 
     // Long Stargate approaches (e.g. landing 12-500 km off-gate after a site cast) go by Leap first, instead of
     // crawling sublight for minutes and timing out `max_flight_polls`.
@@ -256,6 +304,7 @@ pub(crate) async fn execute_jump(
                 return Ok(json!({
                     "gate": label,
                     "gate_type": gate_type,
+                    "cast": cast,
                     "from_system": start_system,
                     "to_system": new_sys,
                     "dest_security": dest_security,
@@ -264,7 +313,7 @@ pub(crate) async fn execute_jump(
             }
         }
     }
-    Ok(json!({"gate": label, "gate_type": gate_type, "jumped": true}))
+    Ok(json!({"gate": label, "gate_type": gate_type, "cast": cast, "jumped": true}))
 }
 
 #[cfg(test)]
@@ -287,6 +336,62 @@ mod tests {
         run_mission(&mut game, &jump, &RunOptions::default()).await.unwrap();
         assert_eq!((game.engaged.len(), game.flown_from.len()), (1, 2), "one Leap, one flight more");
         assert_eq!(game.jump_stage(), 3, "ended {:.1} s after the order", game.time_s - game.jumped_s.unwrap());
+    }
+
+    #[test]
+    fn a_jump_takes_a_cast_of_its_own_after_a_cast_to_another_gate() {
+        let casts_after = |cast: Value, gate_to: Option<&str>| {
+            let cast = parse_mission_str(&json!([cast]).to_string()).unwrap();
+            casts_to_gate(gate_to, true, cast.iter().map(|before| &before.step))
+        };
+        let after_gate = |at: &str| casts_after(json!({"do": "cast", "gate_to": at}), Some("SYS-C"));
+        assert_eq!(["SYS-C", "sys-c", "SYS-B"].map(after_gate), [false, false, true]);
+        // The game casts to a gate, not to a ball.
+        let to_point = json!({"do": "cast", "point": [9.0e9, 0.0, 0.0]});
+        assert_eq!([Some("SYS-C"), None].map(|gate_to| casts_after(to_point.clone(), gate_to)), [true, false]);
+    }
+
+    #[tokio::test]
+    async fn a_gate_that_only_the_cast_targets_name_is_far() {
+        let mut client = MockClient::new();
+        client.set_default("list_overview", json!({"objects": []}));
+        client.set_default("list_cast_targets", json!({"targets": [{"kind": "site", "target_id": 9, "name": "SYS-B"}]}));
+        let gate = Gate::find(&mut client, Some("SYS-B"), None).await.unwrap();
+        assert_eq!((gate.ball_id.clone(), gate.takes_cast().unwrap()), (None, true));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_jump_casts_once_to_a_gate_that_is_too_far_to_fly_to() {
+        const NEAR_M: f64 = 400_000.0;
+        const FAR_M: f64 = 2.0e9;
+        const LANDS_M: f64 = 60_000.0;
+        let gate = [500_000.0, 0.0, 0.0];
+        let by_name = json!({"do": "jump", "gate_to": "SYS-B"});
+        // The game casts to a gate, not to a ball.
+        let by_ball = json!({"do": "jump", "target": "gate-1"});
+        for (case, away_m, landing_m, jump, fuel_kg, casts, why) in [
+            ("near", NEAR_M, LANDS_M, &by_name, 900.0, 0, None),
+            ("far", FAR_M, LANDS_M, &by_name, 900.0, 1, None),
+            ("far, with the fuel in the hold", FAR_M, LANDS_M, &by_name, 100.0, 1, None),
+            ("far, and the cast ends far off", FAR_M, 700_000.0, &by_name, 900.0, 1, Some(CAST_UNREACHABLE)),
+            ("far, by its ball", FAR_M, LANDS_M, &by_ball, 900.0, 0, Some("cast closer first")),
+        ] {
+            let mut game = LeapGame::new(add(gate, [0.0, 0.0, away_m]), gate, 140.0);
+            (game.gate, game.gate_landing_m) = (Some((gate, 18_200.0)), landing_m);
+            (game.fuel_kg, game.tank_kg, game.hold_kg) = (fuel_kg, 999.0, 1_000.0 - fuel_kg);
+            let jump = parse_mission_str(&json!([jump]).to_string()).unwrap();
+            let done = run_mission(&mut game, &jump, &RunOptions::default()).await;
+            assert_eq!(game.casts.len(), casts, "{case}");
+            assert!(game.fuel_kg > 700.0, "{case}: {} kg left in the tank", game.fuel_kg);
+            assert_eq!(game.jump_stage(), if why.is_none() { 3 } else { 0 }, "{case}");
+            match (done, why) {
+                (Ok(done), None) => assert_eq!(done.steps[0].detail["cast"].is_null(), casts == 0, "{case}"),
+                (done, why) => {
+                    let error = format!("{:#}", done.expect_err(case));
+                    assert!(why.is_some_and(|why| error.contains(why)), "{case}: {error}");
+                }
+            }
+        }
     }
 
     #[cfg(unix)]

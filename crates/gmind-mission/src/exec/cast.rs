@@ -66,7 +66,7 @@ const LANDS_BESIDE_M: [f64; 2] = [20_000.0, LONGEST_LOOK_M];
 pub(crate) const CAST_WAY_BLOCKED: &str = "the way of the cast is blocked";
 
 /// Error of a cast that would break farther on, at the end of its way.
-const CAST_UNREACHABLE: &str = "cast destination unreachable";
+pub(crate) const CAST_UNREACHABLE: &str = "cast destination unreachable";
 
 /// Error of a cast that ended at someone else's Locus, which may be a trap.
 pub(crate) const CAUGHT_BY_OTHERS: &str = "caught by a Locus that is not ours";

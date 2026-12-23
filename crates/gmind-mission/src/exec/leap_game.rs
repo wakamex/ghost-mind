@@ -102,6 +102,7 @@ const CARGO_S: f64 = 3.0;
 /// A stack of junk, of which every wreck holds one.
 const JUNK_M3: f64 = 24.0;
 const GATE_REACH_M: f64 = 2_500.0;
+const GATE_ITEM_ID: u64 = 9;
 /// Times after the order to jump at which the game names the next system, has the ship nowhere, and has
 /// it there, and at which its Strain ends.
 const JUMP_S: [f64; 4] = [6.0, 6.7, 8.4, 13.8];
@@ -430,6 +431,10 @@ pub(crate) struct LeapGame {
     pub drawing: &'static str,
     /// Centre and radius of a stargate to SYS-B, system 30,000,002.
     pub gate: Option<(Vec3, f64)>,
+    /// How far from the gate a cast to it comes down.
+    pub gate_landing_m: f64,
+    /// The outside temperature that quotes tell for the landing.
+    pub landing_k: Option<f64>,
     /// When the ship was sent through the gate.
     pub jumped_s: Option<f64>,
     /// How long each of the next orders to jump is held until it is refused, because SYS-B still loads.
@@ -706,6 +711,8 @@ impl LeapGame {
             gate: None,
             jumped_s: None,
             gate_loads_s: VecDeque::new(),
+            gate_landing_m: 60_000.0,
+            landing_k: None,
             players: Vec::new(),
             raiders: Vec::new(),
             attackers: Vec::new(),
@@ -921,6 +928,16 @@ impl LeapGame {
         TURN_RAD_S * (self.lined_up_s - self.time_s).max(0.0)
     }
 
+    /// Where a cast ordered with `args` comes down.
+    fn cast_to(&self, args: &Value) -> Vec3 {
+        if args["target_id"] == GATE_ITEM_ID {
+            let (centre, radius) = self.gate.unwrap();
+            let back = normalize(sub(self.position, centre)).unwrap();
+            return add(centre, scale(back, radius + self.gate_landing_m));
+        }
+        ["x", "y", "z"].map(|axis| args[axis].as_f64().unwrap())
+    }
+
     fn quote(&self, to: Vec3) -> Value {
         let distance_m = norm(sub(to, self.position));
         let too_far = if distance_m > self.reach_m { 0.18 } else { 0.0 };
@@ -929,7 +946,7 @@ impl LeapGame {
             "arrival": 1.0 - breaks,
             "break_chance": (breaks > 0.0).then_some(breaks),
             "break_warning": breaks > 0.1,
-            "castable": true, "cooldown_s": 0.0, "landing_spread": 8.2,
+            "castable": true, "cooldown_s": 0.0, "landing_spread": 8.2, "external_k": self.landing_k,
             "distance": distance_m,
             "fuel_kg": CAST_FUEL_KG, "fuel_held_kg": self.fuel_kg, "fuel_short": false,
             "reaches": {"charge": 4.1e16, "fathom": self.reach_m}
@@ -1575,7 +1592,7 @@ impl LeapGame {
                 {"label": "Mass", "value": self.mass_kg},
                 {"label": "Inertia Modifier", "value": 2.1 * self.inertia_times}
             ]}]}),
-            "get_cast_quote" => self.quote([at("x"), at("y"), at("z")]),
+            "get_cast_quote" => self.quote(self.cast_to(args)),
             "directional_scan" if self.scanning => {
                 return Some(Err(anyhow!(GameError::new(-32000, "busy", "module busy"))));
             }
@@ -1592,7 +1609,7 @@ impl LeapGame {
                 json!({"issued": true})
             }
             "cast_plot" => {
-                self.plotted = Some([at("x"), at("y"), at("z")]);
+                self.plotted = Some(self.cast_to(args));
                 self.plots.extend(self.plotted);
                 self.lined_up_s = self.time_s + 3.0;
                 json!({"aligning": true})
@@ -1704,7 +1721,7 @@ impl LeapGame {
                 let shows_gate = self.jump_stage() == 0 && args["lootable_only"] != true;
                 let gate = self.gate.filter(|_| shows_gate).map(|(centre, radius)| json!({
                     "ball_id": "gate-1", "group_name": "Stargate", "name": "Stargate (SYS-B)",
-                    "item_id": 9, "distance": norm(sub(centre, self.position)) - radius
+                    "item_id": GATE_ITEM_ID, "distance": norm(sub(centre, self.position)) - radius
                 }));
                 json!({"objects": near.chain(gate).collect::<Vec<Value>>()})
             }

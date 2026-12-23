@@ -1,5 +1,6 @@
 //! What a dry run tells of each step, without an order to the ship.
 
+use crate::exec::jump::{Gate, casts_to_gate};
 use crate::exec::pickup::{lootable_within, matching_loot_targets};
 use crate::exec::shade;
 use crate::resolve::{
@@ -8,12 +9,64 @@ use crate::resolve::{
 };
 use crate::runner::{OBJECT_GAP_M, POINT_GAP_M, RunOptions, StepOutcome};
 use crate::safety::read_safety_snapshot;
-use crate::step::{ModuleTarget, Step, Target, TypeTarget};
+use crate::step::{MissionStep, ModuleTarget, Step, Target, TypeTarget};
 use anyhow::{Result, bail};
 use gmind_client::GhostClient;
 use serde_json::json;
 
-pub(crate) async fn plan_step_dry_run(
+/// Tells what each step would do. The game shows what is around the ship now, so a step whose target will be somewhere else
+/// is told as `unseen`.
+pub(crate) async fn preview(
+    client: &mut impl GhostClient,
+    steps: &[MissionStep],
+    options: &RunOptions,
+) -> Result<Vec<StepOutcome>> {
+    let mut outcomes = Vec::with_capacity(steps.len());
+    for (idx, MissionStep { step, .. }) in steps.iter().enumerate() {
+        let before = || steps[..idx].iter().map(|ms| &ms.step);
+        let is_unseen = match step {
+            // The game shows the gates of the whole system.
+            Step::Cast { gate_to: Some(_), .. } | Step::Jump { gate_to: Some(_), .. } => before().any(Step::leaves_system),
+            _ => has_target_nearby(step) && before().any(Step::goes_far),
+        };
+        let mut outcome = if is_unseen {
+            let detail = json!({"action": step.kind(), "unseen": true});
+            StepOutcome { index: idx, step: step.kind().into(), status: "dry_run".into(), detail }
+        } else {
+            plan_step_dry_run(client, idx, step, options).await?
+        };
+        match step {
+            Step::Cast { .. } => outcome.detail["casts"] = json!(1),
+            Step::Jump { gate_to, .. } => {
+                let casts = casts_to_gate(gate_to.as_deref(), outcome.detail["casts"] == 1, before());
+                outcome.detail["casts"] = json!(u8::from(casts));
+            }
+            _ => {}
+        }
+        outcomes.push(outcome);
+    }
+    Ok(outcomes)
+}
+
+/// Whether the target of a step is something that the game shows only near the ship.
+fn has_target_nearby(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::Travel { target: Some(_), .. }
+            | Step::Shade { .. }
+            | Step::Harvest { .. }
+            | Step::TakeNearby { .. }
+            | Step::LootNearby { .. }
+            | Step::Dock { .. }
+            | Step::BoardShip { .. }
+            | Step::SetAssemblyPower { .. }
+            | Step::SetAssemblyModuleOnline { .. }
+            | Step::StaticCast { .. }
+            | Step::Jump { .. }
+    )
+}
+
+async fn plan_step_dry_run(
     client: &mut impl GhostClient,
     idx: usize,
     step: &Step,
@@ -196,16 +249,9 @@ pub(crate) async fn plan_step_dry_run(
             json!({"action": "laid_cast", "system": system, "point": point, "size_ls": size_ls, "along": along})
         }
         Step::Jump { gate_to, target } => {
-            let dest = if let Some(g) = gate_to {
-                let gate = resolve_stargate(client, g).await?;
-                json!({"gate_to": g, "ball_id": gate.ball_id})
-            } else if let Some(t) = target {
-                let resolved = resolve_target(client, t).await?;
-                json!({"ball_id": resolved.ball_id, "type": resolved.type_name})
-            } else {
-                json!(null)
-            };
-            json!({"action": "jump", "destination": dest})
+            let gate = Gate::find(client, gate_to.as_deref(), target.as_ref()).await?;
+            let dest = json!({"gate_to": gate_to, "ball_id": gate.ball_id, "distance_m": gate.distance_m});
+            json!({"action": "jump", "destination": dest, "casts": u8::from(gate.takes_cast()?)})
         }
         Step::Harvest {
             kind,
@@ -371,11 +417,66 @@ pub(crate) async fn plan_step_dry_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::leap_game::LeapGame;
+    use crate::resolve::add;
     use crate::runner::run_mission;
     use crate::runner::tests::seed_safe_space;
     use crate::step::parse_mission_str;
     use gmind_client::MockClient;
     use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dry_run_counts_the_casts_on_a_way_through_gates() {
+        let gate = [500_000.0, 0.0, 0.0];
+        let [to_b, to_c] = ["SYS-B", "SYS-C"].map(|system| json!({"do": "jump", "gate_to": system}));
+        let [at_b, at_c] = ["SYS-B", "SYS-C"].map(|system| json!({"do": "cast", "gate_to": system}));
+        let by_id = json!({"do": "cast", "target_id": 9});
+        let by_ball = json!({"do": "jump", "target": "gate-1"});
+        let to_point = json!({"do": "cast", "point": [9.0e9, 0.0, 0.0]});
+        let harvest = json!({"do": "harvest", "kind": "Silicate", "yields": {"Silicate": 1}, "stock": 9});
+        const FAR_M: f64 = 2.0e9;
+        // The number of casts of each step, and a question mark where it looks for what only shows once the ship is there.
+        for (away_m, way, expected) in [
+            (400_000.0, vec![&to_b, &to_c, &harvest, &at_b], "0 1? ? 1?"),
+            (FAR_M, vec![&to_b, &to_c, &to_point], "1 1? 1"),
+            // The cast before a jump has brought the ship to the gate.
+            (FAR_M, vec![&at_b, &to_b, &at_c, &to_c, &to_point], "1 0 1? 0? 1"),
+            (FAR_M, vec![&by_id, &to_b], "1 0"),
+            (FAR_M, vec![&at_b, &by_ball], "1 0?"),
+            // It leaves the gate before it jumps.
+            (400_000.0, vec![&to_point, &harvest, &to_b], "1 ? 1"),
+        ] {
+            let mut game = LeapGame::new(add(gate, [0.0, 0.0, away_m]), gate, 0.0);
+            game.gate = Some((gate, 18_200.0));
+            let steps = parse_mission_str(&json!(way).to_string()).unwrap();
+            let options = RunOptions { dry_run: true, ..RunOptions::default() };
+            let told = run_mission(&mut game, &steps, &options).await.unwrap().steps;
+            let casts = |step: &StepOutcome| step.detail["casts"].as_u64().map(|casts| casts.to_string()).unwrap_or_default();
+            let unseen = |step: &StepOutcome| if step.detail["unseen"] == true { "?" } else { "" };
+            let told: Vec<_> = told.iter().map(|step| casts(step) + unseen(step)).collect();
+            assert_eq!(told.join(" "), expected);
+            assert_eq!((game.casts.len(), game.flown_from.len(), game.jump_stage()), (0, 0, 0));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dry_run_looks_for_no_target_where_the_ship_is_not_yet() {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        let harvest = json!({"do": "harvest", "kind": "Silicate", "yields": {"Silicate": 1}, "stock": 9});
+        let options = RunOptions { dry_run: true, ..RunOptions::default() };
+        for (steps, unseen) in [
+            (json!([{"do": "cast", "point": [9.0e9, 0.0, 0.0]}, harvest, {"do": "wait", "seconds": 5}]), Some([false, true, false])),
+            // Here is no such rock.
+            (json!([harvest]), None),
+        ] {
+            let steps = parse_mission_str(&steps.to_string()).unwrap();
+            let told = run_mission(&mut game, &steps, &options).await;
+            match unseen {
+                Some(unseen) => assert_eq!(told.unwrap().steps.iter().map(|step| step.detail["unseen"] == true).collect::<Vec<_>>(), unseen),
+                None => assert!(told.is_err()),
+            }
+        }
+    }
 
     #[tokio::test]
     async fn dry_run_plans_asteroid_shade_without_mutating() {

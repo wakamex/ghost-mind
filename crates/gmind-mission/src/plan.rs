@@ -9,14 +9,16 @@ use crate::lint::Severity;
 use crate::mission::{
     Mission, check_mission_permissions, derive_mission_permissions, mission_sha256,
 };
+use crate::exec::jump::{Gate, casts_to_gate};
 use crate::exec::shade;
+use crate::overlay::LocalOverlay;
 use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, norm, resolve_mining_module, resolve_module,
     resolve_stargate, resolve_target, sub,
 };
 use crate::runner::{RunOptions, RunReport, run_mission};
 use crate::safety::{
-    SafetyVerdict, ensure_certified, evaluate_preflight, read_safety_snapshot,
+    SafetySnapshot, SafetyVerdict, ensure_certified, evaluate_preflight, read_safety_snapshot,
 };
 use crate::step::{MissionStep, Step, Target};
 use anyhow::{Context, Result, bail};
@@ -192,6 +194,33 @@ pub async fn build_plan(
     Ok(plan)
 }
 
+/// Checks that the ship can cast there now, and tells what the game quotes for the cast.
+async fn plan_cast(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    overlay: &LocalOverlay,
+    quote_args: Value,
+    dest_pos: Option<[f64; 3]>,
+    label: &str,
+) -> Result<Value> {
+    let quote = client.call("get_cast_quote", quote_args).await?;
+    let spread = quote["landing_spread"].as_f64().unwrap_or(0.0);
+    let arrival = quote["arrival"].as_f64().unwrap_or(0.0);
+    let dest_k = quote["external_k"].as_f64().unwrap_or(snap.external_k);
+    if quote["castable"] == false || arrival < 0.95 {
+        bail!("cast quote not acceptable for {label}: castable={}, arrival={arrival:.2}", quote["castable"]);
+    }
+    let salves = count_salves_in_cargo(client).await.unwrap_or(0);
+    ensure_certified("cast", snap.certify_cast(dest_pos, spread, dest_k, salves, &overlay.avoid_zones))?;
+    Ok(json!({
+        "action": "cast",
+        "destination": label,
+        "arrival": arrival,
+        "landing_spread_m": spread,
+        "external_k": dest_k,
+    }))
+}
+
 async fn count_salves_in_cargo(client: &mut impl GhostClient) -> Result<u32> {
     let cargo = client.call("list_cargo", json!({})).await?;
     Ok(u32::try_from(count_salves_from_value(&cargo)).unwrap_or(u32::MAX))
@@ -247,7 +276,7 @@ pub(crate) async fn check_pre_apply_safety(
     let mut estimated_salves = 0u64;
     let mut touches_cargo = false;
 
-    for ps in steps {
+    for (idx, ps) in steps.iter().enumerate() {
         let action = ps.detail["action"].as_str().unwrap_or("");
         match &ps.step {
             Step::Shade { .. } | Step::WreckRound { .. } => {
@@ -316,7 +345,15 @@ pub(crate) async fn check_pre_apply_safety(
             Step::Use { item_type } if item_type.eq_ignore_ascii_case("Thermal Salve") => {
                 estimated_salves = estimated_salves.saturating_add(1);
             }
-            Step::LaidCast { .. } | Step::Jump { .. } | Step::ScoutSystem { .. } | Step::KiteDrill { .. } => {
+            Step::Jump { gate_to, .. } => {
+                let lands_sunlit = ps.detail["cast"]["external_k"].as_f64().is_some_and(|k| k >= limits.sunlit_k);
+                let before = steps[..idx].iter().map(|ps| &ps.step);
+                if lands_sunlit && casts_to_gate(gate_to.as_deref(), true, before) {
+                    estimated_salves = estimated_salves.saturating_add(1);
+                }
+                covered = false;
+            }
+            Step::LaidCast { .. } | Step::ScoutSystem { .. } | Step::KiteDrill { .. } => {
                 covered = false;
             }
             _ => {}
@@ -526,58 +563,22 @@ pub(crate) async fn resolve_step_for_plan(
             } else {
                 bail!("cast step {idx} requires gate_to, point, or target_id");
             };
-            let quote = client.call("get_cast_quote", quote_args).await?;
-            let spread = quote["landing_spread"].as_f64().unwrap_or(0.0);
-            let arrival = quote["arrival"].as_f64().unwrap_or(0.0);
-            let dest_k = quote["external_k"]
-                .as_f64()
-                .unwrap_or(snap.external_k);
-            if quote["castable"] == false || arrival < 0.95 {
-                bail!(
-                    "cast quote not acceptable for {label}: castable={}, arrival={arrival:.2}",
-                    quote["castable"]
-                );
-            }
-            let salves = count_salves_in_cargo(client).await.unwrap_or(0);
-            ensure_certified(
-                "cast",
-                snap.certify_cast(dest_pos, spread, dest_k, salves, &overlay.avoid_zones),
-            )?;
-            (
-                step.clone(),
-                dest_pos,
-                json!({
-                    "action": "cast",
-                    "destination": label,
-                    "arrival": arrival,
-                    "landing_spread_m": spread,
-                    "external_k": dest_k,
-                    "refuel": refuel,
-                }),
-            )
+            let mut detail = plan_cast(client, snap, overlay, quote_args, dest_pos, &label).await?;
+            detail["refuel"] = json!(refuel);
+            (step.clone(), dest_pos, detail)
         }
         Step::Jump { gate_to, target } => {
             ensure_certified(
                 "jump",
                 crate::safety::certify_jump_live(client, snap, &overlay.avoid_zones).await,
             )?;
-            let (ball_id, label) = if let Some(g) = gate_to {
-                let gate = resolve_stargate(client, g).await?;
-                let bid = gate
-                    .ball_id
-                    .with_context(|| format!("Stargate to \"{g}\" not on local overview"))?;
-                (bid, format!("gate_to:{g}"))
-            } else if let Some(t) = target {
-                let resolved = resolve_target(client, t).await?;
-                (resolved.ball_id, t.describe())
-            } else {
-                bail!("jump step {idx} requires gate_to or target");
-            };
-            (
-                step.clone(),
-                None,
-                json!({"action": "jump", "gate_ball_id": ball_id, "label": label}),
-            )
+            let gate = Gate::find(client, gate_to.as_deref(), target.as_ref()).await?;
+            let mut detail = json!({"action": "jump", "gate_ball_id": gate.ball_id, "label": gate.label});
+            if let Some(target_id) = gate.target_id.filter(|_| gate.is_far()) {
+                let to_gate = json!({"target_id": target_id});
+                detail["cast"] = plan_cast(client, snap, overlay, to_gate, None, &gate.label).await?;
+            }
+            (step.clone(), None, detail)
         }
         Step::Harvest {
             kind,
@@ -884,8 +885,10 @@ pub fn format_plan_diff(diff: &PlanDiff) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::leap_game::LeapGame;
     use crate::mission::parse_mission_doc_str;
     use crate::overlay::{AvoidZone, LocalOverlay};
+    use crate::resolve::add;
     use gmind_client::MockClient;
     use std::time::Duration;
 
@@ -930,6 +933,50 @@ mod tests {
         client.set_default("fly_to", json!({"ok": true}));
         client.set_default("stop", json!({"ok": true}));
         client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_plan_checks_the_cast_that_a_jump_to_a_far_gate_takes() {
+        let gate = [500_000.0, 0.0, 0.0];
+        let jump = Step::Jump { gate_to: Some("SYS-B".into()), target: None };
+        for (away_m, reach_m, why) in [(400_000.0, 1.0e9, None), (2.0e9, 1.7e16, None), (2.0e9, 1.0e9, Some("arrival=0.82"))] {
+            let mut game = LeapGame::new(add(gate, [0.0, 0.0, away_m]), gate, 0.0);
+            (game.gate, game.reach_m) = (Some((gate, 18_200.0)), reach_m);
+            let options = RunOptions::default();
+            let snap = read_safety_snapshot(&mut game, &options.limits).await.unwrap();
+            let planned = resolve_step_for_plan(&mut game, 0, &jump, &snap, &options).await;
+            match why {
+                None => assert_eq!(planned.unwrap().detail["cast"].is_null(), away_m < 500_000.0),
+                Some(why) => assert!(format!("{:#}", planned.unwrap_err()).contains(why)),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_plan_counts_one_salve_for_a_landing_in_the_sun_at_a_gate() {
+        let gate = [500_000.0, 0.0, 0.0];
+        let to_gate = json!({"do": "cast", "gate_to": "SYS-B"});
+        let through = json!({"do": "jump", "gate_to": "SYS-B"});
+        let by_ball = json!({"do": "jump", "target": "gate-1"});
+        for (steps, landing_k, salves) in [
+            (json!([through]), 480.0, 1),
+            (json!([to_gate, through]), 480.0, 1),
+            (json!([to_gate, by_ball]), 480.0, 1),
+            (json!([through]), 80.0, 0),
+        ] {
+            let mut game = LeapGame::new(add(gate, [0.0, 0.0, 2.0e9]), gate, 0.0);
+            (game.gate, game.landing_k) = (Some((gate, 18_200.0)), Some(landing_k));
+            game.mock.set_default("list_cargo", json!({"items": [{"type_name": "Thermal Salve", "quantity": 9}]}));
+            let options = RunOptions::default();
+            let snap = read_safety_snapshot(&mut game, &options.limits).await.unwrap();
+            let mut planned = Vec::new();
+            for (idx, ms) in crate::step::parse_mission_str(&steps.to_string()).unwrap().iter().enumerate() {
+                planned.push(resolve_step_for_plan(&mut game, idx, &ms.step, &snap, &options).await.unwrap());
+            }
+            planned.push(PlannedStep { step: Step::Shade { radius: None, clearance: None }, ..planned[0].clone() });
+            let needed = check_pre_apply_safety(&mut game, &planned, &snap, &options.limits, 0).await.unwrap();
+            assert_eq!(needed, salves, "{steps} at {landing_k} K");
+        }
     }
 
     #[tokio::test]

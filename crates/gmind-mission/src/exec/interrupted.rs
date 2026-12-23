@@ -212,6 +212,21 @@ async fn an_interrupted_jump_goes_through_once() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_interrupted_jump_to_a_far_gate_casts_to_it_once() {
+    interrupt_everywhere(Scene {
+        step: json!({"do": "jump", "gate_to": "SYS-B"}),
+        begin: || {
+            let mut game = caster(1.7e16);
+            game.gate = Some((TO, 18_200.0));
+            game
+        },
+        away: AWAY,
+        end: |game, _| json!([game.jump_stage(), game.calls["jump"], game.casts.len()]),
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_interrupted_laid_cast_is_laid_once() {
     interrupt_everywhere(Scene {
         step: json!({"do": "laid_cast", "system": "SYS-B"}),

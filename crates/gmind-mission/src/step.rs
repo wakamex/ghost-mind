@@ -490,6 +490,16 @@ impl Step {
         Some(home)
     }
 
+    /// Whether this step ends far from where it begins.
+    pub(crate) fn goes_far(&self) -> bool {
+        self.leaves_system() || matches!(self, Step::Cast { .. } | Step::WreckRound { .. } | Step::Extract { .. })
+    }
+
+    /// Whether this step can end in another system.
+    pub(crate) fn leaves_system(&self) -> bool {
+        matches!(self, Step::Jump { .. } | Step::LaidCast { .. } | Step::StaticCast { .. } | Step::GoHome { .. })
+    }
+
     /// Whether the pilot can sit in another ship after this step.
     pub(crate) fn boards_a_ship(&self) -> bool {
         match self {
@@ -821,8 +831,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "jump",
         executable: true,
-        fields: "gate_to? | target?",
-        summary: "Resolve a stargate by destination name or target, approach, and jump",
+        fields: "gate_to | target",
+        summary: "Jump through a stargate, after a cast to it when `gate_to` names one more than 500 km away",
     },
     StepDoc {
         kind: "scout_system",

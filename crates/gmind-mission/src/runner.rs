@@ -1,7 +1,7 @@
 //! Runs a mission step by step, and has the options that all steps are run with. What a step does is in `exec`.
 
 use crate::daemon::{EventSignals, LeaseHeartbeat};
-use crate::dry_run::plan_step_dry_run;
+use crate::dry_run::preview;
 use crate::duel::DuelPolicy;
 use crate::exec::beam::Faces;
 use crate::exec::cast::execute_cast;
@@ -247,11 +247,8 @@ pub async fn run_mission(
     }
 
     if options.dry_run {
-        let mut planned = Vec::with_capacity(steps.len());
-        for (idx, ms) in steps.iter().enumerate() {
-            planned.push(plan_step_dry_run(client, idx, &ms.step, options).await?);
-        }
-        return Ok(RunReport { dry_run: true, preflight, steps: planned, escapes: 0 });
+        let steps = preview(client, steps, options).await?;
+        return Ok(RunReport { dry_run: true, preflight, steps, escapes: 0 });
     }
     let (found, escapes) = fly_mission(client, "run", steps, options).await?;
     let done = steps.iter().zip(found).enumerate().map(|(index, (ms, detail))| {

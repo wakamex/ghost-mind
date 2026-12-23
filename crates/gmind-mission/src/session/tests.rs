@@ -3665,6 +3665,16 @@ async fn a_round_that_repeats_waits_while_the_ship_is_in_another_system() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_daemon_casts_to_the_far_gate_of_a_jump() {
+    let gate = [500_000.0, 0.0, 0.0];
+    let mut game = LeapGame::new([500_000.0, 0.0, 2.0e9], gate, 140.0);
+    game.gate = Some((gate, 18_200.0));
+    let (_, log) = watch_game(&mut game, "far_jump", 150, Some(r#"[{"do": "jump", "gate_to": "SYS-B"}]"#)).await;
+    let told = ["mission_done", "goal_failed", "goal_error"].map(|name| named(&log, name).len());
+    assert_eq!((told, game.casts.len(), game.jump_stage()), ([1, 0, 0], 1, 4), "{:?}", named(&log, "arbiter"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_call_that_stays_open_is_named_and_one_without_an_answer_ends_the_session() {
     let gate = [500_000.0, 0.0, 0.0];
     let mission = r#"[{"do": "jump", "gate_to": "SYS-B"}]"#;
