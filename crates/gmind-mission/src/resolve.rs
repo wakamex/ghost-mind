@@ -67,8 +67,6 @@ pub struct ShadeGeometry {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedAssembly {
     pub ball_id: String,
-    /// Numeric JSON integer when `ball_id` parses as `u64`, otherwise string (for symbolic mocks).
-    pub ball_id_value: Value,
     pub name: String,
     pub type_name: String,
     pub ship_item_id: Option<u64>,
@@ -145,7 +143,6 @@ pub async fn resolve_assembly(
             .get("pilot_id")
             .is_some_and(|v| !v.is_null() && v.as_u64() != Some(0));
         Some(ResolvedAssembly {
-            ball_id_value: ball_id_json_value(&ball_id),
             ball_id,
             name: entry_name.to_owned(),
             type_name: entry["type_name"].as_str().unwrap_or("").to_owned(),

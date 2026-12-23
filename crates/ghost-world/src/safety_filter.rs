@@ -882,15 +882,6 @@ pub enum ProposedAction {
         /// Expected sunlit external temperature at destination (K).
         dest_external_k: f64,
     },
-    /// Irreversible docking approach (`dock`).
-    Dock {
-        /// Expected external temperature at the dock (K).
-        dock_external_k: f64,
-        /// Locked docking approach duration (s).
-        duration_s: f64,
-    },
-    /// Irreversible `undock` (8 s clear window against campers/heat).
-    Undock,
     /// Irreversible stargate `jump` (15 s transit).
     Jump,
     /// Beam activation (`start_mining` / Cutting Laser / Extractor).
@@ -904,8 +895,6 @@ pub enum ProposedAction {
         prev_aim_pos: Vec3,
         new_aim_pos: Vec3,
     },
-    /// Explicit mission `shade` step (delegates directly to PSF's `Shade(k)`).
-    ShadeStep,
 }
 
 /// Compact 3-primitive backup library (+ `Undock` prefix when docked and heating).
@@ -1948,21 +1937,6 @@ pub fn backup_end_point(plan: &BackupPlan, current_pos: Vec3) -> Vec3 {
     }
 }
 
-/// True when `plan` moves the ship strictly closer to `goal` than `current_pos` by at least
-/// `min_gain_m` metres (never true for `Hold`).
-pub fn backup_advances_toward(
-    plan: &BackupPlan,
-    current_pos: Vec3,
-    goal: Vec3,
-    min_gain_m: f64,
-) -> bool {
-    if plan.primitive == BackupPrimitive::Hold {
-        return false;
-    }
-    let end = backup_end_point(plan, current_pos);
-    dist(end, goal) + min_gain_m < dist(current_pos, goal)
-}
-
 /// Enumerates all candidate backups from `state` (fresh each tick, zero stale backup cache)
 /// and returns them sorted best-first by `RolloutOutcome::cmp_better`.
 pub fn enumerate_backups(state: &WorldState, cal: &SafetyCalibration) -> Vec<BackupPlan> {
@@ -2819,41 +2793,8 @@ fn project_after_commit(
             next.cap_mj = cap_after_escape.max(0.0);
             return Ok((next, true));
         }
-        ProposedAction::Dock {
-            dock_external_k,
-            duration_s,
-        } => {
-            sim.step_segment(
-                duration_s.max(5.0),
-                *dock_external_k,
-                cal.sublight_heat_offset_k,
-                0.0,
-                dps,
-                0.0,
-                cal,
-            );
-            next.docked = true;
-            next.speed_mps = 0.0;
-            next.external_k = *dock_external_k;
-        }
-        ProposedAction::Undock => {
-            sim.step_segment(
-                cal.undock_clear_s,
-                state.external_k,
-                cal.idle_heat_offset_k,
-                0.0,
-                dps,
-                0.0,
-                cal,
-            );
-            next.docked = false;
-        }
         ProposedAction::Jump => {
             sim.step_segment(15.0, state.external_k, cal.idle_heat_offset_k, 0.0, dps, 0.0, cal);
-        }
-        ProposedAction::ShadeStep => {
-            // Explicit shade request always hands over to the best Shade backup immediately.
-            return Ok((next, false));
         }
     }
 
@@ -2947,7 +2888,6 @@ pub fn evaluate_safety_filter(
     let strain_or_corruption = state.strain_active() || state.corruption_active();
     let hard_immediate_threat = state.threats.under_active_fire || strain_or_corruption;
     if hard_immediate_threat
-        && !matches!(action, ProposedAction::ShadeStep)
         && let Some(backup) = best_current
     {
         let reason = if strain_or_corruption && !state.threats.under_active_fire {
@@ -2966,7 +2906,7 @@ pub fn evaluate_safety_filter(
     // one. Players who could kill it before it got away from their first hit it leaves also when the sunlight
     // on the way injures it, since heat kills only when the injuries fill the shell. Otherwise it holds in
     // shade until it is cool or under fire.
-    if state.threats.known_hostile_evade && !matches!(action, ProposedAction::ShadeStep) {
+    if state.threats.known_hostile_evade {
         let in_shade_now =
             state.external_k + cal.idle_heat_offset_k + state.thermal_residual_k < state.overheat_at_k;
         let could_be_killed = state.threats.leap_first;
@@ -3007,30 +2947,6 @@ pub fn evaluate_safety_filter(
                 can_resume_when_rested: true,
                 reason: "known hostile nearby in sunlight: executing best shade/escape backup"
                     .to_owned(),
-            };
-        }
-    }
-
-    // Explicit `shade` step delegates straight to PSF's `Shade(k)` backup (one shade solver).
-    if matches!(action, ProposedAction::ShadeStep) {
-        if is_in_safe_set(state, cal)
-            && let Some(backup) = best_current
-        {
-            return SafetyDecision::Allow {
-                best_backup: backup,
-                reason: "already in safe shade".to_owned(),
-            };
-        }
-        if let Some(shade_backup) = current_backups
-            .iter()
-            .find(|b| !matches!(b.primitive, BackupPrimitive::Hold))
-            .cloned()
-            .or_else(|| best_current.clone())
-        {
-            return SafetyDecision::PreemptForBackup {
-                backup: shade_backup,
-                can_resume_when_rested: false,
-                reason: "shade step delegated to PSF Shade(k)".to_owned(),
             };
         }
     }
@@ -3253,9 +3169,7 @@ pub fn should_resume_pending(
     )
 }
 
-/// Per-step risk envelope (`docs/flight-control-confer.md`).
-/// `hull_floor` and `parked_ok` are read exclusively by `chain`; `max_shell` is checked when a
-/// mission starts or resumes in REST (`RiskEnvelope::shell_ok`).
+/// Per-step risk envelope, read exclusively by `chain`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct RiskEnvelope {
     /// Close Contacts 2 (`Hit`) and 3 (`Company`) for NPC ships ONLY while `world.hull_hp > hull_floor`.
@@ -3276,7 +3190,7 @@ pub struct RiskEnvelope {
     /// Maximum number of stationary non-hostile players tolerated within 25 km (`None` = no count
     /// limit; `Some(n)` = open Contact 3 if more than `n` players are within 25 km or any moves).
     pub parked_ok: Option<usize>,
-    /// Shell injury ceiling checked when starting or resuming a mission in REST (not inside `chain`).
+    /// Optional per-step shell-injury ceiling for `salves_carry` (`WorldState::max_salve_shell`).
     pub max_shell: Option<f64>,
     /// Optional per-step minimum effective Thermal Salves for `salves_carry` (honored down to 1
     /// while `shell_points <= 30.0`; `None` preserves default 8).
@@ -3284,14 +3198,7 @@ pub struct RiskEnvelope {
     pub min_salves: Option<u32>,
 }
 
-impl RiskEnvelope {
-    /// True when `shell_points` is within the step's start/resume limit (`max_shell`).
-    pub fn shell_ok(&self, shell_points: f64) -> bool {
-        self.max_shell.is_none_or(|cap| shell_points < cap)
-    }
-}
-
-/// The five contacts of the flight controller's safety chain (`docs/flight-control-confer.md`).
+/// The five contacts of the flight controller's safety chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SafetyContact {
     Heat,
@@ -3340,7 +3247,7 @@ impl RiskEnvelope {
     }
 }
 
-/// Pure safety chain (`docs/flight-control-confer.md`, Combined Design): evaluates all five
+/// Pure safety chain: evaluates all five
 /// contacts against `world` and `envelope`, keeping `evaluate_safety_filter` underneath.
 ///
 /// - Contact 1 (`Heat`): filter forecast of grace, internal temp, and shell (docked or not).
@@ -4205,13 +4112,11 @@ mod tests {
             ChainState::Open { contact: SafetyContact::Company, .. }
         ));
 
-        // max_shell is checked at mission start/resume via shell_ok(), NOT inside chain().
+        // Injuries above max_shell alone open no contact.
         let shell_env = RiskEnvelope {
             max_shell: Some(30.0),
             ..RiskEnvelope::default()
         };
-        assert!(shell_env.shell_ok(29.0));
-        assert!(!shell_env.shell_ok(30.0));
         st.nearby_players.clear();
         st.shell_points = 35.0;
         assert!(chain(&st, &shell_env, &cal).is_closed());
@@ -5523,7 +5428,6 @@ mod tests {
             }
             other => panic!("expected forward Shade backup, got {other:?}"),
         }
-        assert!(backup_advances_toward(best, st.pos, st.mission_goal.unwrap(), 5_000.0));
 
         // Now add a player attacking from +60 km on +X (along the mission direction):
         // mission_goal must be ignored and the ship must flee AWAY from the player (never toward).

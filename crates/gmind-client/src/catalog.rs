@@ -43,9 +43,6 @@ pub(crate) fn time_limit(asked: &str) -> Duration {
 #[derive(Debug, Clone)]
 pub struct CatalogCommand {
     pub name: String,
-    pub scope: String,
-    pub group: String,
-    pub effect: String,
     pub input_schema: Value,
 }
 
@@ -87,9 +84,6 @@ impl CatalogSchema {
                     name.to_owned(),
                     CatalogCommand {
                         name: name.to_owned(),
-                        scope: cmd["scope"].as_str().unwrap_or("").to_owned(),
-                        group: cmd["group"].as_str().unwrap_or("").to_owned(),
-                        effect: cmd["effect"].as_str().unwrap_or("").to_owned(),
                         input_schema: cmd["input_schema"].clone(),
                     },
                 );

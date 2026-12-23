@@ -412,17 +412,6 @@ fn ship_command_to_wire_calls(
         ShipCommand::DeactivateLeap => fitted_leap_id
             .map(|mid| vec![("deactivate_module", json!({"module_id": mid}))])
             .unwrap_or_default(),
-        ShipCommand::CastToPoint { point } => vec![(
-            "cast_plot",
-            json!({
-                "target_id": 0,
-                "x": point[0],
-                "y": point[1],
-                "z": point[2],
-                "distance": 5_000.0,
-                "align": true,
-            }),
-        )],
         ShipCommand::EscapeCast => vec![(
             "cast_plot",
             json!({
@@ -441,10 +430,6 @@ fn ship_command_to_wire_calls(
             json!({"module_id": 1, "recipe_id": recipe_id, "runs": runs}),
         )],
         ShipCommand::CollectCraft { .. } => vec![("collect_output", json!({"module_id": 1}))],
-        ShipCommand::StartMining { target_ball_id } => vec![(
-            "start_mining",
-            json!({"module_id": 1, "ball_id": target_ball_id}),
-        )],
         ShipCommand::StopMining => vec![("stop_mining", json!({"module_id": 1}))],
         ShipCommand::EngageTarget {
             target_ball_id,
@@ -480,11 +465,9 @@ fn command_label(cmd: &ShipCommand) -> &'static str {
             ..
         } => "FlyToPoint(sublight)",
         ShipCommand::DeactivateLeap => "DeactivateLeap",
-        ShipCommand::CastToPoint { .. } => "CastToPoint",
         ShipCommand::EscapeCast => "EscapeCast",
         ShipCommand::StartCraft { .. } => "StartCraft",
         ShipCommand::CollectCraft { .. } => "CollectCraft",
-        ShipCommand::StartMining { .. } => "StartMining",
         ShipCommand::StopMining => "StopMining",
         ShipCommand::EngageTarget { .. } => "EngageTarget",
         ShipCommand::Undock => "Undock",
@@ -1613,7 +1596,6 @@ pub fn replay_wire_logs(
                         ws,
                         chain_state,
                         industry: HashMap::new(),
-                        cargo_counts: HashMap::new(),
                         fitted_leap_id: fitted_leap_id.clone(),
                         fitted_miner_id,
                         fitted_weapon_id,

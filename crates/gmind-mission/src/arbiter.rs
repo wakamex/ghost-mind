@@ -14,7 +14,7 @@
 //!      foreground flight (`HullMotion`) and background crafting (`Printer(key)`) execute genuinely
 //!      concurrently while higher priorities always win resource conflicts.
 //! - Level-triggered persistence (`ArbiterState` in `daemon_state.json`) stores only what cannot be
-//!   observed from live space: active goals, completed mission keys, delivered/batch counts, active
+//!   observed from live space: active goals, completed mission keys, batch counts, active
 //!   printer job bindings, and a `PendingIntent` fence around non-idempotent commands.
 
 use crate::daemon::{
@@ -50,7 +50,7 @@ use crate::guard::{
 use crate::machines::MachineWork;
 use crate::mission::mission_sha256;
 use crate::overlay::{LocalOverlay, load_overlay_from, overlay_written};
-use crate::resolve::{SHADE_GAP_M, anti_sun_point, parse_vec3};
+use crate::resolve::{SHADE_GAP_M, anti_sun_point};
 use crate::runner::{
     CAUGHT_BY_OTHERS, RunOptions, execute_step_with_guard_resume, find_cargo_item, is_no_active_job_error,
 };
@@ -167,9 +167,6 @@ pub enum ShipCommand {
         into_shade: bool,
     },
     DeactivateLeap,
-    CastToPoint {
-        point: Vec3,
-    },
     /// Emergency escape cast via `guard::cast_away` (300/200 Gm cold open space with auto-refuel,
     /// then safe atlas shades > 1 Gm, then `list_cast_targets`).
     EscapeCast,
@@ -183,9 +180,6 @@ pub enum ShipCommand {
         machine_key: String,
         recipe_id: u64,
         fit: bool,
-    },
-    StartMining {
-        target_ball_id: String,
     },
     StopMining,
     /// Policy-gated defensive engagement (`lock_target` + `select_target` + `activate_module`), or with a weapon
@@ -276,7 +270,6 @@ pub struct ArbiterWorld {
     pub ws: WorldState,
     pub chain_state: ChainState,
     pub industry: HashMap<String, IndustrySlot>,
-    pub cargo_counts: HashMap<String, u64>,
     pub fitted_leap_id: Option<Value>,
     pub fitted_miner_id: Option<Value>,
     pub fitted_weapon_id: Option<Value>,
@@ -438,13 +431,6 @@ pub enum GoalKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until_ms: Option<u64>,
     },
-    /// Mine until `cargo_counts[resource_name] + delivered >= target_qty`.
-    HarvestQuota {
-        resource_name: String,
-        target_qty: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        target_ball_id: Option<String>,
-    },
     /// Background craft + collect loop on one onboard printer (`target_batches` runs).
     CraftOrder {
         machine_key: String,
@@ -493,12 +479,6 @@ pub enum GoalKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin_system_id: Option<u64>,
     },
-    /// Certified Cast to a 3D coordinate.
-    CastToPoint {
-        point: Vec3,
-        #[serde(default)]
-        completed: bool,
-    },
     /// Specialized mission step delegated cleanly to `execute_step_with_guard_resume` so 100% of
     /// all 27 typed mission steps lift into `ActiveGoal` with zero silent drops.
     DelegatedStep {
@@ -535,21 +515,9 @@ pub struct ActiveGoal {
 
 impl ActiveGoal {
     /// Non-blocking per-tick evaluation of this goal against live `ArbiterWorld`.
-    pub fn tick(
-        &mut self,
-        world: &ArbiterWorld,
-        delivered: &BTreeMap<String, u64>,
-        options: &RunOptions,
-    ) -> GoalTick {
+    pub fn tick(&mut self, world: &ArbiterWorld, options: &RunOptions) -> GoalTick {
         let arbiter_prio = self.priority.saturating_add(1).max(2);
-        tick_goal_kind(
-            &self.id,
-            arbiter_prio,
-            &mut self.goal,
-            world,
-            delivered,
-            options,
-        )
+        tick_goal_kind(&self.id, arbiter_prio, &mut self.goal, world, options)
     }
 
     /// Whether it is at a step that comes back for as long as it is on the stack.
@@ -590,7 +558,6 @@ fn tick_goal_kind(
     priority: u8,
     kind: &mut GoalKind,
     world: &ArbiterWorld,
-    delivered: &BTreeMap<String, u64>,
     options: &RunOptions,
 ) -> GoalTick {
     let needs_ship = !matches!(kind, GoalKind::CraftOrder { .. } | GoalKind::FinishOrders | GoalKind::Sequence { .. });
@@ -715,53 +682,6 @@ fn tick_goal_kind(
                     deadline.saturating_sub(world.now_ms) as f64 / 1000.0
                 ))
             }
-        }
-        GoalKind::HarvestQuota {
-            resource_name,
-            target_qty,
-            target_ball_id,
-        } => {
-            let key = resource_name.to_ascii_lowercase();
-            let in_hold = world.cargo_counts.get(&key).copied().unwrap_or(0);
-            let done_qty = delivered.get(&key).copied().unwrap_or(0);
-            if in_hold.saturating_add(done_qty) >= *target_qty {
-                return GoalTick::Done;
-            }
-            let Some(bid) = target_ball_id.as_deref() else {
-                return GoalTick::Blocked(format!("no target ball resolved for {resource_name}"));
-            };
-            // Certify StartMining through ghost-world beam corridor checks before firing.
-            let target_pos = world
-                .ws
-                .occluders
-                .iter()
-                .find(|o| o.ball_id == bid)
-                .map(|o| o.pos);
-            let cal = SafetyCalibration::default();
-            let decision = evaluate_safety_filter(
-                &world.ws,
-                &ProposedAction::StartMining {
-                    target_ball_id: bid.to_owned(),
-                    target_pos,
-                },
-                &cal,
-            );
-            if !matches!(decision, SafetyDecision::Allow { .. }) {
-                return GoalTick::Blocked(format!("mining {bid} blocked by safety certifier"));
-            }
-            GoalTick::Propose(vec![CommandProposal {
-                priority,
-                goal_id: goal_id.to_owned(),
-                resource: ResourceSlot::MinerOrWeapon,
-                command: ShipCommand::StartMining {
-                    target_ball_id: bid.to_owned(),
-                },
-                reason: format!(
-                    "harvest {resource_name} ({}/{target_qty})",
-                    in_hold + done_qty
-                ),
-                non_idempotent_op: None,
-            }])
         }
         GoalKind::CraftOrder {
             machine_key,
@@ -947,34 +867,6 @@ fn tick_goal_kind(
                 non_idempotent_op: Some("jump".into()),
             }])
         }
-        GoalKind::CastToPoint { point, completed } => {
-            if *completed {
-                return GoalTick::Done;
-            }
-            let cal = SafetyCalibration::default();
-            let decision = evaluate_safety_filter(
-                &world.ws,
-                &ProposedAction::CastCommit {
-                    target_pos: Some(*point),
-                    landing_spread_m: 1_500.0,
-                    nearest_atlas_cover_m: None,
-                    second_atlas_cover_m: None,
-                    dest_external_k: world.ws.sunlit_external_k,
-                },
-                &cal,
-            );
-            if !matches!(decision, SafetyDecision::Allow { .. }) {
-                return GoalTick::Blocked("cast blocked by ghost-world safety certifier".into());
-            }
-            GoalTick::Propose(vec![CommandProposal {
-                priority,
-                goal_id: goal_id.to_owned(),
-                resource: ResourceSlot::CastSlot,
-                command: ShipCommand::CastToPoint { point: *point },
-                reason: "certified cast to point".into(),
-                non_idempotent_op: Some("cast_commit".into()),
-            }])
-        }
         GoalKind::DelegatedStep {
             step,
             completed,
@@ -1024,14 +916,7 @@ fn tick_goal_kind(
         }
         GoalKind::Sequence { steps, cursor } => {
             while *cursor < steps.len() {
-                match tick_goal_kind(
-                    goal_id,
-                    priority,
-                    &mut steps[*cursor],
-                    world,
-                    delivered,
-                    options,
-                ) {
+                match tick_goal_kind(goal_id, priority, &mut steps[*cursor], world, options) {
                     GoalTick::Done => {
                         *cursor += 1;
                     }
@@ -1664,15 +1549,13 @@ pub struct PendingIntent {
 
 /// Level-triggered durable daemon state (`daemon_state.json`).
 /// Persists ONLY what cannot be observed from live space: active goals, completed mission keys,
-/// delivered counts, active printer bindings, and any in-flight non-idempotent intent.
+/// active printer bindings, and any in-flight non-idempotent intent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArbiterState {
     pub version: u32,
     pub goals: Vec<ActiveGoal>,
     #[serde(default)]
     pub completed_missions: BTreeSet<String>,
-    #[serde(default)]
-    pub delivered: BTreeMap<String, u64>,
     #[serde(default)]
     pub active_jobs: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1690,7 +1573,6 @@ impl Default for ArbiterState {
             version: 1,
             goals: Vec::new(),
             completed_missions: BTreeSet::new(),
-            delivered: BTreeMap::new(),
             active_jobs: BTreeMap::new(),
             pending_intent: None,
             recent_escape_points: Vec::new(),
@@ -2025,7 +1907,6 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
     let mut auto_fuel_printer_job: Option<(String, u64)> = None;
     let mut goal_failures: HashMap<String, GoalFailure> = HashMap::new();
     let mut industry_slots: HashMap<String, IndustrySlot> = HashMap::new();
-    let mut cargo_counts: HashMap<String, u64> = HashMap::new();
     let mut fitted_leap_id: Option<Value> = None;
     let mut leap_leg: Option<LeapUnderWay> = None;
     // Where the last guided flight goes, and whether it goes around things.
@@ -2226,7 +2107,6 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
             (last_fuel_headroom_at, last_below_bingo, fuel_low_reported) = (None, None, false);
             auto_fuel_printer_job = None;
             industry_slots.clear();
-            cargo_counts.clear();
         }
         status.ticks = ticks;
         status.updated_ms = now_ms();
@@ -2543,20 +2423,6 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
             industry_slots = parse_industry_slots(&ind);
         }
 
-        // Refresh cargo counts when any HarvestQuota goal is active (staggered every 10 ticks).
-        if state.goals.iter().any(|g| goal_contains_harvest(&g.goal))
-            && (ticks == 1 || ticks.is_multiple_of(10))
-            && let Ok(cargo) = client.call("list_cargo", json!({})).await
-        {
-            cargo_counts.clear();
-            for item in cargo["items"].as_array().into_iter().flatten() {
-                if let Some(name) = item["type_name"].as_str() {
-                    let qty = item["quantity"].as_f64().unwrap_or(0.0).max(0.0) as u64;
-                    *cargo_counts.entry(name.to_ascii_lowercase()).or_insert(0) += qty;
-                }
-            }
-        }
-
         let mut tick_env = env;
         tick_env.parked_ok = active_parked_ok.filter(|_| snap.danger.is_none() && !snap.stranded);
         let chain_state = chain(&ws, &tick_env, &cal);
@@ -2620,7 +2486,6 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
             ws,
             chain_state,
             industry: industry_slots.clone(),
-            cargo_counts: cargo_counts.clone(),
             fitted_leap_id: fitted_leap_id.clone(),
             fitted_miner_id: fitted_miner_id.clone(),
             fitted_weapon_id: fitted_weapon_id.clone(),
@@ -3199,7 +3064,7 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
                 if g.repeats() && first.as_ref() != Some(&g.id) {
                     continue;
                 }
-                match g.tick(&world, &state.delivered, base_options) {
+                match g.tick(&world, base_options) {
                     GoalTick::Propose(mut props) => proposals.append(&mut props),
                     GoalTick::Done => completed_indices.push(idx),
                     GoalTick::Blocked(_) => {}
@@ -3440,9 +3305,7 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
                             status.last_event = Some(format!("round_done: {}", win.goal_id));
                             let _ = state.save(&state_path);
                         }
-                        ShipCommand::CastToPoint { .. }
-                        | ShipCommand::ExecuteStep { .. }
-                        | ShipCommand::Refuel { .. } => {
+                        ShipCommand::ExecuteStep { .. } | ShipCommand::Refuel { .. } => {
                             mark_one_shot_goal_completed(&mut state.goals, &win.goal_id);
                         }
                         _ => {}
@@ -3815,25 +3678,6 @@ pub(crate) async fn execute_arbiter_command(
             Some(id) => client.call("deactivate_module", json!({"module_id": id})).await,
             None => Ok(Value::Null),
         },
-        ShipCommand::CastToPoint { point } => {
-            let here = world.snap.position.unwrap_or([0.0; 3]);
-            let dist = norm(sub(*point, here));
-            Box::pin(crate::runner::execute_cast_escape_sequence(
-                client,
-                json!({
-                    "target_id": 0,
-                    "x": point[0],
-                    "y": point[1],
-                    "z": point[2],
-                    "distance": dist,
-                    "align": true,
-                }),
-                "arbiter_cast_to_point",
-                options,
-            ))
-            .await
-            .map(|()| Value::Null)
-        }
         ShipCommand::EscapeCast => {
             let label = Box::pin(cast_away(client, &world.ws, options)).await?;
             let _ = client.call("stop", json!({})).await;
@@ -3865,13 +3709,6 @@ pub(crate) async fn execute_arbiter_command(
                 fit_collected(client, &collected).await;
             }
             Ok(collected)
-        }
-        ShipCommand::StartMining { target_ball_id } => {
-            let mid = world
-                .fitted_miner_id
-                .as_ref()
-                .context("no fitted mining module")?;
-            client.call("start_mining", json!({"module_id": mid, "ball_id": target_ball_id})).await
         }
         ShipCommand::StopMining => match &world.fitted_miner_id {
             Some(id) => client.call("stop_mining", json!({"module_id": id})).await,
@@ -4029,10 +3866,7 @@ fn is_indoors(goals: &[ActiveGoal], solar_system_id: u64) -> bool {
 /// Whether the step that a goal is at can be done in one place only, without looking who is there.
 fn goes_to_a_place(goal: &GoalKind) -> bool {
     let step = current_step(goal);
-    let to = |step: &GoalKind| {
-        matches!(step, GoalKind::FlyToPoint { .. } | GoalKind::JumpGate { .. } | GoalKind::HarvestQuota { .. })
-    };
-    step.is_some_and(to)
+    step.is_some_and(|step| matches!(step, GoalKind::FlyToPoint { .. } | GoalKind::JumpGate { .. }))
 }
 
 /// Whether the step that a goal is at takes the ship on from wherever an escape has left it.
@@ -4074,14 +3908,6 @@ fn goal_contains_craft(kind: &GoalKind) -> bool {
     match kind {
         GoalKind::CraftOrder { .. } | GoalKind::FinishOrders => true,
         GoalKind::Sequence { steps, .. } => steps.iter().any(goal_contains_craft),
-        _ => false,
-    }
-}
-
-fn goal_contains_harvest(kind: &GoalKind) -> bool {
-    match kind {
-        GoalKind::HarvestQuota { .. } => true,
-        GoalKind::Sequence { steps, .. } => steps.iter().any(goal_contains_harvest),
         _ => false,
     }
 }
@@ -4273,7 +4099,6 @@ fn mark_one_shot_goal_completed(goals: &mut [ActiveGoal], goal_id: &str) {
     for goal in goals.iter_mut().filter(|goal| goal.id == goal_id) {
         if let Some(
             GoalKind::UseItem { completed, .. }
-            | GoalKind::CastToPoint { completed, .. }
             | GoalKind::DelegatedStep { completed, .. }
             | GoalKind::Refuel { completed, .. },
         ) = current_step_mut(&mut goal.goal)
@@ -4312,17 +4137,6 @@ pub(crate) fn parse_industry_slots(ind: &Value) -> HashMap<String, IndustrySlot>
         }
     }
     map
-}
-
-// Re-export parse_vec3 reference guard (kept clean if unused).
-#[allow(dead_code)]
-fn _unused_parse_vec3_check(v: &Value) -> Option<Vec3> {
-    parse_vec3(v)
-}
-
-#[allow(dead_code)]
-fn _unused_speed_const() -> f64 {
-    CRAFT_PARKED_SPEED_MPS
 }
 
 /// For sessions that have one connection only.
@@ -4474,7 +4288,7 @@ mod tests {
                 fit: false,
             },
         });
-        st.delivered.insert("ore".into(), 400);
+        st.completed_missions.insert("done".into());
         st.pending_intent = Some(PendingIntent {
             goal_id: "salves".into(),
             op: "start_job:type:emergency printer:77".into(),
@@ -4484,7 +4298,7 @@ mod tests {
 
         let loaded = ArbiterState::load(&path).unwrap();
         assert_eq!(loaded.goals.len(), 1);
-        assert_eq!(loaded.delivered.get("ore"), Some(&400));
+        assert_eq!(loaded.completed_missions, st.completed_missions);
         assert_eq!(loaded.pending_intent, st.pending_intent);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4961,7 +4775,6 @@ mod tests {
                 &SafetyCalibration::default(),
             ),
             industry,
-            cargo_counts: HashMap::new(),
             fitted_leap_id: Some(json!(22)),
             fitted_miner_id: Some(json!(55)),
             fitted_weapon_id: None,
@@ -5006,19 +4819,6 @@ mod tests {
             .is_ok()
         );
         assert!(
-            execute_arbiter_command(
-                &mut client,
-                &world,
-                &ShipCommand::StartMining {
-                    target_ball_id: "rock-9".into(),
-                },
-                0.0,
-                &opts,
-            )
-            .await
-            .is_ok()
-        );
-        assert!(
             execute_arbiter_command(&mut client, &world, &ShipCommand::StopMining, 0.0, &opts)
                 .await
                 .is_ok()
@@ -5028,19 +4828,6 @@ mod tests {
                 &mut client,
                 &world,
                 &ShipCommand::SetShipPower { powered: true },
-                0.0,
-                &opts,
-            )
-            .await
-            .is_ok()
-        );
-        assert!(
-            execute_arbiter_command(
-                &mut client,
-                &world,
-                &ShipCommand::CastToPoint {
-                    point: [100.0, 200.0, 300.0],
-                },
                 0.0,
                 &opts,
             )
@@ -5059,18 +4846,8 @@ mod tests {
         };
         assert_eq!(args_of("start_job"), json!({"module_id": 11, "recipe_id": 121, "runs": 2}));
         assert_eq!(args_of("collect_output"), json!({"module_id": 11}));
-        assert_eq!(args_of("start_mining"), json!({"module_id": 55, "ball_id": "rock-9"}));
         assert_eq!(args_of("stop_mining"), json!({"module_id": 55}));
         assert_eq!(args_of("set_ship_power"), json!({"on": true}));
-        let plot_args = args_of("cast_plot");
-        assert_eq!(plot_args["target_id"], json!(0));
-        assert_eq!(plot_args["x"], json!(100.0));
-        assert_eq!(plot_args["y"], json!(200.0));
-        assert_eq!(plot_args["z"], json!(300.0));
-        assert_eq!(plot_args["align"], json!(true));
-        assert!(
-            (plot_args["distance"].as_f64().unwrap() - (100.0f64 * 100.0 + 200.0 * 200.0 + 300.0 * 300.0).sqrt()).abs() < 1e-6
-        );
     }
 
     /// What a daemon without modules sees when it looks at `snap`.
@@ -5084,7 +4861,6 @@ mod tests {
             ws,
             chain_state,
             industry: HashMap::new(),
-            cargo_counts: HashMap::new(),
             fitted_leap_id: None,
             fitted_miner_id: None,
             fitted_weapon_id: None,
@@ -5193,7 +4969,6 @@ mod tests {
             ws: ws.clone(),
             chain_state: chain_state.clone(),
             industry: HashMap::new(),
-            cargo_counts: HashMap::new(),
             fitted_leap_id: Some(json!(22)),
             fitted_miner_id: None,
             fitted_weapon_id: None,
@@ -5405,7 +5180,6 @@ mod tests {
                 &SafetyCalibration::default(),
             ),
             industry: HashMap::new(),
-            cargo_counts: HashMap::new(),
             fitted_leap_id: Some(json!(22)),
             fitted_miner_id: None,
             fitted_weapon_id: None,
@@ -5793,7 +5567,6 @@ mod tests {
                 plan: Some(plan.clone()),
             },
             industry: HashMap::new(),
-            cargo_counts: HashMap::new(),
             fitted_leap_id: Some(json!(101)),
             fitted_miner_id: None,
             fitted_weapon_id: None,
@@ -5915,7 +5688,6 @@ mod tests {
                 plan: None,
             },
             industry: HashMap::new(),
-            cargo_counts: HashMap::new(),
             fitted_leap_id: Some(json!(101)),
             fitted_miner_id: None,
             fitted_weapon_id: None,
@@ -7973,6 +7745,21 @@ mod tests {
         assert!(until_s < 10.0 && left_m > 500.0, "held from {from_s} s until {until_s} s, {left_m:.0} m left");
         game.advance(30.0);
         assert!(norm(sub(there, game.position)) < 160.0, "stopped at {:?}", game.position);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_told_to_stop_before_it_starts_begins_nothing() {
+        let dir = temp_dir("stopped_first");
+        let (mut game, there) = game_at_rest();
+        put_on_stack(&dir, &json!([{"do": "travel", "point": there, "gap": 100}]).to_string());
+        let control = dir.join("daemon.control.json");
+        crate::daemon::write_stop_request(&control, "test").unwrap();
+        Box::pin(watch_session(&mut game, &dir, 10, None)).await.unwrap();
+        assert!(game.flown_from.is_empty() && game.time_s < 1.0, "{:?} until {} s", game.flown_from, game.time_s);
+        assert!(!control.exists(), "the request would stop the next daemon too");
+        let status = crate::daemon::read_daemon_status(&dir.join("daemon.status.json")).unwrap().unwrap();
+        assert_eq!((status.state.as_str(), status.last_event.as_deref()), ("stopped", Some("stop: test")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(start_paused = true)]

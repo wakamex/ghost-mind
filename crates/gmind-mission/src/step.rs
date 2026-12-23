@@ -10,7 +10,6 @@ use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-use std::path::Path;
 
 /// A spatial target resolved at runtime by object type, category, Assembly name/ship_item_id,
 /// or explicit ball ID.
@@ -1303,14 +1302,6 @@ pub fn parse_mission_str(input: &str) -> Result<Vec<MissionStep>> {
         bail!("mission must be a JSON array of step objects");
     };
     parse_mission_values(items)
-}
-
-/// Reads and parses a mission JSON file from disk.
-pub fn parse_mission_file(path: &Path) -> Result<Vec<MissionStep>> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("reading mission file {}", path.display()))?;
-    parse_mission_str(&text)
-        .with_context(|| format!("parsing mission file {}", path.display()))
 }
 
 #[cfg(test)]

@@ -56,7 +56,6 @@ pub struct Instance {
     pub instance_id: Option<String>,
     pub pid: u64,
     pub endpoint: Endpoint,
-    pub started_at: Option<f64>,
     pub heartbeat: Option<f64>,
     pub character_id: Option<u64>,
     pub character_name: Option<String>,
@@ -269,7 +268,6 @@ fn parse_entry_with_status(
         instance_id: entry["instance_id"].as_str().map(str::to_owned),
         pid,
         endpoint,
-        started_at: entry["started_at"].as_f64(),
         heartbeat,
         character_id: parse_optional_u64(&entry["character_id"]),
         character_name: entry["character_name"]

@@ -6,7 +6,7 @@
 //! decisions remember proven safe shade cover and avoid recorded kill/hazard zones.
 
 use crate::safety_filter::{
-    DEFAULT_COVER_RADIUS_M, PLAYER_KILL_ZONE_RADIUS_M, SAME_SHADE_M, WorldState, point_in_hazard_zone,
+    PLAYER_KILL_ZONE_RADIUS_M, SAME_SHADE_M, WorldState, point_in_hazard_zone,
     point_in_kill_zone,
 };
 use crate::shapes::{Vec3, norm, sub};
@@ -130,25 +130,6 @@ impl SystemAtlas {
             .map(|s| s.point)
             .filter(|&pt| !point_in_kill_zone(pt, &kz) && !point_in_hazard_zone(pt, &hz))
             .collect()
-    }
-
-    /// Returns the nearest safe remembered shade point from `from`, if any.
-    pub fn nearest_safe_shade(&self, from: Vec3) -> Option<(Vec3, f64)> {
-        self.safe_shades()
-            .into_iter()
-            .map(|pt| (pt, norm(sub(pt, from))))
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-    }
-
-    /// True if `point` lies within `cover_radius_m` (default 20 km) of a safe remembered shade.
-    pub fn has_nearby_safe_shade(&self, point: Vec3, cover_radius_m: f64) -> bool {
-        let r = if cover_radius_m > 0.0 {
-            cover_radius_m
-        } else {
-            DEFAULT_COVER_RADIUS_M
-        };
-        self.nearest_safe_shade(point)
-            .is_some_and(|(_, d)| d <= r)
     }
 
     /// Merges observed star positions for this system.

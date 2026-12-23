@@ -494,13 +494,6 @@ pub fn load_default_atlas() -> Result<ghost_world::Atlas> {
     ghost_world::Atlas::load(&path)
 }
 
-/// Saves `atlas` atomically to the default local atlas path.
-pub fn save_default_atlas(atlas: &ghost_world::Atlas) -> Result<PathBuf> {
-    let path = default_atlas_path()?;
-    atlas.save(&path)?;
-    Ok(path)
-}
-
 /// Saves `overlay` to `path` as TOML, creating parent directories if needed.
 pub fn save_overlay_to(path: &Path, overlay: &LocalOverlay) -> Result<()> {
     if let Some(parent) = path.parent()

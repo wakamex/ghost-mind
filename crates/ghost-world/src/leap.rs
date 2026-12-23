@@ -245,11 +245,6 @@ impl LeapShipParams {
         speed_mps.max(0.0) * self.tau_s()
     }
 
-    /// Exact coasting distance from `speed_mps` down to `target_speed_mps` under `stop()`.
-    pub fn coasting_distance_to_speed_m(&self, speed_mps: f64, target_speed_mps: f64) -> f64 {
-        (speed_mps - target_speed_mps.max(0.0)).max(0.0) * self.tau_s()
-    }
-
     /// Exact stopping distance under combined Destiny drag (`-v/tau`) and constant braking
     /// deceleration (`-a_brake`), solving `dv/dt = -v/tau - a_brake`:
     /// `d = v0 * tau - a_brake * tau^2 * ln(1 + v0 / (a_brake * tau))`.

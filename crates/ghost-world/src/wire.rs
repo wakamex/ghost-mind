@@ -14,7 +14,6 @@ pub struct FittedModulesSummary {
     pub laser_module_id: Option<Value>,
     /// Longest-range online combat weapon module (`Railgun`, `Stuttergun`, or `Needle`).
     pub weapon_module_id: Option<Value>,
-    pub weapon_type_name: Option<String>,
     pub weapon_range_m: f64,
     pub has_online_leap: bool,
     pub online_boosters: usize,
@@ -90,7 +89,6 @@ pub fn parse_fitted_modules(modules_val: &Value) -> FittedModulesSummary {
             && range_m > summary.weapon_range_m
         {
             summary.weapon_module_id = mid.clone();
-            summary.weapon_type_name = Some(ty.to_owned());
             summary.weapon_range_m = range_m;
         }
         if online && ty.eq_ignore_ascii_case("Leap Twin Booster") {

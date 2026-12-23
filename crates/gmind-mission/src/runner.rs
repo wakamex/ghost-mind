@@ -38,7 +38,7 @@ use crate::resolve::{
     resolve_stargate, resolve_target, scale, sub,
 };
 use crate::safety::{
-    SafetyLimits, SafetySnapshot, SafetyVerdict, build_live_world_state, certify_jump_live,
+    SafetyLimits, SafetySnapshot, SafetyVerdict, certify_jump_live,
     company_refusals, ensure_certified, evaluate_backup_decision, evaluate_inflight, evaluate_preflight,
     read_safety_snapshot, stays_in_shade,
 };
@@ -51,7 +51,7 @@ use crate::telemetry::LogSink;
 use anyhow::{Context, Result, bail};
 use ghost_world::leap::simulate_leap_leg;
 use ghost_world::safety_filter::{
-    ChainState, ProposedAction, SafetyCalibration, SafetyContact, WorldState, is_weak_raider,
+    ChainState, SafetyCalibration, SafetyContact, WorldState, is_weak_raider,
 };
 use ghost_world::shapes::{Vec3, cross, normalize, parse_id_string};
 use ghost_world::thermal::predict_temp_after;
@@ -2626,8 +2626,7 @@ pub(crate) async fn emit_cast_completed_decision(
 }
 
 /// Shared non-recursive escape cast helper (`cast_plot` -> align -> `cast_commit` -> land) used
-/// by `guard::execute_escape_cast`, `exec/harvest` rift-extract escape, and
-/// `arbiter::ShipCommand::CastToPoint`.
+/// by `guard::execute_escape_cast` and the `exec/harvest` rift-extract escape.
 pub(crate) async fn execute_cast_escape_sequence(
     client: &mut impl GhostClient,
     plot_args: Value,
@@ -3533,30 +3532,6 @@ async fn handle_inflight_abort_inner(
             )
         }
     }
-}
-
-/// Evaluates `ghost_world::safety_filter` against live telemetry, records a replayable
-/// `psf_snapshot` if telemetry logging is enabled, and executes the highest-ranked emergency
-/// backup plan via `guard::escape_into_shade`.
-pub async fn execute_backup_plan(
-    client: &mut impl GhostClient,
-    snap: &SafetySnapshot,
-    options: &RunOptions,
-) -> Result<BackupExecution> {
-    let mut ws = build_live_world_state(client, snap, &options.avoid_zones).await;
-    options.add_known_shade(snap.solar_system_id, &mut ws);
-    let (decision, plan) = evaluate_backup_decision(&ws);
-    if let Some(ref sink) = options.log {
-        sink.write_gate_snapshot(
-            "backup_preempt",
-            None,
-            "execute_backup_plan",
-            &ws,
-            &ProposedAction::PreemptibleStep { target_pos: None },
-            &decision,
-        );
-    }
-    escape_into_shade(client, snap, &ws, plan.as_ref(), options).await
 }
 
 #[cfg(test)]
@@ -4679,118 +4654,6 @@ mod tests {
         assert!(geom.exact_hull, "expected exact mesh-hull shade point via ghost_world::shadow");
         // Sun is at [0,0,0], ship at [10000,0,0], box spans X=[10800..11200] -> umbra sits past X=11200.
         assert!(geom.shade_point[0] > 11_200.0, "got {:?}", geom.shade_point);
-    }
-
-    #[tokio::test]
-    async fn leap_assisted_escape_and_psf_snapshot_telemetry_replay_zero_diff() {
-        let dir = tempfile::tempdir().unwrap();
-        let log_path = dir.path().join("watch.ndjson");
-        let sink = LogSink::spawn(&log_path, "gmind-test").unwrap();
-
-        let mut raw_client = MockClient::new();
-        raw_client.set_holds_lease(true);
-        seed_safe_space(&mut raw_client);
-        // Far occluder 20 km away -> triggers Leap-assisted Shade escape when sunlit and overheating!
-        raw_client.set_default(
-            "list_nearby",
-            json!({
-                "objects": [
-                    {"ball_id": "far-rock", "category_name": "Asteroid", "type_name": "Silicate", "distance": 20_000.0}
-                ]
-            }),
-        );
-        raw_client.set_default(
-            "get_direction",
-            json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 20_300.0, "distance": 20_000.0}),
-        );
-        raw_client.set_default(
-            "list_abilities",
-            json!({"abilities": [{"name": "Leap", "module_id": 42, "available": true}]}),
-        );
-        raw_client.set_default("activate_module", json!({"ok": true}));
-        raw_client.set_default("deactivate_module", json!({"ok": true}));
-        raw_client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
-        raw_client.set_default("get_cast_status", json!({"plotted": false}));
-        raw_client.set_default(
-            "get_temperature",
-            json!({"external": 80.0, "internal": 150.0, "overheat_at": 500.0}),
-        );
-        raw_client.set_default(
-            "get_flight_input",
-            json!({"forward": [1.0, 0.0, 0.0], "guided": {"flight": null}}),
-        );
-
-        let mut client = crate::telemetry::LoggingClient::new(raw_client, sink.clone());
-        let hot_snap = SafetySnapshot {
-            in_space: true,
-            ship_ball_id: Some("self-1".into()),
-            ship_name: "Scout".into(),
-            ship_type: "Reflex".into(),
-            solar_system_id: 100,
-            position: Some([10_000.0, 0.0, 0.0]),
-            speed: 0.0,
-            max_speed: None,
-            external_k: 650.0,
-            internal_k: 480.0,
-            overheat_at_k: 500.0,
-            shell_points: 8.0,
-            shell_points_cap: 100.0,
-            heat_grace: 0.85,
-            heat_triggered: false,
-            heat_immune: false,
-            strain_grace: 0.0,
-            strain_armed: false,
-            strain_triggered: false,
-            corruption_grace: 0.0,
-            corruption_armed: false,
-            corruption_triggered: false,
-            corruption_immune: false,
-            hull_hp: 2000.0,
-            hull_damage: 0.0,
-            capacitor: 220.0,
-            capacitor_capacity: 250.0,
-            fuel: Some(400.0),
-            danger: None,
-            stranded: false,
-            nearby_players: Vec::new(),
-            all_players: Vec::new(),
-            raid: None,
-            aggressors: Vec::new(),
-        };
-
-        let opts = RunOptions {
-            poll_interval: Duration::ZERO,
-            lease_renew_interval: Duration::ZERO,
-            log: Some(sink),
-            ..RunOptions::default()
-        };
-        let exec = execute_backup_plan(&mut client, &hot_snap, &opts)
-            .await
-            .unwrap();
-        assert!(exec.reached_shade);
-        assert!(exec.leap_used, "expected Leap module activation on 20 km escape");
-
-        let inner = client.into_inner();
-        let cmds: Vec<&str> = inner.history().iter().map(|c| c.command.as_str()).collect();
-        let pos_fly = cmds.iter().position(|&c| c == "fly_to").unwrap();
-        let pos_act = cmds.iter().position(|&c| c == "activate_module").unwrap();
-        let pos_deact = cmds.iter().position(|&c| c == "deactivate_module").unwrap();
-        assert!(pos_fly < pos_act && pos_act < pos_deact, "cmds: {cmds:?}");
-        drop(opts);
-
-        // Wait briefly for LogSink writer thread to flush and replay via ghost_world::decision_replay!
-        for _ in 0..100 {
-            let text = std::fs::read_to_string(&log_path).unwrap_or_default();
-            if text.contains("psf_snapshot") {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let summary = ghost_world::decision_replay::replay_log_files(&[log_path], None).unwrap();
-        assert_eq!(summary.total_snapshots, 1);
-        assert_eq!(summary.exact, 1);
-        assert_eq!(summary.loosening, 0);
-        assert_eq!(summary.tightening, 0);
     }
 
     #[tokio::test]

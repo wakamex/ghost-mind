@@ -146,9 +146,8 @@ impl MachineWork<'_> {
                     }
                 }
                 let (mut orders, mut finished) = (Vec::new(), Vec::new());
-                let ArbiterState { goals, delivered, .. } = &mut *state;
-                for (idx, goal) in goals.iter_mut().enumerate() {
-                    match goal.tick(&world, delivered, options) {
+                for (idx, goal) in state.goals.iter_mut().enumerate() {
+                    match goal.tick(&world, options) {
                         GoalTick::Propose(wanted) => {
                             if refused.get(&goal.id).is_none_or(|at| at.elapsed() >= LOOK_AGAIN) {
                                 orders.extend(wanted);

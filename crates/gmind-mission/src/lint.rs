@@ -5,7 +5,7 @@
 //! shaded endings.
 
 use crate::mission::{Mission, check_mission_permissions};
-use crate::step::{MissionStep, Step, parse_mission_str};
+use crate::step::{MissionStep, Step};
 use serde::Serialize;
 
 /// Commands that gmind unconditionally forbids in raw `{"do": "call", ...}` steps even when
@@ -66,22 +66,6 @@ impl LintReport {
             .iter()
             .filter(|d| d.severity == Severity::Warning)
             .count()
-    }
-}
-
-/// Parses and lints a JSON mission string.
-pub fn lint_str(input: &str, options: LintOptions) -> LintReport {
-    match parse_mission_str(input) {
-        Ok(steps) => lint_steps(steps, options),
-        Err(err) => LintReport {
-            steps: Vec::new(),
-            diagnostics: vec![Diagnostic {
-                severity: Severity::Error,
-                step: None,
-                code: "parse_error".into(),
-                message: format!("{err:#}"),
-            }],
-        },
     }
 }
 
@@ -553,6 +537,11 @@ fn check_positive(val: f64, step: usize, field: &str, out: &mut Vec<Diagnostic>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::step::parse_mission_str;
+
+    fn lint_str(input: &str, options: LintOptions) -> LintReport {
+        lint_steps(parse_mission_str(input).unwrap(), options)
+    }
 
     #[test]
     fn clean_starter_mission_passes_strict_lint() {

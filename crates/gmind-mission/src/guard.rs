@@ -434,20 +434,6 @@ fn cold_space_cast_candidates_varied_ringed(
     fresh_out
 }
 
-/// Varied cold open-space cast destinations across the 300 -> 15 Gm rings: varies bearing and
-/// ring distance within the certified anti-sun hemisphere and avoids repeating any destination in
-/// `recent` within `MIN_COLD_ESCAPE_REPEAT_M` (20 Gm).
-pub fn cold_space_cast_candidates_varied(
-    state: &WorldState,
-    recent: &[Vec3],
-    seed: u64,
-) -> Vec<Vec3> {
-    cold_space_cast_candidates_varied_ringed(state, recent, seed)
-        .into_iter()
-        .map(|(_, pt)| pt)
-        .collect()
-}
-
 /// Varies an `AwayThenShade` escape point's bearing (14 to 34 deg off the baseline vector, keeping
 /// `dot >= 0.82` so motion remains strictly away from threats) and distance (90% to 120% within
 /// Leap reach) while avoiding kill zones, hazard zones, close threat re-entry, and recent escape
@@ -1853,9 +1839,9 @@ mod tests {
         };
         let mut chosen: Vec<Vec3> = Vec::new();
         for seed in [101u64, 202, 303, 404, 505, 606] {
-            let cands = cold_space_cast_candidates_varied(&ws, &chosen, seed);
+            let cands = cold_space_cast_candidates_varied_ringed(&ws, &chosen, seed);
             assert!(cands.len() >= 8);
-            let first = cands[0];
+            let (_, first) = cands[0];
             // Distance varies within the 300 Gm ring band (0.72..=1.18 * 300 Gm).
             let dist = norm(sub(first, ws.pos));
             assert!(

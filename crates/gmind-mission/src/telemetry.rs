@@ -8,9 +8,7 @@
 use crate::daemon::now_ms;
 use anyhow::{Context, Result};
 use ghost_world::decision_replay::{DecisionSnapshot, SnapshotKind};
-use ghost_world::safety_filter::{
-    ChainState, ProposedAction, RiskEnvelope, SafetyCalibration, SafetyDecision, WorldState,
-};
+use ghost_world::safety_filter::{ChainState, RiskEnvelope, SafetyCalibration, WorldState};
 use gmind_client::{GhostClient, KeptReply};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -250,33 +248,6 @@ impl LogSink {
         }
     }
 
-    /// Writes a `psf_snapshot` gate decision record replayable by
-    /// `ghost_world::decision_replay::replay_log_files`.
-    pub fn write_gate_snapshot(
-        &self,
-        trigger: &str,
-        step_index: Option<usize>,
-        command: &str,
-        state: &WorldState,
-        action: &ProposedAction,
-        recorded: &SafetyDecision,
-    ) {
-        let snap = DecisionSnapshot {
-            ts_ms: Some(now_ms()),
-            trigger: trigger.to_owned(),
-            step_index,
-            kind: SnapshotKind::Gate {
-                command: command.to_owned(),
-                state: state.clone(),
-                action: action.clone(),
-                recorded: recorded.clone(),
-            },
-        };
-        if let Ok(payload) = serde_json::to_value(snap) {
-            self.write("decision", "psf_snapshot", payload);
-        }
-    }
-
     pub fn write_poll_ok(&self, name: &str, args: &Value, result: Value) {
         self.send("poll", name, json!({"args": args, "result": result}));
     }
@@ -409,7 +380,7 @@ mod tests {
     use crate::exec::leap_game::LeapGame;
     use crate::safety::{SafetyLimits, read_safety_snapshot};
     use ghost_world::decision_replay::replay_log_files;
-    use ghost_world::safety_filter::evaluate_safety_filter;
+    use ghost_world::safety_filter::chain;
 
     #[tokio::test(start_paused = true)]
     async fn a_logged_client_reads_the_temperature_no_more_often_than_its_own() {
@@ -522,13 +493,13 @@ mod tests {
             cap_max_mj: 250.0,
             ..WorldState::default()
         };
-        let action = ProposedAction::Jump;
-        let decision = evaluate_safety_filter(&ws, &action, &cal);
+        let env = RiskEnvelope::default();
+        let state = chain(&ws, &env, &cal);
 
         {
             let sink = LogSink::spawn(&path, "gmind-test").unwrap();
             sink.write_poll_ok("get_temperature", &json!({}), json!({"external": 90.0}));
-            sink.write_gate_snapshot("gate_check", Some(0), "jump_gate", &ws, &action, &decision);
+            sink.write_chain_snapshot("tick", Some(0), &ws, &env, &state);
         }
 
         // Wait briefly for the background writer thread to flush on drop.

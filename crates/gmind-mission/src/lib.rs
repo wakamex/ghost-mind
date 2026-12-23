@@ -46,8 +46,7 @@ pub use daemon::{
     PluginHook, ReconnectState, ShadowConfig, ShadowReport, SwapOptions, SwapReport,
     atomic_replace_binary, check_daemon_health, classify_skills_pipe_event, clear_control_file,
     default_daemon_dir, execute_daemon_swap, extract_system_security, is_incoming_combat_hit,
-    park_requested, parse_combat_game_message, read_daemon_status, run_daemon_session,
-    run_daemon_session_with_signals, run_shadow_session, spawn_detached_command,
+    park_requested, parse_combat_game_message, read_daemon_status, run_shadow_session, spawn_detached_command,
     spawn_detached_process, stop_requested, summarize_scan_signatures, swap_requested,
     verify_staged_binary, write_park_request, write_stop_request, write_swap_request,
 };
@@ -76,15 +75,13 @@ pub use guard::{
     COLD_SPACE_CAST_DIST_M, FCU_LEAP_CLEAR_RANGE_M, LASER_KILL_RANGE_M, MAX_ESCAPE_LEAP_M,
     MAX_UNPROVEN_HEAT_SHADE_M, MIN_AWAY_ESCAPE_REPEAT_M, MIN_COLD_ESCAPE_REPEAT_M, cast_away,
     cast_to_cold_space, clear_for_direct_cast, close_armed_attacker_needs_leap_first,
-    cold_space_cast_candidates, cold_space_cast_candidates_varied, cool_and_wait_for_closed_chain,
+    cold_space_cast_candidates, cool_and_wait_for_closed_chain,
     ensure_leap_reachable, ensure_ship_power, evaluate_guard_chain, execute_guard_escape,
     next_escape_seed, open_range_escape_point, point_within_a_leap, recent_escape_points,
     record_recent_escape_point, seed_recent_escape_points, shade_within_a_leap,
     should_cast_out_of_heat, vary_away_escape_point,
 };
-pub use lint::{
-    Diagnostic, LintOptions, LintReport, Severity, lint_mission, lint_steps, lint_str,
-};
+pub use lint::{Diagnostic, LintOptions, LintReport, Severity, lint_mission, lint_steps};
 pub use mission::{
     Mission, MissionDiff, ParamSpec, ParamType, PermissionBlock, Requirements,
     check_mission_permissions, derive_mission_permissions, diff_missions, explain_mission,
@@ -95,7 +92,7 @@ pub use overlay::{
     AvoidZone, CastCapability, DEFAULT_ARMED_UNKNOWN_RADIUS_M, DEFAULT_OPPORTUNIST_PARKED_RADIUS_M,
     LocalOverlay, PilotProfile, PilotThreatAction, PilotThreatTier, default_atlas_path,
     default_overlay_path, load_default_atlas, load_default_overlay, load_overlay_from,
-    save_default_atlas, save_overlay_to, starter_overlay_toml,
+    save_overlay_to, starter_overlay_toml,
 };
 pub use pack::{
     PackImportReport, PackMissionEntry, default_missions_dir, derive_pack_name, import_pack,
@@ -110,7 +107,7 @@ pub use resolve::{
     anti_sun_point, ball_id_json_value, compute_anti_sun_shade_point, resolve_ability,
     resolve_assembly, resolve_mining_module, resolve_module, resolve_stargate, resolve_target,
 };
-pub use runner::{BackupExecution, RunOptions, RunReport, StepOutcome, execute_backup_plan, run_mission};
+pub use runner::{BackupExecution, RunOptions, RunReport, StepOutcome, run_mission};
 pub use safety::{
     CRAFT_CLEAR_M, CRAFT_PARKED_SHADE_CLEAR_M, CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K,
     LiveTickExtras, NearbyShipSummary, PARKED_OK_CLOSE_FLOOR_M, SafetyLimits, SafetySnapshot,
@@ -118,7 +115,6 @@ pub use safety::{
     build_live_world_state_from_tick, certify_jump_live, certify_start_mining_live,
     craft_player_hold, ensure_certified, evaluate_backup_decision, evaluate_inflight,
     evaluate_preflight, player_refusal_reason, read_live_tick_batch, read_safety_snapshot,
-    select_backup_plan,
 };
 pub use telemetry::{LogSink, LoggingClient};
 pub use update::{
@@ -147,6 +143,5 @@ pub use stack::{
 };
 pub use step::{
     AssemblyTarget, MissionStep, ModuleTarget, RiskOverrides, STEP_DOCS, ShipItemIdTarget, Step,
-    StepDoc, Target, WreckLookout, mission_json_schema, parse_mission_file, parse_mission_str,
-    parse_mission_values,
+    StepDoc, Target, WreckLookout, mission_json_schema, parse_mission_str, parse_mission_values,
 };

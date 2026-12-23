@@ -30,7 +30,7 @@ use crate::runner::{
     LeaseKeeper, RunOptions, check_stop_or_combat_signal, handle_inflight_abort,
 };
 use crate::safety::{
-    ObservedShipSample, SafetyLimits, SafetySnapshot, SafetyVerdict, StaggeredPollCache,
+    ObservedShipSample, SafetyLimits, SafetySnapshot, SafetyVerdict,
     evaluate_inflight, read_safety_snapshot,
 };
 use anyhow::{Result, bail};
@@ -48,7 +48,6 @@ pub struct ExecContext<'a> {
     /// The limits of `options`, which a step can tighten for a while.
     pub limits: SafetyLimits,
     pub(crate) lease: LeaseKeeper,
-    pub poll_cache: StaggeredPollCache,
     /// Chronological `(solar_system_id, position)` breadcrumbs recorded during this run for `Backtrack`.
     pub track: Vec<(u64, Vec3)>,
     /// Container ball IDs already emptied or skipped as raider-guarded during this run.
@@ -67,7 +66,6 @@ impl<'a> ExecContext<'a> {
             options,
             limits: options.limits.clone(),
             lease: LeaseKeeper::for_options(options),
-            poll_cache: StaggeredPollCache::new(),
             track: Vec::new(),
             emptied_containers: HashSet::new(),
             observed_ship_samples: HashMap::new(),

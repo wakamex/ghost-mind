@@ -1955,14 +1955,12 @@ async fn resolve_assembly_by_name_and_ship_item_id_wires_dock_board_panel_steps_
         .await
         .unwrap();
     assert_eq!(by_name.ball_id, "9000000000000000801");
-    assert_eq!(by_name.ball_id_value, json!(9000000000000000801u64));
     assert!(!by_name.piloted);
 
     let by_id = resolve_assembly(&mut client, None, Some(1000000000889), None)
         .await
         .unwrap();
     assert_eq!(by_id.ball_id, "9000000000000000802");
-    assert_eq!(by_id.ball_id_value, json!(9000000000000000802u64));
     assert_eq!(by_id.name, "Relay Hull");
 
     // 2. Execute typed dock, set_assembly_power, set_assembly_module_online, and board_ship.

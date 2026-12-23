@@ -144,16 +144,6 @@ impl DogmaThermalParams {
             0.0
         }
     }
-
-    /// Instant internal temperature jump (K) from one thermal damage hit (`ShipDogmaItem.add_damage_heat`).
-    pub fn damage_heat_delta_k(&self, thermal_damage_hp: f64, heat_multiplier: f64) -> f64 {
-        thermal_damage_delta_k(
-            thermal_damage_hp,
-            self.mass_kg,
-            self.heat_capacity,
-            heat_multiplier,
-        )
-    }
 }
 
 /// First-order Newton thermal parameters for a ship in a given solar environment.
@@ -173,8 +163,6 @@ pub struct ThermalModel {
     pub sunlit_threshold_k: f64,
     /// Temperature buffer below `overheat_at` where return-to-shade should begin (K).
     pub safety_margin_k: f64,
-    /// Approximate shell vitality loss per minute once saturated near equilibrium overheat.
-    pub overheat_damage_per_min: f64,
 }
 
 impl Default for ThermalModel {
@@ -187,46 +175,6 @@ impl Default for ThermalModel {
             sunlit_external_k: 666.4,
             sunlit_threshold_k: 50.0,
             safety_margin_k: 50.0,
-            overheat_damage_per_min: 10.0,
-        }
-    }
-}
-
-impl ThermalModel {
-    /// Builds a `ThermalModel` directly from exact dogma thermal parameters.
-    pub fn from_dogma(
-        flight: &DogmaThermalParams,
-        idle: &DogmaThermalParams,
-        sunlit_external_k: f64,
-    ) -> Self {
-        let base = Self::default();
-        let tau_flight = flight.tau_s().unwrap_or(base.tau_heat_s);
-        let tau_idle = idle.tau_s().unwrap_or(tau_flight);
-        Self {
-            tau_heat_s: tau_flight,
-            tau_cool_s: tau_idle,
-            flight_offset_k: flight.equilibrium_offset_k(),
-            idle_offset_k: idle.equilibrium_offset_k(),
-            sunlit_external_k,
-            ..base
-        }
-    }
-
-    /// Scales an unquenched model from `base_mass_kg` to `new_mass_kg` (e.g. after merging a
-    /// Section or loading cargo/fuel): `tau` scales as `mass^(1/3)` and offsets scale as `mass^(-2/3)`.
-    pub fn scaled_for_mass(&self, base_mass_kg: f64, new_mass_kg: f64) -> Self {
-        if base_mass_kg <= 0.0 || new_mass_kg <= 0.0 {
-            return *self;
-        }
-        let ratio = new_mass_kg / base_mass_kg;
-        let tau_scale = ratio.cbrt();
-        let offset_scale = ratio.powf(-2.0 / 3.0);
-        Self {
-            tau_heat_s: self.tau_heat_s * tau_scale,
-            tau_cool_s: self.tau_cool_s * tau_scale,
-            flight_offset_k: self.flight_offset_k * offset_scale,
-            idle_offset_k: self.idle_offset_k * offset_scale,
-            ..*self
         }
     }
 }
@@ -666,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn dogma_thermal_mass_scaling_quench_and_star_temperature() {
+    fn dogma_thermal_quench_and_star_temperature() {
         // Exact dogma attributes yielding tau = 45 s and +20 K offset on an 8,000 t (8e6 kg) hull:
         // tonnes = 8000, tonnes^(2/3) = 400. With HeatConductance = 1.0, conductance = 400.
         // Capacity = 45 * 400 = 18,000 => HeatCapacity = 2.25. ContinuousHeat = 20 * 400 = 8,000.
@@ -677,19 +625,8 @@ mod tests {
             continuous_heat: 8_000.0,
             quench_heat_rejection: 0.0,
         };
-        let idle = DogmaThermalParams {
-            continuous_heat: 2_800.0,
-            ..flight
-        };
-        let m = ThermalModel::from_dogma(&flight, &idle, 666.4);
-        assert!((m.tau_heat_s - 45.0).abs() < 1e-9);
-        assert!((m.flight_offset_k - 20.0).abs() < 1e-9);
-        assert!((m.idle_offset_k - 7.0).abs() < 1e-9);
-
-        // Doubling ship mass scales unquenched tau by 2^(1/3) (~56.7 s) and offset by 2^(-2/3).
-        let heavy = m.scaled_for_mass(8_000_000.0, 16_000_000.0);
-        assert!((heavy.tau_heat_s - 45.0 * 2.0f64.cbrt()).abs() < 1e-9);
-        assert!(heavy.flight_offset_k < m.flight_offset_k);
+        assert!((flight.tau_s().unwrap() - 45.0).abs() < 1e-9);
+        assert!((flight.equilibrium_offset_k() - 20.0).abs() < 1e-9);
 
         // QuenchHeatRejection adds 67.2 * quench to conductance, lowering both tau and offset.
         let quenched = DogmaThermalParams {

@@ -249,9 +249,7 @@ const PLACE_HOLDS_MPS: f64 = 100.0;
 #[derive(Debug, Clone, Default)]
 pub struct LiveTickExtras {
     pub dock_status: Option<Value>,
-    pub flight_input: Option<Value>,
     pub abilities: Option<Value>,
-    pub beam_state: Option<Value>,
     /// Whether the pilot sits in another ship than at the last look. Nothing remembered of that one, such
     /// as its hull damage, holds for this one.
     pub new_ship: bool,
@@ -683,20 +681,6 @@ impl SafetySnapshot {
         }
     }
 
-    /// Runs the shared `ghost_world::safety_filter` certifier on a proposed point flight.
-    pub fn certify_point_flight(
-        &self,
-        destination: [f64; 3],
-        avoid_zones: &[AvoidZone],
-    ) -> SafetyDecision {
-        let ws = self.to_world_state(avoid_zones);
-        let cal = SafetyCalibration::default();
-        let action = ProposedAction::PreemptibleStep {
-            target_pos: Some(destination),
-        };
-        evaluate_safety_filter(&ws, &action, &cal)
-    }
-
     /// Runs the shared `ghost_world::safety_filter` certifier on a proposed Cast commit.
     pub fn certify_cast(
         &self,
@@ -715,30 +699,6 @@ impl SafetySnapshot {
             nearest_atlas_cover_m: None,
             second_atlas_cover_m: None,
             dest_external_k,
-        };
-        evaluate_safety_filter(&ws, &action, &cal)
-    }
-
-    /// Runs the shared `ghost_world::safety_filter` certifier on a Stargate jump.
-    pub fn certify_jump(&self, avoid_zones: &[AvoidZone]) -> SafetyDecision {
-        let ws = self.to_world_state(avoid_zones);
-        let cal = SafetyCalibration::default();
-        evaluate_safety_filter(&ws, &ProposedAction::Jump, &cal)
-    }
-
-    /// Runs the shared `ghost_world::safety_filter` certifier (including beam-corridor checks)
-    /// before activating a mining beam on `target_ball_id`.
-    pub fn certify_start_mining(
-        &self,
-        target_ball_id: &str,
-        target_pos: Option<[f64; 3]>,
-        avoid_zones: &[AvoidZone],
-    ) -> SafetyDecision {
-        let ws = self.to_world_state(avoid_zones);
-        let cal = SafetyCalibration::default();
-        let action = ProposedAction::StartMining {
-            target_ball_id: target_ball_id.to_owned(),
-            target_pos,
         };
         evaluate_safety_filter(&ws, &action, &cal)
     }
@@ -1425,12 +1385,6 @@ pub fn evaluate_backup_decision(world: &WorldState) -> (SafetyDecision, Option<B
     (decision, backup)
 }
 
-/// Evaluates `ghost_world::safety_filter` against `world` and returns the highest-ranked
-/// `BackupPlan` (if any) for live threat or thermal preemption.
-pub fn select_backup_plan(world: &WorldState) -> Option<BackupPlan> {
-    evaluate_backup_decision(world).1
-}
-
 /// Decision produced by preflight or in-flight safety evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SafetyVerdict {
@@ -1530,9 +1484,7 @@ pub async fn read_live_tick_batch(
 
     let extras = LiveTickExtras {
         dock_status: cache.cached_dock_status.clone(),
-        flight_input: cache.cached_flight_input.clone(),
         abilities: cache.cached_abilities.clone(),
-        beam_state: cache.cached_beam_state.clone(),
         new_ship,
     };
 
@@ -2692,7 +2644,7 @@ mod tests {
             assert_eq!(ws.occluders.len(), 2);
             assert_eq!(ws.suns.len(), 1);
             assert!(extras.dock_status.is_some(), "cached dock_status must stay populated");
-            assert!(extras.flight_input.is_some(), "cached flight_input must stay populated");
+            assert!(cache.cached_flight_input.is_some(), "cached flight_input must stay populated");
             assert!(extras.abilities.is_some(), "cached abilities must stay populated");
         }
 
@@ -2782,15 +2734,13 @@ mod tests {
         let (snap1, extras1) = read_live_tick_batch(&mut client, &limits, &mut cache)
             .await
             .unwrap();
-        assert!(extras1.beam_state.is_none());
+        assert!(cache.cached_beam_state.is_none());
         let _ = build_live_world_state_from_tick(&mut client, &snap1, &extras1, &overlay, &mut cache)
             .await;
         assert_eq!(cache.beam_module_id(), Some(&json!(4242)));
 
-        let (_snap2, extras2) = read_live_tick_batch(&mut client, &limits, &mut cache)
-            .await
-            .unwrap();
-        assert_eq!(extras2.beam_state, Some(json!({"firing": true})));
+        read_live_tick_batch(&mut client, &limits, &mut cache).await.unwrap();
+        assert_eq!(cache.cached_beam_state, Some(json!({"firing": true})));
         let beam_calls: Vec<_> = client
             .history()
             .iter()

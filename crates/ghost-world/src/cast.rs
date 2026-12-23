@@ -105,11 +105,6 @@ pub struct CastQuote {
 }
 
 impl CastQuote {
-    /// True when the quote reports a cast sure to break (`arrival <= 0.001` or `break_chance >= 0.999`).
-    pub fn is_sure_to_break(&self) -> bool {
-        self.arrival <= 0.001 || self.break_chance.is_some_and(|b| b >= 0.999)
-    }
-
     /// Whether the cast breaks on the way with a chance above 5%, too high to spend its fuel on.
     pub fn may_break(&self) -> bool {
         self.break_chance.unwrap_or(0.0).max(1.0 - self.arrival) > 0.05
