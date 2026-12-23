@@ -30,7 +30,8 @@ pub(crate) fn time_limit(asked: &str) -> Duration {
         | "get_chain_account" | "get_structure_chain" | "jettison" | "link_gate" | "quit_tribe"
         | "set_gate_destination" | "unlink_gate" => 30,
         "jump" | "jump_drive" | "preview_dapp_transaction" | "read_dapp_page" | "refuel_at_dock" => 40,
-        "jump_gate" => 55,
+        // (the more stacks the hold has, the longer the server takes: up to 31 s with many hundred)
+        "collect_output" | "jump_gate" | "refuel" | "start_job" => 55,
         "buy_lenses" | "exchange_currency" | "pair" | "set_structure_extension" | "sign_dapp_transaction" => 60,
         "publish_move_package" | "self_destruct" => 90,
         "ask_player" | "create_ghost" => 120,
@@ -314,9 +315,9 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_jump_may_take_longer_than_a_read() {
-        let seconds = ["get_vitals", "jump"].map(|asked| time_limit(asked).as_secs());
-        assert_eq!(seconds, [15, 45]);
+    fn what_the_server_takes_long_for_may_take_longer_than_a_read() {
+        let asked = ["get_vitals", "jump", "collect_output", "refuel", "start_job"];
+        assert_eq!(asked.map(|asked| time_limit(asked).as_secs()), [15, 45, 60, 60, 60]);
     }
 
     #[test]

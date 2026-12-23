@@ -1888,18 +1888,11 @@ pub(crate) fn book_craft(
             state.active_jobs.remove(machine_key);
             let module = module_of(machine_key);
             for wanted in state.goals.iter_mut().filter_map(craft_order) {
-                if let GoalKind::CraftOrder {
-                    machine_key, recipe_id: made, runs, completed_batches, batch_started, rest, ..
-                } = wanted
-                    && *batch_started
+                if let GoalKind::CraftOrder { machine_key, recipe_id: made, batch_started: true, .. } = &*wanted
                     && made == recipe_id
                     && module_of(machine_key) == module
                 {
-                    *batch_started = false;
-                    match *rest {
-                        0 => *completed_batches = completed_batches.saturating_add(1),
-                        left => *runs = left,
-                    }
+                    count_batch(wanted);
                     break;
                 }
             }
@@ -1913,6 +1906,38 @@ pub(crate) fn book_craft(
     }
     if let Some(sink) = &options.log {
         sink.write("decision", what, told);
+    }
+}
+
+/// Counts the batch of a craft that is out of its machine, or goes on with the runs that its job could not take.
+fn count_batch(craft: &mut GoalKind) {
+    if let GoalKind::CraftOrder { runs, completed_batches, batch_started, rest, .. } = craft {
+        *batch_started = false;
+        match *rest {
+            0 => *completed_batches = completed_batches.saturating_add(1),
+            left => *runs = left,
+        }
+    }
+}
+
+/// Books the jobs that a new look at the machines no longer finds: what they made is aboard, because someone else took
+/// it out, or because the answer to the order for it was lost. None of them is started again.
+pub(crate) fn book_jobs_gone(
+    state: &mut ArbiterState,
+    slots: &HashMap<String, IndustrySlot>,
+    options: &RunOptions,
+) {
+    for goal in &mut state.goals {
+        let goal_id = goal.id.clone();
+        if let Some(craft) = craft_order(goal)
+            && let GoalKind::CraftOrder { machine_key, recipe_id, batch_started: true, .. } = &*craft
+            && find_slot(slots, machine_key).is_some_and(|slot| slot.state == IndustryJobState::Idle)
+        {
+            state.active_jobs.remove(machine_key);
+            let told = json!({"goal_id": goal_id, "machine": machine_key, "recipe_id": recipe_id, "was_gone": true});
+            options.log_decision("crafted", told);
+            count_batch(craft);
+        }
     }
 }
 

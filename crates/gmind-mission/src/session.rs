@@ -14,9 +14,10 @@
 use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, EscapeMode, EscapeTick, FUEL_PRINTER, GoalFailure, GoalKind,
     GoalTick, IndustryJobState, IndustrySlot, PendingIntent, ResourceSlot, ShipCommand, StackWatch, active_step_parked_ok,
-    arbitrate, assess_live_duel, book_craft, book_round, current_step, escape_needed, execute_arbiter_command,
-    flees_raiders, flies_on, goal_contains_craft, is_indoors, is_safe_but_hurt, leave_lookout, log_order, mark_one_shot_goal_completed,
-    mission_to_active_goal, parse_industry_slots, progress_of, retire, should_use_leap, stands_raiders, want_ship,
+    arbitrate, assess_live_duel, book_craft, book_jobs_gone, book_round, current_step, escape_needed,
+    execute_arbiter_command, flees_raiders, flies_on, goal_contains_craft, is_indoors, is_safe_but_hurt, leave_lookout,
+    log_order, mark_one_shot_goal_completed, mission_to_active_goal, parse_industry_slots, progress_of, retire,
+    should_use_leap, stands_raiders, want_ship,
 };
 use crate::daemon::{
     CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, ContactTracker, DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S,
@@ -946,6 +947,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             if let Ok(machines) = machines {
                 self.ship.machines_tick = self.ticks;
                 self.ship.machines = parse_industry_slots(&machines);
+                book_jobs_gone(&mut self.state, &self.ship.machines, &self.options);
             }
         }
     }

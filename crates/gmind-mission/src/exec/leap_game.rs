@@ -150,6 +150,9 @@ pub(crate) struct Printer {
     pub lacks: Option<fn(usize) -> bool>,
     /// How many runs it takes in one job, if not any number.
     pub most_runs: Option<u64>,
+    /// Whether the answer to an order that takes out a job is lost, by how many came before it. The connection is then
+    /// of no more use.
+    pub loses: Option<fn(usize) -> bool>,
     orders: usize,
     /// Whether it answers on the ship's own connection only.
     pub has_no_link: bool,
@@ -195,10 +198,16 @@ impl Printer {
                 Some(Ok(json!({"started": true, "runs": runs as f64})))
             }
             "collect_output" => {
+                if self.job.is_none() {
+                    return refused("The facility has no job: start_job first");
+                }
                 if self.job.take_if(|(_, done_s)| now_s >= *done_s).is_none() {
                     return refused("The job is not done");
                 }
                 self.collected.push(now_s);
+                if self.loses.is_some_and(|loses| loses(self.collected.len() - 1)) {
+                    return Some(Err(anyhow!(NO_ANSWER)));
+                }
                 Some(Ok(json!({"collected": true, "items": [{"type_name": "Railgun"}]})))
             }
             _ => None,
@@ -210,17 +219,20 @@ impl Printer {
 #[derive(Clone)]
 pub(crate) struct PrinterLink {
     printer: Rc<RefCell<Printer>>,
+    is_cut: bool,
     /// The clock at the ship's `time_s` 0.
     zero: Instant,
 }
 
 impl GhostClient for PrinterLink {
     async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
-        ensure!(!self.printer.borrow().has_no_link, "no connection");
+        ensure!(!self.is_cut && !self.printer.borrow().has_no_link, "no connection");
         // What the game has got it does, whether or not someone still waits for the answer.
         let reply = self.printer.borrow_mut().reply(command, &arguments, self.zero.elapsed().as_secs_f64());
         tokio::time::sleep(Duration::from_secs_f64(printer_takes_s(command).unwrap_or(READ_S))).await;
-        reply.unwrap_or_else(|| panic!("{command} on a connection for a printer"))
+        let reply = reply.unwrap_or_else(|| panic!("{command} on a connection for a printer"));
+        self.is_cut = is_lost(&reply);
+        reply
     }
 
     async fn wait_event(&mut self, _names: &[&str], _timeout: Duration) -> Result<Option<Value>> {
@@ -254,6 +266,12 @@ impl GhostClient for PrinterLink {
     fn is_in_front(&self) -> Option<bool> {
         None
     }
+}
+
+const NO_ANSWER: &str = "the game gave no answer";
+
+fn is_lost(reply: &Result<Value>) -> bool {
+    reply.as_ref().is_err_and(|error| error.to_string() == NO_ANSWER)
 }
 
 fn printer_takes_s(command: &str) -> Option<f64> {
@@ -1919,7 +1937,7 @@ impl LeapGame {
     /// A connection beside this one, to the ship's printer only.
     pub fn printer_link(&self) -> PrinterLink {
         let zero = self.clock - Duration::from_secs_f64(self.time_s);
-        PrinterLink { printer: Rc::clone(&self.printer), zero }
+        PrinterLink { printer: Rc::clone(&self.printer), is_cut: false, zero }
     }
 
     /// Brings the ship up to the clock.
@@ -1942,7 +1960,7 @@ impl LeapGame {
     async fn answers(&mut self) -> Result<()> {
         if self.time_s >= self.mute_s {
             tokio::time::sleep(std::mem::take(&mut self.gives_up_after)).await;
-            bail!("the game gave no answer");
+            bail!(NO_ANSWER);
         }
         Ok(())
     }
@@ -1985,6 +2003,9 @@ impl GhostClient for LeapGame {
             Some(reply) => reply,
             None => self.mock.call(command, arguments).await,
         };
+        if is_lost(&reply) {
+            self.mute_s = self.time_s;
+        }
         self.pass(if is_at_once { takes_s } else { 0.0 }).await;
         if takes_s == self.order_s {
             self.pass(self.late_reply_s).await;

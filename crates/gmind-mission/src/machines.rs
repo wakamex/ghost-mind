@@ -6,8 +6,8 @@
 
 use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, FUEL_PRINTER, GoalFailure, GoalKind, GoalTick,
-    IndustryJobState, IndustrySlot, StackWatch, arbitrate, book_craft, current_step, execute_arbiter_command, find_slot,
-    log_order, parse_industry_slots, retire,
+    IndustryJobState, IndustrySlot, StackWatch, arbitrate, book_craft, book_jobs_gone, current_step,
+    execute_arbiter_command, find_slot, log_order, parse_industry_slots, retire,
 };
 use crate::daemon::{DaemonStatus, EventSignals, now_ms};
 use crate::runner::RunOptions;
@@ -136,6 +136,7 @@ impl MachineWork<'_> {
             look_at = Instant::now() + LOOK_AGAIN;
             if let Some(now) = visit.slots {
                 (*slots, looked) = (now, true);
+                book_jobs_gone(state, slots, options);
                 (world.industry, world.now_ms) = (slots.clone(), now_ms());
                 if wants_fuel && let Some(own) = find_slot(slots, FUEL_PRINTER) {
                     for slot in world.industry.values_mut().filter(|slot| slot.module_id == own.module_id) {

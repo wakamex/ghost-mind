@@ -1584,6 +1584,50 @@ async fn a_craft_goes_on_with_the_runs_that_one_job_does_not_take() {
     }
 }
 
+/// What a job has made is aboard also when the answer that says so was lost, or when somebody else has taken it out.
+#[tokio::test(start_paused = true)]
+async fn a_job_that_is_gone_from_its_machine_is_not_made_again() {
+    /// Its name, the missions, the ticks of a session, which answers are lost, and what happens between two sessions.
+    type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, u64, fn(usize) -> bool, Change);
+    let craft = json!([{"do": "craft", "module_id": PRINTER_ID, "recipe_id": 300, "runs": 12}]).to_string();
+    let flight = r#"[{"do": "wait", "seconds": 90, "parked_ok": 12}]"#;
+    let (alone, beside_a_flight) = (vec![("prints", craft.as_str())], vec![("flight", flight), ("prints", &craft)]);
+    let by_hand = |game: &mut LeapGame| _ = game.reply("collect_output", &json!({"module_id": PRINTER_ID})).unwrap();
+    // The game takes five runs in a job, so there are three. With an answer that is lost, the daemon's session ends too.
+    let cases: [Case; 6] = [
+        ("the_first", alone.clone(), 80, |before| before == 0, |_| ()),
+        ("the_last", alone.clone(), 80, |before| before == 2, |_| ()),
+        ("each", alone.clone(), 80, |_| true, |_| ()),
+        ("the_first_beside_a_flight", beside_a_flight.clone(), 80, |before| before == 0, |_| ()),
+        ("each_beside_a_flight", beside_a_flight, 80, |_| true, |_| ()),
+        ("by_hand_while_the_daemon_is_away", alone, 5, |_| false, by_hand),
+    ];
+    for (tag, missions, ticks, loses, meanwhile) in cases {
+        let (mut game, _) = game_at_rest();
+        let dir = temp_dir(&format!("gone_{tag}"));
+        put_all_on_stack(&dir, &missions);
+        let (job_s, made) = (10.0, game.printer.clone());
+        (made.borrow_mut().job_s, made.borrow_mut().most_runs) = (Some(job_s), Some(5));
+        made.borrow_mut().loses = Some(loses);
+        let (mut goals_left, mut sessions) = (missions.len(), 0);
+        while goals_left > 0 {
+            sessions += 1;
+            assert!(sessions < 20, "{tag}: {:?}", made.borrow());
+            if let Ok((state, _)) = Box::pin(watch_session(&mut game, &dir, ticks, None)).await {
+                goals_left = state.goals.len();
+            }
+            game.mute_s = f64::INFINITY;
+            game.pass(job_s).await;
+            meanwhile(&mut game);
+        }
+        assert_eq!((&made.borrow().runs[..], made.borrow().collected.len()), (&[5, 5, 2][..], 3), "{tag}");
+        let log = decisions(&dir.join("watch.ndjson"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let told = ["crafted", "mission_done", "goal_failed"].map(|name| named(&log, name).len());
+        assert_eq!(told, [3, missions.len(), 0], "{tag}: {log:#?}");
+    }
+}
+
 /// Ticks the daemon once a second against `game`, with `mission` (if any) on its stack, and
 /// returns the state it saved and the decisions it logged.
 async fn watch_game(
