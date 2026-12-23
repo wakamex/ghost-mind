@@ -13,7 +13,7 @@
 
 use crate::daemon::{DaemonConfig, EventSignals, LeaseHeartbeat};
 use crate::overlay::LocalOverlay;
-use crate::runner::{RunOptions, run_mission};
+use crate::runner::{RunOptions, run_mission, run_steps};
 use crate::safety::SafetyLimits;
 use crate::session::run_arbiter_daemon_session;
 use crate::session::tests::no_connection;
@@ -398,7 +398,7 @@ async fn live_wire_replay_mission1_refuel_cast_harvest_and_cooldown_return_cast(
     )
     .unwrap();
 
-    let report = run_mission(
+    let report = run_steps(
         &mut client,
         &mission,
         &RunOptions {
@@ -830,7 +830,7 @@ async fn removing_mission_from_stack_manifest_interrupts_running_step_immediatel
     client.set_default("list_ships", json!({"count": 0, "ships": []}));
 
     let steps = parse_mission_str(r#"[{"do": "wait", "seconds": 60}]"#).unwrap();
-    let err = run_mission(
+    let err = run_steps(
         &mut client,
         &steps,
         &RunOptions {
@@ -887,7 +887,7 @@ async fn sigils_point_cast_splits_on_miss_risk_and_refuses_caustics_or_system_ed
     }
 
     let steps = parse_mission_str(r#"[{"do": "cast", "point": [100000.0, 0.0, 0.0], "refuel": false}]"#).unwrap();
-    let report = run_mission(
+    let report = run_steps(
         &mut client,
         &steps,
         &RunOptions {
@@ -917,7 +917,7 @@ async fn sigils_point_cast_splits_on_miss_risk_and_refuses_caustics_or_system_ed
         "get_cast_quote",
         json!({"castable": true, "arrival": 1.0, "within_system": false, "caustics": true}),
     );
-    let err = run_mission(
+    let err = run_steps(
         &mut edge_client,
         &steps,
         &RunOptions {
@@ -1043,7 +1043,7 @@ async fn sigils_shielded_and_not_aligning_casts_fail_fast() {
         json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": false, "aligning": false, "off_rad": 1.2}}),
     );
     let steps = parse_mission_str(r#"[{"do": "cast", "point": [50000.0, 0.0, 0.0], "refuel": false}]"#).unwrap();
-    let err = run_mission(
+    let err = run_steps(
         &mut stall_client,
         &steps,
         &RunOptions {
@@ -1279,7 +1279,7 @@ async fn build_3871971_break_chance_break_warning_held_still_locus_and_other_fue
     let steps =
         parse_mission_str(r#"[{"do": "cast", "point": [100000.0, 0.0, 0.0], "refuel": false}]"#)
             .unwrap();
-    let rep = run_mission(
+    let rep = run_steps(
         &mut split_client,
         &steps,
         &RunOptions {
@@ -1317,7 +1317,7 @@ async fn build_3871971_break_chance_break_warning_held_still_locus_and_other_fue
             "plot": null
         }),
     );
-    let err = run_mission(
+    let err = run_steps(
         &mut locus_client,
         &steps,
         &RunOptions {

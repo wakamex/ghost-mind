@@ -102,6 +102,10 @@ pub(crate) async fn execute_cast(
                 cast["via"] = json!(via);
                 return Ok(cast);
             }
+            // What is in the way from open space as well is not beside the ship.
+            (Err(err), Some(_)) if err.to_string().contains(CAST_WAY_BLOCKED) => {
+                return Err(err.context(CAST_UNREACHABLE));
+            }
             (done, _) => return done,
         };
         let (what, is_blocked_here) = (err.to_string(), err.to_string().contains(CAST_WAY_BLOCKED));
@@ -1055,10 +1059,11 @@ mod tests {
     use super::*;
     use crate::exec::leap_game::LeapGame;
     use crate::overlay::AvoidZone;
-    use crate::runner::run_mission;
+    use crate::runner::{run_mission, run_steps};
     use crate::runner::tests::seed_safe_space;
     use crate::step::parse_mission_str;
     use gmind_client::MockClient;
+    use std::sync::Arc;
 
     #[tokio::test(start_paused = true)]
     async fn a_cast_ends_with_its_surroundings_listed_and_the_next_flight_waits_for_the_ship() {
@@ -1249,9 +1254,12 @@ mod tests {
         let mut game = LeapGame::new(HERE, home, 40.0);
         game.ship.internal_k = 40.0;
         game.cover = Some((ahead(5_000.0), 2_000.0));
-        game.hits = vec![(0.05, 300.0)];
-        run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap_err();
-        assert_eq!((game.engaged.len(), game.casts.len()), (0, 1));
+        game.hits = vec![(4.0, 300.0)];
+        let options = RunOptions { signals: Some(Arc::clone(&game.signals)), ..RunOptions::default() };
+        let left = run_mission(&mut game, &cast, &options).await.unwrap_err();
+        assert!(format!("{left:#}").ends_with("displaced by escape Hit"), "{left:#}");
+        assert_eq!((game.casts.len(), game.engaged.len()), (0, 1), "{:?}", game.calls);
+        assert!(matches!(game.flown_from[..], [_, (away_s, _)] if away_s < 5.0), "{:?}", game.flown_from);
 
         // Too little fuel for two casts and an escape: the ship stays where it is.
         let mut game = LeapGame::new(HERE, home, 40.0);
@@ -1259,7 +1267,7 @@ mod tests {
         game.cover = Some((ahead(5_000.0), 2_000.0));
         game.fuel_kg = 500.0;
         let refused = run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap_err();
-        assert!(refused.is::<NoWay>() && format!("{refused:#}").contains("escape reserve"), "{refused:#}");
+        assert!(format!("{refused:#}").contains("escape reserve"), "{refused:#}");
         assert_eq!((game.plots.len(), game.position), (0, HERE));
         // Going home needs no reserve.
         let options = RunOptions { exempt_from_bingo: true, ..RunOptions::default() };
@@ -1280,10 +1288,11 @@ mod tests {
         game.mock.set_default("list_abilities", json!({"ship_powered": true, "modules": []}));
         run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap();
         assert_eq!((game.flown_from.len(), game.casts.len()), (0, 2));
-        // A way that is still blocked from open space, wherever that is, is given up.
+        // A way that is still blocked from open space, wherever that is, is given up, and not tried again.
         let mut game = in_the_cold((home, 1.0e13));
         let refused = run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap_err();
-        assert!(format!("{refused:#}").contains(CAST_WAY_BLOCKED), "{refused:#}");
+        let is_told = [CAST_UNREACHABLE, CAST_WAY_BLOCKED].iter().all(|why| format!("{refused:#}").contains(why));
+        assert!(is_told, "{refused:#}");
         assert_eq!((game.engaged.len(), game.casts.len()), (2, 1));
     }
 
@@ -1450,7 +1459,7 @@ mod tests {
             client.set_default("get_cast_quote", quote);
             let refusal = gmind_client::GameError::new(-32000, "refused", "no cast in this test");
             client.push_error("cast_plot", refusal);
-            let ended = run_mission(&mut client, &steps, &RunOptions::default()).await;
+            let ended = run_steps(&mut client, &steps, &RunOptions::default()).await;
             let plotted = client.history().iter().filter(|c| c.command == "cast_plot").count();
             assert_eq!((plotted, ended.is_ok()), (plots, plots == 0), "{left_m} m: {ended:?}");
         }

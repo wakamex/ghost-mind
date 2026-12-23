@@ -1563,7 +1563,7 @@ mod tests {
                 signals: Some(std::sync::Arc::clone(&game.signals)),
                 ..RunOptions::default()
             };
-            let run = crate::runner::run_mission(&mut game, &wait, &options).await;
+            let run = crate::runner::run_steps(&mut game, &wait, &options).await;
             let (seconds, place) = game.engaged[0];
             let range = norm(sub(place, theirs(seconds)));
             assert!(range > 12_000.0, "it left {range:.0} m from them, when they could fire already");
@@ -1624,7 +1624,7 @@ mod tests {
                 signals: Some(std::sync::Arc::clone(&game.signals)),
                 ..RunOptions::default()
             };
-            let run = crate::runner::run_mission(&mut game, &wait, &options).await;
+            let run = crate::runner::run_steps(&mut game, &wait, &options).await;
             assert_eq!(game.flown_from.is_empty(), stays, "{:?}", game.flown_from);
             assert_eq!(run.is_err_and(|err| format!("{err:#}").contains("stays in shade")), stays);
             assert_eq!(game.calls.contains_key("use_item"), salves > 0);
@@ -1644,7 +1644,7 @@ mod tests {
             signals: Some(std::sync::Arc::clone(&game.signals)),
             ..RunOptions::default()
         };
-        let err = crate::runner::run_mission(&mut game, &wait, &options).await.unwrap_err();
+        let err = crate::runner::run_steps(&mut game, &wait, &options).await.unwrap_err();
         assert!(format!("{err:#}").contains("LeapClearThenCast"), "{err:#}");
     }
 
@@ -1657,7 +1657,7 @@ mod tests {
         game.fit_cast_gear();
         let cast = r#"[{"do": "cast", "point": [128000000000.0, 0.0, 0.0]}]"#;
         let cast = crate::step::parse_mission_str(cast).unwrap();
-        let report = crate::runner::run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap();
+        let report = crate::runner::run_steps(&mut game, &cast, &RunOptions::default()).await.unwrap();
         assert_eq!(report.steps[0].detail["guard_resumes"], 1, "{report:?}");
         assert_eq!((game.casts, game.plots.len(), game.engaged.len()), (vec![there], 2, 1));
     }

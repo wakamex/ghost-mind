@@ -15,9 +15,10 @@ use gmind_mission::{
     AvoidZone, DAEMON_CONTROLLER_ID, DEFAULT_CLIENT_EXIT_AFTER_S,
     DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S, DaemonConfig, EventSignals,
     ExecutionPlan, LintOptions, LogSink, LoggingClient,
-    OfficerKeypair, PeerEntry, PeerKind, PluginHook, ReconnectState, RunOptions, STEP_DOCS, SafetyLimits, SafetyVerdict,
-    SavedWork, Severity, ShadowConfig, StackFile, StackFileEntry, StackedMission, StackedPlan, StackedState, StepLane,
-    SwapOptions, TribeRoster, UpdateChannel, WaypointDetourHook, apply_plan, apply_stack_plan,
+    OfficerKeypair, PeerEntry, PeerKind, PluginHook, ReconnectState, RunOptions, RunReport, STEP_DOCS, SafetyLimits,
+    SafetyVerdict, SavedWork, Severity, ShadowConfig, StackFile, StackFileEntry, StackedMission, StackedPlan,
+    StackedState, StepLane, StepOutcome, SwapOptions, TribeRoster, UpdateChannel, WaypointDetourHook, apply_plan,
+    apply_stack_plan,
     build_officer_entry, build_plan, build_stack_plan, check_daemon_health, clear_control_file,
     default_atlas_path, default_daemon_dir, default_missions_dir, default_overlay_path,
     default_roster_path, diff_missions, diff_plans, evaluate_preflight, execute_daemon_swap,
@@ -448,10 +449,10 @@ enum Command {
     Apply {
         /// Path to the saved plan JSON file from `gmind plan --out`.
         plan: PathBuf,
-        /// Stop in place on in-flight safety aborts instead of executing ghost-world shade escape.
+        /// In danger, only stop the ship and end the mission, instead of getting the ship away.
         #[arg(long)]
         stop_only: bool,
-        /// Do not auto-resume interrupted steps after a recoverable heat/strain escape.
+        /// End the mission after any escape, instead of going on with it once the ship is safe.
         #[arg(long)]
         no_auto_resume: bool,
         /// Optional `watch.ndjson` telemetry log path (records polls and `psf_snapshot` decisions).
@@ -482,10 +483,10 @@ enum Command {
         /// Allow untyped `{"do": "call", ...}` steps in the mission.
         #[arg(long)]
         allow_raw_call: bool,
-        /// Stop in place on in-flight safety aborts instead of executing ghost-world shade escape.
+        /// In danger, only stop the ship and end the mission, instead of getting the ship away.
         #[arg(long)]
         stop_only: bool,
-        /// Do not auto-resume interrupted steps after a recoverable heat/strain escape.
+        /// End the mission after any escape, instead of going on with it once the ship is safe.
         #[arg(long)]
         no_auto_resume: bool,
         /// Optional `watch.ndjson` telemetry log path (records polls and `psf_snapshot` decisions).
@@ -2066,11 +2067,28 @@ async fn fly<T>(
 ) -> Result<T> {
     let log = log.map(|(path, source)| LogSink::spawn(path, source)).transpose()?;
     let mut flown = Connections::open(connect, "gmind-cli", true, log.clone(), DeadMan::default()).await?;
-    let mut options = RunOptions { log, signals: Some(Arc::clone(&flown.signals)), ..options };
+    let (signals, heartbeat) = (Some(Arc::clone(&flown.signals)), Arc::clone(&flown.heartbeat));
+    let mut options = RunOptions { log, signals, heartbeat, ..options };
     options.limits.self_character_id = flown.character_id;
     let ended = flown.heartbeat.beat_while(flight(&mut flown.client, &options)).await;
     flown.close().await;
     ended
+}
+
+/// Prints what has come of a mission.
+fn print_run(what: &str, path: &Path, report: &RunReport) {
+    println!("{what}: {}", path.display());
+    print_steps(&report.steps);
+    if report.escapes > 0 {
+        println!("The ship had to escape {} time(s) on the way.", report.escapes);
+    }
+}
+
+fn print_steps(steps: &[StepOutcome]) {
+    for step in steps {
+        let detail = if step.detail.is_null() { String::new() } else { format!(" {}", step.detail) };
+        println!("  [{}] {} -> {}{detail}", step.index, step.step, step.status);
+    }
 }
 
 /// Waits for a new sign of life from a running game client, for at most `longest`.
@@ -3644,10 +3662,7 @@ async fn cmd_apply(
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
-    println!("APPLIED: {}", plan_path.display());
-    for step in &report.steps {
-        println!("  [{}] {} -> {} {}", step.index, step.step, step.status, step.detail);
-    }
+    print_run("APPLIED", plan_path, &report);
     Ok(())
 }
 
@@ -3704,11 +3719,7 @@ async fn cmd_run(
         return Ok(());
     }
 
-    let mode = if report.dry_run { "DRY RUN" } else { "COMPLETED" };
-    println!("{mode}: {}", path.display());
-    for step in &report.steps {
-        println!("  [{}] {} -> {} {}", step.index, step.step, step.status, step.detail);
-    }
+    print_run(if report.dry_run { "DRY RUN" } else { "COMPLETED" }, &path, &report);
     Ok(())
 }
 
@@ -3843,9 +3854,7 @@ async fn cmd_stack(
                 return Ok(());
             }
             println!("STACK APPLIED: {}", plan_path.display());
-            for step in &report.steps {
-                println!("  [{}] {} -> {} {}", step.index, step.step, step.status, step.detail);
-            }
+            print_steps(&report.steps);
             Ok(())
         }
         StackCommand::Run {
@@ -3870,9 +3879,7 @@ async fn cmd_stack(
                     ev.kind, ev.mission_id, ev.priority, ev.detail
                 );
             }
-            for step in &report.steps {
-                println!("  [{}] {} -> {} {}", step.index, step.step, step.status, step.detail);
-            }
+            print_steps(&report.steps);
             Ok(())
         }
         StackCommand::Add { file, priority, id, params, steps, status, json: as_json, mission } => {

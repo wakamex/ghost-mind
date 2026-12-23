@@ -173,7 +173,7 @@ pub(crate) async fn monitor_guided_flight(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runner::run_mission;
+    use crate::runner::{run_mission, run_steps};
     use crate::runner::tests::seed_safe_space;
     use crate::step::parse_mission_str;
     use gmind_client::MockClient;
@@ -208,7 +208,7 @@ mod tests {
         );
 
         let steps = parse_mission_str(r#"[{"do": "travel", "point": [5000.0, 0.0, 0.0]}]"#).unwrap();
-        let err = run_mission(
+        let err = run_steps(
             &mut client,
             &steps,
             &RunOptions {

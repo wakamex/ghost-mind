@@ -214,7 +214,7 @@ mod tests {
     use super::*;
     use crate::exec::creche_game::{CrecheGame, Outfit};
     use crate::exec::leap_game::LeapGame;
-    use crate::runner::{RunOptions, run_mission};
+    use crate::runner::{RunOptions, run_mission, run_steps};
     use crate::step::parse_mission_str;
     use gmind_client::MockClient;
 
@@ -262,7 +262,7 @@ mod tests {
             let step = parse_mission_str(&step.to_string()).unwrap();
             for (generator, [from_s, to_s], refused) in cases {
                 let mut game = ship(*is_aboard, generator);
-                let done = run_mission(&mut game, &step, &RunOptions::default()).await;
+                let done = run_steps(&mut game, &step, &RunOptions::default()).await;
                 let took_s = game.ship.time_s;
                 assert!((from_s..to_s).contains(&took_s), "{step:?} took {took_s} s, not {from_s} to {to_s}");
                 assert_eq!(fires(&mut game).await, refused.is_none(), "{step:?} after {took_s} s");

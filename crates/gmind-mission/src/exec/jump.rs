@@ -381,14 +381,15 @@ mod tests {
         for (holds_s, players, orders, ends) in [
             (vec![8.0, 6.6, 0.1], vec![], 4, None),
             (vec![8.0; 2], come.to_vec(), 3, None),
-            (vec![8.0; 40], vec![], 23, Some("SystemCheck_JumpFailed_Loading")),
+            // A run tries it five times.
+            (vec![8.0; 120], vec![], 115, Some("SystemCheck_JumpFailed_Loading")),
         ] {
             let mut game = LeapGame::new(here, gate, 0.0);
             game.gate = Some((gate, 18_200.0));
             (game.gate_loads_s, game.players) = (holds_s.into(), players);
             let done = run_mission(&mut game, &jump, &RunOptions::default()).await;
             // It leaves for the group before the last order.
-            let left_s = game.engaged.first().map(|leap| leap.0);
+            let left_s = game.flown_from.first().map(|flight| flight.0);
             assert_eq!(left_s.is_none(), game.players.is_empty());
             assert!(left_s.is_none_or(|s| s > 16.0 && s < game.jumped_s.unwrap()), "{left_s:?}");
             assert_eq!(game.calls["jump"], orders, "{ends:?} at {:.1} s", game.time_s);

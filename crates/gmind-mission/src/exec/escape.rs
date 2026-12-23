@@ -232,7 +232,7 @@ async fn handle_inflight_abort_inner(
 mod tests {
     use super::*;
     use crate::exec::leap_game::LeapGame;
-    use crate::runner::run_mission;
+    use crate::runner::{run_mission, run_steps};
     use crate::runner::tests::seed_safe_space;
     use crate::step::parse_mission_str;
     use gmind_client::MockClient;
@@ -268,7 +268,7 @@ mod tests {
             game.mock.push_reply("get_shell_status", shell);
         }
         let steps = parse_mission_str(r#"[{"do": "wait", "seconds": 5}]"#).unwrap();
-        let report = run_mission(&mut game, &steps, &RunOptions::default()).await.unwrap();
+        let report = run_steps(&mut game, &steps, &RunOptions::default()).await.unwrap();
         assert_eq!(report.steps[0].detail["guard_resumes"], 1, "{:?}", report.steps[0].detail);
     }
 
@@ -289,7 +289,7 @@ mod tests {
         }
         let steps = parse_mission_str(r#"[{"do": "wait", "seconds": 5}]"#).unwrap();
         let options = RunOptions { signals: Some(Arc::clone(&game.signals)), ..RunOptions::default() };
-        let mut report = Box::pin(run_mission(game, &steps, &options)).await?;
+        let mut report = Box::pin(run_steps(game, &steps, &options)).await?;
         Ok(report.steps.remove(0))
     }
 
@@ -406,7 +406,7 @@ mod tests {
         client.set_default("use_item", json!({"ok": true}));
 
         let steps = parse_mission_str(r#"[{"do": "wait", "seconds": 5}]"#).unwrap();
-        let err = run_mission(
+        let err = run_steps(
             &mut client,
             &steps,
             &RunOptions {
@@ -442,7 +442,7 @@ mod tests {
         );
 
         let steps = parse_mission_str(r#"[{"do": "wait", "seconds": 5}]"#).unwrap();
-        let err = run_mission(
+        let err = run_steps(
             &mut client,
             &steps,
             &RunOptions {
@@ -492,7 +492,7 @@ mod tests {
         );
 
         let steps = parse_mission_str(r#"[{"do": "wait", "seconds": 1}]"#).unwrap();
-        let report = run_mission(
+        let report = run_steps(
             &mut client,
             &steps,
             &RunOptions {
@@ -558,7 +558,7 @@ mod tests {
         );
 
         let steps = parse_mission_str(r#"[{"do": "wait", "seconds": 2}]"#).unwrap();
-        let err = run_mission(
+        let err = run_steps(
             &mut client,
             &steps,
             &RunOptions {

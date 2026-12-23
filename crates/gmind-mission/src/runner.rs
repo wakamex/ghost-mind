@@ -1,6 +1,6 @@
 //! Runs a mission step by step, and has the options that all steps are run with. What a step does is in `exec`.
 
-use crate::daemon::EventSignals;
+use crate::daemon::{EventSignals, LeaseHeartbeat};
 use crate::dry_run::plan_step_dry_run;
 use crate::duel::DuelPolicy;
 use crate::exec::beam::Faces;
@@ -8,7 +8,7 @@ use crate::exec::cast::execute_cast;
 use crate::exec::combat::FightTrack;
 use crate::exec::craft::{execute_craft, is_no_active_job_error};
 use crate::exec::dock::{docked, is_full_hold_error, undock};
-use crate::exec::escape::{check_stop_or_combat_signal, execute_step_with_guard_resume, handle_inflight_abort};
+use crate::exec::escape::{check_stop_or_combat_signal, handle_inflight_abort};
 use crate::exec::fit::{execute_install, execute_install_exterior, execute_set_module_online};
 use crate::exec::flight::fly_object_guarded;
 use crate::exec::harvest::RocksSeen;
@@ -32,6 +32,7 @@ use crate::resolve::{
 use crate::safety::{
     SafetyLimits, SafetySnapshot, SafetyVerdict, evaluate_inflight, evaluate_preflight, read_safety_snapshot,
 };
+use crate::session::fly_mission;
 use crate::step::{MissionStep, Step, refuse_repeating};
 use crate::telemetry::LogSink;
 use anyhow::{Context, Result, bail};
@@ -85,6 +86,8 @@ pub struct RunOptions {
     pub control_file: Option<PathBuf>,
     /// Optional Pipe 1 `EventSignals` feed for immediate combat-event preemption and wakeup.
     pub signals: Option<Arc<EventSignals>>,
+    /// What the task that keeps the writer lease tells of it: that it was claimed anew, or is lost.
+    pub heartbeat: Arc<LeaseHeartbeat>,
     /// Optional external timed collision/octree detour hook (`--detour-hook CMD`).
     pub detour_hook: Option<WaypointDetourHook>,
     /// Optional `stack.toml` manifest path monitored while a mission step is running so removing
@@ -129,6 +132,7 @@ impl Default for RunOptions {
             atlas: None,
             control_file: None,
             signals: None,
+            heartbeat: Arc::default(),
             detour_hook: None,
             stack_file: None,
             active_goal_id: None,
@@ -196,9 +200,11 @@ pub struct RunReport {
     pub dry_run: bool,
     pub preflight: SafetySnapshot,
     pub steps: Vec<StepOutcome>,
+    /// How often the ship had to get away from a danger.
+    pub escapes: u64,
 }
 
-/// Executes (or dry-runs) a mission against `client`.
+/// Executes (or dry-runs) a mission against `client`, in the loop that the daemon runs too.
 ///
 /// Unless `dry_run` is set, the caller claims the writer lease and keeps it until the mission is over.
 pub async fn run_mission(
@@ -240,41 +246,36 @@ pub async fn run_mission(
         );
     }
 
-    let mut baseline_hull_damage = preflight.hull_damage;
-    let mut outcomes = Vec::with_capacity(steps.len());
-
-    for (idx, ms) in steps.iter().enumerate() {
-        if !options.dry_run
-            && let Some((is_stop, reason)) = check_stop_or_combat_signal(options)
-        {
-            let _ = client.call("stop", json!({})).await;
-            if is_stop {
-                bail!("mission stopped cleanly: {reason}");
-            }
-            let snap = read_safety_snapshot(client, &options.limits).await?;
-            return Err(handle_inflight_abort(
-                client,
-                &snap,
-                "aborted by Pipe 1 combat event",
-                &[reason],
-                options,
-            )
-            .await);
+    if options.dry_run {
+        let mut planned = Vec::with_capacity(steps.len());
+        for (idx, ms) in steps.iter().enumerate() {
+            planned.push(plan_step_dry_run(client, idx, &ms.step, options).await?);
         }
-        let outcome = if options.dry_run {
-            plan_step_dry_run(client, idx, &ms.step, options).await?
-        } else {
-            execute_step_with_guard_resume(client, idx, &ms.step, &mut baseline_hull_damage, options)
-                .await?
-        };
-        outcomes.push(outcome);
+        return Ok(RunReport { dry_run: true, preflight, steps: planned, escapes: 0 });
     }
+    let (found, escapes) = fly_mission(client, "run", steps, options).await?;
+    let done = steps.iter().zip(found).enumerate().map(|(index, (ms, detail))| {
+        StepOutcome { index, step: ms.step.kind().into(), status: "ok".into(), detail }
+    });
+    Ok(RunReport { dry_run: false, preflight, steps: done.collect(), escapes })
+}
 
-    Ok(RunReport {
-        dry_run: options.dry_run,
-        preflight,
-        steps: outcomes,
-    })
+/// Runs `steps` once and in turn as `gmind stack run` does, without the loop of [`run_mission`]. For tests that script the
+/// answers of the game or count what one attempt does.
+#[cfg(test)]
+pub(crate) async fn run_steps(
+    client: &mut impl GhostClient,
+    steps: &[MissionStep],
+    options: &RunOptions,
+) -> Result<RunReport> {
+    let preflight = read_safety_snapshot(client, &options.limits).await?;
+    let mut hull_damage = preflight.hull_damage;
+    let mut done = Vec::new();
+    for (idx, MissionStep { step, .. }) in steps.iter().enumerate() {
+        let step = crate::exec::escape::execute_step_with_guard_resume(client, idx, step, &mut hull_damage, options);
+        done.push(step.await?);
+    }
+    Ok(RunReport { dry_run: false, preflight, steps: done, escapes: 0 })
 }
 
 /// Makes the future of a step on the heap. Made in `execute_step` itself, those of all kinds of steps would take their
@@ -1079,7 +1080,7 @@ pub(crate) mod tests {
             let mut game = beside_a_rock([0.0, 0.0, 1.0], distance_m);
             (game.blocked, game.sunny_k) = (usize::MAX, 300.0);
             let fly = parse_mission_str(&format!("[{{{step}}}]")).unwrap();
-            let failed = run_mission(&mut game, &fly, &RunOptions::default()).await.unwrap_err();
+            let failed = run_steps(&mut game, &fly, &RunOptions::default()).await.unwrap_err();
             assert!(format!("{failed:#}").contains("blocked: something is in the way"), "{step}: {failed:#}");
             assert_eq!(game.flown_from.len(), orders, "{step}, {distance_m} m");
         }
@@ -1128,7 +1129,7 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        let report = run_mission(
+        let report = run_steps(
             &mut client,
             &steps,
             &RunOptions {
@@ -1157,7 +1158,7 @@ pub(crate) mod tests {
             game.loose = ids.iter().map(|id| ((*id).to_owned(), 3.0, beside)).collect();
             game.ore_room = room;
             let step = json!([{"do": "take_nearby", "type": "Silicate Ore", "count": count}]).to_string();
-            let done = run_mission(&mut game, &parse_mission_str(&step).unwrap(), &RunOptions::default()).await;
+            let done = run_steps(&mut game, &parse_mission_str(&step).unwrap(), &RunOptions::default()).await;
             assert_eq!((game.taken.len(), game.aboard), (tries, 3.0 * f64::from(taken)), "{ids:?}");
             if taken == 0 {
                 let err = format!("{:#}", done.unwrap_err());
@@ -1206,7 +1207,7 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        let report = run_mission(
+        let report = run_steps(
             &mut client,
             &steps,
             &RunOptions {
@@ -1264,7 +1265,7 @@ pub(crate) mod tests {
         let stacks = json!([{"item_id": 5, "type_name": "Platinoids"}, {"item_id": 6, "type_name": "Lampblack"}]);
         let recipe = json!({"recipe_id": 68, "inputs_per_run": [{"name": "Any", "stacks": stacks}]});
         client.set_default("list_recipes", json!({"recipes": [recipe]}));
-        let report = run_mission(
+        let report = run_steps(
             &mut client,
             &steps,
             &RunOptions {

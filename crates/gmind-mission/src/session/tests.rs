@@ -2,9 +2,13 @@
 
 use super::*;
 use crate::arbiter::tests::{prints, temp_dir};
-use crate::daemon::{DAEMON_LEASE_RENEW_S, DEFAULT_DEADMAN_TIMEOUT_S, PluginHook};
+use crate::daemon::{
+    DAEMON_LEASE_RENEW_S, DEFAULT_DEADMAN_TIMEOUT_S, PluginHook, write_park_request, write_stop_request,
+};
 use crate::exec::leap_game::{Change, LeapGame, PRINTER_ID};
 use crate::overlay::LocalOverlay;
+use crate::runner::{RunReport, run_mission};
+use crate::step::parse_mission_str;
 use crate::telemetry::LoggingClient;
 use ghost_world::shapes::{add, normalize, scale};
 use gmind_client::{GameError, MockClient};
@@ -12,9 +16,8 @@ use std::time::Duration;
 
 /// A session that has just begun, aboard a ship at rest in shade.
 async fn begin<'a>(game: &'a mut LeapGame, config: &'a DaemonConfig, overlay: &LocalOverlay) -> Session<'a, LeapGame> {
-    let (options, status) = (RunOptions::by(overlay.clone()), DaemonStatus::for_current_process("arbiter", 0, None));
-    let signals = Arc::clone(&game.signals);
-    Session::begin(game, config, &options, status, signals, LeaseHeartbeat::new()).await
+    let (options, signals) = (RunOptions::by(overlay.clone()), Arc::clone(&game.signals));
+    Session::begin(game, Some(config), &options, 0, signals, LeaseHeartbeat::new()).await
 }
 
 fn in_folder(tag: &str) -> (PathBuf, DaemonConfig) {
@@ -1087,7 +1090,9 @@ async fn escape_resolved_drop_foreground_emits_goal_failed_and_logs_sunlit_harve
     raw.set_default("get_cast_status", json!({"plotted": false}));
     raw.set_default("list_abilities", json!({"ship_powered": true, "modules": []}));
     raw.set_default("list_modules", json!({"modules": []}));
-    raw.set_default("list_cargo", json!({"items": []}));
+    let salve = json!({"items": [{"item_id": 7, "type_name": "Thermal Salve", "quantity": 1}]});
+    raw.set_default("list_cargo", salve);
+    raw.set_default("use_item", json!({"used": true}));
     raw.set_default("list_overview", json!({"objects": []}));
     raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
     raw.set_default(
@@ -1472,7 +1477,7 @@ async fn the_fuel_mission_empties_the_printer_and_prints_two_batches() {
             let mut game = PrinterGame { looks, ..PrinterGame::holding(name, 315) };
             game.try_claim("test", 30).await.unwrap();
             let options = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
-            crate::runner::run_mission(&mut game, &mission.steps, &options).await.unwrap();
+            run_mission(&mut game, &mission.steps, &options).await.unwrap();
             assert_eq!((game.collected, game.started), (vec![315, 300, 300], vec![300, 300]), "{name}, {looks}");
 
             let dir = temp_dir(&format!("fuel_{looks}_{}", name.len()));
@@ -2808,6 +2813,18 @@ async fn the_escape_goes_by_the_overlay_as_it_is_now() {
         assert!(matches!(begun[..], [at_s] if (earliest_s..earliest_s + 2.0).contains(&at_s)), "{between}: {begun:?}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+
+    // A margin that it no longer asks for is given up.
+    let (dir, config) = in_folder("overlay_now");
+    let mut game = game_in_sunlight(77.7);
+    let wide = LocalOverlay { min_overheat_margin_k: Some(250.0), ..LocalOverlay::default() };
+    let mut session = begin(&mut game, &config, &wide).await;
+    let before_k = session.options.limits.overheat_margin_k;
+    session.options.overlay = Arc::default();
+    session.apply_overlay();
+    let usual_k = SafetyLimits::default().overheat_margin_k;
+    assert_eq!((before_k, session.options.limits.overheat_margin_k), (250.0, usual_k));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test(start_paused = true)]
@@ -3427,11 +3444,15 @@ async fn a_round_that_cannot_go_on_at_one_lookout_flies_to_the_next() {
         // Half way to the first field is too far as well.
         ("out_of_reach", true, vec![], 60.0e9, &["next"], "cast split refused"),
     ] {
-        let mut game = LeapGame::new(home, north, 72.0);
-        (game.fuel_kg, game.hits, game.reach_m) = (5_000.0, hits, reach_m);
-        let wreck = |id, km: f64| (id, "Spawn Container", add(north, [0.0, 0.0, 1_000.0 * km]));
-        game.wrecks = vec![wreck("first", 100.0), wreck("second", 200.0), wreck("third", 300.0)];
-        game.wrecks.push(("next", "Spawn Container", south));
+        let begin = || {
+            let mut game = LeapGame::new(home, north, 72.0);
+            (game.fuel_kg, game.hits, game.reach_m) = (5_000.0, hits.clone(), reach_m);
+            let wreck = |id, km: f64| (id, "Spawn Container", add(north, [0.0, 0.0, 1_000.0 * km]));
+            game.wrecks = vec![wreck("first", 100.0), wreck("second", 200.0), wreck("third", 300.0)];
+            game.wrecks.push(("next", "Spawn Container", south));
+            game
+        };
+        let mut game = begin();
         let round = json!([{
             "do": "wreck_round", "refuel": false, "repeat": repeats, "return_to": home,
             "lookouts": [field("North", north), field("South", south)]
@@ -3451,6 +3472,13 @@ async fn a_round_that_cannot_go_on_at_one_lookout_flies_to_the_next() {
             let left_out = found["left_out"][0].as_str().unwrap();
             assert!(left_out.starts_with("North: ") && left_out.contains(why), "{tag}: {found}");
             assert_eq!((&found["returned"], &found["errors"]), (&json!(true), &Value::Null), "{tag}");
+        }
+        if !repeats {
+            let mut game = begin();
+            let report = run(&mut game, &round, RunOptions::default()).await.unwrap();
+            let left_out = report.steps[0].detail["left_out"][0].as_str().unwrap();
+            assert!(left_out.starts_with("North: ") && left_out.contains(why), "{left_out}");
+            assert_eq!((&game.looted[..], report.escapes), (looted, 1));
         }
     }
 }
@@ -4034,4 +4062,269 @@ async fn a_step_that_comes_farther_between_its_failures_is_not_given_up() {
     let count = |name| named(&log, name).len();
     assert!(count("goal_error") > 5, "{:?}", named(&log, "goal_error"));
     assert_eq!((count("goal_failed"), count("mission_done"), game.aboard), (0, 1, 36.0));
+}
+
+// ---- gmind run ----
+
+/// Flies `mission` as `gmind run` does.
+async fn run(game: &mut LeapGame, mission: &Value, options: RunOptions) -> Result<RunReport> {
+    let options = RunOptions { signals: Some(Arc::clone(&game.signals)), ..options };
+    let steps = parse_mission_str(&mission.to_string()).unwrap();
+    Box::pin(run_mission(game, &steps, &options)).await
+}
+
+/// Why it ends early.
+async fn run_fails(game: &mut LeapGame, mission: &Value, options: RunOptions) -> String {
+    format!("{:#}", run(game, mission, options).await.unwrap_err())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_tells_what_each_of_its_steps_has_found() {
+    let (mut game, shade) = game_at_rest();
+    game.printer.borrow_mut().job_s = Some(20.0);
+    let mission = json!([
+        {"do": "travel", "point": shade},
+        {"do": "wait", "seconds": 7.5},
+        {"do": "craft", "module_id": PRINTER_ID, "recipe_id": 300, "runs": 5},
+        {"do": "wait", "seconds": 2.5},
+    ]);
+    let report = run(&mut game, &mission, RunOptions::default()).await.unwrap();
+    let told: Vec<_> = report.steps.iter().map(|step| (step.index, &step.step[..], &step.status[..])).collect();
+    assert_eq!(told, [(0, "travel", "ok"), (1, "wait", "ok"), (2, "craft", "ok"), (3, "wait", "ok")]);
+    let found: Vec<_> = report.steps.iter().map(|step| &step.detail).collect();
+    assert!(found[0]["external_k"].is_number() && found[2]["items"][0]["type_name"] == "Railgun", "{found:?}");
+    assert_eq!((found[1], found[3], report.escapes), (&Value::Null, &Value::Null, 0));
+    // The waits end when their time is over, and each step begins as soon as the one before it is done, which is 2.5 s
+    // after the order to collect.
+    let printer = game.printer.borrow();
+    let (started_s, collected_s) = (printer.started[0], printer.collected[0]);
+    assert!((20.0..22.0).contains(&(collected_s - started_s)), "{printer:?}");
+    assert!((5.0..5.5).contains(&(game.time_s - collected_s)), "{collected_s} of {} s", game.time_s);
+}
+
+#[tokio::test(start_paused = true)]
+async fn many_short_steps_ask_no_more_than_the_game_answers() {
+    let (mut game, _) = game_at_rest();
+    let call = json!({"do": "call", "command": "get_vitals"});
+    let options = RunOptions { allow_raw_call: true, ..RunOptions::default() };
+    let report = run(&mut game, &json!(vec![call; 30]), options).await.unwrap();
+    assert_eq!(report.steps.len(), 30);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_gets_the_ship_out_of_danger_and_goes_on_unless_someone_attacked_it() {
+    const HOT: (f64, Change) = (20.0, |game| game.sunny_k = 470.0);
+    const HIT: (f64, f64) = (20.0, 26.0);
+    type By = fn(&mut RunOptions);
+    let (goes_on, ends, stops): (By, By, By) =
+        (|_| {}, |options| options.auto_resume = false, |options| options.auto_escape = false);
+    let there = [501_505.0, 0.0, -60_000.0];
+    let mission = json!([{"do": "wait", "seconds": 5}, {"do": "travel", "point": there, "shade": false}]);
+    for (tag, by, later, hits, why, in_shade) in [
+        ("heat", goes_on, vec![HOT], vec![], None, false),
+        ("heat, no resume", ends, vec![HOT], vec![], Some("displaced by escape Inflight"), true),
+        ("heat, stop only", stops, vec![HOT], vec![], Some("stopped in danger: "), false),
+        ("hit", goes_on, vec![], vec![HIT], Some("displaced by escape Hit"), true),
+        ("hit, stop only", stops, vec![], vec![HIT], Some("stopped in danger: "), false),
+    ] {
+        let mut game = game_in_sunlight(777.0);
+        (game.later, game.hits) = (later, hits);
+        // It gets cooler again once the ship has got away.
+        game.later.push((60.0, |game| game.sunny_k = 300.0));
+        let mut options = RunOptions::default();
+        by(&mut options);
+        let ended = run(&mut game, &mission, options).await;
+        assert_eq!(game.shaded(), in_shade, "{tag}: {:?} {ended:?}", game.flown_from);
+        match (ended, why) {
+            (Ok(report), None) => {
+                assert_eq!((report.escapes, report.steps.len()), (1, 2), "{tag}");
+                assert!(norm(sub(game.position, there)) < 100.0, "{tag}: {:?}", game.position);
+            }
+            (Err(error), Some(why)) => {
+                let error = format!("{error:#}");
+                assert!(error.starts_with(&format!("step 2 of 2 (travel): {why}")), "{tag}: {error}");
+                assert!(!in_shade || norm(game.velocity) < 5.0, "{tag}: still at {:?} m/s", game.velocity);
+            }
+            (ended, _) => panic!("{tag}: {ended:?}"),
+        }
+    }
+}
+
+/// A cool ship in a hot sun that knows of no shade.
+fn game_without_shade(sunny_k: f64) -> LeapGame {
+    let mut game = game_in_sunlight(777.0);
+    (game.rock, game.sunny_k) = (Some(([501_505.0, 0.0, 9e9], 325.0)), sunny_k);
+    game
+}
+
+#[tokio::test(start_paused = true)]
+async fn in_a_sun_without_shade_the_missions_keep_the_ship_until_it_gets_hot() {
+    const HOT: (f64, Change) = (10.0, |game| game.sunny_k = 470.0);
+    let mission = json!([{"do": "travel", "point": [501_505.0, 3_000.0, 0.0]}, {"do": "wait", "seconds": 30}]);
+    for (tag, later, can_cast, why) in [
+        ("cool", vec![], false, None),
+        ("cool, with cast gear", vec![], true, None),
+        // Nothing helps, so the mission ends.
+        ("hot", vec![HOT], false, Some("internal temperature 470.0 K reached warning margin")),
+        ("hot, with cast gear", vec![HOT], true, Some("cast closer first")),
+    ] {
+        let mut game = game_without_shade(200.0);
+        if can_cast {
+            game.fit_cast_gear();
+        } else {
+            game.strip();
+        }
+        game.later = later.clone();
+        let ended = run(&mut game, &mission, RunOptions::default()).await.map_err(|error| format!("{error:#}"));
+        match why {
+            None => assert_eq!(ended.unwrap().escapes, 0, "{tag}"),
+            Some(why) => assert!(ended.as_ref().is_err_and(|error| error.contains(why)), "{tag}: {ended:?}"),
+        }
+        assert_eq!((game.casts.len(), game.time_s < 60.0), (usize::from(can_cast && why.is_some()), true), "{tag}");
+        // The daemon does the same.
+        let mut game = game_without_shade(200.0);
+        if can_cast {
+            game.fit_cast_gear();
+        } else {
+            game.strip();
+        }
+        game.later = later;
+        let (_, log) = watch_game(&mut game, "no_shade", 60, Some(&mission.to_string())).await;
+        let told = ["mission_done", "goal_failed", "heat_guard"].map(|name| named(&log, name).len());
+        assert_eq!(told, [usize::from(why.is_none()), usize::from(why.is_some()), 1], "{tag}");
+    }
+    // The caller can set what is hot.
+    let mut game = game_without_shade(200.0);
+    game.fit_cast_gear();
+    game.later = vec![(10.0, |game| game.sunny_k = 300.0)];
+    let limits = SafetyLimits { overheat_margin_k: 250.0, ..SafetyLimits::default() };
+    let why = run_fails(&mut game, &mission, RunOptions { limits, ..RunOptions::default() }).await;
+    assert_eq!(game.casts.len(), 1, "{why}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_ends_at_a_step_that_the_ship_cannot_do_and_the_daemon_waits_when_it_may_pass() {
+    let craft = json!({"do": "craft", "module_id": PRINTER_ID, "recipe_id": 300});
+    let other = json!({"do": "craft", "module": "Refinery", "recipe_id": 300});
+    let begin = |beside_a_player: bool, is_refused: bool| {
+        let (mut game, _) = game_at_rest();
+        game.mock.set_default("list_industry", json!({"modules": []}));
+        if is_refused {
+            let missing = || GameError::new(-32001, "missing_scope", "the pairing lacks the scope industry");
+            (0..9).for_each(|_| _ = game.mock.push_error("list_industry", missing()));
+        }
+        if beside_a_player {
+            game.strip();
+            game.printer.borrow_mut().job_s = Some(5.0);
+            game.players = vec![("Neighbour", [501_505.0, 20_000.0, 0.0], [0.0; 3])];
+        }
+        game
+    };
+    for (step, beside_a_player, is_refused, why) in [
+        (craft.clone(), false, false, "(craft): the ship has no machine \"id:"),
+        (other, false, false, "(craft): the ship has no machine \"type:refinery\""),
+        (craft.clone(), false, true, "the pairing lacks the scope industry"),
+        (craft, true, false, "(craft): craft held: a parked player within 25 km"),
+        (
+            json!({"do": "recharge", "to": 300}),
+            false,
+            false,
+            "(recharge): the ship cannot hold 300.0 MJ, but 250.0 MJ at most",
+        ),
+    ] {
+        let mission = json!([{"do": "wait", "seconds": 5}, step]);
+        let mut game = begin(beside_a_player, is_refused);
+        let error = run_fails(&mut game, &mission, RunOptions::default()).await;
+        assert!(error.starts_with("step 2 of 2 ") && error.contains(why), "{error}");
+        assert!(game.time_s < 10.0, "{error} after {} s", game.time_s);
+
+        let mut game = begin(beside_a_player, is_refused);
+        let (state, log) = watch_game(&mut game, "cannot", 60, Some(&mission.to_string())).await;
+        let ended = (state.goals.len(), named(&log, "goal_failed").len(), named(&log, "held").len());
+        assert_eq!(ended, if beside_a_player { (1, 0, 1) } else { (0, 1, 0) }, "{error}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_that_cannot_go_on_fails_only_once_it_is_the_first() {
+    let dir = temp_dir("fails_later");
+    let craft = r#"[{"do": "craft", "module": "Refinery", "recipe_id": 300}]"#;
+    put_all_on_stack(&dir, &[("first", r#"[{"do": "wait", "seconds": 20}]"#), ("second", craft)]);
+    let (mut game, _) = game_at_rest();
+    game.mock.set_default("list_industry", json!({"modules": []}));
+    let (state, log) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let (done, failed) = (told(&log, "mission_done"), told(&log, "goal_error"));
+    assert_eq!((state.goals.len(), &done[0].0[..], &failed[0].0[..]), (0, "first", "second"));
+    assert!(failed[0].1 >= done[0].1, "{failed:?} after {done:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_ends_when_it_no_longer_holds_the_lease() {
+    let flight = json!([{"do": "travel", "point": [501_505.0, 0.0, 40_000.0]}, {"do": "wait", "seconds": 60}]);
+    for by_task in [true, false] {
+        let mut game = game_in_sunlight(777.0);
+        let heartbeat = LeaseHeartbeat::new();
+        let lost = Arc::clone(&heartbeat);
+        if by_task {
+            game.then = Some((70.0, Box::new(move || lost.mark_lost())));
+        } else {
+            game.later = vec![(70.0, |game| _ = game.mock.set_holds_lease(false))];
+        }
+        let error = run_fails(&mut game, &flight, RunOptions { heartbeat, ..RunOptions::default() }).await;
+        assert_eq!(error, "step 2 of 2 (wait): the writer lease is no longer held");
+        assert!((70.0..72.0).contains(&game.time_s), "after {} s", game.time_s);
+        assert!(game.leases.is_empty(), "{:?}", game.leases);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_leaves_the_daemons_duties_alone() {
+    let mut game = game_in_sunlight(777.0);
+    run_low_on_fuel(&mut game);
+    (game.blocked, game.printer.borrow_mut().is_for_emergencies) = (usize::MAX, true);
+    game.printer.borrow_mut().job_s = Some(5.0);
+    // More fuel could be made of what is in the hold.
+    let hold = [("D-Fuel", 100.0), ("Oxidiser", 45.0), ("Organics", 600.0)];
+    let items = hold.map(|(name, units)| json!({"type_name": name, "quantity": units}));
+    game.mock.set_default("list_cargo", json!({"items": items}));
+    let mut options = RunOptions::default();
+    let overlay = Arc::make_mut(&mut options.overlay);
+    overlay.preferred_ship_name = Some("Example".into());
+    (overlay.fuel.auto_print_fuel, overlay.fuel.home_system_id) = (Some(true), Some(game.system_id()));
+    // The game finds no way for the flight, five times in a row or twice in the same manner.
+    let mission = json!([{"do": "wait", "seconds": 40}, {"do": "travel", "point": [501_505.0, 3_000.0, 0.0]}]);
+    let error = run_fails(&mut game, &mission, options).await;
+    assert!(error.starts_with("step 2 of 2 (travel): ") && error.contains("something is in the way"), "{error}");
+    let done = ["rename_ship", "refuel", "list_industry", "start_job"].map(|command| game.calls.contains_key(command));
+    assert_eq!((done, game.leases.len()), ([false; 4], 0), "{:?}", game.calls);
+    // Without a flight into shade after that.
+    assert!(game.time_s < 60.0 && !game.shaded(), "{} s, {:?}", game.time_s, game.flown_from);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_stops_or_parks_when_it_is_asked_to() {
+    let dir = temp_dir("run_control");
+    let control = dir.join("control.json");
+    let flight = json!([{"do": "wait", "seconds": 5}, {"do": "travel", "point": [501_505.0, 0.0, 40_000.0]}]);
+    type Ask = fn(&Path, &str) -> Result<()>;
+    let cases: [(&str, Ask, &str, bool); 2] = [
+        ("stop", write_stop_request, "enough", false),
+        ("park", write_park_request, "called off", true),
+    ];
+    for (asks, ask, why, in_shade) in cases {
+        let mut game = game_in_sunlight(777.0);
+        let file = control.clone();
+        game.then = Some((20.0, Box::new(move || ask(&file, "enough").unwrap())));
+        let options = RunOptions { control_file: Some(control.clone()), ..RunOptions::default() };
+        let file = control.clone();
+        let takes_it_back = async {
+            tokio::time::sleep(Duration::from_secs(200)).await;
+            let _ = std::fs::remove_file(file);
+        };
+        let (error, ()) = tokio::join!(run_fails(&mut game, &flight, options), takes_it_back);
+        assert!(error.starts_with("step 2 of 2 (travel): ") && error.contains(why), "{asks}: {error}");
+        assert_eq!((game.shaded(), control.exists()), (in_shade, false), "{asks}: {:?}", game.flown_from);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

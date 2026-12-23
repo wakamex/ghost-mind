@@ -890,7 +890,7 @@ async fn a_run_ends_when_another_program_takes_control() {
     let _ = run.kill();
     let ended = run.wait_with_output().unwrap();
     let why = String::from_utf8_lossy(&ended.stderr);
-    assert!(why.contains("control"), "{:?}: {why}", ended.status);
+    assert!(why.contains("step 1 of 1 (travel): the writer lease is no longer held"), "{:?}: {why}", ended.status);
     assert_eq!(game.claims(), 1);
     let log = std::fs::read_to_string(&log).unwrap();
     let records: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();

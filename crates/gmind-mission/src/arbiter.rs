@@ -1,7 +1,7 @@
 //! What the daemon's loop (`session.rs`) works with: the goals, the escape, and the orders that they give.
 //!
-//! - A goal says at each tick what it wants from the world as it is then: `tick(&ArbiterWorld) -> Propose | Done |
-//!   Blocked`. The same goes for the escape ([`EscapeMode`]), whose orders come before all others.
+//! - A goal says at each tick what it wants from the world as it is then: `tick(&ArbiterWorld) -> GoalTick`. The same
+//!   goes for the escape ([`EscapeMode`]), whose orders come before all others.
 //! - [`arbitrate`] accepts at most one order for each [`ResourceSlot`], so that a flight and a print go on side by side
 //!   and the more urgent of two flights wins.
 //! - [`ArbiterState`] keeps in `daemon_state.json` only what cannot be seen in the game: the goals, the missions that are
@@ -25,21 +25,27 @@ use crate::guard::{
 use crate::mission::mission_sha256;
 use crate::resolve::{SHADE_GAP_M, find_cargo_item};
 use crate::runner::{RunOptions, execute_step};
-use crate::safety::{SafetyLimits, SafetySnapshot, company_in, evaluate_backup_decision, stays_in_shade};
+use crate::safety::{
+    SafetyLimits, SafetySnapshot, company_in, ensure_certified, evaluate_backup_decision, stays_in_shade,
+};
 use crate::stack::load_stacked_missions_from_file;
 use crate::step::{MissionStep, ModuleTarget, Step};
 use anyhow::{Context, Result};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use ghost_world::safety_filter::{
     BACKUP_LEAP_MIN_DISTANCE_M, BackupPlan, BackupPrimitive, ChainState, ProposedAction, RiskEnvelope,
-    SafetyCalibration, SafetyContact, SafetyDecision, WorldState, chain, evaluate_safety_filter,
+    SafetyCalibration, SafetyContact, WorldState, chain, evaluate_safety_filter,
 };
 use ghost_world::shapes::{Vec3, norm, sub};
 use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// A ship whose charge has not changed for so long gets no power. Over 168,000 looks at one that did, the reading stood
+/// still for 25 s at most.
+const CHARGE_STANDS_MS: u64 = 60_000;
 
 /// The printer that the daemon makes fuel in.
 pub(crate) const FUEL_PRINTER: &str = "type:emergency printer";
@@ -178,6 +184,10 @@ pub enum GoalTick {
     Done,
     /// Goal is waiting on a precondition (cooldown, busy printer, recharge) and yields free slots.
     Blocked(String),
+    /// It has to wait for as long as what is around the ship, or the state of the ship, does not allow it.
+    Held(String),
+    /// The ship cannot do what the goal wants next.
+    Failed(String),
 }
 
 /// Observed state of one onboard industry printer/refinery.
@@ -347,7 +357,12 @@ impl ArbiterWorld {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GoalKind {
     /// Wait until ship capacitor reaches `target_mj` (yields free printer slots while waiting).
-    RechargeCap { target_mj: f64 },
+    RechargeCap {
+        target_mj: f64,
+        /// The charge (MJ) that has not changed since then (Unix ms).
+        #[serde(skip)]
+        stays: Option<(f64, u64)>,
+    },
     /// Hold until `until_ms` (Unix ms), yielding free printer slots while waiting.
     WaitUntil {
         #[serde(default)]
@@ -458,6 +473,14 @@ impl ActiveGoal {
             _ => 0,
         }
     }
+
+    /// How many steps its mission has.
+    pub(crate) fn steps(&self) -> usize {
+        match &self.goal {
+            GoalKind::Sequence { steps, .. } => steps.len(),
+            _ => 1,
+        }
+    }
 }
 
 fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &ArbiterWorld) -> GoalTick {
@@ -466,14 +489,20 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
         return GoalTick::Blocked("another goal's step has the ship".into());
     }
     match kind {
-        GoalKind::RechargeCap { target_mj } => {
-            if world.snap.capacitor >= *target_mj {
+        GoalKind::RechargeCap { target_mj, stays } => {
+            let (charge, most) = (world.snap.capacitor, world.snap.capacitor_capacity);
+            if charge >= *target_mj {
                 return GoalTick::Done;
             }
-            GoalTick::Blocked(format!(
-                "recharging capacitor {:.1}/{:.1} MJ",
-                world.snap.capacitor, target_mj
-            ))
+            if most > 0.0 && *target_mj > most {
+                return GoalTick::Failed(format!("the ship cannot hold {target_mj:.1} MJ, but {most:.1} MJ at most"));
+            }
+            let (_, since_ms) = stays.take_if(|(before, _)| *before == charge).unwrap_or((charge, world.now_ms));
+            if world.now_ms.saturating_sub(since_ms) >= CHARGE_STANDS_MS {
+                return GoalTick::Failed(format!("the ship does not charge, and stays at {charge:.1} MJ"));
+            }
+            *stays = Some((charge, since_ms));
+            GoalTick::Blocked(format!("recharging capacitor {charge:.1}/{target_mj:.1} MJ"))
         }
         GoalKind::WaitUntil {
             duration_ms,
@@ -503,7 +532,7 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                 return GoalTick::Done;
             }
             let Some(slot) = world.find_printer(machine_key) else {
-                return GoalTick::Blocked(format!("printer {machine_key} not found"));
+                return GoalTick::Failed(format!("the ship has no machine \"{machine_key}\""));
             };
             // Only what this goal has made is fitted, and not under a step that flies the ship.
             let fit = *fit && *batch_started;
@@ -531,7 +560,7 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                 }
                 IndustryJobState::Idle => {
                     if let Some(ref hold) = world.craft_held_reason {
-                        return GoalTick::Blocked(format!("craft held: {hold}"));
+                        return GoalTick::Held(format!("craft held: {hold}"));
                     }
                     GoalTick::Propose(vec![CommandProposal {
                         priority,
@@ -599,8 +628,8 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                     return GoalTick::Done;
                 }
                 let verdict = evaluate_safety_filter(&world.ws, &ProposedAction::Jump, &SafetyCalibration::default());
-                if !matches!(verdict, SafetyDecision::Allow { .. }) {
-                    return GoalTick::Blocked("jump blocked by ghost-world safety certifier".into());
+                if let Err(refused) = ensure_certified("jump", verdict) {
+                    return GoalTick::Held(refused.to_string());
                 }
             }
             let resource = match step.as_ref() {
@@ -718,13 +747,23 @@ impl EscapeMode {
     }
 }
 
-/// Whether the safety chain, an attack or the heat calls for an escape.
+/// Whether the safety chain, an attack or the heat calls for an escape. In a sun that the ship knows no shade from, its
+/// missions keep it until it gets hot, and also then when an escape could do nothing about it: one of them may lead to a
+/// dock, or to shade farther away.
 pub(crate) fn escape_needed(world: &ArbiterWorld, base_hull: f64, limits: &SafetyLimits) -> bool {
-    matches!(world.chain_state, ChainState::Open { .. })
-        || !world.snap.aggressors.is_empty()
-        || world.snap.hull_damage > base_hull + 0.5
-        || (!world.snap.is_shaded(limits.sunlit_k)
-            && world.snap.internal_k >= world.snap.overheat_at_k - limits.overheat_margin_k)
+    if !world.snap.aggressors.is_empty() || world.snap.hull_damage > base_hull + 0.5 {
+        return true;
+    }
+    let is_hot = !world.snap.is_shaded(limits.sunlit_k)
+        && world.snap.internal_k >= world.snap.overheat_at_k - limits.overheat_margin_k;
+    match &world.chain_state {
+        ChainState::Open { contact: SafetyContact::Cover, plan: None, .. } => {
+            let can_cast = should_cast_for_escape(&world.ws, None, world.has_cast_gear, false);
+            is_hot && (can_cast || world.ws.thermal_salves > 0 || world.nearest_shade_point().is_some())
+        }
+        ChainState::Open { .. } => true,
+        ChainState::Closed { .. } => is_hot,
+    }
 }
 
 /// Whether the best the ship can do from here is to fly into shade where nobody was met lately.
@@ -1203,7 +1242,7 @@ impl EscapeMode {
             };
         }
 
-        // Chain is closed: if we were escaping, wait until the ship has cooled before resolving.
+        // The danger is over, or nothing helps against it. After an escape the ship cools down first, where it can.
         if self.active {
             let mut blocked = HashSet::new();
             blocked.insert(ResourceSlot::HullMotion);
@@ -1219,7 +1258,7 @@ impl EscapeMode {
                 };
             }
             let cool = world.snap.internal_k <= world.snap.overheat_at_k - 50.0;
-            if cool {
+            if cool || !world.chain_state.is_closed() {
                 self.active = false;
                 self.last_escape_fly = None;
                 self.has_fled = false;
@@ -1304,6 +1343,9 @@ pub struct ArbiterState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_escape_points: Vec<Vec3>,
     pub updated_ms: u64,
+    /// The file that [`ArbiterState::save`] writes to, if there is one.
+    #[serde(skip)]
+    pub file: Option<PathBuf>,
 }
 
 impl Default for ArbiterState {
@@ -1316,6 +1358,7 @@ impl Default for ArbiterState {
             pending_intent: None,
             recent_escape_points: Vec::new(),
             updated_ms: now_ms(),
+            file: None,
         }
     }
 }
@@ -1337,7 +1380,8 @@ impl ArbiterState {
         serde_json::from_value(state).with_context(parsing)
     }
 
-    pub fn save(&mut self, path: &Path) -> Result<()> {
+    pub fn save(&mut self) -> Result<()> {
+        let Some(path) = &self.file else { return Ok(()) };
         self.updated_ms = now_ms();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -1415,7 +1459,7 @@ fn lift(ms: &MissionStep) -> GoalKind {
         Step::Wait { seconds } if parked_ok.is_none() => {
             GoalKind::WaitUntil { duration_ms: (*seconds * 1000.0).max(0.0) as u64, until_ms: None }
         }
-        Step::Recharge { to } if parked_ok.is_none() => GoalKind::RechargeCap { target_mj: *to },
+        Step::Recharge { to } if parked_ok.is_none() => GoalKind::RechargeCap { target_mj: *to, stays: None },
         Step::Craft { module, module_id, recipe_id, runs, keep, fit } if parked_ok.is_none() => {
             let machine_key = match (module, module_id) {
                 (Some(ModuleTarget::ByName(name)), _) => format!("type:{}", name.to_ascii_lowercase()),
@@ -1725,7 +1769,6 @@ impl StackWatch {
     pub(crate) fn follow(
         &mut self,
         state: &mut ArbiterState,
-        state_path: &Path,
         failures: &mut HashMap<String, GoalFailure>,
         status: &mut DaemonStatus,
         flying: Option<&str>,
@@ -1779,7 +1822,7 @@ impl StackWatch {
         }
         if *state != before {
             state.goals.sort_by_key(|goal| goal.priority);
-            let _ = state.save(state_path);
+            let _ = state.save();
         }
         true
     }
@@ -2064,7 +2107,8 @@ pub(crate) mod tests {
             op: "start_job:type:emergency printer:77".into(),
             started_ms: 9999,
         });
-        st.save(&path).unwrap();
+        st.file = Some(path.clone());
+        st.save().unwrap();
 
         let loaded = ArbiterState::load(&path).unwrap();
         assert_eq!(loaded.goals.len(), 1);
@@ -2123,29 +2167,90 @@ pub(crate) mod tests {
         assert!(!goal_of(r#"[{"do": "wait", "seconds": 5}, {"do": "craft", "recipe_id": 1}]"#).needs_ship());
     }
 
-    #[test]
-    fn a_jump_is_over_once_the_ship_is_in_another_system() {
-        let mut goal = goal_of(r#"[{"do": "jump", "gate_to": "SYS-B"}]"#);
+    /// A cool ship in shade.
+    fn ship_at_rest() -> SafetySnapshot {
         let ship = json!({"in_space": true, "ball_id": "self-1", "position": [10_000.0, 0.0, 0.0], "speed": 0.0});
         let temperature = json!({"external": 3.0, "internal": 40.0, "overheat_at": 500.0});
         let shell = json!({"shell_points": 2.0, "shell_points_cap": 100.0});
         let vitals = json!({"hull_hp": 2_000.0, "capacitor": 200.0, "capacitor_capacity": 250.0, "fuel": 900.0});
         let limits = SafetyLimits::default();
-        let snap = crate::safety::snapshot_from_values(&ship, &temperature, &shell, &vitals, &json!({}), &limits);
-        let mut world = world_of(snap);
+        crate::safety::snapshot_from_values(&ship, &temperature, &shell, &vitals, &json!({}), &limits)
+    }
+
+    #[test]
+    fn a_jump_is_over_once_the_ship_is_in_another_system() {
+        let mut goal = goal_of(r#"[{"do": "jump", "gate_to": "SYS-B"}]"#);
+        let mut world = world_of(ship_at_rest());
         // While the game loads a system it names none.
         for (system, internal_k, wanted) in [
             (30_000_001, 40.0, "Propose"),
             (30_000_001, 40.0, "Propose"),
             (0, 40.0, "Propose"),
             // The ship waits until it is cool enough to go through.
-            (30_000_001, 5_000.0, "Blocked"),
+            (30_000_001, 5_000.0, "Held"),
             (30_000_002, 5_000.0, "Done"),
         ] {
             (world.snap.solar_system_id, world.ws.internal_k) = (system, internal_k);
             let wants = format!("{:?}", goal.tick(&world));
             assert!(wants.starts_with(wanted), "in {system} at {internal_k} K: {wants}");
         }
+    }
+
+    #[test]
+    fn a_recharge_fails_when_the_ship_cannot_hold_as_much_or_gets_no_power() {
+        let mut world = world_of(ship_at_rest());
+        let mut at = |goal: &mut ActiveGoal, seconds: u64, charge: f64| {
+            (world.now_ms, world.snap.capacitor) = (1_000 * seconds, charge);
+            match goal.tick(&world) {
+                GoalTick::Failed(why) => why,
+                told => format!("{told:?}"),
+            }
+        };
+        let mut goal = goal_of(r#"[{"do": "recharge", "to": 200}]"#);
+        for (seconds, charge, told) in [
+            (10, 100.0, "Blocked"),
+            (69, 100.0, "Blocked"),
+            (70, 100.0, "the ship does not charge, and stays at 100.0 MJ"),
+            // Each try waits as long.
+            (71, 100.0, "Blocked"),
+            (130, 100.0, "Blocked"),
+            (131, 100.5, "Blocked"),
+            (190, 100.5, "Blocked"),
+            (191, 100.5, "the ship does not charge"),
+            (192, 200.0, "Done"),
+        ] {
+            let tells = at(&mut goal, seconds, charge);
+            assert!(tells.starts_with(told), "{charge} MJ at {seconds} s: {tells}");
+        }
+        let too_much = at(&mut goal_of(r#"[{"do": "recharge", "to": 300}]"#), 200, 100.0);
+        assert_eq!(too_much, "the ship cannot hold 300.0 MJ, but 250.0 MJ at most");
+    }
+
+    #[test]
+    fn in_a_sun_without_shade_only_a_hot_ship_needs_an_escape_and_only_one_that_helps() {
+        let mut world = world_of(SafetySnapshot { external_k: 560.0, ..ship_at_rest() });
+        let ChainState::Open { contact: SafetyContact::Cover, plan: None, .. } = world.chain_state else {
+            panic!("{:?}", world.chain_state)
+        };
+        let limits = SafetyLimits::default();
+        for (internal_k, has_cast_gear, thermal_salves, is_needed) in [
+            (440.0, true, 1, false),
+            (460.0, false, 0, false),
+            (460.0, false, 1, true),
+            (460.0, true, 0, true),
+        ] {
+            (world.snap.internal_k, world.ws.internal_k) = (internal_k, internal_k);
+            (world.has_cast_gear, world.ws.thermal_salves) = (has_cast_gear, thermal_salves);
+            let told = escape_needed(&world, 0.0, &limits);
+            assert_eq!(told, is_needed, "{internal_k} K, cast gear {has_cast_gear}, {thermal_salves} salves");
+            // One that has begun ends where it can do no more.
+            let mut escape = EscapeMode { active: true, ..EscapeMode::default() };
+            let ends = matches!(escape.tick(&world, 0.0, &RunOptions::default()), EscapeTick::Resolved { .. });
+            assert_eq!(ends, !is_needed, "{internal_k} K, cast gear {has_cast_gear}, {thermal_salves} salves");
+        }
+        world.has_cast_gear = false;
+        world.snap.hull_damage = 26.0;
+        assert!(escape_needed(&world, 0.0, &limits), "from an attack in any case");
     }
 
     #[test]
@@ -2600,9 +2705,10 @@ pub(crate) mod tests {
                 [250_000_000_000.0, 10_000.0, -120_000_000_000.0],
                 [-180_000_000_000.0, 40_000_000_000.0, 210_000_000_000.0],
             ],
+            file: Some(path.clone()),
             ..ArbiterState::default()
         };
-        st.save(&path).unwrap();
+        st.save().unwrap();
         let loaded = ArbiterState::load(&path).unwrap();
         assert_eq!(loaded.recent_escape_points, st.recent_escape_points);
 
@@ -2615,6 +2721,7 @@ pub(crate) mod tests {
         saved["goals"][0]["goal"]["step"]["by_boat"] = json!(true);
         std::fs::write(&path, saved.to_string()).unwrap();
         st.goals.remove(0);
+        st.file = None;
         assert_eq!(ArbiterState::load(&path).unwrap(), st);
         std::fs::write(&path, "[]").unwrap();
         assert!(ArbiterState::load(&path).is_err());
@@ -2986,11 +3093,12 @@ pub(crate) mod tests {
             crate::stack::save_stack_file(&dir.join("stack.toml"), &crate::stack::StackFile::default()).unwrap();
             let watch = StackWatch { path: dir.join("stack.toml"), ..StackWatch::default() };
             let status = DaemonStatus { solar_system_id: Some(5), ..DaemonStatus::for_current_process("", 0, None) };
-            Self { dir, watch, state: ArbiterState::default(), status }
+            let state = ArbiterState { file: Some(dir.join("daemon_state.json")), ..ArbiterState::default() };
+            Self { dir, watch, state, status }
         }
 
         fn saved(&mut self) -> crate::stack::SavedWork {
-            self.state.save(&self.dir.join("daemon_state.json")).unwrap();
+            self.state.save().unwrap();
             crate::daemon::write_daemon_status(&self.dir.join("status.json"), &self.status);
             crate::stack::SavedWork::load(&self.dir.join("status.json")).unwrap()
         }
@@ -3008,9 +3116,8 @@ pub(crate) mod tests {
                 crate::stack::StackFileEntry { id: id.into(), priority: 0, path: file.into(), params: BTreeMap::new() };
             stack.share(entry, |entry| saved.progress(&path, entry)).unwrap();
             crate::stack::save_stack_file(&path, &stack).unwrap();
-            let state_path = self.dir.join("daemon_state.json");
             let options = RunOptions::default();
-            self.watch.follow(&mut self.state, &state_path, &mut HashMap::new(), &mut self.status, None, &options);
+            self.watch.follow(&mut self.state, &mut HashMap::new(), &mut self.status, None, &options);
             stack.missions.into_iter().map(|entry| (entry.id, entry.priority)).collect()
         }
 

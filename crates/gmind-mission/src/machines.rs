@@ -16,7 +16,6 @@ use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::future::{Future, poll_fn};
-use std::path::Path;
 use std::pin::pin;
 use std::task::Poll;
 use std::time::Duration;
@@ -32,7 +31,6 @@ const FOLLOW_STACK: Duration = Duration::from_secs(1);
 /// The goals and the machines while a step has the ship.
 pub(crate) struct MachineWork<'a> {
     pub state: &'a mut ArbiterState,
-    pub state_path: &'a Path,
     pub failures: &'a mut HashMap<String, GoalFailure>,
     pub slots: &'a mut HashMap<String, IndustrySlot>,
     pub stack: &'a mut StackWatch,
@@ -76,7 +74,7 @@ impl MachineWork<'_> {
         step: impl Future<Output = T>,
         connect: &impl AsyncFn() -> Result<C>,
     ) -> Flown<T> {
-        let Self { state, state_path, failures, slots, stack, status, flying, world, wants_fuel, options, signals } = self;
+        let Self { state, failures, slots, stack, status, flying, world, wants_fuel, options, signals } = self;
         let mut step = pin!(step);
         // The step looks out for other ships itself, and a job goes on wherever the ship goes.
         let mut world = ArbiterWorld { ship_is_busy: true, craft_held_reason: None, ..world.clone() };
@@ -101,7 +99,7 @@ impl MachineWork<'_> {
                 }
                 () = is_due, if !attacked && state.goals.iter().any(needs_only_a_machine) => {}
                 () = sleep(FOLLOW_STACK) => {
-                    if stack.follow(state, state_path, failures, status, Some(flying), options) {
+                    if stack.follow(state, failures, status, Some(flying), options) {
                         (order, look_at) = (None, Instant::now());
                     }
                     continue;
@@ -133,7 +131,7 @@ impl MachineWork<'_> {
                         refused.insert(order.goal_id, Instant::now());
                     }
                 }
-                let _ = state.save(state_path);
+                let _ = state.save();
             }
             look_at = Instant::now() + LOOK_AGAIN;
             if let Some(now) = visit.slots {
@@ -153,12 +151,12 @@ impl MachineWork<'_> {
                             }
                         }
                         GoalTick::Done => finished.push(idx),
-                        GoalTick::Blocked(_) => {}
+                        GoalTick::Blocked(_) | GoalTick::Held(_) | GoalTick::Failed(_) => {}
                     }
                 }
                 if !finished.is_empty() {
                     done.extend(finished.into_iter().rev().map(|idx| retire(state, idx, status, options)));
-                    let _ = state.save(state_path);
+                    let _ = state.save();
                 }
                 order = arbitrate(orders, &HashSet::new()).into_iter().next();
                 if order.is_some() {
@@ -174,7 +172,7 @@ impl MachineWork<'_> {
 }
 
 /// Whether a goal is at a step that takes nothing but a machine.
-fn needs_only_a_machine(goal: &ActiveGoal) -> bool {
+pub(crate) fn needs_only_a_machine(goal: &ActiveGoal) -> bool {
     matches!(current_step(&goal.goal), Some(GoalKind::CraftOrder { .. } | GoalKind::FinishOrders))
 }
 
