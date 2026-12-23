@@ -2483,9 +2483,15 @@ async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_th
         game.raiders = vec![("Shambler", [500_000.0, 35_000.0, 0.0], [0.0; 3]); 3];
         (game.attackers, game.npcs, game.hits) = (vec!["Shambler"], vec![], vec![]);
     };
+    // From the middle of the drill until the flight after it the game lists the raider without details.
+    let lose_its_details = |game: &mut LeapGame| {
+        game.later = vec![(6.0, |game| game.untold = Some("npc-1")), (30.0, |game| game.untold = None)];
+    };
+    let alone = json!({"do": "kite_drill", "max_shots": 2, "abort_other_m": 60_000});
     let as_it_is = |_: &mut LeapGame| {};
     for (tag, first, beside, leaves) in [
         ("raider", &drill, as_it_is as fn(&mut LeapGame), None),
+        ("raider_without_details", &alone, lose_its_details, None),
         ("raider_and_player", &drill, add_stranger, Some(8.0..9.0)),
         ("strong_raiders", &drill, add_strong_raiders, Some(5.0..7.0)),
         ("strong_attackers", &drill, add_strong_attackers, Some(0.0..2.0)),
@@ -2501,6 +2507,8 @@ async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_th
         assert_eq!(done_s.is_some(), leaves.is_none(), "{tag}: {:?}", named(&log, "goal_failed"));
         let errors = named(&log, "goal_error");
         assert!(leaves.is_some() || errors.is_empty(), "{tag}: {errors:?}");
+        let summary = named(&log, "drill_summary");
+        assert!(leaves.is_some() || summary[0]["shots_fired"] == 2, "{tag}: {summary:?}");
         let left_s: Vec<f64> = escapes(&log).iter().map(|span| span.start).collect();
         let due_s = leaves.unwrap_or_else(|| done_s.unwrap()..done_s.unwrap() + 1.0);
         assert!(left_s.len() == 1 && due_s.contains(&left_s[0]), "{tag}: left at {left_s:?}, not in {due_s:?}");

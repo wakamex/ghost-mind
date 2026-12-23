@@ -13,7 +13,7 @@ use crate::resolve::{
     ShadeGeometry, compute_anti_sun_shade_point, parse_vec3, place_told, resolve_ability, resolve_target,
 };
 use crate::runner::{POINT_GAP_M, RunOptions};
-use crate::safety::{SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safety_snapshot, see_company};
+use crate::safety::{SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safety_snapshot, recall, see_company};
 use crate::step::Target;
 use anyhow::{Context, Result, bail, ensure};
 use ghost_world::safety_filter::ChainState;
@@ -1308,7 +1308,8 @@ pub async fn execute_scout_system(
     let cast_targets = call_scout_retry(client, "list_cast_targets", json!({}), ctx).await?;
     let sites = call_scout_retry(client, "list_sites", json!({}), ctx).await?;
     let overview = call_scout_retry(client, "list_overview", json!({}), ctx).await?;
-    let ships = call_scout_retry(client, "list_ships", json!({}), ctx).await?;
+    let mut ships = call_scout_retry(client, "list_ships", json!({}), ctx).await?;
+    recall(client, &mut ships);
 
     let actual_name = sys_map["solar_system_name"].as_str().unwrap_or("");
     if let Some(expected) = expect_system
@@ -1530,6 +1531,7 @@ pub fn safe_unit_toward(from: Vec3, to: Vec3) -> Vec3 {
 mod tests {
     use super::*;
     use crate::exec::leap_game::LeapGame;
+    use crate::safety::list_ships;
     use gmind_client::MockClient;
     use std::time::Duration;
 
@@ -1650,6 +1652,23 @@ mod tests {
         assert_eq!(out["sites"], json!(2));
         assert_eq!(out["gates"], json!(["Gate Alpha"]));
         assert_eq!(out["refueled"], json!(true));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scout_system_names_the_players_around_and_no_raider_without_details() {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        for command in ["get_system_map", "list_cast_targets", "list_sites", "list_overview"] {
+            game.mock.set_default(command, json!({}));
+        }
+        let place = [560_000.0, 0.0, 0.0];
+        game.players = vec![("Stranger", place, [0.0; 3])];
+        game.raiders = vec![("Frail Mycena", place, [0.0; 3])];
+        // The game has told of the raider once.
+        list_ships(&mut game).await.unwrap();
+        game.untold = Some("Frail Mycena");
+        let opts = RunOptions::default();
+        let out = execute_scout_system(&mut game, None, false, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+        assert_eq!(out["players"], json!(["Stranger"]));
     }
 
     #[tokio::test]

@@ -450,6 +450,8 @@ pub(crate) struct LeapGame {
     pub raiders: Vec<(&'static str, Vec3, Vec3)>,
     /// Names of those who shoot at the ship.
     pub attackers: Vec<&'static str>,
+    /// Who of them all the game lists without details, as it does with some for a few seconds.
+    pub untold: Option<&'static str>,
     /// Control file in which someone asks for a stop as soon as a Leap engages.
     pub stop_file: Option<std::path::PathBuf>,
     /// Something else that happens at this time.
@@ -707,6 +709,7 @@ impl LeapGame {
             players: Vec::new(),
             raiders: Vec::new(),
             attackers: Vec::new(),
+            untold: None,
             stop_file: None,
             then: None,
             later: Vec::new(),
@@ -1424,6 +1427,11 @@ impl LeapGame {
                         "speed": null, "attacking_me": self.attackers.contains(&kind)})
                 });
                 let mut ships: Vec<Value> = players.chain(hulls).chain(raiders).chain(self.npcs_listed()).collect();
+                if let Some(ship) = ships.iter_mut().find(|ship| self.untold.is_some_and(|id| ship["ball_id"] == id)) {
+                    let nothing = json!({"type_name": "", "name": "", "npc": false, "owner_id": 0, "owner_name": "",
+                        "pilot_id": null, "pilot_name": null});
+                    ship.as_object_mut().unwrap().extend(nothing.as_object().unwrap().clone());
+                }
                 let far = |ship: &Value| ship["distance"].as_f64().unwrap();
                 ships.sort_by(|a, b| far(a).total_cmp(&far(b)));
                 json!({"ships": ships})

@@ -14,7 +14,7 @@ use crate::exec::route::place_of;
 use crate::exec::pace::{Patience, SOON, wait_for};
 use crate::resolve::{ResolvedModule, parse_vec3, resolve_ability, resolve_module};
 use crate::runner::RunOptions;
-use crate::safety::{NearbyShipSummary, SafetyVerdict, evaluate_inflight, read_safety_snapshot};
+use crate::safety::{NearbyShipSummary, SafetyVerdict, evaluate_inflight, list_ships, read_safety_snapshot};
 use crate::step::ModuleTarget;
 use crate::telemetry::LogSink;
 use anyhow::{Context, Result, bail};
@@ -567,7 +567,7 @@ impl Drill<'_> {
         self.capacitor_mj = snap.capacitor;
         self.slow_since = (snap.speed <= CRUISE_MPS).then(|| self.slow_since.unwrap_or_else(Instant::now));
 
-        let ships = client.call("list_ships", json!({})).await?;
+        let ships = list_ships(client).await?;
         let listed = ships["ships"].as_array().cloned().unwrap_or_default();
         let (mut targets, others): (Vec<_>, Vec<_>) =
             listed.into_iter().partition(|ship| is_allowed_drill_target(ship, self.allowed_types));

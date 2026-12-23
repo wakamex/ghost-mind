@@ -178,7 +178,8 @@ pub(crate) fn recall_ships(ships: &mut Value, known: &mut HashMap<String, Value>
     }
 }
 
-fn recall(client: &mut impl GhostClient, ships: &mut Value) {
+/// Fills in what this reply to `list_ships` leaves out, as far as the game has told `client` of it before.
+pub(crate) fn recall(client: &mut impl GhostClient, ships: &mut Value) {
     if let Some(kept) = client.kept() {
         recall_ships(ships, &mut kept.ships);
     }

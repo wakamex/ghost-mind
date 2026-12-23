@@ -18,7 +18,7 @@ use crate::exec::pace::{Patience, due_in};
 use crate::exec::route::come_to_rest;
 use crate::resolve::{count_cargo_qty, parse_vec3};
 use crate::runner::RunOptions;
-use crate::safety::SafetySnapshot;
+use crate::safety::{SafetySnapshot, list_ships};
 use anyhow::{Context, Result, bail};
 use ghost_world::cast::{
     CastQuoteVerdict, HOP_MIN_M, LAID_CAST_SURE, evaluate_cast_quote, evaluate_hop_quote, laid_cast_chance,
@@ -384,7 +384,7 @@ async fn check_way_back(
 
 /// Name and distance of every ship around.
 async fn ships(client: &mut impl GhostClient) -> Result<Vec<(String, f64)>> {
-    let listed = client.call("list_ships", json!({})).await?;
+    let listed = list_ships(client).await?;
     let ships = listed["ships"].as_array().into_iter().flatten().map(|ship| {
         let name = ship["name"].as_str().or_else(|| ship["type_name"].as_str()).unwrap_or("a ship");
         (name.to_owned(), ship["distance"].as_f64().unwrap_or(0.0))
@@ -674,6 +674,8 @@ mod tests {
         ] {
             let mut game = ship();
             game.laid.hulls = vec![("Barge", distance_m)];
+            // The game has told of it before, but does not any more when the step looks who will come along.
+            game.later = vec![(0.05, |game| game.untold = Some("Barge"))];
             let done = cast(&mut game, NEXT, &["Barge"], &options()).await;
             assert_eq!(game.laid.laid.len(), laid, "{distance_m} m");
             match why {
