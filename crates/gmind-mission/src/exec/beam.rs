@@ -339,6 +339,7 @@ mod tests {
     use crate::safety::SafetyLimits;
     use ghost_world::safety_filter::{NearbyPlayer, check_beam_corridor};
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     const CENTRE: Vec3 = [500_000.0, 0.0, 0.0];
     const RADIUS_M: f64 = 325.0;
@@ -369,7 +370,9 @@ mod tests {
             search_range_m: None,
             require_clear_exit: None,
         };
-        execute_harvest(game, &params, &mut ExecContext::new(0.0, opts)).await
+        // Each is a step of its own.
+        let opts = RunOptions { progress: Arc::default(), ..opts.clone() };
+        execute_harvest(game, &params, &mut ExecContext::new(0.0, &opts)).await
     }
 
     #[tokio::test(start_paused = true)]
@@ -381,7 +384,7 @@ mod tests {
         assert_eq!(out["cuts"], 2);
         // Another mission, some minutes later.
         game.pass(600.0).await;
-        harvest(&mut game, &opts.clone(), 1, 35).await.unwrap();
+        harvest(&mut game, &opts, 1, 35).await.unwrap();
 
         let [(moved_s, found)] = game.aims[..] else {
             panic!("moved {} times", game.aims.len());

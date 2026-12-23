@@ -13,7 +13,7 @@ use crate::arbiter::{
     GoalTick, IndustryJobState, IndustrySlot, PendingIntent, ResourceSlot, ShipCommand, StackWatch, active_step_parked_ok,
     arbitrate, assess_live_duel, book_craft, book_round, escape_needed, execute_arbiter_command, flees_raiders, flies_on,
     goal_contains_craft, goes_to_a_place, is_indoors, is_safe_but_hurt, log_order, mark_one_shot_goal_completed,
-    mission_to_active_goal, parse_industry_slots, retire, should_use_leap, want_ship,
+    mission_to_active_goal, parse_industry_slots, progress_of, retire, should_use_leap, want_ship,
 };
 use crate::daemon::{
     CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, ContactTracker, DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S,
@@ -22,6 +22,7 @@ use crate::daemon::{
     swap_requested, write_daemon_status,
 };
 use crate::duel::{DuelAssessment, DuelPolicy, InFightLensTracker};
+use crate::exec::Progress;
 use crate::exec::cast::CAUGHT_BY_OTHERS;
 use crate::exec::combat::NO_TARGET;
 use crate::exec::harvest::summarize_harvest_site_snapshot;
@@ -1398,6 +1399,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if !options.exempt_from_bingo && !is_own(&win.goal_id) {
             options.active_goal_id = Some(win.goal_id.clone());
         }
+        let before = progress_of(&mut self.state.goals, &win.goal_id).map(|kept| kept.clone()).unwrap_or_default();
+        options.progress = Arc::new(Progress::from(before.clone()));
         let started_ms = now_ms();
         let result = match flight {
             Flight::Ended(end) if options.active_goal_id.is_some() => Err(anyhow!("the flight ended {end}")),
@@ -1412,6 +1415,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 | ShipCommand::EscapeCast
         ) {
             self.polls.forget_surroundings();
+        }
+        let so_far = options.progress.value();
+        // A step that has come farther may fail as often as one that begins.
+        if so_far != before {
+            self.failures.remove(&win.goal_id);
+        }
+        if let Some(kept) = progress_of(&mut self.state.goals, &win.goal_id) {
+            *kept = so_far;
         }
         match result {
             Ok(found) => self.book_success(&win, &found, started_ms, &tick.world).await,

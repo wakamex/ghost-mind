@@ -382,6 +382,10 @@ pub(crate) struct LeapGame {
     pub aborts: usize,
     /// How often each command was sent.
     pub calls: HashMap<String, usize>,
+    /// How many requests the game got, those in batches counted one by one.
+    pub requests: usize,
+    /// After how many of them the ship is in danger, and whether somebody locks it then or it is badly hurt.
+    pub danger: Option<(usize, bool)>,
     /// Centre and radius of something the game does not list, and the chance that it breaks a cast through it.
     pub cover: Option<(Vec3, f64)>,
     pub cover_breaks: f64,
@@ -664,6 +668,8 @@ impl LeapGame {
             casts: Vec::new(),
             aborts: 0,
             calls: HashMap::new(),
+            requests: 0,
+            danger: None,
             cover: None,
             cover_breaks: 1.0,
             reach_m: 1.7e16,
@@ -1284,6 +1290,9 @@ impl LeapGame {
             let gone = GameError::new(-32000, "no_character", "No character is in session");
             return Some(Err(anyhow!(gone)));
         }
+        if command == "get_shell_status" && self.danger.is_some_and(|(at, locks)| !locks && self.requests > at) {
+            return Some(Ok(json!({"shell_points": 65.0, "shell_points_cap": 100.0})));
+        }
         if let Some(reply) = self.gun_reply(command, args) {
             return Some(reply);
         }
@@ -1831,6 +1840,15 @@ impl LeapGame {
         self.advance(steps * STEP_S);
     }
 
+    fn count(&mut self, command: &str) {
+        *self.calls.entry(command.into()).or_default() += 1;
+        self.requests += 1;
+        if self.danger == Some((self.requests, true)) {
+            self.signal("locked_by", json!({}));
+            self.events.push("locked_by");
+        }
+    }
+
     /// Whether the game still answers. The client waits some time for that, but only once.
     async fn answers(&mut self) -> Result<()> {
         if self.time_s >= self.mute_s {
@@ -1862,7 +1880,7 @@ impl GhostClient for LeapGame {
             _ if command.starts_with("get_") || command.starts_with("list_") => READ_S,
             _ => self.order_s,
         };
-        *self.calls.entry(command.into()).or_default() += 1;
+        self.count(command);
         self.take_requests(1).await;
         // A Leap engages at once, and the game answers when the ship shows it. A printer is as quick.
         let is_at_once = command == "activate_module" || printer_takes_s(command).is_some();
@@ -1895,7 +1913,7 @@ impl GhostClient for LeapGame {
             if self.reply_gap_s > 0.0 && !replies.is_empty() {
                 self.pass(self.reply_gap_s).await;
             }
-            *self.calls.entry(command.to_string()).or_default() += 1;
+            self.count(command);
             replies.push(match self.reply(command, arguments) {
                 Some(reply) => reply,
                 None => self.mock.call(command, arguments.clone()).await,

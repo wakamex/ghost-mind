@@ -3863,3 +3863,61 @@ async fn queued_bingo_home_casts_home_while_the_stack_file_lists_only_other_miss
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A cool ship in the sun, 1.5 km from a rock that it can mine.
+fn game_beside_a_rock() -> LeapGame {
+    let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [502_000.0, 0.0, 0.0], 0.0);
+    (game.rock, game.sunny_k) = (Some(([502_000.0, 0.0, 0.0], 500.0)), 200.0);
+    game
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_harvest_goes_on_with_what_it_has_after_an_escape_and_after_a_restart() {
+    let yields = json!({"Silicate Ore": 1});
+    let mine = json!([{"do": "harvest", "kind": "Silicate", "stock": 12, "yields": yields, "max_cuts": 9}]);
+    for restarts in [false, true] {
+        let dir = temp_dir("mines_on");
+        put_on_stack(&dir, &mine.to_string());
+        let mut game = game_beside_a_rock();
+        // By then it has two cuts at least.
+        let has_begun: Change = |game| assert!((5.0..12.0).contains(&game.aboard), "{} aboard", game.aboard);
+        game.later = vec![(110.0, has_begun)];
+        if restarts {
+            let control = dir.join("daemon.control.json");
+            let ask = move || crate::daemon::write_swap_request(&control, "test").unwrap();
+            game.then = Some((110.0, Box::new(ask)));
+            Box::pin(watch_session(&mut game, &dir, 400, None)).await.unwrap();
+            let status = crate::daemon::read_daemon_status(&dir.join("daemon.status.json")).unwrap().unwrap();
+            assert_eq!(status.state, "ready_for_swap");
+        } else {
+            game.later.extend([(110.0, (|game| game.sunny_k = 470.0) as Change), (140.0, |game| game.sunny_k = 200.0)]);
+        }
+        let (state, log) = Box::pin(watch_session(&mut game, &dir, 500, None)).await.unwrap();
+        let why = (named(&log, "goal_error"), escapes(&log));
+        assert_eq!((named(&log, "mission_done").len(), state.goals.len()), (1, 0), "{why:?}");
+        assert_eq!(why.1.len(), usize::from(!restarts), "{why:?}");
+        assert!((12.0..17.0).contains(&game.aboard), "{} aboard after {:?}", game.aboard, game.cuts_s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_that_comes_farther_between_its_failures_is_not_given_up() {
+    fn hurt(game: &mut LeapGame, injuries: f64) {
+        let shell = json!({"shell_points": injuries, "shell_points_cap": 100.0});
+        game.mock.set_default("get_shell_status", shell);
+    }
+    let mut game = game_beside_a_rock();
+    let beside = add(game.position, [0.0, 0.0, 800.0]);
+    game.loose = (0..20).map(|n| (format!("piece-{n}"), 3.0, beside)).collect();
+    let pulse = |n: u32| {
+        let at_s = 15.0 * f64::from(n);
+        [(at_s, (|game| hurt(game, 65.0)) as Change), (at_s + 1.5, |game| hurt(game, 2.0))]
+    };
+    game.later = (1..=8).flat_map(pulse).collect();
+    let take = r#"[{"do": "take_nearby", "type": "Silicate Ore", "count": 12}]"#;
+    let (_, log) = watch_game(&mut game, "comes_farther", 300, Some(take)).await;
+    let count = |name| named(&log, name).len();
+    assert!(count("goal_error") > 5, "{:?}", named(&log, "goal_error"));
+    assert_eq!((count("goal_failed"), count("mission_done"), game.aboard), (0, 1, 36.0));
+}

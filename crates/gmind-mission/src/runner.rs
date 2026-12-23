@@ -3,7 +3,6 @@
 use crate::daemon::{EventSignals, LeaseHeartbeat};
 use crate::dry_run::plan_step_dry_run;
 use crate::duel::DuelPolicy;
-use crate::exec::ExecContext;
 use crate::exec::beam::Faces;
 use crate::exec::cast::execute_cast;
 use crate::exec::combat::FightTrack;
@@ -20,12 +19,12 @@ use crate::exec::nav::{WaypointDetourHook, ensure_arrived, fly_into_shade, fly_p
 use crate::exec::pace::{Patience, Trend, wait_for};
 use crate::exec::pickup::{come_into_reach, lootable_within, matching_loot_targets, reel_in};
 use crate::exec::route::{fly_route, place_of};
-use crate::exec::wreck::RoundSoFar;
+use crate::exec::{ExecContext, Progress};
 use crate::fuel::FuelPolicy;
 use crate::guard::NoShade;
 use crate::overlay::{AvoidZone, CrechePlan, avoided};
 use crate::resolve::{
-    DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, find_cargo_item, find_nearest_occluder,
+    DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, count_cargo_qty, find_cargo_item, find_nearest_occluder,
     resolve_module, resolve_target,
 };
 use crate::safety::{
@@ -123,8 +122,8 @@ pub struct RunOptions {
     pub no_shade: Arc<NoShade>,
     /// The wrecks that a round leaves out, because one before it has been to them.
     pub known_wrecks: Vec<String>,
-    /// What the round under way has found, shared in the same way.
-    pub round_so_far: Arc<RoundSoFar>,
+    /// How far the step under way has come, shared by its tries.
+    pub progress: Arc<Progress>,
     /// Where fight-back has seen the ship it shoots at, shared in the same way.
     pub fight_track: Arc<FightTrack>,
 }
@@ -160,7 +159,7 @@ impl Default for RunOptions {
             rocks_seen: Arc::default(),
             no_shade: Arc::default(),
             known_wrecks: Vec::new(),
-            round_so_far: Arc::default(),
+            progress: Arc::default(),
             fight_track: Arc::default(),
         }
     }
@@ -466,18 +465,22 @@ pub(crate) async fn execute_step(
                         .or_else(|| o["ball_id"].as_u64().map(|n| n.to_string()))
                 })
                 .collect();
-            if targets.is_empty() {
-                bail!(
-                    "no \"{object_type}\" found within {:.0} km",
-                    r / 1000.0
-                );
-            }
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
-            let (mut taken, mut units, mut left) = (0usize, 0.0, None);
-            for ball_id in &targets {
-                if taken == limit || left.as_deref().is_some_and(is_full_hold_error) {
+            let mut left = None;
+            let mut ahead = targets.iter();
+            let (mut taken, mut units, mut aboard): (usize, f64, Option<f64>) = options.progress.get();
+            loop {
+                // A piece that was on its way at an interruption can come aboard all the same.
+                let now = count_cargo_qty(client, object_type).await?;
+                let came = now - aboard.replace(now).unwrap_or(now);
+                if came > 0.0 {
+                    (taken, units) = (taken + 1, units + came);
+                }
+                options.progress.set(&(taken, units, aboard));
+                if taken >= limit || left.as_deref().is_some_and(is_full_hold_error) {
                     break;
                 }
+                let Some(ball_id) = ahead.next() else { break };
                 let dist = client
                     .call("get_direction", json!({"ball_id": ball_id}))
                     .await
@@ -488,10 +491,10 @@ pub(crate) async fn execute_step(
                     left = Some(why);
                     continue;
                 }
-                let reeled = on_heap(|| reel_in(client, ball_id, object_type, &mut ctx)).await?;
-                taken += usize::from(reeled.units > 0.0);
-                units += reeled.units;
-                left = reeled.left;
+                left = on_heap(|| reel_in(client, ball_id, object_type, &mut ctx)).await?.left;
+            }
+            if targets.is_empty() && taken == 0 {
+                bail!("no \"{object_type}\" found within {:.0} km", r / 1000.0);
             }
             if let Some(why) = left.as_ref().filter(|_| taken == 0) {
                 bail!("took no \"{object_type}\": {why}");
@@ -571,7 +574,7 @@ pub(crate) async fn execute_step(
         }
         Step::Wait { seconds } => {
             let total = Duration::from_secs_f64(seconds.max(0.0));
-            let mut waited = Duration::ZERO;
+            let mut waited = Duration::from_secs_f64(options.progress.get());
             let step_chunk = options.poll_interval.max(Duration::from_millis(1));
             let mut lease = LeaseKeeper::for_options(options);
             while waited < total {
@@ -600,6 +603,7 @@ pub(crate) async fn execute_step(
                             .await,
                     );
                 }
+                options.progress.set(&waited.as_secs_f64());
             }
             json!({"waited_s": seconds})
         }
@@ -1267,7 +1271,9 @@ pub(crate) mod tests {
         let gone = gmind_client::GameError::new(-32000, "game_error", "No object loose-1 near your ship");
         client.push_error("get_direction", gone);
         client.set_default("get_direction", json!({"distance": 900.0}));
-        client.push_reply("list_cargo", json!({"items": []}));
+        for _ in 0..2 {
+            client.push_reply("list_cargo", json!({"items": []}));
+        }
         client.set_default("list_cargo", json!({"items": [{"type_name": "Salvage Crate", "quantity": 1.0}]}));
         client.set_default("take", json!({"ok": true}));
         client.set_default("loot", json!({"ok": true}));

@@ -16,6 +16,7 @@ use anyhow::{Result, bail};
 use ghost_world::safety_filter::{ChainState, SafetyContact};
 use gmind_client::GhostClient;
 use serde_json::json;
+use std::sync::Arc;
 
 /// The reasons to end a step that come from events instead of a look.
 const UNDER_FIRE: &str = "Pipe 1 combat event (under active fire)";
@@ -89,9 +90,9 @@ pub(crate) async fn execute_step_with_guard_resume(
     } else {
         0
     };
-    let mut indoors = options.clone();
-    indoors.limits.indoors = step.is_indoors();
-    let options = &indoors;
+    let mut options = RunOptions { progress: Arc::default(), ..options.clone() };
+    options.limits.indoors = step.is_indoors();
+    let options = &options;
     let mut resumes = 0usize;
     loop {
         match Box::pin(execute_step(client, idx, step, *baseline_hull_damage, options)).await {
@@ -272,6 +273,15 @@ mod tests {
         let steps = parse_mission_str(r#"[{"do": "wait", "seconds": 5}]"#).unwrap();
         let report = run_mission(&mut game, &steps, &RunOptions::default()).await.unwrap();
         assert_eq!(report.steps[0].detail["guard_resumes"], 1, "{:?}", report.steps[0].detail);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_step_of_a_run_starts_with_nothing_done() {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        (game.sunny_k, game.sun_k) = (200.0, 250.0);
+        let steps = parse_mission_str(r#"[{"do": "wait", "seconds": 5}, {"do": "wait", "seconds": 5}]"#).unwrap();
+        run_mission(&mut game, &steps, &RunOptions::default()).await.unwrap();
+        assert!((10.0..12.0).contains(&game.time_s), "took {} s", game.time_s);
     }
 
     /// Runs a wait of 5 s with a ship that is too hot for the sun, and returns the report of the step.

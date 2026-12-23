@@ -15,21 +15,21 @@
 //! their fuel, and the best of the far ones goes first. That can be 10 minutes after the round saw it, and the
 //! game may have put out other wrecks since. So the round scans toward it once more before it casts there.
 //!
-//! A lookout or wreck that no cast or flight reaches is left out. A round that repeats outlives every other error
-//! and every escape: the daemon keeps what it has found, brings the ship home and flies the next one when it is due.
+//! A lookout or wreck that no cast or flight reaches is left out. After any other error or an escape, a round goes on
+//! with the lookouts and the wrecks that it still had ahead. One that repeats ends there instead: the daemon keeps what
+//! it has found, brings the ship home and flies the next one when it is due.
 
 use crate::daemon::NeedsAnswers;
 use crate::exec::ExecContext;
 use crate::exec::cast::execute_cast;
 use crate::exec::dock::{execute_refuel, loot_with_room};
-use crate::exec::escape::handle_inflight_abort;
 use crate::exec::harvest::start_scan;
 use crate::exec::nav::{
     NoWay, rest_in_reach_m, safe_unit_toward, travel_into_reach, travel_point_multihop,
 };
 use crate::resolve::parse_vec3;
 use crate::runner::RunOptions;
-use crate::safety::{SafetyVerdict, evaluate_inflight, list_ships, raiders_in, read_safety_snapshot};
+use crate::safety::{list_ships, raiders_in};
 use crate::step::WreckLookout;
 use anyhow::{Context, Result};
 use ghost_world::shapes::{Vec3, add, norm, parse_id_string, scale, sub};
@@ -37,7 +37,6 @@ use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
-use std::sync::{Mutex, MutexGuard};
 use tokio::time::Instant;
 
 /// Default NPC raider skip radius (m) around a wreck inside `WreckRound`.
@@ -119,10 +118,8 @@ pub struct WreckRoundParams<'a> {
 }
 
 /// What a round has found.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct Finds {
-    #[serde(skip)]
-    goal_id: Option<String>,
     visited: Vec<String>,
     new_wrecks: usize,
     total_looted: usize,
@@ -131,25 +128,21 @@ struct Finds {
     left_out: Vec<String>,
 }
 
-/// What the round under way has found so far. An escape or an error can end its step, and the next try leaves out
-/// the wrecks that this one has been to.
-#[derive(Debug, Default)]
-pub struct RoundSoFar(Mutex<Finds>);
+/// How far a round has come. An escape or an error can end its step, and the next try goes on from here.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SoFar {
+    finds: Finds,
+    /// How many lookouts it is done with.
+    lookouts: usize,
+    /// The wrecks seen and not yet visited.
+    to_visit: BTreeMap<String, Wreck>,
+    /// The farthest that a wreck of each kind has shown.
+    shown_m: BTreeMap<String, f64>,
+}
 
-impl RoundSoFar {
-    /// The finds of the round that a goal flies. Those for any other are forgotten.
-    fn of(&self, goal_id: Option<&str>) -> MutexGuard<'_, Finds> {
-        let mut finds = self.0.lock().expect("nothing panics while holding it");
-        if finds.goal_id.as_deref() != goal_id {
-            *finds = Finds { goal_id: goal_id.map(str::to_owned), ..Finds::default() };
-        }
-        finds
-    }
-
-    /// Ends the round of a goal, and returns what it has found.
-    pub(crate) fn end(&self, goal_id: Option<&str>) -> Value {
-        json!(std::mem::take(&mut *self.of(goal_id)))
-    }
+/// What a round had found that came this far.
+pub(crate) fn found_by_then(progress: Value) -> Value {
+    json!(serde_json::from_value::<SoFar>(progress).unwrap_or_default().finds)
 }
 
 /// When a round that repeats flies again.
@@ -210,6 +203,7 @@ async fn cast_if_far(
 }
 
 /// A wreck still to visit.
+#[derive(Debug, Serialize, Deserialize)]
 struct Wreck {
     kind: String,
     position: Vec3,
@@ -218,7 +212,7 @@ struct Wreck {
     spawned: bool,
 }
 
-/// A round under way: how to fly it, the wrecks seen and not yet visited, and the score so far.
+/// A round under way: how to fly it, and how far it has come.
 struct Round {
     room_m3: f64,
     standoff_m: f64,
@@ -228,26 +222,26 @@ struct Round {
     cast_over_m: f64,
     nearby_m: f64,
     scanner: Option<Value>,
-    found: BTreeMap<String, Wreck>,
-    /// The farthest that a wreck of each kind has shown.
-    shown_m: BTreeMap<String, f64>,
+    so_far: SoFar,
     low_fuel: bool,
 }
 
-/// Notes a place that the ship could not get to. Any other error ends the round.
-fn leave_out(err: anyhow::Error, ctx: &ExecContext<'_>) -> Result<()> {
-    if !err.is::<NoWay>() {
-        return Err(err);
-    }
-    so_far(ctx).left_out.push(format!("{err:#}"));
-    Ok(())
-}
-
-fn so_far<'a>(ctx: &ExecContext<'a>) -> MutexGuard<'a, Finds> {
-    ctx.options.round_so_far.of(ctx.options.active_goal_id.as_deref())
-}
-
 impl Round {
+    /// Notes something that the round is done with, so that no try does it again.
+    fn note(&mut self, ctx: &ExecContext<'_>, change: impl FnOnce(&mut SoFar)) {
+        change(&mut self.so_far);
+        ctx.options.progress.set(&self.so_far);
+    }
+
+    /// Notes a place that the ship could not get to. Any other error ends the round.
+    fn leave_out(&mut self, err: anyhow::Error, ctx: &ExecContext<'_>) -> Result<()> {
+        if !err.is::<NoWay>() {
+            return Err(err);
+        }
+        self.note(ctx, |so_far| so_far.finds.left_out.push(format!("{err:#}")));
+        Ok(())
+    }
+
     /// Adds what can be looted within `range_m` to the wrecks to visit. The game leaves emptied
     /// wrecks out of this list. Returns the ids of all that is in view, if the game tells.
     async fn look_around(
@@ -276,7 +270,7 @@ impl Round {
             let Some(dist_m) = obj["distance"].as_f64() else {
                 continue;
             };
-            let shown_m = self.shown_m.entry(kind.to_owned()).or_default();
+            let shown_m = self.so_far.shown_m.entry(kind.to_owned()).or_default();
             *shown_m = shown_m.max(dist_m);
             if dist_m > range_m {
                 continue;
@@ -284,7 +278,7 @@ impl Round {
             let Some(id) = parse_id_string(&obj["ball_id"]) else {
                 continue;
             };
-            if ctx.emptied_containers.contains(&id) || self.found.contains_key(&id) {
+            if ctx.emptied_containers.contains(&id) || self.so_far.to_visit.contains_key(&id) {
                 continue;
             }
             if is_can(obj) && ours.as_ref().is_none_or(|ours| ours.contains(&id)) {
@@ -304,7 +298,7 @@ impl Round {
             };
             let system = ship["solar_system_id"].as_u64().unwrap_or(0);
             if ctx.options.check_destination(system, position).is_ok() {
-                self.found.insert(id, Wreck { kind: kind.to_owned(), position, dead_raider, spawned });
+                self.so_far.to_visit.insert(id, Wreck { kind: kind.to_owned(), position, dead_raider, spawned });
             }
         }
         Some(objects.iter().filter_map(|obj| parse_id_string(&obj["ball_id"])).collect())
@@ -349,8 +343,8 @@ impl Round {
         id: &str,
         ctx: &mut ExecContext<'_>,
     ) -> Result<bool> {
-        let Wreck { ref kind, position, .. } = self.found[id];
-        let shows_from_here = self.shown_m.get(kind).is_some_and(|far_m| norm(sub(position, here)) <= *far_m);
+        let Wreck { ref kind, position, .. } = self.so_far.to_visit[id];
+        let shows_from_here = self.so_far.shown_m.get(kind).is_some_and(|far_m| norm(sub(position, here)) <= *far_m);
         Ok(self.scanner.is_some()
             && shows_from_here
             && self.scan_toward(client, here, position, Some(id), ctx).await?)
@@ -364,7 +358,8 @@ impl Round {
         lookouts_ahead: bool,
         ctx: &ExecContext<'_>,
     ) -> Option<(String, Vec3)> {
-        self.found
+        self.so_far
+            .to_visit
             .iter()
             .filter(|(id, _)| !ctx.emptied_containers.contains(*id))
             .filter_map(|(id, wreck)| {
@@ -389,8 +384,8 @@ impl Round {
         lookouts_ahead: bool,
         ctx: &mut ExecContext<'_>,
     ) -> Result<()> {
-        while !self.found.is_empty() {
-            let snap = read_safety_snapshot(client, &ctx.limits).await?;
+        while !self.so_far.to_visit.is_empty() {
+            let snap = ctx.look(client, "looting wrecks").await?;
             let here = snap.position.unwrap_or([0.0; 3]);
             let Some((id, position)) = self.next(here, lookouts_ahead, ctx) else {
                 break;
@@ -400,17 +395,19 @@ impl Round {
                 break;
             }
             let by_cast = norm(sub(position, here)) > self.cast_over_m;
-            if by_cast && self.has_gone(client, here, &id, ctx).await? {
-                let wreck = self.found.remove(&id).expect("chosen from there");
-                so_far(ctx).left_out.push(format!("a scan no longer shows the {}", wreck.kind));
+            let is_gone = by_cast && self.has_gone(client, here, &id, ctx).await?;
+            let wreck = self.so_far.to_visit.remove(&id).expect("chosen from there");
+            if is_gone {
+                let why = format!("a scan no longer shows the {}", wreck.kind);
+                self.note(ctx, |so_far| so_far.finds.left_out.push(why));
                 continue;
-            }
-            if self.found.remove(&id).is_some_and(|wreck| wreck.spawned) {
-                so_far(ctx).new_wrecks += 1;
             }
             // Never found again, because a wreck that cannot be looted stays in view.
             ctx.emptied_containers.insert(id.clone());
-            so_far(ctx).visited.push(id.clone());
+            self.note(ctx, |so_far| {
+                so_far.finds.new_wrecks += usize::from(wreck.spawned);
+                so_far.finds.visited.push(id.clone());
+            });
 
             let beside_m = rest_in_reach_m(self.standoff_m);
             let options = ctx.options;
@@ -420,16 +417,16 @@ impl Round {
                 there = travel_into_reach(client, position, self.standoff_m, ctx).await.map(drop);
             }
             if let Err(err) = there {
-                leave_out(err, ctx)?;
+                self.leave_out(err, ctx)?;
                 continue;
             }
 
             if is_raider_within(client, WRECK_RAIDER_SKIP_RANGE_M).await {
-                so_far(ctx).raider_skipped += 1;
+                self.note(ctx, |so_far| so_far.finds.raider_skipped += 1);
                 continue;
             }
             if loot_with_room(client, &id, self.room_m3, ctx).await? {
-                so_far(ctx).total_looted += 1;
+                self.note(ctx, |so_far| so_far.finds.total_looted += 1);
             }
             if self.nearby_m > 0.0 {
                 self.look_around(client, self.nearby_m, ctx).await;
@@ -454,12 +451,11 @@ pub async fn execute_wreck_round(
         cast_over_m: params.cast_over_m.unwrap_or(DEFAULT_CAST_OVER_M),
         nearby_m: params.nearby_m.unwrap_or(DEFAULT_NEARBY_WRECK_SWEEP_M),
         scanner: None,
-        found: BTreeMap::new(),
-        shown_m: BTreeMap::new(),
+        so_far: ctx.options.progress.get(),
         low_fuel: false,
     };
     ctx.emptied_containers.extend(ctx.options.known_wrecks.iter().cloned());
-    ctx.emptied_containers.extend(so_far(ctx).visited.iter().cloned());
+    ctx.emptied_containers.extend(round.so_far.finds.visited.iter().cloned());
 
     round.scanner = if let Some(id) = params.scanner_id {
         Some(json!(id))
@@ -490,26 +486,15 @@ pub async fn execute_wreck_round(
 
     if round.nearby_m > 0.0 {
         round.look_around(client, round.nearby_m, ctx).await;
-        round.loot_found(client, !params.lookouts.is_empty(), ctx).await?;
     }
+    let done = round.so_far.lookouts;
+    round.loot_found(client, done < params.lookouts.len(), ctx).await?;
 
-    for (i, lookout) in params.lookouts.iter().enumerate() {
+    for (i, lookout) in params.lookouts.iter().enumerate().skip(done) {
         if round.low_fuel {
             break;
         }
-        let snap = read_safety_snapshot(client, &ctx.limits).await?;
-        if let SafetyVerdict::Refuse(reasons) =
-            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
-        {
-            return Err(handle_inflight_abort(
-                client,
-                &snap,
-                "aborted during wreck_round lookout",
-                &reasons,
-                ctx.options,
-            )
-            .await);
-        }
+        let snap = ctx.look(client, "on a wreck round").await?;
         if snap.fuel.is_some_and(|kg| kg < round.fuel_floor_kg) {
             round.low_fuel = true;
             break;
@@ -522,7 +507,7 @@ pub async fn execute_wreck_round(
             there = travel_point_multihop(client, lookout.point, 2_000.0, ctx).await.map(drop);
         }
         if let Err(err) = there {
-            leave_out(err, ctx)?;
+            round.leave_out(err, ctx)?;
         } else {
             let here = client
                 .call("get_ship_state", json!({}))
@@ -534,6 +519,7 @@ pub async fn execute_wreck_round(
                 round.scan_toward(client, here, beacon, None, ctx).await?;
             }
         }
+        round.note(ctx, |so_far| so_far.lookouts = i + 1);
         round.loot_found(client, i + 1 < params.lookouts.len(), ctx).await?;
     }
 
@@ -546,7 +532,7 @@ pub async fn execute_wreck_round(
         returned = true;
     }
 
-    let mut found = ctx.options.round_so_far.end(ctx.options.active_goal_id.as_deref());
+    let mut found = json!(round.so_far.finds);
     found["lookouts"] = json!(params.lookouts.len());
     found["low_fuel_abort"] = json!(round.low_fuel);
     found["returned"] = json!(returned);
@@ -847,19 +833,26 @@ mod tests {
         // It cannot be looted, so it stays in view.
         game.sealed = vec!["first"];
         game.hits = vec![(8.0, 300.0)];
-        let options = RunOptions { active_goal_id: Some("flight".into()), ..RunOptions::default() };
+        let options = RunOptions::default();
         try_round(&mut game, &[], here, &options).await.unwrap_err();
-        assert_eq!(options.round_so_far.of(Some("flight")).visited, ["first", "second"]);
+        assert_eq!(found_by_then(options.progress.value())["visited"], json!(["first", "second"]));
         game.pass(60.0).await;
         let out = try_round(&mut game, &[], here, &options).await.unwrap();
         assert_eq!((&out["visited"], &out["new_wrecks"]), (&json!(["first", "second"]), &json!(2)), "{out}");
-        // What it found is told once, and is nothing to a round of another goal.
-        options.round_so_far.of(Some("flight")).total_looted = 1;
-        for (goal_id, looted) in [("flight", 1), ("flight", 0)] {
-            assert_eq!(options.round_so_far.end(Some(goal_id))["total_looted"], looted);
+        assert_eq!(found_by_then(Value::Null)["new_wrecks"], 0, "one that found nothing yet");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_in_danger_from_the_start_comes_no_farther() {
+        let here = [500_000.0, 0.0, 0.0];
+        let mut game = LeapGame::new(here, [0.0; 3], 90.0);
+        game.wrecks = vec![("near", "Spawn Container", add(here, [0.0, 0.0, 20_000.0]))];
+        game.danger = Some((0, false));
+        let options = RunOptions { auto_escape: false, ..RunOptions::default() };
+        for _ in 0..2 {
+            try_round(&mut game, &[], here, &options).await.unwrap_err();
+            assert_eq!(options.progress.value(), Value::Null);
         }
-        options.round_so_far.of(Some("flight")).total_looted = 1;
-        assert_eq!(options.round_so_far.end(Some("another"))["total_looted"], 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -915,6 +908,12 @@ mod tests {
         };
         let options = RunOptions::default();
         let ctx = ExecContext::new(0.0, &options);
+        let to_visit = BTreeMap::from([
+            ("freighter".into(), wreck("Freighter Wreck", 400.0)),
+            ("military".into(), wreck("Military Wreck", 1_100.0)),
+            ("farther military".into(), wreck("Military Wreck", 1_200.0)),
+            ("within reach".into(), wreck("Freighter Wreck", 339.0)),
+        ]);
         let mut round = Round {
             room_m3: 60.0,
             standoff_m: DEFAULT_LOOT_STANDOFF_M,
@@ -924,19 +923,13 @@ mod tests {
             cast_over_m: DEFAULT_CAST_OVER_M,
             nearby_m: DEFAULT_NEARBY_WRECK_SWEEP_M,
             scanner: None,
-            shown_m: BTreeMap::new(),
-            found: BTreeMap::from([
-                ("freighter".into(), wreck("Freighter Wreck", 400.0)),
-                ("military".into(), wreck("Military Wreck", 1_100.0)),
-                ("farther military".into(), wreck("Military Wreck", 1_200.0)),
-                ("within reach".into(), wreck("Freighter Wreck", 339.0)),
-            ]),
+            so_far: SoFar { to_visit, ..SoFar::default() },
             low_fuel: false,
         };
         let mut order = Vec::new();
         for lookouts_ahead in [true, false] {
             while let Some((id, _)) = round.next([0.0; 3], lookouts_ahead, &ctx) {
-                round.found.remove(&id);
+                round.so_far.to_visit.remove(&id);
                 order.push((lookouts_ahead, id));
             }
         }

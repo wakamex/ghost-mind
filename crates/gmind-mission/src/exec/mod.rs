@@ -20,6 +20,8 @@ pub(crate) mod flight;
 pub(crate) mod gun_game;
 pub mod harvest;
 pub(crate) mod home;
+#[cfg(test)]
+mod interrupted;
 pub(crate) mod jump;
 pub(crate) mod laid_cast;
 pub mod leap;
@@ -40,10 +42,37 @@ use crate::safety::{
 use anyhow::{Result, bail};
 use ghost_world::shapes::{Vec3, norm, sub};
 use gmind_client::GhostClient;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::time::Instant;
+
+/// How far a step has come, in a form of its own. When danger or an error has ended the step, the next try goes on from
+/// there.
+#[derive(Debug, Default)]
+pub struct Progress(Mutex<Value>);
+
+impl Progress {
+    pub(crate) fn from(kept: Value) -> Self {
+        Self(Mutex::new(kept))
+    }
+
+    /// What the last try has left, or the default for a step that begins.
+    pub(crate) fn get<T: Default + DeserializeOwned>(&self) -> T {
+        serde_json::from_value(self.value()).unwrap_or_default()
+    }
+
+    pub(crate) fn set(&self, so_far: &impl Serialize) {
+        *self.0.lock().expect("nothing panics while holding it") = json!(so_far);
+    }
+
+    pub(crate) fn value(&self) -> Value {
+        self.0.lock().expect("nothing panics while holding it").clone()
+    }
+}
 
 /// Per-run mutable state passed into modular step executors (replacing global statics).
 pub struct ExecContext<'a> {

@@ -17,7 +17,7 @@ use crate::exec::craft::{is_no_active_job_error, start_job};
 use crate::exec::dock::undock;
 use crate::exec::fit::fit_collected;
 use crate::exec::nav::{DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M, ensure_within_travel, order_flight};
-use crate::exec::wreck::NextRound;
+use crate::exec::wreck::{NextRound, found_by_then};
 use crate::guard::{
     LASER_KILL_RANGE_M, cast_away, close_armed_attacker_needs_leap_first, next_escape_seed, open_range_escape_point,
     place_aside, recent_escape_points, record_recent_escape_point, should_cast_for_escape, vary_away_escape_point,
@@ -449,6 +449,9 @@ pub enum GoalKind {
         /// When a wreck round that repeats flies again, once the first one is over.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         next: Option<NextRound>,
+        /// How far it had come when it was last interrupted (`exec::Progress`).
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        progress: Value,
     },
     /// Ordered sequence of level-triggered sub-goals lifted from a mission file.
     Sequence {
@@ -830,6 +833,7 @@ fn tick_goal_kind(
             completed,
             parked_ok,
             next,
+            progress: _,
         } => {
             if *completed {
                 return GoalTick::Done;
@@ -1608,6 +1612,7 @@ pub fn mission_to_active_goal(
                 completed: false,
                 parked_ok: step_parked_ok,
                 next: None,
+                progress: Value::Null,
             });
             continue;
         }
@@ -1708,6 +1713,7 @@ pub fn mission_to_active_goal(
                     completed: false,
                     parked_ok: step_parked_ok,
                     next: None,
+                    progress: Value::Null,
                 });
             }
         }
@@ -1988,8 +1994,8 @@ pub(crate) fn book_round(
 ) -> bool {
     let goal = state.goals.iter_mut().find(|goal| goal.id == goal_id && goal.repeats());
     let step = goal.and_then(|goal| current_step_mut(&mut goal.goal));
-    let Some(GoalKind::DelegatedStep { step, next, .. }) = step else { return false };
-    let so_far = options.round_so_far.end(Some(goal_id));
+    let Some(GoalKind::DelegatedStep { step, next, progress, .. }) = step else { return false };
+    let so_far = found_by_then(progress.take());
     let mut last = next.take();
     let ended_early = last.as_mut().and_then(|last| last.ended_early.take());
     let was_way_home = ended_early.is_some();
@@ -2152,6 +2158,15 @@ pub(crate) fn book_craft(
     }
     if let Some(sink) = &options.log {
         sink.write("decision", what, told);
+    }
+}
+
+/// How far the step that a goal is at had come when it was last interrupted.
+pub(crate) fn progress_of<'a>(goals: &'a mut [ActiveGoal], goal_id: &str) -> Option<&'a mut Value> {
+    let goal = goals.iter_mut().find(|goal| goal.id == goal_id)?;
+    match current_step_mut(&mut goal.goal)? {
+        GoalKind::DelegatedStep { progress, .. } => Some(progress),
+        _ => None,
     }
 }
 

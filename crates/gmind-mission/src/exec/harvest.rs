@@ -27,6 +27,7 @@ use crate::step::Target;
 use anyhow::{Context, Result, bail};
 use ghost_world::shapes::{Sphere, Vec3, add, norm, parse_id_string, scale, sub};
 use gmind_client::GhostClient;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
@@ -872,6 +873,18 @@ async fn get_into_reach(
     Ok(())
 }
 
+/// How far a harvest has come.
+#[derive(Default, Serialize, Deserialize)]
+struct Haul {
+    /// What the hold was worth when it began.
+    before: Option<f64>,
+    cuts: usize,
+    pieces_taken: usize,
+    seconds: f64,
+    /// Rocks that are not worth another cut.
+    spent: HashSet<String>,
+}
+
 /// Executes `Step::Harvest`: checks lens & optional clear exit, approaches rocks into laser range,
 /// certifies beam corridor through `ghost_world::safety_filter`, cuts rocks across up to
 /// `max_cuts` / `ROUND_CUTS` until `stock` is reached or `max_rock_s` expires, and approaches/takes
@@ -911,14 +924,15 @@ pub async fn execute_harvest(
     };
 
     let started = Instant::now();
-    let before = cargo_yield_worth(client, params.yields).await.unwrap_or(0.0);
-    let mut gained = 0.0;
-    let mut cuts = 0usize;
-    let mut pieces_taken = 0usize;
+    let mut haul: Haul = ctx.options.progress.get();
+    let now = cargo_yield_worth(client, params.yields).await.unwrap_or(0.0);
+    // Some of what was in the hold then can have been used since.
+    let before = haul.before.map_or(now, |before| before.min(now));
+    haul.before = Some(before);
+    ctx.options.progress.set(&haul);
+    let (mut gained, earlier) = (now - before, Duration::from_secs_f64(haul.seconds));
     let mut missed: BTreeMap<String, String> = BTreeMap::new();
     let mut hold_full: Option<String> = None;
-    let mut by_products = false;
-    let mut spent: HashSet<String> = HashSet::new();
     let mut used_up: Vec<Rock> = Vec::new();
     let mut left_out: Vec<String> = Vec::new();
     let rocks_seen = &ctx.options.rocks_seen;
@@ -935,9 +949,11 @@ pub async fn execute_harvest(
 
     let poll = ctx.options.poll_interval;
     let mut empty_nearby_retries = 0u32;
-    while another_cut_with_cap(cuts, gained, by_products, params.max_cuts) {
+    while (gained <= 0.0 || gained < params.stock)
+        && another_cut_with_cap(haul.cuts, gained, haul.pieces_taken > 0, params.max_cuts)
+    {
         if let Some(limit_s) = params.max_rock_s
-            && started.elapsed() >= Duration::from_secs(limit_s)
+            && earlier + started.elapsed() >= Duration::from_secs(limit_s)
         {
             break;
         }
@@ -954,14 +970,14 @@ pub async fn execute_harvest(
         let ship = client.call("get_ship_state", json!({})).await?;
         let place = ship["solar_system_id"].as_u64().zip(parse_vec3(&ship["position"]));
         if let Some((system, here)) = place {
-            rocks_seen.keep(system, here, &nearby, &spent);
+            rocks_seen.keep(system, here, &nearby, &haul.spent);
         }
         let mut overview: Option<Value> = None;
         let mut pick = find_harvest_target(
             &nearby,
             params.kind,
             explicit_ball_id.as_deref(),
-            &spent,
+            &haul.spent,
             search_range_m,
         );
         if pick.is_none()
@@ -971,7 +987,7 @@ pub async fn execute_harvest(
                 &ov,
                 params.kind,
                 explicit_ball_id.as_deref(),
-                &spent,
+                &haul.spent,
                 search_range_m,
             );
             overview = Some(ov);
@@ -980,7 +996,7 @@ pub async fn execute_harvest(
             && let Some((system, here)) = place
             && let known = rocks_seen.listing(system, here)
             && let Some(rock) =
-                find_harvest_target(&known, params.kind, explicit_ball_id.as_deref(), &spent, search_range_m)
+                find_harvest_target(&known, params.kind, explicit_ball_id.as_deref(), &haul.spent, search_range_m)
             && let Some(ball_id) = parse_id_string(&rock["ball_id"])
             && let Some(from) = rocks_seen.forget(&ball_id)
         {
@@ -998,7 +1014,7 @@ pub async fn execute_harvest(
                 client,
                 params.kind,
                 explicit_ball_id.as_deref(),
-                &spent,
+                &haul.spent,
                 search_range_m,
                 ctx,
             )
@@ -1043,7 +1059,7 @@ pub async fn execute_harvest(
         let Some(target_obj) = pick else {
             // Look again when something came into view since the listing, or does so just after a
             // landing.
-            if cuts == 0 && empty_nearby_retries < 3 {
+            if haul.cuts == 0 && empty_nearby_retries < 3 {
                 empty_nearby_retries += 1;
                 let landing = last_scan_summary.scans_run == 0;
                 let wait = if landing { up_to(FIRST_OBJECT, poll) } else { Duration::ZERO };
@@ -1131,7 +1147,7 @@ pub async fn execute_harvest(
                 sink.write("decision", "rock_left_out", json!({"ball_id": ball_id, "why": why}));
             }
             left_out.push(why);
-            spent.insert(ball_id);
+            haul.spent.insert(ball_id);
             continue;
         }
 
@@ -1152,7 +1168,7 @@ pub async fn execute_harvest(
         let rock = Rock::see(client, &ball_id, &snap).await;
         if rock.is_some_and(|rock| used_up.iter().any(|other| other.is_at(&rock))) {
             rocks_seen.forget(&ball_id);
-            spent.insert(ball_id);
+            haul.spent.insert(ball_id);
             continue;
         }
 
@@ -1174,7 +1190,7 @@ pub async fn execute_harvest(
             used_up.extend(rock);
         }
         if cut.hit || !cut.used_up {
-            cuts += 1;
+            haul.cuts += 1;
         }
 
         let is_piece = |object: &Value| {
@@ -1182,7 +1198,7 @@ pub async fn execute_harvest(
                 && object["type_name"].as_str().is_some_and(|name| params.yields.contains_key(name))
         };
         let picked = pick_up(client, is_piece, &mut missed, ctx).await?;
-        pieces_taken += picked.pieces;
+        haul.pieces_taken += picked.pieces;
         hold_full = picked.hold_full;
         if let (Some(sink), Some(before_map)) = (&ctx.options.log, cargo_before_cut) {
             let after_map = cargo_item_totals(client).await;
@@ -1220,7 +1236,7 @@ pub async fn execute_harvest(
                 "decision",
                 "mining_cycle",
                 json!({
-                    "cut_index": cuts,
+                    "cut_index": haul.cuts,
                     "rock_type": rock_type,
                     "rock_ball_id": ball_id,
                     "ore_type": if ore_names.is_empty() { None } else { Some(ore_names.join(",")) },
@@ -1241,18 +1257,20 @@ pub async fn execute_harvest(
                 }),
             );
         }
-        by_products |= picked.pieces > 0;
         let now_worth = cargo_yield_worth(client, params.yields)
             .await
             .unwrap_or(before);
         gained = (now_worth - before).max(0.0);
+        if is_debris(&target_obj) || picked.pieces == 0 {
+            haul.spent.insert(ball_id);
+        }
+        haul.seconds = (earlier + started.elapsed()).as_secs_f64();
+        ctx.options.progress.set(&haul);
         if gained >= params.stock || hold_full.is_some() {
             break;
         }
-        if is_debris(&target_obj) || picked.pieces == 0 {
-            spent.insert(ball_id);
-        }
     }
+    let Haul { cuts, pieces_taken, .. } = haul;
 
     if gained <= 0.0
         && let Some(full) = &hold_full
@@ -1521,11 +1539,13 @@ pub async fn execute_extract(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::Progress;
     use crate::exec::leap_game::LeapGame;
     use crate::runner::RunOptions;
     use crate::safety::SafetyLimits;
     use ghost_world::shapes::{Vec3, norm, sub};
     use gmind_client::MockClient;
+    use std::sync::Arc;
 
     fn fast_opts() -> RunOptions {
         RunOptions {
@@ -1807,6 +1827,47 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_harvest_tried_again_goes_on_with_what_it_has_done() {
+        let has = |cuts, seconds, spent: &[&str]| Haul {
+            before: Some(0.0),
+            cuts,
+            pieces_taken: 2,
+            seconds,
+            spent: spent.iter().map(|&id| id.to_owned()).collect(),
+        };
+        let yields = BTreeMap::from([("Silicate Ore".to_owned(), 1.0)]);
+        for (so_far, stock, cut_at) in [
+            (has(0, 0.0, &[]), 50.0, &["rock-1", "rock-1"][..]),
+            (has(1, 0.0, &[]), 50.0, &["rock-1"]),
+            (has(0, 90.0, &[]), 50.0, &[]),
+            (has(0, 0.0, &["rock-1"]), 50.0, &["rock-2", "rock-2"]),
+            (has(0, 0.0, &[]), 2.0, &[]),
+        ] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [502_000.0, 0.0, 0.0], 0.0);
+            (game.rock, game.parts) = (Some(([502_000.0, 0.0, 0.0], 500.0)), vec![("rock-2", 400.0)]);
+            (game.sunny_k, game.aboard) = (200.0, 2.0);
+            let params = HarvestParams {
+                target: None,
+                kind: "Silicate",
+                stock,
+                yields: &yields,
+                max_cuts: Some(2),
+                cut_s: Some(20),
+                max_rock_s: Some(90),
+                search_range_m: None,
+                require_clear_exit: None,
+            };
+            let opts = RunOptions { progress: Arc::new(Progress::from(json!(so_far))), ..RunOptions::default() };
+            let out = execute_harvest(&mut game, &params, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+            let cut: Vec<&str> = game.cut_at.iter().map(|(rock, _)| rock.as_str()).collect();
+            assert_eq!((&cut[..], &out["gained_stock"]), (cut_at, &json!(game.aboard)), "{out}");
+            let kept: Haul = opts.progress.get();
+            assert_eq!(kept.cuts, so_far.cuts + cut.len());
+            assert!(kept.seconds >= so_far.seconds + 20.0 * cut.len() as f64, "{} s kept", kept.seconds);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_far_rock_is_cut_from_its_shaded_side_where_the_sun_is_hot() {
         let (rock, place) = ([500_000.0, 0.0, 0.0], [501_700.0, 0.0, 0.0]);
         for (here, leaps) in [
@@ -1848,7 +1909,9 @@ mod tests {
             search_range_m: None,
             require_clear_exit: None,
         };
-        execute_harvest(game, &params, &mut ExecContext::new(0.0, opts)).await
+        // Each is a step of its own.
+        let opts = RunOptions { progress: Arc::default(), ..opts.clone() };
+        execute_harvest(game, &params, &mut ExecContext::new(0.0, &opts)).await
     }
 
     #[tokio::test(start_paused = true)]
