@@ -19,7 +19,8 @@ const OFFLINE_S: f64 = 0.2;
 const CYCLE_S: f64 = 4.0;
 /// The game starts the cycle of an order to fire within some 0.35 s, and the weapon looks ready until then.
 const STARTS_S: f64 = 0.2;
-const LOAD_S: f64 = 5.0;
+/// The time that the gun took to load in the game.
+const LOAD_S: f64 = 10.7;
 const MAGAZINE: u32 = 4;
 const NPC_RADIUS_M: f64 = 25.0;
 const NPCS_SHOWN_M: f64 = 35_000.0;
@@ -64,6 +65,12 @@ pub(crate) struct Gun {
     pub ready_s: f64,
     /// When it starts the cycle of the last order to fire.
     pub starts_s: f64,
+    /// When the slugs that it loads are in.
+    pub loaded_s: f64,
+    /// When it tells that its last slug has left, which is as the cycle of that order starts.
+    pub empty_s: Option<f64>,
+    /// Whether the game refuses to load it while it cools down.
+    pub no_loads_cooling: bool,
     pub damage: f64,
     /// Orders to fire still to come of which nothing leaves the gun, and those the game refuses.
     pub jams: usize,
@@ -86,6 +93,9 @@ impl Default for Gun {
             spare: 46,
             ready_s: 0.0,
             starts_s: 0.0,
+            loaded_s: 0.0,
+            empty_s: None,
+            no_loads_cooling: false,
             damage: 142.0,
             jams: 0,
             refusals: 0,
@@ -167,7 +177,8 @@ impl LeapGame {
         } else if self.time_s < gun.ready_s {
             Some("cooldown")
         } else {
-            (gun.loaded == 0).then_some("empty")
+            // It reads empty also while it loads, as in the game.
+            (gun.loaded == 0 || self.time_s < gun.loaded_s).then_some("empty")
         }
     }
 
@@ -230,15 +241,25 @@ impl LeapGame {
                 let slugs = |quantity: u32| json!({"quantity": quantity, "type_id": 98687, "type_name": "Railgun Slug"});
                 json!({
                     "module_id": RAILGUN_ID,
-                    "loaded": (gun.loaded > 0).then(|| slugs(gun.loaded)),
+                    // The slugs that it loads show once they are in.
+                    "loaded": (gun.loaded > 0 && now_s >= gun.loaded_s).then(|| slugs(gun.loaded)),
                     "available": (gun.spare > 0).then(|| slugs(gun.spare)).into_iter().collect::<Vec<_>>()
                 })
             }
             "load_charge" => {
                 assert_eq!(args["type_id"], 98687);
-                let more = gun.spare.min(MAGAZINE - gun.loaded);
-                (gun.loaded, gun.spare) = (gun.loaded + more, gun.spare - more);
-                gun.ready_s = now_s + LOAD_S;
+                // Whatever it holds goes back to cargo, which could take back the slug of an order to fire that has
+                // yet to leave.
+                assert!(now_s >= gun.starts_s, "loaded at {now_s:.2} s, before the last order started its cycle");
+                if gun.no_loads_cooling && now_s < gun.ready_s {
+                    return refused("The game refused it");
+                }
+                // What the game does with an order while the gun loads is not known. Here the gun loads anew,
+                // which is the worst for a drill that orders it again.
+                gun.spare += gun.loaded;
+                gun.loaded = gun.spare.min(MAGAZINE);
+                gun.spare -= gun.loaded;
+                gun.loaded_s = now_s + LOAD_S;
                 gun.loads += 1;
                 json!({"issued": true, "pending": true})
             }
@@ -261,6 +282,7 @@ impl LeapGame {
                 }
                 self.capacitor_mj -= SLUG_MJ;
                 gun.loaded -= 1;
+                gun.empty_s = (gun.loaded == 0).then_some(gun.starts_s);
                 gun.shots.push((now_s, aim, self.position));
                 let leaves_s = now_s + 0.5;
                 let muzzle = add(self.position, scale(self.velocity, 0.5));

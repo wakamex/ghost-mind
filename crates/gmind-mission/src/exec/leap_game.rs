@@ -1977,6 +1977,12 @@ impl GhostClient for LeapGame {
         self.catch_up();
         let until_s = self.time_s + timeout.as_secs_f64();
         loop {
+            if let Some(gun) = self.gun.as_mut()
+                && gun.empty_s.is_some_and(|at_s| self.time_s >= at_s)
+            {
+                gun.empty_s = None;
+                self.events.push("module_empty");
+            }
             let news = std::mem::take(&mut self.events);
             // A combat event ends every wait.
             if let Some(name) = ["locked_by"].iter().chain(names).find(|name| news.contains(name)) {
@@ -1987,6 +1993,7 @@ impl GhostClient for LeapGame {
                 let payload = match *name {
                     "prompt_opened" => box_of_full_hold,
                     "scan_finished" => json!({"outcome": self.scan_outcome}),
+                    "module_empty" => json!({"module_id": RAILGUN_ID, "charge_type_id": 98687}),
                     _ => json!({}),
                 };
                 return Ok(Some(json!({"event": name, "payload": payload})));
