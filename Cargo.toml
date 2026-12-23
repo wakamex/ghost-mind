@@ -14,6 +14,10 @@ edition = "2024"
 license = "MIT"
 publish = false
 
+[profile.dev]
+# Backtraces keep file and line. Full debug information would take about twice the time to rebuild and 1.7 times the room.
+debug = "line-tables-only"
+
 [workspace.dependencies]
 anyhow = "1"
 base64 = "0.22"
