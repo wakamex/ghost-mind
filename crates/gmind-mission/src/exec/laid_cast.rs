@@ -8,8 +8,8 @@
 
 use crate::daemon::LIGHT_SECOND_M;
 use crate::exec::ExecContext;
-use crate::exec::leap::{Around, LONGEST_LOOK_M, look_around};
-use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, travel_point_multihop};
+use crate::exec::leap::LONGEST_LOOK_M;
+use crate::exec::nav::{FLIGHTS_ASIDE, MULTIHOP_LEAP_MIN_M, fly_aside};
 use crate::exec::pace::{Patience, due_in};
 use crate::exec::route::come_to_rest;
 use crate::resolve::parse_vec3;
@@ -23,7 +23,7 @@ use ghost_world::cast::{
     CastQuoteVerdict, HOP_MIN_M, LAID_CAST_SURE, evaluate_cast_quote, evaluate_hop_quote, laid_cast_chance,
     parse_cast_quote, parse_cast_status,
 };
-use ghost_world::shapes::{Vec3, add, dot, norm, normalize, parse_id_string, scale, sub};
+use ghost_world::shapes::{Vec3, norm, normalize, parse_id_string, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 
@@ -32,12 +32,6 @@ const TORCH: &str = "Cast Torch";
 const TORCHES: usize = 3;
 /// A ship nearer than this might lie in the ring: ten times as far as the Torches lay.
 const BESIDE_M: f64 = 500.0;
-/// How often the ship flies aside when something is in the line of its cast, each time as far as the game looks.
-/// Two flights of 50 km clear a ball 36 km wide, the size of a Stargate, wherever the ship is beside it, and after
-/// a jump one nearly always does.
-const FLIGHTS_ASIDE: usize = 2;
-/// How near it comes to the place it flies to.
-const ASIDE_GAP_M: f64 = 2_000.0;
 /// Looks while the Emitters settle, and while the cast is under way.
 const LOOKS: usize = 240;
 /// Looks for the jump that ends a cast to another system: it began 4 s after the arrival, and the ship was
@@ -236,9 +230,12 @@ async fn lay(
         if left.len() == FLIGHTS_ASIDE {
             bail!("laid cast to {label} refused: something is in its line, also {LONGEST_LOOK_M:.0} m to two sides");
         }
-        let here = from.position.context("ship position unavailable")?;
-        from = fly_aside(client, here, left.last().copied(), ctx).await?;
-        left.push(here);
+        let line = match (&goal.to, from.position) {
+            (Place::Point { at, .. }, Some(here)) => normalize(sub(*at, here)),
+            _ => None,
+        };
+        fly_aside(client, &from, line, &mut left, ctx).await?;
+        from = come_to_rest(client, ctx).await?;
     };
     let laid = client.call("deploy_cast", order).await?;
     let count = laid["lanterns"].as_array().map_or(0, Vec::len);
@@ -247,26 +244,6 @@ async fn lay(
         bail!("laid cast to {label} aborted: the game laid {count} of {TORCHES} Torches");
     }
     Ok(from)
-}
-
-/// Flies as far as the game looks, the free way that is most square to all that stands around the ship and to the
-/// way it came from the place `before`.
-async fn fly_aside(
-    client: &mut impl GhostClient,
-    here: Vec3,
-    before: Option<Vec3>,
-    ctx: &mut ExecContext<'_>,
-) -> Result<SafetySnapshot> {
-    let Around { free, mut blocked, .. } = look_around(client, LONGEST_LOOK_M).await?;
-    blocked.extend(before.and_then(|before| normalize(sub(here, before))));
-    let along_one = |way: &Vec3| blocked.iter().map(|other| dot(*way, *other).abs()).fold(0.0, f64::max);
-    let aside = free.into_iter().min_by(|a, b| along_one(a).total_cmp(&along_one(b)));
-    let place = add(here, scale(aside.context("no way around the ship is free")?, LONGEST_LOOK_M));
-    if let Some(ref sink) = ctx.options.log {
-        sink.write("decision", "cast_way_blocked", json!({"via": place}));
-    }
-    travel_point_multihop(client, place, ASIDE_GAP_M, ctx).await?;
-    come_to_rest(client, ctx).await
 }
 
 /// Checks what has to be known before the Torches are gone. Returns the order that lays them, and whether nothing
@@ -488,6 +465,7 @@ mod tests {
     use crate::overlay::AvoidZone;
     use crate::runner::{CAUGHT_BY_OTHERS, run_mission};
     use crate::step::parse_mission_str;
+    use ghost_world::shapes::{add, scale};
     use std::time::Duration;
 
     const HERE: Vec3 = [2.0e12, 0.0, 0.0];

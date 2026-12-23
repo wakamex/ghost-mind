@@ -2,7 +2,7 @@
 //! clear cast, system scouting, static cast, and Creche exit.
 
 use crate::exec::ExecContext;
-use crate::exec::leap::{LeapLeg, LegState, coast_tau_s};
+use crate::exec::leap::{Around, LONGEST_LOOK_M, LeapLeg, LegState, coast_tau_s, look_around};
 use crate::exec::pace::{Patience, SOON, Trend, arrival_due, coast_due};
 use crate::group_fire::Exposure;
 use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
@@ -634,6 +634,40 @@ pub async fn travel_point_multihop(
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     travel(client, &spot(destination), gap_m, None, None, ctx).await
+}
+
+/// How often the ship flies aside when something is in the line of its cast, each time as far as the game looks.
+/// Two flights of 50 km clear a ball 36 km wide, the size of a Stargate, wherever the ship is beside it, and after
+/// a jump one nearly always does.
+pub(crate) const FLIGHTS_ASIDE: usize = 2;
+/// How near it comes to the place it flies to.
+const ASIDE_GAP_M: f64 = 2_000.0;
+
+/// Flies as far as the game looks, out of the `line` of a cast. Takes the free way that is most square to that line,
+/// to all that stands around the ship, and to the way it came from the last of the places it `left`. Fails with
+/// [`NoWay`] when there is none.
+pub(crate) async fn fly_aside(
+    client: &mut impl GhostClient,
+    from: &SafetySnapshot,
+    line: Option<Vec3>,
+    left: &mut Vec<Vec3>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    let here = from.position.context("ship position unavailable")?;
+    let came = left.last().and_then(|before| normalize(sub(here, *before)));
+    left.push(here);
+    let Around { free, mut blocked } = look_around(client, LONGEST_LOOK_M).await?;
+    blocked.extend(line.into_iter().chain(came));
+    let along_one = |way: Vec3| blocked.iter().map(|other| dot(way, *other).abs()).fold(0.0, f64::max);
+    let places = free.into_iter().map(|way| (along_one(way), add(here, scale(way, LONGEST_LOOK_M))));
+    let open = places.filter(|(_, place)| ctx.options.check_destination(from.solar_system_id, *place).is_ok());
+    let aside = open.min_by(|a, b| a.0.total_cmp(&b.0));
+    let (_, place) = aside.ok_or_else(|| NoWay("no way around the ship is free".into()))?;
+    if let Some(ref sink) = ctx.options.log {
+        sink.write("decision", "cast_way_blocked", json!({"via": place, "by": "flight"}));
+    }
+    travel_point_multihop(client, place, ASIDE_GAP_M, ctx).await?;
+    Ok(())
 }
 
 /// Goes to within `gap_m` of the surface of `to` as [`travel_point_multihop`] says, past the body that it is

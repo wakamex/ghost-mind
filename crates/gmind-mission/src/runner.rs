@@ -15,10 +15,10 @@ use crate::exec::fit::{
 };
 use crate::fuel::{FuelPolicy, check_bingo_fuel_for_cast, compute_fuel_headroom};
 use crate::exec::laid_cast::execute_laid_cast;
-use crate::exec::leap::coast_tau_s;
+use crate::exec::leap::{LONGEST_LOOK_M, coast_tau_s};
 use crate::exec::nav::{
-    MULTIHOP_LEAP_MIN_M, NoWay, WaypointDetourHook, ensure_arrived, fly_into_shade, fly_point, order_flight,
-    travel_near, travel_point_multihop, travel_to_gate,
+    FLIGHTS_ASIDE, MULTIHOP_LEAP_MIN_M, NoWay, WaypointDetourHook, ensure_arrived, fly_aside, fly_into_shade,
+    fly_point, order_flight, travel_near, travel_point_multihop, travel_to_gate,
 };
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, Trend, arrival_due, up_to, wait_for};
 use crate::exec::pickup::{come_into_reach, reel_in};
@@ -47,8 +47,10 @@ use ghost_world::cast::{
 use crate::step::{MissionStep, ModuleTarget, Step, Target, TypeTarget, refuse_repeating};
 use crate::telemetry::LogSink;
 use anyhow::{Context, Result, bail};
-use ghost_world::safety_filter::{ChainState, ProposedAction, SafetyContact, WorldState};
-use ghost_world::shapes::parse_id_string;
+use ghost_world::leap::simulate_leap_leg;
+use ghost_world::safety_filter::{ChainState, ProposedAction, SafetyCalibration, SafetyContact, WorldState};
+use ghost_world::shapes::{Vec3, normalize, parse_id_string};
+use ghost_world::thermal::predict_temp_after;
 use gmind_client::GhostClient;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -1628,6 +1630,8 @@ const MAX_SPLIT_TOTAL_FUEL_KG: f64 = 500.0;
 const SPLIT_FUEL_RESERVE_KG: f64 = 200.0;
 /// How far ahead to look for something in the way of a cast. Inside any system.
 const NEARER_POINT_M: f64 = 15.0e9;
+/// How long the ship turns for a Leap aside and for the cast after it.
+const ASIDE_TURNS_S: f64 = 15.0;
 /// Error of a cast that was not committed because it was sure to break.
 pub(crate) const CAST_WAY_BLOCKED: &str = "the way of the cast is blocked";
 /// Error of a cast that ended at someone else's Locus, which may be a trap.
@@ -1642,17 +1646,33 @@ pub(crate) async fn execute_cast(
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<Value> {
-    execute_cast_depth(
-        client,
-        gate_to,
-        point,
-        target_id,
-        do_refuel,
-        baseline_hull_damage,
-        options,
-        0,
-    )
-    .await
+    let mut ctx = ExecContext::new(baseline_hull_damage, options);
+    // The places from which the ship flew aside, and the one in open space to which it cast.
+    let mut left = Vec::new();
+    let mut via = None;
+    loop {
+        let cast = execute_cast_depth(
+            client,
+            gate_to,
+            point,
+            target_id,
+            do_refuel,
+            baseline_hull_damage,
+            options,
+            0,
+        );
+        match (cast.await, via) {
+            (Err(err), None) if err.to_string().contains(CAST_WAY_BLOCKED) => {
+                via = go_round(client, point, &mut left, &mut ctx).await?;
+            }
+            (Ok(mut cast), Some(via)) => {
+                cast["legs"] = json!(cast["legs"].as_u64().unwrap_or(1) + 1);
+                cast["via"] = json!(via);
+                return Ok(cast);
+            }
+            (done, _) => return done,
+        }
+    }
 }
 
 /// What a cast step returns when the ship is nearer to the target than the shortest hop. A step finds
@@ -1761,17 +1781,8 @@ async fn execute_cast_depth(
         let distance_m = quoted_m.unwrap_or(hop_dist);
         let breaks_in_reach =
             parsed.may_break() && parsed.min_reach_m.is_none_or(|reach| distance_m < reach);
-        if split_depth == 0 && breaks_in_reach && way_is_blocked(client, here, dest_pos).await {
-            let by_open_space = cast_by_open_space(
-                client,
-                gate_to,
-                point,
-                target_id,
-                do_refuel,
-                baseline_hull_damage,
-                options,
-            );
-            return Box::pin(by_open_space).await;
+        if breaks_in_reach && way_is_blocked(client, here, dest_pos).await {
+            bail!("{CAST_WAY_BLOCKED} for {label}");
         }
         let verdict = if dest_pos.is_some() {
             evaluate_hop_quote(&parsed, 0.95, false)
@@ -1986,18 +1997,6 @@ async fn execute_cast_depth(
             let cur = read_safety_snapshot(client, &options.limits).await?;
             return Err(handle_inflight_abort(client, &cur, &context, &reasons, options).await);
         }
-        CastAlignOutcome::Blocked if split_depth == 0 => {
-            let by_open_space = cast_by_open_space(
-                client,
-                gate_to,
-                point,
-                target_id,
-                do_refuel,
-                baseline_hull_damage,
-                options,
-            );
-            return Box::pin(by_open_space).await;
-        }
         CastAlignOutcome::Blocked => bail!("{CAST_WAY_BLOCKED} for {label}"),
     };
 
@@ -2112,45 +2111,48 @@ async fn way_is_blocked(
     parse_cast_quote(&quote).is_some_and(|nearer| nearer.may_break())
 }
 
-/// Casts to open space first, because the direct way is blocked beside the ship. Which ways are clear
-/// is known only from quotes: the game does not list everything that can block one.
-async fn cast_by_open_space(
+/// Goes to where nothing may be in the way of a cast to `to`. Which ways are clear is known only from quotes: the
+/// game does not list everything that can block one. The ship flies aside by Leap, or it casts to open space, which
+/// takes the fuel of one more cast. Returns where such a cast went.
+async fn go_round(
     client: &mut impl GhostClient,
-    gate_to: Option<&str>,
-    point: Option<[f64; 3]>,
-    target_id: Option<u64>,
-    do_refuel: bool,
-    baseline_hull_damage: f64,
-    options: &RunOptions,
-) -> Result<Value> {
+    to: Option<Vec3>,
+    left: &mut Vec<Vec3>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Option<Vec3>> {
+    let options = ctx.options;
     let snap = read_safety_snapshot(client, &options.limits).await?;
-    let going_home = options.exempt_from_bingo
-        || options.fuel_policy.is_at_home_point(snap.solar_system_id, point);
+    let (world, chain) = evaluate_guard_chain(client, &snap, ctx.baseline_hull_damage, None, options).await;
+    if left.len() < FLIGHTS_ASIDE && chain.is_closed() && can_leap_aside(&world, &options.limits) {
+        let line = to.zip(snap.position).and_then(|(to, here)| normalize(sub(to, here)));
+        return match fly_aside(client, &snap, line, left, ctx).await {
+            Err(err) if !err.is::<NoWay>() => Err(err),
+            _ => Ok(None),
+        };
+    }
+    let going_home =
+        options.exempt_from_bingo || options.fuel_policy.is_at_home_point(snap.solar_system_id, to);
     if !going_home {
         let per_cast_kg = options.fuel_policy.effective_per_cast_kg();
         ensure_fuel_for_two_legs("a blocked way", per_cast_kg, snap.fuel)?;
     }
-    let world = build_live_world_state(client, &snap, &options.avoid_zones).await;
     let via = cast_to_cold_space(client, &world, options)
         .await
         .with_context(|| format!("{CAST_WAY_BLOCKED}, and open space is out of reach"))?;
     if let Some(ref sink) = options.log {
-        sink.write("decision", "cast_way_blocked", json!({"via": via}));
+        sink.write("decision", "cast_way_blocked", json!({"via": via, "by": "cast"}));
     }
-    let mut cast = execute_cast_depth(
-        client,
-        gate_to,
-        point,
-        target_id,
-        do_refuel,
-        baseline_hull_damage,
-        options,
-        1,
-    )
-    .await?;
-    cast["legs"] = json!(cast["legs"].as_u64().unwrap_or(1) + 1);
-    cast["via"] = json!(via);
-    Ok(cast)
+    Ok(Some(via))
+}
+
+/// Whether the ship can fly aside by Leap and turn for its cast before the sun makes it so hot that it has to break
+/// off.
+fn can_leap_aside(world: &WorldState, limits: &SafetyLimits) -> bool {
+    let leap = simulate_leap_leg(&world.ship_params, LONGEST_LOOK_M, 0.0, 0.0, false);
+    let outside_k = world.sunlit_external_k + SafetyCalibration::default().leap_heat_offset_k;
+    let takes_s = leap.total_flight_s + ASIDE_TURNS_S;
+    let hottest_k = predict_temp_after(world.internal_k, outside_k, takes_s, world.tau_heat_s);
+    world.ship_params.has_online_leap && hottest_k < world.overheat_at_k - limits.overheat_margin_k
 }
 
 enum CastAlignOutcome {
@@ -3876,33 +3878,82 @@ mod tests {
         }
     }
 
+    const CAST_HOME: &str = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
+
     #[tokio::test(start_paused = true)]
-    async fn a_cast_with_its_way_blocked_goes_by_open_space_and_never_commits_to_break() {
-        const CAST: &str = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
-        let cast = parse_mission_str(CAST).unwrap();
+    async fn a_ship_leaps_out_of_the_way_of_a_blocked_cast_and_never_commits_to_break() {
         let (here, home) = ([172.0e9, 0.0, 0.0], [82.0e9, 0.0, 0.0]);
+        let cast = parse_mission_str(CAST_HOME).unwrap();
         // Something 5 km ahead hides the ship, or will once the ship has drifted 60 m further.
         // Near its edge a cast may still come through.
-        for (drift_mps, edge_m, plots) in [(0.0, -2_000.0, 2), (88.0, 60.0, 3)] {
+        for (drift_mps, edge_m, plots) in [(0.0, -2_000.0, 1), (88.0, 60.0, 2)] {
             for cover_breaks in [1.0, 0.88, 0.06] {
                 let mut game = LeapGame::new(here, home, 40.0);
+                game.ship.internal_k = 40.0;
                 game.velocity = [0.0, drift_mps, 0.0];
                 game.cover = Some((add(here, [-5_000.0, 6_000.0 + edge_m, 0.0]), 6_000.0));
                 game.cover_breaks = cover_breaks;
                 let report = run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap();
-                assert_eq!((game.casts.len(), game.casts[1]), (2, home), "edge at {edge_m} m, {cover_breaks}");
-                assert_eq!(game.plots.len(), plots, "edge at {edge_m} m, {cover_breaks}");
-                assert_eq!(report.steps[0].detail["legs"], 2);
+                let what = format!("edge at {edge_m} m, {cover_breaks}");
+                assert_eq!((game.casts, game.plots.len()), (vec![home], plots), "{what}");
+                assert_eq!(report.steps[0].detail["legs"], 1);
+                let [(_, [x, y, z])] = game.released[..] else {
+                    panic!("{what}: leapt {:?}", game.released);
+                };
+                assert!((x - here[0]).abs() < 1_000.0 && y.hypot(z) > 20_000.0, "{what}: let go at {x}, {y}, {z}");
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_blocked_cast_goes_by_open_space_when_the_ship_cannot_leap_out_of_the_way() {
+        const HERE: Vec3 = [60.0e9, 0.0, 0.0];
+        let home = [82.0e9, 0.0, 0.0];
+        let ahead = |distance_m: f64| add(HERE, [distance_m, 0.0, 0.0]);
+        let cast = parse_mission_str(CAST_HOME).unwrap();
+        let all_round = AvoidZone {
+            name: "Den".into(),
+            solar_system_id: None,
+            position: HERE,
+            radius_m: 60_000.0,
+        };
+        type Change = fn(&mut LeapGame);
+        let cases: [(&str, usize, Vec<AvoidZone>, Change); 4] = [
+            ("no Leap", 0, vec![], LeapGame::strip),
+            ("no place to go", 0, vec![all_round], |_| {}),
+            ("a hot sun", 0, vec![], |game| {
+                game.rock = Some((add(HERE, [0.0, 0.0, 3_000.0]), 60.0));
+                (game.sun_k, game.sunny_k) = (560.0, 300.0);
+            }),
+            ("still in the way", 2, vec![], |game| game.cover = Some((add(HERE, [1e5, 0.0, 0.0]), 80_000.0))),
+        ];
+        for (why, leaps, avoid_zones, change) in cases {
+            let mut game = LeapGame::new(HERE, home, 40.0);
+            game.ship.internal_k = 40.0;
+            game.cover = Some((ahead(5_000.0), 2_000.0));
+            change(&mut game);
+            let options = RunOptions { avoid_zones, ..RunOptions::default() };
+            let report = run_mission(&mut game, &cast, &options).await.unwrap();
+            assert_eq!((game.engaged.len(), game.casts.len(), game.casts.last()), (leaps, 2, Some(&home)), "{why}");
+            assert_eq!(report.steps[0].detail["legs"], 2, "{why}");
+        }
+
+        // Under fire the ship loses no time.
+        let mut game = LeapGame::new(HERE, home, 40.0);
+        game.ship.internal_k = 40.0;
+        game.cover = Some((ahead(5_000.0), 2_000.0));
+        game.hits = vec![(0.1, 300.0)];
+        run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap_err();
+        assert_eq!((game.engaged.len(), game.casts.len()), (0, 1));
 
         // Too little fuel for two casts and an escape: the ship stays where it is.
-        let mut game = LeapGame::new(here, home, 40.0);
-        game.cover = Some((add(here, [-5_000.0, 0.0, 0.0]), 2_000.0));
+        let mut game = LeapGame::new(HERE, home, 40.0);
+        game.strip();
+        game.cover = Some((ahead(5_000.0), 2_000.0));
         game.fuel_kg = 500.0;
         let refused = run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap_err();
         assert!(format!("{refused:#}").contains("escape reserve"), "{refused:#}");
-        assert_eq!((game.plots.len(), game.position), (0, here));
+        assert_eq!((game.plots.len(), game.position), (0, HERE));
         // Going home needs no reserve.
         let options = RunOptions { exempt_from_bingo: true, ..RunOptions::default() };
         run_mission(&mut game, &cast, &options).await.unwrap();
