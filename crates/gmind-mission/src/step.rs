@@ -412,36 +412,22 @@ pub enum Step {
         max_shots: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_kills: Option<u32>,
-        #[serde(default)]
-        loot_kills: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        room: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         slug_speed_mps: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        search_range_m: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        scan_point: Option<[f64; 3]>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        search_point: Option<[f64; 3]>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        scan_angle_deg: Option<f64>,
-        #[serde(default)]
-        rescan_before_shot: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         leap_backoff: Option<bool>,
-        #[serde(default)]
-        cruise_backoff: bool,
         #[serde(default)]
         offline_after: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         abort_other_m: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         break_on_lock: Option<bool>,
+        /// Distance under which the drill leaps back from its target, in place of `min_range_m`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hop_trigger_m: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_range_m: Option<f64>,
+        /// Distance of the farthest target, by default the 35 km within which the game lists NPC ships.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_range_m: Option<f64>,
     },
@@ -868,7 +854,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "kite_drill",
         executable: true,
-        fields: "weapon?, types?, max_shots?, max_kills?, max_range_m?, offline_after?",
+        fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, min_range_m?, max_range_m?, hop_trigger_m?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, offline_after?",
         summary: "ROE-gated NPC kiting drill with Leap pulses, lead ballistics, and player-free line checks",
     },
 ];
@@ -1263,22 +1249,35 @@ pub(crate) fn refuse_repeating(steps: &[MissionStep]) -> Result<()> {
     }
 }
 
-/// Refuses what a harvest step once took, and says what does its work now.
-pub(crate) fn refuse_old_harvest_field(field: &str) -> Result<()> {
-    let now = match field {
-        "room" => "it ends by itself when no hold has room for another unit, and gives the reason as `hold_full`",
-        "only_wanted" => {
+/// Refuses what a step of the `kind` once took, and says what does its work now.
+pub(crate) fn refuse_old_field(kind: &str, field: &str) -> Result<()> {
+    let now = match (kind, field) {
+        ("harvest", "room") => {
+            "it ends by itself when no hold has room for another unit, and gives the reason as `hold_full`"
+        }
+        ("harvest", "only_wanted") => {
             "it takes aboard only what `yields` names, so list a by-product you want there, with worth 0 if it should \
              not count toward `stock`"
         }
+        ("kite_drill", "scan_point" | "search_point" | "search_range_m" | "scan_angle_deg" | "rescan_before_shot") => {
+            "it finds its targets among the ships that `list_ships` gives, and scans for none, so bring the ship near \
+             them first"
+        }
+        ("kite_drill", "cruise_backoff") => {
+            "it backs off from a close target only with a Leap, as `hop_trigger_m` or `min_range_m` asks, unless \
+             `leap_backoff` is false"
+        }
+        ("kite_drill", "loot_kills" | "room") => {
+            "it loots nothing, and a `loot_nearby` step after it, which takes `room`, loots the wrecks"
+        }
         _ => return Ok(()),
     };
-    bail!("a harvest step no longer takes `{field}`: {now}")
+    bail!("a {kind} step no longer takes `{field}`: {now}")
 }
 
 fn parse_step(item: &Value) -> Result<MissionStep> {
-    if item["do"] == "harvest" {
-        item.as_object().into_iter().flatten().try_for_each(|(field, _)| refuse_old_harvest_field(field))?;
+    if let Some(kind) = item["do"].as_str() {
+        item.as_object().into_iter().flatten().try_for_each(|(field, _)| refuse_old_field(kind, field))?;
     }
     Ok(serde_json::from_value(item.clone())?)
 }
@@ -1376,6 +1375,31 @@ mod tests {
             read(&steps.replace(&format!(r#", "{field}": {value}"#), "")).unwrap();
         }
         read(r#"[{"do": "loot_nearby", "room": 40}]"#).unwrap();
+    }
+
+    #[test]
+    fn a_kite_drill_step_says_what_does_the_work_of_a_field_it_no_longer_takes() {
+        let read = |mission: &str| crate::mission::parse_mission_doc_str(mission);
+        let old = [
+            ("scan_point", "[1, 2, 3]", "`list_ships`"),
+            ("search_point", "[1, 2, 3]", "`list_ships`"),
+            ("search_range_m", "64000", "`list_ships`"),
+            ("scan_angle_deg", "15", "`list_ships`"),
+            ("rescan_before_shot", "true", "`list_ships`"),
+            ("cruise_backoff", "false", "Leap"),
+            ("loot_kills", "true", "`loot_nearby`"),
+            ("room", "40", "`loot_nearby`"),
+        ];
+        let drill = r#"{"do": "kite_drill", "types": ["Frail Mycena"], "max_range_m": 35000"#;
+        for (field, value, now) in old {
+            let steps = format!(r#"[{drill}, "{field}": {value}}}]"#);
+            for mission in [steps, format!(r#"kite_drill types="Frail Mycena" {field}=1"#)] {
+                let err = format!("{:#}", read(&mission).unwrap_err());
+                let is_told = err.contains(&format!("no longer takes `{field}`")) && err.contains(now);
+                assert!(is_told, "{mission}: {err}");
+            }
+        }
+        read(&format!("[{drill}}}]")).unwrap();
     }
 
     #[test]

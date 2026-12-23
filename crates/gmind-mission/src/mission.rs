@@ -5,7 +5,7 @@
 use crate::lint::{Diagnostic, Severity};
 use crate::step::{
     AssemblyTarget, CategoryTarget, MissionStep, ModuleTarget, ShipItemIdTarget, Step, Target,
-    TypeTarget, deserialize_steps, parse_mission_values, refuse_old_harvest_field,
+    TypeTarget, deserialize_steps, parse_mission_values, refuse_old_field,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -995,7 +995,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 } else if let Some(v) = tok.strip_prefix("search_range_m=") {
                     search_range_m = Some(v.parse().context("invalid search_range_m")?);
                 } else {
-                    refuse_old_harvest_field(tok)?;
+                    refuse_old_field("harvest", tok.split_once('=').map_or(tok.as_str(), |(field, _)| field))?;
                     bail!("unknown harvest token \"{tok}\"");
                 }
             }
@@ -1148,14 +1148,8 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             let mut frail_only = None;
             let mut max_shots = None;
             let mut max_kills = None;
-            let mut loot_kills = false;
-            let mut room = None;
             let mut slug_speed_mps = None;
-            let mut search_range_m = None;
-            let mut scan_angle_deg = None;
-            let mut rescan_before_shot = false;
             let mut leap_backoff = None;
-            let mut cruise_backoff = false;
             let mut offline_after = false;
             let mut abort_other_m = None;
             let mut break_on_lock = None;
@@ -1180,30 +1174,12 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     max_shots = Some(v.parse().context("invalid max_shots")?);
                 } else if let Some(v) = tok.strip_prefix("max_kills=") {
                     max_kills = Some(v.parse().context("invalid max_kills")?);
-                } else if tok == "loot_kills" {
-                    loot_kills = true;
-                } else if let Some(v) = tok.strip_prefix("loot_kills=") {
-                    loot_kills = v.parse().context("invalid loot_kills boolean")?;
-                } else if let Some(v) = tok.strip_prefix("room=") {
-                    room = Some(v.parse().context("invalid room")?);
                 } else if let Some(v) = tok.strip_prefix("slug_speed_mps=") {
                     slug_speed_mps = Some(v.parse().context("invalid slug_speed_mps")?);
-                } else if let Some(v) = tok.strip_prefix("search_range_m=") {
-                    search_range_m = Some(v.parse().context("invalid search_range_m")?);
-                } else if let Some(v) = tok.strip_prefix("scan_angle_deg=") {
-                    scan_angle_deg = Some(v.parse().context("invalid scan_angle_deg")?);
-                } else if tok == "rescan_before_shot" {
-                    rescan_before_shot = true;
-                } else if let Some(v) = tok.strip_prefix("rescan_before_shot=") {
-                    rescan_before_shot = v.parse().context("invalid rescan_before_shot boolean")?;
                 } else if tok == "leap_backoff" {
                     leap_backoff = Some(true);
                 } else if let Some(v) = tok.strip_prefix("leap_backoff=") {
                     leap_backoff = Some(v.parse().context("invalid leap_backoff boolean")?);
-                } else if tok == "cruise_backoff" {
-                    cruise_backoff = true;
-                } else if let Some(v) = tok.strip_prefix("cruise_backoff=") {
-                    cruise_backoff = v.parse().context("invalid cruise_backoff boolean")?;
                 } else if tok == "offline_after" {
                     offline_after = true;
                 } else if let Some(v) = tok.strip_prefix("offline_after=") {
@@ -1221,6 +1197,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 } else if let Some(v) = tok.strip_prefix("max_range_m=") {
                     max_range_m = Some(v.parse().context("invalid max_range_m")?);
                 } else {
+                    refuse_old_field("kite_drill", tok.split_once('=').map_or(tok.as_str(), |(field, _)| field))?;
                     bail!("unknown kite_drill token \"{tok}\"");
                 }
             }
@@ -1231,16 +1208,8 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 target_ball_id: None,
                 max_shots,
                 max_kills,
-                loot_kills,
-                room,
                 slug_speed_mps,
-                search_range_m,
-                scan_point: None,
-                search_point: None,
-                scan_angle_deg,
-                rescan_before_shot,
                 leap_backoff,
-                cruise_backoff,
                 offline_after,
                 abort_other_m,
                 break_on_lock,
@@ -1909,16 +1878,8 @@ fn format_plain_step(step: &Step) -> Result<String> {
             target_ball_id,
             max_shots,
             max_kills,
-            loot_kills,
-            room,
             slug_speed_mps,
-            search_range_m,
-            scan_point,
-            search_point,
-            scan_angle_deg,
-            rescan_before_shot,
             leap_backoff,
-            cruise_backoff,
             offline_after,
             abort_other_m,
             break_on_lock,
@@ -1926,8 +1887,8 @@ fn format_plain_step(step: &Step) -> Result<String> {
             min_range_m,
             max_range_m,
         } => {
-            if target_ball_id.is_some() || scan_point.is_some() || search_point.is_some() {
-                bail!("cannot format hardcoded kite_drill ball_id or coordinates into portable plain text");
+            if target_ball_id.is_some() {
+                bail!("cannot format hardcoded kite_drill ball_id into portable plain text");
             }
             let mut s = "kite_drill".to_owned();
             if let Some(w) = weapon {
@@ -1945,29 +1906,11 @@ fn format_plain_step(step: &Step) -> Result<String> {
             if let Some(v) = max_kills {
                 s.push_str(&format!(" max_kills={v}"));
             }
-            if *loot_kills {
-                s.push_str(" loot_kills");
-            }
-            if let Some(v) = room {
-                s.push_str(&format!(" room={v}"));
-            }
             if let Some(v) = slug_speed_mps {
                 s.push_str(&format!(" slug_speed_mps={v}"));
             }
-            if let Some(v) = search_range_m {
-                s.push_str(&format!(" search_range_m={v}"));
-            }
-            if let Some(v) = scan_angle_deg {
-                s.push_str(&format!(" scan_angle_deg={v}"));
-            }
-            if *rescan_before_shot {
-                s.push_str(" rescan_before_shot");
-            }
             if let Some(v) = leap_backoff {
                 s.push_str(&format!(" leap_backoff={v}"));
-            }
-            if *cruise_backoff {
-                s.push_str(" cruise_backoff");
             }
             if *offline_after {
                 s.push_str(" offline_after");
@@ -2636,7 +2579,7 @@ laid_cast system="SYS-B" size_ls=2500.5 along="Barge 1" along="Barge 2"
 laid_cast point 1000000000 0 -2500000
 scout_system expect_system="System Alpha" refuel
 backtrack distance=15000
-kite_drill weapon="Railgun" types="Frail Mycena" frail_only max_shots=6 max_kills=2 loot_kills offline_after min_range_m=6000 max_range_m=15000
+kite_drill weapon="Railgun" types="Frail Mycena" frail_only max_shots=6 max_kills=2 offline_after min_range_m=6000 max_range_m=15000
 finish_orders
 shade
 "#;
@@ -2666,7 +2609,7 @@ set_module_online "Leap" online=false
 static_cast assembly:"Field Caster"
 extract want=250 seconds=90 cast_away=true
 wreck_round room=120 standoff_m=3000 refuel=true fuel_floor_kg=250 scanner="Cargo Scanner" repeat=true
-kite_drill weapon="Railgun" types="Frail Mycena" loot_kills=true rescan_before_shot=true cruise_backoff=false offline_after=true
+kite_drill weapon="Railgun" types="Frail Mycena" frail_only=true slug_speed_mps=8000 hop_trigger_m=15000 leap_backoff=false abort_other_m=32000 break_on_lock=true offline_after=true
 shade
 "#;
         let m = parse_mission_doc_str(src).unwrap();

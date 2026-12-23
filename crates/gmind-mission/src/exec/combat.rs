@@ -37,6 +37,10 @@ const LEAP_PULSE_GAIN_PER_S_M: f64 = 9_500.0;
 pub const DEFAULT_SLUG_SPEED_MPS: f64 = 8_000.0;
 /// How far a slug flies.
 const SLUG_REACH_M: f64 = 45_000.0;
+/// How far away the game lists NPC ships such as Frail Mycenas. A farther one shows only on a directional scan.
+pub(crate) const NPCS_LISTED_M: f64 = 35_000.0;
+/// How much farther than the distance at which it leaps back from its target the drill may go.
+const BACK_OFF_ROOM_M: f64 = 2_000.0;
 /// A shot takes 30 MJ, which has to leave enough for the Leap that would get the ship away.
 pub(crate) const SHOT_MIN_CAP_MJ: f64 = 30.0 + ESCAPE_LEAP_MIN_CAP_MJ;
 /// Looks, one every `SOON`, to give a weapon until it can fire: it comes online in 3 s, reloads in 5 s and
@@ -553,7 +557,7 @@ impl Drill<'_> {
         ctx: &mut ExecContext<'_>,
     ) -> bool {
         let pulse = self.params.min_range_m.filter(|_| self.leaps).and_then(|min_m| {
-            let max_m = self.params.max_range_m.max(min_m + 2_000.0);
+            let max_m = drill_reach_m(self.params.max_range_m, Some(min_m));
             let Sight { ship, ship_velocity, target, target_velocity, .. } = *sight;
             plan_leap_pulse(ship, ship_velocity, target, target_velocity, min_m, max_m, COAST_TAU_S)
         });
@@ -765,6 +769,18 @@ async fn line_is_clear(client: &mut impl GhostClient, ship: Vec3, aim: Vec3, shi
         });
     }
     check_beam_corridor(ship, add(ship, scale(aim, SLUG_REACH_M)), None, &players).clear
+}
+
+/// Distance under which the drill leaps back from its target: `hop_trigger_m`, or else `min_range_m`, unless
+/// `leap_backoff` is false.
+pub(crate) fn back_off_m(leap_backoff: Option<bool>, hop_trigger_m: Option<f64>, min_range_m: Option<f64>) -> Option<f64> {
+    hop_trigger_m.or(min_range_m).filter(|_| leap_backoff != Some(false))
+}
+
+/// The farthest that the drill goes from its target: `max_range_m`, or past it when the drill leaps back from a
+/// target closer than `back_off_m`.
+pub(crate) fn drill_reach_m(max_range_m: f64, back_off_m: Option<f64>) -> f64 {
+    back_off_m.map_or(max_range_m, |near_m| max_range_m.max(near_m + BACK_OFF_ROOM_M))
 }
 
 /// Where fight-back has seen the ship it shoots at, kept from one look of the daemon to the next.

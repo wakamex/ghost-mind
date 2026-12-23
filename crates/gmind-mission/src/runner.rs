@@ -1371,24 +1371,22 @@ pub(crate) async fn execute_step(
             hop_trigger_m,
             min_range_m,
             max_range_m,
-            ..
         } => {
+            use crate::exec::combat;
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             let frail_only = *frail_only == Some(true);
             let types = types.iter().filter(|kind| !frail_only || is_weak_raider(kind));
-            let backs_off = *leap_backoff != Some(false);
-            crate::exec::combat::execute_kite_drill(
+            combat::execute_kite_drill(
                 client,
-                &crate::exec::combat::KiteDrillParams {
+                &combat::KiteDrillParams {
                     weapon: weapon.as_deref().unwrap_or("Railgun"),
                     allowed_types: &types.cloned().collect::<Vec<_>>(),
                     target_ball_id: target_ball_id.as_deref(),
                     max_shots: max_shots.unwrap_or(5) as usize,
                     max_kills: *max_kills,
-                    min_range_m: hop_trigger_m.or(*min_range_m).filter(|_| backs_off),
-                    max_range_m: max_range_m.unwrap_or(43_000.0),
-                    slug_speed_mps: slug_speed_mps
-                        .unwrap_or(crate::exec::combat::DEFAULT_SLUG_SPEED_MPS),
+                    min_range_m: combat::back_off_m(*leap_backoff, *hop_trigger_m, *min_range_m),
+                    max_range_m: max_range_m.unwrap_or(combat::NPCS_LISTED_M),
+                    slug_speed_mps: slug_speed_mps.unwrap_or(combat::DEFAULT_SLUG_SPEED_MPS),
                     abort_other_m: *abort_other_m,
                     break_on_lock: *break_on_lock == Some(true),
                     offline_after: *offline_after,
