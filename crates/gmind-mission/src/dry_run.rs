@@ -1,11 +1,13 @@
 //! What a dry run tells of each step, without an order to the ship.
 
 use crate::exec::pickup::{lootable_within, matching_loot_targets};
+use crate::exec::shade;
 use crate::resolve::{
-    DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, find_nearest_occluder, resolve_mining_module,
-    resolve_module, resolve_stargate, resolve_target,
+    DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, resolve_mining_module, resolve_module, resolve_stargate,
+    resolve_target,
 };
-use crate::runner::{DEFAULT_SHADE_SEARCH_M, OBJECT_GAP_M, POINT_GAP_M, RunOptions, StepOutcome};
+use crate::runner::{OBJECT_GAP_M, POINT_GAP_M, RunOptions, StepOutcome};
+use crate::safety::read_safety_snapshot;
 use crate::step::{ModuleTarget, Step, Target, TypeTarget};
 use anyhow::{Result, bail};
 use gmind_client::GhostClient;
@@ -105,28 +107,9 @@ pub(crate) async fn plan_step_dry_run(
             let found: Vec<String> = found.into_iter().map(|(ball_id, _)| ball_id).collect();
             json!({"action": "loot_nearby", "type": object_type, "matched": found.len(), "targets": found})
         }
-        Step::Shade { radius, clearance } => {
-            let temp = client.call("get_temperature", json!({})).await?;
-            let ext = temp["external"].as_f64().unwrap_or(0.0);
-            if ext < options.limits.sunlit_k {
-                json!({"action": "already_shaded", "external_k": ext})
-            } else {
-                let occluder =
-                    find_nearest_occluder(client, radius.unwrap_or(DEFAULT_SHADE_SEARCH_M)).await?;
-                let geom = compute_anti_sun_shade_point(
-                    client,
-                    &occluder.ball_id,
-                    clearance.unwrap_or(DEFAULT_SHADE_CLEARANCE_M),
-                )
-                .await?;
-                json!({
-                    "action": "fly_to_shade",
-                    "occluder_ball_id": occluder.ball_id,
-                    "occluder_type": occluder.type_name,
-                    "shade_point": geom.shade_point,
-                    "flight_distance_m": geom.distance_from_ship_m.round(),
-                })
-            }
+        Step::Shade { radius, .. } => {
+            let snap = read_safety_snapshot(client, &options.limits).await?;
+            shade::preview(client, &snap, *radius, options).await
         }
         Step::Wait { seconds } => json!({"action": "wait", "seconds": seconds}),
         Step::Use { item_type } => json!({"action": "use_item", "type": item_type}),
@@ -404,7 +387,8 @@ mod tests {
         let steps = parse_mission_str(
             r#"[
                 {"do": "travel", "target": {"category": "Asteroid"}, "shade": true},
-                {"do": "wait", "seconds": 10}
+                {"do": "wait", "seconds": 10},
+                {"do": "shade"}
             ]"#,
         )
         .unwrap();
@@ -422,9 +406,10 @@ mod tests {
         .unwrap();
 
         assert!(report.dry_run);
-        assert_eq!(report.steps.len(), 2);
+        assert_eq!(report.steps.len(), 3);
         assert_eq!(report.steps[0].detail["action"], "fly_to_shade");
         assert_eq!(report.steps[0].detail["target_ball_id"], "ast-1");
+        assert_eq!(report.steps[2].detail["behind"], "ast-1");
         assert!(!client.history().iter().any(|c| c.command == "fly_to"));
     }
 }

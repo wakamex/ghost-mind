@@ -17,7 +17,6 @@ pub(crate) async fn fly_point_guarded(
     client: &mut impl GhostClient,
     point: [f64; 3],
     gap_m: f64,
-    stop_when_shaded: bool,
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<SafetySnapshot> {
@@ -32,7 +31,7 @@ pub(crate) async fn fly_point_guarded(
     });
     order_flight(client, flight).await.context("fly_to point failed")?;
     let to = Destination::Point(point);
-    monitor_guided_flight(client, to, gap_m, stop_when_shaded, baseline_hull_damage, options).await
+    monitor_guided_flight(client, to, gap_m, baseline_hull_damage, options).await
 }
 
 /// Waits until the game gives the ship back (`suppressed`), which it does 6 s after a landing. Until
@@ -83,8 +82,7 @@ pub(crate) async fn steer_to_object(
         let flight = json!({"ball_id": ball_id, "distance": gap_m, "go_around": true});
         order_flight(client, flight).await.context("fly_to target failed")?;
         let to = Destination::Object(ball_id);
-        let snap =
-            monitor_guided_flight(client, to, gap_m, false, baseline_hull_damage, options).await?;
+        let snap = monitor_guided_flight(client, to, gap_m, baseline_hull_damage, options).await?;
         let suppressed_abort = client
             .call("get_flight_input", json!({}))
             .await
@@ -116,7 +114,6 @@ pub(crate) async fn monitor_guided_flight(
     client: &mut impl GhostClient,
     to: Destination<'_>,
     gap_m: f64,
-    stop_when_shaded: bool,
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<SafetySnapshot> {
@@ -154,10 +151,6 @@ pub(crate) async fn monitor_guided_flight(
                 handle_inflight_abort(client, &snap, "aborted flight for safety", &reasons, options)
                     .await,
             );
-        }
-        if stop_when_shaded && snap.is_shaded(options.limits.sunlit_k) {
-            let _ = client.call("stop", json!({})).await;
-            return Ok(snap);
         }
         let flight = client.call("get_flight_input", json!({})).await?;
         if flight["guided"]["flight"].is_null() {
@@ -218,7 +211,7 @@ mod tests {
             json!({"ships": [{"ball_id": "att-1", "npc": true, "type_name": "Raider", "distance": 18_000.0, "targeting_me": true}]}),
         );
 
-        let steps = parse_mission_str(r#"[{"do": "shade"}]"#).unwrap();
+        let steps = parse_mission_str(r#"[{"do": "travel", "point": [5000.0, 0.0, 0.0]}]"#).unwrap();
         let err = run_mission(
             &mut client,
             &steps,

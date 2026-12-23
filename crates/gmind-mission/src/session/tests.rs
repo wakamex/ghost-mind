@@ -100,7 +100,7 @@ async fn the_wait_for_the_next_tick_ends_with_an_event_or_with_the_leap() {
 
 /// For sessions that have one connection only.
 pub(crate) async fn no_connection() -> Result<MockClient> {
-    Err(anyhow!("no other connection"))
+    Err(anyhow::anyhow!("no other connection"))
 }
 
 #[tokio::test]
@@ -2791,7 +2791,7 @@ async fn after_a_failure_in_the_sun_the_next_cast_waits_until_the_ship_is_in_sha
     assert_eq!(named(&log, "goal_failed")[0]["goal_id"], "fails", "{:?}", named(&log, "goal_failed"));
     let orders = told(&log, "arbiter");
     let last = |goal: &str| orders.iter().rfind(|order| order.0 == goal).map(|order| order.1).unwrap();
-    assert!(last("fails") < last("P1:park") && last("P1:park") + 10.0 < last("casts"), "{orders:?}");
+    assert!(last("fails") < last("P1:park") && last("P1:park") + 5.0 < last("casts"), "{orders:?}");
     assert_eq!(told(&log, "mission_done").len(), 1);
 }
 
@@ -3015,6 +3015,15 @@ async fn after_a_step_the_loop_looks_again_at_what_is_around_the_ship() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_mission_recharges_where_it_is_also_in_the_sun() {
+    let mut game = LeapGame::with_small_rock();
+    (game.sunny_k, game.capacitor_mj) = (200.0, 100.0);
+    let mission = r#"[{"do": "undock"}, {"do": "recharge", "to": 200}]"#;
+    let (_, log) = watch_game(&mut game, "recharge", 90, Some(mission)).await;
+    assert_eq!((named(&log, "mission_done").len(), game.flown_from.len()), (1, 0));
+}
+
+#[tokio::test(start_paused = true)]
 async fn no_goal_goes_into_shade_beside_players() {
     let rock = [520_000.0, 0.0, 0.0];
     let beside_it = |name, y: f64| (name, [521_000.0, y, 0.0], [0.0; 3]);
@@ -3023,9 +3032,9 @@ async fn no_goal_goes_into_shade_beside_players() {
         (game.rock, game.sunny_k) = (Some((rock, 1_000.0)), 200.0);
         let is_free = players.is_empty();
         game.players = players;
-        let (state, log) = watch_game(&mut game, "shade", 60, Some(r#"[{"do": "shade"}]"#)).await;
-        let ends = (named(&log, "mission_done").len(), state.goals.len(), game.flown_from.is_empty());
-        assert_eq!(ends, if is_free { (1, 0, false) } else { (0, 1, true) });
+        let (_, log) = watch_game(&mut game, "shade", 60, Some(r#"[{"do": "shade"}]"#)).await;
+        let ends = ["mission_done", "goal_failed"].map(|name| named(&log, name).len());
+        assert_eq!((ends, game.flown_from.is_empty()), if is_free { ([1, 0], false) } else { ([0, 1], true) });
     }
 }
 

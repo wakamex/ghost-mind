@@ -678,7 +678,7 @@ pub(crate) async fn dock_at(
         let flight = json!({"ball_id": ball, "distance": 1});
         order_flight(client, flight).await.context("fly_to dock failed")?;
         let to = Destination::Object(ball_id);
-        monitor_guided_flight(client, to, 1.0, false, hull_damage, options).await?;
+        monitor_guided_flight(client, to, 1.0, hull_damage, options).await?;
 
         let ports = match client.call("list_dock_ports", json!({"ball_id": ball})).await {
             Err(err) if again(&err.to_string()) => {

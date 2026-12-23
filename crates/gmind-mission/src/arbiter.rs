@@ -16,17 +16,16 @@ use crate::exec::combat::{SHOT_MIN_CAP_MJ, shoot_back};
 use crate::exec::craft::{is_no_active_job_error, start_job};
 use crate::exec::fit::fit_collected;
 use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, ensure_within_travel, order_flight};
+use crate::exec::shade::known_shades;
 use crate::exec::wreck::{self, NextRound, found_by_then};
 use crate::guard::{
     LASER_KILL_RANGE_M, cast_away, close_armed_attacker_needs_leap_first, next_escape_seed, open_range_escape_point,
     place_aside, recent_escape_points, record_recent_escape_point, should_cast_for_escape, vary_away_escape_point,
 };
 use crate::mission::mission_sha256;
-use crate::resolve::{SHADE_GAP_M, anti_sun_point, find_cargo_item};
+use crate::resolve::{SHADE_GAP_M, find_cargo_item};
 use crate::runner::{RunOptions, execute_step};
-use crate::safety::{
-    CRAFT_VERIFIED_SHADE_K, SafetyLimits, SafetySnapshot, company_in, evaluate_backup_decision, stays_in_shade,
-};
+use crate::safety::{SafetyLimits, SafetySnapshot, company_in, evaluate_backup_decision, stays_in_shade};
 use crate::stack::load_stacked_missions_from_file;
 use crate::step::{MissionStep, ModuleTarget, Step};
 use anyhow::{Context, Result};
@@ -330,32 +329,16 @@ impl ArbiterWorld {
         find_slot(&self.industry, machine_key)
     }
 
-    /// The shade points of live occluders and those of the atlas, nearest first.
-    fn shade_points(&self) -> Vec<Vec3> {
-        let Some(here) = self.snap.position else {
-            return Vec::new();
-        };
-        let sun = self.ws.sun_pos;
-        let rocks = self.ws.occluders.iter().filter(|occ| !occ.is_decor);
-        let live = rocks.filter_map(|occ| {
-            occ.exact_shade_point.or_else(|| anti_sun_point(occ.pos, occ.radius_m, sun, 60.0))
-        });
-        let known = live.chain(self.ws.atlas_shades.iter().copied());
-        let mut points: Vec<Vec3> = known.filter(|point| !self.ws.gives_no_shade(*point)).collect();
-        points.sort_by(|a, b| norm(sub(*a, here)).total_cmp(&norm(sub(*b, here))));
-        points
-    }
-
-    /// Best known shade point from live occluders or atlas shades.
+    /// The nearest shade that the ship knows of.
     pub fn nearest_shade_point(&self) -> Option<Vec3> {
-        self.shade_points().first().copied()
+        known_shades(&self.ws).first().map(|shade| shade.point)
     }
 
-    /// The nearest shade point that the players around the ship leave safe enough to stay at.
-    pub fn place_to_rest(&self, limits: &SafetyLimits) -> Option<Vec3> {
+    /// The nearest shade that the players around the ship leave safe enough to stay in.
+    pub(crate) fn place_to_rest(&self, limits: &SafetyLimits) -> Option<Vec3> {
         let company = company_in(&self.ws, &self.snap, limits);
         let is_safe = |place: &Vec3| company.as_ref().is_none_or(|c| !c.danger_at(*place).must_leave());
-        self.shade_points().into_iter().find(is_safe)
+        known_shades(&self.ws).into_iter().map(|shade| shade.point).find(is_safe)
     }
 }
 
@@ -363,8 +346,6 @@ impl ArbiterWorld {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GoalKind {
-    /// Fly into verified shade (`external_k < max_external_k`). Done immediately if already shaded.
-    SeekShade { max_external_k: f64 },
     /// Wait until ship capacitor reaches `target_mj` (yields free printer slots while waiting).
     RechargeCap { target_mj: f64 },
     /// Hold until `until_ms` (Unix ms), yielding free printer slots while waiting.
@@ -431,9 +412,9 @@ pub struct ActiveGoal {
 
 impl ActiveGoal {
     /// Non-blocking per-tick evaluation of this goal against live `ArbiterWorld`.
-    pub fn tick(&mut self, world: &ArbiterWorld, options: &RunOptions) -> GoalTick {
+    pub fn tick(&mut self, world: &ArbiterWorld) -> GoalTick {
         let arbiter_prio = self.priority.saturating_add(1).max(2);
-        tick_goal_kind(&self.id, arbiter_prio, &mut self.goal, world, options)
+        tick_goal_kind(&self.id, arbiter_prio, &mut self.goal, world)
     }
 
     /// Whether it has more to do than to work the machines. Until then no mission after it may take the ship elsewhere.
@@ -479,65 +460,15 @@ impl ActiveGoal {
     }
 }
 
-fn tick_goal_kind(
-    goal_id: &str,
-    priority: u8,
-    kind: &mut GoalKind,
-    world: &ArbiterWorld,
-    options: &RunOptions,
-) -> GoalTick {
+fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &ArbiterWorld) -> GoalTick {
     let needs_ship = !matches!(kind, GoalKind::CraftOrder { .. } | GoalKind::FinishOrders | GoalKind::Sequence { .. });
     if world.ship_is_busy && needs_ship {
         return GoalTick::Blocked("another goal's step has the ship".into());
     }
     match kind {
-        GoalKind::SeekShade { max_external_k } => {
-            if world.snap.external_k < *max_external_k {
-                return GoalTick::Done;
-            }
-            if let Some(point) = world.place_to_rest(&options.limits) {
-                let here = world.snap.position.unwrap_or(point);
-                let dist = norm(sub(point, here));
-                let activate_leap = should_use_leap(world, dist);
-                GoalTick::Propose(vec![CommandProposal {
-                    priority,
-                    goal_id: goal_id.to_owned(),
-                    resource: ResourceSlot::HullMotion,
-                    command: ShipCommand::FlyToPoint {
-                        point,
-                        distance: SHADE_GAP_M,
-                        go_around: !activate_leap,
-                        activate_leap,
-                        into_shade: true,
-                    },
-                    reason: format!("seek shade {:.0} m away", dist),
-                    non_idempotent_op: None,
-                }])
-            } else {
-                GoalTick::Blocked("no shade occluder in range".into())
-            }
-        }
         GoalKind::RechargeCap { target_mj } => {
             if world.snap.capacitor >= *target_mj {
                 return GoalTick::Done;
-            }
-            if !world.snap.is_shaded(options.limits.sunlit_k)
-                && let Some(point) = world.place_to_rest(&options.limits)
-            {
-                return GoalTick::Propose(vec![CommandProposal {
-                    priority,
-                    goal_id: goal_id.to_owned(),
-                    resource: ResourceSlot::HullMotion,
-                    command: ShipCommand::FlyToPoint {
-                        point,
-                        distance: SHADE_GAP_M,
-                        go_around: true,
-                        activate_leap: false,
-                        into_shade: true,
-                    },
-                    reason: "move to shade while recharging capacitor".into(),
-                    non_idempotent_op: None,
-                }]);
             }
             GoalTick::Blocked(format!(
                 "recharging capacitor {:.1}/{:.1} MJ",
@@ -717,7 +648,7 @@ fn tick_goal_kind(
         }
         GoalKind::Sequence { steps, cursor } => {
             while *cursor < steps.len() {
-                match tick_goal_kind(goal_id, priority, &mut steps[*cursor], world, options) {
+                match tick_goal_kind(goal_id, priority, &mut steps[*cursor], world) {
                     GoalTick::Done => {
                         *cursor += 1;
                     }
@@ -1434,6 +1365,7 @@ fn delegate_old_kinds(goal: &mut Value) {
     }
     let step = match goal["kind"].as_str() {
         Some("fly_to_point") => json!({"do": "travel", "point": goal["point"], "gap": goal["gap_m"]}),
+        Some("seek_shade") => json!({"do": "shade"}),
         Some("undock") => json!({"do": "undock"}),
         Some("refuel") => json!({
             "do": "refuel",
@@ -1480,7 +1412,6 @@ pub fn mission_to_active_goal(
 fn lift(ms: &MissionStep) -> GoalKind {
     let parked_ok = ms.risk.parked_ok.map(|n| n as usize);
     match &ms.step {
-        Step::Shade { .. } if parked_ok.is_none() => GoalKind::SeekShade { max_external_k: CRAFT_VERIFIED_SHADE_K },
         Step::Wait { seconds } if parked_ok.is_none() => {
             GoalKind::WaitUntil { duration_ms: (*seconds * 1000.0).max(0.0) as u64, until_ms: None }
         }
@@ -1566,10 +1497,6 @@ pub(crate) async fn execute_arbiter_command(
         } => {
             if let Some(here) = world.snap.position {
                 ensure_within_travel(norm(sub(*point, here)))?;
-            }
-            // Escapes and the way home fly wherever they have to.
-            if options.active_goal_id.is_some() {
-                options.check_destination(world.snap.solar_system_id, *point)?;
             }
             let flight = json!({
                 "ball_id": 0,
@@ -2216,7 +2143,7 @@ pub(crate) mod tests {
             (30_000_002, 5_000.0, "Done"),
         ] {
             (world.snap.solar_system_id, world.ws.internal_k) = (system, internal_k);
-            let wants = format!("{:?}", goal.tick(&world, &RunOptions::default()));
+            let wants = format!("{:?}", goal.tick(&world));
             assert!(wants.starts_with(wanted), "in {system} at {internal_k} K: {wants}");
         }
     }
@@ -2235,6 +2162,7 @@ pub(crate) mod tests {
             {"kind": "jump_gate", "target_ball_id": "gate-1"},
             {"kind": "jump_gate", "gate_to": "SYS-B", "origin_system_id": 30_000_001},
             {"kind": "delegated_step", "step": {"do": "dock", "target": "dock-1"}, "completed": false},
+            {"kind": "seek_shade", "max_external_k": 50.0},
         ]);
         let goal = json!({"kind": "sequence", "steps": steps, "cursor": 7});
         let goals = json!([
@@ -2250,7 +2178,7 @@ pub(crate) mod tests {
                 {"do": "refuel", "fuel_type": "D-Fuel", "floor_kg": 400, "to_kg": 400},
                 {"do": "use", "type": "Thermal Salve"}, {"do": "travel", "point": [1, 2, 3], "gap": 100},
                 {"do": "wait", "seconds": 5}, {"do": "jump", "target": "gate-1"}, {"do": "jump", "gate_to": "SYS-B"},
-                {"do": "dock", "target": "dock-1"}]"#,
+                {"do": "dock", "target": "dock-1"}, {"do": "shade"}]"#,
         );
         let GoalKind::Sequence { steps: mut wanted, .. } = same.goal else { panic!() };
         assert_eq!(one.goal, wanted[4]);

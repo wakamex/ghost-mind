@@ -48,7 +48,7 @@ use crate::safety::{
     is_cast_plotted, is_system_loading, mark_raid, read_live_tick_batch,
 };
 use crate::step::{MissionStep, RiskOverrides, Step};
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use ghost_world::atlas::{Atlas, AtlasShade};
 use ghost_world::safety_filter::{
     BACKUP_LEAP_MIN_DISTANCE_M, BackupPrimitive, ChainState, RECENT_ESCAPE_MEMORY_S, RiskEnvelope, SafetyCalibration,
@@ -220,16 +220,6 @@ struct Tick {
     blocked_slots: HashSet<ResourceSlot>,
     /// Whether a machine has had an order since the ship was looked at, by the loop or beside a step.
     machines_went_on: bool,
-}
-
-/// What an order to fly comes to. A goal repeats it at every tick until the ship is there, and each one that goes out
-/// starts the flight anew.
-enum Flight {
-    Goes,
-    /// It is under way already, or the next look has to find another place.
-    Waits,
-    /// It ended short of its place, for this reason.
-    Ended(String),
 }
 
 /// Whether an order is the daemon's own, and not a goal's.
@@ -1104,12 +1094,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             });
             return true;
         }
-        let shade = backup.and_then(|plan| match plan.primitive {
-            BackupPrimitive::Shade { point, .. } => Some(point),
-            BackupPrimitive::AwayThenShade { shade_point, .. } => Some(shade_point),
-            BackupPrimitive::Hold => world.nearest_shade_point(),
-        });
-        let Some(shade) = shade else {
+        let Some(shade) = world.place_to_rest(&self.options.limits) else {
             tick.orders.extend(stop(format!("park stop (no shade found: {reason})")));
             return true;
         };
@@ -1275,7 +1260,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             // The first mission has the ship also while it waits in the middle of its way, for a print or for charge,
             // because another one would leave the ship in another place.
             tick.world.ship_is_busy = goal.needs_ship() && first.as_ref() != Some(&goal.id);
-            match goal.tick(&tick.world, &self.options) {
+            match goal.tick(&tick.world) {
                 GoalTick::Propose(mut orders) => tick.orders.append(&mut orders),
                 GoalTick::Done => done.push(idx),
                 GoalTick::Blocked(_) => {}
@@ -1375,8 +1360,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
             tick.machines_went_on = true;
         }
-        let flight = self.check_flight(&win, &tick.world).await;
-        if matches!(flight, Flight::Waits) {
+        if self.has_to_wait(&win, &tick.world).await {
             return;
         }
         let moves_ship = matches!(win.resource, ResourceSlot::HullMotion | ResourceSlot::CastSlot)
@@ -1405,10 +1389,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let before = progress_of(&mut self.state.goals, &win.goal_id).map(|kept| kept.clone()).unwrap_or_default();
         options.progress = Arc::new(Progress::from(before.clone()));
         let started_ms = now_ms();
-        let result = match flight {
-            Flight::Ended(end) if options.active_goal_id.is_some() => Err(anyhow!("the flight ended {end}")),
-            _ => self.carry_out(&win, &options, tick, connect).await,
-        };
+        let result = self.carry_out(&win, &options, tick, connect).await;
         // These can have taken the ship anywhere.
         if matches!(win.command, ShipCommand::ExecuteStep { .. } | ShipCommand::EscapeCast) {
             self.polls.forget_surroundings();
@@ -1431,34 +1412,32 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
     }
 
-    async fn check_flight(&mut self, win: &CommandProposal, world: &ArbiterWorld) -> Flight {
+    /// Whether an order to fly does not go out. An escape repeats it at every tick until the ship is there, and each one
+    /// that goes out starts the flight anew. So it waits while the flight is under way, and when the next look has to
+    /// find another place.
+    async fn has_to_wait(&mut self, win: &CommandProposal, world: &ArbiterWorld) -> bool {
         let ShipCommand::FlyToPoint { point, distance, go_around, into_shade, .. } = win.command else {
-            return Flight::Goes;
+            return false;
         };
         if self.ship.leap.as_ref().is_some_and(|leap| leap.goal_id == win.goal_id) {
-            return Flight::Waits;
+            return true;
         }
         let gap_m = distance.max(SAME_FLIGHT_M);
         let is_same = |(to, around): (Vec3, bool)| around == go_around && norm(sub(point, to)) <= gap_m;
         if !self.ordered_flight.is_some_and(is_same) {
-            return Flight::Goes;
+            return false;
         }
-        let Some(end) = flight_end(self.client).await else { return Flight::Waits };
-        let is_blocked = end.starts_with("blocked");
+        let Some(end) = flight_end(self.client).await else { return true };
         // The ship stands where it was to find shade, or gets no nearer, and is in the sun all the
         // same. So the next look has to find it another place.
-        if into_shade
-            && (is_blocked || end.starts_with("arrived"))
-            && !world.snap.is_shaded(self.options.limits.sunlit_k)
-        {
-            // (the game calls a flight over while the ship still does up to 27 m/s)
-            if world.snap.speed < 1.0 {
-                self.options.no_shade.add(self.client, Some(&win.goal_id), &world.snap, point, &end);
-                self.escape.last_escape_fly = None;
-            }
-            return Flight::Waits;
+        let is_over = end.starts_with("blocked") || end.starts_with("arrived");
+        let finds_none = into_shade && is_over && !world.snap.is_shaded(self.options.limits.sunlit_k);
+        // (the game calls a flight over while the ship still does up to 27 m/s)
+        if finds_none && world.snap.speed < 1.0 {
+            self.options.no_shade.add(self.client, Some(&win.goal_id), &world.snap, point, &end);
+            self.escape.last_escape_fly = None;
         }
-        if is_blocked { Flight::Ended(end) } else { Flight::Goes }
+        finds_none
     }
 
     /// Carries out an order. A step of a goal can keep this loop for minutes, and the machines go on meanwhile.
@@ -1498,10 +1477,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     async fn book_success(&mut self, win: &CommandProposal, found: &Value, started_ms: u64, world: &ArbiterWorld) {
         let options = &self.options;
-        // The order of a flight is not its arrival.
-        if !matches!(win.command, ShipCommand::FlyToPoint { .. }) {
-            self.failures.remove(&win.goal_id);
-        }
+        self.failures.remove(&win.goal_id);
         match &win.command {
             ShipCommand::CollectCraft { machine_key, .. } => {
                 self.ship.fuel.print.take_if(|(machine, _)| machine == machine_key);

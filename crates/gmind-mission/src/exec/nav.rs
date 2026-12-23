@@ -513,7 +513,7 @@ pub(crate) async fn fly_point(
         return Ok(json!({"point": point, "multihop": legs}));
     }
     let (hull_damage, options) = (ctx.baseline_hull_damage, ctx.options);
-    let arrival = fly_point_guarded(client, point, gap_m, false, hull_damage, options).await?;
+    let arrival = fly_point_guarded(client, point, gap_m, hull_damage, options).await?;
     ensure_arrived(client).await?;
     let shaded = arrival.is_shaded(options.limits.sunlit_k);
     Ok(json!({"point": point, "external_k": arrival.external_k, "shaded": shaded}))

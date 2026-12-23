@@ -68,7 +68,7 @@ pub(crate) async fn fly_by(
     ctx: &mut ExecContext<'_>,
 ) -> Result<()> {
     if !matches!(fly_planned(client, point, gap_m, ctx).await?, Flight::Flown(_)) {
-        fly_point_guarded(client, point, gap_m, false, ctx.baseline_hull_damage, ctx.options).await?;
+        fly_point_guarded(client, point, gap_m, ctx.baseline_hull_damage, ctx.options).await?;
         ensure_arrived(client).await?;
     }
     Ok(())

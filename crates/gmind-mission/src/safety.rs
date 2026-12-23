@@ -274,7 +274,7 @@ enum Outline {
 }
 
 /// How far behind a cover the ship is sent.
-const SHADE_STANDOFF_M: f64 = 60.0;
+pub(crate) const SHADE_STANDOFF_M: f64 = 60.0;
 /// Speed below which a ship is still where it was when the game answered the read before.
 const PLACE_STANDS_MPS: f64 = 2.0;
 /// Speed up to which a ship moves by no more than a few metres from one reply to the next.

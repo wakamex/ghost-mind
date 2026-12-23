@@ -31,6 +31,7 @@ pub mod nav;
 pub(crate) mod pace;
 pub(crate) mod pickup;
 pub(crate) mod route;
+pub(crate) mod shade;
 pub mod wreck;
 
 use crate::exec::escape::{check_stop_or_combat_signal, handle_inflight_abort};

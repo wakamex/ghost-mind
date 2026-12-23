@@ -10,9 +10,10 @@ use crate::mission::{
     Mission, check_mission_permissions, derive_mission_permissions, mission_sha256,
 };
 use crate::overlay::LocalOverlay;
+use crate::exec::shade;
 use crate::resolve::{
-    DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, find_nearest_occluder, norm,
-    resolve_mining_module, resolve_module, resolve_stargate, resolve_target, sub,
+    DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, norm, resolve_mining_module, resolve_module,
+    resolve_stargate, resolve_target, sub,
 };
 use crate::runner::{RunOptions, RunReport, StepOutcome, run_mission};
 use crate::safety::{
@@ -320,11 +321,7 @@ pub(crate) async fn check_pre_apply_safety(
             Step::LaidCast { .. } | Step::Jump { .. } | Step::ScoutSystem { .. } | Step::KiteDrill { .. } => {
                 covered = false;
             }
-            _ => {
-                if ps.original_kind == "shade" || action == "already_shaded" {
-                    covered = true;
-                }
-            }
+            _ => {}
         }
     }
 
@@ -498,41 +495,11 @@ pub(crate) async fn resolve_step_for_plan(
                 json!({"action": "fly_to_point", "point": p, "gap_m": gap.unwrap_or(50.0)}),
             )
         }
-        Step::Shade { radius, clearance } => {
-            if snap.is_shaded(limits.sunlit_k) {
-                (
-                    Step::Wait { seconds: 0.0 },
-                    None,
-                    json!({"action": "already_shaded", "external_k": snap.external_k}),
-                )
-            } else {
-                let occluder =
-                    find_nearest_occluder(client, radius.unwrap_or(30_000.0)).await?;
-                let geom = compute_anti_sun_shade_point(
-                    client,
-                    &occluder.ball_id,
-                    clearance.unwrap_or(DEFAULT_SHADE_CLEARANCE_M),
-                )
-                .await?;
-                if let Some(reason) = overlay.check_destination(snap.solar_system_id, geom.shade_point)
-                {
-                    bail!("step {idx} shade point blocked by local overlay: {reason}");
-                }
-                let concrete = Step::Travel {
-                    target: Some(Target::ByBallId(occluder.ball_id.clone())),
-                    point: None,
-                    gap: *clearance,
-                    shade: Some(true),
-                };
-                let detail = json!({
-                    "action": "fly_to_shade",
-                    "occluder_ball_id": occluder.ball_id,
-                    "occluder_type": occluder.type_name,
-                    "shade_point": geom.shade_point,
-                    "flight_distance_m": geom.distance_from_ship_m.round(),
-                });
-                (concrete, Some(geom.shade_point), detail)
-            }
+        Step::Shade { radius, .. } => {
+            // The step looks for shade from where the ship is by then. This tells what it would find from here.
+            let (limits, avoid_zones) = (limits.clone(), overlay.avoid_zones.clone());
+            let options = RunOptions { limits, avoid_zones, ..RunOptions::default() };
+            (step.clone(), None, shade::preview(client, snap, *radius, &options).await)
         }
         Step::Cast {
             gate_to,
@@ -1049,7 +1016,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_plan_keeps_the_object_whose_shade_a_step_flies_to_and_a_travel_a_travel() {
+    async fn a_plan_keeps_each_way_and_names_the_object_in_whose_shade_a_travel_ends() {
         let mut client = MockClient::new();
         seed_space(&mut client);
         let steps = "travel point 20000 0 0\nroute 20000 0 0\nshade clearance=400\ntravel category:Asteroid shade";
@@ -1064,7 +1031,9 @@ mod tests {
             Step::Travel { point: Some(_), .. } => "travel".into(),
             other => other.kind().into(),
         }).collect();
-        assert_eq!(ways, ["travel", "route", "shade of ast-1 at Some(400.0)", "shade of ast-1 at None"]);
+        assert_eq!(ways, ["travel", "route", "shade", "shade of ast-1 at None"]);
+        // What a shade step finds depends on where the ship is by then, so the plan only shows it.
+        assert_eq!((&plan.steps[2].destination, &plan.steps[2].detail["behind"]), (&None, &json!("ast-1")));
     }
 
     #[tokio::test]

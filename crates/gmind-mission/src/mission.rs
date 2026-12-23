@@ -1385,8 +1385,9 @@ fn parse_comma_list(tokens: &[String]) -> Vec<String> {
 /// a refuel, a directional scan and the end of a cast before its time all need `ship`.
 pub fn step_required_scopes(step: &Step) -> &'static [&'static str] {
     match step {
-        Step::Shade { .. } | Step::Undock {} | Step::Backtrack { .. } => &["observe", "nav"],
+        Step::Undock {} | Step::Backtrack { .. } => &["observe", "nav"],
         Step::Dock { take: false, .. }
+        | Step::Shade { .. }
         | Step::Travel { .. }
         | Step::Route { .. }
         | Step::Cast { .. }
@@ -2157,7 +2158,7 @@ fn describe_step(step: &Step) -> String {
             point[2],
             gap.unwrap_or(50.0)
         ),
-        Step::Shade { .. } => "If sunlit, fly to anti-sun shade behind nearest occluder".into(),
+        Step::Shade { .. } => "If sunlit, fly into the nearest shade that the ship knows of".into(),
         Step::Wait { seconds } => format!("Hold position for {seconds:.0} seconds while monitoring threats"),
         Step::Recharge { to } => format!("Hold until capacitor reaches {to:.0} MJ"),
         Step::Use { item_type } => format!("Use consumable \"{item_type}\" from cargo"),
@@ -2496,7 +2497,7 @@ uninstall "Leap Booster"
         };
         // They can Leap, refuel, scan, refit the ship or break off a cast.
         for step in [
-            "travel type:Barge gap=2000", "travel category:Asteroid shade", "travel point 1 2 3", "route 1 2 3",
+            "shade", "travel type:Barge gap=2000", "travel category:Asteroid shade", "travel point 1 2 3", "route 1 2 3",
             "dock category:Station", "dock category:Station take", "board_ship assembly:\"Barge 1\"", "cast gate_to:\"SYS-B\"",
             "laid_cast point 1 2 3", "static_cast assembly:\"Field Caster\"", "jump gate_to:\"SYS-B\"", "go_home",
             "take_nearby Can", "loot_nearby", "wreck_round", "harvest Grist stock=9 yields=\"Floe:1\"", "extract want=9",
@@ -2505,7 +2506,7 @@ uninstall "Leap Booster"
             let but_ship = "observe, nav, cargo, industry";
             assert!(lacks(step, but_ship) && !lacks(step, &format!("{but_ship}, ship")), "{step}");
         }
-        for step in ["shade", "undock", "backtrack", "wait 5", "scout_system", "craft \"Printer\" recipe=68", "finish_orders"] {
+        for step in ["undock", "backtrack", "wait 5", "scout_system", "craft \"Printer\" recipe=68", "finish_orders"] {
             assert!(!lacks(step, "observe, nav, cargo, industry"), "{step}");
         }
         // Boarding starts with a flight, and what a dock holds goes into the hold.

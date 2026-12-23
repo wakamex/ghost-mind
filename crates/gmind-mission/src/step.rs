@@ -686,7 +686,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
         kind: "shade",
         executable: true,
         fields: "radius?, clearance?",
-        summary: "If sunlit, fly to the anti-sun shadow behind the nearest asteroid or large occluder",
+        summary: "If sunlit, fly into the nearest shade within `radius` (2,000 km), `clearance` (60 m) behind a body or \
+            where the atlas knows one, and on to the next when there is no way or no shade",
     },
     StepDoc {
         kind: "wait",

@@ -10,7 +10,7 @@ use crate::exec::craft::{execute_craft, is_no_active_job_error};
 use crate::exec::dock::{docked, is_full_hold_error, undock};
 use crate::exec::escape::{check_stop_or_combat_signal, execute_step_with_guard_resume, handle_inflight_abort};
 use crate::exec::fit::{execute_install, execute_install_exterior, execute_set_module_online};
-use crate::exec::flight::{fly_object_guarded, fly_point_guarded};
+use crate::exec::flight::fly_object_guarded;
 use crate::exec::harvest::RocksSeen;
 use crate::exec::home::execute_go_home;
 use crate::exec::jump::execute_jump;
@@ -19,13 +19,14 @@ use crate::exec::nav::{WaypointDetourHook, ensure_arrived, fly_into_shade, fly_p
 use crate::exec::pace::{Patience, Trend, wait_for};
 use crate::exec::pickup::{come_into_reach, lootable_within, matching_loot_targets, reel_in};
 use crate::exec::route::{fly_route, place_of};
+use crate::exec::shade::seek_shade;
 use crate::exec::{ExecContext, Progress};
 use crate::fuel::FuelPolicy;
 use crate::guard::NoShade;
 use crate::overlay::{AvoidZone, CrechePlan, avoided};
 use crate::resolve::{
-    DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, count_cargo_qty, find_cargo_item, find_nearest_occluder,
-    resolve_module, resolve_target,
+    DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, count_cargo_qty, find_cargo_item, resolve_module,
+    resolve_target,
 };
 use crate::safety::{
     SafetyLimits, SafetySnapshot, SafetyVerdict, evaluate_inflight, evaluate_preflight, read_safety_snapshot,
@@ -50,8 +51,6 @@ const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(45);
 pub(crate) const POINT_GAP_M: f64 = 50.0;
 /// Default gap (m) when flying to a target object.
 pub(crate) const OBJECT_GAP_M: f64 = 200.0;
-/// Default search radius (m) for the `shade` step.
-pub(crate) const DEFAULT_SHADE_SEARCH_M: f64 = 30_000.0;
 
 /// Options controlling mission execution.
 #[derive(Debug, Clone)]
@@ -538,39 +537,8 @@ pub(crate) async fn execute_step(
             ..
         } => bail!("travel step {idx} has neither target nor point"),
         Step::Shade { radius, clearance } => {
-            let snap = read_safety_snapshot(client, &options.limits).await?;
-            if snap.is_shaded(options.limits.sunlit_k) {
-                json!({"already_shaded": true, "external_k": snap.external_k})
-            } else {
-                let occluder =
-                    find_nearest_occluder(client, radius.unwrap_or(DEFAULT_SHADE_SEARCH_M)).await?;
-                let geom = compute_anti_sun_shade_point(
-                    client,
-                    &occluder.ball_id,
-                    clearance.unwrap_or(DEFAULT_SHADE_CLEARANCE_M),
-                )
-                .await?;
-                let arrival = on_heap(|| fly_point_guarded(
-                    client,
-                    geom.shade_point,
-                    POINT_GAP_M,
-                    true,
-                    baseline_hull_damage,
-                    options,
-                ))
-                .await?;
-                let shaded = arrival.is_shaded(options.limits.sunlit_k);
-                if !shaded {
-                    ensure_arrived(client).await?;
-                }
-                json!({
-                    "occluder_ball_id": occluder.ball_id,
-                    "occluder_type": occluder.type_name,
-                    "shade_point": geom.shade_point,
-                    "external_k": arrival.external_k,
-                    "shaded": shaded,
-                })
-            }
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            on_heap(|| seek_shade(client, *radius, *clearance, &mut ctx)).await?
         }
         Step::Wait { seconds } => {
             let total = Duration::from_secs_f64(seconds.max(0.0));
