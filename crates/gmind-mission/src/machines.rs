@@ -6,27 +6,29 @@
 
 use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, FUEL_PRINTER, GoalFailure, GoalKind, GoalTick,
-    IndustryJobState, IndustrySlot, arbitrate, book_craft, current_step, execute_arbiter_command, find_slot, log_order,
-    parse_industry_slots,
+    IndustryJobState, IndustrySlot, StackWatch, arbitrate, book_craft, current_step, execute_arbiter_command, find_slot,
+    log_order, parse_industry_slots, retire,
 };
-use crate::daemon::{EventSignals, now_ms};
+use crate::daemon::{DaemonStatus, EventSignals, now_ms};
 use crate::runner::RunOptions;
 use anyhow::Result;
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::future::{Future, pending, poll_fn};
+use std::future::{Future, poll_fn};
 use std::path::Path;
 use std::pin::pin;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
 use std::time::Duration;
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 /// The event that tells of a finished job.
 const JOB_READY: &str = "industry_job_ready";
 /// Time after which the machines are looked at without that event, and an order that was refused is tried again.
 const LOOK_AGAIN: Duration = Duration::from_secs(30);
+/// How often the stack file is looked at for a change.
+const FOLLOW_STACK: Duration = Duration::from_secs(1);
 
 /// The goals and the machines while a step has the ship.
 pub(crate) struct MachineWork<'a> {
@@ -34,6 +36,10 @@ pub(crate) struct MachineWork<'a> {
     pub state_path: &'a Path,
     pub failures: &'a mut HashMap<String, GoalFailure>,
     pub slots: &'a mut HashMap<String, IndustrySlot>,
+    pub stack: &'a mut StackWatch,
+    pub status: &'a mut DaemonStatus,
+    /// The goal that the step belongs to.
+    pub flying: &'a str,
     /// What the daemon saw before the step.
     pub world: &'a ArbiterWorld,
     /// Whether the daemon wants the Emergency Printer for fuel.
@@ -49,6 +55,8 @@ pub(crate) struct Flown<T> {
     pub looked: bool,
     /// The goals that have had an order refused.
     pub refused: HashSet<String>,
+    /// What the hooks are to be told of the goals that were finished. A hook would hold up the step.
+    pub done: Vec<Value>,
 }
 
 /// What came of an order, and what the machines do after it.
@@ -62,30 +70,24 @@ impl MachineWork<'_> {
     /// Sees `step` through, and meanwhile gives the machines their orders, one at a time and each on a connection that
     /// `connect` opens for it, because the step needs its own and the game closes one that is idle for 30 s. An order
     /// can hold up the whole game for most of a second, so none goes out while a Leap is under way, or once something
-    /// has attacked the ship.
+    /// has attacked the ship. What the stack file gains or loses meanwhile counts at once, but for the step's own goal.
     pub async fn beside<T, C: GhostClient>(
         self,
         step: impl Future<Output = T>,
         connect: &impl AsyncFn() -> Result<C>,
     ) -> Flown<T> {
-        let Self { state, state_path, failures, slots, world, wants_fuel, options, signals } = self;
-        if !state.goals.iter().any(needs_only_a_machine) {
-            return Flown { step: step.await, looked: false, refused: HashSet::new() };
-        }
+        let Self { state, state_path, failures, slots, stack, status, flying, world, wants_fuel, options, signals } = self;
         let mut step = pin!(step);
         // The step looks out for other ships itself, and a job goes on wherever the ship goes.
         let mut world = ArbiterWorld { ship_is_busy: true, craft_held_reason: None, ..world.clone() };
         let mut refused: HashMap<String, Instant> = HashMap::new();
-        let (mut looked, mut seen) = (false, 0);
+        let (mut looked, mut attacked, mut done, mut seen) = (false, false, Vec::new(), 0);
         // Only what happens from now on counts.
         let _ = timeout(Duration::ZERO, signals.feed.next(&mut seen, &[])).await;
-        let (mut order, mut wait) = (None, Duration::ZERO);
+        let (mut order, mut look_at) = (None, Instant::now());
         let ended = loop {
-            let due = async {
-                let news = timeout(wait, signals.feed.next(&mut seen, &[JOB_READY])).await;
-                if news.is_ok_and(|event| event["event"] != JOB_READY) {
-                    pending::<()>().await;
-                }
+            let is_due = async {
+                sleep_until(look_at).await;
                 // Only the step changes this, and whenever the step goes on, this is looked at again.
                 let is_leaping = || signals.leaping.load(Ordering::Acquire);
                 poll_fn(|_| if is_leaping() { Poll::Pending } else { Poll::Ready(()) }).await;
@@ -93,7 +95,18 @@ impl MachineWork<'_> {
             tokio::select! {
                 biased;
                 ended = &mut step => break ended,
-                () = due => {}
+                event = signals.feed.next(&mut seen, &[JOB_READY]) => {
+                    attacked |= event["event"] != JOB_READY;
+                    look_at = Instant::now();
+                    continue;
+                }
+                () = is_due, if !attacked && state.goals.iter().any(needs_only_a_machine) => {}
+                () = sleep(FOLLOW_STACK) => {
+                    if stack.follow(state, state_path, failures, status, Some(flying), options) {
+                        (order, look_at) = (None, Instant::now());
+                    }
+                    continue;
+                }
             }
             if let Some(order) = &order {
                 log_order(&state.goals, order, options);
@@ -123,7 +136,7 @@ impl MachineWork<'_> {
                 }
                 let _ = state.save(state_path);
             }
-            wait = LOOK_AGAIN;
+            look_at = Instant::now() + LOOK_AGAIN;
             if let Some(now) = visit.slots {
                 (*slots, looked) = (now, true);
                 (world.industry, world.now_ms) = (slots.clone(), now_ms());
@@ -132,24 +145,33 @@ impl MachineWork<'_> {
                         slot.state = IndustryJobState::Running;
                     }
                 }
-                let mut orders = Vec::new();
+                let (mut orders, mut finished) = (Vec::new(), Vec::new());
                 let ArbiterState { goals, delivered, .. } = &mut *state;
-                for goal in goals {
-                    let is_due = refused.get(&goal.id).is_none_or(|at| at.elapsed() >= LOOK_AGAIN);
-                    if is_due && let GoalTick::Propose(wanted) = goal.tick(&world, delivered, options) {
-                        orders.extend(wanted);
+                for (idx, goal) in goals.iter_mut().enumerate() {
+                    match goal.tick(&world, delivered, options) {
+                        GoalTick::Propose(wanted) => {
+                            if refused.get(&goal.id).is_none_or(|at| at.elapsed() >= LOOK_AGAIN) {
+                                orders.extend(wanted);
+                            }
+                        }
+                        GoalTick::Done => finished.push(idx),
+                        GoalTick::Blocked(_) => {}
                     }
+                }
+                if !finished.is_empty() {
+                    done.extend(finished.into_iter().rev().map(|idx| retire(state, idx, status, options)));
+                    let _ = state.save(state_path);
                 }
                 order = arbitrate(orders, &HashSet::new()).into_iter().next();
                 if order.is_some() {
-                    wait = Duration::ZERO;
+                    look_at = Instant::now();
                 }
             }
             if let Some(ended) = ended {
                 break ended;
             }
         };
-        Flown { step: ended, looked, refused: refused.into_keys().collect() }
+        Flown { step: ended, looked, refused: refused.into_keys().collect(), done }
     }
 }
 

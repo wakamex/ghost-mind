@@ -1948,11 +1948,10 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
     let mut ticks = 0u64;
     let mut stops_drawing = config.render_off;
     let mut guard_escapes = 0u64;
-    let mut stack_runs = 0u64;
     let started = Instant::now();
     let mut baseline_hull: Option<f64> = None;
     let mut fight = Fight::default();
-    let mut last_stack_raw: Option<String> = None;
+    let mut stack = StackWatch { path: config.stack_file.clone(), ..StackWatch::default() };
     let mut last_industry_tick = 0u64;
     let mut overview_tick = 0u64;
     let mut current_mode: &'static str = "Rest";
@@ -2049,7 +2048,7 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
             return Ok(DaemonReport {
                 ticks,
                 guard_escapes,
-                stack_runs,
+                stack_runs: status.stack_runs,
                 stopped_cleanly: true,
                 stop_reason: Some(reason),
             });
@@ -2063,7 +2062,7 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
             return Ok(DaemonReport {
                 ticks,
                 guard_escapes,
-                stack_runs,
+                stack_runs: status.stack_runs,
                 stopped_cleanly: true,
                 stop_reason: None,
             });
@@ -2359,114 +2358,8 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
             ws.threats.hull_damage_rose = true;
         }
 
-        // Declarative hot-reload of stack.toml into ArbiterState.goals BEFORE ContactTracker runs,
-        // so any active step's `parked_ok` exception applies on tick 1 instead of firing a spurious
-        // pre-hit escape before the mission loads. Removes goals dropped from stack.toml (or
-        // replaced with a new mission SHA), prunes dropped entries from `completed_missions` so
-        // emptying and re-adding the same mission ID re-runs it, and adds new uncompleted entries.
-        if config.stack_file.exists()
-            && let Ok(raw) = std::fs::read_to_string(&config.stack_file)
-            && last_stack_raw.as_deref() != Some(raw.as_str())
-        {
-            last_stack_raw = Some(raw);
-            match load_stacked_missions_from_file(&config.stack_file) {
-                Ok(loaded) => {
-                    let mut changed = false;
-                    let mut desired: HashMap<String, String> = HashMap::new();
-                    for sm in &loaded {
-                        if let Ok(sha) = mission_sha256(&sm.mission) {
-                            desired.insert(sm.id.clone(), sha);
-                        }
-                    }
-                    let mut removed = Vec::new();
-                    state.goals.retain(|g| {
-                        if g.id == "bingo-home" {
-                            return true;
-                        }
-                        let listed = desired.get(&g.id);
-                        let keep = listed.is_some() && listed == g.mission_sha256.as_ref();
-                        if !keep {
-                            removed.push((g.id.clone(), listed.is_some()));
-                        }
-                        keep
-                    });
-                    if !removed.is_empty() {
-                        goal_failures.retain(|id, _| desired.contains_key(id));
-                        changed = true;
-                    }
-                    for (goal_id, replaced) in removed {
-                        let reason = if replaced {
-                            "mission changed in stack manifest"
-                        } else {
-                            "removed from stack manifest"
-                        };
-                        if let Some(ref sink) = base_options.log {
-                            let what = json!({"goal_id": goal_id, "reason": reason});
-                            sink.write("decision", "goal_removed", what);
-                        }
-                    }
-                    let before_done = state.completed_missions.len();
-                    state.completed_missions.retain(|key| {
-                        desired
-                            .iter()
-                            .any(|(id, sha)| key == &format!("{id}:{sha}"))
-                    });
-                    if state.completed_missions.len() != before_done {
-                        changed = true;
-                    }
-                    for sm in loaded {
-                        if let Some(sha) = desired.get(&sm.id).cloned() {
-                            let key = format!("{}:{sha}", sm.id);
-                            let already_active = state.goals.iter().any(|g| {
-                                g.id == sm.id
-                                    && g.mission_sha256.as_deref() == Some(sha.as_str())
-                            });
-                            if state.completed_missions.contains(&key) {
-                                status.last_event =
-                                    Some(format!("stack_skipped_completed: {}", sm.id));
-                                if let Some(ref sink) = base_options.log {
-                                    sink.write(
-                                        "decision",
-                                        "stack_skipped",
-                                        json!({
-                                            "goal_id": sm.id,
-                                            "reason": "already_completed",
-                                            "key": key,
-                                        }),
-                                    );
-                                }
-                            } else if !already_active
-                                && let Some(goal) = mission_to_active_goal(
-                                    &sm.id,
-                                    sm.priority.min(u8::MAX as u32) as u8,
-                                    &sha,
-                                    &sm.mission.steps,
-                                )
-                            {
-                                goal_failures.remove(&sm.id);
-                                state.goals.push(goal);
-                                changed = true;
-                            }
-                        }
-                    }
-                    if changed {
-                        state.goals.sort_by_key(|g| g.priority);
-                        let _ = state.save(&state_path);
-                    }
-                }
-                Err(err) => {
-                    let msg = format!("{err:#}");
-                    status.last_event = Some(format!("stack_reload_error: {msg}"));
-                    if let Some(ref sink) = base_options.log {
-                        sink.write(
-                            "decision",
-                            "stack_error",
-                            json!({"path": config.stack_file, "error": msg}),
-                        );
-                    }
-                }
-            }
-        }
+        // Before the ContactTracker runs, so that `parked_ok` of a new mission's step counts from its first tick on.
+        stack.follow(&mut state, &state_path, &mut goal_failures, &mut status, None, base_options);
 
         // The stack can have named a step inside a structure only now.
         if is_indoors(&state.goals, snap.solar_system_id) {
@@ -2871,7 +2764,7 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
                 return Ok(DaemonReport {
                     ticks,
                     guard_escapes,
-                    stack_runs,
+                    stack_runs: status.stack_runs,
                     stopped_cleanly: true,
                     stop_reason: Some(format!("swap: {swap_reason}")),
                 });
@@ -3245,23 +3138,8 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
         // Retire completed goals and persist level-triggered completion keys.
         if !completed_indices.is_empty() {
             for idx in completed_indices.into_iter().rev() {
-                let done = state.goals.remove(idx);
-                if let Some(sha) = done.mission_sha256 {
-                    state
-                        .completed_missions
-                        .insert(format!("{}:{sha}", done.id));
-                }
-                stack_runs += 1;
-                status.stack_runs = stack_runs;
-                status.last_event = Some(format!("goal_done: {}", done.id));
-                if let Some(ref sink) = base_options.log {
-                    sink.write("decision", "mission_done", json!({"goal_id": done.id}));
-                }
-                dispatch_hooks(
-                    &config.hooks,
-                    "stack_complete",
-                    &json!({"goal_id": done.id, "priority": done.priority}),
-                );
+                let done = retire(&mut state, idx, &mut status, base_options);
+                dispatch_hooks(&config.hooks, "stack_complete", &done);
             }
             let _ = state.save(&state_path);
         }
@@ -3396,6 +3274,9 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
                             state_path: &state_path,
                             failures: &mut goal_failures,
                             slots: &mut industry_slots,
+                            stack: &mut stack,
+                            status: &mut status,
+                            flying: &win.goal_id,
                             world: &world,
                             wants_fuel: want_auto_fuel_print,
                             options: base_options,
@@ -3403,6 +3284,9 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
                         };
                         let flown = Box::pin(work.beside(step, connect)).await;
                         (machines_went_on, refused_beside) = (flown.looked, flown.refused);
+                        for done in &flown.done {
+                            dispatch_hooks(&config.hooks, "stack_complete", done);
+                        }
                         flown.step
                     } else {
                         step.await
@@ -4139,6 +4023,97 @@ fn book_round(
     *next = Some(after);
 }
 
+/// The stack file, and what it said when the goals were last set by it.
+#[derive(Default)]
+pub(crate) struct StackWatch {
+    path: std::path::PathBuf,
+    taken_up: Option<String>,
+    /// Whether a goal was left as it was then, because a step of it was under way.
+    is_partial: bool,
+}
+
+impl StackWatch {
+    /// Sets the goals by the stack file when it has changed: those that are gone from it or whose mission is another
+    /// one now go, and the new ones come. A finished mission stays finished for as long as the file lists it. The goal
+    /// `flying` has a step under way, and changes only after that. Returns whether the file has changed.
+    pub(crate) fn follow(
+        &mut self,
+        state: &mut ArbiterState,
+        state_path: &Path,
+        failures: &mut HashMap<String, GoalFailure>,
+        status: &mut DaemonStatus,
+        flying: Option<&str>,
+        options: &RunOptions,
+    ) -> bool {
+        let Ok(raw) = std::fs::read_to_string(&self.path) else { return false };
+        let is_known = self.taken_up.as_ref() == Some(&raw);
+        if is_known && (flying.is_some() || !self.is_partial) {
+            return false;
+        }
+        (self.taken_up, self.is_partial) = (Some(raw), flying.is_some());
+        let tell = |what: &str, payload: Value| {
+            if let Some(sink) = &options.log {
+                sink.write("decision", what, payload);
+            }
+        };
+        let loaded = match load_stacked_missions_from_file(&self.path) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                status.last_event = Some(format!("stack_reload_error: {err:#}"));
+                tell("stack_error", json!({"path": self.path, "error": format!("{err:#}")}));
+                return true;
+            }
+        };
+        let listed: HashMap<String, String> =
+            loaded.iter().filter_map(|sm| Some((sm.id.clone(), mission_sha256(&sm.mission).ok()?))).collect();
+        let before = state.clone();
+        state.goals.retain(|goal| {
+            let sha = listed.get(&goal.id);
+            let stays = goal.id == "bingo-home" || flying == Some(&goal.id);
+            if stays || (sha.is_some() && sha == goal.mission_sha256.as_ref()) {
+                return true;
+            }
+            let reason = if sha.is_some() { "mission changed in stack manifest" } else { "removed from stack manifest" };
+            tell("goal_removed", json!({"goal_id": goal.id, "reason": reason}));
+            false
+        });
+        failures.retain(|id, _| state.goals.iter().any(|goal| goal.id == *id));
+        // A mission that leaves the file and comes back runs again.
+        state.completed_missions.retain(|key| listed.iter().any(|(id, sha)| *key == format!("{id}:{sha}")));
+        for sm in loaded {
+            let Some(sha) = listed.get(&sm.id) else { continue };
+            let key = format!("{}:{sha}", sm.id);
+            if state.completed_missions.contains(&key) {
+                status.last_event = Some(format!("stack_skipped_completed: {}", sm.id));
+                tell("stack_skipped", json!({"goal_id": sm.id, "reason": "already_completed", "key": key}));
+            } else if !state.goals.iter().any(|goal| goal.id == sm.id) {
+                let priority = sm.priority.min(u8::MAX as u32) as u8;
+                state.goals.extend(mission_to_active_goal(&sm.id, priority, sha, &sm.mission.steps));
+            }
+        }
+        if *state != before {
+            state.goals.sort_by_key(|goal| goal.priority);
+            let _ = state.save(state_path);
+        }
+        true
+    }
+}
+
+/// Takes a finished goal off the list and remembers its mission, so that the stack file does not bring it back.
+/// Returns what the hooks are told.
+pub(crate) fn retire(state: &mut ArbiterState, idx: usize, status: &mut DaemonStatus, options: &RunOptions) -> Value {
+    let done = state.goals.remove(idx);
+    if let Some(sha) = done.mission_sha256 {
+        state.completed_missions.insert(format!("{}:{sha}", done.id));
+    }
+    status.stack_runs += 1;
+    status.last_event = Some(format!("goal_done: {}", done.id));
+    if let Some(sink) = &options.log {
+        sink.write("decision", "mission_done", json!({"goal_id": done.id}));
+    }
+    json!({"goal_id": done.id, "priority": done.priority})
+}
+
 /// Books a job that was started, or whose output was collected. The batch counts for the goal that started it,
 /// whoever collects it.
 pub(crate) fn book_craft(
@@ -4251,7 +4226,7 @@ pub(crate) async fn no_connection() -> Result<gmind_client::MockClient> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::{DAEMON_LEASE_RENEW_S, DEFAULT_DEADMAN_TIMEOUT_S};
+    use crate::daemon::{DAEMON_LEASE_RENEW_S, DEFAULT_DEADMAN_TIMEOUT_S, PluginHook};
     use crate::exec::leap_game::{LeapGame, PRINTER_ID};
     use crate::telemetry::LoggingClient;
     use ghost_world::shapes::{add, normalize, scale};
@@ -6659,10 +6634,10 @@ mod tests {
     }
 
     /// Puts missions on the stack by name, the most urgent one first.
-    fn put_all_on_stack(dir: &Path, missions: &[(&str, &str)]) {
-        let entry = |(priority, (id, mission)): (u32, &(&str, &str))| {
+    fn put_all_on_stack<M: AsRef<str>>(dir: &Path, missions: &[(&str, M)]) {
+        let entry = |(priority, (id, mission)): (u32, &(&str, M))| {
             let path = dir.join(format!("{id}.json"));
-            std::fs::write(&path, mission).unwrap();
+            std::fs::write(&path, mission.as_ref()).unwrap();
             let (id, path) = (id.to_string(), path.display().to_string());
             crate::stack::StackFileEntry { id, priority, path, params: BTreeMap::new() }
         };
@@ -6670,7 +6645,8 @@ mod tests {
         crate::stack::save_stack_file(&dir.join("stack.toml"), &stack).unwrap();
     }
 
-    /// One session of the daemon that keeps its files in `dir`, with all decisions logged there so far.
+    /// One session of the daemon that keeps its files in `dir`, with all decisions logged there so far. A file `hook` in
+    /// it names a hook.
     async fn watch_session(
         game: &mut LeapGame,
         dir: &Path,
@@ -6685,7 +6661,7 @@ mod tests {
             overlay_path,
             duel_policy_path: None,
             fight_back: false,
-            hooks: Vec::new(),
+            hooks: std::fs::read_to_string(dir.join("hook")).iter().map(|hook| PluginHook::parse_spec(hook).unwrap()).collect(),
             detour_hook: None,
             render_off: !game.drawing.is_empty(),
             tick_interval: Duration::from_secs(1),
@@ -6892,6 +6868,134 @@ mod tests {
             let done: Vec<Value> = named(&log, "mission_done").iter().map(|done| done["goal_id"].clone()).collect();
             assert_eq!(done, if has_no_link { ["flight", "prints"] } else { ["prints", "flight"] });
         }
+    }
+
+    /// One session of the daemon in which the stack changes from `before` to `after` at `at_s`.
+    async fn watch_change(
+        game: &mut LeapGame,
+        tag: &str,
+        at_s: f64,
+        before: Vec<(&'static str, String)>,
+        after: Vec<(&'static str, String)>,
+    ) -> (ArbiterState, Vec<Value>) {
+        let dir = temp_dir(tag);
+        put_all_on_stack(&dir, &before);
+        let same_dir = dir.clone();
+        game.then = Some((at_s, Box::new(move || put_all_on_stack(&same_dir, &after))));
+        let watched = Box::pin(watch_session(game, &dir, 100, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        watched
+    }
+
+    /// The goals that a record of this name was written for, and when.
+    fn told(log: &[Value], name: &str) -> Vec<(String, f64)> {
+        let since_start_s = |record: &Value| (record["ts_ms"].as_f64().unwrap() - log[0]["ts_ms"].as_f64().unwrap()) / 1e3;
+        let records = log.iter().filter(|record| record["name"] == name);
+        records.map(|r| (r["payload"]["goal_id"].as_str().unwrap().to_owned(), since_start_s(r))).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prints_that_come_or_go_while_a_step_has_the_ship_count_at_once() {
+        let flight = || ("flight", r#"[{"do": "wait", "seconds": 90, "parked_ok": 12}]"#.to_string());
+        let jobs = |jobs| ("prints", prints(jobs));
+        for (tag, before, after, orders) in [
+            ("print_comes", vec![flight()], vec![flight(), jobs(2)], (2, 2)),
+            ("more_come", vec![flight(), jobs(1)], vec![flight(), ("more", prints(1))], (2, 2)),
+            // The job in the printer at that time is left there.
+            ("print_goes", vec![flight(), jobs(20)], vec![flight()], (2, 1)),
+            ("flight_goes", vec![flight(), jobs(5)], vec![jobs(5)], (5, 5)),
+        ] {
+            let (mut game, _) = game_at_rest();
+            game.printer.borrow_mut().job_s = Some(10.0);
+            let (state, log) = watch_change(&mut game, tag, 20.0, before, after).await;
+            let printer = game.printer.borrow();
+            assert_eq!((printer.started.len(), printer.collected.len()), orders, "{tag}: {printer:?}");
+            assert!(state.goals.is_empty(), "{tag}: {:?}", state.goals);
+            let (done, removed) = (told(&log, "mission_done"), told(&log, "goal_removed"));
+            let is_at = |what: &[(String, f64)], expected: &[(&str, std::ops::Range<f64>)]| {
+                what.len() == expected.len()
+                    && what.iter().zip(expected).all(|((id, at), (goal, when))| id == goal && when.contains(at))
+            };
+            let (is_done, is_removed) = match tag {
+                "print_comes" => (is_at(&done, &[("prints", 40.0..55.0), ("flight", 89.0..95.0)]), removed.is_empty()),
+                "more_come" => {
+                    let expected = [("prints", 10.0..18.0), ("more", 30.0..40.0), ("flight", 89.0..95.0)];
+                    (is_at(&done, &expected), removed.is_empty())
+                }
+                "print_goes" => (is_at(&done, &[("flight", 89.0..95.0)]), is_at(&removed, &[("prints", 19.0..23.0)])),
+                _ => (is_at(&done, &[("prints", 65.0..75.0)]), is_at(&removed, &[("flight", 19.0..25.0)])),
+            };
+            assert!(is_done && is_removed, "{tag}: done {done:?}, removed {removed:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mission_replaced_during_its_step_begins_with_its_first_step_after_that() {
+        let (mut game, there) = game_at_rest();
+        game.printer.borrow_mut().job_s = Some(5.0);
+        let flight = |step: Value| ("flight", json!([step]).to_string());
+        let before = vec![flight(json!({"do": "wait", "seconds": 30, "parked_ok": 12}))];
+        let after = vec![flight(json!({"do": "travel", "point": there, "gap": 100.0})), ("prints", prints(1))];
+        let (_, log) = watch_change(&mut game, "replaced", 10.0, before, after).await;
+        assert!(game.flown_from.first().is_some_and(|(at_s, _)| *at_s > 30.0), "{:?}", game.flown_from);
+        assert!(norm(sub(game.position, there)) <= 160.0, "ended at {:?}", game.position);
+        let done: Vec<String> = told(&log, "mission_done").into_iter().map(|(goal, _)| goal).collect();
+        assert_eq!(done, ["prints", "flight"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mission_that_takes_the_place_of_a_failing_one_has_all_its_attempts() {
+        let (mut game, _) = game_at_rest();
+        game.printer.borrow_mut().job_s = Some(5.0);
+        for _ in 0..20 {
+            game.mock.push_error("set_module_online", GameError::new(-32000, "game_error", "module busy"));
+        }
+        let switch = |online: bool| {
+            ("flight", json!([{"do": "set_module_online", "module": "Leap", "online": online}]).to_string())
+        };
+        let after = vec![switch(true), ("prints", prints(1))];
+        let (_, log) = watch_change(&mut game, "replaced_failing", 3.0, vec![switch(false)], after).await;
+        let changed_s = told(&log, "goal_removed")[0].1;
+        let (before, after): (Vec<_>, Vec<_>) =
+            told(&log, "goal_error").into_iter().partition(|(_, at_s)| *at_s < changed_s);
+        assert!((1..5).contains(&before.len()) && after.len() == 5, "before {before:?}, after {after:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_order_that_waits_for_the_end_of_a_leap_goes_with_its_mission() {
+        let (gate, far) = ([500_000.0, 0.0, 0.0], [600_000.0, 0.0, 0.0]);
+        let jump = || ("flight", r#"[{"do": "jump", "gate_to": "SYS-B"}]"#.to_string());
+        let print = |id: &'static str| (id, prints(20));
+        let mut drop_at_s = f64::INFINITY;
+        for is_dropped in [false, true] {
+            let mut game = LeapGame::new(far, gate, 0.0);
+            game.gate = Some((gate, 18_200.0));
+            // The first job is collected as the Leap begins, so the order for the second has to wait.
+            game.printer.borrow_mut().job_s = Some(1.0);
+            let all = vec![jump(), print("prints"), print("others")];
+            let (_, log) = watch_change(&mut game, "drop_in_leap", drop_at_s, all, vec![jump(), print("others")]).await;
+            let (from_s, to_s) = (game.engaged[0].0, game.released[0].0);
+            let mut started = told(&log, "craft_started");
+            started.retain(|(goal, at_s)| goal == "prints" && *at_s > from_s);
+            assert_eq!(started.is_empty(), is_dropped, "{started:?}, Leap from {from_s} to {to_s} s");
+            drop_at_s = (from_s + to_s) / 2.0;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn the_hooks_are_told_of_each_finished_mission_once() {
+        let dir = temp_dir("hook");
+        let told = dir.join("told");
+        std::fs::write(dir.join("hook"), format!("stack_complete=tee -a {}", told.display())).unwrap();
+        put_all_on_stack(&dir, &[("flight", r#"[{"do": "wait", "seconds": 40, "parked_ok": 12}]"#), ("prints", &prints(1))]);
+        let (mut game, _) = game_at_rest();
+        game.printer.borrow_mut().job_s = Some(10.0);
+        Box::pin(watch_session(&mut game, &dir, 50, None)).await.unwrap();
+        let told = std::fs::read_to_string(&told).unwrap();
+        let goals: Vec<_> = told.split("\"goal_id\":\"").skip(1).map(|rest| rest.split('"').next().unwrap()).collect();
+        assert_eq!(goals, ["prints", "flight"], "{told}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(start_paused = true)]
@@ -8003,7 +8107,7 @@ mod tests {
         let print = json!({"do": "craft", "module_id": PRINTER_ID, "recipe_id": 300, "runs": 5});
         let mission = json!([print, {"do": "travel", "point": [503000, 0, 0], "gap": 100}]).to_string();
         let dir = temp_dir("rounds_wait");
-        put_all_on_stack(&dir, &[("trip", &mission), ("rounds", ROUNDS)]);
+        put_all_on_stack(&dir, &[("trip", mission.as_str()), ("rounds", ROUNDS)]);
         let (_, log) = Box::pin(watch_session(&mut game, &dir, 120, None)).await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         let order: Vec<_> = log.iter().filter_map(|r| r["name"].as_str().filter(|n| n.ends_with("_done"))).collect();

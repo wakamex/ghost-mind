@@ -30,6 +30,7 @@ Daemon architecture:
 - `gmind update` checks for or downloads a SHA-256 verified binary from the latest GitHub Release (or `--edge` for the latest passing `main` CI artifact via `gh`) and hands it straight to `daemon swap --replace`.
 - `gmind doctor --probe-live` runs a strictly read-only patch-day wire-schema probe across the core telemetry endpoints and flags missing required fields or newly added vitals keys before flying any mission.
 - `gmind daemon status --log watch.ndjson --max-stale-s 20` acts as a host-watcher health gate, exiting 0 only while the daemon is active and both status and log are fresh, and exiting 1 when stopped or stale.
+- The log starts anew at 00:00 UTC, and the one of the day before stays beside it as `watch-2026-12-22.ndjson`. If another program has it open and keeps it from being renamed, the daemon goes on writing to it and tries again with every record.
 - `--render-off` stops the client from drawing the game world, once after each connection, because a client that starts again draws again. That saves one or two processor cores on a computer where only programs play. The pairing needs the `ui` scope (`gmind pair --scopes`); a refusal is only logged.
 - `--on-client-exit CMD` (with `--client-exit-after-s`, default 15 s, 120 s cooldown) invokes a configurable relaunch command when the game client pipe remains lost beyond the short reconnect window.
 

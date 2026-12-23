@@ -5,6 +5,7 @@
 //! and `psf_snapshot` / `psf_calibration` decision records) so logs replay directly through
 //! `ghost_world::decision_replay::{replay_log_files, audit_thermal_logs}`.
 
+use crate::daemon::now_ms;
 use anyhow::{Context, Result};
 use ghost_world::decision_replay::{DecisionSnapshot, SnapshotKind};
 use ghost_world::safety_filter::{
@@ -13,22 +14,15 @@ use ghost_world::safety_filter::{
 use gmind_client::{GhostClient, KeptReply};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 const DAY_MS: u64 = 86_400_000;
 const QUEUE: usize = 4096;
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 /// `YYYY-MM-DD` for a count of days since 1970-01-01 (proleptic Gregorian).
 fn civil_date(days: u64) -> String {
@@ -49,7 +43,17 @@ fn archive(path: &Path, day: u64) -> PathBuf {
     path.with_file_name(format!("{stem}-{}.ndjson", civil_date(day)))
 }
 
+/// The day of the first record in a log. The start of the daemon does not count, because a new file repeats it from
+/// the one before.
+fn day_of(path: &Path) -> Option<u64> {
+    let lines = BufReader::new(std::fs::File::open(path).ok()?).lines().map_while(Result::ok);
+    let records = lines.filter_map(|line| serde_json::from_str::<Value>(&line).ok());
+    let first_ms = records.filter(|record| record["name"] != "start").find_map(|record| record["ts_ms"].as_u64())?;
+    Some(first_ms / DAY_MS)
+}
+
 struct Entry {
+    ts_ms: u64,
     kind: String,
     name: String,
     fields: Value,
@@ -63,7 +67,8 @@ enum WriterMsg {
 struct Writer {
     file: std::fs::File,
     path: PathBuf,
-    day: u64,
+    /// The day of the records in the file, if it has any.
+    day: Option<u64>,
     start: Option<String>,
     seq: u64,
     src: String,
@@ -77,25 +82,14 @@ impl Writer {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let now = now_ms();
-        if let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified()) {
-            let modified_day = modified
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or_default()
-                / DAY_MS;
-            if modified_day < now / DAY_MS {
-                let _ = std::fs::rename(&path, archive(&path, modified_day));
-            }
-        }
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)?;
         Ok(Self {
             file,
+            day: day_of(&path),
             path,
-            day: now / DAY_MS,
             start: None,
             seq: 0,
             src,
@@ -103,29 +97,24 @@ impl Writer {
         })
     }
 
-    fn rotate(&mut self, day: u64) {
-        let archived = archive(&self.path, self.day);
-        self.day = day;
-        if std::fs::rename(&self.path, &archived).is_err() {
-            return;
+    /// Puts the file aside under its day and goes on in a new one. When that fails, because another program has the
+    /// file open, the records go on into it until the next one that can put it aside.
+    fn rotate(&mut self, today: u64) -> std::io::Result<()> {
+        // Another daemon that writes the same log can have done so before.
+        if let Some(day) = day_of(&self.path).filter(|day| *day < today) {
+            std::fs::rename(&self.path, archive(&self.path, day))?;
         }
-        if let Ok(file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-        {
-            self.file = file;
-            if let Some(start) = &self.start {
-                let _ = self.file.write_all(start.as_bytes());
-            }
-        }
+        self.file = std::fs::OpenOptions::new().create(true).append(true).open(&self.path)?;
+        self.day = Some(today);
+        self.file.write_all(self.start.as_deref().unwrap_or_default().as_bytes())
     }
 
     fn write(&mut self, entry: Entry) {
         self.seq += 1;
-        let ts_ms = now_ms();
-        if ts_ms / DAY_MS != self.day {
-            self.rotate(ts_ms / DAY_MS);
+        let ts_ms = entry.ts_ms;
+        let today = ts_ms / DAY_MS;
+        if *self.day.get_or_insert(today) < today {
+            let _ = self.rotate(today);
         }
         let mut record = json!({
             "v": 1,
@@ -207,6 +196,7 @@ impl LogSink {
 
     fn send(&self, kind: &str, name: &str, fields: Value) {
         let _ = self.tx.try_send(WriterMsg::Entry(Entry {
+            ts_ms: now_ms(),
             kind: kind.to_owned(),
             name: name.to_owned(),
             fields,
@@ -454,6 +444,42 @@ mod tests {
             .map(|r| (r["payload"]["verdict"].clone(), r["payload"]["attackers"][0]["name"].clone()))
             .collect();
         assert_eq!(verdicts, [(json!("stay"), json!("Passer")), (json!("stay"), Value::Null)]);
+    }
+
+    #[test]
+    fn a_log_goes_aside_under_the_day_of_its_first_record_as_soon_as_it_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Writer::open(dir.path().join("watch.ndjson"), "gmind-test".into(), Arc::default()).unwrap();
+        let write = |writer: &mut Writer, days: f64, name: &str| {
+            let ts_ms = (days * DAY_MS as f64) as u64;
+            writer.write(Entry { ts_ms, kind: "meta".into(), name: name.into(), fields: json!({}) });
+        };
+        let names = |file: &str| -> Vec<String> {
+            let log = std::fs::read_to_string(dir.path().join(file)).unwrap_or_default();
+            let records = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+            records.map(|record| record["name"].as_str().unwrap().to_owned()).collect()
+        };
+        let mut first = open();
+        write(&mut first, 20_000.4, "start");
+        write(&mut first, 20_000.5, "a");
+        let mut second = open();
+        // The file cannot take the name of a folder.
+        let in_the_way = dir.path().join("watch-2024-10-04.ndjson");
+        std::fs::create_dir(&in_the_way).unwrap();
+        write(&mut first, 20_001.1, "b");
+        std::fs::remove_dir(&in_the_way).unwrap();
+        write(&mut first, 20_001.2, "c");
+        write(&mut first, 20_000.9, "late");
+        assert_eq!(names("watch-2024-10-04.ndjson"), ["start", "a", "b"]);
+        assert_eq!(names("watch.ndjson"), ["start", "c", "late"], "the new file repeats the daemon's start");
+        // A daemon that has the old file open goes on in the new one, and so does one that starts on the same day.
+        write(&mut second, 20_001.3, "d");
+        write(&mut open(), 20_001.4, "e");
+        // The day is that of "c", whenever the file was changed last and whenever the daemon started.
+        write(&mut open(), 20_003.5, "f");
+        assert_eq!(names("watch-2024-10-04.ndjson"), ["start", "a", "b"]);
+        assert_eq!(names("watch-2024-10-05.ndjson"), ["start", "c", "late", "d", "e"]);
+        assert_eq!(names("watch.ndjson"), ["f"]);
     }
 
     #[test]
