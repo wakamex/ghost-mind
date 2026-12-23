@@ -1062,6 +1062,17 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_drill_in_the_daemon_leaves_no_lock_or_shot_of_its_targets_to_escape_from() {
+        let mut game = range(&[[0.0, 14_000.0, 0.0]]);
+        // The target locks the ship and fires at it, for no damage.
+        game.hits = vec![(3.0, 0.0)];
+        let options = RunOptions { auto_escape: false, ..RunOptions::default() };
+        let (out, shots) = drill(&mut game, json!({"max_shots": 2}), options).await;
+        assert_eq!((&out.unwrap()["ended"], shots.len()), (&json!("all shots fired"), 2));
+        assert!(!game.signals.tells_of_attack(), "the daemon's loop would escape after the drill");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn damage_since_its_start_ends_a_drill_and_the_ship_gets_away() {
         let mut game = range(&[[0.0, 14_000.0, 0.0]]);
         game.fit_cast_gear();
