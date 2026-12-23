@@ -805,9 +805,9 @@ pub(crate) async fn execute_step(
     let detail = match step {
         Step::Travel {
             target: Some(target),
+            point: _,
             gap,
             shade,
-            ..
         } => {
             let resolved = resolve_target(client, target).await?;
             if *shade == Some(true) {
@@ -1137,7 +1137,6 @@ pub(crate) async fn execute_step(
             point,
             target_id,
             refuel,
-            ..
         } => {
             on_heap(|| execute_cast(
                 client,

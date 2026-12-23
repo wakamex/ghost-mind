@@ -652,8 +652,6 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 point,
                 gap,
                 shade,
-                expect: None,
-                fallback: None,
             })
         }
         "route" => {
@@ -912,7 +910,6 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 point,
                 gate_to,
                 refuel,
-                exit_candidates: None,
             })
         }
         "laid_cast" => {

@@ -453,8 +453,6 @@ pub(crate) async fn resolve_step_for_plan(
                 point: None,
                 gap: *gap,
                 shade: *shade,
-                expect: None,
-                fallback: None,
             };
             if *shade == Some(true) {
                 let geom = compute_anti_sun_shade_point(
@@ -525,8 +523,6 @@ pub(crate) async fn resolve_step_for_plan(
                     point: None,
                     gap: *clearance,
                     shade: Some(true),
-                    expect: None,
-                    fallback: None,
                 };
                 let detail = json!({
                     "action": "fly_to_shade",

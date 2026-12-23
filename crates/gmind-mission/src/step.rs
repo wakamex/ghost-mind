@@ -149,8 +149,6 @@ pub struct RiskOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accept_risk: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub no_craft: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_external_k: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub star_distance_m: Option<f64>,
@@ -168,7 +166,6 @@ impl RiskOverrides {
             || self.strain_ok.is_some()
             || self.evade_m.is_some()
             || self.accept_risk == Some(true)
-            || self.no_craft == Some(true)
     }
 }
 
@@ -185,10 +182,6 @@ pub enum Step {
         gap: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shade: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        expect: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        fallback: Option<[f64; 3]>,
     },
     Route {
         point: [f64; 3],
@@ -283,8 +276,6 @@ pub enum Step {
         gate_to: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refuel: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        exit_candidates: Option<Vec<Value>>,
     },
     LaidCast {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -558,7 +549,6 @@ const RISK_KEYS: &[&str] = &[
     "strain_ok",
     "evade_m",
     "accept_risk",
-    "no_craft",
     "expected_external_k",
     "star_distance_m",
     "star_distance_km",
@@ -660,7 +650,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "travel",
         executable: true,
-        fields: "target ({type|category|ball_id}) OR point [x,y,z], gap?, shade?, expect?, fallback?",
+        fields: "target ({type|category|ball_id}) OR point [x,y,z], gap?, shade?",
         summary: "Fly to a target object, anti-sun shade point behind it (shade: true), or coordinate",
     },
     StepDoc {
@@ -786,7 +776,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "cast",
         executable: true,
-        fields: "gate_to? | point? | target_id?, refuel?, exit_candidates?",
+        fields: "gate_to | point | target_id, refuel?",
         summary: "Quote, certify with ghost-world safety_filter, plot, commit, and land a cast",
     },
     StepDoc {
@@ -876,8 +866,6 @@ pub fn mission_json_schema() -> Value {
                 "point": vec3,
                 "gap": { "type": "number", "minimum": 0 },
                 "shade": { "type": "boolean" },
-                "expect": { "type": "string" },
-                "fallback": vec3,
                 "note": { "type": "string" }
             },
             "additionalProperties": false
@@ -1244,6 +1232,17 @@ pub(crate) fn refuse_repeating(steps: &[MissionStep]) -> Result<()> {
 /// Refuses what a step of the `kind` once took, and says what does its work now.
 pub(crate) fn refuse_old_field(kind: &str, field: &str) -> Result<()> {
     let now = match (kind, field) {
+        ("travel", "expect" | "fallback") => {
+            "it looks for nothing on arrival, so name what should be there as its `target`, without which the step fails"
+        }
+        ("cast", "exit_candidates") => {
+            "it goes to the one place that `gate_to`, `point` or `target_id` names, and to a `point` it finds a way round \
+             a blocked line by itself"
+        }
+        (_, "no_craft") => {
+            "the daemon works the printers beside every step, and pauses them by itself during a Leap and once something \
+             has attacked the ship"
+        }
         ("harvest", "room") => {
             "it ends by itself when no hold has room for another unit, and gives the reason as `hold_full`"
         }
@@ -1358,7 +1357,7 @@ mod tests {
     }
 
     #[test]
-    fn a_harvest_step_says_what_does_the_work_of_a_field_it_no_longer_takes() {
+    fn a_step_says_what_does_the_work_of_a_field_it_no_longer_takes() {
         let read = |mission: &str| crate::mission::parse_mission_doc_str(mission);
         for (field, value, now) in [("room", "40", "`hold_full`"), ("only_wanted", "false", "`yields`")] {
             let harvest = r#"{"do": "harvest", "kind": "Grist", "stock": 9, "yields": {"Floe": 1}"#;
@@ -1373,6 +1372,16 @@ mod tests {
             read(&steps.replace(&format!(r#", "{field}": {value}"#), "")).unwrap();
         }
         read(r#"[{"do": "loot_nearby", "room": 40}]"#).unwrap();
+        for (step, field, value, now) in [
+            (r#""travel", "point": [1, 2, 3]"#, "expect", r#""Grist""#, "`target`"),
+            (r#""travel", "point": [1, 2, 3]"#, "fallback", "[3, 2, 1]", "`target`"),
+            (r#""cast", "gate_to": "SYS-B""#, "exit_candidates", "[]", "`gate_to`"),
+            (r#""cast", "gate_to": "SYS-B""#, "no_craft", "true", "printers"),
+        ] {
+            let err = format!("{:#}", read(&format!(r#"[{{"do": {step}, "{field}": {value}}}]"#)).unwrap_err());
+            assert!(err.contains(&format!("no longer takes `{field}`")) && err.contains(now), "{err}");
+            read(&format!(r#"[{{"do": {step}}}]"#)).unwrap();
+        }
     }
 
     #[test]

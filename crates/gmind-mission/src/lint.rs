@@ -146,9 +146,7 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 target,
                 point,
                 gap,
-                expect,
-                fallback,
-                ..
+                shade,
             } => {
                 if target.is_none() && point.is_none() {
                     diagnostics.push(Diagnostic {
@@ -166,6 +164,14 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                         message: "travel step cannot specify both target and point".into(),
                     });
                 }
+                if *shade == Some(true) && target.is_none() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "travel_shade_without_target".into(),
+                        message: "travel with shade needs a target to hide behind; a point is flown to as it is".into(),
+                    });
+                }
                 if let Some(t) = target
                     && t.is_hardcoded_id()
                 {
@@ -181,17 +187,6 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 }
                 if let Some(g) = gap {
                     check_non_negative(*g, idx, "gap", &mut diagnostics);
-                }
-                if expect.is_some() && fallback.is_none() {
-                    diagnostics.push(Diagnostic {
-                        severity: Severity::Error,
-                        step: Some(idx),
-                        code: "travel_missing_fallback".into(),
-                        message: "travel step with expect also requires fallback coordinates".into(),
-                    });
-                }
-                if let Some(fb) = fallback {
-                    check_vec3(fb, idx, "fallback", &mut diagnostics);
                 }
             }
             Step::Route { point, gap } => {
@@ -309,19 +304,14 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 target_id,
                 point,
                 gate_to,
-                exit_candidates,
-                ..
+                refuel: _,
             } => {
-                let has_dest = target_id.is_some()
-                    || point.is_some()
-                    || gate_to.is_some()
-                    || exit_candidates.as_ref().is_some_and(|c| !c.is_empty());
-                if !has_dest {
+                if target_id.is_none() && point.is_none() && gate_to.is_none() {
                     diagnostics.push(Diagnostic {
                         severity: Severity::Error,
                         step: Some(idx),
                         code: "cast_missing_destination".into(),
-                        message: "cast step requires target_id, point, gate_to, or exit_candidates".into(),
+                        message: "cast step requires target_id, point, or gate_to".into(),
                     });
                 }
                 if target_id.is_some() {
@@ -615,6 +605,15 @@ mod tests {
         ] {
             assert_eq!(lint_str(&steps, LintOptions { strict: true }).error_count(), errors, "{steps}");
         }
+    }
+
+    #[test]
+    fn a_point_is_no_cover_to_fly_into() {
+        let travel = |to: &str| {
+            let report = lint_str(&format!(r#"[{{"do": "travel", {to}, "shade": true}}]"#), LintOptions::default());
+            report.diagnostics.iter().any(|d| d.code == "travel_shade_without_target")
+        };
+        assert!(travel(r#""point": [1, 2, 3]"#) && !travel(r#""target": {"category": "Asteroid"}"#));
     }
 
     #[test]
