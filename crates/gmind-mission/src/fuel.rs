@@ -429,8 +429,11 @@ pub fn compute_fuel_headroom(
     }
 }
 
+/// How the reason begins why a cast is refused that would leave too little fuel for the way home.
+pub const BINGO_FUEL: &str = "bingo_fuel:";
+
 /// Checks whether committing an outbound cast costing `this_cast_kg` violates bingo fuel.
-/// Returns `Ok(())` if safe, or `Err(reason)` prefixed with `"bingo_fuel: "` if committing the
+/// Returns `Ok(())` if safe, or `Err(reason)` that begins with [`BINGO_FUEL`] if committing the
 /// cast would leave `total_fuel_kg - this_cast_kg < bingo_floor_kg`.
 pub fn check_bingo_fuel_for_cast(
     headroom: &FuelHeadroom,
@@ -440,7 +443,7 @@ pub fn check_bingo_fuel_for_cast(
     let post_cast_total = (headroom.total_fuel_kg - this_cast_kg.max(0.0)).max(0.0);
     if post_cast_total < headroom.bingo_floor_kg {
         return Err(format!(
-            "bingo_fuel: cast to {destination_label} needs {this_cast_kg:.0} kg, leaving {post_cast_total:.0} kg total (bays {:.0} + cargo {:.0} + producible {:.0} kg) below bingo floor {:.0} kg ({} return cast(s) = {:.0} kg + {:.0} kg escape reserve)",
+            "{BINGO_FUEL} cast to {destination_label} needs {this_cast_kg:.0} kg, leaving {post_cast_total:.0} kg total (bays {:.0} + cargo {:.0} + producible {:.0} kg) below bingo floor {:.0} kg ({} return cast(s) = {:.0} kg + {:.0} kg escape reserve)",
             headroom.bay_fuel_kg,
             headroom.cargo_dfuel_kg,
             headroom.producible_dfuel_kg,
@@ -542,7 +545,7 @@ mod tests {
         // Ready = 750 kg, trip home = 4 * 170 = 680 kg, escape = 200 kg -> bingo floor = 880 kg.
         let hr = compute_fuel_headroom(550.0, Some(&cargo), 170.0, 4, 200.0);
         let err = check_bingo_fuel_for_cast(&hr, 170.0, "site-12").unwrap_err();
-        assert!(err.starts_with("bingo_fuel:"), "{err}");
+        assert!(err.starts_with(BINGO_FUEL), "{err}");
         assert!(err.contains("880 kg"), "{err}");
 
         // With 1,200 kg total, a 170 kg cast leaves 1,030 kg >= 880 kg -> allowed!

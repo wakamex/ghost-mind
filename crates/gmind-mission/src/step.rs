@@ -119,6 +119,9 @@ pub struct ModuleTypeTarget {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WreckLookout {
+    /// What the log calls it when the round leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub point: [f64; 3],
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub beacons: Vec<[f64; 3]>,
@@ -844,7 +847,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
         kind: "wreck_round",
         executable: true,
         fields: "lookouts, return_to?, room?, standoff_m?, refuel?, fuel_floor_kg?, min_fd_per_min?, cast_over_m?, nearby_m?, scanner_id?, repeat?",
-        summary: "Scan lookouts, rank wrecks by yield/min, skip raider-guarded wrecks, loot, and return, once or for as long as the daemon has it on its stack",
+        summary: "Scan the lookouts of any number of wreck fields, rank wrecks by yield/min, skip raider-guarded wrecks, loot, and return, once or for as long as the daemon has it on its stack",
     },
     StepDoc {
         kind: "kite_drill",

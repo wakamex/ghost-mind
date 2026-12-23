@@ -350,6 +350,9 @@ pub(crate) struct LeapGame {
     /// Length of the longest flight ordered.
     pub longest_flight_m: f64,
     pub fuel_kg: f64,
+    /// How much fuel the ship takes, and how much more of it the hold has.
+    pub tank_kg: f64,
+    pub hold_kg: f64,
     /// What the game's own steering left on the pitch axis.
     pub pitch: f64,
     /// Time an order takes to reach the ship.
@@ -649,6 +652,8 @@ impl LeapGame {
             flown_from: Vec::new(),
             longest_flight_m: 0.0,
             fuel_kg: 900.0,
+            tank_kg: f64::INFINITY,
+            hold_kg: 0.0,
             pitch: 0.0,
             order_s: 0.25,
             wrecks: Vec::new(),
@@ -1455,6 +1460,14 @@ impl LeapGame {
                 {"id": 30_000_003, "name": "SYS-B2", "stargate_jumps": 1},
                 {"id": SYS_B, "name": "SYS-B", "stargate_jumps": self.laid.by_gates.then_some(1)}
             ]}),
+            "list_cargo" if self.hold_kg > 0.0 => {
+                json!({"items": [{"item_id": 5_003, "type_name": "D-Fuel", "quantity": self.hold_kg}]})
+            }
+            "refuel" if self.hold_kg > 0.0 => {
+                let amount = self.hold_kg.min(self.tank_kg - self.fuel_kg);
+                (self.fuel_kg, self.hold_kg) = (self.fuel_kg + amount, self.hold_kg - amount);
+                json!({"loads": 1, "amount": amount})
+            }
             "list_cargo" if self.laid.torches > 0 => json!({"items": [
                 {"item_id": 5_001, "type_name": "Cast Torch", "quantity": 1, "volume": 20.0},
                 {"item_id": 5_002, "type_name": "Cast Torch", "quantity": self.laid.torches - 1, "volume": 20.0}
@@ -1626,6 +1639,7 @@ impl LeapGame {
             "get_vitals" => json!({
                 "hull_hp": 2_100.0,
                 "fuel": (self.time_s >= self.fuel_unknown_s).then_some(self.fuel_kg),
+                "fuel_capacity": self.tank_kg,
                 "hull_damage": self.ship.hull_damage
                     + self.hits.iter().filter(|h| h.0 < self.time_s + STEP_S / 2.0).map(|h| h.1).sum::<f64>(),
                 "capacitor": self.capacitor_mj, "capacitor_capacity": 250.0

@@ -17,7 +17,7 @@ use crate::exec::craft::{is_no_active_job_error, start_job};
 use crate::exec::dock::undock;
 use crate::exec::fit::fit_collected;
 use crate::exec::nav::{DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M, ensure_within_travel, order_flight};
-use crate::exec::wreck::{NextRound, found_by_then};
+use crate::exec::wreck::{self, NextRound, found_by_then};
 use crate::guard::{
     LASER_KILL_RANGE_M, cast_away, close_armed_attacker_needs_leap_first, next_escape_seed, open_range_escape_point,
     place_aside, recent_escape_points, record_recent_escape_point, should_cast_for_escape, vary_away_escape_point,
@@ -2019,6 +2019,17 @@ pub(crate) fn book_round(
         sink.write("decision", "round_done", json!({"goal_id": goal_id, "next_in_s": next_in_s, "found": found}));
     }
     *next = Some(after);
+    true
+}
+
+/// Lets a wreck round that cannot go on where it is do so at its next lookout. Returns whether there is one.
+pub(crate) fn leave_lookout(goals: &mut [ActiveGoal], goal_id: &str, why: &str, options: &RunOptions) -> bool {
+    let goal = goals.iter_mut().find(|goal| goal.id == goal_id);
+    let step = goal.and_then(|goal| current_step_mut(&mut goal.goal));
+    let Some(GoalKind::DelegatedStep { step, progress, .. }) = step else { return false };
+    let Step::WreckRound { lookouts, .. } = &**step else { return false };
+    let Some(name) = wreck::leave_lookout(progress, lookouts, why) else { return false };
+    options.log_decision("lookout_left", json!({"goal_id": goal_id, "lookout": name, "reason": why}));
     true
 }
 

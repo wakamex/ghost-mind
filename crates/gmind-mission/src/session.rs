@@ -12,8 +12,9 @@ use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, EscapeMode, EscapeTick, FUEL_PRINTER, GoalFailure, GoalKind,
     GoalTick, IndustryJobState, IndustrySlot, PendingIntent, ResourceSlot, ShipCommand, StackWatch, active_step_parked_ok,
     arbitrate, assess_live_duel, book_craft, book_round, escape_needed, execute_arbiter_command, flees_raiders, flies_on,
-    goal_contains_craft, goes_to_a_place, is_indoors, is_safe_but_hurt, log_order, mark_one_shot_goal_completed,
-    mission_to_active_goal, parse_industry_slots, progress_of, retire, should_use_leap, want_ship,
+    goal_contains_craft, goes_to_a_place, is_indoors, is_safe_but_hurt, leave_lookout, log_order,
+    mark_one_shot_goal_completed, mission_to_active_goal, parse_industry_slots, progress_of, retire, should_use_leap,
+    want_ship,
 };
 use crate::daemon::{
     CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, ContactTracker, DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S,
@@ -31,7 +32,8 @@ use crate::exec::leap::{LeapLeg, LegState};
 use crate::exec::nav::{DetourQuery, DetourReply, flight_end};
 use crate::exec::pace::SOON;
 use crate::fuel::{
-    FUEL_HEADROOM_LOG_INTERVAL, FuelHeadroom, RECIPE_FIELD_FUEL_ID, RECIPE_OXIDISER_ID, compute_fuel_headroom,
+    BINGO_FUEL, FUEL_HEADROOM_LOG_INTERVAL, FuelHeadroom, RECIPE_FIELD_FUEL_ID, RECIPE_OXIDISER_ID,
+    compute_fuel_headroom,
 };
 use crate::guard::{
     close_armed_attacker_needs_leap_first, recent_escape_points, seed_recent_escape_points, should_cast_out_of_heat,
@@ -1003,8 +1005,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
         ));
         if drop_foreground || stepped_aside {
             let why = format!("displaced by escape {contact}");
+            // The attackers are where a wreck round was, and its next lookout is far from there.
+            let ids: Vec<_> = self.state.goals.iter().map(|goal| goal.id.clone()).filter(|_| drop_foreground).collect();
+            let mut goes_on = |id: &String| leave_lookout(&mut self.state.goals, id, &why, &self.options);
+            let go_on: Vec<_> = ids.into_iter().filter(|id| goes_on(id)).collect();
+            self.failures.retain(|id, _| !go_on.contains(id));
             let is_dropped = |goal: &ActiveGoal| {
-                !goal.background && !goal.repeats() && (drop_foreground || goes_to_a_place(&goal.goal))
+                !(goal.background || goal.repeats() || go_on.contains(&goal.id))
+                    && (drop_foreground || goes_to_a_place(&goal.goal))
             };
             let (dropped, kept): (Vec<_>, Vec<_>) = self.state.goals.drain(..).partition(is_dropped);
             self.state.goals = kept;
@@ -1601,7 +1609,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.options.log_decision("goal_error", json!({"goal_id": goal_id, "attempt": attempts, "error": error}));
 
         let tells_of = |texts: &[&str]| texts.iter().any(|text| error.contains(text));
-        let is_short_of_fuel = tells_of(&["bingo_fuel:"]);
+        let is_short_of_fuel = tells_of(&[BINGO_FUEL]);
         let is_fatal = is_short_of_fuel
             || tells_of(&[
                 "invalid_params",
@@ -1617,6 +1625,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
             ]);
         if !is_fatal && !repeats && attempts < MAX_GOAL_CONSECUTIVE_FAILURES {
             return;
+        }
+        if leave_lookout(&mut self.state.goals, goal_id, error, &self.options) {
+            self.failures.remove(goal_id);
+            return self.save();
         }
 
         let system = world.snap.solar_system_id;

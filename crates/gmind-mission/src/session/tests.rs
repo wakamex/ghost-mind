@@ -3385,6 +3385,74 @@ async fn a_round_that_fails_brings_the_ship_home_and_flies_again_when_the_next_i
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_round_that_cannot_go_on_at_one_lookout_flies_to_the_next() {
+    let home = [500_000.0, 0.0, 0.0];
+    let (north, south) = ([128.0e9, 0.0, 0.0], [40.0e9, 0.0, 0.0]);
+    let field = |name, at| json!({"name": name, "point": at, "beacons": [add(at, [0.0, 90_000.0, 0.0])]});
+    let attack = || vec![(150.0, 300.0)];
+    for (tag, repeats, hits, reach_m, looted, why) in [
+        // On its way to the second wreck.
+        ("attacked", true, attack(), 1.7e16, &["first", "next"][..], "displaced by escape"),
+        ("attacked_once", false, attack(), 1.7e16, &["first", "next"], "displaced by escape"),
+        // Half way to the first field is too far as well.
+        ("out_of_reach", true, vec![], 60.0e9, &["next"], "cast split refused"),
+    ] {
+        let mut game = LeapGame::new(home, north, 72.0);
+        (game.fuel_kg, game.hits, game.reach_m) = (5_000.0, hits, reach_m);
+        let wreck = |id, km: f64| (id, "Spawn Container", add(north, [0.0, 0.0, 1_000.0 * km]));
+        game.wrecks = vec![wreck("first", 100.0), wreck("second", 200.0), wreck("third", 300.0)];
+        game.wrecks.push(("next", "Spawn Container", south));
+        let round = json!([{
+            "do": "wreck_round", "refuel": false, "repeat": repeats, "return_to": home,
+            "lookouts": [field("North", north), field("South", south)]
+        }]);
+        let (state, log) = watch_game(&mut game, tag, 400, Some(&round.to_string())).await;
+        assert_eq!(game.looted, looted, "{tag}: {:?}", named(&log, "goal_error"));
+        let left = named(&log, "lookout_left");
+        let is_told = left.len() == 1 && left[0]["reason"].as_str().unwrap().contains(why);
+        assert!(is_told && left[0]["lookout"] == "North", "{tag}: {left:?}");
+        assert!(norm(sub(game.position, home)) < 700.0, "{tag}: at {:?}", game.position);
+        // A round that repeats stays on the stack, and one that does not is done.
+        let ended = ["round_done", "mission_done", "goal_failed"].map(|name| named(&log, name).len());
+        let expected = if repeats { ([1, 0, 0], 1) } else { ([0, 1, 0], 0) };
+        assert_eq!((ended, state.goals.len()), expected, "{tag}");
+        for done in named(&log, "round_done") {
+            let found = &done["found"];
+            let left_out = found["left_out"][0].as_str().unwrap();
+            assert!(left_out.starts_with("North: ") && left_out.contains(why), "{tag}: {found}");
+            assert_eq!((&found["returned"], &found["errors"]), (&json!(true), &Value::Null), "{tag}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_goes_on_where_it_was_after_players_came_by_who_did_nothing() {
+    let home = [500_000.0, 0.0, 0.0];
+    let (north, south) = ([128.0e9, 0.0, 0.0], [40.0e9, 0.0, 0.0]);
+    let place = |km: f64| add(north, [0.0, 0.0, 1_000.0 * km]);
+    let mut game = LeapGame::new(home, north, 72.0);
+    game.fuel_kg = 5_000.0;
+    // Wherever the ship gets away to, the way to one of the last two does not lead past the players.
+    let wrecks = [("first", 100.0), ("second", 200.0), ("third", 300.0), ("fourth", -150.0)];
+    game.wrecks = wrecks.map(|(id, km)| (id, "Spawn Container", place(km))).into();
+    game.wrecks.push(("next", "Spawn Container", south));
+    // They pass the second wreck after 120 s.
+    let coming = add(place(200.0), [3_000.0, 0.0, 500.0 * 120.0]);
+    game.players = ["One", "Two", "Three"].map(|name| (name, coming, [0.0, 0.0, -500.0])).into();
+    let lookouts = [north, south].map(|at| json!({"point": at, "beacons": [add(at, [0.0, 90_000.0, 0.0])]}));
+    let round = json!([
+        {"do": "wreck_round", "refuel": false, "repeat": true, "return_to": home, "lookouts": lookouts}
+    ]);
+    let (_, log) = watch_game(&mut game, "came_by", 400, Some(&round.to_string())).await;
+    let is_interrupted = !named(&log, "goal_error").is_empty() && !escapes(&log).is_empty();
+    assert!(is_interrupted, "{:?}", named(&log, "goal_error"));
+    let done = named(&log, "round_done");
+    let ended = [done.len(), named(&log, "goal_failed").len(), named(&log, "lookout_left").len()];
+    let went_on = game.looted.len() > 2 && game.looted.last() == Some(&"next");
+    assert!(went_on && ended == [1, 0, 0], "{:?}, {ended:?}: {done:?}", game.looted);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_round_that_fails_in_the_sun_ends_in_shade_unless_it_has_a_way_home() {
     let here = [500_000.0, 0.0, 3_000.0];
     for (tag, home) in [("stranded", None), ("homeward", Some([500_000.0, 0.0, 9_000.0]))] {
