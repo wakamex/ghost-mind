@@ -333,6 +333,27 @@ pub fn assess_live_duel(
     ))
 }
 
+/// The slot of a printer or refinery by its key, as [`ArbiterWorld::find_printer`] takes it.
+fn find_slot<'a>(slots: &'a HashMap<String, IndustrySlot>, machine_key: &str) -> Option<&'a IndustrySlot> {
+    if let Some(slot) = slots.get(machine_key) {
+        return Some(slot);
+    }
+    let lower = machine_key.to_ascii_lowercase();
+    if let Some(wanted_type) = lower.strip_prefix("type:") {
+        return slots.values().find(|s| s.type_name.to_ascii_lowercase().contains(wanted_type));
+    }
+    if let Some(wanted_id) = lower.strip_prefix("id:") {
+        return slots.values().find(|s| {
+            s.module_id
+                .as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| s.module_id.as_str().map(str::to_owned))
+                .is_some_and(|id| id == wanted_id)
+        });
+    }
+    slots.values().find(|s| s.type_name.to_ascii_lowercase().contains(&lower))
+}
+
 impl ArbiterWorld {
     /// Whether the ship has power and cannot move, as while its Displacement Shield is up. It can still cast when only
     /// its engine is offline.
@@ -342,28 +363,7 @@ impl ArbiterWorld {
 
     /// Looks up a fitted printer/refinery by normalized machine key (`type:<name>` or `id:<id>`).
     pub fn find_printer(&self, machine_key: &str) -> Option<&IndustrySlot> {
-        if let Some(slot) = self.industry.get(machine_key) {
-            return Some(slot);
-        }
-        let lower = machine_key.to_ascii_lowercase();
-        if let Some(wanted_type) = lower.strip_prefix("type:") {
-            return self
-                .industry
-                .values()
-                .find(|s| s.type_name.to_ascii_lowercase().contains(wanted_type));
-        }
-        if let Some(wanted_id) = lower.strip_prefix("id:") {
-            return self.industry.values().find(|s| {
-                s.module_id
-                    .as_u64()
-                    .map(|n| n.to_string())
-                    .or_else(|| s.module_id.as_str().map(str::to_owned))
-                    .is_some_and(|id| id == wanted_id)
-            });
-        }
-        self.industry
-            .values()
-            .find(|s| s.type_name.to_ascii_lowercase().contains(&lower))
+        find_slot(&self.industry, machine_key)
     }
 
     /// The shade points of live occluders and those of the atlas, nearest first.
@@ -3350,92 +3350,17 @@ async fn run_arbiter_daemon_session_inner(
                         goal_failures.remove(&win.goal_id);
                     }
                     match &win.command {
-                        ShipCommand::CollectCraft {
-                            machine_key,
-                            recipe_id,
-                            ..
-                        } => {
-                            state.active_jobs.remove(machine_key);
-                            if auto_fuel_printer_job
-                                .as_ref()
-                                .is_some_and(|(k, _)| k == machine_key)
-                            {
+                        ShipCommand::CollectCraft { machine_key, .. } => {
+                            if auto_fuel_printer_job.as_ref().is_some_and(|(key, _)| key == machine_key) {
                                 auto_fuel_printer_job = None;
                             }
-                            if let Some(GoalKind::CraftOrder {
-                                recipe_id: wanted,
-                                completed_batches,
-                                batch_started,
-                                ..
-                            }) = current_craft_order(&mut state.goals, &win.goal_id)
-                                && *batch_started
-                                && wanted == recipe_id
-                            {
-                                *batch_started = false;
-                                *completed_batches = completed_batches.saturating_add(1);
-                            }
-                            let collected_mid = industry_slots
-                                .get(machine_key)
-                                .map(|s| s.module_id.clone());
-                            for (k, slot) in &mut industry_slots {
-                                if k == machine_key
-                                    || collected_mid
-                                        .as_ref()
-                                        .is_some_and(|mid| &slot.module_id == mid)
-                                {
-                                    slot.state = IndustryJobState::Idle;
-                                }
-                            }
-                            if let Some(ref sink) = base_options.log {
-                                sink.write(
-                                    "decision",
-                                    "crafted",
-                                    json!({
-                                        "goal_id": win.goal_id,
-                                        "machine": machine_key,
-                                        "recipe_id": recipe_id,
-                                    }),
-                                );
-                            }
+                            book_craft(&mut state, &mut industry_slots, &win, base_options);
                         }
-                        ShipCommand::StartCraft {
-                            machine_key,
-                            recipe_id,
-                            runs,
-                        } => {
-                            state.active_jobs.insert(machine_key.clone(), *recipe_id);
-                            if let Some(GoalKind::CraftOrder { batch_started, .. }) =
-                                current_craft_order(&mut state.goals, &win.goal_id)
-                            {
-                                *batch_started = true;
-                            }
+                        ShipCommand::StartCraft { machine_key, recipe_id, .. } => {
                             if win.goal_id == "P1:fuel_print" {
                                 auto_fuel_printer_job = Some((machine_key.clone(), *recipe_id));
                             }
-                            let started_mid = industry_slots
-                                .get(machine_key)
-                                .map(|s| s.module_id.clone());
-                            for (k, slot) in &mut industry_slots {
-                                if k == machine_key
-                                    || started_mid
-                                        .as_ref()
-                                        .is_some_and(|mid| &slot.module_id == mid)
-                                {
-                                    slot.state = IndustryJobState::Running;
-                                }
-                            }
-                            if let Some(ref sink) = base_options.log {
-                                sink.write(
-                                    "decision",
-                                    "craft_started",
-                                    json!({
-                                        "goal_id": win.goal_id,
-                                        "machine": machine_key,
-                                        "recipe_id": recipe_id,
-                                        "runs": runs,
-                                    }),
-                                );
-                            }
+                            book_craft(&mut state, &mut industry_slots, &win, base_options);
                         }
                         ShipCommand::FlyToPoint {
                             point,
@@ -4130,11 +4055,8 @@ fn goal_contains_harvest(kind: &GoalKind) -> bool {
     }
 }
 
-/// Returns the craft order that goal `goal_id` is working on now, if any.
-fn current_craft_order<'a>(
-    goals: &'a mut [ActiveGoal],
-    goal_id: &str,
-) -> Option<&'a mut GoalKind> {
+/// The craft order that a goal is working on now, if any.
+fn craft_order(goal: &mut ActiveGoal) -> Option<&mut GoalKind> {
     fn current(kind: &mut GoalKind) -> Option<&mut GoalKind> {
         match kind {
             GoalKind::CraftOrder { .. } => Some(kind),
@@ -4142,7 +4064,54 @@ fn current_craft_order<'a>(
             _ => None,
         }
     }
-    current(&mut goals.iter_mut().find(|g| g.id == goal_id)?.goal)
+    current(&mut goal.goal)
+}
+
+/// Books a job that was started, or whose output was collected. The batch counts for the goal that started it,
+/// whoever collects it.
+fn book_craft(
+    state: &mut ArbiterState,
+    slots: &mut HashMap<String, IndustrySlot>,
+    order: &CommandProposal,
+    options: &RunOptions,
+) {
+    let goal_id = &order.goal_id;
+    let module_of = |key: &str| find_slot(slots, key).map(|slot| slot.module_id.clone());
+    let (module, now_is, what, told) = match &order.command {
+        ShipCommand::StartCraft { machine_key, recipe_id, runs } => {
+            state.active_jobs.insert(machine_key.clone(), *recipe_id);
+            let goal = state.goals.iter_mut().find(|goal| goal.id == *goal_id);
+            if let Some(GoalKind::CraftOrder { batch_started, .. }) = goal.and_then(craft_order) {
+                *batch_started = true;
+            }
+            let told = json!({"goal_id": goal_id, "machine": machine_key, "recipe_id": recipe_id, "runs": runs});
+            (module_of(machine_key), IndustryJobState::Running, "craft_started", told)
+        }
+        ShipCommand::CollectCraft { machine_key, recipe_id, .. } => {
+            state.active_jobs.remove(machine_key);
+            let module = module_of(machine_key);
+            for wanted in state.goals.iter_mut().filter_map(craft_order) {
+                if let GoalKind::CraftOrder { machine_key, recipe_id: made, batch_started, completed_batches, .. } = wanted
+                    && *batch_started
+                    && made == recipe_id
+                    && module_of(machine_key) == module
+                {
+                    *batch_started = false;
+                    *completed_batches = completed_batches.saturating_add(1);
+                    break;
+                }
+            }
+            let told = json!({"goal_id": goal_id, "machine": machine_key, "recipe_id": recipe_id});
+            (module, IndustryJobState::Idle, "crafted", told)
+        }
+        _ => return,
+    };
+    for slot in slots.values_mut().filter(|slot| Some(&slot.module_id) == module.as_ref()) {
+        slot.state = now_is.clone();
+    }
+    if let Some(sink) = &options.log {
+        sink.write("decision", what, told);
+    }
 }
 
 fn mark_one_shot_goal_completed(goals: &mut [ActiveGoal], goal_id: &str) {
@@ -6722,6 +6691,71 @@ mod tests {
         assert!(!game.leaping(), "the Leap was never let go");
         let left = norm(sub(shade, game.position));
         assert!(left < 5_000.0, "ended {left:.0} m from the shade");
+    }
+
+    #[test]
+    fn a_batch_counts_only_for_an_order_of_its_recipe_on_its_machine() {
+        let goal = |id: &str, printer: &str| {
+            let step = json!([{"do": "craft", "module": printer, "recipe_id": 300, "runs": 5}]).to_string();
+            mission_to_active_goal(id, 2, "sha", &crate::step::parse_mission_str(&step).unwrap()).unwrap()
+        };
+        let goals = vec![goal("small", "Emergency Printer"), goal("big", "Printer")];
+        let mut state = ArbiterState { goals, ..ArbiterState::default() };
+        let printers = [(1, "Printer"), (2, "Emergency Printer")];
+        let modules = printers.map(|(id, name)| json!({"module_id": id, "name": name}));
+        let mut slots = parse_industry_slots(&json!({"modules": modules}));
+        let mut book = |goal_id: &str, command| {
+            let order = CommandProposal {
+                priority: 3,
+                goal_id: goal_id.to_owned(),
+                resource: ResourceSlot::HullMotion,
+                command,
+                reason: String::new(),
+                non_idempotent_op: None,
+            };
+            book_craft(&mut state, &mut slots, &order, &RunOptions::default());
+            let batches = |goal: &mut ActiveGoal| match craft_order(goal) {
+                Some(GoalKind::CraftOrder { completed_batches, .. }) => *completed_batches,
+                other => panic!("{other:?}"),
+            };
+            state.goals.iter_mut().map(batches).collect::<Vec<_>>()
+        };
+        for (goal_id, key) in [("small", "type:emergency printer"), ("big", "type:printer")] {
+            book(goal_id, ShipCommand::StartCraft { machine_key: key.into(), recipe_id: 300, runs: 5 });
+        }
+        let mut collect = |recipe_id| {
+            book("small", ShipCommand::CollectCraft { machine_key: "id:1".into(), recipe_id, fit: false })
+        };
+        assert_eq!(collect(315), [0, 0], "another recipe");
+        assert_eq!(collect(300), [0, 1], "the order for the other printer");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_counts_for_the_mission_that_started_it() {
+        let dir = temp_dir("whose_batch");
+        // The one names the printer by its id, the other by its type.
+        let entry = |id: &str, priority: u32, batches: usize, printer: Value| {
+            let path = dir.join(format!("{id}.json"));
+            let mut print = json!({"do": "craft", "recipe_id": 300, "runs": 5});
+            print.as_object_mut().unwrap().extend(printer.as_object().unwrap().clone());
+            std::fs::write(&path, json!(vec![print; batches]).to_string()).unwrap();
+            let (id, path) = (id.to_owned(), path.display().to_string());
+            crate::stack::StackFileEntry { id, priority, path, params: BTreeMap::new() }
+        };
+        let stack = |missions| crate::stack::StackFile { format: 1, missions };
+        let stack_path = dir.join("stack.toml");
+        let prints = entry("prints", 2, 2, json!({"module": "Printer"}));
+        crate::stack::save_stack_file(&stack_path, &stack(vec![prints.clone()])).unwrap();
+        let (mut game, _) = game_at_rest();
+        game.printer.job_s = Some(10.0);
+        // The more urgent mission is there by the time the first batch is done, and so collects it.
+        let both = stack(vec![entry("urgent", 1, 1, json!({"module_id": PRINTER_ID})), prints]);
+        game.then = Some((5.0, Box::new(move || crate::stack::save_stack_file(&stack_path, &both).unwrap())));
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+        let done: Vec<Value> = named(&log, "mission_done").iter().map(|what| what["goal_id"].clone()).collect();
+        assert_eq!(done, ["urgent", "prints"], "{:?}", game.printer.started);
+        assert_eq!((game.printer.started.len(), game.printer.collected.len()), (3, 3), "{:?}", game.printer.started);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(start_paused = true)]
