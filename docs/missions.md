@@ -103,7 +103,22 @@ gmind stack plan \
 gmind stack apply stack.plan.json
 ```
 
-You can also keep a persistent `stack.toml` manifest with `gmind stack add stack.toml --priority 2 missions/craft-salves.gmind` and `gmind stack remove stack.toml <id>`, or run `gmind stack run stack.toml` to watch `stack.toml` live between steps so hot-added background missions join without restarting or dropping the writer lease. To fly one step by hand while the daemon runs, give `stack add` the step instead of a file, as in `gmind stack add stack.toml --priority 1 --step creche_exit`: a line of a plain-text mission or a JSON step object, and more than one `--step` for a sequence. The daemon flies it as soon as the step under way is done and before every mission with a larger number, and `gmind daemon status` shows how it ended. What is added this way next takes its place. Background `craft` jobs start asynchronously before foreground travel or harvest steps and collect ready output automatically. The daemon also works the printers and refineries while a step of another mission has the ship: it collects each job when it is done and starts the next one, so a mission that only crafts belongs on the stack beside the one that flies. You can add or remove one at any time, also in the middle of a long step. It gives no such order while a Leap is under way or once something has attacked the ship. An order that the game refuses during a step is tried again every 30 seconds, and only a refusal between two steps counts as a failed attempt. A `wreck_round` that repeats also stays on the stack beside the others and flies when it is due, as [below](#wreck-rounds). When two missions contend for the writer lease, hull, printer/refinery machine, capacitor, or material, the higher priority wins and the conflict resolution is shown in `stack explain` and `stack plan`.
+The daemon flies the missions that a `stack.toml` lists, and takes up a change of it within a second, also in the middle of a long step. Only the mission that the step belongs to changes after it:
+
+```bash
+gmind stack add stack.toml missions/nearest-asteroid-shade.gmind
+gmind stack add stack.toml missions/print-fuel.gmind
+gmind stack list stack.toml
+gmind stack remove stack.toml "Print Fuel"
+```
+
+`stack add` puts a mission where it belongs. One that flies the ship takes the place of the one that flies now, and one that only works the printers and refineries joins the others and runs beside it. The missions that stay go on where they were, and those that the daemon is done with go off the list. `stack list` shows what each one does and what the daemon still has to do of it. Both print JSON with `--json`, for a program that launches missions, and two programs that change the stack at the same time wait for each other. With `--priority` you order the missions yourself: 1 is the most urgent, and the others stay as they are. A mission that the daemon has done gets a new id when you add it again, because the daemon flies each id only once.
+
+To fly one step by hand while the daemon runs, give `stack add` the step instead of a file, as in `gmind stack add stack.toml --priority 1 --step creche_exit`: a line of a plain-text mission or a JSON step object, and more than one `--step` for a sequence. The daemon flies it as soon as the step under way is done and before every mission with a larger number, and `gmind daemon status` shows how it ended. What is added this way next takes its place.
+
+The daemon works the printers and refineries also while a step of another mission has the ship: it collects each job when it is done and starts the next one. It gives no such order while a Leap is under way or once something has attacked the ship. An order that the game refuses during a step is tried again every 30 seconds, and only a refusal between two steps counts as a failed attempt. A `wreck_round` that repeats also stays on the stack beside the others and flies when it is due, as [below](#wreck-rounds). When two missions contend for the writer lease, hull, printer/refinery machine, capacitor, or material, the higher priority wins and the conflict resolution is shown in `stack explain` and `stack plan`.
+
+`gmind stack run stack.toml` flies a stack without the daemon. It reads the file again between two steps, so background missions can join without a restart, starts `craft` jobs before the steps that fly, and collects ready output by itself.
 
 ## Harvest
 

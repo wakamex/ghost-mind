@@ -434,6 +434,7 @@ fn stack_cli_add_explain_and_remove_work_offline() {
     let craft = workspace_root().join("missions/craft-salves.gmind");
 
     let add1 = Command::new(gmind_bin())
+        .env("GMIND_DAEMON_DIR", &tmp)
         .args(["stack", "add"])
         .arg(&stack_path)
         .args(["--priority", "1", "--id", "shade-run"])
@@ -443,6 +444,7 @@ fn stack_cli_add_explain_and_remove_work_offline() {
     assert!(add1.status.success(), "{}", String::from_utf8_lossy(&add1.stderr));
 
     let add2 = Command::new(gmind_bin())
+        .env("GMIND_DAEMON_DIR", &tmp)
         .args(["stack", "add"])
         .arg(&stack_path)
         .args(["--priority", "2", "--id", "salve-batch"])
@@ -479,7 +481,8 @@ fn stack_cli_add_explain_and_remove_work_offline() {
 
     let by_hand = |args: &[&str]| {
         let mut add = Command::new(gmind_bin());
-        let out = add.args(["stack", "add"]).arg(&stack_path).args(["--priority", "1"]).args(args).output().unwrap();
+        add.env("GMIND_DAEMON_DIR", &tmp).args(["stack", "add"]).arg(&stack_path);
+        let out = add.args(["--priority", "1"]).args(args).output().unwrap();
         let stack = std::fs::read_to_string(&stack_path).unwrap();
         (out.status.success(), stack, String::from_utf8_lossy(&out.stderr).into_owned())
     };
@@ -504,6 +507,76 @@ fn stack_cli_add_explain_and_remove_work_offline() {
         assert_eq!((now, steps()), (stack.clone(), flown.clone()), "{wrong:?} changed the stack");
     }
 
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn stack_add_shares_the_stack_and_tells_a_program_what_is_on_it() {
+    let tmp = std::env::temp_dir().join(format!("gmind-stack-share-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("elsewhere")).unwrap();
+    let craft = r#"[{"do": "recharge", "to": 9.0}, {"do": "use", "type": "Salve"}]"#;
+    for (name, steps) in [("trip", r#"[{"do": "undock"}, {"do": "shade"}]"#), ("prints", craft), ("more", craft)] {
+        std::fs::write(tmp.join(format!("{name}.json")), steps).unwrap();
+    }
+    let stack = |folder: &str, args: &[&str]| {
+        let mut gmind = Command::new(gmind_bin());
+        gmind.current_dir(tmp.join(folder)).env("GMIND_DAEMON_DIR", &tmp).arg("stack").args(args);
+        gmind
+    };
+    let run = |folder: &str, args: &[&str]| {
+        let out = stack(folder, args).output().unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (out.status.success(), text(&out.stdout), text(&out.stderr))
+    };
+    let listed = |args: &[&str]| {
+        let (done, out, err) = run("", args);
+        assert!(done, "{args:?}: {err}");
+        let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let missions = out["missions"].as_array().unwrap().iter();
+        let missions = missions.map(|m| format!("{}{} {} {}", m["priority"], m["id"], m["state"], m["steps_left"]));
+        (out["id"].as_str().unwrap_or_default().to_owned(), missions.collect::<Vec<_>>().join("\n").replace('"', ""))
+    };
+
+    let (_, prints) = listed(&["add", "active.toml", "prints.json", "--json"]);
+    assert_eq!(prints, "2prints machines [{do:recharge,to:9.0},{do:use,type:Salve}]");
+    let trip = "1trip flies [{do:undock},{do:shade}]";
+    assert_eq!(listed(&["add", "active.toml", "trip.json", "--json"]), ("trip".into(), format!("{trip}\n{prints}")));
+    assert_eq!(listed(&["list", "active.toml", "--json"]), (String::new(), format!("{trip}\n{prints}")));
+    let (_, shown, _) = run("", &["list", "active.toml"]);
+    assert!(shown.contains("P1 \"trip\" flies the ship, 2 of 2 step(s) left"), "{shown}");
+
+    // The daemon has flown the trip, and flies each id only once.
+    let mission = gmind_mission::parse_mission_doc_file(&tmp.join("trip.json"), &Default::default()).unwrap();
+    let flown = format!("trip:{}", gmind_mission::mission_sha256(&mission).unwrap());
+    let state = serde_json::json!({"version": 1, "goals": [], "completed_missions": [flown], "updated_ms": 0});
+    std::fs::write(tmp.join("daemon_state.json"), state.to_string()).unwrap();
+    assert_eq!(listed(&["list", "active.toml", "--json"]).1, format!("1trip ended []\n{prints}"));
+    let (added, _, err) = run("", &["add", "active.toml", "--id", "trip", "trip.json"]);
+    assert!(!added && err.contains("give it another --id"), "{err}");
+    let (id, missions) = listed(&["add", "active.toml", "trip.json", "--json"]);
+    assert!(id.starts_with("trip-"), "{id}");
+    assert_eq!(missions, format!("{}\n{prints}", trip.replace("trip", &id)));
+
+    // The daemon finds the file of a mission that was added from another folder, and a priority changes no other.
+    let (added, out, err) = run("elsewhere", &["add", "../active.toml", "--priority", "1", "../trip.json", "--id", "next"]);
+    assert!(added && out.contains("Added P1 \"next\"") && !out.contains("Took off"), "{out}\n{err}");
+    let next = trip.replace("trip", "next");
+    assert_eq!(listed(&["list", "active.toml", "--json"]).1, format!("{}\n{next}\n{prints}", trip.replace("trip", &id)));
+
+    // Two that change the stack at the same time wait for each other.
+    let before = std::fs::read_to_string(tmp.join("active.toml")).unwrap();
+    let locked = std::fs::File::create(tmp.join("active.toml.lock")).unwrap();
+    locked.lock().unwrap();
+    let args = [["add", "active.toml", "more.json"], ["remove", "active.toml", "prints"]];
+    let mut calls = args.map(|args| stack("", &args).stdout(std::process::Stdio::null()).spawn().unwrap());
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(calls.iter_mut().all(|call| call.try_wait().unwrap().is_none()), "they wait for the lock");
+    assert_eq!(std::fs::read_to_string(tmp.join("active.toml")).unwrap(), before);
+    drop(locked);
+    assert!(calls.iter_mut().all(|call| call.wait().unwrap().success()));
+    let missions = listed(&["list", "active.toml", "--json"]).1;
+    assert!(missions.contains("more machines") && !missions.contains("prints"), "{missions}");
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

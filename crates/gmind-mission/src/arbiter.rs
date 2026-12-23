@@ -547,10 +547,26 @@ impl ActiveGoal {
         matches!(current_step(&self.goal), Some(GoalKind::DelegatedStep { step, .. }) if step.repeats())
     }
 
-    /// Whether it waits for its next round, and leaves the ship to the other goals until then.
-    fn rests(&self, solar_system_id: u64) -> bool {
-        matches!(current_step(&self.goal), Some(GoalKind::DelegatedStep { next: Some(next), .. })
-            if !next.is_due(now_ms(), solar_system_id))
+    /// Its next round, once it has flown one.
+    fn next_round(&self) -> Option<&NextRound> {
+        match current_step(&self.goal) {
+            Some(GoalKind::DelegatedStep { next, .. }) => next.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// When its next round is due (Unix ms), if it waits for that and leaves the ship to the other goals until then.
+    pub(crate) fn rests_until(&self, solar_system_id: Option<u64>) -> Option<u64> {
+        let next = self.next_round()?;
+        (!next.is_due(now_ms(), solar_system_id.unwrap_or(next.solar_system_id))).then_some(next.due_ms)
+    }
+
+    /// How many steps of its mission are done.
+    pub(crate) fn steps_done(&self) -> usize {
+        match self.goal {
+            GoalKind::Sequence { cursor, .. } => cursor,
+            _ => 0,
+        }
     }
 }
 
@@ -3147,7 +3163,7 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
         // Emit `decision/mode` on mode transitions ("Escape" | "Mission" | "Rest") for budget/alarm parity.
         let next_mode: &'static str = if escape.active {
             "Escape"
-        } else if state.goals.iter().any(|goal| !goal.rests(world.snap.solar_system_id)) {
+        } else if state.goals.iter().any(|goal| goal.rests_until(Some(world.snap.solar_system_id)).is_none()) {
             "Mission"
         } else {
             "Rest"
@@ -3906,7 +3922,7 @@ fn sync_recent_escape_points(state: &mut ArbiterState) {
 
 /// The goals that want the ship now, the most urgent one first.
 fn want_ship(goals: &[ActiveGoal], solar_system_id: u64) -> impl Iterator<Item = &ActiveGoal> {
-    goals.iter().filter(move |goal| !goal.background && !goal.rests(solar_system_id))
+    goals.iter().filter(move |goal| !goal.background && goal.rests_until(Some(solar_system_id)).is_none())
 }
 
 fn active_step_parked_ok(goals: &[ActiveGoal], solar_system_id: u64) -> Option<usize> {
@@ -6892,6 +6908,139 @@ mod tests {
         let since_start_s = |record: &Value| (record["ts_ms"].as_f64().unwrap() - log[0]["ts_ms"].as_f64().unwrap()) / 1e3;
         let records = log.iter().filter(|record| record["name"] == name);
         records.map(|r| (r["payload"]["goal_id"].as_str().unwrap().to_owned(), since_start_s(r))).collect()
+    }
+
+    /// A stack file that missions are put on without a priority, and the daemon's list of goals that follows it.
+    struct SharedStack {
+        dir: std::path::PathBuf,
+        watch: StackWatch,
+        state: ArbiterState,
+        status: DaemonStatus,
+    }
+
+    impl SharedStack {
+        const FLIGHT: &str = r#"[{"do": "undock"}, {"do": "wait", "seconds": 9}, {"do": "shade"}]"#;
+        const ROUND: &str = r#"[{"do": "undock"}, {"do": "wreck_round", "repeat": true}]"#;
+
+        fn new(tag: &str) -> Self {
+            let dir = temp_dir(tag);
+            crate::stack::save_stack_file(&dir.join("stack.toml"), &crate::stack::StackFile::default()).unwrap();
+            let watch = StackWatch { path: dir.join("stack.toml"), ..StackWatch::default() };
+            let status = DaemonStatus { solar_system_id: Some(5), ..DaemonStatus::for_current_process("", 0, None) };
+            Self { dir, watch, state: ArbiterState::default(), status }
+        }
+
+        fn saved(&mut self) -> crate::stack::SavedWork {
+            self.state.save(&self.dir.join("daemon_state.json")).unwrap();
+            crate::daemon::write_daemon_status(&self.dir.join("status.json"), &self.status);
+            crate::stack::SavedWork::load(&self.dir.join("status.json")).unwrap()
+        }
+
+        /// Puts a mission on the stack, and lets the daemon take that up. Returns what is on it then.
+        fn add(&mut self, id: &str, mission: &str) -> Vec<(String, u32)> {
+            std::fs::write(self.dir.join(format!("{id}.json")), mission).unwrap();
+            self.add_file(id, &format!("{id}.json"))
+        }
+
+        fn add_file(&mut self, id: &str, file: &str) -> Vec<(String, u32)> {
+            let (path, saved) = (self.watch.path.clone(), self.saved());
+            let mut stack = crate::stack::load_stack_file(&path).unwrap();
+            let entry =
+                crate::stack::StackFileEntry { id: id.into(), priority: 0, path: file.into(), params: BTreeMap::new() };
+            stack.share(entry, |entry| saved.progress(&path, entry)).unwrap();
+            crate::stack::save_stack_file(&path, &stack).unwrap();
+            let state_path = self.dir.join("daemon_state.json");
+            let options = RunOptions::default();
+            self.watch.follow(&mut self.state, &state_path, &mut HashMap::new(), &mut self.status, None, &options);
+            stack.missions.into_iter().map(|entry| (entry.id, entry.priority)).collect()
+        }
+
+        fn end(&mut self, id: &str) {
+            let idx = self.state.goals.iter().position(|goal| goal.id == id).unwrap();
+            retire(&mut self.state, idx, &mut self.status, &RunOptions::default());
+        }
+
+        /// What each mission on the stack does now, how many steps it has left, and when it is due.
+        fn list(&mut self) -> Vec<(String, crate::stack::StackedState, usize, Option<u64>)> {
+            let (path, saved) = (self.watch.path.clone(), self.saved());
+            let stack = crate::stack::load_stack_file(&path).unwrap();
+            let progress = stack.missions.iter().map(|entry| saved.progress(&path, entry).unwrap());
+            progress.map(|p| (p.id, p.state, p.steps_left.len(), p.due_ms)).collect()
+        }
+    }
+
+    #[test]
+    fn one_flight_at_a_time_shares_the_stack_with_the_missions_for_the_machines() {
+        use crate::stack::StackedState::{Ended, Flies, Machines};
+        let is = |list: &[(&str, u32)]| list.iter().map(|(id, p)| ((*id).to_owned(), *p)).collect::<Vec<_>>();
+        let mut stack = SharedStack::new("share");
+        let print = prints(4);
+        assert_eq!(stack.add("print-1", &print), is(&[("print-1", 2)]));
+        assert_eq!(stack.add("fly-1", SharedStack::FLIGHT), is(&[("fly-1", 1), ("print-1", 2)]));
+        assert_eq!(stack.add("print-2", &print), is(&[("fly-1", 1), ("print-1", 2), ("print-2", 3)]));
+        for (id, done) in [("fly-1", 1), ("print-1", 3)] {
+            let goal = stack.state.goals.iter_mut().find(|goal| goal.id == id).unwrap();
+            let GoalKind::Sequence { cursor, .. } = &mut goal.goal else { panic!("{goal:?}") };
+            *cursor = done;
+        }
+        let flight = ("fly-1".to_owned(), Flies, 2, None);
+        let machines = [("print-1".to_owned(), Machines, 1, None), ("print-2".to_owned(), Machines, 4, None)];
+        assert_eq!(stack.list(), [&[flight], &machines[..]].concat());
+
+        // The next flight takes the place of the first, and the prints go on where they were.
+        assert_eq!(stack.add("fly-2", SharedStack::FLIGHT), is(&[("fly-2", 1), ("print-1", 2), ("print-2", 3)]));
+        assert_eq!(stack.list(), [&[("fly-2".to_owned(), Flies, 3, None)], &machines[..]].concat());
+        // What has ended goes, also when its file is gone.
+        stack.end("print-1");
+        stack.end("fly-2");
+        std::fs::remove_file(stack.dir.join("print-1.json")).unwrap();
+        assert_eq!(stack.list()[1], ("print-1".to_owned(), Ended, 0, None));
+        assert_eq!(stack.add("print-3", &print), is(&[("print-2", 3), ("print-3", 4)]));
+        // The same id again takes its own place.
+        assert_eq!(stack.add("print-2", &prints(2)), is(&[("print-2", 3), ("print-3", 4)]));
+        assert_eq!(stack.add_file("print-3", "fly-1.json"), is(&[("print-3", 1), ("print-2", 3)]));
+        assert_eq!(stack.add("print-3", &print), is(&[("print-2", 3), ("print-3", 4)]));
+        assert_eq!(stack.add("print-2", SharedStack::FLIGHT), is(&[("print-2", 1), ("print-3", 4)]));
+        std::fs::remove_file(stack.dir.join("print-3.json")).unwrap();
+        let (path, saved) = (stack.watch.path.clone(), stack.saved());
+        let entries = crate::stack::load_stack_file(&path).unwrap().missions;
+        let error = saved.progress(&path, &entries[1]).unwrap_err();
+        assert!(format!("{error:#}").contains("print-3"), "one that has not ended needs its file: {error:#}");
+        let _ = std::fs::remove_dir_all(&stack.dir);
+    }
+
+    #[test]
+    fn a_round_that_repeats_joins_the_flights_and_wants_the_ship_only_when_it_is_due() {
+        use crate::stack::StackedState::{Flies, Rests};
+        let is = |list: &[(&str, u32)]| list.iter().map(|(id, p)| ((*id).to_owned(), *p)).collect::<Vec<_>>();
+        let mut stack = SharedStack::new("share_round");
+        stack.add("fly-1", SharedStack::FLIGHT);
+        assert_eq!(stack.add("round-1", SharedStack::ROUND), is(&[("fly-1", 1), ("round-1", 2)]));
+        assert_eq!(stack.list()[1], ("round-1".to_owned(), Flies, 2, None));
+        stack.add("print", &prints(1));
+        for (due_ms, solar_system_id, state) in
+            [(now_ms() + 60_000, 5, Rests), (now_ms() - 60_000, 5, Flies), (now_ms() - 60_000, 6, Rests)]
+        {
+            let goal = stack.state.goals.iter_mut().find(|goal| goal.id == "round-1").unwrap();
+            let GoalKind::Sequence { cursor, steps } = &mut goal.goal else { panic!("{goal:?}") };
+            let GoalKind::DelegatedStep { next, .. } = &mut steps[1] else { panic!("{steps:?}") };
+            (*cursor, *next) = (1, Some(NextRound { due_ms, solar_system_id, known: Vec::new() }));
+            let due_ms = (state == Rests).then_some(due_ms);
+            assert_eq!(stack.list()[1], ("round-1".to_owned(), state, 1, due_ms));
+        }
+        // A flight leaves the round where it is, and another round takes its place.
+        assert_eq!(stack.add("fly-2", SharedStack::FLIGHT), is(&[("fly-2", 1), ("round-1", 2), ("print", 3)]));
+        // One that was put behind the others on purpose flies after the new one.
+        let path = stack.watch.path.clone();
+        let mut ordered = crate::stack::load_stack_file(&path).unwrap();
+        ordered.missions.push(crate::stack::StackFileEntry { id: "last".into(), priority: 9, ..ordered.missions[0].clone() });
+        crate::stack::save_stack_file(&path, &ordered).unwrap();
+        let expected = [("fly-3", 1), ("round-1", 2), ("print", 3), ("last", 9)];
+        assert_eq!(stack.add("fly-3", SharedStack::FLIGHT), is(&expected));
+        ordered.missions.pop();
+        crate::stack::save_stack_file(&path, &ordered).unwrap();
+        assert_eq!(stack.add("round-2", SharedStack::ROUND), is(&[("fly-2", 1), ("round-2", 2), ("print", 3)]));
+        let _ = std::fs::remove_dir_all(&stack.dir);
     }
 
     #[tokio::test(start_paused = true)]

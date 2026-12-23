@@ -13,7 +13,7 @@ use gmind_mission::{
     DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S, DaemonConfig, EventSignals,
     ExecutionPlan, LEASE_HEARTBEAT_MAX_AGE, LeaseHeartbeat, LintOptions, LogSink, LoggingClient,
     OfficerKeypair, PeerEntry, PeerKind, PluginHook, ReconnectState, RunOptions, STEP_DOCS, SafetyLimits, SafetyVerdict,
-    Severity, ShadowConfig, StackFile, StackFileEntry, StackedMission, StackedPlan, StepLane,
+    SavedWork, Severity, ShadowConfig, StackFile, StackFileEntry, StackedMission, StackedPlan, StackedState, StepLane,
     SwapOptions, TribeRoster, UpdateChannel, WaypointDetourHook, apply_plan, apply_stack_plan,
     build_officer_entry, build_plan, build_stack_plan, check_daemon_health, clear_control_file,
     default_atlas_path, default_daemon_dir, default_missions_dir, default_overlay_path,
@@ -21,7 +21,7 @@ use gmind_mission::{
     explain_mission, explain_stack, format_mission_diff, format_mission_text, format_plan_diff,
     ghost_world, import_pack, lint_mission, list_pack_missions, load_default_atlas,
     load_default_overlay, load_default_roster, load_overlay_from, load_roster_from,
-    load_stack_file, load_stacked_missions_from_file, mission_json_schema, mission_sha256,
+    load_stack_file, load_stacked_missions_from_file, lock_stack_file, mission_json_schema, mission_sha256,
     parse_cli_mission_spec, parse_mission_doc_file, parse_mission_doc_str, parse_officer_snippet, probe_live_wire_schema,
     read_daemon_status, read_safety_snapshot, replay_wire_logs, resolve_mission_path, run_arbiter_daemon_session,
     run_mission, run_shadow_session, run_stack_watched, run_update, save_overlay_to,
@@ -558,14 +558,16 @@ enum StackCommand {
         json: bool,
     },
 
-    /// Add (or update) a prioritized mission entry inside a TOML stack manifest file.
+    /// Put a mission on the stack that the daemon flies. One that flies takes the place of the one that flies now,
+    /// and one that only works the printers and refineries joins the others and runs beside it.
     Add {
         /// Path to the stack manifest file (created if missing).
         file: PathBuf,
-        /// Explicit priority (1 is highest; 0 is reserved for safety).
+        /// Put it at this priority instead (1 is the most urgent; 0 is reserved for safety) and leave the others as
+        /// they are.
         #[arg(long)]
-        priority: u32,
-        /// Optional short mission identifier (defaults to file stem).
+        priority: Option<u32>,
+        /// Optional short mission identifier (defaults to the mission's name or its file stem).
         #[arg(long)]
         id: Option<String>,
         /// Parameter bindings as KEY=VALUE (repeatable).
@@ -575,9 +577,27 @@ enum StackCommand {
         /// (repeatable). Takes the place of what was last added this way.
         #[arg(long = "step", value_name = "STEP", conflicts_with_all = ["mission", "params"])]
         steps: Vec<String>,
+        /// Status file of the daemon, which tells what it is done with (defaults to GMIND_DAEMON_DIR/daemon.status.json).
+        #[arg(long)]
+        status: Option<PathBuf>,
+        /// Print the id and what is on the stack now as JSON.
+        #[arg(long)]
+        json: bool,
         /// Path to the mission file to add to the stack.
         #[arg(required_unless_present = "steps")]
         mission: Option<PathBuf>,
+    },
+
+    /// Show what is on the stack, and what the daemon still has to do of each mission.
+    List {
+        /// Path to the stack manifest file.
+        file: PathBuf,
+        /// Status file of the daemon (defaults to GMIND_DAEMON_DIR/daemon.status.json).
+        #[arg(long)]
+        status: Option<PathBuf>,
+        /// Print it as JSON.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Remove a mission by id from a TOML stack manifest file.
@@ -3975,17 +3995,12 @@ async fn cmd_stack(
             }
             Ok(())
         }
-        StackCommand::Add {
-            file,
-            priority,
-            id,
-            params,
-            steps,
-            mission,
-        } => {
-            if priority == 0 {
+        StackCommand::Add { file, priority, id, params, steps, status, json: as_json, mission } => {
+            if priority == Some(0) {
                 bail!("priority 0 is reserved for safety; use 1 or higher");
             }
+            let _locked = lock_stack_file(&file)?;
+            let is_named = id.is_some();
             let (mission, id) = match mission {
                 Some(mission) => (resolve_cli_mission(&mission)?, id),
                 None => {
@@ -3994,40 +4009,77 @@ async fn cmd_stack(
                     (path, id.or_else(|| Some(format!("{kind}-{}", now_unix_ms() / 1_000))))
                 }
             };
-            let parsed_params = parse_cli_params(&params)?;
-            let loaded = parse_mission_doc_file(&mission, &parsed_params)?;
-            let entry_id = id
-                .or(loaded.name)
-                .or_else(|| {
-                    mission
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| format!("mission-p{priority}"));
-            let mut stack = if file.exists() {
-                load_stack_file(&file)?
+            let params = parse_cli_params(&params)?;
+            let loaded = parse_mission_doc_file(&mission, &params)?;
+            let stem = || mission.file_stem().and_then(|stem| stem.to_str()).map(str::to_owned);
+            let id = id.or(loaded.name).or_else(stem).context("the mission has no name: give it an --id")?;
+            // The daemon looks for it from the folder of the stack file.
+            let is_there = file.parent().is_some_and(|folder| folder.join(&mission).exists());
+            let path = if is_there { mission } else { std::path::absolute(&mission)? }.display().to_string();
+            let mut entry = StackFileEntry { id, priority: priority.unwrap_or(1), path, params };
+            let saved = SavedWork::load(&daemon_status_file(status)?)?;
+            let progress = |entry: &StackFileEntry| saved.progress(&file, entry);
+            if progress(&entry)?.state == StackedState::Ended {
+                if is_named {
+                    bail!("the daemon is done with this mission under the id \"{}\": give it another --id", entry.id);
+                }
+                entry.id = format!("{}-{}", entry.id, now_unix_ms() / 1_000);
+            }
+
+            let mut stack = if file.exists() { load_stack_file(&file)? } else { StackFile::default() };
+            let before: Vec<String> = stack.missions.iter().map(|m| m.id.clone()).collect();
+            let id = entry.id.clone();
+            // The last steps by hand were in the same file, so these take their place.
+            for old in stack.missions.iter_mut().filter(|m| !steps.is_empty() && m.path == entry.path) {
+                old.id = id.clone();
+            }
+            if priority.is_some() {
+                stack.missions.retain(|m| m.id != id);
+                stack.missions.push(entry);
+                stack.missions.sort_by_key(|m| m.priority);
             } else {
-                StackFile::default()
-            };
-            let path = mission.display().to_string();
-            stack.missions.retain(|m| m.id != entry_id && (steps.is_empty() || m.path != path));
-            stack.missions.push(StackFileEntry {
-                id: entry_id.clone(),
-                priority,
-                path,
-                params: parsed_params,
-            });
-            stack.missions.sort_by_key(|m| m.priority);
+                stack.share(entry, progress)?;
+            }
             save_stack_file(&file, &stack)?;
-            println!(
-                "Added P{priority} \"{entry_id}\" ({}) to {}",
-                mission.display(),
-                file.display()
-            );
+            if as_json {
+                let missions = stack.missions.iter().map(progress).collect::<Result<Vec<_>>>()?;
+                println!("{}", serde_json::to_string_pretty(&json!({"id": id, "missions": missions}))?);
+                return Ok(());
+            }
+            for entry in &stack.missions {
+                if entry.id == id {
+                    println!("Added P{} \"{id}\" ({}) to {}", entry.priority, entry.path, file.display());
+                }
+            }
+            for gone in before.iter().filter(|before| !stack.missions.iter().any(|m| m.id == **before)) {
+                println!("Took off \"{gone}\"");
+            }
+            Ok(())
+        }
+        StackCommand::List { file, status, json: as_json } => {
+            let saved = SavedWork::load(&daemon_status_file(status)?)?;
+            let stack = load_stack_file(&file)?;
+            let missions = stack.missions.iter().map(|entry| saved.progress(&file, entry));
+            let missions = missions.collect::<Result<Vec<_>>>()?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&json!({"missions": missions}))?);
+                return Ok(());
+            }
+            for mission in &missions {
+                let due_min = mission.due_ms.unwrap_or(0).saturating_sub(now_unix_ms()) / 60_000;
+                let now = match mission.state {
+                    StackedState::Flies => "flies the ship".to_owned(),
+                    StackedState::Rests => format!("flies its next round in {due_min} min"),
+                    StackedState::Machines => "works the printers and refineries".to_owned(),
+                    StackedState::Ended => "is over".to_owned(),
+                };
+                let (left, steps) = (mission.steps_left.len(), mission.steps);
+                println!("P{} \"{}\" {now}, {left} of {steps} step(s) left", mission.priority, mission.id);
+            }
             Ok(())
         }
         StackCommand::Remove { file, id } => {
+            let _locked = lock_stack_file(&file)?;
             let mut stack = load_stack_file(&file)?;
             let before = stack.missions.len();
             stack.missions.retain(|m| m.id != id);
@@ -4395,16 +4447,17 @@ fn cmd_update(
     Ok(())
 }
 
+fn daemon_status_file(given: Option<PathBuf>) -> Result<PathBuf> {
+    given.map_or_else(|| Ok(default_daemon_dir()?.join("daemon.status.json")), Ok)
+}
+
 fn cmd_daemon_status(
     status: Option<&Path>,
     log: Option<&Path>,
     max_stale_s: Option<u64>,
     as_json: bool,
 ) -> Result<()> {
-    let path = match status {
-        Some(p) => p.to_path_buf(),
-        None => default_daemon_dir()?.join("daemon.status.json"),
-    };
+    let path = daemon_status_file(status.map(Path::to_path_buf))?;
     if let Some(stale_s) = max_stale_s {
         let health = check_daemon_health(&path, log, stale_s);
         if as_json {

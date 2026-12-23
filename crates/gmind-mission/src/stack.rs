@@ -10,6 +10,8 @@
 //! strictly by priority, and `build_stack_plan` / `explain_stack` show the exact merged execution
 //! order and conflict resolutions before anything moves.
 
+use crate::arbiter::{ActiveGoal, ArbiterState, mission_to_active_goal};
+use crate::daemon::read_daemon_status;
 use crate::exec::fit::fit_collected;
 use crate::lint::{LintOptions, Severity, lint_mission};
 use crate::mission::{Mission, derive_mission_permissions, mission_sha256, parse_mission_doc_file};
@@ -23,14 +25,15 @@ use crate::runner::{
 use crate::safety::{
     SafetySnapshot, SafetyVerdict, evaluate_inflight, evaluate_preflight, read_safety_snapshot,
 };
-use crate::step::{ModuleTarget, Step, refuse_repeating};
+use crate::step::{MissionStep, ModuleTarget, Step, refuse_repeating};
 use anyhow::{Context, Result, bail};
 use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// On-disk declarative stack manifest (`stack.toml`) listing active missions and priorities.
@@ -260,10 +263,143 @@ pub fn save_stack_file(path: &Path, stack: &StackFile) -> Result<()> {
         .with_context(|| format!("writing stack file {}", path.display()))
 }
 
-/// Resolves all missions referenced in a `StackFile` relative to `base_dir`.
+/// Keeps other programs from changing the stack file at `path` until the lock is dropped. Reading it needs none.
+pub fn lock_stack_file(path: &Path) -> Result<File> {
+    let lock = path.with_extension("toml.lock");
+    let locked = File::create(&lock).and_then(|file| file.lock().map(|()| file));
+    locked.with_context(|| format!("locking {}", lock.display()))
+}
+
+/// The mission of an entry in the stack file at `stack`, which names it by its full path or from its own folder.
+fn load_entry(stack: &Path, entry: &StackFileEntry) -> Result<Mission> {
+    let path = stack.parent().unwrap_or_else(|| Path::new(".")).join(&entry.path);
+    parse_mission_doc_file(&path, &entry.params)
+        .with_context(|| format!("loading stacked mission \"{}\" ({})", entry.id, path.display()))
+}
+
+/// What a mission on the stack does now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StackedState {
+    /// It flies the ship, or waits for its turn to.
+    Flies,
+    /// It has flown a round and waits until the next one is due.
+    Rests,
+    /// It only works the printers and refineries, beside the one that flies.
+    Machines,
+    /// The daemon has done it or given it up, and does not take it up again under this id.
+    Ended,
+}
+
+/// How far the daemon is with a mission on its stack.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StackProgress {
+    pub id: String,
+    pub priority: u32,
+    pub state: StackedState,
+    /// Whether it ends in a round that comes back for as long as it is on the stack.
+    pub repeats: bool,
+    /// When the round that it waits for is due (Unix ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due_ms: Option<u64>,
+    /// How many steps it has.
+    pub steps: usize,
+    pub steps_left: Vec<MissionStep>,
+}
+
+/// What the daemon last saved of its work.
+pub struct SavedWork {
+    state: ArbiterState,
+    solar_system_id: Option<u64>,
+}
+
+impl SavedWork {
+    /// Reads it beside the status file of the daemon. Without a daemon there is none.
+    pub fn load(status_file: &Path) -> Result<Self> {
+        let status = read_daemon_status(status_file)?;
+        Ok(Self {
+            state: ArbiterState::load(&status_file.with_file_name("daemon_state.json"))?,
+            solar_system_id: status.and_then(|status| status.solar_system_id),
+        })
+    }
+
+    /// How far the daemon is with an entry of the stack file at `stack`.
+    pub fn progress(&self, stack: &Path, entry: &StackFileEntry) -> Result<StackProgress> {
+        let mut progress = StackProgress {
+            id: entry.id.clone(),
+            priority: entry.priority,
+            state: StackedState::Ended,
+            repeats: false,
+            due_ms: None,
+            steps: 0,
+            steps_left: Vec::new(),
+        };
+        let ended = |sha: &str| self.state.completed_missions.contains(&format!("{}:{sha}", entry.id));
+        let mission = match load_entry(stack, entry) {
+            Ok(mission) => mission,
+            // One that has ended needs its file no longer.
+            Err(error) => {
+                let is_it = |key: &String| key.rsplit_once(':').is_some_and(|(id, _)| id == entry.id);
+                return if self.state.completed_missions.iter().any(is_it) { Ok(progress) } else { Err(error) };
+            }
+        };
+        let sha = mission_sha256(&mission)?;
+        progress.steps = mission.steps.len();
+        progress.repeats = mission.steps.iter().any(|step| step.step.repeats());
+        let is_it = |goal: &&ActiveGoal| goal.id == entry.id && goal.mission_sha256.as_ref() == Some(&sha);
+        let known = self.state.goals.iter().find(is_it).cloned();
+        let goal = known.or_else(|| mission_to_active_goal(&entry.id, 0, &sha, &mission.steps));
+        if let Some(goal) = goal.filter(|_| !ended(&sha)) {
+            progress.due_ms = goal.rests_until(self.solar_system_id);
+            progress.state = match progress.due_ms {
+                Some(_) => StackedState::Rests,
+                None if goal.background => StackedState::Machines,
+                None => StackedState::Flies,
+            };
+            progress.steps_left = mission.steps.into_iter().skip(goal.steps_done()).collect();
+        }
+        Ok(progress)
+    }
+}
+
+impl StackFile {
+    /// Puts a mission on the stack for which nobody gave a priority. One that flies goes first and takes the place of
+    /// the one that flies now. A round that repeats takes the place of the other round, and one that only works the
+    /// machines comes after all others. What has ended goes off the list. `progress` tells how far the daemon is with
+    /// an entry.
+    pub fn share(
+        &mut self,
+        mut new: StackFileEntry,
+        progress: impl Fn(&StackFileEntry) -> Result<StackProgress>,
+    ) -> Result<()> {
+        let part = |of: &StackProgress| (of.repeats, of.repeats || of.state == StackedState::Flies);
+        let (repeats, flies) = part(&progress(&new)?);
+        let (mut place, mut kept) = (None, Vec::new());
+        self.missions.sort_by_key(|entry| entry.priority);
+        for entry in &self.missions {
+            let other = progress(entry)?;
+            if other.state == StackedState::Ended {
+                continue;
+            }
+            let has_its_part = part(&other) == (repeats, flies);
+            if has_its_part && (entry.id == new.id || (flies && place.is_none())) {
+                place = place.or(Some(entry.priority));
+            } else if entry.id != new.id {
+                kept.push(entry.clone());
+            }
+        }
+        let last = kept.iter().map(|entry| entry.priority).max().unwrap_or(1);
+        new.priority = if flies && !repeats { 1 } else { place.unwrap_or(last + 1) };
+        kept.push(new);
+        kept.sort_by_key(|entry| entry.priority);
+        self.missions = kept;
+        Ok(())
+    }
+}
+
+/// Resolves all missions referenced in a `StackFile` relative to its folder.
 pub fn load_stacked_missions_from_file(path: &Path) -> Result<Vec<StackedMission>> {
     let sf = load_stack_file(path)?;
-    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut out = Vec::with_capacity(sf.missions.len());
     for entry in sf.missions {
         if entry.priority == 0 {
@@ -272,13 +408,7 @@ pub fn load_stacked_missions_from_file(path: &Path) -> Result<Vec<StackedMission
                 entry.id
             );
         }
-        let mpath = if Path::new(&entry.path).is_absolute() {
-            PathBuf::from(&entry.path)
-        } else {
-            base_dir.join(&entry.path)
-        };
-        let mission = parse_mission_doc_file(&mpath, &entry.params)
-            .with_context(|| format!("loading stacked mission \"{}\" ({})", entry.id, mpath.display()))?;
+        let mission = load_entry(path, &entry)?;
         out.push(StackedMission {
             id: entry.id,
             priority: entry.priority,

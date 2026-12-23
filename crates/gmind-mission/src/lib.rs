@@ -139,10 +139,10 @@ pub use signature::{
     split_signed_mission_text, validate_officer_entry, verify_signed_mission_text,
 };
 pub use stack::{
-    HotReloadEvent, MergedStep, ResourceClaim, ResourceConflict, ScheduledAction, StackFile,
-    StackFileEntry, StackRunReport, StackedMission, StackedMissionSummary, StackedPlan, StepLane,
-    WatchedStackReport, apply_stack_plan, build_stack_plan, explain_stack, load_stack_file,
-    load_stacked_missions_from_file, merge_mission_stack, parse_cli_mission_spec,
+    HotReloadEvent, MergedStep, ResourceClaim, ResourceConflict, SavedWork, ScheduledAction, StackFile,
+    StackFileEntry, StackProgress, StackRunReport, StackedMission, StackedMissionSummary, StackedPlan, StackedState,
+    StepLane, WatchedStackReport, apply_stack_plan, build_stack_plan, explain_stack, load_stack_file,
+    load_stacked_missions_from_file, lock_stack_file, merge_mission_stack, parse_cli_mission_spec,
     run_stack_watched, save_stack_file, step_lane_and_resources,
 };
 pub use step::{
