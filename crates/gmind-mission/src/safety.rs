@@ -830,7 +830,7 @@ async fn certify_beam_live(
     if let Some(here) = snapshot.position
         && !snapshot.nearby_players.is_empty()
     {
-        place_players(client, here, &mut snapshot.nearby_players).await;
+        place_ships(client, here, &mut snapshot.nearby_players).await;
     }
     if snapshot.nearby_players.iter().all(|p| p.position.is_some()) {
         let mut ws = snapshot.to_world_state(avoid_zones);
@@ -1703,13 +1703,13 @@ fn group_fire(
     Some(Exposure { held_s: group_fire::hold_left_s(since_landing), ..danger })
 }
 
-/// Asks the game where the first of these players are, as many as one batch takes, for a ship at `here`.
-async fn place_players(client: &mut impl GhostClient, here: [f64; 3], players: &mut [NearbyShipSummary]) {
-    let near = players.iter().take(MAX_BATCH_CALLS);
-    let asks: Vec<(&str, Value)> = near.map(|p| ("get_direction", json!({"ball_id": p.ball_id}))).collect();
+/// Asks the game where the first of these ships are, as many as one batch takes, for our own at `here`.
+pub(crate) async fn place_ships(client: &mut impl GhostClient, here: [f64; 3], ships: &mut [NearbyShipSummary]) {
+    let near = ships.iter().take(MAX_BATCH_CALLS);
+    let asks: Vec<(&str, Value)> = near.map(|ship| ("get_direction", json!({"ball_id": ship.ball_id}))).collect();
     let ways = client.call_batch(&asks).await.unwrap_or_default();
-    for (player, way) in players.iter_mut().zip(ways) {
-        player.position = way.ok().and_then(|way| place_told(&way, here)).map(|body| body.center);
+    for (ship, way) in ships.iter_mut().zip(ways) {
+        ship.position = way.ok().and_then(|way| place_told(&way, here)).map(|body| body.center);
     }
 }
 
@@ -1723,7 +1723,7 @@ pub(crate) async fn see_company(
     let (here, danger) = (snap.position?, snap.danger.as_ref()?);
     let mut players = snap.all_players.clone();
     players.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
-    place_players(client, here, &mut players).await;
+    place_ships(client, here, &mut players).await;
     Some(Company::new(here, players, limits.arms.clone(), danger))
 }
 

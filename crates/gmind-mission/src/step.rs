@@ -858,7 +858,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
         kind: "wreck_round",
         executable: true,
         fields: "lookouts, return_to?, room?, standoff_m?, refuel?, fuel_floor_kg?, min_fd_per_min?, cast_over_m?, nearby_m?, scanner_id?, repeat?",
-        summary: "Scan the lookouts of any number of wreck fields, rank wrecks by yield/min, skip raider-guarded wrecks, loot, and return, once or for as long as the daemon has it on its stack",
+        summary: "Scan the lookouts of any number of wreck fields, rank wrecks by yield/min, loot them unless raiders there could kill the ship, and return, once or for as long as the daemon has it on its stack",
     },
     StepDoc {
         kind: "kite_drill",

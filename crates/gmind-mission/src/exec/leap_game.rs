@@ -1269,6 +1269,7 @@ impl LeapGame {
             }
             _ => (self.wrecks.iter().map(|w| (w.0, w.2)))
                 .chain(self.players_now())
+                .chain(self.now_at(&self.raiders))
                 .find(|ball| ball.0 == id)
                 .map(|ball| ball.1)
                 .or_else(|| self.cans.iter().find(|can| can.0 == id).map(|can| can.1))

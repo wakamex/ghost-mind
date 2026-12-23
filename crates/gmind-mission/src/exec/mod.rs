@@ -83,7 +83,7 @@ pub struct ExecContext<'a> {
     pub limits: SafetyLimits,
     /// Chronological `(solar_system_id, position)` breadcrumbs recorded during this run for `Backtrack`.
     pub track: Vec<(u64, Vec3)>,
-    /// Container ball IDs already emptied or skipped as raider-guarded during this run.
+    /// Container ball IDs already emptied or given up during this run.
     pub emptied_containers: HashSet<String>,
     /// Consecutive position/distance samples for `speed: null` nearby ships (build 3871971+),
     /// used to verify `parked_ok` without re-sleeping on every poll.
