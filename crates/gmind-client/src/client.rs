@@ -236,9 +236,11 @@ impl Client {
             let Some(wait) = refused.iter().map(|&(_, wait)| wait).max() else {
                 break;
             };
-            // A cooldown ends for all of them at once. Room on the connection comes back call by call.
-            let room = outcomes.iter().filter_map(|r| room_wait(r.as_ref().err()?)).sum();
-            tokio::time::sleep(wait.max(room)).await;
+            // A cooldown ends for all of them at once. Room on the connection comes back request by request, and the
+            // game counts the batch itself as one more.
+            let mut room: Vec<Duration> = outcomes.iter().filter_map(|r| room_wait(r.as_ref().err()?)).collect();
+            room.extend(room.first().copied());
+            tokio::time::sleep(wait.max(room.iter().sum())).await;
             let again: Vec<_> = refused.iter().map(|&(i, _)| calls[i].clone()).collect();
             for ((i, _), outcome) in refused.into_iter().zip(self.send_batch(&again).await?) {
                 outcomes[i] = outcome;
@@ -1024,8 +1026,8 @@ mod unix_tests {
         assert_eq!(err.to_string(), NO_CONNECTION);
     }
 
-    /// The game takes so many requests at once on a connection, and more at a steady rate. Its answers are those
-    /// of the live client, which counts slower: 40 at once and 20 a second.
+    /// The game takes so many requests at once on a connection, and more at a steady rate. A batch counts as one more
+    /// than it has calls. Its answers are those of the live client, which counts slower: 40 at once and 20 a second.
     #[tokio::test]
     async fn requests_over_the_limit_of_a_connection_go_through_when_there_is_room() {
         const BURST: f64 = 40.0;
@@ -1035,9 +1037,13 @@ mod unix_tests {
         let game = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let (mut room, mut at, mut lone_refusals, mut messages) = (BURST, Instant::now(), 0, 0);
+            let (mut was_short, mut short_again) = (false, 0);
             while let Some(message) = read_frame(&mut stream).await {
                 room = (room + at.elapsed().as_secs_f64() * RATE_PER_S).min(BURST);
                 at = Instant::now();
+                let is_short = room < message.as_array().map_or(1, |calls| calls.len() + 1) as f64;
+                short_again += usize::from(was_short && is_short);
+                was_short = is_short;
                 let refusal = json!({
                     "code": -32002,
                     "message": "Too many requests on this connection",
@@ -1050,6 +1056,7 @@ mod unix_tests {
                     write_frame(&mut stream, &json!({"jsonrpc": "2.0", "id": null, "error": refusal})).await;
                     continue;
                 }
+                room -= f64::from(u8::from(message.is_array()));
                 let mut answer = |request: &Value| {
                     if room < 1.0 {
                         return json!({"jsonrpc": "2.0", "id": request["id"], "error": refusal});
@@ -1064,7 +1071,7 @@ mod unix_tests {
                 };
                 write_frame(&mut stream, &reply).await;
             }
-            lone_refusals
+            (lone_refusals, short_again)
         });
 
         let mut client = Client::connect_unix(&dir.path().join("game.sock")).await.unwrap();
@@ -1076,11 +1083,13 @@ mod unix_tests {
             assert!(replies.iter().zip(&reads).all(|(reply, read)| told(reply, read.0)), "{replies:?}");
             assert!(told(&client.call("get_ship_state", json!({})).await, "get_ship_state"));
         }
-        // 132 requests, of which 40 go at once.
+        // 144 requests, of which 40 go at once.
         let took_s = started.elapsed().as_secs_f64();
         assert!((0.4..1.5).contains(&took_s), "took {took_s:.2} s");
         drop(client);
-        assert!(game.await.unwrap() > 0, "no batch was refused as a whole");
+        let (lone_refusals, short_again) = game.await.unwrap();
+        assert!(lone_refusals > 0, "no batch was refused as a whole");
+        assert_eq!(short_again, 0, "what was refused came again before there was room for it");
     }
 
     #[tokio::test]
