@@ -27,7 +27,7 @@ use crate::duel::{
     DuelAction, DuelAssessment, DuelPolicy, InFightLensTracker, evaluate_duel_gate,
     normalize_attacker_name,
 };
-use crate::exec::combat::{SHOT_MIN_CAP_MJ, shoot_back};
+use crate::exec::combat::{NO_TARGET, SHOT_MIN_CAP_MJ, shoot_back};
 use crate::exec::dock::undock;
 use crate::exec::fit::fit_collected;
 use crate::exec::laid_cast::LEFT_BEHIND;
@@ -3482,6 +3482,7 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
                             || err_text.contains("cast split refused")
                             || err_text.contains("cast quote refused")
                             || err_text.contains("no harvestable")
+                            || err_text.contains(NO_TARGET)
                             || err_text.contains(CAUGHT_BY_OTHERS)
                             || err_text.contains(LEFT_BEHIND)
                             || is_bingo_fuel;
@@ -8698,13 +8699,18 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn daemon_tries_a_failed_goal_again_only_when_that_can_help() {
         const MINE: &str = r#"[{"do": "harvest", "kind": "Grist", "stock": 1, "yields": {"Grist": 1}}]"#;
+        const SHOOT: &str = r#"[{"do": "kite_drill", "types": ["Frail Mycena"]}]"#;
         const SWITCH: &str = r#"[{"do": "set_module_online", "module": "Leap", "online": false}]"#;
         for (tag, mission, refusal, attempts) in [
             ("nothing_to_mine", MINE, "", 1),
+            ("nothing_to_shoot", SHOOT, "", 1),
             ("no_such_module", SWITCH, "no such module", 2),
             ("module_busy", SWITCH, "module busy", 5),
         ] {
             let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            if mission == SHOOT {
+                game.fit_railgun("fire_weapon");
+            }
             for _ in 0..10 {
                 let refusal = GameError::new(-32000, "game_error", refusal);
                 game.mock.push_error("set_module_online", refusal);

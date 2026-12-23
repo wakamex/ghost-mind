@@ -4,7 +4,6 @@
 //! invariants, portability (warning or failing on hardcoded IDs and raw `call` steps), and safe
 //! shaded endings.
 
-use crate::exec::combat;
 use crate::mission::{Mission, check_mission_permissions};
 use crate::step::{MissionStep, Step, parse_mission_str};
 use serde::Serialize;
@@ -432,36 +431,13 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     });
                 }
             }
-            Step::KiteDrill {
-                target_ball_id,
-                leap_backoff,
-                hop_trigger_m,
-                min_range_m,
-                max_range_m,
-                ..
-            } => {
+            Step::KiteDrill { target_ball_id, .. } => {
                 if target_ball_id.is_some() {
                     diagnostics.push(Diagnostic {
                         severity: strict_sev,
                         step: Some(idx),
                         code: "non_portable_id".into(),
                         message: "kite_drill uses a hardcoded target_ball_id".into(),
-                    });
-                }
-                let back_off_m = combat::back_off_m(*leap_backoff, *hop_trigger_m, *min_range_m);
-                let reach_m = combat::drill_reach_m(max_range_m.unwrap_or(combat::NPCS_LISTED_M), back_off_m);
-                if reach_m > combat::NPCS_LISTED_M {
-                    let listed_km = combat::NPCS_LISTED_M / 1_000.0;
-                    diagnostics.push(Diagnostic {
-                        severity: strict_sev,
-                        step: Some(idx),
-                        code: "kite_drill_out_of_sight".into(),
-                        message: format!(
-                            "kite_drill works up to {:.1} km from its target, but the game lists NPC ships only within \
-                             about {listed_km:.0} km, so it never finds a target farther away and loses one that it \
-                             leaps back from past that",
-                            reach_m / 1_000.0
-                        ),
                     });
                 }
             }
@@ -587,24 +563,6 @@ fn check_positive(val: f64, step: usize, field: &str, out: &mut Vec<Diagnostic>)
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_kite_drill_that_would_lose_sight_of_its_targets_is_flagged() {
-        let flagged = |fields: &str| {
-            let raw = format!(r#"[{{"do": "kite_drill", "types": ["Frail Mycena"]{fields}}}]"#);
-            let report = lint_str(&raw, LintOptions { strict: true });
-            report.diagnostics.iter().any(|d| d.code == "kite_drill_out_of_sight")
-        };
-        for (fields, out_of_sight) in [
-            ("", false),
-            (r#", "max_range_m": 35000, "hop_trigger_m": 15000"#, false),
-            (r#", "max_range_m": 43000"#, true),
-            (r#", "hop_trigger_m": 37000"#, true),
-            (r#", "min_range_m": 37000, "leap_backoff": false"#, false),
-        ] {
-            assert_eq!(flagged(fields), out_of_sight, "{fields}");
-        }
-    }
 
     #[test]
     fn clean_starter_mission_passes_strict_lint() {

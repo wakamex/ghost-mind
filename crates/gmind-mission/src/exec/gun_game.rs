@@ -1,10 +1,11 @@
 //! The shooting part of the test double `LeapGame`: a Railgun on its ship, and NPC ships to shoot at.
 //!
-//! The gun is online 2.6 s after it is switched on. It fires every 4 s and has to be loaded after 4 slugs,
-//! which takes 5 s. A slug leaves 0.5 s after the order at 8 km/s on top of the ship's own velocity, flies
-//! 45 km and hits a ship whose centre it passes within the radius. The game tells of a hit 0.2 s later, and of
-//! a miss nothing. It lists NPC ships within 35 km, from 4.8 s after a landing on, and gives
-//! them an owner, which is one of its factions, but no speed.
+//! The gun is online 2.6 s after it is switched on, and offline 0.2 s after it is switched off. It fires every 4 s
+//! and has to be loaded after 4 slugs, which takes 5 s. A slug leaves 0.5 s after the order at 8 km/s on top of
+//! the ship's own velocity, flies 45 km and hits a ship whose centre it passes within the radius. The game tells
+//! of a hit 0.2 s later, and of a miss nothing. It lists an NPC ship from 4.8 s after the ship comes within 35 km
+//! of it, or lands near it, and then at any distance. It gives NPC ships an owner, which is one of its factions,
+//! but no speed.
 
 use crate::exec::leap_game::{LeapGame, RAILGUN_ID};
 use anyhow::{Result, anyhow};
@@ -14,12 +15,13 @@ use serde_json::{Value, json};
 
 pub(crate) const SLUG_MJ: f64 = 30.0;
 const ONLINE_S: f64 = 2.6;
+const OFFLINE_S: f64 = 0.2;
 const CYCLE_S: f64 = 4.0;
 const LOAD_S: f64 = 5.0;
 const MAGAZINE: u32 = 4;
 const NPC_RADIUS_M: f64 = 25.0;
 const NPCS_SHOWN_M: f64 = 35_000.0;
-const NPCS_LISTED_S: f64 = 4.8;
+pub(crate) const NPCS_LISTED_S: f64 = 4.8;
 /// Unix time at the start.
 const EPOCH_S: f64 = 1_800_000_000.0;
 
@@ -34,12 +36,14 @@ pub(crate) struct Npc {
     pub hull: f64,
     /// When it locks the ship.
     pub locks_s: f64,
+    /// When it first came within the distance at which the game lists it.
+    pub seen_s: Option<f64>,
 }
 
 impl Npc {
     pub fn new(id: &'static str, kind: &'static str, from: Vec3) -> Self {
         let still = [0.0; 3];
-        Self { id, kind, from, velocity: still, swing: still, hull: 1_000.0, locks_s: f64::INFINITY }
+        Self { id, kind, from, velocity: still, swing: still, hull: 1_000.0, locks_s: f64::INFINITY, seen_s: None }
     }
 
     fn at(&self, time_s: f64) -> Vec3 {
@@ -50,6 +54,8 @@ impl Npc {
 pub(crate) struct Gun {
     /// When it is online.
     pub online_s: f64,
+    /// When it goes offline.
+    pub offline_s: f64,
     pub loaded: u32,
     pub spare: u32,
     /// When it can fire again.
@@ -71,6 +77,7 @@ impl Default for Gun {
     fn default() -> Self {
         Self {
             online_s: f64::INFINITY,
+            offline_s: f64::INFINITY,
             loaded: MAGAZINE,
             spare: 46,
             ready_s: 0.0,
@@ -85,7 +92,23 @@ impl Default for Gun {
     }
 }
 
+impl Gun {
+    fn is_online(&self, time_s: f64) -> bool {
+        (self.online_s..self.offline_s).contains(&time_s)
+    }
+}
+
 impl LeapGame {
+    /// Notes when each NPC ship comes within the distance at which the game lists it.
+    pub(crate) fn see_npcs(&mut self) {
+        let (now_s, ship) = (self.time_s, self.position);
+        for npc in self.npcs.iter_mut().filter(|npc| npc.seen_s.is_none()) {
+            if norm(sub(npc.at(now_s), ship)) - NPC_RADIUS_M <= NPCS_SHOWN_M {
+                npc.seen_s = Some(now_s);
+            }
+        }
+    }
+
     /// Where the NPC or player ship `id` is at `time_s`.
     fn ship_at(&self, id: &str, time_s: f64) -> Option<Vec3> {
         let npc = self.npcs.iter().find(|npc| npc.id == id && npc.hull > 0.0).map(|npc| npc.at(time_s));
@@ -100,8 +123,9 @@ impl LeapGame {
     }
 
     pub(crate) fn npcs_listed(&self) -> impl Iterator<Item = Value> {
-        let listed = self.time_s >= self.landed_s + NPCS_LISTED_S;
-        let npcs = self.npcs.iter().filter(move |npc| listed && npc.hull > 0.0).map(|npc| {
+        let (now_s, landed_s) = (self.time_s, self.landed_s);
+        let listed = move |npc: &&Npc| npc.seen_s.is_some_and(|seen_s| now_s >= seen_s.max(landed_s) + NPCS_LISTED_S);
+        self.npcs.iter().filter(move |npc| npc.hull > 0.0 && listed(npc)).map(|npc| {
             let locks = self.time_s >= npc.locks_s;
             json!({
                 "ball_id": npc.id, "type_name": npc.kind, "name": "", "npc": true,
@@ -109,8 +133,7 @@ impl LeapGame {
                 "owner_id": 500_021, "owner_name": "Unknown", "pilot_id": null, "pilot_name": null,
                 "resolved": true, "speed": null, "targeting_me": locks, "attacking_me": locks
             })
-        });
-        npcs.filter(|npc| npc["distance"].as_f64().unwrap() <= NPCS_SHOWN_M)
+        })
     }
 
     /// Lets the slugs arrive.
@@ -131,7 +154,7 @@ impl LeapGame {
     }
 
     fn held_up(&self, gun: &Gun) -> Option<&'static str> {
-        if self.time_s < gun.online_s {
+        if !gun.is_online(self.time_s) {
             Some("offline")
         } else if self.time_s < gun.ready_s {
             Some("cooldown")
@@ -158,14 +181,19 @@ impl LeapGame {
         Some(Ok(match command {
             "set_module_online" => {
                 let on = args["online"] == true;
-                gun.online_s = if on { now_s + ONLINE_S } else { f64::INFINITY };
-                json!({"issued": true, "online": !on, "pending": true, "requested": on})
+                let was = gun.is_online(now_s);
+                if on {
+                    (gun.online_s, gun.offline_s) = (now_s + ONLINE_S, f64::INFINITY);
+                } else {
+                    gun.offline_s = gun.offline_s.min(now_s + OFFLINE_S);
+                }
+                json!({"issued": true, "online": was, "pending": true, "requested": on})
             }
             "list_modules" => {
                 let mut modules = self.fitted();
                 modules.push(json!({
                     "module_id": RAILGUN_ID, "type_name": "Railgun", "group_name": "Weapon",
-                    "online": now_s >= gun.online_s
+                    "online": gun.is_online(now_s)
                 }));
                 json!({"modules": modules})
             }
@@ -183,7 +211,7 @@ impl LeapGame {
                     ]},
                     {"module_id": 103, "name": "Leap Twin Booster", "online": true, "abilities": []},
                     {"module_id": 104, "name": "Leap Twin Booster", "online": true, "abilities": []},
-                    {"module_id": RAILGUN_ID, "name": "Railgun", "online": now_s >= gun.online_s,
+                    {"module_id": RAILGUN_ID, "name": "Railgun", "online": gun.is_online(now_s),
                         "cooldown": held_up == Some("cooldown"), "abilities": [
                             {"ability": "online", "commands": ["set_module_online"], "usable": true},
                             fire

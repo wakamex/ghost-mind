@@ -1079,6 +1079,7 @@ impl LeapGame {
             for (centre, radius) in self.wrecks.iter().map(|wreck| (wreck.2, 0.0)).chain(self.gate) {
                 self.closest_m = self.closest_m.min(norm(sub(centre, self.position)) - radius);
             }
+            self.see_npcs();
             self.happen();
         }
     }

@@ -419,7 +419,7 @@ pub enum Step {
         hop_trigger_m: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_range_m: Option<f64>,
-        /// Distance of the farthest target, by default the 35 km within which the game lists NPC ships.
+        /// Distance of the farthest target, by default 43 km, short of the 45 km that a slug flies.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_range_m: Option<f64>,
     },
