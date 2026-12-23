@@ -486,6 +486,11 @@ impl Drill<'_> {
             let _ = client.call("stop", json!({})).await;
             bail!("kite_drill stopped cleanly: {reason}");
         }
+        // Its targets may attack the ship, so what is told of that calls for no escape after the drill.
+        if let Some(signals) = &options.signals {
+            signals.take_under_fire();
+            signals.take_locked();
+        }
         ctx.lease.tick(client).await;
         let snap = read_safety_snapshot(client, &options.limits).await?;
         let mut without_targets = snap.clone();

@@ -546,13 +546,14 @@ impl Company {
         first.unwrap_or_else(|| self.danger_at(place))
     }
 
-    /// The first of `places` where nobody could hit the ship before it got away.
-    pub fn first_out_of_reach(&self, places: impl IntoIterator<Item = Vec3>) -> Option<Vec3> {
+    /// Whether nobody could hit the ship before it got away, wherever within `around_m` of `place` it is.
+    pub fn is_out_of_reach(&self, place: Vec3, around_m: f64) -> bool {
         let slowest_s = LEAP_STARTS_S[LEAP_STARTS_S.len() - 1];
-        places.into_iter().find(|place| {
-            let players = self.seen_from(*place);
-            fired_on(&weapons(&players, &self.arms), &self.arms, self.leap_out_mps, slowest_s).is_empty()
-        })
+        let mut players = self.seen_from(place);
+        for player in &mut players {
+            player.distance_m = (player.distance_m - around_m).max(0.0);
+        }
+        fired_on(&weapons(&players, &self.arms), &self.arms, self.leap_out_mps, slowest_s).is_empty()
     }
 
     /// Where the ship can go and stay to work on `body`: `wanted`, or else the safest place `gap_m` from its

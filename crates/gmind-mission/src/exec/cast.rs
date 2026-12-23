@@ -2,7 +2,7 @@
 
 use crate::daemon::{LIGHT_SECOND_M, LIGHT_YEAR_M};
 use crate::exec::ExecContext;
-use crate::exec::escape::{check_stop_or_combat_signal, handle_inflight_abort};
+use crate::exec::escape::{Interrupted, check_stop_or_combat_signal, handle_inflight_abort};
 use crate::exec::leap::LONGEST_LOOK_M;
 use crate::exec::nav::{FLIGHTS_ASIDE, MULTIHOP_LEAP_MIN_M, NoWay, fly_aside, square_to, travel_point_multihop};
 use crate::exec::pace::{FIRST_OBJECT, Patience, Trend, up_to, wait_for};
@@ -398,8 +398,11 @@ async fn execute_cast_depth(
                     split_depth + 1,
                 ))
                 .await
-                .map_err(|e| {
-                    anyhow::anyhow!("{CAST_UNREACHABLE} after midpoint split for {label}: {e:#}")
+                .map_err(|error| {
+                    if error.is::<Interrupted>() {
+                        return error;
+                    }
+                    anyhow::anyhow!("{CAST_UNREACHABLE} after midpoint split for {label}: {error:#}")
                 })?;
                 let legs = leg1["legs"].as_u64().unwrap_or(1) + leg2["legs"].as_u64().unwrap_or(1);
                 return Ok(json!({

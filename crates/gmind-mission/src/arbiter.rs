@@ -15,17 +15,16 @@ use crate::duel::{
 use crate::exec::combat::{SHOT_MIN_CAP_MJ, shoot_back};
 use crate::exec::craft::{is_no_active_job_error, start_job};
 use crate::exec::dock::undock;
-use crate::exec::escape::execute_step_with_guard_resume;
 use crate::exec::fit::fit_collected;
 use crate::exec::nav::{DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M, ensure_within_travel, order_flight};
 use crate::exec::wreck::NextRound;
 use crate::guard::{
     LASER_KILL_RANGE_M, cast_away, close_armed_attacker_needs_leap_first, next_escape_seed, open_range_escape_point,
-    recent_escape_points, record_recent_escape_point, should_cast_for_escape, vary_away_escape_point,
+    place_aside, recent_escape_points, record_recent_escape_point, should_cast_for_escape, vary_away_escape_point,
 };
 use crate::mission::mission_sha256;
 use crate::resolve::{SHADE_GAP_M, anti_sun_point, find_cargo_item};
-use crate::runner::RunOptions;
+use crate::runner::{RunOptions, execute_step};
 use crate::safety::{
     CRAFT_VERIFIED_SHADE_K, SafetyLimits, SafetySnapshot, company_in, evaluate_backup_decision, stays_in_shade,
 };
@@ -35,7 +34,7 @@ use anyhow::{Context, Result};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use ghost_world::safety_filter::{
     BACKUP_LEAP_MIN_DISTANCE_M, BackupPlan, BackupPrimitive, ChainState, ProposedAction, RiskEnvelope,
-    SafetyCalibration, SafetyDecision, WorldState, chain, evaluate_safety_filter,
+    SafetyCalibration, SafetyContact, SafetyDecision, WorldState, chain, evaluate_safety_filter,
 };
 use ghost_world::shapes::{Vec3, norm, sub};
 use gmind_client::GhostClient;
@@ -439,8 +438,7 @@ pub enum GoalKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin_system_id: Option<u64>,
     },
-    /// Specialized mission step delegated cleanly to `execute_step_with_guard_resume` so 100% of
-    /// all 27 typed mission steps lift into `ActiveGoal` with zero silent drops.
+    /// A step that the loop has no goal of its own for. The runner's version of it (`runner::execute_step`) flies it.
     DelegatedStep {
         step: Box<Step>,
         #[serde(default)]
@@ -1012,6 +1010,10 @@ impl EscapeMode {
         let ends_anywhere = self.stepped_aside && self.recoverable && self.goal_flies_on;
         let goes_on = self.active && !ends_anywhere && !world.is_held_still();
         if is_needed || (goes_on && leads_to_shade(&world.chain_state)) {
+            let is_attacked = !world.snap.aggressors.is_empty()
+                || world.ws.threats.under_active_fire
+                || world.ws.threats.targeting_me
+                || world.snap.hull_damage > base_hull + 0.5;
             let (contact_label, reason, plan, drops_mission) = match &world.chain_state {
                 ChainState::Open {
                     contact,
@@ -1027,7 +1029,7 @@ impl EscapeMode {
                     "Inflight".into(),
                     "in-flight safety limit triggered".into(),
                     Some(best_backup.clone()),
-                    true,
+                    is_attacked,
                 ),
                 ChainState::Closed { best_backup, .. } => (
                     self.last_contact.clone().unwrap_or_default(),
@@ -1037,10 +1039,6 @@ impl EscapeMode {
                 ),
             };
             // Players who do nothing only interrupt a goal.
-            let is_attacked = !world.snap.aggressors.is_empty()
-                || world.ws.threats.under_active_fire
-                || world.ws.threats.targeting_me
-                || world.snap.hull_damage > base_hull + 0.5;
             let steps_aside = world.ws.threats.leap_first && !is_attacked;
             self.stepped_aside |= steps_aside;
             self.from_someone |= steps_aside || is_attacked;
@@ -1099,7 +1097,7 @@ impl EscapeMode {
             let strain_contact = matches!(
                 world.chain_state,
                 ChainState::Open {
-                    contact: ghost_world::safety_filter::SafetyContact::StrainAndCorruption,
+                    contact: SafetyContact::StrainAndCorruption,
                     ..
                 }
             );
@@ -1159,6 +1157,7 @@ impl EscapeMode {
             // 3. Wrap thermal salve or psyche inoculation when requested (20 s cooldown).
             if let Some(ref b) = backup {
                 if b.use_thermal_salve
+                    && !world.ws.heat_immune
                     && world.ws.thermal_salves > 0
                     && world.now_ms.saturating_sub(self.salve_used_ms) >= 20_000
                 {
@@ -1365,8 +1364,13 @@ impl EscapeMode {
                                     &recent_escape_points(),
                                     next_escape_seed(),
                                 );
-                                record_recent_escape_point(varied);
-                                varied
+                                let company = company_in(&world.ws, &world.snap, &options.limits);
+                                let aside = company
+                                    .filter(|_| steps_aside)
+                                    .and_then(|company| place_aside(&company, &world.ws, here, varied));
+                                let away = aside.unwrap_or(varied);
+                                record_recent_escape_point(away);
+                                away
                             } else {
                                 candidate_point
                             };
@@ -1758,7 +1762,7 @@ pub(crate) async fn execute_arbiter_command(
     client: &mut impl GhostClient,
     world: &ArbiterWorld,
     cmd: &ShipCommand,
-    mut baseline_hull_damage: f64,
+    baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<Value> {
     match cmd {
@@ -1864,15 +1868,7 @@ pub(crate) async fn execute_arbiter_command(
                 floor_kg: None,
                 to_kg: *to_kg,
             };
-            Box::pin(execute_step_with_guard_resume(
-                client,
-                0,
-                &step,
-                &mut baseline_hull_damage,
-                options,
-            ))
-            .await
-            .map(|flown| flown.detail)
+            fly_step(client, &step, baseline_hull_damage, options).await
         }
         ShipCommand::JumpGate {
             target_ball_id,
@@ -1882,15 +1878,7 @@ pub(crate) async fn execute_arbiter_command(
                 target: target_ball_id.clone().map(Target::ByBallId),
                 gate_to: gate_to.clone(),
             };
-            Box::pin(execute_step_with_guard_resume(
-                client,
-                0,
-                &step,
-                &mut baseline_hull_damage,
-                options,
-            ))
-            .await
-            .map(|flown| flown.detail)
+            fly_step(client, &step, baseline_hull_damage, options).await
         }
         ShipCommand::ExecuteStep { step, parked_ok, known_wrecks } => {
             let mut step_opts = RunOptions { known_wrecks: known_wrecks.clone(), ..options.clone() };
@@ -1898,17 +1886,22 @@ pub(crate) async fn execute_arbiter_command(
                 step_opts.limits.parked_ok = true;
                 step_opts.limits.parked_ok_limit = Some(*limit);
             }
-            Box::pin(execute_step_with_guard_resume(
-                client,
-                0,
-                step,
-                &mut baseline_hull_damage,
-                &step_opts,
-            ))
-            .await
-            .map(|flown| flown.detail)
+            fly_step(client, step, baseline_hull_damage, &step_opts).await
         }
     }
+}
+
+/// Flies a step for the loop. In danger the step only stops the ship, and the loop gets it away and starts the step again.
+async fn fly_step(
+    client: &mut impl GhostClient,
+    step: &Step,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<Value> {
+    let mut options = RunOptions { auto_escape: false, ..options.clone() };
+    options.limits.indoors = step.is_indoors();
+    let flown = Box::pin(execute_step(client, 0, step, baseline_hull_damage, &options)).await?;
+    Ok(flown.detail)
 }
 
 /// The goals that want the ship now, the most urgent one first.
@@ -1938,10 +1931,22 @@ fn current_step_mut(goal: &mut GoalKind) -> Option<&mut GoalKind> {
     }
 }
 
+/// The step of the first goal that wants the ship, unless the loop flies it itself.
+fn first_step(goals: &[ActiveGoal], solar_system_id: u64) -> Option<&Step> {
+    match current_step(&want_ship(goals, solar_system_id).next()?.goal)? {
+        GoalKind::DelegatedStep { step, .. } => Some(step),
+        _ => None,
+    }
+}
+
 /// Whether the step of the first goal that wants the ship keeps it inside a structure.
 pub(crate) fn is_indoors(goals: &[ActiveGoal], solar_system_id: u64) -> bool {
-    let step = want_ship(goals, solar_system_id).next().and_then(|goal| current_step(&goal.goal));
-    matches!(step, Some(GoalKind::DelegatedStep { step, .. }) if step.is_indoors())
+    first_step(goals, solar_system_id).is_some_and(Step::is_indoors)
+}
+
+/// Whether that step does not begin beside raiders who could kill the ship.
+pub(crate) fn flees_raiders(goals: &[ActiveGoal], solar_system_id: u64) -> bool {
+    matches!(first_step(goals, solar_system_id), Some(Step::Harvest { .. }))
 }
 
 /// Whether the step that a goal is at can be done in one place only, without looking who is there.
@@ -2589,6 +2594,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_escape_uses_no_salve_while_the_ship_is_still_immune_to_heat() {
+        let mut world = world_of(crate::safety::snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+            &json!({"external": 620.0, "internal": 470.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 5.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+            &json!({"ships": []}),
+            &SafetyLimits::default(),
+        ));
+        let mut plan = evaluate_backup_decision(&world.ws).1.unwrap();
+        (plan.use_thermal_salve, world.ws.thermal_salves, world.now_ms) = (true, 4, now_ms());
+        world.chain_state = ChainState::Open { contact: SafetyContact::Heat, plan: Some(plan), reason: String::new() };
+        for heat_immune in [true, false] {
+            world.ws.heat_immune = heat_immune;
+            let tick = EscapeMode::default().tick(&world, 0.0, &RunOptions::default());
+            let EscapeTick::Active { proposals, .. } = tick else { panic!("{tick:?}") };
+            let salved = proposals.iter().any(|order| matches!(order.command, ShipCommand::UseConsumable { .. }));
+            assert_eq!(salved, !heat_immune, "{proposals:?}");
+        }
+    }
+
+    #[test]
     fn escape_mode_does_not_trigger_on_passive_parked_neutral_player_when_chain_is_closed() {
         let limits = SafetyLimits::default();
         let snap = crate::safety::snapshot_from_values(
@@ -2899,7 +2926,7 @@ pub(crate) mod tests {
             snap: snap.clone(),
             ws: ws.clone(),
             chain_state: ChainState::Open {
-                contact: ghost_world::safety_filter::SafetyContact::Hit,
+                contact: SafetyContact::Hit,
                 reason: "under fire".into(),
                 plan: Some(plan.clone()),
             },
@@ -3020,7 +3047,7 @@ pub(crate) mod tests {
             snap: snap.clone(),
             ws: ws.clone(),
             chain_state: ChainState::Open {
-                contact: ghost_world::safety_filter::SafetyContact::Hit,
+                contact: SafetyContact::Hit,
                 reason: "under player fire".into(),
                 plan: None,
             },

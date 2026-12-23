@@ -794,7 +794,7 @@ async fn travel(
                 return Err(handle_inflight_abort(
                     client,
                     &snap,
-                    "guard chain open before multi-hop Leap",
+                    "aborted before multi-hop Leap",
                     &[reason],
                     ctx.options,
                 )

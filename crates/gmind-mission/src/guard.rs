@@ -913,6 +913,10 @@ async fn drop_plotted_cast(client: &mut impl GhostClient) {
     }
 }
 
+/// How near to its goal a Leap away comes to rest. It ends 2 to 4 km short, and up to 4 km beside its line because it
+/// engages while the ship still turns.
+const ENDS_WITHIN_M: f64 = 5_000.0;
+
 /// A place that one Leap from `here` takes the ship to where nobody could hit it before it got away from
 /// there as well: `away`, or one in another direction or a few times as far.
 pub(crate) fn place_aside(company: &Company, ws: &WorldState, here: Vec3, away: Vec3) -> Option<Vec3> {
@@ -922,10 +926,12 @@ pub(crate) fn place_aside(company: &Company, ws: &WorldState, here: Vec3, away: 
     let far_m = (1..=4).map(|times| f64::from(times) * norm(away));
     let far_m = far_m.take_while(|way_m| cap_left_mj(*way_m) >= ESCAPE_LEAP_MIN_CAP_MJ);
     let ways: Vec<Vec3> = normalize(away).into_iter().chain(all_round()).collect();
-    let places = far_m.flat_map(|way_m| ways.iter().map(move |way| add(here, scale(*way, way_m))));
-    company.first_out_of_reach(places.filter(|place| {
-        !point_in_kill_zone(*place, &ws.kill_zones) && !point_in_hazard_zone(*place, &ws.hazard_zones)
-    }))
+    let mut places = far_m.flat_map(|way_m| ways.iter().map(move |way| add(here, scale(*way, way_m))));
+    places.find(|place| {
+        !point_in_kill_zone(*place, &ws.kill_zones)
+            && !point_in_hazard_zone(*place, &ws.hazard_zones)
+            && company.is_out_of_reach(*place, ENDS_WITHIN_M)
+    })
 }
 
 /// Uses one item of this type from the hold. Returns whether it did.
@@ -1691,6 +1697,10 @@ mod tests {
         let place = place_aside(&two, &ws, [0.0; 3], away).unwrap();
         let clear_m = [3_000.0, -70_000.0].map(|x| norm(sub(place, [x, 0.0, 0.0])));
         assert!(clear_m[0].min(clear_m[1]) > 34_000.0 && (norm(place) - 60_000.0).abs() < 1.0, "{place:?}");
+        // They have the ship in reach from 34 km, and it can end up 5 km from the place.
+        let beside = |km: f64| players(&[("Someone", [3.0, 0.0, 0.0]), ("Someone", [-60.0, 0.0, km])]);
+        assert_eq!(place_aside(&beside(39.0), &ws, [0.0; 3], away), Some(away));
+        assert_ne!(place_aside(&beside(38.0), &ws, [0.0; 3], away), Some(away));
         // They reach farther.
         let sniper = players(&[("Sniper", [3.0, 0.0, 0.0])]);
         assert_eq!(place_aside(&sniper, &ws, [0.0; 3], away), Some([-120_000.0, 0.0, 0.0]));

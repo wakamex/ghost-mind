@@ -376,9 +376,16 @@ impl EventSignals {
 
     /// Whether a hit or a lock has been told that nobody has taken yet.
     pub(crate) fn tells_of_attack(&self) -> bool {
-        [&self.incoming_combat_hit, &self.attacked_by, &self.locked_by, &self.hull_low]
-            .into_iter()
-            .any(|told| told.load(Ordering::Acquire))
+        self.tells_of_hit() || self.tells_of_lock()
+    }
+
+    pub(crate) fn tells_of_hit(&self) -> bool {
+        let told = [&self.incoming_combat_hit, &self.attacked_by, &self.hull_low];
+        told.into_iter().any(|told| told.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn tells_of_lock(&self) -> bool {
+        self.locked_by.load(Ordering::Acquire)
     }
 
     /// Consumes the transient `locked_by` flag.

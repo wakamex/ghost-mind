@@ -1,4 +1,5 @@
-//! What a step does about danger: it breaks off, flies its own escape, and starts again once the ship has cooled down.
+//! What a step does about danger. In the daemon it only stops the ship, and the loop (`session.rs`) flies the escape and
+//! starts the step again. Under `gmind run` it flies its own escape, and starts again once the ship has cooled down.
 
 use crate::daemon::{NeedsAnswers, park_requested, stop_requested, swap_requested};
 use crate::group_fire::Exposure;
@@ -20,6 +21,18 @@ use serde_json::json;
 const UNDER_FIRE: &str = "Pipe 1 combat event (under active fire)";
 
 const LOCKED: &str = "Pipe 1 event (locked by another ship)";
+
+/// Why a step broke off in danger, when it has done no more about it than to stop the ship.
+#[derive(Debug)]
+pub(crate) struct Interrupted(String);
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Interrupted {}
 
 /// Checks whether a manual `--stop`/`--park` control file or Pipe 1 combat event requires
 /// immediate preemption during an active mission or stack run, and beats the F Prime heartbeat.
@@ -48,15 +61,15 @@ pub(crate) fn check_stop_or_combat_signal(options: &RunOptions) -> Option<(bool,
             format!("mission \"{goal_id}\" removed from stack manifest"),
         ));
     }
-    if let Some(ref sig) = options.signals {
-        if sig.take_under_fire() {
-            return Some((false, UNDER_FIRE.into()));
-        }
-        if sig.take_locked() {
-            return Some((false, LOCKED.into()));
-        }
-    }
-    None
+    let signals = options.signals.as_ref()?;
+    // Whoever gets the ship away takes them up. After a step that only stops it, that is the loop.
+    let (hit, locked) = if options.auto_escape {
+        (signals.take_under_fire(), signals.take_locked())
+    } else {
+        (signals.tells_of_hit(), signals.tells_of_lock())
+    };
+    let why = if hit { UNDER_FIRE } else { LOCKED };
+    (hit || locked).then(|| (false, why.into()))
 }
 
 /// Runs one step under the continuous guard wrapper: if a recoverable safety-chain contact
@@ -135,7 +148,7 @@ async fn handle_inflight_abort_inner(
 ) -> anyhow::Error {
     if !options.auto_escape {
         let _ = client.call("stop", json!({})).await;
-        return anyhow::anyhow!("{label}: {}", reasons.join("; "));
+        return Interrupted(format!("{label}: {}", reasons.join("; "))).into();
     }
 
     let (mut ws, mut chain_state) =
@@ -229,6 +242,21 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::time::Instant;
+
+    #[test]
+    fn what_is_told_of_an_attack_is_for_whoever_gets_the_ship_away() {
+        let hit = json!({"kind": "combat", "text": "26 from Frail Mycena - Penetrates"});
+        for (auto_escape, is_left) in [(true, false), (false, true)] {
+            for (event, payload, why) in [("locked_by", json!({}), LOCKED), ("game_message", hit.clone(), UNDER_FIRE)] {
+                let signals = Arc::new(crate::daemon::EventSignals::default());
+                let options = RunOptions { auto_escape, signals: Some(Arc::clone(&signals)), ..RunOptions::default() };
+                assert_eq!(check_stop_or_combat_signal(&options), None);
+                signals.ingest(&json!({"event": event, "payload": payload}), None);
+                assert_eq!(check_stop_or_combat_signal(&options), Some((false, why.to_owned())));
+                assert_eq!(signals.tells_of_attack(), is_left, "{event}, flies its own escape: {auto_escape}");
+            }
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_heat_escape_beside_a_ship_that_is_no_danger_comes_back_to_its_step() {

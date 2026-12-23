@@ -11,7 +11,7 @@
 use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, EscapeMode, EscapeTick, FUEL_PRINTER, GoalFailure, GoalKind,
     GoalTick, IndustryJobState, IndustrySlot, PendingIntent, ResourceSlot, ShipCommand, StackWatch, active_step_parked_ok,
-    arbitrate, assess_live_duel, book_craft, book_round, escape_needed, execute_arbiter_command, flies_on,
+    arbitrate, assess_live_duel, book_craft, book_round, escape_needed, execute_arbiter_command, flees_raiders, flies_on,
     goal_contains_craft, goes_to_a_place, is_indoors, is_safe_but_hurt, log_order, mark_one_shot_goal_completed,
     mission_to_active_goal, parse_industry_slots, retire, should_use_leap, want_ship,
 };
@@ -43,7 +43,7 @@ use crate::runner::RunOptions;
 use crate::safety::{
     CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K, Fight, LiveTickExtras, SafetyLimits, SafetySnapshot,
     StaggeredPollCache, build_live_world_state_from_tick, craft_player_hold, evaluate_backup_decision, hull_base,
-    is_cast_plotted, is_system_loading, read_live_tick_batch,
+    is_cast_plotted, is_system_loading, mark_raid, read_live_tick_batch,
 };
 use crate::step::{MissionStep, RiskOverrides, Step};
 use anyhow::{Result, anyhow};
@@ -520,7 +520,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
 
         let mut limits = self.options.limits.clone();
-        limits.indoors = is_indoors(&self.state.goals, self.ship.system.unwrap_or(0));
+        let system = self.ship.system.unwrap_or(0);
+        limits.indoors = is_indoors(&self.state.goals, system);
+        limits.flee_raiders |= flees_raiders(&self.state.goals, system);
         let (mut snap, extras) = match read_live_tick_batch(self.client, &limits, &mut self.polls).await {
             Err(err) if is_system_loading(&err) => {
                 self.wait_for_system().await;
@@ -562,6 +564,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         limits.parked_ok_limit = parked_ok;
         let log = self.options.log.as_ref();
         let _ = self.contacts.evaluate_tick(&snap, &limits, &self.overlay, &mut ws, log);
+        mark_raid(&mut ws, &snap);
         self.remember_places(&mut ws);
         self.find_modules(&extras);
         self.record_shade(&snap, &ws);
@@ -1400,6 +1403,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
             Flight::Ended(end) if options.active_goal_id.is_some() => Err(anyhow!("the flight ended {end}")),
             _ => self.carry_out(&win, &options, tick, connect).await,
         };
+        // These can have taken the ship anywhere.
+        if matches!(
+            win.command,
+            ShipCommand::ExecuteStep { .. }
+                | ShipCommand::JumpGate { .. }
+                | ShipCommand::Refuel { .. }
+                | ShipCommand::EscapeCast
+        ) {
+            self.polls.forget_surroundings();
+        }
         match result {
             Ok(found) => self.book_success(&win, &found, started_ms, &tick.world).await,
             Err(error) => self.book_failure(&win, &format!("{error:#}"), started_ms, &tick.world),
@@ -1591,8 +1604,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 CAUGHT_BY_OTHERS,
                 LEFT_BEHIND,
             ]);
-        let is_displaced = tells_of(&["CastToColdSpace", "CastToShade", "CastAway"]);
-        if !is_fatal && !is_displaced && !repeats && attempts < MAX_GOAL_CONSECUTIVE_FAILURES {
+        if !is_fatal && !repeats && attempts < MAX_GOAL_CONSECUTIVE_FAILURES {
             return;
         }
 
@@ -1613,7 +1625,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
             "goal_id": goal_id,
             "attempts": attempts,
             "fatal_invalid_params": is_fatal,
-            "displaced_by_escape_cast": is_displaced,
             "same_failure_again": repeats,
             "error": error,
         });

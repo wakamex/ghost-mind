@@ -3,7 +3,7 @@
 use super::*;
 use crate::arbiter::tests::{prints, temp_dir};
 use crate::daemon::{DAEMON_LEASE_RENEW_S, DEFAULT_DEADMAN_TIMEOUT_S, PluginHook};
-use crate::exec::leap_game::{LeapGame, PRINTER_ID};
+use crate::exec::leap_game::{Change, LeapGame, PRINTER_ID};
 use crate::telemetry::LoggingClient;
 use ghost_world::shapes::{add, normalize, scale};
 use gmind_client::{GameError, MockClient};
@@ -2873,6 +2873,94 @@ async fn a_goal_goes_on_elsewhere_after_a_group_came_by() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn in_danger_a_step_only_stops_and_the_loop_gets_the_ship_away() {
+    const WAIT: &str = r#"[{"do": "wait", "seconds": 30, "parked_ok": 12}]"#;
+    const MINE: &str = r#"[{"do": "harvest", "kind": "Silicate", "stock": 1, "yields": {"Silicate Ore": 1.0}}]"#;
+    const BESIDE: Vec3 = [440_000.0, 34_000.0, 0.0];
+    const COMING: Vec3 = [470_000.0, 100_000.0, 0.0];
+    fn shell(game: &mut LeapGame, injuries: f64, heat: f64) {
+        let effects = json!([{"key": "heat", "grace": heat}]);
+        let shell = json!({"shell_points": injuries, "shell_points_cap": 100.0, "effects": effects});
+        game.mock.set_default("get_shell_status", shell);
+    }
+    fn mine(from: Vec3, velocity: Vec3, casts: bool) -> LeapGame {
+        let mut game = LeapGame::new([440_000.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 60.0);
+        (game.rock, game.sunny_k, game.sun_k) = (Some(([500_000.0, 0.0, 0.0], 500.0)), 200.0, 22.7);
+        // They could kill a ship with 2,100 hull points from some 65 km.
+        game.raiders = ["Shambler", "Ostler", "Caird", "Watcher"].map(|kind| (kind, from, velocity)).into();
+        if casts {
+            game.fit_cast_gear();
+        }
+        game
+    }
+    type Case = (&'static str, &'static str, fn() -> LeapGame, Vec<(f64, Change)>, [usize; 5]);
+    let cases: [Case; 7] = [
+        // The sun gets too hot, at first without telling the injuries that it leads to.
+        ("margin", WAIT, || game_in_sunlight(777.0), vec![(8.0, |game| game.sunny_k = 470.0)], [1, 1, 1, 0, 0]),
+        (
+            "heat",
+            WAIT,
+            || game_in_sunlight(777.0),
+            vec![
+                (8.0, |game| (game.sunny_k, _) = (470.0, shell(game, 2.0, 0.92))),
+                (40.0, |game| shell(game, 2.0, 0.0)),
+            ],
+            [1, 1, 1, 0, 0],
+        ),
+        // Nothing that the ship could get away from.
+        ("injuries", WAIT, || game_at_rest().0, vec![(8.0, |game| shell(game, 65.0, 0.0))], [5, 0, 0, 1, 0]),
+        ("raiders", MINE, || mine(BESIDE, [0.0; 3], true), vec![], [1, 1, 0, 1, 1]),
+        ("raiders_come", MINE, || mine(COMING, [0.0, -3_000.0, 0.0], true), vec![], [1, 1, 0, 1, 1]),
+        ("raiders_no_gear", MINE, || mine(BESIDE, [0.0; 3], false), vec![], [1, 1, 0, 1, 0]),
+        ("nobody", WAIT, || game_at_rest().0, vec![], [0, 0, 1, 0, 0]),
+    ];
+    for (tag, mission, begin, later, ends) in cases {
+        let mut game = begin();
+        game.later = later;
+        let (_, log) = watch_game(&mut game, tag, 120, Some(mission)).await;
+        let count = |name| named(&log, name).len();
+        let seen = [count("goal_error"), escapes(&log).len(), count("mission_done"), count("goal_failed"), game.casts.len()];
+        let why = (named(&log, "goal_error"), named(&log, "goal_failed"), named(&log, "arbiter"));
+        assert_eq!(seen, ends, "{tag}: [interrupted, escapes, done, failed, casts]: {why:#?}");
+        assert!(ends[1] > 0 || game.flown_from.is_empty(), "{tag}: {:?}", game.flown_from);
+        assert!(game.cuts_s.is_empty(), "{tag}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cast_that_a_group_interrupts_half_way_goes_on_from_beside_them() {
+    // Too far for one cast, so that it goes in two legs.
+    let half_way = [127e9, 0.0, 0.0];
+    let mut game = LeapGame::new([172e9, 0.0, 0.0], [82e9, 0.0, 0.0], 40.0);
+    game.fit_cast_gear();
+    game.reach_m = 60e9;
+    game.players = [("First", 3e3), ("Second", 4e3), ("Third", 5e3)]
+        .map(|(name, y)| (name, add(half_way, [0.0, y, 0.0]), [0.0; 3]))
+        .into();
+    let cast = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
+    let (_, log) = watch_game(&mut game, "half_way", 200, Some(cast)).await;
+    let ends = ["goal_error", "goal_failed", "mission_done"].map(|name| named(&log, name));
+    assert_eq!(ends.each_ref().map(Vec::len), [1, 0, 1], "{ends:#?}");
+    let landed: Vec<f64> = game.casts.iter().map(|to| (norm(sub(*to, half_way)) / 1e9).round()).collect();
+    assert_eq!(landed, [0.0, 45.0], "Gm from half way");
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_step_the_loop_looks_again_at_what_is_around_the_ship() {
+    let step = r#"{"do": "wait", "seconds": 1, "parked_ok": 12}"#;
+    let mut looks = Vec::new();
+    for steps in [1, 4] {
+        let (mut game, _) = game_at_rest();
+        let mission = format!("[{}]", vec![step; steps].join(", "));
+        let (_, log) = watch_game(&mut game, "looks_again", 9, Some(&mission)).await;
+        assert_eq!(named(&log, "mission_done").len(), 1);
+        looks.push(["list_nearby", "list_cargo", "list_abilities", "get_dock_status"].map(|command| game.calls[command]));
+    }
+    // The last two it reads every five seconds as well.
+    assert_eq!([0, 1, 2, 3].map(|n| looks[1][n] - looks[0][n]), [3, 3, 3, 2], "{looks:?}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn no_goal_goes_into_shade_beside_players() {
     let rock = [520_000.0, 0.0, 0.0];
     let beside_it = |name, y: f64| (name, [521_000.0, y, 0.0], [0.0; 3]);
@@ -2930,6 +3018,23 @@ async fn the_daemon_leaps_out_of_a_group_it_could_not_leave_in_time_and_logs_the
     assert!(verdicts[0]["death_chance"].as_f64().unwrap() > 0.5);
     assert!(verdicts[0]["damage_at_escape"].as_f64().unwrap() > 2_100.0);
     assert!(verdicts[0]["seconds_to_safety"].as_f64().unwrap() > 9.0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_daemon_leaps_past_others_who_stand_on_its_way_out() {
+    // It picks a way of its own each time.
+    for _ in 0..5 {
+        let here = [500_000.0, 0.0, 0.0];
+        let beside = |names: [&'static str; 3], y: f64| names.map(|name| (name, add(here, [0.0, y, 0.0]), [0.0; 3]));
+        let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+        let groups = [beside(["First", "Second", "Third"], 3e3), beside(["Fourth", "Fifth", "Sixth"], -60e3)];
+        game.players = groups.concat();
+        watch_game(&mut game, "two_groups", 40, None).await;
+        let left_m = game.players.iter().map(|player| norm(sub(player.1, game.position)));
+        let left_m = left_m.fold(f64::INFINITY, f64::min);
+        assert_eq!(game.engaged.len(), 1, "{:?}", game.engaged);
+        assert!(left_m > 34_000.0, "stopped {left_m:.0} m from them");
+    }
 }
 
 #[tokio::test(start_paused = true)]

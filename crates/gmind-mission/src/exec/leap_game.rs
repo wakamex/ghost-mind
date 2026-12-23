@@ -250,6 +250,8 @@ fn printer_takes_s(command: &str) -> Option<f64> {
 
 /// Id, group and place of some wrecks.
 pub type Wrecks = Vec<(&'static str, &'static str, Vec3)>;
+/// Something that changes the game itself.
+pub type Change = fn(&mut LeapGame);
 
 /// The mining beam while it is on.
 #[derive(Clone, Copy)]
@@ -383,6 +385,8 @@ pub(crate) struct LeapGame {
     /// Centre and radius of something the game does not list, and the chance that it breaks a cast through it.
     pub cover: Option<(Vec3, f64)>,
     pub cover_breaks: f64,
+    /// How far a cast goes without a risk to break.
+    pub reach_m: f64,
     /// Time between each cast being lined up and committed.
     pub commit_delays_s: Vec<f64>,
     /// Scans and flights ordered while the game had the ship.
@@ -447,6 +451,8 @@ pub(crate) struct LeapGame {
     pub stop_file: Option<std::path::PathBuf>,
     /// Something else that happens at this time.
     pub then: Option<(f64, Box<dyn FnOnce()>)>,
+    /// What else changes in the game, and when.
+    pub later: Vec<(f64, Change)>,
     /// Other objects, those named after a rock being more rocks: id, centre and radius. Events that are still
     /// to come.
     pub others: Vec<(&'static str, Vec3, f64)>,
@@ -660,6 +666,7 @@ impl LeapGame {
             calls: HashMap::new(),
             cover: None,
             cover_breaks: 1.0,
+            reach_m: 1.7e16,
             commit_delays_s: Vec::new(),
             too_early: 0,
             landed_s: f64::NEG_INFINITY,
@@ -695,6 +702,7 @@ impl LeapGame {
             attackers: Vec::new(),
             stop_file: None,
             then: None,
+            later: Vec::new(),
             others: Vec::new(),
             news: Vec::new(),
             hits: Vec::new(),
@@ -904,15 +912,17 @@ impl LeapGame {
     }
 
     fn quote(&self, to: Vec3) -> Value {
-        let breaks = if self.is_shut(Some(to)) { self.cover_breaks } else { 0.0 };
+        let distance_m = norm(sub(to, self.position));
+        let too_far = if distance_m > self.reach_m { 0.18 } else { 0.0 };
+        let breaks = if self.is_shut(Some(to)) { self.cover_breaks } else { too_far };
         json!({
             "arrival": 1.0 - breaks,
             "break_chance": (breaks > 0.0).then_some(breaks),
             "break_warning": breaks > 0.1,
             "castable": true, "cooldown_s": 0.0, "landing_spread": 8.2,
-            "distance": norm(sub(to, self.position)),
+            "distance": distance_m,
             "fuel_kg": CAST_FUEL_KG, "fuel_held_kg": self.fuel_kg, "fuel_short": false,
-            "reaches": {"charge": 4.1e16, "fathom": 1.7e16}
+            "reaches": {"charge": 4.1e16, "fathom": self.reach_m}
         })
     }
 
@@ -1129,6 +1139,10 @@ impl LeapGame {
         }
         if let Some((_, act)) = self.then.take_if(|(at, _)| self.time_s >= *at) {
             act();
+        }
+        while let Some(due) = self.later.iter().position(|(at, _)| self.time_s >= *at) {
+            let (_, change) = self.later.remove(due);
+            change(self);
         }
         let (now_s, events) = (self.time_s, &mut self.events);
         self.news.retain(|&(at, name)| {

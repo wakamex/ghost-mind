@@ -435,6 +435,13 @@ impl StaggeredPollCache {
         self.last_modules_tick = None;
     }
 
+    /// Has the next looks read again what a step can change: what is around the ship and in its hold, and whether its
+    /// Leap can start.
+    pub(crate) fn forget_surroundings(&mut self) {
+        (self.last_nearby_tick, self.last_cargo_tick) = (None, None);
+        (self.cached_dock_status, self.cached_abilities) = (None, None);
+    }
+
     /// Marks that an `object_added` or `object_removed` event arrived so `list_nearby` wakes
     /// within 3 ticks even while parked.
     pub fn notify_object_event(&mut self) {
@@ -462,7 +469,7 @@ impl StaggeredPollCache {
                 .is_none_or(|t| self.tick.saturating_sub(t) >= 10);
 
         // Stagger heavy queries onto separate ticks once primed.
-        if need_nearby && need_cargo && self.cached_cargo.is_some() {
+        if need_nearby && need_cargo && self.last_cargo_tick.is_some() {
             (true, false)
         } else {
             (need_nearby, need_cargo)
@@ -1098,7 +1105,8 @@ async fn build_live_world_state_inner(
 
     // 1. Resolve real 3D positions for nearby players (within clearance), those who could hit the ship
     //    from farther away before it got away, and tracked overlay pilots
-    //    (hunters/opportunists/armed_unknown/avoid_pilots at any range) in one batch.
+    //    (hunters/opportunists/armed_unknown/avoid_pilots at any range) in one batch. A ship that has to
+    //    leave asks for the nearest others as well, to end up out of their reach.
     if let Some(ship_pos) = snapshot.position {
         let mut to_resolve: Vec<&NearbyShipSummary> = Vec::new();
         let source_players = if snapshot.all_players.is_empty() {
@@ -1106,6 +1114,7 @@ async fn build_live_world_state_inner(
         } else {
             &snapshot.all_players
         };
+        let leaves = snapshot.danger.as_ref().is_some_and(Exposure::must_leave);
         for p in source_players {
             if p.ball_id.is_empty() {
                 continue;
@@ -1116,7 +1125,8 @@ async fn build_live_world_state_inner(
                 .any(|n| n.ball_id == p.ball_id);
             let tracked = overlay.is_some_and(|ov| ov.is_tracked_pilot(&p.name));
             let counts = snapshot.danger.as_ref().is_some_and(|danger| danger.counts(&p.ball_id));
-            if in_nearby || counts || tracked || p.attacking_me || p.targeting_me {
+            let is_next = leaves && to_resolve.len() < MAX_BATCH_CALLS;
+            if in_nearby || counts || is_next || tracked || p.attacking_me || p.targeting_me {
                 to_resolve.push(p);
             }
         }
@@ -1769,8 +1779,7 @@ fn report_group_fire(client: &mut impl GhostClient, snapshot: &SafetySnapshot) {
 }
 
 /// Marks the nearest player to leave behind as hostile when the ship has to leave, which opens the safety
-/// chain and makes the escape Leap away from a laser before anything else. A raider to leave behind opens it
-/// too, and the escape casts away at once unless a player attacks.
+/// chain and makes the escape Leap away from a laser before anything else, or else [marks the raiders](mark_raid).
 pub(crate) fn mark_group_fire(world: &mut WorldState, snapshot: &SafetySnapshot) {
     if let Some(danger) = snapshot.danger.as_ref().filter(|danger| danger.must_leave()) {
         let nearest = danger.to_leave().next();
@@ -1778,7 +1787,14 @@ pub(crate) fn mark_group_fire(world: &mut WorldState, snapshot: &SafetySnapshot)
         world.threats.known_hostile_pos = nearest.map(|p| p.pos);
         world.threats.known_hostile_evade = true;
         world.threats.leap_first = true;
-    } else if snapshot.raid.as_ref().is_some_and(Raid::must_leave) {
+    }
+    mark_raid(world, snapshot);
+}
+
+/// Opens the safety chain when the ship has to leave raiders behind, and no player. The escape casts away at once then,
+/// unless a player attacks.
+pub(crate) fn mark_raid(world: &mut WorldState, snapshot: &SafetySnapshot) {
+    if !world.threats.known_hostile_evade && snapshot.raid.as_ref().is_some_and(Raid::must_leave) {
         world.threats.known_hostile_evade = true;
         world.threats.npc_fire_only = snapshot.aggressors.iter().all(|who| who.npc);
     }
@@ -2439,6 +2455,38 @@ mod tests {
         mark_group_fire(&mut world, &snap);
         assert!(world.threats.known_hostile_evade);
         assert!(norm(sub(world.threats.known_hostile_pos.unwrap(), gunner)) < 1.0);
+    }
+
+    #[test]
+    fn raiders_are_marked_only_where_no_player_has_to_be_left_behind() {
+        let ship = |name: &str, npc: bool| NearbyShipSummary {
+            ball_id: name.into(),
+            npc,
+            distance_m: 3_000.0,
+            ..NearbyShipSummary::default()
+        };
+        let group = ["First", "Second", "Third"].map(|name| ship(name, false));
+        let group = Exposure::new(&group, &Arms::default(), 2_100.0, 4_000.0);
+        let (raider, player) = (ship("raider", true), ship("First", false));
+        for (danger, aggressors, evade_only_raiders_leap_first) in [
+            (None, vec![], [true, true, false]),
+            (None, vec![raider.clone()], [true, true, false]),
+            (None, vec![raider.clone(), player], [true, false, false]),
+            (Some(group), vec![raider.clone()], [true, false, true]),
+        ] {
+            let mut snap = safe_snapshot();
+            snap.raid = Some(Raid::new(std::iter::once(raider.clone()), 1.0));
+            (snap.danger, snap.aggressors) = (danger, aggressors);
+            let mut world = WorldState::default();
+            mark_group_fire(&mut world, &snap);
+            let marks = &world.threats;
+            assert_eq!(
+                [marks.known_hostile_evade, marks.npc_fire_only, marks.leap_first],
+                evade_only_raiders_leap_first,
+                "{:?}",
+                snap.aggressors
+            );
+        }
     }
 
     #[test]
