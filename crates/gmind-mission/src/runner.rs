@@ -1262,12 +1262,6 @@ pub(crate) mod tests {
                 ]
             }),
         );
-        client.set_default(
-            "list_overview",
-            json!({"objects": [
-                {"ball_id": "box-1", "group_name": "Spawn Container", "type_name": "C-Container", "distance": 1200.0}
-            ]}),
-        );
         // The crate is gone when it is aboard.
         client.push_reply("get_direction", json!({"distance": 900.0}));
         let gone = gmind_client::GameError::new(-32000, "game_error", "No object loose-1 near your ship");

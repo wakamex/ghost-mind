@@ -161,13 +161,20 @@ async fn next_piece(client: &mut impl GhostClient, mut loose: Vec<Loose>) -> Res
     Ok(biggest.map(|i| loose.swap_remove(i)))
 }
 
-/// What the ship could loot within `radius_m`, from the game's list of what can be looted. It leaves out what has
-/// been emptied, and has what a dead raider leaves (group `Wreck`), which `list_nearby` leaves out with the
-/// celestials.
+/// What the ship could loot within `radius_m`: the objects around it but the celestials, which inside a structure
+/// fill the list with scenery, and what dead raiders left (group `Wreck`), which the game counts among them.
 pub(crate) async fn lootable_within(client: &mut impl GhostClient, radius_m: f64) -> Result<Vec<Value>> {
-    let overview = client.call("list_overview", json!({"lootable_only": true, "limit": 100})).await?;
-    let objects = overview["objects"].as_array().into_iter().flatten();
-    Ok(objects.filter(|object| object["distance"].as_f64().is_some_and(|m| m <= radius_m)).cloned().collect())
+    let nearby = client.call("list_nearby", json!({"distance": radius_m, "skip_category_ids": [2]})).await?;
+    let mut objects = nearby["objects"].as_array().cloned().unwrap_or_default();
+    let left = json!({"lootable_only": true, "query": "Wreck", "limit": 100});
+    let left = client.call("list_overview", left).await.unwrap_or_default();
+    for object in left["objects"].as_array().into_iter().flatten() {
+        let within = object["distance"].as_f64().is_some_and(|m| m <= radius_m);
+        if object["group_name"] == "Wreck" && within && objects.iter().all(|o| o["ball_id"] != object["ball_id"]) {
+            objects.push(object.clone());
+        }
+    }
+    Ok(objects)
 }
 
 /// The objects among `objects` that a loot opens, with their ids: containers, caches, lockers, tanks and what dead
@@ -296,6 +303,8 @@ mod tests {
         let mut game = LeapGame::new(HERE, [0.0; 3], 0.0);
         let left = add(HERE, [0.0, 0.0, 40_000.0]);
         game.wrecks = vec![("kill", "Wreck", left), ("beyond", "Wreck", add(HERE, [0.0, 0.0, -50_000.0]))];
+        // One that the ship threw out, which the test game will not let it loot.
+        game.cans = vec![("ours".to_owned(), add(HERE, [0.0, 2_000.0, 0.0]))];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("watch.ndjson");
         let sink = LogSink::spawn(&path, "gmind-test").unwrap();
