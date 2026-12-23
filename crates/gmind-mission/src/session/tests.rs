@@ -1889,6 +1889,17 @@ async fn watch_change(
     watched
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_new_order_of_the_stack_counts_for_the_missions_under_way() {
+    let (mut game, there) = game_at_rest();
+    let flight = json!([{"do": "wait", "seconds": 20}, {"do": "travel", "point": there, "gap": 100.0}]).to_string();
+    let [first, second] = ["first", "second"].map(|id| (id, flight.clone()));
+    let (before, after) = (vec![first.clone(), second.clone()], vec![second, first]);
+    let (state, log) = watch_change(&mut game, "new_order", 5.0, before, after).await;
+    let done: Vec<String> = told(&log, "mission_done").into_iter().map(|(goal, _)| goal).collect();
+    assert_eq!((done, state.goals.len()), (vec!["second".into(), "first".into()], 0));
+}
+
 /// The spans in which the daemon was in the mode of an escape, in seconds since the first record.
 fn escapes(log: &[Value]) -> Vec<std::ops::Range<f64>> {
     let mut spans: Vec<std::ops::Range<f64>> = Vec::new();

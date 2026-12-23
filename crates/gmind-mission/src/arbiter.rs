@@ -1495,6 +1495,10 @@ fn delegate_old_kinds(goal: &mut Value) {
     });
 }
 
+fn goal_priority(in_stack: u32) -> u8 {
+    in_stack.try_into().unwrap_or(u8::MAX)
+}
+
 /// Lifts a mission's typed `Step` list into a level-triggered `ActiveGoal` for the arbiter.
 pub fn mission_to_active_goal(
     mission_id: &str,
@@ -1510,7 +1514,7 @@ pub fn mission_to_active_goal(
     };
     Some(ActiveGoal {
         id: mission_id.to_owned(),
-        priority: priority.try_into().unwrap_or(u8::MAX),
+        priority: goal_priority(priority),
         mission_sha256: Some(mission_sha.to_owned()),
         background: steps.iter().all(|ms| ms.step.is_background() && ms.risk.parked_ok.is_none()),
         goal,
@@ -1849,8 +1853,9 @@ impl StackWatch {
     }
 
     /// Sets the goals by the stack file when it has changed: those that are gone from it or whose mission is another
-    /// one now go, and the new ones come. A finished mission stays finished for as long as the file lists it. The goal
-    /// `flying` has a step under way, and changes only after that. Returns what has changed.
+    /// one now go, the new ones come, and all have the file's priorities. A finished mission stays finished for as long
+    /// as the file lists it. The goal `flying` has a step under way, which ends before the mission changes. Returns what
+    /// has changed.
     pub(crate) fn follow(
         &mut self,
         state: &mut ArbiterState,
@@ -1911,8 +1916,8 @@ impl StackWatch {
             if state.completed_missions.contains(&key) {
                 status.last_event = Some(format!("stack_skipped_completed: {}", sm.id));
                 tell("stack_skipped", json!({"goal_id": sm.id, "reason": "already_completed", "key": key}));
-            } else if state.goals.iter().any(|goal| goal.id == sm.id) {
-                continue;
+            } else if let Some(goal) = state.goals.iter_mut().find(|goal| goal.id == sm.id) {
+                goal.priority = goal_priority(sm.priority);
             } else if let Some(Err(why)) = self.vet.map(|vet| vet(&sm)) {
                 note("rejected", &sm.id, Some(sm.priority), format!("{why:#}"));
             } else {
