@@ -1,26 +1,12 @@
-//! Continuous safety-chain guard and emergency escape execution backed by `ghost-world`.
-//!
-//! Evaluates `ghost_world::safety_filter::chain`, restores ship power (`set_ship_power`) when off,
-//! cancels active casts and docking mode, wraps with Thermal Salve / Psyche Inoculation, chooses
-//! between 300 Gm cold open-space cast, `cast_away`, and Leap/sublight `Shade` / `AwayThenShade`
-//! escapes, and supports cooling in shade until the safety chain closes so recoverable contacts
-//! (`Heat`, `StrainAndCorruption`) can auto-resume the interrupted mission step.
+//! Where an escape goes: by cast into cold space or away from an attacker, by Leap out of the reach of others, and
+//! neither to where the ship has just been nor to a place without shade. `arbiter.rs` decides when, and which of them.
 
 use crate::exec::cast::CAST_WAY_BLOCKED;
-use crate::exec::flight::wait_for_flight_unsuppressed;
-use crate::exec::leap::LeapLeg;
-use crate::exec::nav::{NoWay, flight_end, order_flight, safe_unit_toward};
-use crate::exec::pace::{Patience, SOON, Trend, up_to};
+use crate::exec::nav::NoWay;
+use crate::exec::pace::{Patience, up_to};
 use crate::group_fire::{Company, all_round};
-use crate::resolve::{
-    DEFAULT_SHADE_CLEARANCE_M, SHADE_GAP_M, compute_anti_sun_shade_point, find_cargo_item, find_nearest_occluder,
-    resolve_ability,
-};
 use crate::runner::RunOptions;
-use crate::safety::{
-    SafetySnapshot, StaggeredPollCache, build_live_world_state, build_live_world_state_cached,
-    is_cast_plotted, mark_group_fire, read_safety_snapshot, see_company,
-};
+use crate::safety::{SafetySnapshot, build_live_world_state, mark_group_fire};
 use anyhow::{Result, bail};
 pub use ghost_world::cast::{
     ESCAPE_LEAP_MIN_CAP_MJ, FCU_LEAP_CLEAR_RANGE_M, LASER_KILL_RANGE_M, MAX_UNPROVEN_HEAT_SHADE_M,
@@ -29,23 +15,17 @@ pub use ghost_world::cast::{
 };
 use ghost_world::leap::simulate_leap_leg;
 use ghost_world::safety_filter::{
-    BACKUP_LEAP_MIN_DISTANCE_M, BackupPlan, BackupPrimitive, ChainState, PLAYER_HUNTER_CLEAR_M,
-    RiskEnvelope, SafetyCalibration, SafetyContact, WorldState, chain, point_in_hazard_zone,
-    point_in_kill_zone,
+    BACKUP_LEAP_MIN_DISTANCE_M, ChainState, PLAYER_HUNTER_CLEAR_M, RiskEnvelope, SafetyCalibration, WorldState, chain,
+    point_in_hazard_zone, point_in_kill_zone,
 };
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 use gmind_client::GhostClient;
-use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Default clearance (m) when flying to a backup point.
-const POINT_GAP_M: f64 = 50.0;
-/// Minimum distance (m) from any ship before casting straight out without Leaping clear first.
-const DIRECT_CAST_CLEAR_M: f64 = 25_000.0;
 /// Minimum distance (m) considered safely off-grid for fallback `cast_away` destinations.
 const FAR_M: f64 = 1.0e9;
 const MIN_OFFGRID_CAST_M: f64 = 100_000_000.0;
@@ -147,52 +127,6 @@ pub fn seed_recent_escape_points(points: &[Vec3]) {
             guard.pop_front();
         }
     }
-}
-
-/// Error returned inside the runner when a recoverable safety-chain contact (`Heat` or
-/// `StrainAndCorruption`, where `contact.drops_mission() == false`) preempted a step and
-/// successfully escaped to safety so the outer step loop can cool down and auto-resume.
-#[derive(Debug)]
-pub(crate) struct RecoverablePreemption {
-    pub contact: SafetyContact,
-    pub reason: String,
-    pub escape: BackupExecution,
-}
-
-impl std::fmt::Display for RecoverablePreemption {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "guard preempted on {:?} ({}); executed backup {} (shaded={}, cast={})",
-            self.contact,
-            self.reason,
-            self.escape.action,
-            self.escape.reached_shade,
-            self.escape.cast_escaped
-        )
-    }
-}
-
-impl std::error::Error for RecoverablePreemption {}
-
-/// True when nobody is within 25 km and the ship is not taking active fire, so a direct cast out
-/// is safe without Leaping clear first.
-pub fn clear_for_direct_cast(state: &WorldState) -> bool {
-    !state.threats.under_active_fire
-        && !state.threats.attacking_me
-        && !state.threats.hull_damage_rose
-        && state
-            .threats
-            .nearest_player_m
-            .is_none_or(|m| m > DIRECT_CAST_CLEAR_M)
-        && state
-            .threats
-            .nearest_raider_m
-            .is_none_or(|m| m > DIRECT_CAST_CLEAR_M)
-        && state
-            .nearby_players
-            .iter()
-            .all(|p| norm(sub(p.pos, state.pos)) > DIRECT_CAST_CLEAR_M)
 }
 
 fn threat_origin(state: &WorldState) -> Option<Vec3> {
@@ -522,37 +456,6 @@ pub fn vary_away_escape_point(
     fallback_varied.unwrap_or(escape_point)
 }
 
-/// Restores ship power via `set_ship_power {"on": true}` if `list_abilities` reports power is off.
-pub async fn ensure_ship_power(client: &mut impl GhostClient, state_powered: bool) -> bool {
-    let needs_power = if !state_powered {
-        true
-    } else {
-        client
-            .call("list_abilities", json!({}))
-            .await
-            .ok()
-            .and_then(|v| v["ship_powered"].as_bool())
-            == Some(false)
-    };
-    if needs_power {
-        return client
-            .call("set_ship_power", json!({"on": true}))
-            .await
-            .is_ok();
-    }
-    false
-}
-
-/// Detects whether the ship can execute a Cast escape via shared `ghost_world::wire` parsing
-/// (requires online Torchlighter + Cast Torch on `list_modules`, with legacy `list_abilities`
-/// fallback only when `list_modules` is unavailable).
-async fn has_casting_gear(client: &mut impl GhostClient) -> bool {
-    if let Ok(mods) = client.call("list_modules", json!({})).await {
-        return ghost_world::wire::parse_fitted_modules(&mods).has_casting_gear;
-    }
-    false
-}
-
 /// Evaluates `ghost_world::safety_filter::chain` against live telemetry and logs a replayable
 /// `psf_snapshot` (`SnapshotKind::Chain`) when `options.log` is configured.
 pub async fn evaluate_guard_chain(
@@ -565,29 +468,6 @@ pub async fn evaluate_guard_chain(
     let mut ws = build_live_world_state(client, snap, &options.overlay.avoid_zones).await;
     options.add_known_shade(snap.solar_system_id, &mut ws);
     if snap.hull_damage > baseline_hull_damage + 0.5 && !snap.stands_raiders {
-        ws.threats.hull_damage_rose = true;
-    }
-    mark_group_fire(&mut ws, snap);
-    let env = RiskEnvelope::default();
-    let cal = SafetyCalibration::default();
-    let state = chain(&ws, &env, &cal);
-    if let Some(ref sink) = options.log {
-        sink.write_chain_snapshot("guard_chain", step_index, &ws, &env, &state);
-    }
-    (ws, state)
-}
-
-async fn evaluate_guard_chain_cached(
-    client: &mut impl GhostClient,
-    snap: &SafetySnapshot,
-    baseline_hull_damage: f64,
-    step_index: Option<usize>,
-    options: &RunOptions,
-    cache: &mut StaggeredPollCache,
-) -> (WorldState, ChainState) {
-    let mut ws = build_live_world_state_cached(client, snap, &options.overlay.avoid_zones, cache).await;
-    options.add_known_shade(snap.solar_system_id, &mut ws);
-    if snap.hull_damage > baseline_hull_damage + 0.5 {
         ws.threats.hull_damage_rose = true;
     }
     mark_group_fire(&mut ws, snap);
@@ -903,13 +783,6 @@ pub async fn cast_away(
     bail!("no safe destination available for cast_away")
 }
 
-/// Calls off a plotted cast, which keeps the Leap from engaging.
-async fn drop_plotted_cast(client: &mut impl GhostClient) {
-    if is_cast_plotted(client).await {
-        let _ = client.call("cast_abort", json!({})).await;
-    }
-}
-
 /// How near to its goal a Leap away comes to rest. It ends 2 to 4 km short, and up to 4 km beside its line because it
 /// engages while the ship still turns.
 const ENDS_WITHIN_M: f64 = 5_000.0;
@@ -929,55 +802,6 @@ pub(crate) fn place_aside(company: &Company, ws: &WorldState, here: Vec3, away: 
             && !point_in_hazard_zone(*place, &ws.hazard_zones)
             && company.is_out_of_reach(*place, ENDS_WITHIN_M)
     })
-}
-
-/// Uses one item of this type from the hold. Returns whether it did.
-async fn use_one(client: &mut impl GhostClient, type_name: &str) -> bool {
-    let Ok(Some(item_id)) = find_cargo_item(client, type_name).await else {
-        return false;
-    };
-    client.call("use_item", json!({"item_id": item_id})).await.is_ok()
-}
-
-/// Uses the Thermal Salve that the plan counts on, unless the ship is still immune to heat.
-async fn use_salve(client: &mut impl GhostClient, ws: &WorldState, plan: Option<&BackupPlan>) -> bool {
-    plan.is_some_and(|plan| plan.use_thermal_salve)
-        && !ws.heat_immune
-        && use_one(client, "Thermal Salve").await
-}
-
-/// Takes the ship by Leap to the [`place_aside`] from the players around it, on a salve if the plan for the
-/// way out counts on one, and looks at it there. `None` when there is no such place.
-pub(crate) async fn step_aside(
-    client: &mut impl GhostClient,
-    snap: &SafetySnapshot,
-    ws: &WorldState,
-    plan: Option<&BackupPlan>,
-    options: &RunOptions,
-) -> Option<(BackupExecution, SafetySnapshot)> {
-    let here = snap.position?;
-    let company = see_company(client, snap, &options.limits).await?;
-    let away = open_range_escape_point(ws, here);
-    let away = vary_away_escape_point(away, here, ws, &recent_escape_points(), next_escape_seed());
-    let place = place_aside(&company, ws, here, away)?;
-    let thermal_salve_used = use_salve(client, ws, plan).await;
-    drop_plotted_cast(client).await;
-    let (_, leap_used) = fly_backup_leg(client, place, false, true, options).await;
-    record_recent_escape_point(place);
-    let _ = client.call("stop", json!({})).await;
-    let look = read_safety_snapshot(client, &options.limits).await.ok()?;
-    let [x, y, z] = place;
-    let escape = BackupExecution {
-        action: format!("StepAside to [{x:.0}, {y:.0}, {z:.0}]"),
-        thermal_salve_used,
-        psyche_inoc_used: false,
-        leap_used,
-        cast_escaped: false,
-        power_restored: false,
-        destination: Some(place),
-        reached_shade: look.is_shaded(options.limits.sunlit_k),
-    };
-    Some((escape, look))
 }
 
 /// Places in the system of the ship where it was to find shade and stood in the sun, or to which it found no
@@ -1002,10 +826,6 @@ impl NoShade {
         ws.failed_shades_in_system = known.1.len() as u32;
     }
 
-    fn has(&self, point: Vec3) -> bool {
-        self.0.lock().expect("nothing panics while holding it").1.contains(&point)
-    }
-
     /// Adds a place after a flight there is over, which has ended with `end`.
     pub(crate) fn add(
         &self,
@@ -1024,466 +844,12 @@ impl NoShade {
     }
 }
 
-/// Escapes as [`execute_guard_escape`] does, and goes on for as long as the place where the ship was to find
-/// shade turns out to be in the sun.
-pub(crate) async fn escape_into_shade(
-    client: &mut impl GhostClient,
-    snap: &SafetySnapshot,
-    ws: &WorldState,
-    plan: Option<&BackupPlan>,
-    options: &RunOptions,
-) -> Result<BackupExecution> {
-    let mut done = execute_guard_escape(client, snap, ws, plan, options).await?;
-    while done.destination.is_some_and(|point| options.no_shade.has(point)) {
-        let look = read_safety_snapshot(client, &options.limits).await?;
-        let (ws, state) = evaluate_guard_chain(client, &look, snap.hull_damage, None, options).await;
-        let plan = match state {
-            ChainState::Open { plan, .. } => plan,
-            ChainState::Closed { best_backup, .. } => Some(best_backup),
-        };
-        let next = execute_guard_escape(client, &look, &ws, plan.as_ref(), options).await?;
-        done = BackupExecution {
-            thermal_salve_used: done.thermal_salve_used || next.thermal_salve_used,
-            psyche_inoc_used: done.psyche_inoc_used || next.psyche_inoc_used,
-            leap_used: done.leap_used || next.leap_used,
-            power_restored: done.power_restored || next.power_restored,
-            ..next
-        };
-    }
-    Ok(done)
-}
-
-/// Summary of a `ghost-world` emergency backup executed after an in-flight safety preemption.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct BackupExecution {
-    pub action: String,
-    pub thermal_salve_used: bool,
-    pub psyche_inoc_used: bool,
-    pub leap_used: bool,
-    pub cast_escaped: bool,
-    pub power_restored: bool,
-    pub destination: Option<[f64; 3]>,
-    pub reached_shade: bool,
-}
-
-/// Executes a full `ghost-world` guard escape from `(snap, ws, plan)`: restores ship power if off,
-/// clears casts/docking, wraps consumables, runs `cast_to_cold_space` / `cast_away` on combat,
-/// raider fire, heat, strain, or when no safe shade sits within Leap range, or flies `Shade` /
-/// `AwayThenShade` with Leap.
-pub async fn execute_guard_escape(
-    client: &mut impl GhostClient,
-    snap: &SafetySnapshot,
-    ws: &WorldState,
-    plan: Option<&BackupPlan>,
-    options: &RunOptions,
-) -> Result<BackupExecution> {
-    let power_restored = ensure_ship_power(client, ws.ship_powered).await;
-
-    drop_plotted_cast(client).await;
-    if ws.docking_mode {
-        let _ = client.call("cancel_docking", json!({})).await;
-    }
-
-    let thermal_salve_used = use_salve(client, ws, plan).await;
-    let psyche_inoc_used =
-        plan.is_some_and(|plan| plan.use_psyche_inoc) && use_one(client, "Psyche Inoculation").await;
-
-    let casts = has_casting_gear(client).await;
-    let heat_cast = casts
-        && plan.is_some_and(|p| should_cast_out_of_heat(ws, p))
-        && clear_for_direct_cast(ws);
-
-    // Extreme heat or unproven far shade with casting gear -> 300 Gm cold open-space cast beats
-    // a long sunlit Leap.
-    if heat_cast {
-        if let Ok(pt) = cast_to_cold_space(client, ws, options).await {
-            let _ = client.call("stop", json!({})).await;
-            return Ok(BackupExecution {
-                action: format!(
-                    "CastToColdSpace [{:.0}, {:.0}, {:.0}]",
-                    pt[0], pt[1], pt[2]
-                ),
-                thermal_salve_used,
-                psyche_inoc_used,
-                leap_used: false,
-                cast_escaped: true,
-                power_restored,
-                destination: Some(pt),
-                reached_shade: true,
-            });
-        }
-        if let Ok(label) = cast_away(client, ws, options).await {
-            let _ = client.call("stop", json!({})).await;
-            return Ok(BackupExecution {
-                action: label,
-                thermal_salve_used,
-                psyche_inoc_used,
-                leap_used: false,
-                cast_escaped: true,
-                power_restored,
-                destination: None,
-                reached_shade: true,
-            });
-        }
-    }
-
-    let ship_pos = snap.position.unwrap_or(ws.pos);
-
-    // 0.8.3.1 Cutting Laser lethality guard: inside 12 km of an armed non-NPC attacker with online
-    // Leap, NEVER sit stationary through a ~12 s Cast align+charge (Eclipsite/Radiantium kills a
-    // 2,100 HP hull in 10-12 s). Leap out past 12 km first (~2.2 s on Twin Boosters), then cast.
-    if close_armed_attacker_needs_leap_first(ws, !snap.aggressors.is_empty()) {
-        if ws.docked {
-            let _ = client.call("undock", json!({})).await;
-        }
-        let base_away = match plan.map(|b| &b.primitive) {
-            Some(BackupPrimitive::AwayThenShade { escape_point, .. })
-                if norm(sub(*escape_point, ship_pos)) >= 25_000.0 =>
-            {
-                *escape_point
-            }
-            _ => open_range_escape_point(ws, ship_pos),
-        };
-        let varied_away = vary_away_escape_point(
-            base_away,
-            ship_pos,
-            ws,
-            &recent_escape_points(),
-            next_escape_seed(),
-        );
-        let _ = ensure_leap_reachable(varied_away, ship_pos, ws);
-        // Only as far as clears the attacker: the cast has to start charging as soon as it can.
-        let clear_point = add(
-            ship_pos,
-            scale(safe_unit_toward(ship_pos, varied_away), FCU_LEAP_CLEAR_RANGE_M + 5_000.0),
-        );
-        let (_, leap_used) = fly_backup_leg(client, clear_point, false, true, options).await;
-        record_recent_escape_point(varied_away);
-        if casts && let Ok(label) = cast_away(client, ws, options).await {
-            let _ = client.call("stop", json!({})).await;
-            return Ok(BackupExecution {
-                action: format!("LeapClearThenCast ({label})"),
-                thermal_salve_used,
-                psyche_inoc_used,
-                leap_used,
-                cast_escaped: true,
-                power_restored,
-                destination: None,
-                reached_shade: true,
-            });
-        }
-        let _ = client.call("stop", json!({})).await;
-        return Ok(BackupExecution {
-            action: format!(
-                "LeapClear to [{:.0}, {:.0}, {:.0}]",
-                varied_away[0], varied_away[1], varied_away[2]
-            ),
-            thermal_salve_used,
-            psyche_inoc_used,
-            leap_used,
-            cast_escaped: false,
-            power_restored,
-            destination: Some(varied_away),
-            reached_shade: false,
-        });
-    }
-
-    // Under raider/hostile fire, close player company (<= 5 km, e.g. crowded mining rock),
-    // strain, Hold, or shade outside Leap range with casting gear -> cast away immediately instead
-    // of crawling or hiding beside the crowded rock.
-    let close_player_crowd = snap
-        .nearby_players
-        .iter()
-        .any(|p| p.distance_m <= crate::safety::PARKED_OK_CLOSE_FLOOR_M);
-    if (should_cast_for_escape(ws, plan, casts, !snap.aggressors.is_empty())
-        || (casts && close_player_crowd && ws.internal_k < 800.0))
-        && let Ok(label) = cast_away(client, ws, options).await
-    {
-        let _ = client.call("stop", json!({})).await;
-        return Ok(BackupExecution {
-            action: label,
-            thermal_salve_used,
-            psyche_inoc_used,
-            leap_used: false,
-            cast_escaped: true,
-            power_restored,
-            destination: None,
-            reached_shade: true,
-        });
-    }
-
-    match plan.map(|b| &b.primitive) {
-        Some(BackupPrimitive::Shade {
-            point,
-            use_leap,
-            undock_first,
-            ..
-        }) => {
-            if *undock_first || ws.docked {
-                let _ = client.call("undock", json!({})).await;
-            }
-            let _ = ensure_leap_reachable(*point, ship_pos, ws);
-            let want_leap = *use_leap && norm(sub(*point, ship_pos)) >= BACKUP_LEAP_MIN_DISTANCE_M;
-            let (shaded, leap_used) =
-                fly_backup_leg(client, *point, true, want_leap, options).await;
-            let _ = client.call("stop", json!({})).await;
-            record_recent_escape_point(*point);
-            Ok(BackupExecution {
-                action: format!(
-                    "Shade to [{:.0}, {:.0}, {:.0}]",
-                    point[0], point[1], point[2]
-                ),
-                thermal_salve_used,
-                psyche_inoc_used,
-                leap_used,
-                cast_escaped: false,
-                power_restored,
-                destination: Some(*point),
-                reached_shade: shaded,
-            })
-        }
-        Some(BackupPrimitive::AwayThenShade {
-            escape_point,
-            shade_point,
-            undock_first,
-            ..
-        }) => {
-            if *undock_first || ws.docked {
-                let _ = client.call("undock", json!({})).await;
-            }
-            let varied_escape = vary_away_escape_point(
-                *escape_point,
-                ship_pos,
-                ws,
-                &recent_escape_points(),
-                next_escape_seed(),
-            );
-            let _ = ensure_leap_reachable(varied_escape, ship_pos, ws);
-            let want_leap_away =
-                norm(sub(varied_escape, ship_pos)) >= BACKUP_LEAP_MIN_DISTANCE_M;
-            let (_, leap1) =
-                fly_backup_leg(client, varied_escape, false, want_leap_away, options).await;
-            record_recent_escape_point(varied_escape);
-            let want_leap_shade =
-                norm(sub(*shade_point, varied_escape)) >= BACKUP_LEAP_MIN_DISTANCE_M;
-            let (shaded, leap2) =
-                fly_backup_leg(client, *shade_point, true, want_leap_shade, options).await;
-            let _ = client.call("stop", json!({})).await;
-            Ok(BackupExecution {
-                action: format!(
-                    "AwayThenShade via [{:.0}, {:.0}, {:.0}] to [{:.0}, {:.0}, {:.0}]",
-                    varied_escape[0],
-                    varied_escape[1],
-                    varied_escape[2],
-                    shade_point[0],
-                    shade_point[1],
-                    shade_point[2]
-                ),
-                thermal_salve_used,
-                psyche_inoc_used,
-                leap_used: leap1 || leap2,
-                cast_escaped: false,
-                power_restored,
-                destination: Some(*shade_point),
-                reached_shade: shaded,
-            })
-        }
-        _ => {
-            if !snap.is_shaded(options.limits.sunlit_k)
-                && let Ok(occ) = find_nearest_occluder(client, 30_000.0).await
-                && let Ok(geom) =
-                    compute_anti_sun_shade_point(client, &occ.ball_id, DEFAULT_SHADE_CLEARANCE_M)
-                        .await
-                && !ws.gives_no_shade(geom.shade_point)
-            {
-                let (shaded, leap_used) =
-                    fly_backup_leg(client, geom.shade_point, true, false, options).await;
-                let _ = client.call("stop", json!({})).await;
-                return Ok(BackupExecution {
-                    action: format!(
-                        "FallbackShade behind {} to [{:.0}, {:.0}, {:.0}]",
-                        occ.ball_id,
-                        geom.shade_point[0],
-                        geom.shade_point[1],
-                        geom.shade_point[2]
-                    ),
-                    thermal_salve_used,
-                    psyche_inoc_used,
-                    leap_used,
-                    cast_escaped: false,
-                    power_restored,
-                    destination: Some(geom.shade_point),
-                    reached_shade: shaded,
-                });
-            }
-            let _ = client.call("stop", json!({})).await;
-            Ok(BackupExecution {
-                action: "Hold".into(),
-                thermal_salve_used,
-                psyche_inoc_used,
-                leap_used: false,
-                cast_escaped: false,
-                power_restored,
-                destination: None,
-                reached_shade: snap.is_shaded(options.limits.sunlit_k),
-            })
-        }
-    }
-}
-
-/// Waits in shade until `ghost_world::safety_filter::chain` returns
-/// `ChainState::Closed`, returning `Err` immediately if a mission-dropping contact (`Hit` or
-/// `Company`) opens while cooling.
-pub async fn cool_and_wait_for_closed_chain(
-    client: &mut impl GhostClient,
-    baseline_hull_damage: f64,
-    options: &RunOptions,
-) -> Result<()> {
-    let mut poll_cache = StaggeredPollCache::new();
-    let poll = options.poll_interval;
-    let mut patience = Patience::new(options.max_flight_polls.clamp(1, 120), poll);
-    let mut cooling = Trend::default();
-    loop {
-        let snap = read_safety_snapshot(client, &options.limits).await?;
-        let heat_limit = (snap.overheat_at_k - options.limits.overheat_margin_k).max(0.0);
-        let (_, chain_state) = evaluate_guard_chain_cached(
-            client,
-            &snap,
-            baseline_hull_damage,
-            None,
-            options,
-            &mut poll_cache,
-        )
-        .await;
-        match chain_state {
-            ChainState::Closed { .. } => {
-                // Also verify internal heat is below our overheat margin before resuming.
-                if snap.is_shaded(options.limits.sunlit_k) || snap.internal_k < heat_limit {
-                    return Ok(());
-                }
-            }
-            ChainState::Open {
-                contact, reason, ..
-            } if contact.drops_mission() => {
-                bail!("mission-dropping contact {contact:?} opened while cooling: {reason}");
-            }
-            // The escape has tried all the shade that it knew of.
-            ChainState::Open { contact: SafetyContact::Heat | SafetyContact::Cover, reason, .. }
-                if !snap.is_shaded(options.limits.sunlit_k) =>
-            {
-                bail!("no shade to cool down in: {reason}");
-            }
-            ChainState::Open { .. } => {}
-        }
-        let too_hot_k = snap.internal_k - heat_limit;
-        let wait = if too_hot_k > 0.0 { cooling.due(too_hot_k, poll) } else { poll };
-        if !patience.wait(client, &["status_effect_disarmed"], wait).await {
-            bail!("safety chain did not close before cooldown timeout");
-        }
-    }
-}
-
-/// Flies one escape leg and returns whether it ended in shade and whether it used the Leap.
-///
-/// A leg to shade (`to_shade`) stops there. Any other leg only opens range, so its Leap engages as
-/// soon as the nose points roughly away, and the leg ends when the Leap is let go or the game
-/// refuses it, so that the caller's next move (a cast, or the way to shade) starts at once.
-async fn fly_backup_leg(
-    client: &mut impl GhostClient,
-    point: [f64; 3],
-    to_shade: bool,
-    use_leap: bool,
-    options: &RunOptions,
-) -> (bool, bool) {
-    let gap_m = if to_shade { SHADE_GAP_M } else { POINT_GAP_M };
-    let fly_to = |go_around: bool| {
-        json!({
-            "ball_id": 0,
-            "x": point[0],
-            "y": point[1],
-            "z": point[2],
-            "distance": gap_m,
-            "go_around": go_around,
-        })
-    };
-    wait_for_flight_unsuppressed(client, options).await;
-    if order_flight(client, fly_to(!use_leap)).await.is_err() {
-        return (false, false);
-    }
-
-    let mut leap_used = false;
-    if use_leap
-        && let Ok(ability) = resolve_ability(client, "Leap").await
-        && let Some(mid) = ability.module_id
-    {
-        let mut leg = if to_shade {
-            LeapLeg::toward(client, mid, point, gap_m, options).await
-        } else {
-            LeapLeg::away(client, mid, point, options).await
-        };
-        leap_used = leg.fly(client, !to_shade).await;
-        if !to_shade {
-            return (false, leap_used);
-        }
-        // The Leap ended the guided flight a few km short of the shade.
-        if order_flight(client, fly_to(true)).await.is_err() {
-            return (false, leap_used);
-        }
-    }
-
-    // Nothing tells when the ship crosses into the shade.
-    let poll = options.poll_interval;
-    // A way out does not have to be flown to its end.
-    let polls = if to_shade { options.max_flight_polls } else { options.max_flight_polls.clamp(1, 60) };
-    let mut patience = Patience::new(polls, poll);
-    while patience.wait(client, &["came_to_rest"], SOON.min(poll)).await {
-        let now = client.call("get_temperature", json!({})).await.unwrap_or_default();
-        if to_shade && now["external"].as_f64().is_some_and(|outside_k| outside_k < options.limits.sunlit_k) {
-            return (true, leap_used);
-        }
-        let Some(end) = flight_end(client).await else {
-            continue;
-        };
-        let ends_there = end.starts_with("arrived") || end.starts_with("blocked");
-        if to_shade && ends_there {
-            // (the game calls a flight over while the ship still does up to 27 m/s)
-            let ship = client.call("get_ship_state", json!({})).await.unwrap_or_default();
-            if ship["speed"].as_f64().is_some_and(|mps| mps >= 1.0) {
-                continue;
-            }
-        }
-        let look = read_safety_snapshot(client, &options.limits).await;
-        let Some(look) = look.ok().filter(|_| to_shade) else {
-            break;
-        };
-        if look.is_shaded(options.limits.sunlit_k) {
-            return (true, leap_used);
-        }
-        if ends_there {
-            options.no_shade.add(client, options.active_goal_id.as_deref(), &look, point, &end);
-        }
-        break;
-    }
-    (false, leap_used)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::exec::leap_game::LeapGame;
-    use ghost_world::safety_filter::RolloutOutcome;
+    use crate::safety::read_safety_snapshot;
     use gmind_client::MockClient;
-
-    #[tokio::test(start_paused = true)]
-    async fn a_way_out_without_a_leap_is_flown_on_through_shade() {
-        let mut game = LeapGame::with_small_rock();
-        game.position = [500_100.0, 0.0, 2_000.0];
-        assert!(game.shaded());
-        let out = [500_100.0, 0.0, 5_000.0];
-        let flown = fly_backup_leg(&mut game, out, false, false, &RunOptions::default()).await;
-        assert_eq!(flown, (false, false));
-        assert!(norm(sub(game.position, out)) < 60.0, "{:?}", game.position);
-    }
 
     #[tokio::test(start_paused = true)]
     async fn a_place_without_shade_is_forgotten_once_the_ship_is_in_another_system() {
@@ -1501,86 +867,6 @@ mod tests {
         assert_eq!(left_out, [1, 0, 0]);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn backup_leap_reaches_shade_from_a_nose_pointing_away_from_it() {
-        // A 6 km rock 70 km off with its shade side facing across the ship's line to it.
-        let start = [500_000.0, 0.0, 0.0];
-        let rock = [500_000.0, 0.0, 70_000.0];
-        let shade = add(rock, scale(normalize(rock).unwrap(), 7_200.0));
-        // With an axis off zero, the game refuses the first order.
-        for (pitch, refused) in [(0.0, 0), (0.03, 1)] {
-            let mut game = LeapGame::new(start, shade, 102.0);
-            (game.rock, game.pitch) = (Some((rock, 6_000.0)), pitch);
-            let (shaded, leaped) =
-                fly_backup_leg(&mut game, shade, true, true, &RunOptions::default()).await;
-            assert!(shaded && leaped, "shaded {shaded}, leaped {leaped}");
-            assert_eq!((game.engaged.len(), game.refused_flights), (1, refused));
-            assert!(norm(sub(shade, game.position)) < 5_000.0);
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn backup_leap_from_an_attacker_never_flies_at_them_and_lets_go_once_clear() {
-        for off_deg in [0.0, 90.0, 180.0] {
-            let start = [500_000.0, 0.0, 0.0];
-            let attacker = [495_000.0, 0.0, 0.0];
-            let away = [520_000.0, 0.0, 0.0];
-            let mut game = LeapGame::new(start, away, off_deg);
-            let flown = fly_backup_leg(&mut game, away, false, true, &RunOptions::default()).await;
-            assert_eq!(flown, (false, true), "{off_deg} deg");
-            // Waiting for the exact line would take another 1.5 s from behind, and the cast that
-            // follows only starts charging when the leg is over.
-            let engaged_s = game.engaged[0].0;
-            assert!(engaged_s < 4.2, "{off_deg} deg: engaged after {engaged_s:.1} s");
-            assert!(game.time_s < 8.0, "{off_deg} deg: took {:.1} s", game.time_s);
-            let nose_away = dot(game.nose, [1.0, 0.0, 0.0]);
-            assert!(nose_away >= 0.5, "{off_deg} deg: engaged at {nose_away:.2}");
-            game.advance(20.0);
-            let range = norm(sub(game.position, attacker));
-            assert!(range > FCU_LEAP_CLEAR_RANGE_M, "{off_deg} deg: ended {range:.0} m from them");
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_step_leaps_away_from_a_group_and_goes_on_there_unless_someone_hits_the_ship() {
-        // One hit does no damage.
-        for hits in [vec![], vec![(9.0, 26.0)], vec![(9.0, 0.0)]] {
-            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
-            // Three ships that come from 20 km and pass 3 km beside the ship.
-            let theirs = |seconds: f64| [500_000.0, 3_000.0, 20_000.0 - 500.0 * seconds];
-            game.players =
-                ["First", "Second", "Third"].map(|name| (name, theirs(0.0), [0.0, 0.0, -500.0])).into();
-            game.fit_cast_gear();
-            let is_hit = !hits.is_empty();
-            game.hits = hits;
-            let wait = crate::step::parse_mission_str(r#"[{"do": "wait", "seconds": 60}]"#).unwrap();
-            let options = RunOptions {
-                limits: crate::safety::SafetyLimits {
-                    sunlit_k: 600.0,
-                    overheat_margin_k: 0.0,
-                    ..Default::default()
-                },
-                signals: Some(std::sync::Arc::clone(&game.signals)),
-                ..RunOptions::default()
-            };
-            let run = crate::runner::run_steps(&mut game, &wait, &options).await;
-            let (seconds, place) = game.engaged[0];
-            let range = norm(sub(place, theirs(seconds)));
-            assert!(range > 12_000.0, "it left {range:.0} m from them, when they could fire already");
-            if is_hit {
-                let err = format!("{:#}", run.unwrap_err());
-                assert!(err.contains("CastToColdSpace"), "{err}");
-                assert!(game.released[0].0 > seconds && game.plots.len() == 1, "{err}");
-            } else {
-                let report = run.unwrap();
-                assert!(report.steps[0].detail["guard_resumes"].as_u64() > Some(0), "{report:?}");
-                assert!(game.plots.is_empty(), "cast away from ships that did nothing");
-                let range = norm(sub(game.position, theirs(game.time_s)));
-                assert!(range > 17_000.0, "it waited {range:.0} m from them");
-            }
-        }
-    }
-
     #[tokio::test]
     async fn a_cast_away_tries_other_directions_where_something_is_in_its_way() {
         for (reach_m, quotes) in [(400.0e9, 10), (10.0e9, 5)] {
@@ -1594,72 +880,6 @@ mod tests {
             let asked = client.history().iter().filter(|call| call.command == "get_cast_quote").count();
             assert_eq!(asked, quotes, "with a reach of {reach_m:.0} m");
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_step_that_a_group_interrupts_leaves_a_hot_ship_in_its_shade_only_if_the_sun_would_kill_it() {
-        // One hit does no damage.
-        for (injuries, heat_grace, internal_k, salves, hits, stays) in [
-            (2.0, 0.95, 490.0, 0, vec![], false),
-            (2.0, 0.95, 490.0, 4, vec![], false),
-            (97.0, 0.95, 300.0, 0, vec![], true),
-            (97.0, 0.0, 300.0, 0, vec![], false),
-            (97.0, 0.95, 300.0, 0, vec![(7.0, 0.0)], false),
-        ] {
-            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
-            let coming = ([500_000.0, 3_000.0, 20_000.0], [0.0, 0.0, -500.0]);
-            game.players = ["First", "Second", "Third"].map(|name| (name, coming.0, coming.1)).into();
-            game.hits = hits;
-            game.ship.internal_k = internal_k;
-            let shell = |heat| json!({"shell_points": injuries, "shell_points_cap": 100.0, "effects": [{"key": "heat", "grace": heat}]});
-            for _ in 0..12 {
-                game.mock.push_reply("get_shell_status", shell(heat_grace));
-            }
-            game.mock.set_default("get_shell_status", shell(0.0));
-            let cargo = json!({"items": [{"item_id": 7, "type_name": "Thermal Salve", "quantity": salves}]});
-            game.mock.set_default("list_cargo", cargo);
-            let wait = crate::step::parse_mission_str(r#"[{"do": "wait", "seconds": 60}]"#).unwrap();
-            let options = RunOptions {
-                limits: crate::safety::SafetyLimits { max_shell_injuries: 100.0, ..Default::default() },
-                signals: Some(std::sync::Arc::clone(&game.signals)),
-                ..RunOptions::default()
-            };
-            let run = crate::runner::run_steps(&mut game, &wait, &options).await;
-            assert_eq!(game.flown_from.is_empty(), stays, "{:?}", game.flown_from);
-            assert_eq!(run.is_err_and(|err| format!("{err:#}").contains("stays in shade")), stays);
-            assert_eq!(game.calls.contains_key("use_item"), salves > 0);
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_ship_under_attack_does_not_just_step_aside() {
-        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
-        // They are too near from one moment to the next, when one of them hits the ship.
-        let coming = ([500_000.0, 3_000.0, 100_000.0], [0.0, 0.0, -20_000.0]);
-        game.players = ["First", "Second", "Third"].map(|name| (name, coming.0, coming.1)).into();
-        game.hits = vec![(4.2, 26.0)];
-        game.fit_cast_gear();
-        let wait = crate::step::parse_mission_str(r#"[{"do": "wait", "seconds": 60}]"#).unwrap();
-        let options = RunOptions {
-            signals: Some(std::sync::Arc::clone(&game.signals)),
-            ..RunOptions::default()
-        };
-        let err = crate::runner::run_steps(&mut game, &wait, &options).await.unwrap_err();
-        assert!(format!("{err:#}").contains("LeapClearThenCast"), "{err:#}");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_cast_that_a_group_interrupts_is_made_from_where_they_are_no_danger() {
-        let (start, there) = ([500_000.0, 0.0, 0.0], [128.0e9, 0.0, 0.0]);
-        let mut game = LeapGame::new(start, there, 72.0);
-        let coming = ([500_000.0, 3_000.0, 18_000.0], [0.0, 0.0, -500.0]);
-        game.players = ["First", "Second", "Third"].map(|name| (name, coming.0, coming.1)).into();
-        game.fit_cast_gear();
-        let cast = r#"[{"do": "cast", "point": [128000000000.0, 0.0, 0.0]}]"#;
-        let cast = crate::step::parse_mission_str(cast).unwrap();
-        let report = crate::runner::run_steps(&mut game, &cast, &RunOptions::default()).await.unwrap();
-        assert_eq!(report.steps[0].detail["guard_resumes"], 1, "{report:?}");
-        assert_eq!((game.casts, game.plots.len(), game.engaged.len()), (vec![there], 2, 1));
     }
 
     #[test]
@@ -1719,136 +939,6 @@ mod tests {
         for pt in cands.iter().take(5) {
             assert!(norm(sub(*pt, ws.pos)) >= COLD_SPACE_FALLBACK_DIST_M - 1.0);
         }
-    }
-
-    #[tokio::test]
-    async fn guard_restores_ship_power_cancels_docking_and_casts_to_cold_space_in_extreme_heat() {
-        let mut client = MockClient::new();
-        client.set_default(
-            "list_abilities",
-            json!({
-                "ship_powered": false,
-                "modules": []
-            }),
-        );
-        client.set_default(
-            "list_modules",
-            json!({
-                "modules": [
-                    {"module_id": 1001, "type_name": "Torchlighter", "online": true},
-                    {"module_id": 1002, "type_name": "Cast Torch", "online": true}
-                ]
-            }),
-        );
-        client.set_default("set_ship_power", json!({"issued": true, "changed": true}));
-        client.set_default("cancel_docking", json!({"ok": true}));
-        client.set_default(
-            "get_cast_quote",
-            json!({"castable": true, "arrival": 1.0, "landing_spread": 5000.0, "fuel_short": false}),
-        );
-        client.set_default("cast_plot", json!({"ok": true}));
-        client.push_reply(
-            "get_cast_status",
-            json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": false, "off_rad": 1.0}}),
-        );
-        client.push_reply(
-            "get_cast_status",
-            json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 0.0001}}),
-        );
-        client.set_default(
-            "get_cast_status",
-            json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}),
-        );
-        client.set_default("cast_commit", json!({"ok": true}));
-        client.set_default("stop", json!({"ok": true}));
-
-        let ws = WorldState {
-            pos: [10_000.0, 0.0, 0.0],
-            sun_pos: [0.0, 0.0, 0.0],
-            external_k: 900.0,
-            internal_k: 550.0,
-            overheat_at_k: 500.0,
-            ship_powered: false,
-            docking_mode: true,
-            ..WorldState::default()
-        };
-        let snap = SafetySnapshot {
-            in_space: true,
-            ship_ball_id: Some("self-1".into()),
-            ship_name: "Scout".into(),
-            ship_type: "Reflex".into(),
-            solar_system_id: 1,
-            position: Some(ws.pos),
-            speed: 0.0,
-            max_speed: None,
-            throttle: None,
-            external_k: 900.0,
-            internal_k: 550.0,
-            overheat_at_k: 500.0,
-            shell_points: 5.0,
-            shell_points_cap: 100.0,
-            heat_grace: 0.9,
-            heat_triggered: false,
-            heat_immune: false,
-            strain_grace: 0.0,
-            strain_armed: false,
-            strain_triggered: false,
-            corruption_grace: 0.0,
-            corruption_armed: false,
-            corruption_triggered: false,
-            corruption_immune: false,
-            hull_hp: 2000.0,
-            hull_damage: 0.0,
-            capacitor: 200.0,
-            capacitor_capacity: 250.0,
-            fuel: Some(400.0),
-            danger: None,
-            stranded: false,
-            nearby_players: Vec::new(),
-            all_players: Vec::new(),
-            raid: None,
-            stands_raiders: false,
-            hit_by_another: false,
-            aggressors: Vec::new(),
-        };
-        let plan = BackupPlan {
-            primitive: BackupPrimitive::Hold,
-            use_thermal_salve: false,
-            use_psyche_inoc: false,
-            recharge_to_mj: None,
-            outcome: RolloutOutcome {
-                survived_to_safe: false,
-                survival_time_s: 0.0,
-                new_shell_injuries: 0.0,
-                hull_lost_frac: 0.0,
-                in_kill_zone: false,
-                from_atlas_fallback: false,
-                is_hold: true,
-                salves_used: 0,
-                time_to_safe_s: 0.0,
-                peak_heat_grace: 0.9,
-                peak_internal_k: 550.0,
-                end_cap_mj: 200.0,
-                certified: false,
-            },
-        };
-        let opts = RunOptions {
-            poll_interval: Duration::ZERO,
-            ..RunOptions::default()
-        };
-        let exec = execute_guard_escape(&mut client, &snap, &ws, Some(&plan), &opts)
-            .await
-            .unwrap();
-        assert!(exec.power_restored);
-        assert!(exec.cast_escaped);
-        assert!(exec.action.contains("CastToColdSpace"));
-        let cmds: Vec<&str> = client.history().iter().map(|c| c.command.as_str()).collect();
-        let pos_power = cmds.iter().position(|&c| c == "set_ship_power").unwrap();
-        let pos_dock = cmds.iter().position(|&c| c == "cancel_docking").unwrap();
-        let pos_abort = cmds.iter().position(|&c| c == "cast_abort").unwrap();
-        let pos_commit = cmds.iter().position(|&c| c == "cast_commit").unwrap();
-        assert!(pos_power < pos_dock && pos_dock < pos_commit, "cmds: {cmds:?}");
-        assert!(pos_abort < pos_dock, "cmds: {cmds:?}");
     }
 
     #[test]

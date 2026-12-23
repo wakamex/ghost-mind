@@ -2,7 +2,7 @@
 //! that is left, so one held on the same point bores a hole and then cuts nothing.
 
 use crate::exec::ExecContext;
-use crate::exec::escape::{check_stop_or_combat_signal, handle_inflight_abort};
+use crate::exec::escape::{break_off, check_stop_or_combat_signal};
 use crate::exec::harvest::tell_parked_from_moving;
 use crate::exec::pace::{Patience, SOON, up_to, wait_for};
 use crate::resolve::parse_vec3;
@@ -324,7 +324,7 @@ impl Beam<'_> {
         }
         let _ = client.call("stop_mining", laser).await;
         let label = "aborted during harvest";
-        Err(handle_inflight_abort(client, &self.snap, label, &reasons, ctx.options).await)
+        Err(break_off(client, label, &reasons).await)
     }
 }
 
@@ -424,8 +424,11 @@ mod tests {
             (game.gone, game.hits) = (gone, vec![(5.0, 30.0)]);
             let signals = Some(game.signals.clone());
             let opts = RunOptions { signals, ..RunOptions::default() };
-            let err = format!("{:#}", harvest(&mut game, &opts, 5, 35).await.unwrap_err());
-            assert!(err.contains("under active fire"), "{err}");
+            let cuts = r#"[{"do": "harvest", "kind": "Silicate", "yields": {"Silicate Ore": 1}, "stock": 1000, "cut_s": 35}]"#;
+            let cuts = crate::step::parse_mission_str(cuts).unwrap();
+            let err = Box::pin(crate::runner::run_mission(&mut game, &cuts, &opts)).await.unwrap_err();
+            let err = format!("{err:#}");
+            assert!(err.contains("displaced by escape Hit"), "{err}");
             assert_eq!((game.cuts_s.len(), game.cut_at.len()), (1, 1));
             assert!(game.cuts_s[0] < 7.0, "{:?}", game.cuts_s);
             assert_eq!(game.casts.len(), 1, "stayed: {err}");

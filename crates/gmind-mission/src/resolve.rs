@@ -663,36 +663,6 @@ pub fn anti_sun_point(
     ))
 }
 
-/// Finds the nearest shading occluder (asteroid, large collidable object, or wreckage) within
-/// `radius_m`.
-pub async fn find_nearest_occluder(
-    client: &mut impl GhostClient,
-    radius_m: f64,
-) -> Result<ResolvedTarget> {
-    resolve_by_predicate(
-        client,
-        radius_m,
-        None,
-        |obj| {
-            let cat = obj["category_name"].as_str().unwrap_or("");
-            let grp = obj["group_name"].as_str().unwrap_or("");
-            let ty = obj["type_name"].as_str().unwrap_or("");
-            let is_container = cat.eq_ignore_ascii_case("Container")
-                || grp.eq_ignore_ascii_case("Spawn Container")
-                || ty.contains("Container");
-            let is_rift = grp.eq_ignore_ascii_case("Rift") || grp.eq_ignore_ascii_case("Crude Rift");
-            if is_container || is_rift || ty == "Debris" {
-                return false;
-            }
-            cat.eq_ignore_ascii_case("Asteroid")
-                || grp.eq_ignore_ascii_case("Large Collidable Object")
-                || ty.contains("Wreckage")
-        },
-        &format!("shading occluder within {:.0} km", radius_m / 1000.0),
-    )
-    .await
-}
-
 async fn resolve_by_ball_id(
     client: &mut impl GhostClient,
     ball_id: &str,

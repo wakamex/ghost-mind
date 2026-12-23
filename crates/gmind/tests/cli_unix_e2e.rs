@@ -92,12 +92,11 @@ fn handle_catalog_call(
             ]
         }),
         "list_industry" => {
-            let state = if craft_started.load(Ordering::SeqCst) && !craft_collected.load(Ordering::SeqCst) {
-                "ready"
-            } else {
-                "idle"
-            };
-            json!({"modules": [{"module_id": 1, "job": {"state": state}}]})
+            let has_job = craft_started.load(Ordering::SeqCst) && !craft_collected.load(Ordering::SeqCst);
+            let job = has_job.then(|| json!({"recipe_id": 68, "state": "ready"}));
+            json!({"modules": [
+                {"module_id": 1, "name": "Emergency Printer", "kind": "printer", "online": true, "job": job},
+            ]})
         }
         "start_job" => {
             craft_started.store(true, Ordering::SeqCst);
@@ -642,7 +641,9 @@ async fn end_to_end_cli_over_framed_unix_socket() {
     .unwrap();
     assert!(out.status.success(), "stack run failed: {}", String::from_utf8_lossy(&out.stderr));
     let watch_json: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(watch_json["steps"].as_array().map(Vec::len), Some(4));
+    let mut steps: Vec<_> = watch_json["steps"].as_array().unwrap().iter().map(|done| done["step"].clone()).collect();
+    steps.sort_by_key(Value::to_string);
+    assert_eq!(steps, ["[P1 shade-fg] travel", "[P1 shade-fg] wait", "[P2 craft-bg] craft"]);
     assert!(craft_started.load(Ordering::SeqCst));
     assert!(craft_collected.load(Ordering::SeqCst));
 

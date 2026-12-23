@@ -9,6 +9,10 @@ use crate::exec::gun_game::{Gun, Npc};
 use crate::exec::leap_game::{Change, Changes, LeapGame, PRINTER_ID};
 use crate::overlay::LocalOverlay;
 use crate::runner::{RunReport, run_mission};
+use crate::stack::{
+    StackRunReport, apply_stack_plan, build_stack_plan, load_stacked_missions_from_file, merge_mission_stack,
+    run_stack_watched,
+};
 use crate::step::parse_mission_str;
 use crate::telemetry::LoggingClient;
 use ghost_world::shapes::{add, normalize, scale};
@@ -18,7 +22,8 @@ use std::time::Duration;
 /// A session that has just begun, aboard a ship at rest in shade.
 async fn begin<'a>(game: &'a mut LeapGame, config: &'a DaemonConfig, overlay: &LocalOverlay) -> Session<'a, LeapGame> {
     let (options, signals) = (RunOptions::by(overlay.clone()), Arc::clone(&game.signals));
-    Session::begin(game, Some(config), &options, 0, signals, LeaseHeartbeat::new()).await
+    let stack = StackWatch::new(config.stack_file.clone());
+    Session::begin(game, Some(config), stack, &options, 0, signals, LeaseHeartbeat::new()).await
 }
 
 fn in_folder(tag: &str) -> (PathBuf, DaemonConfig) {
@@ -3295,6 +3300,7 @@ async fn in_danger_a_step_only_stops_and_the_loop_gets_the_ship_away() {
         assert_eq!(seen, ends, "{tag}: [interrupted, escapes, done, failed, casts]: {why:#?}");
         assert!(ends[1] > 0 || game.flown_from.is_empty(), "{tag}: {:?}", game.flown_from);
         assert!(game.cuts_s.is_empty(), "{tag}");
+        assert!(game.stops >= ends[0], "{tag}: {} stops", game.stops);
     }
 }
 
@@ -4481,9 +4487,11 @@ async fn a_run_gets_the_ship_out_of_danger_and_goes_on_unless_someone_attacked_i
     let (goes_on, ends, stops): (By, By, By) =
         (|_| {}, |options| options.auto_resume = false, |options| options.auto_escape = false);
     let there = [501_505.0, 0.0, -60_000.0];
+    let neighbour = ("Neighbour", [501_505.0, 22_900.0, 0.0], [0.0; 3]);
     let mission = json!([{"do": "wait", "seconds": 5}, {"do": "travel", "point": there, "shade": false}]);
     for (tag, by, later, hits, why, in_shade) in [
         ("heat", goes_on, vec![HOT], vec![], None, false),
+        ("heat, beside a neighbour", goes_on, vec![HOT], vec![], None, false),
         ("heat, no resume", ends, vec![HOT], vec![], Some("displaced by escape Inflight"), true),
         ("heat, stop only", stops, vec![HOT], vec![], Some("stopped in danger: "), false),
         ("hit", goes_on, vec![], vec![HIT], Some("displaced by escape Hit"), true),
@@ -4491,6 +4499,9 @@ async fn a_run_gets_the_ship_out_of_danger_and_goes_on_unless_someone_attacked_i
     ] {
         let mut game = game_in_sunlight(777.0);
         (game.later, game.hits) = (later, hits);
+        if tag.ends_with("neighbour") {
+            game.players = vec![neighbour];
+        }
         // It gets cooler again once the ship has got away.
         game.later.push((60.0, |game| game.sunny_k = 300.0));
         let mut options = RunOptions::default();
@@ -4509,6 +4520,44 @@ async fn a_run_gets_the_ship_out_of_danger_and_goes_on_unless_someone_attacked_i
             }
             (ended, _) => panic!("{tag}: {ended:?}"),
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_leaves_the_raiders_behind_who_still_attack_when_it_is_over() {
+    let drill = json!([{"do": "kite_drill", "max_shots": 1}]);
+    for (tag, gone_s, escapes) in [("still_there", 60.0, 1), ("gone_before", 5.5, 0)] {
+        let mut game = game_beside_a_raider();
+        game.later = vec![(gone_s, |game| {
+            game.npcs.iter_mut().for_each(|npc| npc.locks_s = f64::INFINITY);
+            game.hits.clear();
+        })];
+        let report = run(&mut game, &drill, RunOptions::default()).await.unwrap();
+        assert_eq!((report.steps.len(), report.escapes), (1, escapes), "{tag}");
+        assert_eq!(game.engaged.len() + game.casts.len() > 0, escapes > 0, "{tag}: {:?}", game.engaged);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_step_of_a_run_starts_with_nothing_done() {
+    let (mut game, _) = game_at_rest();
+    let wait = json!({"do": "wait", "seconds": 5});
+    run(&mut game, &json!([wait, wait]), RunOptions::default()).await.unwrap();
+    assert!((10.0..12.0).contains(&game.time_s), "took {} s", game.time_s);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_damage_of_a_ship_that_a_mission_boards_is_no_hit() {
+    let by_call = json!({"do": "call", "command": "board_ship", "arguments": {"ball_id": 1}});
+    for board in [json!({"do": "board_ship", "target": "1"}), by_call] {
+        let mut game = LeapGame::with_two_ships().await;
+        game.boards_s = vec![0.0];
+        game.others = vec![("1", [502_100.0, 0.0, 0.0], 10.0)];
+        game.pass(1.0).await;
+        let options = RunOptions { allow_raw_call: true, ..RunOptions::default() };
+        let report = run(&mut game, &json!([board, {"do": "wait", "seconds": 5}]), options).await.unwrap();
+        assert_eq!((report.preflight.hull_damage, game.ship.hull_damage), (0.0, 65.3));
+        assert_eq!(report.escapes, 0, "{board}");
     }
 }
 
@@ -4689,4 +4738,240 @@ async fn a_run_stops_or_parks_when_it_is_asked_to() {
         assert_eq!((game.shaded(), control.exists()), (in_shade, false), "{asks}: {:?}", game.flown_from);
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- gmind stack run ----
+
+/// Flies the stack in `dir` as `gmind stack run` does. Returns its report, and the decisions it logged.
+async fn run_stack(game: &mut LeapGame, dir: &Path, options: RunOptions) -> (Result<StackRunReport>, Vec<Value>) {
+    let log_path = dir.join("watch.ndjson");
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-stack-run").unwrap();
+    let options = RunOptions { signals: Some(Arc::clone(&game.signals)), log: Some(sink.clone()), ..options };
+    let link = game.printer_link();
+    let connect = async || Ok(link.clone());
+    let report = Box::pin(run_stack_watched(game, &connect, &dir.join("stack.toml"), &options)).await;
+    sink.flush();
+    (report, decisions(&log_path))
+}
+
+/// A print step that finds the ship's printer by its kind.
+fn print_step() -> Value {
+    json!({"do": "craft", "module": "Printer", "recipe_id": 300, "runs": 5})
+}
+
+fn steps_of(report: &StackRunReport) -> Vec<&str> {
+    report.steps.iter().map(|done| &done.step[..]).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stack_comes_to_its_steps_in_the_order_of_its_preview() {
+    let fly = |z: f64| json!({"do": "travel", "point": [503_005.0, 0.0, z]});
+    let print = print_step();
+    let far = json!({"do": "travel", "point": [505_505.0, 0.0, 0.0]});
+    for (tag, job_s, stack, ended) in [
+        (
+            "prints_end_beside",
+            10.0,
+            vec![("flight", json!([far])), ("prints", json!([print, print]))],
+            vec!["[P2 prints] craft", "[P2 prints] craft", "[P1 flight] travel"],
+        ),
+        (
+            "prints_beside",
+            120.0,
+            vec![("flight", json!([fly(0.0), fly(80.0)])), ("prints", json!([print, print]))],
+            vec!["[P1 flight] travel", "[P1 flight] travel", "[P2 prints] craft", "[P2 prints] craft"],
+        ),
+        (
+            "keeps_the_ship",
+            120.0,
+            vec![("first", json!([print, fly(0.0)])), ("second", json!([fly(80.0), print]))],
+            vec!["[P1 first] craft", "[P1 first] travel", "[P2 second] travel", "[P2 second] craft"],
+        ),
+        (
+            "shares_the_printer",
+            120.0,
+            vec![("flight", json!([fly(0.0)])), ("prints", json!([print, print])), ("last", json!([fly(80.0), print]))],
+            vec!["[P1 flight] travel", "[P3 last] travel", "[P2 prints] craft", "[P2 prints] craft", "[P3 last] craft"],
+        ),
+    ] {
+        let dir = temp_dir(tag);
+        let stack: Vec<_> = stack.into_iter().map(|(id, steps)| (id, steps.to_string())).collect();
+        put_all_on_stack(&dir, &stack);
+        let (mut game, _) = game_at_rest();
+        game.printer.borrow_mut().job_s = Some(job_s);
+        let (report, log) = run_stack(&mut game, &dir, RunOptions::default()).await;
+        let report = report.unwrap();
+        assert_eq!((steps_of(&report), &report.failed[..], report.escapes), (ended, &[][..], 0), "{tag}");
+        assert!(report.steps.iter().all(|done| !done.detail.is_null()), "{tag}: {:?}", report.steps);
+        // The orders of a job count for the same step.
+        let mut begun: Vec<(String, u64)> = Vec::new();
+        for order in named(&log, "arbiter") {
+            let step = (order["goal_id"].as_str().unwrap().to_owned(), order["step"].as_u64().unwrap_or(1));
+            if !begun.contains(&step) {
+                begun.push(step);
+            }
+        }
+        let missions = load_stacked_missions_from_file(&dir.join("stack.toml")).unwrap();
+        let (_, preview, _) = merge_mission_stack(&missions).unwrap();
+        let preview: Vec<_> =
+            preview.into_iter().map(|step| (step.mission_id, step.mission_step_index as u64 + 1)).collect();
+        assert_eq!(begun, preview, "{tag}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stack_run_takes_up_what_its_file_says_meanwhile() {
+    let (mut game, there) = game_at_rest();
+    let start = game.position;
+    let fly = |point: Vec3| json!([{"do": "travel", "point": point}]).to_string();
+    let raw_call = r#"[{"do": "call", "command": "get_vitals"}]"#.to_string();
+    let dir = temp_dir("stack_changes");
+    put_all_on_stack(&dir, &[("flight", fly(there)), ("leaves", fly(start))]);
+    let after = [("flight", fly(there)), ("joins", fly(start)), ("unfit", raw_call)];
+    let same_dir = dir.clone();
+    game.then = Some((5.0, Box::new(move || put_all_on_stack(&same_dir, &after))));
+    let (report, _) = run_stack(&mut game, &dir, RunOptions::default()).await;
+    let report = report.unwrap();
+    assert_eq!((steps_of(&report), &report.failed[..]), (vec!["[P1 flight] travel", "[P2 joins] travel"], &[][..]));
+    let changes: Vec<_> = report.hot_reloads.iter().map(|change| (&change.kind[..], &change.mission_id[..])).collect();
+    assert_eq!(changes, [("removed", "leaves"), ("added", "joins"), ("rejected", "unfit")]);
+    assert!(norm(sub(game.position, start)) < 100.0, "at {:?}", game.position);
+
+    // A mission that leaves the file during its step stops there.
+    put_all_on_stack(&dir, &[("flight", fly(there))]);
+    let (mut game, _) = game_at_rest();
+    let same_dir = dir.clone();
+    game.then = Some((5.0, Box::new(move || put_all_on_stack::<&str>(&same_dir, &[]))));
+    let (report, log) = run_stack(&mut game, &dir, RunOptions::default()).await;
+    let report = report.unwrap();
+    let told = (report.steps.len(), report.failed.len(), &report.hot_reloads[0].kind[..]);
+    assert_eq!((told, game.time_s < 15.0), ((0, 0, "removed"), true), "{:?}", report.hot_reloads);
+    assert!(named(&log, "goal_error").is_empty(), "{log:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stack_run_goes_on_without_the_missions_that_fail_or_have_to_flee() {
+    let far = json!([{"do": "travel", "point": [501_505.0, 0.0, -60_000.0], "shade": false}]).to_string();
+    let print = json!([print_step()]).to_string();
+    let missing = json!([{"do": "craft", "module": "Refinery", "recipe_id": 300}]).to_string();
+    let hit = vec![(10.0, 26.0)];
+    type By = fn(&mut RunOptions);
+    let (goes_on, stops): (By, By) = (|_| {}, |options| options.auto_escape = false);
+    for (tag, by, first, hits, done, failed, escapes) in [
+        (
+            "fails",
+            goes_on,
+            &missing,
+            vec![],
+            vec!["[P2 prints] craft"],
+            vec!["[P1 first] step 1 of 1 (craft): the ship has no machine \"type:refinery\""],
+            0,
+        ),
+        (
+            "is_hit",
+            goes_on,
+            &far,
+            hit.clone(),
+            vec!["[P2 prints] craft"],
+            vec!["[P1 first] step 1 of 1 (travel): displaced by escape Hit"],
+            1,
+        ),
+        (
+            "is_hit_stop_only",
+            stops,
+            &far,
+            hit,
+            vec![],
+            vec!["[P1 first] step 1 of 1 (travel): stopped in danger: ", "[P2 prints] step 1 of 1 (craft): stopped in danger: "],
+            0,
+        ),
+    ] {
+        let dir = temp_dir(tag);
+        put_all_on_stack(&dir, &[("first", first), ("prints", &print)]);
+        let mut game = game_in_sunlight(777.0);
+        game.hits = hits;
+        game.printer.borrow_mut().job_s = Some(60.0);
+        let mut options = RunOptions::default();
+        by(&mut options);
+        let (report, _) = run_stack(&mut game, &dir, options).await;
+        let report = report.unwrap();
+        assert_eq!((steps_of(&report), report.escapes), (done, escapes), "{tag}: {:?}", report.failed);
+        let is_told = |(why, expected): (&String, &&str)| why.starts_with(*expected);
+        assert_eq!(report.failed.len(), failed.len(), "{tag}: {:?}", report.failed);
+        assert!(report.failed.iter().zip(&failed).all(is_told), "{tag}: {:?}", report.failed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_planned_stack_is_flown_as_planned_or_not_at_all() {
+    type Change = fn(&mut LeapGame, &mut RunOptions);
+    let changes: [(&str, Change, Option<&str>); 5] = [
+        ("as_it_was", |_, _| {}, None),
+        ("ship_moved", |game, _| game.position[0] += 9_000.0, Some("ship moved 9000 m since stacked plan")),
+        ("ship_hit", |game, _| game.ship.hull_damage += 20.0, Some("hull damage increased since stacked plan")),
+        (
+            "other_overlay",
+            |_, options| Arc::make_mut(&mut options.overlay).preferred_ship_name = Some("Example".into()),
+            Some("local overlay changed since stacked plan was created"),
+        ),
+        ("other_system", |game, _| game.ship.solar_system_id += 1, Some("ship changed solar system")),
+    ];
+    let dir = temp_dir("stack_plan");
+    for (tag, change, refusal) in changes {
+        let (mut game, there) = game_at_rest();
+        game.printer.borrow_mut().job_s = Some(60.0);
+        let printer = json!({"module_id": PRINTER_ID, "type_name": "Printer", "online": true});
+        let modules = [game.fitted(), vec![printer]].concat();
+        game.mock.set_default("list_modules", json!({"modules": modules}));
+        let flight = json!([{"do": "travel", "point": there}, {"do": "wait", "seconds": 5}]).to_string();
+        put_all_on_stack(&dir, &[("flight", flight), ("prints", json!([print_step()]).to_string())]);
+        let missions = load_stacked_missions_from_file(&dir.join("stack.toml")).unwrap();
+        let mut options = RunOptions { signals: Some(Arc::clone(&game.signals)), ..RunOptions::default() };
+        let plan = Box::pin(build_stack_plan(&mut game, &missions, &options)).await.unwrap();
+        assert!(game.flown_from.is_empty() && game.printer.borrow().started.is_empty(), "{tag}: it is only a plan");
+        change(&mut game, &mut options);
+        let link = game.printer_link();
+        let connect = async || Ok(link.clone());
+        let flown = Box::pin(apply_stack_plan(&mut game, &connect, &plan, &options)).await;
+        if let Some(refusal) = refusal {
+            let error = format!("{:#}", flown.unwrap_err());
+            assert!(error.contains(refusal) && game.flown_from.is_empty(), "{tag}: {error}");
+            continue;
+        }
+        let report = flown.unwrap();
+        assert_eq!(steps_of(&report), ["[P1 flight] travel", "[P1 flight] wait", "[P2 prints] craft"]);
+        assert!(norm(sub(game.position, there)) < 100.0, "at {:?}", game.position);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stack_run_begins_nothing_when_one_of_its_missions_cannot_go_or_the_ship_is_in_danger() {
+    let text = |allowed: &str, needs: &str, steps: &str| {
+        format!("mission \"Example\"\nformat 1\nallow scopes observe, nav, ship, cargo, industry\n\
+            allow actions {allowed}\n{needs}---\n{steps}\n")
+    };
+    let fly = text("travel", "", "travel point 503005 0 0");
+    let refine = text("craft", "require module \"Refinery\"\n", "craft \"Refinery\" recipe=300");
+    let rounds = text("wreck_round", "", "wreck_round repeat");
+    for (tag, second, attacked, why) in [
+        ("misses_a_module", &refine, false, "P2 \"second\": mission requirement not met: missing module \"Refinery\""),
+        ("repeats", &rounds, false, "only the daemon does"),
+        ("in_danger", &fly, true, "stack run refused by safety preflight"),
+    ] {
+        let dir = temp_dir(tag);
+        put_all_on_stack(&dir, &[("first", &fly), ("second", second)]);
+        let (mut game, _) = game_at_rest();
+        if attacked {
+            game.raiders = vec![("Shambler", [501_505.0, 20_000.0, 0.0], [0.0; 3])];
+            game.attackers = vec!["Shambler"];
+        }
+        let (report, _) = run_stack(&mut game, &dir, RunOptions::default()).await;
+        let error = format!("{:#}", report.unwrap_err());
+        assert!(error.contains(why) && game.flown_from.is_empty(), "{tag}: {error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -1,5 +1,6 @@
 //! Runs a mission step by step, and has the options that all steps are run with. What a step does is in `exec`.
 
+use crate::arbiter::{StackWatch, mission_to_active_goal};
 use crate::daemon::{EventSignals, LeaseHeartbeat};
 use crate::dry_run::preview;
 use crate::duel::DuelPolicy;
@@ -8,7 +9,7 @@ use crate::exec::cast::execute_cast;
 use crate::exec::combat::FightTrack;
 use crate::exec::craft::{execute_craft, is_no_active_job_error};
 use crate::exec::dock::{docked, is_full_hold_error, undock};
-use crate::exec::escape::{check_stop_or_combat_signal, handle_inflight_abort};
+use crate::exec::escape::{break_off, check_stop_or_combat_signal};
 use crate::exec::fit::{execute_install, execute_install_exterior, execute_set_module_online};
 use crate::exec::flight::fly_object_guarded;
 use crate::exec::harvest::RocksSeen;
@@ -32,7 +33,7 @@ use crate::resolve::{
 use crate::safety::{
     SafetyLimits, SafetySnapshot, SafetyVerdict, evaluate_inflight, evaluate_preflight, read_safety_snapshot,
 };
-use crate::session::fly_mission;
+use crate::session::fly;
 use crate::step::{MissionStep, Step, refuse_repeating};
 use crate::telemetry::LogSink;
 use anyhow::{Context, Result, bail};
@@ -56,17 +57,12 @@ pub struct RunOptions {
     pub dry_run: bool,
     /// When true, allows `{"do": "call", ...}` steps to run.
     pub allow_raw_call: bool,
-    /// When true (default), an in-flight threat or thermal abort executes the highest-ranked
-    /// `ghost_world::safety_filter` backup plan (such as Thermal Salve + escape to shade or
-    /// cold-space cast) before stopping. When false, stops immediately without moving.
+    /// When true (default), the loop gets the ship away from whoever attacks it and from the heat, by the best plan of
+    /// `ghost_world::safety_filter`. When false, it only stops the ship, and the mission is over.
     pub auto_escape: bool,
-    /// When true (default) and `auto_escape` is true, recoverable safety-chain contacts (`Heat`,
-    /// `StrainAndCorruption`, where `contact.drops_mission() == false`) escape to shade, cool down
-    /// until `ghost_world::safety_filter::chain` closes, and automatically resume the interrupted
-    /// mission step. Mission-dropping contacts (`Hit`, `Company`, nearby players) still abort.
+    /// When true (default), a mission goes on after an escape from heat, Strain or players who did nothing. After an
+    /// attack one that flies is over in any case.
     pub auto_resume: bool,
-    /// Maximum automatic guard escape-and-resume cycles per step (default 3).
-    pub max_guard_resumes: usize,
     /// The pilot's own settings: places to keep away from, the fuel policy, the ways through the creches, and what is
     /// known of other pilots.
     pub overlay: Arc<LocalOverlay>,
@@ -123,7 +119,6 @@ impl Default for RunOptions {
             allow_raw_call: false,
             auto_escape: true,
             auto_resume: true,
-            max_guard_resumes: 3,
             overlay: Arc::default(),
             limits: SafetyLimits::default(),
             poll_interval: Duration::from_secs(2),
@@ -250,15 +245,19 @@ pub async fn run_mission(
         let steps = preview(client, steps, options).await?;
         return Ok(RunReport { dry_run: true, preflight, steps, escapes: 0 });
     }
-    let (found, escapes) = fly_mission(client, "run", steps, options).await?;
-    let done = steps.iter().zip(found).enumerate().map(|(index, (ms, detail))| {
-        StepOutcome { index, step: ms.step.kind().into(), status: "ok".into(), detail }
-    });
-    Ok(RunReport { dry_run: false, preflight, steps: done.collect(), escapes })
+    let goal = mission_to_active_goal("run", 1, "", steps).into_iter().collect();
+    // Nothing of one mission goes on beside its own steps.
+    let connect = async || -> Result<gmind_client::Client> { bail!("a mission has one connection") };
+    let flown = fly(client, &connect, goal, StackWatch::default(), options).await?;
+    if let Some((_, why)) = flown.failed.into_iter().next() {
+        bail!("{why}");
+    }
+    let steps = flown.steps.into_iter().map(|(_, step)| step).collect();
+    Ok(RunReport { dry_run: false, preflight, steps, escapes: flown.escapes })
 }
 
-/// Runs `steps` once and in turn as `gmind stack run` does, without the loop of [`run_mission`]. For tests that script the
-/// answers of the game or count what one attempt does.
+/// Runs `steps` once and in turn, without the loop of [`run_mission`]. For tests that script the answers of the game or
+/// count what one attempt does.
 #[cfg(test)]
 pub(crate) async fn run_steps(
     client: &mut impl GhostClient,
@@ -266,11 +265,11 @@ pub(crate) async fn run_steps(
     options: &RunOptions,
 ) -> Result<RunReport> {
     let preflight = read_safety_snapshot(client, &options.limits).await?;
-    let mut hull_damage = preflight.hull_damage;
     let mut done = Vec::new();
     for (idx, MissionStep { step, .. }) in steps.iter().enumerate() {
-        let step = crate::exec::escape::execute_step_with_guard_resume(client, idx, step, &mut hull_damage, options);
-        done.push(step.await?);
+        let mut options = RunOptions { progress: Arc::default(), ..options.clone() };
+        options.limits.indoors = step.is_indoors();
+        done.push(Box::pin(execute_step(client, idx, step, preflight.hull_damage, &options)).await?);
     }
     Ok(RunReport { dry_run: false, preflight, steps: done, escapes: 0 })
 }
@@ -352,24 +351,13 @@ pub(crate) async fn execute_step(
                     if is_stop {
                         bail!("recharge stopped cleanly: {reason}");
                     }
-                    let snap = read_safety_snapshot(client, &options.limits).await?;
-                    return Err(handle_inflight_abort(
-                        client,
-                        &snap,
-                        "aborted during recharge",
-                        &[reason],
-                        options,
-                    )
-                    .await);
+                    return Err(break_off(client, "aborted during recharge", &[reason]).await);
                 }
                 let snap = read_safety_snapshot(client, &options.limits).await?;
                 if let SafetyVerdict::Refuse(reasons) =
                     evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
                 {
-                    return Err(
-                        handle_inflight_abort(client, &snap, "aborted during recharge", &reasons, options)
-                            .await,
-                    );
+                    return Err(break_off(client, "aborted during recharge", &reasons).await);
                 }
                 if snap.capacitor >= *to {
                     return Ok(StepOutcome {
@@ -499,25 +487,14 @@ pub(crate) async fn execute_step(
                     if is_stop {
                         bail!("wait stopped cleanly: {reason}");
                     }
-                    let snap = read_safety_snapshot(client, &options.limits).await?;
-                    return Err(handle_inflight_abort(
-                        client,
-                        &snap,
-                        "aborted during wait",
-                        &[reason],
-                        options,
-                    )
-                    .await);
+                    return Err(break_off(client, "aborted during wait", &[reason]).await);
                 }
                 waited += wait_for(client, &[], (total - waited).min(step_chunk)).await;
                 let snap = read_safety_snapshot(client, &options.limits).await?;
                 if let SafetyVerdict::Refuse(reasons) =
                     evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
                 {
-                    return Err(
-                        handle_inflight_abort(client, &snap, "aborted during wait", &reasons, options)
-                            .await,
-                    );
+                    return Err(break_off(client, "aborted during wait", &reasons).await);
                 }
                 options.progress.set(&waited.as_secs_f64());
             }
@@ -686,14 +663,7 @@ pub(crate) async fn execute_step(
                 if let SafetyVerdict::Refuse(reasons) =
                     evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
                 {
-                    return Err(handle_inflight_abort(
-                        client,
-                        &snap,
-                        "aborted during finish_orders",
-                        &reasons,
-                        options,
-                    )
-                    .await);
+                    return Err(break_off(client, "aborted during finish_orders", &reasons).await);
                 }
                 let ind = client.call("list_industry", json!({})).await?;
                 let mut any_running = false;

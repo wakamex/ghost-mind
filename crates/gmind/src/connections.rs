@@ -6,8 +6,8 @@ use gmind_mission::{
     DAEMON_LEASE_RENEW_S, DAEMON_LEASE_TTL_S, EventSignals, LEASE_HEARTBEAT_MAX_AGE, LeaseHeartbeat, LogSink,
     LoggingClient, PluginHook, spawn_detached_command,
 };
-use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use serde_json::json;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -30,8 +30,6 @@ pub(crate) struct Connections {
     pub character_id: Option<u64>,
     pub signals: Arc<EventSignals>,
     pub heartbeat: Arc<LeaseHeartbeat>,
-    /// Where the lease is kept, for more connections to act under it.
-    lease: Arc<Mutex<Option<Value>>>,
     listener: Option<JoinHandle<()>>,
     keeper: JoinHandle<()>,
     ends: oneshot::Sender<()>,
@@ -63,7 +61,6 @@ impl Connections {
                 None
             }
         };
-        let lease = client.lease_slot();
         let (ends, ended) = oneshot::channel();
         let keeper = keep_lease(keeper, controller_id, Arc::clone(&heartbeat), log.clone(), dead_man, ended);
         Ok(Self {
@@ -71,25 +68,10 @@ impl Connections {
             character_id: instance.character_id,
             signals,
             heartbeat,
-            lease,
             listener,
             keeper: tokio::spawn(keeper),
             ends,
         })
-    }
-
-    /// Opens one more under the same lease for each order that goes out beside a step.
-    pub fn beside<'a, F: AsyncFn() -> Result<(Instance, Client)>>(
-        &self,
-        connect: &'a F,
-        log: Option<LogSink>,
-    ) -> impl AsyncFn() -> Result<LoggingClient<Client>> + use<'a, F> {
-        let lease = Arc::clone(&self.lease);
-        async move || {
-            let (_, mut client) = connect().await?;
-            client.use_lease_slot(Arc::clone(&lease));
-            Ok(LoggingClient::new(client, log.clone()))
-        }
     }
 
     /// Gives the lease back.
@@ -99,6 +81,20 @@ impl Connections {
         }
         let _ = self.ends.send(());
         let _ = self.keeper.await;
+    }
+}
+
+/// Opens one more under the lease of `client` for each order that goes out beside a step.
+pub(crate) fn beside<'a, F: AsyncFn() -> Result<(Instance, Client)>>(
+    connect: &'a F,
+    client: &LoggingClient<Client>,
+    log: Option<LogSink>,
+) -> impl AsyncFn() -> Result<LoggingClient<Client>> + use<'a, F> {
+    let lease = client.inner().lease_slot();
+    async move || {
+        let (_, mut client) = connect().await?;
+        client.use_lease_slot(Arc::clone(&lease));
+        Ok(LoggingClient::new(client, log.clone()))
     }
 }
 

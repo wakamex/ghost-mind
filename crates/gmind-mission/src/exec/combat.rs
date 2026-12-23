@@ -7,7 +7,7 @@
 
 use crate::daemon::{now_ms, parse_combat_game_message};
 use crate::exec::ExecContext;
-use crate::exec::escape::{check_stop_or_combat_signal, handle_inflight_abort};
+use crate::exec::escape::{break_off, check_stop_or_combat_signal};
 use crate::exec::leap::LeapLeg;
 use crate::exec::nav::{fly_point, order_flight};
 use crate::exec::route::place_of;
@@ -579,7 +579,7 @@ impl Drill<'_> {
         let verdict = evaluate_inflight(&without_targets, ctx.baseline_hull_damage, &options.limits);
         if let SafetyVerdict::Refuse(reasons) = verdict {
             let label = "aborted during kite_drill";
-            return Err(handle_inflight_abort(client, &snap, label, &reasons, options).await);
+            return Err(break_off(client, label, &reasons).await);
         }
         ctx.baseline_hull_damage = ctx.baseline_hull_damage.min(snap.hull_damage);
         self.capacitor_mj = snap.capacitor;
@@ -1267,21 +1267,21 @@ mod tests {
         let options = RunOptions { auto_escape: false, ..RunOptions::default() };
         let (out, shots) = drill(&mut game, json!({"max_shots": 2}), options).await;
         assert_eq!((&out.unwrap()["ended"], shots.len()), (&json!("all shots fired"), 2));
-        assert!(!game.signals.tells_of_attack(), "the daemon's loop would escape after the drill");
+        let tells = game.signals.tells_of_hit() || game.signals.tells_of_lock();
+        assert!(!tells, "the daemon's loop would escape after the drill");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn damage_since_its_start_ends_a_drill_and_the_ship_gets_away() {
+    async fn damage_since_its_start_ends_a_drill() {
         let mut game = range(&[[0.0, 14_000.0, 0.0]]);
-        game.fit_cast_gear();
         // The first is older than the drill.
         game.hits = vec![(0.0, 45.0), (13.0, 30.0)];
         game.npcs[0].locks_s = 0.0;
         let (out, shots) = drill(&mut game, json!({"max_shots": 20}), RunOptions::default()).await;
         let err = format!("{:#}", out.unwrap_err());
         assert!(err.contains("hull damage increased from 45.0 to 75.0"), "{err}");
-        assert_eq!((game.casts.len(), shots.len()), (1, 2), "{err}");
-        assert!(shots.iter().all(|shot| shot["hit"] == true), "{shots:?}");
+        assert_eq!(shots.len(), 2, "{err}");
+        assert_eq!(shots[0]["hit"], true, "{shots:?}");
     }
 
     #[tokio::test(start_paused = true)]

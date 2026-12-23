@@ -3,7 +3,7 @@
 
 use crate::exec::ExecContext;
 use crate::exec::cast::surroundings_listed;
-use crate::exec::escape::{check_stop_or_combat_signal, handle_inflight_abort};
+use crate::exec::escape::{break_off, check_stop_or_combat_signal};
 use crate::exec::flight::{fly_object_guarded, fly_point_guarded, wait_for_flight_unsuppressed};
 use crate::exec::leap::{Around, LONGEST_LOOK_M, LeapLeg, LegState, coast_tau_s, look_around};
 use crate::exec::pace::{Patience, SOON, Trend, arrival_due, coast_due};
@@ -261,15 +261,7 @@ pub async fn fly_rock_waypoints(
                 if is_stop {
                     bail!("rock waypoint flight stopped cleanly: {reason}");
                 }
-                let poll_snap = read_safety_snapshot(client, &ctx.limits).await?;
-                return Err(handle_inflight_abort(
-                    client,
-                    &poll_snap,
-                    "aborted during rock waypoint flight for combat signal",
-                    &[reason],
-                    ctx.options,
-                )
-                .await);
+                return Err(break_off(client, "aborted during rock waypoint flight for combat signal", &[reason]).await);
             }
             if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
                 break;
@@ -279,14 +271,7 @@ pub async fn fly_rock_waypoints(
             if let SafetyVerdict::Refuse(reasons) =
                 evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
             {
-                return Err(handle_inflight_abort(
-                    client,
-                    &snap,
-                    "aborted during rock waypoint flight",
-                    &reasons,
-                    ctx.options,
-                )
-                .await);
+                return Err(break_off(client, "aborted during rock waypoint flight", &reasons).await);
             }
 
             let dist = snap
@@ -698,14 +683,7 @@ async fn travel(
         if let SafetyVerdict::Refuse(reasons) =
             evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
         {
-            return Err(handle_inflight_abort(
-                client,
-                &snap,
-                "aborted during multi-hop travel",
-                &reasons,
-                ctx.options,
-            )
-            .await);
+            return Err(break_off(client, "aborted during multi-hop travel", &reasons).await);
         }
         let here = snap.position.unwrap_or(to.center);
         let dist = norm(sub(to.center, here)) - to.radius;
@@ -790,14 +768,7 @@ async fn travel(
                 evaluate_guard_chain(client, &snap, ctx.baseline_hull_damage, None, ctx.options)
                     .await;
             if let ChainState::Open { reason, .. } = chain_state {
-                return Err(handle_inflight_abort(
-                    client,
-                    &snap,
-                    "aborted before multi-hop Leap",
-                    &[reason],
-                    ctx.options,
-                )
-                .await);
+                return Err(break_off(client, "aborted before multi-hop Leap", &[reason]).await);
             }
             let leap_mps = ws.ship_params.leap_speed_mps;
             let mut why_not = "no Leap online";
@@ -890,15 +861,7 @@ impl TravelLeg {
                 if is_stop {
                     bail!("multi-hop travel stopped cleanly: {reason}");
                 }
-                let snap = read_safety_snapshot(client, &ctx.limits).await?;
-                return Err(handle_inflight_abort(
-                    client,
-                    &snap,
-                    "aborted during multi-hop travel for combat signal",
-                    &[reason],
-                    options,
-                )
-                .await);
+                return Err(break_off(client, "aborted during multi-hop travel for combat signal", &[reason]).await);
             }
             // A Leap leg ends by itself, after up to 5 minutes.
             let mut is_woken = false;
@@ -919,14 +882,7 @@ impl TravelLeg {
                     if let Some(ref mut leap) = self.leap {
                         leap.release(client).await;
                     }
-                    return Err(handle_inflight_abort(
-                        client,
-                        &snap,
-                        "aborted during multi-hop travel",
-                        &reasons,
-                        options,
-                    )
-                    .await);
+                    return Err(break_off(client, "aborted during multi-hop travel", &reasons).await);
                 }
             }
 
@@ -1211,15 +1167,7 @@ pub async fn execute_backtrack(
                 if is_stop {
                     bail!("backtrack flight stopped cleanly: {reason}");
                 }
-                let poll_snap = read_safety_snapshot(client, &ctx.limits).await?;
-                return Err(handle_inflight_abort(
-                    client,
-                    &poll_snap,
-                    "aborted during backtrack flight for combat signal",
-                    &[reason],
-                    ctx.options,
-                )
-                .await);
+                return Err(break_off(client, "aborted during backtrack flight for combat signal", &[reason]).await);
             }
             if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
                 break;
@@ -1228,14 +1176,7 @@ pub async fn execute_backtrack(
             if let SafetyVerdict::Refuse(reasons) =
                 evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
             {
-                return Err(handle_inflight_abort(
-                    client,
-                    &snap,
-                    "aborted during backtrack",
-                    &reasons,
-                    ctx.options,
-                )
-                .await);
+                return Err(break_off(client, "aborted during backtrack", &reasons).await);
             }
             let to_go_m = snap.position.map_or(0.0, |p| norm(sub(wp, p)) - dist_m);
             if snap.position.is_some() && to_go_m <= 25.0 {
@@ -1437,14 +1378,7 @@ pub async fn execute_static_cast(
             evaluate_inflight(&poll_snap, ctx.baseline_hull_damage, &ctx.limits)
         {
             let _ = client.call("cast_abort", json!({})).await;
-            return Err(handle_inflight_abort(
-                client,
-                &poll_snap,
-                "aborted during static_cast positioning",
-                &reasons,
-                ctx.options,
-            )
-            .await);
+            return Err(break_off(client, "aborted during static_cast positioning", &reasons).await);
         }
         let status = client.call("get_cast_status", json!({})).await?;
         let fixed = &status["static"];

@@ -2124,7 +2124,7 @@ pub fn explain_mission(mission: &Mission, routine_scopes: &[String]) -> Result<S
     Ok(out.join("\n"))
 }
 
-fn describe_step(step: &Step) -> String {
+pub(crate) fn describe_step(step: &Step) -> String {
     match step {
         Step::Travel {
             target: Some(t),

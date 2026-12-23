@@ -385,11 +385,6 @@ impl EventSignals {
         hit || atk || low
     }
 
-    /// Whether a hit or a lock has been told that nobody has taken yet.
-    pub(crate) fn tells_of_attack(&self) -> bool {
-        self.tells_of_hit() || self.tells_of_lock()
-    }
-
     pub(crate) fn tells_of_hit(&self) -> bool {
         let told = [&self.incoming_combat_hit, &self.attacked_by, &self.hull_low];
         told.into_iter().any(|told| told.load(Ordering::Acquire))

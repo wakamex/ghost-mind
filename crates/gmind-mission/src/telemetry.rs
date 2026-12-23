@@ -282,6 +282,10 @@ impl<T> LoggingClient<T> {
         Self { inner, log: log.into(), last_keys: HashMap::new() }
     }
 
+    pub fn inner(&self) -> &T {
+        &self.inner
+    }
+
     pub fn into_inner(self) -> T {
         self.inner
     }

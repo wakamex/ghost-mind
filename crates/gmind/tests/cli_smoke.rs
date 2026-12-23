@@ -461,15 +461,10 @@ fn stack_cli_add_explain_and_remove_work_offline() {
     assert!(explain.status.success(), "{}", String::from_utf8_lossy(&explain.stderr));
     let out = String::from_utf8_lossy(&explain.stdout);
     assert!(out.contains("P0 Safety"), "unexpected output: {out}");
-    assert!(out.contains("craft_start(recipe=121)"), "unexpected output: {out}");
     let merged_section = out.split("Merged execution order:").nth(1).unwrap();
-    let pos_start = merged_section.find("craft_start(recipe=121)").unwrap();
-    let pos_travel = merged_section.find("travel").unwrap();
-    let pos_collect = merged_section.find("craft_collect(recipe=121)").unwrap();
-    assert!(
-        pos_start < pos_travel && pos_travel < pos_collect,
-        "unexpected merged order:\n{merged_section}"
-    );
+    let place_of = |step: &str| merged_section.find(step).unwrap_or_else(|| panic!("no {step}: {merged_section}"));
+    let places = ["1. [P1 shade-run | fg] Fly into", "2. [P2 salve-batch | bg] Craft", "3. [P1 shade-run | fg] Hold"].map(place_of);
+    assert!(places.is_sorted(), "unexpected merged order:\n{merged_section}");
 
     let rm = Command::new(gmind_bin())
         .args(["stack", "remove"])

@@ -1066,18 +1066,6 @@ pub async fn build_live_world_state(
     build_live_world_state_inner(client, snapshot, None, None, avoid_zones, None).await
 }
 
-/// Same as `build_live_world_state`, reusing a `StaggeredPollCache` across repeated polls so
-/// `list_nearby`, `list_cargo`, `list_landmarks`, `list_modules`, and static occluder geometry
-/// are cached/staggered across 1 Hz ticks.
-pub async fn build_live_world_state_cached(
-    client: &mut impl GhostClient,
-    snapshot: &SafetySnapshot,
-    avoid_zones: &[AvoidZone],
-    cache: &mut StaggeredPollCache,
-) -> WorldState {
-    build_live_world_state_inner(client, snapshot, None, None, avoid_zones, Some(cache)).await
-}
-
 /// Builds a live `WorldState` from one batched 1 Hz tick (`read_live_tick_batch`), reusing cached
 /// per-system suns, modules, and static occluder geometry (`get_direction` / `get_collision_shapes`
 /// queried once per `ball_id` per system) and resolving real 3D positions (`ship_pos + dir * dist`)

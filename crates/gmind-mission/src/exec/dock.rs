@@ -2,7 +2,7 @@
 //! `loot_with_room`).
 
 use crate::exec::ExecContext;
-use crate::exec::escape::handle_inflight_abort;
+use crate::exec::escape::break_off;
 use crate::exec::flight::{Destination, fly_object_guarded, monitor_guided_flight, wait_for_flight_unsuppressed};
 use crate::exec::nav::order_flight;
 use crate::exec::pace::{Patience, SOON};
@@ -541,14 +541,7 @@ pub async fn execute_refuel(
         if let SafetyVerdict::Refuse(reasons) =
             evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
         {
-            return Err(handle_inflight_abort(
-                client,
-                &snap,
-                "aborted during refuel",
-                &reasons,
-                ctx.options,
-            )
-            .await);
+            return Err(break_off(client, "aborted during refuel", &reasons).await);
         }
         if let Some(goal) = to_kg
             && last_fuel >= goal
@@ -808,14 +801,7 @@ pub async fn execute_board_ship(
     if let SafetyVerdict::Refuse(reasons) =
         evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
     {
-        return Err(handle_inflight_abort(
-            client,
-            &snap,
-            "aborted before board_ship",
-            &reasons,
-            ctx.options,
-        )
-        .await);
+        return Err(break_off(client, "aborted before board_ship", &reasons).await);
     }
 
     let res = client

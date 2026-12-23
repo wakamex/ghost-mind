@@ -526,9 +526,8 @@ mod tests {
     use crate::exec::creche_game::{CrecheGame, Dock, Find, Outfit};
     use crate::exec::leap_game::LeapGame;
     use crate::overlay::{HullBox, LocalOverlay};
-    use crate::exec::escape::execute_step_with_guard_resume;
-    use crate::runner::RunOptions;
-    use crate::step::Step;
+    use crate::runner::{RunOptions, run_mission};
+    use crate::step::parse_mission_str;
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
@@ -728,10 +727,8 @@ mod tests {
     async fn other_ships_in_the_creche_do_not_hold_up_a_ship_that_has_its_leap() {
         let mut game = wakes_up(vec![assembly("keeper", "Keeper", BAY, vec![(BOOSTER, 2), (LEAP, 1)])]);
         game.ship.players = vec![("Newcomer", there([3_000.0, -700.0, 800.0]), [0.0; 3])];
-        let (options, mut hull_damage) = (options(), 0.0);
-        let step = Step::CrecheExit {};
-        let run = execute_step_with_guard_resume(&mut game, 0, &step, &mut hull_damage, &options);
-        Box::pin(run).await.unwrap();
+        let steps = parse_mission_str(r#"[{"do": "creche_exit"}]"#).unwrap();
+        Box::pin(run_mission(&mut game, &steps, &options())).await.unwrap();
         assert!(is_out(&game));
     }
 }

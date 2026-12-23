@@ -6,7 +6,7 @@
 
 use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, FUEL_PRINTER, GoalFailure, GoalKind, GoalTick,
-    IndustryJobState, IndustrySlot, StackWatch, arbitrate, book_craft, book_jobs_gone, current_step,
+    IndustryJobState, IndustrySlot, Outcome, StackWatch, arbitrate, book_craft, book_jobs_gone, current_step,
     execute_arbiter_command, find_slot, log_order, parse_industry_slots, retire,
 };
 use crate::daemon::{DaemonStatus, EventSignals, now_ms};
@@ -35,6 +35,7 @@ pub(crate) struct MachineWork<'a> {
     pub slots: &'a mut HashMap<String, IndustrySlot>,
     pub stack: &'a mut StackWatch,
     pub status: &'a mut DaemonStatus,
+    pub outcome: Option<&'a mut Outcome>,
     /// The goal that the step belongs to.
     pub flying: &'a str,
     /// What the daemon saw before the step.
@@ -74,7 +75,7 @@ impl MachineWork<'_> {
         step: impl Future<Output = T>,
         connect: &impl AsyncFn() -> Result<C>,
     ) -> Flown<T> {
-        let Self { state, failures, slots, stack, status, flying, world, wants_fuel, options, signals } = self;
+        let Self { state, failures, slots, stack, status, mut outcome, flying, world, wants_fuel, options, signals } = self;
         let mut step = pin!(step);
         // The step looks out for other ships itself, and a job goes on wherever the ship goes.
         let mut world = ArbiterWorld { ship_is_busy: true, craft_held_reason: None, ..world.clone() };
@@ -99,8 +100,12 @@ impl MachineWork<'_> {
                 }
                 () = is_due, if !attacked && state.goals.iter().any(needs_only_a_machine) => {}
                 () = sleep(FOLLOW_STACK) => {
-                    if stack.follow(state, failures, status, Some(flying), options) {
+                    let changes = stack.follow(state, failures, status, Some(flying), options);
+                    if !changes.is_empty() {
                         (order, look_at) = (None, Instant::now());
+                    }
+                    if let Some(outcome) = &mut outcome {
+                        outcome.reloads.extend(changes);
                     }
                     continue;
                 }
@@ -120,6 +125,9 @@ impl MachineWork<'_> {
             if let Some((order, result)) = visit.order {
                 match result {
                     Ok(found) => {
+                        if let Some(outcome) = &mut outcome {
+                            outcome.found(&order.goal_id, &found);
+                        }
                         book_craft(state, slots, &order, &found, options);
                         failures.remove(&order.goal_id);
                     }
@@ -145,7 +153,11 @@ impl MachineWork<'_> {
                 }
                 let (mut orders, mut finished) = (Vec::new(), Vec::new());
                 for (idx, goal) in state.goals.iter_mut().enumerate() {
-                    match goal.tick(&world) {
+                    let told = match &mut outcome {
+                        Some(outcome) => outcome.tick(goal, &world),
+                        None => goal.tick(&world),
+                    };
+                    match told {
                         GoalTick::Propose(wanted) => {
                             if refused.get(&goal.id).is_none_or(|at| at.elapsed() >= LOOK_AGAIN) {
                                 orders.extend(wanted);

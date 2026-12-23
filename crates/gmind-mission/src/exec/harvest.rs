@@ -5,7 +5,7 @@
 
 use crate::exec::ExecContext;
 use crate::exec::beam::{Rock, cut};
-use crate::exec::escape::{check_stop_or_combat_signal, handle_inflight_abort};
+use crate::exec::escape::{break_off, check_stop_or_combat_signal};
 use crate::exec::flight::wait_for_flight_unsuppressed;
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
@@ -536,28 +536,13 @@ async fn scan_harvest_belt_signatures(
             if is_stop {
                 bail!("harvest belt scan stopped cleanly: {reason}");
             }
-            let snap = read_safety_snapshot(client, &ctx.limits).await?;
-            return Err(handle_inflight_abort(
-                client,
-                &snap,
-                "aborted during harvest belt scan",
-                &[reason],
-                ctx.options,
-            )
-            .await);
+            return Err(break_off(client, "aborted during harvest belt scan", &[reason]).await);
         }
         let snap = read_safety_snapshot(client, &ctx.limits).await?;
         if let SafetyVerdict::Refuse(reasons) =
             evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
         {
-            return Err(handle_inflight_abort(
-                client,
-                &snap,
-                "aborted during harvest belt scan",
-                &reasons,
-                ctx.options,
-            )
-            .await);
+            return Err(break_off(client, "aborted during harvest belt scan", &reasons).await);
         }
 
         let chosen = &targets_to_scan[0];
@@ -763,15 +748,7 @@ pub(crate) async fn approach_object_for_harvest(
             if is_stop {
                 bail!("harvest approach stopped cleanly: {reason}");
             }
-            let snap = read_safety_snapshot(client, &ctx.limits).await?;
-            return Err(handle_inflight_abort(
-                client,
-                &snap,
-                "aborted while approaching harvest target",
-                &[reason],
-                ctx.options,
-            )
-            .await);
+            return Err(break_off(client, "aborted while approaching harvest target", &[reason]).await);
         }
         if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
             let _ = client.call("stop", json!({})).await;
@@ -783,14 +760,7 @@ pub(crate) async fn approach_object_for_harvest(
         if let SafetyVerdict::Refuse(reasons) =
             evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
         {
-            return Err(handle_inflight_abort(
-                client,
-                &snap,
-                "aborted while approaching harvest target",
-                &reasons,
-                ctx.options,
-            )
-            .await);
+            return Err(break_off(client, "aborted while approaching harvest target", &reasons).await);
         }
 
         wait = poll;
@@ -1067,15 +1037,7 @@ pub async fn execute_harvest(
                     if is_stop {
                         bail!("harvest stopped cleanly: {reason}");
                     }
-                    let snap = read_safety_snapshot(client, &ctx.limits).await?;
-                    return Err(handle_inflight_abort(
-                        client,
-                        &snap,
-                        "aborted while waiting for harvest grid",
-                        &[reason],
-                        ctx.options,
-                    )
-                    .await);
+                    return Err(break_off(client, "aborted while waiting for harvest grid", &[reason]).await);
                 }
                 if news.is_some() {
                     continue;
@@ -1152,14 +1114,7 @@ pub async fn execute_harvest(
         if let SafetyVerdict::Refuse(reasons) =
             evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
         {
-            return Err(handle_inflight_abort(
-                client,
-                &snap,
-                "aborted before harvest cut",
-                &reasons,
-                ctx.options,
-            )
-            .await);
+            return Err(break_off(client, "aborted before harvest cut", &reasons).await);
         }
         let rock = Rock::see(client, &ball_id, &snap).await;
         if rock.is_some_and(|rock| used_up.iter().any(|other| other.is_at(&rock))) {
@@ -1431,14 +1386,7 @@ pub async fn execute_extract(
             let _ = client
                 .call("stop_mining", json!({"module_id": extractor}))
                 .await;
-            return Err(handle_inflight_abort(
-                client,
-                &snap,
-                "aborted during extract",
-                &reasons,
-                ctx.options,
-            )
-            .await);
+            return Err(break_off(client, "aborted during extract", &reasons).await);
         }
 
         match client
@@ -1575,10 +1523,7 @@ mod tests {
             let left = format!("{:#}", scanned.unwrap_err());
             assert!(left.contains("aborted while scanning"), "{left}");
             assert_eq!(left.contains("combat event"), hit, "{left}");
-            if company {
-                let off_s = game.flown_from[0].0;
-                assert!((4.0..6.0).contains(&off_s), "off at {off_s:.1} s");
-            }
+            assert!((4.0..6.0).contains(&game.time_s), "scanned until {:.1} s", game.time_s);
         }
     }
 
@@ -1890,6 +1835,16 @@ mod tests {
         cut_with(game, &RunOptions::default()).await
     }
 
+    /// The same as a mission of its own, whose ship gets away from danger. Returns why it ends early.
+    async fn cut_until_danger(game: &mut LeapGame) -> String {
+        let cut = json!([{"do": "harvest", "kind": "Silicate", "yields": {"Silicate Ore": 1.0}, "stock": 1, "max_cuts": 1, "cut_s": 10}]);
+        let steps = crate::step::parse_mission_str(&cut.to_string()).unwrap();
+        let options = RunOptions { signals: Some(Arc::clone(&game.signals)), ..RunOptions::default() };
+        let run = Box::pin(crate::runner::run_mission(game, &steps, &options));
+        let ended = tokio::time::timeout(Duration::from_secs(600), run).await.expect("the ship never gets away");
+        format!("{:#}", ended.unwrap_err())
+    }
+
     async fn cut_with(game: &mut LeapGame, opts: &RunOptions) -> Result<Value> {
         let yields = BTreeMap::from([("Silicate Ore".to_owned(), 1.0)]);
         let params = HarvestParams {
@@ -2046,10 +2001,12 @@ mod tests {
             ([440_000.0, 34_000.0, 0.0], [0.0; 3], 0),
             ([470_000.0, 100_000.0, 0.0], [0.0, -3_000.0, 0.0], 1),
         ] {
-            let mut game = beside(&pack, place, velocity);
-            let err = cut_one(&mut game).await.unwrap_err().to_string();
+            let err = cut_one(&mut beside(&pack, place, velocity)).await.unwrap_err().to_string();
             assert!(err.contains("if every raider attacked now (\""), "{err}");
-            assert!(err.contains(" until a cast has taken it away; executed ghost-world backup: CastToColdSpace"), "{err}");
+            assert!(err.ends_with(" until a cast has taken it away"), "{err}");
+            let mut game = beside(&pack, place, velocity);
+            let err = cut_until_danger(&mut game).await;
+            assert_eq!(err, "step 1 of 1 (harvest): displaced by escape Company");
             assert_eq!((game.flown_from.len(), game.released.len()), (flights, flights), "{err}");
             assert_eq!((game.casts.len(), game.cuts_s.len()), (1, 0), "{err}");
             assert!(game.released.iter().all(|(_, place)| norm(sub(*place, rock)) > 20_000.0), "{err}");
@@ -2062,17 +2019,15 @@ mod tests {
             let heat = json!([{"key": "heat", "grace": heat_grace}]);
             let shell = json!({"shell_points": 2.0, "shell_points_cap": 100.0, "effects": heat});
             game.mock.set_default("get_shell_status", shell);
-            let err = cut_one(&mut game).await.unwrap_err().to_string();
-            assert!(err.contains("\"Shambler\" 34.0 km; "), "{err}");
+            // It is cold where the cast ends.
+            game.later = vec![(10.0, |game| {
+                let shell = json!({"shell_points": 2.0, "shell_points_cap": 100.0});
+                game.mock.set_default("get_shell_status", shell);
+                game.sun_k = 22.7;
+            })];
+            let err = cut_until_danger(&mut game).await;
             assert_eq!((game.casts.len(), game.flown_from.len()), (1, 0), "{err}");
         }
-
-        // The laser of a player who attacks is no less dangerous for it.
-        let mut game = beside(&pack, [440_000.0, 34_000.0, 0.0], [0.0; 3]);
-        game.players = vec![("Robber", [440_000.0, 5_000.0, 0.0], [0.0; 3])];
-        game.attackers = vec!["Robber"];
-        let err = cut_one(&mut game).await.unwrap_err().to_string();
-        assert!(err.contains("backup: LeapClearThenCast"), "{err}");
 
         // One that the ship would survive is no reason to give up the ore, however near.
         for (kind, near) in [("Frail Mycena", [440_000.0, 37_200.0, 0.0]), ("Mycena", [500_000.0, 3_000.0, 0.0])] {

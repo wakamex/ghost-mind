@@ -2,7 +2,7 @@
 
 mod connections;
 
-use crate::connections::{Connections, DeadMan};
+use crate::connections::{Connections, DeadMan, beside};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use gmind_client::{
@@ -15,10 +15,10 @@ use gmind_mission::{
     AvoidZone, DAEMON_CONTROLLER_ID, DEFAULT_CLIENT_EXIT_AFTER_S,
     DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S, DaemonConfig, EventSignals,
     ExecutionPlan, LintOptions, LogSink, LoggingClient,
-    OfficerKeypair, PeerEntry, PeerKind, PluginHook, ReconnectState, RunOptions, RunReport, STEP_DOCS, SafetyLimits,
-    SafetyVerdict, SavedWork, Severity, ShadowConfig, StackFile, StackFileEntry, StackedMission, StackedPlan,
-    StackedState, StepLane, StepOutcome, SwapOptions, TribeRoster, UpdateChannel, WaypointDetourHook, apply_plan,
-    apply_stack_plan,
+    OfficerKeypair, PeerEntry, PeerKind, PluginHook, ReconnectState, RunOptions, STEP_DOCS, SafetyLimits,
+    SafetyVerdict, SavedWork, Severity, ShadowConfig, StackFile, StackFileEntry, StackRunReport, StackedMission,
+    StackedPlan, StackedState, StepLane, StepOutcome, SwapOptions, TribeRoster, UpdateChannel, WaypointDetourHook,
+    apply_plan, apply_stack_plan,
     build_officer_entry, build_plan, build_stack_plan, check_daemon_health, clear_control_file,
     default_atlas_path, default_daemon_dir, default_missions_dir, default_overlay_path,
     default_roster_path, diff_missions, diff_plans, evaluate_preflight, execute_daemon_swap,
@@ -530,10 +530,10 @@ enum StackCommand {
     Apply {
         /// Path to the saved stacked plan JSON file from `gmind stack plan --out`.
         plan: PathBuf,
-        /// Stop in place on in-flight safety aborts instead of executing ghost-world shade escape.
+        /// In danger, only stop the ship and end all missions, instead of getting the ship away.
         #[arg(long)]
         stop_only: bool,
-        /// Do not auto-resume interrupted steps after a recoverable heat/strain escape.
+        /// End the missions that fly after any escape, instead of going on with them once the ship is safe.
         #[arg(long)]
         no_auto_resume: bool,
         /// Optional `watch.ndjson` telemetry log path.
@@ -548,10 +548,10 @@ enum StackCommand {
     Run {
         /// Path to the TOML stack manifest file (stack.toml).
         file: PathBuf,
-        /// Stop in place on in-flight safety aborts instead of executing ghost-world shade escape.
+        /// In danger, only stop the ship and end all missions, instead of getting the ship away.
         #[arg(long)]
         stop_only: bool,
-        /// Do not auto-resume interrupted steps after a recoverable heat/strain escape.
+        /// End the missions that fly after any escape, instead of going on with them once the ship is safe.
         #[arg(long)]
         no_auto_resume: bool,
         /// Optional `watch.ndjson` telemetry log path.
@@ -2075,12 +2075,26 @@ async fn fly<T>(
     ended
 }
 
-/// Prints what has come of a mission.
-fn print_run(what: &str, path: &Path, report: &RunReport) {
+/// Prints what has come of the missions of a stack, and fails when one of them was given up.
+fn tell_of_stack(what: &str, path: &Path, report: &StackRunReport, as_json: bool) -> Result<()> {
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(report)?);
+    } else {
+        for change in &report.hot_reloads {
+            println!("Mission \"{}\" {}: {}", change.mission_id, change.kind, change.detail);
+        }
+        print_run(what, path, &report.steps, report.escapes);
+    }
+    anyhow::ensure!(report.failed.is_empty(), "{}", report.failed.join("\n"));
+    Ok(())
+}
+
+/// Prints what has come of the steps of a flight.
+fn print_run(what: &str, path: &Path, steps: &[StepOutcome], escapes: u64) {
     println!("{what}: {}", path.display());
-    print_steps(&report.steps);
-    if report.escapes > 0 {
-        println!("The ship had to escape {} time(s) on the way.", report.escapes);
+    print_steps(steps);
+    if escapes > 0 {
+        println!("The ship had to escape {escapes} time(s) on the way.");
     }
 }
 
@@ -3662,7 +3676,7 @@ async fn cmd_apply(
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
-    print_run("APPLIED", plan_path, &report);
+    print_run("APPLIED", plan_path, &report.steps, report.escapes);
     Ok(())
 }
 
@@ -3719,7 +3733,7 @@ async fn cmd_run(
         return Ok(());
     }
 
-    print_run(if report.dry_run { "DRY RUN" } else { "COMPLETED" }, &path, &report);
+    print_run(if report.dry_run { "DRY RUN" } else { "COMPLETED" }, &path, &report.steps, report.escapes);
     Ok(())
 }
 
@@ -3821,7 +3835,7 @@ async fn cmd_stack(
                     step.index,
                     step.priority,
                     step.mission_id,
-                    step.action.label(),
+                    step.step.kind(),
                     step.detail
                 );
             }
@@ -3847,15 +3861,12 @@ async fn cmd_stack(
                 .with_context(|| format!("parsing stacked plan {}", plan_path.display()))?;
             let options = RunOptions { auto_escape: !stop_only, auto_resume: !no_auto_resume, ..default_options()? };
             let log = log.as_deref().map(|path| (path, "gmind-stack-apply"));
-            let flight = async |client: &mut _, options: &_| apply_stack_plan(client, &plan, options).await;
+            let flight = async |client: &mut _, options: &RunOptions| {
+                let more = beside(&connect, client, options.log.clone());
+                apply_stack_plan(client, &more, &plan, options).await
+            };
             let report = fly(&connect, log, options, flight).await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-                return Ok(());
-            }
-            println!("STACK APPLIED: {}", plan_path.display());
-            print_steps(&report.steps);
-            Ok(())
+            tell_of_stack("STACK APPLIED", &plan_path, &report, as_json)
         }
         StackCommand::Run {
             file,
@@ -3866,21 +3877,12 @@ async fn cmd_stack(
         } => {
             let options = RunOptions { auto_escape: !stop_only, auto_resume: !no_auto_resume, ..default_options()? };
             let log = log.as_deref().map(|path| (path, "gmind-stack-run"));
-            let flight = async |client: &mut _, options: &_| run_stack_watched(client, &file, options).await;
+            let flight = async |client: &mut _, options: &RunOptions| {
+                let more = beside(&connect, client, options.log.clone());
+                run_stack_watched(client, &more, &file, options).await
+            };
             let report = fly(&connect, log, options, flight).await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-                return Ok(());
-            }
-            println!("STACK WATCH RUN COMPLETE: {}", file.display());
-            for ev in &report.hot_reloads {
-                println!(
-                    "  [reload:{}] {} ({:?}): {}",
-                    ev.kind, ev.mission_id, ev.priority, ev.detail
-                );
-            }
-            print_steps(&report.steps);
-            Ok(())
+            tell_of_stack("STACK RUN COMPLETE", &file, &report, as_json)
         }
         StackCommand::Add { file, priority, id, params, steps, status, json: as_json, mission } => {
             if priority == Some(0) {
@@ -4553,11 +4555,11 @@ async fn cmd_daemon_run(
                     ..RunOptions::by(overlay.clone())
                 };
                 options.limits.self_character_id = flown.character_id;
-                let beside = flown.beside(&connect, sink.clone());
+                let more = beside(&connect, &flown.client, sink.clone());
                 let (signals, heartbeat) = (Arc::clone(&flown.signals), Arc::clone(&flown.heartbeat));
                 let session = run_arbiter_daemon_session(
                     &mut flown.client,
-                    &beside,
+                    &more,
                     &cfg,
                     &options,
                     reconnect.reconnects,

@@ -75,11 +75,10 @@ pub use fuel::{
 };
 pub use ghost_world;
 pub use guard::{
-    BackupExecution, COLD_SPACE_CAST_DIST_M, FCU_LEAP_CLEAR_RANGE_M, LASER_KILL_RANGE_M, MAX_ESCAPE_LEAP_M,
+    COLD_SPACE_CAST_DIST_M, FCU_LEAP_CLEAR_RANGE_M, LASER_KILL_RANGE_M, MAX_ESCAPE_LEAP_M,
     MAX_UNPROVEN_HEAT_SHADE_M, MIN_AWAY_ESCAPE_REPEAT_M, MIN_COLD_ESCAPE_REPEAT_M, cast_away,
-    cast_to_cold_space, clear_for_direct_cast, close_armed_attacker_needs_leap_first,
-    cold_space_cast_candidates, cool_and_wait_for_closed_chain,
-    ensure_leap_reachable, ensure_ship_power, evaluate_guard_chain, execute_guard_escape,
+    cast_to_cold_space, close_armed_attacker_needs_leap_first,
+    cold_space_cast_candidates, ensure_leap_reachable, evaluate_guard_chain,
     next_escape_seed, open_range_escape_point, point_within_a_leap, recent_escape_points,
     record_recent_escape_point, seed_recent_escape_points, shade_within_a_leap,
     should_cast_out_of_heat, vary_away_escape_point,
@@ -114,7 +113,7 @@ pub use runner::{RunOptions, RunReport, StepOutcome, run_mission};
 pub use safety::{
     CRAFT_CLEAR_M, CRAFT_PARKED_SHADE_CLEAR_M, CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K,
     LiveTickExtras, NearbyShipSummary, PARKED_OK_CLOSE_FLOOR_M, SafetyLimits, SafetySnapshot,
-    SafetyVerdict, StaggeredPollCache, build_live_world_state, build_live_world_state_cached,
+    SafetyVerdict, StaggeredPollCache, build_live_world_state,
     build_live_world_state_from_tick, certify_jump_live, certify_start_mining_live,
     craft_player_hold, ensure_certified, evaluate_backup_decision, evaluate_inflight,
     evaluate_preflight, player_refusal_reason, read_live_tick_batch, read_safety_snapshot,
@@ -139,11 +138,10 @@ pub use signature::{
     split_signed_mission_text, validate_officer_entry, verify_signed_mission_text,
 };
 pub use stack::{
-    HotReloadEvent, MergedStep, ResourceClaim, ResourceConflict, SavedWork, ScheduledAction, StackFile,
-    StackFileEntry, StackProgress, StackRunReport, StackedMission, StackedMissionSummary, StackedPlan, StackedState,
-    StepLane, WatchedStackReport, apply_stack_plan, build_stack_plan, explain_stack, load_stack_file,
-    load_stacked_missions_from_file, lock_stack_file, merge_mission_stack, parse_cli_mission_spec,
-    run_stack_watched, save_stack_file, step_lane_and_resources,
+    HotReloadEvent, MergedStep, ResourceClaim, ResourceConflict, SavedWork, StackFile, StackFileEntry, StackProgress,
+    StackRunReport, StackedMission, StackedMissionSummary, StackedPlan, StackedState, StepLane, apply_stack_plan,
+    build_stack_plan, explain_stack, load_stack_file, load_stacked_missions_from_file, lock_stack_file,
+    merge_mission_stack, parse_cli_mission_spec, run_stack_watched, save_stack_file, step_resources,
 };
 pub use step::{
     AssemblyTarget, MissionStep, ModuleTarget, RiskOverrides, STEP_DOCS, ShipItemIdTarget, Step,

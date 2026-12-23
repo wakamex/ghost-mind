@@ -34,7 +34,7 @@ pub(crate) mod route;
 pub(crate) mod shade;
 pub mod wreck;
 
-use crate::exec::escape::{check_stop_or_combat_signal, handle_inflight_abort};
+use crate::exec::escape::{break_off, check_stop_or_combat_signal};
 use crate::runner::RunOptions;
 use crate::safety::{
     ObservedShipSample, SafetyLimits, SafetySnapshot, SafetyVerdict,
@@ -129,7 +129,7 @@ impl<'a> ExecContext<'a> {
             return Ok(snap);
         }
         let label = format!("aborted while {doing}");
-        Err(handle_inflight_abort(client, &snap, &label, &reasons, options).await)
+        Err(break_off(client, &label, &reasons).await)
     }
 
     /// Reads how the ship and its company are.

@@ -2,7 +2,7 @@
 
 use crate::daemon::{LIGHT_SECOND_M, LIGHT_YEAR_M};
 use crate::exec::ExecContext;
-use crate::exec::escape::{Interrupted, check_stop_or_combat_signal, handle_inflight_abort};
+use crate::exec::escape::{Interrupted, break_off, check_stop_or_combat_signal};
 use crate::exec::leap::LONGEST_LOOK_M;
 use crate::exec::nav::{FLIGHTS_ASIDE, MULTIHOP_LEAP_MIN_M, NoWay, fly_aside, square_to, travel_point_multihop};
 use crate::exec::pace::{FIRST_OBJECT, Patience, Trend, up_to, wait_for};
@@ -311,29 +311,14 @@ async fn execute_cast_depth(
                         if is_stop {
                             bail!("cast cooldown wait stopped cleanly: {reason}");
                         }
-                        let cur = read_safety_snapshot(client, &options.limits).await?;
-                        return Err(handle_inflight_abort(
-                            client,
-                            &cur,
-                            "aborted during cast cooldown wait",
-                            &[reason],
-                            options,
-                        )
-                        .await);
+                        return Err(break_off(client, "aborted during cast cooldown wait", &[reason]).await);
                     }
                     waited += wait_for(client, &[], (wait_total - waited).min(slice)).await;
                     let cur = read_safety_snapshot(client, &options.limits).await?;
                     if let SafetyVerdict::Refuse(reasons) =
                         evaluate_inflight(&cur, baseline_hull_damage, &options.limits)
                     {
-                        return Err(handle_inflight_abort(
-                            client,
-                            &cur,
-                            "aborted during cast cooldown wait for safety",
-                            &reasons,
-                            options,
-                        )
-                        .await);
+                        return Err(break_off(client, "aborted during cast cooldown wait for safety", &reasons).await);
                     }
                 }
             }
@@ -479,8 +464,7 @@ async fn execute_cast_depth(
         }
         CastAlignOutcome::Preempted { context, reasons } => {
             let _ = client.call("cast_abort", json!({})).await;
-            let cur = read_safety_snapshot(client, &options.limits).await?;
-            return Err(handle_inflight_abort(client, &cur, &context, &reasons, options).await);
+            return Err(break_off(client, &context, &reasons).await);
         }
         CastAlignOutcome::Blocked => bail!(NoWay(format!("{CAST_WAY_BLOCKED} for {label}"))),
     };

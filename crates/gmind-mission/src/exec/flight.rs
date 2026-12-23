@@ -2,7 +2,7 @@
 
 use crate::exec::ExecContext;
 use crate::exec::dock::{docked, undock};
-use crate::exec::escape::{check_stop_or_combat_signal, handle_inflight_abort};
+use crate::exec::escape::{break_off, check_stop_or_combat_signal};
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{NoWay, order_flight, travel_near};
 use crate::exec::pace::{Patience, SOON, arrival_due};
@@ -125,15 +125,7 @@ pub(crate) async fn monitor_guided_flight(
             if is_stop {
                 bail!("guided flight stopped cleanly: {reason}");
             }
-            let snap = read_safety_snapshot(client, &options.limits).await?;
-            return Err(handle_inflight_abort(
-                client,
-                &snap,
-                "aborted flight for combat signal",
-                &[reason],
-                options,
-            )
-            .await);
+            return Err(break_off(client, "aborted flight for combat signal", &[reason]).await);
         }
         if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
             let _ = client.call("stop", json!({})).await;
@@ -143,10 +135,7 @@ pub(crate) async fn monitor_guided_flight(
         if let SafetyVerdict::Refuse(reasons) =
             evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
         {
-            return Err(
-                handle_inflight_abort(client, &snap, "aborted flight for safety", &reasons, options)
-                    .await,
-            );
+            return Err(break_off(client, "aborted flight for safety", &reasons).await);
         }
         let flight = client.call("get_flight_input", json!({})).await?;
         if flight["guided"]["flight"].is_null() {

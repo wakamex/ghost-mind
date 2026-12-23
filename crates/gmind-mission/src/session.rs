@@ -8,13 +8,13 @@
 //! A tick lasts at most `tick_interval`, and an event ends it at once. The daemon holds the writer lease only while
 //! something is under way, and keeps what cannot be seen in the game in `daemon_state.json` for the next session.
 //!
-//! `gmind run` flies its mission in the same loop ([`fly_mission`]), so that an escape, a second try and each step are the
-//! same in both. It has none of the daemon's files and duties, and ends with the mission.
+//! `gmind run`, `gmind stack run` and the `apply` of a plan fly in the same loop ([`fly`]), so that an escape, a second
+//! try and each step are the same in all. They have none of the daemon's files and duties, and end with their missions.
 
 use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, EscapeMode, EscapeTick, FUEL_PRINTER, GoalFailure, GoalKind,
-    GoalTick, IndustryJobState, IndustrySlot, PendingIntent, ResourceSlot, ShipCommand, StackWatch, active_step_parked_ok,
-    arbitrate, assess_live_duel, book_craft, book_jobs_gone, book_round, current_step, escape_needed,
+    GoalTick, IndustryJobState, IndustrySlot, Outcome, PendingIntent, ResourceSlot, ShipCommand, StackWatch,
+    active_step_parked_ok, arbitrate, assess_live_duel, book_craft, book_jobs_gone, book_round, current_step, escape_needed,
     execute_arbiter_command, flees_raiders, flies_on, goal_contains_craft, is_indoors, is_safe_but_hurt, leave_lookout,
     log_order, mark_one_shot_goal_completed, mission_to_active_goal, parse_industry_slots, progress_of, retire,
     should_use_leap, stands_raiders, want_ship,
@@ -52,7 +52,7 @@ use crate::safety::{
     is_cast_plotted, is_system_loading, mark_raid, read_live_tick_batch,
 };
 use crate::step::{MissionStep, RiskOverrides, Step};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use ghost_world::atlas::{Atlas, AtlasShade};
 use ghost_world::safety_filter::{
     BACKUP_LEAP_MIN_DISTANCE_M, BackupPrimitive, ChainState, RECENT_ESCAPE_MEMORY_S, RiskEnvelope, SafetyCalibration,
@@ -74,8 +74,10 @@ const FUEL_GUARD_LOW_KG: f64 = 150.0;
 const FUEL_CAST_RESERVE_KG: f64 = 500.0;
 /// Failures in a row after which a goal is given up. It is given up sooner when another try cannot go better.
 const MAX_GOAL_CONSECUTIVE_FAILURES: u32 = 5;
-/// How often `gmind run` looks at the game at least.
+/// How often a flight without the daemon looks at the game at least.
 const RUN_TICK: Duration = Duration::from_secs(1);
+/// Why a mission has ended that neither failed nor was stopped.
+const CALLED_OFF: &str = "called off";
 /// How far the place of a flight may move until it is another flight. Where a body stands is read better the
 /// slower the ship gets, and each new order starts the flight anew.
 const SAME_FLIGHT_M: f64 = 5.0;
@@ -95,39 +97,45 @@ pub async fn run_arbiter_daemon_session<C: GhostClient>(
 ) -> Result<DaemonReport> {
     let beats = Arc::clone(&heartbeat);
     let owner = async {
-        let mut session = Session::begin(client, Some(config), options, reconnects, signals, heartbeat).await;
+        let stack = StackWatch::new(config.stack_file.clone());
+        let mut session = Session::begin(client, Some(config), stack, options, reconnects, signals, heartbeat).await;
         session.run(connect).await
     };
     beats.beat_while(owner).await
 }
 
-/// Flies a mission, and returns what each of its steps has found and how often the ship had to escape. The caller has
-/// claimed the writer lease, and keeps it until the mission is over.
-pub(crate) async fn fly_mission(
+/// Flies missions without the daemon until none is left, and tells what has come of them. `stack` changes them as its
+/// file changes. The caller has claimed the writer lease, and keeps it until this is over.
+pub(crate) async fn fly<C: GhostClient>(
     client: &mut impl GhostClient,
-    id: &str,
-    steps: &[MissionStep],
+    connect: &impl AsyncFn() -> Result<C>,
+    goals: Vec<ActiveGoal>,
+    stack: StackWatch,
     options: &RunOptions,
-) -> Result<(Vec<Value>, u64)> {
+) -> Result<Outcome> {
     anyhow::ensure!(client.holds_lease(), "the writer lease is not held");
     let (signals, heartbeat) = (options.signals.clone().unwrap_or_default(), Arc::clone(&options.heartbeat));
-    let mut session = Session::begin(client, None, options, 0, signals, heartbeat).await;
-    session.state.goals.extend(mission_to_active_goal(id, 1, "", steps));
-    // Nothing of one mission goes on beside its own steps.
-    let connect = async || -> Result<gmind_client::Client> { anyhow::bail!("a mission has one connection") };
-    let ended = Box::pin(session.run(&connect)).await;
-    let Outcome { steps: found, failed, .. } = session.outcome;
-    let Some(MissionStep { step, .. }) = steps.get(found.len()) else { return Ok((found, ended?.guard_escapes)) };
-    let at = format!("step {} of {} ({})", found.len() + 1, steps.len(), step.kind());
-    let ended = ended.with_context(|| at.clone())?;
-    let why = failed.or(ended.stop_reason).unwrap_or_else(|| "called off".into());
-    anyhow::bail!("{at}: {why}")
+    let mut session = Session::begin(client, None, stack, options, 0, signals, heartbeat).await;
+    session.state.goals = goals;
+    let ended = Box::pin(session.run(connect)).await;
+    if session.state.goals.is_empty() && session.outcome.as_ref().is_some_and(|outcome| outcome.failed.is_empty()) {
+        // The missions are done, but the ship may not be out of danger.
+        ended.as_ref().map_err(|error| anyhow::anyhow!("{error:#}"))?;
+    }
+    let why = match ended {
+        Ok(ended) => ended.stop_reason.unwrap_or_else(|| CALLED_OFF.into()),
+        Err(error) => format!("{error:#}"),
+    };
+    session.give_up_all(&why);
+    let mut outcome = session.outcome.unwrap_or_default();
+    outcome.escapes = session.status.guard_escapes;
+    Ok(outcome)
 }
 
 /// The loop on one set of connections, and all that it keeps from tick to tick.
 struct Session<'a, G> {
     client: &'a mut G,
-    /// The daemon's files, hooks and duties. `gmind run` has none.
+    /// The daemon's files, hooks and duties. Other flights have none.
     daemon: Option<&'a DaemonConfig>,
     tick_interval: Duration,
     /// What the goals, the escape and all steps are run with: what the caller gives, and what the overlay says now. The
@@ -148,7 +156,8 @@ struct Session<'a, G> {
     state: ArbiterState,
     stack: StackWatch,
     failures: HashMap<String, GoalFailure>,
-    outcome: Outcome,
+    /// What has come of the missions. The daemon tells its log only.
+    outcome: Option<Outcome>,
     /// The goals that had an order refused beside the last step.
     refused_beside: HashSet<String>,
     /// Why the ship is to find shade.
@@ -178,17 +187,6 @@ struct Session<'a, G> {
     /// The bodies that the last escapes ended at, and where others were met, for the next one to go elsewhere.
     recent_escape_occluders: Vec<(String, Instant)>,
     recent_contacts: Vec<(Vec3, Instant)>,
-}
-
-/// What `gmind run` tells of its mission in the end.
-#[derive(Default)]
-struct Outcome {
-    /// What each step that is done has found.
-    steps: Vec<Value>,
-    /// The same for the step under way, so far.
-    found: Value,
-    /// Why the mission was given up.
-    failed: Option<String>,
 }
 
 /// What the log has already, because it is told of changes only.
@@ -277,6 +275,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     async fn begin(
         client: &'a mut G,
         daemon: Option<&'a DaemonConfig>,
+        stack: StackWatch,
         options: &RunOptions,
         reconnects: u64,
         signals: Arc<EventSignals>,
@@ -284,14 +283,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
     ) -> Self {
         let mut options = options.clone();
         options.signals.get_or_insert_with(|| Arc::clone(&signals));
-        let (mut state, mut stack) = (ArbiterState::default(), StackWatch::default());
+        options.stack_file = stack.path.clone();
+        let mut state = ArbiterState::default();
         let mut atlas = options.atlas.take();
         if let Some(daemon) = daemon {
             let file = daemon.status_file.with_file_name("daemon_state.json");
             state = ArbiterState { file: Some(file.clone()), ..ArbiterState::load(&file).unwrap_or_default() };
             seed_recent_escape_points(&state.recent_escape_points);
-            stack = StackWatch::new(daemon.stack_file.clone());
-            options.stack_file = Some(daemon.stack_file.clone());
             options.control_file.get_or_insert_with(|| daemon.control_file.clone());
             atlas = daemon.atlas_path.as_deref().and_then(|path| Atlas::load(path).ok());
         }
@@ -317,7 +315,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             state,
             stack,
             failures: HashMap::new(),
-            outcome: Outcome::default(),
+            outcome: daemon.is_none().then(Outcome::default),
             refused_beside: HashSet::new(),
             seek_shade: None,
             atlas: atlas.unwrap_or_default(),
@@ -395,21 +393,32 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
             self.hold_place(&mut tick).await;
             self.log_mode(&tick.world);
-            let speed_mps = tick.world.snap.speed;
+            let (speed_mps, stood_raiders) = (tick.world.snap.speed, tick.world.snap.stands_raiders);
             self.act(tick, connect).await?;
-            if !is_parking && self.is_mission_over(speed_mps) {
+            // Raiders whom the ship has put up with for its mission may be a reason to leave once that is over.
+            if !is_parking && !stood_raiders && self.is_mission_over(speed_mps) {
                 return Ok(self.end("done", None));
             }
             self.wait_until(self.next_look(tick_ends)).await;
         }
     }
 
-    /// Whether `gmind run` has nothing more to do. A ship that has fled comes to rest first, since its flight ends with
-    /// the run.
+    /// Whether a flight without the daemon has nothing more to do. A ship that has fled comes to rest first, since what
+    /// it does ends with the lease.
     fn is_mission_over(&self, speed_mps: f64) -> bool {
-        let is_at_rest = self.outcome.failed.is_none() || speed_mps < CRAFT_PARKED_SPEED_MPS;
+        let Some(outcome) = &self.outcome else { return false };
+        let is_at_rest = outcome.failed.is_empty() || speed_mps < CRAFT_PARKED_SPEED_MPS;
         let is_safe = !self.options.auto_escape || !self.escape.active && is_at_rest;
-        self.daemon.is_none() && self.state.goals.is_empty() && is_safe
+        self.state.goals.is_empty() && is_safe
+    }
+
+    /// Ends the missions that are left.
+    fn give_up_all(&mut self, why: &str) {
+        for goal in self.state.goals.drain(..) {
+            if let Some(outcome) = &mut self.outcome {
+                outcome.give_up(&goal, why);
+            }
+        }
     }
 
     /// When the next tick is due: when this one ends, or when a mission has waited for as long as it wants to.
@@ -634,7 +643,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let (is_attacked, base_hull) = self.note_attacks(&snap, &mut ws);
 
         // Before the ContactTracker runs, so that `parked_ok` of a new mission's step counts from its first tick on.
-        self.stack.follow(&mut self.state, &mut self.failures, &mut self.status, None, &self.options);
+        let changes = self.stack.follow(&mut self.state, &mut self.failures, &mut self.status, None, &self.options);
+        if let Some(outcome) = &mut self.outcome {
+            outcome.reloads.extend(changes);
+        }
         // The stack can have named a step inside a structure only now.
         if is_indoors(&self.state.goals, snap.solar_system_id) {
             snap.strand();
@@ -1029,10 +1041,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.follow_escape(&tick.world);
                 tick.orders.extend(proposals);
                 tick.blocked_slots.extend(blocked_slots);
-                // The ship only stops, so a mission that is all there is to fly is over.
+                // The ship only stops, so its missions are over.
                 if self.daemon.is_none() && !options.auto_escape {
-                    self.state.goals.clear();
-                    self.outcome.failed = Some(format!("stopped in danger: {reason}"));
+                    self.give_up_all(&format!("stopped in danger: {reason}"));
                 }
             }
             EscapeTick::Resolved { drop_foreground, contact_label } => {
@@ -1042,7 +1053,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     }
 
     async fn begin_escape(&mut self, contact: &str, reason: &str) {
-        self.status.guard_escapes += 1;
+        self.status.guard_escapes += u64::from(self.options.auto_escape);
         self.status.last_event = Some(format!("escape: {contact}"));
         self.tell_hooks("contact_open", &json!({"contact": contact, "reason": reason}));
         // A harvest that has not begun leaves no entry of its own about the site, so a look at it goes into the log now.
@@ -1116,10 +1127,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     "contact": contact,
                     "error": why,
                 });
+                if let Some(outcome) = &mut self.outcome {
+                    outcome.give_up(&goal, &why);
+                }
                 self.state.remember(goal);
                 self.options.log_decision("goal_failed", payload.clone());
                 self.tell_hooks("goal_failed", &payload);
-                self.outcome.failed = Some(why.clone());
             }
             // A round that comes back is not given up, but one that this has interrupted does not go on.
             let flies_out = |goal: &&ActiveGoal| goal.repeats() && !goal.comes_home();
@@ -1156,7 +1169,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         };
         if asked.is_some() {
             if !self.state.goals.is_empty() {
-                self.state.goals.clear();
+                self.give_up_all(CALLED_OFF);
                 self.save();
             }
             if !std::mem::replace(&mut self.logged.park, true) {
@@ -1400,12 +1413,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
             // The first mission has the ship also while it waits in the middle of its way, for a print or for charge,
             // because another one would leave the ship in another place.
             tick.world.ship_is_busy = goal.needs_ship() && first.as_ref() != Some(&goal.id);
-            let before = goal.steps_done();
-            let told = goal.tick(&tick.world);
-            if self.daemon.is_none() {
-                let now = if told == GoalTick::Done { goal.steps() } else { goal.steps_done() };
-                self.outcome.steps.extend((before..now).map(|_| self.outcome.found.take()));
-            }
+            let told = match &mut self.outcome {
+                Some(outcome) => outcome.tick(goal, &tick.world),
+                None => goal.tick(&tick.world),
+            };
             match told {
                 GoalTick::Propose(mut orders) => tick.orders.append(&mut orders),
                 GoalTick::Done => done.push(idx),
@@ -1628,6 +1639,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             slots: &mut self.ship.machines,
             stack: &mut self.stack,
             status: &mut self.status,
+            outcome: self.outcome.as_mut(),
             flying: &win.goal_id,
             world: &tick.world,
             wants_fuel: tick.wants_fuel,
@@ -1645,8 +1657,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
     async fn book_success(&mut self, win: &CommandProposal, found: &Value, started_ms: u64, world: &ArbiterWorld) {
         let options = &self.options;
         self.failures.remove(&win.goal_id);
-        if !is_own(&win.goal_id) {
-            self.outcome.found = found.clone();
+        if let Some(outcome) = &mut self.outcome {
+            outcome.found(&win.goal_id, found);
         }
         match &win.command {
             ShipCommand::CollectCraft { machine_key, .. } => {
@@ -1711,16 +1723,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Books that a goal has failed. It gets another try, unless that cannot go better.
     fn fail_goal(&mut self, goal_id: &str, error: &str, started_ms: u64, world: &ArbiterWorld) {
-        if error.contains("removed from stack manifest") {
-            self.state.goals.retain(|goal| goal.id != goal_id);
-            self.failures.remove(goal_id);
-            self.save();
-            self.status.last_event = Some(format!("goal_removed: {goal_id}"));
-            let what = json!({"goal_id": goal_id, "reason": "removed from stack manifest"});
-            self.options.log_decision("goal_removed", what);
-            return;
-        }
-        if [stop_requested, swap_requested, park_requested].into_iter().any(|to| self.is_asked(to).is_some()) {
+        // The next look at the stack file takes one off that is no longer in it.
+        let is_removed = error.contains("removed from stack manifest");
+        if is_removed || [stop_requested, swap_requested, park_requested].iter().any(|to| self.is_asked(*to).is_some()) {
             return;
         }
 
@@ -1767,6 +1772,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.failures.remove(goal_id);
         if !comes_back && let Some(at) = self.state.goals.iter().position(|goal| goal.id == goal_id) {
             let dropped = self.state.goals.remove(at);
+            if let Some(outcome) = &mut self.outcome {
+                outcome.give_up(&dropped, error);
+            }
             self.state.remember(dropped);
         }
         self.save();
@@ -1783,7 +1791,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if !comes_back {
             self.options.log_decision("goal_failed", payload.clone());
             self.tell_hooks("goal_failed", &payload);
-            self.outcome.failed = Some(error.to_owned());
         }
         if self.daemon.is_none() {
             return;

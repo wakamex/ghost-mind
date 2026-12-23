@@ -24,11 +24,11 @@ use crate::guard::{
 };
 use crate::mission::mission_sha256;
 use crate::resolve::{SHADE_GAP_M, find_cargo_item};
-use crate::runner::{RunOptions, execute_step};
+use crate::runner::{RunOptions, StepOutcome, execute_step};
 use crate::safety::{
     SafetyLimits, SafetySnapshot, company_in, ensure_certified, evaluate_backup_decision, stays_in_shade,
 };
-use crate::stack::load_stacked_missions_from_file;
+use crate::stack::{HotReloadEvent, StackedMission, load_stacked_missions_from_file};
 use crate::step::{MissionStep, ModuleTarget, Step};
 use anyhow::{Context, Result};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
@@ -477,13 +477,74 @@ impl ActiveGoal {
         }
     }
 
-    /// How many steps its mission has.
-    pub(crate) fn steps(&self) -> usize {
+    /// The steps of its mission.
+    fn steps(&self) -> &[GoalKind] {
         match &self.goal {
-            GoalKind::Sequence { steps, .. } => steps.len(),
-            _ => 1,
+            GoalKind::Sequence { steps, .. } => steps,
+            step => std::slice::from_ref(step),
         }
     }
+}
+
+impl GoalKind {
+    /// What a mission calls this step.
+    fn name(&self) -> &'static str {
+        match self {
+            GoalKind::RechargeCap { .. } => "recharge",
+            GoalKind::WaitUntil { .. } => "wait",
+            GoalKind::CraftOrder { .. } => "craft",
+            GoalKind::FinishOrders => "finish_orders",
+            GoalKind::DelegatedStep { step, .. } => step.kind(),
+            GoalKind::Sequence { .. } => "steps",
+        }
+    }
+}
+
+/// What has come of missions that are flown without the daemon, which tells its log of it instead.
+#[derive(Default)]
+pub(crate) struct Outcome {
+    /// The steps that are done, in the order in which they ended, each with the mission it belongs to.
+    pub steps: Vec<(String, StepOutcome)>,
+    /// What the step that each goal is at has found so far.
+    found: HashMap<String, Value>,
+    /// The missions that were given up, and at which step and why.
+    pub failed: Vec<(String, String)>,
+    /// What the stack file has changed.
+    pub reloads: Vec<HotReloadEvent>,
+    /// How often the ship had to get away from a danger.
+    pub escapes: u64,
+}
+
+impl Outcome {
+    /// Asks a goal for its orders, and keeps what those of its steps that are done have found.
+    pub fn tick(&mut self, goal: &mut ActiveGoal, world: &ArbiterWorld) -> GoalTick {
+        let before = goal.steps_done();
+        let told = goal.tick(world);
+        let now = if told == GoalTick::Done { goal.steps().len() } else { goal.steps_done() };
+        for step in &goal.steps()[before..now] {
+            let detail = self.found.remove(&goal.id).unwrap_or_default();
+            let done = StepOutcome { index: self.steps.len(), step: step.name().into(), status: "ok".into(), detail };
+            self.steps.push((mission_label(goal), done));
+        }
+        told
+    }
+
+    /// Keeps what an order of a goal has found.
+    pub fn found(&mut self, goal_id: &str, found: &Value) {
+        self.found.insert(goal_id.to_owned(), found.clone());
+    }
+
+    /// Books that a mission ends before it is done.
+    pub fn give_up(&mut self, goal: &ActiveGoal, why: &str) {
+        let (at, steps) = (goal.steps_done(), goal.steps());
+        let step = steps.get(at).map_or("", GoalKind::name);
+        self.failed.push((mission_label(goal), format!("step {} of {} ({step}): {why}", at + 1, steps.len())));
+    }
+}
+
+/// The name of a mission of a stack, with how urgent it is.
+fn mission_label(goal: &ActiveGoal) -> String {
+    format!("P{} {}", goal.priority, goal.id)
 }
 
 fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &ArbiterWorld) -> GoalTick {
@@ -1437,7 +1498,7 @@ fn delegate_old_kinds(goal: &mut Value) {
 /// Lifts a mission's typed `Step` list into a level-triggered `ActiveGoal` for the arbiter.
 pub fn mission_to_active_goal(
     mission_id: &str,
-    priority: u8,
+    priority: u32,
     mission_sha: &str,
     steps: &[MissionStep],
 ) -> Option<ActiveGoal> {
@@ -1449,7 +1510,7 @@ pub fn mission_to_active_goal(
     };
     Some(ActiveGoal {
         id: mission_id.to_owned(),
-        priority,
+        priority: priority.try_into().unwrap_or(u8::MAX),
         mission_sha256: Some(mission_sha.to_owned()),
         background: steps.iter().all(|ms| ms.step.is_background() && ms.risk.parked_ok.is_none()),
         goal,
@@ -1631,7 +1692,7 @@ async fn fly_step(
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<Value> {
-    let mut options = RunOptions { auto_escape: false, ..options.clone() };
+    let mut options = options.clone();
     options.limits.indoors = step.is_indoors();
     let flown = Box::pin(execute_step(client, 0, step, baseline_hull_damage, &options)).await?;
     Ok(flown.detail)
@@ -1774,20 +1835,22 @@ pub(crate) fn leave_lookout(goals: &mut [ActiveGoal], goal_id: &str, why: &str, 
 /// The stack file, and what it said when the goals were last set by it.
 #[derive(Default)]
 pub(crate) struct StackWatch {
-    path: std::path::PathBuf,
+    pub path: Option<PathBuf>,
+    /// What a mission has to pass before it joins the goals.
+    pub vet: Option<fn(&StackedMission) -> Result<()>>,
     taken_up: Option<String>,
     /// Whether a goal was left as it was then, because a step of it was under way.
     is_partial: bool,
 }
 
 impl StackWatch {
-    pub(crate) fn new(path: std::path::PathBuf) -> Self {
-        Self { path, ..Self::default() }
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path: Some(path), ..Self::default() }
     }
 
     /// Sets the goals by the stack file when it has changed: those that are gone from it or whose mission is another
     /// one now go, and the new ones come. A finished mission stays finished for as long as the file lists it. The goal
-    /// `flying` has a step under way, and changes only after that. Returns whether the file has changed.
+    /// `flying` has a step under way, and changes only after that. Returns what has changed.
     pub(crate) fn follow(
         &mut self,
         state: &mut ArbiterState,
@@ -1795,24 +1858,33 @@ impl StackWatch {
         status: &mut DaemonStatus,
         flying: Option<&str>,
         options: &RunOptions,
-    ) -> bool {
-        let Ok(raw) = std::fs::read_to_string(&self.path) else { return false };
+    ) -> Vec<HotReloadEvent> {
+        let mut changes = Vec::new();
+        let Some(path) = &self.path else { return changes };
+        let Ok(raw) = std::fs::read_to_string(path) else { return changes };
         let is_known = self.taken_up.as_ref() == Some(&raw);
         if is_known && (flying.is_some() || !self.is_partial) {
-            return false;
+            return changes;
         }
         (self.taken_up, self.is_partial) = (Some(raw), flying.is_some());
+        let mut note = |kind: &str, id: &str, priority: Option<u32>, detail: String| {
+            // The second look at the same file is for the goal that had a step under way.
+            if kind != "rejected" || !is_known {
+                changes.push(HotReloadEvent { kind: kind.into(), mission_id: id.to_owned(), priority, detail });
+            }
+        };
         let tell = |what: &str, payload: Value| {
             if let Some(sink) = &options.log {
                 sink.write("decision", what, payload);
             }
         };
-        let loaded = match load_stacked_missions_from_file(&self.path) {
+        let loaded = match load_stacked_missions_from_file(path) {
             Ok(loaded) => loaded,
             Err(err) => {
                 status.last_event = Some(format!("stack_reload_error: {err:#}"));
-                tell("stack_error", json!({"path": self.path, "error": format!("{err:#}")}));
-                return true;
+                tell("stack_error", json!({"path": path, "error": format!("{err:#}")}));
+                note("rejected", "<stack.toml>", None, format!("{err:#}"));
+                return changes;
             }
         };
         let listed: HashMap<String, String> =
@@ -1825,7 +1897,9 @@ impl StackWatch {
                 return true;
             }
             let reason = if sha.is_some() { "mission changed in stack manifest" } else { "removed from stack manifest" };
+            status.last_event = Some(format!("goal_removed: {}", goal.id));
             tell("goal_removed", json!({"goal_id": goal.id, "reason": reason}));
+            note("removed", &goal.id, None, reason.into());
             false
         });
         failures.retain(|id, _| state.goals.iter().any(|goal| goal.id == *id));
@@ -1837,16 +1911,20 @@ impl StackWatch {
             if state.completed_missions.contains(&key) {
                 status.last_event = Some(format!("stack_skipped_completed: {}", sm.id));
                 tell("stack_skipped", json!({"goal_id": sm.id, "reason": "already_completed", "key": key}));
-            } else if !state.goals.iter().any(|goal| goal.id == sm.id) {
-                let priority = sm.priority.min(u8::MAX as u32) as u8;
-                state.goals.extend(mission_to_active_goal(&sm.id, priority, sha, &sm.mission.steps));
+            } else if state.goals.iter().any(|goal| goal.id == sm.id) {
+                continue;
+            } else if let Some(Err(why)) = self.vet.map(|vet| vet(&sm)) {
+                note("rejected", &sm.id, Some(sm.priority), format!("{why:#}"));
+            } else {
+                state.goals.extend(mission_to_active_goal(&sm.id, sm.priority, sha, &sm.mission.steps));
+                note("added", &sm.id, Some(sm.priority), format!("{} step(s)", sm.mission.steps.len()));
             }
         }
         if *state != before {
             state.goals.sort_by_key(|goal| goal.priority);
             let _ = state.save();
         }
-        true
+        changes
     }
 }
 
@@ -3172,10 +3250,14 @@ pub(crate) mod tests {
         fn new(tag: &str) -> Self {
             let dir = temp_dir(tag);
             crate::stack::save_stack_file(&dir.join("stack.toml"), &crate::stack::StackFile::default()).unwrap();
-            let watch = StackWatch { path: dir.join("stack.toml"), ..StackWatch::default() };
+            let watch = StackWatch::new(dir.join("stack.toml"));
             let status = DaemonStatus { solar_system_id: Some(5), ..DaemonStatus::for_current_process("", 0, None) };
             let state = ArbiterState { file: Some(dir.join("daemon_state.json")), ..ArbiterState::default() };
             Self { dir, watch, state, status }
+        }
+
+        fn path(&self) -> std::path::PathBuf {
+            self.dir.join("stack.toml")
         }
 
         fn saved(&mut self) -> crate::stack::SavedWork {
@@ -3191,7 +3273,7 @@ pub(crate) mod tests {
         }
 
         fn add_file(&mut self, id: &str, file: &str) -> Vec<(String, u32)> {
-            let (path, saved) = (self.watch.path.clone(), self.saved());
+            let (path, saved) = (self.path(), self.saved());
             let mut stack = crate::stack::load_stack_file(&path).unwrap();
             let entry =
                 crate::stack::StackFileEntry { id: id.into(), priority: 0, path: file.into(), params: BTreeMap::new() };
@@ -3209,7 +3291,7 @@ pub(crate) mod tests {
 
         /// What each mission on the stack does now, how many steps it has left, and when it is due.
         fn list(&mut self) -> Vec<(String, crate::stack::StackedState, usize, Option<u64>)> {
-            let (path, saved) = (self.watch.path.clone(), self.saved());
+            let (path, saved) = (self.path(), self.saved());
             let stack = crate::stack::load_stack_file(&path).unwrap();
             let progress = stack.missions.iter().map(|entry| saved.progress(&path, entry).unwrap());
             progress.map(|p| (p.id, p.state, p.steps_left.len(), p.due_ms)).collect()
@@ -3249,7 +3331,7 @@ pub(crate) mod tests {
         assert_eq!(stack.add("print-3", &print), is(&[("print-2", 3), ("print-3", 4)]));
         assert_eq!(stack.add("print-2", SharedStack::FLIGHT), is(&[("print-2", 1), ("print-3", 4)]));
         std::fs::remove_file(stack.dir.join("print-3.json")).unwrap();
-        let (path, saved) = (stack.watch.path.clone(), stack.saved());
+        let (path, saved) = (stack.path(), stack.saved());
         let entries = crate::stack::load_stack_file(&path).unwrap().missions;
         let error = saved.progress(&path, &entries[1]).unwrap_err();
         assert!(format!("{error:#}").contains("print-3"), "one that has not ended needs its file: {error:#}");
@@ -3278,7 +3360,7 @@ pub(crate) mod tests {
         // A flight leaves the round where it is, and another round takes its place.
         assert_eq!(stack.add("fly-2", SharedStack::FLIGHT), is(&[("fly-2", 1), ("round-1", 2), ("print", 3)]));
         // One that was put behind the others on purpose flies after the new one.
-        let path = stack.watch.path.clone();
+        let path = stack.path();
         let mut ordered = crate::stack::load_stack_file(&path).unwrap();
         ordered.missions.push(crate::stack::StackFileEntry { id: "last".into(), priority: 9, ..ordered.missions[0].clone() });
         crate::stack::save_stack_file(&path, &ordered).unwrap();
