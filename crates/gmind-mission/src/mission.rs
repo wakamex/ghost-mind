@@ -7,7 +7,7 @@ use crate::step::{
     AssemblyTarget, CategoryTarget, MissionStep, ModuleTarget, ShipItemIdTarget, Step, Target,
     TypeTarget, deserialize_steps, parse_mission_values, refuse_old_field,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -995,8 +995,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 } else if let Some(v) = tok.strip_prefix("search_range_m=") {
                     search_range_m = Some(v.parse().context("invalid search_range_m")?);
                 } else {
-                    refuse_old_field("harvest", tok.split_once('=').map_or(tok.as_str(), |(field, _)| field))?;
-                    bail!("unknown harvest token \"{tok}\"");
+                    return Err(refused_token("harvest", tok));
                 }
             }
             let stock = stock.context("harvest requires stock=N")?;
@@ -1197,8 +1196,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 } else if let Some(v) = tok.strip_prefix("max_range_m=") {
                     max_range_m = Some(v.parse().context("invalid max_range_m")?);
                 } else {
-                    refuse_old_field("kite_drill", tok.split_once('=').map_or(tok.as_str(), |(field, _)| field))?;
-                    bail!("unknown kite_drill token \"{tok}\"");
+                    return Err(refused_token("kite_drill", tok));
                 }
             }
             Ok(Step::KiteDrill {
@@ -1252,10 +1250,6 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             let mut min_fd_per_min = None;
             let mut cast_over_m = None;
             let mut nearby_m = None;
-            let mut wreck_timeout_s = None;
-            let mut wreck_max_stall_legs = None;
-            let mut cast_check_s = None;
-            let mut scanner = None;
             let mut repeat = None;
             for tok in &tokens[1..] {
                 if let Some(v) = tok.strip_prefix("room=") {
@@ -1278,16 +1272,8 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     cast_over_m = Some(v.parse().context("invalid cast_over_m")?);
                 } else if let Some(v) = tok.strip_prefix("nearby_m=") {
                     nearby_m = Some(v.parse().context("invalid nearby_m")?);
-                } else if let Some(v) = tok.strip_prefix("wreck_timeout_s=") {
-                    wreck_timeout_s = Some(v.parse().context("invalid wreck_timeout_s")?);
-                } else if let Some(v) = tok.strip_prefix("wreck_max_stall_legs=") {
-                    wreck_max_stall_legs = Some(v.parse().context("invalid wreck_max_stall_legs")?);
-                } else if let Some(v) = tok.strip_prefix("cast_check_s=") {
-                    cast_check_s = Some(v.parse().context("invalid cast_check_s")?);
-                } else if let Some(v) = tok.strip_prefix("scanner=") {
-                    scanner = Some(ModuleTarget::ByName(v.to_owned()));
                 } else {
-                    bail!("unknown wreck_round token \"{tok}\"");
+                    return Err(refused_token("wreck_round", tok));
                 }
             }
             Ok(Step::WreckRound {
@@ -1300,10 +1286,6 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 min_fd_per_min,
                 cast_over_m,
                 nearby_m,
-                wreck_timeout_s,
-                wreck_max_stall_legs,
-                cast_check_s,
-                scanner,
                 scanner_id: None,
                 repeat,
             })
@@ -1369,6 +1351,12 @@ fn tokenize(line: &str) -> Result<Vec<String>> {
         out.push(cur);
     }
     Ok(out)
+}
+
+/// Why a step of the `kind` does not take `token`, which is `field` or `field=value`.
+fn refused_token(kind: &str, token: &str) -> anyhow::Error {
+    let field = token.split_once('=').map_or(token, |(field, _)| field);
+    refuse_old_field(kind, field).err().unwrap_or_else(|| anyhow!("unknown {kind} token \"{token}\""))
 }
 
 /// The three coordinates that follow the word `point`.
@@ -1965,10 +1953,6 @@ fn format_plain_step(step: &Step) -> Result<String> {
             min_fd_per_min,
             cast_over_m,
             nearby_m,
-            wreck_timeout_s,
-            wreck_max_stall_legs,
-            cast_check_s,
-            scanner,
             scanner_id,
             repeat,
         } => {
@@ -1996,25 +1980,6 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if let Some(v) = nearby_m {
                 s.push_str(&format!(" nearby_m={v}"));
-            }
-            if let Some(v) = wreck_timeout_s {
-                s.push_str(&format!(" wreck_timeout_s={v}"));
-            }
-            if let Some(v) = wreck_max_stall_legs {
-                s.push_str(&format!(" wreck_max_stall_legs={v}"));
-            }
-            if let Some(v) = cast_check_s {
-                s.push_str(&format!(" cast_check_s={v}"));
-            }
-            if let Some(sc) = scanner {
-                let name = match sc {
-                    ModuleTarget::ByName(n) => n.as_str(),
-                    ModuleTarget::ByType(t) => t.type_name.as_str(),
-                    ModuleTarget::ById(_) => {
-                        bail!("cannot format numeric wreck_round scanner id into portable plain text")
-                    }
-                };
-                s.push_str(&format!(" scanner=\"{name}\""));
             }
             if let Some(v) = repeat {
                 s.push_str(&format!(" repeat={v}"));
@@ -2608,7 +2573,7 @@ set_module_online "Cutting Laser" on
 set_module_online "Leap" online=false
 static_cast assembly:"Field Caster"
 extract want=250 seconds=90 cast_away=true
-wreck_round room=120 standoff_m=3000 refuel=true fuel_floor_kg=250 scanner="Cargo Scanner" repeat=true
+wreck_round room=120 standoff_m=3000 refuel=true fuel_floor_kg=250 min_fd_per_min=2.5 cast_over_m=500000 nearby_m=30000 repeat=true
 kite_drill weapon="Railgun" types="Frail Mycena" frail_only=true slug_speed_mps=8000 hop_trigger_m=15000 leap_backoff=false abort_other_m=32000 break_on_lock=true offline_after=true
 shade
 "#;

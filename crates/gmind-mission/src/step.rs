@@ -385,14 +385,6 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         nearby_m: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        wreck_timeout_s: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        wreck_max_stall_legs: Option<usize>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cast_check_s: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        scanner: Option<ModuleTarget>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         scanner_id: Option<u64>,
         /// Whether the daemon flies the round again each time the system should have new wrecks, until the mission
         /// is taken off its stack.
@@ -848,7 +840,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "wreck_round",
         executable: true,
-        fields: "lookouts, return_to?, room?, standoff_m?, scanner?, repeat?",
+        fields: "lookouts, return_to?, room?, standoff_m?, refuel?, fuel_floor_kg?, min_fd_per_min?, cast_over_m?, nearby_m?, scanner_id?, repeat?",
         summary: "Scan lookouts, rank wrecks by yield/min, skip raider-guarded wrecks, loot, and return, once or for as long as the daemon has it on its stack",
     },
     StepDoc {
@@ -1270,6 +1262,12 @@ pub(crate) fn refuse_old_field(kind: &str, field: &str) -> Result<()> {
         ("kite_drill", "loot_kills" | "room") => {
             "it loots nothing, and a `loot_nearby` step after it, which takes `room`, loots the wrecks"
         }
+        ("wreck_round", "wreck_timeout_s" | "wreck_max_stall_legs" | "cast_check_s") => {
+            "it gives up by itself on a wreck that no cast or flight reaches, and names it in `left_out`"
+        }
+        ("wreck_round", "scanner") => {
+            "it scans with the ship's Directional Scanner, or with the module that `scanner_id` names"
+        }
         _ => return Ok(()),
     };
     bail!("a {kind} step no longer takes `{field}`: {now}")
@@ -1378,9 +1376,10 @@ mod tests {
     }
 
     #[test]
-    fn a_kite_drill_step_says_what_does_the_work_of_a_field_it_no_longer_takes() {
+    fn a_drill_or_wreck_round_says_what_does_the_work_of_a_field_it_no_longer_takes() {
         let read = |mission: &str| crate::mission::parse_mission_doc_str(mission);
-        let old = [
+        let drill = r#"{"do": "kite_drill", "types": ["Frail Mycena"], "max_range_m": 35000"#;
+        let of_drill = [
             ("scan_point", "[1, 2, 3]", "`list_ships`"),
             ("search_point", "[1, 2, 3]", "`list_ships`"),
             ("search_range_m", "64000", "`list_ships`"),
@@ -1390,16 +1389,27 @@ mod tests {
             ("loot_kills", "true", "`loot_nearby`"),
             ("room", "40", "`loot_nearby`"),
         ];
-        let drill = r#"{"do": "kite_drill", "types": ["Frail Mycena"], "max_range_m": 35000"#;
-        for (field, value, now) in old {
-            let steps = format!(r#"[{drill}, "{field}": {value}}}]"#);
-            for mission in [steps, format!(r#"kite_drill types="Frail Mycena" {field}=1"#)] {
-                let err = format!("{:#}", read(&mission).unwrap_err());
-                let is_told = err.contains(&format!("no longer takes `{field}`")) && err.contains(now);
-                assert!(is_told, "{mission}: {err}");
+        let round = r#"{"do": "wreck_round", "lookouts": [{"point": [1, 2, 3]}], "room": 40"#;
+        let of_round = [
+            ("wreck_timeout_s", "240", "`left_out`"),
+            ("wreck_max_stall_legs", "3", "`left_out`"),
+            ("cast_check_s", "2", "`left_out`"),
+            ("scanner", r#"{"type": "Directional Scanner"}"#, "`scanner_id`"),
+        ];
+        let steps = [
+            (drill, r#"kite_drill types="Frail Mycena""#, &of_drill[..]),
+            (round, "wreck_round room=40", &of_round[..]),
+        ];
+        for (step, text, old) in steps {
+            for (field, value, now) in old {
+                for mission in [format!(r#"[{step}, "{field}": {value}}}]"#), format!("{text} {field}=1")] {
+                    let err = format!("{:#}", read(&mission).unwrap_err());
+                    let is_told = err.contains(&format!("no longer takes `{field}`")) && err.contains(now);
+                    assert!(is_told, "{mission}: {err}");
+                }
             }
+            read(&format!("[{step}}}]")).unwrap();
         }
-        read(&format!("[{drill}}}]")).unwrap();
     }
 
     #[test]

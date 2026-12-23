@@ -1339,7 +1339,8 @@ pub(crate) async fn execute_step(
             cast_over_m,
             nearby_m,
             scanner_id,
-            ..
+            // The daemon flies the round again.
+            repeat: _,
         } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             let params = crate::exec::wreck::WreckRoundParams {

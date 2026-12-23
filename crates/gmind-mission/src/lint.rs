@@ -395,7 +395,6 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
             Step::WreckRound {
                 lookouts,
                 return_to,
-                scanner,
                 scanner_id,
                 ..
             } => {
@@ -416,12 +415,12 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 if let Some(rt) = return_to {
                     check_vec3(rt, idx, "return_to", &mut diagnostics);
                 }
-                if scanner_id.is_some() || scanner.as_ref().is_some_and(|m| m.is_hardcoded_id()) {
+                if scanner_id.is_some() {
                     diagnostics.push(Diagnostic {
                         severity: strict_sev,
                         step: Some(idx),
                         code: "non_portable_id".into(),
-                        message: "wreck_round uses a numeric scanner_id; resolve by module type instead".into(),
+                        message: "wreck_round uses a numeric scanner_id; without it the round finds the scanner itself".into(),
                     });
                 }
                 if ms.step.repeats() && idx + 1 < steps.len() {
