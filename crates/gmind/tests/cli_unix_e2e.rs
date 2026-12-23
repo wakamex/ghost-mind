@@ -786,10 +786,13 @@ impl FakeGame {
                         let reply = answer(msg, loss, &game);
                         write_frame(&mut stream, &reply).await;
                         // Events come, and go into the log, also while the program's loop hangs.
-                        while listens {
-                            let event = json!({"event": "temp", "external": 100.0});
-                            write_frame(&mut stream, &json!({"jsonrpc": "2.0", "method": "event", "params": event})).await;
-                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        if listens {
+                            loop {
+                                let event = json!({"event": "temp", "external": 100.0});
+                                let note = json!({"jsonrpc": "2.0", "method": "event", "params": event});
+                                write_frame(&mut stream, &note).await;
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                            }
                         }
                     }
                 });
