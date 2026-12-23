@@ -265,6 +265,25 @@ async fn cast_if_far(
     Ok(())
 }
 
+/// Merges the stacks in the hold, as the button of its window does, and returns how many are left. Whatever is looted
+/// comes as stacks of its own, and the more there are, the longer the game takes for an order on the hold. It answers
+/// when it has merged only the first of them, so this looks until none goes any more.
+async fn merge_stacks(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<Option<usize>> {
+    if client.call("stack_all", json!({})).await.is_err() {
+        return Ok(None);
+    }
+    let mut before = usize::MAX;
+    loop {
+        let cargo = client.call("list_cargo", json!({})).await?;
+        let stacks = cargo["items"].as_array().map_or(0, Vec::len);
+        if stacks >= before {
+            return Ok(Some(stacks));
+        }
+        before = stacks;
+        ctx.watch(client, &[], ctx.options.poll_interval, "merging the stacks in the hold").await?;
+    }
+}
+
 /// A wreck still to visit.
 #[derive(Debug, Serialize, Deserialize)]
 struct Wreck {
@@ -672,6 +691,7 @@ pub async fn execute_wreck_round(
         travel_point_multihop(client, home, 500.0, &mut ctx).await?;
         returned = true;
     }
+    let stacks = if round.so_far.finds.total_looted > 0 { merge_stacks(client, ctx).await? } else { None };
 
     let Round { so_far: SoFar { mut finds, lookouts, .. }, low_fuel, .. } = round;
     if let Some((what, why)) = &low_fuel {
@@ -682,13 +702,16 @@ pub async fn execute_wreck_round(
     found["lookouts"] = json!(params.lookouts.len());
     found["low_fuel_abort"] = json!(low_fuel.is_some());
     found["returned"] = json!(returned);
+    if let Some(stacks) = stacks {
+        found["stacks"] = json!(stacks);
+    }
     Ok(found)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::leap_game::{CAST_S, Change, LeapGame, SCAN_S};
+    use crate::exec::leap_game::{CAST_S, Change, LeapGame, MERGES_PER_S, SCAN_S};
     use std::sync::Arc;
 
     async fn round(game: &mut LeapGame, lookouts: &[Vec3], home: Vec3) -> Value {
@@ -1112,6 +1135,27 @@ mod tests {
         // Shade on the way is no reason to end the way home.
         let left_m = norm(sub(here, game.position));
         assert!(left_m < 600.0, "ended {left_m:.0} m from home");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_that_brings_loot_ends_when_the_stacks_in_the_hold_have_merged() {
+        let (home, field) = ([500_000.0, 0.0, 0.0], [500_000.0, 0.0, 30_000.0]);
+        for (looted, aboard) in [(0, 300), (1, 0), (1, 300), (2, 300)] {
+            let mut game = LeapGame::new(home, [0.0; 3], 0.0);
+            let beside = |id, m: f64| (id, "Spawn Container", add(field, [0.0, m, 0.0]));
+            game.wrecks = [beside("first", 300.0), beside("second", 600.0)][..looted].to_vec();
+            (game.room_m3, game.junk) = (Some(1.0e6), (1_000..1_000 + aboard).collect());
+            let out = round(&mut game, &[], home).await;
+            assert_eq!(game.looted.len(), looted);
+            let stacks = (looted > 0).then_some(1);
+            assert_eq!((&out["stacks"], game.merges.len()), (&json!(stacks), stacks.unwrap_or(0)), "{out}");
+            if let Some((since_s, at, before)) = game.merges.pop() {
+                assert_eq!(before, aboard as usize + looted);
+                assert!(norm(sub(home, at)) < 600.0, "merged on the way, at {at:?}");
+                let late_s = game.time_s - since_s - before as f64 / MERGES_PER_S;
+                assert!((0.0..4.5).contains(&late_s), "ended {late_s:.1} s after the last merge");
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

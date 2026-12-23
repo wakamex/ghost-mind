@@ -140,6 +140,8 @@ const START_JOB_S: f64 = 1.0;
 const COLLECT_S: f64 = 2.5;
 /// How long after the end of a job the game tells of it.
 const JOB_TOLD_S: f64 = 0.3;
+/// How many stacks the game's server merges a second.
+pub(crate) const MERGES_PER_S: f64 = 20.0;
 
 /// The printer of a ship, and the jobs it was given.
 #[derive(Debug, Default)]
@@ -415,7 +417,9 @@ pub(crate) struct LeapGame {
     /// Room in the hold with no junk aboard, for a ship that has to throw some out.
     pub room_m3: Option<f64>,
     /// Ids of the stacks of junk aboard.
-    junk: Vec<u64>,
+    pub junk: Vec<u64>,
+    /// When and where they began to merge into one, and how many there were.
+    pub merges: Vec<(f64, Vec3, usize)>,
     /// What was thrown out, and where.
     pub cans: Vec<(String, Vec3)>,
     /// Closest the ship has come to a wreck or to the ball of the gate.
@@ -716,6 +720,7 @@ impl LeapGame {
             sealed: Vec::new(),
             room_m3: None,
             junk: Vec::new(),
+            merges: Vec::new(),
             cans: Vec::new(),
             closest_m: f64::INFINITY,
             plots: Vec::new(),
@@ -1811,7 +1816,16 @@ impl LeapGame {
                 self.junk.push(self.looted.len() as u64);
                 json!({"contents": ["Feral Data"]})
             }
+            "stack_all" if self.room_m3.is_some() => {
+                let stacks = self.junk.len();
+                self.merges.push((self.time_s, self.position, stacks));
+                json!({"issued": true, "pending": true, "stacks_before": stacks, "stacks_after": stacks})
+            }
             "list_cargo" if self.room_m3.is_some() => {
+                if let Some((since_s, _, stacks)) = self.merges.last() {
+                    let gone = ((self.time_s - since_s) * MERGES_PER_S) as usize;
+                    self.junk.truncate(stacks.saturating_sub(gone).max(1));
+                }
                 let free = self.room_m3.unwrap() - JUNK_M3 * self.junk.len() as f64;
                 let stack = |id| json!({"item_id": id, "container_id": 1, "type_name": "Iron sulfide",
                     "quantity": 24_000.0, "volume": JUNK_M3});
