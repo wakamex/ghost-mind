@@ -27,6 +27,7 @@ use crate::duel::{
     DuelAction, DuelAssessment, DuelPolicy, InFightLensTracker, evaluate_duel_gate,
     normalize_attacker_name,
 };
+use crate::exec::combat::{SHOT_MIN_CAP_MJ, shoot_back};
 use crate::exec::dock::undock;
 use crate::exec::fit::fit_collected;
 use crate::exec::laid_cast::LEFT_BEHIND;
@@ -185,7 +186,8 @@ pub enum ShipCommand {
         target_ball_id: String,
     },
     StopMining,
-    /// Policy-gated defensive engagement (`lock_target` + `select_target` + `activate_module`).
+    /// Policy-gated defensive engagement (`lock_target` + `select_target` + `activate_module`), or with a weapon
+    /// that the pilot aims, one shot along a lead when the weapon can fire (`fire_weapon`).
     /// Only emitted when `fight_back` is explicitly enabled and `DuelAssessment::gate_pass` holds.
     EngageTarget {
         target_ball_id: String,
@@ -277,6 +279,8 @@ pub struct ArbiterWorld {
     pub fitted_miner_id: Option<Value>,
     pub fitted_weapon_id: Option<Value>,
     pub fitted_weapon_range_m: f64,
+    /// Whether the pilot aims that weapon, which then fires with `fire_weapon`.
+    pub fitted_weapon_aimed: bool,
     pub has_cast_gear: bool,
     pub craft_held_reason: Option<String>,
     /// Whether a step has the ship, so that a goal can only work the machines. What this says of the ship is from
@@ -1061,6 +1065,9 @@ pub struct EscapeMode {
     /// Backoff timestamp after an `EscapeCast` failure (e.g. cast cooldown or >800 K heat) so the
     /// next tick falls back immediately to a Leap escape instead of stalling.
     pub cast_backoff_until_ms: u64,
+    /// Whether fight-back has stopped counting on its aimed gun until the escape ends: the gun was unpowered or
+    /// out of slugs, or the capacitor short of a shot and a Leap away.
+    pub gun_out: bool,
     /// Debounces redundant `fly_to` calls to the same escape point while the ship is already
     /// accelerating away so EVE Frontier guidance does not reset thrust to 4-11 m/s.
     pub last_escape_fly: Option<(Vec3, u64)>,
@@ -1254,6 +1261,13 @@ impl EscapeMode {
             } else {
                 None
             };
+            // A shot of an aimed gun takes 30 MJ, which has to leave enough for the Leap that gets the ship away. Once
+            // the gun cannot fire, the ship gets away for good.
+            let aimed = world.fitted_weapon_aimed;
+            if aimed && certified_duel.is_some() && world.ws.cap_mj < SHOT_MIN_CAP_MJ {
+                self.gun_out = true;
+            }
+            let certified_duel = certified_duel.filter(|_| !(aimed && self.gun_out));
             let want_cast = certified_duel.is_none()
                 && world.now_ms >= self.cast_backoff_until_ms
                 && should_cast_for_escape(
@@ -1564,6 +1578,7 @@ impl EscapeMode {
                 self.last_escape_fly = None;
                 self.has_fled = false;
                 self.from_someone = false;
+                self.gun_out = false;
                 let drop_fg = !self.recoverable;
                 self.recoverable = false;
                 let contact_label = self
@@ -2004,6 +2019,7 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
     let mut fitted_miner_id: Option<Value> = None;
     let mut fitted_weapon_id: Option<Value> = None;
     let mut fitted_weapon_range_m: f64 = 0.0;
+    let mut fitted_weapon_aimed = false;
     let mut duel_policy: Option<Arc<DuelPolicy>> = base_options.duel_policy.clone();
     let mut duel_policy_path: Option<std::path::PathBuf> = config
         .duel_policy_path
@@ -2444,9 +2460,10 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
                 fitted_miner_id = poll_cache.beam_module_id().cloned();
             }
             if fitted_weapon_id.is_none() {
-                let (wid, wrange) = poll_cache.weapon_module();
-                fitted_weapon_id = wid;
-                fitted_weapon_range_m = wrange;
+                let weapon = poll_cache.weapon_module();
+                fitted_weapon_id = weapon.as_ref().map(|weapon| weapon.module_id.clone());
+                fitted_weapon_range_m = weapon.as_ref().map_or(0.0, |weapon| weapon.range_m);
+                fitted_weapon_aimed = weapon.is_some_and(|weapon| weapon.aimed);
             }
         }
 
@@ -2592,6 +2609,7 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
             fitted_miner_id: fitted_miner_id.clone(),
             fitted_weapon_id: fitted_weapon_id.clone(),
             fitted_weapon_range_m,
+            fitted_weapon_aimed,
             has_cast_gear: poll_cache.has_casting_gear(),
             craft_held_reason,
             ship_is_busy: false,
@@ -3418,6 +3436,10 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
                     if matches!(win.command, ShipCommand::EscapeCast) {
                         escape.note_cast_failed(world.now_ms);
                     }
+                    // An aimed gun that cannot fire now will not before the escape ends.
+                    if matches!(win.command, ShipCommand::EngageTarget { .. }) && world.fitted_weapon_aimed {
+                        escape.gun_out = true;
+                    }
                     let removed_from_manifest = err_text.contains("removed from stack manifest");
                     if removed_from_manifest {
                         state.goals.retain(|g| g.id != win.goal_id);
@@ -3837,6 +3859,10 @@ pub(crate) async fn execute_arbiter_command(
             Some(id) => client.call("stop_mining", json!({"module_id": id})).await,
             None => Ok(Value::Null),
         },
+        ShipCommand::EngageTarget {
+            target_ball_id,
+            weapon_module_id,
+        } if world.fitted_weapon_aimed => shoot_back(client, weapon_module_id, target_ball_id, options).await,
         ShipCommand::EngageTarget {
             target_ball_id,
             weapon_module_id,
@@ -4918,6 +4944,7 @@ mod tests {
             fitted_miner_id: Some(json!(55)),
             fitted_weapon_id: None,
             fitted_weapon_range_m: 0.0,
+            fitted_weapon_aimed: false,
             has_cast_gear: false,
             craft_held_reason: None,
             ship_is_busy: false,
@@ -5058,6 +5085,7 @@ mod tests {
             fitted_miner_id: None,
             fitted_weapon_id: None,
             fitted_weapon_range_m: 0.0,
+            fitted_weapon_aimed: false,
             has_cast_gear: false,
             craft_held_reason: None,
             ship_is_busy: false,
@@ -5118,6 +5146,7 @@ mod tests {
             fitted_miner_id: None,
             fitted_weapon_id: None,
             fitted_weapon_range_m: 0.0,
+            fitted_weapon_aimed: false,
             has_cast_gear: true,
             craft_held_reason: None,
             ship_is_busy: false,
@@ -5329,6 +5358,7 @@ mod tests {
             fitted_miner_id: None,
             fitted_weapon_id: None,
             fitted_weapon_range_m: 0.0,
+            fitted_weapon_aimed: false,
             has_cast_gear: false,
             craft_held_reason: None,
             ship_is_busy: false,
@@ -5716,6 +5746,7 @@ mod tests {
             fitted_miner_id: None,
             fitted_weapon_id: None,
             fitted_weapon_range_m: 0.0,
+            fitted_weapon_aimed: false,
             has_cast_gear: false,
             craft_held_reason: None,
             ship_is_busy: false,
@@ -5837,6 +5868,7 @@ mod tests {
             fitted_miner_id: None,
             fitted_weapon_id: None,
             fitted_weapon_range_m: 0.0,
+            fitted_weapon_aimed: false,
             has_cast_gear: true,
             craft_held_reason: None,
             ship_is_busy: false,
@@ -8194,34 +8226,96 @@ mod tests {
         }
     }
 
+    /// Watches the game for `ticks` with fight-back on, and a duel policy that says to fight Raider and holds for
+    /// `holds_s` more.
+    async fn watch_fight(game: &mut LeapGame, tag: &str, holds_s: i64, ticks: u64) -> Vec<Value> {
+        let beside = temp_dir(&format!("{tag}_policy"));
+        let until_s = (now_ms() / 1_000).saturating_add_signed(holds_s);
+        let policy = json!({
+            "schema": "ghost.duel_policy.v1",
+            "valid_until_utc": format!("unix:{until_s}"),
+            "pilots": {"Raider": {"verdict": "fight", "gate_pass": true, "win_p10": 1.0}}
+        });
+        let path = beside.join("policy.json");
+        std::fs::write(&path, policy.to_string()).unwrap();
+        let overlay = beside.join("overlay.toml");
+        std::fs::write(&overlay, format!("fight_back = true\nduel_policy_path = {path:?}\n")).unwrap();
+        let (_, log) = watch_game_with(game, tag, ticks, None, Some(overlay)).await;
+        let _ = std::fs::remove_dir_all(&beside);
+        log
+    }
+
+    /// A ship with a Railgun that fires with `command`, and Raider 22 km away with this velocity, attacking it.
+    fn attacked(command: &str, velocity: Vec3) -> LeapGame {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.fit_railgun(command);
+        game.players = vec![("Raider", [500_000.0, 0.0, 22_000.0], velocity)];
+        game.attackers = vec!["Raider"];
+        game
+    }
+
+    /// The hits of the game's Railgun on `ship`, those told and those still on their way.
+    fn hits_on(game: &LeapGame, ship: &str) -> usize {
+        let gun = game.gun.as_ref().unwrap();
+        let told = gun.told.iter().filter(|(_, text)| text.contains(&format!("to {ship} - Railgun - Hits")));
+        told.count() + gun.hits.iter().filter(|hit| hit.1 == ship).count()
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn the_daemon_fights_by_a_duel_policy_until_its_end_and_not_with_a_gun_to_aim() {
+    async fn the_daemon_fights_by_a_duel_policy_until_its_end_with_a_gun_it_activates_or_aims() {
         for (tag, holds_s, fires_with, passes, leaves) in [
             ("policy", 3_600, "activate_module", true, false),
             ("old_policy", -1, "activate_module", false, true),
-            ("aimed", 3_600, "fire_weapon", true, true),
+            ("aimed", 3_600, "fire_weapon", true, false),
         ] {
-            let beside = temp_dir("duel_policy");
-            let until_s = (now_ms() / 1_000).saturating_add_signed(holds_s);
-            let policy = json!({
-                "schema": "ghost.duel_policy.v1",
-                "valid_until_utc": format!("unix:{until_s}"),
-                "pilots": {"Raider": {"verdict": "fight", "gate_pass": true, "win_p10": 1.0}}
-            });
-            let path = beside.join("policy.json");
-            std::fs::write(&path, policy.to_string()).unwrap();
-            let overlay = beside.join("overlay.toml");
-            std::fs::write(&overlay, format!("fight_back = true\nduel_policy_path = {path:?}\n")).unwrap();
-            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
-            game.fit_railgun(fires_with);
-            game.players = vec![("Raider", [500_000.0, 0.0, 22_000.0], [0.0; 3])];
-            game.attackers = vec!["Raider"];
-            let (_, log) = watch_game_with(&mut game, tag, 60, None, Some(overlay)).await;
-            let _ = std::fs::remove_dir_all(&beside);
+            let mut game = attacked(fires_with, [0.0; 3]);
+            let log = watch_fight(&mut game, tag, holds_s, 60).await;
             let gate = &named(&log, "duel_gate")[0];
             assert_eq!((&gate["attacker_name"], &gate["gate_pass"]), (&json!("Raider"), &json!(passes)), "{gate}");
             let left_m = norm(sub(game.position, game.players[0].1));
             assert_eq!(left_m > 25_000.0, leaves, "{tag}: {left_m:.0} m from the attacker");
+            if let Some(gun) = &game.gun {
+                assert!(!gun.shots.is_empty() && hits_on(&game, "Raider") == gun.shots.len(), "{tag}: {:?}", gun.told);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fight_back_leads_its_shots_at_a_moving_attacker_and_loads_the_gun() {
+        let mut game = attacked("fire_weapon", [70.0, -40.0, 20.0]);
+        game.gun.as_mut().unwrap().loaded = 2;
+        let log = watch_fight(&mut game, "moving_attacker", 3_600, 40).await;
+        let gun = game.gun.as_ref().unwrap();
+        assert!(gun.shots.len() >= 4 && gun.loads >= 1, "{} shots, {} loads", gun.shots.len(), gun.loads);
+        assert_eq!((hits_on(&game, "Raider"), named(&log, "fight_shot").len()), (gun.shots.len(), gun.shots.len()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fight_back_holds_fire_while_another_player_is_near_the_line() {
+        let mut game = attacked("fire_weapon", [0.0; 3]);
+        // Behind the attacker, and leaving the line at 60 m/s.
+        game.players.push(("Bystander", [500_000.0, 0.0, 30_000.0], [60.0, 0.0, 0.0]));
+        watch_fight(&mut game, "bystander", 3_600, 30).await;
+        // A player has to be 25 m + 3 s at 80 m/s + 250 m from the line of a long shot.
+        let clear_s = (25.0 + 3.0 * 80.0 + 250.0) / 60.0;
+        let shots = &game.gun.as_ref().unwrap().shots;
+        assert!(!shots.is_empty() && shots.iter().all(|shot| shot.0 >= clear_s), "{shots:?}");
+        assert_eq!(hits_on(&game, "Bystander"), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fight_back_gets_away_when_the_aimed_gun_cannot_fire() {
+        for tag in ["out_of_slugs", "short_of_capacitor"] {
+            let mut game = attacked("fire_weapon", [0.0; 3]);
+            if tag == "out_of_slugs" {
+                let gun = game.gun.as_mut().unwrap();
+                (gun.loaded, gun.spare) = (0, 0);
+            } else {
+                game.capacitor_mj = 20.0;
+            }
+            watch_fight(&mut game, tag, 3_600, 60).await;
+            let left_m = norm(sub(game.position, game.players[0].1));
+            assert!(game.gun.as_ref().unwrap().shots.is_empty() && left_m > 25_000.0, "{tag}: {left_m:.0} m");
         }
     }
 

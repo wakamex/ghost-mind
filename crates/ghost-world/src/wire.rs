@@ -120,19 +120,28 @@ pub fn parse_fitted_modules(modules_val: &Value) -> FittedModulesSummary {
     summary
 }
 
-/// The online weapon with the longest range, and that range, if `activate_module` fires it, from `list_modules` and
-/// `list_abilities` responses. One that the player aims has another command.
-pub fn weapon_to_activate(modules_val: &Value, abilities_val: &Value) -> Option<(Value, f64)> {
+/// The weapon that fight-back fires.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FightWeapon {
+    pub module_id: Value,
+    pub range_m: f64,
+    /// Whether the pilot aims it: `fire_weapon` fires it in a direction, where `activate_module` fires it at the
+    /// locked target.
+    pub aimed: bool,
+}
+
+/// The online weapon with the longest range, from `list_modules` and `list_abilities` responses, if
+/// `activate_module` or `fire_weapon` fires it.
+pub fn fight_weapon(modules_val: &Value, abilities_val: &Value) -> Option<FightWeapon> {
     let fitted = parse_fitted_modules(modules_val);
     let id = fitted.weapon_module_id?;
     let root = abilities_val.get("result").unwrap_or(abilities_val);
     let slots = root["modules"].as_array().into_iter().flatten().filter(|slot| slot["module_id"] == id);
-    let mut abilities = slots.filter_map(|slot| slot["abilities"].as_array()).flatten();
-    let takes_it = abilities.any(|ability| {
-        let mut commands = ability["commands"].as_array().into_iter().flatten();
-        ability["ability"] == "activate_effect" && commands.any(|command| command == "activate_module")
-    });
-    takes_it.then_some((id, fitted.weapon_range_m))
+    let abilities = slots.filter_map(|slot| slot["abilities"].as_array()).flatten();
+    let effects = abilities.filter(|ability| ability["ability"] == "activate_effect");
+    let mut commands = effects.filter_map(|ability| ability["commands"].as_array()).flatten();
+    let command = commands.find(|command| *command == "activate_module" || *command == "fire_weapon")?;
+    Some(FightWeapon { module_id: id, range_m: fitted.weapon_range_m, aimed: command == "fire_weapon" })
 }
 
 /// Extracted power and Leap summary from a `list_abilities` response.
@@ -197,7 +206,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_weapon_that_the_player_aims_is_none_to_activate() {
+    fn a_weapon_fires_by_activation_or_aimed() {
         let modules = json!({"modules": [{"module_id": 4, "type_name": "Railgun", "online": true}]});
         let abilities = |id, command| {
             json!({"ship_powered": true, "modules": [
@@ -208,9 +217,10 @@ mod tests {
                 ]}
             ]})
         };
-        let found = |id, command| weapon_to_activate(&modules, &abilities(id, command)).map(|(id, _)| id);
-        assert_eq!(found(4, "activate_module"), Some(json!(4)));
-        assert_eq!((found(4, "fire_weapon"), found(5, "activate_module")), (None, None));
+        let found = |id, command| fight_weapon(&modules, &abilities(id, command)).map(|w| (w.module_id, w.aimed));
+        assert_eq!(found(4, "activate_module"), Some((json!(4), false)));
+        assert_eq!(found(4, "fire_weapon"), Some((json!(4), true)));
+        assert_eq!((found(4, "mine"), found(5, "activate_module")), (None, None));
     }
 
     #[test]

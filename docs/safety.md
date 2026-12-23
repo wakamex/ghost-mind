@@ -2,7 +2,7 @@
 
 Every mission runs under the same safety checks. `gmind run` and `gmind plan` refuse a mission with a field that would loosen them. [Missions](missions.md) explains the steps named here.
 
-ghost-mind answers an attacker by escaping. The one exception is the daemon with fight-back turned on (`--fight-back`, or `fight_back` in `overlay.toml`) and a duel policy file of your own (`--duel-policy`); it is off by default. The daemon does not aim, so with a weapon that only fires with `fire_weapon`, such as the Railgun, the ship escapes even then. The `kite_drill` step shoots at non-player targets, and needs the `combat` scope, which `gmind pair` does not ask for by default.
+ghost-mind answers an attacker by escaping. The one exception is the daemon with fight-back turned on (`--fight-back`, or `fight_back` in `overlay.toml`) and a duel policy file of your own (`--duel-policy`); it is off by default. A weapon that the pilot aims, such as the Railgun, fires with `fire_weapon`: the daemon leads each shot on the course it has seen the attacker take, holds fire while another player's ship is near the way of the slug, and loads the gun from the hold. The ship gets away for the rest of the escape once the gun is unpowered or out of slugs, or the capacitor holds less than a shot and the Leap away. The `kite_drill` step shoots at non-player targets, and needs the `combat` scope, which `gmind pair` does not ask for by default.
 
 ## What is checked
 

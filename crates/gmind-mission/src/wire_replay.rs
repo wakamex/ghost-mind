@@ -812,6 +812,7 @@ struct ReplayWorldBuild {
     fitted_miner_id: Option<Value>,
     fitted_weapon_id: Option<Value>,
     fitted_weapon_range_m: f64,
+    fitted_weapon_aimed: bool,
     has_cast_gear: bool,
     synthetic_fit_from_policy: bool,
 }
@@ -933,6 +934,7 @@ fn build_replay_world_state(
     let mut fitted_miner_id = None;
     let mut fitted_weapon_id = None;
     let mut fitted_weapon_range_m = 0.0;
+    let mut fitted_weapon_aimed = false;
     let mut has_cast_gear = false;
     let mut synthetic_fit_from_policy = false;
 
@@ -964,8 +966,9 @@ fn build_replay_world_state(
         }
         fitted_miner_id = parsed.laser_module_id;
         let abilities = state.abilities.as_ref();
-        if let Some((id, range_m)) = abilities.and_then(|abilities| ghost_world::wire::weapon_to_activate(mods, abilities)) {
-            (fitted_weapon_id, fitted_weapon_range_m) = (Some(id), range_m);
+        if let Some(weapon) = abilities.and_then(|abilities| ghost_world::wire::fight_weapon(mods, abilities)) {
+            (fitted_weapon_id, fitted_weapon_range_m, fitted_weapon_aimed) =
+                (Some(weapon.module_id), weapon.range_m, weapon.aimed);
         }
         has_cast_gear = parsed.has_casting_gear;
     } else if let Some(policy) = duel_policy {
@@ -990,6 +993,7 @@ fn build_replay_world_state(
         fitted_miner_id,
         fitted_weapon_id,
         fitted_weapon_range_m,
+        fitted_weapon_aimed,
         has_cast_gear,
         synthetic_fit_from_policy,
     }
@@ -1544,6 +1548,7 @@ pub fn replay_wire_logs(
                     let fitted_miner_id = built.fitted_miner_id;
                     let fitted_weapon_id = built.fitted_weapon_id;
                     let fitted_weapon_range_m = built.fitted_weapon_range_m;
+                    let fitted_weapon_aimed = built.fitted_weapon_aimed;
                     let has_cast_gear = built.has_cast_gear;
                     if built.synthetic_fit_from_policy {
                         fight_val.synthetic_fit_from_policy = true;
@@ -1613,6 +1618,7 @@ pub fn replay_wire_logs(
                         fitted_miner_id,
                         fitted_weapon_id,
                         fitted_weapon_range_m,
+                        fitted_weapon_aimed,
                         has_cast_gear,
                         craft_held_reason: None,
                         ship_is_busy: false,
@@ -2882,7 +2888,7 @@ mod tests {
         assert_eq!(gates.first().and_then(|g| g.gate_pass), Some(true), "{gates:?}");
         assert_eq!(gates.last().and_then(|g| g.gate_pass), Some(false), "{gates:?}");
 
-        // The same with a weapon that the pilot aims.
+        // The same with a weapon that the pilot aims, which the daemon fires as well.
         let aimed_path = dir.join("duel-aimed.ndjson");
         let aimed = std::fs::read_to_string(&log_path).unwrap().replace("activate_module", "fire_weapon");
         std::fs::write(&aimed_path, aimed).unwrap();
@@ -2895,7 +2901,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(!aimed.escape_commands_proposed.contains_key("EngageTarget"));
+        assert!(aimed.escape_commands_proposed.contains_key("EngageTarget"), "{:?}", aimed.escape_commands_proposed);
 
         // With fight_back = true: opens range inside 15 km (FlyToPoint(leap)), engages at 22 km
         // (EngageTarget), then flips immediately to EscapeCast when Eclipsite hits arrive!

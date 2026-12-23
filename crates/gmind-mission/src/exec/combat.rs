@@ -1,8 +1,8 @@
-//! The `kite_drill` step: shoots at NPC ships of the allowed types with one weapon and logs what came of
-//! each shot.
+//! The `kite_drill` step, which shoots at NPC ships of the allowed types with one weapon and logs what came of
+//! each shot, and the shots of the daemon's fight-back with a gun that the pilot aims.
 //!
-//! The game says neither how other ships move nor when a weapon is ready again, so the drill works out the
-//! first from two looks at the target and watches for the second. What a shot did stands in the game's message list,
+//! The game says neither how other ships move nor when a weapon is ready again, so both work out the first
+//! from two looks at the target and watch for the second. What a shot did stands in the game's message list,
 //! among the shots of others.
 
 use crate::daemon::{now_ms, parse_combat_game_message};
@@ -11,7 +11,7 @@ use crate::exec::leap::LeapLeg;
 use crate::exec::nav::order_flight;
 use crate::exec::pace::{Patience, SOON, wait_for};
 use crate::resolve::{ResolvedModule, parse_vec3, resolve_ability, resolve_module};
-use crate::runner::{check_stop_or_combat_signal, handle_inflight_abort};
+use crate::runner::{RunOptions, check_stop_or_combat_signal, handle_inflight_abort};
 use crate::safety::{NearbyShipSummary, SafetyVerdict, evaluate_inflight, read_safety_snapshot};
 use crate::step::ModuleTarget;
 use crate::telemetry::LogSink;
@@ -22,6 +22,7 @@ use ghost_world::shapes::{Vec3, add, dot, norm, normalize, scale, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::ops::RangeInclusive;
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -37,7 +38,7 @@ pub const DEFAULT_SLUG_SPEED_MPS: f64 = 8_000.0;
 /// How far a slug flies.
 const SLUG_REACH_M: f64 = 45_000.0;
 /// A shot takes 30 MJ, which has to leave enough for the Leap that would get the ship away.
-const SHOT_MIN_CAP_MJ: f64 = 30.0 + ESCAPE_LEAP_MIN_CAP_MJ;
+pub(crate) const SHOT_MIN_CAP_MJ: f64 = 30.0 + ESCAPE_LEAP_MIN_CAP_MJ;
 /// Looks, one every `SOON`, to give a weapon until it can fire: it comes online in 3 s, reloads in 5 s and
 /// is locked for 14 s when it is too hot.
 const READY_LOOKS: usize = 80;
@@ -659,7 +660,7 @@ impl Shot {
 
 /// Where the ship has seen another, to know how that one moves.
 #[derive(Debug, Default)]
-struct Track {
+pub struct Track {
     ball_id: Value,
     seen: Vec<(Instant, Vec3)>,
 }
@@ -764,6 +765,79 @@ async fn line_is_clear(client: &mut impl GhostClient, ship: Vec3, aim: Vec3, shi
         });
     }
     check_beam_corridor(ship, add(ship, scale(aim, SLUG_REACH_M)), None, &players).clear
+}
+
+/// Where fight-back has seen the ship it shoots at, kept from one look of the daemon to the next.
+#[derive(Debug, Default)]
+pub struct FightTrack(Mutex<Track>);
+
+/// One look of fight-back at the ship `target`, with the gun `module_id` that the pilot aims. When the gun can
+/// fire and the course of the target is known, it fires with a lead, unless another player's ship is near the
+/// way of the slug. It loads an empty gun from the hold, and fails when the gun is unpowered or has nothing left
+/// to fire, which ends the fight.
+pub(crate) async fn shoot_back(
+    client: &mut impl GhostClient,
+    module_id: &Value,
+    target: &str,
+    options: &RunOptions,
+) -> Result<Value> {
+    let not_now = |why: &str| Ok(json!({"fired": false, "why": why}));
+    let kept = || options.fight_track.0.lock().expect("nothing panics while holding it");
+    let mut track = std::mem::take(&mut *kept());
+    let sight = track.look(client, &json!(target)).await;
+    let knows_course = track.knows_course();
+    *kept() = track;
+    match held_up(client, module_id).await.as_deref() {
+        None => {}
+        // It fires again once its cycle is over.
+        Some(why @ ("cooldown" | "active")) => return not_now(why),
+        Some("empty") if load(client, module_id).await => return not_now("loading"),
+        Some("empty") => bail!("the gun is out of charges"),
+        Some(why) => bail!("the gun cannot fire: {why}"),
+    }
+    let Some(sight) = sight.filter(|_| knows_course) else {
+        return not_now("watching the target");
+    };
+    let Some((aim, lead_s)) = aim_at(&sight, DEFAULT_SLUG_SPEED_MPS) else {
+        return not_now("the target is too fast to hit");
+    };
+    if (lead_s - SKILL_SHOT_FIRE_DELAY_S) * DEFAULT_SLUG_SPEED_MPS > SLUG_REACH_M {
+        return not_now("the target is beyond the reach of a slug");
+    }
+    let ships = client.call("list_ships", json!({})).await?;
+    let mut others = ships["ships"].as_array().cloned().unwrap_or_default();
+    others.retain(|ship| ball_id_text(&ship["ball_id"]).as_deref() != Some(target));
+    if !line_is_clear(client, sight.ship, aim, &others).await {
+        return not_now("a player ship is near the line of fire");
+    }
+    // The line took time to check.
+    let (aim, lead_s) = aim_at(&sight, DEFAULT_SLUG_SPEED_MPS).unwrap_or((aim, lead_s));
+    let [x, y, z] = aim;
+    if let Err(err) = client.call("fire_weapon", json!({"module_id": module_id, "x": x, "y": y, "z": z})).await {
+        // It can still be cycling when it was ready just before.
+        if format!("{err:#}").contains("cooldown") {
+            return not_now("cooldown");
+        }
+        return Err(err).context("fire_weapon refused");
+    }
+    let shot = json!({
+        "fired": true,
+        "target_ball_id": target,
+        "range_m": norm(sub(sight.target, sight.ship)),
+        "target_mps": norm(sight.target_velocity),
+        "ship_mps": norm(sight.ship_velocity),
+        "aim": aim,
+        "lead_s": lead_s,
+    });
+    if let Some(ref sink) = options.log {
+        sink.write("decision", "fight_shot", shot.clone());
+    }
+    Ok(shot)
+}
+
+/// A ball id as text, which the game gives as a number or a string.
+fn ball_id_text(id: &Value) -> Option<String> {
+    id.as_str().map(str::to_owned).or_else(|| id.as_u64().map(|n| n.to_string()))
 }
 
 fn within(ship: &Value, reach_m: f64) -> bool {

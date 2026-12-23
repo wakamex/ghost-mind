@@ -8,6 +8,7 @@ use crate::daemon::{
 use crate::duel::DuelPolicy;
 use crate::exec::ExecContext;
 use crate::exec::beam::Faces;
+use crate::exec::combat::FightTrack;
 use crate::exec::harvest::RocksSeen;
 use crate::exec::dock::{docked, is_full_hold_error, undock};
 use crate::exec::fit::{
@@ -143,6 +144,8 @@ pub struct RunOptions {
     pub known_wrecks: Vec<String>,
     /// What the round under way has found, shared in the same way.
     pub round_so_far: Arc<RoundSoFar>,
+    /// Where fight-back has seen the ship it shoots at, shared in the same way.
+    pub fight_track: Arc<FightTrack>,
 }
 
 impl Default for RunOptions {
@@ -177,6 +180,7 @@ impl Default for RunOptions {
             no_shade: Arc::default(),
             known_wrecks: Vec::new(),
             round_so_far: Arc::default(),
+            fight_track: Arc::default(),
         }
     }
 }

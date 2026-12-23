@@ -767,6 +767,10 @@ impl LeapGame {
 
     /// Fits a Railgun that fires with `command`.
     pub fn fit_railgun(&mut self, command: &str) {
+        if command == "fire_weapon" {
+            self.gun = Some(Gun { online_s: 0.0, ..Gun::default() });
+            return;
+        }
         self.mock.set_default("list_modules", json!({"modules": fitted(&[(RAILGUN_ID, "Railgun")])}));
         let slots = [(LEAP_ID, "activate_module"), (RAILGUN_ID, command)].map(|(id, command)| {
             json!({"module_id": id, "online": true, "abilities": [

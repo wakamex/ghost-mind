@@ -2,8 +2,8 @@
 //!
 //! The gun is online 2.6 s after it is switched on. It fires every 4 s and has to be loaded after 4 slugs,
 //! which takes 5 s. A slug leaves 0.5 s after the order at 8 km/s on top of the ship's own velocity, flies
-//! 45 km and hits an NPC ship whose centre it passes within the radius. The game tells of a hit 0.2 s
-//! later, and of a miss nothing. It lists NPC ships within 35 km, from 4.8 s after a landing on, and gives
+//! 45 km and hits a ship whose centre it passes within the radius. The game tells of a hit 0.2 s later, and of
+//! a miss nothing. It lists NPC ships within 35 km, from 4.8 s after a landing on, and gives
 //! them an owner, which is one of its factions, but no speed.
 
 use crate::exec::leap_game::{LeapGame, RAILGUN_ID};
@@ -62,7 +62,7 @@ pub(crate) struct Gun {
     pub shots: Vec<(f64, Vec3, Vec3)>,
     pub loads: usize,
     /// Time and target of the hits to come.
-    hits: Vec<(f64, &'static str)>,
+    pub hits: Vec<(f64, &'static str)>,
     /// Time and text of the game's messages.
     pub told: Vec<(f64, String)>,
 }
@@ -86,6 +86,13 @@ impl Default for Gun {
 }
 
 impl LeapGame {
+    /// Where the NPC or player ship `id` is at `time_s`.
+    fn ship_at(&self, id: &str, time_s: f64) -> Option<Vec3> {
+        let npc = self.npcs.iter().find(|npc| npc.id == id && npc.hull > 0.0).map(|npc| npc.at(time_s));
+        let player = || self.players.iter().find(|ship| ship.0 == id).map(|ship| add(ship.1, scale(ship.2, time_s)));
+        npc.or_else(player)
+    }
+
     /// Place and radius of an NPC ship.
     pub(crate) fn npc_ball(&self, id: &str) -> Option<(Vec3, f64)> {
         let npc = self.npcs.iter().find(|npc| npc.id == id && npc.hull > 0.0)?;
@@ -111,10 +118,13 @@ impl LeapGame {
         let now_s = self.time_s;
         gun.hits.retain(|&(at, id)| {
             let to_come = at > now_s;
-            if !to_come && let Some(npc) = self.npcs.iter_mut().find(|npc| npc.id == id) {
-                npc.hull -= gun.damage;
-                let text = format!("{} to {} - Railgun - Hits", gun.damage, npc.kind);
-                gun.told.push((at + 0.2, text));
+            if !to_come {
+                let npc = self.npcs.iter_mut().find(|npc| npc.id == id);
+                let kind = npc.map_or(id, |npc| {
+                    npc.hull -= gun.damage;
+                    npc.kind
+                });
+                gun.told.push((at + 0.2, format!("{} to {kind} - Railgun - Hits", gun.damage)));
             }
             to_come
         });
@@ -218,15 +228,16 @@ impl LeapGame {
                 let leaves_s = now_s + 0.5;
                 let muzzle = add(self.position, scale(self.velocity, 0.5));
                 let slug = add(scale(aim, 8_000.0), self.velocity);
-                for npc in self.npcs.iter().filter(|npc| npc.hull > 0.0) {
-                    let meets_s = norm(sub(npc.at(leaves_s), muzzle)) / norm(slug);
-                    let passes_m = |after_s: f64| {
-                        norm(sub(npc.at(leaves_s + after_s), add(muzzle, scale(slug, after_s))))
-                    };
-                    let moments = (-1_000..1_000).map(|step| meets_s + f64::from(step) * 1e-3);
-                    let hit = moments.clone().find(|at| *at > 0.0 && passes_m(*at) <= NPC_RADIUS_M);
+                let npcs = self.npcs.iter().filter(|npc| npc.hull > 0.0).map(|npc| npc.id);
+                let ships: Vec<&'static str> = npcs.chain(self.players.iter().map(|ship| ship.0)).collect();
+                for id in ships {
+                    let at = |time_s| self.ship_at(id, time_s).unwrap();
+                    let meets_s = norm(sub(at(leaves_s), muzzle)) / norm(slug);
+                    let passes_m = |after_s: f64| norm(sub(at(leaves_s + after_s), add(muzzle, scale(slug, after_s))));
+                    let mut moments = (-1_000..1_000).map(|step| meets_s + f64::from(step) * 1e-3);
+                    let hit = moments.find(|at| *at > 0.0 && passes_m(*at) <= NPC_RADIUS_M);
                     if let Some(after_s) = hit.filter(|after_s| after_s * 8_000.0 <= 45_000.0) {
-                        gun.hits.push((leaves_s + after_s, npc.id));
+                        gun.hits.push((leaves_s + after_s, id));
                     }
                 }
                 json!({"issued": true})
