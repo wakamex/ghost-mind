@@ -1438,8 +1438,8 @@ pub fn step_required_scopes(step: &Step) -> &'static [&'static str] {
         | Step::StaticCast { .. }
         | Step::Jump { .. }
         | Step::Backtrack { .. }
-        | Step::GoHome { .. }
-        | Step::CrecheExit {} => &["observe", "nav"],
+        | Step::GoHome { .. } => &["observe", "nav"],
+        Step::CrecheExit {} => &["observe", "nav", "cargo", "ship"],
         Step::Use { .. }
         | Step::Refuel { .. }
         | Step::Install { .. }
@@ -1452,6 +1452,7 @@ pub fn step_required_scopes(step: &Step) -> &'static [&'static str] {
         Step::TakeNearby { .. } | Step::LootNearby { .. } | Step::WreckRound { .. } => {
             &["observe", "nav", "cargo"]
         }
+        Step::Craft { fit: true, .. } => &["observe", "nav", "cargo", "industry", "ship"],
         Step::Harvest { .. } | Step::Extract { .. } | Step::Craft { .. } | Step::FinishOrders { .. } => {
             &["observe", "nav", "cargo", "industry"]
         }
@@ -2571,6 +2572,17 @@ uninstall "Leap Booster"
         let diags = check_mission_permissions(&m);
         assert!(diags.iter().any(|d| d.code == "permission_exceeded"));
         assert!(diags.iter().any(|d| d.code == "action_not_allowed"));
+    }
+
+    #[test]
+    fn a_step_that_refits_the_ship_needs_the_ship_scope() {
+        let needs_ship = |step: &str| {
+            let text = format!("mission \"Refit\"\nallow scopes observe, nav, cargo, industry\n---\n{step}\n");
+            let diags = check_mission_permissions(&parse_mission_doc_str(&text).unwrap());
+            diags.iter().any(|d| d.code == "permission_exceeded" && d.message.contains("\"ship\""))
+        };
+        let craft = "craft \"Printer\" recipe=68";
+        assert!(needs_ship(&format!("{craft} fit")) && needs_ship("creche_exit") && !needs_ship(craft));
     }
 
     #[test]

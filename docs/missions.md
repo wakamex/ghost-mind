@@ -111,7 +111,7 @@ To fill in a `harvest` step, look up which asteroids carry the ore you want, and
 
 ## Printing
 
-A `craft` step takes out what the printer has made, or waits for the job it is still working on, then starts its recipe and collects the result. A printer takes one job at a time, and the game limits the runs of each, so a mission repeats the line for more. `missions/print-fuel.gmind` prints two batches of D-Fuel:
+A `craft` step takes out what the printer has made, or waits for the job it is still working on, then starts its recipe and collects the result. With `fit` at the end of its line it also fits what it made into the ship, which needs the `ship` scope; without a place for it, or when the generator cannot feed it, that stays in the hold. A printer takes one job at a time, and the game limits the runs of each, so a mission repeats the line for more. `missions/print-fuel.gmind` prints two batches of D-Fuel:
 
 ```bash
 gmind pair --scopes observe,nav,cargo,ship,industry

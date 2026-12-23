@@ -176,7 +176,7 @@ impl Printer {
                     return refused("The job is not done");
                 }
                 self.collected.push(now_s);
-                Some(Ok(json!({"collected": true})))
+                Some(Ok(json!({"collected": true, "items": [{"type_name": "Railgun"}]})))
             }
             _ => None,
         }

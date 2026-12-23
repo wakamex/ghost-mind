@@ -28,6 +28,7 @@ use crate::duel::{
     normalize_attacker_name,
 };
 use crate::exec::dock::undock;
+use crate::exec::fit::fit_collected;
 use crate::exec::laid_cast::LEFT_BEHIND;
 use crate::exec::leap::{LeapLeg, LegState};
 use crate::exec::nav::{
@@ -737,8 +738,8 @@ fn tick_goal_kind(
             runs,
             target_batches,
             completed_batches,
+            batch_started,
             fit,
-            ..
         } => {
             if *completed_batches >= *target_batches {
                 return GoalTick::Done;
@@ -746,7 +747,12 @@ fn tick_goal_kind(
             let Some(slot) = world.find_printer(machine_key) else {
                 return GoalTick::Blocked(format!("printer {machine_key} not found"));
             };
+            // Only what this goal has made is fitted, and not under a step that flies the ship.
+            let fit = *fit && *batch_started;
             match slot.state {
+                IndustryJobState::Ready if fit && world.ship_is_busy => {
+                    GoalTick::Blocked("another goal's step has the ship".into())
+                }
                 IndustryJobState::Ready => {
                     let recipe_id = slot.recipe_id.unwrap_or(*recipe_id);
                     GoalTick::Propose(vec![CommandProposal {
@@ -756,7 +762,7 @@ fn tick_goal_kind(
                         command: ShipCommand::CollectCraft {
                             machine_key: machine_key.clone(),
                             recipe_id,
-                            fit: *fit,
+                            fit,
                         },
                         reason: format!("collect ready recipe {recipe_id} on {machine_key}"),
                         non_idempotent_op: Some(format!("collect_output:{machine_key}:{recipe_id}")),
@@ -3298,9 +3304,12 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
         }
         flown |= winners.iter().any(|win| matches!(win.resource, ResourceSlot::HullMotion | ResourceSlot::CastSlot));
 
-        // What the game refused beside a step goes first: only here does a refusal count, so that an order it never
-        // takes ends its goal.
-        winners.sort_by_key(|win| win.priority > 1 && !refused_beside.contains(&win.goal_id));
+        // What cannot be done beside a step goes before the next one: what the game refused there, because only here
+        // does a refusal count, so that an order it never takes ends its goal, and what is to be fitted.
+        winners.sort_by_key(|win| {
+            let is_to_fit = matches!(win.command, ShipCommand::CollectCraft { fit: true, .. });
+            win.priority > 1 && !is_to_fit && !refused_beside.contains(&win.goal_id)
+        });
         let mut machines_went_on = false;
 
         // 5. ACTUATE: execute winning commands sequentially on our single owner pipe.
@@ -3875,15 +3884,18 @@ pub(crate) async fn execute_arbiter_command(
             let job = json!({"module_id": slot.module_id, "recipe_id": recipe_id, "runs": runs});
             client.call("start_job", job).await
         }
-        ShipCommand::CollectCraft { machine_key, .. } => {
+        ShipCommand::CollectCraft { machine_key, fit, .. } => {
             let slot = world
                 .find_printer(machine_key)
                 .with_context(|| format!("printer slot \"{machine_key}\" not found"))?;
-            let collected = client.call("collect_output", json!({"module_id": slot.module_id})).await;
-            match collected {
-                Err(err) if is_no_active_job_error(&err.to_string()) => Ok(Value::Null),
-                collected => collected,
+            let collected = match client.call("collect_output", json!({"module_id": slot.module_id})).await {
+                Err(err) if is_no_active_job_error(&err.to_string()) => return Ok(Value::Null),
+                collected => collected?,
+            };
+            if *fit {
+                fit_collected(client, &collected).await;
             }
+            Ok(collected)
         }
         ShipCommand::StartMining { target_ball_id } => {
             let mid = world
@@ -6878,6 +6890,33 @@ mod tests {
             assert_eq!((state.goals.len(), printer.collected.len()), (0, 5), "{printer:?}");
             let done: Vec<Value> = named(&log, "mission_done").iter().map(|done| done["goal_id"].clone()).collect();
             assert_eq!(done, if has_no_link { ["flight", "prints"] } else { ["prints", "flight"] });
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_print_to_be_fitted_is_collected_between_two_steps() {
+        let wait = json!({"do": "wait", "seconds": 30, "parked_ok": 12});
+        let flight = json!([wait, wait]).to_string();
+        for (fit, collected_s, fitted) in [(false, 15.0..25.0, vec![]), (true, 30.0..40.0, vec![json!(7)])] {
+            let (mut game, _) = game_at_rest();
+            game.printer.borrow_mut().job_s = Some(7.0);
+            // This one is another's, so it is collected at once and stays in the hold.
+            game.call("start_job", json!({"module_id": PRINTER_ID, "recipe_id": 1})).await.unwrap();
+            for (command, reply) in [
+                ("list_cargo", json!({"items": [{"item_id": 7, "type_name": "Railgun", "quantity": 1}]})),
+                ("show_info", json!({"attributes": []})),
+                ("list_fit_spots", json!({"spots": [{"section_id": 1, "level": 0, "rotation": 0, "x": 2, "y": 3}]})),
+                ("install_module", json!({"installed": true})),
+            ] {
+                game.mock.set_default(command, reply);
+            }
+            let print = json!([{"do": "craft", "module_id": PRINTER_ID, "recipe_id": 300, "fit": fit}]).to_string();
+            let (state, _) = watch_flight_and_prints(&mut game, "print_to_fit", 100, [&flight, &print]).await;
+            assert!(state.goals.is_empty(), "{:?}", state.goals);
+            let printer = game.printer.borrow();
+            assert!(printer.collected[0] < 15.0 && collected_s.contains(&printer.collected[1]), "{printer:?}");
+            let calls = game.mock.history().iter().filter(|call| call.command == "install_module");
+            assert_eq!(calls.map(|call| call.arguments["item_id"].clone()).collect::<Vec<_>>(), fitted);
         }
     }
 

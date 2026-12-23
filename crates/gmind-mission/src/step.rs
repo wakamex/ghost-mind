@@ -788,7 +788,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
         kind: "craft",
         executable: true,
         fields: "module (type name or {type}) | module_id, recipe_id, runs?, keep?, fit?",
-        summary: "Run an industry job on a module resolved by type, wait, and collect output",
+        summary: "Run an industry job on a module resolved by type, wait, collect output, and with fit put it into the ship",
     },
     StepDoc {
         kind: "finish_orders",
