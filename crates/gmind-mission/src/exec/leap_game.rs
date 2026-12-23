@@ -69,7 +69,7 @@ const REQUESTS_PER_S: f64 = 20.0;
 const REQUESTS_AT_ONCE: f64 = 40.0;
 const CAST_FUEL_KG: f64 = 165.0;
 /// Time from the commit of a cast to its landing.
-const CAST_S: f64 = 20.0;
+pub const CAST_S: f64 = 20.0;
 /// The phases of a cast, and how long before the landing each ends.
 const PHASES: [(&str, f64); 3] = [("charge", 11.0), ("formation", 3.0), ("transit", 0.0)];
 /// How far from its target a Locus still catches a cast, and how far in front of it the ship then rests.
@@ -77,7 +77,8 @@ const LOCUS_REACH_M: f64 = 1.0e6;
 const LOCUS_FRONT_M: f64 = 5_342.0;
 /// Times after a landing at which the objects around the ship are listed, in two batches.
 const LISTED_S: [f64; 2] = [0.31, 0.96];
-const SCAN_S: f64 = 7.2;
+/// Time that a scan takes.
+pub const SCAN_S: f64 = 7.2;
 /// Time from the start of a scan until what it finds is listed.
 const FOUND_S: f64 = 1.1;
 /// Time after which some of that is gone again.
@@ -349,6 +350,11 @@ pub(crate) struct LeapGame {
     /// Ids of the wrecks that only a scan shows from afar, and of those it shows for `FLEETING_S`.
     pub hidden: Vec<&'static str>,
     pub fleeting: Vec<&'static str>,
+    /// How far a scan shows the hidden ones, and from when on scans fail, as they do without energy.
+    pub scan_reach_m: f64,
+    pub scans_fail_from_s: f64,
+    /// When each scan started, and where it was aimed, which is 0 for along the nose.
+    pub scans: Vec<(f64, Vec3)>,
     /// Ids looted, in order, and those that cannot be, which the game shows all the same.
     pub looted: Vec<&'static str>,
     pub sealed: Vec<&'static str>,
@@ -479,6 +485,8 @@ pub(crate) struct LeapGame {
     ships_read_s: f64,
     pub unread_s: f64,
     scanning: bool,
+    /// How the last scan ended.
+    scan_outcome: &'static str,
     /// Whether the ship has been fast since it last came to rest.
     fast: bool,
     /// Events since the last wait.
@@ -629,6 +637,9 @@ impl LeapGame {
             exchanges: Vec::new(),
             hidden: Vec::new(),
             fleeting: Vec::new(),
+            scan_reach_m: f64::INFINITY,
+            scans_fail_from_s: f64::INFINITY,
+            scans: Vec::new(),
             looted: Vec::new(),
             sealed: Vec::new(),
             room_m3: None,
@@ -719,6 +730,7 @@ impl LeapGame {
             ships_read_s: 0.0,
             unread_s: 0.0,
             scanning: false,
+            scan_outcome: "",
             fast: false,
             events: Vec::new(),
             requests_left: REQUESTS_AT_ONCE,
@@ -944,7 +956,7 @@ impl LeapGame {
             let shown_s = self.time_s - self.scan_since_s - FOUND_S;
             let fleeting = self.fleeting.contains(&wreck.0);
             distance_m <= HIDDEN_SHOWN_M
-                || (shown_s >= 0.0 && (!fleeting || shown_s < FLEETING_S))
+                || (distance_m <= self.scan_reach_m && shown_s >= 0.0 && (!fleeting || shown_s < FLEETING_S))
         } else {
             distance_m <= SHOWN_M
         };
@@ -1189,7 +1201,7 @@ impl LeapGame {
             self.unread_s = self.unread_s.max(busy_s.min(self.time_s - self.ships_read_s));
         }
         if self.scanning && scanned_s >= SCAN_S {
-            self.scanning = false;
+            (self.scanning, self.scan_outcome) = (false, "finished");
             self.events.push("scan_finished");
         }
     }
@@ -1517,8 +1529,11 @@ impl LeapGame {
                 return Some(Err(anyhow!(GameError::new(-32000, "busy", "module busy"))));
             }
             "directional_scan" => {
-                if self.taken() {
-                    self.too_early += 1;
+                let aim = ["x", "y", "z"].map(|axis| args[axis].as_f64().unwrap_or(0.0));
+                self.scans.push((self.time_s, aim));
+                self.too_early += usize::from(self.taken());
+                if self.taken() || self.time_s >= self.scans_fail_from_s {
+                    self.scan_outcome = "failed";
                     self.events.push("scan_finished");
                 } else {
                     (self.scan_since_s, self.scanning) = (self.time_s, true);
@@ -1911,7 +1926,11 @@ impl GhostClient for LeapGame {
                     "options": "ok", "prompt_id": FULL_BOX, "title": "Not Enough Cargo Space",
                     "text": "21.00 cargo units would be required to complete this operation."
                 });
-                let payload = if *name == "prompt_opened" { box_of_full_hold } else { json!({}) };
+                let payload = match *name {
+                    "prompt_opened" => box_of_full_hold,
+                    "scan_finished" => json!({"outcome": self.scan_outcome}),
+                    _ => json!({}),
+                };
                 return Ok(Some(json!({"event": name, "payload": payload})));
             }
             if self.time_s + STEP_S / 2.0 >= until_s {

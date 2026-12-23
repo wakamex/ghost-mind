@@ -12,11 +12,13 @@
 //! later, long before it ends. So the round looks whenever something comes into view during a scan, and
 //! goes by the place it saw. A cast takes about the same fuel at any distance, so a wreck that takes one
 //! waits until the last lookout has been scanned: then it may be within Leap reach, the lookouts have had
-//! their fuel, and the best of the far ones goes first.
+//! their fuel, and the best of the far ones goes first. That can be 10 minutes after the round saw it, and the
+//! game may have put out other wrecks since. So the round scans toward it once more before it casts there.
 //!
 //! A lookout or wreck that no cast or flight reaches is left out. A round that repeats outlives every other error
 //! and every escape: the daemon keeps what it has found, brings the ship home and flies the next one when it is due.
 
+use crate::daemon::NeedsAnswers;
 use crate::exec::ExecContext;
 use crate::exec::cast::execute_cast;
 use crate::exec::dock::{execute_refuel, loot_with_room};
@@ -251,7 +253,10 @@ struct Round {
     min_fd_per_min: f64,
     cast_over_m: f64,
     nearby_m: f64,
+    scanner: Option<Value>,
     found: BTreeMap<String, Wreck>,
+    /// The farthest that a wreck of each kind has shown.
+    shown_m: BTreeMap<String, f64>,
     low_fuel: bool,
 }
 
@@ -270,26 +275,17 @@ fn so_far<'a>(ctx: &ExecContext<'a>) -> MutexGuard<'a, Finds> {
 
 impl Round {
     /// Adds what can be looted within `range_m` to the wrecks to visit. The game leaves emptied
-    /// wrecks out of this list.
+    /// wrecks out of this list. Returns the ids of all that is in view, if the game tells.
     async fn look_around(
         &mut self,
         client: &mut impl GhostClient,
         range_m: f64,
         ctx: &ExecContext<'_>,
-    ) {
-        let Ok(ship) = client.call("get_ship_state", json!({})).await else {
-            return;
-        };
-        let Some(here) = parse_vec3(&ship["position"]) else {
-            return;
-        };
-        let Ok(overview) = client
-            .call("list_overview", json!({"lootable_only": true, "limit": 100}))
-            .await
-        else {
-            return;
-        };
-        let objects = overview["objects"].as_array().map(Vec::as_slice).unwrap_or_default();
+    ) -> Option<HashSet<String>> {
+        let ship = client.call("get_ship_state", json!({})).await.ok()?;
+        let here = parse_vec3(&ship["position"])?;
+        let overview = client.call("list_overview", json!({"lootable_only": true, "limit": 100})).await.ok()?;
+        let objects = overview["objects"].as_array()?;
         // A can may be one that we threw out ourselves to make room, and the overview does not tell.
         let is_can = |obj: &Value| obj["group_name"] == "Cargo Container";
         let ours = if objects.iter().any(is_can) { own_objects(client).await } else { None };
@@ -300,7 +296,15 @@ impl Round {
             let is_wreck = dead_raider
                 || spawned
                 || ["Wreck", "Container", "Cache"].iter().any(|word| kind.contains(word));
-            if !is_wreck || obj["distance"].as_f64().is_none_or(|d| d > range_m) {
+            if !is_wreck {
+                continue;
+            }
+            let Some(dist_m) = obj["distance"].as_f64() else {
+                continue;
+            };
+            let shown_m = self.shown_m.entry(kind.to_owned()).or_default();
+            *shown_m = shown_m.max(dist_m);
+            if dist_m > range_m {
                 continue;
             }
             let Some(id) = parse_id_string(&obj["ball_id"]) else {
@@ -329,6 +333,53 @@ impl Round {
                 self.found.insert(id, Wreck { kind: kind.to_owned(), position, dead_raider, spawned });
             }
         }
+        Some(objects.iter().filter_map(|obj| parse_id_string(&obj["ball_id"])).collect())
+    }
+
+    /// Scans from `here` toward `place` and looks whenever something comes into view, until the wreck `wanted` does.
+    /// Returns whether the scan ran to its end without it.
+    async fn scan_toward(
+        &mut self,
+        client: &mut impl GhostClient,
+        here: Vec3,
+        place: Vec3,
+        wanted: Option<&str>,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<bool> {
+        // What a scan shows may drop out of view a second later, and a look that is answered after that misses it.
+        let _looks = NeedsAnswers::new(ctx.options.signals.as_ref());
+        let aim = safe_unit_toward(here, place);
+        let cone = json!({"module_id": self.scanner, "angle": 45.0, "x": aim[0], "y": aim[1], "z": aim[2]});
+        let longest = start_scan(client, cone, ctx).await.unwrap_or_default();
+        let ends = Instant::now() + longest;
+        loop {
+            let news = ["scan_finished", "object_added"];
+            let event = ctx.watch(client, &news, ends - Instant::now(), "scanning").await?.unwrap_or_default();
+            let in_view = self.look_around(client, f64::INFINITY, ctx).await.unwrap_or_default();
+            if wanted.is_some_and(|id| in_view.contains(id)) {
+                return Ok(false);
+            }
+            if event["event"] != "object_added" {
+                return Ok(event["payload"]["outcome"] == "finished");
+            }
+        }
+    }
+
+    /// Whether a wreck seen before is no longer there. That it is out of view says nothing, because all that a scan
+    /// shows drops out of view some seconds later. But a scan toward it shows it again, unless it is farther than
+    /// its kind shows: small wrecks do not show from as far as others.
+    async fn has_gone(
+        &mut self,
+        client: &mut impl GhostClient,
+        here: Vec3,
+        id: &str,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<bool> {
+        let Wreck { ref kind, position, .. } = self.found[id];
+        let shows_from_here = self.shown_m.get(kind).is_some_and(|far_m| norm(sub(position, here)) <= *far_m);
+        Ok(self.scanner.is_some()
+            && shows_from_here
+            && self.scan_toward(client, here, position, Some(id), ctx).await?)
     }
 
     /// The wreck to visit next from `here`: the nearest, with dead raiders only from close by. Those that
@@ -373,6 +424,12 @@ impl Round {
             if snap.fuel.is_some_and(|kg| kg < self.fuel_floor_kg) {
                 self.low_fuel = true;
                 break;
+            }
+            let by_cast = norm(sub(position, here)) > self.cast_over_m;
+            if by_cast && self.has_gone(client, here, &id, ctx).await? {
+                let wreck = self.found.remove(&id).expect("chosen from there");
+                so_far(ctx).left_out.push(format!("a scan no longer shows the {}", wreck.kind));
+                continue;
             }
             if self.found.remove(&id).is_some_and(|wreck| wreck.spawned) {
                 so_far(ctx).new_wrecks += 1;
@@ -422,13 +479,15 @@ pub async fn execute_wreck_round(
         min_fd_per_min: params.min_fd_per_min.unwrap_or(0.0),
         cast_over_m: params.cast_over_m.unwrap_or(DEFAULT_CAST_OVER_M),
         nearby_m: params.nearby_m.unwrap_or(DEFAULT_NEARBY_WRECK_SWEEP_M),
+        scanner: None,
         found: BTreeMap::new(),
+        shown_m: BTreeMap::new(),
         low_fuel: false,
     };
     ctx.emptied_containers.extend(ctx.options.known_wrecks.iter().cloned());
     ctx.emptied_containers.extend(so_far(ctx).visited.iter().cloned());
 
-    let scanner_id: Option<Value> = if let Some(id) = params.scanner_id {
+    round.scanner = if let Some(id) = params.scanner_id {
         Some(json!(id))
     } else {
         client
@@ -447,7 +506,7 @@ pub async fn execute_wreck_round(
                     .and_then(|m| m.get("module_id").cloned())
             })
     };
-    if !params.lookouts.is_empty() && scanner_id.is_none() {
+    if !params.lookouts.is_empty() && round.scanner.is_none() {
         anyhow::bail!("wreck_round with lookouts requires an installed Directional Scanner");
     }
 
@@ -490,7 +549,7 @@ pub async fn execute_wreck_round(
         }
         if let Err(err) = there {
             leave_out(err, ctx)?;
-        } else if let Some(ref sid) = scanner_id {
+        } else {
             let here = client
                 .call("get_ship_state", json!({}))
                 .await
@@ -498,20 +557,7 @@ pub async fn execute_wreck_round(
                 .and_then(|s| parse_vec3(&s["position"]))
                 .unwrap_or(lookout.point);
             for &beacon in &lookout.beacons {
-                let aim = safe_unit_toward(here, beacon);
-                let cone =
-                    json!({"module_id": sid, "angle": 45.0, "x": aim[0], "y": aim[1], "z": aim[2]});
-                if let Some(longest) = start_scan(client, cone, ctx).await {
-                    let ends = Instant::now() + longest;
-                    let news = ["scan_finished", "object_added"];
-                    while let Some(event) =
-                        ctx.watch(client, &news, ends - Instant::now(), "scanning").await?
-                        && event["event"] == "object_added"
-                    {
-                        round.look_around(client, f64::INFINITY, ctx).await;
-                    }
-                }
-                round.look_around(client, f64::INFINITY, ctx).await;
+                round.scan_toward(client, here, beacon, None, ctx).await?;
             }
         }
         round.loot_found(client, i + 1 < params.lookouts.len(), ctx).await?;
@@ -536,8 +582,9 @@ pub async fn execute_wreck_round(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::leap_game::LeapGame;
+    use crate::exec::leap_game::{CAST_S, LeapGame, SCAN_S};
     use gmind_client::MockClient;
+    use std::sync::Arc;
     use std::time::Duration;
 
     async fn round(game: &mut LeapGame, lookouts: &[Vec3], home: Vec3) -> Value {
@@ -562,10 +609,9 @@ mod tests {
     ) -> Result<Value> {
         let hull_damage = game.hits.iter().filter(|(at_s, _)| *at_s < game.time_s).map(|hit| hit.1).sum();
         let mut ctx = ExecContext::new(hull_damage, opts);
-        let lookouts: Vec<_> = lookouts
-            .iter()
-            .map(|&point| WreckLookout { point, beacons: vec![add(point, [0.0, 90_000.0, 0.0])] })
-            .collect();
+        let beacons = |point| [90_000.0, -90_000.0].map(|y| add(point, [0.0, y, 0.0])).to_vec();
+        let lookouts: Vec<_> =
+            lookouts.iter().map(|&point| WreckLookout { point, beacons: beacons(point) }).collect();
         let params = WreckRoundParams {
             lookouts: &lookouts,
             return_to: Some(home),
@@ -650,6 +696,54 @@ mod tests {
         // Both lookouts, the wreck far from both, and home.
         assert_eq!(game.casts.len(), 4, "{:?}", game.casts);
         assert_eq!((game.casts[0], game.casts[1], game.casts[3]), (first, second, home));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wreck_round_looks_again_before_it_casts_to_a_wreck() {
+        let garden = [128.0e9, 0.0, 0.0];
+        let wreck = |id, km: f64| (id, "Spawn Container", add(garden, [0.0, 0.0, 1_000.0 * km]));
+        // When the round scans at the lookout, and when it is on its way to the near wreck.
+        const SCANNING_S: f64 = 34.0;
+        const LATER_S: f64 = 60.0;
+        const NEVER_S: f64 = f64::INFINITY;
+        for (what, near_km, exchanges, scans_fail_from_s, looks, looted, left_out) in [
+            ("it is still there", 200.0, vec![], NEVER_S, 1, ["near", "far"], json!([])),
+            (
+                "another has taken its place",
+                200.0,
+                vec![(LATER_S, vec![wreck("near", 200.0), wreck("new", 880.0)])],
+                NEVER_S,
+                2,
+                ["near", "new"],
+                json!(["a scan no longer shows the Miner Wreck"]),
+            ),
+            ("the scan fails", 200.0, vec![], LATER_S, 1, ["near", "far"], json!([])),
+            ("it is too far away for a scan to tell", -200.0, vec![], NEVER_S, 0, ["near", "far"], json!([])),
+        ] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], garden, 72.0);
+            game.fuel_kg = 5_000.0;
+            game.wrecks = vec![wreck("near", near_km), wreck("far", 900.0)];
+            (game.exchanges, game.scans_fail_from_s) = (exchanges, scans_fail_from_s);
+            game.hidden = vec!["far", "new"];
+            game.fleeting = game.hidden.clone();
+            game.scan_reach_m = 950_000.0;
+            // An order to a printer could keep the answers back until the wreck is out of view again.
+            let signals = Arc::clone(&game.signals);
+            game.then = Some((SCANNING_S, Box::new(move || assert!(signals.needs_answers()))));
+            let options = RunOptions { signals: Some(Arc::clone(&game.signals)), ..RunOptions::default() };
+            // Home is so near the far wreck that the last cast goes to that.
+            let home = add(garden, [0.0, 0.0, 930_000.0]);
+            let out = round_with(&mut game, &[garden], home, options).await;
+            assert_eq!((&game.looted[..], &out["left_out"]), (&looted[..], &left_out), "{what}: {out}");
+            let toward_it: Vec<_> = game.scans.iter().filter(|(_, aim)| aim[2] > 0.99).collect();
+            assert_eq!((toward_it.len(), game.casts.len()), (looks, 2), "{what}: {:?}", game.scans);
+            assert_eq!(game.calls["directional_scan"], game.scans.len(), "{what}: ordered while another scan ran");
+            if let Some((since_s, _)) = toward_it.last() {
+                let set_out_s = game.landed_s - CAST_S - since_s;
+                assert!(set_out_s < SCAN_S, "{what}: set out {set_out_s:.1} s after the scan began");
+            }
+            assert!(!game.signals.needs_answers(), "{what}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -834,6 +928,8 @@ mod tests {
             min_fd_per_min: 0.0,
             cast_over_m: DEFAULT_CAST_OVER_M,
             nearby_m: DEFAULT_NEARBY_WRECK_SWEEP_M,
+            scanner: None,
+            shown_m: BTreeMap::new(),
             found: BTreeMap::from([
                 ("freighter".into(), wreck("Freighter Wreck", 400.0)),
                 ("military".into(), wreck("Military Wreck", 1_100.0)),
