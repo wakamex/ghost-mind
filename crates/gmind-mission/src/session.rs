@@ -1,0 +1,1847 @@
+//! The daemon's loop: what a session keeps from tick to tick, and the phases that each tick goes through.
+//!
+//! [`Session::run`] has the phases in their order. After a look at the game the escape decides before everything else,
+//! then come a request to park, the fuel, and the goals. A phase only adds orders to the [`Tick`]. When all of them are
+//! in, [`Session::act`] carries out the one that wins each slot, so a print goes on beside a flight, and the more
+//! urgent of two flights is the one that is flown.
+//!
+//! A tick lasts at most `tick_interval`, and an event ends it at once. The writer lease is held only while something is
+//! under way. What cannot be seen in the game is kept in `daemon_state.json` for the next session.
+
+use crate::arbiter::{
+    ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, EscapeMode, EscapeTick, FUEL_PRINTER, GoalFailure, GoalKind,
+    GoalTick, IndustryJobState, IndustrySlot, PendingIntent, ResourceSlot, ShipCommand, StackWatch, active_step_parked_ok,
+    arbitrate, assess_live_duel, book_craft, book_round, escape_needed, execute_arbiter_command, flies_on,
+    goal_contains_craft, goes_to_a_place, is_indoors, is_safe_but_hurt, log_order, mark_one_shot_goal_completed,
+    mission_to_active_goal, parse_industry_slots, retire, should_use_leap, want_ship,
+};
+use crate::daemon::{
+    CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, ContactTracker, DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S,
+    DaemonConfig, DaemonReport, DaemonStatus, EventSignals, LeaseHeartbeat, clear_control_file, dispatch_hooks,
+    extract_system_security, now_ms, park_requested, passive_cast, stop_requested, summarize_scan_signatures,
+    swap_requested, write_daemon_status,
+};
+use crate::duel::{DuelAssessment, DuelPolicy, InFightLensTracker};
+use crate::exec::combat::NO_TARGET;
+use crate::exec::harvest::summarize_harvest_site_snapshot;
+use crate::exec::laid_cast::LEFT_BEHIND;
+use crate::exec::leap::{LeapLeg, LegState};
+use crate::exec::nav::{DetourQuery, DetourReply, flight_end};
+use crate::exec::pace::SOON;
+use crate::fuel::{
+    FUEL_HEADROOM_LOG_INTERVAL, FuelHeadroom, RECIPE_FIELD_FUEL_ID, RECIPE_OXIDISER_ID, compute_fuel_headroom,
+};
+use crate::guard::{
+    close_armed_attacker_needs_leap_first, recent_escape_points, seed_recent_escape_points, should_cast_out_of_heat,
+};
+use crate::machines::MachineWork;
+use crate::mission::{mission_sha256, parse_mission_doc_file};
+use crate::overlay::{LocalOverlay, load_overlay_from, overlay_written};
+use crate::resolve::SHADE_GAP_M;
+use crate::runner::{CAUGHT_BY_OTHERS, RunOptions};
+use crate::safety::{
+    CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K, Fight, LiveTickExtras, SafetyLimits, SafetySnapshot,
+    StaggeredPollCache, build_live_world_state_from_tick, craft_player_hold, evaluate_backup_decision, hull_base,
+    is_cast_plotted, is_system_loading, read_live_tick_batch,
+};
+use crate::step::{MissionStep, RiskOverrides, Step};
+use anyhow::{Result, anyhow};
+use ghost_world::atlas::{Atlas, AtlasShade};
+use ghost_world::safety_filter::{
+    BACKUP_LEAP_MIN_DISTANCE_M, BackupPrimitive, ChainState, RECENT_ESCAPE_MEMORY_S, RiskEnvelope, SafetyCalibration,
+    WorldState, chain,
+};
+use ghost_world::shapes::{Vec3, norm, sub};
+use gmind_client::GhostClient;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::SystemTime;
+use tokio::time::Instant;
+
+/// Fuel in the bays (kg) below which the daemon refuels from the hold.
+const FUEL_GUARD_LOW_KG: f64 = 150.0;
+/// Fuel in the bays and the hold (kg), with what can be made of the hold, below which `decision/fuel_low` goes out.
+const FUEL_CAST_RESERVE_KG: f64 = 500.0;
+/// Failures in a row after which a goal is given up. It is given up sooner when another try cannot go better.
+const MAX_GOAL_CONSECUTIVE_FAILURES: u32 = 5;
+/// How far the place of a flight may move until it is another flight. Where a body stands is read better the
+/// slower the ship gets, and each new order starts the flight anew.
+const SAME_FLIGHT_M: f64 = 5.0;
+
+/// Runs the daemon on `client` until it is asked to stop or to hand over, or loses the connection or the lease.
+///
+/// While a step has the ship and `client`, orders to printers and refineries go out on connections that `connect`
+/// opens. Where it fails they wait for the end of the step.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_arbiter_daemon_session<C: GhostClient>(
+    client: &mut impl GhostClient,
+    connect: &impl AsyncFn() -> Result<C>,
+    config: &DaemonConfig,
+    overlay: &LocalOverlay,
+    base_options: &RunOptions,
+    reconnects: u64,
+    signals: Arc<EventSignals>,
+    heartbeat: Arc<LeaseHeartbeat>,
+) -> Result<DaemonReport> {
+    let beats = Arc::clone(&heartbeat);
+    let mut owner = Box::pin(async {
+        let status = DaemonStatus::for_current_process("arbiter", reconnects, Some("started".into()));
+        let session = Session::begin(client, config, overlay, base_options, status, signals, heartbeat).await;
+        session.run(connect).await
+    });
+    // The loop runs when an answer of the game, an event or the end of a wait wakes it. So no step looks
+    // dead for being long, and a call that is never answered does.
+    std::future::poll_fn(|cx| {
+        beats.beat();
+        owner.as_mut().poll(cx)
+    })
+    .await
+}
+
+/// The daemon on one set of connections, and all that it keeps from tick to tick.
+struct Session<'a, G> {
+    client: &'a mut G,
+    config: &'a DaemonConfig,
+    /// What the caller gives. The log is in here, and what all steps share.
+    options: &'a RunOptions,
+    signals: Arc<EventSignals>,
+    heartbeat: Arc<LeaseHeartbeat>,
+    started: Instant,
+    ticks: u64,
+    status: DaemonStatus,
+    logged: Logged,
+
+    character_id: Option<u64>,
+    overlay: LocalOverlay,
+    overlay_written: Option<(SystemTime, Option<SystemTime>)>,
+    duel_policy: Option<Arc<DuelPolicy>>,
+    duel_policy_path: Option<PathBuf>,
+    duel_policy_written: Option<SystemTime>,
+    /// The daemon's own limits, tightened by the overlay.
+    limits: SafetyLimits,
+    /// What steps are run with: `options`, and what the overlay says now.
+    step_options: RunOptions,
+
+    state: ArbiterState,
+    state_path: PathBuf,
+    stack: StackWatch,
+    failures: HashMap<String, GoalFailure>,
+    /// The goals that had an order refused beside the last step.
+    refused_beside: HashSet<String>,
+    /// Why the ship is to find shade: a goal has failed in the sun.
+    seek_shade: Option<String>,
+
+    atlas: Atlas,
+    polls: StaggeredPollCache,
+    contacts: ContactTracker,
+    lens_tracker: InFightLensTracker,
+    sheet_tracker: CharacterSheetTracker,
+    sheet_seen: Option<Instant>,
+    overview_tick: u64,
+    /// Whether the client is still to be told not to draw the game world.
+    stops_drawing: bool,
+
+    ship: Aboard,
+    was_powered: bool,
+    /// Where the last guided flight goes, and whether it goes around things.
+    ordered_flight: Option<(Vec3, bool)>,
+    /// Whether the ship was flown under the lease held now. The game ends such a flight with the lease.
+    flown: bool,
+
+    escape: EscapeMode,
+    cast_plotted: bool,
+    /// The body in whose shade the escape under way is to end.
+    escape_occluder: Option<String>,
+    /// The bodies that the last escapes ended at, and where others were met, for the next one to go elsewhere.
+    recent_escape_occluders: Vec<(String, Instant)>,
+    recent_contacts: Vec<(Vec3, Instant)>,
+}
+
+/// What the log has already, because it is told of changes only.
+struct Logged {
+    mode: &'static str,
+    chain: Option<String>,
+    duel_gate: Option<String>,
+    heat_guard: bool,
+    park: bool,
+}
+
+/// What holds for the ship that the pilot is aboard. Nothing of it holds for another one.
+#[derive(Default)]
+struct Aboard {
+    system: Option<u64>,
+    place: Option<Vec3>,
+    hull_damage: Option<(f64, Instant)>,
+    /// The hull damage that is no new hit.
+    base_hull: Option<f64>,
+    fight: Fight,
+    leap: Option<LeapUnderWay>,
+    fitted: Fitted,
+    machines: HashMap<String, IndustrySlot>,
+    /// The tick of the last look at the machines.
+    machines_tick: u64,
+    fuel: FuelWatch,
+}
+
+/// The modules that the daemon itself works with.
+#[derive(Default)]
+struct Fitted {
+    leap_id: Option<Value>,
+    miner_id: Option<Value>,
+    weapon_id: Option<Value>,
+    weapon_range_m: f64,
+    weapon_aimed: bool,
+}
+
+/// What the daemon has done about the fuel.
+#[derive(Default)]
+struct FuelWatch {
+    refuel_tick: u64,
+    print_tick: u64,
+    /// The machine and the recipe of the print under way.
+    print: Option<(String, u64)>,
+    logged: Option<Instant>,
+    was_below_bingo: Option<bool>,
+    low_reported: bool,
+}
+
+/// What a tick has seen, and the orders that come of it.
+struct Tick {
+    world: ArbiterWorld,
+    /// The hull damage that is no new hit.
+    base_hull: f64,
+    /// Whether something has hit the ship or locked on to it since the last tick.
+    is_attacked: bool,
+    envelope: RiskEnvelope,
+    headroom: Option<FuelHeadroom>,
+    /// Whether the daemon wants the Emergency Printer for fuel.
+    wants_fuel: bool,
+    orders: Vec<CommandProposal>,
+    blocked_slots: HashSet<ResourceSlot>,
+    /// Whether the machines had their orders beside a step, so that those from before it are out of date.
+    machines_went_on: bool,
+}
+
+/// What an order to fly comes to. A goal repeats it at every tick until the ship is there, and each one that goes out
+/// starts the flight anew.
+enum Flight {
+    Goes,
+    /// It is under way already, or the next look has to find another place.
+    Waits,
+    /// It ended short of its place, for this reason.
+    Ended(String),
+}
+
+/// Whether an order is the daemon's own, and not a goal's.
+fn is_own(goal_id: &str) -> bool {
+    goal_id.starts_with("P0:") || goal_id.starts_with("P1:")
+}
+
+/// An order of the daemon itself that comes after an escape and before every goal.
+fn own_order(goal_id: &str, resource: ResourceSlot, command: ShipCommand, reason: String) -> CommandProposal {
+    CommandProposal { priority: 1, goal_id: goal_id.into(), resource, command, reason, non_idempotent_op: None }
+}
+
+impl<'a, G: GhostClient> Session<'a, G> {
+    async fn begin(
+        client: &'a mut G,
+        config: &'a DaemonConfig,
+        overlay: &LocalOverlay,
+        options: &'a RunOptions,
+        status: DaemonStatus,
+        signals: Arc<EventSignals>,
+        heartbeat: Arc<LeaseHeartbeat>,
+    ) -> Self {
+        let state_path = config.status_file.with_file_name("daemon_state.json");
+        let state = ArbiterState::load(&state_path).unwrap_or_default();
+        seed_recent_escape_points(&state.recent_escape_points);
+        let mut step_options = options.clone();
+        step_options.external_lease_renewer = true;
+        step_options.heartbeat = Some(Arc::clone(&heartbeat));
+        step_options.stack_file = Some(config.stack_file.clone());
+        step_options.control_file.get_or_insert_with(|| config.control_file.clone());
+        step_options.signals.get_or_insert_with(|| Arc::clone(&signals));
+        let mut session = Self {
+            client,
+            config,
+            options,
+            signals,
+            heartbeat,
+            started: Instant::now(),
+            ticks: 0,
+            status,
+            logged: Logged { mode: "Rest", chain: None, duel_gate: None, heat_guard: false, park: false },
+            character_id: options.limits.self_character_id,
+            overlay: overlay.clone(),
+            overlay_written: config.overlay_path.as_deref().and_then(overlay_written),
+            duel_policy: options.duel_policy.clone(),
+            duel_policy_path: config.duel_policy_path.clone(),
+            duel_policy_written: None,
+            limits: SafetyLimits::default(),
+            step_options,
+            state,
+            state_path,
+            stack: StackWatch::new(config.stack_file.clone()),
+            failures: HashMap::new(),
+            refused_beside: HashSet::new(),
+            seek_shade: None,
+            atlas: config.atlas_path.as_deref().and_then(|path| Atlas::load(path).ok()).unwrap_or_default(),
+            polls: StaggeredPollCache::new(),
+            contacts: ContactTracker::default(),
+            lens_tracker: InFightLensTracker::default(),
+            sheet_tracker: CharacterSheetTracker::default(),
+            sheet_seen: None,
+            overview_tick: 0,
+            stops_drawing: config.render_off,
+            ship: Aboard::default(),
+            was_powered: true,
+            ordered_flight: None,
+            flown: false,
+            escape: EscapeMode::default(),
+            cast_plotted: false,
+            escape_occluder: None,
+            recent_escape_occluders: Vec::new(),
+            recent_contacts: Vec::new(),
+        };
+        if session.character_id.is_none()
+            && let Some(sheet) = session.read_character_sheet().await
+        {
+            let id = &sheet["character_id"];
+            session.character_id = id.as_u64().or_else(|| id.as_str()?.parse().ok());
+            session.sheet_seen = Some(Instant::now());
+        }
+        session.apply_overlay();
+        if session.duel_policy.is_none()
+            && let Some(path) = &session.duel_policy_path
+            && let Ok(policy) = DuelPolicy::load(path)
+        {
+            session.duel_policy_written = std::fs::metadata(path).and_then(|file| file.modified()).ok();
+            session.duel_policy = Some(Arc::new(policy));
+        }
+        if let Some(sink) = &options.log {
+            let start = json!({
+                "mode": "arbiter",
+                "version": crate::BUILD_VERSION,
+                "git_sha": crate::GIT_SHA,
+                "pid": std::process::id(),
+                "read_only": false,
+                "character_id": session.character_id,
+            });
+            sink.write("meta", "start", start);
+        }
+        options.log_decision("mode", json!({"from": "Init", "to": session.logged.mode}));
+        session.rename_ship().await;
+        session.write_status();
+        session
+    }
+
+    /// Goes on tick after tick until it is asked to stop or to hand over. A lost connection or lease is an error.
+    async fn run<C: GhostClient>(mut self, connect: &impl AsyncFn() -> Result<C>) -> Result<DaemonReport> {
+        loop {
+            let tick_ends = Instant::now() + self.config.tick_interval;
+            if let Some(report) = self.stop_if_asked().await {
+                return Ok(report);
+            }
+            self.ticks += 1;
+            self.reload_files();
+            let Some(mut tick) = self.observe().await? else { continue };
+            self.shield(&mut tick).await;
+            if let Some(report) = self.hand_over_if_asked(&tick.world).await {
+                return Ok(report);
+            }
+            let is_parking = self.park(&mut tick);
+            self.watch_fuel(&mut tick);
+            self.hold_if_stuck(&mut tick);
+            if !is_parking {
+                self.ask_goals(&mut tick);
+            }
+            self.log_mode(&tick.world);
+            self.act(tick, connect).await?;
+            self.wait_until(tick_ends).await;
+        }
+    }
+
+    fn save(&mut self) {
+        let _ = self.state.save(&self.state_path);
+    }
+
+    fn save_atlas(&self) {
+        if let Some(path) = &self.config.atlas_path {
+            let _ = self.atlas.save(path);
+        }
+    }
+
+    fn write_status(&self) {
+        write_daemon_status(&self.config.status_file, &self.status);
+    }
+
+    fn tell_hooks(&self, event: &str, payload: &Value) {
+        dispatch_hooks(&self.config.hooks, event, payload);
+    }
+
+    // ---- The beginning and the end of a session ----
+
+    /// Gives the ship the name that the overlay wants for it.
+    async fn rename_ship(&mut self) {
+        if let Some(name) = self.overlay.preferred_ship_name.as_deref().filter(|name| !name.trim().is_empty())
+            && let Ok(ship) = self.client.call("get_ship_state", json!({})).await
+            && ship["ship_name"].as_str() != Some(name)
+        {
+            let _ = self.client.call("rename_ship", json!({"name": name})).await;
+        }
+    }
+
+    /// Ends the session when it is asked to stop, before any other order, or when it has had all its ticks.
+    async fn stop_if_asked(&mut self) -> Option<DaemonReport> {
+        if let Some(reason) = stop_requested(&self.config.control_file) {
+            self.stop_own_flight().await;
+            clear_control_file(&self.config.control_file);
+            self.status.last_event = Some(format!("stop: {reason}"));
+            let report = self.end("stopped", Some(reason.clone()));
+            self.tell_hooks("stop", &json!({"reason": reason}));
+            return Some(report);
+        }
+        let had_all = self.config.max_ticks > 0 && self.ticks >= self.config.max_ticks;
+        had_all.then(|| self.end("idle_done", None))
+    }
+
+    /// Ends the session for a swap of the binary, which Windows only lets go of when the process ends. It waits until
+    /// the ship is safe and no order is out that must not go out twice.
+    async fn hand_over_if_asked(&mut self, world: &ArbiterWorld) -> Option<DaemonReport> {
+        let reason = swap_requested(&self.config.control_file)?;
+        if self.escape.active || !world.chain_state.is_closed() || self.state.pending_intent.is_some() {
+            self.status.last_event = Some("swap_waiting_for_safe_boundary".into());
+            return None;
+        }
+        self.stop_own_flight().await;
+        clear_control_file(&self.config.control_file);
+        self.save_atlas();
+        let event = format!("swap: {reason}");
+        self.status.last_event = Some(event.clone());
+        let report = self.end("ready_for_swap", Some(event));
+        self.tell_hooks("swap", &json!({"reason": reason}));
+        Some(report)
+    }
+
+    /// Leaves the goals to the next session, and `state` in the status file.
+    fn end(&mut self, state: &str, stop_reason: Option<String>) -> DaemonReport {
+        self.save();
+        self.status.state = state.into();
+        self.status.updated_ms = now_ms();
+        self.write_status();
+        DaemonReport {
+            ticks: self.ticks,
+            guard_escapes: self.status.guard_escapes,
+            stack_runs: self.status.stack_runs,
+            stopped_cleanly: true,
+            stop_reason,
+        }
+    }
+
+    /// Stops the ship, unless the flight is another program's: the daemon keeps the lease for as long as its own lasts.
+    async fn stop_own_flight(&mut self) {
+        if self.client.holds_lease() {
+            let _ = self.client.call("stop", json!({})).await;
+        }
+    }
+
+    // ---- The files beside the stack ----
+
+    /// Takes up the overlay and the duel policy again when their files have changed.
+    fn reload_files(&mut self) {
+        let (config, options) = (self.config, self.options);
+        if let Some(path) = &config.overlay_path
+            && let written @ Some(_) = overlay_written(path)
+            && self.overlay_written != written
+        {
+            self.overlay_written = written;
+            match load_overlay_from(path) {
+                Ok(overlay) => {
+                    let what = json!({
+                        "avoid_zones": overlay.avoid_zones.len(),
+                        "avoid_pilots": overlay.avoid_pilots.len(),
+                        "pilot_profiles": overlay.pilot_profiles.len(),
+                        "known_weapons": overlay.arms.known_pilots(),
+                        "creches": overlay.creches.keys().collect::<Vec<_>>(),
+                    });
+                    options.log_decision("overlay_reloaded", what);
+                    self.overlay = overlay;
+                    self.apply_overlay();
+                }
+                Err(error) => options.log_decision("overlay_refused", json!({"error": format!("{error:#}")})),
+            }
+        }
+        if let Some(path) = &self.duel_policy_path
+            && let Ok(written) = std::fs::metadata(path).and_then(|file| file.modified())
+            && self.duel_policy_written != Some(written)
+        {
+            self.duel_policy_written = Some(written);
+            if let Ok(policy) = DuelPolicy::load(path) {
+                let what = json!({
+                    "schema": policy.schema,
+                    "valid_until_utc": policy.valid_until_utc,
+                    "pilots": policy.pilots.len(),
+                    "min_p10_win": policy.gate.min_p10_win,
+                    "max_p90_lose": policy.gate.max_p90_lose,
+                });
+                options.log_decision("duel_policy_reloaded", what);
+                self.duel_policy = Some(Arc::new(policy));
+            }
+        }
+    }
+
+    /// Goes by what the overlay says now.
+    fn apply_overlay(&mut self) {
+        let overlay = &self.overlay;
+        if self.config.duel_policy_path.is_none() {
+            self.duel_policy_path = overlay.duel_policy_path.as_deref().map(PathBuf::from);
+        }
+        self.limits = overlay.tighten_limits(SafetyLimits {
+            self_character_id: self.character_id,
+            parked_ok: true,
+            ..SafetyLimits::default()
+        });
+        let steps = &mut self.step_options;
+        steps.limits = self.limits.clone();
+        steps.avoid_zones = overlay.avoid_zones.clone();
+        steps.fuel_policy = overlay.fuel.clone();
+        steps.creches = overlay.creches.clone();
+    }
+
+    // ---- The look at the game ----
+
+    /// Looks at the game. Nothing comes of it while the ship is between two systems, or when the lease has been claimed
+    /// anew, because the next orders have to go by a look from after that.
+    async fn observe(&mut self) -> Result<Option<Tick>> {
+        if self.signals.take_object_changed() {
+            self.polls.notify_object_event();
+        }
+        if self.signals.take_dock_changed() {
+            self.forget_modules();
+        }
+        let job_ready = self.signals.take_industry_job_ready();
+
+        // Engage or release the Leap under way first, because at 7 km/s a late release overshoots.
+        if let Some(leap) = self.ship.leap.take() {
+            self.ship.leap = leap.look(self.client, self.options).await;
+        }
+
+        let mut limits = self.limits.clone();
+        limits.indoors = is_indoors(&self.state.goals, self.ship.system.unwrap_or(0));
+        let (mut snap, extras) = match read_live_tick_batch(self.client, &limits, &mut self.polls).await {
+            Err(err) if is_system_loading(&err) => {
+                self.wait_for_system().await;
+                return Ok(None);
+            }
+            look => look?,
+        };
+        if extras.new_ship {
+            self.ship = Aboard::default();
+        }
+        self.status.ticks = self.ticks;
+        self.status.updated_ms = now_ms();
+        self.status.solar_system_id = Some(snap.solar_system_id);
+        self.status.external_k = Some(snap.external_k);
+        self.note_events(&snap).await;
+
+        // Right after a jump the game has the ship in space without a ball or a place for 1 to 3 s, while it loads the
+        // new system. An order would go by a ship at [0, 0, 0].
+        if snap.in_space && snap.ship_ball_id.is_none() && snap.position.is_none() {
+            self.wait_for_system().await;
+            return Ok(None);
+        }
+        // The client takes no such order before the ship has loaded.
+        if std::mem::take(&mut self.stops_drawing) {
+            Box::pin(stop_drawing(self.client)).await;
+        }
+        self.look_for_the_log(&snap).await;
+
+        let mut ws = self.world_state(&snap, &extras).await;
+        let (is_attacked, base_hull) = self.note_attacks(&snap, &mut ws);
+
+        // Before the ContactTracker runs, so that `parked_ok` of a new mission's step counts from its first tick on.
+        self.stack.follow(&mut self.state, &self.state_path, &mut self.failures, &mut self.status, None, self.options);
+        // The stack can have named a step inside a structure only now.
+        if is_indoors(&self.state.goals, snap.solar_system_id) {
+            snap.strand();
+        }
+        let parked_ok = active_step_parked_ok(&self.state.goals, snap.solar_system_id);
+        limits.parked_ok_limit = parked_ok;
+        let log = self.options.log.as_ref();
+        let _ = self.contacts.evaluate_tick(&snap, &limits, &self.overlay, &mut ws, log);
+        self.remember_places(&mut ws);
+        self.find_modules(&extras);
+        self.record_shade(&snap, &ws);
+
+        let headroom = self.fuel_headroom(&snap);
+        let wants_fuel = self.overlay.fuel.effective_auto_print()
+            && (headroom.as_ref().is_some_and(|fuel| fuel.recommended_print.is_some()) || self.ship.fuel.print.is_some());
+        self.look_at_machines(job_ready, wants_fuel).await;
+
+        let envelope = RiskEnvelope {
+            parked_ok: parked_ok.filter(|_| snap.danger.is_none() && !snap.stranded),
+            ..RiskEnvelope::default()
+        };
+        let chain_state = chain(&ws, &envelope, &SafetyCalibration::default());
+        self.log_chain(&ws, &envelope, &chain_state);
+
+        if self.heartbeat.take_reclaimed() {
+            self.status.last_event = Some("lease_reclaimed_reobserving".into());
+            self.write_status();
+            return Ok(None);
+        }
+
+        let craft_held_reason =
+            craft_player_hold(&snap, ws.docked, &self.overlay.avoid_pilots).map(|(_, reason)| reason.to_owned());
+        let active_duel_assessment = self.assess_duel(&snap, &ws);
+        let fitted = &self.ship.fitted;
+        let world = ArbiterWorld {
+            tick: self.ticks,
+            now_ms: now_ms(),
+            snap,
+            ws,
+            chain_state,
+            industry: self.ship.machines.clone(),
+            fitted_leap_id: fitted.leap_id.clone(),
+            fitted_miner_id: fitted.miner_id.clone(),
+            fitted_weapon_id: fitted.weapon_id.clone(),
+            fitted_weapon_range_m: fitted.weapon_range_m,
+            fitted_weapon_aimed: fitted.weapon_aimed,
+            has_cast_gear: self.polls.has_casting_gear(),
+            craft_held_reason,
+            ship_is_busy: false,
+            active_duel_assessment,
+        };
+        // No leg of this session holds a Leap that was already running, so nothing would let it go,
+        // and the game refuses every fly_to until something does.
+        if self.ticks == 1 && world.ws.leaping {
+            let _ = self.client.call("stop", json!({})).await;
+        }
+        Ok(Some(Tick {
+            world,
+            base_hull,
+            is_attacked,
+            envelope,
+            headroom,
+            wants_fuel,
+            orders: Vec::new(),
+            blocked_slots: HashSet::new(),
+            machines_went_on: false,
+        }))
+    }
+
+    /// Lets a moment pass in which the ship is between two systems and can do nothing.
+    async fn wait_for_system(&mut self) {
+        self.status.last_event = Some("system_loading_wait".into());
+        self.write_status();
+        self.signals.wait_or_timeout(SOON.min(self.config.tick_interval)).await;
+    }
+
+    /// Has the modules looked up again, because they may have changed.
+    fn forget_modules(&mut self) {
+        self.polls.invalidate_modules();
+        self.ship.fitted = Fitted::default();
+    }
+
+    /// Takes up what has happened since the last look, and logs it: jumps, a landing, a repair, a scan.
+    async fn note_events(&mut self, snap: &SafetySnapshot) {
+        let options = self.options;
+        let jumps = self.signals.take_gate_jumps();
+        let was_in = self.ship.system;
+        if snap.solar_system_id != 0 {
+            self.ship.system = Some(snap.solar_system_id);
+        }
+        for jump in &jumps {
+            self.atlas.record_gate_link(jump.from, None, jump.to, jump.to_name.as_deref(), now_ms());
+        }
+        if !jumps.is_empty() {
+            self.save_atlas();
+        }
+        if !self.escape.active
+            && let Some(jump) = jumps.last()
+            && options.log.is_some()
+        {
+            let map = self.client.call("get_map_info", json!({"system": ""})).await.ok();
+            let (name, security, status) = map.as_ref().map(extract_system_security).unwrap_or_default();
+            let what = json!({
+                "source": "passive",
+                "origin_system_id": jump.from,
+                "dest_system_id": jump.to,
+                "dest_system_name": name,
+                "dest_security": security,
+                "dest_status": status,
+            });
+            options.log_decision("gate_jump", what);
+        }
+        if let Some(landed_in) = self.signals.take_cast_arrived() {
+            let (from, now) = ((was_in, self.ship.place), (snap.solar_system_id, snap.position));
+            options.log_decision("cast_completed", passive_cast(from, landed_in, now));
+        }
+        self.ship.place = snap.position.or(self.ship.place);
+        if let Some((damage_before, at)) = self.ship.hull_damage.replace((snap.hull_damage, Instant::now()))
+            && snap.hull_damage + 0.05 < damage_before
+        {
+            let what = json!({
+                "hull_damage_before": damage_before,
+                "hull_damage_after": snap.hull_damage,
+                "hp_repaired": damage_before - snap.hull_damage,
+                "hull_hp": snap.hull_hp,
+                "dt_s": at.elapsed().as_secs_f64(),
+            });
+            options.log_decision("repair", what);
+        }
+        if !self.escape.active
+            && self.signals.take_scan_finished()
+            && options.log.is_some()
+            && let Ok(found) = self.client.call("list_signatures", json!({})).await
+        {
+            options.log_decision("scan_event", summarize_scan_signatures(&found));
+        }
+    }
+
+    /// Looks at what only the log and those who follow it want to know: the overview, more often while the ship moves,
+    /// and once a minute the character's skills, but not during an escape.
+    async fn look_for_the_log(&mut self, snap: &SafetySnapshot) {
+        let period = if snap.speed >= CRAFT_PARKED_SPEED_MPS { 6 } else { 20 };
+        if self.ticks == 1 || self.ticks.saturating_sub(self.overview_tick) >= period {
+            self.overview_tick = self.ticks;
+            let _ = self.client.call("list_overview", json!({})).await;
+        }
+        let is_due = self.sheet_seen.is_none_or(|at| at.elapsed() >= CHARACTER_SHEET_POLL_INTERVAL);
+        if !self.escape.active && is_due {
+            self.sheet_seen = Some(Instant::now());
+            self.read_character_sheet().await;
+            if let Some(modules) = self.polls.cached_modules() {
+                for event in self.sheet_tracker.observe_modules(modules) {
+                    self.options.log_decision("skills_event", event);
+                }
+            }
+        }
+    }
+
+    /// Reads the character sheet, and logs what has changed on it.
+    async fn read_character_sheet(&mut self) -> Option<Value> {
+        let sheet = self.client.call("get_character_sheet", json!({})).await.ok()?;
+        for event in self.sheet_tracker.observe(&sheet) {
+            self.options.log_decision("skills_event", event);
+        }
+        Some(sheet)
+    }
+
+    /// What the safety chain goes by: the look at the ship, and what the atlas knows of the system.
+    async fn world_state(&mut self, snap: &SafetySnapshot, extras: &LiveTickExtras) -> WorldState {
+        let mut ws =
+            build_live_world_state_from_tick(self.client, snap, extras, &self.overlay, &mut self.polls).await;
+        let system = snap.solar_system_id;
+        self.options.no_shade.leave_out(system, &mut ws);
+        if !ws.no_shade.is_empty() && self.atlas.system_mut(system).forget_shades(&ws.no_shade) {
+            self.save_atlas();
+        }
+        if system != 0 {
+            self.atlas.system_mut(system).record_sunlight(&ws);
+        }
+        self.atlas.populate_world_state(system, &mut ws);
+        ws.leaves_contacts = self.escape.active && self.escape.from_someone;
+        // Modules that came back with the ship's power would count as offline for up to a minute.
+        if !self.was_powered && ws.ship_powered {
+            self.forget_modules();
+        }
+        self.was_powered = ws.ship_powered;
+        ws
+    }
+
+    /// Takes up what the events tell of hits and locks. Returns whether there were any since the last tick, and the hull
+    /// damage that is no new hit.
+    fn note_attacks(&mut self, snap: &SafetySnapshot, ws: &mut WorldState) -> (bool, f64) {
+        let nearest = snap
+            .all_players
+            .iter()
+            .filter(|player| player.distance_m <= 25_000.0)
+            .min_by(|a, b| a.distance_m.total_cmp(&b.distance_m))
+            .map(|player| player.name.clone());
+        for (at_ms, payload) in self.signals.drain_combat_messages() {
+            let _ = self.lens_tracker.record_combat_message(at_ms, &payload, nearest.as_deref());
+        }
+        self.lens_tracker.prune_stale(now_ms());
+
+        let (hit, locked) = (self.signals.take_under_fire(), self.signals.take_locked());
+        ws.threats.under_active_fire |= hit;
+        ws.threats.attacking_me |= hit;
+        ws.threats.targeting_me |= locked;
+        let may_rest = snap.is_shaded(self.limits.sunlit_k) || snap.cannot_move() || self.escape.rests_here;
+        let is_over = self.ship.fight.is_over(self.started.elapsed(), hit || locked, snap, may_rest);
+        let got_away = self.signals.take_got_away() || is_over;
+        let base_hull = hull_base(&mut self.ship.base_hull, snap.hull_damage, got_away);
+        ws.threats.hull_damage_rose |= snap.hull_damage > base_hull + 0.5;
+        (hit || locked, base_hull)
+    }
+
+    /// Keeps for a while where the ship has met others and in whose shade its escapes have ended, so that the next escape
+    /// goes elsewhere.
+    fn remember_places(&mut self, ws: &mut WorldState) {
+        let now = Instant::now();
+        self.recent_escape_occluders.retain(|(_, at)| at.elapsed().as_secs_f64() <= RECENT_ESCAPE_MEMORY_S);
+        self.recent_contacts.retain(|(_, at)| at.elapsed().as_secs_f64() <= RECENT_ESCAPE_MEMORY_S);
+        let players = ws.nearby_players.iter().map(|player| player.pos);
+        for place in players.chain(ws.threats.attacker_pos).chain(ws.threats.known_hostile_pos) {
+            record_recent_contact_pos(&mut self.recent_contacts, place, now);
+        }
+        ws.recent_escape_occluders =
+            self.recent_escape_occluders.iter().map(|(id, at)| (id.clone(), at.elapsed().as_secs_f64())).collect();
+        ws.recent_contacts =
+            self.recent_contacts.iter().map(|(place, at)| (*place, at.elapsed().as_secs_f64())).collect();
+    }
+
+    /// Finds the modules that the daemon works with in the list of modules, or else among the abilities.
+    fn find_modules(&mut self, extras: &LiveTickExtras) {
+        let fitted = &mut self.ship.fitted;
+        if self.ticks > 1 && fitted.leap_id.is_some() && fitted.weapon_id.is_some() {
+            return;
+        }
+        if fitted.leap_id.is_none() {
+            let abilities = || ghost_world::wire::parse_abilities(extras.abilities.as_ref()?).leap_module_id;
+            fitted.leap_id = self.polls.leap_module_id().or_else(abilities);
+        }
+        if fitted.miner_id.is_none() {
+            fitted.miner_id = self.polls.beam_module_id().cloned();
+        }
+        if fitted.weapon_id.is_none() {
+            let weapon = self.polls.weapon_module();
+            fitted.weapon_id = weapon.as_ref().map(|weapon| weapon.module_id.clone());
+            fitted.weapon_range_m = weapon.as_ref().map_or(0.0, |weapon| weapon.range_m);
+            fitted.weapon_aimed = weapon.is_some_and(|weapon| weapon.aimed);
+        }
+    }
+
+    /// Records the shade that the ship rests in in the atlas. One that flies on is past the place, or past the shade, by
+    /// the time its temperature is read.
+    fn record_shade(&mut self, snap: &SafetySnapshot, ws: &WorldState) {
+        if snap.solar_system_id != 0
+            && snap.external_k < CRAFT_VERIFIED_SHADE_K
+            && snap.speed < CRAFT_PARKED_SPEED_MPS
+            && let Some(point) = snap.position
+        {
+            let system = self.atlas.system_mut(snap.solar_system_id);
+            if !ws.suns.is_empty() {
+                system.record_stars(&ws.suns, now_ms());
+            }
+            system.record_verified_shade(AtlasShade {
+                point,
+                occluder_ball_id: String::new(),
+                occluder_type_name: "verified_shade".into(),
+                external_k: snap.external_k,
+                verified_ms: now_ms(),
+                notes: "arbiter".into(),
+            });
+            self.save_atlas();
+        }
+    }
+
+    /// The fuel aboard and what can be made of the hold, against what the way home takes.
+    fn fuel_headroom(&self, snap: &SafetySnapshot) -> Option<FuelHeadroom> {
+        let policy = &self.overlay.fuel;
+        let (fuel_kg, cargo) = snap.fuel.zip(self.polls.cached_cargo())?;
+        let casts = policy.estimate_return_casts(snap.solar_system_id, snap.position, false);
+        let (per_cast_kg, reserve_kg) = (policy.effective_per_cast_kg(), policy.effective_escape_reserve_kg());
+        Some(compute_fuel_headroom(fuel_kg, Some(cargo), per_cast_kg, casts, reserve_kg))
+    }
+
+    /// Looks at the machines while someone wants them: when a job is done, and every 30 ticks.
+    async fn look_at_machines(&mut self, job_ready: bool, wants_fuel: bool) {
+        let is_wanted = wants_fuel || self.state.goals.iter().any(|goal| goal_contains_craft(&goal.goal));
+        let last = self.ship.machines_tick;
+        let is_due = self.ticks == 1 || job_ready || last == 0 || self.ticks.saturating_sub(last) >= 30;
+        if is_wanted
+            && is_due
+            && let Ok(machines) = self.client.call("list_industry", json!({})).await
+        {
+            self.ship.machines_tick = self.ticks;
+            self.ship.machines = parse_industry_slots(&machines);
+        }
+    }
+
+    fn log_chain(&mut self, ws: &WorldState, envelope: &RiskEnvelope, state: &ChainState) {
+        let Some(sink) = &self.options.log else { return };
+        let key = match state {
+            ChainState::Closed { best_backup, .. } => format!("Closed:{:?}", best_backup.primitive),
+            ChainState::Open { contact, plan, .. } => {
+                format!("Open:{contact:?}:{:?}", plan.as_ref().map(|plan| &plan.primitive))
+            }
+        };
+        if self.logged.chain.as_ref() != Some(&key) {
+            self.logged.chain = Some(key);
+            sink.write_chain_snapshot("arbiter_chain", None, ws, envelope, state);
+        }
+    }
+
+    fn assess_duel(&mut self, snap: &SafetySnapshot, ws: &WorldState) -> Option<DuelAssessment> {
+        let policy = self.duel_policy.as_deref()?;
+        let duel = assess_live_duel(policy, now_ms(), snap, ws, &self.lens_tracker)?;
+        let key = format!(
+            "{}:{}:{}:{}:{}",
+            duel.attacker_name,
+            duel.gate_pass,
+            duel.action.as_str(),
+            duel.lens_update.best_lens.key(),
+            duel.lens_update.hits_used
+        );
+        if self.logged.duel_gate.as_ref() != Some(&key) {
+            self.logged.duel_gate = Some(key);
+            self.options.log_decision("duel_gate", json!(duel));
+        }
+        Some(duel)
+    }
+
+    // ---- P0: the escape ----
+
+    /// Lets the escape decide, which goes before everything else and never waits.
+    async fn shield(&mut self, tick: &mut Tick) {
+        let world = &mut tick.world;
+        let was_escaping = self.escape.active;
+        let mut options = self.options.clone();
+        options.duel_policy = self.duel_policy.clone();
+        options.fight_back |= self.config.fight_back || self.overlay.fight_back.unwrap_or(false);
+
+        // An escape begins by calling off a plotted cast.
+        if escape_needed(world, tick.base_hull, &options.limits) {
+            if !was_escaping || self.cast_plotted {
+                self.cast_plotted = is_cast_plotted(self.client).await;
+            }
+            world.ws.cast_plotted = self.cast_plotted;
+        }
+
+        self.escape.goal_flies_on =
+            want_ship(&self.state.goals, world.snap.solar_system_id).any(|goal| flies_on(&goal.goal));
+        if tick.is_attacked || !world.snap.aggressors.is_empty() {
+            self.escape.has_fled = false;
+        }
+        self.escape.rests_here = self.escape.has_fled
+            && is_safe_but_hurt(&world.ws, &tick.envelope, &SafetyCalibration::default());
+        match self.escape.tick(world, tick.base_hull, &options) {
+            EscapeTick::Nominal => {}
+            EscapeTick::Active { proposals, blocked_slots, contact_label, reason } => {
+                if !was_escaping {
+                    self.begin_escape(&contact_label, &reason).await;
+                }
+                self.follow_escape(&tick.world, &reason);
+                tick.orders.extend(proposals);
+                tick.blocked_slots.extend(blocked_slots);
+            }
+            EscapeTick::Resolved { drop_foreground, stepped_aside, contact_label } => {
+                self.end_escape(&tick.world, drop_foreground, stepped_aside, &contact_label);
+            }
+        }
+    }
+
+    async fn begin_escape(&mut self, contact: &str, reason: &str) {
+        self.status.guard_escapes += 1;
+        self.status.last_event = Some(format!("escape: {contact}"));
+        self.tell_hooks("contact_open", &json!({"contact": contact, "reason": reason}));
+        // A harvest that has not begun leaves no entry of its own about the site, so a look at it goes into the log now.
+        if self.options.log.is_some()
+            && let Some((kind, range_m)) = pending_foreground_harvest_info(&self.state.goals)
+            && let Ok(mut replies) = self
+                .client
+                .call_batch(&[
+                    ("list_nearby", json!({"distance": range_m, "skip_category_ids": [2]})),
+                    ("list_overview", json!({"limit": 200})),
+                    ("list_signatures", json!({})),
+                ])
+                .await
+        {
+            let mut last = || replies.pop().and_then(Result::ok);
+            let (signatures, overview, nearby) = (last(), last(), last());
+            let nearby = nearby.unwrap_or_else(|| json!({"objects": []}));
+            let site = summarize_harvest_site_snapshot(
+                &kind,
+                range_m,
+                &nearby,
+                overview.as_ref(),
+                signatures.as_ref(),
+                Some(contact),
+            );
+            self.options.log_decision("harvest_search", site);
+        }
+    }
+
+    /// Keeps where the escape under way goes, and tells once when nothing helps against the heat.
+    fn follow_escape(&mut self, world: &ArbiterWorld, reason: &str) {
+        let ChainState::Open { plan, .. } = &world.chain_state else { return };
+        let Some(plan) = plan else {
+            if !world.snap.is_shaded(self.limits.sunlit_k) && !self.logged.heat_guard {
+                self.logged.heat_guard = true;
+                let action = if world.ws.thermal_salves == 0 { "no_salve" } else { "stuck" };
+                self.options.log_decision("heat_guard", json!({"action": action, "reason": reason}));
+            }
+            return;
+        };
+        let occluder = match &plan.primitive {
+            BackupPrimitive::Shade { occluder_ball_id, .. } => Some(occluder_ball_id),
+            BackupPrimitive::AwayThenShade { shade_occluder_id, .. } => shade_occluder_id.as_ref(),
+            BackupPrimitive::Hold => None,
+        };
+        if let Some(id) = occluder.filter(|id| !id.is_empty()) {
+            self.escape_occluder = Some(id.clone());
+        }
+    }
+
+    /// Goes back to the goals once the ship is safe. After an attack those that fly are dropped, and after a leg away
+    /// from players who did nothing those that lead to a place, because they may still be there.
+    fn end_escape(&mut self, world: &ArbiterWorld, drop_foreground: bool, stepped_aside: bool, contact: &str) {
+        self.logged.heat_guard = false;
+        if let Some(id) = self.escape_occluder.take() {
+            record_recent_escape_occluder(&mut self.recent_escape_occluders, id, Instant::now());
+        }
+        sync_recent_escape_points(&mut self.state);
+        self.status.last_event = Some(format!(
+            "escape_resolved_{}",
+            if drop_foreground { "dropped_foreground" } else { "resuming" }
+        ));
+        if drop_foreground || stepped_aside {
+            let why = format!("displaced by escape {contact}");
+            let is_dropped = |goal: &ActiveGoal| {
+                !goal.background && !goal.repeats() && (drop_foreground || goes_to_a_place(&goal.goal))
+            };
+            let (dropped, kept): (Vec<_>, Vec<_>) = self.state.goals.drain(..).partition(is_dropped);
+            self.state.goals = kept;
+            for goal in dropped {
+                self.failures.remove(&goal.id);
+                self.status.last_event = Some(format!("goal_failed: {}", goal.id));
+                let payload = json!({
+                    "goal_id": goal.id,
+                    "attempts": 1,
+                    "displaced_by_escape": true,
+                    "contact": contact,
+                    "error": why,
+                });
+                self.state.remember(goal);
+                self.options.log_decision("goal_failed", payload.clone());
+                self.tell_hooks("goal_failed", &payload);
+            }
+            // A round that comes back is not given up, but one that this has interrupted does not go on.
+            let flies_out = |goal: &&ActiveGoal| drop_foreground && goal.repeats() && !goal.comes_home();
+            let rounds: Vec<_> = self.state.goals.iter().filter(flies_out).map(|goal| goal.id.clone()).collect();
+            for id in rounds {
+                let Some(failure) = self.failures.remove(&id) else { continue };
+                let system = world.snap.solar_system_id;
+                book_round(&mut self.state, &id, Err(&why), failure.started_ms, system, self.options);
+            }
+        }
+        self.save();
+        self.write_status();
+        let what = json!({"resolved": true, "dropped_foreground": drop_foreground, "contact": contact});
+        self.tell_hooks("guard_escape", &what);
+    }
+
+    // ---- P1: the daemon's own orders ----
+
+    /// Parks the ship in shade when it is asked to, and after a goal has failed in the sun until it is in shade or cannot
+    /// move. Returns whether it does, because then no goal has a say.
+    fn park(&mut self, tick: &mut Tick) -> bool {
+        let world = &tick.world;
+        let is_shaded = world.snap.is_shaded(self.limits.sunlit_k);
+        let asked = park_requested(&self.config.control_file);
+        if asked.is_none() && (is_shaded || world.is_held_still()) {
+            self.seek_shade = None;
+        }
+        let Some(reason) = asked.clone().or_else(|| self.seek_shade.clone()) else {
+            self.logged.park = false;
+            if matches!(self.status.state.as_str(), "parked_in_shade" | "parking_to_shade") {
+                self.status.state = "arbiter".into();
+            }
+            return false;
+        };
+        if asked.is_some() {
+            if !self.state.goals.is_empty() {
+                self.state.goals.clear();
+                self.save();
+            }
+            if !std::mem::replace(&mut self.logged.park, true) {
+                let what = json!({"reason": reason});
+                self.options.log_decision("park", what.clone());
+                self.tell_hooks("park", &what);
+            }
+        }
+        let order = |resource, command, reason| own_order("P1:park", resource, command, reason);
+        tick.blocked_slots.extend([ResourceSlot::MinerOrWeapon, ResourceSlot::CargoTransfer]);
+        if world.fitted_miner_id.is_some() {
+            let why = format!("stop mining for emergency park: {reason}");
+            tick.orders.push(order(ResourceSlot::MinerOrWeapon, ShipCommand::StopMining, why));
+        }
+        if self.escape.active {
+            return true;
+        }
+        let stop = |why| (world.snap.speed > 2.0).then(|| order(ResourceSlot::HullMotion, ShipCommand::Stop, why));
+        if is_shaded {
+            self.status.state = "parked_in_shade".into();
+            self.status.last_event = Some(format!("park: {reason}"));
+            tick.orders.extend(stop(format!("hold stationary in shade ({reason})")));
+            return true;
+        }
+        self.status.state = "parking_to_shade".into();
+        self.status.last_event = Some(format!("park: seeking shade ({reason})"));
+        let backup = evaluate_backup_decision(&world.ws).1;
+        if backup.as_ref().is_some_and(|plan| plan.use_thermal_salve) && world.ws.thermal_salves > 0 {
+            let salve = ShipCommand::UseConsumable { type_name: "Thermal Salve".into() };
+            tick.orders.push(CommandProposal {
+                non_idempotent_op: Some("use_item:Thermal Salve".into()),
+                ..order(ResourceSlot::ShipSystem, salve, "wrap Thermal Salve while parking to shade".into())
+            });
+        }
+        if backup.as_ref().is_some_and(|plan| should_cast_out_of_heat(&world.ws, plan)) {
+            let why = format!("park cast to cold space ({reason})");
+            tick.orders.push(CommandProposal {
+                non_idempotent_op: Some("cast_commit".into()),
+                ..order(ResourceSlot::CastSlot, ShipCommand::EscapeCast, why)
+            });
+            return true;
+        }
+        let shade = backup.and_then(|plan| match plan.primitive {
+            BackupPrimitive::Shade { point, .. } => Some(point),
+            BackupPrimitive::AwayThenShade { shade_point, .. } => Some(shade_point),
+            BackupPrimitive::Hold => world.nearest_shade_point(),
+        });
+        let Some(shade) = shade else {
+            tick.orders.extend(stop(format!("park stop (no shade found: {reason})")));
+            return true;
+        };
+        let here = world.snap.position.unwrap_or(world.ws.pos);
+        let dist = norm(sub(shade, here));
+        let query = DetourQuery {
+            solar_system_id: world.snap.solar_system_id,
+            from: here,
+            to: shade,
+            ship_radius_m: world.ws.ship_radius_m.max(28.0),
+            surroundings: None,
+        };
+        let detour = self.options.detour_hook.as_ref().and_then(|hook| hook.query(&query).ok());
+        let (point, go_around) = match detour {
+            Some(DetourReply::LeapVia { point }) => (point, false),
+            Some(DetourReply::RockPath { waypoints }) if !waypoints.is_empty() => (waypoints[0], false),
+            _ => (shade, true),
+        };
+        let activate_leap = dist >= BACKUP_LEAP_MIN_DISTANCE_M && should_use_leap(world, dist);
+        let fly = ShipCommand::FlyToPoint {
+            point,
+            distance: SHADE_GAP_M,
+            go_around: go_around && !activate_leap,
+            activate_leap,
+            into_shade: point == shade,
+        };
+        let why = format!("park fly to shade ({dist:.0} m, {reason})");
+        tick.orders.push(order(ResourceSlot::HullMotion, fly, why));
+        true
+    }
+
+    /// Watches the fuel outside of an escape: brings back the ship's power, refuels from the hold, tells when it gets
+    /// short, and prints more in the background before it does.
+    fn watch_fuel(&mut self, tick: &mut Tick) {
+        let Some(fuel_kg) = tick.world.snap.fuel.filter(|_| !self.escape.active) else { return };
+        self.refuel(fuel_kg, tick);
+        if let Some(headroom) = tick.headroom.take() {
+            self.log_headroom(&headroom);
+            if self.overlay.fuel.effective_auto_print() {
+                self.print_fuel(&headroom, tick);
+            }
+        }
+    }
+
+    fn refuel(&mut self, fuel_kg: f64, tick: &mut Tick) {
+        let order = |command, reason| own_order("P1:fuel_guard", ResourceSlot::ShipSystem, command, reason);
+        let cargo_kg = self.polls.cached_cargo_fuel_kg().filter(|kg| *kg > 0.0);
+        let last = self.ship.fuel.refuel_tick;
+        if !tick.world.ws.ship_powered && fuel_kg > 10.0 {
+            let why = format!("restore ship power (fuel={fuel_kg:.0} kg, ship_powered=false)");
+            tick.orders.push(order(ShipCommand::SetShipPower { powered: true }, why));
+            self.options.log_decision("fuel_guard", json!({"action": "power_on", "fuel_kg": fuel_kg}));
+        } else if let Some(cargo_kg) = cargo_kg
+            && fuel_kg < FUEL_GUARD_LOW_KG
+            && (last == 0 || self.ticks.saturating_sub(last) >= 10)
+        {
+            self.ship.fuel.refuel_tick = self.ticks;
+            let why = format!(
+                "auto-refuel bays ({fuel_kg:.0} kg < {FUEL_GUARD_LOW_KG:.0} kg; {cargo_kg:.0} kg fuel in cargo)"
+            );
+            tick.orders.push(order(ShipCommand::Refuel { amount: None, fuel_type: None, to_kg: None }, why));
+            let what = json!({"action": "refuel", "fuel_kg": fuel_kg, "cargo_fuel_kg": cargo_kg});
+            self.options.log_decision("fuel_guard", what);
+        }
+    }
+
+    /// Logs the fuel every few minutes and when it falls below what the way home takes. Of that, or of less than the next
+    /// cast takes, it tells the hooks once.
+    fn log_headroom(&mut self, headroom: &FuelHeadroom) {
+        let watch = &mut self.ship.fuel;
+        let is_due = watch.was_below_bingo != Some(headroom.below_bingo)
+            || watch.logged.is_none_or(|at| at.elapsed() >= FUEL_HEADROOM_LOG_INTERVAL);
+        if is_due {
+            (watch.logged, watch.was_below_bingo) = (Some(Instant::now()), Some(headroom.below_bingo));
+            self.options.log_decision("fuel_headroom", json!(headroom));
+        }
+        let is_low = headroom.below_bingo || headroom.total_fuel_kg < FUEL_CAST_RESERVE_KG;
+        if is_low && !watch.low_reported {
+            let payload = json!({
+                "fuel_kg": headroom.bay_fuel_kg,
+                "cargo_fuel_kg": headroom.cargo_dfuel_kg,
+                "ready_fuel_kg": headroom.ready_fuel_kg,
+                "producible_dfuel_kg": headroom.producible_dfuel_kg,
+                "total_fuel_kg": headroom.total_fuel_kg,
+                "trip_home_kg": headroom.trip_home_kg,
+                "escape_reserve_kg": headroom.escape_reserve_kg,
+                "bingo_floor_kg": headroom.bingo_floor_kg,
+                "total_casts": headroom.total_casts,
+                "casts_above_bingo": headroom.casts_above_bingo,
+                "reason": "total ready + producible fuel headroom below trip-home bingo floor",
+            });
+            self.options.log_decision("fuel_low", payload.clone());
+            self.tell_hooks("fuel_low", &payload);
+        }
+        self.ship.fuel.low_reported = is_low;
+    }
+
+    /// Collects the fuel that the Emergency Printer has made, or starts the next print of it.
+    fn print_fuel(&mut self, headroom: &FuelHeadroom, tick: &mut Tick) {
+        let Some(slot) = tick.world.find_printer(FUEL_PRINTER) else { return };
+        let machine_key = format!("type:{}", slot.type_name.to_ascii_lowercase());
+        let order = |command, reason| own_order("P1:fuel_print", slot.resource(), command, reason);
+        let watch = &mut self.ship.fuel;
+        let own_print = watch.print.as_ref().filter(|(machine, _)| *machine == machine_key).map(|(_, recipe)| *recipe);
+        let is_fuel = |recipe: &u64| [RECIPE_FIELD_FUEL_ID, RECIPE_OXIDISER_ID].contains(recipe);
+        let recipe = own_print.or_else(|| self.state.active_jobs.get(&machine_key).copied().filter(is_fuel));
+        match (&slot.state, recipe, headroom.recommended_print) {
+            (IndustryJobState::Ready, Some(recipe_id), _) => {
+                let why = format!("collect pre-emptive fuel print (recipe {recipe_id})");
+                tick.orders.push(order(ShipCommand::CollectCraft { machine_key, recipe_id, fit: false }, why));
+            }
+            (IndustryJobState::Idle, _, Some(print))
+                if watch.print_tick == 0 || self.ticks.saturating_sub(watch.print_tick) >= 10 =>
+            {
+                watch.print_tick = self.ticks;
+                let (recipe_id, runs) = (print.recipe_id(), print.runs());
+                let what = json!({
+                    "machine": machine_key,
+                    "recipe_id": recipe_id,
+                    "runs": runs,
+                    "ready_fuel_kg": headroom.ready_fuel_kg,
+                    "preemptive_trigger_kg": headroom.preemptive_trigger_kg,
+                    "oxidiser_units": headroom.oxidiser_units,
+                    "combustible_kg": headroom.combustible_kg,
+                    "electrolysis_kg": headroom.electrolysis_kg,
+                });
+                self.options.log_decision("fuel_print", what);
+                let why = format!(
+                    "pre-emptive fuel print r{recipe_id} x{runs} (ready {:.0} kg < trigger {:.0} kg)",
+                    headroom.ready_fuel_kg, headroom.preemptive_trigger_kg
+                );
+                let op = format!("start_job:{machine_key}:{recipe_id}");
+                let start = ShipCommand::StartCraft { machine_key, recipe_id, runs, keep: Vec::new() };
+                tick.orders.push(CommandProposal { non_idempotent_op: Some(op), ..order(start, why) });
+            }
+            _ => {}
+        }
+    }
+
+    /// Drops every flight of a ship that cannot move. The game would refuse it, so in danger the ship stays, as behind its
+    /// shield.
+    fn hold_if_stuck(&mut self, tick: &mut Tick) {
+        let mut stays = "";
+        if tick.world.is_held_still() {
+            let orders = tick.orders.len();
+            tick.orders.retain(|order| order.resource != ResourceSlot::HullMotion);
+            if tick.orders.len() < orders {
+                (stays, self.escape.last_escape_fly) = ("the ship cannot move and stays where it is", None);
+            }
+        }
+        self.client.log_change("held_still", stays, json!({"reason": stays}));
+    }
+
+    // ---- P2 and on: the goals ----
+
+    /// Asks every goal for its orders, and takes those that are done off the list.
+    fn ask_goals(&mut self, tick: &mut Tick) {
+        let system = tick.world.snap.solar_system_id;
+        let first = want_ship(&self.state.goals, system).next().map(|goal| goal.id.clone());
+        let mut done = Vec::new();
+        for (idx, goal) in self.state.goals.iter_mut().enumerate() {
+            // A round has to wait until it is due, and while a mission before it waits in the middle of its way, for
+            // a print or for charge, because the round would leave the ship in another place.
+            if goal.repeats() && first.as_ref() != Some(&goal.id) {
+                continue;
+            }
+            match goal.tick(&tick.world, self.options) {
+                GoalTick::Propose(mut orders) => tick.orders.append(&mut orders),
+                GoalTick::Done => done.push(idx),
+                GoalTick::Blocked(_) => {}
+            }
+        }
+        if done.is_empty() {
+            return;
+        }
+        for idx in done.into_iter().rev() {
+            let told = retire(&mut self.state, idx, &mut self.status, self.options);
+            self.tell_hooks("stack_complete", &told);
+        }
+        self.save();
+    }
+
+    fn log_mode(&mut self, world: &ArbiterWorld) {
+        let system = Some(world.snap.solar_system_id);
+        let mode = if self.escape.active {
+            "Escape"
+        } else if self.state.goals.iter().any(|goal| goal.rests_until(system).is_none()) {
+            "Mission"
+        } else {
+            "Rest"
+        };
+        if mode != self.logged.mode {
+            self.options.log_decision("mode", json!({"from": self.logged.mode, "to": mode}));
+            self.logged.mode = mode;
+        }
+    }
+
+    // ---- The orders ----
+
+    /// Carries out the order that wins each slot, one after the other on the session's own connection.
+    async fn act<C: GhostClient>(&mut self, mut tick: Tick, connect: &impl AsyncFn() -> Result<C>) -> Result<()> {
+        // Orders need the lease, and the lease task to keep it. Without one the next session starts over.
+        anyhow::ensure!(!self.heartbeat.is_lost(), "the writer lease is no longer held");
+        let mut winners = arbitrate(std::mem::take(&mut tick.orders), &tick.blocked_slots);
+        let mut under_way = !winners.is_empty();
+        if under_way && !self.claim_lease().await {
+            winners.clear();
+        }
+        self.flown |= winners.iter().any(|win| matches!(win.resource, ResourceSlot::HullMotion | ResourceSlot::CastSlot));
+
+        // What cannot be done beside a step goes before the next one: what the game refused there, because only here
+        // does a refusal count, so that an order it never takes ends its goal, and what is to be fitted.
+        winners.sort_by_key(|win| {
+            let is_to_fit = matches!(win.command, ShipCommand::CollectCraft { fit: true, .. });
+            win.priority > 1 && !is_to_fit && !self.refused_beside.contains(&win.goal_id)
+        });
+        for win in winners {
+            self.execute(win, &mut tick, connect).await;
+        }
+
+        // While nothing is under way, other programs may act on the ship.
+        let world = &tick.world;
+        under_way |= self.escape.active && !world.is_held_still();
+        under_way |= self.ship.leap.is_some();
+        under_way |= want_ship(&self.state.goals, world.snap.solar_system_id).next().is_some();
+        if !under_way && self.client.holds_lease() {
+            self.flown = self.flown && (world.ws.leaping || flight_end(self.client).await.is_none());
+            if !self.flown {
+                let _ = self.client.release().await;
+            }
+        }
+        self.write_status();
+        Ok(())
+    }
+
+    /// Claims the lease unless it is held. While another program has it, that one acts on the ship, and the next look
+    /// decides anew.
+    async fn claim_lease(&mut self) -> bool {
+        if self.client.holds_lease() {
+            return true;
+        }
+        let refused = self.client.try_claim(DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S).await.err();
+        let why = refused.map(|error| format!("{error:#}")).unwrap_or_default();
+        self.client.log_change("lease", &why, json!({"claimed": why.is_empty(), "error": why}));
+        if !why.is_empty() {
+            self.status.last_event = Some(format!("waiting to act: {why}"));
+            self.escape.forget_orders();
+        }
+        why.is_empty()
+    }
+
+    /// Sees one order through, and books what comes of it.
+    async fn execute<C: GhostClient>(
+        &mut self,
+        win: CommandProposal,
+        tick: &mut Tick,
+        connect: &impl AsyncFn() -> Result<C>,
+    ) {
+        // An order to a machine can take seconds, and a Leap has to be let go of on time.
+        let has_no_time = self.ship.leap.is_some() || tick.machines_went_on;
+        if has_no_time && matches!(win.resource, ResourceSlot::Printer { .. }) {
+            return;
+        }
+        let flight = self.check_flight(&win, &tick.world).await;
+        if matches!(flight, Flight::Waits) {
+            return;
+        }
+        let moves_ship = matches!(win.resource, ResourceSlot::HullMotion | ResourceSlot::CastSlot)
+            || matches!(win.command, ShipCommand::ExecuteStep { .. } | ShipCommand::Refuel { .. });
+        if moves_ship {
+            self.ordered_flight = None;
+            if let Some(mut leap) = self.ship.leap.take() {
+                leap.leg.release(self.client).await;
+            }
+        }
+        log_order(&self.state.goals, &win, self.options);
+        if let Some(op) = &win.non_idempotent_op {
+            let intent = PendingIntent { goal_id: win.goal_id.clone(), op: op.clone(), started_ms: now_ms() };
+            self.state.pending_intent = Some(intent);
+            self.save();
+        }
+
+        let mut options = self.step_options.clone();
+        options.atlas = Some(self.atlas.clone());
+        // The stack file does not list the daemon's own orders and its way home, so not being in there must not
+        // interrupt them.
+        options.exempt_from_bingo = win.goal_id == "bingo-home";
+        if !options.exempt_from_bingo && !is_own(&win.goal_id) {
+            options.active_goal_id = Some(win.goal_id.clone());
+        }
+        let started_ms = now_ms();
+        let result = match flight {
+            Flight::Ended(end) if options.active_goal_id.is_some() => Err(anyhow!("the flight ended {end}")),
+            _ => self.carry_out(&win, &options, tick, connect).await,
+        };
+        match result {
+            Ok(found) => self.book_success(&win, &found, started_ms, &tick.world).await,
+            Err(error) => self.book_failure(&win, &format!("{error:#}"), started_ms, &tick.world),
+        }
+        if win.non_idempotent_op.is_some() {
+            self.state.pending_intent = None;
+            self.save();
+        }
+    }
+
+    async fn check_flight(&mut self, win: &CommandProposal, world: &ArbiterWorld) -> Flight {
+        let ShipCommand::FlyToPoint { point, distance, go_around, into_shade, .. } = win.command else {
+            return Flight::Goes;
+        };
+        if self.ship.leap.as_ref().is_some_and(|leap| leap.goal_id == win.goal_id) {
+            return Flight::Waits;
+        }
+        let gap_m = distance.max(SAME_FLIGHT_M);
+        let is_same = |(to, around): (Vec3, bool)| around == go_around && norm(sub(point, to)) <= gap_m;
+        if !self.ordered_flight.is_some_and(is_same) {
+            return Flight::Goes;
+        }
+        let Some(end) = flight_end(self.client).await else { return Flight::Waits };
+        let is_blocked = end.starts_with("blocked");
+        // The ship stands where it was to find shade, or gets no nearer, and is in the sun all the
+        // same. So the next look has to find it another place.
+        if into_shade
+            && (is_blocked || end.starts_with("arrived"))
+            && !world.snap.is_shaded(self.limits.sunlit_k)
+        {
+            // (the game calls a flight over while the ship still does up to 27 m/s)
+            if world.snap.speed < 1.0 {
+                self.options.no_shade.add(self.client, Some(&win.goal_id), &world.snap, point, &end);
+                self.escape.last_escape_fly = None;
+            }
+            return Flight::Waits;
+        }
+        if is_blocked { Flight::Ended(end) } else { Flight::Goes }
+    }
+
+    /// Carries out an order. A step of a goal can keep this loop for minutes, and the machines go on meanwhile.
+    async fn carry_out<C: GhostClient>(
+        &mut self,
+        win: &CommandProposal,
+        options: &RunOptions,
+        tick: &mut Tick,
+        connect: &impl AsyncFn() -> Result<C>,
+    ) -> Result<Value> {
+        let step = execute_arbiter_command(self.client, &tick.world, &win.command, tick.base_hull, options);
+        let step = Box::pin(step);
+        let is_long = match &win.command {
+            ShipCommand::JumpGate { .. } => true,
+            ShipCommand::ExecuteStep { step, .. } => !step.works_machines(),
+            _ => false,
+        };
+        if !is_long || options.active_goal_id.is_none() {
+            return step.await;
+        }
+        let work = MachineWork {
+            state: &mut self.state,
+            state_path: &self.state_path,
+            failures: &mut self.failures,
+            slots: &mut self.ship.machines,
+            stack: &mut self.stack,
+            status: &mut self.status,
+            flying: &win.goal_id,
+            world: &tick.world,
+            wants_fuel: tick.wants_fuel,
+            options: self.options,
+            signals: &self.signals,
+        };
+        let flown = Box::pin(work.beside(step, connect)).await;
+        (tick.machines_went_on, self.refused_beside) = (flown.looked, flown.refused);
+        for done in &flown.done {
+            self.tell_hooks("stack_complete", done);
+        }
+        flown.step
+    }
+
+    async fn book_success(&mut self, win: &CommandProposal, found: &Value, started_ms: u64, world: &ArbiterWorld) {
+        let options = self.options;
+        // The order of a flight is not its arrival.
+        if !matches!(win.command, ShipCommand::FlyToPoint { .. }) {
+            self.failures.remove(&win.goal_id);
+        }
+        match &win.command {
+            ShipCommand::CollectCraft { machine_key, .. } => {
+                self.ship.fuel.print.take_if(|(machine, _)| machine == machine_key);
+                book_craft(&mut self.state, &mut self.ship.machines, win, options);
+            }
+            ShipCommand::StartCraft { machine_key, recipe_id, .. } => {
+                if win.goal_id == "P1:fuel_print" {
+                    self.ship.fuel.print = Some((machine_key.clone(), *recipe_id));
+                }
+                book_craft(&mut self.state, &mut self.ship.machines, win, options);
+            }
+            ShipCommand::FlyToPoint { point, distance, activate_leap: true, .. } => {
+                if let Some(id) = world.fitted_leap_id.clone() {
+                    let is_attacked = !world.snap.aggressors.is_empty();
+                    let leg = if close_armed_attacker_needs_leap_first(&world.ws, is_attacked) {
+                        LeapLeg::away(self.client, id, *point, &self.step_options).await
+                    } else {
+                        LeapLeg::toward(self.client, id, *point, *distance, &self.step_options).await
+                    };
+                    let leap = LeapUnderWay { goal_id: win.goal_id.clone(), leg, due: Instant::now() };
+                    self.ship.leap = leap.look(self.client, options).await;
+                }
+            }
+            ShipCommand::FlyToPoint { point, go_around, .. } => self.ordered_flight = Some((*point, *go_around)),
+            ShipCommand::SetShipPower { powered: true } => {
+                self.polls.invalidate_modules();
+                (self.ship.fitted.leap_id, self.ship.fitted.miner_id) = (None, None);
+            }
+            ShipCommand::UseConsumable { type_name } => {
+                mark_one_shot_goal_completed(&mut self.state.goals, &win.goal_id);
+                if type_name.eq_ignore_ascii_case("Thermal Salve") {
+                    let what = json!({"goal_id": win.goal_id, "type": type_name, "reason": win.reason});
+                    options.log_decision("salve", what);
+                }
+            }
+            ShipCommand::EscapeCast => {
+                sync_recent_escape_points(&mut self.state);
+                self.save();
+            }
+            ShipCommand::ExecuteStep { step, .. } if step.repeats() => {
+                let system = world.snap.solar_system_id;
+                book_round(&mut self.state, &win.goal_id, Ok(found), started_ms, system, options);
+                self.status.last_event = Some(format!("round_done: {}", win.goal_id));
+                self.save();
+            }
+            ShipCommand::ExecuteStep { .. } | ShipCommand::Refuel { .. } => {
+                mark_one_shot_goal_completed(&mut self.state.goals, &win.goal_id);
+            }
+            _ => {}
+        }
+    }
+
+    /// Books an order that failed. Its goal gets another try, unless that cannot go better.
+    fn book_failure(&mut self, win: &CommandProposal, error: &str, started_ms: u64, world: &ArbiterWorld) {
+        let (options, goal_id) = (self.options, &win.goal_id);
+        if matches!(win.command, ShipCommand::EscapeCast) {
+            self.escape.note_cast_failed(world.now_ms);
+        }
+        // An aimed gun that cannot fire now will not before the escape ends.
+        if matches!(win.command, ShipCommand::EngageTarget { .. }) && world.fitted_weapon_aimed {
+            self.escape.gun_out = true;
+        }
+        if error.contains("removed from stack manifest") {
+            self.state.goals.retain(|goal| goal.id != *goal_id);
+            self.failures.remove(goal_id);
+            self.save();
+            self.status.last_event = Some(format!("goal_removed: {goal_id}"));
+            let what = json!({"goal_id": goal_id, "reason": "removed from stack manifest"});
+            options.log_decision("goal_removed", what);
+            return;
+        }
+        let control = &self.config.control_file;
+        let is_called_off =
+            stop_requested(control).is_some() || swap_requested(control).is_some() || park_requested(control).is_some();
+        if is_called_off || is_own(goal_id) {
+            return;
+        }
+
+        let before = self.failures.remove(goal_id);
+        let attempts = before.as_ref().map_or(1, |last| last.attempts + 1);
+        let failure = GoalFailure {
+            attempts,
+            started_ms,
+            error: error.to_owned(),
+            changes: self.signals.changes.load(Ordering::Acquire),
+            position: world.snap.position,
+        };
+        let repeats = before.is_some_and(|last| failure.repeats(&last));
+        self.failures.insert(goal_id.clone(), failure);
+        options.log_decision("goal_error", json!({"goal_id": goal_id, "attempt": attempts, "error": error}));
+
+        let tells_of = |texts: &[&str]| texts.iter().any(|text| error.contains(text));
+        let is_short_of_fuel = tells_of(&["bingo_fuel:"]);
+        let is_fatal = is_short_of_fuel
+            || tells_of(&[
+                "invalid_params",
+                "-32602",
+                "refuel loaded 0 kg across",
+                "cast destination unreachable",
+                "cast split refused",
+                "cast quote refused",
+                "no harvestable",
+                NO_TARGET,
+                CAUGHT_BY_OTHERS,
+                LEFT_BEHIND,
+            ]);
+        let is_displaced = tells_of(&["CastToColdSpace", "CastToShade", "CastAway"]);
+        if !is_fatal && !is_displaced && !repeats && attempts < MAX_GOAL_CONSECUTIVE_FAILURES {
+            return;
+        }
+
+        let system = world.snap.solar_system_id;
+        let comes_back = book_round(&mut self.state, goal_id, Err(error), started_ms, system, options);
+        let what = if comes_back { "round_ended_early" } else { "goal_failed" };
+        self.status.last_event = Some(format!("{what}: {goal_id}: {error}"));
+        self.failures.remove(goal_id);
+        if !comes_back && let Some(at) = self.state.goals.iter().position(|goal| goal.id == *goal_id) {
+            let dropped = self.state.goals.remove(at);
+            self.state.remember(dropped);
+        }
+        self.save();
+        if self.state.goals.iter().any(|goal| goal.id == *goal_id && goal.comes_home()) {
+            return;
+        }
+        let payload = json!({
+            "goal_id": goal_id,
+            "attempts": attempts,
+            "fatal_invalid_params": is_fatal,
+            "displaced_by_escape_cast": is_displaced,
+            "same_failure_again": repeats,
+            "error": error,
+        });
+        if !comes_back {
+            options.log_decision("goal_failed", payload.clone());
+            self.tell_hooks("goal_failed", &payload);
+        }
+        if is_short_of_fuel {
+            self.tell_hooks("bingo_fuel", &payload);
+            self.queue_way_home(goal_id, error);
+        }
+        if !world.snap.is_shaded(self.limits.sunlit_k) {
+            self.seek_shade = Some(format!("post-failure shade seek ({goal_id})"));
+        }
+    }
+
+    /// Sends the ship home, in the way that the overlay's fuel policy names, because `goal_id` lacks the fuel to go on.
+    fn queue_way_home(&mut self, goal_id: &str, error: &str) {
+        let (options, policy) = (self.options, &self.overlay.fuel);
+        if self.state.goals.iter().any(|goal| goal.id == "bingo-home") {
+            return;
+        }
+        let (way, sha, steps, what) = if policy.uses_route_home() {
+            let step = Step::GoHome { system_id: None, system_name: None, point: None, refuel: true, shade: true };
+            let note = Some("route-aware bingo-fuel return home".into());
+            let what = json!({
+                "triggered_by_goal": goal_id,
+                "mode": "route",
+                "home_system_id": policy.home_system_id,
+                "home_system_name": policy.home_system_name,
+                "home_point": policy.home_point,
+                "error": error,
+            });
+            let steps = vec![MissionStep { step, note, risk: RiskOverrides::default() }];
+            ("route".to_owned(), "route".to_owned(), steps, what)
+        } else if let Some(path) = &policy.home_mission {
+            match parse_mission_doc_file(Path::new(path), &BTreeMap::new()) {
+                Ok(mission) => {
+                    let sha = mission_sha256(&mission).unwrap_or_default();
+                    let what = json!({"triggered_by_goal": goal_id, "home_mission": path, "error": error});
+                    (path.clone(), sha, mission.steps, what)
+                }
+                Err(refused) => {
+                    let what = json!({"home_mission": path, "error": format!("{refused:#}")});
+                    return options.log_decision("bingo_home_error", what);
+                }
+            }
+        } else {
+            return;
+        };
+        let Some(goal) = mission_to_active_goal("bingo-home", 1, &sha, &steps) else { return };
+        self.state.goals.push(goal);
+        self.state.goals.sort_by_key(|goal| goal.priority);
+        self.save();
+        self.status.last_event = Some(format!("bingo_home_queued: {way}"));
+        options.log_decision("bingo_home_queued", what);
+    }
+
+    /// Waits for the next tick, or for an event that calls for one at once.
+    async fn wait_until(&mut self, tick_ends: Instant) {
+        let leap = self.ship.leap.take();
+        let flees = leap.as_ref().is_some_and(|leap| leap.goal_id == "P0:safety");
+        self.ship.leap = wait_for_tick(tick_ends, leap, &self.signals, self.client, self.options).await;
+        self.escape.has_fled |= flees && self.ship.leap.is_none();
+    }
+}
+
+/// Waits for the next event, at most until `tick_ends`. A Leap under way gets its looks on time
+/// meanwhile, and the wait ends when it is over.
+async fn wait_for_tick(
+    tick_ends: Instant,
+    mut leap_leg: Option<LeapUnderWay>,
+    signals: &EventSignals,
+    client: &mut impl GhostClient,
+    options: &RunOptions,
+) -> Option<LeapUnderWay> {
+    loop {
+        let due = leap_leg.as_ref().map_or(tick_ends, |leap| leap.due.min(tick_ends));
+        let woken = signals.wait_or_timeout(due - Instant::now()).await;
+        if woken || Instant::now() >= tick_ends {
+            return leap_leg;
+        }
+        leap_leg = Some(leap_leg?.look(client, options).await?);
+    }
+}
+
+/// A Leap the daemon is flying.
+struct LeapUnderWay {
+    /// The goal it belongs to.
+    goal_id: String,
+    leg: LeapLeg,
+    /// When the leg wants its next look.
+    due: Instant,
+}
+
+impl LeapUnderWay {
+    /// Engages or releases the Leap when a look is due. `None` once the leg is over.
+    async fn look(mut self, client: &mut impl GhostClient, options: &RunOptions) -> Option<Self> {
+        if Instant::now() < self.due {
+            return Some(self);
+        }
+        match self.leg.look(client).await {
+            Ok(LegState::Flying(wait) | LegState::Coasting(wait)) => {
+                self.due = Instant::now() + wait;
+                Some(self)
+            }
+            ended => {
+                if let Ok(LegState::Refused(err)) = &ended {
+                    options.log_decision("leap_activate_error", json!({"error": format!("{err:#}")}));
+                }
+                self.leg.release(client).await;
+                None
+            }
+        }
+    }
+}
+
+/// Stops the client from drawing the game world, which it does again each time it starts. The log has a refusal, and
+/// the ship can be flown either way.
+async fn stop_drawing(client: &mut impl GhostClient) {
+    if client.call("get_render_off", json!({})).await.is_ok_and(|reply| reply["render_off"] == false) {
+        let _ = client.call("set_render_off", json!({"on": true})).await;
+    }
+}
+
+fn record_recent_contact_pos(entries: &mut Vec<(Vec3, Instant)>, pos: Vec3, now: Instant) {
+    if !pos.iter().all(|c| c.is_finite()) {
+        return;
+    }
+    if let Some((_, ts)) = entries.iter_mut().find(|(p, _)| norm(sub(*p, pos)) < 5_000.0) {
+        *ts = now;
+        return;
+    }
+    entries.push((pos, now));
+    if entries.len() > 32 {
+        entries.remove(0);
+    }
+}
+
+fn record_recent_escape_occluder(
+    entries: &mut Vec<(String, Instant)>,
+    occluder_id: String,
+    now: Instant,
+) {
+    if occluder_id.is_empty() {
+        return;
+    }
+    if let Some((_, ts)) = entries.iter_mut().find(|(id, _)| *id == occluder_id) {
+        *ts = now;
+        return;
+    }
+    entries.push((occluder_id, now));
+    if entries.len() > 16 {
+        entries.remove(0);
+    }
+}
+
+fn sync_recent_escape_points(state: &mut ArbiterState) {
+    let mut pts = recent_escape_points();
+    if pts.len() > 8 {
+        let drop_n = pts.len() - 8;
+        pts.drain(0..drop_n);
+    }
+    state.recent_escape_points = pts;
+}
+
+fn goal_pending_harvest_info(goal: &GoalKind) -> Option<(String, f64)> {
+    match goal {
+        GoalKind::DelegatedStep { step, .. } => match step.as_ref() {
+            Step::Harvest {
+                kind,
+                search_range_m,
+                ..
+            } => Some((
+                kind.clone(),
+                search_range_m.unwrap_or(crate::exec::harvest::DEFAULT_HARVEST_SEARCH_RANGE_M),
+            )),
+            _ => None,
+        },
+        GoalKind::Sequence { steps, cursor } => {
+            steps.get(*cursor).and_then(goal_pending_harvest_info)
+        }
+        _ => None,
+    }
+}
+
+fn pending_foreground_harvest_info(goals: &[ActiveGoal]) -> Option<(String, f64)> {
+    goals
+        .iter()
+        .filter(|g| !g.background)
+        .find_map(|g| goal_pending_harvest_info(&g.goal))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gmind_client::{GameError, MockClient};
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_for_the_next_tick_ends_with_an_event_or_with_the_leap() {
+        let (signals, options) = (EventSignals::new(), RunOptions::default());
+        let mut client = MockClient::new();
+        client.set_default("get_ship_state", json!({"position": [1.0e6, 0.0, 0.0], "speed": 0.0}));
+        client.set_default("get_flight_input", json!({"forward": [-1.0, 0.0, 0.0]}));
+        let tick = Duration::from_secs(1);
+        let looks = |client: &MockClient| {
+            client.history().iter().filter(|call| call.command == "get_flight_input").count()
+        };
+
+        let started = Instant::now();
+        let leg = LeapLeg::toward(&mut client, json!(1), [0.0; 3], 0.0, &RunOptions::default()).await;
+        let leap = LeapUnderWay { goal_id: "flight".into(), leg, due: started + tick / 2 };
+        let leap = leap.look(&mut client, &options).await;
+        assert_eq!(looks(&client), 0, "it looked before the look was due");
+
+        signals.ingest(&json!({"event": "came_to_rest", "payload": {}}), None);
+        let leap = wait_for_tick(started + tick, leap, &signals, &mut client, &options).await;
+        assert!(leap.is_some() && started.elapsed().is_zero(), "the event did not end the wait");
+
+        // The game refuses the Leap at the first look.
+        client.push_error("activate_module", GameError::new(-32000, "client", "no capacitor"));
+        let leap = wait_for_tick(started + tick, leap, &signals, &mut client, &options).await;
+        assert!(leap.is_none());
+        assert_eq!((looks(&client), started.elapsed()), (1, tick / 2), "the next tick is late");
+
+        let leap = wait_for_tick(started + tick, None, &signals, &mut client, &options).await;
+        assert!(leap.is_none());
+        assert_eq!(started.elapsed(), tick);
+    }
+}

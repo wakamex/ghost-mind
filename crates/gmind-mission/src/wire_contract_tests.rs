@@ -11,7 +11,8 @@
 //!   unpiloted hulls (`pilot_id: null`),
 //! - `MockClient` enforces the authoritative 44-command Ghost Protocol argument schema.
 
-use crate::arbiter::{no_connection, run_arbiter_daemon_session};
+use crate::arbiter::no_connection;
+use crate::session::run_arbiter_daemon_session;
 use crate::daemon::{DaemonConfig, EventSignals, LeaseHeartbeat};
 use crate::step::parse_mission_str;
 use crate::overlay::LocalOverlay;

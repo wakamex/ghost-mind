@@ -23,6 +23,7 @@ pub mod plan;
 pub mod resolve;
 pub mod runner;
 pub mod safety;
+mod session;
 pub mod signature;
 pub mod stack;
 pub mod step;
@@ -36,7 +37,7 @@ mod wire_contract_tests;
 pub use arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, EscapeMode, EscapeTick, GoalKind,
     GoalTick, IndustryJobState, IndustrySlot, PendingIntent, ResourceSlot, ShipCommand, arbitrate,
-    mission_to_active_goal, run_arbiter_daemon_session,
+    mission_to_active_goal,
 };
 pub use daemon::{
     CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, DAEMON_CONTROLLER_ID, DAEMON_LEASE_RENEW_S, DAEMON_LEASE_TTL_S,
@@ -116,6 +117,7 @@ pub use safety::{
     craft_player_hold, ensure_certified, evaluate_backup_decision, evaluate_inflight,
     evaluate_preflight, player_refusal_reason, read_live_tick_batch, read_safety_snapshot,
 };
+pub use session::run_arbiter_daemon_session;
 pub use telemetry::{LogSink, LoggingClient};
 pub use update::{
     DEFAULT_RELEASE_REPO, UpdateChannel, UpdateCheck, UpdateResult, check_for_update,

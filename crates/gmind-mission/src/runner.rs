@@ -187,6 +187,13 @@ impl Default for RunOptions {
 }
 
 impl RunOptions {
+    /// Writes a decision into the log, if there is one.
+    pub(crate) fn log_decision(&self, what: &str, payload: Value) {
+        if let Some(sink) = &self.log {
+            sink.write("decision", what, payload);
+        }
+    }
+
     /// Adds the shade that the atlas knows of in this system, and leaves out where the ship found none.
     pub(crate) fn add_known_shade(&self, solar_system_id: u64, ws: &mut WorldState) {
         if let Some(ref atlas) = self.atlas {

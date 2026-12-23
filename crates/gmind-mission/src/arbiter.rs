@@ -1,74 +1,40 @@
-//! Single-owner tick-driven controller and resource arbiter for `gmind daemon run`.
+//! What the daemon's loop (`session.rs`) works with: the goals, the escape, and the orders that they give.
 //!
-//! Architecture grounded in Simplex / Predictive Safety Filters, TCAS II priority override,
-//! NASA F Prime heartbeat watchdogs, Kleppmann lease fencing, and level-triggered reconciliation:
-//!
-//! - One owner loop executes every tick (<= 500 ms backstop, woken immediately by Pipe 1
-//!   `EventSignals` Notify). No background task cancels imperative futures or races on the lease.
-//! - Each tick runs in strict priority order:
-//!   1. Observe (`read_live_tick_batch` + cached static occluders/suns/modules + 3D player coords),
-//!   2. P0 Safety Shield (`EscapeMode` re-evaluated from live `WorldState` every tick, never blocking),
-//!   3. P1 Manual Stop (`control_file` checked on every tick, aborting/skipping crafting immediately),
-//!   4. P2..PN Active Goals (`tick(&ArbiterWorld) -> Propose | Done | Blocked`),
-//!   5. Deterministic `arbitrate()` accepting at most ONE command per `ResourceSlot` per tick so
-//!      foreground flight (`HullMotion`) and background crafting (`Printer(key)`) execute genuinely
-//!      concurrently while higher priorities always win resource conflicts.
-//! - Level-triggered persistence (`ArbiterState` in `daemon_state.json`) stores only what cannot be
-//!   observed from live space: active goals, completed mission keys, batch counts, active
-//!   printer job bindings, and a `PendingIntent` fence around non-idempotent commands.
+//! - A goal says at each tick what it wants from the world as it is then: `tick(&ArbiterWorld) -> Propose | Done |
+//!   Blocked`. The same goes for the escape ([`EscapeMode`]), whose orders come before all others.
+//! - [`arbitrate`] accepts at most one order for each [`ResourceSlot`], so that a flight and a print go on side by side
+//!   and the more urgent of two flights wins.
+//! - [`ArbiterState`] keeps in `daemon_state.json` only what cannot be seen in the game: the goals, the missions that are
+//!   done, batch counts, the jobs in the machines, and a [`PendingIntent`] around orders that must not go out twice.
 
-use crate::daemon::{
-    CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, ContactTracker, DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S, DaemonConfig,
-    DaemonReport, DaemonStatus, EventSignals, LeaseHeartbeat, clear_control_file, dispatch_hooks,
-    extract_system_security, now_ms, park_requested, passive_cast, stop_requested,
-    summarize_scan_signatures, swap_requested, write_daemon_status,
-};
+use crate::daemon::{DaemonStatus, now_ms};
 use crate::duel::{
     DuelAction, DuelAssessment, DuelPolicy, InFightLensTracker, evaluate_duel_gate,
     normalize_attacker_name,
 };
-use crate::exec::combat::{NO_TARGET, SHOT_MIN_CAP_MJ, shoot_back};
+use crate::exec::combat::{SHOT_MIN_CAP_MJ, shoot_back};
 use crate::exec::craft::start_job;
 use crate::exec::dock::undock;
 use crate::exec::fit::fit_collected;
-use crate::exec::laid_cast::LEFT_BEHIND;
-use crate::exec::leap::{LeapLeg, LegState};
-use crate::exec::nav::{
-    DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M, ensure_within_travel, flight_end, order_flight,
-};
-use crate::exec::pace::SOON;
+use crate::exec::nav::{DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M, ensure_within_travel, order_flight};
 use crate::exec::wreck::NextRound;
-use crate::fuel::{
-    FUEL_HEADROOM_LOG_INTERVAL, RECIPE_FIELD_FUEL_ID, RECIPE_OXIDISER_ID, compute_fuel_headroom,
-};
 use crate::guard::{
-    LASER_KILL_RANGE_M, cast_away, close_armed_attacker_needs_leap_first, next_escape_seed,
-    open_range_escape_point, recent_escape_points, record_recent_escape_point,
-    seed_recent_escape_points, should_cast_for_escape, should_cast_out_of_heat,
-    vary_away_escape_point,
+    LASER_KILL_RANGE_M, cast_away, close_armed_attacker_needs_leap_first, next_escape_seed, open_range_escape_point,
+    recent_escape_points, record_recent_escape_point, should_cast_for_escape, vary_away_escape_point,
 };
-use crate::machines::MachineWork;
 use crate::mission::mission_sha256;
-use crate::overlay::{LocalOverlay, load_overlay_from, overlay_written};
 use crate::resolve::{SHADE_GAP_M, anti_sun_point};
-use crate::runner::{
-    CAUGHT_BY_OTHERS, RunOptions, execute_step_with_guard_resume, find_cargo_item, is_no_active_job_error,
-};
+use crate::runner::{RunOptions, execute_step_with_guard_resume, find_cargo_item, is_no_active_job_error};
 use crate::safety::{
-    CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K, SafetyLimits, SafetySnapshot,
-    Fight, StaggeredPollCache, build_live_world_state_from_tick, company_in, craft_player_hold,
-    evaluate_backup_decision, hull_base, is_cast_plotted, is_system_loading, read_live_tick_batch,
-    stays_in_shade,
+    CRAFT_VERIFIED_SHADE_K, SafetyLimits, SafetySnapshot, company_in, evaluate_backup_decision, stays_in_shade,
 };
 use crate::stack::load_stacked_missions_from_file;
 use crate::step::{ModuleTarget, Step, Target};
-use anyhow::{Context, Result, anyhow};
-use ghost_world::atlas::Atlas;
+use anyhow::{Context, Result};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use ghost_world::safety_filter::{
-    BACKUP_LEAP_MIN_DISTANCE_M, BackupPlan, BackupPrimitive, ChainState, ProposedAction,
-    RECENT_ESCAPE_MEMORY_S, RiskEnvelope, SafetyCalibration, SafetyDecision, WorldState, chain,
-    evaluate_safety_filter,
+    BACKUP_LEAP_MIN_DISTANCE_M, BackupPlan, BackupPrimitive, ChainState, ProposedAction, RiskEnvelope,
+    SafetyCalibration, SafetyDecision, WorldState, chain, evaluate_safety_filter,
 };
 use ghost_world::shapes::{Vec3, norm, sub};
 use gmind_client::GhostClient;
@@ -76,39 +42,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use tokio::time::Instant;
-
-/// Minimum fuel bay level (kg) before the idle/P1 fuel guard automatically refuels from cargo.
-pub const FUEL_GUARD_LOW_KG: f64 = 150.0;
-/// Minimum combined bay + cargo fuel reserve (kg) below which `decision/fuel_low` is emitted.
-pub const FUEL_CAST_RESERVE_KG: f64 = 500.0;
-/// Maximum consecutive command failures before the arbiter drops a failing mission goal and
-/// emits `decision/goal_failed`. A goal is dropped sooner when another try cannot go better.
-pub const MAX_GOAL_CONSECUTIVE_FAILURES: u32 = 5;
-/// How far the place of a flight may move until it is another flight. Where a body stands is read better the
-/// slower the ship gets, and each new order starts the flight anew.
-const SAME_FLIGHT_M: f64 = 5.0;
 
 /// The printer that the daemon makes fuel in.
 pub(crate) const FUEL_PRINTER: &str = "type:emergency printer";
 
 /// The last failure of a goal, to tell whether another try can go better.
 pub(crate) struct GoalFailure {
-    attempts: u32,
+    pub attempts: u32,
     /// When the last attempt began (Unix ms).
-    started_ms: u64,
-    error: String,
+    pub started_ms: u64,
+    pub error: String,
     /// `EventSignals::changes` at the time.
-    changes: u64,
-    position: Option<Vec3>,
+    pub changes: u64,
+    pub position: Option<Vec3>,
 }
 
 impl GoalFailure {
     /// Whether this is the failure `before` over again, with the ship where it was and nothing new
     /// around it.
-    fn repeats(&self, before: &Self) -> bool {
+    pub(crate) fn repeats(&self, before: &Self) -> bool {
         let still = match (self.position, before.position) {
             (Some(now), Some(then)) => norm(sub(now, then)) < 100.0,
             _ => false,
@@ -256,7 +208,7 @@ pub struct IndustrySlot {
 
 impl IndustrySlot {
     /// What an order to this machine takes up, by whichever name it calls the machine.
-    fn resource(&self) -> ResourceSlot {
+    pub(crate) fn resource(&self) -> ResourceSlot {
         ResourceSlot::Printer { key: self.module_id.to_string() }
     }
 }
@@ -376,7 +328,7 @@ pub(crate) fn find_slot<'a>(slots: &'a HashMap<String, IndustrySlot>, machine_ke
 impl ArbiterWorld {
     /// Whether the ship has power and cannot move, as while its Displacement Shield is up. It can still cast when only
     /// its engine is offline.
-    fn is_held_still(&self) -> bool {
+    pub(crate) fn is_held_still(&self) -> bool {
         self.ws.ship_powered && self.snap.cannot_move()
     }
 
@@ -521,7 +473,7 @@ impl ActiveGoal {
     }
 
     /// Whether it is at a step that comes back for as long as it is on the stack.
-    fn repeats(&self) -> bool {
+    pub(crate) fn repeats(&self) -> bool {
         matches!(current_step(&self.goal), Some(GoalKind::DelegatedStep { step, .. }) if step.repeats())
     }
 
@@ -534,7 +486,7 @@ impl ActiveGoal {
     }
 
     /// Whether its last round had to end early and the ship has not come home from it yet.
-    fn comes_home(&self) -> bool {
+    pub(crate) fn comes_home(&self) -> bool {
         self.next_round().is_some_and(|next| next.ended_early.is_some())
     }
 
@@ -928,7 +880,7 @@ fn tick_goal_kind(
     }
 }
 
-fn should_use_leap(world: &ArbiterWorld, dist_m: f64) -> bool {
+pub(crate) fn should_use_leap(world: &ArbiterWorld, dist_m: f64) -> bool {
     if dist_m < MULTIHOP_LEAP_MIN_M
         || !world.ws.ship_params.has_online_leap
         || world.fitted_leap_id.is_none()
@@ -981,13 +933,13 @@ impl EscapeMode {
     }
 
     /// Lets the next look give its orders again, because the last ones were not carried out.
-    fn forget_orders(&mut self) {
+    pub(crate) fn forget_orders(&mut self) {
         (self.last_escape_fly, self.salve_used_ms, self.psyche_used_ms) = (None, 0, 0);
     }
 }
 
 /// Whether the safety chain, an attack or the heat calls for an escape.
-fn escape_needed(world: &ArbiterWorld, base_hull: f64, limits: &SafetyLimits) -> bool {
+pub(crate) fn escape_needed(world: &ArbiterWorld, base_hull: f64, limits: &SafetyLimits) -> bool {
     matches!(world.chain_state, ChainState::Open { .. })
         || !world.snap.aggressors.is_empty()
         || world.snap.hull_damage > base_hull + 0.5
@@ -1005,7 +957,7 @@ fn leads_to_shade(chain: &ChainState) -> bool {
 
 /// Whether a ship that has fled may rest here: nothing tells of a danger but the damage that it has taken
 /// elsewhere, and it knows of no shade to go to.
-fn is_safe_but_hurt(ws: &WorldState, envelope: &RiskEnvelope, cal: &SafetyCalibration) -> bool {
+pub(crate) fn is_safe_but_hurt(ws: &WorldState, envelope: &RiskEnvelope, cal: &SafetyCalibration) -> bool {
     let mut unhurt = ws.clone();
     unhurt.threats.hull_damage_rose = false;
     let here = chain(&unhurt, envelope, cal);
@@ -1609,6 +1561,13 @@ impl ArbiterState {
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
+
+    /// Remembers the mission of a goal that is over, so that the stack file does not bring it back.
+    pub(crate) fn remember(&mut self, goal: ActiveGoal) {
+        if let Some(sha) = goal.mission_sha256 {
+            self.completed_missions.insert(format!("{}:{sha}", goal.id));
+        }
+    }
 }
 
 /// Lifts a mission's typed `Step` list into a level-triggered `ActiveGoal` for the arbiter.
@@ -1755,1850 +1714,6 @@ pub fn mission_to_active_goal(
     })
 }
 
-/// Stops the client from drawing the game world, which it does again each time it starts. The log has a refusal, and
-/// the ship can be flown either way.
-async fn stop_drawing(client: &mut impl GhostClient) {
-    if client.call("get_render_off", json!({})).await.is_ok_and(|reply| reply["render_off"] == false) {
-        let _ = client.call("set_render_off", json!({"on": true})).await;
-    }
-}
-
-/// Stops the ship, unless the flight is another program's: the daemon keeps the lease for as long as its own lasts.
-async fn stop_own_flight(client: &mut impl GhostClient) {
-    if client.holds_lease() {
-        let _ = client.call("stop", json!({})).await;
-    }
-}
-
-/// Lets a moment pass in which the ship is between two systems and can do nothing.
-async fn wait_for_system(config: &DaemonConfig, status: &mut DaemonStatus, signals: &EventSignals) {
-    status.last_event = Some("system_loading_wait".into());
-    write_daemon_status(&config.status_file, status);
-    signals.wait_or_timeout(SOON.min(config.tick_interval)).await;
-}
-
-/// Runs the single-owner tick-driven arbiter daemon session over an authenticated `GhostClient`.
-///
-/// Replaces blocking inline stack execution with one owner loop:
-/// - Wakes immediately on Pipe 1 events via `EventSignals::wait_or_timeout` (<= 500 ms backstop).
-/// - Beats the F Prime `LeaseHeartbeat` whenever it runs, in whatever step, and honors
-///   `take_reclaimed()` fencing.
-/// - Holds the writer lease only while something is under way, so that other programs can act on the
-///   ship the rest of the time, and claims it when it has to act. Ends with an error once the lease is
-///   lost in between.
-/// - Evaluates P0 Safety Shield (`EscapeMode`), P1 Manual Stop, and P2..PN Goals on every tick.
-/// - Arbitrates shared resources (`HullMotion`, `MinerOrWeapon`, `CastSlot`, `Printer(key)`) so
-///   background crafts run concurrently with foreground flight while higher priorities win conflicts.
-/// - Persists level-triggered `ArbiterState` (`daemon_state.json`) across restarts and binary swaps.
-///
-/// While a step has the ship and `client`, orders to printers and refineries go out on connections that `connect`
-/// opens. Where it fails they wait for the end of the step.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_arbiter_daemon_session<C: GhostClient>(
-    client: &mut impl GhostClient,
-    connect: &impl AsyncFn() -> Result<C>,
-    config: &DaemonConfig,
-    overlay: &LocalOverlay,
-    base_options: &RunOptions,
-    reconnects: u64,
-    signals: Arc<EventSignals>,
-    heartbeat: Arc<LeaseHeartbeat>,
-) -> Result<DaemonReport> {
-    let mut owner = Box::pin(run_arbiter_daemon_session_inner(
-        client,
-        connect,
-        config,
-        overlay,
-        base_options,
-        reconnects,
-        signals,
-        Arc::clone(&heartbeat),
-    ));
-    // The loop runs when an answer of the game, an event or the end of a wait wakes it. So no step looks
-    // dead for being long, and a call that is never answered does.
-    std::future::poll_fn(|cx| {
-        heartbeat.beat();
-        owner.as_mut().poll(cx)
-    })
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_arbiter_daemon_session_inner<C: GhostClient>(
-    client: &mut impl GhostClient,
-    connect: &impl AsyncFn() -> Result<C>,
-    config: &DaemonConfig,
-    overlay: &LocalOverlay,
-    base_options: &RunOptions,
-    reconnects: u64,
-    signals: Arc<EventSignals>,
-    heartbeat: Arc<LeaseHeartbeat>,
-) -> Result<DaemonReport> {
-    let state_path = config.status_file.with_file_name("daemon_state.json");
-    let mut state = ArbiterState::load(&state_path).unwrap_or_default();
-    seed_recent_escape_points(&state.recent_escape_points);
-    let mut poll_cache = StaggeredPollCache::new();
-    let mut contacts = ContactTracker::default();
-    let mut escape = EscapeMode::default();
-    let mut cast_plotted = false;
-    let mut atlas = config
-        .atlas_path
-        .as_deref()
-        .and_then(|p| Atlas::load(p).ok())
-        .unwrap_or_default();
-    let mut live_overlay = overlay.clone();
-    let mut last_overlay = config.overlay_path.as_deref().and_then(overlay_written);
-    let mut self_char_id = base_options.limits.self_character_id;
-    let mut character_sheet_tracker = CharacterSheetTracker::default();
-    let mut last_character_sheet_at: Option<Instant> = None;
-    if self_char_id.is_none()
-        && let Ok(sheet) = client.call("get_character_sheet", json!({})).await
-    {
-        self_char_id = sheet["character_id"]
-            .as_u64()
-            .or_else(|| sheet["character_id"].as_str().and_then(|s| s.parse().ok()));
-        last_character_sheet_at = Some(Instant::now());
-        if let Some(ref sink) = base_options.log {
-            for ev in character_sheet_tracker.observe(&sheet) {
-                sink.write("decision", "skills_event", ev);
-            }
-        }
-    }
-    let mut limits = live_overlay.tighten_limits(SafetyLimits {
-        self_character_id: self_char_id,
-        parked_ok: true,
-        ..SafetyLimits::default()
-    });
-    let env = RiskEnvelope::default();
-    let cal = SafetyCalibration::default();
-
-    let mut exec_options = base_options.clone();
-    take_overlay(&mut exec_options, &live_overlay, &limits);
-    exec_options.external_lease_renewer = true;
-    exec_options.heartbeat = Some(Arc::clone(&heartbeat));
-    exec_options.stack_file = Some(config.stack_file.clone());
-    if exec_options.control_file.is_none() {
-        exec_options.control_file = Some(config.control_file.clone());
-    }
-    if exec_options.signals.is_none() {
-        exec_options.signals = Some(Arc::clone(&signals));
-    }
-
-    // The goals that had an order refused beside the last step.
-    let mut refused_beside: HashSet<String> = HashSet::new();
-    let mut ticks = 0u64;
-    let mut stops_drawing = config.render_off;
-    let mut guard_escapes = 0u64;
-    let started = Instant::now();
-    let mut baseline_hull: Option<f64> = None;
-    let mut fight = Fight::default();
-    let mut stack = StackWatch { path: config.stack_file.clone(), ..StackWatch::default() };
-    let mut last_industry_tick = 0u64;
-    let mut overview_tick = 0u64;
-    let mut current_mode: &'static str = "Rest";
-    let mut park_announced = false;
-    let mut seek_shade_after_failure: Option<String> = None;
-    let mut heat_guard_reported = false;
-    let mut fuel_low_reported = false;
-    let mut last_auto_refuel_tick = 0u64;
-    let mut last_auto_print_tick = 0u64;
-    let mut last_fuel_headroom_at: Option<Instant> = None;
-    let mut last_below_bingo: Option<bool> = None;
-    let mut auto_fuel_printer_job: Option<(String, u64)> = None;
-    let mut goal_failures: HashMap<String, GoalFailure> = HashMap::new();
-    let mut industry_slots: HashMap<String, IndustrySlot> = HashMap::new();
-    let mut fitted_leap_id: Option<Value> = None;
-    let mut leap_leg: Option<LeapUnderWay> = None;
-    // Where the last guided flight goes, and whether it goes around things.
-    let mut ordered_flight: Option<(Vec3, bool)> = None;
-    // Whether the ship was flown under the lease held now. The game ends such a flight with the lease.
-    let mut flown = false;
-    let mut fitted_miner_id: Option<Value> = None;
-    let mut fitted_weapon_id: Option<Value> = None;
-    let mut fitted_weapon_range_m: f64 = 0.0;
-    let mut fitted_weapon_aimed = false;
-    let mut duel_policy: Option<Arc<DuelPolicy>> = base_options.duel_policy.clone();
-    let mut duel_policy_path: Option<std::path::PathBuf> = config
-        .duel_policy_path
-        .clone()
-        .or_else(|| live_overlay.duel_policy_path.as_deref().map(std::path::PathBuf::from));
-    let mut last_duel_policy_mtime: Option<std::time::SystemTime> = None;
-    if duel_policy.is_none()
-        && let Some(ref dp_path) = duel_policy_path
-        && dp_path.exists()
-        && let Ok(loaded) = DuelPolicy::load(dp_path)
-    {
-        last_duel_policy_mtime = std::fs::metadata(dp_path).and_then(|m| m.modified()).ok();
-        duel_policy = Some(Arc::new(loaded));
-    }
-    let mut lens_tracker = InFightLensTracker::default();
-    let mut last_duel_gate_key: Option<String> = None;
-    let mut prev_ship_powered = true;
-    let mut prev_solar_system_id: Option<u64> = None;
-    let mut prev_ship_pos: Option<Vec3> = None;
-    let mut prev_hull_damage: Option<(f64, Instant)> = None;
-    let mut last_chain_key: Option<String> = None;
-    let mut recent_escape_occluders: Vec<(String, Instant)> = Vec::new();
-    let mut recent_contacts: Vec<(Vec3, Instant)> = Vec::new();
-    let mut active_escape_occluder: Option<String> = None;
-
-    if let Some(ref sink) = base_options.log {
-        sink.write(
-            "meta",
-            "start",
-            json!({
-                "mode": "arbiter",
-                "version": crate::BUILD_VERSION,
-                "git_sha": crate::GIT_SHA,
-                "pid": std::process::id(),
-                "read_only": false,
-                "character_id": self_char_id,
-            }),
-        );
-        sink.write("decision", "mode", json!({"from": "Init", "to": current_mode}));
-    }
-
-    // Optional startup hull rename from LocalOverlay (zero private names in gmind).
-    if let Some(ref wanted_name) = overlay.preferred_ship_name
-        && !wanted_name.trim().is_empty()
-        && let Ok(st) = client.call("get_ship_state", json!({})).await
-        && st["ship_name"].as_str() != Some(wanted_name.as_str())
-    {
-        let _ = client
-            .call("rename_ship", json!({"name": wanted_name}))
-            .await;
-    }
-
-    let mut status =
-        DaemonStatus::for_current_process("arbiter", reconnects, Some("started".into()));
-    write_daemon_status(&config.status_file, &status);
-
-    loop {
-        let tick_started = Instant::now();
-
-        // P1: Manual stop is checked on EVERY tick before any craft or flight action.
-        if let Some(reason) = stop_requested(&config.control_file) {
-            stop_own_flight(client).await;
-            clear_control_file(&config.control_file);
-            let _ = state.save(&state_path);
-            status.state = "stopped".into();
-            status.updated_ms = now_ms();
-            status.last_event = Some(format!("stop: {reason}"));
-            write_daemon_status(&config.status_file, &status);
-            dispatch_hooks(&config.hooks, "stop", &json!({"reason": reason}));
-            return Ok(DaemonReport {
-                ticks,
-                guard_escapes,
-                stack_runs: status.stack_runs,
-                stopped_cleanly: true,
-                stop_reason: Some(reason),
-            });
-        }
-
-        if config.max_ticks > 0 && ticks >= config.max_ticks {
-            let _ = state.save(&state_path);
-            status.state = "idle_done".into();
-            status.updated_ms = now_ms();
-            write_daemon_status(&config.status_file, &status);
-            return Ok(DaemonReport {
-                ticks,
-                guard_escapes,
-                stack_runs: status.stack_runs,
-                stopped_cleanly: true,
-                stop_reason: None,
-            });
-        }
-
-        ticks += 1;
-        // Hot-reload local overlay.toml on mtime change (e.g. 5-minute on-chain intel refresh).
-        if let Some(ref ov_path) = config.overlay_path
-            && let written @ Some(_) = overlay_written(ov_path)
-            && last_overlay != written
-        {
-            last_overlay = written;
-            let reloaded = load_overlay_from(ov_path);
-            if let (Err(error), Some(sink)) = (&reloaded, &base_options.log) {
-                sink.write("decision", "overlay_refused", json!({"error": format!("{error:#}")}));
-            }
-            if let Ok(reloaded) = reloaded {
-                if let Some(ref sink) = base_options.log {
-                    sink.write(
-                        "decision",
-                        "overlay_reloaded",
-                        json!({
-                            "avoid_zones": reloaded.avoid_zones.len(),
-                            "avoid_pilots": reloaded.avoid_pilots.len(),
-                            "pilot_profiles": reloaded.pilot_profiles.len(),
-                            "known_weapons": reloaded.arms.known_pilots(),
-                            "creches": reloaded.creches.keys().collect::<Vec<_>>(),
-                        }),
-                    );
-                }
-                live_overlay = reloaded;
-                if config.duel_policy_path.is_none() {
-                    duel_policy_path = live_overlay
-                        .duel_policy_path
-                        .as_deref()
-                        .map(std::path::PathBuf::from);
-                }
-                limits = live_overlay.tighten_limits(SafetyLimits {
-                    self_character_id: self_char_id,
-                    parked_ok: true,
-                    ..SafetyLimits::default()
-                });
-                take_overlay(&mut exec_options, &live_overlay, &limits);
-            }
-        }
-        if let Some(ref dp_path) = duel_policy_path
-            && let Ok(mtime) = std::fs::metadata(dp_path).and_then(|m| m.modified())
-            && last_duel_policy_mtime != Some(mtime)
-        {
-            last_duel_policy_mtime = Some(mtime);
-            if let Ok(reloaded) = DuelPolicy::load(dp_path) {
-                if let Some(ref sink) = base_options.log {
-                    sink.write(
-                        "decision",
-                        "duel_policy_reloaded",
-                        json!({
-                            "schema": reloaded.schema,
-                            "valid_until_utc": reloaded.valid_until_utc,
-                            "pilots": reloaded.pilots.len(),
-                            "min_p10_win": reloaded.gate.min_p10_win,
-                            "max_p90_lose": reloaded.gate.max_p90_lose,
-                        }),
-                    );
-                }
-                duel_policy = Some(Arc::new(reloaded));
-            }
-        }
-        if signals.take_object_changed() {
-            poll_cache.notify_object_event();
-        }
-        if signals.take_dock_changed() {
-            poll_cache.invalidate_modules();
-            fitted_leap_id = None;
-            fitted_miner_id = None;
-            fitted_weapon_id = None;
-            fitted_weapon_range_m = 0.0;
-        }
-        let industry_wakeup = signals.take_industry_job_ready();
-
-        // Engage or release the Leap under way first, because at 7 km/s a late release overshoots.
-        if let Some(leap) = leap_leg.take() {
-            leap_leg = leap.look(client, base_options).await;
-        }
-
-        // 1. OBSERVE: one batched 1 Hz telemetry RPC + cached static occluders + 3D player coords.
-        limits.indoors = is_indoors(&state.goals, prev_solar_system_id.unwrap_or(0));
-        let (mut snap, extras) = match read_live_tick_batch(client, &limits, &mut poll_cache).await {
-            Err(err) if is_system_loading(&err) => {
-                wait_for_system(config, &mut status, &signals).await;
-                continue;
-            }
-            read => read?,
-        };
-        // Nothing read from one ship holds for another.
-        if extras.new_ship {
-            (baseline_hull, fight, prev_hull_damage) = (None, Fight::default(), None);
-            (prev_solar_system_id, prev_ship_pos, leap_leg) = (None, None, None);
-            (fitted_leap_id, fitted_miner_id, fitted_weapon_id) = (None, None, None);
-            fitted_weapon_range_m = 0.0;
-            (last_industry_tick, last_auto_refuel_tick, last_auto_print_tick) = (0, 0, 0);
-            (last_fuel_headroom_at, last_below_bingo, fuel_low_reported) = (None, None, false);
-            auto_fuel_printer_job = None;
-            industry_slots.clear();
-        }
-        status.ticks = ticks;
-        status.updated_ms = now_ms();
-        status.solar_system_id = Some(snap.solar_system_id);
-        status.external_k = Some(snap.external_k);
-
-        let gate_jumps = signals.take_gate_jumps();
-        let prev_sys_before_tick = prev_solar_system_id;
-        if snap.solar_system_id != 0 {
-            prev_solar_system_id = Some(snap.solar_system_id);
-        }
-        for jump in &gate_jumps {
-            atlas.record_gate_link(jump.from, None, jump.to, jump.to_name.as_deref(), now_ms());
-        }
-        if let Some(ref path) = config.atlas_path
-            && !gate_jumps.is_empty()
-        {
-            let _ = atlas.save(path);
-        }
-        if !escape.active
-            && let Some(jump) = gate_jumps.last()
-            && let Some(ref sink) = base_options.log
-        {
-            let map_info = client
-                .call("get_map_info", json!({"system": ""}))
-                .await
-                .ok();
-            let (dest_name, dest_security, dest_status) = map_info
-                .as_ref()
-                .map(extract_system_security)
-                .unwrap_or((None, None, None));
-            sink.write(
-                "decision",
-                "gate_jump",
-                json!({
-                    "source": "passive",
-                    "origin_system_id": jump.from,
-                    "dest_system_id": jump.to,
-                    "dest_system_name": dest_name,
-                    "dest_security": dest_security,
-                    "dest_status": dest_status,
-                }),
-            );
-        }
-
-        if let Some(landed_in) = signals.take_cast_arrived()
-            && let Some(ref sink) = base_options.log
-        {
-            let from = (prev_sys_before_tick, prev_ship_pos);
-            let now = (snap.solar_system_id, snap.position);
-            sink.write("decision", "cast_completed", passive_cast(from, landed_in, now));
-        }
-        if let Some(p) = snap.position {
-            prev_ship_pos = Some(p);
-        }
-
-        // Passive repair tracking: emit `decision/repair` with exact HP delta whenever hull_damage drops.
-        if let Some((prev_hd, prev_at)) = prev_hull_damage
-            && snap.hull_damage + 0.05 < prev_hd
-            && let Some(ref sink) = base_options.log
-        {
-            sink.write(
-                "decision",
-                "repair",
-                json!({
-                    "hull_damage_before": prev_hd,
-                    "hull_damage_after": snap.hull_damage,
-                    "hp_repaired": prev_hd - snap.hull_damage,
-                    "hull_hp": snap.hull_hp,
-                    "dt_s": prev_at.elapsed().as_secs_f64(),
-                }),
-            );
-        }
-        prev_hull_damage = Some((snap.hull_damage, Instant::now()));
-
-        // Passive post-scan signature strength logging when Pipe 1 fires `scan_finished`.
-        if !escape.active
-            && signals.take_scan_finished()
-            && let Some(ref sink) = base_options.log
-            && let Ok(sigs) = client.call("list_signatures", json!({})).await
-        {
-            sink.write("decision", "scan_event", summarize_scan_signatures(&sigs));
-        }
-
-        // Right after a stargate jump the server reports `in_space: true` with `ball_id: null`
-        // and `position: null` for 1-3 s while the new solar system loads. Observe-only until
-        // the ship's position and ball_id populate so we never act against `[0, 0, 0]`.
-        if snap.in_space && snap.ship_ball_id.is_none() && snap.position.is_none() {
-            wait_for_system(config, &mut status, &signals).await;
-            continue;
-        }
-
-        // The client takes no such order before the ship has loaded.
-        if std::mem::take(&mut stops_drawing) {
-            Box::pin(stop_drawing(client)).await;
-        }
-
-        // Staggered `list_overview` (20 s parked / 6 s moving) to keep live dashboard consumers fresh.
-        let overview_period = if snap.speed >= CRAFT_PARKED_SPEED_MPS {
-            6
-        } else {
-            20
-        };
-        if ticks == 1 || ticks.saturating_sub(overview_tick) >= overview_period {
-            overview_tick = ticks;
-            let _ = client.call("list_overview", json!({})).await;
-        }
-
-        // Passive 60 s `get_character_sheet` poll (public API only) for full-precision skills
-        // and memories tracking in `watch.ndjson`, plus ascend/crown/memory exclusion decisions.
-        // Skipped while an active P0 safety escape is underway so emergency ticks stay minimal.
-        if !escape.active
-            && last_character_sheet_at
-                .is_none_or(|t| t.elapsed() >= CHARACTER_SHEET_POLL_INTERVAL)
-        {
-            last_character_sheet_at = Some(Instant::now());
-            if let Ok(sheet) = client.call("get_character_sheet", json!({})).await
-                && let Some(ref sink) = base_options.log
-            {
-                for ev in character_sheet_tracker.observe(&sheet) {
-                    sink.write("decision", "skills_event", ev);
-                }
-            }
-            if let Some(mods) = poll_cache.cached_modules()
-                && let Some(ref sink) = base_options.log
-            {
-                for ev in character_sheet_tracker.observe_modules(mods) {
-                    sink.write("decision", "skills_event", ev);
-                }
-            }
-        }
-
-        let mut ws =
-            build_live_world_state_from_tick(client, &snap, &extras, &live_overlay, &mut poll_cache)
-                .await;
-        base_options.no_shade.leave_out(snap.solar_system_id, &mut ws);
-        if !ws.no_shade.is_empty()
-            && atlas.system_mut(snap.solar_system_id).forget_shades(&ws.no_shade)
-            && let Some(ref path) = config.atlas_path
-        {
-            let _ = atlas.save(path);
-        }
-        if snap.solar_system_id != 0 {
-            atlas.system_mut(snap.solar_system_id).record_sunlight(&ws);
-        }
-        atlas.populate_world_state(snap.solar_system_id, &mut ws);
-        ws.leaves_contacts = escape.active && escape.from_someone;
-
-        // If ship power just came back online (`false -> true`), invalidate cached modules so
-        // freshly onlined Leap, Torchlighter, Cast Torch, and Cutting Laser IDs refresh immediately
-        // instead of staying stale as `online: false` for up to 60 ticks.
-        if !prev_ship_powered && ws.ship_powered {
-            poll_cache.invalidate_modules();
-            fitted_leap_id = None;
-            fitted_miner_id = None;
-            fitted_weapon_id = None;
-            fitted_weapon_range_m = 0.0;
-        }
-        prev_ship_powered = ws.ship_powered;
-
-        let nearest_player_name = snap
-            .all_players
-            .iter()
-            .filter(|p| p.distance_m <= 25_000.0)
-            .min_by(|a, b| a.distance_m.total_cmp(&b.distance_m))
-            .map(|p| p.name.clone());
-        for (hit_ts_ms, payload) in signals.drain_combat_messages() {
-            let _ = lens_tracker.record_combat_message(
-                hit_ts_ms,
-                &payload,
-                nearest_player_name.as_deref(),
-            );
-        }
-        lens_tracker.prune_stale(now_ms());
-
-        let (hit, locked) = (signals.take_under_fire(), signals.take_locked());
-        if hit {
-            ws.threats.under_active_fire = true;
-            ws.threats.attacking_me = true;
-        }
-        if locked {
-            ws.threats.targeting_me = true;
-        }
-        let may_rest = snap.is_shaded(limits.sunlit_k) || snap.cannot_move() || escape.rests_here;
-        let over = fight.is_over(started.elapsed(), hit || locked, &snap, may_rest);
-        let got_away = signals.take_got_away() || over;
-        let base_hull = hull_base(&mut baseline_hull, snap.hull_damage, got_away);
-        if snap.hull_damage > base_hull + 0.5 {
-            ws.threats.hull_damage_rose = true;
-        }
-
-        // Before the ContactTracker runs, so that `parked_ok` of a new mission's step counts from its first tick on.
-        stack.follow(&mut state, &state_path, &mut goal_failures, &mut status, None, base_options);
-
-        // The stack can have named a step inside a structure only now.
-        if is_indoors(&state.goals, snap.solar_system_id) {
-            snap.strand();
-        }
-        let active_parked_ok = active_step_parked_ok(&state.goals, snap.solar_system_id);
-        let mut tick_limits = limits.clone();
-        tick_limits.parked_ok_limit = active_parked_ok;
-        let _ = contacts.evaluate_tick(
-            &snap,
-            &tick_limits,
-            &live_overlay,
-            &mut ws,
-            base_options.log.as_ref(),
-        );
-
-        // Maintain bounded 15-minute anti-repeat memory (`recent_contacts` and
-        // `recent_escape_occluders`) so `ghost_world::safety_filter` avoids reusing the same
-        // shade rock or revisiting recent hostile contact positions while staying 100% replayable.
-        let now_inst = Instant::now();
-        recent_escape_occluders
-            .retain(|(_, ts)| ts.elapsed().as_secs_f64() <= RECENT_ESCAPE_MEMORY_S);
-        recent_contacts.retain(|(_, ts)| ts.elapsed().as_secs_f64() <= RECENT_ESCAPE_MEMORY_S);
-        for pl in &ws.nearby_players {
-            record_recent_contact_pos(&mut recent_contacts, pl.pos, now_inst);
-        }
-        if let Some(pos) = ws.threats.attacker_pos {
-            record_recent_contact_pos(&mut recent_contacts, pos, now_inst);
-        }
-        if let Some(pos) = ws.threats.known_hostile_pos {
-            record_recent_contact_pos(&mut recent_contacts, pos, now_inst);
-        }
-        ws.recent_escape_occluders = recent_escape_occluders
-            .iter()
-            .map(|(id, ts)| (id.clone(), ts.elapsed().as_secs_f64()))
-            .collect();
-        ws.recent_contacts = recent_contacts
-            .iter()
-            .map(|(pos, ts)| (*pos, ts.elapsed().as_secs_f64()))
-            .collect();
-
-        // Refresh fitted Leap/miner IDs from shared `ghost_world::wire` parsers (live `list_modules`
-        // preferred, with `list_abilities` `modules` / `abilities` fallback).
-        if ticks == 1 || fitted_leap_id.is_none() || fitted_weapon_id.is_none() {
-            if fitted_leap_id.is_none() {
-                fitted_leap_id = poll_cache.leap_module_id();
-                if fitted_leap_id.is_none()
-                    && let Some(ref ab) = extras.abilities
-                {
-                    fitted_leap_id = ghost_world::wire::parse_abilities(ab).leap_module_id;
-                }
-            }
-            if fitted_miner_id.is_none() {
-                fitted_miner_id = poll_cache.beam_module_id().cloned();
-            }
-            if fitted_weapon_id.is_none() {
-                let weapon = poll_cache.weapon_module();
-                fitted_weapon_id = weapon.as_ref().map(|weapon| weapon.module_id.clone());
-                fitted_weapon_range_m = weapon.as_ref().map_or(0.0, |weapon| weapon.range_m);
-                fitted_weapon_aimed = weapon.is_some_and(|weapon| weapon.aimed);
-            }
-        }
-
-        // Persist verified shade observations (< 50 K) into local Atlas automatically. A ship that flies on
-        // is past the place, or past the shade, by the time its temperature is read.
-        if snap.solar_system_id != 0
-            && snap.external_k < CRAFT_VERIFIED_SHADE_K
-            && snap.speed < CRAFT_PARKED_SPEED_MPS
-            && let Some(pos) = snap.position
-        {
-            let sys = atlas.system_mut(snap.solar_system_id);
-            if !ws.suns.is_empty() {
-                sys.record_stars(&ws.suns, now_ms());
-            }
-            sys.record_verified_shade(ghost_world::atlas::AtlasShade {
-                point: pos,
-                occluder_ball_id: String::new(),
-                occluder_type_name: "verified_shade".into(),
-                external_k: snap.external_k,
-                verified_ms: now_ms(),
-                notes: "arbiter".into(),
-            });
-            if let Some(ref ap) = config.atlas_path {
-                let _ = atlas.save(ap);
-            }
-        }
-
-        // Compute live fuel + production headroom from bays and cached cargo so both periodic
-        // `decision/fuel_headroom` telemetry and pre-emptive Emergency Printer fuel synthesis
-        // (`r300` Field Fuel / `r73` Oxidiser) have up-to-date numbers without extra cargo RPCs.
-        let tick_return_casts =
-            live_overlay
-                .fuel
-                .estimate_return_casts(snap.solar_system_id, snap.position, false);
-        let tick_headroom = snap.fuel.zip(poll_cache.cached_cargo()).map(|(fuel_kg, cargo)| {
-            compute_fuel_headroom(
-                fuel_kg,
-                Some(cargo),
-                live_overlay.fuel.effective_per_cast_kg(),
-                tick_return_casts,
-                live_overlay.fuel.effective_escape_reserve_kg(),
-            )
-        });
-        let want_auto_fuel_print = live_overlay.fuel.effective_auto_print()
-            && (tick_headroom
-                .as_ref()
-                .is_some_and(|h| h.recommended_print.is_some())
-                || auto_fuel_printer_job.is_some());
-
-        // Refresh industry job states on tick 1, industry_job_ready event, or every 30 s when
-        // any CraftOrder goal or pre-emptive fuel print is active.
-        let has_craft = state.goals.iter().any(|g| goal_contains_craft(&g.goal));
-        if (has_craft || want_auto_fuel_print)
-            && (ticks == 1
-                || industry_wakeup
-                || last_industry_tick == 0
-                || ticks.saturating_sub(last_industry_tick) >= 30)
-            && let Ok(ind) = client.call("list_industry", json!({})).await
-        {
-            last_industry_tick = ticks;
-            industry_slots = parse_industry_slots(&ind);
-        }
-
-        let mut tick_env = env;
-        tick_env.parked_ok = active_parked_ok.filter(|_| snap.danger.is_none() && !snap.stranded);
-        let chain_state = chain(&ws, &tick_env, &cal);
-        if let Some(ref sink) = base_options.log {
-            let ck = match &chain_state {
-                ChainState::Closed { best_backup, .. } => {
-                    format!("Closed:{:?}", best_backup.primitive)
-                }
-                ChainState::Open { contact, plan, .. } => {
-                    format!("Open:{contact:?}:{:?}", plan.as_ref().map(|p| &p.primitive))
-                }
-            };
-            if last_chain_key.as_deref() != Some(ck.as_str()) {
-                last_chain_key = Some(ck);
-                sink.write_chain_snapshot("arbiter_chain", None, &ws, &tick_env, &chain_state);
-            }
-        }
-
-        // Kleppmann lease-reclaim fence: if Pipe 2 re-claimed after a client freeze, observe-only
-        // on this tick so the next tick acts strictly on fresh post-freeze state.
-        if heartbeat.take_reclaimed() {
-            status.last_event = Some("lease_reclaimed_reobserving".into());
-            write_daemon_status(&config.status_file, &status);
-            continue;
-        }
-
-        let craft_held_reason =
-            craft_player_hold(&snap, ws.docked, &live_overlay.avoid_pilots).map(|(_, r)| r.to_owned());
-
-        let active_duel_assessment = duel_policy
-            .as_deref()
-            .and_then(|p| assess_live_duel(p, now_ms(), &snap, &ws, &lens_tracker));
-        if let Some(ref duel) = active_duel_assessment
-            && let Some(ref sink) = base_options.log
-        {
-            let dk = format!(
-                "{}:{}:{}:{}:{}",
-                duel.attacker_name,
-                duel.gate_pass,
-                duel.action.as_str(),
-                duel.lens_update.best_lens.key(),
-                duel.lens_update.hits_used
-            );
-            if last_duel_gate_key.as_deref() != Some(dk.as_str()) {
-                last_duel_gate_key = Some(dk);
-                sink.write("decision", "duel_gate", json!(duel));
-            }
-        }
-
-        let effective_fight_back = base_options.fight_back
-            || config.fight_back
-            || live_overlay.fight_back.unwrap_or(false);
-        let mut tick_escape_options = base_options.clone();
-        tick_escape_options.duel_policy = duel_policy.clone();
-        tick_escape_options.fight_back = effective_fight_back;
-
-        let mut world = ArbiterWorld {
-            tick: ticks,
-            now_ms: now_ms(),
-            snap,
-            ws,
-            chain_state,
-            industry: industry_slots.clone(),
-            fitted_leap_id: fitted_leap_id.clone(),
-            fitted_miner_id: fitted_miner_id.clone(),
-            fitted_weapon_id: fitted_weapon_id.clone(),
-            fitted_weapon_range_m,
-            fitted_weapon_aimed,
-            has_cast_gear: poll_cache.has_casting_gear(),
-            craft_held_reason,
-            ship_is_busy: false,
-            active_duel_assessment,
-        };
-
-        // No leg of this session holds a Leap that was already running, so nothing would let it go,
-        // and the game refuses every fly_to until something does.
-        if ticks == 1 && world.ws.leaping {
-            let _ = client.call("stop", json!({})).await;
-        }
-
-        // 2. P0 SAFETY SHIELD (TCAS/Simplex): always evaluated first, never blocking.
-        let mut proposals = Vec::new();
-        let mut blocked_slots = HashSet::new();
-        let was_escaping = escape.active;
-
-        // An escape begins by calling off a plotted cast.
-        if escape_needed(&world, base_hull, &tick_escape_options.limits) {
-            if !was_escaping || cast_plotted {
-                cast_plotted = is_cast_plotted(client).await;
-            }
-            world.ws.cast_plotted = cast_plotted;
-        }
-
-        escape.goal_flies_on = want_ship(&state.goals, world.snap.solar_system_id).any(|goal| flies_on(&goal.goal));
-        if hit || locked || !world.snap.aggressors.is_empty() {
-            escape.has_fled = false;
-        }
-        escape.rests_here = escape.has_fled && is_safe_but_hurt(&world.ws, &tick_env, &cal);
-        match escape.tick(&world, base_hull, &tick_escape_options) {
-            EscapeTick::Nominal => {}
-            EscapeTick::Active {
-                proposals: p0,
-                blocked_slots: blk,
-                contact_label,
-                reason,
-            } => {
-                if !was_escaping {
-                    guard_escapes += 1;
-                    status.guard_escapes = guard_escapes;
-                    status.last_event = Some(format!("escape: {contact_label}"));
-                    dispatch_hooks(
-                        &config.hooks,
-                        "contact_open",
-                        &json!({"contact": contact_label, "reason": reason}),
-                    );
-                    // When a P0 escape fires on a sunlit site before a queued `Step::Harvest` can
-                    // run, capture a quick read-only rock + signature snapshot so `watch.ndjson`
-                    // still logs `decision/harvest_search` instead of leaving the site unrecorded.
-                    if let Some(ref sink) = base_options.log
-                        && let Some((wanted_kind, search_range_m)) =
-                            pending_foreground_harvest_info(&state.goals)
-                    {
-                        let batch = client
-                            .call_batch(&[
-                                (
-                                    "list_nearby",
-                                    json!({"distance": search_range_m, "skip_category_ids": [2]}),
-                                ),
-                                ("list_overview", json!({"limit": 200})),
-                                ("list_signatures", json!({})),
-                            ])
-                            .await;
-                        if let Ok(mut reps) = batch {
-                            let sigs = reps.pop().and_then(Result::ok);
-                            let ov = reps.pop().and_then(Result::ok);
-                            let nb = reps
-                                .pop()
-                                .and_then(Result::ok)
-                                .unwrap_or_else(|| json!({"objects": []}));
-                            let payload = crate::exec::harvest::summarize_harvest_site_snapshot(
-                                &wanted_kind,
-                                search_range_m,
-                                &nb,
-                                ov.as_ref(),
-                                sigs.as_ref(),
-                                Some(contact_label.as_str()),
-                            );
-                            sink.write("decision", "harvest_search", payload);
-                        }
-                    }
-                }
-                if let ChainState::Open { plan: Some(ref p), .. } = world.chain_state {
-                    let occ = match &p.primitive {
-                        BackupPrimitive::Shade {
-                            occluder_ball_id, ..
-                        } if !occluder_ball_id.is_empty() => Some(occluder_ball_id.clone()),
-                        BackupPrimitive::AwayThenShade {
-                            shade_occluder_id: Some(id),
-                            ..
-                        } if !id.is_empty() => Some(id.clone()),
-                        _ => None,
-                    };
-                    if let Some(id) = occ {
-                        active_escape_occluder = Some(id);
-                    }
-                }
-                // Emit `decision/heat_guard` when sunlit and no backup/salve can resolve heat,
-                // matching external alarm consumers (`ghost-alarm`'s `guard` alarm).
-                let no_backup = matches!(
-                    world.chain_state,
-                    ChainState::Open { plan: None, .. }
-                );
-                if no_backup && !world.snap.is_shaded(limits.sunlit_k) && !heat_guard_reported {
-                    heat_guard_reported = true;
-                    if let Some(ref sink) = base_options.log {
-                        let action = if world.ws.thermal_salves == 0 {
-                            "no_salve"
-                        } else {
-                            "stuck"
-                        };
-                        sink.write(
-                            "decision",
-                            "heat_guard",
-                            json!({"action": action, "reason": reason}),
-                        );
-                    }
-                }
-                proposals.extend(p0);
-                blocked_slots.extend(blk);
-            }
-            EscapeTick::Resolved {
-                drop_foreground,
-                stepped_aside,
-                contact_label,
-            } => {
-                heat_guard_reported = false;
-                if let Some(occ_id) = active_escape_occluder.take() {
-                    record_recent_escape_occluder(&mut recent_escape_occluders, occ_id, Instant::now());
-                }
-                sync_recent_escape_points(&mut state);
-                if drop_foreground || stepped_aside {
-                    let is_dropped = |g: &ActiveGoal| {
-                        !g.background && !g.repeats() && (drop_foreground || goes_to_a_place(&g.goal))
-                    };
-                    let (dropped_fg, kept): (Vec<_>, Vec<_>) = state.goals.drain(..).partition(is_dropped);
-                    state.goals = kept;
-                    if dropped_fg.is_empty() {
-                        let what = if drop_foreground { "dropped_foreground" } else { "resuming" };
-                        status.last_event = Some(format!("escape_resolved_{what}"));
-                    } else {
-                        for dropped in dropped_fg {
-                            if let Some(sha) = dropped.mission_sha256 {
-                                state
-                                    .completed_missions
-                                    .insert(format!("{}:{sha}", dropped.id));
-                            }
-                            goal_failures.remove(&dropped.id);
-                            let err_text = format!("displaced by escape {contact_label}");
-                            status.last_event = Some(format!("goal_failed: {}", dropped.id));
-                            let payload = json!({
-                                "goal_id": dropped.id,
-                                "attempts": 1,
-                                "displaced_by_escape": true,
-                                "contact": contact_label,
-                                "error": err_text,
-                            });
-                            if let Some(ref sink) = base_options.log {
-                                sink.write("decision", "goal_failed", payload.clone());
-                            }
-                            dispatch_hooks(&config.hooks, "goal_failed", &payload);
-                        }
-                    }
-                    // A round that comes back is not given up, but one that this has interrupted does not go on.
-                    let flies_out = |g: &&ActiveGoal| drop_foreground && g.repeats() && !g.comes_home();
-                    let rounds: Vec<_> = state.goals.iter().filter(flies_out).map(|g| g.id.clone()).collect();
-                    for id in rounds {
-                        let Some(failure) = goal_failures.remove(&id) else { continue };
-                        let why = format!("displaced by escape {contact_label}");
-                        let system = world.snap.solar_system_id;
-                        book_round(&mut state, &id, Err(&why), failure.started_ms, system, base_options);
-                    }
-                } else {
-                    status.last_event = Some("escape_resolved_resuming".into());
-                }
-                let _ = state.save(&state_path);
-                write_daemon_status(&config.status_file, &status);
-                dispatch_hooks(
-                    &config.hooks,
-                    "guard_escape",
-                    &json!({"resolved": true, "dropped_foreground": drop_foreground, "contact": contact_label}),
-                );
-            }
-        }
-
-        // 2.5 SAFE BINARY-SWAP HANDOFF: when `gmind daemon swap` is requested, wait until P0
-        //     safety is nominal (chain closed, not escaping) and no non-idempotent intent is in
-        //     flight, then stop, flush daemon_state.json + atlas, clear control file, and exit 0
-        //     so Windows unlocks gmind.exe cleanly for replacement and relaunch.
-        if let Some(swap_reason) = swap_requested(&config.control_file) {
-            let safe_for_swap = !escape.active
-                && matches!(world.chain_state, ChainState::Closed { .. })
-                && state.pending_intent.is_none();
-            if safe_for_swap {
-                stop_own_flight(client).await;
-                clear_control_file(&config.control_file);
-                let _ = state.save(&state_path);
-                if let Some(ref ap) = config.atlas_path {
-                    let _ = atlas.save(ap);
-                }
-                status.state = "ready_for_swap".into();
-                status.updated_ms = now_ms();
-                status.last_event = Some(format!("swap: {swap_reason}"));
-                write_daemon_status(&config.status_file, &status);
-                dispatch_hooks(&config.hooks, "swap", &json!({"reason": swap_reason}));
-                return Ok(DaemonReport {
-                    ticks,
-                    guard_escapes,
-                    stack_runs: status.stack_runs,
-                    stopped_cleanly: true,
-                    stop_reason: Some(format!("swap: {swap_reason}")),
-                });
-            } else {
-                status.last_event = Some("swap_waiting_for_safe_boundary".into());
-            }
-        }
-
-        // 2.6 EMERGENCY PARK-NOW CONTROL (P1) & POST-FAILURE SHADE RECOVERY:
-        //     - Explicit `gmind daemon park` preempts all missions, flies to shade, and holds.
-        //     - After a `goal_failed` leaves the daemon idle in sunlight, seek shade automatically
-        //       until shaded (clearing once shade is reached so future missions can run), unless the
-        //       ship cannot move.
-        let explicit_park = park_requested(&config.control_file);
-        if explicit_park.is_none()
-            && seek_shade_after_failure.is_some()
-            && (world.snap.is_shaded(limits.sunlit_k) || world.is_held_still())
-        {
-            seek_shade_after_failure = None;
-        }
-        let park_reason = explicit_park.clone().or_else(|| seek_shade_after_failure.clone());
-        if let Some(ref reason) = park_reason {
-            if explicit_park.is_some() && !state.goals.is_empty() {
-                state.goals.clear();
-                let _ = state.save(&state_path);
-            }
-            if explicit_park.is_some() && !park_announced {
-                park_announced = true;
-                if let Some(ref sink) = base_options.log {
-                    sink.write("decision", "park", json!({"reason": reason}));
-                }
-                dispatch_hooks(&config.hooks, "park", &json!({"reason": reason}));
-            }
-            blocked_slots.insert(ResourceSlot::MinerOrWeapon);
-            blocked_slots.insert(ResourceSlot::CargoTransfer);
-            if world.fitted_miner_id.is_some() {
-                proposals.push(CommandProposal {
-                    priority: 1,
-                    goal_id: "P1:park".into(),
-                    resource: ResourceSlot::MinerOrWeapon,
-                    command: ShipCommand::StopMining,
-                    reason: format!("stop mining for emergency park: {reason}"),
-                    non_idempotent_op: None,
-                });
-            }
-            if !escape.active {
-                if world.snap.is_shaded(limits.sunlit_k) {
-                    status.state = "parked_in_shade".into();
-                    status.last_event = Some(format!("park: {reason}"));
-                    if world.snap.speed > 2.0 {
-                        proposals.push(CommandProposal {
-                            priority: 1,
-                            goal_id: "P1:park".into(),
-                            resource: ResourceSlot::HullMotion,
-                            command: ShipCommand::Stop,
-                            reason: format!("hold stationary in shade ({reason})"),
-                            non_idempotent_op: None,
-                        });
-                    }
-                } else {
-                    status.state = "parking_to_shade".into();
-                    status.last_event = Some(format!("park: seeking shade ({reason})"));
-                    let backup = evaluate_backup_decision(&world.ws).1;
-                    if let Some(b) = backup {
-                        if b.use_thermal_salve && world.ws.thermal_salves > 0 {
-                            proposals.push(CommandProposal {
-                                priority: 1,
-                                goal_id: "P1:park".into(),
-                                resource: ResourceSlot::ShipSystem,
-                                command: ShipCommand::UseConsumable {
-                                    type_name: "Thermal Salve".into(),
-                                },
-                                reason: "wrap Thermal Salve while parking to shade".into(),
-                                non_idempotent_op: Some("use_item:Thermal Salve".into()),
-                            });
-                        }
-                        if should_cast_out_of_heat(&world.ws, &b) {
-                            proposals.push(CommandProposal {
-                                priority: 1,
-                                goal_id: "P1:park".into(),
-                                resource: ResourceSlot::CastSlot,
-                                command: ShipCommand::EscapeCast,
-                                reason: format!("park cast to cold space ({reason})"),
-                                non_idempotent_op: Some("cast_commit".into()),
-                            });
-                        } else {
-                            let dest = match b.primitive {
-                                BackupPrimitive::Shade { point, .. } => Some(point),
-                                BackupPrimitive::AwayThenShade { shade_point, .. } => {
-                                    Some(shade_point)
-                                }
-                                BackupPrimitive::Hold => world.nearest_shade_point(),
-                            };
-                            if let Some(pt) = dest {
-                                let here = world.snap.position.unwrap_or(world.ws.pos);
-                                let dist = norm(sub(pt, here));
-                                let (wp, go_around) = if let Some(ref hook) =
-                                    base_options.detour_hook
-                                    && let Ok(reply) = hook.query(&DetourQuery {
-                                        solar_system_id: world.snap.solar_system_id,
-                                        from: here,
-                                        to: pt,
-                                        ship_radius_m: world.ws.ship_radius_m.max(28.0),
-                                        surroundings: None,
-                                    }) {
-                                    match reply {
-                                        DetourReply::LeapVia { point: via } => (via, false),
-                                        DetourReply::RockPath { waypoints }
-                                            if !waypoints.is_empty() =>
-                                        {
-                                            (waypoints[0], false)
-                                        }
-                                        _ => (pt, true),
-                                    }
-                                } else {
-                                    (pt, true)
-                                };
-                                let activate_leap = dist >= BACKUP_LEAP_MIN_DISTANCE_M
-                                    && should_use_leap(&world, dist);
-                                proposals.push(CommandProposal {
-                                    priority: 1,
-                                    goal_id: "P1:park".into(),
-                                    resource: ResourceSlot::HullMotion,
-                                    command: ShipCommand::FlyToPoint {
-                                        point: wp,
-                                        distance: SHADE_GAP_M,
-                                        go_around: go_around && !activate_leap,
-                                        activate_leap,
-                                        into_shade: wp == pt,
-                                    },
-                                    reason: format!("park fly to shade ({dist:.0} m, {reason})"),
-                                    non_idempotent_op: None,
-                                });
-                            } else if world.snap.speed > 2.0 {
-                                proposals.push(CommandProposal {
-                                    priority: 1,
-                                    goal_id: "P1:park".into(),
-                                    resource: ResourceSlot::HullMotion,
-                                    command: ShipCommand::Stop,
-                                    reason: format!("park stop (no shade found: {reason})"),
-                                    non_idempotent_op: None,
-                                });
-                            }
-                        }
-                    } else if world.snap.speed > 2.0 {
-                        proposals.push(CommandProposal {
-                            priority: 1,
-                            goal_id: "P1:park".into(),
-                            resource: ResourceSlot::HullMotion,
-                            command: ShipCommand::Stop,
-                            reason: format!("park stop (no shade found: {reason})"),
-                            non_idempotent_op: None,
-                        });
-                    }
-                }
-            }
-        } else {
-            park_announced = false;
-            if matches!(status.state.as_str(), "parked_in_shade" | "parking_to_shade") {
-                status.state = "arbiter".into();
-            }
-        }
-
-        // 2.7 FUEL, PRODUCTION HEADROOM & POWER WATCH (P1):
-        //     - Keeps fuel bays topped up from cargo D-Fuel and restores ship power if bays ran dry.
-        //     - Emits periodic `decision/fuel_headroom` (every 3 min or on bingo state change) and
-        //       fires `decision/fuel_low` + `fuel_low` hook when total ready + producible headroom
-        //       drops below the trip-home + escape reserve floor.
-        //     - Pre-emptively queues `r300` Field Fuel (D-Fuel) or `r73` Oxidiser prints on an idle
-        //       Emergency Printer in the background during flight or waits when ready fuel falls
-        //       below 1.5x trip-home estimate (respecting the 5-runs-per-job cap).
-        if !escape.active
-            && let Some(fuel_kg) = world.snap.fuel
-        {
-            let cargo_fuel = poll_cache.cached_cargo_fuel_kg();
-            if !world.ws.ship_powered && fuel_kg > 10.0 {
-                proposals.push(CommandProposal {
-                    priority: 1,
-                    goal_id: "P1:fuel_guard".into(),
-                    resource: ResourceSlot::ShipSystem,
-                    command: ShipCommand::SetShipPower { powered: true },
-                    reason: format!("restore ship power (fuel={fuel_kg:.0} kg, ship_powered=false)"),
-                    non_idempotent_op: None,
-                });
-                if let Some(ref sink) = base_options.log {
-                    sink.write(
-                        "decision",
-                        "fuel_guard",
-                        json!({"action": "power_on", "fuel_kg": fuel_kg}),
-                    );
-                }
-            } else if fuel_kg < FUEL_GUARD_LOW_KG
-                && cargo_fuel.is_some_and(|cf| cf > 0.0)
-                && (last_auto_refuel_tick == 0 || ticks.saturating_sub(last_auto_refuel_tick) >= 10)
-            {
-                last_auto_refuel_tick = ticks;
-                let cf = cargo_fuel.unwrap_or(0.0);
-                proposals.push(CommandProposal {
-                    priority: 1,
-                    goal_id: "P1:fuel_guard".into(),
-                    resource: ResourceSlot::ShipSystem,
-                    command: ShipCommand::Refuel {
-                        amount: None,
-                        fuel_type: None,
-                        to_kg: None,
-                    },
-                    reason: format!(
-                        "auto-refuel bays ({fuel_kg:.0} kg < {FUEL_GUARD_LOW_KG:.0} kg; {cf:.0} kg fuel in cargo)"
-                    ),
-                    non_idempotent_op: None,
-                });
-                if let Some(ref sink) = base_options.log {
-                    sink.write(
-                        "decision",
-                        "fuel_guard",
-                        json!({"action": "refuel", "fuel_kg": fuel_kg, "cargo_fuel_kg": cf}),
-                    );
-                }
-            }
-
-            if let Some(ref headroom) = tick_headroom {
-                let bingo_changed = last_below_bingo != Some(headroom.below_bingo);
-                let due_headroom_log = bingo_changed
-                    || last_fuel_headroom_at
-                        .is_none_or(|t| t.elapsed() >= FUEL_HEADROOM_LOG_INTERVAL);
-                if due_headroom_log {
-                    last_fuel_headroom_at = Some(Instant::now());
-                    last_below_bingo = Some(headroom.below_bingo);
-                    if let Some(ref sink) = base_options.log {
-                        sink.write("decision", "fuel_headroom", json!(headroom));
-                    }
-                }
-
-                // Trigger `fuel_low` when total headroom (ready + producible) drops below the
-                // bingo floor (trip home + escape reserve) OR below legacy next-cast reserve when
-                // no producible fuel is aboard.
-                let low_headroom = headroom.below_bingo
-                    || (headroom.total_fuel_kg < FUEL_CAST_RESERVE_KG);
-                if low_headroom {
-                    if !fuel_low_reported {
-                        fuel_low_reported = true;
-                        let payload = json!({
-                            "fuel_kg": headroom.bay_fuel_kg,
-                            "cargo_fuel_kg": headroom.cargo_dfuel_kg,
-                            "ready_fuel_kg": headroom.ready_fuel_kg,
-                            "producible_dfuel_kg": headroom.producible_dfuel_kg,
-                            "total_fuel_kg": headroom.total_fuel_kg,
-                            "trip_home_kg": headroom.trip_home_kg,
-                            "escape_reserve_kg": headroom.escape_reserve_kg,
-                            "bingo_floor_kg": headroom.bingo_floor_kg,
-                            "total_casts": headroom.total_casts,
-                            "casts_above_bingo": headroom.casts_above_bingo,
-                            "reason": "total ready + producible fuel headroom below trip-home bingo floor",
-                        });
-                        if let Some(ref sink) = base_options.log {
-                            sink.write("decision", "fuel_low", payload.clone());
-                        }
-                        dispatch_hooks(&config.hooks, "fuel_low", &payload);
-                    }
-                } else {
-                    fuel_low_reported = false;
-                }
-
-                // Background pre-emptive Emergency Printer fuel synthesis on free `Printer` slot.
-                if live_overlay.fuel.effective_auto_print()
-                    && let Some(slot) = world.find_printer(FUEL_PRINTER)
-                {
-                    let machine_key = format!("type:{}", slot.type_name.to_ascii_lowercase());
-                    let active_fuel_recipe = auto_fuel_printer_job
-                        .as_ref()
-                        .filter(|(k, _)| k == &machine_key)
-                        .map(|(_, rid)| *rid)
-                        .or_else(|| {
-                            state
-                                .active_jobs
-                                .get(&machine_key)
-                                .copied()
-                                .filter(|&rid| rid == RECIPE_FIELD_FUEL_ID || rid == RECIPE_OXIDISER_ID)
-                        });
-                    if slot.state == IndustryJobState::Ready
-                        && let Some(rid) = active_fuel_recipe
-                    {
-                        proposals.push(CommandProposal {
-                            priority: 1,
-                            goal_id: "P1:fuel_print".into(),
-                            resource: slot.resource(),
-                            command: ShipCommand::CollectCraft {
-                                machine_key,
-                                recipe_id: rid,
-                                fit: false,
-                            },
-                            reason: format!(
-                                "collect pre-emptive fuel print (recipe {rid})"
-                            ),
-                            non_idempotent_op: None,
-                        });
-                    } else if slot.state == IndustryJobState::Idle
-                        && let Some(action) = headroom.recommended_print
-                        && (last_auto_print_tick == 0
-                            || ticks.saturating_sub(last_auto_print_tick) >= 10)
-                    {
-                        last_auto_print_tick = ticks;
-                        let rid = action.recipe_id();
-                        let runs = action.runs();
-                        proposals.push(CommandProposal {
-                            priority: 1,
-                            goal_id: "P1:fuel_print".into(),
-                            resource: slot.resource(),
-                            command: ShipCommand::StartCraft {
-                                machine_key: machine_key.clone(),
-                                recipe_id: rid,
-                                runs,
-                                keep: Vec::new(),
-                            },
-                            reason: format!(
-                                "pre-emptive fuel print r{rid} x{runs} (ready {:.0} kg < trigger {:.0} kg)",
-                                headroom.ready_fuel_kg, headroom.preemptive_trigger_kg
-                            ),
-                            non_idempotent_op: Some(format!("start_job:{machine_key}:{rid}")),
-                        });
-                        if let Some(ref sink) = base_options.log {
-                            sink.write(
-                                "decision",
-                                "fuel_print",
-                                json!({
-                                    "machine": machine_key,
-                                    "recipe_id": rid,
-                                    "runs": runs,
-                                    "ready_fuel_kg": headroom.ready_fuel_kg,
-                                    "preemptive_trigger_kg": headroom.preemptive_trigger_kg,
-                                    "oxidiser_units": headroom.oxidiser_units,
-                                    "combustible_kg": headroom.combustible_kg,
-                                    "electrolysis_kg": headroom.electrolysis_kg,
-                                }),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        // The game refuses every flight of a ship that cannot move, so in danger it stays, as behind its shield.
-        let mut stays = "";
-        if world.is_held_still() {
-            let orders = proposals.len();
-            proposals.retain(|order| order.resource != ResourceSlot::HullMotion);
-            if proposals.len() < orders {
-                (stays, escape.last_escape_fly) = ("the ship cannot move and stays where it is", None);
-            }
-        }
-        client.log_change("held_still", stays, json!({"reason": stays}));
-
-        // 3. P2..PN GOALS: evaluate every active goal in priority order against live ArbiterWorld
-        //    (suppressed while emergency park-now hold or post-jump Strain settle hold is active).
-        let mut completed_indices = Vec::new();
-        if park_reason.is_none() {
-            let first = want_ship(&state.goals, world.snap.solar_system_id).next().map(|goal| goal.id.clone());
-            for (idx, g) in state.goals.iter_mut().enumerate() {
-                // A round has to wait until it is due, and while a mission before it waits in the middle of its way, for
-                // a print or for charge, because the round would leave the ship in another place.
-                if g.repeats() && first.as_ref() != Some(&g.id) {
-                    continue;
-                }
-                match g.tick(&world, base_options) {
-                    GoalTick::Propose(mut props) => proposals.append(&mut props),
-                    GoalTick::Done => completed_indices.push(idx),
-                    GoalTick::Blocked(_) => {}
-                }
-            }
-        }
-
-        // Retire completed goals and persist level-triggered completion keys.
-        if !completed_indices.is_empty() {
-            for idx in completed_indices.into_iter().rev() {
-                let done = retire(&mut state, idx, &mut status, base_options);
-                dispatch_hooks(&config.hooks, "stack_complete", &done);
-            }
-            let _ = state.save(&state_path);
-        }
-
-        // Emit `decision/mode` on mode transitions ("Escape" | "Mission" | "Rest") for budget/alarm parity.
-        let next_mode: &'static str = if escape.active {
-            "Escape"
-        } else if state.goals.iter().any(|goal| goal.rests_until(Some(world.snap.solar_system_id)).is_none()) {
-            "Mission"
-        } else {
-            "Rest"
-        };
-        if next_mode != current_mode {
-            if let Some(ref sink) = base_options.log {
-                sink.write(
-                    "decision",
-                    "mode",
-                    json!({"from": current_mode, "to": next_mode}),
-                );
-            }
-            current_mode = next_mode;
-        }
-
-        // Orders need the lease, and the lease task to keep it. Without one the next session starts over.
-        anyhow::ensure!(!heartbeat.is_lost(), "the writer lease is no longer held");
-
-        // 4. ARBITRATE: at most ONE command per ResourceSlot per tick, strict priority order.
-        let mut winners = arbitrate(proposals, &blocked_slots);
-        let mut under_way = !winners.is_empty();
-        if under_way && !client.holds_lease() {
-            let refused = client.try_claim(DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S).await.err();
-            let why = refused.map(|error| format!("{error:#}")).unwrap_or_default();
-            client.log_change("lease", &why, json!({"claimed": why.is_empty(), "error": why}));
-            // Another program acts on the ship, so the next look decides anew.
-            if !why.is_empty() {
-                status.last_event = Some(format!("waiting to act: {why}"));
-                winners.clear();
-                escape.forget_orders();
-            }
-        }
-        flown |= winners.iter().any(|win| matches!(win.resource, ResourceSlot::HullMotion | ResourceSlot::CastSlot));
-
-        // What cannot be done beside a step goes before the next one: what the game refused there, because only here
-        // does a refusal count, so that an order it never takes ends its goal, and what is to be fitted.
-        winners.sort_by_key(|win| {
-            let is_to_fit = matches!(win.command, ShipCommand::CollectCraft { fit: true, .. });
-            win.priority > 1 && !is_to_fit && !refused_beside.contains(&win.goal_id)
-        });
-        let mut machines_went_on = false;
-
-        // 5. ACTUATE: execute winning commands sequentially on our single owner pipe.
-        for win in winners {
-            // An order to a machine can take seconds, and a Leap has to be let go of on time.
-            let has_no_time = leap_leg.is_some() || machines_went_on;
-            if has_no_time && matches!(win.resource, ResourceSlot::Printer { .. }) {
-                continue;
-            }
-            let mut blocked = None;
-            // A goal repeats its flight every tick until it arrives, and each order starts it anew.
-            if let ShipCommand::FlyToPoint { point, distance, go_around, into_shade, .. } = win.command {
-                if leap_leg.as_ref().is_some_and(|leap| leap.goal_id == win.goal_id) {
-                    continue;
-                }
-                let gap_m = distance.max(SAME_FLIGHT_M);
-                let same = |to: Vec3, around: bool| around == go_around && norm(sub(point, to)) <= gap_m;
-                if ordered_flight.is_some_and(|(to, around)| same(to, around)) {
-                    let Some(end) = flight_end(client).await else {
-                        continue;
-                    };
-                    let is_blocked = end.starts_with("blocked");
-                    // The ship stands where it was to find shade, or gets no nearer, and is in the sun all the
-                    // same. So the next look has to find it another place.
-                    if into_shade
-                        && (is_blocked || end.starts_with("arrived"))
-                        && !world.snap.is_shaded(limits.sunlit_k)
-                    {
-                        // (the game calls a flight over while the ship still does up to 27 m/s)
-                        if world.snap.speed < 1.0 {
-                            base_options.no_shade.add(client, Some(&win.goal_id), &world.snap, point, &end);
-                            escape.last_escape_fly = None;
-                        }
-                        continue;
-                    }
-                    blocked = is_blocked.then_some(end);
-                }
-            }
-            let moves_ship = matches!(win.resource, ResourceSlot::HullMotion | ResourceSlot::CastSlot)
-                || matches!(win.command, ShipCommand::ExecuteStep { .. } | ShipCommand::Refuel { .. });
-            if moves_ship {
-                ordered_flight = None;
-                if let Some(mut leap) = leap_leg.take() {
-                    leap.leg.release(client).await;
-                }
-            }
-            log_order(&state.goals, &win, base_options);
-            if let Some(ref op) = win.non_idempotent_op {
-                state.pending_intent = Some(PendingIntent {
-                    goal_id: win.goal_id.clone(),
-                    op: op.clone(),
-                    started_ms: now_ms(),
-                });
-                let _ = state.save(&state_path);
-            }
-
-            let mut step_options = exec_options.clone();
-            step_options.atlas = Some(atlas.clone());
-            // The daemon queues `bingo-home` and P0/P1 goals itself, so having no entry in the stack
-            // manifest must not interrupt them.
-            step_options.exempt_from_bingo = win.goal_id == "bingo-home";
-            if !step_options.exempt_from_bingo
-                && !win.goal_id.starts_with("P0:")
-                && !win.goal_id.starts_with("P1:")
-            {
-                step_options.active_goal_id = Some(win.goal_id.clone());
-            }
-
-            let started_ms = now_ms();
-            let exec_res = match blocked {
-                Some(end) if step_options.active_goal_id.is_some() => Err(anyhow!("the flight ended {end}")),
-                _ => {
-                    let command = &win.command;
-                    let step = Box::pin(execute_arbiter_command(client, &world, command, base_hull, &step_options));
-                    // Such a step can keep this loop for minutes, and the machines go on meanwhile.
-                    let is_long = match command {
-                        ShipCommand::JumpGate { .. } => true,
-                        ShipCommand::ExecuteStep { step, .. } => !step.works_machines(),
-                        _ => false,
-                    };
-                    if is_long && step_options.active_goal_id.is_some() {
-                        let work = MachineWork {
-                            state: &mut state,
-                            state_path: &state_path,
-                            failures: &mut goal_failures,
-                            slots: &mut industry_slots,
-                            stack: &mut stack,
-                            status: &mut status,
-                            flying: &win.goal_id,
-                            world: &world,
-                            wants_fuel: want_auto_fuel_print,
-                            options: base_options,
-                            signals: &signals,
-                        };
-                        let flown = Box::pin(work.beside(step, connect)).await;
-                        (machines_went_on, refused_beside) = (flown.looked, flown.refused);
-                        for done in &flown.done {
-                            dispatch_hooks(&config.hooks, "stack_complete", done);
-                        }
-                        flown.step
-                    } else {
-                        step.await
-                    }
-                }
-            };
-
-            match exec_res {
-                Ok(found) => {
-                    // The order of a flight is not its arrival.
-                    if !matches!(win.command, ShipCommand::FlyToPoint { .. }) {
-                        goal_failures.remove(&win.goal_id);
-                    }
-                    match &win.command {
-                        ShipCommand::CollectCraft { machine_key, .. } => {
-                            if auto_fuel_printer_job.as_ref().is_some_and(|(key, _)| key == machine_key) {
-                                auto_fuel_printer_job = None;
-                            }
-                            book_craft(&mut state, &mut industry_slots, &win, base_options);
-                        }
-                        ShipCommand::StartCraft { machine_key, recipe_id, .. } => {
-                            if win.goal_id == "P1:fuel_print" {
-                                auto_fuel_printer_job = Some((machine_key.clone(), *recipe_id));
-                            }
-                            book_craft(&mut state, &mut industry_slots, &win, base_options);
-                        }
-                        ShipCommand::FlyToPoint {
-                            point,
-                            distance,
-                            activate_leap: true,
-                            ..
-                        } => {
-                            if let Some(id) = world.fitted_leap_id.clone() {
-                                let under_fire = close_armed_attacker_needs_leap_first(
-                                    &world.ws,
-                                    !world.snap.aggressors.is_empty(),
-                                );
-                                let leg = if under_fire {
-                                    LeapLeg::away(client, id, *point, &exec_options).await
-                                } else {
-                                    LeapLeg::toward(client, id, *point, *distance, &exec_options).await
-                                };
-                                let goal_id = win.goal_id.clone();
-                                let leap = LeapUnderWay { goal_id, leg, due: Instant::now() };
-                                leap_leg = leap.look(client, base_options).await;
-                            }
-                        }
-                        ShipCommand::FlyToPoint { point, go_around, .. } => {
-                            ordered_flight = Some((*point, *go_around));
-                        }
-                        ShipCommand::SetShipPower { powered: true } => {
-                            poll_cache.invalidate_modules();
-                            fitted_leap_id = None;
-                            fitted_miner_id = None;
-                        }
-                        ShipCommand::UseConsumable { type_name } => {
-                            mark_one_shot_goal_completed(&mut state.goals, &win.goal_id);
-                            if type_name.eq_ignore_ascii_case("Thermal Salve")
-                                && let Some(ref sink) = base_options.log
-                            {
-                                sink.write(
-                                    "decision",
-                                    "salve",
-                                    json!({
-                                        "goal_id": win.goal_id,
-                                        "type": type_name,
-                                        "reason": win.reason,
-                                    }),
-                                );
-                            }
-                        }
-                        ShipCommand::EscapeCast => {
-                            sync_recent_escape_points(&mut state);
-                            let _ = state.save(&state_path);
-                        }
-                        ShipCommand::ExecuteStep { step, .. } if step.repeats() => {
-                            let system = world.snap.solar_system_id;
-                            book_round(&mut state, &win.goal_id, Ok(&found), started_ms, system, base_options);
-                            status.last_event = Some(format!("round_done: {}", win.goal_id));
-                            let _ = state.save(&state_path);
-                        }
-                        ShipCommand::ExecuteStep { .. } | ShipCommand::Refuel { .. } => {
-                            mark_one_shot_goal_completed(&mut state.goals, &win.goal_id);
-                        }
-                        _ => {}
-                    }
-                }
-                Err(err) => {
-                    let err_text = format!("{err:#}");
-                    if matches!(win.command, ShipCommand::EscapeCast) {
-                        escape.note_cast_failed(world.now_ms);
-                    }
-                    // An aimed gun that cannot fire now will not before the escape ends.
-                    if matches!(win.command, ShipCommand::EngageTarget { .. }) && world.fitted_weapon_aimed {
-                        escape.gun_out = true;
-                    }
-                    let removed_from_manifest = err_text.contains("removed from stack manifest");
-                    if removed_from_manifest {
-                        state.goals.retain(|g| g.id != win.goal_id);
-                        goal_failures.remove(&win.goal_id);
-                        let _ = state.save(&state_path);
-                        status.last_event =
-                            Some(format!("goal_removed: {}", win.goal_id));
-                        if let Some(ref sink) = base_options.log {
-                            sink.write(
-                                "decision",
-                                "goal_removed",
-                                json!({"goal_id": win.goal_id, "reason": "removed from stack manifest"}),
-                            );
-                        }
-                    }
-                    let interrupted_by_control = removed_from_manifest
-                        || stop_requested(&config.control_file).is_some()
-                        || swap_requested(&config.control_file).is_some()
-                        || park_requested(&config.control_file).is_some();
-                    if !interrupted_by_control
-                        && !win.goal_id.starts_with("P0:")
-                        && !win.goal_id.starts_with("P1:")
-                    {
-                        let before = goal_failures.remove(&win.goal_id);
-                        let count = before.as_ref().map_or(1, |last| last.attempts + 1);
-                        let failure = GoalFailure {
-                            attempts: count,
-                            started_ms,
-                            error: err_text.clone(),
-                            changes: signals.changes.load(Ordering::Acquire),
-                            position: world.snap.position,
-                        };
-                        let repeats = before.is_some_and(|last| failure.repeats(&last));
-                        goal_failures.insert(win.goal_id.clone(), failure);
-                        let is_bingo_fuel = err_text.contains("bingo_fuel:");
-                        let fatal_params = err_text.contains("invalid_params")
-                            || err_text.contains("-32602")
-                            || err_text.contains("refuel loaded 0 kg across")
-                            || err_text.contains("cast destination unreachable")
-                            || err_text.contains("cast split refused")
-                            || err_text.contains("cast quote refused")
-                            || err_text.contains("no harvestable")
-                            || err_text.contains(NO_TARGET)
-                            || err_text.contains(CAUGHT_BY_OTHERS)
-                            || err_text.contains(LEFT_BEHIND)
-                            || is_bingo_fuel;
-                        let displaced_by_escape_cast = err_text.contains("CastToColdSpace")
-                            || err_text.contains("CastToShade")
-                            || err_text.contains("CastAway");
-                        if let Some(ref sink) = base_options.log {
-                            sink.write(
-                                "decision",
-                                "goal_error",
-                                json!({
-                                    "goal_id": win.goal_id,
-                                    "attempt": count,
-                                    "error": err_text,
-                                }),
-                            );
-                        }
-                        let gives_up = fatal_params
-                            || displaced_by_escape_cast
-                            || repeats
-                            || count >= MAX_GOAL_CONSECUTIVE_FAILURES;
-                        let system = world.snap.solar_system_id;
-                        let comes_back = gives_up
-                            && book_round(&mut state, &win.goal_id, Err(&err_text), started_ms, system, base_options);
-                        if gives_up {
-                            let what = if comes_back { "round_ended_early" } else { "goal_failed" };
-                            status.last_event = Some(format!("{what}: {}: {err_text}", win.goal_id));
-                            goal_failures.remove(&win.goal_id);
-                            if !comes_back
-                                && let Some(pos) = state.goals.iter().position(|g| g.id == win.goal_id)
-                            {
-                                let dropped = state.goals.remove(pos);
-                                if let Some(sha) = dropped.mission_sha256 {
-                                    state
-                                        .completed_missions
-                                        .insert(format!("{}:{sha}", dropped.id));
-                                }
-                            }
-                            let _ = state.save(&state_path);
-                        }
-                        if gives_up && !state.goals.iter().any(|g| g.id == win.goal_id && g.comes_home()) {
-                            let payload = json!({
-                                "goal_id": win.goal_id,
-                                "attempts": count,
-                                "fatal_invalid_params": fatal_params,
-                                "displaced_by_escape_cast": displaced_by_escape_cast,
-                                "same_failure_again": repeats,
-                                "error": err_text,
-                            });
-                            if !comes_back {
-                                if let Some(ref sink) = base_options.log {
-                                    sink.write("decision", "goal_failed", payload.clone());
-                                }
-                                dispatch_hooks(&config.hooks, "goal_failed", &payload);
-                            }
-                            if is_bingo_fuel {
-                                dispatch_hooks(&config.hooks, "bingo_fuel", &payload);
-                                if live_overlay.fuel.uses_route_home()
-                                    && !state.goals.iter().any(|g| g.id == "bingo-home")
-                                {
-                                    let steps = vec![crate::step::MissionStep {
-                                        step: Step::GoHome {
-                                            system_id: None,
-                                            system_name: None,
-                                            point: None,
-                                            refuel: true,
-                                            shade: true,
-                                        },
-                                        note: Some("route-aware bingo-fuel return home".into()),
-                                        risk: crate::step::RiskOverrides::default(),
-                                    }];
-                                    if let Some(home_goal) =
-                                        mission_to_active_goal("bingo-home", 1, "route", &steps)
-                                    {
-                                        state.goals.push(home_goal);
-                                        state.goals.sort_by_key(|g| g.priority);
-                                        let _ = state.save(&state_path);
-                                        status.last_event =
-                                            Some("bingo_home_queued: route".into());
-                                        if let Some(ref sink) = base_options.log {
-                                            sink.write(
-                                                "decision",
-                                                "bingo_home_queued",
-                                                json!({
-                                                    "triggered_by_goal": win.goal_id,
-                                                    "mode": "route",
-                                                    "home_system_id": live_overlay.fuel.home_system_id,
-                                                    "home_system_name": live_overlay.fuel.home_system_name,
-                                                    "home_point": live_overlay.fuel.home_point,
-                                                    "error": err_text,
-                                                }),
-                                            );
-                                        }
-                                    }
-                                } else if let Some(ref home_path) = live_overlay.fuel.home_mission
-                                    && !state.goals.iter().any(|g| g.id == "bingo-home")
-                                {
-                                    match crate::mission::parse_mission_doc_file(
-                                        Path::new(home_path),
-                                        &BTreeMap::new(),
-                                    ) {
-                                        Ok(doc) => {
-                                            let sha = mission_sha256(&doc).unwrap_or_default();
-                                            if let Some(home_goal) = mission_to_active_goal(
-                                                "bingo-home",
-                                                1,
-                                                &sha,
-                                                &doc.steps,
-                                            ) {
-                                                state.goals.push(home_goal);
-                                                state.goals.sort_by_key(|g| g.priority);
-                                                let _ = state.save(&state_path);
-                                                status.last_event = Some(format!(
-                                                    "bingo_home_queued: {home_path}"
-                                                ));
-                                                if let Some(ref sink) = base_options.log {
-                                                    sink.write(
-                                                        "decision",
-                                                        "bingo_home_queued",
-                                                        json!({
-                                                            "triggered_by_goal": win.goal_id,
-                                                            "home_mission": home_path,
-                                                            "error": err_text,
-                                                        }),
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        Err(home_err) => {
-                                            if let Some(ref sink) = base_options.log {
-                                                sink.write(
-                                                    "decision",
-                                                    "bingo_home_error",
-                                                    json!({
-                                                        "home_mission": home_path,
-                                                        "error": format!("{home_err:#}"),
-                                                    }),
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if !world.snap.is_shaded(limits.sunlit_k) {
-                                seek_shade_after_failure =
-                                    Some(format!("post-failure shade seek ({})", win.goal_id));
-                            }
-                        }
-                    }
-                }
-            }
-
-            if win.non_idempotent_op.is_some() {
-                state.pending_intent = None;
-                let _ = state.save(&state_path);
-            }
-        }
-
-        // While nothing is under way, other programs may act on the ship.
-        under_way |= escape.active && !world.is_held_still();
-        under_way |= leap_leg.is_some() || want_ship(&state.goals, world.snap.solar_system_id).next().is_some();
-        if !under_way && client.holds_lease() {
-            flown = flown && (world.ws.leaping || flight_end(client).await.is_none());
-            if !flown {
-                let _ = client.release().await;
-            }
-        }
-
-        write_daemon_status(&config.status_file, &status);
-
-        // Wait up to tick_interval (default 1 s) or wake in <1 ms on urgent Pipe 1 events.
-        let tick_ends = tick_started + config.tick_interval;
-        let flees = leap_leg.as_ref().is_some_and(|leap| leap.goal_id == "P0:safety");
-        leap_leg = wait_for_tick(tick_ends, leap_leg, &signals, client, base_options).await;
-        escape.has_fled |= flees && leap_leg.is_none();
-    }
-}
-
-/// Waits for the next event, at most until `tick_ends`. A Leap under way gets its looks on time
-/// meanwhile, and the wait ends when it is over.
-async fn wait_for_tick(
-    tick_ends: Instant,
-    mut leap_leg: Option<LeapUnderWay>,
-    signals: &EventSignals,
-    client: &mut impl GhostClient,
-    options: &RunOptions,
-) -> Option<LeapUnderWay> {
-    loop {
-        let due = leap_leg.as_ref().map_or(tick_ends, |leap| leap.due.min(tick_ends));
-        let woken = signals.wait_or_timeout(due - Instant::now()).await;
-        if woken || Instant::now() >= tick_ends {
-            return leap_leg;
-        }
-        leap_leg = Some(leap_leg?.look(client, options).await?);
-    }
-}
-
-/// A Leap the daemon is flying.
-struct LeapUnderWay {
-    /// The goal it belongs to.
-    goal_id: String,
-    leg: LeapLeg,
-    /// When the leg wants its next look.
-    due: Instant,
-}
-
-impl LeapUnderWay {
-    /// Engages or releases the Leap when a look is due. `None` once the leg is over.
-    async fn look(mut self, client: &mut impl GhostClient, options: &RunOptions) -> Option<Self> {
-        if Instant::now() < self.due {
-            return Some(self);
-        }
-        match self.leg.look(client).await {
-            Ok(LegState::Flying(wait) | LegState::Coasting(wait)) => {
-                self.due = Instant::now() + wait;
-                Some(self)
-            }
-            ended => {
-                log_leap_refusal(options, &ended);
-                self.leg.release(client).await;
-                None
-            }
-        }
-    }
-}
-
-fn log_leap_refusal(options: &RunOptions, outcome: &Result<LegState>) {
-    if let (Some(sink), Ok(LegState::Refused(err))) = (&options.log, outcome) {
-        sink.write(
-            "decision",
-            "leap_activate_error",
-            json!({"error": format!("{err:#}")}),
-        );
-    }
-}
-
 /// Logs an order before it goes out, with the step of the goal it belongs to.
 pub(crate) fn log_order(goals: &[ActiveGoal], order: &CommandProposal, options: &RunOptions) {
     let Some(sink) = &options.log else { return };
@@ -3621,14 +1736,6 @@ pub(crate) fn log_order(goals: &[ActiveGoal], order: &CommandProposal, options: 
             "steps": steps,
         }),
     );
-}
-
-/// Lets the steps go by what the overlay says now.
-fn take_overlay(options: &mut RunOptions, overlay: &LocalOverlay, limits: &SafetyLimits) {
-    options.limits = limits.clone();
-    options.avoid_zones = overlay.avoid_zones.clone();
-    options.fuel_policy = overlay.fuel.clone();
-    options.creches = overlay.creches.clone();
 }
 
 /// Carries out an order. The answer is the game's, or what a step has found.
@@ -3789,53 +1896,12 @@ pub(crate) async fn execute_arbiter_command(
     }
 }
 
-fn record_recent_contact_pos(entries: &mut Vec<(Vec3, Instant)>, pos: Vec3, now: Instant) {
-    if !pos.iter().all(|c| c.is_finite()) {
-        return;
-    }
-    if let Some((_, ts)) = entries.iter_mut().find(|(p, _)| norm(sub(*p, pos)) < 5_000.0) {
-        *ts = now;
-        return;
-    }
-    entries.push((pos, now));
-    if entries.len() > 32 {
-        entries.remove(0);
-    }
-}
-
-fn record_recent_escape_occluder(
-    entries: &mut Vec<(String, Instant)>,
-    occluder_id: String,
-    now: Instant,
-) {
-    if occluder_id.is_empty() {
-        return;
-    }
-    if let Some((_, ts)) = entries.iter_mut().find(|(id, _)| *id == occluder_id) {
-        *ts = now;
-        return;
-    }
-    entries.push((occluder_id, now));
-    if entries.len() > 16 {
-        entries.remove(0);
-    }
-}
-
-fn sync_recent_escape_points(state: &mut ArbiterState) {
-    let mut pts = recent_escape_points();
-    if pts.len() > 8 {
-        let drop_n = pts.len() - 8;
-        pts.drain(0..drop_n);
-    }
-    state.recent_escape_points = pts;
-}
-
 /// The goals that want the ship now, the most urgent one first.
-fn want_ship(goals: &[ActiveGoal], solar_system_id: u64) -> impl Iterator<Item = &ActiveGoal> {
+pub(crate) fn want_ship(goals: &[ActiveGoal], solar_system_id: u64) -> impl Iterator<Item = &ActiveGoal> {
     goals.iter().filter(move |goal| !goal.background && goal.rests_until(Some(solar_system_id)).is_none())
 }
 
-fn active_step_parked_ok(goals: &[ActiveGoal], solar_system_id: u64) -> Option<usize> {
+pub(crate) fn active_step_parked_ok(goals: &[ActiveGoal], solar_system_id: u64) -> Option<usize> {
     want_ship(goals, solar_system_id).find_map(|goal| match current_step(&goal.goal)? {
         GoalKind::DelegatedStep { parked_ok, .. } => *parked_ok,
         _ => None,
@@ -3858,53 +1924,26 @@ fn current_step_mut(goal: &mut GoalKind) -> Option<&mut GoalKind> {
 }
 
 /// Whether the step of the first goal that wants the ship keeps it inside a structure.
-fn is_indoors(goals: &[ActiveGoal], solar_system_id: u64) -> bool {
+pub(crate) fn is_indoors(goals: &[ActiveGoal], solar_system_id: u64) -> bool {
     let step = want_ship(goals, solar_system_id).next().and_then(|goal| current_step(&goal.goal));
     matches!(step, Some(GoalKind::DelegatedStep { step, .. }) if step.is_indoors())
 }
 
 /// Whether the step that a goal is at can be done in one place only, without looking who is there.
-fn goes_to_a_place(goal: &GoalKind) -> bool {
+pub(crate) fn goes_to_a_place(goal: &GoalKind) -> bool {
     let step = current_step(goal);
     step.is_some_and(|step| matches!(step, GoalKind::FlyToPoint { .. } | GoalKind::JumpGate { .. }))
 }
 
 /// Whether the step that a goal is at takes the ship on from wherever an escape has left it.
-fn flies_on(goal: &GoalKind) -> bool {
+pub(crate) fn flies_on(goal: &GoalKind) -> bool {
     let stays = |step: &GoalKind| {
         matches!(step, GoalKind::CraftOrder { .. } | GoalKind::FinishOrders | GoalKind::WaitUntil { .. })
     };
     !goes_to_a_place(goal) && current_step(goal).is_some_and(|step| !stays(step))
 }
 
-fn goal_pending_harvest_info(goal: &GoalKind) -> Option<(String, f64)> {
-    match goal {
-        GoalKind::DelegatedStep { step, .. } => match step.as_ref() {
-            Step::Harvest {
-                kind,
-                search_range_m,
-                ..
-            } => Some((
-                kind.clone(),
-                search_range_m.unwrap_or(crate::exec::harvest::DEFAULT_HARVEST_SEARCH_RANGE_M),
-            )),
-            _ => None,
-        },
-        GoalKind::Sequence { steps, cursor } => {
-            steps.get(*cursor).and_then(goal_pending_harvest_info)
-        }
-        _ => None,
-    }
-}
-
-fn pending_foreground_harvest_info(goals: &[ActiveGoal]) -> Option<(String, f64)> {
-    goals
-        .iter()
-        .filter(|g| !g.background)
-        .find_map(|g| goal_pending_harvest_info(&g.goal))
-}
-
-fn goal_contains_craft(kind: &GoalKind) -> bool {
+pub(crate) fn goal_contains_craft(kind: &GoalKind) -> bool {
     match kind {
         GoalKind::CraftOrder { .. } | GoalKind::FinishOrders => true,
         GoalKind::Sequence { steps, .. } => steps.iter().any(goal_contains_craft),
@@ -3919,7 +1958,7 @@ fn craft_order(goal: &mut ActiveGoal) -> Option<&mut GoalKind> {
 
 /// Books a round that is over and comes back. It ended with what it found, or early because of an error. From one that
 /// ended early the ship comes home first, and that is booked in the same way. Returns whether the goal is such a round.
-fn book_round(
+pub(crate) fn book_round(
     state: &mut ArbiterState,
     goal_id: &str,
     end: Result<&Value, &str>,
@@ -3967,6 +2006,10 @@ pub(crate) struct StackWatch {
 }
 
 impl StackWatch {
+    pub(crate) fn new(path: std::path::PathBuf) -> Self {
+        Self { path, ..Self::default() }
+    }
+
     /// Sets the goals by the stack file when it has changed: those that are gone from it or whose mission is another
     /// one now go, and the new ones come. A finished mission stays finished for as long as the file lists it. The goal
     /// `flying` has a step under way, and changes only after that. Returns whether the file has changed.
@@ -4037,15 +2080,12 @@ impl StackWatch {
 /// Returns what the hooks are told.
 pub(crate) fn retire(state: &mut ArbiterState, idx: usize, status: &mut DaemonStatus, options: &RunOptions) -> Value {
     let done = state.goals.remove(idx);
-    if let Some(sha) = done.mission_sha256 {
-        state.completed_missions.insert(format!("{}:{sha}", done.id));
-    }
     status.stack_runs += 1;
     status.last_event = Some(format!("goal_done: {}", done.id));
-    if let Some(sink) = &options.log {
-        sink.write("decision", "mission_done", json!({"goal_id": done.id}));
-    }
-    json!({"goal_id": done.id, "priority": done.priority})
+    options.log_decision("mission_done", json!({"goal_id": done.id}));
+    let told = json!({"goal_id": done.id, "priority": done.priority});
+    state.remember(done);
+    told
 }
 
 /// Books a job that was started, or whose output was collected. The batch counts for the goal that started it,
@@ -4095,7 +2135,7 @@ pub(crate) fn book_craft(
     }
 }
 
-fn mark_one_shot_goal_completed(goals: &mut [ActiveGoal], goal_id: &str) {
+pub(crate) fn mark_one_shot_goal_completed(goals: &mut [ActiveGoal], goal_id: &str) {
     for goal in goals.iter_mut().filter(|goal| goal.id == goal_id) {
         if let Some(
             GoalKind::UseItem { completed, .. }
@@ -4148,11 +2188,18 @@ pub(crate) async fn no_connection() -> Result<gmind_client::MockClient> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::{DAEMON_LEASE_RENEW_S, DEFAULT_DEADMAN_TIMEOUT_S, PluginHook};
+    use crate::daemon::{
+        DAEMON_LEASE_RENEW_S, DEFAULT_DEADMAN_TIMEOUT_S, DaemonConfig, EventSignals, LeaseHeartbeat, PluginHook,
+    };
     use crate::exec::leap_game::{LeapGame, PRINTER_ID};
+    use crate::fuel::RECIPE_FIELD_FUEL_ID;
+    use crate::overlay::{LocalOverlay, load_overlay_from};
+    use crate::session::run_arbiter_daemon_session;
     use crate::telemetry::LoggingClient;
+    use ghost_world::atlas::Atlas;
     use ghost_world::shapes::{add, normalize, scale};
     use gmind_client::{GameError, MockClient};
+    use std::sync::Arc;
     use std::time::Duration;
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -7607,38 +5654,6 @@ mod tests {
         let verdicts = named(&log, "group_fire");
         assert!(verdicts.iter().all(|verdict| verdict["verdict"] == "stay"), "{verdicts:?}");
         assert!(verdicts[0]["held_s"].as_f64().unwrap() > 6.0, "{verdicts:?}");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn the_wait_for_the_next_tick_ends_with_an_event_or_with_the_leap() {
-        let (signals, options) = (EventSignals::new(), RunOptions::default());
-        let mut client = MockClient::new();
-        client.set_default("get_ship_state", json!({"position": [1.0e6, 0.0, 0.0], "speed": 0.0}));
-        client.set_default("get_flight_input", json!({"forward": [-1.0, 0.0, 0.0]}));
-        let tick = Duration::from_secs(1);
-        let looks = |client: &MockClient| {
-            client.history().iter().filter(|call| call.command == "get_flight_input").count()
-        };
-
-        let started = Instant::now();
-        let leg = LeapLeg::toward(&mut client, json!(1), [0.0; 3], 0.0, &RunOptions::default()).await;
-        let leap = LeapUnderWay { goal_id: "flight".into(), leg, due: started + tick / 2 };
-        let leap = leap.look(&mut client, &options).await;
-        assert_eq!(looks(&client), 0, "it looked before the look was due");
-
-        signals.ingest(&json!({"event": "came_to_rest", "payload": {}}), None);
-        let leap = wait_for_tick(started + tick, leap, &signals, &mut client, &options).await;
-        assert!(leap.is_some() && started.elapsed().is_zero(), "the event did not end the wait");
-
-        // The game refuses the Leap at the first look.
-        client.push_error("activate_module", GameError::new(-32000, "client", "no capacitor"));
-        let leap = wait_for_tick(started + tick, leap, &signals, &mut client, &options).await;
-        assert!(leap.is_none());
-        assert_eq!((looks(&client), started.elapsed()), (1, tick / 2), "the next tick is late");
-
-        let leap = wait_for_tick(started + tick, None, &signals, &mut client, &options).await;
-        assert!(leap.is_none());
-        assert_eq!(started.elapsed(), tick);
     }
 
     fn named(log: &[Value], name: &str) -> Vec<Value> {
