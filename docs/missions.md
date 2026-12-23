@@ -10,7 +10,7 @@ Missions can be written as bare JSON arrays of `{"do": ...}` steps, `format: 1` 
 mission "Nearest Asteroid Shade"
 description "Fly into the anti-sun shadow behind the nearest asteroid and hold"
 format 1
-allow scopes observe, nav
+allow scopes observe, nav, ship
 allow actions travel, wait
 param wait_s: seconds = 30 [5..180]
 ---
@@ -29,7 +29,7 @@ gmind steps
 gmind steps --schema > gmind-mission.schema.json
 ```
 
-`lint` refuses unknown step kinds, unknown fields, non-ASCII or Unicode bidirectional override characters, and any step whose required scopes or action exceed the top `allow` block. With `--strict`, it also rejects hardcoded ball or module IDs, raw `call` steps, and risk-override fields.
+`lint` refuses unknown step kinds, unknown fields, non-ASCII or Unicode bidirectional override characters, and any step whose required scopes or action exceed the top `allow` block. That counts what a step does on its way: a flight can Leap, and a cast can refuel or be broken off, so both need the `ship` scope besides `nav`. Only `shade`, `undock` and `backtrack` move the ship without it. With `--strict`, it also rejects hardcoded ball or module IDs, raw `call` steps, and risk-override fields.
 
 ## Local overlay and planning
 

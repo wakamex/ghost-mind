@@ -437,7 +437,7 @@ async fn end_to_end_cli_over_framed_unix_socket() {
     let gmind_mission_path = home.join("shade.gmind");
     std::fs::write(
         &gmind_mission_path,
-        "mission \"E2E Shade\"\nformat 1\nallow scopes observe, nav\nallow actions travel, wait\nparam wait_s: seconds = 1 [0..60]\n---\ntravel category:Asteroid shade\nwait $wait_s\n",
+        "mission \"E2E Shade\"\nformat 1\nallow scopes observe, nav, ship\nallow actions travel, wait\nparam wait_s: seconds = 1 [0..60]\n---\ntravel category:Asteroid shade\nwait $wait_s\n",
     )
     .unwrap();
     let plan_path = home.join("e2e.plan.json");

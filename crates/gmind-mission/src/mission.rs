@@ -1381,38 +1381,39 @@ fn parse_comma_list(tokens: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Returns the Ghost Protocol scopes required to execute `step`.
+/// Returns the Ghost Protocol scopes required to execute `step`, with those for what it does on the way: a Leap,
+/// a refuel, a directional scan and the end of a cast before its time all need `ship`.
 pub fn step_required_scopes(step: &Step) -> &'static [&'static str] {
     match step {
-        Step::Wait { .. } | Step::Recharge { .. } | Step::ScoutSystem { .. } => &["observe"],
-        Step::Travel { .. }
+        Step::Shade { .. } | Step::Undock {} | Step::Backtrack { .. } => &["observe", "nav"],
+        Step::Dock { take: false, .. }
+        | Step::Travel { .. }
         | Step::Route { .. }
-        | Step::Shade { .. }
-        | Step::Dock { .. }
-        | Step::Undock {}
         | Step::Cast { .. }
         | Step::LaidCast { .. }
         | Step::StaticCast { .. }
         | Step::Jump { .. }
-        | Step::Backtrack { .. }
-        | Step::GoHome { .. } => &["observe", "nav"],
-        Step::CrecheExit {} => &["observe", "nav", "cargo", "ship"],
+        | Step::GoHome { .. }
+        | Step::BoardShip { .. } => &["observe", "nav", "ship"],
+        Step::Dock { .. }
+        | Step::CrecheExit {}
+        | Step::TakeNearby { .. }
+        | Step::LootNearby { .. }
+        | Step::WreckRound { .. } => &["observe", "nav", "cargo", "ship"],
         Step::Use { .. }
         | Step::Refuel { .. }
         | Step::Install { .. }
         | Step::InstallExterior { .. }
         | Step::Uninstall { .. }
         | Step::SetModuleOnline { .. }
-        | Step::BoardShip { .. }
         | Step::SetAssemblyPower { .. }
-        | Step::SetAssemblyModuleOnline { .. } => &["observe", "ship"],
-        Step::TakeNearby { .. } | Step::LootNearby { .. } | Step::WreckRound { .. } => {
-            &["observe", "nav", "cargo"]
+        | Step::SetAssemblyModuleOnline { .. }
+        | Step::ScoutSystem { refuel: Some(true), .. } => &["observe", "ship"],
+        Step::Wait { .. } | Step::Recharge { .. } | Step::ScoutSystem { .. } => &["observe"],
+        Step::Harvest { .. } | Step::Extract { .. } | Step::Craft { fit: true, .. } => {
+            &["observe", "nav", "cargo", "industry", "ship"]
         }
-        Step::Craft { fit: true, .. } => &["observe", "nav", "cargo", "industry", "ship"],
-        Step::Harvest { .. } | Step::Extract { .. } | Step::Craft { .. } | Step::FinishOrders { .. } => {
-            &["observe", "nav", "cargo", "industry"]
-        }
+        Step::Craft { .. } | Step::FinishOrders { .. } => &["observe", "nav", "cargo", "industry"],
         Step::KiteDrill { .. } => &["observe", "nav", "ship", "combat"],
         Step::Call { .. } => &["observe"],
     }
@@ -2483,14 +2484,30 @@ uninstall "Leap Booster"
     }
 
     #[test]
-    fn a_step_that_refits_the_ship_needs_the_ship_scope() {
-        let needs_ship = |step: &str| {
-            let text = format!("mission \"Refit\"\nallow scopes observe, nav, cargo, industry\n---\n{step}\n");
+    fn a_header_names_the_scope_of_what_a_step_does_on_its_way() {
+        let lacks = |step: &str, scopes: &str| {
+            let text = format!("mission \"Trip\"\nallow scopes {scopes}\n---\n{step}\n");
             let diags = check_mission_permissions(&parse_mission_doc_str(&text).unwrap());
-            diags.iter().any(|d| d.code == "permission_exceeded" && d.message.contains("\"ship\""))
+            diags.iter().any(|d| d.code == "permission_exceeded")
         };
-        let craft = "craft \"Printer\" recipe=68";
-        assert!(needs_ship(&format!("{craft} fit")) && needs_ship("creche_exit") && !needs_ship(craft));
+        // They can Leap, refuel, scan, refit the ship or break off a cast.
+        for step in [
+            "travel type:Barge gap=2000", "travel category:Asteroid shade", "travel point 1 2 3", "route 1 2 3",
+            "dock category:Station", "dock category:Station take", "board_ship assembly:\"Barge 1\"", "cast gate_to:\"SYS-B\"",
+            "laid_cast point 1 2 3", "static_cast assembly:\"Field Caster\"", "jump gate_to:\"SYS-B\"", "go_home",
+            "take_nearby Can", "loot_nearby", "wreck_round", "harvest Grist stock=9 yields=\"Floe:1\"", "extract want=9",
+            "scout_system refuel", "creche_exit", "craft \"Printer\" recipe=68 fit",
+        ] {
+            let but_ship = "observe, nav, cargo, industry";
+            assert!(lacks(step, but_ship) && !lacks(step, &format!("{but_ship}, ship")), "{step}");
+        }
+        for step in ["shade", "undock", "backtrack", "wait 5", "scout_system", "craft \"Printer\" recipe=68", "finish_orders"] {
+            assert!(!lacks(step, "observe, nav, cargo, industry"), "{step}");
+        }
+        // Boarding starts with a flight, and what a dock holds goes into the hold.
+        assert!(lacks("board_ship assembly:\"Barge 1\"", "observe, ship"));
+        assert!(lacks("dock category:Station take", "observe, nav, ship"));
+        assert!(!lacks("dock category:Station", "observe, nav, ship"));
     }
 
     #[test]
@@ -2504,7 +2521,7 @@ uninstall "Leap Booster"
         let src = r#"
 mission "Gate Mine and Craft"
 format 1
-allow scopes observe, nav, cargo, industry
+allow scopes observe, nav, cargo, ship, industry
 allow actions cast, jump, harvest, craft, shade
 require module "Cutting Laser"
 require salves >= 2
@@ -2591,7 +2608,7 @@ shade
         let src = r#"
 mission "Return Home"
 format 1
-allow scopes observe, nav
+allow scopes observe, nav, ship
 allow actions go_home
 ---
 go_home

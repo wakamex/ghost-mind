@@ -694,7 +694,7 @@ mod tests {
             officers,
             peers: Vec::new(),
         };
-        let mission_body = "mission \"Quick Shade\"\nallow scopes observe, nav\n---\ntravel category:Asteroid shade\nwait 15\n";
+        let mission_body = "mission \"Quick Shade\"\nallow scopes observe, nav, ship\n---\ntravel category:Asteroid shade\nwait 15\n";
         let signed_body = kp
             .sign_mission_text(mission_body, Some("FleetLead".into()))
             .unwrap();

@@ -996,7 +996,7 @@ mod tests {
         let mut client = MockClient::new();
         seed_space(&mut client);
         let mission = parse_mission_doc_str(
-            "mission \"Safe Shade\"\nallow scopes observe, nav\n---\ntravel category:Asteroid shade\n",
+            "mission \"Safe Shade\"\nallow scopes observe, nav, ship\n---\ntravel category:Asteroid shade\n",
         )
         .unwrap();
         let overlay = LocalOverlay {
@@ -1019,7 +1019,7 @@ mod tests {
         let mut client = MockClient::new();
         seed_space(&mut client);
         let mission = parse_mission_doc_str(
-            "mission \"Safe Shade\"\nallow scopes observe, nav\n---\ntravel category:Asteroid shade\n",
+            "mission \"Safe Shade\"\nallow scopes observe, nav, ship\n---\ntravel category:Asteroid shade\n",
         )
         .unwrap();
         let overlay = LocalOverlay::default();
@@ -1056,7 +1056,7 @@ mod tests {
         let mut client = MockClient::new();
         seed_space(&mut client);
         let steps = "travel point 20000 0 0\nroute 20000 0 0\nshade clearance=400\ntravel category:Asteroid shade";
-        let mission = format!("mission \"Ways\"\nallow scopes observe, nav\n---\n{steps}\n");
+        let mission = format!("mission \"Ways\"\nallow scopes observe, nav, ship\n---\n{steps}\n");
         let mission = parse_mission_doc_str(&mission).unwrap();
         let opts = RunOptions::default();
         let plan = build_plan(&mut client, &mission, &LocalOverlay::default(), &opts).await.unwrap();
@@ -1076,7 +1076,7 @@ mod tests {
         let mut client = MockClient::new();
         seed_space(&mut client);
         let sunlit_mission = parse_mission_doc_str(
-            "mission \"Unsafe Sunlit\"\nallow scopes observe, nav\n---\nroute 20000 0 0\n",
+            "mission \"Unsafe Sunlit\"\nallow scopes observe, nav, ship\n---\nroute 20000 0 0\n",
         )
         .unwrap();
         let err = build_plan(&mut client, &sunlit_mission, &LocalOverlay::default(), &RunOptions::default())
@@ -1103,7 +1103,7 @@ mod tests {
             }),
         );
         let harvest_mission = parse_mission_doc_str(
-            "mission \"Overfull\"\nallow scopes observe, nav, cargo, industry\n---\nharvest Silicate stock=500\nshade\n",
+            "mission \"Overfull\"\nallow scopes observe, nav, cargo, ship, industry\n---\nharvest Silicate stock=500\nshade\n",
         )
         .unwrap();
         let err2 = build_plan(&mut client2, &harvest_mission, &LocalOverlay::default(), &RunOptions::default())
@@ -1122,7 +1122,7 @@ mod tests {
             }),
         );
         let long_sun_mission = parse_mission_doc_str(
-            "mission \"Long Sunlit Leg\"\nrequire salves >= 3\nallow scopes observe, nav\n---\ntravel category:Asteroid shade\n",
+            "mission \"Long Sunlit Leg\"\nrequire salves >= 3\nallow scopes observe, nav, ship\n---\ntravel category:Asteroid shade\n",
         )
         .unwrap();
         let err3 = build_plan(&mut client3, &long_sun_mission, &LocalOverlay::default(), &RunOptions::default())

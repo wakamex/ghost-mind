@@ -818,7 +818,7 @@ mod tests {
         let mission_src = r#"
 mission "Belt Shade Run"
 format 1
-allow scopes observe, nav
+allow scopes observe, nav, ship
 allow actions travel, wait
 param wait_s: seconds = 30 [5..120]
 ---

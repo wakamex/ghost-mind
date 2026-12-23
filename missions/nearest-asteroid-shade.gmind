@@ -2,7 +2,7 @@
 mission "Nearest Asteroid Shade"
 description "Fly into the anti-sun shadow behind the nearest asteroid and hold"
 format 1
-allow scopes observe, nav
+allow scopes observe, nav, ship
 allow actions travel, wait
 param wait_s: seconds = 30 [5..180]
 ---

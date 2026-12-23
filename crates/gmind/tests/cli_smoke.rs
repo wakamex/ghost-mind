@@ -721,7 +721,7 @@ fn atlas_and_daemon_cli_helpers_work_offline() {
     std::fs::create_dir_all(&pack_src).unwrap();
     std::fs::write(
         pack_src.join("shade-hold.gmind"),
-        "mission \"Tribe Shade Hold\"\nallow scopes observe, nav\n---\ntravel category:Asteroid shade\nwait 10\n",
+        "mission \"Tribe Shade Hold\"\nallow scopes observe, nav, ship\n---\ntravel category:Asteroid shade\nwait 10\n",
     )
     .unwrap();
     let imp = Command::new(gmind_bin())

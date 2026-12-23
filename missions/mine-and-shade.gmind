@@ -2,7 +2,7 @@
 mission "Mine and Shade"
 description "Mine matching asteroids with beam-corridor checks, then park in shade"
 format 1
-allow scopes observe, nav, cargo, industry
+allow scopes observe, nav, cargo, ship, industry
 allow actions harvest, shade, wait
 require module "Cutting Laser"
 param rock_kind: string = "Bone"

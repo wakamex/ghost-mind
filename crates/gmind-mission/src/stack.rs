@@ -1878,7 +1878,7 @@ mod tests {
             r#"
 mission "Shade Travel"
 format 1
-allow scopes observe, nav
+allow scopes observe, nav, ship
 allow actions travel, wait
 ---
 travel category:Asteroid shade
@@ -1939,7 +1939,7 @@ allow actions craft
 craft "Emergency Printer" recipe=99 runs=1
 "#,
         );
-        let repeats = "mission \"Rounds\"\nformat 1\nallow scopes observe, nav, cargo\nallow actions wreck_round\n---\nwreck_round repeat\n";
+        let repeats = "mission \"Rounds\"\nformat 1\nallow scopes observe, nav, cargo, ship\nallow actions wreck_round\n---\nwreck_round repeat\n";
         let refused = merge_mission_stack(&[craft_b.clone(), make_mission("Rounds", 1, repeats)]).unwrap_err();
         assert!(format!("{refused:#}").contains("only the daemon does"), "{refused:#}");
         let (_s2, merged2, conflicts2) = merge_mission_stack(&[craft_b, craft_p1]).unwrap();
@@ -2035,7 +2035,7 @@ craft "Emergency Printer" recipe=99 runs=1
             r#"
 mission "Shade Travel"
 format 1
-allow scopes observe, nav
+allow scopes observe, nav, ship
 allow actions travel, wait
 ---
 travel category:Asteroid shade
@@ -2095,7 +2095,7 @@ craft "Emergency Printer" recipe=68 runs=2
             &shade_path,
             r#"mission "Shade Travel"
 format 1
-allow scopes observe, nav
+allow scopes observe, nav, ship
 allow actions travel, wait
 ---
 travel category:Asteroid shade
