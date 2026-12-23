@@ -466,6 +466,13 @@ impl Step {
         matches!(self, Step::Craft { .. } | Step::FinishOrders { .. } | Step::Call { .. })
     }
 
+    /// Whether a mission of nothing but such steps leaves the ship to the others.
+    pub(crate) fn is_background(&self) -> bool {
+        let waits = matches!(self, Step::Wait { .. } | Step::Recharge { .. });
+        let uses_up = matches!(self, Step::Refuel { .. } | Step::Use { .. });
+        waits || uses_up || matches!(self, Step::Craft { .. } | Step::FinishOrders { .. })
+    }
+
     /// Whether this step comes back until its mission is taken off the daemon's stack.
     pub(crate) fn repeats(&self) -> bool {
         matches!(self, Step::WreckRound { repeat: Some(true), .. })

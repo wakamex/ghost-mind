@@ -14,9 +14,8 @@ use crate::duel::{
 };
 use crate::exec::combat::{SHOT_MIN_CAP_MJ, shoot_back};
 use crate::exec::craft::{is_no_active_job_error, start_job};
-use crate::exec::dock::undock;
 use crate::exec::fit::fit_collected;
-use crate::exec::nav::{DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M, ensure_within_travel, order_flight};
+use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, ensure_within_travel, order_flight};
 use crate::exec::wreck::{self, NextRound, found_by_then};
 use crate::guard::{
     LASER_KILL_RANGE_M, cast_away, close_armed_attacker_needs_leap_first, next_escape_seed, open_range_escape_point,
@@ -29,7 +28,7 @@ use crate::safety::{
     CRAFT_VERIFIED_SHADE_K, SafetyLimits, SafetySnapshot, company_in, evaluate_backup_decision, stays_in_shade,
 };
 use crate::stack::load_stacked_missions_from_file;
-use crate::step::{ModuleTarget, Step, Target};
+use crate::step::{MissionStep, ModuleTarget, Step};
 use anyhow::{Context, Result};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use ghost_world::safety_filter::{
@@ -148,20 +147,7 @@ pub enum ShipCommand {
         target_ball_id: String,
         weapon_module_id: Value,
     },
-    Undock,
-    Refuel {
-        amount: Option<u64>,
-        fuel_type: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        to_kg: Option<f64>,
-    },
-    JumpGate {
-        target_ball_id: Option<String>,
-        gate_to: Option<String>,
-    },
-    /// Delegated execution of a rich multi-phase step (such as `WreckRound`, `KiteDrill`,
-    /// `ScoutSystem`, `Backtrack`, `CrecheExit`, `InstallExterior`, `LootNearby`, `TakeNearby`)
-    /// reusing the modular executors under `crate::exec` with guard, stop, and signal checks.
+    /// A step in the runner's version (`runner::execute_step`), which also runs for `gmind run`.
     ExecuteStep {
         step: Box<Step>,
         parked_ok: Option<usize>,
@@ -379,8 +365,6 @@ impl ArbiterWorld {
 pub enum GoalKind {
     /// Fly into verified shade (`external_k < max_external_k`). Done immediately if already shaded.
     SeekShade { max_external_k: f64 },
-    /// Fly to a 3D coordinate within `gap_m`.
-    FlyToPoint { point: Vec3, gap_m: f64 },
     /// Wait until ship capacitor reaches `target_mj` (yields free printer slots while waiting).
     RechargeCap { target_mj: f64 },
     /// Hold until `until_ms` (Unix ms), yielding free printer slots while waiting.
@@ -407,38 +391,9 @@ pub enum GoalKind {
         #[serde(default)]
         fit: bool,
     },
-    /// Undock into space (done when `!ws.docked && snap.in_space`).
-    Undock,
-    /// Level-triggered refuel: done when `completed` or `snap.fuel >= target_kg`.
-    Refuel {
-        target_kg: f64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        explicit_to_kg: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        amount: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        fuel_type: Option<String>,
-        #[serde(default)]
-        completed: bool,
-    },
     /// Level-triggered wait/collect until all fitted onboard printers are idle.
     FinishOrders,
-    /// Single-shot consumable usage (`Thermal Salve`, `Psyche Inoculation`, etc.).
-    UseItem {
-        item_type: String,
-        #[serde(default)]
-        completed: bool,
-    },
-    /// Certified Stargate jump: done once `snap.solar_system_id` leaves `origin_system_id`.
-    JumpGate {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        target_ball_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        gate_to: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        origin_system_id: Option<u64>,
-    },
-    /// A step that the loop has no goal of its own for. The runner's version of it (`runner::execute_step`) flies it.
+    /// Everything that takes the ship, which the runner's version of the step (`runner::execute_step`) sees through.
     DelegatedStep {
         step: Box<Step>,
         #[serde(default)]
@@ -449,7 +404,7 @@ pub enum GoalKind {
         /// When a wreck round that repeats flies again, once the first one is over.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         next: Option<NextRound>,
-        /// How far it had come when it was last interrupted (`exec::Progress`).
+        /// How far it had come when it was last interrupted (`exec::Progress`), and for a jump the system that it leaves.
         #[serde(default, skip_serializing_if = "Value::is_null")]
         progress: Value,
     },
@@ -479,6 +434,16 @@ impl ActiveGoal {
     pub fn tick(&mut self, world: &ArbiterWorld, options: &RunOptions) -> GoalTick {
         let arbiter_prio = self.priority.saturating_add(1).max(2);
         tick_goal_kind(&self.id, arbiter_prio, &mut self.goal, world, options)
+    }
+
+    /// Whether it has more to do than to work the machines. Until then no mission after it may take the ship elsewhere.
+    pub(crate) fn needs_ship(&self) -> bool {
+        let is_for_machines = |step: &GoalKind| matches!(step, GoalKind::CraftOrder { .. } | GoalKind::FinishOrders);
+        !self.background
+            && match &self.goal {
+                GoalKind::Sequence { steps, cursor } => !steps.iter().skip(*cursor).all(is_for_machines),
+                step => !is_for_machines(step),
+            }
     }
 
     /// Whether it is at a step that comes back for as long as it is on the stack.
@@ -551,57 +516,6 @@ fn tick_goal_kind(
             } else {
                 GoalTick::Blocked("no shade occluder in range".into())
             }
-        }
-        GoalKind::FlyToPoint { point, gap_m } => {
-            let Some(here) = world.snap.position else {
-                return GoalTick::Blocked("ship position unavailable".into());
-            };
-            let dist = norm(sub(*point, here));
-            if dist <= *gap_m + 50.0 {
-                return GoalTick::Done;
-            }
-            // Optional timed local collision/octree detour hook.
-            let mut leg_target = *point;
-            if let Some(ref hook) = options.detour_hook
-                && let Ok(reply) = hook.query(&DetourQuery {
-                    solar_system_id: world.snap.solar_system_id,
-                    from: here,
-                    to: *point,
-                    ship_radius_m: world.ws.ship_radius_m.max(28.0),
-                    surroundings: None,
-                })
-            {
-                match reply {
-                    DetourReply::Clear => {}
-                    DetourReply::Shut => {
-                        return GoalTick::Blocked("detour hook reported corridor shut".into());
-                    }
-                    DetourReply::LeapVia { point: via } => {
-                        leg_target = via;
-                    }
-                    DetourReply::RockPath { waypoints } => {
-                        if let Some(&first_wp) = waypoints.first() {
-                            leg_target = first_wp;
-                        }
-                    }
-                }
-            }
-            let leg_dist = norm(sub(leg_target, here));
-            let activate_leap = should_use_leap(world, leg_dist);
-            GoalTick::Propose(vec![CommandProposal {
-                priority,
-                goal_id: goal_id.to_owned(),
-                resource: ResourceSlot::HullMotion,
-                command: ShipCommand::FlyToPoint {
-                    point: leg_target,
-                    distance: *gap_m,
-                    go_around: !activate_leap,
-                    activate_leap,
-                    into_shade: false,
-                },
-                reason: format!("fly to waypoint ({:.0} m remaining)", dist),
-                non_idempotent_op: None,
-            }])
         }
         GoalKind::RechargeCap { target_mj } => {
             if world.snap.capacitor >= *target_mj {
@@ -707,48 +621,6 @@ fn tick_goal_kind(
                 }
             }
         }
-        GoalKind::Undock => {
-            if !world.ws.docked && world.snap.in_space {
-                return GoalTick::Done;
-            }
-            GoalTick::Propose(vec![CommandProposal {
-                priority,
-                goal_id: goal_id.to_owned(),
-                resource: ResourceSlot::HullMotion,
-                command: ShipCommand::Undock,
-                reason: "undock into space".into(),
-                non_idempotent_op: None,
-            }])
-        }
-        GoalKind::Refuel {
-            target_kg,
-            explicit_to_kg,
-            amount,
-            fuel_type,
-            completed,
-        } => {
-            if *completed {
-                return GoalTick::Done;
-            }
-            let Some(fuel_kg) = world.snap.fuel else {
-                return GoalTick::Blocked("fuel level unknown".into());
-            };
-            if fuel_kg >= *target_kg {
-                return GoalTick::Done;
-            }
-            GoalTick::Propose(vec![CommandProposal {
-                priority,
-                goal_id: goal_id.to_owned(),
-                resource: ResourceSlot::ShipSystem,
-                command: ShipCommand::Refuel {
-                    amount: *amount,
-                    fuel_type: fuel_type.clone(),
-                    to_kg: *explicit_to_kg,
-                },
-                reason: format!("refuel {fuel_kg:.0}/{target_kg:.0} kg"),
-                non_idempotent_op: Some("refuel".into()),
-            }])
-        }
         GoalKind::FinishOrders => {
             if let Some((key, slot)) = world
                 .industry
@@ -777,70 +649,34 @@ fn tick_goal_kind(
             }
             GoalTick::Done
         }
-        GoalKind::UseItem {
-            item_type,
-            completed,
-        } => {
-            if *completed {
-                return GoalTick::Done;
-            }
-            GoalTick::Propose(vec![CommandProposal {
-                priority,
-                goal_id: goal_id.to_owned(),
-                resource: ResourceSlot::ShipSystem,
-                command: ShipCommand::UseConsumable {
-                    type_name: item_type.clone(),
-                },
-                reason: format!("use {item_type}"),
-                non_idempotent_op: Some(format!("use_item:{item_type}")),
-            }])
-        }
-        GoalKind::JumpGate {
-            target_ball_id,
-            gate_to,
-            origin_system_id,
-        } => {
-            let origin = *origin_system_id.get_or_insert(world.snap.solar_system_id);
-            if origin != 0 && world.snap.solar_system_id != 0 && world.snap.solar_system_id != origin
-            {
-                return GoalTick::Done;
-            }
-            let cal = SafetyCalibration::default();
-            let decision = evaluate_safety_filter(&world.ws, &ProposedAction::Jump, &cal);
-            if !matches!(decision, SafetyDecision::Allow { .. }) {
-                return GoalTick::Blocked("jump blocked by ghost-world safety certifier".into());
-            }
-            GoalTick::Propose(vec![CommandProposal {
-                priority,
-                goal_id: goal_id.to_owned(),
-                resource: ResourceSlot::HullMotion,
-                command: ShipCommand::JumpGate {
-                    target_ball_id: target_ball_id.clone(),
-                    gate_to: gate_to.clone(),
-                },
-                reason: format!(
-                    "jump stargate {}",
-                    gate_to
-                        .as_deref()
-                        .or(target_ball_id.as_deref())
-                        .unwrap_or("nearest")
-                ),
-                non_idempotent_op: Some("jump".into()),
-            }])
-        }
         GoalKind::DelegatedStep {
             step,
             completed,
             parked_ok,
             next,
-            progress: _,
+            progress,
         } => {
             if *completed {
                 return GoalTick::Done;
             }
+            if matches!(**step, Step::Jump { .. }) {
+                // The ship is through once it is in another system, however the last try has ended.
+                let here = world.snap.solar_system_id;
+                if here != 0 && progress.is_null() {
+                    *progress = json!(here);
+                } else if here != 0 && *progress != here {
+                    return GoalTick::Done;
+                }
+                let verdict = evaluate_safety_filter(&world.ws, &ProposedAction::Jump, &SafetyCalibration::default());
+                if !matches!(verdict, SafetyDecision::Allow { .. }) {
+                    return GoalTick::Blocked("jump blocked by ghost-world safety certifier".into());
+                }
+            }
             let resource = match step.as_ref() {
                 Step::LootNearby { .. } | Step::TakeNearby { .. } => ResourceSlot::CargoTransfer,
-                Step::Install { .. }
+                Step::Refuel { .. }
+                | Step::Use { .. }
+                | Step::Install { .. }
                 | Step::InstallExterior { .. }
                 | Step::Uninstall { .. }
                 | Step::SetModuleOnline { .. }
@@ -850,7 +686,10 @@ fn tick_goal_kind(
                 _ => ResourceSlot::HullMotion,
             };
             let op = match step.as_ref() {
-                Step::Install { .. }
+                Step::Refuel { .. }
+                | Step::Use { .. }
+                | Step::Jump { .. }
+                | Step::Install { .. }
                 | Step::InstallExterior { .. }
                 | Step::Uninstall { .. }
                 | Step::LootNearby { .. }
@@ -989,8 +828,6 @@ pub enum EscapeTick {
     /// Escape just finished (chain closed + cooled in shade); resume or drop foreground goals.
     Resolved {
         drop_foreground: bool,
-        /// Whether the ship got away from players who did nothing, among whom a goal may lead it again.
-        stepped_aside: bool,
         contact_label: String,
     },
 }
@@ -1456,18 +1293,14 @@ impl EscapeMode {
                 self.last_escape_fly = None;
                 self.has_fled = false;
                 self.from_someone = false;
-                self.gun_out = false;
+                (self.gun_out, self.stepped_aside) = (false, false);
                 let drop_fg = !self.recoverable;
                 self.recoverable = false;
                 let contact_label = self
                     .last_contact
                     .take()
                     .unwrap_or_else(|| "Safety".into());
-                return EscapeTick::Resolved {
-                    drop_foreground: drop_fg,
-                    stepped_aside: std::mem::take(&mut self.stepped_aside),
-                    contact_label,
-                };
+                return EscapeTick::Resolved { drop_foreground: drop_fg, contact_label };
             }
             return EscapeTick::Active {
                 proposals: vec![CommandProposal {
@@ -1567,6 +1400,7 @@ impl ArbiterState {
         let mut state: Value = serde_json::from_str(&raw).with_context(parsing)?;
         // A goal that this version cannot read goes alone, so that the missions that are done stay known.
         if let Some(goals) = state.get_mut("goals").and_then(Value::as_array_mut) {
+            goals.iter_mut().filter_map(|goal| goal.get_mut("goal")).for_each(delegate_old_kinds);
             goals.retain(|goal| ActiveGoal::deserialize(goal).is_ok());
         }
         serde_json::from_value(state).with_context(parsing)
@@ -1593,150 +1427,91 @@ impl ArbiterState {
     }
 }
 
+/// Makes a step of what older versions have saved as a goal of its own, so that a mission goes on where it was.
+fn delegate_old_kinds(goal: &mut Value) {
+    if let Some(steps) = goal.get_mut("steps").and_then(Value::as_array_mut) {
+        return steps.iter_mut().for_each(delegate_old_kinds);
+    }
+    let step = match goal["kind"].as_str() {
+        Some("fly_to_point") => json!({"do": "travel", "point": goal["point"], "gap": goal["gap_m"]}),
+        Some("undock") => json!({"do": "undock"}),
+        Some("refuel") => json!({
+            "do": "refuel",
+            "amount": goal["amount"],
+            "fuel_type": goal["fuel_type"],
+            "floor_kg": goal["target_kg"],
+            "to_kg": goal["explicit_to_kg"],
+        }),
+        Some("use_item") => json!({"do": "use", "type": goal["item_type"]}),
+        Some("jump_gate") => json!({"do": "jump", "gate_to": goal["gate_to"], "target": goal["target_ball_id"]}),
+        _ => return,
+    };
+    *goal = json!({
+        "kind": "delegated_step",
+        "step": step,
+        "completed": goal["completed"] == true,
+        "progress": goal["origin_system_id"],
+    });
+}
+
 /// Lifts a mission's typed `Step` list into a level-triggered `ActiveGoal` for the arbiter.
 pub fn mission_to_active_goal(
     mission_id: &str,
     priority: u8,
     mission_sha: &str,
-    steps: &[crate::step::MissionStep],
+    steps: &[MissionStep],
 ) -> Option<ActiveGoal> {
-    let mut lifted = Vec::new();
-    let mut all_background = !steps.is_empty();
-
-    for ms in steps {
-        let step_parked_ok = ms.risk.parked_ok.map(|n| n as usize);
-        if step_parked_ok.is_some() {
-            all_background = false;
-            lifted.push(GoalKind::DelegatedStep {
-                step: Box::new(ms.step.clone()),
-                completed: false,
-                parked_ok: step_parked_ok,
-                next: None,
-                progress: Value::Null,
-            });
-            continue;
-        }
-        match &ms.step {
-            Step::Shade { .. } => {
-                all_background = false;
-                lifted.push(GoalKind::SeekShade {
-                    max_external_k: CRAFT_VERIFIED_SHADE_K,
-                });
-            }
-            Step::Travel { point: Some(pt), gap, .. } => {
-                all_background = false;
-                lifted.push(GoalKind::FlyToPoint { point: *pt, gap_m: gap.unwrap_or(50.0) });
-            }
-            Step::Wait { seconds } => {
-                lifted.push(GoalKind::WaitUntil {
-                    duration_ms: (*seconds * 1000.0).max(0.0) as u64,
-                    until_ms: None,
-                });
-            }
-            Step::Recharge { to } => {
-                lifted.push(GoalKind::RechargeCap { target_mj: *to });
-            }
-            Step::Craft {
-                module,
-                module_id,
-                recipe_id,
-                runs,
-                keep,
-                fit,
-            } => {
-                let machine_key = match (module, module_id) {
-                    (Some(ModuleTarget::ByName(n)), _) => format!("type:{}", n.to_ascii_lowercase()),
-                    (Some(ModuleTarget::ByType(t)), _) => {
-                        format!("type:{}", t.type_name.to_ascii_lowercase())
-                    }
-                    (Some(ModuleTarget::ById(id)), _) | (None, Some(id)) => format!("id:{id}"),
-                    (None, None) => "type:printer".into(),
-                };
-                let run_count = runs.unwrap_or(1).clamp(1, u32::MAX as u64) as u32;
-                lifted.push(GoalKind::CraftOrder {
-                    machine_key,
-                    recipe_id: *recipe_id,
-                    runs: run_count,
-                    keep: keep.clone(),
-                    target_batches: 1,
-                    completed_batches: 0,
-                    batch_started: false,
-                    fit: *fit,
-                });
-            }
-            Step::Undock {} => {
-                all_background = false;
-                lifted.push(GoalKind::Undock);
-            }
-            Step::Refuel {
-                amount,
-                fuel_type,
-                floor_kg,
-                to_kg,
-            } => {
-                lifted.push(GoalKind::Refuel {
-                    target_kg: to_kg.or(*floor_kg).unwrap_or(500.0),
-                    explicit_to_kg: *to_kg,
-                    amount: *amount,
-                    fuel_type: fuel_type.clone(),
-                    completed: false,
-                });
-            }
-            Step::FinishOrders { .. } => {
-                lifted.push(GoalKind::FinishOrders);
-            }
-            Step::Use { item_type } => {
-                lifted.push(GoalKind::UseItem {
-                    item_type: item_type.clone(),
-                    completed: false,
-                });
-            }
-            Step::Jump { target, gate_to } => {
-                all_background = false;
-                let bid = match target {
-                    Some(Target::ByBallId(b)) => Some(b.clone()),
-                    _ => None,
-                };
-                lifted.push(GoalKind::JumpGate {
-                    target_ball_id: bid,
-                    gate_to: gate_to.clone(),
-                    origin_system_id: None,
-                });
-            }
-            // Route `Step::Harvest`, `Step::Cast` (all variants), and remaining steps through
-            // `GoalKind::DelegatedStep` so they reuse the full live executors (`exec/harvest.rs`,
-            // `execute_cast` with quote/distance/alignment/re-certification, etc.).
-            other => {
-                all_background = false;
-                lifted.push(GoalKind::DelegatedStep {
-                    step: Box::new(other.clone()),
-                    completed: false,
-                    parked_ok: step_parked_ok,
-                    next: None,
-                    progress: Value::Null,
-                });
-            }
-        }
-    }
-
-    if lifted.is_empty() {
-        return None;
-    }
-    let goal = if lifted.len() == 1 {
-        lifted.remove(0)
-    } else {
-        GoalKind::Sequence {
-            steps: lifted,
-            cursor: 0,
-        }
+    let mut lifted: Vec<GoalKind> = steps.iter().map(lift).collect();
+    let goal = match lifted.len() {
+        0 => return None,
+        1 => lifted.remove(0),
+        _ => GoalKind::Sequence { steps: lifted, cursor: 0 },
     };
     Some(ActiveGoal {
         id: mission_id.to_owned(),
         priority,
         mission_sha256: Some(mission_sha.to_owned()),
-        background: all_background,
+        background: steps.iter().all(|ms| ms.step.is_background() && ms.risk.parked_ok.is_none()),
         goal,
     })
+}
+
+/// The loop itself waits and works the machines, and the runner's version of the step does everything else.
+fn lift(ms: &MissionStep) -> GoalKind {
+    let parked_ok = ms.risk.parked_ok.map(|n| n as usize);
+    match &ms.step {
+        Step::Shade { .. } if parked_ok.is_none() => GoalKind::SeekShade { max_external_k: CRAFT_VERIFIED_SHADE_K },
+        Step::Wait { seconds } if parked_ok.is_none() => {
+            GoalKind::WaitUntil { duration_ms: (*seconds * 1000.0).max(0.0) as u64, until_ms: None }
+        }
+        Step::Recharge { to } if parked_ok.is_none() => GoalKind::RechargeCap { target_mj: *to },
+        Step::Craft { module, module_id, recipe_id, runs, keep, fit } if parked_ok.is_none() => {
+            let machine_key = match (module, module_id) {
+                (Some(ModuleTarget::ByName(name)), _) => format!("type:{}", name.to_ascii_lowercase()),
+                (Some(ModuleTarget::ByType(by)), _) => format!("type:{}", by.type_name.to_ascii_lowercase()),
+                (Some(ModuleTarget::ById(id)), _) | (None, Some(id)) => format!("id:{id}"),
+                (None, None) => "type:printer".into(),
+            };
+            GoalKind::CraftOrder {
+                machine_key,
+                recipe_id: *recipe_id,
+                runs: runs.unwrap_or(1).clamp(1, u32::MAX as u64) as u32,
+                keep: keep.clone(),
+                target_batches: 1,
+                completed_batches: 0,
+                batch_started: false,
+                fit: *fit,
+            }
+        }
+        Step::FinishOrders { .. } if parked_ok.is_none() => GoalKind::FinishOrders,
+        step => GoalKind::DelegatedStep {
+            step: Box::new(step.clone()),
+            completed: false,
+            parked_ok,
+            next: None,
+            progress: Value::Null,
+        },
+    }
 }
 
 /// Logs an order before it goes out, with the step of the goal it belongs to.
@@ -1862,30 +1637,6 @@ pub(crate) async fn execute_arbiter_command(
                 .await;
             client.call("activate_module", json!({"module_id": weapon_module_id})).await
         }
-        ShipCommand::Undock => undock(client, options).await,
-        ShipCommand::Refuel {
-            amount,
-            fuel_type,
-            to_kg,
-        } => {
-            let step = Step::Refuel {
-                amount: *amount,
-                fuel_type: fuel_type.clone(),
-                floor_kg: None,
-                to_kg: *to_kg,
-            };
-            fly_step(client, &step, baseline_hull_damage, options).await
-        }
-        ShipCommand::JumpGate {
-            target_ball_id,
-            gate_to,
-        } => {
-            let step = Step::Jump {
-                target: target_ball_id.clone().map(Target::ByBallId),
-                gate_to: gate_to.clone(),
-            };
-            fly_step(client, &step, baseline_hull_damage, options).await
-        }
         ShipCommand::ExecuteStep { step, parked_ok, known_wrecks } => {
             let mut step_opts = RunOptions { known_wrecks: known_wrecks.clone(), ..options.clone() };
             if let Some(limit) = parked_ok {
@@ -1912,7 +1663,7 @@ async fn fly_step(
 
 /// The goals that want the ship now, the most urgent one first.
 pub(crate) fn want_ship(goals: &[ActiveGoal], solar_system_id: u64) -> impl Iterator<Item = &ActiveGoal> {
-    goals.iter().filter(move |goal| !goal.background && goal.rests_until(Some(solar_system_id)).is_none())
+    goals.iter().filter(move |goal| goal.needs_ship() && goal.rests_until(Some(solar_system_id)).is_none())
 }
 
 pub(crate) fn active_step_parked_ok(goals: &[ActiveGoal], solar_system_id: u64) -> Option<usize> {
@@ -1955,18 +1706,12 @@ pub(crate) fn flees_raiders(goals: &[ActiveGoal], solar_system_id: u64) -> bool 
     matches!(first_step(goals, solar_system_id), Some(Step::Harvest { .. }))
 }
 
-/// Whether the step that a goal is at can be done in one place only, without looking who is there.
-pub(crate) fn goes_to_a_place(goal: &GoalKind) -> bool {
-    let step = current_step(goal);
-    step.is_some_and(|step| matches!(step, GoalKind::FlyToPoint { .. } | GoalKind::JumpGate { .. }))
-}
-
 /// Whether the step that a goal is at takes the ship on from wherever an escape has left it.
 pub(crate) fn flies_on(goal: &GoalKind) -> bool {
     let stays = |step: &GoalKind| {
         matches!(step, GoalKind::CraftOrder { .. } | GoalKind::FinishOrders | GoalKind::WaitUntil { .. })
     };
-    !goes_to_a_place(goal) && current_step(goal).is_some_and(|step| !stays(step))
+    current_step(goal).is_some_and(|step| !stays(step))
 }
 
 pub(crate) fn goal_contains_craft(kind: &GoalKind) -> bool {
@@ -2183,12 +1928,7 @@ pub(crate) fn progress_of<'a>(goals: &'a mut [ActiveGoal], goal_id: &str) -> Opt
 
 pub(crate) fn mark_one_shot_goal_completed(goals: &mut [ActiveGoal], goal_id: &str) {
     for goal in goals.iter_mut().filter(|goal| goal.id == goal_id) {
-        if let Some(
-            GoalKind::UseItem { completed, .. }
-            | GoalKind::DelegatedStep { completed, .. }
-            | GoalKind::Refuel { completed, .. },
-        ) = current_step_mut(&mut goal.goal)
-        {
+        if let Some(GoalKind::DelegatedStep { completed, .. }) = current_step_mut(&mut goal.goal) {
             *completed = true;
         }
     }
@@ -2406,40 +2146,121 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn goal_of(steps: &str) -> ActiveGoal {
+        mission_to_active_goal("mission", 1, "sha123", &crate::step::parse_mission_str(steps).unwrap()).unwrap()
+    }
+
     #[test]
-    fn mission_to_active_goal_lifts_all_step_families_without_dropping() {
-        let raw = r#"[
-            {"do": "refuel", "to_kg": 400.0},
-            {"do": "use", "type": "Thermal Salve"},
-            {"do": "cast", "point": [1000.0, 0.0, 0.0]},
-            {"do": "harvest", "kind": "Grist", "stock": 100.0, "yields": {"Grist Ore": 10.0}},
-            {"do": "jump", "gate_to": "SYS-B"},
-            {"do": "loot_nearby", "type": "Wreckage"},
-            {"do": "install_exterior", "type": "Leap Booster"},
-            {"do": "finish_orders"},
-            {"do": "wreck_round", "lookouts": [{"point": [0.0, 0.0, 0.0]}]},
-            {"do": "dock", "target": "dock-1", "take": true},
-            {"do": "route", "point": [1000.0, 0.0, 0.0]}
-        ]"#;
-        let steps = crate::step::parse_mission_str(raw).unwrap();
-        let lifted = mission_to_active_goal("multi", 1, "sha123", &steps).unwrap();
-        match lifted.goal {
-            GoalKind::Sequence { steps: lifted_steps, .. } => {
-                assert_eq!(lifted_steps.len(), 11, "every step family must lift with zero drops");
-                assert!(matches!(lifted_steps[0], GoalKind::Refuel { .. }));
-                assert!(matches!(lifted_steps[1], GoalKind::UseItem { .. }));
-                assert!(matches!(lifted_steps[2], GoalKind::DelegatedStep { .. }));
-                assert!(matches!(lifted_steps[3], GoalKind::DelegatedStep { .. }));
-                assert!(matches!(lifted_steps[4], GoalKind::JumpGate { .. }));
-                assert!(matches!(lifted_steps[5], GoalKind::DelegatedStep { .. }));
-                assert!(matches!(lifted_steps[6], GoalKind::DelegatedStep { .. }));
-                assert!(matches!(lifted_steps[7], GoalKind::FinishOrders));
-                assert!(matches!(lifted_steps[8], GoalKind::DelegatedStep { .. }));
-                assert!(matches!(lifted_steps[9], GoalKind::DelegatedStep { .. }));
-                assert!(matches!(lifted_steps[10], GoalKind::DelegatedStep { .. }));
-            }
-            other => panic!("expected Sequence, got {other:?}"),
+    fn the_loop_waits_and_works_the_machines_and_leaves_every_other_step_to_the_runner() {
+        let beside = r#"{"do": "recharge", "to": 200}, {"do": "wait", "seconds": 5}, {"do": "craft", "recipe_id": 1},
+            {"do": "finish_orders"}, {"do": "use", "type": "Thermal Salve"}, {"do": "refuel", "to_kg": 400}"#;
+        let is_own = |goal: &ActiveGoal| {
+            let GoalKind::Sequence { steps, .. } = &goal.goal else { panic!("{goal:?}") };
+            steps.iter().map(|step| !matches!(step, GoalKind::DelegatedStep { .. })).collect::<Vec<_>>()
+        };
+        let goal = goal_of(&format!("[{beside}]"));
+        assert!(goal.background);
+        assert_eq!(is_own(&goal), [true, true, true, true, false, false]);
+        for more in [
+            r#"{"do": "undock"}"#,
+            r#"{"do": "travel", "point": [1000, 0, 0]}"#,
+            r#"{"do": "jump", "gate_to": "SYS-B"}"#,
+            r#"{"do": "harvest", "kind": "Grist", "stock": 100, "yields": {"Grist Ore": 10}}"#,
+            r#"{"do": "wait", "seconds": 5, "parked_ok": 2}"#,
+        ] {
+            let goal = goal_of(&format!("[{beside}, {more}]"));
+            assert_eq!((goal.background, is_own(&goal)[6]), (false, false), "{more}");
         }
+    }
+
+    #[test]
+    fn a_mission_needs_the_ship_until_it_only_has_work_for_the_machines_left() {
+        let mission = r#"[{"do": "undock"}, {"do": "craft", "recipe_id": 1}, {"do": "wait", "seconds": 5},
+            {"do": "craft", "recipe_id": 1}, {"do": "finish_orders"}]"#;
+        let needs_at = |done| {
+            let mut goal = goal_of(mission);
+            let GoalKind::Sequence { cursor, .. } = &mut goal.goal else { panic!("{goal:?}") };
+            *cursor = done;
+            goal.needs_ship()
+        };
+        assert_eq!([0, 1, 2, 3, 4].map(needs_at), [true, true, true, false, false]);
+        // From then on the next mission has it.
+        let next = ActiveGoal { id: "next".into(), ..goal_of(r#"[{"do": "undock"}]"#) };
+        let has_ship = |done| {
+            let mut goals = [goal_of(mission), next.clone()];
+            let GoalKind::Sequence { cursor, .. } = &mut goals[0].goal else { panic!("{goals:?}") };
+            *cursor = done;
+            want_ship(&goals, 30_000_001).next().map(|goal| goal.id.clone())
+        };
+        assert_eq!([2, 3].map(has_ship), ["mission", "next"].map(|id| Some(id.to_owned())));
+        assert!(!goal_of(r#"[{"do": "wait", "seconds": 5}, {"do": "craft", "recipe_id": 1}]"#).needs_ship());
+    }
+
+    #[test]
+    fn a_jump_is_over_once_the_ship_is_in_another_system() {
+        let mut goal = goal_of(r#"[{"do": "jump", "gate_to": "SYS-B"}]"#);
+        let ship = json!({"in_space": true, "ball_id": "self-1", "position": [10_000.0, 0.0, 0.0], "speed": 0.0});
+        let temperature = json!({"external": 3.0, "internal": 40.0, "overheat_at": 500.0});
+        let shell = json!({"shell_points": 2.0, "shell_points_cap": 100.0});
+        let vitals = json!({"hull_hp": 2_000.0, "capacitor": 200.0, "capacitor_capacity": 250.0, "fuel": 900.0});
+        let limits = SafetyLimits::default();
+        let snap = crate::safety::snapshot_from_values(&ship, &temperature, &shell, &vitals, &json!({}), &limits);
+        let mut world = world_of(snap);
+        // While the game loads a system it names none.
+        for (system, internal_k, wanted) in [
+            (30_000_001, 40.0, "Propose"),
+            (30_000_001, 40.0, "Propose"),
+            (0, 40.0, "Propose"),
+            // The ship waits until it is cool enough to go through.
+            (30_000_001, 5_000.0, "Blocked"),
+            (30_000_002, 5_000.0, "Done"),
+        ] {
+            (world.snap.solar_system_id, world.ws.internal_k) = (system, internal_k);
+            let wants = format!("{:?}", goal.tick(&world, &RunOptions::default()));
+            assert!(wants.starts_with(wanted), "in {system} at {internal_k} K: {wants}");
+        }
+    }
+
+    #[test]
+    fn a_mission_goes_on_where_an_older_version_has_left_it() {
+        let dir = temp_dir("older_state");
+        let path = dir.join("daemon_state.json");
+        let steps = json!([
+            {"kind": "undock"},
+            {"kind": "refuel", "target_kg": 500.0, "amount": 3, "completed": true},
+            {"kind": "refuel", "target_kg": 400.0, "explicit_to_kg": 400.0, "fuel_type": "D-Fuel", "completed": false},
+            {"kind": "use_item", "item_type": "Thermal Salve", "completed": false},
+            {"kind": "fly_to_point", "point": [1.0, 2.0, 3.0], "gap_m": 100.0},
+            {"kind": "wait_until", "duration_ms": 5000},
+            {"kind": "jump_gate", "target_ball_id": "gate-1"},
+            {"kind": "jump_gate", "gate_to": "SYS-B", "origin_system_id": 30_000_001},
+            {"kind": "delegated_step", "step": {"do": "dock", "target": "dock-1"}, "completed": false},
+        ]);
+        let goal = json!({"kind": "sequence", "steps": steps, "cursor": 7});
+        let goals = json!([
+            {"id": "trip", "priority": 1, "mission_sha256": "a", "background": false, "goal": goal},
+            {"id": "one", "priority": 2, "mission_sha256": "b", "background": false, "goal": steps[4]},
+        ]);
+        let state = json!({"version": 1, "goals": goals, "completed_missions": ["done:c"], "updated_ms": 1});
+        std::fs::write(&path, state.to_string()).unwrap();
+        let loaded = ArbiterState::load(&path).unwrap();
+        let [trip, one] = &loaded.goals[..] else { panic!("{:?}", loaded.goals) };
+        let same = goal_of(
+            r#"[{"do": "undock"}, {"do": "refuel", "amount": 3, "floor_kg": 500},
+                {"do": "refuel", "fuel_type": "D-Fuel", "floor_kg": 400, "to_kg": 400},
+                {"do": "use", "type": "Thermal Salve"}, {"do": "travel", "point": [1, 2, 3], "gap": 100},
+                {"do": "wait", "seconds": 5}, {"do": "jump", "target": "gate-1"}, {"do": "jump", "gate_to": "SYS-B"},
+                {"do": "dock", "target": "dock-1"}]"#,
+        );
+        let GoalKind::Sequence { steps: mut wanted, .. } = same.goal else { panic!() };
+        assert_eq!(one.goal, wanted[4]);
+        for (at, was_done, had) in [(1, true, Value::Null), (7, false, json!(30_000_001))] {
+            let GoalKind::DelegatedStep { completed, progress, .. } = &mut wanted[at] else { panic!() };
+            (*completed, *progress) = (was_done, had);
+        }
+        assert_eq!(trip.goal, GoalKind::Sequence { steps: wanted, cursor: 7 });
+        assert!(loaded.completed_missions.contains("done:c"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

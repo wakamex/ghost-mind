@@ -441,13 +441,7 @@ fn ship_command_to_wire_calls(
             ("select_target", json!({"ball_id": target_ball_id})),
             ("activate_module", json!({"module_id": weapon_module_id})),
         ],
-        ShipCommand::Undock => vec![("undock", json!({}))],
-        ShipCommand::Refuel { .. } => vec![("refuel", json!({"item_id": 1}))],
-        ShipCommand::JumpGate {
-            target_ball_id: Some(bid),
-            ..
-        } => vec![("jump", json!({"ball_id": bid}))],
-        ShipCommand::JumpGate { .. } | ShipCommand::ExecuteStep { .. } => Vec::new(),
+        ShipCommand::ExecuteStep { .. } => Vec::new(),
     }
 }
 
@@ -472,9 +466,6 @@ fn command_label(cmd: &ShipCommand) -> &'static str {
         ShipCommand::CollectCraft { .. } => "CollectCraft",
         ShipCommand::StopMining => "StopMining",
         ShipCommand::EngageTarget { .. } => "EngageTarget",
-        ShipCommand::Undock => "Undock",
-        ShipCommand::Refuel { .. } => "Refuel",
-        ShipCommand::JumpGate { .. } => "JumpGate",
         ShipCommand::ExecuteStep { .. } => "ExecuteStep",
     }
 }

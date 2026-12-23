@@ -7,7 +7,7 @@ use crate::exec::beam::Faces;
 use crate::exec::cast::execute_cast;
 use crate::exec::combat::FightTrack;
 use crate::exec::craft::{execute_craft, is_no_active_job_error};
-use crate::exec::dock::{is_full_hold_error, undock};
+use crate::exec::dock::{docked, is_full_hold_error, undock};
 use crate::exec::escape::{check_stop_or_combat_signal, execute_step_with_guard_resume, handle_inflight_abort};
 use crate::exec::fit::{execute_install, execute_install_exterior, execute_set_module_online};
 use crate::exec::flight::{fly_object_guarded, fly_point_guarded};
@@ -612,6 +612,9 @@ pub(crate) async fn execute_step(
                 .await?
                 .with_context(|| format!("no \"{item_type}\" found in cargo"))?;
             let result = client.call("use_item", json!({"item_id": item_id})).await?;
+            if item_type.eq_ignore_ascii_case("Thermal Salve") {
+                options.log_decision("salve", json!({"goal_id": options.active_goal_id, "type": item_type}));
+            }
             json!({"type": item_type, "result": result})
         }
         Step::Refuel {
@@ -639,9 +642,8 @@ pub(crate) async fn execute_step(
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             on_heap(|| crate::exec::dock::execute_dock(client, target, *take, *stay, &mut ctx)).await?
         }
-        Step::Undock {} => {
-            json!({"result": undock(client, options).await?})
-        }
+        Step::Undock {} if !docked(client).await => json!({"docked": false}),
+        Step::Undock {} => json!({"result": undock(client, options).await?}),
         Step::BoardShip { target } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             on_heap(|| crate::exec::dock::execute_board_ship(client, target, &mut ctx)).await?

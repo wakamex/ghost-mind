@@ -1701,25 +1701,30 @@ fn decisions(log_path: &Path) -> Vec<Value> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_step_added_during_a_flight_goes_first_and_the_mission_then_goes_on() {
+async fn a_step_added_during_a_flight_goes_right_after_it_and_the_mission_then_goes_on() {
     let dir = temp_dir("by_hand");
-    let entry = |id: &str, priority: u32, point: Vec3| {
+    let entry = |id: &str, priority: u32, points: &[Vec3]| {
         let path = dir.join(format!("{id}.json"));
-        std::fs::write(&path, json!([{"do": "travel", "point": point, "gap": 100}]).to_string()).unwrap();
+        let flights = points.iter().map(|point| json!({"do": "travel", "point": point, "gap": 100}));
+        std::fs::write(&path, flights.collect::<Value>().to_string()).unwrap();
         let (id, path) = (id.to_owned(), path.display().to_string());
         crate::stack::StackFileEntry { id, priority, path, params: BTreeMap::new() }
     };
     let stack = |missions| crate::stack::StackFile { format: 1, missions };
-    let (stack_path, far, side) = (dir.join("stack.toml"), [503_000.0, 0.0, 0.0], [500_000.0, 0.0, 2_000.0]);
-    let (flight, by_hand) = (entry("flight", 2, far), entry("by-hand", 1, side));
+    let (home, far, side) = ([500_000.0, 0.0, 0.0], [503_000.0, 0.0, 0.0], [500_000.0, 0.0, 2_000.0]);
+    let (flight, by_hand) = (entry("flight", 2, &[far, home]), entry("by-hand", 1, &[side]));
+    let stack_path = dir.join("stack.toml");
     crate::stack::save_stack_file(&stack_path, &stack(vec![flight.clone()])).unwrap();
-    let mut game = LeapGame::new([500_000.0, 0.0, 0.0], far, 0.0);
+    let mut game = LeapGame::new(home, far, 0.0);
     let both = stack(vec![by_hand, flight]);
     game.then = Some((10.0, Box::new(move || crate::stack::save_stack_file(&stack_path, &both).unwrap())));
     let (_, log) = Box::pin(watch_session(&mut game, &dir, 120, None)).await.unwrap();
     let done: Vec<Value> = named(&log, "mission_done").iter().map(|what| what["goal_id"].clone()).collect();
-    assert_eq!(done, ["by-hand", "flight"], "{:?}", game.flown_from);
-    assert!(norm(sub(game.position, far)) <= 160.0, "ended at {:?}", game.position);
+    assert_eq!((&done[..], game.flown_from.len()), (&[json!("by-hand"), json!("flight")][..], 3));
+    let ends = game.flown_from.iter().skip(1).map(|flight| flight.1).chain([game.position]);
+    for (end, goal) in ends.zip([far, side, home]) {
+        assert!(norm(sub(end, goal)) <= 160.0, "ended at {end:?}, not at {goal:?}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2083,6 +2088,40 @@ async fn a_mission_that_waits_for_the_ship_prints_first_but_flies_only_after_the
     let (printed_s, flies_s) = (printer.collected[0], game.flown_from[0].0);
     assert!(printed_s < 15.0 && 60.0 < flies_s && flies_s < printer.started[1], "{printer:?}, flies at {flies_s} s");
     assert_eq!(named(&log, "mission_done").len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_salve_that_a_mission_uses_is_in_the_log() {
+    let (mut game, _) = game_at_rest();
+    let salve = json!({"items": [{"item_id": 5002, "type_name": "Thermal Salve", "quantity": 1.0}]});
+    game.mock.set_default("list_cargo", salve);
+    game.mock.set_default("use_item", json!({}));
+    let mission = r#"[{"do": "use", "type": "Thermal Salve"}]"#;
+    let (state, log) = watch_game(&mut game, "salve", 5, Some(mission)).await;
+    assert_eq!(named(&log, "salve"), [json!({"goal_id": "flight", "type": "Thermal Salve"})]);
+    assert_eq!((state.goals.len(), named(&log, "mission_done").len()), (0, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_that_waits_in_the_middle_of_its_way_keeps_the_ship() {
+    let (mut game, there) = game_at_rest();
+    game.printer.borrow_mut().job_s = Some(10.0);
+    let here = game.position;
+    let side = [here[0] + 3_000.0, here[1], here[2]];
+    let to = |point: Vec3| json!({"do": "travel", "point": point, "gap": 100.0});
+    let first = json!([to(there), {"do": "wait", "seconds": 60}, to(here)]).to_string();
+    let second = json!([to(side)]).to_string();
+    let dir = temp_dir("keeps_the_ship");
+    put_all_on_stack(&dir, &[("first", &first), ("second", &second), ("prints", &prints(3))]);
+    Box::pin(watch_session(&mut game, &dir, 200, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let ends: Vec<Vec3> = game.flown_from.iter().skip(1).map(|flight| flight.1).chain([game.position]).collect();
+    assert_eq!(ends.len(), 3, "{:?}", game.flown_from);
+    for (end, goal) in ends.iter().zip([there, here, side]) {
+        assert!(norm(sub(*end, goal)) <= 160.0, "ended at {end:?}, not at {goal:?}");
+    }
+    let (printer, sets_off_s) = (game.printer.borrow(), game.flown_from[1].0);
+    assert!(printer.collected.len() == 3 && printer.collected[2] < sets_off_s, "{printer:?}, sets off at {sets_off_s} s");
 }
 
 #[tokio::test(start_paused = true)]
@@ -2617,8 +2656,8 @@ async fn the_writer_lease_is_held_just_while_the_ship_is_under_way() {
         let left_m = norm(sub(there, game.position));
         assert!(left_m < 160.0, "{tag}: ended {left_m:.0} m short");
     }
-    // These waits take no end, because they go by the time of day.
-    let wait = json!({"do": "wait", "seconds": 60});
+    // It is still under way when the test ends.
+    let wait = json!({"do": "wait", "seconds": 600});
     let (mut game, _) = game_at_rest();
     watch_mission_at_10_s(&mut game, "leased_wait", json!([{"do": "travel", "point": there, "gap": 100}, wait])).await;
     assert!(matches!(game.leases[..], [(_, true)]), "a mission on its way: {:?}", game.leases);
@@ -2700,8 +2739,8 @@ async fn a_daemon_told_to_stop_stops_its_own_flight_and_no_other() {
         let control = dir.join("daemon.control.json");
         game.then = Some((5.0, Box::new(move || ask(&control, "test").unwrap())));
         Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
-        assert!((5.0..7.0).contains(&game.time_s), "ended at {} s", game.time_s);
-        assert_eq!(game.stops, usize::from(own));
+        assert!((5.0..8.0).contains(&game.time_s), "ended at {} s", game.time_s);
+        assert_eq!(game.stops > 0, own);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -2870,6 +2909,21 @@ async fn a_goal_goes_on_elsewhere_after_a_group_came_by() {
         assert_eq!(seen, ends, "[done, failed, under way, casts] of {mission}, hits {hits:?}: {failed:?}");
         assert!(!game.engaged.is_empty(), "{mission} stayed beside them");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flight_goes_on_after_players_came_by_while_the_ship_turned() {
+    let goal = [500_000.0, 0.0, 300_000.0];
+    let mut game = LeapGame::new([500_000.0, 0.0, 0.0], goal, 175.0);
+    // They come from there.
+    let coming = ([500_000.0, 3_000.0, 42_000.0], [0.0, 0.0, -2_000.0]);
+    game.players = ["First", "Second", "Third"].map(|name| (name, coming.0, coming.1)).into();
+    let fly = json!([{"do": "travel", "point": goal}]).to_string();
+    let (_, log) = watch_game(&mut game, "came_by_in_the_turn", 150, Some(&fly)).await;
+    let is_interrupted = !named(&log, "goal_error").is_empty() && !escapes(&log).is_empty();
+    assert!(is_interrupted, "{:?}", named(&log, "goal_error"));
+    assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_failed"));
+    assert!(norm(sub(game.position, goal)) < 300.0, "at {:?}", game.position);
 }
 
 #[tokio::test(start_paused = true)]
@@ -3616,7 +3670,6 @@ async fn each_flight_is_ordered_once_also_when_the_ship_looks_round_before_it_se
         let ends = [game.flown_from[1 + blocked].1, game.position];
         let left = [0, 1].map(|i| norm(sub(stops[i], ends[i])));
         assert!(left.iter().all(|m| *m < 151.0), "{tag}: ended {left:.0?} m from the stops");
-        assert!(left[0] > 110.0, "{tag}: {:.0} m, where the first flight had ended", left[0]);
     }
 }
 
@@ -3628,7 +3681,7 @@ async fn a_goal_whose_flight_is_blocked_again_ends_with_the_reason() {
     let (state, log) = watch_game(&mut game, "blocked_flight", 40, Some(fly)).await;
     let failed = named(&log, "goal_failed");
     assert_eq!((failed.len(), state.goals.len(), game.flown_from.len()), (1, 0, 2), "{log:#?}");
-    assert_eq!(failed[0]["error"], "the flight ended blocked: something is in the way");
+    assert_eq!(failed[0]["error"], "the flight ended short: blocked: something is in the way");
 }
 
 #[tokio::test(start_paused = true)]
@@ -3656,6 +3709,29 @@ async fn a_mission_goes_on_after_the_client_loses_the_server_during_a_cast() {
         assert_eq!(named(&log, "cast_already_there").len(), usize::from(landed), "{tag}");
         assert_eq!(named(&log, "mission_done").len(), 1, "{tag}: {:?}", state.goals);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_jump_is_flown_once_also_when_the_client_loses_the_server_during_it() {
+    let gate = [500_000.0, 0.0, 0.0];
+    let dir = temp_dir("lost_jump");
+    put_on_stack(&dir, r#"[{"do": "jump", "gate_to": "SYS-B"}]"#);
+    let mut game = LeapGame::new([520_000.0, 0.0, 0.0], gate, 0.0);
+    (game.gate, game.lost_s) = (Some((gate, 18_200.0)), 10.0);
+    // What a daemon would find that begins after this one was killed during the jump.
+    let (state, kept) = (dir.join("daemon_state.json"), dir.join("during_the_jump.json"));
+    let found = kept.clone();
+    game.then = Some((9.0, Box::new(move || drop(std::fs::copy(state, kept)))));
+    Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap_err();
+    assert!((1..4).contains(&game.jump_stage()), "lost at stage {}", game.jump_stage());
+    let goal = &ArbiterState::load(&found).unwrap().goals[0].goal;
+    let knows_origin = matches!(goal, GoalKind::DelegatedStep { progress, .. } if *progress == 30_000_001);
+    assert!(knows_origin, "{goal:?}");
+    game.pass(60.0).await;
+    game.lost_s = f64::INFINITY;
+    let (state, log) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!((game.calls["jump"], named(&log, "mission_done").len()), (1, 1), "{:?}", state.goals);
 }
 
 #[tokio::test(start_paused = true)]

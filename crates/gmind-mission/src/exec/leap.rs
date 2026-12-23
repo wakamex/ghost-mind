@@ -5,7 +5,7 @@
 //! coasting distance before the point. Neither the guided flight ending nor a repeated `fly_to`
 //! (which the game refuses while a Leap runs) says anything about arrival.
 
-use crate::daemon::{EventSignals, NeedsAnswers};
+use crate::daemon::NeedsAnswers;
 use crate::exec::nav::order_flight;
 use crate::exec::pace::{Patience, SOON, Trend, coast_due, due_in, wait_out};
 use crate::resolve::parse_vec3;
@@ -15,7 +15,6 @@ use ghost_world::leap::{LeapShipParams, leap_hold_left_s};
 use ghost_world::shapes::{Vec3, add, dot, norm, normalize, scale, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -138,9 +137,8 @@ pub(crate) struct LeapLeg {
     /// The flight that turns the ship was ordered a second time.
     sent_again: bool,
     engaged: bool,
-    signals: Option<Arc<EventSignals>>,
-    /// From the order to engage the Leap until the ship has coasted down.
-    under_way: Option<NeedsAnswers>,
+    /// From the start of the turn until the ship has coasted down.
+    _under_way: Option<NeedsAnswers>,
     speed_mps: f64,
     position: Vec3,
 }
@@ -175,8 +173,7 @@ impl LeapLeg {
             nose: None,
             sent_again: false,
             engaged: false,
-            signals: options.signals.clone(),
-            under_way: None,
+            _under_way: NeedsAnswers::new(options.signals.as_ref()),
             speed_mps: 0.0,
             position: [0.0; 3],
         }
@@ -305,7 +302,6 @@ impl LeapLeg {
                     return Ok(if self.patience.lasts(wait) { LegState::Flying(wait) } else { LegState::Over });
                 }
                 self.start = Some((Instant::now(), position, speed));
-                self.under_way = NeedsAnswers::new(self.signals.as_ref());
                 if let Err(err) = client
                     .call("activate_module", json!({"module_id": self.module_id}))
                     .await

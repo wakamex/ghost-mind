@@ -666,13 +666,22 @@ struct FakeControl {
     claims: u32,
     /// Set once the daemon lost control: when the other program lets go of it.
     free_at: Option<Instant>,
+    /// Whether the ship is on a flight. It gets nowhere, and ends only with the control.
+    flies: bool,
 }
 
 /// Answers one framed message of the daemon's fake game.
 fn answer_daemon(msg: Value, loss: ControlLoss, control: &Mutex<FakeControl>) -> Value {
     let idle = Arc::new(AtomicBool::new(true));
     let read = |params: &Value| {
-        handle_catalog_call(params["command"].as_str().unwrap(), &idle, &idle, &idle)
+        let command = params["command"].as_str().unwrap();
+        let mut c = control.lock().unwrap();
+        c.flies |= command == "fly_to";
+        match command {
+            "get_flight_input" if c.flies => json!({"guided": {"flight": {"distance": 100.0}}}),
+            "get_flight_input" => json!({"guided": {"flight": null, "last_end": "control was lost"}}),
+            _ => handle_catalog_call(command, &idle, &idle, &idle),
+        }
     };
     if let Some(batch) = msg.as_array() {
         return batch
@@ -681,9 +690,13 @@ fn answer_daemon(msg: Value, loss: ControlLoss, control: &Mutex<FakeControl>) ->
             .collect();
     }
 
+    if msg["method"] == "call" {
+        return json!({"jsonrpc": "2.0", "id": msg["id"], "result": read(&msg["params"])});
+    }
     let mut c = control.lock().unwrap();
     let hand_over = |c: &mut FakeControl| {
         c.free_at.get_or_insert(Instant::now() + Duration::from_secs(1));
+        c.flies = false;
     };
     let taken = c.free_at.is_some_and(|t| Instant::now() < t);
     let result = match msg["method"].as_str().unwrap() {
@@ -696,7 +709,6 @@ fn answer_daemon(msg: Value, loss: ControlLoss, control: &Mutex<FakeControl>) ->
             "created": "2026-12-21T00:00:00Z"
         })),
         "subscribe" => Ok(json!({"events": ["temp"]})),
-        "call" => Ok(read(&msg["params"])),
         "control_status" => Ok(json!({"writer": {"controller_id": "other-guard"}})),
         "control_claim" if taken => Err("control_busy"),
         "control_claim" => {

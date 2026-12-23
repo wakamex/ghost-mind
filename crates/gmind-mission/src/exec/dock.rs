@@ -1153,6 +1153,23 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_undock_step_leaves_a_ship_that_is_not_docked_as_it_is() {
+        let opts = RunOptions::default();
+        let dock = Dock { id: "dock-1", place: PLACE, lane: "quay", ready: [1, 1], closes: |_| true, hold: vec![] };
+        let mut game = ship_at_a_dock(1_000.0, dock);
+        for docked in [false, true] {
+            if docked {
+                let mut ctx = ExecContext::new(0.0, &opts);
+                execute_dock(&mut game, &Target::ByBallId("dock-1".into()), false, true, &mut ctx).await.unwrap();
+            }
+            assert_eq!(game.is_docked(), docked);
+            let undock = crate::step::Step::Undock {};
+            Box::pin(crate::runner::execute_step(&mut game, 0, &undock, 0.0, &opts)).await.unwrap();
+            assert!(!game.is_docked());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_docking_tries_other_ports_when_the_ship_hangs_in_front_of_one() {
         let opts = RunOptions::default();
         for (closes, asked) in [

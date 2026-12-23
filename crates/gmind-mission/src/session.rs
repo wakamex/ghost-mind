@@ -12,9 +12,8 @@ use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, EscapeMode, EscapeTick, FUEL_PRINTER, GoalFailure, GoalKind,
     GoalTick, IndustryJobState, IndustrySlot, PendingIntent, ResourceSlot, ShipCommand, StackWatch, active_step_parked_ok,
     arbitrate, assess_live_duel, book_craft, book_round, escape_needed, execute_arbiter_command, flees_raiders, flies_on,
-    goal_contains_craft, goes_to_a_place, is_indoors, is_safe_but_hurt, leave_lookout, log_order,
-    mark_one_shot_goal_completed, mission_to_active_goal, parse_industry_slots, progress_of, retire, should_use_leap,
-    want_ship,
+    goal_contains_craft, is_indoors, is_safe_but_hurt, leave_lookout, log_order, mark_one_shot_goal_completed,
+    mission_to_active_goal, parse_industry_slots, progress_of, retire, should_use_leap, want_ship,
 };
 use crate::daemon::{
     CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, ContactTracker, DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S,
@@ -933,8 +932,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 tick.orders.extend(proposals);
                 tick.blocked_slots.extend(blocked_slots);
             }
-            EscapeTick::Resolved { drop_foreground, stepped_aside, contact_label } => {
-                self.end_escape(&tick.world, drop_foreground, stepped_aside, &contact_label);
+            EscapeTick::Resolved { drop_foreground, contact_label } => {
+                self.end_escape(&tick.world, drop_foreground, &contact_label);
             }
         }
     }
@@ -991,9 +990,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
     }
 
-    /// Goes back to the goals once the ship is safe. After an attack those that fly are dropped, and after a leg away
-    /// from players who did nothing those that lead to a place, because they may still be there.
-    fn end_escape(&mut self, world: &ArbiterWorld, drop_foreground: bool, stepped_aside: bool, contact: &str) {
+    /// Goes back to the goals once the ship is safe. After an attack those that fly are dropped, but a wreck round goes on
+    /// with its next lookout.
+    fn end_escape(&mut self, world: &ArbiterWorld, drop_foreground: bool, contact: &str) {
         self.logged.heat_guard = false;
         if let Some(id) = self.escape_occluder.take() {
             record_recent_escape_occluder(&mut self.recent_escape_occluders, id, Instant::now());
@@ -1003,17 +1002,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
             "escape_resolved_{}",
             if drop_foreground { "dropped_foreground" } else { "resuming" }
         ));
-        if drop_foreground || stepped_aside {
+        if drop_foreground {
             let why = format!("displaced by escape {contact}");
             // The attackers are where a wreck round was, and its next lookout is far from there.
-            let ids: Vec<_> = self.state.goals.iter().map(|goal| goal.id.clone()).filter(|_| drop_foreground).collect();
+            let ids: Vec<_> = self.state.goals.iter().map(|goal| goal.id.clone()).collect();
             let mut goes_on = |id: &String| leave_lookout(&mut self.state.goals, id, &why, &self.options);
             let go_on: Vec<_> = ids.into_iter().filter(|id| goes_on(id)).collect();
             self.failures.retain(|id, _| !go_on.contains(id));
-            let is_dropped = |goal: &ActiveGoal| {
-                !(goal.background || goal.repeats() || go_on.contains(&goal.id))
-                    && (drop_foreground || goes_to_a_place(&goal.goal))
-            };
+            let is_dropped = |goal: &ActiveGoal| !(goal.background || goal.repeats() || go_on.contains(&goal.id));
             let (dropped, kept): (Vec<_>, Vec<_>) = self.state.goals.drain(..).partition(is_dropped);
             self.state.goals = kept;
             for goal in dropped {
@@ -1031,7 +1027,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.tell_hooks("goal_failed", &payload);
             }
             // A round that comes back is not given up, but one that this has interrupted does not go on.
-            let flies_out = |goal: &&ActiveGoal| drop_foreground && goal.repeats() && !goal.comes_home();
+            let flies_out = |goal: &&ActiveGoal| goal.repeats() && !goal.comes_home();
             let rounds: Vec<_> = self.state.goals.iter().filter(flies_out).map(|goal| goal.id.clone()).collect();
             for id in rounds {
                 let Some(failure) = self.failures.remove(&id) else { continue };
@@ -1174,7 +1170,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             let why = format!(
                 "auto-refuel bays ({fuel_kg:.0} kg < {FUEL_GUARD_LOW_KG:.0} kg; {cargo_kg:.0} kg fuel in cargo)"
             );
-            tick.orders.push(order(ShipCommand::Refuel { amount: None, fuel_type: None, to_kg: None }, why));
+            let step = Box::new(Step::Refuel { amount: None, fuel_type: None, floor_kg: None, to_kg: None });
+            tick.orders.push(order(ShipCommand::ExecuteStep { step, parked_ok: None, known_wrecks: Vec::new() }, why));
             let what = json!({"action": "refuel", "fuel_kg": fuel_kg, "cargo_fuel_kg": cargo_kg});
             self.options.log_decision("fuel_guard", what);
         }
@@ -1275,11 +1272,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let first = want_ship(&self.state.goals, system).next().map(|goal| goal.id.clone());
         let mut done = Vec::new();
         for (idx, goal) in self.state.goals.iter_mut().enumerate() {
-            // A round has to wait until it is due, and while a mission before it waits in the middle of its way, for
-            // a print or for charge, because the round would leave the ship in another place.
-            if goal.repeats() && first.as_ref() != Some(&goal.id) {
-                continue;
-            }
+            // The first mission has the ship also while it waits in the middle of its way, for a print or for charge,
+            // because another one would leave the ship in another place.
+            tick.world.ship_is_busy = goal.needs_ship() && first.as_ref() != Some(&goal.id);
             match goal.tick(&tick.world, &self.options) {
                 GoalTick::Propose(mut orders) => tick.orders.append(&mut orders),
                 GoalTick::Done => done.push(idx),
@@ -1385,7 +1380,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return;
         }
         let moves_ship = matches!(win.resource, ResourceSlot::HullMotion | ResourceSlot::CastSlot)
-            || matches!(win.command, ShipCommand::ExecuteStep { .. } | ShipCommand::Refuel { .. });
+            || matches!(win.command, ShipCommand::ExecuteStep { .. });
         if moves_ship {
             self.ordered_flight = None;
             if let Some(mut leap) = self.ship.leap.take() {
@@ -1415,13 +1410,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             _ => self.carry_out(&win, &options, tick, connect).await,
         };
         // These can have taken the ship anywhere.
-        if matches!(
-            win.command,
-            ShipCommand::ExecuteStep { .. }
-                | ShipCommand::JumpGate { .. }
-                | ShipCommand::Refuel { .. }
-                | ShipCommand::EscapeCast
-        ) {
+        if matches!(win.command, ShipCommand::ExecuteStep { .. } | ShipCommand::EscapeCast) {
             self.polls.forget_surroundings();
         }
         let so_far = options.progress.value();
@@ -1482,11 +1471,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     ) -> Result<Value> {
         let step = execute_arbiter_command(self.client, &tick.world, &win.command, tick.base_hull, options);
         let step = Box::pin(step);
-        let is_long = match &win.command {
-            ShipCommand::JumpGate { .. } => true,
-            ShipCommand::ExecuteStep { step, .. } => !step.works_machines(),
-            _ => false,
-        };
+        let is_long = matches!(&win.command, ShipCommand::ExecuteStep { step, .. } if !step.works_machines());
         if !is_long || options.active_goal_id.is_none() {
             return step.await;
         }
@@ -1545,12 +1530,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.polls.invalidate_modules();
                 (self.ship.fitted.leap_id, self.ship.fitted.miner_id) = (None, None);
             }
-            ShipCommand::UseConsumable { type_name } => {
-                mark_one_shot_goal_completed(&mut self.state.goals, &win.goal_id);
-                if type_name.eq_ignore_ascii_case("Thermal Salve") {
-                    let what = json!({"goal_id": win.goal_id, "type": type_name, "reason": win.reason});
-                    options.log_decision("salve", what);
-                }
+            ShipCommand::UseConsumable { type_name } if type_name.eq_ignore_ascii_case("Thermal Salve") => {
+                let what = json!({"goal_id": win.goal_id, "type": type_name, "reason": win.reason});
+                options.log_decision("salve", what);
             }
             ShipCommand::EscapeCast => {
                 sync_recent_escape_points(&mut self.state);
@@ -1562,9 +1544,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.status.last_event = Some(format!("round_done: {}", win.goal_id));
                 self.save();
             }
-            ShipCommand::ExecuteStep { .. } | ShipCommand::Refuel { .. } => {
-                mark_one_shot_goal_completed(&mut self.state.goals, &win.goal_id);
-            }
+            ShipCommand::ExecuteStep { .. } => mark_one_shot_goal_completed(&mut self.state.goals, &win.goal_id),
             _ => {}
         }
     }
