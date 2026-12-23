@@ -1,6 +1,6 @@
 //! What a dry run tells of each step, without an order to the ship.
 
-use crate::exec::pickup::matching_loot_targets;
+use crate::exec::pickup::{lootable_within, matching_loot_targets};
 use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, find_nearest_occluder, resolve_mining_module,
     resolve_module, resolve_stargate, resolve_target,
@@ -100,11 +100,9 @@ pub(crate) async fn plan_step_dry_run(
             radius,
             ..
         } => {
-            let r = radius.unwrap_or(30_000.0);
-            let nearby = client
-                .call("list_nearby", json!({"distance": r, "skip_category_ids": [2]}))
-                .await?;
-            let found = matching_loot_targets(&nearby, object_type.as_deref());
+            let lootable = lootable_within(client, radius.unwrap_or(30_000.0)).await?;
+            let found = matching_loot_targets(&lootable, object_type.as_deref());
+            let found: Vec<String> = found.into_iter().map(|(ball_id, _)| ball_id).collect();
             json!({"action": "loot_nearby", "type": object_type, "matched": found.len(), "targets": found})
         }
         Step::Shade { radius, clearance } => {

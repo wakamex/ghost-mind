@@ -18,8 +18,8 @@ use crate::exec::jump::execute_jump;
 use crate::exec::laid_cast::execute_laid_cast;
 use crate::exec::nav::{WaypointDetourHook, ensure_arrived, fly_into_shade, fly_point};
 use crate::exec::pace::{Patience, Trend, wait_for};
-use crate::exec::pickup::{come_into_reach, matching_loot_targets, reel_in};
-use crate::exec::route::fly_route;
+use crate::exec::pickup::{come_into_reach, lootable_within, matching_loot_targets, reel_in};
+use crate::exec::route::{fly_route, place_of};
 use crate::exec::wreck::RoundSoFar;
 use crate::fuel::FuelPolicy;
 use crate::guard::NoShade;
@@ -503,27 +503,28 @@ pub(crate) async fn execute_step(
             radius,
             room,
         } => {
-            let r = radius.unwrap_or(30_000.0);
             let min_room_m3 = room.unwrap_or(0.0);
-            let nearby = client
-                .call("list_nearby", json!({"distance": r, "skip_category_ids": [2]}))
-                .await?;
-            let targets = matching_loot_targets(&nearby, object_type.as_deref());
+            let lootable = lootable_within(client, radius.unwrap_or(30_000.0)).await?;
+            let targets = matching_loot_targets(&lootable, object_type.as_deref());
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             let (mut looted, mut left) = (0usize, None);
-            for ball_id in &targets {
+            for (ball_id, object) in targets {
                 let dist = client
                     .call("get_direction", json!({"ball_id": ball_id}))
                     .await
                     .ok()
                     .and_then(|d| d["distance"].as_f64())
                     .unwrap_or(0.0);
-                if let Some(why) = on_heap(|| come_into_reach(client, ball_id, dist, &mut ctx)).await? {
+                if let Some(why) = on_heap(|| come_into_reach(client, &ball_id, dist, &mut ctx)).await? {
                     left = Some(why);
                     continue;
                 }
-                if on_heap(|| crate::exec::dock::loot_with_room(client, ball_id, min_room_m3, &mut ctx)).await? {
+                if on_heap(|| crate::exec::dock::loot_with_room(client, &ball_id, min_room_m3, &mut ctx)).await? {
                     looted += 1;
+                    // Where it lay tells what left it, such as a raider that a drill destroyed there.
+                    let at = place_of(client, &ball_id).await.ok().flatten();
+                    let (kind, group) = (&object["type_name"], &object["group_name"]);
+                    options.log_decision("looted", json!({"ball_id": ball_id, "type": kind, "group": group, "at": at}));
                 }
             }
             json!({"type": object_type, "looted": looted, "left": left})
@@ -1260,6 +1261,12 @@ pub(crate) mod tests {
                     {"ball_id": "box-1", "group_name": "Spawn Container", "type_name": "C-Container", "distance": 1200.0}
                 ]
             }),
+        );
+        client.set_default(
+            "list_overview",
+            json!({"objects": [
+                {"ball_id": "box-1", "group_name": "Spawn Container", "type_name": "C-Container", "distance": 1200.0}
+            ]}),
         );
         // The crate is gone when it is aboard.
         client.push_reply("get_direction", json!({"distance": 900.0}));

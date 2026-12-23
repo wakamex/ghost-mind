@@ -637,7 +637,9 @@ impl Drill<'_> {
         self.kills += u32::from(kill);
         self.damage += damage;
         if let Some(sink) = log {
-            let Sight { ship, ship_velocity, target, target_velocity, bearing, .. } = shot.sight;
+            let Sight { at: looked, ship, ship_velocity, target, target_velocity, bearing } = shot.sight;
+            // Where the slug was to meet the target, which is where a target that it destroys leaves its wreck.
+            let meets_at = add(target, scale(target_velocity, (shot.at - looked).as_secs_f64() + shot.flight_s));
             let shot = json!({
                 "shot": self.shots,
                 "fired_ms": shot.at_ms,
@@ -649,6 +651,7 @@ impl Drill<'_> {
                 "ship_mps": norm(ship_velocity),
                 "ahead_right_up": bearing,
                 "aim": shot.aim,
+                "meets_at": meets_at,
                 "lead_s": shot.flight_s,
                 "hit": hit,
                 "damage": damage,
@@ -1001,6 +1004,9 @@ mod tests {
         assert!(game.engaged.is_empty(), "leapt without a distance to keep");
         let gun = game.gun.unwrap();
         assert_eq!(gun.loads, 1);
+        // The game tells of a hit 0.2 s after it.
+        let hits = gun.told.iter().filter(|(_, text)| text.ends_with("Railgun - Hits"));
+        let hit_s: Vec<f64> = hits.map(|(at_s, _)| at_s - 0.2).collect();
         // Two looks tell the target's course, and the slug leaves 0.5 s after the order.
         let listed_s = game.npcs[0].seen_s.unwrap() + NPCS_LISTED_S;
         assert!(gun.shots[0].0 < listed_s + 3.0, "first shot after {} s", gun.shots[0].0);
@@ -1015,6 +1021,10 @@ mod tests {
                 assert!((logged - value).abs() < by, "shot {}: {field} {logged}, not {value}", n + 1);
             };
             near("range_m", norm(place), 30.0);
+            // Where the slug met the target, which is where a target that it destroys leaves its wreck.
+            let met = add(game.npcs[0].from, scale(game.npcs[0].velocity, hit_s[n]));
+            let meets_at = parse_vec3(&shot["meets_at"]).unwrap();
+            assert!(norm(sub(meets_at, met)) < 5.0, "shot {}: meets at {meets_at:?}, not {met:?}", n + 1);
             near("target_mps", 42.94, 0.5);
             near("lead_s", 0.5 + norm(place) / 8_000.0, 0.05);
             near("ready_s", if n == 3 { 9.6 } else { 4.2 }, 0.4);

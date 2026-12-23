@@ -161,34 +161,30 @@ async fn next_piece(client: &mut impl GhostClient, mut loose: Vec<Loose>) -> Res
     Ok(biggest.map(|i| loose.swap_remove(i)))
 }
 
-pub(crate) fn matching_loot_targets(nearby: &Value, object_type: Option<&str>) -> Vec<String> {
-    nearby["objects"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|o| {
-            object_type.is_none_or(|want| {
-                o["type_name"]
-                    .as_str()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(want))
+/// What the ship could loot within `radius_m`, from the game's list of what can be looted. It leaves out what has
+/// been emptied, and has what a dead raider leaves (group `Wreck`), which `list_nearby` leaves out with the
+/// celestials.
+pub(crate) async fn lootable_within(client: &mut impl GhostClient, radius_m: f64) -> Result<Vec<Value>> {
+    let overview = client.call("list_overview", json!({"lootable_only": true, "limit": 100})).await?;
+    let objects = overview["objects"].as_array().into_iter().flatten();
+    Ok(objects.filter(|object| object["distance"].as_f64().is_some_and(|m| m <= radius_m)).cloned().collect())
+}
+
+/// The objects among `objects` that a loot opens, with their ids: containers, caches, lockers, tanks and what dead
+/// raiders leave, of `object_type` when it is given.
+pub(crate) fn matching_loot_targets<'a>(objects: &'a [Value], object_type: Option<&str>) -> Vec<(String, &'a Value)> {
+    let opens = |object: &Value| {
+        matches!(object["group_name"].as_str(), Some("Spawn Container" | "Wreck"))
+            || object["type_name"].as_str().is_some_and(|name| {
+                ["Container", "Cache", "Locker", "Tank"].iter().any(|word| name.contains(word))
             })
-        })
-        .filter(|o| {
-            o["group_name"].as_str() == Some("Spawn Container")
-                || o["type_name"].as_str().is_some_and(|n| {
-                    n.contains("Container")
-                        || n.contains("Cache")
-                        || n.contains("Locker")
-                        || n.contains("Tank")
-                })
-        })
-        .filter_map(|o| {
-            o["ball_id"]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| o["ball_id"].as_u64().map(|n| n.to_string()))
-        })
-        .collect()
+    };
+    let wanted = |object: &Value| {
+        let kind = object["type_name"].as_str();
+        object_type.is_none_or(|want| kind.is_some_and(|kind| kind.eq_ignore_ascii_case(want)))
+    };
+    let found = objects.iter().filter(|object| wanted(object) && opens(object));
+    found.filter_map(|object| Some((parse_id_string(&object["ball_id"])?, object))).collect()
 }
 
 #[cfg(test)]
@@ -196,7 +192,8 @@ mod tests {
     use super::*;
     use crate::exec::leap_game::{LeapGame, REEL_S, STUCK, THEIRS};
     use crate::runner::RunOptions;
-    use ghost_world::shapes::{Vec3, add};
+    use crate::telemetry::LogSink;
+    use ghost_world::shapes::{Vec3, add, norm, parse_vec3, sub};
     use gmind_client::{GameError, MockClient};
 
     const HERE: Vec3 = [2.0e12, 0.0, 0.0];
@@ -292,5 +289,28 @@ mod tests {
         let mut ctx = ExecContext::new(0.0, &options);
         let err = reel_in(&mut client, "piece-1", "Floe", &mut ctx).await.unwrap_err();
         assert!(err.to_string().contains("slow down"), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_loot_takes_what_dead_raiders_left_within_its_radius_and_logs_where_it_lay() {
+        let mut game = LeapGame::new(HERE, [0.0; 3], 0.0);
+        let left = add(HERE, [0.0, 0.0, 40_000.0]);
+        game.wrecks = vec![("kill", "Wreck", left), ("beyond", "Wreck", add(HERE, [0.0, 0.0, -50_000.0]))];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("watch.ndjson");
+        let sink = LogSink::spawn(&path, "gmind-test").unwrap();
+        let options = RunOptions { log: Some(sink.clone()), ..RunOptions::default() };
+        let steps = crate::step::parse_mission_str(r#"[{"do": "loot_nearby", "radius": 45000}]"#).unwrap();
+        let report = crate::runner::run_mission(&mut game, &steps, &options).await.unwrap();
+        assert_eq!((&report.steps[0].detail["looted"], &game.looted), (&json!(1), &vec!["kill"]));
+        sink.flush();
+        let log = std::fs::read_to_string(&path).unwrap();
+        let lines = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+        let looted: Vec<Value> = lines.filter(|line| line["name"] == "looted").map(|line| line["payload"].clone()).collect();
+        assert_eq!(looted.len(), 1, "{looted:?}");
+        let what = (&looted[0]["ball_id"], &looted[0]["type"], &looted[0]["group"]);
+        assert_eq!(what, (&json!("kill"), &json!("Spilled Cargo"), &json!("Wreck")));
+        let at = parse_vec3(&looted[0]["at"]).unwrap();
+        assert!(norm(sub(at, left)) < 1.0, "{at:?}");
     }
 }

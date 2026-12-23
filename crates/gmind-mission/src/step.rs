@@ -712,7 +712,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
         kind: "loot_nearby",
         executable: true,
         fields: "type?, radius?, room?",
-        summary: "Fly within reach of nearby containers or wrecks and loot them",
+        summary: "Fly within reach of the containers and wrecks within `radius`, 30 km by default, and of what dead raiders left there, and loot them",
     },
     StepDoc {
         kind: "dock",
@@ -923,7 +923,8 @@ pub(crate) fn refuse_old_field(kind: &str, field: &str) -> Result<()> {
              `leap_backoff` is false"
         }
         ("kite_drill", "loot_kills" | "room") => {
-            "it loots nothing, and a `loot_nearby` step after it, which takes `room`, loots the wrecks"
+            "it loots nothing, and a `loot_nearby` step after it, which takes `room`, loots what its kills leave when \
+             its `radius` reaches as far as the drill shoots"
         }
         ("wreck_round", "wreck_timeout_s" | "wreck_max_stall_legs" | "cast_check_s") => {
             "it gives up by itself on a wreck that no cast or flight reaches, and names it in `left_out`"
