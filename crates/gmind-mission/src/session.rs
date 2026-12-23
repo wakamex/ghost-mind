@@ -105,8 +105,9 @@ pub async fn run_arbiter_daemon_session<C: GhostClient>(
 struct Session<'a, G> {
     client: &'a mut G,
     config: &'a DaemonConfig,
-    /// What the caller gives. The log is in here, and what all steps share.
-    options: &'a RunOptions,
+    /// What the goals, the escape and all steps are run with: what the caller gives, and what the overlay says now. The
+    /// log is in here.
+    options: RunOptions,
     signals: Arc<EventSignals>,
     heartbeat: Arc<LeaseHeartbeat>,
     started: Instant,
@@ -114,16 +115,9 @@ struct Session<'a, G> {
     status: DaemonStatus,
     logged: Logged,
 
-    character_id: Option<u64>,
     overlay: LocalOverlay,
-    overlay_written: Option<(SystemTime, Option<SystemTime>)>,
-    duel_policy: Option<Arc<DuelPolicy>>,
     duel_policy_path: Option<PathBuf>,
     duel_policy_written: Option<SystemTime>,
-    /// The daemon's own limits, tightened by the overlay.
-    limits: SafetyLimits,
-    /// What steps are run with: `options`, and what the overlay says now.
-    step_options: RunOptions,
 
     state: ArbiterState,
     state_path: PathBuf,
@@ -250,7 +244,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         client: &'a mut G,
         config: &'a DaemonConfig,
         overlay: &LocalOverlay,
-        options: &'a RunOptions,
+        options: &RunOptions,
         status: DaemonStatus,
         signals: Arc<EventSignals>,
         heartbeat: Arc<LeaseHeartbeat>,
@@ -258,12 +252,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let state_path = config.status_file.with_file_name("daemon_state.json");
         let state = ArbiterState::load(&state_path).unwrap_or_default();
         seed_recent_escape_points(&state.recent_escape_points);
-        let mut step_options = options.clone();
-        step_options.external_lease_renewer = true;
-        step_options.heartbeat = Some(Arc::clone(&heartbeat));
-        step_options.stack_file = Some(config.stack_file.clone());
-        step_options.control_file.get_or_insert_with(|| config.control_file.clone());
-        step_options.signals.get_or_insert_with(|| Arc::clone(&signals));
+        let mut options = options.clone();
+        options.external_lease_renewer = true;
+        options.heartbeat = Some(Arc::clone(&heartbeat));
+        options.stack_file = Some(config.stack_file.clone());
+        options.control_file.get_or_insert_with(|| config.control_file.clone());
+        options.signals.get_or_insert_with(|| Arc::clone(&signals));
         let mut session = Self {
             client,
             config,
@@ -274,14 +268,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             ticks: 0,
             status,
             logged: Logged { mode: "Rest", chain: None, duel_gate: None, heat_guard: false, park: false },
-            character_id: options.limits.self_character_id,
             overlay: overlay.clone(),
-            overlay_written: config.overlay_path.as_deref().and_then(overlay_written),
-            duel_policy: options.duel_policy.clone(),
             duel_policy_path: config.duel_policy_path.clone(),
             duel_policy_written: None,
-            limits: SafetyLimits::default(),
-            step_options,
             state,
             state_path,
             stack: StackWatch::new(config.stack_file.clone()),
@@ -306,33 +295,33 @@ impl<'a, G: GhostClient> Session<'a, G> {
             recent_escape_occluders: Vec::new(),
             recent_contacts: Vec::new(),
         };
-        if session.character_id.is_none()
+        if session.options.limits.self_character_id.is_none()
             && let Some(sheet) = session.read_character_sheet().await
         {
             let id = &sheet["character_id"];
-            session.character_id = id.as_u64().or_else(|| id.as_str()?.parse().ok());
+            session.options.limits.self_character_id = id.as_u64().or_else(|| id.as_str()?.parse().ok());
             session.sheet_seen = Some(Instant::now());
         }
         session.apply_overlay();
-        if session.duel_policy.is_none()
+        if session.options.duel_policy.is_none()
             && let Some(path) = &session.duel_policy_path
             && let Ok(policy) = DuelPolicy::load(path)
         {
             session.duel_policy_written = std::fs::metadata(path).and_then(|file| file.modified()).ok();
-            session.duel_policy = Some(Arc::new(policy));
+            session.options.duel_policy = Some(Arc::new(policy));
         }
-        if let Some(sink) = &options.log {
+        if let Some(sink) = &session.options.log {
             let start = json!({
                 "mode": "arbiter",
                 "version": crate::BUILD_VERSION,
                 "git_sha": crate::GIT_SHA,
                 "pid": std::process::id(),
                 "read_only": false,
-                "character_id": session.character_id,
+                "character_id": session.options.limits.self_character_id,
             });
             sink.write("meta", "start", start);
         }
-        options.log_decision("mode", json!({"from": "Init", "to": session.logged.mode}));
+        session.options.log_decision("mode", json!({"from": "Init", "to": session.logged.mode}));
         session.rename_ship().await;
         session.write_status();
         session
@@ -452,12 +441,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Takes up the overlay and the duel policy again when their files have changed.
     fn reload_files(&mut self) {
-        let (config, options) = (self.config, self.options);
-        if let Some(path) = &config.overlay_path
+        if let Some(path) = &self.config.overlay_path
             && let written @ Some(_) = overlay_written(path)
-            && self.overlay_written != written
+            && self.overlay.written != written
         {
-            self.overlay_written = written;
             match load_overlay_from(path) {
                 Ok(overlay) => {
                     let what = json!({
@@ -467,11 +454,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         "known_weapons": overlay.arms.known_pilots(),
                         "creches": overlay.creches.keys().collect::<Vec<_>>(),
                     });
-                    options.log_decision("overlay_reloaded", what);
+                    self.options.log_decision("overlay_reloaded", what);
                     self.overlay = overlay;
                     self.apply_overlay();
                 }
-                Err(error) => options.log_decision("overlay_refused", json!({"error": format!("{error:#}")})),
+                Err(error) => {
+                    self.overlay.written = written;
+                    self.options.log_decision("overlay_refused", json!({"error": format!("{error:#}")}));
+                }
             }
         }
         if let Some(path) = &self.duel_policy_path
@@ -487,8 +477,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     "min_p10_win": policy.gate.min_p10_win,
                     "max_p90_lose": policy.gate.max_p90_lose,
                 });
-                options.log_decision("duel_policy_reloaded", what);
-                self.duel_policy = Some(Arc::new(policy));
+                self.options.log_decision("duel_policy_reloaded", what);
+                self.options.duel_policy = Some(Arc::new(policy));
             }
         }
     }
@@ -499,16 +489,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if self.config.duel_policy_path.is_none() {
             self.duel_policy_path = overlay.duel_policy_path.as_deref().map(PathBuf::from);
         }
-        self.limits = overlay.tighten_limits(SafetyLimits {
-            self_character_id: self.character_id,
+        let options = &mut self.options;
+        options.limits = overlay.tighten_limits(SafetyLimits {
+            self_character_id: options.limits.self_character_id,
             parked_ok: true,
             ..SafetyLimits::default()
         });
-        let steps = &mut self.step_options;
-        steps.limits = self.limits.clone();
-        steps.avoid_zones = overlay.avoid_zones.clone();
-        steps.fuel_policy = overlay.fuel.clone();
-        steps.creches = overlay.creches.clone();
+        options.avoid_zones = overlay.avoid_zones.clone();
+        options.fuel_policy = overlay.fuel.clone();
+        options.creches = overlay.creches.clone();
     }
 
     // ---- The look at the game ----
@@ -526,10 +515,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
         // Engage or release the Leap under way first, because at 7 km/s a late release overshoots.
         if let Some(leap) = self.ship.leap.take() {
-            self.ship.leap = leap.look(self.client, self.options).await;
+            self.ship.leap = leap.look(self.client, &self.options).await;
         }
 
-        let mut limits = self.limits.clone();
+        let mut limits = self.options.limits.clone();
         limits.indoors = is_indoors(&self.state.goals, self.ship.system.unwrap_or(0));
         let (mut snap, extras) = match read_live_tick_batch(self.client, &limits, &mut self.polls).await {
             Err(err) if is_system_loading(&err) => {
@@ -563,7 +552,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let (is_attacked, base_hull) = self.note_attacks(&snap, &mut ws);
 
         // Before the ContactTracker runs, so that `parked_ok` of a new mission's step counts from its first tick on.
-        self.stack.follow(&mut self.state, &self.state_path, &mut self.failures, &mut self.status, None, self.options);
+        self.stack.follow(&mut self.state, &self.state_path, &mut self.failures, &mut self.status, None, &self.options);
         // The stack can have named a step inside a structure only now.
         if is_indoors(&self.state.goals, snap.solar_system_id) {
             snap.strand();
@@ -648,7 +637,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Takes up what has happened since the last look, and logs it: jumps, a landing, a repair, a scan.
     async fn note_events(&mut self, snap: &SafetySnapshot) {
-        let options = self.options;
+        let options = &self.options;
         let jumps = self.signals.take_gate_jumps();
         let was_in = self.ship.system;
         if snap.solar_system_id != 0 {
@@ -771,7 +760,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         ws.threats.under_active_fire |= hit;
         ws.threats.attacking_me |= hit;
         ws.threats.targeting_me |= locked;
-        let may_rest = snap.is_shaded(self.limits.sunlit_k) || snap.cannot_move() || self.escape.rests_here;
+        let may_rest = snap.is_shaded(self.options.limits.sunlit_k) || snap.cannot_move() || self.escape.rests_here;
         let is_over = self.ship.fight.is_over(self.started.elapsed(), hit || locked, snap, may_rest);
         let got_away = self.signals.take_got_away() || is_over;
         let base_hull = hull_base(&mut self.ship.base_hull, snap.hull_damage, got_away);
@@ -878,7 +867,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     }
 
     fn assess_duel(&mut self, snap: &SafetySnapshot, ws: &WorldState) -> Option<DuelAssessment> {
-        let policy = self.duel_policy.as_deref()?;
+        let policy = self.options.duel_policy.as_deref()?;
         let duel = assess_live_duel(policy, now_ms(), snap, ws, &self.lens_tracker)?;
         let key = format!(
             "{}:{}:{}:{}:{}",
@@ -902,7 +891,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let world = &mut tick.world;
         let was_escaping = self.escape.active;
         let mut options = self.options.clone();
-        options.duel_policy = self.duel_policy.clone();
         options.fight_back |= self.config.fight_back || self.overlay.fight_back.unwrap_or(false);
 
         // An escape begins by calling off a plotted cast.
@@ -971,7 +959,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     fn follow_escape(&mut self, world: &ArbiterWorld, reason: &str) {
         let ChainState::Open { plan, .. } = &world.chain_state else { return };
         let Some(plan) = plan else {
-            if !world.snap.is_shaded(self.limits.sunlit_k) && !self.logged.heat_guard {
+            if !world.snap.is_shaded(self.options.limits.sunlit_k) && !self.logged.heat_guard {
                 self.logged.heat_guard = true;
                 let action = if world.ws.thermal_salves == 0 { "no_salve" } else { "stuck" };
                 self.options.log_decision("heat_guard", json!({"action": action, "reason": reason}));
@@ -1027,7 +1015,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             for id in rounds {
                 let Some(failure) = self.failures.remove(&id) else { continue };
                 let system = world.snap.solar_system_id;
-                book_round(&mut self.state, &id, Err(&why), failure.started_ms, system, self.options);
+                book_round(&mut self.state, &id, Err(&why), failure.started_ms, system, &self.options);
             }
         }
         self.save();
@@ -1042,7 +1030,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// move. Returns whether it does, because then no goal has a say.
     fn park(&mut self, tick: &mut Tick) -> bool {
         let world = &tick.world;
-        let is_shaded = world.snap.is_shaded(self.limits.sunlit_k);
+        let is_shaded = world.snap.is_shaded(self.options.limits.sunlit_k);
         let asked = park_requested(&self.config.control_file);
         if asked.is_none() && (is_shaded || world.is_held_still()) {
             self.seek_shade = None;
@@ -1271,7 +1259,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             if goal.repeats() && first.as_ref() != Some(&goal.id) {
                 continue;
             }
-            match goal.tick(&tick.world, self.options) {
+            match goal.tick(&tick.world, &self.options) {
                 GoalTick::Propose(mut orders) => tick.orders.append(&mut orders),
                 GoalTick::Done => done.push(idx),
                 GoalTick::Blocked(_) => {}
@@ -1281,7 +1269,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return;
         }
         for idx in done.into_iter().rev() {
-            let told = retire(&mut self.state, idx, &mut self.status, self.options);
+            let told = retire(&mut self.state, idx, &mut self.status, &self.options);
             self.tell_hooks("stack_complete", &told);
         }
         self.save();
@@ -1380,14 +1368,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 leap.leg.release(self.client).await;
             }
         }
-        log_order(&self.state.goals, &win, self.options);
+        log_order(&self.state.goals, &win, &self.options);
         if let Some(op) = &win.non_idempotent_op {
             let intent = PendingIntent { goal_id: win.goal_id.clone(), op: op.clone(), started_ms: now_ms() };
             self.state.pending_intent = Some(intent);
             self.save();
         }
 
-        let mut options = self.step_options.clone();
+        let mut options = self.options.clone();
         options.atlas = Some(self.atlas.clone());
         // The stack file does not list the daemon's own orders and its way home, so not being in there must not
         // interrupt them.
@@ -1428,7 +1416,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // same. So the next look has to find it another place.
         if into_shade
             && (is_blocked || end.starts_with("arrived"))
-            && !world.snap.is_shaded(self.limits.sunlit_k)
+            && !world.snap.is_shaded(self.options.limits.sunlit_k)
         {
             // (the game calls a flight over while the ship still does up to 27 m/s)
             if world.snap.speed < 1.0 {
@@ -1468,7 +1456,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             flying: &win.goal_id,
             world: &tick.world,
             wants_fuel: tick.wants_fuel,
-            options: self.options,
+            options: &self.options,
             signals: &self.signals,
         };
         let flown = Box::pin(work.beside(step, connect)).await;
@@ -1480,7 +1468,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     }
 
     async fn book_success(&mut self, win: &CommandProposal, found: &Value, started_ms: u64, world: &ArbiterWorld) {
-        let options = self.options;
+        let options = &self.options;
         // The order of a flight is not its arrival.
         if !matches!(win.command, ShipCommand::FlyToPoint { .. }) {
             self.failures.remove(&win.goal_id);
@@ -1500,9 +1488,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 if let Some(id) = world.fitted_leap_id.clone() {
                     let is_attacked = !world.snap.aggressors.is_empty();
                     let leg = if close_armed_attacker_needs_leap_first(&world.ws, is_attacked) {
-                        LeapLeg::away(self.client, id, *point, &self.step_options).await
+                        LeapLeg::away(self.client, id, *point, &self.options).await
                     } else {
-                        LeapLeg::toward(self.client, id, *point, *distance, &self.step_options).await
+                        LeapLeg::toward(self.client, id, *point, *distance, &self.options).await
                     };
                     let leap = LeapUnderWay { goal_id: win.goal_id.clone(), leg, due: Instant::now() };
                     self.ship.leap = leap.look(self.client, options).await;
@@ -1539,7 +1527,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Books an order that failed. Its goal gets another try, unless that cannot go better.
     fn book_failure(&mut self, win: &CommandProposal, error: &str, started_ms: u64, world: &ArbiterWorld) {
-        let (options, goal_id) = (self.options, &win.goal_id);
+        let goal_id = &win.goal_id;
         if matches!(win.command, ShipCommand::EscapeCast) {
             self.escape.note_cast_failed(world.now_ms);
         }
@@ -1553,7 +1541,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.save();
             self.status.last_event = Some(format!("goal_removed: {goal_id}"));
             let what = json!({"goal_id": goal_id, "reason": "removed from stack manifest"});
-            options.log_decision("goal_removed", what);
+            self.options.log_decision("goal_removed", what);
             return;
         }
         let control = &self.config.control_file;
@@ -1574,7 +1562,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         };
         let repeats = before.is_some_and(|last| failure.repeats(&last));
         self.failures.insert(goal_id.clone(), failure);
-        options.log_decision("goal_error", json!({"goal_id": goal_id, "attempt": attempts, "error": error}));
+        self.options.log_decision("goal_error", json!({"goal_id": goal_id, "attempt": attempts, "error": error}));
 
         let tells_of = |texts: &[&str]| texts.iter().any(|text| error.contains(text));
         let is_short_of_fuel = tells_of(&["bingo_fuel:"]);
@@ -1597,7 +1585,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
 
         let system = world.snap.solar_system_id;
-        let comes_back = book_round(&mut self.state, goal_id, Err(error), started_ms, system, options);
+        let comes_back = book_round(&mut self.state, goal_id, Err(error), started_ms, system, &self.options);
         let what = if comes_back { "round_ended_early" } else { "goal_failed" };
         self.status.last_event = Some(format!("{what}: {goal_id}: {error}"));
         self.failures.remove(goal_id);
@@ -1618,21 +1606,21 @@ impl<'a, G: GhostClient> Session<'a, G> {
             "error": error,
         });
         if !comes_back {
-            options.log_decision("goal_failed", payload.clone());
+            self.options.log_decision("goal_failed", payload.clone());
             self.tell_hooks("goal_failed", &payload);
         }
         if is_short_of_fuel {
             self.tell_hooks("bingo_fuel", &payload);
             self.queue_way_home(goal_id, error);
         }
-        if !world.snap.is_shaded(self.limits.sunlit_k) {
+        if !world.snap.is_shaded(self.options.limits.sunlit_k) {
             self.seek_shade = Some(format!("post-failure shade seek ({goal_id})"));
         }
     }
 
     /// Sends the ship home, in the way that the overlay's fuel policy names, because `goal_id` lacks the fuel to go on.
     fn queue_way_home(&mut self, goal_id: &str, error: &str) {
-        let (options, policy) = (self.options, &self.overlay.fuel);
+        let policy = &self.overlay.fuel;
         if self.state.goals.iter().any(|goal| goal.id == "bingo-home") {
             return;
         }
@@ -1658,7 +1646,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 }
                 Err(refused) => {
                     let what = json!({"home_mission": path, "error": format!("{refused:#}")});
-                    return options.log_decision("bingo_home_error", what);
+                    return self.options.log_decision("bingo_home_error", what);
                 }
             }
         } else {
@@ -1669,14 +1657,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.state.goals.sort_by_key(|goal| goal.priority);
         self.save();
         self.status.last_event = Some(format!("bingo_home_queued: {way}"));
-        options.log_decision("bingo_home_queued", what);
+        self.options.log_decision("bingo_home_queued", what);
     }
 
     /// Waits for the next tick, or for an event that calls for one at once.
     async fn wait_until(&mut self, tick_ends: Instant) {
         let leap = self.ship.leap.take();
         let flees = leap.as_ref().is_some_and(|leap| leap.goal_id == "P0:safety");
-        self.ship.leap = wait_for_tick(tick_ends, leap, &self.signals, self.client, self.options).await;
+        self.ship.leap = wait_for_tick(tick_ends, leap, &self.signals, self.client, &self.options).await;
         self.escape.has_fled |= flees && self.ship.leap.is_none();
     }
 }
@@ -1810,8 +1798,66 @@ fn pending_foreground_harvest_info(goals: &[ActiveGoal]) -> Option<(String, f64)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::leap_game::LeapGame;
     use gmind_client::{GameError, MockClient};
     use std::time::Duration;
+
+    /// A session that has just begun, aboard a ship at rest in shade.
+    async fn begin<'a>(game: &'a mut LeapGame, config: &'a DaemonConfig, overlay: &LocalOverlay) -> Session<'a, LeapGame> {
+        let (options, status) = (RunOptions::default(), DaemonStatus::for_current_process("arbiter", 0, None));
+        let signals = Arc::clone(&game.signals);
+        Session::begin(game, config, overlay, &options, status, signals, LeaseHeartbeat::new()).await
+    }
+
+    fn in_folder(tag: &str) -> (PathBuf, DaemonConfig) {
+        let dir = std::env::temp_dir().join(format!("gmind_session_{tag}_{}_{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = DaemonConfig::with_defaults(dir.join("stack.toml")).unwrap();
+        (config.control_file, config.status_file) = (dir.join("control.json"), dir.join("status.json"));
+        (config.atlas_path, config.overlay_path) = (None, None);
+        (dir, config)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_order_goes_by_a_look_from_before_the_lease_was_claimed_anew() {
+        let (dir, config) = in_folder("reclaimed");
+        let mut game = LeapGame::new([172.0e9, 0.0, 0.0], [0.0; 3], 0.0);
+        let mut session = begin(&mut game, &config, &LocalOverlay::default()).await;
+        assert!(session.observe().await.unwrap().is_some());
+        session.heartbeat.mark_reclaimed();
+        assert!(session.observe().await.unwrap().is_none());
+        assert!(session.observe().await.unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_modules_are_looked_up_again_when_the_ship_has_its_power_back() {
+        let (dir, config) = in_folder("power");
+        let mut game = LeapGame::new([172.0e9, 0.0, 0.0], [0.0; 3], 0.0);
+        let mut session = begin(&mut game, &config, &LocalOverlay::default()).await;
+        // The game tells of the power every few ticks.
+        for (powered, looks) in [(true, 1), (false, 1), (true, 2), (true, 2)] {
+            session.client.mock.set_default("list_abilities", json!({"ship_powered": powered, "modules": []}));
+            for _ in 0..6 {
+                session.observe().await.unwrap();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            assert_eq!((session.was_powered, session.client.calls["list_modules"]), (powered, looks));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_ship_gets_the_name_that_the_overlay_wants() {
+        let (dir, config) = in_folder("name");
+        for (wanted, renames) in [(None, 0), (Some(" "), 0), (Some("Example"), 1)] {
+            let mut game = LeapGame::new([172.0e9, 0.0, 0.0], [0.0; 3], 0.0);
+            let overlay = LocalOverlay { preferred_ship_name: wanted.map(str::to_owned), ..LocalOverlay::default() };
+            begin(&mut game, &config, &overlay).await;
+            assert_eq!(game.calls.get("rename_ship").copied().unwrap_or(0), renames, "{wanted:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn the_wait_for_the_next_tick_ends_with_an_event_or_with_the_leap() {

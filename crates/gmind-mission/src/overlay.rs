@@ -176,6 +176,9 @@ pub struct LocalOverlay {
     /// From the [`WEAPONS_FILE`] beside the overlay file.
     #[serde(skip)]
     pub arms: Arc<Arms>,
+    /// When the two files were last written as of loading them, so that a later change is seen.
+    #[serde(skip)]
+    pub written: Option<(SystemTime, Option<SystemTime>)>,
 }
 
 fn is_default_fuel_policy(p: &FuelPolicy) -> bool {
@@ -458,6 +461,7 @@ pub fn load_overlay_from(path: &Path) -> Result<LocalOverlay> {
     if !path.exists() {
         return Ok(LocalOverlay::default());
     }
+    let written = overlay_written(path);
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("reading local overlay {}", path.display()))?;
     let mut overlay: LocalOverlay = if path.extension().and_then(|e| e.to_str()) == Some("json") {
@@ -467,6 +471,7 @@ pub fn load_overlay_from(path: &Path) -> Result<LocalOverlay> {
         toml::from_str(&text).with_context(|| format!("parsing TOML overlay {}", path.display()))?
     };
     overlay.arms = Arc::new(Arms::load(&path.with_file_name(WEAPONS_FILE))?);
+    overlay.written = written;
     Ok(overlay)
 }
 

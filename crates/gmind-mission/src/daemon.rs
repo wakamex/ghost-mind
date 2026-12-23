@@ -1417,7 +1417,6 @@ pub async fn run_shadow_session(
         .and_then(|p| Atlas::load(p).ok())
         .unwrap_or_default();
     let mut live_overlay = overlay.clone();
-    let mut last_overlay = config.overlay_path.as_deref().and_then(overlay_written);
     let mut self_char_id = config.character_id;
     let mut character_sheet_tracker = CharacterSheetTracker::default();
     let mut last_character_sheet_at: Option<Instant> = None;
@@ -1472,9 +1471,9 @@ pub async fn run_shadow_session(
         ticks += 1;
         if let Some(ref ov_path) = config.overlay_path
             && let written @ Some(_) = overlay_written(ov_path)
-            && last_overlay != written
+            && live_overlay.written != written
         {
-            last_overlay = written;
+            live_overlay.written = written;
             if let Ok(reloaded) = load_overlay_from(ov_path) {
                 sink.write(
                     "decision",

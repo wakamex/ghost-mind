@@ -4655,6 +4655,17 @@ mod tests {
         max_ticks: u64,
         overlay_path: Option<std::path::PathBuf>,
     ) -> Result<(ArbiterState, Vec<Value>)> {
+        let known = overlay_path.as_deref().map(|path| load_overlay_from(path).unwrap());
+        Box::pin(watch_session_from(game, dir, max_ticks, overlay_path, known.unwrap_or_default())).await
+    }
+
+    async fn watch_session_from(
+        game: &mut LeapGame,
+        dir: &Path,
+        max_ticks: u64,
+        overlay_path: Option<std::path::PathBuf>,
+        overlay: LocalOverlay,
+    ) -> Result<(ArbiterState, Vec<Value>)> {
         let cfg = DaemonConfig {
             stack_file: dir.join("stack.toml"),
             control_file: dir.join("daemon.control.json"),
@@ -4691,8 +4702,6 @@ mod tests {
             log: Some(sink.clone()),
             ..RunOptions::default()
         };
-        let known = cfg.overlay_path.as_deref().map(|path| load_overlay_from(path).unwrap());
-        let overlay = known.unwrap_or_default();
         // Boxed, because the futures of a debug build overflow a small stack.
         let session = Box::pin(run_arbiter_daemon_session(
             &mut client,
@@ -5286,8 +5295,10 @@ mod tests {
         put_all_on_stack(&dir, &[("flight", wait), ("prints", &prints(4))]);
         let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, Some(overlay))).await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        let started: Vec<Value> = named(&log, "craft_started").iter().map(|job| job["goal_id"].clone()).collect();
-        assert_eq!(started[..2], ["P1:fuel_print", "prints"]);
+        for name in ["craft_started", "crafted"] {
+            let goals: Vec<Value> = named(&log, name).iter().map(|job| job["goal_id"].clone()).collect();
+            assert_eq!(goals[..2], ["P1:fuel_print", "prints"], "{name}");
+        }
         let printer = game.printer.borrow();
         assert!(printer.started[0] < 5.0 && printer.started[1] > 60.0, "{printer:?}");
         assert_eq!(named(&log, "goal_error"), Vec::<Value>::new());
@@ -5898,6 +5909,43 @@ mod tests {
         assert_eq!(done, ["flies", "casts"], "{:?}", named(&log, "goal_error"));
         let orders: Vec<String> = told(&log, "arbiter").into_iter().map(|(goal, _)| goal).collect();
         assert_eq!((orders, game.casts.len()), (vec!["flies".into(), "casts".into()], 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_escape_goes_by_the_overlay_as_it_is_now() {
+        // At 300 K the ship is 200 K short of overheating, and it has 60 km to the next shade.
+        let (dir, long_ago) = (temp_dir("overlay_now"), std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000));
+        let path = dir.join("overlay.toml");
+        let write_first = || {
+            std::fs::write(&path, "avoid_pilots = []\n").unwrap();
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(long_ago).unwrap();
+        };
+        let write_margin = {
+            let path = path.clone();
+            move || std::fs::write(&path, "min_overheat_margin_k = 250.0\n").unwrap()
+        };
+        let escapes = |log: &[Value]| -> Vec<f64> {
+            let since_start_s = |r: &Value| (r["ts_ms"].as_f64().unwrap() - log[0]["ts_ms"].as_f64().unwrap()) / 1e3;
+            let begins = log.iter().filter(|r| r["name"] == "mode" && r["payload"]["to"] == "Escape");
+            begins.map(since_start_s).collect()
+        };
+        // It changes during a session, or between two: the second begins with what the first one was given.
+        for (between, earliest_s) in [(false, 10.0), (true, 0.0)] {
+            write_first();
+            let given = load_overlay_from(&path).unwrap();
+            let mut game = game_in_sunlight(77.7);
+            if between {
+                write_margin();
+            } else {
+                game.then = Some((earliest_s, Box::new(write_margin.clone())));
+            }
+            let _ = std::fs::remove_file(dir.join("watch.ndjson"));
+            let run = watch_session_from(&mut game, &dir, 30, Some(path.clone()), given);
+            let (_, log) = Box::pin(run).await.unwrap();
+            let begun = escapes(&log);
+            assert!(matches!(begun[..], [at_s] if (earliest_s..earliest_s + 2.0).contains(&at_s)), "{between}: {begun:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(start_paused = true)]
