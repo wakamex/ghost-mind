@@ -20,6 +20,9 @@
 //!
 //! [`Company`] tells the same for other places than the ship's own, so that it can go on working beside
 //! players from a place where they are no danger.
+//!
+//! [`Raid`] tells what the raiders around the ship could do to it. Their guns still hit it after a Leap, so it
+//! gets away from them only by cast.
 
 use crate::duel::{CuttingLens, LensDistribution};
 use crate::guard::LASER_KILL_RANGE_M;
@@ -439,6 +442,63 @@ impl Exposure {
     }
 }
 
+/// From a raider's first shot until a cast has taken the ship away: 43 to 48 s in four escapes.
+const CAST_AWAY_S: f64 = 48.0;
+/// How soon a raider farther away fires at the ship: the quickest one locked it 16.5 s after it was 87 km away.
+const RAIDER_MPS: f64 = 5_200.0;
+
+/// The strongest salvo that a raider of this kind has hit the ship with, in hull points, and the seconds between two
+/// of its salvos.
+fn salvo(kind: &str) -> (f64, f64) {
+    match kind {
+        "Frail Mycena" => (41.0, 8.7),
+        "Caird" => (88.0, 7.3),
+        "Ostler" => (66.0, 6.0),
+        "Luthier" => (54.0, 6.6),
+        "Shambler" => (158.0, 10.0),
+        // A Watcher, or a kind that has not hit the ship yet: the strongest salvo of all.
+        _ => (187.0, 12.0),
+    }
+}
+
+/// What the raiders around the ship could do to it before a cast got it away, if they all attacked now and every
+/// salvo hit as hard as the strongest of its kind.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Raid {
+    /// Those who could fire at the ship before that, nearest first.
+    pub raiders: Vec<NearbyShipSummary>,
+    pub damage: f64,
+    pub hull_left: f64,
+}
+
+impl Raid {
+    pub fn new(raiders: impl Iterator<Item = NearbyShipSummary>, hull_left: f64) -> Self {
+        let damage_by = |raider: &NearbyShipSummary| {
+            let (hull_points, every_s) = salvo(&raider.type_name);
+            let fires_s = CAST_AWAY_S - raider.distance_m / RAIDER_MPS;
+            hull_points * (fires_s / every_s + 1.0).floor()
+        };
+        let mut raiders: Vec<_> = raiders.filter(|raider| damage_by(raider) > 0.0).collect();
+        raiders.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+        Self { damage: raiders.iter().map(damage_by).sum(), raiders, hull_left }
+    }
+
+    pub fn must_leave(&self) -> bool {
+        !self.raiders.is_empty() && self.damage >= self.hull_left
+    }
+
+    /// The numbers in words, for a refusal.
+    pub fn reason(&self) -> String {
+        let who = self.raiders.iter().map(|r| format!("\"{}\" {:.1} km", r.label(), r.distance_m / 1000.0));
+        format!(
+            "if every raider attacked now ({}), the ship could take {:.0} damage on {:.0} hull points in the {CAST_AWAY_S:.0} s until a cast has taken it away",
+            who.collect::<Vec<_>>().join("; "),
+            self.damage,
+            self.hull_left,
+        )
+    }
+}
+
 /// How far apart the places are at which the danger on a way is worked out.
 const WAY_STEP_M: f64 = 2_000.0;
 
@@ -744,6 +804,40 @@ mod tests {
         // Far enough from them, but the way there leads past them.
         let danger = beside([20.0, 10.0, 0.0], &rock([40.0, 0.0, 0.0]), [42.5, 0.0, 0.0]).unwrap_err();
         assert!(danger.must_leave() && danger.attackers[0].distance_m < 17_000.0, "{danger:?}");
+    }
+
+    #[test]
+    fn raiders_count_by_their_kind_their_number_and_their_distance_against_the_hull_left() {
+        let raid = |raiders: &[(&str, f64)], hull_left: f64| {
+            let raider = |(kind, km): &(&str, f64)| NearbyShipSummary {
+                type_name: (*kind).to_owned(),
+                npc: true,
+                distance_m: km * 1_000.0,
+                ..NearbyShipSummary::default()
+            };
+            Raid::new(raiders.iter().map(raider), hull_left)
+        };
+        let damage = |kind, km| raid(&[(kind, km)], 2_100.0).damage;
+        // A salvo every 8.7 s from 7.2 s on: five of 41 points by the 48th second.
+        assert_eq!(damage("Frail Mycena", 37.2), 5.0 * 41.0);
+        assert_eq!([0.0, 100.0, 249.0, 250.0].map(|km| damage("Frail Mycena", km)), [246.0, 164.0, 41.0, 0.0]);
+        assert_eq!(["Caird", "Ostler", "Luthier", "Shambler"].map(|kind| damage(kind, 1.0)), [616.0, 528.0, 432.0, 790.0]);
+        // An unknown kind counts as the strongest.
+        assert_eq!((damage("Watcher", 1.0), damage("Mycena", 1.0)), (748.0, 748.0));
+
+        // As many as have shot down 1,818 of 2,100 hull points before.
+        let pack = [("Shambler", 7.0), ("Caird", 4.0), ("Luthier", 1.0), ("Caird", 5.0), ("Shambler", 2.0)];
+        assert_eq!(raid(&pack, 0.0).damage, 2.0 * 790.0 + 432.0 + 2.0 * 616.0);
+        assert!(raid(&pack, 2_100.0).must_leave() && !raid(&pack, 3_850.0).must_leave());
+        assert!(raid(&[("Frail Mycena", 3.0)], 246.0).must_leave());
+        assert!(!raid(&[("Frail Mycena", 3.0)], 247.0).must_leave());
+        for nobody in [raid(&[], 0.0), raid(&[("Shambler", 400.0)], 0.0)] {
+            assert!(!nobody.must_leave() && nobody.raiders.is_empty(), "{nobody:?}");
+        }
+        assert_eq!(
+            raid(&[("Mycena", 40.0), ("Frail Mycena", 3.0)], 900.0).reason(),
+            "if every raider attacked now (\"Frail Mycena\" 3.0 km; \"Mycena\" 40.0 km), the ship could take 994 damage on 900 hull points in the 48 s until a cast has taken it away"
+        );
     }
 
     #[test]

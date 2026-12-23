@@ -4,7 +4,7 @@
 //! `ghost_world::WorldState`, checks preflight and in-flight safety invariants, certifies actions
 //! with `ghost_world::safety_filter`, and selects `BackupPlan` escape trajectories when preempted.
 
-use crate::group_fire::{self, Arms, Company, Exposure};
+use crate::group_fire::{self, Arms, Company, Exposure, Raid};
 use crate::overlay::{AvoidZone, LocalOverlay, PilotProfile, PilotThreatAction};
 use crate::resolve::{add, norm, parse_vec3, place_told, scale, shades_behind, sub};
 use anyhow::{Context, Result};
@@ -39,9 +39,9 @@ pub struct SafetyLimits {
     /// Whether distances decide even while the Leap could get the ship away, because the pilot's overlay
     /// asks for more distance than the default.
     pub keep_distance: bool,
-    /// Distance in metres within which a raider is a reason to leave even before it attacks. Nought but for a
-    /// harvest that has not cut anything yet.
-    pub raider_clearance_m: f64,
+    /// Whether raiders who could kill the ship before a cast gets it away are a reason to leave even before they
+    /// attack. Only for a harvest that has not cut anything yet.
+    pub flee_raiders: bool,
     /// Maximum tolerated shell injury points before refusing flight.
     pub max_shell_injuries: f64,
     /// External temperature (K) at or above which the ship is treated as sunlit.
@@ -78,7 +78,7 @@ impl Default for SafetyLimits {
         Self {
             player_clearance_m: 25_000.0,
             keep_distance: false,
-            raider_clearance_m: 0.0,
+            flee_raiders: false,
             max_shell_injuries: 30.0,
             sunlit_k: 300.0,
             overheat_margin_k: 50.0,
@@ -547,9 +547,8 @@ pub struct SafetySnapshot {
     /// All non-NPC players seen in `list_ships` at any range (sorted by distance).
     #[serde(default)]
     pub all_players: Vec<NearbyShipSummary>,
-    /// The nearest raider within `SafetyLimits::raider_clearance_m`.
-    #[serde(default)]
-    pub raider: Option<NearbyShipSummary>,
+    /// What the raiders around the ship could do to it, where `SafetyLimits::flee_raiders` asks for it.
+    pub raid: Option<Raid>,
     pub aggressors: Vec<NearbyShipSummary>,
 }
 
@@ -1755,6 +1754,16 @@ fn report_group_fire(client: &mut impl GhostClient, snapshot: &SafetySnapshot) {
         record.extend(numbers);
     }
     client.log_change("group_fire", &key, record);
+    if let Some(raid) = &snapshot.raid {
+        let verdict = if raid.must_leave() { "leave" } else { "stay" };
+        let key = match raid.raiders.len() {
+            0 => String::new(),
+            raiders => format!("{verdict} {raiders}"),
+        };
+        let mut record = json!(raid);
+        record["verdict"] = json!(verdict);
+        client.log_change("raid", &key, record);
+    }
 }
 
 /// Marks the nearest player to leave behind as hostile when the ship has to leave, which opens the safety
@@ -1767,7 +1776,7 @@ pub(crate) fn mark_group_fire(world: &mut WorldState, snapshot: &SafetySnapshot)
         world.threats.known_hostile_pos = nearest.map(|p| p.pos);
         world.threats.known_hostile_evade = true;
         world.threats.leap_first = true;
-    } else if snapshot.raider.is_some() {
+    } else if snapshot.raid.as_ref().is_some_and(Raid::must_leave) {
         world.threats.known_hostile_evade = true;
         world.threats.npc_fire_only = snapshot.aggressors.iter().all(|who| who.npc);
     }
@@ -1845,9 +1854,9 @@ pub fn snapshot_from_values(
     nearby_players.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
     all_players.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
     aggressors.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
-    let raider = raiders_in(ships)
-        .filter(|raider| raider.distance_m < limits.raider_clearance_m)
-        .min_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+    let hull_hp = vitals["hull_hp"].as_f64().unwrap_or(0.0);
+    let hull_damage = vitals["hull_damage"].as_f64().unwrap_or(0.0);
+    let raid = limits.flee_raiders.then(|| Raid::new(raiders_in(ships), hull_hp - hull_damage));
 
     let effect_entry = |needle: &str| -> Option<&Value> {
         shell["effects"].as_array()?.iter().find(|e| {
@@ -1926,8 +1935,8 @@ pub fn snapshot_from_values(
             .or_else(|| shell["corruption_immune"].as_bool())
             .or_else(|| shell["corruption"]["immune"].as_bool())
             .unwrap_or(false),
-        hull_hp: vitals["hull_hp"].as_f64().unwrap_or(0.0),
-        hull_damage: vitals["hull_damage"].as_f64().unwrap_or(0.0),
+        hull_hp,
+        hull_damage,
         capacitor: vitals["capacitor"].as_f64().unwrap_or(0.0),
         capacitor_capacity: vitals["capacitor_capacity"].as_f64().unwrap_or(0.0),
         fuel: vitals["fuel"].as_f64(),
@@ -1935,7 +1944,7 @@ pub fn snapshot_from_values(
         stranded: false,
         nearby_players,
         all_players,
-        raider,
+        raid,
         aggressors,
     }
 }
@@ -2060,14 +2069,7 @@ pub fn evaluate_preflight(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> S
         reasons.push("ship is not in space".into());
     }
     reasons.extend(company_refusals(snapshot, limits));
-    if let Some(raider) = &snapshot.raider {
-        reasons.push(format!(
-            "raider \"{}\" is {:.1} km away (clearance {:.0} km)",
-            raider.label(),
-            raider.distance_m / 1000.0,
-            limits.raider_clearance_m / 1000.0
-        ));
-    }
+    reasons.extend(snapshot.raid.as_ref().filter(|raid| raid.must_leave()).map(Raid::reason));
     for agg in &snapshot.aggressors {
         let action = if agg.attacking_me {
             "attacking"

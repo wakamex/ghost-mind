@@ -3727,7 +3727,7 @@ mod tests {
                 stranded: false,
                 nearby_players: vec![ship.clone()],
                 all_players: vec![ship],
-                raider: None,
+                raid: None,
                 aggressors: Vec::new(),
             }
         };

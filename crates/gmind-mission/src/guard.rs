@@ -1800,7 +1800,7 @@ mod tests {
             stranded: false,
             nearby_players: Vec::new(),
             all_players: Vec::new(),
-            raider: None,
+            raid: None,
             aggressors: Vec::new(),
         };
         let plan = BackupPlan {

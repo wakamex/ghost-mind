@@ -870,23 +870,17 @@ async fn get_into_reach(
     Ok(())
 }
 
-/// A harvest does not start with a raider this near, and leaves for one that comes this near before the first
-/// cut. Raiders make for a ship that has just landed: some 42 km away were at 6 km 19 s later and fired within a
-/// minute, while others 94 km away left the ship alone. Of 83 harvests in two days, ten had a raider this near
-/// before the first cut, and those brought 9 of the 296 pieces.
-const RAIDER_CLEARANCE_M: f64 = 45_000.0;
-
 /// Executes `Step::Harvest`: checks lens & optional clear exit, approaches rocks into laser range,
 /// certifies beam corridor through `ghost_world::safety_filter`, cuts rocks across up to
 /// `max_cuts` / `ROUND_CUTS` until `stock` is reached or `max_rock_s` expires, and approaches/takes
-/// dropped ore pieces. Casts away from a raider nearby until it begins to cut, and then only from one that
-/// attacks.
+/// dropped ore pieces. Until it begins to cut, it casts away from raiders who could kill the ship, and then only
+/// from one that attacks.
 pub async fn execute_harvest(
     client: &mut impl GhostClient,
     params: &HarvestParams<'_>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    ctx.limits.raider_clearance_m = RAIDER_CLEARANCE_M;
+    ctx.limits.flee_raiders = true;
     ctx.look(client, "starting a harvest").await?;
     if let Some(cands) = params.require_clear_exit
         && !verify_clear_exit(client, cands).await?
@@ -1171,7 +1165,7 @@ pub async fn execute_harvest(
             None
         };
         let length = Duration::from_secs(cut_duration);
-        ctx.limits.raider_clearance_m = ctx.options.limits.raider_clearance_m;
+        ctx.limits.flee_raiders = ctx.options.limits.flee_raiders;
         let cut = cut(client, &laser.module_id, &ball_id, rock, length, &snap, ctx).await?;
         if cut.used_up {
             rocks_seen.forget(&ball_id);
@@ -1977,24 +1971,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_harvest_casts_away_from_a_raider_nearby_until_it_begins_to_cut() {
+    async fn a_harvest_casts_away_from_raiders_who_could_kill_the_ship_until_it_begins_to_cut() {
         let (here, rock) = ([440_000.0, 0.0, 0.0], [500_000.0, 0.0, 0.0]);
-        let beside = |kind, place, velocity| {
+        let beside = |kinds: &[&'static str], place, velocity| {
             let mut game = LeapGame::new(here, rock, 60.0);
             (game.rock, game.sunny_k, game.sun_k) = (Some((rock, 500.0)), 200.0, 22.7);
             game.fit_cast_gear();
-            game.raiders = vec![("Straggler", add(place, [0.0, 400.0, 0.0]), velocity), (kind, place, velocity)];
+            game.raiders = kinds.iter().map(|kind| (*kind, place, velocity)).collect();
             game
         };
-        // The second one comes near while the ship is in the Leap to the rock.
-        for (kind, place, velocity, flights) in [
-            ("Frail Mycena", [440_000.0, 44_000.0, 0.0], [0.0; 3], 0),
-            ("Mycena", [470_000.0, 60_000.0, 0.0], [0.0, -3_000.0, 0.0], 1),
+        // They could kill a ship with 2,100 hull points from some 65 km.
+        let pack = ["Shambler", "Ostler", "Caird", "Watcher"];
+        // The second time they come that near while the ship is in the Leap to the rock.
+        for (place, velocity, flights) in [
+            ([440_000.0, 34_000.0, 0.0], [0.0; 3], 0),
+            ([470_000.0, 100_000.0, 0.0], [0.0, -3_000.0, 0.0], 1),
         ] {
-            let mut game = beside(kind, place, velocity);
+            let mut game = beside(&pack, place, velocity);
             let err = cut_one(&mut game).await.unwrap_err().to_string();
-            assert!(err.contains(&format!("raider \"{kind}\" is ")), "{err}");
-            assert!(err.contains(" km away (clearance 45 km); executed ghost-world backup: CastToColdSpace"), "{err}");
+            assert!(err.contains("if every raider attacked now (\""), "{err}");
+            assert!(err.contains(" until a cast has taken it away; executed ghost-world backup: CastToColdSpace"), "{err}");
             assert_eq!((game.flown_from.len(), game.released.len()), (flights, flights), "{err}");
             assert_eq!((game.casts.len(), game.cuts_s.len()), (1, 0), "{err}");
             assert!(game.released.iter().all(|(_, place)| norm(sub(*place, rock)) > 20_000.0), "{err}");
@@ -2002,31 +1998,34 @@ mod tests {
         // Nor does the ship stay beside one when there is nothing to cut, to cool down, or to hide in the
         // shade nearby.
         for (rock, sun_k, heat_grace) in [(None, 22.7, 0.0), (None, 22.7, 0.95), (Some((rock, 500.0)), 700.0, 0.0)] {
-            let mut game = beside("Mycena", [440_000.0, 44_000.0, 0.0], [0.0; 3]);
+            let mut game = beside(&pack, [440_000.0, 34_000.0, 0.0], [0.0; 3]);
             (game.rock, game.sun_k) = (rock, sun_k);
             let heat = json!([{"key": "heat", "grace": heat_grace}]);
             let shell = json!({"shell_points": 2.0, "shell_points_cap": 100.0, "effects": heat});
             game.mock.set_default("get_shell_status", shell);
             let err = cut_one(&mut game).await.unwrap_err().to_string();
-            assert!(err.contains("raider \"Mycena\" is 44.0 km away"), "{err}");
+            assert!(err.contains("\"Shambler\" 34.0 km; "), "{err}");
             assert_eq!((game.casts.len(), game.flown_from.len()), (1, 0), "{err}");
         }
 
         // The laser of a player who attacks is no less dangerous for it.
-        let mut game = beside("Mycena", [440_000.0, 44_000.0, 0.0], [0.0; 3]);
+        let mut game = beside(&pack, [440_000.0, 34_000.0, 0.0], [0.0; 3]);
         game.players = vec![("Robber", [440_000.0, 5_000.0, 0.0], [0.0; 3])];
         game.attackers = vec!["Robber"];
         let err = cut_one(&mut game).await.unwrap_err().to_string();
         assert!(err.contains("backup: LeapClearThenCast"), "{err}");
 
-        let mut game = beside("Mycena", [470_000.0, 50_000.0, 0.0], [0.0; 3]);
-        cut_one(&mut game).await.unwrap();
-        assert_eq!((game.casts.len(), game.cuts_s.len()), (0, 1));
+        // One that the ship would survive is no reason to give up the ore, however near.
+        for (kind, near) in [("Frail Mycena", [440_000.0, 37_200.0, 0.0]), ("Mycena", [500_000.0, 3_000.0, 0.0])] {
+            let mut game = beside(&[kind], near, [0.0; 3]);
+            cut_one(&mut game).await.unwrap();
+            assert_eq!((game.casts.len(), game.cuts_s.len()), (0, 1), "{kind}");
+        }
 
-        // One that comes near during the first of two cuts.
+        // Some that come near during the first of two cuts.
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [502_000.0, 0.0, 0.0], 0.0);
         game.fit_cast_gear();
-        game.raiders = vec![("Mycena", [500_000.0, 60_000.0, 0.0], [0.0, -1_000.0, 0.0])];
+        game.raiders = pack.map(|kind| (kind, [500_000.0, 110_000.0, 0.0], [0.0, -1_000.0, 0.0])).to_vec();
         cut_for(&mut game, 6.0, 5).await.unwrap();
         assert!(game.time_s > 60.0, "it was not near before the harvest ended after {:.0} s", game.time_s);
         assert_eq!((game.casts.len(), game.cuts_s.len()), (0, 2));

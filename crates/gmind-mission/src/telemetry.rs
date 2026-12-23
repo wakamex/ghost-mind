@@ -423,27 +423,52 @@ mod tests {
         assert_eq!(client.into_inner().calls["get_temperature"], 1);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn looks_in_a_step_log_a_verdict_on_the_players_around_when_it_changes() {
+    /// The decisions of this name that two minutes of looks around `game` leave in the log.
+    async fn decisions(game: LeapGame, limits: &SafetyLimits, name: &str) -> Vec<Value> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("watch.ndjson");
         let sink = LogSink::spawn(&path, "gmind-test").unwrap();
-        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
-        // It passes 5 km away and is too far off to come in time after 100 s.
-        game.players = vec![("Passer", [500_000.0, 5_000.0, 15_000.0], [0.0, 0.0, -500.0])];
         let mut client = LoggingClient::new(game, sink.clone());
         for _ in 0..60 {
-            read_safety_snapshot(&mut client, &SafetyLimits::default()).await.unwrap();
+            read_safety_snapshot(&mut client, limits).await.unwrap();
             client.wait_event(&[], Duration::from_secs(2)).await.unwrap();
         }
         sink.flush();
         let log = std::fs::read_to_string(&path).unwrap();
         let records = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
-        let verdicts: Vec<_> = records
-            .filter(|r| r["name"] == "group_fire" && r["kind"] == "decision")
-            .map(|r| (r["payload"]["verdict"].clone(), r["payload"]["attackers"][0]["name"].clone()))
-            .collect();
+        let named = records.filter(|r| r["name"] == name && r["kind"] == "decision");
+        named.map(|r| r["payload"].clone()).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn looks_in_a_step_log_a_verdict_on_the_players_around_when_it_changes() {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        // It passes 5 km away and is too far off to come in time after 100 s.
+        game.players = vec![("Passer", [500_000.0, 5_000.0, 15_000.0], [0.0, 0.0, -500.0])];
+        let verdicts = decisions(game, &SafetyLimits::default(), "group_fire").await;
+        let verdicts: Vec<_> =
+            verdicts.iter().map(|v| (v["verdict"].clone(), v["attackers"][0]["name"].clone())).collect();
         assert_eq!(verdicts, [(json!("stay"), json!("Passer")), (json!("stay"), Value::Null)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn looks_log_a_verdict_on_the_raiders_around_where_they_count() {
+        for flee_raiders in [true, false] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            game.ship.hull_damage = 100.0;
+            // At first nobody is near enough to fire before the ship is away.
+            let coming = |kind, y_m| (kind, [500_000.0, y_m, 0.0], [0.0, -2_500.0, 0.0]);
+            game.raiders = vec![coming("Shambler", 270_000.0)];
+            game.raiders.extend(["Ostler", "Caird", "Watcher"].map(|kind| coming(kind, 300_000.0)));
+            let limits = SafetyLimits { flee_raiders, ..SafetyLimits::default() };
+            let verdicts = decisions(game, &limits, "raid").await;
+            assert!(verdicts.iter().all(|v| v["hull_left"] == 2_000.0), "{verdicts:?}");
+            let verdicts: Vec<_> = verdicts
+                .iter()
+                .map(|v| (v["verdict"].as_str().unwrap(), v["raiders"].as_array().unwrap().len()))
+                .collect();
+            assert_eq!(verdicts, if flee_raiders { vec![("stay", 1), ("stay", 4), ("leave", 4)] } else { vec![] });
+        }
     }
 
     #[test]
