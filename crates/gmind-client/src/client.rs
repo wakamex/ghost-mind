@@ -539,6 +539,10 @@ impl GhostClient for Client {
         self.events.as_ref()?.since_landing()
     }
 
+    fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+        Some(self.events.as_ref()?.recent(name, within))
+    }
+
     fn is_in_front(&self) -> Option<bool> {
         Some(process_in_front()? == self.game_pid?)
     }

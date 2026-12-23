@@ -333,6 +333,10 @@ impl<T: GhostClient> GhostClient for LoggingClient<T> {
         self.inner.since_landing()
     }
 
+    fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+        self.inner.recent_events(name, within)
+    }
+
     fn is_in_front(&self) -> Option<bool> {
         self.inner.is_in_front()
     }

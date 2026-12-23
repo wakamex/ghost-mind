@@ -2839,6 +2839,7 @@ pub(crate) mod tests {
             all_players: Vec::new(),
             raid: None,
             stands_raiders: false,
+            hit_by_another: false,
             aggressors: Vec::new(),
         };
         let world1 = ArbiterWorld {
@@ -2960,6 +2961,7 @@ pub(crate) mod tests {
             all_players: Vec::new(),
             raid: None,
             stands_raiders: false,
+            hit_by_another: false,
             aggressors: Vec::new(),
         };
 

@@ -4,6 +4,7 @@
 //! `ghost_world::WorldState`, checks preflight and in-flight safety invariants, certifies actions
 //! with `ghost_world::safety_filter`, and selects `BackupPlan` escape trajectories when preempted.
 
+use crate::daemon::is_incoming_combat_hit;
 use crate::group_fire::{self, Arms, Company, Exposure, Raid};
 use crate::overlay::{AvoidZone, LocalOverlay, PilotProfile, PilotThreatAction};
 use crate::resolve::{add, norm, parse_vec3, place_told, scale, shades_behind, sub};
@@ -598,8 +599,11 @@ pub struct SafetySnapshot {
     /// attack also where `SafetyLimits::stands_raiders` does.
     pub raid: Option<Raid>,
     /// Whether an attack is no reason to leave where `SafetyLimits::stands_raiders` says so: the raiders in view could not
-    /// kill the ship, and no other player is there who could have fired the shots.
+    /// kill the ship, and nobody else can be behind it.
     pub stands_raiders: bool,
+    /// Whether somebody hit the ship who is not known to be a raider, for a ship that would stand raiders, while other
+    /// players are in view.
+    pub hit_by_another: bool,
     /// Those who attack or lock the ship, unless it stands that.
     pub aggressors: Vec<NearbyShipSummary>,
 }
@@ -1515,6 +1519,36 @@ async fn read_temperature(
     Ok(reply)
 }
 
+/// Looks who is behind an attack on a ship that stands raiders. It stands no player who attacks or locks it. The game lists
+/// hardly any of them as attackers, so while one is in view, every hit has to be a raider's.
+fn see_who_attacks(client: &mut impl GhostClient, snap: &mut SafetySnapshot, ships: &Value) {
+    if !snap.stands_raiders {
+        return;
+    }
+    snap.hit_by_another = !snap.all_players.is_empty() && was_hit_by_another(client, ships);
+    snap.stands_raiders = !snap.hit_by_another && snap.aggressors.iter().all(|who| who.npc);
+    if snap.stands_raiders {
+        snap.aggressors.clear();
+    }
+}
+
+/// Whether a hit of the present fight is not known to be a raider's. The message of a raider's hit names its kind alone, as
+/// in "41 from Frail Mycena - Penetrates", and that of a player's hit names the weapon too.
+fn was_hit_by_another(client: &mut impl GhostClient, ships: &Value) -> bool {
+    // Whoever hit the ship before its last cast is not where it is now.
+    let fight = client.since_landing().map_or(FIGHT_OVER, |since| since.min(FIGHT_OVER));
+    let Some(messages) = client.recent_events("game_message", fight) else { return true };
+    let kept = client.kept().into_iter().flat_map(|kept| kept.ships.values());
+    let raiders = ships["ships"].as_array().into_iter().flatten().chain(kept).filter(|ship| ship["npc"] == true);
+    let raiders: HashSet<&str> = raiders.filter_map(|ship| ship["type_name"].as_str()).collect();
+    let is_raiders = |text: &str| {
+        let by = text.split_once(" from ").and_then(|(_, by)| by.split_once(" - "));
+        by.is_some_and(|(who, how)| raiders.contains(who) && !how.contains(" - "))
+    };
+    let hits = messages.iter().map(|message| &message["payload"]).filter(|message| is_incoming_combat_hit(message));
+    hits.filter_map(|hit| hit["text"].as_str()).any(|text| !is_raiders(text))
+}
+
 /// Whether a cast is plotted, which keeps the Leap from engaging.
 pub(crate) async fn is_cast_plotted(client: &mut impl GhostClient) -> bool {
     let status = client.call("get_cast_status", json!({})).await.unwrap_or_default();
@@ -1541,6 +1575,7 @@ pub async fn read_live_tick_batch(
 
     let temp = read_temperature(client, &ship, &ships, limits).await?;
     let mut snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
+    see_who_attacks(client, &mut snap, &ships);
     if let (Some(abilities), Some(dock)) = (&cache.cached_abilities, &cache.cached_dock_status) {
         judge_company(&mut snap, limits, abilities, dock, client.since_landing());
     }
@@ -1664,6 +1699,7 @@ pub async fn read_safety_snapshot(
 
     let temp = read_temperature(client, &ship, &ships, limits).await?;
     let mut snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
+    see_who_attacks(client, &mut snap, &ships);
     if !snap.all_players.is_empty() {
         let asked = [("list_abilities", json!({})), ("get_dock_status", json!({}))];
         let mut replies = client.call_batch(&asked).await.unwrap_or_default().into_iter();
@@ -1888,11 +1924,8 @@ pub fn snapshot_from_values(
     let hull_damage = vitals["hull_damage"].as_f64().unwrap_or(0.0);
     let raid = (limits.flee_raiders || limits.stands_raiders).then(|| Raid::new(raiders_in(ships), hull_hp - hull_damage));
     let could_kill = raid.as_ref().is_some_and(Raid::must_leave);
-    let stands_raiders = limits.stands_raiders && all_players.is_empty() && !could_kill;
+    let stands_raiders = limits.stands_raiders && !could_kill;
     let raid = raid.filter(|_| limits.flee_raiders || !aggressors.is_empty());
-    if stands_raiders {
-        aggressors.clear();
-    }
 
     let effect_entry = |needle: &str| -> Option<&Value> {
         shell["effects"].as_array()?.iter().find(|e| {
@@ -1983,6 +2016,7 @@ pub fn snapshot_from_values(
         all_players,
         raid,
         stands_raiders,
+        hit_by_another: false,
         aggressors,
     }
 }
@@ -2183,6 +2217,9 @@ pub fn evaluate_inflight(
             baseline_hull_damage, snapshot.hull_damage
         ));
     }
+    if snapshot.hit_by_another {
+        reasons.push("hit by someone who may be no raider, with other players in view".into());
+    }
     let heat_limit = (snapshot.overheat_at_k - limits.overheat_margin_k).max(0.0);
     if !snapshot.is_shaded(limits.sunlit_k) && snapshot.internal_k >= heat_limit {
         reasons.push(format!(
@@ -2201,6 +2238,7 @@ pub fn evaluate_inflight(
 mod tests {
     use super::*;
     use crate::exec::leap_game::LeapGame;
+    use gmind_client::MockClient;
 
     #[test]
     fn cargo_fuel_counts_only_stacks_the_game_can_load() {
@@ -2227,6 +2265,66 @@ mod tests {
             let snap = SafetySnapshot { external_k, ..safe_snapshot() };
             assert_eq!(snap.is_in_mild_sun(300.0), mild, "{external_k} K");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_stands_raiders_only_while_nobody_else_can_have_hit_it() {
+        const RAIDERS: &str = "41 from Frail Mycena - Penetrates";
+        const LASER: &str = "9 from Stranger [TAG] - Cutting Laser - Hits";
+        const UNNAMED: &str = "9 from Some object - Grazes";
+        const NAMESAKE: &str = "9 from Frail Mycena - Cutting Laser - Hits";
+        type Case = (&'static str, bool, &'static [&'static str], f64, fn(&mut LeapGame), bool);
+        let as_it_is: fn(&mut LeapGame) = |_| ();
+        let has_cast: fn(&mut LeapGame) = |game| game.landed_s = game.time_s - 1.0;
+        let add_hull: fn(&mut LeapGame) = |game| game.laid.hulls.push(("hull", 9_000.0));
+        let cases: [Case; 12] = [
+            ("nobody hits it", true, &[], 2.0, as_it_is, true),
+            ("a raider's hit", true, &[RAIDERS], 2.0, as_it_is, true),
+            ("the ship's own hit", true, &["120 to Caird - Railgun - Hits"], 2.0, as_it_is, true),
+            ("a player's hit too", true, &[RAIDERS, LASER], 59.0, as_it_is, false),
+            ("a player's hit long ago", true, &[LASER], 61.0, as_it_is, true),
+            ("a player's hit before the last cast", true, &[LASER], 2.0, has_cast, true),
+            ("a player who is called like a raider", true, &[NAMESAKE], 2.0, as_it_is, false),
+            ("a raider that is gone", true, &[RAIDERS], 2.0, |game| game.raiders.clear(), true),
+            ("a kind that was never seen", true, &["41 from Caird - Hits"], 2.0, as_it_is, false),
+            ("a ship that is no raider", true, &["9 from Assembly - Hits"], 2.0, add_hull, false),
+            ("an unnamed hit", true, &[UNNAMED], 2.0, as_it_is, false),
+            ("an unnamed hit with no player in view", false, &[UNNAMED], 2.0, as_it_is, true),
+        ];
+        let limits = SafetyLimits { stands_raiders: true, ..SafetyLimits::default() };
+        for (case, has_player, hits, later_s, then, stands) in cases {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            (game.rock, game.landed_s) = (Some(([499_000.0, 0.0, 0.0], 500.0)), -1_000.0);
+            game.raiders = vec![("Frail Mycena", [520_000.0, 0.0, 0.0], [0.0; 3])];
+            game.attackers = vec!["Frail Mycena"];
+            game.players = vec![("Stranger", [700_000.0, 0.0, 0.0], [0.0; 3])];
+            game.players.truncate(usize::from(has_player));
+            read_safety_snapshot(&mut game, &limits).await.unwrap();
+            hits.iter().for_each(|text| game.tell_of_hit(text));
+            game.pass(later_s).await;
+            then(&mut game);
+            let snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
+            assert_eq!((snap.stands_raiders, snap.hit_by_another), (stands, !stands), "{case}");
+            let verdict = evaluate_inflight(&snap, 0.0, &limits);
+            assert_eq!(verdict == SafetyVerdict::Safe, stands, "{case}: {verdict:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_hears_of_no_events_stands_no_raiders_beside_a_player() {
+        let mut client = MockClient::new();
+        for (command, reply) in [
+            ("get_ship_state", json!({"in_space": true, "ball_id": "self-1", "position": [0.0, 0.0, 0.0]})),
+            ("get_shell_status", json!({})),
+            ("get_vitals", json!({"hull_hp": 2_100.0, "hull_damage": 0.0})),
+            ("get_temperature", json!({"external": 2.7, "internal": 100.0})),
+            ("list_ships", json!({"ships": [{"ball_id": "p-1", "pilot_name": "Stranger", "npc": false, "distance": 2.0e5}]})),
+        ] {
+            client.set_default(command, reply);
+        }
+        let limits = SafetyLimits { stands_raiders: true, ..SafetyLimits::default() };
+        let snap = read_safety_snapshot(&mut client, &limits).await.unwrap();
+        assert!(snap.hit_by_another && !snap.stands_raiders);
     }
 
     #[test]

@@ -853,7 +853,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.lens_tracker.prune_stale(now_ms());
 
         let (hit, locked) = (self.signals.take_under_fire(), self.signals.take_locked());
-        let (hit, locked) = (hit && !snap.stands_raiders, locked && !snap.stands_raiders);
+        let (hit, locked) = (hit && !snap.stands_raiders || snap.hit_by_another, locked && !snap.stands_raiders);
         ws.threats.under_active_fire |= hit;
         ws.threats.attacking_me |= hit;
         ws.threats.targeting_me |= locked;

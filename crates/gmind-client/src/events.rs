@@ -31,6 +31,7 @@ struct EventLog {
 
 #[derive(Debug)]
 struct Event {
+    at: Instant,
     name: String,
     urgent: bool,
     body: Value,
@@ -44,7 +45,7 @@ impl EventFeed {
         if log.latest.len() == KEPT {
             log.latest.pop_front();
         }
-        log.latest.push_back(Event { name: name.to_owned(), urgent, body });
+        log.latest.push_back(Event { at: Instant::now(), name: name.to_owned(), urgent, body });
         if name == "cast_arrived" {
             log.landed = Some(Instant::now());
         }
@@ -56,6 +57,13 @@ impl EventFeed {
     pub fn since_landing(&self) -> Option<Duration> {
         let log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
         log.landed.map(|at| at.elapsed())
+    }
+
+    /// The events called `name` that came within the last `within`, unless too many have come since.
+    pub fn recent(&self, name: &str, within: Duration) -> Vec<Value> {
+        let log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+        let recent = log.latest.iter().filter(|event| event.name == name && event.at.elapsed() <= within);
+        recent.map(|event| event.body.clone()).collect()
     }
 
     /// Waits for an event that is urgent or has one of `names`, counting those that came since
@@ -150,6 +158,18 @@ mod tests {
         assert_eq!(feed.since_landing(), Some(Duration::from_secs(3)));
         feed.push("cast_arrived", json!("again"), false);
         assert_eq!(feed.since_landing(), Some(Duration::ZERO));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_feed_tells_of_the_latest_events_of_a_name() {
+        let feed = EventFeed::default();
+        for (name, body) in [("game_message", 1), ("jumped", 2), ("game_message", 3)] {
+            tokio::time::advance(Duration::from_secs(4)).await;
+            feed.push(name, json!(body), false);
+        }
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let within = |seconds| feed.recent("game_message", Duration::from_secs(seconds));
+        assert_eq!([3, 4, 11, 12].map(within), [vec![], vec![json!(3)], vec![json!(3)], vec![json!(1), json!(3)]]);
     }
 
     #[tokio::test]

@@ -1390,6 +1390,10 @@ impl GhostClient for PrinterGame {
         None
     }
 
+    fn recent_events(&self, _name: &str, _within: Duration) -> Option<Vec<Value>> {
+        None
+    }
+
     fn is_in_front(&self) -> Option<bool> {
         None
     }
@@ -2478,6 +2482,22 @@ async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_th
     let add_stranger = |game: &mut LeapGame| {
         game.players = vec![("Stranger", [500_000.0, -200_000.0, 0.0], [0.0; 3])];
     };
+    let add_lock = |game: &mut LeapGame| {
+        game.players = vec![("Stranger", [500_000.0, -200_000.0, 0.0], [0.0; 3])];
+        game.later = vec![(8.0, |game| game.attackers = vec!["Stranger"])];
+    };
+    // Hits that leave no mark on the hull. The game cannot always name who it was.
+    let add_laser_hit = |game: &mut LeapGame| {
+        game.players = vec![("Stranger", [500_000.0, -200_000.0, 0.0], [0.0; 3])];
+        game.later = vec![(6.0, |game| game.tell_of_hit("9 from Stranger [TAG] - Cutting Laser - Hits"))];
+    };
+    let add_unnamed_hit = |game: &mut LeapGame| {
+        game.players = vec![("Stranger", [500_000.0, -200_000.0, 0.0], [0.0; 3])];
+        game.later = vec![(6.0, |game| game.tell_of_hit("9 from Some object - Grazes"))];
+    };
+    let unnamed_hit_alone = |game: &mut LeapGame| {
+        game.later = vec![(6.0, |game| game.tell_of_hit("9 from Some object - Grazes"))];
+    };
     // They could kill the ship from up to 41.6 km away, but do not attack it.
     let add_strong_raiders = |game: &mut LeapGame| {
         game.raiders = vec![("Shambler", [500_000.0, 35_000.0, 0.0], [0.0; 3]); 3];
@@ -2496,7 +2516,11 @@ async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_th
     for (tag, first, beside, leaves) in [
         ("raider", &drill, as_it_is as fn(&mut LeapGame), None),
         ("raider_without_details", &alone, lose_its_details, None),
-        ("raider_and_player", &drill, add_stranger, Some(8.0..9.0)),
+        ("raider_and_player", &drill, add_stranger, None),
+        ("raider_and_player_who_locks", &drill, add_lock, Some(8.0..10.0)),
+        ("raider_and_player_who_hits", &drill, add_laser_hit, Some(6.0..8.0)),
+        ("raider_and_player_and_unnamed_hit", &drill, add_unnamed_hit, Some(6.0..8.0)),
+        ("unnamed_hit", &drill, unnamed_hit_alone, None),
         ("strong_raiders", &drill, add_strong_raiders, Some(5.0..7.0)),
         ("strong_attackers", &drill, add_strong_attackers, Some(0.0..2.0)),
         ("raider_who_ends_the_drill", &ends_with_a_lock, as_it_is, Some(5.0..7.0)),
@@ -2505,7 +2529,8 @@ async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_th
         let mut game = game_beside_a_raider();
         beside(&mut game);
         let mission = json!([first, fly(800_000.0), fly(700_000.0)]).to_string();
-        let (_, log) = watch_game(&mut game, tag, 160, Some(&mission)).await;
+        let ticks = if leaves.is_some() { 30 } else { 160 };
+        let (_, log) = watch_game(&mut game, tag, ticks, Some(&mission)).await;
         // The raider still attacks the ship when the mission is over, and then it leaves.
         let done_s = told(&log, "mission_done").first().map(|done| done.1);
         assert_eq!(done_s.is_some(), leaves.is_none(), "{tag}: {:?}", named(&log, "goal_failed"));
@@ -2521,6 +2546,20 @@ async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_th
         let escape = orders.iter().find(|order| order["goal_id"] == "P0:safety").unwrap();
         assert!(escape["reason"].as_str().unwrap().contains("Hit"), "{tag}: {escape}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hit_is_a_reason_to_leave_once_the_player_shows_up_who_may_have_fired_it() {
+    let mut game = game_beside_a_raider();
+    game.later = vec![
+        (55.0, |game| game.npcs.clear()),
+        (60.0, |game| game.tell_of_hit("9 from Stranger [TAG] - Cutting Laser - Hits")),
+        (70.0, |game| game.players = vec![("Stranger", [500_000.0, -200_000.0, 0.0], [0.0; 3])]),
+    ];
+    let mission = json!([{"do": "kite_drill", "max_shots": 2}, {"do": "wait", "seconds": 100}]).to_string();
+    let (_, log) = watch_game(&mut game, "shows_up_later", 80, Some(&mission)).await;
+    let left_s = escapes(&log)[0].start;
+    assert!((70.0..72.0).contains(&left_s), "left after {left_s} s");
 }
 
 #[tokio::test(start_paused = true)]
@@ -4103,6 +4142,10 @@ impl GhostClient for CastingGame {
     }
 
     fn since_landing(&self) -> Option<Duration> {
+        None
+    }
+
+    fn recent_events(&self, _name: &str, _within: Duration) -> Option<Vec<Value>> {
         None
     }
 

@@ -335,6 +335,10 @@ impl GhostClient for MockClient {
         None
     }
 
+    fn recent_events(&self, _name: &str, _within: Duration) -> Option<Vec<Value>> {
+        None
+    }
+
     fn is_in_front(&self) -> Option<bool> {
         None
     }

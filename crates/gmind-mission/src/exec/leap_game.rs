@@ -236,6 +236,10 @@ impl GhostClient for PrinterLink {
         None
     }
 
+    fn recent_events(&self, _name: &str, _within: Duration) -> Option<Vec<Value>> {
+        None
+    }
+
     fn is_in_front(&self) -> Option<bool> {
         None
     }
@@ -1256,8 +1260,7 @@ impl LeapGame {
         if let Some(&(_, damage)) = hit {
             self.signal("locked_by", json!({}));
             self.events.push("locked_by");
-            let text = format!("{damage} from Frail Mycena - Penetrates");
-            self.signal("game_message", json!({"kind": "combat", "text": text}));
+            self.tell_of_hit(&format!("{damage} from Frail Mycena - Penetrates"));
         }
         let told_s = self.printer.borrow().job.map(|(_, done_s)| done_s + JOB_TOLD_S);
         if told_s.is_some_and(|at| (at..at + STEP_S).contains(&self.time_s)) {
@@ -1290,6 +1293,10 @@ impl LeapGame {
             self.mock.set_default(command, reply.clone());
         }
         self.fuel_unknown_s = self.time_s + FUEL_TOLD_S;
+    }
+
+    pub fn tell_of_hit(&self, text: &str) {
+        self.signal("game_message", json!({"kind": "combat", "text": text}));
     }
 
     fn signal(&self, event: &str, payload: Value) {
@@ -1998,6 +2005,10 @@ impl GhostClient for LeapGame {
 
     fn since_landing(&self) -> Option<Duration> {
         Duration::try_from_secs_f64(self.time_s - self.landed_s).ok()
+    }
+
+    fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+        Some(self.signals.feed.recent(name, within))
     }
 
     fn is_in_front(&self) -> Option<bool> {
