@@ -384,6 +384,9 @@ pub enum GoalKind {
         /// collected without counting.
         #[serde(default)]
         batch_started: bool,
+        /// How many runs are left for the job after that one, because the game takes only so many at once.
+        #[serde(default)]
+        rest: u32,
         #[serde(default)]
         fit: bool,
     },
@@ -527,6 +530,7 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
             completed_batches,
             batch_started,
             fit,
+            ..
         } => {
             if *completed_batches >= *target_batches {
                 return GoalTick::Done;
@@ -1475,6 +1479,7 @@ fn lift(ms: &MissionStep) -> GoalKind {
                 target_batches: 1,
                 completed_batches: 0,
                 batch_started: false,
+                rest: 0,
                 fit: *fit,
             }
         }
@@ -1857,12 +1862,13 @@ pub(crate) fn retire(state: &mut ArbiterState, idx: usize, status: &mut DaemonSt
     told
 }
 
-/// Books a job that was started, or whose output was collected. The batch counts for the goal that started it,
-/// whoever collects it.
+/// Books a job that was started, or whose output was collected, by what the game has answered. The batch counts for the
+/// goal that started it, whoever collects it.
 pub(crate) fn book_craft(
     state: &mut ArbiterState,
     slots: &mut HashMap<String, IndustrySlot>,
     order: &CommandProposal,
+    found: &Value,
     options: &RunOptions,
 ) {
     let goal_id = &order.goal_id;
@@ -1870,24 +1876,30 @@ pub(crate) fn book_craft(
     let (module, now_is, what, told) = match &order.command {
         ShipCommand::StartCraft { machine_key, recipe_id, runs, .. } => {
             state.active_jobs.insert(machine_key.clone(), *recipe_id);
+            let started = found["runs"].as_f64().map_or(*runs, |started| started as u32);
             let goal = state.goals.iter_mut().find(|goal| goal.id == *goal_id);
-            if let Some(GoalKind::CraftOrder { batch_started, .. }) = goal.and_then(craft_order) {
-                *batch_started = true;
+            if let Some(GoalKind::CraftOrder { batch_started, rest, .. }) = goal.and_then(craft_order) {
+                (*batch_started, *rest) = (true, runs.saturating_sub(started));
             }
-            let told = json!({"goal_id": goal_id, "machine": machine_key, "recipe_id": recipe_id, "runs": runs});
+            let told = json!({"goal_id": goal_id, "machine": machine_key, "recipe_id": recipe_id, "runs": started});
             (module_of(machine_key), IndustryJobState::Running, "craft_started", told)
         }
         ShipCommand::CollectCraft { machine_key, recipe_id, .. } => {
             state.active_jobs.remove(machine_key);
             let module = module_of(machine_key);
             for wanted in state.goals.iter_mut().filter_map(craft_order) {
-                if let GoalKind::CraftOrder { machine_key, recipe_id: made, batch_started, completed_batches, .. } = wanted
+                if let GoalKind::CraftOrder {
+                    machine_key, recipe_id: made, runs, completed_batches, batch_started, rest, ..
+                } = wanted
                     && *batch_started
                     && made == recipe_id
                     && module_of(machine_key) == module
                 {
                     *batch_started = false;
-                    *completed_batches = completed_batches.saturating_add(1);
+                    match *rest {
+                        0 => *completed_batches = completed_batches.saturating_add(1),
+                        left => *runs = left,
+                    }
                     break;
                 }
             }
@@ -2115,6 +2127,7 @@ pub(crate) mod tests {
                 target_batches: 3,
                 completed_batches: 1,
                 batch_started: true,
+                rest: 0,
                 fit: false,
             },
         });
@@ -3097,7 +3110,7 @@ pub(crate) mod tests {
                 reason: String::new(),
                 non_idempotent_op: None,
             };
-            book_craft(&mut state, &mut slots, &order, &RunOptions::default());
+            book_craft(&mut state, &mut slots, &order, &json!({}), &RunOptions::default());
             let batches = |goal: &mut ActiveGoal| match craft_order(goal) {
                 Some(GoalKind::CraftOrder { completed_batches, .. }) => *completed_batches,
                 other => panic!("{other:?}"),

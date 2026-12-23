@@ -1649,13 +1649,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
         match &win.command {
             ShipCommand::CollectCraft { machine_key, .. } => {
                 self.ship.fuel.print.take_if(|(machine, _)| machine == machine_key);
-                book_craft(&mut self.state, &mut self.ship.machines, win, options);
+                book_craft(&mut self.state, &mut self.ship.machines, win, found, options);
             }
             ShipCommand::StartCraft { machine_key, recipe_id, .. } => {
                 if win.goal_id == "P1:fuel_print" {
                     self.ship.fuel.print = Some((machine_key.clone(), *recipe_id));
                 }
-                book_craft(&mut self.state, &mut self.ship.machines, win, options);
+                book_craft(&mut self.state, &mut self.ship.machines, win, found, options);
             }
             ShipCommand::FlyToPoint { point, distance, activate_leap: true, .. } => {
                 if let Some(id) = world.fitted_leap_id.clone() {

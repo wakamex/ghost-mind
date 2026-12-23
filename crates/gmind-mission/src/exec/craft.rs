@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// Starts a job, which takes nothing of the materials that `keep` names. When an input fits nothing else aboard, no
-/// job starts.
+/// job starts. Of more runs than the game takes in one job it starts as many as that, which the answer tells.
 pub(crate) async fn start_job(
     client: &mut impl GhostClient,
     module_id: &Value,
@@ -35,7 +35,18 @@ pub(crate) async fn start_job(
     if let Some(runs) = runs {
         job["runs"] = json!(runs);
     }
+    let started = client.call("start_job", job.clone()).await;
+    let Some(most) = started.as_ref().err().and_then(most_runs) else { return started };
+    job["runs"] = json!(most);
     client.call("start_job", job).await
+}
+
+/// How many runs the game takes in the job that it has refused for asking for more. The machine limits that, and so do
+/// the inputs aboard.
+fn most_runs(refused: &anyhow::Error) -> Option<u64> {
+    let text = refused.to_string();
+    let (_, most) = text.split_once("than these stacks allow here: at most ")?;
+    most.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
 /// The stacks for a job of `recipe`, as listed for the facility, without the materials that `keep` names.
@@ -123,23 +134,7 @@ pub(crate) async fn execute_craft(
         }
     }
 
-    let started = start_job(client, &resolved.module_id, recipe_id, Some(runs.unwrap_or(1)), keep).await;
-    if let Err(err) = started {
-        // Respect game's "at most N" stack cap cleanly if requested runs exceed available stacks.
-        if let Some(cap) = err
-            .to_string()
-            .split("at most ")
-            .nth(1)
-            .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
-            .and_then(|n| n.parse::<u64>().ok())
-            && cap > 0
-        {
-            start_job(client, &resolved.module_id, recipe_id, Some(cap), keep).await?;
-        } else {
-            return Err(err);
-        }
-    }
-
+    start_job(client, &resolved.module_id, recipe_id, Some(runs.unwrap_or(1)), keep).await?;
     let Some(collected) = collect_when_done(client, &resolved, baseline_hull_damage, options).await? else {
         return Ok(json!({
             "module": resolved.type_name,
@@ -278,6 +273,20 @@ pub(crate) mod tests {
             let refused = start(&mut client, &keep).await.unwrap_err().to_string();
             assert!(refused.contains(told), "{refused}");
             assert!(client.history().iter().all(|call| call.command != "start_job"), "{told}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_takes_as_many_runs_as_the_game_allows() {
+        let too_many = "25 runs is more than these stacks allow here: at most 16 (each input takes one material, drawn \
+                        from every stack of it the job lists, and the facility caps the runs at 25)";
+        for (refusal, runs) in [(too_many, vec![25, 16]), ("The printer is busy: at most 1 job", vec![25])] {
+            let mut client = MockClient::new();
+            client.set_default("start_job", json!({"started": true}));
+            client.push_error("start_job", gmind_client::GameError::new(-32000, "game_error", refusal));
+            let done = start_job(&mut client, &json!(7), 18, Some(25), &[]).await;
+            let sent: Vec<_> = client.history().iter().map(|call| call.arguments["runs"].as_u64().unwrap()).collect();
+            assert_eq!((sent, done.is_ok()), (runs.clone(), runs.len() > 1), "{refusal}");
         }
     }
 

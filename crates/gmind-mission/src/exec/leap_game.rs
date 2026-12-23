@@ -148,21 +148,24 @@ pub(crate) struct Printer {
     pub job_s: Option<f64>,
     /// Whether the material is missing for the job of an order, by how many orders for a job came before it.
     pub lacks: Option<fn(usize) -> bool>,
+    /// How many runs it takes in one job, if not any number.
+    pub most_runs: Option<u64>,
     orders: usize,
     /// Whether it answers on the ship's own connection only.
     pub has_no_link: bool,
     pub is_for_emergencies: bool,
     /// The recipe of the job in it, and when it is done.
     job: Option<(u64, f64)>,
-    /// When each job was ordered, and when its output was.
+    /// When each job was ordered, with how many runs, and when its output was.
     pub started: Vec<f64>,
+    pub runs: Vec<u64>,
     pub collected: Vec<f64>,
 }
 
 impl Printer {
     fn reply(&mut self, command: &str, args: &Value, now_s: f64) -> Option<Result<Value>> {
         let job_s = self.job_s?;
-        let refused = |why| Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
+        let refused = |why: &str| Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
         match command {
             "list_industry" => {
                 let job = self.job.map(|(recipe_id, done_s)| {
@@ -179,9 +182,17 @@ impl Printer {
                 if self.lacks.is_some_and(|lacks| lacks(self.orders - 1)) {
                     return refused("NotEnoughMaterial");
                 }
+                let runs = args["runs"].as_u64().unwrap_or(1);
+                if let Some(most) = self.most_runs.filter(|most| runs > *most) {
+                    return refused(&format!(
+                        "{runs} runs is more than these stacks allow here: at most {most} (each input takes one material, \
+                         drawn from every stack of it the job lists, and the facility caps the runs at {most})"
+                    ));
+                }
                 self.job = Some((args["recipe_id"].as_u64().unwrap(), now_s + job_s));
                 self.started.push(now_s);
-                Some(Ok(json!({"started": true})))
+                self.runs.push(runs);
+                Some(Ok(json!({"started": true, "runs": runs as f64})))
             }
             "collect_output" => {
                 if self.job.take_if(|(_, done_s)| now_s >= *done_s).is_none() {

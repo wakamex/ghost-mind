@@ -1555,6 +1555,35 @@ async fn craft_goal_counts_only_the_batches_it_started_across_a_restart() {
     }
 }
 
+/// The game takes five runs in a job.
+#[tokio::test(start_paused = true)]
+async fn a_craft_goes_on_with_the_runs_that_one_job_does_not_take() {
+    let craft = json!([{"do": "craft", "module_id": PRINTER_ID, "recipe_id": 300, "runs": 12}]).to_string();
+    let flight = r#"[{"do": "wait", "seconds": 90, "parked_ok": 12}]"#;
+    // The daemon starts again while the first job, or the last one, is in the printer.
+    for (tag, missions, sessions) in [
+        ("alone", vec![("prints", craft.as_str())], vec![80]),
+        ("beside_a_flight", vec![("flight", flight), ("prints", &craft)], vec![110]),
+        ("restarted_at_the_first", vec![("prints", &craft)], vec![5, 80]),
+        ("restarted_at_the_last", vec![("prints", &craft)], vec![32, 40]),
+    ] {
+        let (mut game, _) = game_at_rest();
+        (game.printer.borrow_mut().job_s, game.printer.borrow_mut().most_runs) = (Some(10.0), Some(5));
+        let dir = temp_dir(&format!("runs_{tag}"));
+        put_all_on_stack(&dir, &missions);
+        let mut logs = Vec::new();
+        for ticks in sessions {
+            let (state, log) = Box::pin(watch_session(&mut game, &dir, ticks, None)).await.unwrap();
+            logs.push((state.goals.len(), log));
+        }
+        let printer = game.printer.borrow();
+        assert_eq!((&printer.runs[..], printer.collected.len()), (&[5, 5, 2][..], 3), "{tag}: {printer:?}");
+        let (goals_left, log) = logs.last().unwrap();
+        assert_eq!((*goals_left, told(log, "goal_error").len()), (0, 0), "{tag}: {log:#?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Ticks the daemon once a second against `game`, with `mission` (if any) on its stack, and
 /// returns the state it saved and the decisions it logged.
 async fn watch_game(

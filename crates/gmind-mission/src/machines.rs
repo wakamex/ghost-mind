@@ -119,8 +119,8 @@ impl MachineWork<'_> {
             };
             if let Some((order, result)) = visit.order {
                 match result {
-                    Ok(_) => {
-                        book_craft(state, slots, &order, options);
+                    Ok(found) => {
+                        book_craft(state, slots, &order, &found, options);
                         failures.remove(&order.goal_id);
                     }
                     Err(error) => {
