@@ -12,7 +12,11 @@ ghost-mind distributes prebuilt binaries through GitHub Releases built from anno
   - `aarch64-apple-darwin` (`macos-15`, `gmind-vX.Y.Z-aarch64-apple-darwin.tar.gz`)
   - `x86_64-pc-windows-msvc` (`windows-2025`, `gmind-vX.Y.Z-x86_64-pc-windows-msvc.zip`)
 
-Each archive contains the `gmind` binary (`gmind.exe` on Windows) and `LICENSE`.
+Each archive contains the `gmind` binary (`gmind.exe` on Windows), `LICENSE`, and `THIRD_PARTY_LICENSES.txt` with the licenses of the libraries in the binary. [cargo-about](https://github.com/EmbarkStudios/cargo-about) writes that file. Run it before a release and whenever a dependency is added or updated; a test fails when the file names a version that `Cargo.lock` does not have, or lacks a library that `Cargo.toml` names:
+
+```bash
+cargo about generate --locked -o THIRD_PARTY_LICENSES.txt about.hbs
+```
 
 ## Release workflow
 

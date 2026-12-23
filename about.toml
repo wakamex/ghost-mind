@@ -1,0 +1,20 @@
+# For THIRD_PARTY_LICENSES.txt, which RELEASES.md says how to make.
+accepted = ["MIT", "Apache-2.0", "BSD-3-Clause", "CC0-1.0", "CDLA-Permissive-2.0", "ISC", "Unicode-3.0"]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+private = { ignore = true }
+
+# It contains libsecp256k1, which has a license of its own.
+[secp256k1-sys.clarify]
+license = "CC0-1.0 AND MIT"
+
+[[secp256k1-sys.clarify.files]]
+path = "LICENSE"
+license = "CC0-1.0"
+checksum = "7179683e8000e6bdc9bbc60d85edf0a4ac8e76f951857f54fcb775d5886f1309"
+
+[[secp256k1-sys.clarify.files]]
+path = "depend/secp256k1/COPYING"
+license = "MIT"
+checksum = "a735999c7e5649df6fcda6fb06ab97435851c392b1b93494ae8725f37441632f"

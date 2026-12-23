@@ -866,6 +866,27 @@ fn public_hygiene_rejects_private_paths_and_internal_client_refs() {
 }
 
 #[cfg(feature = "comms")]
+/// RELEASES.md says how to write the file again.
+#[test]
+fn the_archives_carry_the_license_of_every_library() {
+    let read = |name: &str| std::fs::read_to_string(workspace_root().join(name)).unwrap().replace("\r\n", "\n");
+    let (licenses, manifest, lock) = (read("THIRD_PARTY_LICENSES.txt"), read("Cargo.toml"), read("Cargo.lock"));
+    let rule = "=".repeat(80) + "\n";
+    let titles = licenses.split(&rule).skip(1).filter_map(|text| text.lines().next()?.split_once(", for "));
+    let covered: Vec<_> = titles.flat_map(|(_, libraries)| libraries.split(", ")).collect();
+    for library in &covered {
+        let (name, version) = library.rsplit_once(' ').unwrap();
+        let entry = format!("name = \"{name}\"\nversion = \"{version}\"\n");
+        assert!(lock.contains(&entry), "Cargo.lock has no {library}");
+    }
+    let dependencies = manifest.split_once("[workspace.dependencies]").unwrap().1;
+    let names = dependencies.lines().filter_map(|line| Some(line.split_once(" = ")?.0));
+    // Only tests use tempfile.
+    for name in names.filter(|name| *name != "tempfile") {
+        assert!(covered.iter().any(|library| library.starts_with(&format!("{name} "))), "no license of {name}");
+    }
+}
+
 #[test]
 fn comms_and_roster_peer_cli_work_offline() {
     let tmp = std::env::temp_dir().join(format!("gmind-comms-cli-test-{}", std::process::id()));
