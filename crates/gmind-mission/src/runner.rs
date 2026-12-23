@@ -48,7 +48,9 @@ use crate::step::{MissionStep, ModuleTarget, Step, Target, TypeTarget, refuse_re
 use crate::telemetry::LogSink;
 use anyhow::{Context, Result, bail};
 use ghost_world::leap::simulate_leap_leg;
-use ghost_world::safety_filter::{ChainState, ProposedAction, SafetyCalibration, SafetyContact, WorldState};
+use ghost_world::safety_filter::{
+    ChainState, ProposedAction, SafetyCalibration, SafetyContact, WorldState, is_weak_raider,
+};
 use ghost_world::shapes::{Vec3, cross, normalize, parse_id_string};
 use ghost_world::thermal::predict_temp_after;
 use gmind_client::GhostClient;
@@ -1353,23 +1355,39 @@ pub(crate) async fn execute_step(
         Step::KiteDrill {
             weapon,
             types,
+            frail_only,
+            target_ball_id,
             max_shots,
+            max_kills,
+            slug_speed_mps,
+            leap_backoff,
+            offline_after,
+            abort_other_m,
+            break_on_lock,
+            hop_trigger_m,
             min_range_m,
             max_range_m,
-            offline_after,
             ..
         } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            let frail_only = *frail_only == Some(true);
+            let types = types.iter().filter(|kind| !frail_only || is_weak_raider(kind));
+            let backs_off = *leap_backoff != Some(false);
             crate::exec::combat::execute_kite_drill(
                 client,
                 &crate::exec::combat::KiteDrillParams {
                     weapon: weapon.as_deref().unwrap_or("Railgun"),
+                    allowed_types: &types.cloned().collect::<Vec<_>>(),
+                    target_ball_id: target_ball_id.as_deref(),
                     max_shots: max_shots.unwrap_or(5) as usize,
-                    min_range_m: *min_range_m,
-                    max_range_m: *max_range_m,
+                    max_kills: *max_kills,
+                    min_range_m: hop_trigger_m.or(*min_range_m).filter(|_| backs_off),
+                    max_range_m: max_range_m.unwrap_or(43_000.0),
+                    slug_speed_mps: slug_speed_mps
+                        .unwrap_or(crate::exec::combat::DEFAULT_SLUG_SPEED_MPS),
+                    abort_other_m: *abort_other_m,
+                    break_on_lock: *break_on_lock == Some(true),
                     offline_after: *offline_after,
-                    allowed_types: types,
-                    hull_floor: None,
                 },
                 &mut ctx,
             )

@@ -497,7 +497,7 @@ pub fn parse_combat_game_message(payload: &Value) -> Option<Value> {
         return None;
     }
     let lower = text.to_ascii_lowercase();
-    let direction = if lower.contains(" from ") {
+    let direction = if lower.contains(" from ") || lower.contains("misses you") {
         "taken"
     } else {
         "dealt"
@@ -507,6 +507,7 @@ pub fn parse_combat_game_message(payload: &Value) -> Option<Value> {
     let damage = text
         .split_whitespace()
         .find_map(|tok| tok.trim_matches(|c: char| !c.is_ascii_digit() && c != '.').parse::<f64>().ok())
+        .filter(|_| !miss)
         .unwrap_or(0.0);
     let hit = !miss
         && (damage > 0.0
@@ -3633,6 +3634,16 @@ mod tests {
         assert_eq!(dealt_kill["direction"], "dealt");
         assert_eq!(dealt_kill["damage"], 310.0);
         assert_eq!(dealt_kill["kill"], true);
+
+        // Someone else's miss names its shooter, and ours names the target.
+        for (text, direction) in [
+            ("Frail Mycena misses you completely", "taken"),
+            ("Your 150mm Autocannon misses Frail Mycena completely", "dealt"),
+        ] {
+            let miss = parse_combat_game_message(&json!({"kind": "combat", "text": text})).unwrap();
+            assert_eq!(miss["direction"], direction, "{text}");
+            assert_eq!((&miss["hit"], &miss["damage"]), (&json!(false), &json!(0.0)), "{text}");
+        }
 
         // Scan signatures summary & system security extraction.
         let scan_sum = summarize_scan_signatures(&json!({

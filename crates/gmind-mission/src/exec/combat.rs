@@ -1,23 +1,29 @@
-//! Guarded `KiteDrill` combat math and executor.
+//! The `kite_drill` step: shoots at NPC ships of the allowed types with one weapon and logs what came of
+//! each shot.
 //!
-//! Pure ballistics (`lead_point`), strict NPC ROE gating (`is_allowed_drill_target`), Leap-pulse
-//! range planning (`plan_leap_pulse`), coasting launch projection (`predict_coasting_launch`),
-//! and outgoing combat hit parsing (`parse_outgoing_combat_hit`), paired with a guarded drill
-//! loop that checks hull floor and player-free firing corridors on every shot.
+//! The game says neither how other ships move nor when a weapon is ready again, so the drill works out the
+//! first from two looks at the target and watches for the second. What a shot did stands in the game's message list,
+//! among the shots of others.
 
+use crate::daemon::{now_ms, parse_combat_game_message};
 use crate::exec::ExecContext;
 use crate::exec::leap::LeapLeg;
 use crate::exec::nav::order_flight;
-use crate::exec::pace::{Patience, SOON};
-use crate::resolve::{parse_vec3, resolve_ability, resolve_module};
-use crate::runner::handle_inflight_abort;
-use crate::safety::{SafetyVerdict, evaluate_inflight, read_safety_snapshot};
+use crate::exec::pace::{Patience, SOON, wait_for};
+use crate::resolve::{ResolvedModule, parse_vec3, resolve_ability, resolve_module};
+use crate::runner::{check_stop_or_combat_signal, handle_inflight_abort};
+use crate::safety::{NearbyShipSummary, SafetyVerdict, evaluate_inflight, read_safety_snapshot};
 use crate::step::ModuleTarget;
+use crate::telemetry::LogSink;
 use anyhow::{Context, Result, bail};
+use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use ghost_world::safety_filter::{NearbyPlayer, check_beam_corridor};
 use ghost_world::shapes::{Vec3, add, dot, norm, normalize, scale, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
+use std::ops::RangeInclusive;
+use std::time::Duration;
+use tokio::time::Instant;
 
 const BALLISTICS_EPSILON: f64 = 1e-9;
 /// Launch delay (s) between issuing a skillshot command and projectile release.
@@ -26,10 +32,31 @@ const SKILL_SHOT_FIRE_DELAY_S: f64 = 0.5;
 const MIN_PULSE_COAST_M: f64 = 3_000.0;
 /// Approximate radial gain (m) per second of Leap pulse.
 const LEAP_PULSE_GAIN_PER_S_M: f64 = 9_500.0;
-/// Polls to give a weapon that is still on cooldown.
-const RELOAD_POLLS: usize = 5;
 /// Default Railgun slug speed (m/s).
 pub const DEFAULT_SLUG_SPEED_MPS: f64 = 8_000.0;
+/// How far a slug flies.
+const SLUG_REACH_M: f64 = 45_000.0;
+/// A shot takes 30 MJ, which has to leave enough for the Leap that would get the ship away.
+const SHOT_MIN_CAP_MJ: f64 = 30.0 + ESCAPE_LEAP_MIN_CAP_MJ;
+/// Looks, one every `SOON`, to give a weapon until it can fire: it comes online in 3 s, reloads in 5 s and
+/// is locked for 14 s when it is too hot.
+const READY_LOOKS: usize = 80;
+/// Time between looks at the ship and its target.
+const LOOK: Duration = Duration::from_secs(1);
+/// Two looks at a target this far apart tell how it moves.
+const COURSE: Duration = Duration::from_millis(900);
+/// The game tells of a hit within this time after the slug should be there.
+const TOLD_WITHIN_S: f64 = 1.5;
+/// After 6 landings near NPC ships the game had listed them all within this time.
+const SHIPS_LISTED: Duration = Duration::from_secs(9);
+/// Attempts to fire that may fail in a row.
+const MISFIRES: usize = 3;
+/// Time constant with which a coasting ship slows down.
+const COAST_TAU_S: f64 = 4.0;
+/// Ships fly no faster than this without a Leap.
+const CRUISE_MPS: f64 = 80.0;
+/// Owners with these ids are the game's own factions. An owner that is a player has a larger one.
+const FACTION_IDS: RangeInclusive<u64> = 500_000..=599_999;
 
 /// Exact constant-relative-velocity intercept solver: returns `(aim_point, flight_time_s)`
 /// where `aim_point = target + (target_velocity - firer_velocity) * t`.
@@ -80,6 +107,10 @@ fn is_blank_field(obj: &Value, key: &str) -> bool {
         .is_none_or(|s| s.trim().is_empty())
 }
 
+fn is_one_of(ship_type: &str, allowed_types: &[String]) -> bool {
+    allowed_types.iter().any(|allowed| allowed.eq_ignore_ascii_case(ship_type))
+}
+
 fn ship_type_label(ship: &Value) -> Option<&str> {
     ship["type_name"]
         .as_str()
@@ -87,29 +118,14 @@ fn ship_type_label(ship: &Value) -> Option<&str> {
         .or_else(|| ship["name"].as_str().filter(|s| !s.trim().is_empty()))
 }
 
-/// Strict ROE gate: only NPC ships whose `type_name` (or non-empty `name`) matches `allowed_types`
-/// and that have no `pilot_name` or `owner_name` may be targeted by `KiteDrill`.
+/// Strict ROE gate: only NPC ships whose `type_name` (or non-empty `name`) matches `allowed_types`,
+/// that nobody flies and that belong to nobody but a faction of the game may be targeted by `KiteDrill`.
 pub fn is_allowed_drill_target(ship: &Value, allowed_types: &[String]) -> bool {
-    if ship["npc"] != true || !is_blank_field(ship, "pilot_name") || !is_blank_field(ship, "owner_name")
-    {
-        return false;
-    }
-    let Some(ty) = ship_type_label(ship) else {
-        return false;
-    };
-    allowed_types.iter().any(|a| a.eq_ignore_ascii_case(ty))
-}
-
-/// Recommended minimum kite standoff distance (m) for known NPC raider classes.
-pub fn raider_kite_min_range_m(target_type: &str) -> f64 {
-    let low = target_type.to_ascii_lowercase();
-    if low.contains("mycena") {
-        38_500.0
-    } else if low.contains("watcher") {
-        42_000.0
-    } else {
-        34_000.0
-    }
+    let owned_by_a_faction = ship["owner_id"].as_u64().is_some_and(|id| FACTION_IDS.contains(&id));
+    ship["npc"] == true
+        && is_blank_field(ship, "pilot_name")
+        && (is_blank_field(ship, "owner_name") || owned_by_a_faction)
+        && ship_type_label(ship).is_some_and(|label| is_one_of(label, allowed_types))
 }
 
 /// Planned short Leap pulse to hold the ship inside `[min_range_m, max_range_m]`.
@@ -205,22 +221,6 @@ pub fn plan_leap_pulse(
     })
 }
 
-/// Computes a kiting reposition destination when outside `[min_range_m, max_range_m]`.
-pub fn compute_kite_hop(
-    ship_pos: Vec3,
-    target_pos: Vec3,
-    min_range_m: f64,
-    max_range_m: f64,
-) -> Option<Vec3> {
-    let d = norm(sub(ship_pos, target_pos));
-    if d >= min_range_m && d <= max_range_m {
-        return None;
-    }
-    let desired = (0.5 * (min_range_m + max_range_m)).clamp(min_range_m + 1_000.0, max_range_m - 1_000.0);
-    let away = normalize(sub(ship_pos, target_pos)).unwrap_or([1.0, 0.0, 0.0]);
-    Some(add(target_pos, scale(away, desired)))
-}
-
 /// Computes `(unit_aim_direction, flight_time_s)` using `lead_point`.
 pub fn compute_railgun_lead(
     ship_pos: Vec3,
@@ -234,320 +234,585 @@ pub fn compute_railgun_lead(
     Some((dir, t))
 }
 
-/// Parses an outgoing combat `game_message` (excluding incoming `" from "` hits), returning
-/// `Some((hit, damage, text))`.
-pub fn parse_outgoing_combat_hit(event: &Value) -> Option<(bool, f64, String)> {
-    let body = if event.get("params").is_some_and(Value::is_object) {
-        &event["params"]
-    } else {
-        event
-    };
-    if body["event"].as_str() != Some("game_message") {
-        return None;
-    }
-    let payload = &body["payload"];
-    if payload["kind"].as_str() != Some("combat") {
-        return None;
-    }
-    let text = payload["text"].as_str()?.trim();
-    if text.is_empty() || text.contains(" from ") {
-        return None;
-    }
-    let lower = text.to_ascii_lowercase();
-    let miss = lower.contains("miss");
-    let damage = text
-        .split_whitespace()
-        .next()
-        .and_then(|n| n.parse::<f64>().ok())
-        .unwrap_or(0.0);
-    let hit = !miss
-        && (damage > 0.0
-            || lower.contains("hit")
-            || lower.contains("smash")
-            || lower.contains("wreck")
-            || lower.contains("penetr")
-            || lower.contains("graze")
-            || lower.contains("glanc"));
-    Some((hit, damage, text.to_owned()))
-}
-
 /// Parameters for `execute_kite_drill`.
 pub struct KiteDrillParams<'a> {
     pub weapon: &'a str,
-    pub max_shots: usize,
-    pub min_range_m: Option<f64>,
-    pub max_range_m: Option<f64>,
-    pub offline_after: bool,
+    /// Types of the NPC ships to shoot at. Frail Mycenas when empty.
     pub allowed_types: &'a [String],
-    pub hull_floor: Option<f64>,
+    pub target_ball_id: Option<&'a str>,
+    pub max_shots: usize,
+    pub max_kills: Option<u32>,
+    /// The ship leaps away from a target closer than this. Without it, the ship stays where it is.
+    pub min_range_m: Option<f64>,
+    pub max_range_m: f64,
+    pub slug_speed_mps: f64,
+    /// The drill ends when any other ship is this close.
+    pub abort_other_m: Option<f64>,
+    /// Whether a lock by a target ends the drill, or only damage to the ship.
+    pub break_on_lock: bool,
+    pub offline_after: bool,
 }
 
-/// Executes `Step::KiteDrill`: brings `weapon` online if needed, selects an ROE-approved NPC
-/// target, checks hull floor and player-free firing line on every shot, pulses Leap if closing
-/// below `min_range_m`, fires lead skillshots up to `max_shots`, and optionally offlines the
-/// weapon when done.
+/// Where the ship and its target are, and how they move.
+#[derive(Debug, Clone)]
+struct Sight {
+    /// When the ship looked.
+    at: Instant,
+    ship: Vec3,
+    ship_velocity: Vec3,
+    target: Vec3,
+    target_velocity: Vec3,
+    /// The target's direction as seen from the ship: ahead, right and up.
+    bearing: [Value; 3],
+}
+
+struct Shot {
+    at: Instant,
+    at_ms: u64,
+    target: Value,
+    sight: Sight,
+    aim: Vec3,
+    /// Time until the slug is at the target.
+    flight_s: f64,
+    /// Time of the game's last message before the shot, by its own clock.
+    after: Option<f64>,
+    /// Charges aboard before the shot.
+    slugs: Option<f64>,
+    /// What the game told of it.
+    told: Option<Value>,
+    /// Time until the weapon could fire again.
+    ready_s: Option<f64>,
+}
+
+struct Drill<'a> {
+    params: &'a KiteDrillParams<'a>,
+    allowed_types: &'a [String],
+    weapon: ResolvedModule,
+    capacitor_mj: f64,
+    ship_mps: f64,
+    /// The ship to shoot at as `list_ships` gives it, where it was at the last looks, and the others.
+    target: Option<Value>,
+    track: Track,
+    others: Vec<Value>,
+    /// Whether the ship can still back off.
+    leaps: bool,
+    leap_pulses: usize,
+    /// Why the last attempts to fire failed, since a shot.
+    misfires: Vec<String>,
+    shots: usize,
+    hits: usize,
+    kills: u32,
+    damage: f64,
+}
+
+/// Executes `Step::KiteDrill`: brings the weapon online, shoots at one allowed NPC ship after the other
+/// and logs a `drill_shot` for each shot. Its targets may lock the ship and shoot at it. The first damage
+/// ends the drill, as does danger from anyone else, and the ship gets away.
 pub async fn execute_kite_drill(
     client: &mut impl GhostClient,
     params: &KiteDrillParams<'_>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    let default_allowed = vec!["Frail Mycena".to_owned()];
-    let allowed = if params.allowed_types.is_empty() {
-        &default_allowed
-    } else {
-        params.allowed_types
-    };
-
+    let frail = ["Frail Mycena".to_owned()];
     let weapon = resolve_module(client, &ModuleTarget::ByName(params.weapon.to_owned()))
         .await
         .with_context(|| format!("kite_drill weapon \"{}\" not fitted", params.weapon))?;
-    let mut brought_online = false;
+    let switch = |on: bool| json!({"module_id": weapon.module_id, "online": on});
+    let (on, off) = (switch(true), switch(false));
     if !weapon.online {
-        client
-            .call(
-                "set_module_online",
-                json!({"module_id": weapon.module_id, "online": true}),
-            )
-            .await
-            .context("bringing kite_drill weapon online")?;
-        brought_online = true;
+        let switched = client.call("set_module_online", on).await;
+        switched.context("bringing kite_drill weapon online")?;
     }
+    let mut drill = Drill {
+        params,
+        allowed_types: if params.allowed_types.is_empty() { &frail } else { params.allowed_types },
+        weapon,
+        capacitor_mj: 0.0,
+        ship_mps: 0.0,
+        target: None,
+        track: Track::default(),
+        others: Vec::new(),
+        leaps: true,
+        leap_pulses: 0,
+        misfires: Vec::new(),
+        shots: 0,
+        hits: 0,
+        kills: 0,
+        damage: 0.0,
+    };
+    let ended = drill.run(client, ctx).await;
+    if params.offline_after {
+        let _ = client.call("set_module_online", off).await;
+    }
+    let summary = json!({
+        "weapon": drill.weapon.type_name,
+        "shots_fired": drill.shots,
+        "hits": drill.hits,
+        "misses": drill.shots - drill.hits,
+        "kills": drill.kills,
+        "damage": drill.damage,
+        "leap_pulses": drill.leap_pulses,
+        "ended": match &ended { Ok(why) => why.clone(), Err(err) => format!("{err:#}") },
+    });
+    if let Some(ref sink) = ctx.options.log {
+        sink.write("decision", "drill_summary", summary.clone());
+    }
+    let why = ended?;
+    if drill.shots == 0 {
+        bail!("kite_drill fired 0 shots: {why}");
+    }
+    Ok(summary)
+}
 
-    let mut shots_fired = 0usize;
-    let mut hits = 0usize;
-    let mut misses = 0usize;
-    let mut leap_pulses = 0usize;
-    let mut abort_reason: Option<String> = None;
-    let poll = ctx.options.poll_interval;
-    let mut reloading = Patience::new(RELOAD_POLLS, poll);
-
-    while shots_fired < params.max_shots.max(1) {
-        let snap = read_safety_snapshot(client, &ctx.limits).await?;
-        let remaining_hull = (snap.hull_hp - snap.hull_damage).max(0.0);
-        if let Some(floor) = params.hull_floor
-            && remaining_hull < floor
-        {
-            abort_reason = Some(format!(
-                "hull {remaining_hull:.0} below hull_floor {floor:.0}"
-            ));
-            break;
-        }
-        if !snap.nearby_players.is_empty() {
-            if params.offline_after && brought_online {
-                let _ = client
-                    .call(
-                        "set_module_online",
-                        json!({"module_id": weapon.module_id, "online": false}),
-                    )
-                    .await;
+impl Drill<'_> {
+    /// Shoots until there is a reason to end, which it returns.
+    async fn run(
+        &mut self,
+        client: &mut impl GhostClient,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<String> {
+        let vitals = client.call("get_vitals", json!({})).await?;
+        ctx.baseline_hull_damage = vitals["hull_damage"].as_f64().unwrap_or(0.0);
+        let weapon = self.weapon.type_name.clone();
+        let mut shot = None;
+        loop {
+            let settled = self.settle(client, &mut shot, ctx).await;
+            if let Some(shot) = shot.take() {
+                self.record(client, shot, settled.is_ok(), ctx.options.log.as_ref()).await;
             }
-            return Err(handle_inflight_abort(
-                client,
-                &snap,
-                "aborted kite_drill on player proximity",
-                &["player ship entered clearance during kite_drill".into()],
-                ctx.options,
-            )
-            .await);
-        }
-        if let SafetyVerdict::Refuse(reasons) =
-            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
-            && snap.aggressors.is_empty()
-        {
-            return Err(handle_inflight_abort(
-                client,
-                &snap,
-                "aborted kite_drill on thermal/shell safety",
-                &reasons,
-                ctx.options,
-            )
-            .await);
-        }
-
-        let ships = client.call("list_ships", json!({})).await?;
-        let Some(target) = ships["ships"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|s| is_allowed_drill_target(s, allowed))
-            .min_by(|a, b| {
-                a["distance"]
-                    .as_f64()
-                    .unwrap_or(f64::MAX)
-                    .total_cmp(&b["distance"].as_f64().unwrap_or(f64::MAX))
-            })
-            .cloned()
-        else {
-            abort_reason = Some("no ROE-allowed NPC drill target in range".into());
-            break;
-        };
-
-        let target_id = target["ball_id"]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| target["ball_id"].as_u64().map(|n| n.to_string()))
-            .context("drill target missing ball_id")?;
-        let target_ty = ship_type_label(&target).unwrap_or("NPC");
-        let target_size_m = target["radius"]
-            .as_f64()
-            .or_else(|| target["radius_m"].as_f64())
-            .or_else(|| target["size"].as_f64());
-        let min_r = params
-            .min_range_m
-            .unwrap_or_else(|| raider_kite_min_range_m(target_ty));
-        let max_r = params.max_range_m.unwrap_or(43_000.0).max(min_r + 2_000.0);
-
-        let ship_pos = snap.position.unwrap_or([0.0, 0.0, 0.0]);
-        let d0 = client
-            .call("get_direction", json!({"ball_id": target_id}))
-            .await?;
-        let dir0 = parse_vec3(&d0["direction"]).unwrap_or([1.0, 0.0, 0.0]);
-        let dist0 = d0["centre_distance"]
-            .as_f64()
-            .or_else(|| d0["distance"].as_f64())
-            .unwrap_or_else(|| target["distance"].as_f64().unwrap_or(40_000.0));
-        let target_pos = add(ship_pos, scale(dir0, dist0));
-        let ship_vel = [0.0, 0.0, 0.0];
-        let target_vel = [0.0, 0.0, 0.0];
-
-        // Pulse Leap outward if closing below min_r.
-        if let Some(pulse) =
-            plan_leap_pulse(ship_pos, ship_vel, target_pos, target_vel, min_r, max_r, 4.0)
-            && let Ok(leap) = resolve_ability(client, "Leap").await
-            && let Some(mid) = leap.module_id
-        {
-            let away_pt = add(ship_pos, scale(pulse.heading, pulse.predicted_gain_m + 2_000.0));
-            let [x, y, z] = away_pt;
-            let flight = json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": 500.0, "go_around": false});
-            let _ = order_flight(client, flight).await;
-            let mut leg = LeapLeg::toward(client, mid, away_pt, 500.0, ctx.options).await;
-            if leg.fly(client, &mut ctx.lease, true).await {
-                leap_pulses += 1;
+            if let Some(why) = settled? {
+                return Ok(format!("the {weapon} stays \"{why}\""));
             }
-        }
-
-        // Verify player-free firing corridor via ghost_world::safety_filter.
-        let nearby_players: Vec<NearbyPlayer> = snap
-            .nearby_players
-            .iter()
-            .map(|p| NearbyPlayer {
-                ball_id: p.ball_id.clone(),
-                name: p.name.clone(),
-                pos: ship_pos,
-                radius_m: 30.0,
-                speed_mps: p.speed_mps,
-            })
-            .collect();
-        if !check_beam_corridor(ship_pos, target_pos, None, &nearby_players).clear {
-            abort_reason = Some("player in firing corridor".into());
-            break;
-        }
-
-        let (p_launch, v_launch, t_launch) =
-            predict_coasting_launch(ship_pos, ship_vel, target_pos, target_vel, 4.0);
-        let (aim_dir, _tof) = compute_railgun_lead(
-            p_launch,
-            v_launch,
-            t_launch,
-            target_vel,
-            DEFAULT_SLUG_SPEED_MPS,
-        )
-        .unwrap_or((dir0, dist0 / DEFAULT_SLUG_SPEED_MPS));
-
-        let shot = client
-            .call(
-                "fire_weapon",
-                json!({
-                    "module_id": weapon.module_id,
-                    "x": aim_dir[0],
-                    "y": aim_dir[1],
-                    "z": aim_dir[2],
-                }),
-            )
-            .await;
-        match shot {
-            Ok(_) => shots_fired += 1,
-            // The game says that the weapon is not ready, but not for how long.
-            Err(err)
-                if err.to_string().contains("cooldown")
-                    && reloading.wait(client, &[], SOON.min(poll)).await =>
-            {
-                ctx.lease.tick(client).await;
+            if self.misfires.len() >= MISFIRES {
+                return Ok(format!("the {weapon} does not fire: {}", self.misfires.join("; ")));
+            }
+            if self.shots >= self.params.max_shots.max(1) {
+                return Ok("all shots fired".into());
+            }
+            if self.params.max_kills.is_some_and(|most| self.kills >= most) {
+                return Ok("enough targets destroyed".into());
+            }
+            let near = self.params.abort_other_m.unwrap_or(0.0);
+            if let Some(ship) = self.others.iter().find(|ship| within(ship, near)) {
+                let label = ship_type_label(ship).unwrap_or("another ship");
+                return Ok(format!("{label} within {:.0} km", near / 1000.0));
+            }
+            if self.target.is_none() {
+                let (types, reach_km) = (self.allowed_types, self.params.max_range_m / 1000.0);
+                return Ok(format!("no ROE-allowed NPC {types:?} within {reach_km:.0} km"));
+            }
+            let Some(sight) = self.sight(client).await else {
+                continue;
+            };
+            if self.back_off(client, &sight, ctx).await {
                 continue;
             }
-            Err(err) => return Err(err).context("fire_weapon failed during kite_drill"),
+            let Some((aim, _)) = aim_at(&sight, self.params.slug_speed_mps) else {
+                return Ok("the target is too fast to hit".into());
+            };
+            if !line_is_clear(client, sight.ship, aim, &self.others).await {
+                return Ok("a player ship is near the line of fire".into());
+            }
+            shot = self.fire(client, sight).await;
+            if shot.is_none() {
+                wait_for(client, &[], SOON.min(ctx.options.poll_interval)).await;
+            }
         }
-        reloading = Patience::new(RELOAD_POLLS, poll);
+    }
 
-        if let Ok(Some(ev)) = client
-            .wait_event(&["game_message"], ctx.options.poll_interval)
-            .await
-            && let Some((hit, dmg, txt)) = parse_outgoing_combat_hit(&ev)
-        {
-            if hit {
-                hits += 1;
+    /// Waits until the weapon can fire and the course of the target is known, and until it is known what
+    /// `shot` did. Returns what is still missing when the time for that is over.
+    async fn settle(
+        &mut self,
+        client: &mut impl GhostClient,
+        shot: &mut Option<Shot>,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<Option<String>> {
+        let pause = SOON.min(ctx.options.poll_interval);
+        let mut patience = Patience::new(READY_LOOKS, pause);
+        let mut looked: Option<Instant> = None;
+        let mut loading = false;
+        loop {
+            if looked.is_none_or(|at| at.elapsed() >= LOOK) {
+                self.look(client, ctx).await?;
+                looked = Some(Instant::now());
+            }
+            let held_up = self.held_up(client).await;
+            let known = match shot {
+                Some(shot) => shot.follow(client, held_up.is_none()).await,
+                None => true,
+            };
+            if held_up.as_deref() == Some("empty") && !loading {
+                loading = true;
+                if !self.load(client).await {
+                    return Ok(Some("out of charges".into()));
+                }
+            }
+            let missing = if held_up.is_some() {
+                held_up
+            } else if self.capacitor_mj < SHOT_MIN_CAP_MJ {
+                Some("short of capacitor".into())
             } else {
-                misses += 1;
+                let has_aim = known && self.has_looked_enough(client);
+                (!has_aim).then(|| "without an aim".into())
+            };
+            if missing.is_none() || !patience.lasts(pause) {
+                return Ok(missing);
             }
-            let lower = txt.to_ascii_lowercase();
-            let kill =
-                lower.contains("destroyed") || lower.contains("killed") || lower.contains("wrecked");
-            if let Some(ref sink) = ctx.options.log {
-                sink.write(
-                    "decision",
-                    "combat_event",
-                    json!({
-                        "source": "kite_drill",
-                        "direction": "dealt",
-                        "weapon": weapon.type_name,
-                        "target_type": target_ty,
-                        "target_size_m": target_size_m,
-                        "range_m": dist0,
-                        "damage": dmg,
-                        "hit": hit,
-                        "kill": kill,
-                        "shots_fired": shots_fired,
-                        "hits": hits,
-                        "text": txt,
-                    }),
-                );
+            if let Ok(Some(_)) = client.wait_event(&[], pause).await {
+                looked = None;
             }
+        }
+    }
+
+    /// Looks after the ship, and then for the target.
+    async fn look(
+        &mut self,
+        client: &mut impl GhostClient,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<()> {
+        let options = ctx.options;
+        if let Some((true, reason)) = check_stop_or_combat_signal(options) {
+            let _ = client.call("stop", json!({})).await;
+            bail!("kite_drill stopped cleanly: {reason}");
         }
         ctx.lease.tick(client).await;
+        let snap = read_safety_snapshot(client, &options.limits).await?;
+        let mut without_targets = snap.clone();
+        if !self.params.break_on_lock {
+            let is_target = |ship: &NearbyShipSummary| {
+                ship.npc && is_one_of(&ship.type_name, self.allowed_types)
+            };
+            without_targets.aggressors.retain(|ship| !is_target(ship));
+        }
+        let verdict = evaluate_inflight(&without_targets, ctx.baseline_hull_damage, &options.limits);
+        if let SafetyVerdict::Refuse(reasons) = verdict {
+            let label = "aborted during kite_drill";
+            return Err(handle_inflight_abort(client, &snap, label, &reasons, options).await);
+        }
+        ctx.baseline_hull_damage = ctx.baseline_hull_damage.min(snap.hull_damage);
+        self.capacitor_mj = snap.capacitor;
+
+        let ships = client.call("list_ships", json!({})).await?;
+        let listed = ships["ships"].as_array().cloned().unwrap_or_default();
+        let (mut targets, others): (Vec<_>, Vec<_>) =
+            listed.into_iter().partition(|ship| is_allowed_drill_target(ship, self.allowed_types));
+        self.others = others;
+        let wanted = self.params.target_ball_id;
+        targets.retain(|ship| {
+            within(ship, self.params.max_range_m)
+                && (wanted.is_none() || ship["ball_id"].as_str() == wanted)
+        });
+        let last = self.target.take();
+        let same = targets.iter().find(|ship| last.as_ref().is_some_and(|last| last["ball_id"] == ship["ball_id"]));
+        if same.is_none() {
+            self.track.clear();
+        }
+        // The game lists the nearest first.
+        self.target = same.or(targets.first()).cloned();
+        self.sight(client).await;
+        Ok(())
     }
 
-    if params.offline_after {
-        let _ = client
-            .call(
-                "set_module_online",
-                json!({"module_id": weapon.module_id, "online": false}),
-            )
-            .await;
+    /// Whether the ship has slowed down after a Leap and has watched the target for long enough to know its
+    /// course. Without a target, whether the game has listed the ships around since the last landing.
+    fn has_looked_enough(&self, client: &impl GhostClient) -> bool {
+        match &self.target {
+            Some(_) if self.ship_mps > CRUISE_MPS => false,
+            Some(_) => self.track.knows_course(),
+            None => client.since_landing().is_none_or(|since| since >= SHIPS_LISTED),
+        }
     }
 
-    if shots_fired == 0
-        && let Some(ref reason) = abort_reason
-    {
-        bail!("kite_drill fired 0 shots: {reason}");
+    /// Looks where the target is. `None` when there is none, or it cannot be read.
+    async fn sight(&mut self, client: &mut impl GhostClient) -> Option<Sight> {
+        let target = self.target.as_ref()?["ball_id"].clone();
+        let sight = self.track.look(client, &target).await?;
+        self.ship_mps = norm(sight.ship_velocity);
+        Some(sight)
     }
 
-    Ok(json!({
-        "weapon": weapon.type_name,
-        "shots_fired": shots_fired,
-        "hits": hits,
-        "misses": misses,
-        "leap_pulses": leap_pulses,
-        "offline_after": params.offline_after,
-        "abort_reason": abort_reason,
-    }))
+    async fn held_up(&self, client: &mut impl GhostClient) -> Option<String> {
+        held_up(client, &self.weapon.module_id).await
+    }
+
+    async fn charges(&self, client: &mut impl GhostClient) -> Option<Value> {
+        charges(client, &self.weapon.module_id).await
+    }
+
+    async fn load(&self, client: &mut impl GhostClient) -> bool {
+        load(client, &self.weapon.module_id).await
+    }
+
+    /// Leaps away from a target that is closer than the mission wants. Whether the ship did.
+    async fn back_off(
+        &mut self,
+        client: &mut impl GhostClient,
+        sight: &Sight,
+        ctx: &mut ExecContext<'_>,
+    ) -> bool {
+        let pulse = self.params.min_range_m.filter(|_| self.leaps).and_then(|min_m| {
+            let max_m = self.params.max_range_m.max(min_m + 2_000.0);
+            let Sight { ship, ship_velocity, target, target_velocity, .. } = *sight;
+            plan_leap_pulse(ship, ship_velocity, target, target_velocity, min_m, max_m, COAST_TAU_S)
+        });
+        let Some(pulse) = pulse else {
+            return false;
+        };
+        self.leaps = false;
+        if let Ok(leap) = resolve_ability(client, "Leap").await
+            && let Some(module) = leap.module_id
+        {
+            let away = add(sight.ship, scale(pulse.heading, pulse.predicted_gain_m + 2_000.0));
+            let [x, y, z] = away;
+            let flight = json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": 500.0, "go_around": false});
+            let _ = order_flight(client, flight).await;
+            let mut leg = LeapLeg::toward(client, module, away, 500.0, ctx.options).await;
+            self.leaps = leg.fly(client, &mut ctx.lease, true).await;
+            self.leap_pulses += usize::from(self.leaps);
+        }
+        self.leaps
+    }
+
+    /// Fires. `None` when the game refuses that.
+    async fn fire(&mut self, client: &mut impl GhostClient, sight: Sight) -> Option<Shot> {
+        let target = self.target.clone()?;
+        let slugs = self.charges(client).await.map(|charges| count(&charges));
+        let after = messages(client).await.map(|told| told.last().and_then(|m| m["time"].as_f64()).unwrap_or(0.0));
+        let (aim, flight_s) = aim_at(&sight, self.params.slug_speed_mps)?;
+        let [x, y, z] = aim;
+        let order = json!({"module_id": self.weapon.module_id, "x": x, "y": y, "z": z});
+        if let Err(err) = client.call("fire_weapon", order).await {
+            self.misfires.push(err.to_string());
+            return None;
+        }
+        let (at, at_ms) = (Instant::now(), now_ms());
+        Some(Shot { at, at_ms, target, sight, aim, flight_s, after, slugs, told: None, ready_s: None })
+    }
+
+    /// Counts and logs a shot, unless no slug left the weapon. A target that was hit and is gone while the
+    /// ship `stayed` is destroyed.
+    async fn record(
+        &mut self,
+        client: &mut impl GhostClient,
+        shot: Shot,
+        stayed: bool,
+        log: Option<&LogSink>,
+    ) {
+        let told = match shot.told {
+            Some(told) => Some(told),
+            None => told_after(client, shot.after).await,
+        };
+        let left = self.charges(client).await.map(|charges| count(&charges));
+        if told.is_none() && shot.slugs.zip(left).is_some_and(|(before, left)| left >= before) {
+            self.misfires.push("no slug left it".into());
+            return;
+        }
+        self.misfires.clear();
+        let told = told.unwrap_or_default();
+        let (hit, damage) = (told["hit"] == true, told["damage"].as_f64().unwrap_or(0.0));
+        let ball_id = &shot.target["ball_id"];
+        let ships = client.call("list_ships", json!({})).await.unwrap_or_default();
+        let gone = ships["ships"].as_array().is_some_and(|s| s.iter().all(|s| s["ball_id"] != *ball_id));
+        let kill = told["kill"] == true || (stayed && hit && gone);
+        self.shots += 1;
+        self.hits += usize::from(hit);
+        self.kills += u32::from(kill);
+        self.damage += damage;
+        if let Some(sink) = log {
+            let Sight { ship, ship_velocity, target, target_velocity, bearing, .. } = shot.sight;
+            let shot = json!({
+                "shot": self.shots,
+                "fired_ms": shot.at_ms,
+                "weapon": self.weapon.type_name,
+                "target_ball_id": ball_id,
+                "target_type": ship_type_label(&shot.target),
+                "range_m": norm(sub(target, ship)),
+                "target_mps": norm(target_velocity),
+                "ship_mps": norm(ship_velocity),
+                "ahead_right_up": bearing,
+                "aim": shot.aim,
+                "lead_s": shot.flight_s,
+                "hit": hit,
+                "damage": damage,
+                "text": told["text"],
+                "kill": kill,
+                "slugs_left": left,
+                "ready_s": shot.ready_s,
+            });
+            sink.write("decision", "drill_shot", shot);
+        }
+    }
+}
+
+impl Shot {
+    /// Looks at what the shot did and whether the weapon is `ready` again. Whether the first is known.
+    async fn follow(&mut self, client: &mut impl GhostClient, ready: bool) -> bool {
+        let since_s = self.at.elapsed().as_secs_f64();
+        self.ready_s = ready.then(|| self.ready_s.unwrap_or(since_s));
+        if self.told.is_none() && since_s >= self.flight_s {
+            self.told = told_after(client, self.after).await;
+        }
+        self.told.is_some() || since_s >= self.flight_s + TOLD_WITHIN_S
+    }
+}
+
+/// Where the ship has seen another, to know how that one moves.
+#[derive(Debug, Default)]
+struct Track {
+    ball_id: Value,
+    seen: Vec<(Instant, Vec3)>,
+}
+
+impl Track {
+    /// Looks where the ship is and how it moves, and where `ball_id` is. How that one moves comes from where it
+    /// was at a look at least `COURSE` before, and is nought until then. `None` when either cannot be read.
+    async fn look(&mut self, client: &mut impl GhostClient, ball_id: &Value) -> Option<Sight> {
+        if self.ball_id != *ball_id {
+            (self.ball_id, self.seen) = (ball_id.clone(), Vec::new());
+        }
+        let calls = [("get_ship_state", json!({})), ("get_direction", json!({"ball_id": ball_id}))];
+        let mut replies = client.call_batch(&calls).await.unwrap_or_default().into_iter().flatten();
+        let read = replies.next().zip(replies.next()).and_then(|(state, way)| {
+            let ship = parse_vec3(&state["position"])?;
+            let to_target = scale(parse_vec3(&way["direction"])?, way["centre_distance"].as_f64()?);
+            Some((state, way, ship, add(ship, to_target)))
+        });
+        let Some((state, way, ship, target)) = read else {
+            self.seen.clear();
+            return None;
+        };
+        let now = Instant::now();
+        self.seen.retain(|(at, _)| now - *at < 3 * COURSE);
+        let before = self.seen.iter().rev().find(|(at, _)| now - *at >= COURSE);
+        let target_velocity = before.map_or([0.0; 3], |(at, was)| {
+            scale(sub(target, *was), 1.0 / (now - *at).as_secs_f64())
+        });
+        self.seen.push((now, target));
+        Some(Sight {
+            at: now,
+            ship,
+            ship_velocity: parse_vec3(&state["velocity"]).unwrap_or([0.0; 3]),
+            target,
+            target_velocity,
+            bearing: ["ahead", "right", "up"].map(|axis| way[axis].clone()),
+        })
+    }
+
+    /// Whether it has watched the other ship for long enough to know its course.
+    fn knows_course(&self) -> bool {
+        let watched = self.seen.first().zip(self.seen.last());
+        watched.is_some_and(|(first, last)| last.0 - first.0 >= COURSE)
+    }
+
+    fn clear(&mut self) {
+        self.seen.clear();
+    }
+}
+
+/// Why the weapon `module_id` cannot fire now, in the words of `list_abilities`. `None` when it can.
+async fn held_up(client: &mut impl GhostClient, module_id: &Value) -> Option<String> {
+    let abilities = client.call("list_abilities", json!({})).await.unwrap_or_default();
+    let mut modules = abilities["modules"].as_array().into_iter().flatten();
+    let weapon = modules.find(|module| module["module_id"] == *module_id);
+    let abilities = weapon.and_then(|weapon| weapon["abilities"].as_array());
+    let fires = abilities.into_iter().flatten().find(|ability| {
+        ability["commands"].as_array().is_some_and(|c| c.contains(&json!("fire_weapon")))
+    });
+    match fires {
+        Some(ability) if ability["usable"] == true => None,
+        Some(ability) => Some(ability["reason"].as_str().unwrap_or("not ready").to_owned()),
+        None => Some("not listed".into()),
+    }
+}
+
+async fn charges(client: &mut impl GhostClient, module_id: &Value) -> Option<Value> {
+    client.call("list_charges", json!({"module_id": module_id})).await.ok()
+}
+
+/// Loads the weapon `module_id` from the hold. False when nothing there fits.
+async fn load(client: &mut impl GhostClient, module_id: &Value) -> bool {
+    let Some(charges) = charges(client, module_id).await else {
+        return true;
+    };
+    let spare = &charges["available"][0]["type_id"];
+    if !spare.is_null() {
+        // The game refuses this when it is loading the weapon already.
+        let _ = client.call("load_charge", json!({"module_id": module_id, "type_id": spare})).await;
+    }
+    !spare.is_null() || !charges["loaded"].is_null()
+}
+
+/// Whether no player ship among `ships` is near the way of a slug, which goes on past its target.
+async fn line_is_clear(client: &mut impl GhostClient, ship: Vec3, aim: Vec3, ships: &[Value]) -> bool {
+    let mut players = Vec::new();
+    for other in ships.iter().filter(|other| other["npc"] != true && within(other, SLUG_REACH_M)) {
+        let way = client.call("get_direction", json!({"ball_id": other["ball_id"]})).await;
+        let place = way.ok().and_then(|way| {
+            let far_m = way["centre_distance"].as_f64()?;
+            Some((parse_vec3(&way["direction"])?, far_m, way["distance"].as_f64()?))
+        });
+        let Some((direction, far_m, surface_m)) = place else {
+            return false;
+        };
+        players.push(NearbyPlayer {
+            ball_id: String::new(),
+            name: String::new(),
+            pos: add(ship, scale(direction, far_m)),
+            radius_m: far_m - surface_m,
+            speed_mps: CRUISE_MPS,
+        });
+    }
+    check_beam_corridor(ship, add(ship, scale(aim, SLUG_REACH_M)), None, &players).clear
+}
+
+fn within(ship: &Value, reach_m: f64) -> bool {
+    ship["distance"].as_f64().is_some_and(|distance_m| distance_m <= reach_m)
+}
+
+/// Direction in which a slug fired now meets the target, and the time from the order to fire until it does. Both
+/// ships go on as they moved when the ship looked.
+fn aim_at(sight: &Sight, slug_speed_mps: f64) -> Option<(Vec3, f64)> {
+    let Sight { at, ship, ship_velocity, target, target_velocity, .. } = *sight;
+    let since_s = at.elapsed().as_secs_f64();
+    let (ship, target) = (add(ship, scale(ship_velocity, since_s)), add(target, scale(target_velocity, since_s)));
+    let (ship, ship_velocity, target) =
+        predict_coasting_launch(ship, ship_velocity, target, target_velocity, COAST_TAU_S);
+    let (aim, flight_s) =
+        compute_railgun_lead(ship, ship_velocity, target, target_velocity, slug_speed_mps)?;
+    Some((aim, SKILL_SHOT_FIRE_DELAY_S + flight_s))
+}
+
+/// Charges in the weapon and in the hold.
+fn count(charges: &Value) -> f64 {
+    let stacks = charges["available"].as_array().into_iter().flatten().chain([&charges["loaded"]]);
+    stacks.map(|stack| stack["quantity"].as_f64().unwrap_or(0.0)).sum()
+}
+
+/// The latest messages of the game, oldest first.
+async fn messages(client: &mut impl GhostClient) -> Option<Vec<Value>> {
+    let told = client.call("list_game_messages", json!({"limit": 50})).await.ok()?;
+    told["messages"].as_array().cloned()
+}
+
+/// What the game has told of the ship's own fire since `after`.
+async fn told_after(client: &mut impl GhostClient, after: Option<f64>) -> Option<Value> {
+    let after = after?;
+    let told = messages(client).await?;
+    let new = told.iter().filter(|message| message["time"].as_f64().is_some_and(|at| at > after));
+    new.filter_map(parse_combat_game_message).find(|told| told["direction"] == "dealt")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runner::RunOptions;
-    use gmind_client::MockClient;
-    use std::time::Duration;
+    use crate::daemon::write_stop_request;
+    use crate::exec::gun_game::{Gun, Npc};
+    use crate::exec::leap_game::LeapGame;
+    use crate::runner::{RunOptions, execute_step};
+    use crate::safety::SafetyLimits;
+
+    const SHIP: Vec3 = [500_000.0, 0.0, 0.0];
 
     #[test]
     fn lead_point_intercepts_moving_target() {
@@ -561,20 +826,26 @@ mod tests {
     }
 
     #[test]
-    fn is_allowed_drill_target_enforces_strict_npc_roe() {
+    fn only_npc_ships_of_the_allowed_types_are_targets() {
         let allowed = vec!["Frail Mycena".to_owned()];
-        assert!(is_allowed_drill_target(
-            &json!({"npc": true, "type_name": "Frail Mycena", "name": ""}),
-            &allowed
-        ));
-        assert!(!is_allowed_drill_target(
-            &json!({"npc": false, "type_name": "Frail Mycena", "pilot_name": "Pilot"}),
-            &allowed
-        ));
-        assert!(!is_allowed_drill_target(
-            &json!({"npc": true, "type_name": "Heavy Watcher", "name": ""}),
-            &allowed
-        ));
+        let ship = json!({
+            "npc": true, "type_name": "Frail Mycena", "name": "", "pilot_name": null,
+            "owner_id": 500_021, "owner_name": "Unknown"
+        });
+        assert!(is_allowed_drill_target(&ship, &allowed));
+        for (field, value, allows) in [
+            ("owner_name", json!(""), true),
+            ("npc", json!(false), false),
+            ("npc", json!(null), false),
+            ("type_name", json!("Heavy Watcher"), false),
+            ("pilot_name", json!("Pilot"), false),
+            ("owner_id", json!(1_900_000_001), false),
+            ("owner_id", json!(null), false),
+        ] {
+            let mut other = ship.clone();
+            other[field] = value;
+            assert_eq!(is_allowed_drill_target(&other, &allowed), allows, "{other}");
+        }
     }
 
     #[test]
@@ -592,79 +863,255 @@ mod tests {
         assert!(plan.angle_deg > 0.0, "expected oblique angle: {plan:?}");
     }
 
-    #[test]
-    fn parse_outgoing_combat_hit_distinguishes_hits_misses_and_incoming() {
-        let hit = json!({"event": "game_message", "payload": {"kind": "combat", "text": "142 hits Frail Mycena"}});
-        assert!(parse_outgoing_combat_hit(&hit).unwrap().0);
-        let miss = json!({"event": "game_message", "payload": {"kind": "combat", "text": "Your shot misses Frail Mycena"}});
-        assert!(!parse_outgoing_combat_hit(&miss).unwrap().0);
-        let incoming = json!({"event": "game_message", "payload": {"kind": "combat", "text": "80 hits from Raider"}});
-        assert!(parse_outgoing_combat_hit(&incoming).is_none());
+    /// A ship with a gun in the wide shadow of a rock, and Mycenas at these places as seen from it.
+    fn range(places: &[Vec3]) -> LeapGame {
+        let mut game = LeapGame::new(SHIP, [0.0; 3], 0.0);
+        game.rock = Some((sub(SHIP, [90_000.0, 0.0, 0.0]), 60_000.0));
+        game.gun = Some(Gun::default());
+        let npc = |(id, place): (_, &Vec3)| Npc::new(id, "Frail Mycena", add(SHIP, *place));
+        game.npcs = ["npc-1", "npc-2", "npc-3"].into_iter().zip(places).map(npc).collect();
+        game
     }
 
-    #[tokio::test]
-    async fn kite_drill_fires_lead_shots_and_offlines_weapon_after() {
-        let mut client = MockClient::new();
-        client.set_default(
-            "get_ship_state",
-            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 1, "position": [0.0, 0.0, 0.0]}),
-        );
-        client.set_default(
-            "get_temperature",
-            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
-        );
-        client.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
-        client.set_default(
-            "get_vitals",
-            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
-        );
-        client.set_default(
-            "list_modules",
-            json!({"modules": [{"module_id": "rail-1", "type_name": "Railgun", "online": false}]}),
-        );
-        client.set_default("set_module_online", json!({"ok": true}));
-        client.set_default(
-            "list_ships",
-            json!({
-                "ships": [
-                    {"ball_id": "npc-1", "npc": true, "type_name": "Frail Mycena", "distance": 40_000.0}
-                ]
-            }),
-        );
-        client.set_default(
-            "get_direction",
-            json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 40_000.0, "distance": 40_000.0}),
-        );
-        client.set_default("fire_weapon", json!({"ok": true}));
+    /// Takes the step with these fields. Returns how it ended and the shots it logged.
+    async fn drill(game: &mut LeapGame, fields: Value, options: RunOptions) -> (Result<Value>, Vec<Value>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("watch.ndjson");
+        let sink = LogSink::spawn(&path, "gmind-test").unwrap();
+        let mut step = json!({"do": "kite_drill", "offline_after": true});
+        step.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        let step = serde_json::from_value(step).unwrap();
+        let signals = Some(game.signals.clone());
+        let options = RunOptions { log: Some(sink.clone()), signals, ..options };
+        let out = execute_step(game, 0, &step, 0.0, &options).await.map(|out| out.detail);
+        sink.flush();
+        let log = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let named = |name| lines.iter().filter(move |line| line["name"] == name);
+        let ends: Vec<_> = named("drill_summary").collect();
+        assert_eq!(ends.len(), 1);
+        let shots: Vec<_> = named("drill_shot").map(|line| line["payload"].clone()).collect();
+        let gun = game.gun.as_ref().unwrap();
+        assert_eq!(ends[0]["payload"]["shots_fired"], shots.len());
+        assert_eq!((gun.shots.len(), gun.online_s), (shots.len(), f64::INFINITY), "{out:?}");
+        (out, shots)
+    }
 
-        let opts = RunOptions {
-            poll_interval: Duration::ZERO,
-            ..RunOptions::default()
-        };
-        let mut ctx = ExecContext::new(0.0, &opts);
-        let out = execute_kite_drill(
-            &mut client,
-            &KiteDrillParams {
-                weapon: "Railgun",
-                max_shots: 2,
-                min_range_m: Some(34_000.0),
-                max_range_m: Some(43_000.0),
-                offline_after: true,
-                allowed_types: &["Frail Mycena".into()],
-                hull_floor: Some(1_500.0),
-            },
-            &mut ctx,
-        )
-        .await
-        .unwrap();
-        assert_eq!(out["shots_fired"], json!(2));
-        let online_calls: Vec<_> = client
-            .history()
-            .iter()
-            .filter(|c| c.command == "set_module_online")
-            .collect();
-        assert_eq!(online_calls.len(), 2);
-        assert_eq!(online_calls[0].arguments["online"], json!(true));
-        assert_eq!(online_calls[1].arguments["online"], json!(false));
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_hits_a_moving_target_from_where_it_is_and_logs_each_shot() {
+        let mut game = range(&[[14_000.0, 3_000.0, 0.0]]);
+        game.npcs[0].velocity = [-20.0, 38.0, 0.0];
+        // The target shoots back all the while.
+        let missed = |at: u32| (f64::from(at) * 0.7, "Frail Mycena misses you completely".to_owned());
+        game.gun.as_mut().unwrap().told = (0..100).map(missed).collect();
+        let (out, shots) = drill(&mut game, json!({"max_shots": 6}), RunOptions::default()).await;
+        let out = out.unwrap();
+        assert_eq!((&out["hits"], &out["misses"], &out["damage"]), (&json!(6), &json!(0), &json!(852.0)));
+        assert_eq!((&out["ended"], &out["kills"]), (&json!("all shots fired"), &json!(0)));
+        assert!(game.engaged.is_empty(), "leapt without a distance to keep");
+        let gun = game.gun.unwrap();
+        assert_eq!(gun.loads, 1);
+        assert!(gun.shots[0].0 < 4.0, "first shot after {} s", gun.shots[0].0);
+        for (n, (shot, (at_s, aim, _))) in shots.iter().zip(&gun.shots).enumerate() {
+            assert_eq!((&shot["shot"], &shot["hit"], &shot["damage"]), (&json!(n + 1), &json!(true), &json!(142.0)));
+            assert_eq!((&shot["aim"], &shot["target_type"]), (&json!(aim), &json!("Frail Mycena")));
+            assert_eq!(shot["text"], "142 to Frail Mycena - Railgun - Hits");
+            assert_eq!(shot["slugs_left"], 49.0 - n as f64);
+            let place = add([14_000.0, 3_000.0, 0.0], scale(game.npcs[0].velocity, *at_s));
+            let near = |field: &str, value: f64, by: f64| {
+                let logged = shot[field].as_f64().unwrap();
+                assert!((logged - value).abs() < by, "shot {}: {field} {logged}, not {value}", n + 1);
+            };
+            near("range_m", norm(place), 30.0);
+            near("target_mps", 42.94, 0.5);
+            near("lead_s", 0.5 + norm(place) / 8_000.0, 0.05);
+            near("ready_s", if n == 3 { 9.6 } else { 4.2 }, 0.4);
+            let ahead = shot["ahead_right_up"][0].as_f64().unwrap();
+            assert!((ahead + dot(normalize(place).unwrap(), [1.0, 0.0, 0.0])).abs() < 0.01, "{ahead}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shot_that_misses_is_logged_as_a_miss() {
+        let mut game = range(&[[0.0, 14_000.0, 0.0]]);
+        game.npcs[0].swing = [400.0, 0.0, 0.0];
+        let (out, shots) = drill(&mut game, json!({"max_shots": 8}), RunOptions::default()).await;
+        let told = game.gun.unwrap().told.len();
+        assert_eq!(out.unwrap()["hits"], told);
+        assert_eq!(shots.iter().filter(|shot| shot["hit"] == true).count(), told);
+        let misses = shots.iter().filter(|shot| shot["hit"] == false && shot["damage"] == 0.0);
+        assert_eq!(misses.count(), 8 - told);
+        assert!(told < 6, "{told} hits on a target that swings");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_turns_to_the_next_target_when_one_is_destroyed() {
+        for (most, kills, shots_fired) in [(None, 2, 4), (Some(1), 1, 2)] {
+            let mut game = range(&[[0.0, 14_000.0, 0.0], [0.0, 0.0, 16_000.0]]);
+            for npc in &mut game.npcs {
+                npc.hull = 250.0;
+            }
+            let (out, shots) = drill(&mut game, json!({"max_kills": most}), RunOptions::default()).await;
+            let out = out.unwrap();
+            assert_eq!((&out["kills"], &out["shots_fired"]), (&json!(kills), &json!(shots_fired)), "{out}");
+            let killed: Vec<_> = shots.iter().map(|shot| shot["kill"] == true).collect();
+            assert_eq!(killed, [false, true, false, true][..shots_fired]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn damage_since_its_start_ends_a_drill_and_the_ship_gets_away() {
+        let mut game = range(&[[0.0, 14_000.0, 0.0]]);
+        game.fit_cast_gear();
+        // The first is older than the drill.
+        game.hits = vec![(0.0, 45.0), (9.0, 30.0)];
+        game.npcs[0].locks_s = 0.0;
+        let (out, shots) = drill(&mut game, json!({"max_shots": 20}), RunOptions::default()).await;
+        let err = format!("{:#}", out.unwrap_err());
+        assert!(err.contains("hull damage increased from 45.0 to 75.0"), "{err}");
+        assert_eq!((game.casts.len(), shots.len()), (1, 2), "{err}");
+        assert!(shots.iter().all(|shot| shot["hit"] == true), "{shots:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lock_by_a_target_ends_a_drill_only_when_the_mission_says_so() {
+        for (break_on_lock, ends) in [(false, false), (true, true)] {
+            let mut game = range(&[[0.0, 14_000.0, 0.0]]);
+            game.npcs[0].locks_s = 5.0;
+            let fields = json!({"max_shots": 3, "break_on_lock": break_on_lock});
+            let (out, _) = drill(&mut game, fields, RunOptions::default()).await;
+            assert_eq!(out.is_err(), ends, "{out:?}");
+        }
+        let mut game = range(&[[0.0, 14_000.0, 0.0], [0.0, 20_000.0, 0.0]]);
+        (game.npcs[1].kind, game.npcs[1].locks_s) = ("Heavy Watcher", 5.0);
+        let (out, _) = drill(&mut game, json!({"max_shots": 3}), RunOptions::default()).await;
+        assert!(format!("{:#}", out.unwrap_err()).contains("Heavy Watcher"), "locked by another ship");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_does_not_shoot_past_a_player() {
+        for (place, shoots) in [
+            ([300.0, 9_000.0, 0.0], false),
+            ([0.0, 30_000.0, 400.0], false),
+            ([9_000.0, 9_000.0, 0.0], true),
+            ([0.0, -9_000.0, 0.0], true),
+        ] {
+            let mut game = range(&[[0.0, 14_000.0, 0.0]]);
+            game.players = vec![("Bystander", add(SHIP, place), [0.0; 3])];
+            let limits = SafetyLimits { parked_ok: true, parked_ok_limit: Some(12), ..SafetyLimits::default() };
+            let options = RunOptions { limits, ..RunOptions::default() };
+            let (out, _) = drill(&mut game, json!({"max_shots": 1}), options).await;
+            assert_eq!(out.is_ok(), shoots, "{place:?}: {out:?}");
+            if !shoots {
+                let err = format!("{:#}", out.unwrap_err());
+                assert!(err.contains("player ship is near the line of fire"), "{err}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_leaps_away_from_a_target_only_to_keep_the_distance_the_mission_gives() {
+        for (fields, leaps) in [
+            (json!({"min_range_m": 20_000.0}), true),
+            (json!({"min_range_m": 38_500.0, "hop_trigger_m": 20_000.0}), true),
+            (json!({"min_range_m": 20_000.0, "leap_backoff": false}), false),
+            (json!({"min_range_m": 8_000.0}), false),
+        ] {
+            let mut game = range(&[[0.0, 14_000.0, 0.0]]);
+            let (out, shots) = drill(&mut game, fields.clone(), RunOptions::default()).await;
+            let out = out.unwrap();
+            assert_eq!((&out["shots_fired"], &out["hits"]), (&json!(5), &json!(5)), "{fields}: {shots:?}");
+            assert_eq!((game.engaged.len(), &out["leap_pulses"]), (usize::from(leaps), &json!(usize::from(leaps))));
+            let ranges = shots.iter().map(|shot| shot["range_m"].as_f64().unwrap());
+            let within = if leaps { 21_500.0..30_000.0 } else { 13_900.0..14_100.0 };
+            assert!(ranges.clone().all(|m| within.contains(&m)), "{fields}: {:?}", ranges.collect::<Vec<_>>());
+            assert!(shots.iter().all(|shot| shot["ship_mps"].as_f64().unwrap() < CRUISE_MPS));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_ends_when_it_has_nothing_to_shoot_at_or_with() {
+        let mut far = range(&[[0.0, 34_000.0, 0.0]]);
+        let mut other = range(&[[0.0, 14_000.0, 0.0]]);
+        other.npcs[0].kind = "Heavy Watcher";
+        let mut company = range(&[[0.0, 14_000.0, 0.0], [0.0, 30_000.0, 0.0]]);
+        company.npcs[1].kind = "Heavy Watcher";
+        let mut empty = range(&[[0.0, 14_000.0, 0.0]]);
+        let gun = empty.gun.as_mut().unwrap();
+        (gun.loaded, gun.spare) = (2, 0);
+        for (game, fields, shots_fired, why) in [
+            (&mut far, json!({"max_range_m": 30_000.0}), 0, "no ROE-allowed NPC [\"Frail Mycena\"] within 30 km"),
+            (&mut other, json!({}), 0, "no ROE-allowed NPC"),
+            (&mut company, json!({"abort_other_m": 32_000.0}), 0, "Heavy Watcher within 32 km"),
+            (&mut empty, json!({}), 2, "the Railgun stays \"out of charges\""),
+        ] {
+            let (out, shots) = drill(game, fields, RunOptions::default()).await;
+            assert_eq!(shots.len(), shots_fired, "{why}");
+            let ended = out.map_or_else(|err| format!("{err:#}"), |out| out["ended"].to_string());
+            assert!(ended.replace('\\', "").contains(why), "{ended}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_fires_only_with_the_capacitor_for_a_shot_and_a_leap_away() {
+        // The game model charges 2 MJ a second, and the game's time goes on with the test's, so each game
+        // starts right before its drill.
+        let mut weak = range(&[[0.0, 14_000.0, 0.0]]);
+        weak.capacitor_mj = 1.0;
+        let (out, shots) = drill(&mut weak, json!({}), RunOptions::default()).await;
+        let ended = format!("{:#}", out.unwrap_err());
+        assert!(shots.is_empty() && ended.contains("short of capacitor"), "{ended}");
+        let mut low = range(&[[0.0, 14_000.0, 0.0]]);
+        low.capacitor_mj = 50.0;
+        let (out, shots) = drill(&mut low, json!({}), RunOptions::default()).await;
+        assert_eq!((out.unwrap()["shots_fired"].clone(), shots.len()), (json!(5), 5));
+        let charged_s = (SHOT_MIN_CAP_MJ - 50.0) / 2.0;
+        let first_s = low.gun.as_ref().unwrap().shots[0].0;
+        assert!(first_s >= charged_s, "first shot at {first_s:.1} s, before {charged_s:.1} s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_order_that_fires_nothing_is_no_shot() {
+        for (jams, refusals, shots_fired, why) in [
+            (1, 1, 3, "all shots fired"),
+            (9, 0, 0, "no slug left it"),
+            (0, 9, 0, "The game refused it"),
+        ] {
+            let mut game = range(&[[0.0, 14_000.0, 0.0]]);
+            let gun = game.gun.as_mut().unwrap();
+            (gun.jams, gun.refusals) = (jams, refusals);
+            let (out, shots) = drill(&mut game, json!({"max_shots": 3}), RunOptions::default()).await;
+            assert_eq!(shots.len(), shots_fired, "{out:?}");
+            let ended = out.map_or_else(|err| format!("{err:#}"), |out| out["ended"].to_string());
+            assert!(ended.contains(why), "{ended}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_waits_for_the_ships_around_after_a_landing() {
+        let mut game = range(&[[0.0, 14_000.0, 0.0]]);
+        game.landed_s = 0.0;
+        let (out, _) = drill(&mut game, json!({"max_shots": 1}), RunOptions::default()).await;
+        assert_eq!(out.unwrap()["hits"], 1);
+
+        let mut game = range(&[]);
+        game.landed_s = 0.0;
+        let (out, _) = drill(&mut game, json!({}), RunOptions::default()).await;
+        assert!(format!("{:#}", out.unwrap_err()).contains("no ROE-allowed NPC"));
+        assert!((9.0..11.0).contains(&game.time_s), "gave up after {} s", game.time_s);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_request_ends_a_drill() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("control.json");
+        let options = RunOptions { control_file: Some(file.clone()), ..RunOptions::default() };
+        let mut game = range(&[[0.0, 14_000.0, 0.0]]);
+        game.then = Some((12.0, Box::new(move || write_stop_request(&file, "test").unwrap())));
+        let (out, shots) = drill(&mut game, json!({"max_shots": 20}), options).await;
+        let err = format!("{:#}", out.unwrap_err());
+        assert!(err.contains("stopped cleanly"), "{err}");
+        assert_eq!((shots.len(), game.stops), (2, 1));
+        assert!(game.time_s < 13.5, "stopped at {} s", game.time_s);
     }
 }

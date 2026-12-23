@@ -39,6 +39,7 @@
 //! and after `bore_s` on one aim the rock is gone within 12 m of it. The laser then cools for 2.3 s.
 
 use crate::daemon::EventSignals;
+use crate::exec::gun_game::{Gun, Npc};
 use anyhow::{Result, anyhow, bail, ensure};
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 use gmind_client::{GameError, GhostClient, KeptReply, MockClient};
@@ -111,7 +112,7 @@ const HULL_M: f64 = 28.3;
 pub(crate) const LEAP_ID: u64 = 102;
 pub(crate) const LASER_ID: u64 = 106;
 pub(crate) const PRINTER_ID: u64 = 109;
-const RAILGUN_ID: u64 = 111;
+pub(crate) const RAILGUN_ID: u64 = 111;
 const SWING_S: f64 = 0.2;
 const HOLE_M: f64 = 12.0;
 const PIECE_S: f64 = 8.0;
@@ -440,6 +441,9 @@ pub(crate) struct LeapGame {
     /// and of each landing.
     pub hits: Vec<(f64, f64)>,
     pub signals: Arc<EventSignals>,
+    /// A gun on the ship, with NPC ships around.
+    pub gun: Option<Gun>,
+    pub npcs: Vec<Npc>,
     /// Time from which on the game answers nothing, and how long the client waits for the first answer.
     pub mute_s: f64,
     gives_up_after: Duration,
@@ -455,6 +459,7 @@ pub(crate) struct LeapGame {
     pub printer: Rc<RefCell<Printer>>,
     /// Times after `jumped_s` of the steps of a jump, as in `JUMP_S`.
     jump_times: [f64; 4],
+    gear: Vec<(u64, &'static str)>,
     plotted: Option<Vec3>,
     /// When the nose will be on the line of the plotted cast.
     lined_up_s: f64,
@@ -514,7 +519,7 @@ pub(crate) struct LeapGame {
 }
 
 /// The modules of the ship, which are all online.
-fn fitted(more: &[(u64, &str)]) -> Value {
+fn fitted(more: &[(u64, &str)]) -> Vec<Value> {
     let modules = [
         (LEAP_ID, "Leap"),
         (103, "Leap Twin Booster"),
@@ -523,7 +528,7 @@ fn fitted(more: &[(u64, &str)]) -> Value {
         (LASER_ID, "Cutting Laser"),
     ];
     let online = |(id, name)| json!({"module_id": id, "type_name": name, "online": true, "slot_online": true});
-    json!({"modules": modules.iter().chain(more).copied().map(online).collect::<Vec<_>>()})
+    modules.iter().chain(more).copied().map(online).collect()
 }
 
 impl LeapGame {
@@ -579,7 +584,7 @@ impl LeapGame {
                 {"module_id": 103, "name": "Leap Twin Booster", "online": true, "abilities": []},
                 {"module_id": 104, "name": "Leap Twin Booster", "online": true, "abilities": []}
             ]})),
-            ("list_modules", fitted(&[])),
+            ("list_modules", json!({"modules": fitted(&[])})),
         ] {
             mock.set_default(command, reply);
         }
@@ -675,6 +680,8 @@ impl LeapGame {
             news: Vec::new(),
             hits: Vec::new(),
             signals: EventSignals::new(),
+            gun: None,
+            npcs: Vec::new(),
             mute_s: f64::INFINITY,
             gives_up_after: Duration::from_secs(45),
             lost_s: f64::INFINITY,
@@ -699,6 +706,7 @@ impl LeapGame {
             },
             printer: Rc::default(),
             jump_times: JUMP_S,
+            gear: Vec::new(),
             plotted: None,
             lined_up_s: 0.0,
             landing: None,
@@ -759,7 +767,7 @@ impl LeapGame {
 
     /// Fits a Railgun that fires with `command`.
     pub fn fit_railgun(&mut self, command: &str) {
-        self.mock.set_default("list_modules", fitted(&[(RAILGUN_ID, "Railgun")]));
+        self.mock.set_default("list_modules", json!({"modules": fitted(&[(RAILGUN_ID, "Railgun")])}));
         let slots = [(LEAP_ID, "activate_module"), (RAILGUN_ID, command)].map(|(id, command)| {
             json!({"module_id": id, "online": true, "abilities": [
                 {"ability": "activate_effect", "commands": [command], "usable": true}
@@ -769,8 +777,12 @@ impl LeapGame {
     }
 
     pub fn fit_cast_gear(&mut self) {
-        let gear = [(107, "Torchlighter"), (108, "Cast Torch")];
-        self.mock.set_default("list_modules", fitted(&gear));
+        self.gear = vec![(107, "Torchlighter"), (108, "Cast Torch")];
+        self.mock.set_default("list_modules", json!({"modules": self.fitted()}));
+    }
+
+    pub fn fitted(&self) -> Vec<Value> {
+        fitted(&self.gear)
     }
 
     pub fn leaping(&self) -> bool {
@@ -1218,7 +1230,8 @@ impl LeapGame {
                 .or_else(|| {
                     let hull = self.laid.hulls.iter().find(|hull| hull.0 == id)?;
                     Some((add(self.position, [0.0, hull.1, 0.0]), HULL_M))
-                }),
+                })
+                .or_else(|| self.npc_ball(id)),
         }
     }
 
@@ -1229,6 +1242,9 @@ impl LeapGame {
         if self.time_s >= self.lost_s {
             let gone = GameError::new(-32000, "no_character", "No character is in session");
             return Some(Err(anyhow!(gone)));
+        }
+        if let Some(reply) = self.gun_reply(command, args) {
+            return Some(reply);
         }
         let reply = self.printer.borrow_mut().reply(command, args, self.time_s);
         if let Some(reply) = reply {
@@ -1340,7 +1356,7 @@ impl LeapGame {
                 let why = "The ship is not in space";
                 return Some(Err(anyhow!(GameError::new(-32000, "not_in_space", why))));
             }
-            "list_ships" if !(self.players.is_empty() && self.raiders.is_empty() && self.laid.hulls.is_empty()) => {
+            "list_ships" if !(self.players.is_empty() && self.raiders.is_empty() && self.laid.hulls.is_empty() && self.npcs.is_empty()) => {
                 let players = self.players_now().map(|(name, place)| {
                     let distance = norm(sub(place, self.position));
                     json!({"ball_id": name, "pilot_name": name, "npc": false, "distance": distance,
@@ -1355,7 +1371,10 @@ impl LeapGame {
                     json!({"ball_id": kind, "type_name": kind, "pilot_name": null, "npc": true, "distance": distance,
                         "speed": null, "attacking_me": self.attackers.contains(&kind)})
                 });
-                json!({"ships": players.chain(hulls).chain(raiders).collect::<Vec<_>>()})
+                let mut ships: Vec<Value> = players.chain(hulls).chain(raiders).chain(self.npcs_listed()).collect();
+                let far = |ship: &Value| ship["distance"].as_f64().unwrap();
+                ships.sort_by(|a, b| far(a).total_cmp(&far(b)));
+                json!({"ships": ships})
             }
             "get_map_info" | "list_known_systems" if self.laid.unread == command => {
                 let why = "Its detail has not loaded yet: try again";
@@ -1726,7 +1745,13 @@ impl LeapGame {
                     return Some(Err(no_object(id)));
                 };
                 let to = sub(centre, self.position);
-                json!({"direction": normalize(to), "centre_distance": norm(to), "distance": norm(to) - radius})
+                let way = normalize(to);
+                let right = normalize(cross(self.nose, [0.0, 1.0, 0.0])).unwrap_or([1.0, 0.0, 0.0]);
+                let along = |axis: Vec3| way.map(|way| dot(way, axis));
+                json!({
+                    "direction": way, "centre_distance": norm(to), "distance": norm(to) - radius,
+                    "ahead": along(self.nose), "right": along(right), "up": along(cross(right, self.nose))
+                })
             }
             _ => return None,
         }))

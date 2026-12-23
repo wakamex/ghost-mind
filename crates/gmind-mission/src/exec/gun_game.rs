@@ -1,0 +1,246 @@
+//! The shooting part of the test double `LeapGame`: a Railgun on its ship, and NPC ships to shoot at.
+//!
+//! The gun is online 2.6 s after it is switched on. It fires every 4 s and has to be loaded after 4 slugs,
+//! which takes 5 s. A slug leaves 0.5 s after the order at 8 km/s on top of the ship's own velocity, flies
+//! 45 km and hits an NPC ship whose centre it passes within the radius. The game tells of a hit 0.2 s
+//! later, and of a miss nothing. It lists NPC ships within 35 km, from 4.8 s after a landing on, and gives
+//! them an owner, which is one of its factions, but no speed.
+
+use crate::exec::leap_game::{LeapGame, RAILGUN_ID};
+use anyhow::{Result, anyhow};
+use ghost_world::shapes::{Vec3, add, norm, scale, sub};
+use gmind_client::GameError;
+use serde_json::{Value, json};
+
+pub(crate) const SLUG_MJ: f64 = 30.0;
+const ONLINE_S: f64 = 2.6;
+const CYCLE_S: f64 = 4.0;
+const LOAD_S: f64 = 5.0;
+const MAGAZINE: u32 = 4;
+const NPC_RADIUS_M: f64 = 25.0;
+const NPCS_SHOWN_M: f64 = 35_000.0;
+const NPCS_LISTED_S: f64 = 4.8;
+/// Unix time at the start.
+const EPOCH_S: f64 = 1_800_000_000.0;
+
+pub(crate) struct Npc {
+    pub id: &'static str,
+    pub kind: &'static str,
+    /// Where it is at the start.
+    pub from: Vec3,
+    pub velocity: Vec3,
+    /// How far it swings to each side of its course, back and forth every 6.3 s.
+    pub swing: Vec3,
+    pub hull: f64,
+    /// When it locks the ship.
+    pub locks_s: f64,
+}
+
+impl Npc {
+    pub fn new(id: &'static str, kind: &'static str, from: Vec3) -> Self {
+        let still = [0.0; 3];
+        Self { id, kind, from, velocity: still, swing: still, hull: 1_000.0, locks_s: f64::INFINITY }
+    }
+
+    fn at(&self, time_s: f64) -> Vec3 {
+        add(add(self.from, scale(self.velocity, time_s)), scale(self.swing, time_s.sin()))
+    }
+}
+
+pub(crate) struct Gun {
+    /// When it is online.
+    pub online_s: f64,
+    pub loaded: u32,
+    pub spare: u32,
+    /// When it can fire again.
+    pub ready_s: f64,
+    pub damage: f64,
+    /// Orders to fire still to come of which nothing leaves the gun, and those the game refuses.
+    pub jams: usize,
+    pub refusals: usize,
+    /// Time and direction of each slug, and the ship's place.
+    pub shots: Vec<(f64, Vec3, Vec3)>,
+    pub loads: usize,
+    /// Time and target of the hits to come.
+    hits: Vec<(f64, &'static str)>,
+    /// Time and text of the game's messages.
+    pub told: Vec<(f64, String)>,
+}
+
+impl Default for Gun {
+    fn default() -> Self {
+        Self {
+            online_s: f64::INFINITY,
+            loaded: MAGAZINE,
+            spare: 46,
+            ready_s: 0.0,
+            damage: 142.0,
+            jams: 0,
+            refusals: 0,
+            shots: Vec::new(),
+            loads: 0,
+            hits: Vec::new(),
+            told: Vec::new(),
+        }
+    }
+}
+
+impl LeapGame {
+    /// Place and radius of an NPC ship.
+    pub(crate) fn npc_ball(&self, id: &str) -> Option<(Vec3, f64)> {
+        let npc = self.npcs.iter().find(|npc| npc.id == id && npc.hull > 0.0)?;
+        Some((npc.at(self.time_s), NPC_RADIUS_M))
+    }
+
+    pub(crate) fn npcs_listed(&self) -> impl Iterator<Item = Value> {
+        let listed = self.time_s >= self.landed_s + NPCS_LISTED_S;
+        let npcs = self.npcs.iter().filter(move |npc| listed && npc.hull > 0.0).map(|npc| {
+            let locks = self.time_s >= npc.locks_s;
+            json!({
+                "ball_id": npc.id, "type_name": npc.kind, "name": "", "npc": true,
+                "distance": norm(sub(npc.at(self.time_s), self.position)) - NPC_RADIUS_M,
+                "owner_id": 500_021, "owner_name": "Unknown", "pilot_id": null, "pilot_name": null,
+                "resolved": true, "speed": null, "targeting_me": locks, "attacking_me": locks
+            })
+        });
+        npcs.filter(|npc| npc["distance"].as_f64().unwrap() <= NPCS_SHOWN_M)
+    }
+
+    /// Lets the slugs arrive.
+    fn hit_npcs(&mut self, gun: &mut Gun) {
+        let now_s = self.time_s;
+        gun.hits.retain(|&(at, id)| {
+            let to_come = at > now_s;
+            if !to_come && let Some(npc) = self.npcs.iter_mut().find(|npc| npc.id == id) {
+                npc.hull -= gun.damage;
+                let text = format!("{} to {} - Railgun - Hits", gun.damage, npc.kind);
+                gun.told.push((at + 0.2, text));
+            }
+            to_come
+        });
+    }
+
+    fn held_up(&self, gun: &Gun) -> Option<&'static str> {
+        if self.time_s < gun.online_s {
+            Some("offline")
+        } else if self.time_s < gun.ready_s {
+            Some("cooldown")
+        } else {
+            (gun.loaded == 0).then_some("empty")
+        }
+    }
+
+    /// The answer of the game to what a drill asks, when the ship has a gun.
+    pub(crate) fn gun_reply(&mut self, command: &str, args: &Value) -> Option<Result<Value>> {
+        let mut gun = self.gun.take()?;
+        self.hit_npcs(&mut gun);
+        let reply = self.shoot(&mut gun, command, args);
+        self.gun = Some(gun);
+        reply
+    }
+
+    fn shoot(&mut self, gun: &mut Gun, command: &str, args: &Value) -> Option<Result<Value>> {
+        let refused = |why: &str| Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
+        let now_s = self.time_s;
+        if args["module_id"].is_u64() && args["module_id"] != RAILGUN_ID {
+            return None;
+        }
+        Some(Ok(match command {
+            "set_module_online" => {
+                let on = args["online"] == true;
+                gun.online_s = if on { now_s + ONLINE_S } else { f64::INFINITY };
+                json!({"issued": true, "online": !on, "pending": true, "requested": on})
+            }
+            "list_modules" => {
+                let mut modules = self.fitted();
+                modules.push(json!({
+                    "module_id": RAILGUN_ID, "type_name": "Railgun", "group_name": "Weapon",
+                    "online": now_s >= gun.online_s
+                }));
+                json!({"modules": modules})
+            }
+            "list_abilities" => {
+                let held_up = self.held_up(gun);
+                let mut fire = json!({
+                    "ability": "activate_effect", "commands": ["fire_weapon"], "usable": held_up.is_none()
+                });
+                if let Some(why) = held_up {
+                    fire["reason"] = json!(why);
+                }
+                json!({"ship_powered": true, "modules": [
+                    {"module_id": 102, "name": "Leap", "online": true, "abilities": [
+                        {"ability": "activate_effect", "commands": ["activate_module"], "usable": true}
+                    ]},
+                    {"module_id": 103, "name": "Leap Twin Booster", "online": true, "abilities": []},
+                    {"module_id": 104, "name": "Leap Twin Booster", "online": true, "abilities": []},
+                    {"module_id": RAILGUN_ID, "name": "Railgun", "online": now_s >= gun.online_s,
+                        "cooldown": held_up == Some("cooldown"), "abilities": [
+                            {"ability": "online", "commands": ["set_module_online"], "usable": true},
+                            fire
+                        ]}
+                ]})
+            }
+            "list_charges" => {
+                let slugs = |quantity: u32| json!({"quantity": quantity, "type_id": 98687, "type_name": "Railgun Slug"});
+                json!({
+                    "module_id": RAILGUN_ID,
+                    "loaded": (gun.loaded > 0).then(|| slugs(gun.loaded)),
+                    "available": (gun.spare > 0).then(|| slugs(gun.spare)).into_iter().collect::<Vec<_>>()
+                })
+            }
+            "load_charge" => {
+                assert_eq!(args["type_id"], 98687);
+                let more = gun.spare.min(MAGAZINE - gun.loaded);
+                (gun.loaded, gun.spare) = (gun.loaded + more, gun.spare - more);
+                gun.ready_s = now_s + LOAD_S;
+                gun.loads += 1;
+                json!({"issued": true, "pending": true})
+            }
+            "fire_weapon" if gun.refusals > 0 => {
+                gun.refusals -= 1;
+                return refused("The game refused it");
+            }
+            "fire_weapon" => {
+                if let Some(why) = self.held_up(gun) {
+                    panic!("fired at {now_s:.2} s while {why}");
+                }
+                assert!(self.capacitor_mj >= SLUG_MJ && !self.leaping(), "fired without the means to");
+                let aim = ["x", "y", "z"].map(|axis| args[axis].as_f64().unwrap());
+                assert!((norm(aim) - 1.0).abs() < 1e-6, "{aim:?}");
+                gun.ready_s = now_s + CYCLE_S;
+                if gun.jams > 0 {
+                    gun.jams -= 1;
+                    return Some(Ok(json!({"issued": true})));
+                }
+                self.capacitor_mj -= SLUG_MJ;
+                gun.loaded -= 1;
+                gun.shots.push((now_s, aim, self.position));
+                let leaves_s = now_s + 0.5;
+                let muzzle = add(self.position, scale(self.velocity, 0.5));
+                let slug = add(scale(aim, 8_000.0), self.velocity);
+                for npc in self.npcs.iter().filter(|npc| npc.hull > 0.0) {
+                    let meets_s = norm(sub(npc.at(leaves_s), muzzle)) / norm(slug);
+                    let passes_m = |after_s: f64| {
+                        norm(sub(npc.at(leaves_s + after_s), add(muzzle, scale(slug, after_s))))
+                    };
+                    let moments = (-1_000..1_000).map(|step| meets_s + f64::from(step) * 1e-3);
+                    let hit = moments.clone().find(|at| *at > 0.0 && passes_m(*at) <= NPC_RADIUS_M);
+                    if let Some(after_s) = hit.filter(|after_s| after_s * 8_000.0 <= 45_000.0) {
+                        gun.hits.push((leaves_s + after_s, npc.id));
+                    }
+                }
+                json!({"issued": true})
+            }
+            "list_game_messages" => {
+                let mut told = gun.told.clone();
+                told.retain(|(at, _)| *at <= now_s);
+                told.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let messages = told.iter().map(|(at, text)| {
+                    json!({"time": EPOCH_S + at, "kind": "combat", "text": text})
+                });
+                json!({"messages": messages.collect::<Vec<_>>()})
+            }
+            _ => return None,
+        }))
+    }
+}
