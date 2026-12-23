@@ -7,6 +7,7 @@
 
 pub mod beam;
 pub mod combat;
+pub(crate) mod craft;
 pub mod creche;
 #[cfg(test)]
 pub(crate) mod creche_game;

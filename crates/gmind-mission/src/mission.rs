@@ -1015,6 +1015,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             let module = Some(ModuleTarget::ByName(tokens[1].clone()));
             let mut recipe_id: Option<u64> = None;
             let mut runs = None;
+            let mut keep = Vec::new();
             let mut fit = false;
             for tok in &tokens[2..] {
                 if let Some(v) = tok
@@ -1024,6 +1025,8 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     recipe_id = Some(v.parse().context("invalid recipe id")?);
                 } else if let Some(v) = tok.strip_prefix("runs=") {
                     runs = Some(v.parse().context("invalid runs")?);
+                } else if let Some(v) = tok.strip_prefix("keep=") {
+                    keep = v.split(',').map(|name| name.trim().to_owned()).collect();
                 } else if tok == "fit" {
                     fit = true;
                 } else {
@@ -1036,7 +1039,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 module_id: None,
                 recipe_id,
                 runs,
-                keep: Vec::new(),
+                keep,
                 fit,
             })
         }
@@ -1764,8 +1767,8 @@ fn format_plain_step(step: &Step) -> Result<String> {
             module_id,
             recipe_id,
             runs,
+            keep,
             fit,
-            ..
         } => {
             if module_id.is_some() {
                 bail!("cannot format numeric module_id into portable plain text");
@@ -1778,6 +1781,9 @@ fn format_plain_step(step: &Step) -> Result<String> {
             let mut s = format!("craft \"{mname}\" recipe={recipe_id}");
             if let Some(r) = runs {
                 s.push_str(&format!(" runs={r}"));
+            }
+            if !keep.is_empty() {
+                s.push_str(&format!(" keep=\"{}\"", keep.join(",")));
             }
             if *fit {
                 s.push_str(" fit");
@@ -2259,15 +2265,16 @@ fn describe_step(step: &Step) -> String {
             module_id,
             recipe_id,
             runs,
+            keep,
             fit,
-            ..
         } => {
             let mlabel = module
                 .as_ref()
                 .map(ModuleTarget::describe)
                 .unwrap_or_else(|| format!("module_id {}", module_id.unwrap_or(0)));
+            let without = if keep.is_empty() { String::new() } else { format!(" without {}", keep.join(", ")) };
             format!(
-                "Craft recipe {recipe_id} on {mlabel} (runs={:?}, fit={fit})",
+                "Craft recipe {recipe_id} on {mlabel}{without} (runs={:?}, fit={fit})",
                 runs
             )
         }
@@ -2526,7 +2533,7 @@ require salves >= 2
 cast gate_to="System Beta" refuel
 jump gate_to="System Beta"
 harvest "Bone" stock=1000 yields="Inkstone:50,Lampblack:800" max_cuts=2 cut_s=15
-craft "Emergency Printer" recipe=68 runs=1
+craft "Emergency Printer" recipe=68 runs=1 keep="Platinoids, Salts"
 shade
 "#;
         let m = parse_mission_doc_str(src).unwrap();
@@ -2541,7 +2548,7 @@ shade
         assert!(explanation.contains("Certify and cast to Stargate for \"System Beta\""));
         assert!(explanation.contains("Approach and jump Stargate to \"System Beta\""));
         assert!(explanation.contains("Mine \"Bone\" asteroids"));
-        assert!(explanation.contains("Craft recipe 68 on module \"Emergency Printer\""));
+        assert!(explanation.contains("Craft recipe 68 on module \"Emergency Printer\" without Platinoids, Salts"), "{explanation}");
     }
 
     #[test]

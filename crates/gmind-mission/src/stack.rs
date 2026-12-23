@@ -12,6 +12,7 @@
 
 use crate::arbiter::{ActiveGoal, ArbiterState, mission_to_active_goal};
 use crate::daemon::read_daemon_status;
+use crate::exec::craft::start_job;
 use crate::exec::fit::fit_collected;
 use crate::lint::{LintOptions, Severity, lint_mission};
 use crate::mission::{Mission, derive_mission_permissions, mission_sha256, parse_mission_doc_file};
@@ -124,6 +125,8 @@ pub enum ScheduledAction {
         recipe_id: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         runs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        keep: Vec<String>,
         #[serde(default)]
         fit: bool,
         machine_key: String,
@@ -683,8 +686,8 @@ pub fn merge_mission_stack(
                 module_id,
                 recipe_id,
                 runs,
+                keep,
                 fit,
-                ..
             } = &ms.step
             {
                 let machine_key = canonical_machine_key(module.as_ref(), *module_id);
@@ -699,6 +702,7 @@ pub fn merge_mission_stack(
                         module_id: *module_id,
                         recipe_id: *recipe_id,
                         runs: *runs,
+                        keep: keep.clone(),
                         fit: *fit,
                         machine_key: machine_key.clone(),
                     },
@@ -1024,6 +1028,7 @@ pub async fn build_stack_plan(
                 module_id,
                 recipe_id,
                 runs,
+                keep,
                 fit,
                 machine_key,
             } => {
@@ -1044,6 +1049,7 @@ pub async fn build_stack_plan(
                     "module_id": resolved.module_id,
                     "recipe_id": recipe_id,
                     "runs": runs,
+                    "keep": keep,
                     "fit": fit,
                 });
             }
@@ -1218,6 +1224,7 @@ pub async fn apply_stack_plan(
                 module_id,
                 recipe_id,
                 runs,
+                keep,
                 fit,
                 machine_key,
             } => {
@@ -1247,14 +1254,7 @@ pub async fn apply_stack_plan(
                         .call("collect_output", json!({"module_id": resolved.module_id}))
                         .await?;
                 }
-                let mut start_args = json!({
-                    "module_id": resolved.module_id,
-                    "recipe_id": recipe_id,
-                });
-                if let Some(r) = runs {
-                    start_args["runs"] = json!(r);
-                }
-                client.call("start_job", start_args).await?;
+                start_job(client, &resolved.module_id, *recipe_id, *runs, keep).await?;
                 active_jobs.push(ActiveCraftJob {
                     machine_key: machine_key.clone(),
                     mission_id: item.mission_id.clone(),
@@ -1720,6 +1720,7 @@ async fn execute_merged_step(
             module_id,
             recipe_id,
             runs,
+            keep,
             fit,
             machine_key,
         } => {
@@ -1749,14 +1750,7 @@ async fn execute_merged_step(
                     .call("collect_output", json!({"module_id": resolved.module_id}))
                     .await?;
             }
-            let mut start_args = json!({
-                "module_id": resolved.module_id,
-                "recipe_id": recipe_id,
-            });
-            if let Some(r) = runs {
-                start_args["runs"] = json!(r);
-            }
-            client.call("start_job", start_args).await?;
+            start_job(client, &resolved.module_id, *recipe_id, *runs, keep).await?;
             active_jobs.push(ActiveCraftJob {
                 machine_key: machine_key.clone(),
                 mission_id: item.mission_id.clone(),
@@ -1841,6 +1835,7 @@ async fn execute_merged_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::craft::tests::stock_up;
     use crate::mission::parse_mission_doc_str;
     use gmind_client::MockClient;
     use std::time::Duration;
@@ -2052,9 +2047,10 @@ allow scopes observe, nav, cargo, industry
 allow actions craft
 require module "Emergency Printer"
 ---
-craft "Emergency Printer" recipe=68 runs=2
+craft "Emergency Printer" recipe=68 runs=2 keep=Platinoids
 "#,
         );
+        let stacks = stock_up(&mut client, 68);
 
         let overlay = LocalOverlay::default();
         let opts = RunOptions {
@@ -2078,6 +2074,7 @@ craft "Emergency Printer" recipe=68 runs=2
         // Verify exact execution order on the wire: start_job -> fly_to -> collect_output!
         let history: Vec<&str> = client.history().iter().map(|c| c.command.as_str()).collect();
         let pos_start = history.iter().position(|&c| c == "start_job").unwrap();
+        assert_eq!(client.history()[pos_start].arguments["item_ids"], stacks);
         let pos_fly = history.iter().position(|&c| c == "fly_to").unwrap();
         let pos_collect = history.iter().position(|&c| c == "collect_output").unwrap();
         assert!(pos_start < pos_fly, "start_job should fire before foreground fly_to");
@@ -2111,7 +2108,7 @@ allow scopes observe, nav, cargo, industry
 allow actions craft
 require module "Emergency Printer"
 ---
-craft "Emergency Printer" recipe=68 runs=1
+craft "Emergency Printer" recipe=68 runs=1 keep=Platinoids
 "#,
         )
         .unwrap();
@@ -2178,6 +2175,7 @@ craft "Emergency Printer" recipe=68 runs=1
             json!({"items": [{"type_name": "Thermal Salve", "quantity": 1.0}]}),
         );
 
+        let stacks = stock_up(&mut client, 68);
         let stack_path_clone = stack_path.clone();
         let craft_path_clone = craft_path.clone();
         let shade_path_clone = shade_path.clone();
@@ -2225,7 +2223,7 @@ craft "Emergency Printer" recipe=68 runs=1
             "expected hot-craft to be admitted mid-run, got: {:?}",
             report.hot_reloads
         );
-        assert!(client.history().iter().any(|c| c.command == "start_job"));
+        assert!(client.history().iter().any(|c| c.command == "start_job" && c.arguments["item_ids"] == stacks));
         assert!(client.history().iter().any(|c| c.command == "collect_output"));
         assert_eq!(report.steps.len(), 4);
     }

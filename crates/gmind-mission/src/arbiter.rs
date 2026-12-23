@@ -28,6 +28,7 @@ use crate::duel::{
     normalize_attacker_name,
 };
 use crate::exec::combat::{NO_TARGET, SHOT_MIN_CAP_MJ, shoot_back};
+use crate::exec::craft::start_job;
 use crate::exec::dock::undock;
 use crate::exec::fit::fit_collected;
 use crate::exec::laid_cast::LEFT_BEHIND;
@@ -176,6 +177,7 @@ pub enum ShipCommand {
         machine_key: String,
         recipe_id: u64,
         runs: u32,
+        keep: Vec<String>,
     },
     CollectCraft {
         machine_key: String,
@@ -448,6 +450,8 @@ pub enum GoalKind {
         machine_key: String,
         recipe_id: u64,
         runs: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        keep: Vec<String>,
         target_batches: u32,
         #[serde(default)]
         completed_batches: u32,
@@ -763,6 +767,7 @@ fn tick_goal_kind(
             machine_key,
             recipe_id,
             runs,
+            keep,
             target_batches,
             completed_batches,
             batch_started,
@@ -810,6 +815,7 @@ fn tick_goal_kind(
                             machine_key: machine_key.clone(),
                             recipe_id: *recipe_id,
                             runs: *runs,
+                            keep: keep.clone(),
                         },
                         reason: format!(
                             "start craft recipe {recipe_id} x{runs} on {machine_key} ({}/{target_batches})",
@@ -1770,8 +1776,8 @@ pub fn mission_to_active_goal(
                 module_id,
                 recipe_id,
                 runs,
+                keep,
                 fit,
-                ..
             } => {
                 let machine_key = match (module, module_id) {
                     (Some(ModuleTarget::ByName(n)), _) => format!("type:{}", n.to_ascii_lowercase()),
@@ -1786,6 +1792,7 @@ pub fn mission_to_active_goal(
                     machine_key,
                     recipe_id: *recipe_id,
                     runs: run_count,
+                    keep: keep.clone(),
                     target_batches: 1,
                     completed_batches: 0,
                     batch_started: false,
@@ -3141,6 +3148,7 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
                                 machine_key: machine_key.clone(),
                                 recipe_id: rid,
                                 runs,
+                                keep: Vec::new(),
                             },
                             reason: format!(
                                 "pre-emptive fuel print r{rid} x{runs} (ready {:.0} kg < trigger {:.0} kg)",
@@ -3838,12 +3846,12 @@ pub(crate) async fn execute_arbiter_command(
             machine_key,
             recipe_id,
             runs,
+            keep,
         } => {
             let slot = world
                 .find_printer(machine_key)
                 .with_context(|| format!("printer slot \"{machine_key}\" not found"))?;
-            let job = json!({"module_id": slot.module_id, "recipe_id": recipe_id, "runs": runs});
-            client.call("start_job", job).await
+            start_job(client, &slot.module_id, *recipe_id, Some(u64::from(*runs)), keep).await
         }
         ShipCommand::CollectCraft { machine_key, fit, .. } => {
             let slot = world
@@ -4225,7 +4233,7 @@ pub(crate) fn book_craft(
     let goal_id = &order.goal_id;
     let module_of = |key: &str| find_slot(slots, key).map(|slot| slot.module_id.clone());
     let (module, now_is, what, told) = match &order.command {
-        ShipCommand::StartCraft { machine_key, recipe_id, runs } => {
+        ShipCommand::StartCraft { machine_key, recipe_id, runs, .. } => {
             state.active_jobs.insert(machine_key.clone(), *recipe_id);
             let goal = state.goals.iter_mut().find(|goal| goal.id == *goal_id);
             if let Some(GoalKind::CraftOrder { batch_started, .. }) = goal.and_then(craft_order) {
@@ -4358,6 +4366,7 @@ mod tests {
                     machine_key: "type:emergency printer".into(),
                     recipe_id: 99,
                     runs: 1,
+                    keep: Vec::new(),
                 },
                 reason: "lower priority craft".into(),
                 non_idempotent_op: None,
@@ -4388,6 +4397,7 @@ mod tests {
                     machine_key: "type:emergency printer".into(),
                     recipe_id: 42,
                     runs: 2,
+                    keep: Vec::new(),
                 },
                 reason: "higher priority craft".into(),
                 non_idempotent_op: None,
@@ -4457,6 +4467,7 @@ mod tests {
                 machine_key: "type:emergency printer".into(),
                 recipe_id: 77,
                 runs: 2,
+                keep: vec!["Platinoids".into()],
                 target_batches: 3,
                 completed_batches: 1,
                 batch_started: true,
@@ -4782,7 +4793,7 @@ mod tests {
         std::fs::write(&overlay_path, "avoid_pilots = []\n").unwrap();
         std::fs::write(
             &craft_path,
-            r#"[{"do": "craft", "module": "Emergency Printer", "recipe_id": 77, "runs": 1}]"#,
+            r#"[{"do": "craft", "module": "Emergency Printer", "recipe_id": 77, "runs": 1, "keep": ["Platinoids"]}]"#,
         )
         .unwrap();
         crate::stack::save_stack_file(
@@ -4825,7 +4836,7 @@ mod tests {
             "list_modules",
             json!({"modules": [{"module_id": 55, "type_name": "Cutting Laser"}]}),
         );
-        raw.set_default("list_cargo", json!({"items": []}));
+        let stacks = crate::exec::craft::tests::stock_up(&mut raw, 77);
         raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
         raw.set_default("list_nearby", json!({"objects": []}));
         raw.push_reply(
@@ -4878,7 +4889,8 @@ mod tests {
 
         let body = std::fs::read_to_string(&log_path).unwrap();
         assert!(body.contains("\"args\":{\"module_id\":55},\"kind\":\"poll\",\"name\":\"get_beam_state\""), "{body}");
-        assert!(body.contains("\"args\":{\"module_id\":11,\"recipe_id\":77,\"runs\":1},\"kind\":\"poll\",\"name\":\"start_job\""), "{body}");
+        let job = format!("\"args\":{{\"item_ids\":{stacks},\"module_id\":11,\"recipe_id\":77,\"runs\":1}},\"kind\":\"poll\",\"name\":\"start_job\"");
+        assert!(body.contains(&job), "{body}");
         assert!(body.contains("\"args\":{\"module_id\":11},\"kind\":\"poll\",\"name\":\"collect_output\""), "{body}");
         assert!(body.contains("\"name\":\"list_overview\""), "{body}");
         assert!(body.contains("\"from\":\"Rest\",\"to\":\"Mission\""), "{body}");
@@ -4970,6 +4982,7 @@ mod tests {
                     machine_key: "type:emergency printer".into(),
                     recipe_id: 121,
                     runs: 2,
+                    keep: Vec::new(),
                 },
                 0.0,
                 &opts,
@@ -6928,7 +6941,7 @@ mod tests {
             state.goals.iter_mut().map(batches).collect::<Vec<_>>()
         };
         for (goal_id, key) in [("small", "type:emergency printer"), ("big", "type:printer")] {
-            book(goal_id, ShipCommand::StartCraft { machine_key: key.into(), recipe_id: 300, runs: 5 });
+            book(goal_id, ShipCommand::StartCraft { machine_key: key.into(), recipe_id: 300, runs: 5, keep: Vec::new() });
         }
         let mut collect = |recipe_id| {
             book("small", ShipCommand::CollectCraft { machine_key: "id:1".into(), recipe_id, fit: false })

@@ -9,6 +9,7 @@ use crate::duel::DuelPolicy;
 use crate::exec::ExecContext;
 use crate::exec::beam::Faces;
 use crate::exec::combat::FightTrack;
+use crate::exec::craft::start_job;
 use crate::exec::harvest::RocksSeen;
 use crate::exec::dock::{docked, is_full_hold_error, undock};
 use crate::exec::fit::{
@@ -1194,8 +1195,8 @@ pub(crate) async fn execute_step(
             module_id,
             recipe_id,
             runs,
+            keep,
             fit,
-            ..
         } => {
             on_heap(|| execute_craft(
                 client,
@@ -1203,6 +1204,7 @@ pub(crate) async fn execute_step(
                 *module_id,
                 *recipe_id,
                 *runs,
+                keep,
                 *fit,
                 baseline_hull_damage,
                 options,
@@ -3242,6 +3244,7 @@ async fn execute_craft(
     module_id: Option<u64>,
     recipe_id: u64,
     runs: Option<u64>,
+    keep: &[String],
     fit: bool,
     baseline_hull_damage: f64,
     options: &RunOptions,
@@ -3273,13 +3276,8 @@ async fn execute_craft(
         }
     }
 
-    let mut args = json!({
-        "module_id": resolved.module_id,
-        "recipe_id": recipe_id,
-        "runs": runs.unwrap_or(1),
-    });
-    let start_res = client.call("start_job", args.clone()).await;
-    if let Err(err) = start_res {
+    let started = start_job(client, &resolved.module_id, recipe_id, Some(runs.unwrap_or(1)), keep).await;
+    if let Err(err) = started {
         // Respect game's "at most N" stack cap cleanly if requested runs exceed available stacks.
         if let Some(cap) = err
             .to_string()
@@ -3289,8 +3287,7 @@ async fn execute_craft(
             .and_then(|n| n.parse::<u64>().ok())
             && cap > 0
         {
-            args["runs"] = json!(cap);
-            client.call("start_job", args).await?;
+            start_job(client, &resolved.module_id, recipe_id, Some(cap), keep).await?;
         } else {
             return Err(err);
         }
@@ -4552,10 +4549,13 @@ mod tests {
         let steps = parse_mission_str(
             r#"[
                 {"do": "harvest", "kind": "Bone", "stock": 1000, "yields": {"Lampblack": 800}, "max_cuts": 2, "cut_s": 1},
-                {"do": "craft", "module": "Emergency Printer", "recipe_id": 68, "runs": 1}
+                {"do": "craft", "module": "Emergency Printer", "recipe_id": 68, "runs": 1, "keep": ["Platinoids"]}
             ]"#,
         )
         .unwrap();
+        let stacks = json!([{"item_id": 5, "type_name": "Platinoids"}, {"item_id": 6, "type_name": "Lampblack"}]);
+        let recipe = json!({"recipe_id": 68, "inputs_per_run": [{"name": "Any", "stacks": stacks}]});
+        client.set_default("list_recipes", json!({"recipes": [recipe]}));
         let report = run_mission(
             &mut client,
             &steps,
@@ -4570,7 +4570,7 @@ mod tests {
         assert_eq!(report.steps[0].detail["gained_stock"], json!(1600.0));
         assert!(client.history().iter().any(|c| c.command == "start_mining"));
         assert!(client.history().iter().any(|c| c.command == "stop_mining"));
-        assert!(client.history().iter().any(|c| c.command == "start_job"));
+        assert!(client.history().iter().any(|c| c.command == "start_job" && c.arguments["item_ids"] == json!([6])));
         assert!(client.history().iter().any(|c| c.command == "collect_output"));
     }
 

@@ -664,8 +664,8 @@ pub(crate) async fn resolve_step_for_plan(
             module_id,
             recipe_id,
             runs,
+            keep,
             fit,
-            ..
         } => {
             let mtarget = match (module, module_id) {
                 (Some(m), _) => m.clone(),
@@ -682,6 +682,7 @@ pub(crate) async fn resolve_step_for_plan(
                     "module_id": resolved.module_id,
                     "recipe_id": recipe_id,
                     "runs": runs,
+                    "keep": keep,
                     "fit": fit,
                 }),
             )
