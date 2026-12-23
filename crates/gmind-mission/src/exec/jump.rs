@@ -9,7 +9,7 @@ use crate::exec::pace::{Patience, SOON};
 use crate::resolve::{place_told, resolve_stargate, resolve_target};
 use crate::runner::{RunOptions, on_heap};
 use crate::safety::{certify_jump_live, ensure_certified, read_safety_snapshot};
-use crate::step::{Step, Target};
+use crate::step::{MissionStep, Step, Target};
 use anyhow::{Context, Result, bail};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
@@ -118,6 +118,23 @@ pub(crate) fn casts_to_gate<'a>(
         Some(Step::Cast { target_id: Some(_), .. }) => false,
         Some(_) => gate_to.is_some(),
     }
+}
+
+/// The most casts that `steps` take fuel for. How many a `go_home` flies depends on where home is, so the caller gives
+/// that as `casts_home`. A wreck round is left out, because it casts for as long as its fuel lasts.
+pub fn most_casts(steps: &[MissionStep], casts_home: usize) -> usize {
+    let casts = steps.iter().enumerate().map(|(idx, step)| match &step.step {
+        Step::Cast { .. } => 1,
+        // Only the game knows whether the gate of a first jump is near.
+        Step::Jump { gate_to, .. } => {
+            let before = steps[..idx].iter().map(|step| &step.step);
+            usize::from(casts_to_gate(gate_to.as_deref(), gate_to.is_some(), before))
+        }
+        Step::Extract { cast_away, .. } => usize::from(*cast_away != Some(false)),
+        Step::GoHome { .. } => casts_home,
+        _ => 0,
+    });
+    casts.sum()
 }
 
 /// Orders a jump, and orders it again while the server still loads the system on the other side. The game holds
@@ -349,6 +366,22 @@ mod tests {
         // The game casts to a gate, not to a ball.
         let to_point = json!({"do": "cast", "point": [9.0e9, 0.0, 0.0]});
         assert_eq!([Some("SYS-C"), None].map(|gate_to| casts_after(to_point.clone(), gate_to)), [true, false]);
+    }
+
+    #[test]
+    fn a_way_through_gates_takes_one_cast_for_each() {
+        let [jump, cast] = ["jump", "cast"].map(|what| move |gate: &str| json!({"do": what, "gate_to": gate}));
+        for (steps, casts) in [
+            (json!([jump("SYS-B"), jump("SYS-C")]), 2),
+            (json!([cast("SYS-B"), {"do": "recharge", "to": 250}, jump("SYS-B"), jump("SYS-C")]), 2),
+            (json!([{"do": "cast", "target_id": 9}, jump("SYS-B")]), 1),
+            (json!([{"do": "cast", "point": [9.0e9, 0.0, 0.0]}, jump("SYS-B")]), 2),
+            (json!([{"do": "jump", "target": "gate-1"}]), 0),
+            (json!([cast("SYS-B"), {"do": "go_home"}, jump("SYS-B")]), 5),
+            (json!([{"do": "extract"}, {"do": "extract", "cast_away": false}, {"do": "wait", "seconds": 5}]), 1),
+        ] {
+            assert_eq!(most_casts(&parse_mission_str(&steps.to_string()).unwrap(), 3), casts, "{steps}");
+        }
     }
 
     #[tokio::test]

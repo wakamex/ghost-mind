@@ -60,6 +60,7 @@ pub use duel::{
     is_unknown_attacker_label, normalize_attacker_name, update_lens_from_hits,
 };
 pub use exec::ExecContext;
+pub use exec::jump::most_casts;
 pub use exec::nav::{
     DEFAULT_DETOUR_HOOK_TIMEOUT, DetourQuery, DetourReply, WaypointDetourHook, leap_resume_cap_mj,
 };
