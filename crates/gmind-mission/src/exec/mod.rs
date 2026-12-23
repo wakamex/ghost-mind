@@ -6,16 +6,21 @@
 //! runs and prioritized `stack` schedules.
 
 pub mod beam;
+pub(crate) mod cast;
 pub mod combat;
 pub(crate) mod craft;
 pub mod creche;
 #[cfg(test)]
 pub(crate) mod creche_game;
 pub mod dock;
+pub(crate) mod escape;
 pub(crate) mod fit;
+pub(crate) mod flight;
 #[cfg(test)]
 pub(crate) mod gun_game;
 pub mod harvest;
+pub(crate) mod home;
+pub(crate) mod jump;
 pub(crate) mod laid_cast;
 pub mod leap;
 #[cfg(test)]
@@ -26,9 +31,8 @@ pub(crate) mod pickup;
 pub(crate) mod route;
 pub mod wreck;
 
-use crate::runner::{
-    LeaseKeeper, RunOptions, check_stop_or_combat_signal, handle_inflight_abort,
-};
+use crate::exec::escape::{check_stop_or_combat_signal, handle_inflight_abort};
+use crate::runner::{LeaseKeeper, RunOptions};
 use crate::safety::{
     ObservedShipSample, SafetyLimits, SafetySnapshot, SafetyVerdict,
     evaluate_inflight, read_safety_snapshot,

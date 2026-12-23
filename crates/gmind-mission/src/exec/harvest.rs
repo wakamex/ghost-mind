@@ -16,7 +16,9 @@ use crate::exec::pickup::pick_up;
 use crate::resolve::{
     compute_anti_sun_shade_point, parse_vec3, resolve_mining_module, resolve_target,
 };
-use crate::runner::{POINT_GAP_M, handle_inflight_abort, wait_for_flight_unsuppressed};
+use crate::exec::escape::{check_stop_or_combat_signal, handle_inflight_abort};
+use crate::exec::flight::wait_for_flight_unsuppressed;
+use crate::runner::POINT_GAP_M;
 use crate::safety::{
     SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safety_snapshot,
     verify_unknown_player_speeds,
@@ -530,7 +532,7 @@ async fn scan_harvest_belt_signatures(
         };
         summary.scanner_used = true;
 
-        if let Some((is_stop, reason)) = crate::runner::check_stop_or_combat_signal(ctx.options) {
+        if let Some((is_stop, reason)) = check_stop_or_combat_signal(ctx.options) {
             if is_stop {
                 bail!("harvest belt scan stopped cleanly: {reason}");
             }
@@ -757,7 +759,7 @@ pub(crate) async fn approach_object_for_harvest(
     let mut patience = Patience::new(ctx.options.max_flight_polls.max(1), poll);
     let mut wait = SOON.min(poll);
     loop {
-        if let Some((is_stop, reason)) = crate::runner::check_stop_or_combat_signal(ctx.options) {
+        if let Some((is_stop, reason)) = check_stop_or_combat_signal(ctx.options) {
             let _ = client.call("stop", json!({})).await;
             if is_stop {
                 bail!("harvest approach stopped cleanly: {reason}");
@@ -1047,7 +1049,7 @@ pub async fn execute_harvest(
                 let wait = if landing { up_to(FIRST_OBJECT, poll) } else { Duration::ZERO };
                 let news = client.wait_event(&["object_added"], wait).await.ok().flatten();
                 if let Some((is_stop, reason)) =
-                    crate::runner::check_stop_or_combat_signal(ctx.options)
+                    check_stop_or_combat_signal(ctx.options)
                 {
                     if is_stop {
                         bail!("harvest stopped cleanly: {reason}");
@@ -1479,7 +1481,7 @@ pub async fn execute_extract(
     let mut cast_escaped = false;
     if cast_away != Some(false) {
         if let Some(tid) = cast_target_id {
-            crate::runner::execute_cast_escape_sequence(
+            crate::exec::cast::execute_cast_escape_sequence(
                 client,
                 json!({"target_id": tid, "align": true}),
                 &format!("rift_extract:target_id:{tid}"),
@@ -1494,7 +1496,7 @@ pub async fn execute_extract(
                 .and_then(|s| s.position)
                 .unwrap_or([0.0; 3]);
             let dist = ghost_world::shapes::norm(ghost_world::shapes::sub(pt, here));
-            crate::runner::execute_cast_escape_sequence(
+            crate::exec::cast::execute_cast_escape_sequence(
                 client,
                 json!({"target_id": 0, "x": pt[0], "y": pt[1], "z": pt[2], "distance": dist, "align": true}),
                 "rift_extract:point",

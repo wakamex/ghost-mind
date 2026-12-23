@@ -9,10 +9,10 @@ use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
 use crate::resolve::{
     ShadeGeometry, compute_anti_sun_shade_point, parse_vec3, place_told, resolve_ability, resolve_target,
 };
-use crate::runner::{
-    POINT_GAP_M, RunOptions, fly_object_guarded, fly_point_guarded, handle_inflight_abort,
-    surroundings_listed, wait_for_flight_unsuppressed,
-};
+use crate::exec::cast::surroundings_listed;
+use crate::exec::escape::{check_stop_or_combat_signal, handle_inflight_abort};
+use crate::exec::flight::{fly_object_guarded, fly_point_guarded, wait_for_flight_unsuppressed};
+use crate::runner::{POINT_GAP_M, RunOptions};
 use crate::safety::{SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safety_snapshot, see_company};
 use crate::step::Target;
 use anyhow::{Context, Result, bail, ensure};
@@ -255,7 +255,7 @@ pub async fn fly_rock_waypoints(
         let mut wait = SOON.min(poll);
         loop {
             if let Some((is_stop, reason)) =
-                crate::runner::check_stop_or_combat_signal(ctx.options)
+                check_stop_or_combat_signal(ctx.options)
             {
                 let _ = client.call("stop", json!({})).await;
                 if is_stop {
@@ -885,7 +885,7 @@ impl TravelLeg {
         let mut recharge = Trend::default();
         let mut wait = SOON.min(poll);
         loop {
-            if let Some((is_stop, reason)) = crate::runner::check_stop_or_combat_signal(options) {
+            if let Some((is_stop, reason)) = check_stop_or_combat_signal(options) {
                 let stopped = match self.leap {
                     Some(ref mut leap) => leap.release(client).await,
                     None => false,
@@ -1209,7 +1209,7 @@ pub async fn execute_backtrack(
         let mut wait = SOON.min(poll);
         loop {
             if let Some((is_stop, reason)) =
-                crate::runner::check_stop_or_combat_signal(ctx.options)
+                check_stop_or_combat_signal(ctx.options)
             {
                 let _ = client.call("stop", json!({})).await;
                 if is_stop {

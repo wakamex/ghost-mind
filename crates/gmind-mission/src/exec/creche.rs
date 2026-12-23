@@ -12,7 +12,7 @@ use crate::exec::pace::Patience;
 use crate::exec::route::{MISSED_M, fly_by, fly_near, fly_on, place_of, surroundings};
 use crate::overlay::CrechePlan;
 use crate::resolve::parse_vec3;
-use crate::runner::find_cargo_item;
+use crate::resolve::find_cargo_item;
 use anyhow::{Context, Result, bail};
 use ghost_world::safety_filter::point_to_segment_distance;
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
@@ -527,7 +527,8 @@ mod tests {
     use crate::exec::creche_game::{CrecheGame, Dock, Find, Outfit};
     use crate::exec::leap_game::LeapGame;
     use crate::overlay::HullBox;
-    use crate::runner::{RunOptions, execute_step_with_guard_resume};
+    use crate::exec::escape::execute_step_with_guard_resume;
+    use crate::runner::RunOptions;
     use crate::step::Step;
     use std::collections::BTreeMap;
 

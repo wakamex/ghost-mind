@@ -14,10 +14,10 @@ use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, SHADE_GAP_M, compute_anti_sun_shade_point, find_nearest_occluder,
     resolve_ability,
 };
-use crate::runner::{
-    BackupExecution, CAST_WAY_BLOCKED, LeaseKeeper, RunOptions, find_cargo_item,
-    wait_for_flight_unsuppressed,
-};
+use crate::exec::cast::CAST_WAY_BLOCKED;
+use crate::exec::flight::wait_for_flight_unsuppressed;
+use crate::resolve::find_cargo_item;
+use crate::runner::{LeaseKeeper, RunOptions};
 use crate::safety::{
     SafetySnapshot, StaggeredPollCache, build_live_world_state, build_live_world_state_cached,
     is_cast_plotted, mark_group_fire, read_safety_snapshot, see_company,
@@ -36,6 +36,7 @@ use ghost_world::safety_filter::{
 };
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 use gmind_client::GhostClient;
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -606,7 +607,7 @@ async fn execute_escape_cast(
     plot_args: Value,
     options: &RunOptions,
 ) -> Result<()> {
-    Box::pin(crate::runner::execute_cast_escape_sequence(
+    Box::pin(crate::exec::cast::execute_cast_escape_sequence(
         client,
         plot_args,
         "escape_cast",
@@ -1048,6 +1049,19 @@ pub(crate) async fn escape_into_shade(
         };
     }
     Ok(done)
+}
+
+/// Summary of a `ghost-world` emergency backup executed after an in-flight safety preemption.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BackupExecution {
+    pub action: String,
+    pub thermal_salve_used: bool,
+    pub psyche_inoc_used: bool,
+    pub leap_used: bool,
+    pub cast_escaped: bool,
+    pub power_restored: bool,
+    pub destination: Option<[f64; 3]>,
+    pub reached_shade: bool,
 }
 
 /// Executes a full `ghost-world` guard escape from `(snap, ws, plan)`: restores ship power if off,

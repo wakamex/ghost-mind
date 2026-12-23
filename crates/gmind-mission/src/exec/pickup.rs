@@ -9,7 +9,7 @@ use crate::exec::dock::is_full_hold_error;
 use crate::exec::harvest::approach_object_for_harvest;
 use crate::exec::nav::NoWay;
 use crate::exec::pace::{Patience, up_to};
-use crate::runner::count_cargo_qty;
+use crate::resolve::count_cargo_qty;
 use anyhow::Result;
 use ghost_world::shapes::parse_id_string;
 use gmind_client::{GhostClient, MAX_BATCH_CALLS};
@@ -159,6 +159,36 @@ async fn next_piece(client: &mut impl GhostClient, mut loose: Vec<Loose>) -> Res
     let sizes: Vec<f64> = client.call_batch(&asks).await?.into_iter().map(radius_m).collect();
     let biggest = (0..sizes.len()).max_by(|a, b| sizes[*a].total_cmp(&sizes[*b]));
     Ok(biggest.map(|i| loose.swap_remove(i)))
+}
+
+pub(crate) fn matching_loot_targets(nearby: &Value, object_type: Option<&str>) -> Vec<String> {
+    nearby["objects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|o| {
+            object_type.is_none_or(|want| {
+                o["type_name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(want))
+            })
+        })
+        .filter(|o| {
+            o["group_name"].as_str() == Some("Spawn Container")
+                || o["type_name"].as_str().is_some_and(|n| {
+                    n.contains("Container")
+                        || n.contains("Cache")
+                        || n.contains("Locker")
+                        || n.contains("Tank")
+                })
+        })
+        .filter_map(|o| {
+            o["ball_id"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| o["ball_id"].as_u64().map(|n| n.to_string()))
+        })
+        .collect()
 }
 
 #[cfg(test)]

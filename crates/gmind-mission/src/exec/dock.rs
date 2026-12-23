@@ -6,10 +6,9 @@ use crate::exec::nav::order_flight;
 use crate::exec::pace::{Patience, SOON};
 use crate::fuel::MIN_LOADABLE_FUEL_STACK_KG;
 use crate::resolve::{ball_id_json_value, resolve_target};
-use crate::runner::{
-    Destination, RunOptions, fly_object_guarded, handle_inflight_abort, monitor_guided_flight,
-    wait_for_flight_unsuppressed,
-};
+use crate::exec::escape::handle_inflight_abort;
+use crate::exec::flight::{Destination, fly_object_guarded, monitor_guided_flight, wait_for_flight_unsuppressed};
+use crate::runner::RunOptions;
 use crate::safety::{SafetyVerdict, evaluate_inflight, read_safety_snapshot};
 use crate::step::{ModuleTarget, Target};
 use anyhow::{Context, Result, bail};
@@ -367,7 +366,7 @@ async fn wait_for_fuel(
     }
 }
 
-/// Shared refuel helper used by pre-cast/scout/escape refuels (`runner.rs`, `exec/nav.rs`,
+/// Shared refuel helper used by pre-cast/scout/escape refuels (`exec/cast.rs`, `exec/nav.rs`,
 /// `guard.rs`). Skips immediately if fuel bays are already >= 98% full, tries each compatible
 /// fuel stack in `list_cargo` (skipping stacks that return `loads == 0` or incompatible-bay
 /// errors so mixed cargo fuels never spin), waits briefly for `pending: true` loads to settle,

@@ -1,4 +1,4 @@
-//! Live resolution of spatial targets, ship modules, abilities, and anti-sun shade geometry.
+//! Live resolution of spatial targets, ship modules, abilities, what is in the hold, and anti-sun shade geometry.
 
 use crate::step::{ModuleTarget, Target};
 use anyhow::{Context, Result, bail};
@@ -506,6 +506,42 @@ pub async fn resolve_mining_module(client: &mut impl GhostClient) -> Result<Reso
     }
     matches.sort_by_key(|m| !m.online);
     Ok(matches.remove(0))
+}
+
+pub(crate) async fn count_cargo_qty(client: &mut impl GhostClient, type_name: &str) -> Result<f64> {
+    Ok(cargo_qty(&client.call("list_cargo", json!({})).await?, type_name))
+}
+
+/// How much of an item a reply to `list_cargo` holds.
+pub(crate) fn cargo_qty(cargo: &Value, type_name: &str) -> f64 {
+    cargo["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| {
+            i["type_name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(type_name))
+        })
+        .map(|i| i["quantity"].as_f64().unwrap_or(0.0))
+        .fold(0.0, |sum, quantity| sum + quantity) // `sum` makes -0 of nothing
+}
+
+pub(crate) async fn find_cargo_item(
+    client: &mut impl GhostClient,
+    type_name: &str,
+) -> Result<Option<Value>> {
+    let cargo = client.call("list_cargo", json!({})).await?;
+    Ok(cargo["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|i| {
+            i["type_name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(type_name))
+        })
+        .and_then(|i| i.get("item_id").cloned()))
 }
 
 /// Computes the anti-sun shade point behind `target_ball_id` from live ship position, direction,

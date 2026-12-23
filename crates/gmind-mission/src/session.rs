@@ -38,7 +38,8 @@ use crate::machines::MachineWork;
 use crate::mission::{mission_sha256, parse_mission_doc_file};
 use crate::overlay::{LocalOverlay, load_overlay_from, overlay_written};
 use crate::resolve::SHADE_GAP_M;
-use crate::runner::{CAUGHT_BY_OTHERS, RunOptions};
+use crate::exec::cast::CAUGHT_BY_OTHERS;
+use crate::runner::RunOptions;
 use crate::safety::{
     CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K, Fight, LiveTickExtras, SafetyLimits, SafetySnapshot,
     StaggeredPollCache, build_live_world_state_from_tick, craft_player_hold, evaluate_backup_decision, hull_base,

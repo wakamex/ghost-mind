@@ -5,7 +5,7 @@
 
 use crate::daemon::now_ms;
 use crate::resolve::{norm, parse_vec3, sub};
-use crate::runner::cargo_qty;
+use crate::resolve::cargo_qty;
 use crate::safety::{NearbyShipSummary, SafetyLimits, raiders_in, snapshot_from_values};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};

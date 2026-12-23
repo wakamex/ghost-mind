@@ -19,10 +19,9 @@ use crate::mission::{Mission, derive_mission_permissions, mission_sha256, parse_
 use crate::overlay::LocalOverlay;
 use crate::plan::{MAX_APPLY_DRIFT_M, check_requirements, resolve_step_for_plan};
 use crate::resolve::{norm, resolve_module, sub};
-use crate::runner::{
-    RunOptions, StepOutcome, execute_step_with_guard_resume,
-    handle_inflight_abort, module_job_state,
-};
+use crate::exec::craft::{is_no_active_job_error, module_job_state};
+use crate::exec::escape::{check_stop_or_combat_signal, execute_step_with_guard_resume, handle_inflight_abort};
+use crate::runner::{RunOptions, StepOutcome};
 use crate::safety::{
     SafetySnapshot, SafetyVerdict, evaluate_inflight, evaluate_preflight, read_safety_snapshot,
 };
@@ -1388,7 +1387,7 @@ async fn wait_and_collect_job(
     options: &RunOptions,
 ) -> Result<Value> {
     for _ in 0..options.max_flight_polls {
-        if let Some((is_stop, reason)) = crate::runner::check_stop_or_combat_signal(options) {
+        if let Some((is_stop, reason)) = check_stop_or_combat_signal(options) {
             let _ = client.call("stop", json!({})).await;
             if is_stop {
                 bail!("craft_collect stopped cleanly: {reason}");
@@ -1424,7 +1423,7 @@ async fn wait_and_collect_job(
                     .await
                 {
                     Ok(v) => v,
-                    Err(err) if crate::runner::is_no_active_job_error(&err.to_string()) => {
+                    Err(err) if is_no_active_job_error(&err.to_string()) => {
                         json!({"skipped": true, "reason": err.to_string()})
                     }
                     Err(err) => return Err(err),
@@ -1544,7 +1543,7 @@ where
 
     while !pending.is_empty() {
         // 0. Honor manual --stop or Pipe 1 combat signals immediately inside active stack runs.
-        if let Some((is_stop, reason)) = crate::runner::check_stop_or_combat_signal(&exec_opts) {
+        if let Some((is_stop, reason)) = check_stop_or_combat_signal(&exec_opts) {
             let _ = client.call("stop", json!({})).await;
             if is_stop {
                 bail!("stack stopped cleanly: {reason}");

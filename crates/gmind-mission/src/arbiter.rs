@@ -24,7 +24,10 @@ use crate::guard::{
 };
 use crate::mission::mission_sha256;
 use crate::resolve::{SHADE_GAP_M, anti_sun_point};
-use crate::runner::{RunOptions, execute_step_with_guard_resume, find_cargo_item, is_no_active_job_error};
+use crate::exec::craft::is_no_active_job_error;
+use crate::exec::escape::execute_step_with_guard_resume;
+use crate::resolve::find_cargo_item;
+use crate::runner::RunOptions;
 use crate::safety::{
     CRAFT_VERIFIED_SHADE_K, SafetyLimits, SafetySnapshot, company_in, evaluate_backup_decision, stays_in_shade,
 };
@@ -1695,7 +1698,7 @@ pub fn mission_to_active_goal(
             }
             // Route `Step::Harvest`, `Step::Cast` (all variants), and remaining steps through
             // `GoalKind::DelegatedStep` so they reuse the full live executors (`exec/harvest.rs`,
-            // `runner.rs::execute_cast` with quote/distance/alignment/re-certification, etc.).
+            // `execute_cast` with quote/distance/alignment/re-certification, etc.).
             other => {
                 all_background = false;
                 lifted.push(GoalKind::DelegatedStep {

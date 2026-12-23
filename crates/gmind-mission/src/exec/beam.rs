@@ -5,7 +5,7 @@ use crate::exec::ExecContext;
 use crate::exec::harvest::tell_parked_from_moving;
 use crate::exec::pace::{Patience, SOON, up_to, wait_for};
 use crate::resolve::parse_vec3;
-use crate::runner::{check_stop_or_combat_signal, handle_inflight_abort};
+use crate::exec::escape::{check_stop_or_combat_signal, handle_inflight_abort};
 use crate::safety::{
     SafetySnapshot, SafetyVerdict, certify_aim_mining_live, certify_start_mining_live,
     ensure_certified, evaluate_inflight, read_safety_snapshot,

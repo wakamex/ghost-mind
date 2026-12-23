@@ -10,7 +10,7 @@ use crate::exec::nav::{
 };
 use crate::exec::pace::{Patience, SOON, arrival_due, coast_due};
 use crate::resolve::{parse_vec3, place_told};
-use crate::runner::{fly_point_guarded, steer_to_object, wait_for_flight_unsuppressed};
+use crate::exec::flight::{fly_point_guarded, steer_to_object, wait_for_flight_unsuppressed};
 use crate::safety::SafetySnapshot;
 use anyhow::{Context, Result, bail};
 use ghost_world::shapes::{Vec3, add, norm, scale, sub};

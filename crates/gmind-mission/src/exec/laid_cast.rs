@@ -13,10 +13,12 @@ use crate::exec::nav::{FLIGHTS_ASIDE, MULTIHOP_LEAP_MIN_M, fly_aside};
 use crate::exec::pace::{Patience, due_in};
 use crate::exec::route::come_to_rest;
 use crate::resolve::parse_vec3;
-use crate::runner::{
-    RunOptions, count_cargo_qty, emit_cast_completed_decision, ensure_fuel_for_return,
-    fly_instead_of_cast, landing_failure, surroundings_listed,
+use crate::exec::cast::{
+    emit_cast_completed_decision, ensure_fuel_for_return, fly_instead_of_cast, landing_failure,
+    surroundings_listed,
 };
+use crate::resolve::count_cargo_qty;
+use crate::runner::RunOptions;
 use crate::safety::SafetySnapshot;
 use anyhow::{Context, Result, bail};
 use ghost_world::cast::{
@@ -463,7 +465,8 @@ mod tests {
     use super::*;
     use crate::exec::leap_game::{BEYOND, LeapGame, SYS_A, SYS_B};
     use crate::overlay::AvoidZone;
-    use crate::runner::{CAUGHT_BY_OTHERS, run_mission};
+    use crate::exec::cast::CAUGHT_BY_OTHERS;
+    use crate::runner::run_mission;
     use crate::step::parse_mission_str;
     use ghost_world::shapes::{add, scale};
     use std::time::Duration;

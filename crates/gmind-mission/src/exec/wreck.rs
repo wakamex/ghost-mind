@@ -24,7 +24,9 @@ use crate::exec::nav::{
     NoWay, rest_in_reach_m, safe_unit_toward, travel_into_reach, travel_point_multihop,
 };
 use crate::resolve::parse_vec3;
-use crate::runner::{RunOptions, execute_cast, handle_inflight_abort};
+use crate::exec::cast::execute_cast;
+use crate::exec::escape::handle_inflight_abort;
+use crate::runner::RunOptions;
 use crate::safety::{SafetyVerdict, evaluate_inflight, read_safety_snapshot};
 use crate::step::WreckLookout;
 use anyhow::{Context, Result};

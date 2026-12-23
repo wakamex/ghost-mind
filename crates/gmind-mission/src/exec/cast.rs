@@ -1,0 +1,1663 @@
+//! Casting: the plot and the turn onto its line, the commit, the landing, and the ways round what blocks the line.
+
+use crate::daemon::{LIGHT_SECOND_M, LIGHT_YEAR_M};
+use crate::exec::ExecContext;
+use crate::exec::escape::{check_stop_or_combat_signal, handle_inflight_abort};
+use crate::exec::leap::LONGEST_LOOK_M;
+use crate::exec::nav::{FLIGHTS_ASIDE, MULTIHOP_LEAP_MIN_M, NoWay, fly_aside, square_to, travel_point_multihop};
+use crate::exec::pace::{FIRST_OBJECT, Patience, Trend, up_to, wait_for};
+use crate::exec::wreck::own_objects;
+use crate::fuel::{check_bingo_fuel_for_cast, compute_fuel_headroom};
+use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
+use crate::resolve::{add, count_cargo_qty, norm, parse_vec3, resolve_stargate, scale, sub};
+use crate::runner::{LeaseKeeper, RunOptions, on_heap};
+use crate::safety::{
+    SafetyLimits, SafetySnapshot, SafetyVerdict, ensure_certified, evaluate_inflight, read_safety_snapshot,
+};
+use anyhow::{Context, Result, bail};
+use ghost_world::cast::{
+    CastProgress, CastQuoteVerdict, CastStatus, HOP_MIN_M, cast_arrival_failure_reason, evaluate_cast_quote,
+    evaluate_hop_quote, next_cast_action, parse_cast_quote, parse_cast_status,
+};
+use ghost_world::leap::simulate_leap_leg;
+use ghost_world::safety_filter::{ChainState, SafetyCalibration, WorldState};
+use ghost_world::shapes::{Vec3, cross, normalize, parse_id_string};
+use ghost_world::thermal::predict_temp_after;
+use gmind_client::GhostClient;
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// Hard timeout waiting for `cast_plot` alignment before aborting and failing cleanly.
+const CAST_ALIGN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Time without angular alignment progress before re-issuing `cast_plot` once.
+const CAST_TURN_STALL_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Polls after which a plot that neither turns the ship nor gets closer is given up.
+const STALLED_ALIGN_POLLS: usize = 2;
+
+/// Hard timeout after `cast_commit` for charging/transit to begin (on-chain fuel reads take 5-18 s).
+const CAST_CHARGE_START_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Hard timeout after `cast_commit` for landing to complete.
+const CAST_LAND_TIMEOUT: Duration = Duration::from_secs(240);
+
+/// Maximum midpoint split depth for long in-system point hops with partial miss/break risk
+/// (depth 1 => at most one midpoint split = 2 total legs; prevents runaway half-hop fuel burn).
+const MAX_POINT_HOP_SPLIT_DEPTH: u8 = 1;
+
+/// Maximum combined fuel (kg) allowed across a 2-leg split hop.
+const MAX_SPLIT_TOTAL_FUEL_KG: f64 = 500.0;
+
+/// Minimum fuel (kg) that must remain in the fuel bays after a 2-leg split hop for emergency escape.
+const SPLIT_FUEL_RESERVE_KG: f64 = 200.0;
+
+/// How far ahead to look for something in the way of a cast. Inside any system.
+const NEARER_POINT_M: f64 = 15.0e9;
+
+/// How long the ship turns for a Leap aside and for the cast after it.
+const ASIDE_TURNS_S: f64 = 15.0;
+
+/// How far beside a point the ship lands when it cannot cast to the point itself. The rest takes a Leap.
+const LANDS_BESIDE_M: [f64; 2] = [20_000.0, LONGEST_LOOK_M];
+
+/// Error of a cast that something beside the ship would break.
+pub(crate) const CAST_WAY_BLOCKED: &str = "the way of the cast is blocked";
+
+/// Error of a cast that would break farther on, at the end of its way.
+const CAST_UNREACHABLE: &str = "cast destination unreachable";
+
+/// Error of a cast that ended at someone else's Locus, which may be a trap.
+pub(crate) const CAUGHT_BY_OTHERS: &str = "caught by a Locus that is not ours";
+
+pub(crate) async fn execute_cast(
+    client: &mut impl GhostClient,
+    gate_to: Option<&str>,
+    point: Option<[f64; 3]>,
+    target_id: Option<u64>,
+    do_refuel: bool,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<Value> {
+    let mut ctx = ExecContext::new(baseline_hull_damage, options);
+    // The places from which the ship flew aside, and the one in open space to which it cast.
+    let mut left = Vec::new();
+    let mut via = None;
+    loop {
+        let cast = on_heap(|| execute_cast_depth(
+            client,
+            gate_to,
+            point,
+            target_id,
+            do_refuel,
+            baseline_hull_damage,
+            options,
+            0,
+        ));
+        let err = match (cast.await, via) {
+            (Err(err), None) => err,
+            (Ok(mut cast), Some(via)) => {
+                cast["legs"] = json!(cast["legs"].as_u64().unwrap_or(1) + 1);
+                cast["via"] = json!(via);
+                return Ok(cast);
+            }
+            (done, _) => return done,
+        };
+        let (what, is_blocked_here) = (err.to_string(), err.to_string().contains(CAST_WAY_BLOCKED));
+        if !is_blocked_here && !what.contains(CAST_UNREACHABLE) {
+            return Err(err);
+        }
+        let snap = read_safety_snapshot(client, &options.limits).await?;
+        let (world, chain) = evaluate_guard_chain(client, &snap, baseline_hull_damage, None, options).await;
+        if world.ship_params.has_online_leap
+            && let Some(to) = point
+            && let Some(place) = place_beside(client, &snap, to, options).await
+        {
+            return on_heap(|| land_beside(client, place, to, &mut ctx)).await;
+        }
+        if !is_blocked_here {
+            return Err(err);
+        }
+        via = on_heap(|| go_round(client, point, &snap, &world, &chain, &mut left, &mut ctx)).await?;
+    }
+}
+
+/// A place beside `to` that a cast from here reaches although one to `to` itself would break: what is in the way of
+/// that lies on its line, most often close to one of its ends.
+async fn place_beside(
+    client: &mut impl GhostClient,
+    from: &SafetySnapshot,
+    to: Vec3,
+    options: &RunOptions,
+) -> Option<Vec3> {
+    let here = from.position?;
+    let way = sub(to, here);
+    let line = normalize(way)?;
+    let up = square_to(line)?;
+    let right = cross(line, up);
+    for out_m in LANDS_BESIDE_M.into_iter().filter(|out_m| 2.0 * out_m < norm(way)) {
+        for side in [up, right, scale(up, -1.0), scale(right, -1.0)] {
+            let place = add(to, scale(side, out_m));
+            if options.check_destination(from.solar_system_id, place).is_ok()
+                && would_break(client, here, place).await == Some(false)
+            {
+                return Some(place);
+            }
+        }
+    }
+    None
+}
+
+/// Casts to a `place` beside the point `to` and flies the rest.
+async fn land_beside(
+    client: &mut impl GhostClient,
+    place: Vec3,
+    to: Vec3,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    if let Some(ref sink) = ctx.options.log {
+        sink.write("decision", "cast_way_blocked", json!({"via": place, "by": "landing"}));
+    }
+    let (hull_damage, options) = (ctx.baseline_hull_damage, ctx.options);
+    let depth = MAX_POINT_HOP_SPLIT_DEPTH;
+    let cast = on_heap(|| execute_cast_depth(client, None, Some(place), None, false, hull_damage, options, depth));
+    let mut cast = cast.await?;
+    cast["flown"] = travel_point_multihop(client, to, HOP_MIN_M / 2.0, ctx).await?;
+    Ok(cast)
+}
+
+/// What a cast step returns when the ship is nearer to the target than the shortest hop. A step finds
+/// that when it runs again after its cast landed while the client had lost the server.
+fn already_there(label: &str, left_m: f64, options: &RunOptions) -> Option<Value> {
+    if left_m >= HOP_MIN_M {
+        return None;
+    }
+    let there = json!({"destination": label, "already_there": true, "distance_m": left_m, "legs": 0});
+    if let Some(ref sink) = options.log {
+        sink.write("decision", "cast_already_there", there.clone());
+    }
+    Some(there)
+}
+
+/// Flies to a point that is too near for a cast, which takes about 160 kg of fuel at any distance.
+pub(crate) async fn fly_instead_of_cast(
+    client: &mut impl GhostClient,
+    point: [f64; 3],
+    distance_m: f64,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<Value> {
+    if let Some(ref sink) = options.log {
+        let why = json!({"distance_m": distance_m.round(), "cast_from_m": MULTIHOP_LEAP_MIN_M});
+        sink.write("decision", "cast_too_short", why);
+    }
+    let mut ctx = ExecContext::new(baseline_hull_damage, options);
+    // Near enough that the same step finds itself there when it runs again.
+    let flown = travel_point_multihop(client, point, HOP_MIN_M / 2.0, &mut ctx).await?;
+    Ok(json!({"destination": "point", "flown": flown, "legs": 0}))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_cast_depth(
+    client: &mut impl GhostClient,
+    gate_to: Option<&str>,
+    point: Option<[f64; 3]>,
+    target_id: Option<u64>,
+    do_refuel: bool,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+    split_depth: u8,
+) -> Result<Value> {
+    let snap = read_safety_snapshot(client, &options.limits).await?;
+    let here = snap.position.unwrap_or([0.0; 3]);
+    let (plot_args, quote_args, dest_pos, hop_dist, label) = if let Some(g) = gate_to {
+        let gate = resolve_stargate(client, g).await?;
+        let tid = gate
+            .target_id
+            .with_context(|| format!("Stargate to \"{g}\" has no cast target_id"))?;
+        (
+            json!({"target_id": tid, "align": true}),
+            json!({"target_id": tid}),
+            None,
+            0.0,
+            format!("gate_to:{g}"),
+        )
+    } else if let Some(p) = point {
+        let dist = norm(sub(p, here));
+        if let Some(there) = already_there("point", dist, options) {
+            return Ok(there);
+        }
+        options.check_destination(snap.solar_system_id, p)?;
+        if dist < MULTIHOP_LEAP_MIN_M {
+            return on_heap(|| fly_instead_of_cast(client, p, dist, baseline_hull_damage, options)).await;
+        }
+        (
+            json!({"target_id": 0, "x": p[0], "y": p[1], "z": p[2], "distance": dist, "align": true}),
+            json!({"target_id": 0, "x": p[0], "y": p[1], "z": p[2], "distance": dist}),
+            Some(p),
+            dist,
+            "point".to_owned(),
+        )
+    } else if let Some(tid) = target_id {
+        (
+            json!({"target_id": tid, "align": true}),
+            json!({"target_id": tid}),
+            None,
+            0.0,
+            format!("target_id:{tid}"),
+        )
+    } else {
+        bail!("cast requires gate_to, point, or target_id");
+    };
+
+    if do_refuel {
+        let _ = crate::exec::dock::refuel_bays_from_cargo(client, None, None, None, None, options)
+            .await?;
+    }
+
+    let mut quote = Value::Null;
+    let mut parsed_arrival = 1.0_f64;
+    let mut parsed_fuel_kg: Option<f64> = None;
+    let mut quote_ready = false;
+    let mut lease = LeaseKeeper::for_options(options);
+    for attempt in 0..12 {
+        lease.tick(client).await;
+        quote = client.call("get_cast_quote", quote_args.clone()).await?;
+        let parsed = parse_cast_quote(&quote).context("malformed get_cast_quote reply")?;
+        let quoted_m = quote["distance"].as_f64();
+        if let Some(there) = quoted_m.and_then(|left_m| already_there(&label, left_m, options)) {
+            return Ok(there);
+        }
+        let distance_m = quoted_m.unwrap_or(hop_dist);
+        let breaks_in_reach =
+            parsed.may_break() && parsed.min_reach_m.is_none_or(|reach| distance_m < reach);
+        if breaks_in_reach {
+            // Something is on this line, and a stop half way would be on it as well.
+            let is_blocked_here = way_is_blocked(client, here, dest_pos).await;
+            let why = if is_blocked_here { CAST_WAY_BLOCKED } else { CAST_UNREACHABLE };
+            bail!(NoWay(format!("{why} for {label}: arrival {:.2}", parsed.arrival)));
+        }
+        let verdict = if dest_pos.is_some() {
+            evaluate_hop_quote(&parsed, 0.95, false)
+        } else {
+            evaluate_cast_quote(&parsed, 0.95)
+        };
+        match verdict {
+            CastQuoteVerdict::Ready => {
+                parsed_arrival = parsed.arrival;
+                parsed_fuel_kg = parsed.fuel_kg;
+                quote_ready = true;
+                break;
+            }
+            CastQuoteVerdict::WaitSettle { seconds }
+            | CastQuoteVerdict::WaitCooldown { seconds }
+                if attempt < 11 =>
+            {
+                let wait_total = if options.poll_interval.is_zero() {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs_f64(seconds.clamp(0.1, 60.0))
+                };
+                let slice =
+                    options
+                        .poll_interval
+                        .clamp(Duration::from_millis(1), Duration::from_secs(2));
+                let mut waited = Duration::ZERO;
+                while waited < wait_total {
+                    if let Some((is_stop, reason)) = check_stop_or_combat_signal(options) {
+                        if is_stop {
+                            bail!("cast cooldown wait stopped cleanly: {reason}");
+                        }
+                        let cur = read_safety_snapshot(client, &options.limits).await?;
+                        return Err(handle_inflight_abort(
+                            client,
+                            &cur,
+                            "aborted during cast cooldown wait",
+                            &[reason],
+                            options,
+                        )
+                        .await);
+                    }
+                    waited += wait_for(client, &[], (wait_total - waited).min(slice)).await;
+                    lease.tick(client).await;
+                    let cur = read_safety_snapshot(client, &options.limits).await?;
+                    if let SafetyVerdict::Refuse(reasons) =
+                        evaluate_inflight(&cur, baseline_hull_damage, &options.limits)
+                    {
+                        return Err(handle_inflight_abort(
+                            client,
+                            &cur,
+                            "aborted during cast cooldown wait for safety",
+                            &reasons,
+                            options,
+                        )
+                        .await);
+                    }
+                }
+            }
+            CastQuoteVerdict::LowArrivalRisk { .. }
+            | CastQuoteVerdict::MissRisk { caustics: false, .. }
+                if dest_pos.is_some() && split_depth < MAX_POINT_HOP_SPLIT_DEPTH =>
+            {
+                let p = dest_pos.expect("checked is_some");
+                let mid = [
+                    (here[0] + p[0]) * 0.5,
+                    (here[1] + p[1]) * 0.5,
+                    (here[2] + p[2]) * 0.5,
+                ];
+                let mid_dist = norm(sub(mid, here));
+                let mid_quote = client
+                    .call(
+                        "get_cast_quote",
+                        json!({"target_id": 0, "x": mid[0], "y": mid[1], "z": mid[2], "distance": mid_dist}),
+                    )
+                    .await?;
+                let mid_parsed =
+                    parse_cast_quote(&mid_quote).context("malformed midpoint get_cast_quote reply")?;
+                let orig_risk = parsed
+                    .break_chance
+                    .or(parsed.miss_chance)
+                    .unwrap_or((1.0 - parsed.arrival).max(0.0));
+                let mid_risk = mid_parsed
+                    .break_chance
+                    .or(mid_parsed.miss_chance)
+                    .unwrap_or((1.0 - mid_parsed.arrival).max(0.0));
+                if evaluate_hop_quote(&mid_parsed, 0.95, false) != CastQuoteVerdict::Ready
+                    || mid_risk >= orig_risk - 0.05
+                {
+                    bail!(
+                        "cast split refused for {label}: midpoint did not cleanly lower break/miss risk (full={:.1}%, mid={:.1}%)",
+                        orig_risk * 100.0,
+                        mid_risk * 100.0,
+                    );
+                }
+                let leg_fuel_kg = mid_parsed.fuel_kg.or(parsed.fuel_kg).unwrap_or(0.0);
+                let held_fuel_kg = mid_parsed.fuel_held_kg.or(parsed.fuel_held_kg).or(snap.fuel);
+                ensure_fuel_for_two_legs(&label, leg_fuel_kg, held_fuel_kg)?;
+
+                let leg1 = on_heap(|| execute_cast_depth(
+                    client,
+                    None,
+                    Some(mid),
+                    None,
+                    false,
+                    baseline_hull_damage,
+                    options,
+                    split_depth + 1,
+                ))
+                .await?;
+                let leg2 = on_heap(|| execute_cast_depth(
+                    client,
+                    None,
+                    Some(p),
+                    None,
+                    do_refuel,
+                    baseline_hull_damage,
+                    options,
+                    split_depth + 1,
+                ))
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("{CAST_UNREACHABLE} after midpoint split for {label}: {e:#}")
+                })?;
+                let legs = leg1["legs"].as_u64().unwrap_or(1) + leg2["legs"].as_u64().unwrap_or(1);
+                return Ok(json!({
+                    "destination": label,
+                    "arrival": leg2["arrival"],
+                    "landing_spread_m": leg2["landing_spread_m"],
+                    "split": true,
+                    "legs": legs,
+                }));
+            }
+            other => {
+                bail!("cast quote refused for {label}: {other:?}");
+            }
+        }
+    }
+    if !quote_ready {
+        bail!(
+            "cast quote remained unready after cooldown retries for {label}: castable={}, arrival={:.2}",
+            quote["castable"],
+            quote["arrival"].as_f64().unwrap_or(0.0)
+        );
+    }
+    let arrival = parsed_arrival;
+    let spread = quote["landing_spread"].as_f64().unwrap_or(0.0);
+    let dest_k = quote["external_k"].as_f64().unwrap_or(snap.external_k);
+
+    // Bingo fuel check: before committing any non-home outbound cast, verify bays + cargo D-Fuel
+    // + producible D-Fuel can cover this cast plus trip home from the landing point plus one
+    // escape-cast reserve. Never blocks `go_home`, the automatic `bingo-home` mission, or direct
+    // casts to home.
+    let casting_to_home = options.exempt_from_bingo
+        || options
+            .fuel_policy
+            .is_at_home_point(snap.solar_system_id, dest_pos);
+    if options.fuel_policy.bingo_enforced() && !casting_to_home {
+        let live_per_cast = parsed_fuel_kg
+            .filter(|&k| k > 10.0)
+            .unwrap_or_else(|| options.fuel_policy.effective_per_cast_kg());
+        let this_cast_kg = parsed_fuel_kg.unwrap_or(live_per_cast);
+        let return_casts = options.fuel_policy.estimate_return_casts(
+            snap.solar_system_id,
+            dest_pos.or(snap.position),
+            gate_to.is_some(),
+        );
+        let cur_snap = read_safety_snapshot(client, &options.limits).await.unwrap_or_else(|_| snap.clone());
+        let held_kg = cur_snap.fuel.or(quote["fuel_held_kg"].as_f64());
+        ensure_fuel_for_return(client, &label, this_cast_kg, live_per_cast, return_casts, held_kg, options)
+            .await?;
+    }
+
+    let salves = count_cargo_qty(client, "Thermal Salve")
+        .await
+        .unwrap_or(0.0)
+        .max(0.0) as u32;
+    ensure_certified(
+        "cast",
+        snap.certify_cast(dest_pos, spread, dest_k, salves, &options.avoid_zones),
+    )?;
+
+    let prior_arrival = match align_cast_plot(
+        client,
+        &plot_args,
+        &label,
+        true,
+        baseline_hull_damage,
+        options,
+    )
+    .await?
+    {
+        CastAlignOutcome::Aligned { prior_arrival } => prior_arrival,
+        CastAlignOutcome::Stopped(reason) => {
+            let _ = client.call("cast_abort", json!({})).await;
+            let _ = client.call("stop", json!({})).await;
+            bail!("cast stopped cleanly before commit: {reason}");
+        }
+        CastAlignOutcome::Preempted { context, reasons } => {
+            let _ = client.call("cast_abort", json!({})).await;
+            let cur = read_safety_snapshot(client, &options.limits).await?;
+            return Err(handle_inflight_abort(client, &cur, &context, &reasons, options).await);
+        }
+        CastAlignOutcome::Blocked => bail!(NoWay(format!("{CAST_WAY_BLOCKED} for {label}"))),
+    };
+
+    let pre_commit = read_safety_snapshot(client, &options.limits).await?;
+    ensure_certified(
+        "cast_commit",
+        pre_commit.certify_cast(dest_pos, spread, dest_k, salves, &options.avoid_zones),
+    )?;
+
+    let planned_distance_m = if hop_dist > 0.0 {
+        Some(hop_dist)
+    } else {
+        plot_args["distance"].as_f64().filter(|&d| d > 0.0)
+    };
+    let cast_target_id = plot_args["target_id"]
+        .as_u64()
+        .filter(|&id| id > 0)
+        .or(target_id);
+    commit_and_land_cast(
+        client,
+        &label,
+        prior_arrival.as_ref(),
+        planned_distance_m,
+        cast_target_id,
+        options,
+    )
+    .await?;
+
+    Ok(json!({
+        "destination": label,
+        "arrival": arrival,
+        "landing_spread_m": spread,
+        "legs": 1,
+    }))
+}
+
+/// Refuses a cast that would leave less fuel aboard than the `return_casts` home take and an escape cast.
+pub(crate) async fn ensure_fuel_for_return(
+    client: &mut impl GhostClient,
+    label: &str,
+    this_cast_kg: f64,
+    per_cast_kg: f64,
+    return_casts: u32,
+    held_kg: Option<f64>,
+    options: &RunOptions,
+) -> Result<()> {
+    if !options.fuel_policy.bingo_enforced() {
+        return Ok(());
+    }
+    let cargo = client.call("list_cargo", json!({})).await.ok();
+    let reserve_kg = options.fuel_policy.effective_escape_reserve_kg();
+    let headroom =
+        compute_fuel_headroom(held_kg.unwrap_or(0.0), cargo.as_ref(), per_cast_kg, return_casts, reserve_kg);
+    let Err(reason) = check_bingo_fuel_for_cast(&headroom, this_cast_kg, label) else {
+        return Ok(());
+    };
+    if let Some(ref sink) = options.log {
+        sink.write(
+            "decision",
+            "bingo_fuel",
+            json!({
+                "destination": label,
+                "this_cast_kg": this_cast_kg,
+                "post_cast_total_kg": (headroom.total_fuel_kg - this_cast_kg).max(0.0),
+                "headroom": headroom,
+                "reason": reason,
+            }),
+        );
+    }
+    bail!("{reason}")
+}
+
+/// Keeps two casts in place of one from draining the bays below what an escape takes.
+fn ensure_fuel_for_two_legs(label: &str, leg_kg: f64, held_kg: Option<f64>) -> Result<()> {
+    let total_kg = leg_kg * 2.0;
+    if total_kg > MAX_SPLIT_TOTAL_FUEL_KG {
+        bail!(
+            "cast split refused for {label}: 2-leg fuel cost {total_kg:.0} kg exceeds {MAX_SPLIT_TOTAL_FUEL_KG:.0} kg split budget"
+        );
+    }
+    if let Some(held_kg) = held_kg
+        && total_kg > 0.0
+        && held_kg - total_kg < SPLIT_FUEL_RESERVE_KG
+    {
+        bail!(
+            "cast split refused for {label}: 2-leg fuel cost {total_kg:.0} kg would leave {:.0} kg (< {SPLIT_FUEL_RESERVE_KG:.0} kg escape reserve)",
+            (held_kg - total_kg).max(0.0)
+        );
+    }
+    Ok(())
+}
+
+/// Whether something right beside the ship is in the way of a cast that would break, such as the rock it
+/// hides behind. Then a cast to a nearer point in the same direction would break as well, which it would
+/// not when the destination itself is forbidden. Sites and gates (no `to`) never are.
+async fn way_is_blocked(
+    client: &mut impl GhostClient,
+    here: [f64; 3],
+    to: Option<[f64; 3]>,
+) -> bool {
+    let Some(to) = to else {
+        return true;
+    };
+    let way = sub(to, here);
+    let distance = norm(way);
+    let nearer_m = (distance * 0.5).min(NEARER_POINT_M);
+    let nearer = add(here, scale(way, nearer_m / distance.max(1.0)));
+    would_break(client, here, nearer).await == Some(true)
+}
+
+/// Whether a cast from `here` to `place` would probably break, when the game quotes one.
+async fn would_break(client: &mut impl GhostClient, here: Vec3, place: Vec3) -> Option<bool> {
+    let args = json!({
+        "target_id": 0, "x": place[0], "y": place[1], "z": place[2], "distance": norm(sub(place, here)),
+    });
+    let quote = client.call("get_cast_quote", args).await.unwrap_or_default();
+    parse_cast_quote(&quote).map(|quote| quote.may_break())
+}
+
+/// Goes to where nothing may be in the way of a cast to `to`. Which ways are clear is known only from quotes: the
+/// game does not list everything that can block one. The ship flies aside by Leap, or it casts to open space, which
+/// takes the fuel of one more cast. Returns where such a cast went.
+async fn go_round(
+    client: &mut impl GhostClient,
+    to: Option<Vec3>,
+    snap: &SafetySnapshot,
+    world: &WorldState,
+    chain: &ChainState,
+    left: &mut Vec<Vec3>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Option<Vec3>> {
+    let options = ctx.options;
+    if left.len() < FLIGHTS_ASIDE && chain.is_closed() && can_leap_aside(world, &options.limits) {
+        let line = to.zip(snap.position).and_then(|(to, here)| normalize(sub(to, here)));
+        return match fly_aside(client, snap, line, left, ctx).await {
+            Err(err) if !err.is::<NoWay>() => Err(err),
+            _ => Ok(None),
+        };
+    }
+    let going_home =
+        options.exempt_from_bingo || options.fuel_policy.is_at_home_point(snap.solar_system_id, to);
+    if !going_home {
+        let per_cast_kg = options.fuel_policy.effective_per_cast_kg();
+        ensure_fuel_for_two_legs("a blocked way", per_cast_kg, snap.fuel)
+            .map_err(|refused| NoWay(format!("{CAST_WAY_BLOCKED}: {refused}")))?;
+    }
+    let via = cast_to_cold_space(client, world, options)
+        .await
+        .with_context(|| format!("{CAST_WAY_BLOCKED}, and open space is out of reach"))?;
+    if let Some(ref sink) = options.log {
+        sink.write("decision", "cast_way_blocked", json!({"via": via, "by": "cast"}));
+    }
+    Ok(Some(via))
+}
+
+/// Whether the ship can fly aside by Leap and turn for its cast before the sun makes it so hot that it has to break
+/// off.
+fn can_leap_aside(world: &WorldState, limits: &SafetyLimits) -> bool {
+    let leap = simulate_leap_leg(&world.ship_params, LONGEST_LOOK_M, 0.0, 0.0, false);
+    let outside_k = world.sunlit_external_k + SafetyCalibration::default().leap_heat_offset_k;
+    let takes_s = leap.total_flight_s + ASIDE_TURNS_S;
+    let hottest_k = predict_temp_after(world.internal_k, outside_k, takes_s, world.tau_heat_s);
+    world.ship_params.has_online_leap && hottest_k < world.overheat_at_k - limits.overheat_margin_k
+}
+
+enum CastAlignOutcome {
+    Aligned { prior_arrival: Option<Value> },
+    /// The latest quote says that the cast would break.
+    Blocked,
+    Stopped(String),
+    Preempted { context: String, reasons: Vec<String> },
+}
+
+/// What a plotted cast that cannot be committed yet waits for.
+fn awaited(status: &CastStatus) -> String {
+    let left_s = status.phase_left_s.unwrap_or(0.0);
+    match (status.off_rad, status.phase_name.as_deref()) {
+        (_, phase) if status.under_way() => {
+            format!("another cast to end ({}, {left_s:.1} s left)", phase.unwrap_or("charging"))
+        }
+        (Some(off), _) => format!("the ship to turn ({off:.3} rad off)"),
+        (None, _) => "a plot that lines up".into(),
+    }
+}
+
+/// Plots a cast and waits for alignment (`plot.aligned == true`) while beating `LeaseHeartbeat`,
+/// re-plotting once on turn stall, failing fast on `held_still` (Mass Displacement Shield), and
+/// enforcing a hard alignment timeout so a cast never hangs.
+async fn align_cast_plot(
+    client: &mut impl GhostClient,
+    plot_args: &Value,
+    label: &str,
+    check_inflight: bool,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<CastAlignOutcome> {
+    let mut lease = LeaseKeeper::for_options(options);
+    lease.tick(client).await;
+    let plot_res = match client.call("cast_plot", plot_args.clone()).await {
+        Ok(v) => v,
+        Err(err) => {
+            let text = format!("{err:#}");
+            let low = text.to_ascii_lowercase();
+            if low.contains("held_still")
+                || low.contains("displacement shield")
+                || low.contains("not_held_still")
+            {
+                bail!(
+                    "cast_plot refused for {label}: held_still (active Mass Displacement Shield): {text}"
+                );
+            }
+            return Err(err);
+        }
+    };
+    if plot_res["shielded"] == true {
+        bail!("cast_plot refused for {label}: held_still (active Mass Displacement Shield)");
+    }
+
+    let poll_wait = options.poll_interval.min(Duration::from_secs(2));
+    let mut patience = Patience::new(options.max_flight_polls.clamp(1, 60), poll_wait);
+    let mut stall = Patience::new(STALLED_ALIGN_POLLS, poll_wait);
+    let align_started = Instant::now();
+    let mut best_off = f64::INFINITY;
+    let mut turn = Trend::default();
+    let mut last_turn_progress = Instant::now();
+    let mut replotted = false;
+    let mut waited_for = "a readable cast status".to_owned();
+
+    loop {
+        let mut wait = poll_wait;
+        if check_inflight && let Some((is_stop, reason)) = check_stop_or_combat_signal(options) {
+            if is_stop {
+                return Ok(CastAlignOutcome::Stopped(reason));
+            }
+            return Ok(CastAlignOutcome::Preempted {
+                context: "cast aborted before commit by Pipe 1 combat signal".into(),
+                reasons: vec![reason],
+            });
+        }
+        lease.tick(client).await;
+
+        let st = client.call("get_cast_status", json!({})).await?;
+        let Some(parsed) = parse_cast_status(&st) else {
+            if patience.wait(client, &[], wait).await {
+                continue;
+            }
+            break;
+        };
+        if parsed.shielded {
+            let _ = client.call("cast_abort", json!({})).await;
+            bail!(
+                "cast aborted while aligning for {label}: held_still (active Mass Displacement Shield)"
+            );
+        }
+        waited_for = awaited(&parsed);
+        match next_cast_action(&parsed, false, None) {
+            CastProgress::Stopped => bail!("cast aborted while aligning for {label}"),
+            CastProgress::ReadyToCommit => {
+                // The status quotes the cast afresh from where the ship is now.
+                if parse_cast_quote(&st["plot"]["quote"]).is_some_and(|quote| quote.may_break()) {
+                    let _ = client.call("cast_abort", json!({})).await;
+                    return Ok(CastAlignOutcome::Blocked);
+                }
+                let prior_arrival = st.get("arrival").filter(|a| !a.is_null()).cloned();
+                return Ok(CastAlignOutcome::Aligned { prior_arrival });
+            }
+            CastProgress::NeedPlot => {
+                if !replotted {
+                    replotted = true;
+                    let _ = client.call("cast_plot", plot_args.clone()).await;
+                } else {
+                    break;
+                }
+            }
+            _ => {
+                if align_started.elapsed() >= CAST_ALIGN_TIMEOUT {
+                    break;
+                }
+                if let (Some(off), Some(circle)) = (parsed.off_rad, parsed.circle_rad) {
+                    wait = turn.due(off - circle, poll_wait);
+                }
+                let mut made_turn_progress = false;
+                if let Some(off) = parsed.off_rad {
+                    if off < best_off - 0.01 {
+                        best_off = off;
+                        last_turn_progress = Instant::now();
+                        made_turn_progress = true;
+                    } else if !replotted && last_turn_progress.elapsed() >= CAST_TURN_STALL_TIMEOUT
+                    {
+                        replotted = true;
+                        last_turn_progress = Instant::now();
+                        let _ = client.call("cast_plot", plot_args.clone()).await;
+                    }
+                }
+                // Build 3871971: `aligning` is false both when nothing turns (stalled) and when
+                // self-turning Emitters slew on their own (`off_rad` still decreasing). Abort fast
+                // only when `aligning == false` AND `off_rad` is not improving.
+                if parsed.aligning == Some(false) && !made_turn_progress {
+                    let hopeless = !stall.lasts(wait);
+                    if !replotted {
+                        replotted = true;
+                        last_turn_progress = Instant::now();
+                        let _ = client.call("cast_plot", plot_args.clone()).await;
+                    } else if hopeless {
+                        let _ = client.call("cast_abort", json!({})).await;
+                        bail!(
+                            "cast plot is not aligning for {label} (plot.aligning=false and stalled)"
+                        );
+                    }
+                } else {
+                    stall = Patience::new(STALLED_ALIGN_POLLS, poll_wait);
+                }
+            }
+        }
+
+        if !patience.wait(client, &[], wait).await {
+            break;
+        }
+        lease.tick(client).await;
+
+        if check_inflight {
+            let cur = read_safety_snapshot(client, &options.limits).await?;
+            if let SafetyVerdict::Refuse(reasons) =
+                evaluate_inflight(&cur, baseline_hull_damage, &options.limits)
+            {
+                return Ok(CastAlignOutcome::Preempted {
+                    context: "cast aborted before commit for safety".into(),
+                    reasons,
+                });
+            }
+        }
+    }
+
+    let _ = client.call("cast_abort", json!({})).await;
+    bail!(
+        "cast not ready to commit after {}s for {label}: waited for {waited_for}",
+        align_started.elapsed().as_secs()
+    );
+}
+
+/// Why a landed cast failed, if it did. A cast that our own Locus caught, or the gate it went to, arrived.
+/// The game does not tell whose Locus it was, but it sets the ship down in front of it, so what caught the
+/// cast is the nearest ship or gate.
+pub(crate) async fn landing_failure(client: &mut impl GhostClient, landed: &CastStatus) -> Option<String> {
+    let reason = cast_arrival_failure_reason(landed)?;
+    if !landed.caught() {
+        return Some(reason);
+    }
+    // Celestials, which gates are, and ships.
+    let query = json!({"distance": 300_000.0, "category_ids": [2, 6]});
+    let nearby = client.call("list_nearby", query).await.unwrap_or_default();
+    let mut objects = nearby["objects"].as_array().into_iter().flatten();
+    let catcher = objects.find(|o| o["category_name"] == "Ship" || o["group_name"] == "Stargate");
+    let ours = match catcher {
+        Some(gate) if gate["group_name"] == "Stargate" => true,
+        Some(ship) => {
+            let ours = own_objects(client).await.unwrap_or_default();
+            parse_id_string(&ship["ball_id"]).is_some_and(|id| ours.contains(&id))
+        }
+        None => false,
+    };
+    (!ours).then(|| format!("{CAUGHT_BY_OTHERS}: {reason}"))
+}
+
+/// Commits an aligned cast once (honoring `pending: true` without double-committing) and waits
+/// for landing while beating `LeaseHeartbeat` on every poll, failing when the cast broke or someone
+/// else's Locus caught it, enforcing charge-start and landing timeouts, and recording
+/// `decision/cast_completed` with distance in metres, light-seconds, and light-years.
+async fn commit_and_land_cast(
+    client: &mut impl GhostClient,
+    label: &str,
+    prior_arrival: Option<&Value>,
+    planned_distance_m: Option<f64>,
+    target_id: Option<u64>,
+    options: &RunOptions,
+) -> Result<()> {
+    let mut lease = LeaseKeeper::for_options(options);
+    lease.tick(client).await;
+
+    let (origin_pos, origin_sys) = if options.log.is_some() {
+        match client.call("get_ship_state", json!({})).await {
+            Ok(st) => (parse_vec3(&st["position"]), st["solar_system_id"].as_u64()),
+            Err(_) => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
+    let commit_res = client.call("cast_commit", json!({})).await?;
+    let commit_pending = commit_res["pending"] == true;
+    let poll_wait = options.poll_interval.min(Duration::from_secs(2));
+    let commit_started = Instant::now();
+    let mut patience = Patience::new(options.max_flight_polls.clamp(1, 150), poll_wait);
+    let mut saw_active_charge = false;
+    let mut cleared_without_arrival_polls = 0u32;
+
+    while patience.wait(client, &["cast_arrived"], poll_wait).await {
+        lease.tick(client).await;
+
+        let st = client.call("get_cast_status", json!({})).await?;
+        let Some(parsed) = parse_cast_status(&st) else {
+            continue;
+        };
+        let arrival_is_fresh = parsed.arrival_present
+            && (prior_arrival.is_none() || st.get("arrival") != prior_arrival);
+        let has_arrival = arrival_is_fresh || (parsed.arrival_present && saw_active_charge);
+        let prior_outcome = prior_arrival
+            .and_then(|a| a.get("outcome"))
+            .and_then(Value::as_str);
+
+        match next_cast_action(&parsed, commit_pending, prior_outcome) {
+            CastProgress::Stopped => bail!("cast charge stopped before landing for {label}"),
+            CastProgress::WaitTransit if parsed.under_way() => {
+                saw_active_charge = true;
+                cleared_without_arrival_polls = 0;
+                continue;
+            }
+            CastProgress::Landed { .. } => {
+                surroundings_listed(client, options).await;
+                if let Some(reason) = landing_failure(client, &parsed).await {
+                    bail!("cast landing failed for {label}: {reason}");
+                }
+                emit_cast_completed_decision(
+                    client,
+                    label,
+                    origin_pos,
+                    origin_sys,
+                    planned_distance_m,
+                    target_id,
+                    parsed.arrival_outcome.as_deref().unwrap_or("arrived"),
+                    options,
+                )
+                .await;
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        // On live Stillness, `plotted == false && charging == false` can appear ~1.5 s before
+        // `arrival` and destination grid objects load; when we observed charging, wait for
+        // `arrival` (with a 3-poll grace fallback so synthetic mocks never hang).
+        let landed_by_clear = if !parsed.plotted && !parsed.charging && !parsed.committed {
+            if has_arrival || !saw_active_charge {
+                !commit_pending || has_arrival
+            } else {
+                cleared_without_arrival_polls += 1;
+                cleared_without_arrival_polls >= 3
+            }
+        } else {
+            false
+        };
+        if landed_by_clear {
+            surroundings_listed(client, options).await;
+            if (arrival_is_fresh || saw_active_charge)
+                && let Some(reason) = landing_failure(client, &parsed).await
+            {
+                bail!("cast landing failed for {label}: {reason}");
+            }
+            emit_cast_completed_decision(
+                client,
+                label,
+                origin_pos,
+                origin_sys,
+                planned_distance_m,
+                target_id,
+                parsed.arrival_outcome.as_deref().unwrap_or("arrived"),
+                options,
+            )
+            .await;
+            return Ok(());
+        }
+        if !saw_active_charge
+            && !parsed.charging
+            && parsed.plotted
+            && commit_started.elapsed() >= CAST_CHARGE_START_TIMEOUT
+        {
+            let _ = client.call("cast_abort", json!({})).await;
+            bail!(
+                "cast did not start charging within {}s after commit for {label}",
+                CAST_CHARGE_START_TIMEOUT.as_secs()
+            );
+        }
+        if commit_started.elapsed() >= CAST_LAND_TIMEOUT {
+            bail!(
+                "cast did not complete landing within {}s for {label}",
+                CAST_LAND_TIMEOUT.as_secs()
+            );
+        }
+    }
+
+    if !saw_active_charge {
+        let _ = client.call("cast_abort", json!({})).await;
+        bail!("cast never entered charge/transit phase for {label}");
+    }
+    bail!("cast did not complete landing before timeout for {label}")
+}
+
+/// Waits after a landing until the game has listed what is around the ship, which it does in batches
+/// up to 0.7 s apart.
+pub(crate) async fn surroundings_listed(client: &mut impl GhostClient, options: &RunOptions) {
+    let mut wait = up_to(FIRST_OBJECT, options.poll_interval);
+    while let Ok(Some(event)) = client.wait_event(&["object_added"], wait).await
+        && event["event"] == "object_added"
+    {
+        wait = up_to(Duration::from_millis(700), options.poll_interval);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn emit_cast_completed_decision(
+    client: &mut impl GhostClient,
+    label: &str,
+    origin_pos: Option<[f64; 3]>,
+    origin_sys: Option<u64>,
+    planned_distance_m: Option<f64>,
+    target_id: Option<u64>,
+    outcome: &str,
+    options: &RunOptions,
+) {
+    let Some(ref sink) = options.log else {
+        return;
+    };
+    let (dest_pos, dest_sys) = match client.call("get_ship_state", json!({})).await {
+        Ok(st) => (parse_vec3(&st["position"]), st["solar_system_id"].as_u64()),
+        Err(_) => (None, None),
+    };
+    let measured_m = match (origin_pos, dest_pos) {
+        (Some(a), Some(b)) if origin_sys.is_none() || origin_sys == dest_sys => {
+            let d = norm(sub(b, a));
+            (d > 1.0).then_some(d)
+        }
+        _ => None,
+    };
+    let distance_m = measured_m.or(planned_distance_m);
+    sink.write(
+        "decision",
+        "cast_completed",
+        json!({
+            "source": "executor",
+            "label": label,
+            "outcome": outcome,
+            "target_id": target_id,
+            "origin_system_id": origin_sys,
+            "dest_system_id": dest_sys,
+            "distance_m": distance_m,
+            "distance_ls": distance_m.map(|d| d / LIGHT_SECOND_M),
+            "distance_ly": distance_m.map(|d| d / LIGHT_YEAR_M),
+        }),
+    );
+}
+
+/// Shared non-recursive escape cast helper (`cast_plot` -> align -> `cast_commit` -> land) used
+/// by `guard::execute_escape_cast` and the `exec/harvest` rift-extract escape.
+pub(crate) async fn execute_cast_escape_sequence(
+    client: &mut impl GhostClient,
+    plot_args: Value,
+    label: &str,
+    options: &RunOptions,
+) -> Result<()> {
+    let planned_distance_m = plot_args["distance"].as_f64().filter(|&d| d > 0.0);
+    let target_id = plot_args["target_id"].as_u64().filter(|&id| id > 0);
+    match align_cast_plot(client, &plot_args, label, false, 0.0, options).await? {
+        CastAlignOutcome::Aligned { prior_arrival } => {
+            commit_and_land_cast(
+                client,
+                label,
+                prior_arrival.as_ref(),
+                planned_distance_m,
+                target_id,
+                options,
+            )
+            .await
+        }
+        CastAlignOutcome::Blocked => bail!("{CAST_WAY_BLOCKED} for {label}"),
+        CastAlignOutcome::Stopped(reason) => bail!("escape cast stopped: {reason}"),
+        CastAlignOutcome::Preempted { context, .. } => bail!("{context}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::LeaseHeartbeat;
+    use crate::exec::leap_game::LeapGame;
+    use crate::overlay::AvoidZone;
+    use crate::runner::run_mission;
+    use crate::runner::tests::seed_safe_space;
+    use crate::step::parse_mission_str;
+    use gmind_client::MockClient;
+    use std::sync::Arc;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cast_ends_with_its_surroundings_listed_and_the_next_flight_waits_for_the_ship() {
+        let landing = [900_000.0, 0.0, 0.0];
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], landing, 40.0);
+        let cast = parse_mission_str(r#"[{"do": "cast", "point": [900000.0, 0.0, 0.0]}]"#).unwrap();
+        run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap();
+        let after_s = game.time_s - game.landed_s;
+        assert!((0.96..2.0).contains(&after_s), "ended {after_s:.1} s after the landing");
+
+        let fly = r#"[{"do": "travel", "point": [900000.0, 0.0, 1000.0], "gap": 100.0}]"#;
+        let fly = parse_mission_str(fly).unwrap();
+        run_mission(&mut game, &fly, &RunOptions::default()).await.unwrap();
+        assert_eq!((game.too_early, game.flown_from.len()), (0, 1));
+        let left_m = norm(sub([900_000.0, 0.0, 1_000.0], game.position));
+        assert!((left_m - 100.0).abs() < 60.0, "{left_m:.0} m left");
+        let took_s = game.time_s - game.landed_s;
+        assert!(took_s < 28.0, "at the point {took_s:.1} s after the landing");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cast_that_our_own_locus_catches_has_arrived() {
+        let (here, home) = ([172.0e9, 0.0, 0.0], [82.0e9, 0.0, 0.0]);
+        let cast = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
+        let cast = parse_mission_str(cast).unwrap();
+        for ours in [true, false] {
+            let mut game = LeapGame::new(here, home, 40.0);
+            game.locus = Some((home, ours));
+            let ended = run_mission(&mut game, &cast, &RunOptions::default()).await;
+            let why = ended.as_ref().err().map(|err| format!("{err:#}")).unwrap_or_default();
+            assert_eq!((ended.is_ok(), why.contains(CAUGHT_BY_OTHERS)), (ours, !ours), "{why}");
+            let off_m = norm(sub(game.position, home));
+            assert!((off_m - 5_342.0).abs() < 1.0, "{off_m:.0} m from the Locus");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_nearest_ship_or_gate_is_what_caught_a_cast() {
+        let ship = |id: &str| json!({"ball_id": id, "category_name": "Ship", "group_name": "Modular"});
+        let gate = json!({"ball_id": "3", "category_name": "Celestial", "group_name": "Stargate"});
+        let beacon = json!({"ball_id": "4", "category_name": "Celestial", "group_name": "Cloud"});
+        let (ours, other) = (ship("1"), ship("2"));
+        for (outcome, near, arrived) in [
+            ("locus", vec![beacon.clone(), ours.clone(), other.clone()], true),
+            ("locus", vec![other.clone(), ours.clone()], false),
+            ("locus", vec![gate, other], true),
+            ("locus", vec![beacon], false),
+            ("broke", vec![ours.clone()], false),
+            ("off_target", vec![], true),
+        ] {
+            let mut client = MockClient::new();
+            client.push_reply("list_nearby", json!({"objects": near}));
+            client.push_reply("list_nearby", json!({"objects": [ours]}));
+            let status = json!({"arrival": {"outcome": outcome, "where": "destination"}});
+            let failure = landing_failure(&mut client, &parse_cast_status(&status).unwrap()).await;
+            assert_eq!(failure.is_none(), arrived, "{outcome}, {near:?}: {failure:?}");
+            let trap = failure.is_some_and(|why| why.contains(CAUGHT_BY_OTHERS));
+            assert_eq!(trap, outcome == "locus" && !arrived, "{outcome}, {near:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cast_to_a_point_nearer_than_12_km_is_flown() {
+        for (away_m, casts) in [(5_342.0, 0), (11_900.0, 0), (12_100.0, 1)] {
+            let here = [500_000.0, 0.0, 0.0];
+            let point = add(here, [0.0, 0.0, away_m]);
+            let mut game = LeapGame::new(here, point, 40.0);
+            let step = json!([{"do": "cast", "point": point, "refuel": false}]).to_string();
+            let cast = parse_mission_str(&step).unwrap();
+            for _ in 0..2 {
+                run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap();
+                assert_eq!(game.casts.len(), casts, "{away_m} m");
+                let left_m = norm(sub(point, game.position));
+                assert!(left_m < 700.0, "{left_m:.0} m left of {away_m}");
+            }
+            assert_eq!(game.flown_from.len(), 1 - casts, "a second run of the step finds the ship there");
+        }
+    }
+
+    const CAST_HOME: &str = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_leaps_out_of_the_way_of_a_blocked_cast_and_never_commits_to_break() {
+        let (here, home) = ([172.0e9, 0.0, 0.0], [82.0e9, 0.0, 0.0]);
+        let cast = parse_mission_str(CAST_HOME).unwrap();
+        // Something 5 km ahead hides the ship, or will once the ship has drifted 60 m further.
+        // Near its edge a cast may still come through.
+        for (drift_mps, edge_m, plots) in [(0.0, -2_000.0, 1), (88.0, 60.0, 2)] {
+            for cover_breaks in [1.0, 0.88, 0.06] {
+                let mut game = LeapGame::new(here, home, 40.0);
+                game.ship.internal_k = 40.0;
+                game.velocity = [0.0, drift_mps, 0.0];
+                game.cover = Some((add(here, [-5_000.0, 6_000.0 + edge_m, 0.0]), 6_000.0));
+                game.cover_breaks = cover_breaks;
+                let report = run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap();
+                let what = format!("edge at {edge_m} m, {cover_breaks}");
+                assert_eq!((game.casts, game.plots.len()), (vec![home], plots), "{what}");
+                assert_eq!(report.steps[0].detail["legs"], 1);
+                let [(_, [x, y, z])] = game.released[..] else {
+                    panic!("{what}: leapt {:?}", game.released);
+                };
+                assert!((x - here[0]).abs() < 1_000.0 && y.hypot(z) > 20_000.0, "{what}: let go at {x}, {y}, {z}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_lands_beside_a_point_to_which_the_line_is_blocked_and_flies_the_rest() {
+        const HERE: Vec3 = [172.0e9, 0.0, 0.0];
+        const NEAR: Vec3 = [82.0e9 + 500_000.0, 0.0, 0.0];
+        let home = [82.0e9, 0.0, 0.0];
+        let cast = parse_mission_str(CAST_HOME).unwrap();
+        let zone = |z_m: f64| AvoidZone {
+            name: "Den".into(),
+            solar_system_id: None,
+            position: add(home, [0.0, 0.0, z_m]),
+            radius_m: 5_000.0,
+        };
+        // Where something with this radius stands on the line, how far before its end.
+        let cases = [
+            ("near the point", HERE, 10_000.0, 5_000.0, vec![], 20_000.0),
+            ("a wide one", HERE, 100_000.0, 30_000.0, vec![], 50_000.0),
+            ("a small one near the ship", NEAR, 495_000.0, 100.0, vec![], 20_000.0),
+            ("an avoid zone there", HERE, 10_000.0, 5_000.0, vec![zone(20_000.0), zone(-20_000.0)], 20_000.0),
+        ];
+        for (what, here, before_m, radius_m, avoid_zones, beside_m) in cases {
+            let mut game = LeapGame::new(here, home, 40.0);
+            game.ship.internal_k = 40.0;
+            game.cover = Some((add(home, [before_m, 0.0, 0.0]), radius_m));
+            let options = RunOptions { avoid_zones, ..RunOptions::default() };
+            let report = run_mission(&mut game, &cast, &options).await.unwrap();
+            let [landed] = game.casts[..] else { panic!("{what}: cast to {:?}", game.casts) };
+            assert!((norm(sub(landed, home)) - beside_m).abs() < 1.0, "{what}: landed at {landed:?}");
+            assert_eq!(landed[2].abs() > 1.0, options.avoid_zones.is_empty(), "{what}: landed at {landed:?}");
+            let left_m = norm(sub(game.position, home));
+            assert!(left_m < 700.0, "{what}: {left_m:.0} m left");
+            assert_eq!((game.engaged.len(), &report.steps[0].detail["legs"]), (1, &json!(1)), "{what}");
+        }
+
+        // Nothing leads to a point in the middle of something, and no way there is tried.
+        let mut game = LeapGame::new(HERE, home, 40.0);
+        game.cover = Some((home, 80_000.0));
+        let refused = run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap_err();
+        assert!(format!("{refused:#}").contains(CAST_UNREACHABLE), "{refused:#}");
+        assert_eq!((game.plots.len(), game.position), (0, HERE));
+        // Without a Leap the rest would take minutes.
+        let mut game = LeapGame::new(HERE, home, 40.0);
+        game.strip();
+        game.cover = Some((add(home, [10_000.0, 0.0, 0.0]), 5_000.0));
+        run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap_err();
+        assert_eq!((game.plots.len(), game.position), (0, HERE));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_blocked_cast_goes_by_open_space_when_the_ship_cannot_leap_out_of_the_way() {
+        const HERE: Vec3 = [60.0e9, 0.0, 0.0];
+        let home = [82.0e9, 0.0, 0.0];
+        let ahead = |distance_m: f64| add(HERE, [distance_m, 0.0, 0.0]);
+        let cast = parse_mission_str(CAST_HOME).unwrap();
+        let all_round = AvoidZone {
+            name: "Den".into(),
+            solar_system_id: None,
+            position: HERE,
+            radius_m: 60_000.0,
+        };
+        type Change = fn(&mut LeapGame);
+        let cases: [(&str, usize, Vec<AvoidZone>, Change); 4] = [
+            ("no Leap", 0, vec![], LeapGame::strip),
+            ("no place to go", 0, vec![all_round], |_| {}),
+            ("a hot sun", 0, vec![], |game| {
+                game.rock = Some((add(HERE, [0.0, 0.0, 3_000.0]), 60.0));
+                (game.sun_k, game.sunny_k) = (560.0, 300.0);
+            }),
+            ("still in the way", 2, vec![], |game| game.cover = Some((add(HERE, [1e5, 0.0, 0.0]), 80_000.0))),
+        ];
+        for (why, leaps, avoid_zones, change) in cases {
+            let mut game = LeapGame::new(HERE, home, 40.0);
+            game.ship.internal_k = 40.0;
+            game.cover = Some((ahead(5_000.0), 2_000.0));
+            change(&mut game);
+            let options = RunOptions { avoid_zones, ..RunOptions::default() };
+            let report = run_mission(&mut game, &cast, &options).await.unwrap();
+            assert_eq!((game.engaged.len(), game.casts.len(), game.casts.last()), (leaps, 2, Some(&home)), "{why}");
+            assert_eq!(report.steps[0].detail["legs"], 2, "{why}");
+        }
+
+        // Under fire the ship loses no time.
+        let mut game = LeapGame::new(HERE, home, 40.0);
+        game.ship.internal_k = 40.0;
+        game.cover = Some((ahead(5_000.0), 2_000.0));
+        game.hits = vec![(0.1, 300.0)];
+        run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap_err();
+        assert_eq!((game.engaged.len(), game.casts.len()), (0, 1));
+
+        // Too little fuel for two casts and an escape: the ship stays where it is.
+        let mut game = LeapGame::new(HERE, home, 40.0);
+        game.strip();
+        game.cover = Some((ahead(5_000.0), 2_000.0));
+        game.fuel_kg = 500.0;
+        let refused = run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap_err();
+        assert!(refused.is::<NoWay>() && format!("{refused:#}").contains("escape reserve"), "{refused:#}");
+        assert_eq!((game.plots.len(), game.position), (0, HERE));
+        // Going home needs no reserve.
+        let options = RunOptions { exempt_from_bingo: true, ..RunOptions::default() };
+        run_mission(&mut game, &cast, &options).await.unwrap();
+        assert_eq!(game.position, home);
+
+        const COLD: Vec3 = [172.0e9, 0.0, 0.0];
+        let in_the_cold = |cover| {
+            let mut game = LeapGame::new(COLD, home, 40.0);
+            (game.ship.internal_k, game.cover) = (40.0, Some(cover));
+            game
+        };
+        // A way aside takes minutes when the Leap is offline, also where the sun leaves time for it.
+        let mut game = in_the_cold((add(COLD, [-5_000.0, 0.0, 0.0]), 2_000.0));
+        let module = |(id, name)| json!({"module_id": id, "type_name": name, "online": id != 102});
+        let modules = [(102, "Leap"), (103, "Leap Twin Booster"), (104, "Leap Twin Booster")].map(module);
+        game.mock.set_default("list_modules", json!({"modules": modules}));
+        game.mock.set_default("list_abilities", json!({"ship_powered": true, "modules": []}));
+        run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap();
+        assert_eq!((game.flown_from.len(), game.casts.len()), (0, 2));
+        // A way that is still blocked from open space, wherever that is, is given up.
+        let mut game = in_the_cold((home, 1.0e13));
+        let refused = run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap_err();
+        assert!(format!("{refused:#}").contains(CAST_WAY_BLOCKED), "{refused:#}");
+        assert_eq!((game.engaged.len(), game.casts.len()), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn certified_cast_and_jump_succeed_and_unsafe_sunlit_cast_is_rejected() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        client.set_default(
+            "get_temperature",
+            json!({"external": 80.0, "internal": 110.0, "overheat_at": 500.0}),
+        );
+        client.set_default(
+            "list_overview",
+            json!({"objects": [{"ball_id": "gate-1", "item_id": 60000001, "group_name": "Stargate", "name": "Stargate (SYS-B)", "distance": 500_000.0}]}),
+        );
+        client.set_default(
+            "get_cast_quote",
+            json!({"castable": true, "arrival": 0.99, "landing_spread": 2_000.0, "external_k": 80.0}),
+        );
+        client.set_default("list_cargo", json!({"items": [{"type_name": "Thermal Salve", "quantity": 8.0}]}));
+        client.set_default("cast_plot", json!({"ok": true}));
+        client.set_default("cast_commit", json!({"ok": true}));
+        client.push_reply("get_cast_status", json!({"plotted": true, "aligned": true}));
+        client.set_default("get_cast_status", json!({"plotted": false, "charging": false, "phase": {"name": "landing", "left_s": 0.0}}));
+        client.set_default("get_direction", json!({"distance": 1_200.0}));
+        client.set_default("jump", json!({"ok": true}));
+
+        let steps = parse_mission_str(
+            r#"[
+                {"do": "cast", "gate_to": "SYS-B"},
+                {"do": "jump", "gate_to": "SYS-B"}
+            ]"#,
+        )
+        .unwrap();
+        let report = run_mission(
+            &mut client,
+            &steps,
+            &RunOptions {
+                poll_interval: Duration::ZERO,
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.steps.len(), 2);
+        assert!(client.history().iter().any(|c| c.command == "cast_commit"));
+        assert!(client.history().iter().any(|c| c.command == "jump"));
+
+        // Zero salves into a hot sunlit landing (650 K) must be rejected by ghost-world certifier.
+        let mut hot_client = MockClient::new();
+        seed_safe_space(&mut hot_client);
+        hot_client.set_default(
+            "get_temperature",
+            json!({"external": 80.0, "internal": 110.0, "overheat_at": 500.0}),
+        );
+        hot_client.set_default(
+            "list_overview",
+            json!({"objects": [{"ball_id": "gate-1", "item_id": 60000001, "group_name": "Stargate", "name": "Stargate (HOT-SYS)", "distance": 500_000.0}]}),
+        );
+        hot_client.set_default(
+            "get_cast_quote",
+            json!({"castable": true, "arrival": 0.99, "landing_spread": 5_000.0, "external_k": 650.0}),
+        );
+        hot_client.set_default("list_cargo", json!({"items": []}));
+        let hot_steps = parse_mission_str(r#"[{"do": "cast", "gate_to": "HOT-SYS"}]"#).unwrap();
+        let err = run_mission(
+            &mut hot_client,
+            &hot_steps,
+            &RunOptions {
+                poll_interval: Duration::ZERO,
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("ghost-world safety certifier"),
+            "expected ghost-world certifier refusal, got: {err:#}"
+        );
+        assert!(!hot_client.history().iter().any(|c| c.command == "cast_commit"));
+    }
+
+    #[tokio::test]
+    async fn execute_cast_handles_live_nested_plot_aligned_pending_commit_and_beats_heartbeat() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        client.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 1490.0, "fuel_capacity": 1498.4}),
+        );
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default(
+            "get_cast_quote",
+            json!({"castable": true, "arrival": 1.0, "landing_spread": 50_000.0, "external_k": 2.7}),
+        );
+        client.set_default("cast_plot", json!({"aligning": true}));
+        client.set_default("cast_commit", json!({"pending": true}));
+        // Real live Stillness get_cast_status sequence (no top-level "plotted" or "aligned" keys):
+        client.push_reply(
+            "get_cast_status",
+            json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": false, "off_rad": 1.12}}),
+        );
+        client.push_reply(
+            "get_cast_status",
+            json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 5.7e-6}}),
+        );
+        client.push_reply(
+            "get_cast_status",
+            json!({"arrival": null, "charging": true, "phase": {"name": "charge", "left_s": 10.0}, "plot": {"aligned": true}}),
+        );
+        client.set_default(
+            "get_cast_status",
+            json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}),
+        );
+
+        let hb = LeaseHeartbeat::new();
+        let steps = parse_mission_str(
+            r#"[{"do": "cast", "point": [1000000000.0, 0.0, 0.0], "refuel": true}]"#,
+        )
+        .unwrap();
+        let report = run_mission(
+            &mut client,
+            &steps,
+            &RunOptions {
+                poll_interval: Duration::ZERO,
+                external_lease_renewer: true,
+                heartbeat: Some(Arc::clone(&hb)),
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .expect("cast must commit on nested plot.aligned and land cleanly");
+        assert_eq!(report.steps[0].status, "ok");
+        assert_eq!(
+            client
+                .history()
+                .iter()
+                .filter(|c| c.command == "cast_commit")
+                .count(),
+            1,
+            "must commit exactly once even when commit returns pending: true"
+        );
+        assert!(hb.is_alive(Duration::from_secs(5)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_committed_cast_that_never_charges_is_given_up_whatever_phase_is_shown() {
+        let to = [500_000.0, 0.0, 5.0e10];
+        for phase in ["landing", "formation"] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], to, 0.0);
+            (game.phase, game.dud) = (Some(phase), true);
+            let options = RunOptions::default();
+            let cast = execute_cast(&mut game, None, Some(to), None, false, 0.0, &options);
+            let err = Box::pin(cast).await.unwrap_err().to_string();
+            assert!(err.contains("did not start charging within 30s"), "{phase}: {err}");
+            assert!(game.time_s < 45.0 && game.aborts == 1, "{phase}: after {:.0} s", game.time_s);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cast_to_a_site_the_ship_has_reached_is_done() {
+        let steps = parse_mission_str(r#"[{"do": "cast", "target_id": 600001, "refuel": false}]"#).unwrap();
+        for (left_m, plots) in [(797.0, 0), (1_003.0, 1)] {
+            let mut client = MockClient::new();
+            seed_safe_space(&mut client);
+            client.set_default("list_cargo", json!({"items": []}));
+            let quote = json!({"castable": true, "arrival": 1.0, "distance": left_m, "external_k": 2.7});
+            client.set_default("get_cast_quote", quote);
+            let refusal = gmind_client::GameError::new(-32000, "refused", "no cast in this test");
+            client.push_error("cast_plot", refusal);
+            let ended = run_mission(&mut client, &steps, &RunOptions::default()).await;
+            let plotted = client.history().iter().filter(|c| c.command == "cast_plot").count();
+            assert_eq!((plotted, ended.is_ok()), (plots, plots == 0), "{left_m} m: {ended:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_cast_aborts_and_fails_instead_of_hanging_when_unaligned_or_not_charging() {
+        // Case 1: never aligns -> aborts plot and fails without calling cast_commit.
+        let steps = parse_mission_str(
+            r#"[{"do": "cast", "point": [1000000000.0, 0.0, 0.0], "refuel": false}]"#,
+        )
+        .unwrap();
+        let turning = json!({"charging": false, "phase": null, "plot": {"aligned": false, "off_rad": 0.9}});
+        let casting = json!({"charging": true, "phase": {"name": "formation", "left_s": 4.0}, "plot": null});
+        for (status, waited_for) in [
+            (turning, "waited for the ship to turn (0.900 rad off)"),
+            (casting, "waited for another cast to end (formation, 4.0 s left)"),
+        ] {
+            let mut client = MockClient::new();
+            seed_safe_space(&mut client);
+            client.set_default("list_cargo", json!({"items": []}));
+            client.set_default(
+                "get_cast_quote",
+                json!({"castable": true, "arrival": 1.0, "landing_spread": 50_000.0, "external_k": 2.7}),
+            );
+            client.set_default("cast_plot", json!({"aligning": true}));
+            client.set_default("cast_abort", json!({"ok": true}));
+            client.set_default("get_cast_status", status);
+            let err = run_mission(
+                &mut client,
+                &steps,
+                &RunOptions {
+                    poll_interval: Duration::ZERO,
+                    max_flight_polls: 3,
+                    ..RunOptions::default()
+                },
+            )
+            .await
+            .expect_err("unaligned cast must fail instead of hanging or committing");
+            assert!(err.to_string().ends_with(waited_for), "{err:#}");
+            assert!(client.history().iter().any(|c| c.command == "cast_abort"));
+            assert!(!client.history().iter().any(|c| c.command == "cast_commit"));
+        }
+
+        // Case 2: aligns and commits, but never enters charging/transit -> aborts and fails.
+        let mut client2 = MockClient::new();
+        seed_safe_space(&mut client2);
+        client2.set_default("list_cargo", json!({"items": []}));
+        client2.set_default(
+            "get_cast_quote",
+            json!({"castable": true, "arrival": 1.0, "landing_spread": 50_000.0, "external_k": 2.7}),
+        );
+        client2.set_default("cast_plot", json!({"aligning": true}));
+        client2.set_default("cast_commit", json!({"pending": true}));
+        client2.set_default("cast_abort", json!({"ok": true}));
+        client2.set_default(
+            "get_cast_status",
+            json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 0.0001}}),
+        );
+        let err2 = run_mission(
+            &mut client2,
+            &steps,
+            &RunOptions {
+                poll_interval: Duration::ZERO,
+                max_flight_polls: 3,
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .expect_err("cast that never enters charge phase must abort and fail");
+        assert!(
+            err2.to_string().contains("never entered charge/transit"),
+            "{err2:#}"
+        );
+        assert!(client2.history().iter().any(|c| c.command == "cast_abort"));
+    }
+
+    #[tokio::test]
+    async fn execute_cast_aborts_uncommitted_plot_on_daemon_swap_or_stop_control_file() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default(
+            "get_cast_quote",
+            json!({"castable": true, "arrival": 1.0, "landing_spread": 50_000.0, "external_k": 2.7}),
+        );
+        client.set_default("cast_plot", json!({"aligning": true}));
+        client.set_default("cast_abort", json!({"ok": true}));
+        client.set_default(
+            "get_cast_status",
+            json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": false, "off_rad": 0.9}}),
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "gmind-cast-swap-ctrl-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctrl = dir.join("control.json");
+        crate::daemon::write_swap_request(&ctrl, "upgrade binary").unwrap();
+
+        let err = execute_cast(
+            &mut client,
+            None,
+            Some([1_000_000_000.0, 0.0, 0.0]),
+            None,
+            false,
+            0.0,
+            &RunOptions {
+                poll_interval: Duration::ZERO,
+                control_file: Some(ctrl),
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .expect_err("swap control file must abort uncommitted cast cleanly");
+        assert!(err.to_string().contains("daemon swap requested"), "{err:#}");
+        assert!(client.history().iter().any(|c| c.command == "cast_plot"));
+        assert!(client.history().iter().any(|c| c.command == "cast_abort"));
+        assert!(!client.history().iter().any(|c| c.command == "cast_commit"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn execute_cast_waits_out_post_cast_cooldown_and_waits_for_arrival_after_charge() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        client.set_default("list_cargo", json!({"items": []}));
+        // First quote reports post-cast cooldown; second quote succeeds.
+        client.push_reply(
+            "get_cast_quote",
+            json!({"castable": false, "arrival": 1.0, "cooldown_s": 12.0, "landing_spread": 20.0, "external_k": 2.7}),
+        );
+        client.set_default(
+            "get_cast_quote",
+            json!({"castable": true, "arrival": 1.0, "cooldown_s": 0.0, "landing_spread": 20.0, "external_k": 2.7}),
+        );
+        client.set_default("cast_plot", json!({"aligning": true}));
+        client.set_default("cast_commit", json!({"pending": false}));
+        // Align -> Charge -> early plotted=false/charging=false with arrival=null -> real arrival!
+        client.push_reply(
+            "get_cast_status",
+            json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 0.0001}}),
+        );
+        client.push_reply(
+            "get_cast_status",
+            json!({"arrival": null, "charging": true, "phase": {"name": "charge", "left_s": 5.0}, "plot": {"aligned": true}}),
+        );
+        client.push_reply(
+            "get_cast_status",
+            json!({"arrival": null, "charging": false, "phase": null, "plot": null}),
+        );
+        client.set_default(
+            "get_cast_status",
+            json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}),
+        );
+
+        let steps = parse_mission_str(
+            r#"[{"do": "cast", "point": [1000000000.0, 0.0, 0.0], "refuel": false}]"#,
+        )
+        .unwrap();
+        let report = run_mission(
+            &mut client,
+            &steps,
+            &RunOptions {
+                poll_interval: Duration::ZERO,
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .expect("cast must wait out cooldown and wait for arrival before returning");
+        assert_eq!(report.steps[0].status, "ok");
+        assert_eq!(
+            client
+                .history()
+                .iter()
+                .filter(|c| c.command == "get_cast_quote")
+                .count(),
+            2,
+            "must re-quote after cooldown_s > 0"
+        );
+        assert_eq!(
+            client
+                .history()
+                .iter()
+                .filter(|c| c.command == "get_cast_status")
+                .count(),
+            4,
+            "must not exit early on plotted=false/charging=false before arrival populates"
+        );
+    }
+}

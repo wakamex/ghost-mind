@@ -9,6 +9,7 @@ pub const BUILD_TARGET: &str = env!("GMIND_TARGET");
 
 pub mod arbiter;
 pub mod daemon;
+mod dry_run;
 pub mod duel;
 pub mod exec;
 pub mod fuel;
@@ -73,7 +74,7 @@ pub use fuel::{
 };
 pub use ghost_world;
 pub use guard::{
-    COLD_SPACE_CAST_DIST_M, FCU_LEAP_CLEAR_RANGE_M, LASER_KILL_RANGE_M, MAX_ESCAPE_LEAP_M,
+    BackupExecution, COLD_SPACE_CAST_DIST_M, FCU_LEAP_CLEAR_RANGE_M, LASER_KILL_RANGE_M, MAX_ESCAPE_LEAP_M,
     MAX_UNPROVEN_HEAT_SHADE_M, MIN_AWAY_ESCAPE_REPEAT_M, MIN_COLD_ESCAPE_REPEAT_M, cast_away,
     cast_to_cold_space, clear_for_direct_cast, close_armed_attacker_needs_leap_first,
     cold_space_cast_candidates, cool_and_wait_for_closed_chain,
@@ -108,7 +109,7 @@ pub use resolve::{
     anti_sun_point, ball_id_json_value, compute_anti_sun_shade_point, resolve_ability,
     resolve_assembly, resolve_mining_module, resolve_module, resolve_stargate, resolve_target,
 };
-pub use runner::{BackupExecution, RunOptions, RunReport, StepOutcome, run_mission};
+pub use runner::{RunOptions, RunReport, StepOutcome, run_mission};
 pub use safety::{
     CRAFT_CLEAR_M, CRAFT_PARKED_SHADE_CLEAR_M, CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K,
     LiveTickExtras, NearbyShipSummary, PARKED_OK_CLOSE_FLOOR_M, SafetyLimits, SafetySnapshot,
