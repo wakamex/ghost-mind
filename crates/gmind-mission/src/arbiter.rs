@@ -97,6 +97,13 @@ pub enum ResourceSlot {
     ShipSystem,
 }
 
+impl ResourceSlot {
+    /// Whether an order in this slot can take the ship somewhere. The steps that loot fly to what they take.
+    fn moves_ship(&self) -> bool {
+        matches!(self, Self::HullMotion | Self::CastSlot | Self::CargoTransfer)
+    }
+}
+
 /// Non-blocking single-tick command proposed by P0 safety or a prioritized goal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -1469,22 +1476,23 @@ impl EscapeMode {
     }
 }
 
-/// Deterministic per-tick resource arbiter: sorts proposals by `(priority, goal_id)` and accepts at
-/// most ONE command per `ResourceSlot`, rejecting any slot blocked by P0 safety.
+/// Accepts at most one order for each [`ResourceSlot`], the most urgent one, and none in a slot that P0 blocks. Only one
+/// goal moves the ship, so the cast of a mission waits for the flight of a more urgent one.
 pub fn arbitrate(
     mut proposals: Vec<CommandProposal>,
     blocked_slots: &HashSet<ResourceSlot>,
 ) -> Vec<CommandProposal> {
     proposals.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.goal_id.cmp(&b.goal_id)));
-    let mut claimed: HashSet<ResourceSlot> = HashSet::new();
-    let mut winners = Vec::new();
-    for p in proposals {
+    let mut winners: Vec<CommandProposal> = Vec::new();
+    for order in proposals {
         // P0 Safety proposals may claim slots that are blocked for lower priorities.
-        if p.priority > 0 && blocked_slots.contains(&p.resource) {
-            continue;
-        }
-        if claimed.insert(p.resource.clone()) {
-            winners.push(p);
+        let is_blocked = order.priority > 0 && blocked_slots.contains(&order.resource);
+        let is_taken = winners.iter().any(|win| {
+            let both_move = win.resource.moves_ship() && order.resource.moves_ship();
+            win.resource == order.resource || both_move && win.goal_id != order.goal_id
+        });
+        if !is_blocked && !is_taken {
+            winners.push(order);
         }
     }
     winners
@@ -2211,6 +2219,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn only_the_most_urgent_goal_moves_the_ship_while_the_others_work_beside_it() {
+        use ResourceSlot::{CargoTransfer, CastSlot, HullMotion, Printer, ShipSystem};
+        let order = |(priority, goal, resource): (u8, &str, ResourceSlot)| CommandProposal {
+            priority,
+            goal_id: goal.into(),
+            resource,
+            command: ShipCommand::Stop,
+            reason: String::new(),
+            non_idempotent_op: None,
+        };
+        let winners = |orders: Vec<(u8, &str, ResourceSlot)>| -> Vec<String> {
+            let won = arbitrate(orders.into_iter().map(order).collect(), &HashSet::new());
+            won.into_iter().map(|win| win.goal_id).collect()
+        };
+        let beside = [(4, "prints", Printer { key: "1".into() }), (4, "salve", ShipSystem)];
+        for first in [HullMotion, CastSlot, CargoTransfer] {
+            for second in [HullMotion, CastSlot, CargoTransfer] {
+                let mut orders = vec![(3, "second", second.clone()), (2, "first", first.clone())];
+                orders.extend(beside.clone());
+                assert_eq!(winners(orders), ["first", "prints", "salve"], "{first:?} before {second:?}");
+            }
+        }
+        // An escape can fly while it plots its cast.
+        assert_eq!(winners(vec![(0, "escape", HullMotion), (0, "escape", CastSlot)]), ["escape", "escape"]);
     }
 
     #[test]
@@ -5827,6 +5862,42 @@ mod tests {
             let modes: Vec<Value> = named(&log, "mode").iter().map(|mode| mode["to"].clone()).collect();
             assert!(flies || modes == ["Rest", "Escape", "Rest"], "{modes:?}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_failure_in_the_sun_the_next_cast_waits_until_the_ship_is_in_shade() {
+        let dir = temp_dir("shade_first");
+        let (fails, casts) = (
+            r#"[{"do": "call", "command": "jump", "arguments": {}}]"#,
+            r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#,
+        );
+        put_all_on_stack(&dir, &[("fails", fails), ("casts", casts)]);
+        let mut game = game_in_sunlight(777.0);
+        game.gate = Some(([0.0; 3], 18_000.0));
+        game.fit_cast_gear();
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 200, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(named(&log, "goal_failed")[0]["goal_id"], "fails", "{:?}", named(&log, "goal_failed"));
+        let orders = told(&log, "arbiter");
+        let last = |goal: &str| orders.iter().rfind(|order| order.0 == goal).map(|order| order.1).unwrap();
+        assert!(last("fails") < last("P1:park") && last("P1:park") + 10.0 < last("casts"), "{orders:?}");
+        assert_eq!(told(&log, "mission_done").len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cast_waits_for_the_flight_of_a_more_urgent_mission() {
+        let dir = temp_dir("cast_later");
+        let (mut game, there) = game_at_rest();
+        let flies = json!([{"do": "travel", "point": there, "gap": 100.0}]).to_string();
+        let casts = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
+        put_all_on_stack(&dir, &[("flies", flies.as_str()), ("casts", casts)]);
+        game.fit_cast_gear();
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 200, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let done: Vec<String> = told(&log, "mission_done").into_iter().map(|(goal, _)| goal).collect();
+        assert_eq!(done, ["flies", "casts"], "{:?}", named(&log, "goal_error"));
+        let orders: Vec<String> = told(&log, "arbiter").into_iter().map(|(goal, _)| goal).collect();
+        assert_eq!((orders, game.casts.len()), (vec!["flies".into(), "casts".into()], 1));
     }
 
     #[tokio::test(start_paused = true)]
