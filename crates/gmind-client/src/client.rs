@@ -1034,7 +1034,7 @@ mod unix_tests {
         let listener = UnixListener::bind(dir.path().join("game.sock")).unwrap();
         let game = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let (mut room, mut at, mut lone_refusals) = (BURST, Instant::now(), 0);
+            let (mut room, mut at, mut lone_refusals, mut messages) = (BURST, Instant::now(), 0, 0);
             while let Some(message) = read_frame(&mut stream).await {
                 room = (room + at.elapsed().as_secs_f64() * RATE_PER_S).min(BURST);
                 at = Instant::now();
@@ -1043,7 +1043,9 @@ mod unix_tests {
                     "message": "Too many requests on this connection",
                     "data": {"code": "rate_limited", "detail": {"rate_per_s": RATE_PER_S, "burst": 40}}
                 });
-                if message.is_array() && room < 1.0 {
+                messages += 1;
+                // (once in any case, since on a busy machine the room may never run out)
+                if message.is_array() && (room < 1.0 || lone_refusals == 0 && messages > 8) {
                     lone_refusals += 1;
                     write_frame(&mut stream, &json!({"jsonrpc": "2.0", "id": null, "error": refusal})).await;
                     continue;
