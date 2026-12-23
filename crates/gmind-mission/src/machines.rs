@@ -18,7 +18,6 @@ use std::collections::{HashMap, HashSet};
 use std::future::{Future, poll_fn};
 use std::path::Path;
 use std::pin::pin;
-use std::sync::atomic::Ordering;
 use std::task::Poll;
 use std::time::Duration;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
@@ -68,9 +67,10 @@ struct Visit {
 
 impl MachineWork<'_> {
     /// Sees `step` through, and meanwhile gives the machines their orders, one at a time and each on a connection that
-    /// `connect` opens for it, because the step needs its own and the game closes one that is idle for 30 s. An order
-    /// can hold up the whole game for most of a second, so none goes out while a Leap is under way, or once something
-    /// has attacked the ship. What the stack file gains or loses meanwhile counts at once, but for the step's own goal.
+    /// `connect` opens for it, because the step needs its own and the game closes one that is idle for 30 s. The game
+    /// answers nothing else for seconds while it serves a machine, so no order goes out while a Leap or an escape is
+    /// under way, or once something has attacked the ship. What the stack file gains or loses meanwhile counts at once,
+    /// but for the step's own goal.
     pub async fn beside<T, C: GhostClient>(
         self,
         step: impl Future<Output = T>,
@@ -89,8 +89,7 @@ impl MachineWork<'_> {
             let is_due = async {
                 sleep_until(look_at).await;
                 // Only the step changes this, and whenever the step goes on, this is looked at again.
-                let is_leaping = || signals.leaping.load(Ordering::Acquire);
-                poll_fn(|_| if is_leaping() { Poll::Pending } else { Poll::Ready(()) }).await;
+                poll_fn(|_| if signals.needs_answers() { Poll::Pending } else { Poll::Ready(()) }).await;
             };
             tokio::select! {
                 biased;

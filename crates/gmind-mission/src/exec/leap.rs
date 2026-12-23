@@ -5,7 +5,7 @@
 //! coasting distance before the point. Neither the guided flight ending nor a repeated `fly_to`
 //! (which the game refuses while a Leap runs) says anything about arrival.
 
-use crate::daemon::EventSignals;
+use crate::daemon::{EventSignals, NeedsAnswers};
 use crate::exec::nav::order_flight;
 use crate::exec::pace::{Patience, SOON, Trend, coast_due, due_in, wait_out};
 use crate::resolve::parse_vec3;
@@ -16,7 +16,6 @@ use ghost_world::shapes::{Vec3, add, dot, norm, normalize, scale, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -109,24 +108,6 @@ pub(crate) enum LegState {
     Refused(anyhow::Error),
 }
 
-/// Tells the daemon's other work whether a leg has a Leap under way, until the leg is dropped.
-#[derive(Debug)]
-struct Leaping(Option<Arc<EventSignals>>);
-
-impl Leaping {
-    fn set(&self, is_leaping: bool) {
-        if let Some(signals) = &self.0 {
-            signals.leaping.store(is_leaping, Ordering::Release);
-        }
-    }
-}
-
-impl Drop for Leaping {
-    fn drop(&mut self) {
-        self.set(false);
-    }
-}
-
 /// A Leap toward a point the caller has just sent the ship to with `fly_to`, advanced one look at a
 /// time so that the caller's own checks run in between.
 #[derive(Debug)]
@@ -157,7 +138,9 @@ pub(crate) struct LeapLeg {
     /// The flight that turns the ship was ordered a second time.
     sent_again: bool,
     engaged: bool,
-    leaping: Leaping,
+    signals: Option<Arc<EventSignals>>,
+    /// From the order to engage the Leap until the ship has coasted down.
+    under_way: Option<NeedsAnswers>,
     speed_mps: f64,
 }
 
@@ -191,7 +174,8 @@ impl LeapLeg {
             nose: None,
             sent_again: false,
             engaged: false,
-            leaping: Leaping(options.signals.clone()),
+            signals: options.signals.clone(),
+            under_way: None,
             speed_mps: 0.0,
         }
     }
@@ -311,7 +295,7 @@ impl LeapLeg {
                     return Ok(if self.patience.lasts(wait) { LegState::Flying(wait) } else { LegState::Over });
                 }
                 self.start = Some((Instant::now(), position, speed));
-                self.leaping.set(true);
+                self.under_way = NeedsAnswers::new(self.signals.as_ref());
                 if let Err(err) = client
                     .call("activate_module", json!({"module_id": self.module_id}))
                     .await

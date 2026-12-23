@@ -2,7 +2,7 @@
 //! and live `ghost-world` backup execution (escape to shade / consumable wrap on preemption).
 
 use crate::daemon::{
-    EventSignals, LIGHT_SECOND_M, LIGHT_YEAR_M, LeaseHeartbeat, extract_system_security,
+    EventSignals, LIGHT_SECOND_M, LIGHT_YEAR_M, LeaseHeartbeat, NeedsAnswers, extract_system_security,
     park_requested, stop_requested, swap_requested,
 };
 use crate::duel::DuelPolicy;
@@ -3444,6 +3444,7 @@ pub(crate) async fn handle_inflight_abort(
     reasons: &[String],
     options: &RunOptions,
 ) -> anyhow::Error {
+    let _escape = NeedsAnswers::new(options.signals.as_ref());
     Box::pin(handle_inflight_abort_inner(
         client, snap, label, reasons, options,
     ))
@@ -3571,8 +3572,32 @@ mod tests {
             game.mock.push_reply("get_shell_status", shell);
         }
         let steps = parse_mission_str(r#"[{"do": "wait", "seconds": 5}]"#).unwrap();
-        let mut report = Box::pin(run_mission(game, &steps, &RunOptions::default())).await?;
+        let options = RunOptions { signals: Some(Arc::clone(&game.signals)), ..RunOptions::default() };
+        let mut report = Box::pin(run_mission(game, &steps, &options)).await?;
         Ok(report.steps.remove(0))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_escape_inside_a_step_needs_the_answers_of_the_game_until_the_step_goes_on() {
+        let mut game = LeapGame::with_small_rock();
+        let (signals, began) = (Arc::clone(&game.signals), Instant::now());
+        let mut needed = Vec::new();
+        let watch = async {
+            loop {
+                if signals.needs_answers() {
+                    needed.push(began.elapsed().as_secs_f64());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::select! {
+            _ = watch => {}
+            waited = wait_in_the_sun(&mut game) => assert_eq!(waited.unwrap().detail["guard_resumes"], 1),
+        }
+        let (first_s, last_s, flown_s) = (needed[0], needed[needed.len() - 1], game.flown_from[0].0);
+        assert!(first_s < flown_s && needed.len() as f64 / 10.0 > last_s - first_s - 0.5, "{needed:?}");
+        // The step waits for 5 s, all over again.
+        assert!((5.0..6.0).contains(&(game.time_s - last_s)), "needed until {last_s} s of {} s", game.time_s);
     }
 
     #[tokio::test(start_paused = true)]

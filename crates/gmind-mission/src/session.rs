@@ -215,7 +215,7 @@ struct Tick {
     wants_fuel: bool,
     orders: Vec<CommandProposal>,
     blocked_slots: HashSet<ResourceSlot>,
-    /// Whether the machines had their orders beside a step, so that those from before it are out of date.
+    /// Whether a machine has had an order since the ship was looked at, by the loop or beside a step.
     machines_went_on: bool,
 }
 
@@ -1351,10 +1351,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
         tick: &mut Tick,
         connect: &impl AsyncFn() -> Result<C>,
     ) {
-        // An order to a machine can take seconds, and a Leap has to be let go of on time.
-        let has_no_time = self.ship.leap.is_some() || tick.machines_went_on;
-        if has_no_time && matches!(win.resource, ResourceSlot::Printer { .. }) {
-            return;
+        // The game answers nothing else for seconds while it serves a machine. A Leap has to be let go of on time, and
+        // the ship is looked at between two such orders.
+        if matches!(win.resource, ResourceSlot::Printer { .. }) {
+            if self.ship.leap.is_some() || tick.machines_went_on {
+                return;
+            }
+            tick.machines_went_on = true;
         }
         let flight = self.check_flight(&win, &tick.world).await;
         if matches!(flight, Flight::Waits) {

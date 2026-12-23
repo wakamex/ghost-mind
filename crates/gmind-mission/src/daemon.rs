@@ -24,7 +24,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// A child session that stays healthy this long resets reconnect backoff and fast-failure counts.
@@ -133,8 +133,8 @@ pub struct EventSignals {
     pub scan_finished: AtomicBool,
     /// Whether a cast has taken the ship to where it was cast.
     pub got_away: AtomicBool,
-    /// Whether a Leap is under way, from its order until the ship has coasted down.
-    pub(crate) leaping: AtomicBool,
+    /// How many [`NeedsAnswers`] there are.
+    need_answers: AtomicUsize,
     pub events_received: AtomicU64,
     /// Counts the events that change what a goal can do, such as an object coming into view.
     pub changes: AtomicU64,
@@ -149,9 +149,33 @@ pub struct EventSignals {
     wake: tokio::sync::Notify,
 }
 
+/// Keeps the daemon's orders to printers and refineries back for as long as it lives, because the game answers nothing
+/// at all for up to some seconds while it empties one. A Leap under way and an escape cannot wait that long.
+#[derive(Debug)]
+pub(crate) struct NeedsAnswers(Arc<EventSignals>);
+
+impl NeedsAnswers {
+    pub(crate) fn new(signals: Option<&Arc<EventSignals>>) -> Option<Self> {
+        let signals = Arc::clone(signals?);
+        signals.need_answers.fetch_add(1, Ordering::AcqRel);
+        Some(Self(signals))
+    }
+}
+
+impl Drop for NeedsAnswers {
+    fn drop(&mut self) {
+        self.0.need_answers.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl EventSignals {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Whether something is under way that needs every answer of the game at once.
+    pub(crate) fn needs_answers(&self) -> bool {
+        self.need_answers.load(Ordering::Acquire) > 0
     }
 
     /// Classifies a subscribed Ghost Protocol event JSON frame, updating lock-free threat/wakeup

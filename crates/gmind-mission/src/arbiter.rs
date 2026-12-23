@@ -1058,6 +1058,12 @@ impl EscapeMode {
             blocked.insert(ResourceSlot::MinerOrWeapon);
             blocked.insert(ResourceSlot::CastSlot);
             blocked.insert(ResourceSlot::CargoTransfer);
+            // The game answers nothing else for seconds while it refuels the ship or serves a machine, and the escape would
+            // wait that long, too. A ship that cannot move has nothing better to do.
+            if !world.is_held_still() {
+                blocked.insert(ResourceSlot::ShipSystem);
+                blocked.extend(world.industry.values().map(IndustrySlot::resource));
+            }
 
             if !options.auto_escape {
                 return EscapeTick::Active {
@@ -4898,6 +4904,20 @@ mod tests {
         watched
     }
 
+    /// The spans in which the daemon was in the mode of an escape, in seconds since the first record.
+    fn escapes(log: &[Value]) -> Vec<std::ops::Range<f64>> {
+        let mut spans: Vec<std::ops::Range<f64>> = Vec::new();
+        for mode in log.iter().filter(|record| record["name"] == "mode") {
+            let at_s = (mode["ts_ms"].as_f64().unwrap() - log[0]["ts_ms"].as_f64().unwrap()) / 1e3;
+            if mode["payload"]["to"] == "Escape" {
+                spans.push(at_s..f64::INFINITY);
+            } else if let Some(span) = spans.last_mut() {
+                span.end = span.end.min(at_s);
+            }
+        }
+        spans
+    }
+
     /// The goals that a record of this name was written for, and when.
     fn told(log: &[Value], name: &str) -> Vec<(String, f64)> {
         let since_start_s = |record: &Value| (record["ts_ms"].as_f64().unwrap() - log[0]["ts_ms"].as_f64().unwrap()) / 1e3;
@@ -5305,19 +5325,71 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn no_order_to_a_printer_goes_out_while_the_daemon_flies_a_leap() {
-        let (mut game, shade) = game_with_far_shade();
+    async fn an_escape_waits_for_no_printer_and_no_refuelling_unless_the_ship_cannot_move() {
+        let prints = || ("prints", prints(30));
+        let refuel = ("fuel", r#"[{"do": "refuel", "to_kg": 5000.0}]"#.to_owned());
+        for (cruise_mps, goes_on) in [(777.0, false), (0.0, true)] {
+            let mut game = game_in_sunlight(cruise_mps);
+            game.printer.borrow_mut().job_s = Some(2.0);
+            game.mock.set_default("refuel", json!({"loads": 1, "pending": false}));
+            game.raiders = vec![("Frail Mycena", [501_505.0, 9_000.0, 0.0], [0.0, 1_000.0, 0.0])];
+            game.hits = vec![(12.0, 26.0), (15.0, 26.0)];
+            let (_, log) = watch_change(&mut game, "flee", 14.0, vec![prints()], vec![prints(), refuel.clone()]).await;
+            let (escape, orders) = (escapes(&log)[0].clone(), told(&log, "arbiter"));
+            let is_ordered = |goal: &str| orders.iter().any(|order| order.0 == goal && escape.contains(&order.1));
+            assert_eq!([is_ordered("prints"), is_ordered("fuel")], [goes_on; 2], "in {escape:?}: {orders:?}");
+            assert!(orders.iter().any(|order| order.0 == "prints" && order.1 >= escape.end), "after {escape:?}: {orders:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_printer_goes_on_while_the_ship_cools_down_in_shade() {
+        let (mut game, _) = game_with_far_shade();
         game.printer.borrow_mut().job_s = Some(2.0);
-        let print = json!({"do": "craft", "module_id": PRINTER_ID, "recipe_id": 300, "runs": 5});
-        let mission = json!([print, print, print, print, print, print, print, print, print, print]).to_string();
-        watch_game(&mut game, "print_and_leap", 120, Some(&mission)).await;
-        let (turns_s, engaged_s, released_s) = (game.flown_from[0].0, game.engaged[0].0, game.released[0].0);
-        let printer = game.printer.borrow();
-        let mut orders = printer.started.iter().chain(&printer.collected);
-        assert!(orders.all(|at_s| !(turns_s..released_s).contains(at_s)), "{orders:?} between {turns_s} and {released_s} s");
-        assert!(engaged_s - turns_s < 4.0, "turns at {turns_s} s, Leap at {engaged_s} s");
-        assert_eq!(printer.collected.len(), 10, "the printer goes on after the Leap");
-        assert!(norm(sub(shade, game.position)) < 5_000.0, "ended at {:?}", game.position);
+        game.ship.internal_k = 480.0;
+        let (_, log) = watch_game(&mut game, "print_and_cool", 120, Some(&prints(5))).await;
+        let escape = escapes(&log).remove(0);
+        let (in_shade_s, printer) = (game.released[0].0, game.printer.borrow());
+        assert_eq!((escape.end, printer.collected.len()), (f64::INFINITY, 5), "{printer:?}");
+        assert!(printer.started[0] > in_shade_s, "in shade at {in_shade_s} s: {printer:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_ship_is_looked_at_between_two_orders_to_machines() {
+        let dir = temp_dir("two_machines");
+        let (mut game, _) = game_at_rest();
+        let done = |id: u64, name: &str| json!({"module_id": id, "name": name, "job": {"recipe_id": 300, "state": "ready"}});
+        game.mock.set_default("list_industry", json!({"modules": [done(1, "Printer"), done(2, "Refinery")]}));
+        game.mock.set_default("collect_output", json!({}));
+        let made_by = |id: u64| json!([{"do": "craft", "module_id": id, "recipe_id": 300}]).to_string();
+        put_all_on_stack(&dir, &[("one", &made_by(1)), ("two", &made_by(2))]);
+        Box::pin(watch_session(&mut game, &dir, 4, None)).await.unwrap();
+        let log = std::fs::read_to_string(dir.join("watch.ndjson")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let told: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let calls = told.iter().filter(|record| record["kind"] == "poll").map(|record| record["name"].as_str().unwrap());
+        let calls: Vec<&str> = calls.filter(|name| ["get_ship_state", "collect_output"].contains(name)).collect();
+        assert!(calls.iter().filter(|name| **name == "collect_output").count() > 1, "{calls:?}");
+        assert!(!calls.windows(2).any(|two| two == ["collect_output"; 2]), "{calls:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_order_to_a_printer_goes_out_while_the_daemon_flies_a_leap() {
+        let (in_the_sun, shade) = game_with_far_shade();
+        let far = [501_505.0, 60_000.0, 0.0];
+        let travel = json!([{"do": "travel", "point": far, "gap": 100.0}]).to_string();
+        let games = [("escapes", in_the_sun, "[]", shade), ("travels", game_in_sunlight(777.0), &travel, far)];
+        for (tag, mut game, flight, there) in games {
+            game.printer.borrow_mut().job_s = Some(2.0);
+            watch_flight_and_prints(&mut game, tag, 120, [flight, &prints(10)]).await;
+            let (turns_s, engaged_s, released_s) = (game.flown_from[0].0, game.engaged[0].0, game.released[0].0);
+            let printer = game.printer.borrow();
+            let mut orders = printer.started.iter().chain(&printer.collected);
+            assert!(orders.all(|at_s| !(turns_s..released_s).contains(at_s)), "{orders:?} between {turns_s} and {released_s} s");
+            assert!(engaged_s - turns_s < 4.0, "turns at {turns_s} s, Leap at {engaged_s} s");
+            assert_eq!(printer.collected.len(), 10, "the printer goes on after the Leap");
+            assert!(norm(sub(there, game.position)) < 5_000.0, "ended at {:?}", game.position);
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -5924,11 +5996,6 @@ mod tests {
             let path = path.clone();
             move || std::fs::write(&path, "min_overheat_margin_k = 250.0\n").unwrap()
         };
-        let escapes = |log: &[Value]| -> Vec<f64> {
-            let since_start_s = |r: &Value| (r["ts_ms"].as_f64().unwrap() - log[0]["ts_ms"].as_f64().unwrap()) / 1e3;
-            let begins = log.iter().filter(|r| r["name"] == "mode" && r["payload"]["to"] == "Escape");
-            begins.map(since_start_s).collect()
-        };
         // It changes during a session, or between two: the second begins with what the first one was given.
         for (between, earliest_s) in [(false, 10.0), (true, 0.0)] {
             write_first();
@@ -5942,7 +6009,7 @@ mod tests {
             let _ = std::fs::remove_file(dir.join("watch.ndjson"));
             let run = watch_session_from(&mut game, &dir, 30, Some(path.clone()), given);
             let (_, log) = Box::pin(run).await.unwrap();
-            let begun = escapes(&log);
+            let begun: Vec<f64> = escapes(&log).iter().map(|escape| escape.start).collect();
             assert!(matches!(begun[..], [at_s] if (earliest_s..earliest_s + 2.0).contains(&at_s)), "{between}: {begun:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
