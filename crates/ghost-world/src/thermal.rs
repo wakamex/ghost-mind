@@ -11,6 +11,8 @@
 //! On the unquenched starter hull in sunlight (`external = 666.4 K`), this evaluates to
 //! `tau = 45.0 s`, `flight_offset = +20.0 K`, and `idle_offset = +7.0 K`.
 
+use crate::safety_filter::SafetyCalibration;
+
 /// Cast temperature ceiling for casting (K).
 pub const CAST_HEAT_LIMIT_K: f64 = 800.0;
 
@@ -40,12 +42,6 @@ pub const HEAT_GRACE_FILL_S: f64 = 90.0;
 /// internal temperature drops below `overheat_at`, calibrated from live ticks
 /// (`-2/90 = -1/45` per 1 s tick).
 pub const HEAT_GRACE_DRAIN_S: f64 = 45.0;
-
-/// Mean seconds per `+1` shell injury point while heat status effect is `triggered == true`,
-/// calibrated from live telemetry (`28` points across `242.7` s triggered = `8.67` s/pt).
-/// Note that `triggered` latches `true` at `grace >= 1.0` and keeps ticking injuries until `grace`
-/// drains all the way back to `0.0` (an unavoidable 5-6 pt tail even after reaching 2.7 K shade).
-pub const HEAT_INJURY_INTERVAL_S: f64 = 8.67;
 
 /// Maximum peak heat `grace` targeted by zero-injury flight planning (`0.80` leaves 18 s margin
 /// below the `1.0` latched-trigger cliff).
@@ -457,9 +453,11 @@ pub struct ShellHeatProjection {
     /// Whether `grace` reaches `1.0` and latches `triggered = true`.
     pub triggers_injury: bool,
     /// Total seconds with `triggered == true` (including post-shade cooling below 500 K and the
-    /// full 45 s grace drain tail when `arrives_in_shade` is true).
+    /// full 45 s grace drain tail when `arrives_in_shade` is true). It latches at `grace >= 1.0`, and injuries
+    /// go on until `grace` is back at `0.0`, also in shade.
     pub triggered_seconds: f64,
-    /// Predicted shell injury points added by this leg (0 when `triggers_injury == false`).
+    /// Predicted shell injury points added by this leg (0 when `triggers_injury == false`), which come the
+    /// faster the hotter the ship is ([`SafetyCalibration::injury_rate_pts_per_s`]).
     pub predicted_shell_injuries: u32,
     /// Post-arrival seconds required in shade to cool below 500 K and drain `grace` back to 0.0.
     pub post_shade_drain_s: f64,
@@ -487,119 +485,67 @@ pub fn predict_shell_heat_exposure(
     arrives_in_shade: bool,
 ) -> ShellHeatProjection {
     let dur = sunlit_duration_s.max(0.0);
+    let cal = SafetyCalibration::default();
     let sunlit_eq = thermal.sunlit_external_k + thermal.flight_offset_k;
-    let peak_internal_k = predict_temp_after(initial_internal_k, sunlit_eq, dur, thermal.tau_heat_s);
-    let t_to_overheat = seconds_to_temp(
-        initial_internal_k,
-        sunlit_eq,
-        overheat_at_k,
-        thermal.tau_heat_s,
-    );
-    let seconds_above_overheat = (dur - t_to_overheat).max(0.0);
-
-    // Phase 1: before reaching overheat_at_k (if starting cooler), existing grace drains at 1/45 s^-1.
-    let cool_prefix_s = t_to_overheat.min(dur);
-    let mut grace = initial_grace.clamp(0.0, 1.0);
-    let mut triggered = initial_triggered || grace >= 1.0;
-    let mut triggered_seconds = 0.0;
-    if cool_prefix_s > 0.0 && grace > 0.0 {
-        let drain_time = (grace * HEAT_GRACE_DRAIN_S).min(cool_prefix_s);
-        if triggered {
-            triggered_seconds += drain_time;
-        }
-        grace = (grace - cool_prefix_s / HEAT_GRACE_DRAIN_S).max(0.0);
-        if grace <= 1e-9 {
-            grace = 0.0;
-            triggered = false;
-        }
-    }
-
-    // Phase 2: time spent above overheat_at_k during the sunlit leg.
-    // Thermal Salves pause grace buildup for `salves_used * salve_duration_s` seconds.
-    let immunity_s = (salves_used as f64) * salve_duration_s.max(0.0);
-    let unshielded_hot_s = (seconds_above_overheat - immunity_s).max(0.0);
-    let grace_before_hot = grace;
-    let triggered_before_hot = triggered;
-    let time_to_trigger_s = if triggered {
-        0.0
-    } else {
-        ((1.0 - grace).max(0.0)) * HEAT_GRACE_FILL_S
-    };
-    let peak_grace = (grace + unshielded_hot_s / HEAT_GRACE_FILL_S).min(1.0);
-    if unshielded_hot_s >= time_to_trigger_s && (triggered || unshielded_hot_s > 0.0) {
-        triggered = true;
-        triggered_seconds += (unshielded_hot_s - time_to_trigger_s).max(0.0);
-        grace = 1.0;
-    } else {
-        grace = peak_grace;
-    }
-
-    // Phase 3: post-arrival shade cooldown (if arriving in shade).
-    // While internal_k > overheat_at_k in shade, grace still fills (or stays pinned at 1.0);
-    // once below overheat_at_k, grace drains at 1/45 s^-1, and if triggered == true, injuries keep
-    // ticking until grace reaches 0.0.
     let shade_eq = SHADOW_TEMP_K + thermal.idle_offset_k;
+    let peak_internal_k = predict_temp_after(initial_internal_k, sunlit_eq, dur, thermal.tau_heat_s);
+
+    // The ship is above the line for one stretch of time at most: it crosses the line once in the sun, and once more
+    // in shade when it gets there hot.
+    let is_hot = |internal_k: f64| internal_k >= overheat_at_k;
+    let crosses_after_s = |from_k: f64, to_k: f64, tau_s: f64| {
+        if is_hot(from_k) == is_hot(to_k) {
+            return f64::INFINITY;
+        }
+        seconds_to_temp(from_k, to_k, overheat_at_k, tau_s)
+    };
+    let crosses_s = crosses_after_s(initial_internal_k, sunlit_eq, thermal.tau_heat_s).min(dur);
+    let hot_in_sun = if is_hot(initial_internal_k) { 0.0..crosses_s } else { crosses_s..dur };
+    let seconds_above_overheat = hot_in_sun.end - hot_in_sun.start;
+    let hot_in_shade_s = if arrives_in_shade && is_hot(peak_internal_k) {
+        crosses_after_s(peak_internal_k, shade_eq, thermal.tau_cool_s)
+    } else {
+        0.0
+    };
+    let hot_s = seconds_above_overheat + hot_in_shade_s;
+
+    let grace = initial_grace.clamp(0.0, 1.0);
+    let mut heat = HeatEffect { grace, triggered: initial_triggered || grace >= 1.0, triggered_s: 0.0, injuries: 0.0 };
+    let cool_rate = cal.injury_rate_pts_per_s(overheat_at_k, overheat_at_k);
+    heat.cool(hot_in_sun.start, cool_rate);
+
+    // Salves pause the effect at first. Then the grace fills, and once it is full, or if the ship was triggered
+    // before, there are injuries.
+    let free_grace_s = if heat.triggered { 0.0 } else { (SAFE_PEAK_GRACE - heat.grace).max(0.0) * HEAT_GRACE_FILL_S };
+    let fills_s = if heat.triggered { 0.0 } else { (1.0 - heat.grace) * HEAT_GRACE_FILL_S };
+    let unshielded_s = (hot_s - f64::from(salves_used) * salve_duration_s.max(0.0)).max(0.0);
+    heat.grace = (heat.grace + unshielded_s / HEAT_GRACE_FILL_S).min(1.0);
+    let peak_grace = heat.grace;
+    let injured_s = unshielded_s - fills_s;
+    if unshielded_s > 0.0 && injured_s >= 0.0 {
+        let internal_k_at = |at_s: f64| {
+            if at_s <= dur {
+                return predict_temp_after(initial_internal_k, sunlit_eq, at_s, thermal.tau_heat_s);
+            }
+            predict_temp_after(peak_internal_k, shade_eq, at_s - dur, thermal.tau_cool_s)
+        };
+        let parts = injured_s.ceil().clamp(1.0, 600.0);
+        let part_s = injured_s / parts;
+        for part in 0..parts as usize {
+            let internal_k = internal_k_at(hot_in_sun.end + hot_in_shade_s - part_s * (part as f64 + 0.5));
+            heat.injuries += part_s * cal.injury_rate_pts_per_s(internal_k, overheat_at_k);
+        }
+        heat.triggered = true;
+        heat.triggered_s += injured_s;
+    }
+    heat.cool(dur - hot_in_sun.end, cool_rate);
     let mut post_shade_drain_s = 0.0;
     if arrives_in_shade {
-        let t_cool_to_overheat = seconds_to_temp(
-            peak_internal_k,
-            shade_eq,
-            overheat_at_k,
-            thermal.tau_cool_s,
-        );
-        let cool_hot_s = if t_cool_to_overheat.is_finite() {
-            t_cool_to_overheat.max(0.0)
-        } else {
-            0.0
-        };
-        // Any remaining immunity covers part of the post-arrival hot cooldown too.
-        let leftover_immunity_s = (immunity_s - seconds_above_overheat).max(0.0);
-        let post_unshielded_hot_s = (cool_hot_s - leftover_immunity_s).max(0.0);
-        if post_unshielded_hot_s > 0.0 {
-            let rem_to_trig = if triggered {
-                0.0
-            } else {
-                ((1.0 - grace).max(0.0)) * HEAT_GRACE_FILL_S
-            };
-            let new_grace = (grace + post_unshielded_hot_s / HEAT_GRACE_FILL_S).min(1.0);
-            if post_unshielded_hot_s >= rem_to_trig {
-                triggered = true;
-                triggered_seconds += (post_unshielded_hot_s - rem_to_trig).max(0.0);
-                grace = 1.0;
-            } else {
-                grace = new_grace;
-            }
-        }
-        let drain_tail_s = grace * HEAT_GRACE_DRAIN_S;
-        if triggered {
-            triggered_seconds += drain_tail_s;
-        }
-        post_shade_drain_s = cool_hot_s + drain_tail_s;
+        post_shade_drain_s = hot_in_shade_s + heat.grace * HEAT_GRACE_DRAIN_S;
+        heat.cool(f64::INFINITY, cool_rate);
     }
 
-    let final_peak_grace = peak_grace.max(grace);
-    let triggers_injury = triggered || triggered_seconds > 0.0;
-    let predicted_shell_injuries = if triggers_injury && triggered_seconds > 0.0 {
-        (triggered_seconds / HEAT_INJURY_INTERVAL_S).floor() as u32
-    } else {
-        0
-    };
-
-    // Minimum salves required to keep peak_grace <= SAFE_PEAK_GRACE (0.80) including the brief
-    // post-arrival cooldown above 500 K when arriving in shade.
-    let cool_tail_hot_s = if arrives_in_shade {
-        let t = seconds_to_temp(peak_internal_k, shade_eq, overheat_at_k, thermal.tau_cool_s);
-        if t.is_finite() { t.max(0.0) } else { 0.0 }
-    } else {
-        0.0
-    };
-    let total_hot_s = seconds_above_overheat + cool_tail_hot_s;
-    let free_grace_s = if triggered_before_hot {
-        0.0
-    } else {
-        ((SAFE_PEAK_GRACE - grace_before_hot).max(0.0)) * HEAT_GRACE_FILL_S
-    };
-    let excess_hot_s = (total_hot_s - free_grace_s).max(0.0);
+    let excess_hot_s = (hot_s - free_grace_s).max(0.0);
     let salves_needed_zero_injury = if excess_hot_s > 0.0 && salve_duration_s > 0.0 {
         (excess_hot_s / salve_duration_s).ceil() as u32
     } else {
@@ -609,12 +555,37 @@ pub fn predict_shell_heat_exposure(
     ShellHeatProjection {
         peak_internal_k,
         seconds_above_overheat,
-        peak_grace: final_peak_grace,
-        triggers_injury,
-        triggered_seconds,
-        predicted_shell_injuries,
+        peak_grace,
+        triggers_injury: heat.triggered || heat.triggered_s > 0.0,
+        triggered_seconds: heat.triggered_s,
+        predicted_shell_injuries: heat.injuries.floor() as u32,
         post_shade_drain_s,
         salves_needed_zero_injury,
+    }
+}
+
+/// The heat effect of a shell: its grace, whether it is triggered, and for how long and with how many injuries it
+/// has been.
+struct HeatEffect {
+    grace: f64,
+    triggered: bool,
+    triggered_s: f64,
+    injuries: f64,
+}
+
+impl HeatEffect {
+    /// Spends time below the overheating temperature. The grace drains, and until it is gone a triggered ship takes
+    /// injuries.
+    fn cool(&mut self, time_s: f64, injuries_per_s: f64) {
+        let drains_s = (self.grace * HEAT_GRACE_DRAIN_S).min(time_s);
+        if self.triggered {
+            self.triggered_s += drains_s;
+            self.injuries += drains_s * injuries_per_s;
+        }
+        self.grace -= drains_s / HEAT_GRACE_DRAIN_S;
+        if self.grace <= 1e-9 {
+            (self.grace, self.triggered) = (0.0, false);
+        }
     }
 }
 
@@ -741,17 +712,13 @@ mod tests {
             sunlit_external_k: 672.8,
             ..ThermalModel::default()
         };
-        // Live #BQ-WRD0 273 km Pitch leg: started at 241 K, 0 salves, ~165 s sunlit (129 s cruise
-        // + 20 s aim-blocked + ~16 s align/coast) arriving in Pitch shade.
-        // Crosses 500 K at ~38.4 s, exceeds 90 s grace fill, then suffers ~14 s cooling + 45 s
-        // latched drain tail -> ~11-12 shell injuries predicted (observed: 15 including extra align).
+        // A live leg of 273 km that began at 241 K, without salves: about 165 s in the sun (129 s of flight,
+        // 20 s with the aim blocked, 16 s of turning and coasting), and shade at its end. The ship is over 500 K
+        // after 38 s and the grace full 90 s later. From then on it takes injuries: 37 s in the sun at 675 K,
+        // 14 s until it is below 500 K, and 45 s until the grace is gone. There were 15, with some more turning.
         let no_salve = predict_shell_heat_exposure(&m, 241.0, 0.0, false, 500.0, 165.0, 0, 30.0, true);
         assert!(no_salve.triggers_injury);
-        assert!(
-            (10..=15).contains(&no_salve.predicted_shell_injuries),
-            "expected ~11-13 injuries, got {:?}",
-            no_salve
-        );
+        assert_eq!(no_salve.predicted_shell_injuries, 13, "{no_salve:?}");
         assert!(no_salve.post_shade_drain_s > 55.0);
         assert_eq!(no_salve.salves_needed_zero_injury, 3);
 
@@ -771,9 +738,45 @@ mod tests {
     }
 
     #[test]
+    fn a_hotter_ship_takes_injuries_faster() {
+        for (internal_k, ten_take_s) in [(550.0, 79.0), (650.0, 55.0), (750.0, 42.0)] {
+            let m = ThermalModel { sunlit_external_k: internal_k - 20.0, ..ThermalModel::default() };
+            let after = |time_s: f64| {
+                let stay = predict_shell_heat_exposure(&m, internal_k, 1.0, true, 500.0, time_s, 0, 30.0, false);
+                stay.predicted_shell_injuries
+            };
+            assert_eq!([after(ten_take_s - 2.0), after(ten_take_s)], [9, 10], "{internal_k} K");
+        }
+    }
+
+    #[test]
+    fn a_leg_counts_only_the_time_in_which_the_ship_is_hot() {
+        // This light warms the ship to 320 K. From 600 K it cools to 500 K in tau * ln(280 / 180) seconds.
+        let m = ThermalModel { sunlit_external_k: 300.0, ..ThermalModel::default() };
+        let leg = |internal_k, grace| {
+            predict_shell_heat_exposure(&m, internal_k, grace, false, 500.0, 120.0, 0, 30.0, true)
+        };
+        let hot_s = m.tau_heat_s * (280.0_f64 / 180.0).ln();
+        let (cold, hot, full) = (leg(400.0, 0.0), leg(600.0, 0.0), leg(600.0, 1.0));
+        assert_eq!((cold.seconds_above_overheat, cold.peak_grace, cold.salves_needed_zero_injury), (0.0, 0.0, 0));
+        assert!((hot.seconds_above_overheat - hot_s).abs() < 0.01, "{hot:?}");
+        assert!((hot.peak_grace - hot_s / HEAT_GRACE_FILL_S).abs() < 0.001 && !hot.triggers_injury, "{hot:?}");
+        // A full grace takes injuries while the ship is hot and for 45 s more, all of which ends before the shade.
+        assert!((full.triggered_seconds - hot_s - HEAT_GRACE_DRAIN_S).abs() < 0.01, "{full:?}");
+        assert_eq!(full.post_shade_drain_s, 0.0);
+        // A triggered ship has no grace to spend on the hot time.
+        let triggered = predict_shell_heat_exposure(&m, 600.0, 0.2, true, 500.0, 120.0, 0, 30.0, true);
+        assert_eq!((hot.salves_needed_zero_injury, triggered.salves_needed_zero_injury), (0, 1));
+        // Half a grace is gone before the sun has made a cool ship hot.
+        let sunny = ThermalModel { sunlit_external_k: 672.8, ..ThermalModel::default() };
+        let from_cool = |grace| predict_shell_heat_exposure(&sunny, 241.0, grace, false, 500.0, 120.0, 0, 30.0, true);
+        assert_eq!(from_cool(0.5), from_cool(0.0));
+    }
+
+    #[test]
     fn thermal_damage_heat_matches_observed_hits() {
         // Observed thermal hit: 4.0 thermal + 2.0 kinetic = 2/3 thermal damage.
-        // Before Emergency Assembler refit (#BQ-WRD0 mass = 2,632,886 kg, specific_heat = 2.5):
+        // Before Emergency Assembler refit (mass = 2,632,886 kg, specific_heat = 2.5):
         // 30 HP base hit -> 20 HP thermal -> +45.58 K (1.519 K/total HP; live median 1.500 K/HP).
         let pre_refit_k_per_hp = thermal_damage_delta_k(2.0 / 3.0, 2_632_886.0, 2.5, 1.0);
         assert!((pre_refit_k_per_hp - 1.5192).abs() < 0.01);
