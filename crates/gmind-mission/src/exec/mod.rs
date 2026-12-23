@@ -59,7 +59,7 @@ pub struct ExecContext<'a> {
     /// Consecutive position/distance samples for `speed: null` nearby ships (build 3871971+),
     /// used to verify `parked_ok` without re-sleeping on every poll.
     pub observed_ship_samples: HashMap<String, ObservedShipSample>,
-    /// When the step last [looked](Self::look).
+    /// When the step last [read](Self::read) how the ship is.
     looked: Instant,
 }
 
@@ -91,11 +91,7 @@ impl<'a> ExecContext<'a> {
             bail!("{doing} stopped cleanly: {reason}");
         }
         self.lease.tick(client).await;
-        let snap = read_safety_snapshot(client, &self.limits).await?;
-        self.looked = Instant::now();
-        if let Some(position) = snap.position {
-            self.record_position(snap.solar_system_id, position);
-        }
+        let snap = self.read(client).await?;
         let mut reasons: Vec<String> = signal.into_iter().map(|(_, reason)| reason).collect();
         if let SafetyVerdict::Refuse(more) =
             evaluate_inflight(&snap, self.baseline_hull_damage, &self.limits)
@@ -107,6 +103,21 @@ impl<'a> ExecContext<'a> {
         }
         let label = format!("aborted while {doing}");
         Err(handle_inflight_abort(client, &snap, &label, &reasons, options).await)
+    }
+
+    /// Reads how the ship and its company are.
+    pub(crate) async fn read(&mut self, client: &mut impl GhostClient) -> Result<SafetySnapshot> {
+        let snap = read_safety_snapshot(client, &self.limits).await?;
+        self.looked = Instant::now();
+        if let Some(position) = snap.position {
+            self.record_position(snap.solar_system_id, position);
+        }
+        Ok(snap)
+    }
+
+    /// Time until the ship and its company are due for the next look.
+    pub(crate) fn look_due(&self) -> Duration {
+        self.options.poll_interval.saturating_sub(self.looked.elapsed())
     }
 
     /// Waits for one of the events `names`, for at most `longest`, and [looks](Self::look) at the ship and its
@@ -121,7 +132,7 @@ impl<'a> ExecContext<'a> {
         let ends = Instant::now() + longest;
         loop {
             let left = ends.saturating_duration_since(Instant::now());
-            let look_due = self.options.poll_interval.saturating_sub(self.looked.elapsed());
+            let look_due = self.look_due();
             let event = client.wait_event(names, left.min(look_due)).await?;
             // A combat event ends the wait as well.
             if event.as_ref().is_some_and(|event| names.iter().any(|name| event["event"] == *name)) {

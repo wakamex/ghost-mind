@@ -8,7 +8,7 @@ use crate::exec::pace::{Patience, SOON, up_to, wait_for};
 use crate::resolve::parse_vec3;
 use crate::safety::{
     SafetySnapshot, SafetyVerdict, certify_aim_mining_live, certify_start_mining_live,
-    ensure_certified, evaluate_inflight, read_safety_snapshot,
+    ensure_certified, evaluate_inflight,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
@@ -121,6 +121,8 @@ struct Beam<'a> {
     /// The point, given from the rock's centre.
     aim: Vec3,
     moves: usize,
+    /// How the ship and its company were at the last look.
+    snap: SafetySnapshot,
 }
 
 /// Holds the beam on a rock for `length`, from where the last cut there ended. When it hits nothing any
@@ -136,7 +138,7 @@ pub(crate) async fn cut(
 ) -> Result<Cut> {
     let options = ctx.options;
     let aim = rock.map_or([0.0; 3], |rock| options.faces.of(&rock));
-    let mut beam = Beam { laser, ball_id, rock, aim, moves: 0 };
+    let mut beam = Beam { laser, ball_id, rock, aim, moves: 0, snap: snap.clone() };
     let zones = &options.avoid_zones;
     let start = certify_start_mining_live(client, snap, ball_id, beam.target(aim), zones).await;
     ensure_certified("harvest", start)?;
@@ -154,8 +156,8 @@ impl Beam<'_> {
 
     /// Whether the beam hits nothing, or something in front of the asteroid or behind it. The far side of
     /// its other rocks is at most two radii away, and the ship moves between two reads.
-    fn misses(&self, state: &Value, snap: &SafetySnapshot) -> bool {
-        let seen = self.rock.zip(snap.position).zip(state["reach"].as_f64());
+    fn misses(&self, state: &Value) -> bool {
+        let seen = self.rock.zip(self.snap.position).zip(state["reach"].as_f64());
         let elsewhere = seen.is_some_and(|((rock, ship), reach)| {
             (reach - norm(sub(rock.centre, ship))).abs() > 3.0 * rock.radius_m
         });
@@ -183,11 +185,11 @@ impl Beam<'_> {
             {
                 break;
             }
-            let (snap, state) = self.look(client, None, ctx).await?;
+            let state = self.look(client, None, ctx).await?;
             if state["firing"] == false {
                 break;
             }
-            if !self.misses(&state, &snap) {
+            if !self.misses(&state) {
                 cut.hit |= state["hitting"] == true;
                 continue;
             }
@@ -196,7 +198,7 @@ impl Beam<'_> {
                 break;
             }
             let since = Instant::now();
-            if !self.find_rock(client, snap, ctx).await? {
+            if !self.find_rock(client, ctx).await? {
                 cut.used_up = true;
                 break;
             }
@@ -212,11 +214,10 @@ impl Beam<'_> {
     async fn find_rock(
         &mut self,
         client: &mut impl GhostClient,
-        mut snap: SafetySnapshot,
         ctx: &mut ExecContext<'_>,
     ) -> Result<bool> {
         let options = ctx.options;
-        let seen = self.rock.zip(snap.position);
+        let seen = self.rock.zip(self.snap.position);
         let around = seen.map_or_else(Vec::new, |(rock, ship)| rock.aims_around(self.aim, ship));
         let in_place = if around.is_empty() { LOOKS_IN_PLACE } else { 1 };
         for aim in std::iter::repeat_n(self.aim, in_place).chain(around) {
@@ -226,7 +227,7 @@ impl Beam<'_> {
                 };
                 let zones = &options.avoid_zones;
                 let id = self.ball_id;
-                let swing = certify_aim_mining_live(client, &snap, id, from, to, zones).await;
+                let swing = certify_aim_mining_live(client, &self.snap, id, from, to, zones).await;
                 if ensure_certified("harvest", swing).is_err() {
                     continue;
                 }
@@ -240,9 +241,8 @@ impl Beam<'_> {
             }
             // What the beam crosses on its way says nothing about the aim, so no event ends this wait.
             wait_for(client, &[], up_to(SETTLES, options.poll_interval)).await;
-            let state;
-            (snap, state) = self.look(client, None, ctx).await?;
-            if !self.misses(&state, &snap) {
+            let state = self.look(client, None, ctx).await?;
+            if !self.misses(&state) {
                 if let Some((rock, face)) = self.rock.zip(self.target(self.aim)) {
                     options.faces.keep(rock, face);
                 }
@@ -254,7 +254,7 @@ impl Beam<'_> {
 
     /// Turns the beam on, as soon as the laser is over the cooldown from its last cut.
     async fn turn_on(
-        &self,
+        &mut self,
         client: &mut impl GhostClient,
         ctx: &mut ExecContext<'_>,
     ) -> Result<()> {
@@ -296,14 +296,14 @@ impl Beam<'_> {
         modules.any(|module| module["module_id"] == *self.laser && module["cooldown"] == true)
     }
 
-    /// Looks after the ship during a cut and reads the state of the beam. Turns the beam off before the
-    /// step ends for a stop or a `signal` from the game, and before the ship gets away from a danger.
+    /// Looks after the ship during a cut, as often as in flight, and reads the state of the beam. Turns the beam off
+    /// before the step ends for a stop or a `signal` from the game, and before the ship gets away from a danger.
     async fn look(
-        &self,
+        &mut self,
         client: &mut impl GhostClient,
         signal: Option<(bool, String)>,
         ctx: &mut ExecContext<'_>,
-    ) -> Result<(SafetySnapshot, Value)> {
+    ) -> Result<Value> {
         let laser = json!({"module_id": self.laser});
         let signal = signal.or_else(|| check_stop_or_combat_signal(ctx.options));
         if let Some((true, reason)) = signal {
@@ -311,21 +311,22 @@ impl Beam<'_> {
             bail!("harvest stopped cleanly: {reason}");
         }
         ctx.lease.tick(client).await;
-        let mut snap = read_safety_snapshot(client, &ctx.limits).await?;
-        tell_parked_from_moving(client, &mut snap, ctx).await;
+        if signal.is_some() || ctx.look_due().is_zero() {
+            self.snap = ctx.read(client).await?;
+            tell_parked_from_moving(client, &mut self.snap, ctx).await;
+        }
         let mut reasons: Vec<String> = signal.into_iter().map(|(_, reason)| reason).collect();
         if let SafetyVerdict::Refuse(more) =
-            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
+            evaluate_inflight(&self.snap, ctx.baseline_hull_damage, &ctx.limits)
         {
             reasons.extend(more);
         }
         if reasons.is_empty() {
-            let state = client.call("get_beam_state", laser).await.unwrap_or_default();
-            return Ok((snap, state));
+            return Ok(client.call("get_beam_state", laser).await.unwrap_or_default());
         }
         let _ = client.call("stop_mining", laser).await;
         let label = "aborted during harvest";
-        Err(handle_inflight_abort(client, &snap, label, &reasons, ctx.options).await)
+        Err(handle_inflight_abort(client, &self.snap, label, &reasons, ctx.options).await)
     }
 }
 
@@ -565,7 +566,8 @@ mod tests {
             from = to;
         }
         assert!((15..35).contains(&game.aims.len()), "{} of 39 aims", game.aims.len());
-        // Each of them is checked with one look at the surroundings.
-        assert!(game.calls["list_nearby"] < 50, "{} looks", game.calls["list_nearby"]);
+        // The ship is looked after as often as in flight, and not at each of them.
+        let (looks, time_s) = (game.calls["list_ships"], game.time_s);
+        assert!((0.4..0.7).contains(&(looks as f64 / time_s)), "{looks} looks in {time_s:.0} s");
     }
 }

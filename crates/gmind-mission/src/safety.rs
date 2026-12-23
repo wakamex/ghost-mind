@@ -773,9 +773,9 @@ pub async fn certify_aim_mining_live(
     certify_beam_live(client, snapshot, &action, avoid_zones).await
 }
 
-/// Fast-paths when shaded (0 extra RPCs); when sunlit, reads live `list_cargo` Thermal Salves
-/// first (1 RPC) and falls back to `build_live_world_state` only when salves alone cannot carry
-/// sunlit space, or when nobody knows yet where a nearby player is.
+/// Asks only for what the verdict needs: where the nearby players are now, as `snapshot` can be some seconds old, when
+/// sunlit the live `list_cargo` Thermal Salves, and all of `build_live_world_state` when salves alone cannot carry sunlit
+/// space or the game does not say where a player is.
 async fn certify_beam_live(
     client: &mut impl GhostClient,
     snapshot: &SafetySnapshot,
@@ -783,6 +783,12 @@ async fn certify_beam_live(
     avoid_zones: &[AvoidZone],
 ) -> SafetyDecision {
     let cal = SafetyCalibration::default();
+    let mut snapshot = snapshot.clone();
+    if let Some(here) = snapshot.position
+        && !snapshot.nearby_players.is_empty()
+    {
+        place_players(client, here, &mut snapshot.nearby_players).await;
+    }
     if snapshot.nearby_players.iter().all(|p| p.position.is_some()) {
         let mut ws = snapshot.to_world_state(avoid_zones);
         let sunlit = snapshot.external_k >= ghost_world::SHADOW_TEMP_K;
@@ -794,7 +800,7 @@ async fn certify_beam_live(
             return first;
         }
     }
-    let ws = build_live_world_state(client, snapshot, avoid_zones).await;
+    let ws = build_live_world_state(client, &snapshot, avoid_zones).await;
     evaluate_safety_filter(&ws, action, &cal)
 }
 
@@ -1409,8 +1415,9 @@ impl SafetyVerdict {
 /// sunlight warms a ship by up to 13 K/s, so it takes longer than this from 300 K to the usual limit of
 /// 450 K.
 const COOL_READING_HOLDS: Duration = Duration::from_secs(10);
-/// How long a reading holds for any other ship.
-const READING_HOLDS: Duration = Duration::from_secs(1);
+/// How long a reading holds for any other ship: a little less than the second between two looks of the daemon, each
+/// of which is to have one.
+const READING_HOLDS: Duration = Duration::from_millis(900);
 /// Distance within which a ship is still at the place where its temperature was read.
 const SAME_PLACE_M: f64 = 25.0;
 
@@ -1648,6 +1655,16 @@ fn group_fire(
     Some(Exposure { held_s: group_fire::hold_left_s(since_landing), ..danger })
 }
 
+/// Asks the game where the first of these players are, as many as one batch takes, for a ship at `here`.
+async fn place_players(client: &mut impl GhostClient, here: [f64; 3], players: &mut [NearbyShipSummary]) {
+    let near = players.iter().take(MAX_BATCH_CALLS);
+    let asks: Vec<(&str, Value)> = near.map(|p| ("get_direction", json!({"ball_id": p.ball_id}))).collect();
+    let ways = client.call_batch(&asks).await.unwrap_or_default();
+    for (player, way) in players.iter_mut().zip(ways) {
+        player.position = way.ok().and_then(|way| place_told(&way, here)).map(|body| body.center);
+    }
+}
+
 /// Asks the game where the players around the ship are, to work out the danger at other places. `None` when
 /// the ship has no [`SafetySnapshot::danger`] to go by.
 pub(crate) async fn see_company(
@@ -1658,12 +1675,7 @@ pub(crate) async fn see_company(
     let (here, danger) = (snap.position?, snap.danger.as_ref()?);
     let mut players = snap.all_players.clone();
     players.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
-    let near = players.iter().take(MAX_BATCH_CALLS);
-    let asks: Vec<(&str, Value)> = near.map(|p| ("get_direction", json!({"ball_id": p.ball_id}))).collect();
-    let ways = client.call_batch(&asks).await.unwrap_or_default();
-    for (player, way) in players.iter_mut().zip(ways) {
-        player.position = way.ok().and_then(|way| place_told(&way, here)).map(|body| body.center);
-    }
+    place_players(client, here, &mut players).await;
     Some(Company::new(here, players, limits.arms.clone(), danger))
 }
 
@@ -2578,7 +2590,7 @@ mod tests {
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
         game.call("fly_to", json!({"x": 0.0, "y": 0.0, "z": 0.0, "distance": 50.0})).await.unwrap();
         game.pass(5.0).await;
-        assert_eq!(readings(&mut game, 0.2).await, 2, "under way");
+        assert_eq!(readings(&mut game, 0.25).await, 2, "under way");
         // Where it comes to rest, a reading from the way no longer counts.
         let on_the_way = game.calls["get_temperature"];
         game.call("stop", json!({})).await.unwrap();

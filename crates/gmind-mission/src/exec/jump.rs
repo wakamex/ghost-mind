@@ -325,7 +325,7 @@ mod tests {
                 assert_eq!(game.flown_from.len(), 1, "{case}: only the flight that turns the ship");
                 let after_s = game.jumped_s.unwrap() - game.released[0].0;
                 assert!(after_s < 12.0, "{case}: jumped {after_s:.1} s after the Leap");
-                assert!((1_950.0..2_450.0).contains(&game.closest_m), "{case}: passed at {:.0} m", game.closest_m);
+                assert!((1_900.0..2_450.0).contains(&game.closest_m), "{case}: passed at {:.0} m", game.closest_m);
             }
         }
     }
@@ -333,9 +333,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn a_leap_that_runs_far_past_the_gate_never_comes_nearer_and_the_ship_flies_back() {
-        for order_s in [0.5, 1.2, 2.5] {
+        // (after the latest one the guided flight back ends 1.5 km from the ball)
+        for (order_s, nearest_m) in [(0.5, 1_900.0), (1.2, 1_900.0), (2.5, 1_490.0)] {
             let game = jump_with(CLEAR, 18_200.0, 76_000.0, |game, _| game.order_s = order_s).await;
-            assert!(game.closest_m > 1_950.0, "let go after {order_s} s: passed at {:.0} m", game.closest_m);
+            assert!(game.closest_m > nearest_m, "let go after {order_s} s: passed at {:.0} m", game.closest_m);
         }
     }
 

@@ -56,17 +56,25 @@ const TURN_RAD_S: f64 = 0.7;
 /// How fast a guided flight turns the ship at most, and how hard.
 const FLIGHT_TURN_RAD_S: f64 = 1.1;
 const FLIGHT_TURN_RAD_S2: f64 = 0.8;
+/// So near to its line the nose settles on it without swinging past. The last look before 51 live Leaps in a row found
+/// it within 0.1 degrees, and before all but one of them hardly turning any more.
+const SETTLES_RAD: f64 = 0.0175;
+/// How fast that goes: what is left shrinks to a third in this time.
+const SETTLES_S: f64 = 0.1;
 /// How fast it still turns during a Leap, and how long the spin lasts that it had before (a fast one longer).
 const LEAP_TURN_RAD_S: f64 = 0.11;
 const SPIN_FADES_S: f64 = 0.6;
 const STEP_S: f64 = 0.01;
-const READ_S: f64 = 0.05;
+const READ_S: f64 = 0.015;
 /// How near to a point a guided flight ends that has no gap to keep.
 const NEAREST_STOP_M: f64 = 2.8;
 /// How far from the star a ship is as cold as in the shade.
 const COLD_BEYOND_M: f64 = 1.0e11;
 const REQUESTS_PER_S: f64 = 20.0;
 const REQUESTS_AT_ONCE: f64 = 40.0;
+/// How long requests may wait for room in a whole test. The start of a step with players around asks for more at once
+/// than there is room for.
+const NO_ROOM_S: f64 = 2.5;
 const CAST_FUEL_KG: f64 = 165.0;
 /// Time from the commit of a cast to its landing.
 pub const CAST_S: f64 = 20.0;
@@ -89,7 +97,7 @@ const HIDDEN_SHOWN_M: f64 = 67_000.0;
 /// A plotted cast can be committed when the nose is this close to its line.
 const CIRCLE_RAD: f64 = 0.242;
 const LOOT_REACH_M: f64 = 2_500.0;
-/// Time to loot, or to throw something out, which the game asks to confirm.
+/// Time to loot, to load fuel, or to throw something out, which the game asks to confirm.
 const CARGO_S: f64 = 3.0;
 /// A stack of junk, of which every wreck holds one.
 const JUNK_M3: f64 = 24.0;
@@ -464,7 +472,7 @@ pub(crate) struct LeapGame {
     pub laid: LaidCasts,
     pub printer: Rc<RefCell<Printer>>,
     /// Times after `jumped_s` of the steps of a jump, as in `JUMP_S`.
-    jump_times: [f64; 4],
+    pub jump_times: [f64; 4],
     gear: Vec<(u64, &'static str)>,
     plotted: Option<Vec3>,
     /// When the nose will be on the line of the plotted cast.
@@ -1014,11 +1022,13 @@ impl LeapGame {
         let wanted = if leaping {
             (off / (4.0 * SPIN_FADES_S)).min(LEAP_TURN_RAD_S)
         } else {
-            (2.0 * FLIGHT_TURN_RAD_S2 * off).sqrt().min(FLIGHT_TURN_RAD_S)
+            (2.0 * FLIGHT_TURN_RAD_S2 * off).sqrt().min(FLIGHT_TURN_RAD_S).min(off / SETTLES_S)
         };
         let change = sub(scale(axis, wanted), self.spin);
         let share = if leaping {
             STEP_S / SPIN_FADES_S
+        } else if off < SETTLES_RAD {
+            1.0
         } else {
             (FLIGHT_TURN_RAD_S2 * STEP_S / norm(change).max(1e-9)).min(1.0)
         };
@@ -1821,7 +1831,8 @@ impl LeapGame {
         self.catch_up();
         let wait_s = (count as f64 - self.requests_left).max(0.0) / REQUESTS_PER_S;
         self.no_room_s += wait_s;
-        assert!(self.no_room_s < 1.0, "more requests than the game takes at {} s", self.time_s);
+        assert!(wait_s == 0.0 || !self.leaping(), "a Leap has to wait {wait_s:.2} s for room at {:.1} s", self.time_s);
+        assert!(self.no_room_s < NO_ROOM_S, "more requests than the game takes at {:.1} s", self.time_s);
         self.pass(wait_s).await;
         self.requests_left -= count as f64;
     }
@@ -1830,7 +1841,7 @@ impl LeapGame {
 impl GhostClient for LeapGame {
     async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
         let takes_s = match command {
-            "loot" | "jettison" => CARGO_S,
+            "loot" | "refuel" | "jettison" => CARGO_S,
             "look_around" => READ_S,
             "jump" => self.gate_loads_s.front().copied().unwrap_or(self.order_s),
             "start_job" | "collect_output" => printer_takes_s(command).unwrap(),

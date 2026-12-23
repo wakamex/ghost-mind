@@ -299,6 +299,8 @@ mod tests {
             assert_eq!(waited.detail["guard_resumes"], 1, "{tag}: {:?}", game.flown_from);
             assert!(game.shaded(), "{tag}: {:?} {:?}", game.position, game.flown_from);
             assert_eq!(game.flown_from.len(), flights, "{tag}: {:?}", game.flown_from);
+            // (one while the ship comes to rest would be more than the game answers)
+            assert!(game.calls["list_ships"] < 10, "{tag}: {} looks at its company", game.calls["list_ships"]);
         }
     }
 

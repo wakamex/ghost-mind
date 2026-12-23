@@ -623,11 +623,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }))
     }
 
-    /// Lets a moment pass in which the ship is between two systems and can do nothing.
+    /// Waits, for a tick at most, until the ship is in the system it has come to. Until then it can do nothing, and a
+    /// whole look every moment is more than the game answers.
     async fn wait_for_system(&mut self) {
         self.status.last_event = Some("system_loading_wait".into());
         self.write_status();
-        self.signals.wait_or_timeout(SOON.min(self.config.tick_interval)).await;
+        let tick_ends = Instant::now() + self.config.tick_interval;
+        while Instant::now() < tick_ends {
+            self.signals.wait_or_timeout(SOON.min(self.config.tick_interval)).await;
+            let ship = self.client.call("get_ship_state", json!({})).await.unwrap_or_default();
+            if !ship["ball_id"].is_null() {
+                return;
+            }
+        }
     }
 
     /// Has the modules looked up again, because they may have changed.

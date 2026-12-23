@@ -1260,7 +1260,7 @@ mod tests {
         let mut game = LeapGame::new(HERE, home, 40.0);
         game.ship.internal_k = 40.0;
         game.cover = Some((ahead(5_000.0), 2_000.0));
-        game.hits = vec![(0.1, 300.0)];
+        game.hits = vec![(0.05, 300.0)];
         run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap_err();
         assert_eq!((game.engaged.len(), game.casts.len()), (0, 1));
 

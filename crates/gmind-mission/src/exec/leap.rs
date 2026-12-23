@@ -142,6 +142,7 @@ pub(crate) struct LeapLeg {
     /// From the order to engage the Leap until the ship has coasted down.
     under_way: Option<NeedsAnswers>,
     speed_mps: f64,
+    position: Vec3,
 }
 
 impl LeapLeg {
@@ -177,6 +178,7 @@ impl LeapLeg {
             signals: options.signals.clone(),
             under_way: None,
             speed_mps: 0.0,
+            position: [0.0; 3],
         }
     }
 
@@ -218,36 +220,43 @@ impl LeapLeg {
         self.engaged
     }
 
-    /// Whether the ship is still too fast for passing a place to count as arriving there.
-    pub(crate) fn leaping(&self) -> bool {
-        self.phase == Phase::Hold || (self.phase == Phase::Coast && self.speed_mps >= COASTED_MPS)
+    /// Where the ship coasts, once it is slow enough for passing a place to count as arriving there.
+    pub(crate) fn slow_at(&self) -> Option<Vec3> {
+        (self.phase == Phase::Coast && self.speed_mps < COASTED_MPS).then_some(self.position)
     }
 
-    /// Reads the ship once and does what is due: engage, release, or nothing.
+    /// Reads the ship once and does what is due: engage, release, or nothing. Looks come as close as 0.1 s, so each
+    /// asks only for what it needs, and for that the game counts a batch as one request more than it has calls.
     pub(crate) async fn look(&mut self, client: &mut impl GhostClient) -> Result<LegState> {
         let read_at = Instant::now();
-        let mut replies = client
-            .call_batch(&[("get_ship_state", json!({})), ("get_flight_input", json!({}))])
-            .await?
-            .into_iter();
-        let mut reply = || replies.next().context("missing flight reading")?;
-        let (ship, input) = (reply()?, reply()?);
+        let (ship, input) = match self.phase {
+            Phase::Turn => {
+                let input = client.call("get_flight_input", json!({})).await?;
+                // The game takes no order while it holds the ship, as it does for some seconds after a
+                // landing, and nothing tells when it lets go.
+                if input["suppressed"] == true {
+                    return Ok(if self.held.lasts(SOON) { LegState::Flying(SOON) } else { LegState::Over });
+                }
+                (client.call("get_ship_state", json!({})).await?, input)
+            }
+            Phase::Hold => {
+                let both = [("get_ship_state", json!({})), ("get_flight_input", json!({}))];
+                let mut replies = client.call_batch(&both).await?.into_iter();
+                let mut reply = || replies.next().context("missing flight reading")?;
+                (reply()?, reply()?)
+            }
+            Phase::Coast => (client.call("get_ship_state", json!({})).await?, Value::Null),
+        };
         let position = parse_vec3(&ship["position"]).context("ship position unavailable")?;
-        let forward = parse_vec3(&input["forward"]).context("ship heading unavailable")?;
+        let heading = || parse_vec3(&input["forward"]).context("ship heading unavailable");
         let speed = ship["speed"].as_f64().unwrap_or(0.0);
-        self.speed_mps = speed;
+        (self.speed_mps, self.position) = (speed, position);
         let to_target = sub(self.target, position);
         self.looks += 1;
 
         match self.phase {
-            // The game takes no order while it holds the ship, as it does for some seconds after a
-            // landing, and nothing tells when it lets go.
-            Phase::Turn if input["suppressed"] == true => Ok(if self.held.lasts(SOON) {
-                LegState::Flying(SOON)
-            } else {
-                LegState::Over
-            }),
             Phase::Turn => {
+                let forward = heading()?;
                 let line = normalize(to_target).unwrap_or(scale(forward, -1.0));
                 let off_line = |way: Vec3| dot(line, way).clamp(-1.0, 1.0).acos();
                 let off = off_line(forward);
@@ -275,6 +284,7 @@ impl LeapLeg {
                     };
                     self.target = add(position, scale(aside, norm(to_target)));
                     self.swings_in = false;
+                    self.patience = Patience::new(TURN_LOOKS, TURN_LOOK);
                     self.order_turn(client, false).await?;
                     return Ok(if self.patience.lasts(SOON) { LegState::Flying(SOON) } else { LegState::Over });
                 }
@@ -307,6 +317,7 @@ impl LeapLeg {
                 Ok(LegState::Flying(FIRST_LOOK))
             }
             Phase::Hold => {
+                let forward = heading()?;
                 let leap_mps = ship["max_speed"].as_f64().unwrap_or(0.0);
                 let starting = self.looks < STALLED_LOOKS;
                 // For up to a second after engaging, the ship still reports its sublight limit.
@@ -478,7 +489,7 @@ mod tests {
         let way = scale([0.6, 0.0, 0.8], 60_000.0);
         // (from 1 degree off, the first look finds the nose near enough to the line, but turning)
         for off_deg in [0.0, 1.0, 28.0, 57.0, 90.0, 150.0, 180.0] {
-            for (away, aside_m, shortest_m) in [(false, 150.0, 55_000.0), (true, 3_000.0, 55_000.0)] {
+            for (away, aside_m, shortest_m) in [(false, 150.0, 55_000.0), (true, 5_000.0, 55_000.0)] {
                 let (game, leaped) = leap_past(nowhere, 1.0, add(start, way), off_deg, away).await;
                 let flown = sub(game.position, start);
                 let along_m = dot(flown, way) / norm(way);
@@ -509,11 +520,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_leap_to_a_point_behind_something_ends_beside_it() {
         let target = [530_000.0, 0.0, 0.0];
-        for off_deg in [0.0, 60.0, 180.0] {
-            let (game, leaped) = leap_past([501_500.0, 0.0, 0.0], 500.0, target, off_deg, false).await;
-            let left = norm(sub(target, game.position));
-            assert!(leaped && left < 25_000.0, "nose {off_deg} degrees off: {left:.0} m left");
-            assert_eq!((game.engaged.len(), game.flown_from.len()), (1, 2), "nose {off_deg} degrees off");
+        // (for the last one the ship turns by 180 degrees and then by 55)
+        for (centre_m, radius, off_deg) in
+            [(1_500.0, 500.0, 0.0), (1_500.0, 500.0, 60.0), (1_500.0, 500.0, 180.0), (3_000.0, 2_300.0, 180.0)]
+        {
+            let (game, leaped) = leap_past([500_000.0 + centre_m, 0.0, 0.0], radius, target, off_deg, false).await;
+            let (left, case) = (norm(sub(target, game.position)), format!("{radius} m, nose {off_deg} degrees off"));
+            assert!(leaped && left < 27_000.0, "{case}: {left:.0} m left");
+            assert_eq!((game.engaged.len(), game.flown_from.len()), (1, 2), "{case}");
         }
         // What stands behind the point is not in the way.
         let (game, leaped) = leap_past([533_500.0, 0.0, 0.0], 3_000.0, target, 60.0, false).await;

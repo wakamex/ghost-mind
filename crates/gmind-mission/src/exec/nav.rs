@@ -276,10 +276,7 @@ pub async fn fly_rock_waypoints(
             }
             ctx.lease.tick(client).await;
 
-            let snap = read_safety_snapshot(client, &ctx.limits).await?;
-            if let Some(pos) = snap.position {
-                ctx.record_position(snap.solar_system_id, pos);
-            }
+            let snap = ctx.read(client).await?;
             if let SafetyVerdict::Refuse(reasons) =
                 evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
             {
@@ -698,10 +695,7 @@ async fn travel(
     let mut leg_since = tokio::time::Instant::now();
 
     loop {
-        let snap = read_safety_snapshot(client, &ctx.limits).await?;
-        if let Some(pos) = snap.position {
-            ctx.record_position(snap.solar_system_id, pos);
-        }
+        let snap = ctx.read(client).await?;
         if let SafetyVerdict::Refuse(reasons) =
             evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
         {
@@ -850,7 +844,7 @@ async fn travel(
         };
         let to = to.clone();
         let mut leg = TravelLeg { leap, target: leg_target, to, gap_m, recharging_for_mps, tau_s };
-        let flown = leg.fly(client, ctx).await;
+        let flown = leg.fly(client, snap, ctx).await;
         if let Some(ref mut leap) = leg.leap {
             leap.release(client).await;
             leaps_used += usize::from(leap.engaged());
@@ -873,10 +867,11 @@ struct TravelLeg {
 
 impl TravelLeg {
     /// Flies until the ship arrives, its flight ends, or the travel should choose its next leg. A Leap may
-    /// still be held when this returns an error.
+    /// still be held when this returns an error. `snap` is the last look at the ship.
     async fn fly(
         &mut self,
         client: &mut impl GhostClient,
+        mut snap: SafetySnapshot,
         ctx: &mut ExecContext<'_>,
     ) -> Result<()> {
         let options = ctx.options;
@@ -907,38 +902,54 @@ impl TravelLeg {
                 .await);
             }
             // A Leap leg ends by itself, after up to 5 minutes.
+            let mut is_woken = false;
             if self.leap.is_some() {
-                let _ = client.wait_event(&[], wait).await;
+                let event = client.wait_event(&[], wait.min(ctx.look_due())).await;
+                is_woken = event.is_ok_and(|event| event.is_some());
             } else if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
                 return Ok(());
             }
             ctx.lease.tick(client).await;
 
-            let snap = read_safety_snapshot(client, &ctx.limits).await?;
-            if let Some(pos) = snap.position {
-                ctx.record_position(snap.solar_system_id, pos);
-            }
-            if let SafetyVerdict::Refuse(reasons) =
-                evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
-            {
-                if let Some(ref mut leap) = self.leap {
-                    leap.release(client).await;
+            // The looks of a Leap are closer together. With a look at the ship's company beside each of them, the
+            // connection would run out of room for requests.
+            if self.leap.is_none() || is_woken || ctx.look_due().is_zero() {
+                snap = ctx.read(client).await?;
+                if let SafetyVerdict::Refuse(reasons) =
+                    evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
+                {
+                    if let Some(ref mut leap) = self.leap {
+                        leap.release(client).await;
+                    }
+                    return Err(handle_inflight_abort(
+                        client,
+                        &snap,
+                        "aborted during multi-hop travel",
+                        &reasons,
+                        options,
+                    )
+                    .await);
                 }
-                return Err(handle_inflight_abort(
-                    client,
-                    &snap,
-                    "aborted during multi-hop travel",
-                    &reasons,
-                    options,
-                )
-                .await);
             }
 
-            // The destination going by at Leap speed is not an arrival.
-            if !self.leap.as_ref().is_some_and(LeapLeg::leaping)
-                && let Some(pos) = snap.position
-            {
-                let to_go_m = norm(sub(self.to.center, pos)) - self.to.radius - self.gap_m;
+            let to_go_m = |pos: Vec3| norm(sub(self.to.center, pos)) - self.to.radius - self.gap_m;
+            if let Some(ref mut leap) = self.leap {
+                let state = leap.look(client).await?;
+                // The destination going by at Leap speed is not an arrival.
+                let has_arrived = leap.slow_at().is_some_and(|pos| to_go_m(pos) <= 50.0);
+                match state {
+                    LegState::Refused(err) => {
+                        self.leap = None;
+                        wait = poll;
+                        log_sublight_leg(options, &snap, self.target, &format!("Leap refused: {err:#}"));
+                    }
+                    LegState::Flying(next) | LegState::Coasting(next) if !has_arrived => wait = next.min(poll),
+                    _ => return Ok(()),
+                }
+                continue;
+            }
+            if let Some(pos) = snap.position {
+                let to_go_m = to_go_m(pos);
                 if to_go_m <= 50.0 {
                     return Ok(());
                 }
@@ -954,21 +965,9 @@ impl TravelLeg {
                     wait = wait.min(recharge.due(missing_mj, poll));
                 }
             }
-            if let Some(ref mut leap) = self.leap {
-                match leap.look(client).await? {
-                    LegState::Flying(next) | LegState::Coasting(next) => wait = next.min(poll),
-                    LegState::Over => return Ok(()),
-                    LegState::Refused(err) => {
-                        self.leap = None;
-                        wait = poll;
-                        log_sublight_leg(options, &snap, self.target, &format!("Leap refused: {err:#}"));
-                    }
-                }
-            } else {
-                let flight = client.call("get_flight_input", json!({})).await?;
-                if flight["guided"]["flight"].is_null() {
-                    return Ok(());
-                }
+            let flight = client.call("get_flight_input", json!({})).await?;
+            if flight["guided"]["flight"].is_null() {
+                return Ok(());
             }
         }
     }
@@ -1780,10 +1779,25 @@ mod tests {
         let opts = RunOptions { detour_hook, ..RunOptions::default() };
         let mut ctx = ExecContext::new(0.0, &opts);
         let done = travel_into_reach(&mut game, wreck, 2_400.0, &mut ctx).await.unwrap();
-        let left = norm(sub(wreck, game.position));
-        assert!(left <= 2_450.0, "{distance_m} m: ended {left:.0} m away, {done}");
+        let (left, mps) = (norm(sub(wreck, game.position)), norm(game.velocity));
+        assert!(left <= 2_450.0 && mps < 200.0, "{distance_m} m: ended {left:.0} m away at {mps:.0} m/s, {done}");
         assert_eq!(done["leaps_used"], json!(1), "{distance_m} m: {done}");
         game
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hit_during_a_leap_is_noticed_at_once() {
+        let (start, far) = ([500_000.0, 0.0, 0.0], [500_000.0, 0.0, 200_000.0]);
+        // (without news the ship looks at its company every 2 s)
+        for hit_s in [8.0, 9.0] {
+            let mut game = LeapGame::new(start, far, 0.0);
+            game.hits = vec![(hit_s, 300.0)];
+            let opts = RunOptions::default();
+            let mut ctx = ExecContext::new(0.0, &opts);
+            travel_point_multihop(&mut game, far, POINT_GAP_M, &mut ctx).await.unwrap_err();
+            let after_s = game.released[0].0 - hit_s;
+            assert!((0.0..0.6).contains(&after_s), "hit at {hit_s} s: let the Leap go {after_s:.2} s after that");
+        }
     }
 
     #[cfg(unix)]

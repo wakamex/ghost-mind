@@ -1726,7 +1726,8 @@ async fn a_step_added_during_a_flight_goes_first_and_the_mission_then_goes_on() 
 /// Hot in sunlight with no cast drive, and a 6 km rock 60 km off that casts the only shade.
 fn game_with_far_shade() -> (LeapGame, Vec3) {
     let rock = [500_000.0, 0.0, 60_000.0];
-    let mut game = LeapGame::new([500_000.0, 0.0, 0.0], rock, 102.0);
+    // (the way to the shade behind it passes beside the rock)
+    let mut game = LeapGame::new([513_000.0, 0.0, 0.0], rock, 102.0);
     game.rock = Some((rock, 6_000.0));
     (game, add(rock, scale(normalize(rock).unwrap(), 7_200.0)))
 }
@@ -1919,10 +1920,10 @@ async fn an_order_that_waits_for_the_end_of_a_leap_goes_with_its_mission() {
     let print = |id: &'static str| (id, prints(20));
     let mut drop_at_s = f64::INFINITY;
     for is_dropped in [false, true] {
-        let mut game = LeapGame::new(far, gate, 0.0);
+        let mut game = LeapGame::new(far, gate, 90.0);
         game.gate = Some((gate, 18_200.0));
         // The first job is collected as the Leap begins, so the order for the second has to wait.
-        game.printer.borrow_mut().job_s = Some(1.0);
+        game.printer.borrow_mut().job_s = Some(0.2);
         let all = vec![jump(), print("prints"), print("others")];
         let (_, log) = watch_change(&mut game, "drop_in_leap", drop_at_s, all, vec![jump(), print("others")]).await;
         let (from_s, to_s) = (game.engaged[0].0, game.released[0].0);
@@ -2585,7 +2586,8 @@ fn run_low_on_fuel(game: &mut LeapGame) {
     game.fuel_kg = 100.0;
     let fuel = json!({"items": [{"item_id": 5001, "type_name": "D-Fuel", "type_id": 98667, "quantity": 100.0}]});
     game.mock.set_default("list_cargo", fuel);
-    game.mock.set_default("refuel", json!({"loads": 1, "pending": false}));
+    // That fills the bays, so not all of it goes in.
+    game.mock.set_default("refuel", json!({"loads": 1, "pending": false, "amount": 60.0, "requested": 100.0}));
 }
 
 /// Runs the daemon with `steps` put on its stack after 10 s.
@@ -3381,18 +3383,22 @@ async fn a_call_that_stays_open_is_named_and_one_without_an_answer_ends_the_sess
 #[tokio::test(start_paused = true)]
 async fn a_jump_neither_ends_the_session_nor_counts_as_strain_to_escape() {
     let gate = [500_000.0, 0.0, 0.0];
-    let mut game = LeapGame::new([520_000.0, 0.0, 0.0], gate, 0.0);
-    game.gate = Some((gate, 18_200.0));
-    game.call("jump", json!({"ball_id": "gate-1"})).await.unwrap();
-    let dir = temp_dir("jump_by_hand");
-    let (_, log) = Box::pin(watch_session(&mut game, &dir, 25, None)).await.unwrap();
-    let atlas = ghost_world::atlas::Atlas::load(&dir.join("atlas.json")).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(game.jump_stage(), 4, "the ticks did not cover the whole jump");
-    let route = atlas.shortest_gate_route(30_000_001, 30_000_002).expect("the atlas knows the gate");
-    assert_eq!(route, [(30_000_002, "SYS-B".to_owned())]);
-    let named = |name: &str| log.iter().filter(|r| r["name"] == name).count();
-    assert_eq!((named("gate_jump"), named("arbiter"), game.plots.len()), (1, 0, 0), "{log:#?}");
+    // The game has also been seen to hang for minutes while it loads a system.
+    for (hangs_s, ticks) in [(0.0, 25), (60.0, 85)] {
+        let mut game = LeapGame::new([520_000.0, 0.0, 0.0], gate, 0.0);
+        game.gate = Some((gate, 18_200.0));
+        game.call("jump", json!({"ball_id": "gate-1"})).await.unwrap();
+        game.jump_times.iter_mut().skip(2).for_each(|at| *at += hangs_s);
+        let dir = temp_dir("jump_by_hand");
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, ticks, None)).await.unwrap();
+        let atlas = ghost_world::atlas::Atlas::load(&dir.join("atlas.json")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(game.jump_stage(), 4, "the ticks did not cover the whole jump");
+        let route = atlas.shortest_gate_route(30_000_001, 30_000_002).expect("the atlas knows the gate");
+        assert_eq!(route, [(30_000_002, "SYS-B".to_owned())]);
+        let named = |name: &str| log.iter().filter(|r| r["name"] == name).count();
+        assert_eq!((named("gate_jump"), named("arbiter"), game.plots.len()), (1, 0, 0), "{log:#?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

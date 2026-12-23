@@ -1445,17 +1445,20 @@ async fn fly_backup_leg(
         let Some(end) = flight_end(client).await else {
             continue;
         };
+        let ends_there = end.starts_with("arrived") || end.starts_with("blocked");
+        if to_shade && ends_there {
+            // (the game calls a flight over while the ship still does up to 27 m/s)
+            let ship = client.call("get_ship_state", json!({})).await.unwrap_or_default();
+            if ship["speed"].as_f64().is_some_and(|mps| mps >= 1.0) {
+                continue;
+            }
+        }
         let look = read_safety_snapshot(client, &options.limits).await;
         let Some(look) = look.ok().filter(|_| to_shade) else {
             break;
         };
         if look.is_shaded(options.limits.sunlit_k) {
             return (true, leap_used);
-        }
-        let ends_there = end.starts_with("arrived") || end.starts_with("blocked");
-        // (the game calls a flight over while the ship still does up to 27 m/s)
-        if ends_there && look.speed >= 1.0 {
-            continue;
         }
         if ends_there {
             options.no_shade.add(client, options.active_goal_id.as_deref(), &look, point, &end);
