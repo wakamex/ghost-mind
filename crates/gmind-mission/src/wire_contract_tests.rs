@@ -35,6 +35,19 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
+/// A daemon that keeps its files in the folder of a test and leaves the user's own atlas and overlay alone.
+fn daemon_in(dir: &std::path::Path, max_ticks: u64) -> DaemonConfig {
+    DaemonConfig {
+        control_file: dir.join("control.json"),
+        status_file: dir.join("status.json"),
+        atlas_path: Some(dir.join("atlas.json")),
+        overlay_path: None,
+        tick_interval: Duration::ZERO,
+        max_ticks,
+        ..DaemonConfig::with_defaults(dir.join("stack.toml")).unwrap()
+    }
+}
+
 fn real_stillness_modules(cast_gear_online: bool) -> serde_json::Value {
     json!({
         "modules": [
@@ -177,11 +190,7 @@ async fn live_wire_replay_frail_mycena_arbiter_casts_away_with_real_stillness_pa
         json!({"arrival": {"outcome": "arrived", "off_m": 8.0}, "charging": false, "phase": null, "plot": null}),
     );
 
-    let mut cfg = DaemonConfig::with_defaults(dir.join("stack.toml")).unwrap();
-    cfg.control_file = dir.join("control.json");
-    cfg.status_file = dir.join("status.json");
-    cfg.tick_interval = Duration::ZERO;
-    cfg.max_ticks = 1;
+    let cfg = daemon_in(&dir, 1);
     let opts = RunOptions {
         poll_interval: Duration::ZERO,
         limits: SafetyLimits {
@@ -231,11 +240,7 @@ async fn live_wire_replay_frail_mycena_without_cast_gear_activates_real_leap_mod
         json!({"forward": [0.0, 0.0, 1.0], "guided": {"flight": "fly_to"}}),
     );
 
-    let mut cfg = DaemonConfig::with_defaults(dir.join("stack.toml")).unwrap();
-    cfg.control_file = dir.join("control.json");
-    cfg.status_file = dir.join("status.json");
-    cfg.tick_interval = Duration::from_secs(1);
-    cfg.max_ticks = 2;
+    let cfg = DaemonConfig { tick_interval: Duration::from_secs(1), ..daemon_in(&dir, 2) };
     let opts = RunOptions {
         poll_interval: Duration::ZERO,
         limits: SafetyLimits {
@@ -732,11 +737,7 @@ async fn sunlit_goal_failed_seeks_shade_automatically_never_parks_sunlit() {
         gmind_client::GameError::new(-32602, "invalid_params", "synthetic fatal mission error"),
     );
 
-    let mut cfg = DaemonConfig::with_defaults(stack_path).unwrap();
-    cfg.control_file = dir.join("control.json");
-    cfg.status_file = dir.join("status.json");
-    cfg.tick_interval = Duration::ZERO;
-    cfg.max_ticks = 2;
+    let cfg = daemon_in(&dir, 2);
 
     let _ = run_arbiter_daemon_session(
         &mut client,
@@ -1434,11 +1435,7 @@ async fn build_3871971_break_chance_break_warning_held_still_locus_and_other_fue
 #[tokio::test]
 async fn strain_is_escaped_only_once_its_grace_outgrows_that_of_a_change_of_system() {
     let dir = temp_dir("strain");
-    let mut cfg = DaemonConfig::with_defaults(dir.join("stack.toml")).unwrap();
-    cfg.control_file = dir.join("control.json");
-    cfg.status_file = dir.join("status.json");
-    cfg.tick_interval = Duration::ZERO;
-    cfg.max_ticks = 2;
+    let cfg = daemon_in(&dir, 2);
     let opts = RunOptions {
         poll_interval: Duration::ZERO,
         limits: SafetyLimits { self_character_id: Some(1000001), ..SafetyLimits::default() },
@@ -1590,11 +1587,7 @@ async fn harvest_parked_ok_verifies_null_speed_ships_and_blocks_movers_or_excess
         json!({"items": [{"item_id": 1000000000799u64, "type_name": "Tetrataenite", "quantity": 2.0}]}),
     );
 
-    let mut cfg = DaemonConfig::with_defaults(stack_path).unwrap();
-    cfg.control_file = dir.join("control.json");
-    cfg.status_file = dir.join("status.json");
-    cfg.tick_interval = Duration::ZERO;
-    cfg.max_ticks = 2;
+    let cfg = daemon_in(&dir, 2);
     let opts = RunOptions {
         poll_interval: Duration::ZERO,
         limits: SafetyLimits {
@@ -1717,11 +1710,7 @@ async fn emptying_stack_clears_completed_mission_so_re_adding_same_id_reruns_it(
         json!({"arrival": null, "charging": false, "phase": null, "plot": null}),
     );
 
-    let mut cfg = DaemonConfig::with_defaults(stack_path.clone()).unwrap();
-    cfg.control_file = dir.join("control.json");
-    cfg.status_file = dir.join("status.json");
-    cfg.tick_interval = Duration::ZERO;
-    cfg.max_ticks = 2;
+    let mut cfg = daemon_in(&dir, 2);
     let opts = RunOptions {
         poll_interval: Duration::ZERO,
         limits: SafetyLimits {
