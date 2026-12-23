@@ -188,7 +188,7 @@ impl LogSink {
     pub fn flush(&self) {
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
         if self.tx.try_send(WriterMsg::Flush(ack_tx)).is_ok() {
-            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+            let _ = ack_rx.recv_timeout(Duration::from_secs(30));
         }
     }
 

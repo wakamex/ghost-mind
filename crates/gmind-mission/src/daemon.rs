@@ -2603,12 +2603,17 @@ pub(crate) fn now_ms() -> u64 {
     wall_clock_ms()
 }
 
-/// Moves with the clock of the test's runtime, which stands still but for what the test waits for.
+/// Moves with the clock of the test's runtime, which stands still but for what the test waits for. It starts in the
+/// first hour of the day, because the log goes on in a new file at midnight, and some tests last for hours by this clock.
 #[cfg(test)]
 pub(crate) fn now_ms() -> u64 {
     use tokio::time::Instant;
+    const HOUR_MS: u64 = 3_600_000;
     thread_local! {
-        static START: (u64, Instant) = (wall_clock_ms(), Instant::now());
+        static START: (u64, Instant) = {
+            let ms = wall_clock_ms();
+            (ms - ms % (24 * HOUR_MS) + ms % HOUR_MS, Instant::now())
+        };
     }
     START.with(|(ms, start)| ms + start.elapsed().as_millis() as u64)
 }
