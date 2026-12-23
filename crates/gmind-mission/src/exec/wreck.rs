@@ -55,12 +55,14 @@ pub const DEFAULT_LOOT_STANDOFF_M: f64 = 2_400.0;
 const DEAD_RAIDER_DETOUR_M: f64 = 40_000.0;
 /// Farther than anything the game lists around the ship.
 const EVERYWHERE_M: f64 = 1.0e9;
-/// Time from one exchange of a system's wrecks to the next. The game puts out new ones everywhere in the system at
-/// once, 65 to 70 minutes after the last time, and nothing tells of it from afar.
-const EXCHANGE_MS: u64 = 68 * 60_000;
+/// The shortest time from one exchange of a system's wrecks to the next. The game puts out new ones everywhere in the
+/// system at once, 63 to 71 minutes after the last time, and nothing tells of it from afar. The time stays about the
+/// same until the server restarts. Rounds that come more often than the exchanges find nothing new once in a while.
+/// Those that come less often fall back until one after another runs into an exchange and misses some of the wrecks.
+const EXCHANGE_MS: u64 = 63 * 60_000;
 /// Time after the start of a round that met no new wrecks until the next, because it came too early. That puts the
-/// ones after it between two exchanges, where it does not matter that these vary. No round comes any sooner.
-const SOONEST_MS: u64 = 45 * 60_000;
+/// ones after it between two exchanges, with time to wait for the ship before the next. No round comes any sooner.
+const SOONEST_MS: u64 = 40 * 60_000;
 
 /// Expected salvage score (Feral Data equivalents) by container type name.
 pub fn expected_wreck_yield(type_name: &str) -> f64 {
@@ -784,13 +786,13 @@ mod tests {
     fn the_next_round_comes_when_the_system_should_have_new_wrecks() {
         const MIN: u64 = 60_000;
         for (what, last_due, started, new_wrecks, due, known) in [
-            ("the first one", None, 10, 2, 78, vec!["a"]),
-            ("on time", Some(78), 78, 2, 146, vec!["a"]),
-            ("held up by another mission", Some(78), 98, 2, 146, vec!["a"]),
-            ("held up for so long that the next would come too soon", Some(78), 104, 2, 214, vec!["a"]),
-            ("held up for hours", Some(78), 300, 2, 350, vec!["a"]),
-            ("too early", Some(78), 80, 0, 125, vec!["a", "old"]),
-            ("too early, the first one", None, 10, 0, 55, vec!["a"]),
+            ("the first one", None, 10, 2, 73, vec!["a"]),
+            ("on time", Some(73), 73, 2, 136, vec!["a"]),
+            ("held up by another mission", Some(73), 95, 2, 136, vec!["a"]),
+            ("held up for so long that the next would come too soon", Some(73), 97, 2, 199, vec!["a"]),
+            ("held up for hours", Some(73), 300, 2, 388, vec!["a"]),
+            ("too early", Some(73), 75, 0, 115, vec!["a", "old"]),
+            ("too early, the first one", None, 10, 0, 50, vec!["a"]),
         ] {
             let last = last_due.map(|due| NextRound {
                 due_ms: due * MIN,
@@ -807,20 +809,29 @@ mod tests {
 
     #[test]
     fn rounds_that_repeat_miss_few_of_the_new_wrecks() {
-        const MIN: u64 = 60_000;
-        // Every third round has to wait 10 minutes for the ship.
-        let (mut out, mut goes_ms, mut found, mut last) = (0, 0, 0, None);
-        for round in 0..1_000 {
-            let started_ms = last.as_ref().map_or(0, |next: &NextRound| next.due_ms) + (round % 3 / 2) * 10 * MIN;
-            let mut new_wrecks = 0;
-            while goes_ms <= started_ms {
-                (out, new_wrecks) = (out + 1, 1);
-                goes_ms += 65 * MIN + out * 7_919 % 301 * 1_000;
+        // The times between two exchanges on four days. Each brings 8 wrecks, and a round visits one a minute.
+        for (apart_s, late_s, percent) in
+            [3_789, 3_831, 3_972, 4_242].into_iter().flat_map(|apart_s| [(apart_s, 0, 100), (apart_s, 1_200, 93)])
+        {
+            let (mut next_s, mut out, mut left, mut looted, mut last) = (0, 0, 0, 0, None);
+            for round in 0..1_000 {
+                let due_s = last.as_ref().map_or(0, |next: &NextRound| next.due_ms / 1_000);
+                // Every fifth round has to wait for the ship.
+                let started_s = due_s + round % 5 / 4 * late_s;
+                let mut new_wrecks = 0;
+                for minute in 0..8 {
+                    while next_s <= started_s + 60 * minute {
+                        (next_s, out, left) = (next_s + apart_s, out + 8, 8);
+                    }
+                    let found = 1.min(left);
+                    (left, new_wrecks) = (left - found, new_wrecks + found);
+                }
+                looted += new_wrecks;
+                let found = json!({"new_wrecks": new_wrecks, "visited": []});
+                last = Some(NextRound::after(&found, started_s * 1_000, 7, last));
             }
-            found += new_wrecks;
-            last = Some(NextRound::after(&json!({"new_wrecks": new_wrecks, "visited": []}), started_ms, 7, last));
+            assert!(looted * 100 >= out * percent, "{looted} of {out} when {apart_s} s apart and {late_s} s late");
         }
-        assert!(found * 100 > out * 95, "found {found} of {out}");
     }
 
     #[tokio::test(start_paused = true)]

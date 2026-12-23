@@ -6419,8 +6419,8 @@ mod tests {
         assert_eq!(named(&log, "mission_done"), [json!({"goal_id": "trip"})], "{:?}", named(&log, "goal_error"));
         assert_eq!((named(&log, "round_done").len(), &game.looted[..]), (1, &["first"][..]));
 
-        // It finds only what it knows after 68 minutes, and what is new 45 minutes later.
-        for (until_min, looted) in [(67.5, vec!["first"]), (111.0, vec!["first"]), (112.5, vec!["first", "second"])] {
+        // It finds only what it knows after 63 minutes, and what is new 40 minutes later.
+        for (until_min, looted) in [(62.5, vec!["first"]), (101.0, vec!["first"]), (102.5, vec!["first", "second"])] {
             game.pass(until_min * 60.0 - game.time_s).await;
             Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
             assert_eq!(game.looted, looted, "after {until_min} min");
@@ -6430,7 +6430,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let rounds = named(&log, "round_done");
         assert_eq!(rounds.len(), 3, "{rounds:?}");
-        for (round, (new_wrecks, pace_s)) in rounds.iter().zip([(2, 68.0 * 60.0), (0, 45.0 * 60.0), (1, 68.0 * 60.0)]) {
+        for (round, (new_wrecks, pace_s)) in rounds.iter().zip([(2, 63.0 * 60.0), (0, 40.0 * 60.0), (1, 63.0 * 60.0)]) {
             // The time goes by the start of a round, and each took some seconds.
             let took_s = pace_s - round["next_in_s"].as_f64().unwrap();
             assert_eq!((&round["found"]["new_wrecks"], (1.0..30.0).contains(&took_s)), (&json!(new_wrecks), true), "{round}");
@@ -6477,7 +6477,7 @@ mod tests {
             assert_eq!(norm(sub(game.position, home)) < 700.0, !is_home_shut, "{tag}: at {:?}", game.position);
             assert_eq!((state.goals.len(), named(&log, "goal_failed").len()), (1, 0), "{tag}");
             // The next comes at its time, or sooner after one that met no new wrecks.
-            let pace_min = if visited.is_empty() { 45.0 } else { 68.0 };
+            let pace_min = if visited.is_empty() { 40.0 } else { 63.0 };
             let due_s = (state.goals[0].next_round().unwrap().due_ms - start_ms) as f64 / 1_000.0;
             assert!((0.0..10.0).contains(&(due_s - pace_min * 60.0)), "{tag}: due after {due_s} s");
 
@@ -6501,7 +6501,7 @@ mod tests {
         let start_ms = 1_800_000_000_000;
         assert!(book_round(&mut state, "rounds", Err("displaced by escape"), start_ms, 7, &options));
         let booked = state.goals[0].next_round().cloned().unwrap();
-        assert_eq!((booked.due_ms, state.goals[0].comes_home()), (start_ms + 45 * 60_000, true));
+        assert_eq!((booked.due_ms, state.goals[0].comes_home()), (start_ms + 40 * 60_000, true));
         // The ship hid for half an hour first.
         assert!(book_round(&mut state, "rounds", Ok(&json!({})), start_ms + 30 * 60_000, 7, &options));
         assert_eq!(state.goals[0].next_round(), Some(&NextRound { ended_early: None, ..booked }));
