@@ -33,6 +33,10 @@ gmind comms inbox --sync --unread
 
 `--tribe` sends to everyone on your roster, up to 10 people, and a message can hold up to 32 KiB. `send` reports which relays took each copy, and fails when a receiver has published no relay list or none of their relays takes the message.
 
+## Phone apps
+
+A member can use a phone app for Nostr's private messages instead of `gmind comms`. Add the app's `npub1...` to your roster as for anyone else. [0xchat](https://0xchat.com/) is the one tested so far, and messages between two people work both ways. It shows a message to the whole tribe (`--tribe`) as a private one from its sender, does not name the other receivers, and sends the answer to that sender only. So say in the text that a message went to everyone, and pass on an answer that the others need.
+
 ## Wake an agent
 
 `gmind comms watch` keeps listening, and also fetches what arrived while it was off. With `--hook CMD` it runs your command for a new message, with the message as JSON on standard input.
