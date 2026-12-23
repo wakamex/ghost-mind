@@ -23,7 +23,7 @@ use crate::runner::{
 use crate::safety::{
     SafetySnapshot, SafetyVerdict, evaluate_inflight, evaluate_preflight, read_safety_snapshot,
 };
-use crate::step::{ModuleTarget, Step};
+use crate::step::{ModuleTarget, Step, refuse_repeating};
 use anyhow::{Context, Result, bail};
 use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
@@ -455,6 +455,7 @@ pub fn merge_mission_stack(
                 sm.id
             );
         }
+        refuse_repeating(&sm.mission.steps).with_context(|| format!("stacked mission \"{}\"", sm.id))?;
         let report = lint_mission(&sm.mission, LintOptions { strict: true });
         if report.has_errors() {
             let errs: Vec<String> = report
@@ -1808,6 +1809,9 @@ allow actions craft
 craft "Emergency Printer" recipe=99 runs=1
 "#,
         );
+        let repeats = "mission \"Rounds\"\nformat 1\nallow scopes observe, nav, cargo\nallow actions wreck_round\n---\nwreck_round repeat\n";
+        let refused = merge_mission_stack(&[craft_b.clone(), make_mission("Rounds", 1, repeats)]).unwrap_err();
+        assert!(format!("{refused:#}").contains("only the daemon does"), "{refused:#}");
         let (_s2, merged2, conflicts2) = merge_mission_stack(&[craft_b, craft_p1]).unwrap();
         assert!(
             conflicts2

@@ -237,6 +237,9 @@ fn printer_takes_s(command: &str) -> Option<f64> {
     }
 }
 
+/// Id, group and place of some wrecks.
+pub type Wrecks = Vec<(&'static str, &'static str, Vec3)>;
+
 /// The mining beam while it is on.
 #[derive(Clone, Copy)]
 struct Beam {
@@ -338,8 +341,9 @@ pub(crate) struct LeapGame {
     pub pitch: f64,
     /// Time an order takes to reach the ship.
     pub order_s: f64,
-    /// Id, group and place of the wrecks to find and loot.
-    pub wrecks: Vec<(&'static str, &'static str, Vec3)>,
+    /// The wrecks to find and loot, and those that take their place at a time, the next ones first.
+    pub wrecks: Wrecks,
+    pub exchanges: Vec<(f64, Wrecks)>,
     /// Ids of the wrecks that only a scan shows from afar, and of those it shows for `FLEETING_S`.
     pub hidden: Vec<&'static str>,
     pub fleeting: Vec<&'static str>,
@@ -616,6 +620,7 @@ impl LeapGame {
             pitch: 0.0,
             order_s: 0.25,
             wrecks: Vec::new(),
+            exchanges: Vec::new(),
             hidden: Vec::new(),
             fleeting: Vec::new(),
             looted: Vec::new(),
@@ -1067,6 +1072,9 @@ impl LeapGame {
 
     /// What the game does by itself, with the events that tell of it.
     fn happen(&mut self) {
+        if self.exchanges.first().is_some_and(|(at, _)| self.time_s >= *at) {
+            self.wrecks = self.exchanges.remove(0).1;
+        }
         if let Some((_, act)) = self.then.take_if(|(at, _)| self.time_s >= *at) {
             act();
         }
@@ -1588,7 +1596,8 @@ impl LeapGame {
                         "distance": norm(sub(position, self.position)), "lootable": true
                     })
                 });
-                let gate = self.gate.filter(|_| self.jump_stage() == 0).map(|(centre, radius)| json!({
+                let shows_gate = self.jump_stage() == 0 && args["lootable_only"] != true;
+                let gate = self.gate.filter(|_| shows_gate).map(|(centre, radius)| json!({
                     "ball_id": "gate-1", "group_name": "Stargate", "name": "Stargate (SYS-B)",
                     "item_id": 9, "distance": norm(sub(centre, self.position)) - radius
                 }));

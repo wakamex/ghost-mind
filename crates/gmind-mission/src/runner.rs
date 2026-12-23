@@ -44,7 +44,7 @@ use ghost_world::cast::{
     CastProgress, CastQuoteVerdict, CastStatus, HOP_MIN_M, cast_arrival_failure_reason,
     evaluate_cast_quote, evaluate_hop_quote, next_cast_action, parse_cast_quote, parse_cast_status,
 };
-use crate::step::{MissionStep, ModuleTarget, Step, Target, TypeTarget};
+use crate::step::{MissionStep, ModuleTarget, Step, Target, TypeTarget, refuse_repeating};
 use crate::telemetry::LogSink;
 use anyhow::{Context, Result, bail};
 use ghost_world::safety_filter::{ChainState, ProposedAction, SafetyContact, WorldState};
@@ -135,6 +135,8 @@ pub struct RunOptions {
     pub rocks_seen: Arc<RocksSeen>,
     /// Where the ship was to find shade and stood in the sun, shared in the same way.
     pub no_shade: Arc<NoShade>,
+    /// The wrecks that a round leaves out, because one before it has been to them.
+    pub known_wrecks: Vec<String>,
 }
 
 impl Default for RunOptions {
@@ -167,6 +169,7 @@ impl Default for RunOptions {
             faces: Arc::default(),
             rocks_seen: Arc::default(),
             no_shade: Arc::default(),
+            known_wrecks: Vec::new(),
         }
     }
 }
@@ -320,6 +323,9 @@ pub async fn run_mission(
 ) -> Result<RunReport> {
     if steps.is_empty() {
         bail!("cannot run an empty mission");
+    }
+    if !options.dry_run {
+        refuse_repeating(steps)?;
     }
 
     for (idx, ms) in steps.iter().enumerate() {
@@ -714,6 +720,7 @@ async fn plan_step_dry_run(
             lookouts,
             return_to,
             room,
+            repeat,
             ..
         } => {
             json!({
@@ -721,6 +728,7 @@ async fn plan_step_dry_run(
                 "lookouts": lookouts.len(),
                 "return_to": return_to,
                 "room": room,
+                "repeat": repeat,
             })
         }
         Step::KiteDrill {
@@ -1333,7 +1341,6 @@ pub(crate) async fn execute_step(
                     cast_over_m: *cast_over_m,
                     nearby_m: *nearby_m,
                     scanner_id: *scanner_id,
-                    skip_ids: &[],
                 },
                 &mut ctx,
             )
@@ -3563,6 +3570,18 @@ mod tests {
             assert_eq!((report.preflight.hull_damage, game.ship.hull_damage), (0.0, 65.3));
             assert_eq!(report.steps[1].detail["guard_resumes"], Value::Null, "{board}");
         }
+    }
+
+    #[tokio::test]
+    async fn only_the_daemon_flies_a_round_that_repeats() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        let steps = parse_mission_str(r#"[{"do": "undock"}, {"do": "wreck_round", "repeat": true}]"#).unwrap();
+        let refused = run_mission(&mut client, &steps, &RunOptions::default()).await.unwrap_err();
+        assert!(refused.to_string().starts_with("step 1 (wreck_round) repeats, which only the daemon does"), "{refused}");
+        assert!(client.history().is_empty(), "{:?}", client.history());
+        let plan = run_mission(&mut client, &steps, &RunOptions { dry_run: true, ..RunOptions::default() }).await;
+        assert_eq!(plan.unwrap().steps[1].detail["repeat"], true);
     }
 
     fn seed_safe_space(client: &mut MockClient) {

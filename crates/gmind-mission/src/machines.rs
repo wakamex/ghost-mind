@@ -13,7 +13,7 @@ use crate::daemon::{EventSignals, now_ms};
 use crate::runner::RunOptions;
 use anyhow::Result;
 use gmind_client::GhostClient;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::future::{Future, pending, poll_fn};
 use std::path::Path;
@@ -54,7 +54,7 @@ pub(crate) struct Flown<T> {
 /// What came of an order, and what the machines do after it.
 #[derive(Default)]
 struct Visit {
-    order: Option<(CommandProposal, Result<()>)>,
+    order: Option<(CommandProposal, Result<Value>)>,
     slots: Option<HashMap<String, IndustrySlot>>,
 }
 
@@ -109,7 +109,7 @@ impl MachineWork<'_> {
             };
             if let Some((order, result)) = visit.order {
                 match result {
-                    Ok(()) => {
+                    Ok(_) => {
                         book_craft(state, slots, &order, options);
                         failures.remove(&order.goal_id);
                     }

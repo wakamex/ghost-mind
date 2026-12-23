@@ -27,6 +27,7 @@ use crate::step::WreckLookout;
 use anyhow::{Context, Result};
 use ghost_world::shapes::{Vec3, add, norm, parse_id_string, scale, sub};
 use gmind_client::GhostClient;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use tokio::time::Instant;
@@ -46,6 +47,12 @@ pub const DEFAULT_LOOT_STANDOFF_M: f64 = 2_400.0;
 const DEAD_RAIDER_DETOUR_M: f64 = 40_000.0;
 /// Farther than anything the game lists around the ship.
 const EVERYWHERE_M: f64 = 1.0e9;
+/// Time from one exchange of a system's wrecks to the next. The game puts out new ones everywhere in the system at
+/// once, 65 to 70 minutes after the last time, and nothing tells of it from afar.
+const EXCHANGE_MS: u64 = 68 * 60_000;
+/// Time after the start of a round that met no new wrecks until the next, because it came too early. That puts the
+/// ones after it between two exchanges, where it does not matter that these vary. No round comes any sooner.
+const SOONEST_MS: u64 = 45 * 60_000;
 
 /// Expected salvage score (Feral Data equivalents) by container type name.
 pub fn expected_wreck_yield(type_name: &str) -> f64 {
@@ -127,7 +134,40 @@ pub struct WreckRoundParams<'a> {
     pub cast_over_m: Option<f64>,
     pub nearby_m: Option<f64>,
     pub scanner_id: Option<u64>,
-    pub skip_ids: &'a [String],
+}
+
+/// When a round that repeats flies again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NextRound {
+    /// The time (Unix ms) by which the system should have new wrecks.
+    pub due_ms: u64,
+    pub solar_system_id: u64,
+    /// The wrecks that the rounds have been to since the last new ones came, for the next to leave out.
+    pub known: Vec<String>,
+}
+
+impl NextRound {
+    /// The round after one that began at `started_ms`, was the `last` one planned and found this.
+    pub(crate) fn after(found: &Value, started_ms: u64, solar_system_id: u64, last: Option<Self>) -> Self {
+        let mut known: Vec<String> = serde_json::from_value(found["visited"].clone()).unwrap_or_default();
+        let (mut due_ms, seen) = last.map_or((started_ms, Vec::new()), |last| (last.due_ms, last.known));
+        let soonest_ms = started_ms + SOONEST_MS;
+        if found["new_wrecks"] == 0 {
+            due_ms = soonest_ms;
+            known.extend(seen);
+        }
+        // The pace goes by when each round was due, because one that had to wait for the ship tells nothing of when
+        // the wrecks came.
+        while due_ms < soonest_ms {
+            due_ms += EXCHANGE_MS;
+        }
+        Self { due_ms, solar_system_id, known }
+    }
+
+    /// Whether the round can go now, which it cannot from another system.
+    pub(crate) fn is_due(&self, now_ms: u64, solar_system_id: u64) -> bool {
+        now_ms >= self.due_ms && solar_system_id == self.solar_system_id
+    }
 }
 
 /// Casts to `short_m` short of `point` when it is farther than `over_m`.
@@ -155,6 +195,8 @@ struct Wreck {
     kind: String,
     position: Vec3,
     dead_raider: bool,
+    /// Whether the game has put it out, and will put out others in its place.
+    spawned: bool,
 }
 
 /// A round under way: how to fly it, the wrecks seen and not yet visited, and the score so far.
@@ -167,6 +209,8 @@ struct Round {
     cast_over_m: f64,
     nearby_m: f64,
     found: BTreeMap<String, Wreck>,
+    visited: Vec<String>,
+    new_wrecks: usize,
     looted: usize,
     raider_skipped: usize,
     /// Why each wreck was left out that the ship did not get to.
@@ -202,8 +246,9 @@ impl Round {
         for obj in objects {
             let kind = obj["type_name"].as_str().unwrap_or("Spawn Container");
             let dead_raider = obj["group_name"] == "Wreck";
+            let spawned = obj["group_name"] == "Spawn Container";
             let is_wreck = dead_raider
-                || obj["group_name"] == "Spawn Container"
+                || spawned
                 || ["Wreck", "Container", "Cache"].iter().any(|word| kind.contains(word));
             if !is_wreck || obj["distance"].as_f64().is_none_or(|d| d > range_m) {
                 continue;
@@ -231,7 +276,7 @@ impl Round {
             };
             let system = ship["solar_system_id"].as_u64().unwrap_or(0);
             if ctx.options.check_destination(system, position).is_ok() {
-                self.found.insert(id, Wreck { kind: kind.to_owned(), position, dead_raider });
+                self.found.insert(id, Wreck { kind: kind.to_owned(), position, dead_raider, spawned });
             }
         }
     }
@@ -279,9 +324,12 @@ impl Round {
                 self.low_fuel = true;
                 break;
             }
-            self.found.remove(&id);
+            if self.found.remove(&id).is_some_and(|wreck| wreck.spawned) {
+                self.new_wrecks += 1;
+            }
             // Never found again, because a wreck that cannot be looted stays in view.
             ctx.emptied_containers.insert(id.clone());
+            self.visited.push(id.clone());
 
             let beside_m = rest_in_reach_m(self.standoff_m);
             let options = ctx.options;
@@ -322,15 +370,14 @@ pub async fn execute_wreck_round(
         cast_over_m: params.cast_over_m.unwrap_or(DEFAULT_CAST_OVER_M),
         nearby_m: params.nearby_m.unwrap_or(DEFAULT_NEARBY_WRECK_SWEEP_M),
         found: BTreeMap::new(),
+        visited: Vec::new(),
+        new_wrecks: 0,
         looted: 0,
         raider_skipped: 0,
         left_out: Vec::new(),
         low_fuel: false,
     };
-
-    for sid in params.skip_ids {
-        ctx.emptied_containers.insert(sid.clone());
-    }
+    ctx.emptied_containers.extend(ctx.options.known_wrecks.iter().cloned());
 
     let scanner_id: Option<Value> = if let Some(id) = params.scanner_id {
         Some(json!(id))
@@ -428,6 +475,8 @@ pub async fn execute_wreck_round(
 
     Ok(json!({
         "lookouts": params.lookouts.len(),
+        "visited": round.visited,
+        "new_wrecks": round.new_wrecks,
         "total_looted": round.looted,
         "raider_skipped": round.raider_skipped,
         "left_out": round.left_out,
@@ -470,7 +519,6 @@ mod tests {
             cast_over_m: None,
             nearby_m: None,
             scanner_id: None,
-            skip_ids: &[],
         };
         execute_wreck_round(game, &params, &mut ctx).await.unwrap()
     }
@@ -515,7 +563,8 @@ mod tests {
         game.hidden = vec!["south", "raider close", "beyond"];
         let out = round(&mut game, &[first, second], home).await;
         assert_eq!(game.looted, ["south", "raider close", "between", "beyond"], "{out}");
-        assert_eq!(out["total_looted"], json!(4));
+        assert_eq!((&out["total_looted"], &out["visited"]), (&json!(4), &json!(game.looted)));
+        assert_eq!(out["new_wrecks"], 3, "a dead raider does not tell of new wrecks");
         assert_eq!(game.too_early, 0, "orders while the game still had the ship");
         let late_s = game.commit_delays_s.iter().copied().fold(0.0, f64::max);
         assert!(late_s < 0.6, "cast {late_s:.1} s after it was lined up");
@@ -569,6 +618,55 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn wreck_round_leaves_out_what_a_round_before_it_has_been_to() {
+        let here = [500_000.0, 0.0, 0.0];
+        let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+        let beside = |id, m: f64| (id, "Spawn Container", add(here, [0.0, m, 0.0]));
+        game.wrecks = vec![beside("known", 300.0), beside("new", 600.0)];
+        let options = RunOptions { known_wrecks: vec!["known".into()], ..RunOptions::default() };
+        let out = round_with(&mut game, &[], here, options).await;
+        assert_eq!((&game.looted[..], &out["visited"]), (&["new"][..], &json!(["new"])));
+    }
+
+    #[test]
+    fn the_next_round_comes_when_the_system_should_have_new_wrecks() {
+        const MIN: u64 = 60_000;
+        for (what, last_due, started, new_wrecks, due, known) in [
+            ("the first one", None, 10, 2, 78, vec!["a"]),
+            ("on time", Some(78), 78, 2, 146, vec!["a"]),
+            ("held up by another mission", Some(78), 98, 2, 146, vec!["a"]),
+            ("held up for so long that the next would come too soon", Some(78), 104, 2, 214, vec!["a"]),
+            ("held up for hours", Some(78), 300, 2, 350, vec!["a"]),
+            ("too early", Some(78), 80, 0, 125, vec!["a", "old"]),
+            ("too early, the first one", None, 10, 0, 55, vec!["a"]),
+        ] {
+            let last = last_due.map(|due| NextRound { due_ms: due * MIN, solar_system_id: 7, known: vec!["old".into()] });
+            let found = json!({"new_wrecks": new_wrecks, "visited": ["a"]});
+            let next = NextRound::after(&found, started * MIN, 7, last);
+            assert_eq!((next.due_ms / MIN, next.known.iter().map(String::as_str).collect()), (due, known), "{what}");
+            assert!(next.is_due(due * MIN, 7) && !next.is_due(due * MIN - 1, 7) && !next.is_due(due * MIN, 8));
+        }
+    }
+
+    #[test]
+    fn rounds_that_repeat_miss_few_of_the_new_wrecks() {
+        const MIN: u64 = 60_000;
+        // Every third round has to wait 10 minutes for the ship.
+        let (mut out, mut goes_ms, mut found, mut last) = (0, 0, 0, None);
+        for round in 0..1_000 {
+            let started_ms = last.as_ref().map_or(0, |next: &NextRound| next.due_ms) + (round % 3 / 2) * 10 * MIN;
+            let mut new_wrecks = 0;
+            while goes_ms <= started_ms {
+                (out, new_wrecks) = (out + 1, 1);
+                goes_ms += 65 * MIN + out * 7_919 % 301 * 1_000;
+            }
+            found += new_wrecks;
+            last = Some(NextRound::after(&json!({"new_wrecks": new_wrecks, "visited": []}), started_ms, 7, last));
+        }
+        assert!(found * 100 > out * 95, "found {found} of {out}");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn wreck_round_goes_on_after_a_wreck_it_does_not_get_to() {
         let here = [500_000.0, 0.0, 0.0];
         let beside = |km: f64| add(here, [0.0, 1_000.0 * km, 0.0]);
@@ -616,6 +714,7 @@ mod tests {
             kind: kind.into(),
             position: [km * 1_000.0, 0.0, 0.0],
             dead_raider: false,
+            spawned: true,
         };
         let options = RunOptions::default();
         let ctx = ExecContext::new(0.0, &options);
@@ -633,6 +732,8 @@ mod tests {
                 ("farther military".into(), wreck("Military Wreck", 1_200.0)),
                 ("within reach".into(), wreck("Freighter Wreck", 339.0)),
             ]),
+            visited: Vec::new(),
+            new_wrecks: 0,
             looted: 0,
             raider_skipped: 0,
             left_out: Vec::new(),
@@ -727,7 +828,6 @@ mod tests {
                 cast_over_m: None,
                 nearby_m: Some(160_000.0),
                 scanner_id: None,
-                skip_ids: &[],
             },
             &mut ctx,
         )

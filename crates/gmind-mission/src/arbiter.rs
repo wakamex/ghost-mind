@@ -34,6 +34,7 @@ use crate::exec::nav::{
     DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M, ensure_within_travel, flight_end, order_flight,
 };
 use crate::exec::pace::SOON;
+use crate::exec::wreck::NextRound;
 use crate::fuel::{
     FUEL_HEADROOM_LOG_INTERVAL, RECIPE_FIELD_FUEL_ID, RECIPE_OXIDISER_ID, compute_fuel_headroom,
 };
@@ -204,6 +205,8 @@ pub enum ShipCommand {
     ExecuteStep {
         step: Box<Step>,
         parked_ok: Option<usize>,
+        /// The wrecks that a round leaves out.
+        known_wrecks: Vec<String>,
     },
 }
 
@@ -494,6 +497,9 @@ pub enum GoalKind {
         /// Optional per-step parked-player count exception (`MissionStep.risk.parked_ok`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parked_ok: Option<usize>,
+        /// When a wreck round that repeats flies again, once the first one is over.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<NextRound>,
     },
     /// Ordered sequence of level-triggered sub-goals lifted from a mission file.
     Sequence {
@@ -533,6 +539,17 @@ impl ActiveGoal {
             delivered,
             options,
         )
+    }
+
+    /// Whether it is at a step that comes back for as long as it is on the stack.
+    fn repeats(&self) -> bool {
+        matches!(current_step(&self.goal), Some(GoalKind::DelegatedStep { step, .. }) if step.repeats())
+    }
+
+    /// Whether it waits for its next round, and leaves the ship to the other goals until then.
+    fn rests(&self, solar_system_id: u64) -> bool {
+        matches!(current_step(&self.goal), Some(GoalKind::DelegatedStep { next: Some(next), .. })
+            if !next.is_due(now_ms(), solar_system_id))
     }
 }
 
@@ -923,6 +940,7 @@ fn tick_goal_kind(
             step,
             completed,
             parked_ok,
+            next,
         } => {
             if *completed {
                 return GoalTick::Done;
@@ -954,6 +972,7 @@ fn tick_goal_kind(
                 command: ShipCommand::ExecuteStep {
                     step: step.clone(),
                     parked_ok: *parked_ok,
+                    known_wrecks: next.as_ref().map(|next| next.known.clone()).unwrap_or_default(),
                 },
                 reason: format!("execute delegated step {}", step.kind()),
                 non_idempotent_op: op,
@@ -1664,6 +1683,7 @@ pub fn mission_to_active_goal(
                 step: Box::new(ms.step.clone()),
                 completed: false,
                 parked_ok: step_parked_ok,
+                next: None,
             });
             continue;
         }
@@ -1762,6 +1782,7 @@ pub fn mission_to_active_goal(
                     step: Box::new(other.clone()),
                     completed: false,
                     parked_ok: step_parked_ok,
+                    next: None,
                 });
             }
         }
@@ -2122,7 +2143,7 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
         }
 
         // 1. OBSERVE: one batched 1 Hz telemetry RPC + cached static occluders + 3D player coords.
-        limits.indoors = is_indoors(&state.goals);
+        limits.indoors = is_indoors(&state.goals, prev_solar_system_id.unwrap_or(0));
         let (mut snap, extras) = match read_live_tick_batch(client, &limits, &mut poll_cache).await {
             Err(err) if is_system_loading(&err) => {
                 wait_for_system(config, &mut status, &signals).await;
@@ -2442,10 +2463,10 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
         }
 
         // The stack can have named a step inside a structure only now.
-        if is_indoors(&state.goals) {
+        if is_indoors(&state.goals, snap.solar_system_id) {
             snap.strand();
         }
-        let active_parked_ok = active_step_parked_ok(&state.goals);
+        let active_parked_ok = active_step_parked_ok(&state.goals, snap.solar_system_id);
         let mut tick_limits = limits.clone();
         tick_limits.parked_ok_limit = active_parked_ok;
         let _ = contacts.evaluate_tick(
@@ -2669,7 +2690,7 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
             world.ws.cast_plotted = cast_plotted;
         }
 
-        escape.goal_flies_on = state.goals.iter().any(|goal| !goal.background && flies_on(&goal.goal));
+        escape.goal_flies_on = want_ship(&state.goals, world.snap.solar_system_id).any(|goal| flies_on(&goal.goal));
         if hit || locked || !world.snap.aggressors.is_empty() {
             escape.has_fled = false;
         }
@@ -3200,7 +3221,13 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
         //    (suppressed while emergency park-now hold or post-jump Strain settle hold is active).
         let mut completed_indices = Vec::new();
         if park_reason.is_none() {
+            let first = want_ship(&state.goals, world.snap.solar_system_id).next().map(|goal| goal.id.clone());
             for (idx, g) in state.goals.iter_mut().enumerate() {
+                // A round has to wait until it is due, and while a mission before it waits in the middle of its way, for
+                // a print or for charge, because the round would leave the ship in another place.
+                if g.repeats() && first.as_ref() != Some(&g.id) {
+                    continue;
+                }
                 match g.tick(&world, &state.delivered, base_options) {
                     GoalTick::Propose(mut props) => proposals.append(&mut props),
                     GoalTick::Done => completed_indices.push(idx),
@@ -3236,7 +3263,7 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
         // Emit `decision/mode` on mode transitions ("Escape" | "Mission" | "Rest") for budget/alarm parity.
         let next_mode: &'static str = if escape.active {
             "Escape"
-        } else if !state.goals.is_empty() {
+        } else if state.goals.iter().any(|goal| !goal.rests(world.snap.solar_system_id)) {
             "Mission"
         } else {
             "Rest"
@@ -3342,6 +3369,7 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
                 step_options.active_goal_id = Some(win.goal_id.clone());
             }
 
+            let started_ms = now_ms();
             let exec_res = match blocked {
                 Some(end) if step_options.active_goal_id.is_some() => Err(anyhow!("the flight ended {end}")),
                 _ => {
@@ -3374,7 +3402,7 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
             };
 
             match exec_res {
-                Ok(()) => {
+                Ok(found) => {
                     // The order of a flight is not its arrival.
                     if !matches!(win.command, ShipCommand::FlyToPoint { .. }) {
                         goal_failures.remove(&win.goal_id);
@@ -3439,6 +3467,12 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
                         }
                         ShipCommand::EscapeCast => {
                             sync_recent_escape_points(&mut state);
+                            let _ = state.save(&state_path);
+                        }
+                        ShipCommand::ExecuteStep { step, .. } if step.repeats() => {
+                            let system = world.snap.solar_system_id;
+                            book_round(&mut state, &win, &found, started_ms, system, base_options);
+                            status.last_event = Some(format!("round_done: {}", win.goal_id));
                             let _ = state.save(&state_path);
                         }
                         ShipCommand::CastToPoint { .. }
@@ -3648,7 +3682,7 @@ async fn run_arbiter_daemon_session_inner<C: GhostClient>(
 
         // While nothing is under way, other programs may act on the ship.
         under_way |= escape.active && !world.is_held_still();
-        under_way |= leap_leg.is_some() || state.goals.iter().any(|goal| !goal.background);
+        under_way |= leap_leg.is_some() || want_ship(&state.goals, world.snap.solar_system_id).next().is_some();
         if !under_way && client.holds_lease() {
             flown = flown && (world.ws.leaping || flight_end(client).await.is_none());
             if !flown {
@@ -3756,38 +3790,24 @@ fn take_overlay(options: &mut RunOptions, overlay: &LocalOverlay, limits: &Safet
     options.creches = overlay.creches.clone();
 }
 
+/// Carries out an order. The answer is the game's, or what a step has found.
 pub(crate) async fn execute_arbiter_command(
     client: &mut impl GhostClient,
     world: &ArbiterWorld,
     cmd: &ShipCommand,
     mut baseline_hull_damage: f64,
     options: &RunOptions,
-) -> Result<()> {
+) -> Result<Value> {
     match cmd {
-        ShipCommand::Stop => {
-            client.call("stop", json!({})).await?;
-            Ok(())
-        }
-        ShipCommand::SetShipPower { powered } => {
-            client
-                .call("set_ship_power", json!({"on": powered}))
-                .await?;
-            Ok(())
-        }
-        ShipCommand::CastAbort => {
-            client.call("cast_abort", json!({})).await?;
-            Ok(())
-        }
-        ShipCommand::CancelDocking => {
-            client.call("cancel_docking", json!({})).await?;
-            Ok(())
-        }
+        ShipCommand::Stop => client.call("stop", json!({})).await,
+        ShipCommand::SetShipPower { powered } => client.call("set_ship_power", json!({"on": powered})).await,
+        ShipCommand::CastAbort => client.call("cast_abort", json!({})).await,
+        ShipCommand::CancelDocking => client.call("cancel_docking", json!({})).await,
         ShipCommand::UseConsumable { type_name } => {
             let item_id = find_cargo_item(client, type_name)
                 .await?
                 .with_context(|| format!("consumable \"{type_name}\" not found in cargo"))?;
-            client.call("use_item", json!({"item_id": item_id})).await?;
-            Ok(())
+            client.call("use_item", json!({"item_id": item_id})).await
         }
         // The daemon loop flies the Leap itself (`LeapLeg`) once this has the ship turning.
         ShipCommand::FlyToPoint {
@@ -3811,17 +3831,12 @@ pub(crate) async fn execute_arbiter_command(
                 "distance": distance,
                 "go_around": go_around,
             });
-            order_flight(client, flight).await?;
-            Ok(())
+            order_flight(client, flight).await
         }
-        ShipCommand::DeactivateLeap => {
-            if let Some(ref mid) = world.fitted_leap_id {
-                client
-                    .call("deactivate_module", json!({"module_id": mid}))
-                    .await?;
-            }
-            Ok(())
-        }
+        ShipCommand::DeactivateLeap => match &world.fitted_leap_id {
+            Some(id) => client.call("deactivate_module", json!({"module_id": id})).await,
+            None => Ok(Value::Null),
+        },
         ShipCommand::CastToPoint { point } => {
             let here = world.snap.position.unwrap_or([0.0; 3]);
             let dist = norm(sub(*point, here));
@@ -3838,8 +3853,8 @@ pub(crate) async fn execute_arbiter_command(
                 "arbiter_cast_to_point",
                 options,
             ))
-            .await?;
-            Ok(())
+            .await
+            .map(|()| Value::Null)
         }
         ShipCommand::EscapeCast => {
             let label = Box::pin(cast_away(client, &world.ws, options)).await?;
@@ -3847,7 +3862,7 @@ pub(crate) async fn execute_arbiter_command(
             if let Some(ref sink) = options.log {
                 sink.write("decision", "escape_cast", json!({"action": label}));
             }
-            Ok(())
+            Ok(label.into())
         }
         ShipCommand::StartCraft {
             machine_key,
@@ -3857,29 +3872,17 @@ pub(crate) async fn execute_arbiter_command(
             let slot = world
                 .find_printer(machine_key)
                 .with_context(|| format!("printer slot \"{machine_key}\" not found"))?;
-            client
-                .call(
-                    "start_job",
-                    json!({
-                        "module_id": slot.module_id,
-                        "recipe_id": recipe_id,
-                        "runs": runs,
-                    }),
-                )
-                .await?;
-            Ok(())
+            let job = json!({"module_id": slot.module_id, "recipe_id": recipe_id, "runs": runs});
+            client.call("start_job", job).await
         }
         ShipCommand::CollectCraft { machine_key, .. } => {
             let slot = world
                 .find_printer(machine_key)
                 .with_context(|| format!("printer slot \"{machine_key}\" not found"))?;
-            match client
-                .call("collect_output", json!({"module_id": slot.module_id}))
-                .await
-            {
-                Ok(_) => Ok(()),
-                Err(err) if is_no_active_job_error(&err.to_string()) => Ok(()),
-                Err(err) => Err(err),
+            let collected = client.call("collect_output", json!({"module_id": slot.module_id})).await;
+            match collected {
+                Err(err) if is_no_active_job_error(&err.to_string()) => Ok(Value::Null),
+                collected => collected,
             }
         }
         ShipCommand::StartMining { target_ball_id } => {
@@ -3887,22 +3890,12 @@ pub(crate) async fn execute_arbiter_command(
                 .fitted_miner_id
                 .as_ref()
                 .context("no fitted mining module")?;
-            client
-                .call(
-                    "start_mining",
-                    json!({"module_id": mid, "ball_id": target_ball_id}),
-                )
-                .await?;
-            Ok(())
+            client.call("start_mining", json!({"module_id": mid, "ball_id": target_ball_id})).await
         }
-        ShipCommand::StopMining => {
-            if let Some(ref mid) = world.fitted_miner_id {
-                client
-                    .call("stop_mining", json!({"module_id": mid}))
-                    .await?;
-            }
-            Ok(())
-        }
+        ShipCommand::StopMining => match &world.fitted_miner_id {
+            Some(id) => client.call("stop_mining", json!({"module_id": id})).await,
+            None => Ok(Value::Null),
+        },
         ShipCommand::EngageTarget {
             target_ball_id,
             weapon_module_id,
@@ -3913,12 +3906,9 @@ pub(crate) async fn execute_arbiter_command(
             let _ = client
                 .call("select_target", json!({"ball_id": target_ball_id}))
                 .await;
-            client
-                .call("activate_module", json!({"module_id": weapon_module_id}))
-                .await?;
-            Ok(())
+            client.call("activate_module", json!({"module_id": weapon_module_id})).await
         }
-        ShipCommand::Undock => undock(client, options).await.map(drop),
+        ShipCommand::Undock => undock(client, options).await,
         ShipCommand::Refuel {
             amount,
             fuel_type,
@@ -3938,7 +3928,7 @@ pub(crate) async fn execute_arbiter_command(
                 options,
             ))
             .await
-            .map(|_| ())
+            .map(|flown| flown.detail)
         }
         ShipCommand::JumpGate {
             target_ball_id,
@@ -3956,10 +3946,10 @@ pub(crate) async fn execute_arbiter_command(
                 options,
             ))
             .await
-            .map(|_| ())
+            .map(|flown| flown.detail)
         }
-        ShipCommand::ExecuteStep { step, parked_ok } => {
-            let mut step_opts = options.clone();
+        ShipCommand::ExecuteStep { step, parked_ok, known_wrecks } => {
+            let mut step_opts = RunOptions { known_wrecks: known_wrecks.clone(), ..options.clone() };
             if let Some(limit) = parked_ok {
                 step_opts.limits.parked_ok = true;
                 step_opts.limits.parked_ok_limit = Some(*limit);
@@ -3972,7 +3962,7 @@ pub(crate) async fn execute_arbiter_command(
                 &step_opts,
             ))
             .await
-            .map(|_| ())
+            .map(|flown| flown.detail)
         }
     }
 }
@@ -4018,21 +4008,16 @@ fn sync_recent_escape_points(state: &mut ArbiterState) {
     state.recent_escape_points = pts;
 }
 
-fn current_step_parked_ok(kind: &GoalKind) -> Option<usize> {
-    match kind {
-        GoalKind::DelegatedStep { parked_ok, .. } => *parked_ok,
-        GoalKind::Sequence { steps, cursor } => {
-            steps.get(*cursor).and_then(current_step_parked_ok)
-        }
-        _ => None,
-    }
+/// The goals that want the ship now, the most urgent one first.
+fn want_ship(goals: &[ActiveGoal], solar_system_id: u64) -> impl Iterator<Item = &ActiveGoal> {
+    goals.iter().filter(move |goal| !goal.background && !goal.rests(solar_system_id))
 }
 
-fn active_step_parked_ok(goals: &[ActiveGoal]) -> Option<usize> {
-    goals
-        .iter()
-        .filter(|g| !g.background)
-        .find_map(|g| current_step_parked_ok(&g.goal))
+fn active_step_parked_ok(goals: &[ActiveGoal], solar_system_id: u64) -> Option<usize> {
+    want_ship(goals, solar_system_id).find_map(|goal| match current_step(&goal.goal)? {
+        GoalKind::DelegatedStep { parked_ok, .. } => *parked_ok,
+        _ => None,
+    })
 }
 
 /// The step that a goal is at.
@@ -4043,9 +4028,16 @@ pub(crate) fn current_step(goal: &GoalKind) -> Option<&GoalKind> {
     }
 }
 
-/// Whether the step that the first foreground goal is at keeps the ship inside a structure.
-fn is_indoors(goals: &[ActiveGoal]) -> bool {
-    let step = goals.iter().find(|g| !g.background).and_then(|g| current_step(&g.goal));
+fn current_step_mut(goal: &mut GoalKind) -> Option<&mut GoalKind> {
+    match goal {
+        GoalKind::Sequence { steps, cursor } => steps.get_mut(*cursor).and_then(current_step_mut),
+        step => Some(step),
+    }
+}
+
+/// Whether the step of the first goal that wants the ship keeps it inside a structure.
+fn is_indoors(goals: &[ActiveGoal], solar_system_id: u64) -> bool {
+    let step = want_ship(goals, solar_system_id).next().and_then(|goal| current_step(&goal.goal));
     matches!(step, Some(GoalKind::DelegatedStep { step, .. }) if step.is_indoors())
 }
 
@@ -4111,14 +4103,28 @@ fn goal_contains_harvest(kind: &GoalKind) -> bool {
 
 /// The craft order that a goal is working on now, if any.
 fn craft_order(goal: &mut ActiveGoal) -> Option<&mut GoalKind> {
-    fn current(kind: &mut GoalKind) -> Option<&mut GoalKind> {
-        match kind {
-            GoalKind::CraftOrder { .. } => Some(kind),
-            GoalKind::Sequence { steps, cursor } => steps.get_mut(*cursor).and_then(current),
-            _ => None,
-        }
+    current_step_mut(&mut goal.goal).filter(|step| matches!(step, GoalKind::CraftOrder { .. }))
+}
+
+/// Books a round that is over and comes back.
+fn book_round(
+    state: &mut ArbiterState,
+    order: &CommandProposal,
+    found: &Value,
+    started_ms: u64,
+    solar_system_id: u64,
+    options: &RunOptions,
+) {
+    let goal = state.goals.iter_mut().find(|goal| goal.id == order.goal_id);
+    let step = goal.and_then(|goal| current_step_mut(&mut goal.goal));
+    let Some(GoalKind::DelegatedStep { next, .. }) = step else { return };
+    let after = NextRound::after(found, started_ms, solar_system_id, next.take());
+    if let Some(sink) = &options.log {
+        let next_in_s = after.due_ms.saturating_sub(now_ms()) / 1_000;
+        let told = json!({"goal_id": order.goal_id, "next_in_s": next_in_s, "found": found});
+        sink.write("decision", "round_done", told);
     }
-    current(&mut goal.goal)
+    *next = Some(after);
 }
 
 /// Books a job that was started, or whose output was collected. The batch counts for the goal that started it,
@@ -4169,25 +4175,15 @@ pub(crate) fn book_craft(
 }
 
 fn mark_one_shot_goal_completed(goals: &mut [ActiveGoal], goal_id: &str) {
-    fn done(kind: &mut GoalKind) {
-        match kind {
+    for goal in goals.iter_mut().filter(|goal| goal.id == goal_id) {
+        if let Some(
             GoalKind::UseItem { completed, .. }
             | GoalKind::CastToPoint { completed, .. }
             | GoalKind::DelegatedStep { completed, .. }
-            | GoalKind::Refuel { completed, .. } => {
-                *completed = true;
-            }
-            GoalKind::Sequence { steps, cursor } => {
-                if let Some(cur) = steps.get_mut(*cursor) {
-                    done(cur);
-                }
-            }
-            _ => {}
-        }
-    }
-    for g in goals {
-        if g.id == goal_id {
-            done(&mut g.goal);
+            | GoalKind::Refuel { completed, .. },
+        ) = current_step_mut(&mut goal.goal)
+        {
+            *completed = true;
         }
     }
 }
@@ -7183,13 +7179,21 @@ mod tests {
         for (tag, mission, ends) in [
             ("no_goal", None, (vec!["Rest", "Escape", "Rest"], true)),
             ("goal", Some(goal), (vec!["Rest", "Escape", "Mission", "Rest"], false)),
+            // This one has flown its round before they come, and the next is not due yet.
+            ("next_round", Some(ROUNDS), (vec!["Rest", "Mission", "Rest", "Rest", "Escape", "Rest"], true)),
         ] {
             let mut game = LeapGame::new([501_100.0, 0.0, 0.0], [0.0; 3], 0.0);
             (game.rock, game.others) = (Some((rock, 1_000.0)), vec![("rock-2", other, 1_000.0)]);
             game.sunny_k = 300.0;
+            let dir = temp_dir(tag);
+            mission.inspect(|steps| put_on_stack(&dir, steps));
+            if tag == "next_round" {
+                Box::pin(watch_session(&mut game, &dir, 5, None)).await.unwrap();
+            }
             game.players = vec![beside("First", 0.0), beside("Second", 500.0), beside("Third", 1_000.0)];
             // It leaves in a direction of its own each time, and the longest way back into shade takes 130 s.
-            let (_, log) = watch_game(&mut game, tag, 150, mission).await;
+            let (_, log) = Box::pin(watch_session(&mut game, &dir, 150, None)).await.unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
             let modes = named(&log, "mode");
             let modes: Vec<_> = modes.iter().map(|mode| mode["to"].as_str().unwrap()).collect();
             assert_eq!((modes, game.shaded()), ends, "{tag}: {:?} {:?}", game.position, game.flown_from);
@@ -7905,6 +7909,98 @@ mod tests {
         let (_, log) = watch_game(&mut game, "chain_of_loots", 40, Some(round)).await;
         assert_eq!((named(&log, "mission_done").len(), &game.looted[..]), (1, &names[..]));
         assert_eq!(game.flown_from.len(), 0, "a chain without a flight in it");
+    }
+
+    const ROUNDS: &str = r#"[{"do": "wreck_round", "refuel": false, "repeat": true}]"#;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_that_repeats_leaves_the_ship_to_others_until_new_wrecks_are_due() {
+        let here = [500_000.0, 0.0, 0.0];
+        let wreck = |id, km: f64| (id, "Spawn Container", add(here, [0.0, 1_000.0 * km, 0.0]));
+        let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+        (game.wrecks, game.sealed) = (vec![wreck("first", 0.3), wreck("sealed", 0.6)], vec!["sealed"]);
+        game.exchanges = vec![(100.0 * 60.0, vec![wreck("second", 0.3)])];
+        let dir = temp_dir("rounds");
+        put_on_stack(&dir, ROUNDS);
+        let (state_path, copy) = (dir.join("daemon_state.json"), dir.join("after_the_round.json"));
+        game.then = Some((15.0, Box::new(move || drop(std::fs::copy(state_path, copy)))));
+        Box::pin(watch_session(&mut game, &dir, 20, None)).await.unwrap();
+        assert!(matches!(game.leases[..], [(_, true), (_, false)]), "{:?}", game.leases);
+        let saved = std::fs::read_to_string(dir.join("after_the_round.json")).unwrap();
+        assert!(saved.contains("due_ms"), "a crash would bring the next round forward: {saved}");
+
+        // Another mission flies meanwhile, and a restart does not bring the next round forward.
+        let flight = r#"[{"do": "travel", "point": [503000, 0, 0], "gap": 100}]"#;
+        put_all_on_stack(&dir, &[("flight", ROUNDS), ("trip", flight)]);
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+        assert_eq!(named(&log, "mission_done"), [json!({"goal_id": "trip"})], "{:?}", named(&log, "goal_error"));
+        assert_eq!((named(&log, "round_done").len(), &game.looted[..]), (1, &["first"][..]));
+
+        // It finds only what it knows after 68 minutes, and what is new 45 minutes later.
+        for (until_min, looted) in [(67.5, vec!["first"]), (111.0, vec!["first"]), (112.5, vec!["first", "second"])] {
+            game.pass(until_min * 60.0 - game.time_s).await;
+            Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+            assert_eq!(game.looted, looted, "after {until_min} min");
+        }
+        put_all_on_stack(&dir, &[("trip", flight)]);
+        let (state, log) = Box::pin(watch_session(&mut game, &dir, 5, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let rounds = named(&log, "round_done");
+        assert_eq!(rounds.len(), 3, "{rounds:?}");
+        for (round, (new_wrecks, pace_s)) in rounds.iter().zip([(2, 68.0 * 60.0), (0, 45.0 * 60.0), (1, 68.0 * 60.0)]) {
+            // The time goes by the start of a round, and each took some seconds.
+            let took_s = pace_s - round["next_in_s"].as_f64().unwrap();
+            assert_eq!((&round["found"]["new_wrecks"], (1.0..30.0).contains(&took_s)), (&json!(new_wrecks), true), "{round}");
+        }
+        assert_eq!((named(&log, "goal_removed").len(), state.goals), (1, vec![]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_that_repeats_does_not_take_the_ship_from_a_mission_that_waits() {
+        let here = [500_000.0, 0.0, 0.0];
+        let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+        (game.printer.borrow_mut().job_s, game.wrecks) = (Some(30.0), vec![("first", "Spawn Container", here)]);
+        let print = json!({"do": "craft", "module_id": PRINTER_ID, "recipe_id": 300, "runs": 5});
+        let mission = json!([print, {"do": "travel", "point": [503000, 0, 0], "gap": 100}]).to_string();
+        let dir = temp_dir("rounds_wait");
+        put_all_on_stack(&dir, &[("trip", &mission), ("rounds", ROUNDS)]);
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 120, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let order: Vec<_> = log.iter().filter_map(|r| r["name"].as_str().filter(|n| n.ends_with("_done"))).collect();
+        assert_eq!(order, ["mission_done", "round_done"], "{:?}", named(&log, "arbiter"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_that_repeats_waits_while_the_ship_is_in_another_system() {
+        let gate = [500_000.0, 0.0, 0.0];
+        let mut game = LeapGame::new([520_000.0, 0.0, 0.0], gate, 0.0);
+        game.gate = Some((gate, 18_200.0));
+        game.wrecks = vec![("first", "Spawn Container", [520_000.0, 0.0, 300.0])];
+        let dir = temp_dir("rounds_elsewhere");
+        put_all_on_stack(&dir, &[("rounds", ROUNDS), ("trip", r#"[{"do": "jump", "gate_to": "SYS-B"}]"#)]);
+        Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+        assert_eq!((&game.looted[..], game.jump_stage()), (&["first"][..], 4));
+        game.pass(70.0 * 60.0).await;
+        let (state, log) = Box::pin(watch_session(&mut game, &dir, 10, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((named(&log, "round_done").len(), state.goals.len()), (1, 1), "{:?}", named(&log, "arbiter"));
+    }
+
+    #[test]
+    fn a_round_that_is_not_due_has_no_say_in_what_the_ship_may_do() {
+        let goal = |id: &str, steps: Value| {
+            let steps = crate::step::parse_mission_str(&steps.to_string()).unwrap();
+            mission_to_active_goal(id, 1, "sha", &steps).unwrap()
+        };
+        let round = goal("rounds", json!([{"do": "wreck_round", "repeat": true, "parked_ok": 3}]));
+        let mut goals = [round, goal("trip", json!([{"do": "creche_exit"}]))];
+        assert_eq!((active_step_parked_ok(&goals, 7), is_indoors(&goals, 7)), (Some(3), false));
+        for (due_ms, system, rests) in [(now_ms() + 60_000, 7, true), (now_ms(), 8, true), (now_ms(), 7, false)] {
+            let GoalKind::DelegatedStep { next, .. } = &mut goals[0].goal else { panic!("{goals:?}") };
+            *next = Some(NextRound { due_ms, solar_system_id: 7, known: Vec::new() });
+            let expected = if rests { (None, true) } else { (Some(3), false) };
+            assert_eq!((active_step_parked_ok(&goals, system), is_indoors(&goals, system)), expected, "{due_ms} {system}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

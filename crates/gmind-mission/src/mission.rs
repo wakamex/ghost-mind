@@ -1287,9 +1287,14 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             let mut wreck_max_stall_legs = None;
             let mut cast_check_s = None;
             let mut scanner = None;
+            let mut repeat = None;
             for tok in &tokens[1..] {
                 if let Some(v) = tok.strip_prefix("room=") {
                     room = Some(v.parse().context("invalid room")?);
+                } else if tok == "repeat" {
+                    repeat = Some(true);
+                } else if let Some(v) = tok.strip_prefix("repeat=") {
+                    repeat = Some(v.parse().context("invalid repeat boolean")?);
                 } else if let Some(v) = tok.strip_prefix("standoff_m=") {
                     standoff_m = Some(v.parse().context("invalid standoff_m")?);
                 } else if tok == "refuel" {
@@ -1331,6 +1336,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 cast_check_s,
                 scanner,
                 scanner_id: None,
+                repeat,
             })
         }
         "call" => bail!("plain-text shared missions forbid raw `call`"),
@@ -2020,6 +2026,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             cast_check_s,
             scanner,
             scanner_id,
+            repeat,
         } => {
             if !lookouts.is_empty() || return_to.is_some() || scanner_id.is_some() {
                 bail!("cannot format hardcoded wreck_round lookouts, coordinates, or scanner_id into portable plain text");
@@ -2064,6 +2071,9 @@ fn format_plain_step(step: &Step) -> Result<String> {
                     }
                 };
                 s.push_str(&format!(" scanner=\"{name}\""));
+            }
+            if let Some(v) = repeat {
+                s.push_str(&format!(" repeat={v}"));
             }
             Ok(s)
         }
@@ -2643,7 +2653,7 @@ set_module_online "Cutting Laser" on
 set_module_online "Leap" online=false
 static_cast assembly:"Field Caster"
 extract want=250 seconds=90 cast_away=true
-wreck_round room=120 standoff_m=3000 refuel=true fuel_floor_kg=250 scanner="Cargo Scanner"
+wreck_round room=120 standoff_m=3000 refuel=true fuel_floor_kg=250 scanner="Cargo Scanner" repeat=true
 kite_drill weapon="Railgun" types="Frail Mycena" loot_kills=true rescan_before_shot=true cruise_backoff=false offline_after=true
 shade
 "#;

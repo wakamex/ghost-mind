@@ -394,6 +394,10 @@ pub enum Step {
         scanner: Option<ModuleTarget>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scanner_id: Option<u64>,
+        /// Whether the daemon flies the round again each time the system should have new wrecks, until the mission
+        /// is taken off its stack.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeat: Option<bool>,
     },
     KiteDrill {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -475,6 +479,11 @@ impl Step {
     /// Whether this step gives orders to the ship's printers and refineries, or can do so.
     pub(crate) fn works_machines(&self) -> bool {
         matches!(self, Step::Craft { .. } | Step::FinishOrders { .. } | Step::Call { .. })
+    }
+
+    /// Whether this step comes back until its mission is taken off the daemon's stack.
+    pub(crate) fn repeats(&self) -> bool {
+        matches!(self, Step::WreckRound { repeat: Some(true), .. })
     }
 
     /// Whether the pilot can sit in another ship after this step.
@@ -844,8 +853,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "wreck_round",
         executable: true,
-        fields: "lookouts, return_to?, room?, standoff_m?, scanner?",
-        summary: "Scan lookouts, rank wrecks by yield/min, skip raider-guarded wrecks, loot, and return",
+        fields: "lookouts, return_to?, room?, standoff_m?, scanner?, repeat?",
+        summary: "Scan lookouts, rank wrecks by yield/min, skip raider-guarded wrecks, loot, and return, once or for as long as the daemon has it on its stack",
     },
     StepDoc {
         kind: "kite_drill",
@@ -1231,6 +1240,18 @@ pub fn mission_json_schema() -> Value {
             }
         }
     })
+}
+
+/// Refuses a mission that never ends, where nothing would fly it more than once.
+pub(crate) fn refuse_repeating(steps: &[MissionStep]) -> Result<()> {
+    match steps.iter().position(|ms| ms.step.repeats()) {
+        Some(idx) => bail!(
+            "step {idx} ({}) repeats, which only the daemon does: add the mission to the stack that \
+             `gmind daemon run --stack` watches",
+            steps[idx].step.kind()
+        ),
+        None => Ok(()),
+    }
 }
 
 /// Refuses what a harvest step once took, and says what does its work now.

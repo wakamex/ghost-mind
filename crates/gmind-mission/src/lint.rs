@@ -423,6 +423,14 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                         message: "wreck_round uses a numeric scanner_id; resolve by module type instead".into(),
                     });
                 }
+                if ms.step.repeats() && idx + 1 < steps.len() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "wreck_round_never_ends".into(),
+                        message: "a wreck_round that repeats has to be the last step, because no other gets its turn".into(),
+                    });
+                }
             }
             Step::KiteDrill {
                 target_ball_id,
@@ -606,6 +614,18 @@ mod tests {
         ] {
             let raw = format!(r#"[{{"do": "laid_cast", {fields}}}]"#);
             assert_eq!(lint_str(&raw, LintOptions { strict: true }).error_count(), errors, "{fields}");
+        }
+    }
+
+    #[test]
+    fn nothing_follows_a_round_that_repeats() {
+        let round = r#"{"do": "wreck_round", "lookouts": [{"point": [1e9, 0, 0]}], "repeat": true}"#;
+        for (steps, errors) in [
+            (format!(r#"[{{"do": "undock"}}, {round}]"#), 0),
+            (format!(r#"[{round}, {{"do": "shade"}}]"#), 1),
+            (format!(r#"[{}, {{"do": "shade"}}]"#, round.replace("true", "false")), 0),
+        ] {
+            assert_eq!(lint_str(&steps, LintOptions { strict: true }).error_count(), errors, "{steps}");
         }
     }
 
