@@ -417,16 +417,16 @@ impl DuelPolicy {
         }
     }
 
-    /// Resolves `(pilot_policy, matched_name)` case-insensitively, falling back to `default_unknown`.
+    /// Resolves `(pilot_policy, matched_name)`, falling back to `default_unknown`. Two pilots may have names that
+    /// differ only by case, so the name as it is goes before one that matches case-insensitively.
     pub fn policy_for(&self, pilot_name: Option<&str>) -> (&PilotDuelPolicy, Option<&str>) {
         if let Some(raw) = pilot_name {
             let norm = normalize_attacker_name(raw);
+            let matches = |k: &str| normalize_attacker_name(k).eq_ignore_ascii_case(&norm);
+            let named = self.pilots.get_key_value(&norm);
             if !norm.is_empty()
                 && !is_unknown_attacker_label(&norm)
-                && let Some((k, v)) = self
-                    .pilots
-                    .iter()
-                    .find(|(k, _)| normalize_attacker_name(k).eq_ignore_ascii_case(&norm))
+                && let Some((k, v)) = named.or_else(|| self.pilots.iter().find(|(k, _)| matches(k)))
             {
                 return (v, Some(k.as_str()));
             }
@@ -1125,6 +1125,16 @@ mod tests {
             }
         });
         DuelPolicy::from_json_str(&raw.to_string()).unwrap()
+    }
+
+    #[test]
+    fn a_pilot_gets_the_entry_of_the_exact_name_before_one_that_differs_by_case() {
+        let mut policy = sample_policy();
+        policy.pilots.insert("RAIDER ALPHA".into(), policy.default_unknown.clone());
+        let found = |name| policy.policy_for(Some(name)).1;
+        assert_eq!(found("Raider Alpha [Assembly]"), Some("Raider Alpha"));
+        assert_eq!(found("RAIDER ALPHA"), Some("RAIDER ALPHA"));
+        assert!(found("raider alpha").is_some() && found("Raider Beta").is_none());
     }
 
     #[test]
