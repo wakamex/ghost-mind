@@ -491,7 +491,6 @@ impl Drill<'_> {
             signals.take_under_fire();
             signals.take_locked();
         }
-        ctx.lease.tick(client).await;
         let snap = read_safety_snapshot(client, &options.limits).await?;
         let mut without_targets = snap.clone();
         if !self.params.break_on_lock {
@@ -585,7 +584,7 @@ impl Drill<'_> {
             let flight = json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": 500.0, "go_around": false});
             let _ = order_flight(client, flight).await;
             let mut leg = LeapLeg::toward(client, module, away, 500.0, ctx.options).await;
-            self.leaps = leg.fly(client, &mut ctx.lease, true).await;
+            self.leaps = leg.fly(client, true).await;
             self.leap_pulses += usize::from(self.leaps);
         }
         self.leaps

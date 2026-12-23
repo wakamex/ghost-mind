@@ -349,17 +349,6 @@ impl GhostClient for MockClient {
         Ok(())
     }
 
-    async fn renew(&mut self, _ttl_seconds: u32) -> Result<Value> {
-        if !self.holds_lease {
-            return Err(anyhow!(GameError::new(
-                -32004,
-                "no_lease",
-                "no writer lease is held"
-            )));
-        }
-        Ok(json!({"ok": true}))
-    }
-
     async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
         self.wait_calls.push(timeout);
         let arrived = names.iter().find(|&&name| {

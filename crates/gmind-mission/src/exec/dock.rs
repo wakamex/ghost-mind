@@ -355,9 +355,6 @@ async fn wait_for_fuel(
     }
     let mut patience = Patience::new(4, poll);
     while patience.wait(client, &[], SOON.min(poll)).await {
-        if let Some(ref hb) = options.heartbeat {
-            hb.beat();
-        }
         if let Ok(v) = client.call("get_vitals", json!({})).await
             && (fuel_bays_full(&v) || v["fuel"].as_f64().is_some_and(|kg| kg > before_kg + 0.5))
         {
@@ -407,9 +404,6 @@ pub async fn refuel_bays_from_cargo(
     let mut last_fuel = initial_fuel.unwrap_or(0.0);
 
     for _ in 0..max_rounds {
-        if let Some(ref hb) = options.heartbeat {
-            hb.beat();
-        }
         let mut before_round_fuel = last_fuel;
         if let Ok(v) = client.call("get_vitals", json!({})).await {
             before_round_fuel = v["fuel"].as_f64().unwrap_or(before_round_fuel);
@@ -542,7 +536,6 @@ pub async fn execute_refuel(
     let max_rounds = 16usize;
     let mut last_res = Value::Null;
     for _ in 0..max_rounds {
-        ctx.lease.tick(client).await;
         let snap = read_safety_snapshot(client, &ctx.limits).await?;
         last_fuel = snap.fuel.unwrap_or(last_fuel);
         if let SafetyVerdict::Refuse(reasons) =
@@ -1025,24 +1018,6 @@ mod tests {
             client.history().iter().filter(|c| c.command == "refuel").count(),
             2
         );
-    }
-
-    #[tokio::test]
-    async fn refuel_rounds_that_load_nothing_still_feed_the_watchdog() {
-        let mut client = MockClient::new();
-        seed_clean(&mut client);
-        client.set_default(
-            "list_cargo",
-            json!({"items": [{"item_id": 5000, "type_id": 98667, "type_name": "D-Fuel", "quantity": 40.0}]}),
-        );
-        client.set_default("refuel", json!({"loads": 0, "pending": false}));
-        let heartbeat = crate::daemon::LeaseHeartbeat::new();
-        let opts = RunOptions { heartbeat: Some(heartbeat.clone()), ..fast_opts() };
-        let mut ctx = ExecContext::new(0.0, &opts);
-
-        std::thread::sleep(Duration::from_millis(300));
-        execute_refuel(&mut client, None, None, None, None, &mut ctx).await.unwrap();
-        assert!(heartbeat.is_alive(Duration::from_millis(250)));
     }
 
     #[tokio::test]

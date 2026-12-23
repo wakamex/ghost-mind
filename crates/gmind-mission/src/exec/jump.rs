@@ -6,7 +6,7 @@ use crate::exec::flight::{fly_object_guarded, wait_for_flight_unsuppressed};
 use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, travel_to_gate};
 use crate::exec::pace::{Patience, SOON};
 use crate::resolve::{place_told, resolve_stargate, resolve_target};
-use crate::runner::{LeaseKeeper, RunOptions};
+use crate::runner::RunOptions;
 use crate::safety::{certify_jump_live, ensure_certified, read_safety_snapshot};
 use crate::step::Target;
 use anyhow::{Context, Result, bail};
@@ -74,7 +74,7 @@ pub(crate) async fn execute_jump(
     let snap = read_safety_snapshot(client, &options.limits).await?;
     ensure_certified(
         "jump",
-        certify_jump_live(client, &snap, &options.avoid_zones).await,
+        certify_jump_live(client, &snap, &options.overlay.avoid_zones).await,
     )?;
     let start_system = snap.solar_system_id;
 
@@ -184,7 +184,7 @@ pub(crate) async fn execute_jump(
     let pre = read_safety_snapshot(client, &options.limits).await?;
     ensure_certified(
         "jump",
-        certify_jump_live(client, &pre, &options.avoid_zones).await,
+        certify_jump_live(client, &pre, &options.overlay.avoid_zones).await,
     )?;
     let mut ctx = ExecContext::new(baseline_hull_damage, options);
     let jump_reply = match Box::pin(order_jump(client, &ball_id, &mut ctx)).await {
@@ -201,7 +201,7 @@ pub(crate) async fn execute_jump(
             let retry_pre = read_safety_snapshot(client, &options.limits).await?;
             ensure_certified(
                 "jump",
-                certify_jump_live(client, &retry_pre, &options.avoid_zones).await,
+                certify_jump_live(client, &retry_pre, &options.overlay.avoid_zones).await,
             )?;
             Box::pin(order_jump(client, &ball_id, &mut ctx)).await?
         }
@@ -209,11 +209,9 @@ pub(crate) async fn execute_jump(
     };
     let gate_type = jump_reply["gate"].as_str().map(str::to_owned);
 
-    let mut lease = LeaseKeeper::for_options(options);
     let poll = options.poll_interval;
     let mut patience = Patience::new(options.max_flight_polls.min(30), poll);
     while patience.wait(client, &["jumped"], poll).await {
-        lease.tick(client).await;
         if let Ok(mut state) = client.call("get_ship_state", json!({})).await {
             let new_sys = state["solar_system_id"].as_u64().unwrap_or(start_system);
             if new_sys != 0 && new_sys != start_system {
@@ -223,7 +221,6 @@ pub(crate) async fn execute_jump(
                 while (state["position"].is_null() || state["ball_id"].as_str() == snap.ship_ball_id.as_deref())
                     && loading.wait(client, &[], SOON.min(poll)).await
                 {
-                    lease.tick(client).await;
                     if let Ok(now) = client.call("get_ship_state", json!({})).await {
                         state = now;
                     }
@@ -361,7 +358,7 @@ mod tests {
             ("players are beside the place", CLEAR, vec![], players),
         ] {
             let game = jump_with(hook, 18_200.0, 76_000.0, |game, options| {
-                (game.players, options.avoid_zones) = (players, zones);
+                (game.players, options.overlay) = (players, RunOptions::out_of(zones).overlay);
             })
             .await;
             assert_eq!(game.flown_from.len(), 2, "{case}: one flight more after the Leap");

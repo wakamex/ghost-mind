@@ -7,7 +7,7 @@ use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{NoWay, order_flight, travel_near};
 use crate::exec::pace::{Patience, SOON, arrival_due};
 use crate::resolve::{norm, sub};
-use crate::runner::{LeaseKeeper, RunOptions};
+use crate::runner::RunOptions;
 use crate::safety::{SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safety_snapshot};
 use anyhow::{Context, Result, bail};
 use gmind_client::GhostClient;
@@ -40,7 +40,6 @@ pub(crate) async fn wait_for_flight_unsuppressed(
     client: &mut impl GhostClient,
     options: &RunOptions,
 ) {
-    let mut lease = LeaseKeeper::for_options(options);
     let mut patience = Patience::new(15, options.poll_interval);
     let look = SOON.min(options.poll_interval);
     let mut first = true;
@@ -52,7 +51,6 @@ pub(crate) async fn wait_for_flight_unsuppressed(
         } else if !patience.wait(client, &[], look).await {
             break;
         }
-        lease.tick(client).await;
     }
 }
 
@@ -117,7 +115,6 @@ pub(crate) async fn monitor_guided_flight(
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<SafetySnapshot> {
-    let mut lease = LeaseKeeper::for_options(options);
     let poll = options.poll_interval;
     let mut patience = Patience::new(options.max_flight_polls, poll);
     let tau_s = coast_tau_s(client).await;
@@ -142,7 +139,6 @@ pub(crate) async fn monitor_guided_flight(
             let _ = client.call("stop", json!({})).await;
             return Err(NoWay("guided flight did not finish before safety poll timeout".into()).into());
         }
-        lease.tick(client).await;
         let snap = read_safety_snapshot(client, &options.limits).await?;
         if let SafetyVerdict::Refuse(reasons) =
             evaluate_inflight(&snap, baseline_hull_damage, &options.limits)

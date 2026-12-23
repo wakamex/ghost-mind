@@ -20,7 +20,6 @@ use crate::session::tests::no_connection;
 use crate::step::parse_mission_str;
 use gmind_client::MockClient;
 use serde_json::json;
-use std::sync::Arc;
 use std::time::Duration;
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -205,7 +204,6 @@ async fn live_wire_replay_frail_mycena_arbiter_casts_away_with_real_stillness_pa
         &mut client,
         &no_connection,
         &cfg,
-        &LocalOverlay::default(),
         &opts,
         0,
         EventSignals::new(),
@@ -255,7 +253,6 @@ async fn live_wire_replay_frail_mycena_without_cast_gear_activates_real_leap_mod
         &mut client,
         &no_connection,
         &cfg,
-        &LocalOverlay::default(),
         &opts,
         0,
         EventSignals::new(),
@@ -401,14 +398,11 @@ async fn live_wire_replay_mission1_refuel_cast_harvest_and_cooldown_return_cast(
     )
     .unwrap();
 
-    let hb = LeaseHeartbeat::new();
     let report = run_mission(
         &mut client,
         &mission,
         &RunOptions {
             poll_interval: Duration::ZERO,
-            external_lease_renewer: true,
-            heartbeat: Some(Arc::clone(&hb)),
             ..RunOptions::default()
         },
     )
@@ -427,7 +421,6 @@ async fn live_wire_replay_mission1_refuel_cast_harvest_and_cooldown_return_cast(
         2,
         "both outbound and return casts must commit once each"
     );
-    assert!(hb.is_alive(Duration::from_secs(5)));
 }
 
 #[test]
@@ -571,7 +564,6 @@ async fn jump_gate_60km_away_waits_for_suppression_uses_multihop_and_jumps_clean
         &mission,
         &RunOptions {
             poll_interval: Duration::ZERO,
-            external_lease_renewer: true,
             ..RunOptions::default()
         },
     )
@@ -744,7 +736,6 @@ async fn sunlit_goal_failed_seeks_shade_automatically_never_parks_sunlit() {
         &mut client,
         &no_connection,
         &cfg,
-        &LocalOverlay::default(),
         &RunOptions {
             poll_interval: Duration::ZERO,
             limits: SafetyLimits {
@@ -844,7 +835,6 @@ async fn removing_mission_from_stack_manifest_interrupts_running_step_immediatel
         &steps,
         &RunOptions {
             poll_interval: Duration::ZERO,
-            external_lease_renewer: true,
             stack_file: Some(stack_path),
             active_goal_id: Some("m-long-wait".into()),
             ..RunOptions::default()
@@ -902,7 +892,6 @@ async fn sigils_point_cast_splits_on_miss_risk_and_refuses_caustics_or_system_ed
         &steps,
         &RunOptions {
             poll_interval: Duration::ZERO,
-            external_lease_renewer: true,
             ..RunOptions::default()
         },
     )
@@ -933,7 +922,6 @@ async fn sigils_point_cast_splits_on_miss_risk_and_refuses_caustics_or_system_ed
         &steps,
         &RunOptions {
             poll_interval: Duration::ZERO,
-            external_lease_renewer: true,
             ..RunOptions::default()
         },
     )
@@ -1061,7 +1049,6 @@ async fn sigils_shielded_and_not_aligning_casts_fail_fast() {
         &RunOptions {
             poll_interval: Duration::ZERO,
             max_flight_polls: 60,
-            external_lease_renewer: true,
             ..RunOptions::default()
         },
     )
@@ -1208,7 +1195,6 @@ async fn sigils_self_destruct_raw_call_is_unconditionally_refused_in_lint_and_ru
         &RunOptions {
             allow_raw_call: true,
             poll_interval: Duration::ZERO,
-            external_lease_renewer: true,
             ..RunOptions::default()
         },
     )
@@ -1298,7 +1284,6 @@ async fn build_3871971_break_chance_break_warning_held_still_locus_and_other_fue
         &steps,
         &RunOptions {
             poll_interval: Duration::ZERO,
-            external_lease_renewer: true,
             ..RunOptions::default()
         },
     )
@@ -1337,7 +1322,6 @@ async fn build_3871971_break_chance_break_warning_held_still_locus_and_other_fue
         &steps,
         &RunOptions {
             poll_interval: Duration::ZERO,
-            external_lease_renewer: true,
             ..RunOptions::default()
         },
     )
@@ -1477,7 +1461,6 @@ async fn strain_is_escaped_only_once_its_grace_outgrows_that_of_a_change_of_syst
             &mut client,
             &no_connection,
             &cfg,
-            &LocalOverlay::default(),
             &opts,
             0,
             EventSignals::new(),
@@ -1601,7 +1584,6 @@ async fn harvest_parked_ok_verifies_null_speed_ships_and_blocks_movers_or_excess
         &mut client,
         &no_connection,
         &cfg,
-        &LocalOverlay::default(),
         &opts,
         0,
         EventSignals::new(),
@@ -1726,7 +1708,6 @@ async fn emptying_stack_clears_completed_mission_so_re_adding_same_id_reruns_it(
         &mut client,
         &no_connection,
         &cfg,
-        &LocalOverlay::default(),
         &opts,
         0,
         EventSignals::new(),
@@ -1741,7 +1722,6 @@ async fn emptying_stack_clears_completed_mission_so_re_adding_same_id_reruns_it(
         &mut client,
         &no_connection,
         &cfg,
-        &LocalOverlay::default(),
         &opts,
         0,
         EventSignals::new(),
@@ -1758,7 +1738,6 @@ async fn emptying_stack_clears_completed_mission_so_re_adding_same_id_reruns_it(
         &mut client,
         &no_connection,
         &cfg,
-        &LocalOverlay::default(),
         &opts,
         0,
         EventSignals::new(),
@@ -1774,7 +1753,6 @@ async fn emptying_stack_clears_completed_mission_so_re_adding_same_id_reruns_it(
         &mut client,
         &no_connection,
         &cfg,
-        &LocalOverlay::default(),
         &opts,
         0,
         EventSignals::new(),
@@ -1833,7 +1811,6 @@ async fn cast_refuses_unreachable_arrival_zero_destination_and_enforces_split_fu
         &steps,
         &RunOptions {
             poll_interval: Duration::ZERO,
-            external_lease_renewer: true,
             ..RunOptions::default()
         },
     )
@@ -1870,7 +1847,6 @@ async fn cast_refuses_unreachable_arrival_zero_destination_and_enforces_split_fu
         &steps,
         &RunOptions {
             poll_interval: Duration::ZERO,
-            external_lease_renewer: true,
             ..RunOptions::default()
         },
     )
@@ -1990,7 +1966,6 @@ async fn resolve_assembly_by_name_and_ship_item_id_wires_dock_board_panel_steps_
         &steps,
         &RunOptions {
             poll_interval: Duration::ZERO,
-            external_lease_renewer: true,
             limits: SafetyLimits {
                 self_character_id: Some(1000001),
                 ..SafetyLimits::default()

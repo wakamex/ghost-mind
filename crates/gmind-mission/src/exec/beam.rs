@@ -139,7 +139,7 @@ pub(crate) async fn cut(
     let options = ctx.options;
     let aim = rock.map_or([0.0; 3], |rock| options.faces.of(&rock));
     let mut beam = Beam { laser, ball_id, rock, aim, moves: 0, snap: snap.clone() };
-    let zones = &options.avoid_zones;
+    let zones = &options.overlay.avoid_zones;
     let start = certify_start_mining_live(client, snap, ball_id, beam.target(aim), zones).await;
     ensure_certified("harvest", start)?;
     beam.turn_on(client, ctx).await?;
@@ -225,7 +225,7 @@ impl Beam<'_> {
                 let (Some(from), Some(to)) = (self.target(self.aim), self.target(aim)) else {
                     break;
                 };
-                let zones = &options.avoid_zones;
+                let zones = &options.overlay.avoid_zones;
                 let id = self.ball_id;
                 let swing = certify_aim_mining_live(client, &self.snap, id, from, to, zones).await;
                 if ensure_certified("harvest", swing).is_err() {
@@ -283,7 +283,6 @@ impl Beam<'_> {
                 let err = refused.unwrap_or_else(|| anyhow!("the laser stays on cooldown"));
                 return Err(err).context("start_mining failed");
             }
-            ctx.lease.tick(client).await;
             if let Some(signal) = check_stop_or_combat_signal(ctx.options) {
                 self.look(client, Some(signal), ctx).await?;
             }
@@ -310,7 +309,6 @@ impl Beam<'_> {
             let _ = client.call("stop_mining", laser).await;
             bail!("harvest stopped cleanly: {reason}");
         }
-        ctx.lease.tick(client).await;
         if signal.is_some() || ctx.look_due().is_zero() {
             self.snap = ctx.read(client).await?;
             tell_parked_from_moving(client, &mut self.snap, ctx).await;

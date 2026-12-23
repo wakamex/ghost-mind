@@ -35,7 +35,7 @@ pub(crate) mod shade;
 pub mod wreck;
 
 use crate::exec::escape::{check_stop_or_combat_signal, handle_inflight_abort};
-use crate::runner::{LeaseKeeper, RunOptions};
+use crate::runner::RunOptions;
 use crate::safety::{
     ObservedShipSample, SafetyLimits, SafetySnapshot, SafetyVerdict,
     evaluate_inflight, read_safety_snapshot,
@@ -81,7 +81,6 @@ pub struct ExecContext<'a> {
     pub options: &'a RunOptions,
     /// The limits of `options`, which a step can tighten for a while.
     pub limits: SafetyLimits,
-    pub(crate) lease: LeaseKeeper,
     /// Chronological `(solar_system_id, position)` breadcrumbs recorded during this run for `Backtrack`.
     pub track: Vec<(u64, Vec3)>,
     /// Container ball IDs already emptied or skipped as raider-guarded during this run.
@@ -99,7 +98,6 @@ impl<'a> ExecContext<'a> {
             baseline_hull_damage,
             options,
             limits: options.limits.clone(),
-            lease: LeaseKeeper::for_options(options),
             track: Vec::new(),
             emptied_containers: HashSet::new(),
             observed_ship_samples: HashMap::new(),
@@ -120,7 +118,6 @@ impl<'a> ExecContext<'a> {
             let _ = client.call("stop", json!({})).await;
             bail!("{doing} stopped cleanly: {reason}");
         }
-        self.lease.tick(client).await;
         let snap = self.read(client).await?;
         let mut reasons: Vec<String> = signal.into_iter().map(|(_, reason)| reason).collect();
         if let SafetyVerdict::Refuse(more) =

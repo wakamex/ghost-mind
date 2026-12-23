@@ -1,5 +1,8 @@
 //! CLI toolkit for playing EVE Frontier through Ghost Protocol.
 
+mod connections;
+
+use crate::connections::{Connections, DeadMan};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use gmind_client::{
@@ -9,9 +12,9 @@ use gmind_client::{
 };
 use gmind_mission::when::{Condition, When, follow_log};
 use gmind_mission::{
-    AvoidZone, DAEMON_CONTROLLER_ID, DAEMON_LEASE_RENEW_S, DAEMON_LEASE_TTL_S, DEFAULT_CLIENT_EXIT_AFTER_S,
+    AvoidZone, DAEMON_CONTROLLER_ID, DEFAULT_CLIENT_EXIT_AFTER_S,
     DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S, DaemonConfig, EventSignals,
-    ExecutionPlan, LEASE_HEARTBEAT_MAX_AGE, LeaseHeartbeat, LintOptions, LogSink, LoggingClient,
+    ExecutionPlan, LintOptions, LogSink, LoggingClient,
     OfficerKeypair, PeerEntry, PeerKind, PluginHook, ReconnectState, RunOptions, STEP_DOCS, SafetyLimits, SafetyVerdict,
     SavedWork, Severity, ShadowConfig, StackFile, StackFileEntry, StackedMission, StackedPlan, StackedState, StepLane,
     SwapOptions, TribeRoster, UpdateChannel, WaypointDetourHook, apply_plan, apply_stack_plan,
@@ -2048,26 +2051,26 @@ async fn connect_authenticated(
     Ok((inst, client))
 }
 
-/// Listens for game events on a connection of its own, so that waits in `client` end when their
-/// event arrives. Without that connection they run their full time.
-async fn listen_for_events(
-    client: &mut Client,
-    program: &str,
-    character: Option<&str>,
-    pid: Option<u64>,
-    sink: Option<LogSink>,
-) -> Arc<EventSignals> {
-    let signals = EventSignals::new();
-    client.follow(Arc::clone(&signals.feed));
-    let subscribed = match connect_authenticated(program, character, pid).await {
-        Ok((_, listener)) => listener.into_events(None).await,
-        Err(err) => Err(err),
-    };
-    match subscribed {
-        Ok((_, messages)) => drop(signals.listen(messages, sink)),
-        Err(err) => eprintln!("no game events ({err:#}); waits run their full time"),
-    }
-    signals
+/// What a command that plans or flies missions goes by: the pilot's overlay, and what is known of the map.
+fn default_options() -> Result<RunOptions> {
+    Ok(RunOptions { atlas: load_default_atlas().ok(), ..RunOptions::by(load_default_overlay()?) })
+}
+
+/// Has `flight` fly the ship on the connections that the daemon uses too, and gives the lease back afterwards. `log` is
+/// the file to log to and the name of the program in it.
+async fn fly<T>(
+    connect: &impl AsyncFn() -> Result<(Instance, Client)>,
+    log: Option<(&Path, &str)>,
+    options: RunOptions,
+    flight: impl AsyncFnOnce(&mut LoggingClient<Client>, &RunOptions) -> Result<T>,
+) -> Result<T> {
+    let log = log.map(|(path, source)| LogSink::spawn(path, source)).transpose()?;
+    let mut flown = Connections::open(connect, "gmind-cli", true, log.clone(), DeadMan::default()).await?;
+    let mut options = RunOptions { log, signals: Some(Arc::clone(&flown.signals)), ..options };
+    options.limits.self_character_id = flown.character_id;
+    let ended = flown.heartbeat.beat_while(flight(&mut flown.client, &options)).await;
+    flown.close().await;
+    ended
 }
 
 /// Waits for a new sign of life from a running game client, for at most `longest`.
@@ -2601,11 +2604,10 @@ async fn cmd_plan(
         }
         bail!("mission failed strict lint with {} error(s)", lint.error_count());
     }
-    let overlay = load_default_overlay()?;
+    let mut options = default_options()?;
     let (inst, mut client) = connect_authenticated(program, character, pid).await?;
-    let mut plan_opts = RunOptions::default();
-    plan_opts.limits.self_character_id = inst.character_id;
-    let plan = build_plan(&mut client, &mission, &overlay, &plan_opts).await?;
+    options.limits.self_character_id = inst.character_id;
+    let plan = build_plan(&mut client, &mission, &options).await?;
 
     let diff_opt = if let Some(old_path) = diff_against {
         let raw_old = std::fs::read_to_string(old_path)
@@ -3634,37 +3636,10 @@ async fn cmd_apply(
         .with_context(|| format!("reading plan file {}", plan_path.display()))?;
     let plan: ExecutionPlan = serde_json::from_str(&raw)
         .with_context(|| format!("parsing plan file {}", plan_path.display()))?;
-    let overlay = load_default_overlay()?;
-    let (inst, mut client) = connect_authenticated(program, character, pid).await?;
-    client
-        .claim("gmind-cli", 120)
-        .await
-        .context("claiming Ghost Protocol writer lease")?;
-
-    let sink = log_path
-        .map(|p| LogSink::spawn(p, "gmind-apply"))
-        .transpose()?;
-    let signals = listen_for_events(&mut client, program, character, pid, sink.clone()).await;
-    let mut opts = RunOptions {
-        auto_escape: !stop_only,
-        auto_resume: !no_auto_resume,
-        log: sink.clone(),
-        atlas: load_default_atlas().ok(),
-        signals: Some(signals),
-        ..RunOptions::default()
-    };
-    opts.limits.self_character_id = inst.character_id;
-    let result = if let Some(s) = sink {
-        let mut logged = LoggingClient::new(client, s);
-        let r = Box::pin(apply_plan(&mut logged, &plan, &overlay, &opts)).await;
-        client = logged.into_inner();
-        r
-    } else {
-        Box::pin(apply_plan(&mut client, &plan, &overlay, &opts)).await
-    };
-    let _ = client.release().await;
-
-    let report = result?;
+    let connect = async || connect_authenticated(program, character, pid).await;
+    let options = RunOptions { auto_escape: !stop_only, auto_resume: !no_auto_resume, ..default_options()? };
+    let log = log_path.map(|path| (path, "gmind-apply"));
+    let report = fly(&connect, log, options, async |client, options| apply_plan(client, &plan, options).await).await?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
@@ -3702,65 +3677,28 @@ async fn cmd_run(
         }
         bail!("mission failed lint with {} error(s)", lint.error_count());
     }
-    let overlay = load_default_overlay()?;
-
-    let (inst, mut client) = connect_authenticated(program, character, pid)
-        .await
-        .with_context(|| {
-            format!(
-                "connecting to game client (token dir: {})",
-                default_token_dir()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|_| "<unknown>".into())
-            )
-        })?;
-
-    if !dry_run {
-        client
-            .claim("gmind-cli", 120)
-            .await
-            .context("claiming Ghost Protocol writer lease")?;
-    }
-
-    let sink = log_path
-        .map(|p| LogSink::spawn(p, "gmind-run"))
-        .transpose()?;
-    let signals = if dry_run {
-        None
-    } else {
-        Some(listen_for_events(&mut client, program, character, pid, sink.clone()).await)
+    let connect = async || {
+        let token_dir = || default_token_dir().map_or("<unknown>".into(), |dir| dir.display().to_string());
+        let connected = connect_authenticated(program, character, pid).await;
+        connected.with_context(|| format!("connecting to game client (token dir: {})", token_dir()))
     };
-    let options = RunOptions {
+    let mut options = RunOptions {
         dry_run,
         allow_raw_call,
-        signals,
         auto_escape: !stop_only,
         auto_resume: !no_auto_resume,
-        avoid_zones: overlay.avoid_zones.clone(),
-        limits: overlay.tighten_limits(SafetyLimits {
-            self_character_id: inst.character_id,
-            ..SafetyLimits::default()
-        }),
-        fuel_policy: overlay.fuel.clone(),
-        creches: overlay.creches.clone(),
-        log: sink.clone(),
-        atlas: load_default_atlas().ok(),
-        ..RunOptions::default()
+        ..default_options()?
     };
-    let result = if let Some(s) = sink {
-        let mut logged = LoggingClient::new(client, s);
-        let r = Box::pin(run_mission(&mut logged, &lint.steps, &options)).await;
-        client = logged.into_inner();
-        r
+    let log = log_path.map(|path| (path, "gmind-run"));
+    let report = if dry_run {
+        let (instance, client) = connect().await?;
+        options.limits.self_character_id = instance.character_id;
+        options.log = log.map(|(path, source)| LogSink::spawn(path, source)).transpose()?;
+        let mut client = LoggingClient::new(client, options.log.clone());
+        Box::pin(run_mission(&mut client, &lint.steps, &options)).await?
     } else {
-        Box::pin(run_mission(&mut client, &lint.steps, &options)).await
+        fly(&connect, log, options, async |client, options| run_mission(client, &lint.steps, options).await).await?
     };
-
-    if !dry_run {
-        let _ = client.release().await;
-    }
-
-    let report = result?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
@@ -3818,6 +3756,7 @@ async fn cmd_stack(
     pid: Option<u64>,
     action: StackCommand,
 ) -> Result<()> {
+    let connect = async || connect_authenticated(program, character, pid).await;
     match action {
         StackCommand::Explain { file, missions } => {
             let loaded = load_stack_inputs(file.as_deref(), &missions)?;
@@ -3832,11 +3771,10 @@ async fn cmd_stack(
             json: as_json,
         } => {
             let loaded = load_stack_inputs(file.as_deref(), &missions)?;
-            let overlay = load_default_overlay()?;
-            let (inst, mut client) = connect_authenticated(program, character, pid).await?;
-            let mut plan_opts = RunOptions::default();
-            plan_opts.limits.self_character_id = inst.character_id;
-            let plan = build_stack_plan(&mut client, &loaded, &overlay, &plan_opts).await?;
+            let mut options = default_options()?;
+            let (inst, mut client) = connect().await?;
+            options.limits.self_character_id = inst.character_id;
+            let plan = build_stack_plan(&mut client, &loaded, &options).await?;
 
             if let Some(ref dest) = out {
                 std::fs::write(dest, serde_json::to_string_pretty(&plan)?)
@@ -3896,39 +3834,10 @@ async fn cmd_stack(
                 .with_context(|| format!("reading stacked plan {}", plan_path.display()))?;
             let plan: StackedPlan = serde_json::from_str(&raw)
                 .with_context(|| format!("parsing stacked plan {}", plan_path.display()))?;
-            let overlay = load_default_overlay()?;
-            let (inst, mut client) = connect_authenticated(program, character, pid).await?;
-            client
-                .claim("gmind-cli", 120)
-                .await
-                .context("claiming Ghost Protocol writer lease")?;
-
-            let sink = log
-                .as_deref()
-                .map(|p| LogSink::spawn(p, "gmind-stack-apply"))
-                .transpose()?;
-            let signals =
-                listen_for_events(&mut client, program, character, pid, sink.clone()).await;
-            let mut opts = RunOptions {
-                auto_escape: !stop_only,
-                auto_resume: !no_auto_resume,
-                log: sink.clone(),
-                atlas: load_default_atlas().ok(),
-                signals: Some(signals),
-                ..RunOptions::default()
-            };
-            opts.limits.self_character_id = inst.character_id;
-            let result = if let Some(s) = sink {
-                let mut logged = LoggingClient::new(client, s);
-                let r = Box::pin(apply_stack_plan(&mut logged, &plan, &overlay, &opts)).await;
-                client = logged.into_inner();
-                r
-            } else {
-                Box::pin(apply_stack_plan(&mut client, &plan, &overlay, &opts)).await
-            };
-            let _ = client.release().await;
-
-            let report = result?;
+            let options = RunOptions { auto_escape: !stop_only, auto_resume: !no_auto_resume, ..default_options()? };
+            let log = log.as_deref().map(|path| (path, "gmind-stack-apply"));
+            let flight = async |client: &mut _, options: &_| apply_stack_plan(client, &plan, options).await;
+            let report = fly(&connect, log, options, flight).await?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
@@ -3946,39 +3855,10 @@ async fn cmd_stack(
             log,
             json: as_json,
         } => {
-            let overlay = load_default_overlay()?;
-            let (inst, mut client) = connect_authenticated(program, character, pid).await?;
-            client
-                .claim("gmind-cli", 120)
-                .await
-                .context("claiming Ghost Protocol writer lease")?;
-
-            let sink = log
-                .as_deref()
-                .map(|p| LogSink::spawn(p, "gmind-stack-run"))
-                .transpose()?;
-            let signals =
-                listen_for_events(&mut client, program, character, pid, sink.clone()).await;
-            let mut opts = RunOptions {
-                auto_escape: !stop_only,
-                auto_resume: !no_auto_resume,
-                log: sink.clone(),
-                atlas: load_default_atlas().ok(),
-                signals: Some(signals),
-                ..RunOptions::default()
-            };
-            opts.limits.self_character_id = inst.character_id;
-            let result = if let Some(s) = sink {
-                let mut logged = LoggingClient::new(client, s);
-                let r = Box::pin(run_stack_watched(&mut logged, &file, &overlay, &opts)).await;
-                client = logged.into_inner();
-                r
-            } else {
-                Box::pin(run_stack_watched(&mut client, &file, &overlay, &opts)).await
-            };
-            let _ = client.release().await;
-
-            let report = result?;
+            let options = RunOptions { auto_escape: !stop_only, auto_resume: !no_auto_resume, ..default_options()? };
+            let log = log.as_deref().map(|path| (path, "gmind-stack-run"));
+            let flight = async |client: &mut _, options: &_| run_stack_watched(client, &file, options).await;
+            let report = fly(&connect, log, options, flight).await?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
@@ -4637,6 +4517,7 @@ async fn cmd_daemon_run(
         clear_control_file(&cfg.control_file);
     }
 
+    let connect = async || connect_authenticated(program, character, pid).await;
     let mut reconnect = ReconnectState::default();
     loop {
         if let Some(reason) = stop_requested(&cfg.control_file) {
@@ -4646,241 +4527,80 @@ async fn cmd_daemon_run(
         }
 
         let started = std::time::Instant::now();
-        // Multi-pipe architecture:
-        // - Pipe 1: subscribed event stream (`into_events`) feeding lock-free `EventSignals` + Notify + `LogSink`.
-        // - Pipe 2: F Prime dead-man lease renewer (30 s TTL, 4 s `MissedTickBehavior::Delay`,
-        //           renews ONLY while owner loop heartbeat is alive; sets `reclaimed` fence on re-claim).
-        // - Pipe 3: single-owner controller, which claims the lease that Pipe 2 renews while something is under way.
-        let signals = EventSignals::new();
-        let heartbeat = LeaseHeartbeat::new();
-        let base_opts = RunOptions {
-            auto_escape: !stop_only,
-            auto_resume: !no_auto_resume,
-            avoid_zones: overlay.avoid_zones.clone(),
-            limits: overlay.tighten_limits(SafetyLimits::default()),
-            fuel_policy: overlay.fuel.clone(),
-            creches: overlay.creches.clone(),
-            log: sink.clone(),
-            external_lease_renewer: true,
-            control_file: Some(cfg.control_file.clone()),
-            signals: Some(Arc::clone(&signals)),
-            detour_hook: cfg.detour_hook.clone(),
-            heartbeat: Some(Arc::clone(&heartbeat)),
-            ..RunOptions::default()
+        let dead_man = DeadMan {
+            after: (deadman_timeout_s > 0).then(|| std::time::Duration::from_secs(deadman_timeout_s)),
+            hooks: cfg.hooks.clone(),
+            fallback_cmd: fallback_cmd.map(str::to_owned),
         };
-        let pipe1 = connect_authenticated(program, character, pid).await;
-        let pipe2 = connect_authenticated(program, character, pid).await;
-        let pipe3 = connect_authenticated(program, character, pid).await;
-
-        match (pipe1, pipe2, pipe3) {
-            (Ok((i1, ev_client)), Ok((_i2, mut lease_client)), Ok((_i3, mut work_client))) => {
-                let mut base_opts = base_opts;
-                base_opts.limits.self_character_id = i1.character_id;
-                work_client.share_lease(&lease_client);
-                work_client.follow(Arc::clone(&signals.feed));
+        // The session claims the lease only while something is under way.
+        let opened = Connections::open(&connect, DAEMON_CONTROLLER_ID, false, sink.clone(), dead_man).await;
+        let is_connected = opened.is_ok();
+        let ended = match opened {
+            Ok(mut flown) => {
                 reconnect.note_connected();
-
-                // Pipe 1 task: subscribe to all allowed game events.
-                let event_task = match ev_client.into_events(None).await {
-                    Ok((_names, messages)) => Some(signals.listen(messages, sink.clone())),
-                    Err(err) => {
-                        eprintln!("daemon Pipe 1 subscribe warning ({err:#}); continuing with polling");
-                        None
-                    }
+                let mut options = RunOptions {
+                    auto_escape: !stop_only,
+                    auto_resume: !no_auto_resume,
+                    log: sink.clone(),
+                    detour_hook: cfg.detour_hook.clone(),
+                    ..RunOptions::by(overlay.clone())
                 };
-
-                // Pipe 2 task: F Prime dead-man lease watchdog. Renews the 30 s lease every 4 s
-                // ONLY while the owner loop's heartbeat is fresh (< 10 s old). If heartbeat OR
-                // watch.ndjson writes go silent for `deadman_timeout_s` (default 20 s), proactively
-                // calls `release()` and spawns `--fallback-cmd` (if set) so a standby guard can
-                // take over the writer lease immediately without waiting out the 30 s TTL.
-                let (lease_stop_tx, mut lease_stop_rx) = tokio::sync::oneshot::channel::<()>();
-                let hb_lease = Arc::clone(&heartbeat);
-                let sink_lease = sink.clone();
-                let deadman_fallback = fallback_cmd.map(str::to_owned);
-                let deadman_hooks = cfg.hooks.clone();
-                let deadman_after = if deadman_timeout_s > 0 {
-                    Some(std::time::Duration::from_secs(deadman_timeout_s))
-                } else {
-                    None
-                };
-                let lease_task = tokio::spawn(async move {
-                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(
-                        DAEMON_LEASE_RENEW_S,
-                    ));
-                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                    interval.tick().await;
-                    loop {
-                        tokio::select! {
-                            _ = &mut lease_stop_rx => break,
-                            _ = interval.tick() => {
-                                let log_silent = deadman_after.is_some_and(|limit| {
-                                    sink_lease
-                                        .as_ref()
-                                        .is_some_and(|s| s.last_write_age() >= limit)
-                                });
-                                let hb_deadman = deadman_after
-                                    .is_some_and(|limit| !hb_lease.is_alive(limit));
-                                if hb_deadman || log_silent {
-                                    hb_lease.mark_lost();
-                                    let _ = lease_client.release().await;
-                                    let payload = json!({
-                                        "reason": if log_silent { "watch_ndjson_silent" } else { "owner_loop_silent" },
-                                        "timeout_s": deadman_timeout_s,
-                                    });
-                                    for h in &deadman_hooks {
-                                        let _ = h.invoke("deadman", &payload);
-                                    }
-                                    if let Some(ref cmd) = deadman_fallback {
-                                        let _ = spawn_detached_command(cmd, "deadman", &payload);
-                                    }
-                                    return;
-                                }
-                                if !hb_lease.is_alive(LEASE_HEARTBEAT_MAX_AGE) {
-                                    // Do not renew a hung controller's lease.
-                                    continue;
-                                }
-                                match lease_client.keep_alive(DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S).await {
-                                    Ok(false) => {}
-                                    Ok(true) => hb_lease.mark_reclaimed(),
-                                    Err(_) => return hb_lease.mark_lost(),
-                                }
-                            }
-                        }
-                    }
-                    let _ = lease_client.release().await;
-                });
-
-                // Pipe 3: single-owner arbiter loop (Observe -> P0 Safety -> P1 Stop -> P2..PN Goals). Beside a step
-                // that has the ship, orders to its machines go out on connections of their own, under the same lease.
-                let lease = work_client.lease_slot();
-                let connect = async || {
-                    let (_, mut client) = connect_authenticated(program, character, pid).await?;
-                    client.use_lease_slot(Arc::clone(&lease));
-                    Ok(client)
-                };
-                let res = if let Some(ref s) = sink {
-                    let mut logged = LoggingClient::new(work_client, s.clone());
-                    let connect = async || Ok(LoggingClient::new(connect().await?, s.clone()));
-                    let r = run_arbiter_daemon_session(
-                        &mut logged,
-                        &connect,
-                        &cfg,
-                        &overlay,
-                        &base_opts,
-                        reconnect.reconnects,
-                        Arc::clone(&signals),
-                        Arc::clone(&heartbeat),
-                    )
-                    .await;
-                    let _ = logged.into_inner();
-                    s.flush();
-                    r
-                } else {
-                    run_arbiter_daemon_session(
-                        &mut work_client,
-                        &connect,
-                        &cfg,
-                        &overlay,
-                        &base_opts,
-                        reconnect.reconnects,
-                        Arc::clone(&signals),
-                        Arc::clone(&heartbeat),
-                    )
-                    .await
-                };
-
-                if let Some(t) = event_task {
-                    t.abort();
-                }
-                let _ = lease_stop_tx.send(());
-                let _ = lease_task.await;
-
-                match res {
-                    Ok(rep) if rep.stopped_cleanly => {
-                        println!(
-                            "Daemon exited cleanly (ticks={}, escapes={}, stack_runs={})",
-                            rep.ticks, rep.guard_escapes, rep.stack_runs
-                        );
-                        return Ok(());
-                    }
-                    Ok(_) => {
-                        if let Some(cmd) = fallback_cmd {
-                            let _ = spawn_detached_command(
-                                cmd,
-                                "daemon_exit",
-                                &json!({"reason": "unexpected_exit"}),
-                            );
-                        }
-                        return Ok(());
-                    }
-                    Err(err) => {
-                        let wait = reconnect.record_disconnect(started.elapsed());
-                        for h in &cfg.hooks {
-                            let _ = h.invoke(
-                                "reconnect",
-                                &json!({"error": format!("{err:#}"), "wait_s": wait.as_secs()}),
-                            );
-                        }
-                        eprintln!(
-                            "daemon connection lost ({err:#}); reconnecting within {} s",
-                            wait.as_secs()
-                        );
-                        if let Some(cmd) = on_client_exit
-                            && reconnect.should_trigger_client_exit(
-                                now_unix_ms(),
-                                std::time::Duration::from_secs(client_exit_after_s),
-                                std::time::Duration::from_secs(DEFAULT_CLIENT_EXIT_COOLDOWN_S),
-                            )
-                        {
-                            let payload = json!({
-                                "error": format!("{err:#}"),
-                                "disconnected_after_s": client_exit_after_s,
-                            });
-                            for h in &cfg.hooks {
-                                let _ = h.invoke("client_exit", &payload);
-                            }
-                            if let Err(spawn_err) =
-                                spawn_detached_command(cmd, "client_exit", &payload)
-                            {
-                                eprintln!("daemon --on-client-exit failed: {spawn_err:#}");
-                            }
-                        }
-                        wait_for_client(wait).await;
-                    }
-                }
-            }
-            (r1, r2, r3) => {
-                let err = r1
-                    .err()
-                    .or_else(|| r2.err())
-                    .or_else(|| r3.err())
-                    .unwrap_or_else(|| anyhow::anyhow!("unknown connection failure"));
-                let wait = reconnect.record_disconnect(started.elapsed());
-                if let Some(cmd) = on_client_exit
-                    && reconnect.should_trigger_client_exit(
-                        now_unix_ms(),
-                        std::time::Duration::from_secs(client_exit_after_s),
-                        std::time::Duration::from_secs(DEFAULT_CLIENT_EXIT_COOLDOWN_S),
-                    )
-                {
-                    let payload = json!({
-                        "error": format!("{err:#}"),
-                        "disconnected_after_s": client_exit_after_s,
-                    });
-                    for h in &cfg.hooks {
-                        let _ = h.invoke("client_exit", &payload);
-                    }
-                    if let Err(spawn_err) = spawn_detached_command(cmd, "client_exit", &payload) {
-                        eprintln!("daemon --on-client-exit failed: {spawn_err:#}");
-                    }
-                }
-                eprintln!(
-                    "daemon waiting for game client ({err:#}); retrying within {} s",
-                    wait.as_secs()
+                options.limits.self_character_id = flown.character_id;
+                let beside = flown.beside(&connect, sink.clone());
+                let (signals, heartbeat) = (Arc::clone(&flown.signals), Arc::clone(&flown.heartbeat));
+                let session = run_arbiter_daemon_session(
+                    &mut flown.client,
+                    &beside,
+                    &cfg,
+                    &options,
+                    reconnect.reconnects,
+                    signals,
+                    heartbeat,
                 );
-                wait_for_client(wait).await;
+                let ended = session.await;
+                if let Some(sink) = &sink {
+                    sink.flush();
+                }
+                flown.close().await;
+                ended
+            }
+            Err(err) => Err(err),
+        };
+        let err = match ended {
+            Ok(rep) => {
+                println!(
+                    "Daemon exited cleanly (ticks={}, escapes={}, stack_runs={})",
+                    rep.ticks, rep.guard_escapes, rep.stack_runs
+                );
+                return Ok(());
+            }
+            Err(err) => err,
+        };
+        let wait = reconnect.record_disconnect(started.elapsed());
+        if is_connected {
+            let payload = json!({"error": format!("{err:#}"), "wait_s": wait.as_secs()});
+            for hook in &cfg.hooks {
+                let _ = hook.invoke("reconnect", &payload);
+            }
+            eprintln!("daemon connection lost ({err:#}); reconnecting within {} s", wait.as_secs());
+        } else {
+            eprintln!("daemon waiting for game client ({err:#}); retrying within {} s", wait.as_secs());
+        }
+        if let Some(cmd) = on_client_exit
+            && reconnect.should_trigger_client_exit(
+                now_unix_ms(),
+                std::time::Duration::from_secs(client_exit_after_s),
+                std::time::Duration::from_secs(DEFAULT_CLIENT_EXIT_COOLDOWN_S),
+            )
+        {
+            let payload = json!({"error": format!("{err:#}"), "disconnected_after_s": client_exit_after_s});
+            for hook in &cfg.hooks {
+                let _ = hook.invoke("client_exit", &payload);
+            }
+            if let Err(spawn_err) = spawn_detached_command(cmd, "client_exit", &payload) {
+                eprintln!("daemon --on-client-exit failed: {spawn_err:#}");
             }
         }
+        wait_for_client(wait).await;
     }
 }

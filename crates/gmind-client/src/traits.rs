@@ -75,7 +75,6 @@ pub trait GhostClient {
     /// Asks once for the character's writer lease, which keeps other programs from acting. Fails while one of them
     /// has it.
     async fn try_claim(&mut self, controller_id: &str, ttl_seconds: u32) -> Result<Value>;
-    async fn renew(&mut self, ttl_seconds: u32) -> Result<Value>;
     /// Gives the lease back, if this client has it. The game then ends a guided flight begun under it.
     async fn release(&mut self) -> Result<()>;
 

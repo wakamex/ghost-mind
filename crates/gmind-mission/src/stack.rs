@@ -17,7 +17,6 @@ use crate::exec::escape::{check_stop_or_combat_signal, execute_step_with_guard_r
 use crate::exec::fit::fit_collected;
 use crate::lint::{LintOptions, Severity, lint_mission};
 use crate::mission::{Mission, derive_mission_permissions, mission_sha256, parse_mission_doc_file};
-use crate::overlay::LocalOverlay;
 use crate::plan::{MAX_APPLY_DRIFT_M, check_requirements, resolve_step_for_plan};
 use crate::resolve::{norm, resolve_module, sub};
 use crate::runner::{RunOptions, StepOutcome};
@@ -975,19 +974,18 @@ pub fn explain_stack(missions: &[StackedMission], routine_scopes: &[String]) -> 
     Ok(out)
 }
 
-/// Connects read-only to resolve every stacked mission against live space and `overlay`, producing
+/// Connects read-only to resolve every stacked mission against live space and the overlay in `options`, producing
 /// a SHA-256-hashed `StackedPlan` showing the exact merged order and conflict resolutions.
 pub async fn build_stack_plan(
     client: &mut impl GhostClient,
     missions: &[StackedMission],
-    overlay: &LocalOverlay,
     options: &RunOptions,
 ) -> Result<StackedPlan> {
     let (summaries, mut merged, conflicts) = merge_mission_stack(missions)?;
-    let limits = overlay.tighten_limits(options.limits.clone());
-    let snap = read_safety_snapshot(client, &limits).await?;
+    let (overlay, limits) = (&options.overlay, &options.limits);
+    let snap = read_safety_snapshot(client, limits).await?;
 
-    if let SafetyVerdict::Refuse(reasons) = evaluate_preflight(&snap, &limits) {
+    if let SafetyVerdict::Refuse(reasons) = evaluate_preflight(&snap, limits) {
         bail!("stack plan refused by safety preflight: {}", reasons.join("; "));
     }
     let overlay_refusals = overlay.check_snapshot(&snap);
@@ -1009,7 +1007,7 @@ pub async fn build_stack_plan(
         match &item.action {
             ScheduledAction::Step { step } => {
                 let planned =
-                    resolve_step_for_plan(client, item.index, step, &snap, overlay, &limits)
+                    resolve_step_for_plan(client, item.index, step, &snap, options)
                         .await
                         .with_context(|| {
                             format!(
@@ -1133,11 +1131,11 @@ struct ActiveCraftJob {
 pub async fn apply_stack_plan(
     client: &mut impl GhostClient,
     plan: &StackedPlan,
-    overlay: &LocalOverlay,
     options: &RunOptions,
 ) -> Result<StackRunReport> {
     plan.verify_hash()?;
 
+    let (overlay, limits) = (&options.overlay, &options.limits);
     let current_overlay_hash = overlay.sha256()?;
     if current_overlay_hash != plan.overlay_sha256 {
         bail!(
@@ -1145,10 +1143,9 @@ pub async fn apply_stack_plan(
         );
     }
 
-    let limits = overlay.tighten_limits(options.limits.clone());
-    let snap = read_safety_snapshot(client, &limits).await?;
+    let snap = read_safety_snapshot(client, limits).await?;
 
-    if let SafetyVerdict::Refuse(reasons) = evaluate_preflight(&snap, &limits) {
+    if let SafetyVerdict::Refuse(reasons) = evaluate_preflight(&snap, limits) {
         bail!("stack apply refused by safety preflight: {}", reasons.join("; "));
     }
     if snap.solar_system_id != plan.solar_system_id {
@@ -1190,11 +1187,6 @@ pub async fn apply_stack_plan(
         }
     }
 
-    let mut exec_opts = options.clone();
-    exec_opts.dry_run = false;
-    exec_opts.limits = limits;
-    exec_opts.avoid_zones = overlay.avoid_zones.clone();
-
     let mut baseline_hull_damage = snap.hull_damage;
     let mut active_jobs: Vec<ActiveCraftJob> = Vec::new();
     let mut outcomes = Vec::with_capacity(plan.steps.len());
@@ -1211,7 +1203,7 @@ pub async fn apply_stack_plan(
                     item.index,
                     step,
                     &mut baseline_hull_damage,
-                    &exec_opts,
+                    options,
                 )
                 .await?;
                 res.step = format!("[P{} {}] {}", item.priority, item.mission_id, res.step);
@@ -1226,16 +1218,16 @@ pub async fn apply_stack_plan(
                 fit,
                 machine_key,
             } => {
-                let cur = read_safety_snapshot(client, &exec_opts.limits).await?;
+                let cur = read_safety_snapshot(client, &options.limits).await?;
                 if let SafetyVerdict::Refuse(reasons) =
-                    evaluate_inflight(&cur, baseline_hull_damage, &exec_opts.limits)
+                    evaluate_inflight(&cur, baseline_hull_damage, &options.limits)
                 {
                     return Err(handle_inflight_abort(
                         client,
                         &cur,
                         "aborted before craft_start for safety",
                         &reasons,
-                        &exec_opts,
+                        options,
                     )
                     .await);
                 }
@@ -1314,7 +1306,7 @@ pub async fn apply_stack_plan(
                         *recipe_id,
                         *fit,
                         baseline_hull_damage,
-                        &exec_opts,
+                        options,
                     )
                     .await?;
                     for job in &mut active_jobs {
@@ -1477,21 +1469,19 @@ pub struct WatchedStackReport {
 /// (for example via `gmind stack add stack.toml --priority 2 missions/craft-salves.gmind`) join
 /// the active queue without stopping the runner or releasing the writer lease.
 ///
-/// Hot-added missions must still pass strict lint, `requires`, and `LocalOverlay` checks; invalid
+/// Hot-added missions must still pass strict lint, `requires`, and the overlay's checks; invalid
 /// additions are recorded in `hot_reloads` as `rejected` without disturbing running missions.
 pub async fn run_stack_watched(
     client: &mut impl GhostClient,
     stack_path: &Path,
-    overlay: &LocalOverlay,
     options: &RunOptions,
 ) -> Result<WatchedStackReport> {
-    run_stack_watched_with_hook(client, stack_path, overlay, options, |_| {}).await
+    run_stack_watched_with_hook(client, stack_path, options, |_| {}).await
 }
 
 async fn run_stack_watched_with_hook<F>(
     client: &mut impl GhostClient,
     stack_path: &Path,
-    overlay: &LocalOverlay,
     options: &RunOptions,
     mut after_step_hook: F,
 ) -> Result<WatchedStackReport>
@@ -1499,10 +1489,10 @@ where
     F: FnMut(usize),
 {
     let initial = load_stacked_missions_from_file(stack_path)?;
-    let limits = overlay.tighten_limits(options.limits.clone());
-    let preflight = read_safety_snapshot(client, &limits).await?;
+    let (overlay, limits) = (&options.overlay, &options.limits);
+    let preflight = read_safety_snapshot(client, limits).await?;
 
-    if let SafetyVerdict::Refuse(reasons) = evaluate_preflight(&preflight, &limits) {
+    if let SafetyVerdict::Refuse(reasons) = evaluate_preflight(&preflight, limits) {
         bail!(
             "watched stack refused by safety preflight: {}",
             reasons.join("; ")
@@ -1516,11 +1506,6 @@ where
         );
     }
 
-    let mut exec_opts = options.clone();
-    exec_opts.dry_run = false;
-    exec_opts.limits = limits;
-    exec_opts.avoid_zones = overlay.avoid_zones.clone();
-
     let mut baseline_hull_damage = preflight.hull_damage;
     let mut known_keys: BTreeSet<(String, String)> = BTreeSet::new();
     let mut active_ids: BTreeSet<String> = BTreeSet::new();
@@ -1530,7 +1515,7 @@ where
     let mut outcomes: Vec<StepOutcome> = Vec::new();
 
     // Seed initial schedule.
-    let init_plan = build_stack_plan(client, &initial, overlay, &exec_opts).await?;
+    let init_plan = build_stack_plan(client, &initial, options).await?;
     for m in &init_plan.missions {
         known_keys.insert((m.id.clone(), m.mission_sha256.clone()));
         active_ids.insert(m.id.clone());
@@ -1542,18 +1527,18 @@ where
 
     while !pending.is_empty() {
         // 0. Honor manual --stop or Pipe 1 combat signals immediately inside active stack runs.
-        if let Some((is_stop, reason)) = check_stop_or_combat_signal(&exec_opts) {
+        if let Some((is_stop, reason)) = check_stop_or_combat_signal(options) {
             let _ = client.call("stop", json!({})).await;
             if is_stop {
                 bail!("stack stopped cleanly: {reason}");
             }
-            let snap = read_safety_snapshot(client, &exec_opts.limits).await?;
+            let snap = read_safety_snapshot(client, &options.limits).await?;
             return Err(handle_inflight_abort(
                 client,
                 &snap,
                 "aborted during stack run by Pipe 1 combat event",
                 &[reason],
-                &exec_opts,
+                options,
             )
             .await);
         }
@@ -1601,7 +1586,7 @@ where
                         if known_keys.contains(&key) {
                             continue;
                         }
-                        match build_stack_plan(client, std::slice::from_ref(&sm), overlay, &exec_opts)
+                        match build_stack_plan(client, std::slice::from_ref(&sm), options)
                             .await
                         {
                             Ok(sub_plan) => {
@@ -1661,7 +1646,7 @@ where
             step_counter,
             &item,
             &mut baseline_hull_damage,
-            &exec_opts,
+            options,
             &mut active_jobs,
         )
         .await?;
@@ -1697,7 +1682,7 @@ async fn execute_merged_step(
     out_index: usize,
     item: &MergedStep,
     baseline_hull_damage: &mut f64,
-    exec_opts: &RunOptions,
+    options: &RunOptions,
     active_jobs: &mut Vec<ActiveCraftJob>,
 ) -> Result<StepOutcome> {
     match &item.action {
@@ -1707,7 +1692,7 @@ async fn execute_merged_step(
                 out_index,
                 step,
                 baseline_hull_damage,
-                exec_opts,
+                options,
             )
             .await?;
             res.step = format!("[P{} {}] {}", item.priority, item.mission_id, res.step);
@@ -1722,16 +1707,16 @@ async fn execute_merged_step(
             fit,
             machine_key,
         } => {
-            let cur = read_safety_snapshot(client, &exec_opts.limits).await?;
+            let cur = read_safety_snapshot(client, &options.limits).await?;
             if let SafetyVerdict::Refuse(reasons) =
-                evaluate_inflight(&cur, *baseline_hull_damage, &exec_opts.limits)
+                evaluate_inflight(&cur, *baseline_hull_damage, &options.limits)
             {
                 return Err(handle_inflight_abort(
                     client,
                     &cur,
                     "aborted before craft_start for safety",
                     &reasons,
-                    exec_opts,
+                    options,
                 )
                 .await);
             }
@@ -1809,7 +1794,7 @@ async fn execute_merged_step(
                 *recipe_id,
                 *fit,
                 *baseline_hull_damage,
-                exec_opts,
+                options,
             )
             .await?;
             for job in active_jobs.iter_mut() {
@@ -2050,19 +2035,18 @@ craft "Emergency Printer" recipe=68 runs=2 keep=Platinoids
         );
         let stacks = stock_up(&mut client, 68);
 
-        let overlay = LocalOverlay::default();
         let opts = RunOptions {
             poll_interval: Duration::ZERO,
             ..RunOptions::default()
         };
 
-        let plan = build_stack_plan(&mut client, &[travel_a, craft_b], &overlay, &opts)
+        let plan = build_stack_plan(&mut client, &[travel_a, craft_b], &opts)
             .await
             .unwrap();
         assert_eq!(plan.steps.len(), 4);
         assert!(plan.verify_hash().is_ok());
 
-        let report = apply_stack_plan(&mut client, &plan, &overlay, &opts)
+        let report = apply_stack_plan(&mut client, &plan, &opts)
             .await
             .unwrap();
         assert_eq!(report.steps.len(), 4);
@@ -2181,7 +2165,6 @@ craft "Emergency Printer" recipe=68 runs=1 keep=Platinoids
         let report = run_stack_watched_with_hook(
             &mut client,
             &stack_path,
-            &LocalOverlay::default(),
             &RunOptions {
                 poll_interval: Duration::ZERO,
                 ..RunOptions::default()

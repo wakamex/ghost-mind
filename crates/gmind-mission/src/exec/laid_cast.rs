@@ -347,7 +347,7 @@ async fn check_way_back(
     torches_left: f64,
     options: &RunOptions,
 ) -> Result<()> {
-    let (label, policy, system_id) = (&goal.label, &options.fuel_policy, goal.system_id());
+    let (label, policy, system_id) = (&goal.label, &options.overlay.fuel, goal.system_id());
     if options.exempt_from_bingo || (system_id.is_some() && system_id == policy.home_system_id) {
         return Ok(());
     }
@@ -423,7 +423,6 @@ async fn comes_down(
     let mut patience = Patience::new(looks, poll);
     let mut charged = false;
     loop {
-        ctx.lease.tick(client).await;
         let ship = client.call("get_ship_state", json!({})).await?;
         let is_down = has_come_down(from, &ship);
         if is_down && goal.system_id().is_none_or(|id| ship["solar_system_id"] == id) {
@@ -468,6 +467,7 @@ mod tests {
     use crate::runner::run_mission;
     use crate::step::parse_mission_str;
     use ghost_world::shapes::{add, scale};
+    use std::sync::Arc;
     use std::time::Duration;
 
     const HERE: Vec3 = [2.0e12, 0.0, 0.0];
@@ -537,8 +537,8 @@ mod tests {
     async fn a_cast_to_a_star_is_refused_before_a_torch_is_gone() {
         type Change = fn(&mut LeapGame, &mut RunOptions);
         let from_home: Change = |_, options| {
-            options.fuel_policy.home_system_id = Some(30_000_001);
-            options.fuel_policy.per_cast_fuel_kg = Some(170.0);
+            let fuel = &mut Arc::make_mut(&mut options.overlay).fuel;
+            (fuel.home_system_id, fuel.per_cast_fuel_kg) = (Some(30_000_001), Some(170.0));
         };
         let refused: [(&str, Change); 8] = [
             ("takes 3 Cast Torches, and the hold has 2", |game, _| game.laid.torches = 2),
@@ -570,7 +570,7 @@ mod tests {
         let allowed: [Change; 4] = [
             |game, _| (game.laid.by_gates, game.laid.sizes[0]) = (false, "50,000 LS"),
             |game, options| {
-                options.fuel_policy.home_system_id = Some(30_000_002);
+                Arc::make_mut(&mut options.overlay).fuel.home_system_id = Some(30_000_002);
                 (game.laid.torches, game.laid.by_gates, game.fuel_kg) = (3, false, 0.0);
             },
             |game, _| game.laid.hulls = vec![("Barge", 600.0)],
@@ -707,7 +707,7 @@ mod tests {
         let there = [2.0e12, 0.0, 1.0e12];
         let to = (None, Some(there));
         let mut options = options();
-        options.fuel_policy.home_system_id = Some(30_000_001);
+        Arc::make_mut(&mut options.overlay).fuel.home_system_id = Some(30_000_001);
         let mut game = ship();
         (game.laid.scatter_m, game.fuel_kg, game.laid.torches) = (104_000.0, 0.0, 3);
         game.velocity = [0.0, 0.0, 70.0];
@@ -731,8 +731,8 @@ mod tests {
         assert_eq!((game.laid.torches, game.flown_from.len()), (6, 1), "near enough to fly");
 
         let system = Some(30_000_001);
-        options.avoid_zones =
-            vec![AvoidZone { name: "a trap".into(), solar_system_id: system, position: there, radius_m: 1.0e6 }];
+        let trap = AvoidZone { name: "a trap".into(), solar_system_id: system, position: there, radius_m: 1.0e6 };
+        Arc::make_mut(&mut options.overlay).avoid_zones.push(trap);
         let mut game = ship();
         game.laid.scatter_m = 104_000.0;
         cast(&mut game, to, &[], &options).await.unwrap_err();
@@ -820,8 +820,8 @@ mod tests {
         }
 
         let mut options = options();
-        options.fuel_policy.home_system_id = Some(SYS_A);
-        options.fuel_policy.per_cast_fuel_kg = Some(170.0);
+        let fuel = &mut Arc::make_mut(&mut options.overlay).fuel;
+        (fuel.home_system_id, fuel.per_cast_fuel_kg) = (Some(SYS_A), Some(170.0));
         let mut game = ship();
         (game.laid.scatter_m, game.fuel_kg) = (9.9e9, 800.0);
         let err = cast(&mut game, (None, Some(FAR_OUT)), &[], &options).await.unwrap_err();

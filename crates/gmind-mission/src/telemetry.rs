@@ -269,25 +269,21 @@ impl LogSink {
 }
 
 /// `GhostClient` wrapper that mirrors every RPC and batch reply into a `LogSink` without altering
-/// call ordering or blocking on disk.
+/// call ordering or blocking on disk. Without a sink it only passes the calls on.
 pub struct LoggingClient<T> {
     inner: T,
-    log: LogSink,
+    log: Option<LogSink>,
     /// The last key given to `log_change` under each name.
     last_keys: HashMap<String, String>,
 }
 
 impl<T> LoggingClient<T> {
-    pub fn new(inner: T, log: LogSink) -> Self {
-        Self { inner, log, last_keys: HashMap::new() }
+    pub fn new(inner: T, log: impl Into<Option<LogSink>>) -> Self {
+        Self { inner, log: log.into(), last_keys: HashMap::new() }
     }
 
     pub fn into_inner(self) -> T {
         self.inner
-    }
-
-    pub fn log(&self) -> &LogSink {
-        &self.log
     }
 }
 
@@ -310,23 +306,22 @@ async fn answer_to<R>(calls: &[&str], log: &LogSink, answer: impl Future<Output 
 
 impl<T: GhostClient> GhostClient for LoggingClient<T> {
     async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+        let Some(log) = &self.log else { return self.inner.call(command, arguments).await };
         let answer = self.inner.call(command, arguments.clone());
-        let outcome = answer_to(&[command], &self.log, answer).await;
+        let outcome = answer_to(&[command], log, answer).await;
         match &outcome {
-            Ok(result) => self.log.write_poll_ok(command, &arguments, result.clone()),
-            Err(error) => {
-                self.log
-                    .write_poll_error(command, &arguments, None, "client", &format!("{error:#}"))
-            }
+            Ok(result) => log.write_poll_ok(command, &arguments, result.clone()),
+            Err(error) => log.write_poll_error(command, &arguments, None, "client", &format!("{error:#}")),
         }
         outcome
     }
 
     fn log_change(&mut self, name: &str, key: &str, payload: Value) {
+        let Some(log) = &self.log else { return };
         let last = self.last_keys.entry(name.to_owned()).or_default();
         if last != key {
             key.clone_into(last);
-            self.log.write("decision", name, payload);
+            log.write("decision", name, payload);
         }
     }
 
@@ -346,10 +341,6 @@ impl<T: GhostClient> GhostClient for LoggingClient<T> {
         self.inner.try_claim(controller_id, ttl_seconds).await
     }
 
-    async fn renew(&mut self, ttl_seconds: u32) -> Result<Value> {
-        self.inner.renew(ttl_seconds).await
-    }
-
     async fn release(&mut self) -> Result<()> {
         self.inner.release().await
     }
@@ -359,15 +350,13 @@ impl<T: GhostClient> GhostClient for LoggingClient<T> {
     }
 
     async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
+        let Some(log) = &self.log else { return self.inner.call_batch(calls).await };
         let names: Vec<_> = calls.iter().map(|(command, _)| *command).collect();
-        let results = answer_to(&names, &self.log, self.inner.call_batch(calls)).await?;
+        let results = answer_to(&names, log, self.inner.call_batch(calls)).await?;
         for ((command, args), outcome) in calls.iter().zip(results.iter()) {
             match outcome {
-                Ok(result) => self.log.write_poll_ok(command, args, result.clone()),
-                Err(error) => {
-                    self.log
-                        .write_poll_error(command, args, None, "client", &format!("{error:#}"))
-                }
+                Ok(result) => log.write_poll_ok(command, args, result.clone()),
+                Err(error) => log.write_poll_error(command, args, None, "client", &format!("{error:#}")),
             }
         }
         Ok(results)

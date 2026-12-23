@@ -626,10 +626,6 @@ impl GhostClient for CrecheGame {
         self.ship.try_claim(controller_id, ttl_seconds).await
     }
 
-    async fn renew(&mut self, ttl_seconds: u32) -> Result<Value> {
-        self.ship.renew(ttl_seconds).await
-    }
-
     async fn release(&mut self) -> Result<()> {
         self.ship.release().await
     }

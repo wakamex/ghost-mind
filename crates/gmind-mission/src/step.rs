@@ -693,7 +693,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
         kind: "wait",
         executable: true,
         fields: "seconds",
-        summary: "Hold position for N seconds while renewing lease and monitoring safety",
+        summary: "Wait for N seconds and look out for danger meanwhile",
     },
     StepDoc {
         kind: "recharge",

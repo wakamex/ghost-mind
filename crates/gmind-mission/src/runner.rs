@@ -1,6 +1,6 @@
 //! Runs a mission step by step, and has the options that all steps are run with. What a step does is in `exec`.
 
-use crate::daemon::{EventSignals, LeaseHeartbeat};
+use crate::daemon::EventSignals;
 use crate::dry_run::plan_step_dry_run;
 use crate::duel::DuelPolicy;
 use crate::exec::beam::Faces;
@@ -21,9 +21,10 @@ use crate::exec::pickup::{come_into_reach, lootable_within, matching_loot_target
 use crate::exec::route::{fly_route, place_of};
 use crate::exec::shade::seek_shade;
 use crate::exec::{ExecContext, Progress};
-use crate::fuel::FuelPolicy;
 use crate::guard::NoShade;
-use crate::overlay::{AvoidZone, CrechePlan, avoided};
+#[cfg(test)]
+use crate::overlay::AvoidZone;
+use crate::overlay::{LocalOverlay, avoided};
 use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, count_cargo_qty, find_cargo_item, resolve_module,
     resolve_target,
@@ -38,14 +39,9 @@ use ghost_world::safety_filter::{WorldState, is_weak_raider};
 use gmind_client::GhostClient;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::Instant;
-
-/// Renew a held writer lease whenever this much time has elapsed inside a long poll loop.
-const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(45);
 
 /// Default gap (m) when flying to a coordinate or shade point.
 pub(crate) const POINT_GAP_M: f64 = 50.0;
@@ -70,9 +66,11 @@ pub struct RunOptions {
     pub auto_resume: bool,
     /// Maximum automatic guard escape-and-resume cycles per step (default 3).
     pub max_guard_resumes: usize,
-    /// Local private avoid/kill zones passed into `ghost_world::safety_filter`.
-    pub avoid_zones: Vec<AvoidZone>,
-    /// Safety thresholds checked before and during execution.
+    /// The pilot's own settings: places to keep away from, the fuel policy, the ways through the creches, and what is
+    /// known of other pilots.
+    pub overlay: Arc<LocalOverlay>,
+    /// Safety thresholds checked before and during execution, as `overlay` has [tightened](LocalOverlay::tighten_limits)
+    /// them.
     pub limits: SafetyLimits,
     /// Poll interval while waiting for guided flight or wait steps.
     pub poll_interval: Duration,
@@ -82,11 +80,6 @@ pub struct RunOptions {
     pub log: Option<LogSink>,
     /// Optional local persistent spatial atlas (remembered verified shades, stars, kill/hazard zones).
     pub atlas: Option<ghost_world::Atlas>,
-    /// Override interval for periodic writer-lease renewal inside long poll loops (default 45 s).
-    pub lease_renew_interval: Duration,
-    /// True when an external dead-man lease watchdog (daemon Pipe 2) owns lease renewal, disabling
-    /// conflicting inner 120 s `LeaseKeeper` renewals.
-    pub external_lease_renewer: bool,
     /// Optional daemon control file checked between steps and inside poll loops so `--stop` halts
     /// active missions and crafts immediately.
     pub control_file: Option<PathBuf>,
@@ -94,9 +87,6 @@ pub struct RunOptions {
     pub signals: Option<Arc<EventSignals>>,
     /// Optional external timed collision/octree detour hook (`--detour-hook CMD`).
     pub detour_hook: Option<WaypointDetourHook>,
-    /// Optional F Prime dead-man heartbeat beaten by the owner loop so Pipe 2 renews the writer
-    /// lease only while the controller is actively ticking.
-    pub heartbeat: Option<Arc<LeaseHeartbeat>>,
     /// Optional `stack.toml` manifest path monitored while a mission step is running so removing
     /// `active_goal_id` from the manifest interrupts the running step immediately.
     pub stack_file: Option<PathBuf>,
@@ -109,10 +99,6 @@ pub struct RunOptions {
     pub duel_policy: Option<Arc<DuelPolicy>>,
     /// Strictly opt-in toggle for policy-gated fight-back in `EscapeMode` (default `false`).
     pub fight_back: bool,
-    /// Local bingo-fuel, home-return, and pre-emptive fuel-printing policy from `overlay.toml`.
-    pub fuel_policy: FuelPolicy,
-    /// Ways through the creches from `overlay.toml`.
-    pub creches: BTreeMap<String, CrechePlan>,
     /// Where the beam last hit each rock. Runs with clones of the same options share it.
     pub faces: Arc<Faces>,
     /// Where the ship last saw each rock from, shared in the same way.
@@ -135,25 +121,20 @@ impl Default for RunOptions {
             auto_escape: true,
             auto_resume: true,
             max_guard_resumes: 3,
-            avoid_zones: Vec::new(),
+            overlay: Arc::default(),
             limits: SafetyLimits::default(),
             poll_interval: Duration::from_secs(2),
             max_flight_polls: 180,
             log: None,
             atlas: None,
-            lease_renew_interval: LEASE_RENEW_INTERVAL,
-            external_lease_renewer: false,
             control_file: None,
             signals: None,
             detour_hook: None,
-            heartbeat: None,
             stack_file: None,
             active_goal_id: None,
             exempt_from_bingo: false,
             duel_policy: None,
             fight_back: false,
-            fuel_policy: FuelPolicy::default(),
-            creches: BTreeMap::new(),
             faces: Arc::default(),
             rocks_seen: Arc::default(),
             no_shade: Arc::default(),
@@ -165,6 +146,17 @@ impl Default for RunOptions {
 }
 
 impl RunOptions {
+    /// The options of a run that goes by the pilot's settings.
+    pub fn by(overlay: LocalOverlay) -> Self {
+        let limits = overlay.tighten_limits(SafetyLimits::default());
+        Self { limits, overlay: Arc::new(overlay), ..Self::default() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn out_of(avoid_zones: Vec<AvoidZone>) -> Self {
+        Self::by(LocalOverlay { avoid_zones, ..LocalOverlay::default() })
+    }
+
     /// Writes a decision into the log, if there is one.
     pub(crate) fn log_decision(&self, what: &str, payload: Value) {
         if let Some(sink) = &self.log {
@@ -180,49 +172,11 @@ impl RunOptions {
         self.no_shade.leave_out(solar_system_id, ws);
     }
 
-    /// Refuses a destination inside one of the `avoid_zones`. The way home stays open, and escapes do not
-    /// ask.
+    /// Refuses a destination inside one of the overlay's avoid zones. The way home stays open, and escapes do not ask.
     pub(crate) fn check_destination(&self, solar_system_id: u64, point: [f64; 3]) -> Result<()> {
-        match avoided(&self.avoid_zones, solar_system_id, point) {
+        match avoided(&self.overlay.avoid_zones, solar_system_id, point) {
             Some(why) if !self.exempt_from_bingo => bail!(why),
             _ => Ok(()),
-        }
-    }
-}
-
-/// Renews a held writer lease periodically inside short-poll loops for standalone `run`/`apply`
-/// invocations, and beats any attached daemon `LeaseHeartbeat` on every tick so Pipe 2 keeps
-/// renewing the 30 s writer lease throughout long delegated steps.
-pub(crate) struct LeaseKeeper {
-    last_renew: Instant,
-    interval: Duration,
-    enabled: bool,
-    heartbeat: Option<Arc<LeaseHeartbeat>>,
-}
-
-impl LeaseKeeper {
-    pub fn for_options(options: &RunOptions) -> Self {
-        Self {
-            last_renew: Instant::now(),
-            interval: options.lease_renew_interval,
-            enabled: !options.external_lease_renewer,
-            heartbeat: options.heartbeat.clone(),
-        }
-    }
-
-    pub async fn tick(&mut self, client: &mut impl GhostClient) {
-        if let Some(ref hb) = self.heartbeat {
-            hb.beat();
-        }
-        if !self.enabled {
-            return;
-        }
-        // A renewal that fails, as it can after a client freeze, is tried again at the next tick.
-        if client.holds_lease()
-            && self.last_renew.elapsed() >= self.interval
-            && client.renew(120).await.is_ok()
-        {
-            self.last_renew = Instant::now();
         }
     }
 }
@@ -246,7 +200,7 @@ pub struct RunReport {
 
 /// Executes (or dry-runs) a mission against `client`.
 ///
-/// The caller is responsible for claiming and releasing the writer lease when `dry_run` is false.
+/// Unless `dry_run` is set, the caller claims the writer lease and keeps it until the mission is over.
 pub async fn run_mission(
     client: &mut impl GhostClient,
     steps: &[MissionStep],
@@ -341,7 +295,7 @@ pub(crate) async fn execute_step(
         Step::WreckRound { lookouts, .. } => lookouts.iter().map(|lookout| lookout.point).collect(),
         _ => Vec::new(),
     };
-    if !named.is_empty() && !options.avoid_zones.is_empty() {
+    if !named.is_empty() && !options.overlay.avoid_zones.is_empty() {
         let ship = client.call("get_ship_state", json!({})).await?;
         let system = ship["solar_system_id"].as_u64().unwrap_or(0);
         named.iter().try_for_each(|point| options.check_destination(system, *point))?;
@@ -393,7 +347,6 @@ pub(crate) async fn execute_step(
             on_heap(|| fly_route(client, *point, gap.unwrap_or(POINT_GAP_M), &mut ctx)).await?
         }
         Step::Recharge { to } => {
-            let mut lease = LeaseKeeper::for_options(options);
             let mut patience = Patience::new(options.max_flight_polls, options.poll_interval);
             let mut charge = Trend::default();
             let last_cap = loop {
@@ -411,7 +364,6 @@ pub(crate) async fn execute_step(
                     )
                     .await);
                 }
-                lease.tick(client).await;
                 let snap = read_safety_snapshot(client, &options.limits).await?;
                 if let SafetyVerdict::Refuse(reasons) =
                     evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
@@ -544,7 +496,6 @@ pub(crate) async fn execute_step(
             let total = Duration::from_secs_f64(seconds.max(0.0));
             let mut waited = Duration::from_secs_f64(options.progress.get());
             let step_chunk = options.poll_interval.max(Duration::from_millis(1));
-            let mut lease = LeaseKeeper::for_options(options);
             while waited < total {
                 if let Some((is_stop, reason)) = check_stop_or_combat_signal(options) {
                     if is_stop {
@@ -561,7 +512,6 @@ pub(crate) async fn execute_step(
                     .await);
                 }
                 waited += wait_for(client, &[], (total - waited).min(step_chunk)).await;
-                lease.tick(client).await;
                 let snap = read_safety_snapshot(client, &options.limits).await?;
                 if let SafetyVerdict::Refuse(reasons) =
                     evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
@@ -1138,7 +1088,7 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn no_travel_leads_to_an_object_in_an_avoid_zone() {
         let zone = AvoidZone { name: "Ambush".into(), solar_system_id: None, position: ROCK, radius_m: 30_000.0 };
-        let opts = RunOptions { avoid_zones: vec![zone], ..RunOptions::default() };
+        let opts = RunOptions::out_of(vec![zone]);
         for more in [r#""gap": 300.0"#, r#""shade": true"#] {
             let mut game = beside_a_rock([0.6, 0.0, 0.8], 60_000.0);
             let fly = format!(r#"[{{"do": "travel", "target": {{"category": "Asteroid"}}, {more}}}]"#);

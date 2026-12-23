@@ -16,7 +16,7 @@ use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, SHADE_GAP_M, compute_anti_sun_shade_point, find_cargo_item, find_nearest_occluder,
     resolve_ability,
 };
-use crate::runner::{LeaseKeeper, RunOptions};
+use crate::runner::RunOptions;
 use crate::safety::{
     SafetySnapshot, StaggeredPollCache, build_live_world_state, build_live_world_state_cached,
     is_cast_plotted, mark_group_fire, read_safety_snapshot, see_company,
@@ -562,7 +562,7 @@ pub async fn evaluate_guard_chain(
     step_index: Option<usize>,
     options: &RunOptions,
 ) -> (WorldState, ChainState) {
-    let mut ws = build_live_world_state(client, snap, &options.avoid_zones).await;
+    let mut ws = build_live_world_state(client, snap, &options.overlay.avoid_zones).await;
     options.add_known_shade(snap.solar_system_id, &mut ws);
     if snap.hull_damage > baseline_hull_damage + 0.5 {
         ws.threats.hull_damage_rose = true;
@@ -585,7 +585,7 @@ async fn evaluate_guard_chain_cached(
     options: &RunOptions,
     cache: &mut StaggeredPollCache,
 ) -> (WorldState, ChainState) {
-    let mut ws = build_live_world_state_cached(client, snap, &options.avoid_zones, cache).await;
+    let mut ws = build_live_world_state_cached(client, snap, &options.overlay.avoid_zones, cache).await;
     options.add_known_shade(snap.solar_system_id, &mut ws);
     if snap.hull_damage > baseline_hull_damage + 0.5 {
         ws.threats.hull_damage_rose = true;
@@ -698,9 +698,6 @@ pub async fn cast_to_cold_space(
                 | ghost_world::cast::CastQuoteVerdict::WaitSettle { seconds } => seconds,
                 _ => break,
             };
-            if let Some(ref hb) = options.heartbeat {
-                hb.beat();
-            }
             let wait = up_to(Duration::from_secs_f64(wait_s.clamp(0.1, 2.0)), options.poll_interval);
             if !cooldown.wait(client, &[], wait).await {
                 break;
@@ -1334,7 +1331,7 @@ pub async fn execute_guard_escape(
     }
 }
 
-/// Waits in shade (renewing held writer leases) until `ghost_world::safety_filter::chain` returns
+/// Waits in shade until `ghost_world::safety_filter::chain` returns
 /// `ChainState::Closed`, returning `Err` immediately if a mission-dropping contact (`Hit` or
 /// `Company`) opens while cooling.
 pub async fn cool_and_wait_for_closed_chain(
@@ -1342,7 +1339,6 @@ pub async fn cool_and_wait_for_closed_chain(
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<()> {
-    let mut lease = LeaseKeeper::for_options(options);
     let mut poll_cache = StaggeredPollCache::new();
     let poll = options.poll_interval;
     let mut patience = Patience::new(options.max_flight_polls.clamp(1, 120), poll);
@@ -1384,7 +1380,6 @@ pub async fn cool_and_wait_for_closed_chain(
         if !patience.wait(client, &["status_effect_disarmed"], wait).await {
             bail!("safety chain did not close before cooldown timeout");
         }
-        lease.tick(client).await;
     }
 }
 
@@ -1416,7 +1411,6 @@ async fn fly_backup_leg(
         return (false, false);
     }
 
-    let mut lease = LeaseKeeper::for_options(options);
     let mut leap_used = false;
     if use_leap
         && let Ok(ability) = resolve_ability(client, "Leap").await
@@ -1427,7 +1421,7 @@ async fn fly_backup_leg(
         } else {
             LeapLeg::away(client, mid, point, options).await
         };
-        leap_used = leg.fly(client, &mut lease, !to_shade).await;
+        leap_used = leg.fly(client, !to_shade).await;
         if !to_shade {
             return (false, leap_used);
         }
@@ -1443,7 +1437,6 @@ async fn fly_backup_leg(
     let polls = if to_shade { options.max_flight_polls } else { options.max_flight_polls.clamp(1, 60) };
     let mut patience = Patience::new(polls, poll);
     while patience.wait(client, &["came_to_rest"], SOON.min(poll)).await {
-        lease.tick(client).await;
         let now = client.call("get_temperature", json!({})).await.unwrap_or_default();
         if to_shade && now["external"].as_f64().is_some_and(|outside_k| outside_k < options.limits.sunlit_k) {
             return (true, leap_used);

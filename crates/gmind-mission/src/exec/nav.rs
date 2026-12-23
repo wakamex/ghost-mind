@@ -196,7 +196,7 @@ pub enum RockFlyOutcome {
 /// Flies a multi-waypoint rock-field path at sublight (`go_around: false`) with scaled
 /// intermediate acceptance radius (`40..=120 m`), closest-approach pass-through so a turning ship
 /// advances instead of looping 180 degrees, pre-turn braking for `< 1 km` legs, and continuous
-/// guard checks + lease renewal.
+/// guard checks.
 pub async fn fly_rock_waypoints(
     client: &mut impl GhostClient,
     waypoints: &[Vec3],
@@ -274,7 +274,6 @@ pub async fn fly_rock_waypoints(
             if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
                 break;
             }
-            ctx.lease.tick(client).await;
 
             let snap = ctx.read(client).await?;
             if let SafetyVerdict::Refuse(reasons) =
@@ -909,7 +908,6 @@ impl TravelLeg {
             } else if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
                 return Ok(());
             }
-            ctx.lease.tick(client).await;
 
             // The looks of a Leap are closer together. With a look at the ship's company beside each of them, the
             // connection would run out of room for requests.
@@ -1192,7 +1190,6 @@ pub async fn execute_backtrack(
     wait_for_flight_unsuppressed(client, ctx.options).await;
     let tau_s = coast_tau_s(client).await;
     for (idx, &wp) in waypoints.iter().enumerate() {
-        ctx.lease.tick(client).await;
         let flight = json!({
             "ball_id": 0,
             "x": wp[0],
@@ -1227,7 +1224,6 @@ pub async fn execute_backtrack(
             if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
                 break;
             }
-            ctx.lease.tick(client).await;
             let snap = read_safety_snapshot(client, &ctx.limits).await?;
             if let SafetyVerdict::Refuse(reasons) =
                 evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
@@ -1476,7 +1472,6 @@ pub async fn execute_static_cast(
         if !patience.wait(client, &["came_to_rest"], wait).await {
             break;
         }
-        ctx.lease.tick(client).await;
     }
     if !ready {
         let _ = client.call("cast_abort", json!({})).await;
@@ -1487,7 +1482,6 @@ pub async fn execute_static_cast(
     let mut arrival = Value::Null;
     let mut patience = Patience::new(max_polls, poll);
     while patience.wait(client, &["cast_arrived"], poll).await {
-        ctx.lease.tick(client).await;
         let status = client.call("get_cast_status", json!({})).await?;
         let parsed = ghost_world::cast::parse_cast_status(&status);
         let phase_name = parsed
@@ -1523,7 +1517,7 @@ pub async fn cast_out_cold_space(
     ctx: &mut ExecContext<'_>,
 ) -> Result<Vec3> {
     let snap = read_safety_snapshot(client, &ctx.limits).await?;
-    let ws = crate::safety::build_live_world_state(client, &snap, &ctx.options.avoid_zones).await;
+    let ws = crate::safety::build_live_world_state(client, &snap, &ctx.options.overlay.avoid_zones).await;
     cast_to_cold_space(client, &ws, ctx.options).await
 }
 

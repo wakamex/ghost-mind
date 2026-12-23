@@ -84,7 +84,7 @@ async fn find_ways(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> 
     for hull in around.samples.iter().filter_map(|sample| sample["objects"].get(0)) {
         let name = hull["type_name"].as_str().unwrap_or_default();
         names.push(name);
-        let Some(plan) = ctx.options.creches.get(name) else { continue };
+        let Some(plan) = ctx.options.overlay.creches.get(name) else { continue };
         let centre = |number: usize| parse_vec3(&hull["boxes"][number][0]).map(|c| add(here, c));
         return match place(plan, centre) {
             Some(ways) => Ok(ways),
@@ -525,11 +525,12 @@ mod tests {
     use super::*;
     use crate::exec::creche_game::{CrecheGame, Dock, Find, Outfit};
     use crate::exec::leap_game::LeapGame;
-    use crate::overlay::HullBox;
+    use crate::overlay::{HullBox, LocalOverlay};
     use crate::exec::escape::execute_step_with_guard_resume;
     use crate::runner::RunOptions;
     use crate::step::Step;
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     const WAY_IN: [Vec3; 2] = [[0.0, 0.0, 800.0], [2_500.0, 0.0, 800.0]];
     const WAY_OUT: [Vec3; 3] = [[2_500.0, -300.0, 800.0], [2_500.0, -1_200.0, 800.0], [15_000.0, -1_200.0, 800.0]];
@@ -553,7 +554,8 @@ mod tests {
             way_in: WAY_IN.to_vec(),
             way_out: WAY_OUT.to_vec(),
         };
-        RunOptions { creches: BTreeMap::from([("Old Hull".into(), plan)]), ..RunOptions::default() }
+        let creches = BTreeMap::from([("Old Hull".into(), plan)]);
+        RunOptions::by(LocalOverlay { creches, ..LocalOverlay::default() })
     }
 
     fn assembly(id: &'static str, owner: &'static str, at: Vec3, cargo: Vec<(&'static str, u64)>) -> Find {
@@ -698,7 +700,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn without_a_plan_the_ship_goes_by_what_the_tutorial_marks() {
         let mut other_hull = options();
-        other_hull.creches.get_mut("Old Hull").unwrap().hull[1].centre[0] += 20.0;
+        let creches = &mut Arc::make_mut(&mut other_hull.overlay).creches;
+        creches.get_mut("Old Hull").unwrap().hull[1].centre[0] += 20.0;
         let blocked = "the flight ended short: blocked: something is in the way";
         let unknown = |why| format!("no way out is known: {why}, and no beacon is marked");
         let (no_way, other) = ("the overlay has no way through Old Hull", "the hull of Old Hull is not the one in the overlay");

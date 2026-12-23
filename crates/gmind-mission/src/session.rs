@@ -39,7 +39,7 @@ use crate::guard::{
 };
 use crate::machines::MachineWork;
 use crate::mission::{mission_sha256, parse_mission_doc_file};
-use crate::overlay::{LocalOverlay, load_overlay_from, overlay_written};
+use crate::overlay::{load_overlay_from, overlay_written};
 use crate::resolve::SHADE_GAP_M;
 use crate::runner::RunOptions;
 use crate::safety::{
@@ -78,30 +78,22 @@ const SAME_FLIGHT_M: f64 = 5.0;
 ///
 /// While a step has the ship and `client`, orders to printers and refineries go out on connections that `connect`
 /// opens. Where it fails they wait for the end of the step.
-#[allow(clippy::too_many_arguments)]
 pub async fn run_arbiter_daemon_session<C: GhostClient>(
     client: &mut impl GhostClient,
     connect: &impl AsyncFn() -> Result<C>,
     config: &DaemonConfig,
-    overlay: &LocalOverlay,
-    base_options: &RunOptions,
+    options: &RunOptions,
     reconnects: u64,
     signals: Arc<EventSignals>,
     heartbeat: Arc<LeaseHeartbeat>,
 ) -> Result<DaemonReport> {
     let beats = Arc::clone(&heartbeat);
-    let mut owner = Box::pin(async {
+    let owner = async {
         let status = DaemonStatus::for_current_process("arbiter", reconnects, Some("started".into()));
-        let session = Session::begin(client, config, overlay, base_options, status, signals, heartbeat).await;
+        let session = Session::begin(client, config, options, status, signals, heartbeat).await;
         session.run(connect).await
-    });
-    // The loop runs when an answer of the game, an event or the end of a wait wakes it. So no step looks
-    // dead for being long, and a call that is never answered does.
-    std::future::poll_fn(|cx| {
-        beats.beat();
-        owner.as_mut().poll(cx)
-    })
-    .await
+    };
+    beats.beat_while(owner).await
 }
 
 /// The daemon on one set of connections, and all that it keeps from tick to tick.
@@ -118,7 +110,6 @@ struct Session<'a, G> {
     status: DaemonStatus,
     logged: Logged,
 
-    overlay: LocalOverlay,
     duel_policy_path: Option<PathBuf>,
     duel_policy_written: Option<SystemTime>,
 
@@ -236,7 +227,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
     async fn begin(
         client: &'a mut G,
         config: &'a DaemonConfig,
-        overlay: &LocalOverlay,
         options: &RunOptions,
         status: DaemonStatus,
         signals: Arc<EventSignals>,
@@ -246,8 +236,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let state = ArbiterState::load(&state_path).unwrap_or_default();
         seed_recent_escape_points(&state.recent_escape_points);
         let mut options = options.clone();
-        options.external_lease_renewer = true;
-        options.heartbeat = Some(Arc::clone(&heartbeat));
         options.stack_file = Some(config.stack_file.clone());
         options.control_file.get_or_insert_with(|| config.control_file.clone());
         options.signals.get_or_insert_with(|| Arc::clone(&signals));
@@ -261,7 +249,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
             ticks: 0,
             status,
             logged: Logged { mode: "Rest", chain: None, duel_gate: None, heat_guard: false, park: false },
-            overlay: overlay.clone(),
             duel_policy_path: config.duel_policy_path.clone(),
             duel_policy_written: None,
             state,
@@ -368,7 +355,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Gives the ship the name that the overlay wants for it.
     async fn rename_ship(&mut self) {
-        if let Some(name) = self.overlay.preferred_ship_name.as_deref().filter(|name| !name.trim().is_empty())
+        if let Some(name) = self.options.overlay.preferred_ship_name.as_deref().filter(|name| !name.trim().is_empty())
             && let Ok(ship) = self.client.call("get_ship_state", json!({})).await
             && ship["ship_name"].as_str() != Some(name)
         {
@@ -436,7 +423,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     fn reload_files(&mut self) {
         if let Some(path) = &self.config.overlay_path
             && let written @ Some(_) = overlay_written(path)
-            && self.overlay.written != written
+            && self.options.overlay.written != written
         {
             match load_overlay_from(path) {
                 Ok(overlay) => {
@@ -448,11 +435,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         "creches": overlay.creches.keys().collect::<Vec<_>>(),
                     });
                     self.options.log_decision("overlay_reloaded", what);
-                    self.overlay = overlay;
+                    self.options.overlay = Arc::new(overlay);
                     self.apply_overlay();
                 }
                 Err(error) => {
-                    self.overlay.written = written;
+                    Arc::make_mut(&mut self.options.overlay).written = written;
                     self.options.log_decision("overlay_refused", json!({"error": format!("{error:#}")}));
                 }
             }
@@ -478,19 +465,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Goes by what the overlay says now.
     fn apply_overlay(&mut self) {
-        let overlay = &self.overlay;
-        if self.config.duel_policy_path.is_none() {
-            self.duel_policy_path = overlay.duel_policy_path.as_deref().map(PathBuf::from);
-        }
         let options = &mut self.options;
-        options.limits = overlay.tighten_limits(SafetyLimits {
+        if self.config.duel_policy_path.is_none() {
+            self.duel_policy_path = options.overlay.duel_policy_path.as_deref().map(PathBuf::from);
+        }
+        options.limits = options.overlay.tighten_limits(SafetyLimits {
             self_character_id: options.limits.self_character_id,
             parked_ok: true,
             ..SafetyLimits::default()
         });
-        options.avoid_zones = overlay.avoid_zones.clone();
-        options.fuel_policy = overlay.fuel.clone();
-        options.creches = overlay.creches.clone();
     }
 
     // ---- The look at the game ----
@@ -555,14 +538,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let parked_ok = active_step_parked_ok(&self.state.goals, snap.solar_system_id);
         limits.parked_ok_limit = parked_ok;
         let log = self.options.log.as_ref();
-        let _ = self.contacts.evaluate_tick(&snap, &limits, &self.overlay, &mut ws, log);
+        let _ = self.contacts.evaluate_tick(&snap, &limits, &self.options.overlay, &mut ws, log);
         mark_raid(&mut ws, &snap);
         self.remember_places(&mut ws);
         self.find_modules(&extras);
         self.record_shade(&snap, &ws);
 
         let headroom = self.fuel_headroom(&snap);
-        let wants_fuel = self.overlay.fuel.effective_auto_print()
+        let wants_fuel = self.options.overlay.fuel.effective_auto_print()
             && (headroom.as_ref().is_some_and(|fuel| fuel.recommended_print.is_some()) || self.ship.fuel.print.is_some());
         self.look_at_machines(job_ready, wants_fuel).await;
 
@@ -580,7 +563,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
 
         let craft_held_reason =
-            craft_player_hold(&snap, ws.docked, &self.overlay.avoid_pilots).map(|(_, reason)| reason.to_owned());
+            craft_player_hold(&snap, ws.docked, &self.options.overlay.avoid_pilots).map(|(_, reason)| reason.to_owned());
         let active_duel_assessment = self.assess_duel(&snap, &ws);
         let fitted = &self.ship.fitted;
         let world = ArbiterWorld {
@@ -727,7 +710,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// What the safety chain goes by: the look at the ship, and what the atlas knows of the system.
     async fn world_state(&mut self, snap: &SafetySnapshot, extras: &LiveTickExtras) -> WorldState {
         let mut ws =
-            build_live_world_state_from_tick(self.client, snap, extras, &self.overlay, &mut self.polls).await;
+            build_live_world_state_from_tick(self.client, snap, extras, &self.options.overlay, &mut self.polls).await;
         let system = snap.solar_system_id;
         self.options.no_shade.leave_out(system, &mut ws);
         if !ws.no_shade.is_empty() && self.atlas.system_mut(system).forget_shades(&ws.no_shade) {
@@ -835,7 +818,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// The fuel aboard and what can be made of the hold, against what the way home takes.
     fn fuel_headroom(&self, snap: &SafetySnapshot) -> Option<FuelHeadroom> {
-        let policy = &self.overlay.fuel;
+        let policy = &self.options.overlay.fuel;
         let (fuel_kg, cargo) = snap.fuel.zip(self.polls.cached_cargo())?;
         let casts = policy.estimate_return_casts(snap.solar_system_id, snap.position, false);
         let (per_cast_kg, reserve_kg) = (policy.effective_per_cast_kg(), policy.effective_escape_reserve_kg());
@@ -895,7 +878,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let world = &mut tick.world;
         let was_escaping = self.escape.active;
         let mut options = self.options.clone();
-        options.fight_back |= self.config.fight_back || self.overlay.fight_back.unwrap_or(false);
+        options.fight_back |= self.config.fight_back || self.options.overlay.fight_back.unwrap_or(false);
 
         // An escape begins by calling off a plotted cast.
         if escape_needed(world, tick.base_hull, &options.limits) {
@@ -1133,7 +1116,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.refuel(fuel_kg, tick);
         if let Some(headroom) = tick.headroom.take() {
             self.log_headroom(&headroom);
-            if self.overlay.fuel.effective_auto_print() {
+            if self.options.overlay.fuel.effective_auto_print() {
                 self.print_fuel(&headroom, tick);
             }
         }
@@ -1622,7 +1605,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Sends the ship home, in the way that the overlay's fuel policy names, because `goal_id` lacks the fuel to go on.
     fn queue_way_home(&mut self, goal_id: &str, error: &str) {
-        let policy = &self.overlay.fuel;
+        let policy = &self.options.overlay.fuel;
         if self.state.goals.iter().any(|goal| goal.id == "bingo-home") {
             return;
         }

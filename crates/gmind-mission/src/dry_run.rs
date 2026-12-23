@@ -288,9 +288,9 @@ pub(crate) async fn plan_step_dry_run(
         } => {
             json!({
                 "action": "go_home",
-                "system_id": system_id.or(options.fuel_policy.home_system_id),
-                "system_name": system_name.as_deref().or(options.fuel_policy.home_system_name.as_deref()),
-                "point": point.or(options.fuel_policy.home_point),
+                "system_id": system_id.or(options.overlay.fuel.home_system_id),
+                "system_name": system_name.as_deref().or(options.overlay.fuel.home_system_name.as_deref()),
+                "point": point.or(options.overlay.fuel.home_point),
                 "refuel": refuel,
                 "shade": shade,
             })

@@ -84,6 +84,17 @@ impl LeaseHeartbeat {
         *self.last_beat.lock().expect("nothing panics while holding it") = tokio::time::Instant::now();
     }
 
+    /// Runs `owner`, and beats each time that an answer of the game, an event or the end of a wait wakes it. So no step
+    /// looks dead for being long, and a call that is never answered does.
+    pub async fn beat_while<T>(&self, owner: impl Future<Output = T>) -> T {
+        let mut owner = Box::pin(owner);
+        std::future::poll_fn(|cx| {
+            self.beat();
+            owner.as_mut().poll(cx)
+        })
+        .await
+    }
+
     /// Returns true if the owner loop has run within `max_age`.
     pub fn is_alive(&self, max_age: Duration) -> bool {
         self.last_beat.lock().expect("nothing panics while holding it").elapsed() <= max_age

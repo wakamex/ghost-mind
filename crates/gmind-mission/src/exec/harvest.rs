@@ -1,8 +1,7 @@
 //! Multi-rock stock/yield mining (`Harvest`) and Crude Rift extraction (`Extract`) executors.
 //!
 //! Certifies beam corridors via `ghost_world::safety_filter`, checks laser lens availability
-//! before mining, tracks cargo yield progress across cuts, and runs guarded polling with
-//! automatic lease renewal.
+//! before mining, tracks cargo yield progress across cuts, and looks out for danger all the while.
 
 use crate::exec::ExecContext;
 use crate::exec::beam::{Rock, cut};
@@ -729,12 +728,11 @@ pub(super) async fn tell_parked_from_moving(
     {
         let sample_wait = up_to(Duration::from_secs(2), ctx.options.poll_interval);
         verify_unknown_player_speeds(client, snap, &mut ctx.observed_ship_samples, sample_wait).await;
-        ctx.lease.tick(client).await;
     }
 }
 
 /// Flies toward `ball_id`, most of a long way by Leap, and waits until the ship is within `arrive_range_m`
-/// (or comes to rest), checking in-flight safety and renewing the lease on every poll so `start_mining` and
+/// (or comes to rest), checking in-flight safety on every poll, so `start_mining` and
 /// `take` never fire prematurely from out of range. Goes to its safest side when players make the near one
 /// dangerous.
 pub(crate) async fn approach_object_for_harvest(
@@ -779,7 +777,6 @@ pub(crate) async fn approach_object_for_harvest(
             let _ = client.call("stop", json!({})).await;
             return Err(NoWay("the approach did not end in time".into()).into());
         }
-        ctx.lease.tick(client).await;
 
         let mut snap = read_safety_snapshot(client, &ctx.limits).await?;
         tell_parked_from_moving(client, &mut snap, ctx).await;
@@ -1080,7 +1077,6 @@ pub async fn execute_harvest(
                     )
                     .await);
                 }
-                ctx.lease.tick(client).await;
                 if news.is_some() {
                     continue;
                 }
@@ -1457,7 +1453,6 @@ pub async fn execute_extract(
                 if !patience.wait(client, &["beam_failed"], poll).await {
                     break;
                 }
-                ctx.lease.tick(client).await;
                 let beam = client
                     .call("get_beam_state", json!({"module_id": extractor}))
                     .await
@@ -1486,7 +1481,6 @@ pub async fn execute_extract(
                     let wait = Duration::try_from_secs_f64(cooled_s).unwrap_or(poll).max(SOON);
                     if ready.wait(client, &[], wait.min(poll)).await {
                         retries += 1;
-                        ctx.lease.tick(client).await;
                         crude = count_crude_matter(client).await.unwrap_or(crude);
                         continue;
                     }

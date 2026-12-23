@@ -4,6 +4,7 @@ use super::*;
 use crate::arbiter::tests::{prints, temp_dir};
 use crate::daemon::{DAEMON_LEASE_RENEW_S, DEFAULT_DEADMAN_TIMEOUT_S, PluginHook};
 use crate::exec::leap_game::{Change, LeapGame, PRINTER_ID};
+use crate::overlay::LocalOverlay;
 use crate::telemetry::LoggingClient;
 use ghost_world::shapes::{add, normalize, scale};
 use gmind_client::{GameError, MockClient};
@@ -11,9 +12,9 @@ use std::time::Duration;
 
 /// A session that has just begun, aboard a ship at rest in shade.
 async fn begin<'a>(game: &'a mut LeapGame, config: &'a DaemonConfig, overlay: &LocalOverlay) -> Session<'a, LeapGame> {
-    let (options, status) = (RunOptions::default(), DaemonStatus::for_current_process("arbiter", 0, None));
+    let (options, status) = (RunOptions::by(overlay.clone()), DaemonStatus::for_current_process("arbiter", 0, None));
     let signals = Arc::clone(&game.signals);
-    Session::begin(game, config, overlay, &options, status, signals, LeaseHeartbeat::new()).await
+    Session::begin(game, config, &options, status, signals, LeaseHeartbeat::new()).await
 }
 
 fn in_folder(tag: &str) -> (PathBuf, DaemonConfig) {
@@ -214,9 +215,7 @@ async fn arbiter_daemon_runs_foreground_travel_and_background_craft_concurrently
         &mut client,
         &no_connection,
         &cfg,
-        &LocalOverlay::default(),
         &RunOptions {
-            external_lease_renewer: true,
             poll_interval: Duration::ZERO,
             ..RunOptions::default()
         },
@@ -246,9 +245,7 @@ async fn arbiter_daemon_runs_foreground_travel_and_background_craft_concurrently
         &mut client,
         &no_connection,
         &cfg2,
-        &LocalOverlay::default(),
         &RunOptions {
-            external_lease_renewer: true,
             poll_interval: Duration::ZERO,
             ..RunOptions::default()
         },
@@ -333,9 +330,7 @@ async fn arbiter_swap_waits_for_safe_boundary_then_persists_state_and_exits() {
         &mut client,
         &no_connection,
         &cfg,
-        &LocalOverlay::default(),
         &RunOptions {
-            external_lease_renewer: true,
             poll_interval: Duration::ZERO,
             ..RunOptions::default()
         },
@@ -448,9 +443,7 @@ async fn arbiter_emits_mode_transitions_craft_decisions_beam_overview_and_reload
         &mut logged,
         &no_connection,
         &cfg,
-        &LocalOverlay::default(),
         &RunOptions {
-            external_lease_renewer: true,
             poll_interval: Duration::ZERO,
             log: Some(sink.clone()),
             ..RunOptions::default()
@@ -569,9 +562,7 @@ async fn emergency_park_preempts_missions_flies_to_nearest_shade_and_holds() {
         &mut client,
         &no_connection,
         &cfg,
-        &LocalOverlay::default(),
         &RunOptions {
-            external_lease_renewer: true,
             poll_interval: Duration::ZERO,
             ..RunOptions::default()
         },
@@ -657,9 +648,7 @@ async fn idle_arbiter_refuels_from_cargo_restores_power_and_alarms_on_low_fuel_r
         &mut logged,
         &no_connection,
         &cfg,
-        &LocalOverlay::default(),
         &RunOptions {
-            external_lease_renewer: true,
             poll_interval: Duration::ZERO,
             log: Some(sink.clone()),
             ..RunOptions::default()
@@ -766,9 +755,7 @@ async fn arbiter_drops_failing_goal_with_goal_failed_and_reconciles_stack_remova
         &mut logged,
         &no_connection,
         &cfg,
-        &LocalOverlay::default(),
         &RunOptions {
-            external_lease_renewer: true,
             poll_interval: Duration::ZERO,
             log: Some(sink.clone()),
             ..RunOptions::default()
@@ -811,9 +798,7 @@ async fn arbiter_drops_failing_goal_with_goal_failed_and_reconciles_stack_remova
         &mut logged,
         &no_connection,
         &cfg,
-        &LocalOverlay::default(),
         &RunOptions {
-            external_lease_renewer: true,
             poll_interval: Duration::ZERO,
             log: Some(sink.clone()),
             ..RunOptions::default()
@@ -912,12 +897,10 @@ async fn arbiter_preemptively_prints_field_fuel_and_logs_fuel_headroom() {
         &mut logged,
         &no_connection,
         &cfg,
-        &overlay,
         &RunOptions {
-            external_lease_renewer: true,
             poll_interval: Duration::ZERO,
             log: Some(sink.clone()),
-            ..RunOptions::default()
+            ..RunOptions::by(overlay)
         },
         0,
         signals,
@@ -1024,12 +1007,10 @@ async fn bingo_fuel_refuses_outbound_cast_and_auto_queues_configured_home_missio
         &mut logged,
         &no_connection,
         &cfg,
-        &overlay,
         &RunOptions {
-            external_lease_renewer: true,
             poll_interval: Duration::ZERO,
             log: Some(sink.clone()),
-            ..RunOptions::default()
+            ..RunOptions::by(overlay)
         },
         0,
         EventSignals::new(),
@@ -1138,9 +1119,7 @@ async fn escape_resolved_drop_foreground_emits_goal_failed_and_logs_sunlit_harve
         &mut logged,
         &no_connection,
         &cfg,
-        &LocalOverlay::default(),
         &RunOptions {
-            external_lease_renewer: true,
             poll_interval: Duration::ZERO,
             auto_resume: false,
             log: Some(sink.clone()),
@@ -1248,12 +1227,10 @@ async fn bingo_fuel_with_home_mission_route_queues_go_home_automatically() {
         &mut logged,
         &no_connection,
         &cfg,
-        &overlay,
         &RunOptions {
-            external_lease_renewer: true,
             poll_interval: Duration::ZERO,
             log: Some(sink.clone()),
-            ..RunOptions::default()
+            ..RunOptions::by(overlay)
         },
         0,
         EventSignals::new(),
@@ -1327,7 +1304,6 @@ async fn a_session_claims_the_lease_to_act_and_ends_without_acting_once_it_is_lo
         &mut client,
         &no_connection,
         &cfg,
-        &LocalOverlay::default(),
         &opts,
         0,
         EventSignals::new(),
@@ -1345,7 +1321,6 @@ async fn a_session_claims_the_lease_to_act_and_ends_without_acting_once_it_is_lo
         &mut client,
         &no_connection,
         &cfg,
-        &LocalOverlay::default(),
         &opts,
         0,
         EventSignals::new(),
@@ -1418,10 +1393,6 @@ impl GhostClient for PrinterGame {
         self.mock.try_claim(controller_id, ttl_seconds).await
     }
 
-    async fn renew(&mut self, ttl_seconds: u32) -> Result<Value> {
-        self.mock.renew(ttl_seconds).await
-    }
-
     async fn release(&mut self) -> Result<()> {
         self.leases.push(false);
         self.mock.release().await
@@ -1477,12 +1448,10 @@ impl PrinterGame {
             log: Some(sink.clone()),
             ..RunOptions::default()
         };
-        let overlay = LocalOverlay::default();
         let session = run_arbiter_daemon_session(
             self,
             &no_connection,
             &cfg,
-            &overlay,
             &options,
             0,
             EventSignals::new(),
@@ -1665,17 +1634,15 @@ async fn watch_session_from(
         }
     });
     let options = RunOptions {
-        external_lease_renewer: true,
         allow_raw_call: true,
         log: Some(sink.clone()),
-        ..RunOptions::default()
+        ..RunOptions::by(overlay)
     };
     // Boxed, because the futures of a debug build overflow a small stack.
     let session = Box::pin(run_arbiter_daemon_session(
         &mut client,
         &connect,
         &cfg,
-        &overlay,
         &options,
         0,
         signals,
@@ -3877,10 +3844,6 @@ impl GhostClient for CastingGame {
         self.mock.try_claim(controller_id, ttl_seconds).await
     }
 
-    async fn renew(&mut self, ttl_seconds: u32) -> Result<Value> {
-        self.mock.renew(ttl_seconds).await
-    }
-
     async fn release(&mut self) -> Result<()> {
         self.mock.release().await
     }
@@ -3975,12 +3938,10 @@ async fn queued_bingo_home_casts_home_while_the_stack_file_lists_only_other_miss
             &mut game,
             &no_connection,
             &cfg,
-            &overlay,
             &RunOptions {
-                external_lease_renewer: true,
                 poll_interval: Duration::ZERO,
                 log: Some(sink.clone()),
-                ..RunOptions::default()
+                ..RunOptions::by(overlay)
             },
             0,
             EventSignals::new(),

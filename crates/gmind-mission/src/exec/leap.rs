@@ -9,7 +9,7 @@ use crate::daemon::NeedsAnswers;
 use crate::exec::nav::order_flight;
 use crate::exec::pace::{Patience, SOON, Trend, coast_due, due_in, wait_out};
 use crate::resolve::parse_vec3;
-use crate::runner::{LeaseKeeper, RunOptions};
+use crate::runner::RunOptions;
 use anyhow::{Context, Result, anyhow};
 use ghost_world::leap::{LeapShipParams, leap_hold_left_s};
 use ghost_world::shapes::{Vec3, add, dot, norm, normalize, scale, sub};
@@ -400,12 +400,7 @@ impl LeapLeg {
 
     /// Flies the leg with nothing else to watch, until it is over or, with `until_released`, until
     /// the Leap is let go. Returns whether the Leap engaged.
-    pub(crate) async fn fly(
-        &mut self,
-        client: &mut impl GhostClient,
-        lease: &mut LeaseKeeper,
-        until_released: bool,
-    ) -> bool {
+    pub(crate) async fn fly(&mut self, client: &mut impl GhostClient, until_released: bool) -> bool {
         loop {
             let wait = match self.look(client).await {
                 Ok(LegState::Flying(wait)) => wait,
@@ -413,7 +408,6 @@ impl LeapLeg {
                 _ => break,
             };
             wait_out(client, wait).await;
-            lease.tick(client).await;
         }
         self.release(client).await;
         self.engaged
@@ -451,8 +445,7 @@ mod tests {
         } else {
             LeapLeg::toward(&mut game, json!(LEAP_ID), target, 50.0, &RunOptions::default()).await
         };
-        let mut lease = LeaseKeeper::for_options(&RunOptions::default());
-        let leaped = leg.fly(&mut game, &mut lease, false).await;
+        let leaped = leg.fly(&mut game, false).await;
         (game, leaped)
     }
 
@@ -506,8 +499,7 @@ mod tests {
             order_flight(&mut game, flight).await.unwrap();
             let options = RunOptions::default();
             let mut leg = LeapLeg::resting(&mut game, json!(LEAP_ID), target, 0.0, 4_000.0, &options).await;
-            let mut lease = LeaseKeeper::for_options(&RunOptions::default());
-            assert!(leg.fly(&mut game, &mut lease, false).await);
+            assert!(leg.fly(&mut game, false).await);
             let left_m = norm(sub(target, game.position));
             assert!((3_600.0..=4_000.0).contains(&left_m), "{away_m} m: over {left_m:.0} m before the target");
         }
@@ -554,8 +546,7 @@ mod tests {
                     game.call("fly_to", flight).await.unwrap();
                     let options = RunOptions::default();
                     let mut leg = LeapLeg::toward(&mut game, json!(LEAP_ID), target, 50.0, &options).await;
-                    let mut lease = LeaseKeeper::for_options(&RunOptions::default());
-                    assert!(leg.fly(&mut game, &mut lease, false).await);
+                    assert!(leg.fly(&mut game, false).await);
                     let left_m = norm(sub(target, game.position));
                     let short_m = left_m - *as_usual_m.get_or_insert(left_m);
                     let case = format!("{distance_m} m, {mass_kg} kg, {times} x, {late_s} s late");
@@ -580,8 +571,7 @@ mod tests {
 
                         let options = RunOptions::default();
                         let mut leg = LeapLeg::toward(&mut game, json!(LEAP_ID), target, 1_500.0, &options).await;
-                        let mut lease = LeaseKeeper::for_options(&RunOptions::default());
-                        assert!(leg.fly(&mut game, &mut lease, false).await);
+                        assert!(leg.fly(&mut game, false).await);
 
                         let case = format!("{leap_mps} m/s, {mass_kg} kg, {distance_m} m, {off_deg} deg");
                         let left = norm(sub(target, game.position));

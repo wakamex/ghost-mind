@@ -36,11 +36,8 @@ impl std::fmt::Display for Interrupted {
 impl std::error::Error for Interrupted {}
 
 /// Checks whether a manual `--stop`/`--park` control file or Pipe 1 combat event requires
-/// immediate preemption during an active mission or stack run, and beats the F Prime heartbeat.
+/// immediate preemption during an active mission or stack run.
 pub(crate) fn check_stop_or_combat_signal(options: &RunOptions) -> Option<(bool, String)> {
-    if let Some(ref hb) = options.heartbeat {
-        hb.beat();
-    }
     if let Some(ref ctrl) = options.control_file {
         if let Some(reason) = stop_requested(ctrl) {
             return Some((true, format!("daemon stop requested: {reason}")));

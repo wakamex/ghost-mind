@@ -9,13 +9,12 @@ use crate::lint::Severity;
 use crate::mission::{
     Mission, check_mission_permissions, derive_mission_permissions, mission_sha256,
 };
-use crate::overlay::LocalOverlay;
 use crate::exec::shade;
 use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, norm, resolve_mining_module, resolve_module,
     resolve_stargate, resolve_target, sub,
 };
-use crate::runner::{RunOptions, RunReport, StepOutcome, run_mission};
+use crate::runner::{RunOptions, RunReport, run_mission};
 use crate::safety::{
     SafetyVerdict, ensure_certified, evaluate_preflight, read_safety_snapshot,
 };
@@ -87,12 +86,11 @@ impl ExecutionPlan {
     }
 }
 
-/// Resolves `mission` read-only against live ship telemetry and `overlay`, returning a hashed
+/// Resolves `mission` read-only against live ship telemetry and the overlay in `options`, returning a hashed
 /// `ExecutionPlan` without claiming a writer lease or moving the ship.
 pub async fn build_plan(
     client: &mut impl GhostClient,
     mission: &Mission,
-    overlay: &LocalOverlay,
     options: &RunOptions,
 ) -> Result<ExecutionPlan> {
     if mission.steps.is_empty() {
@@ -127,10 +125,10 @@ pub async fn build_plan(
         }
     }
 
-    let limits = overlay.tighten_limits(options.limits.clone());
-    let snap = read_safety_snapshot(client, &limits).await?;
+    let (overlay, limits) = (&options.overlay, &options.limits);
+    let snap = read_safety_snapshot(client, limits).await?;
 
-    let mut refusals = match evaluate_preflight(&snap, &limits) {
+    let mut refusals = match evaluate_preflight(&snap, limits) {
         SafetyVerdict::Safe => Vec::new(),
         SafetyVerdict::Refuse(r) => r,
     };
@@ -144,7 +142,7 @@ pub async fn build_plan(
 
     let mut planned_steps = Vec::with_capacity(mission.steps.len());
     for (idx, ms) in mission.steps.iter().enumerate() {
-        let planned = resolve_step_for_plan(client, idx, &ms.step, &snap, overlay, &limits).await?;
+        let planned = resolve_step_for_plan(client, idx, &ms.step, &snap, options).await?;
         planned_steps.push(planned);
     }
 
@@ -154,7 +152,7 @@ pub async fn build_plan(
         client,
         &planned_steps,
         &snap,
-        &limits,
+        limits,
         mission.requires.min_salves.unwrap_or(0),
     )
     .await?;
@@ -434,9 +432,9 @@ pub(crate) async fn resolve_step_for_plan(
     idx: usize,
     step: &Step,
     snap: &crate::safety::SafetySnapshot,
-    overlay: &LocalOverlay,
-    limits: &crate::safety::SafetyLimits,
+    options: &RunOptions,
 ) -> Result<PlannedStep> {
+    let overlay = &options.overlay;
     let (concrete, dest, detail) = match step {
         Step::Travel {
             target: Some(target),
@@ -497,9 +495,7 @@ pub(crate) async fn resolve_step_for_plan(
         }
         Step::Shade { radius, .. } => {
             // The step looks for shade from where the ship is by then. This tells what it would find from here.
-            let (limits, avoid_zones) = (limits.clone(), overlay.avoid_zones.clone());
-            let options = RunOptions { limits, avoid_zones, ..RunOptions::default() };
-            (step.clone(), None, shade::preview(client, snap, *radius, &options).await)
+            (step.clone(), None, shade::preview(client, snap, *radius, options).await)
         }
         Step::Cast {
             gate_to,
@@ -667,22 +663,21 @@ pub(crate) async fn resolve_step_for_plan(
 }
 
 /// Executes a previously generated `ExecutionPlan` after verifying its SHA-256 hash, confirming
-/// local overlay and ship state have not materially drifted, and enforcing safety limits.
+/// the overlay in `options` and ship state have not materially drifted, and enforcing safety limits.
 pub async fn apply_plan(
     client: &mut impl GhostClient,
     plan: &ExecutionPlan,
-    overlay: &LocalOverlay,
     options: &RunOptions,
 ) -> Result<RunReport> {
     plan.verify_hash()?;
 
+    let (overlay, limits) = (&options.overlay, &options.limits);
     let current_overlay_hash = overlay.sha256()?;
     if current_overlay_hash != plan.overlay_sha256 {
         bail!("local overlay changed since plan was created; re-run `gmind plan` before applying");
     }
 
-    let limits = overlay.tighten_limits(options.limits.clone());
-    let snap = read_safety_snapshot(client, &limits).await?;
+    let snap = read_safety_snapshot(client, limits).await?;
 
     if snap.solar_system_id != plan.solar_system_id {
         bail!(
@@ -726,32 +721,14 @@ pub async fn apply_plan(
     }
 
     // Re-run pre-apply sunlit-end, hold-capacity, and Thermal Salve checks against live cargo/space.
-    let _ = check_pre_apply_safety(client, &plan.steps, &snap, &limits, plan.required_salves).await?;
+    let _ = check_pre_apply_safety(client, &plan.steps, &snap, limits, plan.required_salves).await?;
 
     let mission_steps: Vec<MissionStep> = plan
         .steps
         .iter()
         .map(|ps| MissionStep::new(ps.step.clone()))
         .collect();
-    let mut exec_opts = options.clone();
-    exec_opts.dry_run = false;
-    exec_opts.limits = limits;
-    exec_opts.avoid_zones = overlay.avoid_zones.clone();
-
-    let report = run_mission(client, &mission_steps, &exec_opts).await?;
-    Ok(RunReport {
-        dry_run: false,
-        preflight: report.preflight,
-        steps: report
-            .steps
-            .into_iter()
-            .zip(plan.steps.iter())
-            .map(|(mut out, ps)| {
-                out.step = ps.original_kind.clone();
-                StepOutcome { ..out }
-            })
-            .collect(),
-    })
+    run_mission(client, &mission_steps, options).await
 }
 
 /// Per-step difference between two concrete `ExecutionPlan`s.
@@ -908,7 +885,7 @@ pub fn format_plan_diff(diff: &PlanDiff) -> String {
 mod tests {
     use super::*;
     use crate::mission::parse_mission_doc_str;
-    use crate::overlay::AvoidZone;
+    use crate::overlay::{AvoidZone, LocalOverlay};
     use gmind_client::MockClient;
     use std::time::Duration;
 
@@ -972,10 +949,14 @@ mod tests {
             }],
             ..LocalOverlay::default()
         };
-        let err = build_plan(&mut client, &mission, &overlay, &RunOptions::default())
+        let err = build_plan(&mut client, &mission, &RunOptions::by(overlay))
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("Spy Trap"));
+        // The ship has more injuries than this pilot wants.
+        let careful = LocalOverlay { max_shell_injuries: Some(1.0), ..LocalOverlay::default() };
+        let err = build_plan(&mut client, &mission, &RunOptions::by(careful)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("refused by safety preflight"), "{err:#}");
     }
 
     #[tokio::test]
@@ -986,13 +967,12 @@ mod tests {
             "mission \"Safe Shade\"\nallow scopes observe, nav, ship\n---\ntravel category:Asteroid shade\n",
         )
         .unwrap();
-        let overlay = LocalOverlay::default();
         let opts = RunOptions {
             poll_interval: Duration::ZERO,
             ..RunOptions::default()
         };
 
-        let plan = build_plan(&mut client, &mission, &overlay, &opts)
+        let plan = build_plan(&mut client, &mission, &opts)
             .await
             .unwrap();
         assert_eq!(plan.steps[0].destination, Some([12_200.0, 0.0, 0.0]));
@@ -1000,10 +980,10 @@ mod tests {
         // Tampering with the saved plan fails hash verification.
         let mut tampered = plan.clone();
         tampered.steps[0].destination = Some([99_999.0, 0.0, 0.0]);
-        assert!(apply_plan(&mut client, &tampered, &overlay, &opts).await.is_err());
+        assert!(apply_plan(&mut client, &tampered, &opts).await.is_err());
 
         // Applying cleanly flies to the exact frozen coordinates.
-        let report = apply_plan(&mut client, &plan, &overlay, &opts)
+        let report = apply_plan(&mut client, &plan, &opts)
             .await
             .unwrap();
         assert_eq!(report.steps.len(), 1);
@@ -1023,7 +1003,7 @@ mod tests {
         let mission = format!("mission \"Ways\"\nallow scopes observe, nav, ship\n---\n{steps}\n");
         let mission = parse_mission_doc_str(&mission).unwrap();
         let opts = RunOptions::default();
-        let plan = build_plan(&mut client, &mission, &LocalOverlay::default(), &opts).await.unwrap();
+        let plan = build_plan(&mut client, &mission, &opts).await.unwrap();
         let ways: Vec<_> = plan.steps.iter().map(|planned| match &planned.step {
             Step::Travel { target: Some(Target::ByBallId(id)), gap, shade: Some(true), .. } => {
                 format!("shade of {id} at {gap:?}")
@@ -1045,7 +1025,7 @@ mod tests {
             "mission \"Unsafe Sunlit\"\nallow scopes observe, nav, ship\n---\nroute 20000 0 0\n",
         )
         .unwrap();
-        let err = build_plan(&mut client, &sunlit_mission, &LocalOverlay::default(), &RunOptions::default())
+        let err = build_plan(&mut client, &sunlit_mission, &RunOptions::default())
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("ends sunlit"), "{err:#}");
@@ -1072,7 +1052,7 @@ mod tests {
             "mission \"Overfull\"\nallow scopes observe, nav, cargo, ship, industry\n---\nharvest Silicate stock=500\nshade\n",
         )
         .unwrap();
-        let err2 = build_plan(&mut client2, &harvest_mission, &LocalOverlay::default(), &RunOptions::default())
+        let err2 = build_plan(&mut client2, &harvest_mission, &RunOptions::default())
             .await
             .unwrap_err();
         assert!(format!("{err2:#}").contains("hold capacity"), "{err2:#}");
@@ -1091,7 +1071,7 @@ mod tests {
             "mission \"Long Sunlit Leg\"\nrequire salves >= 3\nallow scopes observe, nav, ship\n---\ntravel category:Asteroid shade\n",
         )
         .unwrap();
-        let err3 = build_plan(&mut client3, &long_sun_mission, &LocalOverlay::default(), &RunOptions::default())
+        let err3 = build_plan(&mut client3, &long_sun_mission, &RunOptions::default())
             .await
             .unwrap_err();
         assert!(format!("{err3:#}").contains("Thermal Salve"), "{err3:#}");
@@ -1104,7 +1084,7 @@ mod tests {
                 "containers": [{"free": 500.0}]
             }),
         );
-        let plan = build_plan(&mut client3, &long_sun_mission, &LocalOverlay::default(), &RunOptions::default())
+        let plan = build_plan(&mut client3, &long_sun_mission, &RunOptions::default())
             .await
             .unwrap();
         assert_eq!(plan.required_salves, 3);
@@ -1115,7 +1095,7 @@ mod tests {
                 "containers": [{"free": 500.0}]
             }),
         );
-        let err4 = apply_plan(&mut client3, &plan, &LocalOverlay::default(), &RunOptions::default())
+        let err4 = apply_plan(&mut client3, &plan, &RunOptions::default())
             .await
             .unwrap_err();
         assert!(format!("{err4:#}").contains("Thermal Salve"), "{err4:#}");

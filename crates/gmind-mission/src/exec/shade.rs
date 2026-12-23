@@ -45,7 +45,7 @@ pub(crate) async fn find_shade(
     options: &RunOptions,
 ) -> Option<Shade> {
     let (here, system) = (snap.position?, snap.solar_system_id);
-    let mut ws = Box::pin(build_live_world_state(client, snap, &options.avoid_zones)).await;
+    let mut ws = Box::pin(build_live_world_state(client, snap, &options.overlay.avoid_zones)).await;
     options.add_known_shade(system, &mut ws);
     let company = Box::pin(see_company(client, snap, &options.limits)).await;
     known_shades(&ws).into_iter().find(|shade| {
@@ -174,7 +174,7 @@ mod tests {
     fn zone_at(off_m: f64) -> RunOptions {
         let position = [HERE[0], 0.0, off_m];
         let zone = AvoidZone { name: "Ambush".into(), solar_system_id: None, position, radius_m: 1_000.0 };
-        RunOptions { avoid_zones: vec![zone], ..RunOptions::default() }
+        RunOptions::out_of(vec![zone])
     }
 
     #[tokio::test(start_paused = true)]

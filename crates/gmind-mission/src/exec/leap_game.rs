@@ -223,10 +223,6 @@ impl GhostClient for PrinterLink {
         unreachable!()
     }
 
-    async fn renew(&mut self, _ttl_seconds: u32) -> Result<Value> {
-        unreachable!()
-    }
-
     async fn release(&mut self) -> Result<()> {
         unreachable!()
     }
@@ -1955,10 +1951,6 @@ impl GhostClient for LeapGame {
         self.busy()?;
         self.leases.push((self.time_s, true));
         self.mock.try_claim(controller_id, ttl_seconds).await
-    }
-
-    async fn renew(&mut self, ttl_seconds: u32) -> Result<Value> {
-        self.mock.renew(ttl_seconds).await
     }
 
     async fn release(&mut self) -> Result<()> {

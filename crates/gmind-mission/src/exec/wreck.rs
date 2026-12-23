@@ -302,7 +302,7 @@ impl Round {
         ctx: &ExecContext<'_>,
     ) -> Option<String> {
         let mut aboard_kg = snap.fuel?;
-        let per_cast_kg = ctx.options.fuel_policy.effective_per_cast_kg();
+        let per_cast_kg = ctx.options.overlay.fuel.effective_per_cast_kg();
         let needed_kg = self.fuel_floor_kg + casts as f64 * per_cast_kg;
         if casts > 0 && self.refuel && aboard_kg < needed_kg {
             let cargo = client.call("list_cargo", json!({})).await.ok();
@@ -662,7 +662,7 @@ mod tests {
         home: Vec3,
         mut opts: RunOptions,
     ) -> Value {
-        opts.fuel_policy.bingo_enforce = Some(true);
+        Arc::make_mut(&mut opts.overlay).fuel.bingo_enforce = Some(true);
         try_round(game, lookouts, home, &opts).await.unwrap()
     }
 
@@ -797,7 +797,7 @@ mod tests {
                 game.fuel_kg = fuel_kg;
                 game.hits = landed_s.map(|at_s| (at_s - 1.0, 26.0)).into_iter().collect();
                 let mut options = RunOptions::default();
-                options.fuel_policy.bingo_enforce = bingo_enforce;
+                Arc::make_mut(&mut options.overlay).fuel.bingo_enforce = bingo_enforce;
                 let mut outs = Vec::new();
                 while outs.last().is_none_or(Result::is_err) {
                     outs.push(try_round(&mut game, &fields, home, &options).await);
@@ -1151,8 +1151,7 @@ mod tests {
             position: den,
             radius_m: 10_000.0,
         };
-        let options = RunOptions { avoid_zones: vec![zone], ..RunOptions::default() };
-        let out = round_with(&mut game, &[], den, options).await;
+        let out = round_with(&mut game, &[], den, RunOptions::out_of(vec![zone])).await;
         assert_eq!((&game.looted[..], &out["returned"]), (&["beside it"][..], &json!(true)));
         let left_m = norm(sub(den, game.position));
         assert!(left_m < 600.0, "{left_m:.0} m from home");

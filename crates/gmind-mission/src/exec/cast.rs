@@ -10,7 +10,7 @@ use crate::exec::wreck::own_objects;
 use crate::fuel::{check_bingo_fuel_for_cast, compute_fuel_headroom};
 use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
 use crate::resolve::{add, count_cargo_qty, norm, parse_vec3, resolve_stargate, scale, sub};
-use crate::runner::{LeaseKeeper, RunOptions, on_heap};
+use crate::runner::{RunOptions, on_heap};
 use crate::safety::{
     SafetyLimits, SafetySnapshot, SafetyVerdict, ensure_certified, evaluate_inflight, read_safety_snapshot,
 };
@@ -260,9 +260,7 @@ async fn execute_cast_depth(
     let mut parsed_arrival = 1.0_f64;
     let mut parsed_fuel_kg: Option<f64> = None;
     let mut quote_ready = false;
-    let mut lease = LeaseKeeper::for_options(options);
     for attempt in 0..12 {
-        lease.tick(client).await;
         quote = client.call("get_cast_quote", quote_args.clone()).await?;
         let parsed = parse_cast_quote(&quote).context("malformed get_cast_quote reply")?;
         let quoted_m = quote["distance"].as_f64();
@@ -320,7 +318,6 @@ async fn execute_cast_depth(
                         .await);
                     }
                     waited += wait_for(client, &[], (wait_total - waited).min(slice)).await;
-                    lease.tick(client).await;
                     let cur = read_safety_snapshot(client, &options.limits).await?;
                     if let SafetyVerdict::Refuse(reasons) =
                         evaluate_inflight(&cur, baseline_hull_damage, &options.limits)
@@ -433,16 +430,14 @@ async fn execute_cast_depth(
     // + producible D-Fuel can cover this cast plus trip home from the landing point plus one
     // escape-cast reserve. Never blocks `go_home`, the automatic `bingo-home` mission, or direct
     // casts to home.
-    let casting_to_home = options.exempt_from_bingo
-        || options
-            .fuel_policy
-            .is_at_home_point(snap.solar_system_id, dest_pos);
-    if options.fuel_policy.bingo_enforced() && !casting_to_home {
+    let casting_to_home =
+        options.exempt_from_bingo || options.overlay.fuel.is_at_home_point(snap.solar_system_id, dest_pos);
+    if options.overlay.fuel.bingo_enforced() && !casting_to_home {
         let live_per_cast = parsed_fuel_kg
             .filter(|&k| k > 10.0)
-            .unwrap_or_else(|| options.fuel_policy.effective_per_cast_kg());
+            .unwrap_or_else(|| options.overlay.fuel.effective_per_cast_kg());
         let this_cast_kg = parsed_fuel_kg.unwrap_or(live_per_cast);
-        let return_casts = options.fuel_policy.estimate_return_casts(
+        let return_casts = options.overlay.fuel.estimate_return_casts(
             snap.solar_system_id,
             dest_pos.or(snap.position),
             gate_to.is_some(),
@@ -459,7 +454,7 @@ async fn execute_cast_depth(
         .max(0.0) as u32;
     ensure_certified(
         "cast",
-        snap.certify_cast(dest_pos, spread, dest_k, salves, &options.avoid_zones),
+        snap.certify_cast(dest_pos, spread, dest_k, salves, &options.overlay.avoid_zones),
     )?;
 
     let prior_arrival = match align_cast_plot(
@@ -489,7 +484,7 @@ async fn execute_cast_depth(
     let pre_commit = read_safety_snapshot(client, &options.limits).await?;
     ensure_certified(
         "cast_commit",
-        pre_commit.certify_cast(dest_pos, spread, dest_k, salves, &options.avoid_zones),
+        pre_commit.certify_cast(dest_pos, spread, dest_k, salves, &options.overlay.avoid_zones),
     )?;
 
     let planned_distance_m = if hop_dist > 0.0 {
@@ -529,11 +524,11 @@ pub(crate) async fn ensure_fuel_for_return(
     held_kg: Option<f64>,
     options: &RunOptions,
 ) -> Result<()> {
-    if !options.fuel_policy.bingo_enforced() {
+    if !options.overlay.fuel.bingo_enforced() {
         return Ok(());
     }
     let cargo = client.call("list_cargo", json!({})).await.ok();
-    let reserve_kg = options.fuel_policy.effective_escape_reserve_kg();
+    let reserve_kg = options.overlay.fuel.effective_escape_reserve_kg();
     let headroom =
         compute_fuel_headroom(held_kg.unwrap_or(0.0), cargo.as_ref(), per_cast_kg, return_casts, reserve_kg);
     let Err(reason) = check_bingo_fuel_for_cast(&headroom, this_cast_kg, label) else {
@@ -623,9 +618,9 @@ async fn go_round(
         };
     }
     let going_home =
-        options.exempt_from_bingo || options.fuel_policy.is_at_home_point(snap.solar_system_id, to);
+        options.exempt_from_bingo || options.overlay.fuel.is_at_home_point(snap.solar_system_id, to);
     if !going_home {
-        let per_cast_kg = options.fuel_policy.effective_per_cast_kg();
+        let per_cast_kg = options.overlay.fuel.effective_per_cast_kg();
         ensure_fuel_for_two_legs("a blocked way", per_cast_kg, snap.fuel)
             .map_err(|refused| NoWay(format!("{CAST_WAY_BLOCKED}: {refused}")))?;
     }
@@ -679,8 +674,6 @@ async fn align_cast_plot(
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<CastAlignOutcome> {
-    let mut lease = LeaseKeeper::for_options(options);
-    lease.tick(client).await;
     let plot_res = match client.call("cast_plot", plot_args.clone()).await {
         Ok(v) => v,
         Err(err) => {
@@ -722,7 +715,6 @@ async fn align_cast_plot(
                 reasons: vec![reason],
             });
         }
-        lease.tick(client).await;
 
         let st = client.call("get_cast_status", json!({})).await?;
         let Some(parsed) = parse_cast_status(&st) else {
@@ -801,7 +793,6 @@ async fn align_cast_plot(
         if !patience.wait(client, &[], wait).await {
             break;
         }
-        lease.tick(client).await;
 
         if check_inflight {
             let cur = read_safety_snapshot(client, &options.limits).await?;
@@ -859,8 +850,6 @@ async fn commit_and_land_cast(
     target_id: Option<u64>,
     options: &RunOptions,
 ) -> Result<()> {
-    let mut lease = LeaseKeeper::for_options(options);
-    lease.tick(client).await;
 
     let (origin_pos, origin_sys) = if options.log.is_some() {
         match client.call("get_ship_state", json!({})).await {
@@ -880,7 +869,6 @@ async fn commit_and_land_cast(
     let mut cleared_without_arrival_polls = 0u32;
 
     while patience.wait(client, &["cast_arrived"], poll_wait).await {
-        lease.tick(client).await;
 
         let st = client.call("get_cast_status", json!({})).await?;
         let Some(parsed) = parse_cast_status(&st) else {
@@ -1065,14 +1053,12 @@ pub(crate) async fn execute_cast_escape_sequence(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::LeaseHeartbeat;
     use crate::exec::leap_game::LeapGame;
     use crate::overlay::AvoidZone;
     use crate::runner::run_mission;
     use crate::runner::tests::seed_safe_space;
     use crate::step::parse_mission_str;
     use gmind_client::MockClient;
-    use std::sync::Arc;
 
     #[tokio::test(start_paused = true)]
     async fn a_cast_ends_with_its_surroundings_listed_and_the_next_flight_waits_for_the_ship() {
@@ -1202,11 +1188,11 @@ mod tests {
             let mut game = LeapGame::new(here, home, 40.0);
             game.ship.internal_k = 40.0;
             game.cover = Some((add(home, [before_m, 0.0, 0.0]), radius_m));
-            let options = RunOptions { avoid_zones, ..RunOptions::default() };
+            let options = RunOptions::out_of(avoid_zones);
             let report = run_mission(&mut game, &cast, &options).await.unwrap();
             let [landed] = game.casts[..] else { panic!("{what}: cast to {:?}", game.casts) };
             assert!((norm(sub(landed, home)) - beside_m).abs() < 1.0, "{what}: landed at {landed:?}");
-            assert_eq!(landed[2].abs() > 1.0, options.avoid_zones.is_empty(), "{what}: landed at {landed:?}");
+            assert_eq!(landed[2].abs() > 1.0, options.overlay.avoid_zones.is_empty(), "{what}: landed at {landed:?}");
             let left_m = norm(sub(game.position, home));
             assert!(left_m < 700.0, "{what}: {left_m:.0} m left");
             assert_eq!((game.engaged.len(), &report.steps[0].detail["legs"]), (1, &json!(1)), "{what}");
@@ -1253,7 +1239,7 @@ mod tests {
             game.ship.internal_k = 40.0;
             game.cover = Some((ahead(5_000.0), 2_000.0));
             change(&mut game);
-            let options = RunOptions { avoid_zones, ..RunOptions::default() };
+            let options = RunOptions::out_of(avoid_zones);
             let report = run_mission(&mut game, &cast, &options).await.unwrap();
             assert_eq!((game.engaged.len(), game.casts.len(), game.casts.last()), (leaps, 2, Some(&home)), "{why}");
             assert_eq!(report.steps[0].detail["legs"], 2, "{why}");
@@ -1381,7 +1367,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_cast_handles_live_nested_plot_aligned_pending_commit_and_beats_heartbeat() {
+    async fn execute_cast_handles_live_nested_plot_aligned_and_a_pending_commit() {
         let mut client = MockClient::new();
         seed_safe_space(&mut client);
         client.set_default(
@@ -1413,7 +1399,6 @@ mod tests {
             json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}),
         );
 
-        let hb = LeaseHeartbeat::new();
         let steps = parse_mission_str(
             r#"[{"do": "cast", "point": [1000000000.0, 0.0, 0.0], "refuel": true}]"#,
         )
@@ -1423,8 +1408,6 @@ mod tests {
             &steps,
             &RunOptions {
                 poll_interval: Duration::ZERO,
-                external_lease_renewer: true,
-                heartbeat: Some(Arc::clone(&hb)),
                 ..RunOptions::default()
             },
         )
@@ -1440,7 +1423,6 @@ mod tests {
             1,
             "must commit exactly once even when commit returns pending: true"
         );
-        assert!(hb.is_alive(Duration::from_secs(5)));
     }
 
     #[tokio::test(start_paused = true)]

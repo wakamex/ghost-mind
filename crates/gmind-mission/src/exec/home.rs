@@ -207,11 +207,11 @@ pub(crate) async fn execute_go_home(
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<Value> {
-    let target_sys_id = system_id.or(options.fuel_policy.home_system_id);
+    let target_sys_id = system_id.or(options.overlay.fuel.home_system_id);
     let target_sys_name = system_name
         .map(str::to_owned)
-        .or_else(|| options.fuel_policy.home_system_name.clone());
-    let target_point = point.or(options.fuel_policy.home_point);
+        .or_else(|| options.overlay.fuel.home_system_name.clone());
+    let target_point = point.or(options.overlay.fuel.home_point);
     if target_sys_id.is_none() && target_sys_name.is_none() && target_point.is_none() {
         bail!(
             "go_home requires home_system_id, home_system_name, or home_point (in step or [fuel] overlay)"
@@ -352,7 +352,7 @@ pub(crate) async fn execute_go_home(
 mod tests {
     use super::*;
     use crate::exec::leap_game::LeapGame;
-    use crate::overlay::AvoidZone;
+    use crate::overlay::{AvoidZone, LocalOverlay};
     use crate::resolve::add;
     use crate::runner::run_mission;
     use crate::step::parse_mission_str;
@@ -379,8 +379,7 @@ mod tests {
                     position: add(den, [0.0, 30_000.0, 0.0]),
                     radius_m: 35_000.0,
                 };
-                let options =
-                    RunOptions { avoid_zones: vec![zone], exempt_from_bingo: home, ..RunOptions::default() };
+                let options = RunOptions { exempt_from_bingo: home, ..RunOptions::out_of(vec![zone]) };
                 let steps = parse_mission_str(&format!(r#"[{{"do": "{step}", {more}}}]"#)).unwrap();
                 let mut game = LeapGame::new(here, den, 40.0);
                 let ended = Box::pin(run_mission(&mut game, &steps, &options)).await;
@@ -481,15 +480,12 @@ mod tests {
         }
         client.set_default("get_ship_state", sys1_home);
 
-        let mut opts = RunOptions {
-            poll_interval: Duration::ZERO,
-            ..RunOptions::default()
-        };
-        opts.fuel_policy.home_system_id = Some(30_000_001);
-        opts.fuel_policy.home_system_name = Some("SYS-HOME".into());
-        opts.fuel_policy.home_point = Some([10_000.0, 0.0, 0.0]);
-        opts.fuel_policy.bingo_enforce = Some(true);
-        (client, opts)
+        let mut overlay = LocalOverlay::default();
+        overlay.fuel.home_system_id = Some(30_000_001);
+        overlay.fuel.home_system_name = Some("SYS-HOME".into());
+        overlay.fuel.home_point = Some([10_000.0, 0.0, 0.0]);
+        overlay.fuel.bingo_enforce = Some(true);
+        (client, RunOptions { poll_interval: Duration::ZERO, ..RunOptions::by(overlay) })
     }
 
     #[tokio::test]

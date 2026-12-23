@@ -651,27 +651,27 @@ async fn end_to_end_cli_over_framed_unix_socket() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// How the fake game takes control away from a running daemon.
+/// How the fake game takes control away from a program that flies.
 #[derive(Clone, Copy, PartialEq)]
 enum ControlLoss {
     /// The daemon's loop stands still for a while, so its watchdog hands control over.
     LoopHangs,
-    /// Another program holds the lease when the daemon next renews it.
+    /// Another program holds the lease when the program next renews it.
     TakenOver,
 }
 
 #[derive(Default)]
 struct FakeControl {
-    /// Leases granted to the daemon.
+    /// Leases granted to the program.
     claims: u32,
-    /// Set once the daemon lost control: when the other program lets go of it.
+    /// Set once the program lost control: when the other one lets go of it.
     free_at: Option<Instant>,
     /// Whether the ship is on a flight. It gets nowhere, and ends only with the control.
     flies: bool,
 }
 
-/// Answers one framed message of the daemon's fake game.
-fn answer_daemon(msg: Value, loss: ControlLoss, control: &Mutex<FakeControl>) -> Value {
+/// The fake game's answer to one framed message.
+fn answer(msg: Value, loss: ControlLoss, control: &Mutex<FakeControl>) -> Value {
     let idle = Arc::new(AtomicBool::new(true));
     let read = |params: &Value| {
         let command = params["command"].as_str().unwrap();
@@ -690,7 +690,8 @@ fn answer_daemon(msg: Value, loss: ControlLoss, control: &Mutex<FakeControl>) ->
             .collect();
     }
 
-    if msg["method"] == "call" {
+    let is_order = matches!(msg["params"]["command"].as_str(), Some("fly_to" | "stop"));
+    if msg["method"] == "call" && !(is_order && msg["params"]["control"].is_null()) {
         return json!({"jsonrpc": "2.0", "id": msg["id"], "result": read(&msg["params"])});
     }
     let mut c = control.lock().unwrap();
@@ -700,6 +701,7 @@ fn answer_daemon(msg: Value, loss: ControlLoss, control: &Mutex<FakeControl>) ->
     };
     let taken = c.free_at.is_some_and(|t| Instant::now() < t);
     let result = match msg["method"].as_str().unwrap() {
+        "call" => Err("control_required"),
         "handshake" => Ok(json!({"protocol": 1})),
         "pair" => Ok(json!({
             "token": "e2e_token_43_chars_long_1234567890123456789",
@@ -735,63 +737,100 @@ fn answer_daemon(msg: Value, loss: ControlLoss, control: &Mutex<FakeControl>) ->
     }
 }
 
-/// Runs the daemon with a flight that takes no end until it loses control, and checks that it starts a
-/// fresh session and claims control again once the other program lets go.
-async fn daemon_regains_control_after(loss: ControlLoss, name: &str) {
-    use std::os::unix::fs::PermissionsExt;
+/// A fake game with a paired program, and in its folder a flight that takes no end until the program loses control.
+struct FakeGame {
+    home: PathBuf,
+    sock_path: PathBuf,
+    control: Arc<Mutex<FakeControl>>,
+    server: tokio::task::JoinHandle<()>,
+}
 
-    let unique = format!("gmind-{name}-{}", std::process::id());
-    let home = std::env::temp_dir().join(&unique);
-    let _ = std::fs::remove_dir_all(&home);
-    let reg_dir = registry_path_under(&home);
-    std::fs::create_dir_all(&reg_dir).unwrap();
-    std::fs::set_permissions(&reg_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let sock_path = PathBuf::from(format!("/tmp/{unique}.sock"));
-    let _ = std::fs::remove_file(&sock_path);
-    let listener = UnixListener::bind(&sock_path).unwrap();
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
-    let instance = format!("client-{name}-aabbccdd");
-    let reg_entry = json!({
-        "schema": 1,
-        "instance_id": instance,
-        "pid": std::process::id(),
-        "socket_path": sock_path,
-        "started_at": now,
-        "heartbeat": now,
-        "character_id": 1001,
-        "character_name": "MacPilot",
-        "solar_system_id": 30000001
-    });
-    std::fs::write(reg_dir.join(format!("{instance}.json")), reg_entry.to_string()).unwrap();
+impl FakeGame {
+    fn start(loss: ControlLoss, name: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
 
-    let control = Arc::new(Mutex::new(FakeControl::default()));
-    let game = Arc::clone(&control);
-    let server = tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let game = Arc::clone(&game);
-            tokio::spawn(async move {
-                while let Some(msg) = read_frame(&mut stream).await {
-                    let reply = answer_daemon(msg, loss, &game);
-                    write_frame(&mut stream, &reply).await;
-                }
-            });
-        }
-    });
+        let unique = format!("gmind-{name}-{}", std::process::id());
+        let home = std::env::temp_dir().join(&unique);
+        let _ = std::fs::remove_dir_all(&home);
+        let reg_dir = registry_path_under(&home);
+        std::fs::create_dir_all(&reg_dir).unwrap();
+        std::fs::set_permissions(&reg_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock_path = PathBuf::from(format!("/tmp/{unique}.sock"));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+        let instance = format!("client-{name}-aabbccdd");
+        let reg_entry = json!({
+            "schema": 1,
+            "instance_id": instance,
+            "pid": std::process::id(),
+            "socket_path": sock_path,
+            "started_at": now,
+            "heartbeat": now,
+            "character_id": 1001,
+            "character_name": "MacPilot",
+            "solar_system_id": 30000001
+        });
+        std::fs::write(reg_dir.join(format!("{instance}.json")), reg_entry.to_string()).unwrap();
+        let flight = r#"[{"do": "travel", "point": [12000.0, 0.0, 0.0], "gap": 100}]"#;
+        std::fs::write(home.join("flight.json"), flight).unwrap();
 
-    let gmind = || {
+        let control = Arc::new(Mutex::new(FakeControl::default()));
+        let game = Arc::clone(&control);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let game = Arc::clone(&game);
+                tokio::spawn(async move {
+                    while let Some(msg) = read_frame(&mut stream).await {
+                        let listens = msg["method"] == "subscribe";
+                        let reply = answer(msg, loss, &game);
+                        write_frame(&mut stream, &reply).await;
+                        // Events come, and go into the log, also while the program's loop hangs.
+                        while listens {
+                            let event = json!({"event": "temp", "external": 100.0});
+                            write_frame(&mut stream, &json!({"jsonrpc": "2.0", "method": "event", "params": event})).await;
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                    }
+                });
+            }
+        });
+        let game = Self { home, sock_path, control, server };
+        assert!(game.gmind().arg("pair").output().unwrap().status.success());
+        game
+    }
+
+    fn gmind(&self) -> Command {
         let mut cmd = Command::new(gmind_bin());
-        cmd.env("HOME", &home).env("GMIND_TOKEN_DIR", home.join("tokens"));
+        cmd.env("HOME", &self.home).env("GMIND_TOKEN_DIR", self.home.join("tokens"));
         cmd
-    };
-    assert!(gmind().arg("pair").output().unwrap().status.success());
+    }
+
+    /// Leases granted to the program so far.
+    fn claims(&self) -> u32 {
+        self.control.lock().unwrap().claims
+    }
+}
+
+impl Drop for FakeGame {
+    fn drop(&mut self) {
+        self.server.abort();
+        let _ = std::fs::remove_dir_all(&self.home);
+        let _ = std::fs::remove_file(&self.sock_path);
+    }
+}
+
+/// Runs the daemon until it loses control, and checks that it starts a fresh session and claims control again once
+/// the other program lets go.
+async fn daemon_regains_control_after(loss: ControlLoss, name: &str) {
+    let game = FakeGame::start(loss, name);
+    let home = &game.home;
     let log = home.join("watch.ndjson");
-    let mut daemon = gmind();
+    let mut daemon = game.gmind();
     daemon.args(["daemon", "run", "--deadman-timeout-s", "2", "--log"]).arg(&log);
     for file in ["stack", "control", "status", "atlas", "overlay"] {
         daemon.arg(format!("--{file}")).arg(home.join(file));
     }
-    let flight = r#"[{"do": "travel", "point": [12000.0, 0.0, 0.0], "gap": 100}]"#;
-    std::fs::write(home.join("flight.json"), flight).unwrap();
     let stack = "format = 1\n[[missions]]\nid = \"flight\"\npriority = 2\npath = \"flight.json\"\n";
     std::fs::write(home.join("stack"), stack).unwrap();
     let mut daemon = daemon.spawn().unwrap();
@@ -803,7 +842,7 @@ async fn daemon_regains_control_after(loss: ControlLoss, name: &str) {
     };
     let deadline = Instant::now() + Duration::from_secs(25);
     if loss == ControlLoss::LoopHangs {
-        while Instant::now() < deadline && control.lock().unwrap().claims < 1 {
+        while Instant::now() < deadline && game.claims() < 1 {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         // The loop reads its control file on every round, and reading from a pipe waits for its writer to end.
@@ -811,21 +850,17 @@ async fn daemon_regains_control_after(loss: ControlLoss, name: &str) {
         assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
         let writer = std::fs::OpenOptions::new().write(true).open(&pipe).unwrap();
         std::fs::remove_file(&pipe).unwrap();
-        while Instant::now() < deadline && control.lock().unwrap().free_at.is_none() {
+        while Instant::now() < deadline && game.control.lock().unwrap().free_at.is_none() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         drop(writer);
     }
-    while Instant::now() < deadline && (sessions() < 2 || control.lock().unwrap().claims < 2) {
+    while Instant::now() < deadline && (sessions() < 2 || game.claims() < 2) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let _ = daemon.kill();
     let _ = daemon.wait();
-    server.abort();
-    let (sessions, claims) = (sessions(), control.lock().unwrap().claims);
-    let _ = std::fs::remove_dir_all(&home);
-    let _ = std::fs::remove_file(&sock_path);
-    assert_eq!((sessions, claims), (2, 2), "sessions started and leases granted");
+    assert_eq!((sessions(), game.claims()), (2, 2), "sessions started and leases granted");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -836,4 +871,25 @@ async fn daemon_regains_control_after_its_watchdog_gave_it_up() {
 #[tokio::test(flavor = "multi_thread")]
 async fn daemon_regains_control_after_another_program_took_it() {
     daemon_regains_control_after(ControlLoss::TakenOver, "taken").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_ends_when_another_program_takes_control() {
+    let game = FakeGame::start(ControlLoss::TakenOver, "run");
+    let (flight, log) = (game.home.join("flight.json"), game.home.join("watch.ndjson"));
+    let mut run = game.gmind();
+    run.arg("run").arg(flight).arg("--log").arg(&log).stderr(std::process::Stdio::piped());
+    let mut run = run.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while run.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = run.kill();
+    let ended = run.wait_with_output().unwrap();
+    let why = String::from_utf8_lossy(&ended.stderr);
+    assert!(why.contains("control"), "{:?}: {why}", ended.status);
+    assert_eq!(game.claims(), 1);
+    let log = std::fs::read_to_string(&log).unwrap();
+    let records: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(records.iter().any(|r| r["src"] == "gmind-run" && r["name"] == "fly_to"), "{log}");
 }

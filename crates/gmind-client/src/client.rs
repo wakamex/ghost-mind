@@ -520,10 +520,6 @@ impl GhostClient for Client {
         Client::try_claim(self, controller_id, ttl_seconds).await
     }
 
-    async fn renew(&mut self, ttl_seconds: u32) -> Result<Value> {
-        Client::renew(self, ttl_seconds).await
-    }
-
     async fn release(&mut self) -> Result<()> {
         Client::release(self).await
     }
