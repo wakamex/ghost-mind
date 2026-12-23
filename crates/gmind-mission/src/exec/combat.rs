@@ -330,6 +330,7 @@ struct Drill<'a> {
     ready_after_s: Option<f64>,
     shots: usize,
     hits: usize,
+    misses: usize,
     kills: u32,
     damage: f64,
 }
@@ -368,6 +369,7 @@ pub async fn execute_kite_drill(
         ready_after_s: None,
         shots: 0,
         hits: 0,
+        misses: 0,
         kills: 0,
         damage: 0.0,
     };
@@ -379,7 +381,7 @@ pub async fn execute_kite_drill(
         "weapon": drill.weapon.type_name,
         "shots_fired": drill.shots,
         "hits": drill.hits,
-        "misses": drill.shots - drill.hits,
+        "misses": drill.misses,
         "kills": drill.kills,
         "damage": drill.damage,
         "leap_pulses": drill.leap_pulses,
@@ -737,12 +739,15 @@ impl Drill<'_> {
     }
 
     /// Counts what `shot` did and keeps its record in it. False when no slug left the weapon. A target that was
-    /// hit and is gone while the ship `stayed` is destroyed.
+    /// hit and is gone while the ship `stayed` is destroyed, and a slug still on its way is neither a hit nor a
+    /// miss.
     async fn judge(&mut self, client: &mut impl GhostClient, shot: &mut Shot, stayed: bool) -> bool {
         let told = match &shot.told {
             Some(told) => Some(told.clone()),
             None => told_after(client, shot.after).await,
         };
+        // A drill can end while its slug is on its way, and then what the slug did is not known.
+        let known = told.is_some() || shot.is_due();
         let left = self.charges(client).await.map(|charges| count(&charges));
         // The slugs that the weapon loads may show nowhere until they are in. A count from then would make the
         // next shot look as if no slug left.
@@ -760,6 +765,7 @@ impl Drill<'_> {
         let kill = told["kill"] == true || (stayed && hit && gone);
         self.shots += 1;
         self.hits += usize::from(hit);
+        self.misses += usize::from(known && !hit);
         self.kills += u32::from(kill);
         self.damage += damage;
         let Sight { at: looked, ship, ship_velocity, target, target_velocity, ref bearing } = shot.sight;
@@ -778,10 +784,10 @@ impl Drill<'_> {
             "aim": shot.aim,
             "meets_at": meets_at,
             "lead_s": shot.flight_s,
-            "hit": hit,
-            "damage": damage,
+            "hit": known.then_some(hit),
+            "damage": known.then_some(damage),
             "text": told["text"],
-            "kill": kill,
+            "kill": known.then_some(kill),
             "slugs_left": left,
         }));
         true
@@ -799,7 +805,12 @@ impl Shot {
         if self.told.is_none() && since_s >= self.flight_s {
             self.told = told_after(client, self.after).await;
         }
-        self.told.is_some() || since_s >= self.flight_s + TOLD_WITHIN_S
+        self.told.is_some() || self.is_due()
+    }
+
+    /// Whether the game would have told by now what the slug did.
+    fn is_due(&self) -> bool {
+        self.at.elapsed().as_secs_f64() >= self.flight_s + TOLD_WITHIN_S
     }
 
     /// Logs the `drill_shot` record, with the time until the weapon could fire again, which is null when the
@@ -1130,6 +1141,8 @@ mod tests {
         let shots: Vec<_> = named("drill_shot").map(|line| line["payload"].clone()).collect();
         let gun = game.gun.as_ref().unwrap();
         assert_eq!(ends[0]["payload"]["shots_fired"], shots.len());
+        let missed = shots.iter().filter(|shot| shot["hit"] == false).count();
+        assert_eq!(ends[0]["payload"]["misses"], missed);
         assert_eq!((gun.shots.len(), gun.offline_s.is_finite()), (shots.len(), true), "{out:?}");
         (out, shots)
     }
@@ -1458,6 +1471,20 @@ mod tests {
         let (out, _) = drill(&mut game, json!({}), RunOptions::default()).await;
         assert!(format!("{:#}", out.unwrap_err()).contains("no ROE-allowed NPC"));
         assert!((9.0..11.0).contains(&game.time_s), "gave up after {} s", game.time_s);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shot_still_on_its_way_when_a_drill_stops_is_neither_a_hit_nor_a_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("control.json");
+        let options = RunOptions { control_file: Some(file.clone()), ..RunOptions::default() };
+        let mut game = range(&[[0.0, 34_000.0, 0.0]]);
+        // The daemon is asked to stop while the first slug is on its way.
+        game.then = Some((8.0, Box::new(move || write_stop_request(&file, "test").unwrap())));
+        let (out, shots) = drill(&mut game, json!({"max_shots": 3}), options).await;
+        assert!(out.is_err() && shots.len() == 1, "{out:?}");
+        let outcome = (&shots[0]["hit"], &shots[0]["damage"], &shots[0]["kill"]);
+        assert_eq!(outcome, (&Value::Null, &Value::Null, &Value::Null), "{}", shots[0]);
     }
 
     #[tokio::test(start_paused = true)]
