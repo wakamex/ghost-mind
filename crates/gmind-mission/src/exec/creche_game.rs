@@ -618,6 +618,10 @@ impl GhostClient for CrecheGame {
         self.ship.since_landing()
     }
 
+    fn is_in_front(&self) -> Option<bool> {
+        None
+    }
+
     fn holds_lease(&self) -> bool {
         self.ship.holds_lease()
     }

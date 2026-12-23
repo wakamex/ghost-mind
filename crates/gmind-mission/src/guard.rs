@@ -1781,6 +1781,7 @@ mod tests {
             position: Some(ws.pos),
             speed: 0.0,
             max_speed: None,
+            throttle: None,
             external_k: 900.0,
             internal_k: 550.0,
             overheat_at_k: 500.0,

@@ -558,6 +558,8 @@ pub struct SafetySnapshot {
     pub position: Option<[f64; 3]>,
     pub speed: f64,
     pub max_speed: Option<f64>,
+    /// How far the throttle is open, from -0.25 for reverse to 1. `None` while the ship has no place in space, as in a cast.
+    pub throttle: Option<f64>,
     pub external_k: f64,
     pub internal_k: f64,
     pub overheat_at_k: f64,
@@ -1916,6 +1918,7 @@ pub fn snapshot_from_values(
         position: parse_vec3(&ship["position"]),
         speed: ship["speed"].as_f64().unwrap_or(0.0),
         max_speed: ship["max_speed"].as_f64(),
+        throttle: ship["speed_fraction"].as_f64(),
         external_k: temp["external"].as_f64().unwrap_or(0.0),
         internal_k: temp["internal"].as_f64().unwrap_or(0.0),
         overheat_at_k: temp["overheat_at"].as_f64().unwrap_or(500.0),

@@ -3279,6 +3279,7 @@ mod tests {
                 position: Some([0.0, 0.0, 0.0]),
                 speed: 0.0,
                 max_speed: None,
+                throttle: None,
                 external_k: 2.7,
                 internal_k: 40.0,
                 overheat_at_k: 500.0,

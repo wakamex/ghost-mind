@@ -112,6 +112,10 @@ pub trait GhostClient {
     /// Time since the ship last landed from a cast, after which the game keeps hold of it for some
     /// seconds. `None` when this client has heard of no landing. No default either, for the same reason.
     fn since_landing(&self) -> Option<Duration>;
+
+    /// Whether the game's window is in front, as it is for a pilot who flies by hand. `None` where nothing tells. No
+    /// default either.
+    fn is_in_front(&self) -> Option<bool>;
 }
 
 /// Parses a transient Ghost Protocol throttle or rate-limit refusal into a retry delay.

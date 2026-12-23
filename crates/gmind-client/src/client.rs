@@ -2,7 +2,7 @@
 
 use crate::catalog::time_limit;
 use crate::events::EventFeed;
-use crate::registry::Instance;
+use crate::registry::{Instance, process_in_front};
 use crate::token_store::TokenRecord;
 use crate::traits::{GameError, GhostClient, Kept, MAX_BATCH_CALLS, rate_limit_wait, room_wait};
 use crate::transport::Transport;
@@ -47,13 +47,15 @@ pub struct Client {
     events: Option<Arc<EventFeed>>,
     events_seen: u64,
     kept: Kept,
+    /// The process of the game, where it is known.
+    game_pid: Option<u64>,
 }
 
 impl Client {
     /// Connects to a discovered game client instance and performs the version handshake.
     pub async fn connect(instance: &Instance) -> Result<Self> {
         let transport = Transport::connect(&instance.endpoint).await?;
-        Self::from_transport(transport).await
+        Ok(Self { game_pid: Some(instance.pid), ..Self::from_transport(transport).await? })
     }
 
     /// Connects directly to a Unix domain socket path and performs the version handshake.
@@ -72,6 +74,7 @@ impl Client {
             events: None,
             events_seen: 0,
             kept: Kept::default(),
+            game_pid: None,
         };
         let reply = client
             .request("handshake", json!({"ctl_version": CTL_VERSION}))
@@ -534,6 +537,10 @@ impl GhostClient for Client {
 
     fn since_landing(&self) -> Option<Duration> {
         self.events.as_ref()?.since_landing()
+    }
+
+    fn is_in_front(&self) -> Option<bool> {
+        Some(process_in_front()? == self.game_pid?)
     }
 
     /// Waits until one of the named events or an urgent one arrives on the feed this client follows,

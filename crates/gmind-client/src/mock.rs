@@ -335,6 +335,10 @@ impl GhostClient for MockClient {
         None
     }
 
+    fn is_in_front(&self) -> Option<bool> {
+        None
+    }
+
     fn holds_lease(&self) -> bool {
         self.holds_lease
     }

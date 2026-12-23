@@ -103,7 +103,7 @@ pub enum ResourceSlot {
 
 impl ResourceSlot {
     /// Whether an order in this slot can take the ship somewhere. The steps that loot fly to what they take.
-    fn moves_ship(&self) -> bool {
+    pub(crate) fn moves_ship(&self) -> bool {
         matches!(self, Self::HullMotion | Self::CastSlot | Self::CargoTransfer)
     }
 }
@@ -2812,6 +2812,7 @@ pub(crate) mod tests {
             position: Some([0.0, 0.0, 0.0]),
             speed: 0.0,
             max_speed: None,
+            throttle: None,
             external_k: 650.0,
             internal_k: 200.0,
             overheat_at_k: 500.0,
@@ -2932,6 +2933,7 @@ pub(crate) mod tests {
             position: Some([0.0, 0.0, 0.0]),
             speed: 0.0,
             max_speed: None,
+            throttle: None,
             external_k: 650.0,
             internal_k: 120.0,
             overheat_at_k: 500.0,

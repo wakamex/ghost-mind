@@ -354,6 +354,21 @@ pub fn process_alive(pid: u64) -> bool {
     }
 }
 
+/// The process whose window is in front. `None` without one, as while the screen is locked and for a program that does
+/// not run on the desktop, and on other systems than Windows.
+pub(crate) fn process_in_front() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+        let mut pid = 0;
+        // SAFETY: both only read, and `pid` stays 0 without such a window.
+        unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) };
+        (pid != 0).then_some(u64::from(pid))
+    }
+    #[cfg(not(windows))]
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

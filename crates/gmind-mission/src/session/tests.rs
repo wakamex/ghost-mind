@@ -6,7 +6,7 @@ use crate::daemon::{
     DAEMON_LEASE_RENEW_S, DEFAULT_DEADMAN_TIMEOUT_S, PluginHook, write_park_request, write_stop_request,
 };
 use crate::exec::gun_game::{Gun, Npc};
-use crate::exec::leap_game::{Change, LeapGame, PRINTER_ID};
+use crate::exec::leap_game::{Change, Changes, LeapGame, PRINTER_ID};
 use crate::overlay::LocalOverlay;
 use crate::runner::{RunReport, run_mission};
 use crate::step::parse_mission_str;
@@ -1390,6 +1390,10 @@ impl GhostClient for PrinterGame {
         None
     }
 
+    fn is_in_front(&self) -> Option<bool> {
+        None
+    }
+
     fn holds_lease(&self) -> bool {
         self.mock.holds_lease()
     }
@@ -2747,6 +2751,156 @@ async fn an_act_in_between_neither_ends_nor_waits_for_the_flight_of_another() {
     assert!(norm(sub(there, game.position)) < 160.0, "stopped at {:?}", game.position);
 }
 
+/// A ship at rest 5 m inside the edge of a shade, its nose toward the sunlight, which does not heat it too much. The
+/// game's window is not in front.
+fn game_at_the_edge_of_shade() -> LeapGame {
+    let (mut game, _) = game_at_rest();
+    (game.position, game.nose) = ([501_505.0, 320.0, 0.0], [0.0, 1.0, 0.0]);
+    (game.sun_k, game.sunny_k, game.in_front) = (350.0, 200.0, Some(false));
+    game
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_is_stopped_when_its_throttle_opens_and_nobody_flies_it() {
+    let opens: Change = |game| game.open_throttle(1.0);
+    let front: Change = |game| game.in_front = Some(true);
+    let away: Change = |game| game.in_front = Some(false);
+    let cases: [(&str, Changes, bool); 11] = [
+        ("full", vec![(5.0, opens)], true),
+        ("a_little", vec![(5.0, |game| game.open_throttle(0.0024))], true),
+        ("backwards", vec![(5.0, |game| game.open_throttle(-0.25))], true),
+        ("in_the_game", vec![(4.0, front), (5.0, opens)], false),
+        ("nothing_tells", vec![(4.0, |game| game.in_front = None), (5.0, opens)], false),
+        ("between_two_windows", vec![(4.0, |game| game.in_front = None), (5.0, opens), (8.0, away)], true),
+        // The pilot looks at another window while the ship flies on.
+        ("still_by_hand", vec![(4.0, front), (5.0, opens), (8.0, away)], false),
+        ("by_hand_before", vec![(4.0, front), (5.0, opens), (8.0, away), (12.0, |game| game.open_throttle(0.0)), (25.0, opens)], true),
+        ("a_leap", vec![(5.0, |game| game.engaged.push((game.time_s - 2.0, game.position)))], false),
+        ("cannot_move", vec![(4.0, |game| game.cruise_mps = 0.0), (5.0, opens)], false),
+        ("held_by_another", vec![(5.0, opens), (5.0, |game| game.other_writer_s = (5.0, 1e9))], false),
+    ];
+    for (case, changes, is_stopped) in cases {
+        let mut game = game_at_the_edge_of_shade();
+        game.later = changes;
+        let (_, log) = watch_game(&mut game, case, 30, None).await;
+        let own: Vec<_> = named(&log, "arbiter").iter().map(|order| order["goal_id"].clone()).collect();
+        assert_eq!((own.contains(&json!("P1:hold")), game.stops > 0), (is_stopped, is_stopped), "{case}: {own:?}");
+        assert!(is_stopped || own.is_empty(), "{case}: {own:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_can_open_the_throttle_with_a_raw_call() {
+    let mut game = game_at_the_edge_of_shade();
+    let call = |command: &str, arguments: Value| json!({"do": "call", "command": command, "arguments": arguments});
+    let steps = json!([call("set_throttle", json!({"fraction": 1.0})), {"do": "wait", "seconds": 20}, call("stop", json!({}))]);
+    let (_, log) = watch_game(&mut game, "raw_throttle", 60, Some(&steps.to_string())).await;
+    assert_eq!((game.stops, named(&log, "mission_done").len()), (1, 1), "{:?}", named(&log, "arbiter"));
+    assert!(game.position[1] > 1_000.0, "{:?}", game.position);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flight_that_another_program_orders_goes_on_until_something_ends_it() {
+    let order: Change = |game| {
+        game.reply("fly_to", &json!({"x": 501_505.0, "y": 2_300.0, "z": 0.0, "distance": 100})).unwrap().unwrap();
+    };
+    for (ended_s, ends_at_m) in [(1e9, 2_200.0), (15.0, 1_100.0)] {
+        let mut game = game_at_the_edge_of_shade();
+        game.later = vec![(5.0, order), (ended_s, |game| game.open_throttle(1.0))];
+        let (_, log) = watch_game(&mut game, "flown_by_another", 60, None).await;
+        assert!((game.position[1] - ends_at_m).abs() < 300.0, "ended at {:?}", game.position);
+        assert_eq!(game.stops > 0, ended_s < 1e9);
+        assert!(!named(&log, "arbiter").iter().any(|order| order["goal_id"] == "P1:park"), "it was flown out of its shade");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_that_loses_its_shade_goes_back_in_unless_someone_took_it_elsewhere() {
+    const WAIT: &str = r#"[{"do": "wait", "seconds": 600}]"#;
+    // Its Leap ends near enough, so nothing flies the ship any more when the step is over.
+    const ELSEWHERE: &str = r#"[
+        {"do": "wait", "seconds": 5}, {"do": "travel", "point": [501505, 60000, 0], "gap": 8000}, {"do": "wait", "seconds": 600}
+    ]"#;
+    let opens: Change = |game| game.open_throttle(1.0);
+    let cast_away: Change = |game| {
+        game.reply("cast_plot", &json!({"x": 501_505.0, "y": 9.0e9, "z": 0.0})).unwrap().unwrap();
+    };
+    let commit: Change = |game| {
+        game.reply("cast_commit", &json!({})).unwrap().unwrap();
+    };
+    // The game says 295 K for a while after a landing, also in the sun.
+    let landed: Change = |game| (game.position[1], game.sun_k) = (900.0, 295.0);
+    const HOLD: &str = "P1:hold";
+    const PARK: &str = "P1:park";
+    let cases: [(&str, Option<&str>, Changes, &[&str]); 8] = [
+        ("opens", None, vec![(5.0, opens)], &[HOLD, PARK]),
+        ("pushed", None, vec![(5.0, |game| game.position[1] = 400.0)], &[PARK]),
+        ("while_waiting", Some(WAIT), vec![(5.0, opens)], &[HOLD, PARK]),
+        ("by_hand", None, vec![(4.0, |game| game.in_front = Some(true)), (5.0, opens), (9.0, |game| game.open_throttle(0.0))], &[]),
+        ("cast", None, vec![(5.0, cast_away), (9.0, commit)], &[]),
+        ("a_mission", Some(ELSEWHERE), vec![], &[]),
+        ("passing", None, vec![(0.0, |game| game.velocity = [0.0, 60.0, 0.0])], &[]),
+        ("just_landed", None, vec![(0.0, landed), (10.0, |game| game.sun_k = 350.0)], &[]),
+    ];
+    for (case, mission, changes, orders) in cases {
+        let mut game = game_at_the_edge_of_shade();
+        game.fit_cast_gear();
+        game.later = changes;
+        let (state, log) = watch_game(&mut game, case, 90, mission).await;
+        let mut own: Vec<_> = named(&log, "arbiter").iter().map(|order| order["goal_id"].clone()).collect();
+        own.retain(|goal| goal != "flight");
+        own.dedup();
+        assert_eq!(own, orders, "{case}: at {:?}", game.position);
+        assert_eq!(game.shaded(), !orders.is_empty(), "{case}: at {:?}", game.position);
+        assert_eq!((norm(game.velocity) < 1.0, state.goals.len()), (true, usize::from(mission.is_some())), "{case}");
+    }
+    // `gmind run` flies in the same loop.
+    let mut game = game_at_the_edge_of_shade();
+    game.later = vec![(5.0, opens)];
+    run_mission(&mut game, &parse_mission_str(r#"[{"do": "wait", "seconds": 60}]"#).unwrap(), &RunOptions::default()).await.unwrap();
+    assert_eq!((game.stops > 0, game.shaded()), (true, true), "at {:?}", game.position);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_that_a_pilot_has_cast_or_taken_through_a_gate_is_not_flown_into_shade() {
+    let jumped = json!({"from_solar_system_id": 30_000_001, "to_solar_system_id": 30_000_002});
+    let landed = json!({"outcome": "arrived", "solar_system_id": 30_000_001});
+    for (event, payload) in [("jumped", jumped), ("cast_arrived", landed)] {
+        let (dir, config) = in_folder(event);
+        let (mut game, _) = game_at_rest();
+        let mut session = begin(&mut game, &config, &LocalOverlay::default()).await;
+        session.ship.rested_in_shade = true;
+        session.signals.ingest(&json!({"event": event, "payload": payload}), None);
+        session.observe().await.unwrap();
+        assert!(!session.ship.rested_in_shade, "{event}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_takes_a_ship_whose_throttle_is_open() {
+    let dir = temp_dir("open_before_a_mission");
+    let mut game = game_at_the_edge_of_shade();
+    let (stack, steps) = (dir.clone(), json!([{"do": "travel", "point": [501_505.0, 0.0, 0.0], "gap": 100}]).to_string());
+    game.then = Some((5.0, Box::new(move || put_on_stack(&stack, &steps))));
+    game.later = vec![(5.0, |game| game.open_throttle(1.0))];
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let orders: Vec<_> = named(&log, "arbiter").iter().map(|order| order["goal_id"].clone()).collect();
+    assert_eq!((orders, named(&log, "mission_done").len()), (vec![json!("flight")], 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_goes_on_when_the_shade_it_waited_in_is_gone() {
+    let mut game = game_at_the_edge_of_shade();
+    // What is left of the rock is too small to give any.
+    game.later = vec![(10.0, |game| game.rock = Some(([500_000.0, 0.0, 9_000.0], 5.0)))];
+    let there = [501_505.0, 3_300.0, 0.0];
+    let steps = json!([{"do": "wait", "seconds": 30}, {"do": "travel", "point": there, "gap": 100}]);
+    let (_, log) = watch_game(&mut game, "shade_gone_for_good", 200, Some(&steps.to_string())).await;
+    assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "arbiter"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_daemon_told_to_stop_before_it_starts_begins_nothing() {
     let dir = temp_dir("stopped_first");
@@ -3949,6 +4103,10 @@ impl GhostClient for CastingGame {
     }
 
     fn since_landing(&self) -> Option<Duration> {
+        None
+    }
+
+    fn is_in_front(&self) -> Option<bool> {
         None
     }
 

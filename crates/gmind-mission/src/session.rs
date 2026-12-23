@@ -30,7 +30,7 @@ use crate::exec::cast::CAUGHT_BY_OTHERS;
 use crate::exec::combat::NO_TARGET;
 use crate::exec::harvest::summarize_harvest_site_snapshot;
 use crate::exec::laid_cast::LEFT_BEHIND;
-use crate::exec::leap::{LeapLeg, LegState};
+use crate::exec::leap::{LEAPING_MPS, LeapLeg, LegState};
 use crate::exec::nav::{DetourQuery, DetourReply, flight_end};
 use crate::exec::pace::SOON;
 use crate::fuel::{
@@ -150,7 +150,7 @@ struct Session<'a, G> {
     outcome: Outcome,
     /// The goals that had an order refused beside the last step.
     refused_beside: HashSet<String>,
-    /// Why the ship is to find shade: a goal has failed in the sun.
+    /// Why the ship is to find shade.
     seek_shade: Option<String>,
 
     atlas: Atlas,
@@ -207,6 +207,11 @@ struct Aboard {
     hull_damage: Option<(f64, Instant)>,
     /// The hull damage that is no new hit.
     base_hull: Option<f64>,
+    /// Whether a pilot has opened the throttle in the game's window, or a mission with a raw call. The ship then flies on,
+    /// whatever window is in front.
+    flown_by_hand: bool,
+    /// Whether the ship has come to rest in shade, and nobody has flown it since.
+    rested_in_shade: bool,
     fight: Fight,
     leap: Option<LeapUnderWay>,
     fitted: Fitted,
@@ -387,6 +392,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             if !is_parking {
                 self.ask_goals(&mut tick);
             }
+            self.hold_place(&mut tick).await;
             self.log_mode(&tick.world);
             let speed_mps = tick.world.snap.speed;
             self.act(tick, connect).await?;
@@ -733,6 +739,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         if !jumps.is_empty() {
             self.save_atlas();
+            self.ship.rested_in_shade = false;
         }
         if !self.escape.active
             && let Some(jump) = jumps.last()
@@ -753,6 +760,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if let Some(landed_in) = self.signals.take_cast_arrived() {
             let (from, now) = ((was_in, self.ship.place), (snap.solar_system_id, snap.position));
             options.log_decision("cast_completed", passive_cast(from, landed_in, now));
+            self.ship.rested_in_shade = false;
         }
         self.ship.place = snap.position.or(self.ship.place);
         if let Some((damage_before, at)) = self.ship.hull_damage.replace((snap.hull_damage, Instant::now()))
@@ -1128,8 +1136,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     // ---- P1: the daemon's own orders ----
 
-    /// Parks the ship in shade when it is asked to, and after a goal has failed in the sun until it is in shade or cannot
-    /// move. Returns whether it does, because then no goal has a say.
+    /// Parks the ship in shade when it is asked to, and also after a goal has failed in the sun or the ship has lost its
+    /// shade, until it is in shade, cannot move or finds none. Returns whether it does, because then no goal has a say.
     fn park(&mut self, tick: &mut Tick) -> bool {
         let world = &tick.world;
         let is_shaded = world.snap.is_shaded(self.options.limits.sunlit_k);
@@ -1191,7 +1199,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let Some(shade) = world.place_to_rest(&self.options.limits) else {
             tick.orders.extend(stop(format!("park stop (no shade found: {reason})")));
-            return true;
+            // The goals go on where there is none, unless someone has asked for this.
+            self.seek_shade = None;
+            return asked.is_some();
         };
         let here = world.snap.position.unwrap_or(world.ws.pos);
         let dist = norm(sub(shade, here));
@@ -1219,6 +1229,37 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let why = format!("park fly to shade ({dist:.0} m, {reason})");
         tick.orders.push(order(ResourceSlot::HullMotion, fly, why));
         true
+    }
+
+    /// Stops a ship whose throttle opens though nobody flies it. A ship that has lost its shade goes back in.
+    async fn hold_place(&mut self, tick: &mut Tick) {
+        let (snap, ship) = (&tick.world.snap, &mut self.ship);
+        let is_flown = self.escape.active || ship.leap.is_some() || tick.orders.iter().any(|win| win.resource.moves_ship());
+        let Some(throttle) = snap.throttle.filter(|_| !is_flown && !tick.world.is_held_still()) else { return };
+        if throttle == 0.0 {
+            ship.flown_by_hand = false;
+            if snap.speed < 1.0 && snap.external_k < CRAFT_VERIFIED_SHADE_K {
+                ship.rested_in_shade = true;
+            } else if !snap.is_shaded(self.options.limits.sunlit_k) && std::mem::take(&mut ship.rested_in_shade) {
+                self.seek_shade = Some("the ship has lost its shade".into());
+            }
+            return;
+        }
+        // Windows names none for a moment while another comes to the front, and the next look tells more.
+        let is_in_front = self.client.is_in_front();
+        ship.flown_by_hand |= is_in_front == Some(true);
+        let is_leaping = snap.max_speed.is_some_and(|mps| mps > LEAPING_MPS);
+        if ship.flown_by_hand || is_leaping || is_in_front.is_none() {
+            ship.rested_in_shade = false;
+            return;
+        }
+        let input = self.client.call("get_flight_input", json!({})).await.unwrap_or_default();
+        if input["guided"]["flight"].is_string() {
+            ship.rested_in_shade = false;
+        } else if input["throttle"].as_f64().is_some_and(|throttle| throttle != 0.0) {
+            let why = format!("stop: another window is in front, and the throttle is open ({throttle:.4}) without an order");
+            tick.orders.push(own_order("P1:hold", ResourceSlot::HullMotion, ShipCommand::Stop, why));
+        }
     }
 
     /// Watches the fuel outside of an escape: brings back the ship's power, refuels from the hold, tells when it gets
@@ -1486,6 +1527,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let moves_ship = matches!(win.resource, ResourceSlot::HullMotion | ResourceSlot::CastSlot)
             || matches!(win.command, ShipCommand::ExecuteStep { .. });
         if moves_ship {
+            self.ship.rested_in_shade &= matches!(win.command, ShipCommand::Stop);
+            self.ship.flown_by_hand |= matches!(&win.command, ShipCommand::ExecuteStep { step, .. }
+                if matches!(step.as_ref(), Step::Call { command, .. } if command == "set_throttle"));
             self.ordered_flight = None;
             if let Some(mut leap) = self.ship.leap.take() {
                 leap.leg.release(self.client).await;

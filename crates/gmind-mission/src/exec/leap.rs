@@ -53,7 +53,7 @@ const RELEASE_DELAY_S: f64 = 0.11;
 /// Allowed on top where a late release must not bring the ship closer than planned.
 const RELEASE_SPARE_S: f64 = 0.19;
 /// A ship whose speed or speed limit is lower than this after `STALLED_LOOKS` is not leaping.
-const LEAPING_MPS: f64 = 500.0;
+pub(crate) const LEAPING_MPS: f64 = 500.0;
 const STALLED_LOOKS: u32 = 10;
 /// Slow enough for guided flight to take over. At 7 km/s the coast down takes about 13 s.
 const COASTED_MPS: f64 = 200.0;

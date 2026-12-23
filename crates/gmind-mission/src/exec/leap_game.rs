@@ -235,6 +235,10 @@ impl GhostClient for PrinterLink {
     fn since_landing(&self) -> Option<Duration> {
         None
     }
+
+    fn is_in_front(&self) -> Option<bool> {
+        None
+    }
 }
 
 fn printer_takes_s(command: &str) -> Option<f64> {
@@ -249,6 +253,9 @@ fn printer_takes_s(command: &str) -> Option<f64> {
 pub type Wrecks = Vec<(&'static str, &'static str, Vec3)>;
 /// Something that changes the game itself.
 pub type Change = fn(&mut LeapGame);
+
+/// When each change comes.
+pub type Changes = Vec<(f64, Change)>;
 
 /// The mining beam while it is on.
 #[derive(Clone, Copy)]
@@ -312,6 +319,10 @@ pub(crate) struct LeapGame {
     pub position: Vec3,
     pub velocity: Vec3,
     pub nose: Vec3,
+    /// How far the throttle is open, until a flight or a stop closes it.
+    pub throttle: f64,
+    /// Whether the game's window is in front.
+    pub in_front: Option<bool>,
     /// How the nose turns, in rad/s about this axis.
     spin: Vec3,
     /// Where the last guided flight steered the nose.
@@ -462,7 +473,7 @@ pub(crate) struct LeapGame {
     /// Something else that happens at this time.
     pub then: Option<(f64, Box<dyn FnOnce()>)>,
     /// What else changes in the game, and when.
-    pub later: Vec<(f64, Change)>,
+    pub later: Changes,
     /// Other objects, those named after a rock being more rocks: id, centre and radius. Events that are still
     /// to come.
     pub others: Vec<(&'static str, Vec3, f64)>,
@@ -634,6 +645,8 @@ impl LeapGame {
             position,
             velocity: [0.0; 3],
             nose: add(scale(line, off.cos()), scale(side, off.sin())),
+            throttle: 0.0,
+            in_front: None,
             spin: [0.0; 3],
             steered_to: line,
             leap_mps: 6_996.0,
@@ -836,6 +849,11 @@ impl LeapGame {
 
     pub fn leaping(&self) -> bool {
         self.engaged.len() > self.released.len()
+    }
+
+    /// A Leap and a guided flight hold it open.
+    fn commanded_throttle(&self) -> f64 {
+        if self.leaping() || self.flight()["flight"].is_string() { 1.0 } else { self.throttle }
     }
 
     /// Whether the game has the ship, as it does for a while after a landing.
@@ -1043,6 +1061,12 @@ impl LeapGame {
         }
     }
 
+    /// Opens the throttle this far, which ends a guided flight.
+    pub fn open_throttle(&mut self, throttle: f64) {
+        self.end_flight("pilot took control");
+        self.throttle = throttle;
+    }
+
     fn end_leap(&mut self) {
         if self.leaping() {
             self.released.push((self.time_s, self.position));
@@ -1109,6 +1133,8 @@ impl LeapGame {
                 } else if dot(self.nose, line) > 0.99 {
                     push = scale(self.nose, self.cruise_mps);
                 }
+            } else if self.guided.is_none() {
+                push = scale(self.nose, self.throttle * self.cruise_mps);
             }
             if !self.leaping() {
                 self.capacitor_mj = (self.capacitor_mj + 2.0 * STEP_S).min(250.0);
@@ -1304,7 +1330,7 @@ impl LeapGame {
         }
     }
 
-    fn reply(&mut self, command: &str, args: &Value) -> Option<Result<Value>> {
+    pub fn reply(&mut self, command: &str, args: &Value) -> Option<Result<Value>> {
         if command == "list_ships" {
             self.ships_read_s = self.time_s;
         }
@@ -1361,12 +1387,16 @@ impl LeapGame {
                 self.flown_from.push((self.time_s, self.position));
                 self.longest_flight_m = self.longest_flight_m.max(norm(sub(point, self.position)));
                 let gap = args["distance"].as_f64().filter(|d| *d > 0.0).unwrap_or(500.0);
-                self.guided = Some((point, radius + gap));
+                (self.guided, self.throttle) = (Some((point, radius + gap)), 0.0);
                 let looks = if args["go_around"] == true { self.looks_round_s } else { 0.0 };
                 self.sets_off_s = self.time_s + looks;
                 self.goes_around = args["go_around"] != false;
                 self.last_end = Value::Null;
                 json!({"issued": true})
+            }
+            "set_throttle" => {
+                self.open_throttle(at("fraction"));
+                json!({"issued": true, "fraction": self.throttle})
             }
             "set_flight_input" => {
                 self.pitch = at("pitch");
@@ -1390,6 +1420,7 @@ impl LeapGame {
             }
             "stop" => {
                 self.stops += 1;
+                self.throttle = 0.0;
                 self.end_leap();
                 self.end_flight("stopped");
                 json!({"issued": true})
@@ -1540,6 +1571,7 @@ impl LeapGame {
                     id => json!(id),
                 },
                 "position": self.position,
+                "speed_fraction": if self.landing.is_some() { Value::Null } else { json!(self.commanded_throttle()) },
                 "velocity": self.velocity,
                 "speed": ship_speed,
                 "max_speed": if self.leaping() && self.time_s > self.engaged[self.engaged.len() - 1].0 + 1.0 {
@@ -1550,6 +1582,7 @@ impl LeapGame {
                 "radius": 28.3
             }),
             "get_flight_input" => json!({
+                "throttle": self.commanded_throttle(),
                 "forward": self.nose,
                 "velocity": self.velocity,
                 "suppressed": self.taken(),
@@ -1965,6 +1998,10 @@ impl GhostClient for LeapGame {
 
     fn since_landing(&self) -> Option<Duration> {
         Duration::try_from_secs_f64(self.time_s - self.landed_s).ok()
+    }
+
+    fn is_in_front(&self) -> Option<bool> {
+        self.in_front
     }
 
     fn holds_lease(&self) -> bool {
