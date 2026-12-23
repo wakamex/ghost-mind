@@ -1,0 +1,3754 @@
+//! Tests of the daemon's loop. Most of them run whole sessions against a simulated game.
+
+use super::*;
+use crate::arbiter::tests::{prints, temp_dir};
+use crate::daemon::{DAEMON_LEASE_RENEW_S, DEFAULT_DEADMAN_TIMEOUT_S, PluginHook};
+use crate::exec::leap_game::{LeapGame, PRINTER_ID};
+use crate::telemetry::LoggingClient;
+use ghost_world::shapes::{add, normalize, scale};
+use gmind_client::{GameError, MockClient};
+use std::time::Duration;
+
+/// A session that has just begun, aboard a ship at rest in shade.
+async fn begin<'a>(game: &'a mut LeapGame, config: &'a DaemonConfig, overlay: &LocalOverlay) -> Session<'a, LeapGame> {
+    let (options, status) = (RunOptions::default(), DaemonStatus::for_current_process("arbiter", 0, None));
+    let signals = Arc::clone(&game.signals);
+    Session::begin(game, config, overlay, &options, status, signals, LeaseHeartbeat::new()).await
+}
+
+fn in_folder(tag: &str) -> (PathBuf, DaemonConfig) {
+    let dir = std::env::temp_dir().join(format!("gmind_session_{tag}_{}_{}", std::process::id(), now_ms()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut config = DaemonConfig::with_defaults(dir.join("stack.toml")).unwrap();
+    (config.control_file, config.status_file) = (dir.join("control.json"), dir.join("status.json"));
+    (config.atlas_path, config.overlay_path) = (None, None);
+    (dir, config)
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_order_goes_by_a_look_from_before_the_lease_was_claimed_anew() {
+    let (dir, config) = in_folder("reclaimed");
+    let mut game = LeapGame::new([172.0e9, 0.0, 0.0], [0.0; 3], 0.0);
+    let mut session = begin(&mut game, &config, &LocalOverlay::default()).await;
+    assert!(session.observe().await.unwrap().is_some());
+    session.heartbeat.mark_reclaimed();
+    assert!(session.observe().await.unwrap().is_none());
+    assert!(session.observe().await.unwrap().is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_modules_are_looked_up_again_when_the_ship_has_its_power_back() {
+    let (dir, config) = in_folder("power");
+    let mut game = LeapGame::new([172.0e9, 0.0, 0.0], [0.0; 3], 0.0);
+    let mut session = begin(&mut game, &config, &LocalOverlay::default()).await;
+    // The game tells of the power every few ticks.
+    for (powered, looks) in [(true, 1), (false, 1), (true, 2), (true, 2)] {
+        session.client.mock.set_default("list_abilities", json!({"ship_powered": powered, "modules": []}));
+        for _ in 0..6 {
+            session.observe().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert_eq!((session.was_powered, session.client.calls["list_modules"]), (powered, looks));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_ship_gets_the_name_that_the_overlay_wants() {
+    let (dir, config) = in_folder("name");
+    for (wanted, renames) in [(None, 0), (Some(" "), 0), (Some("Example"), 1)] {
+        let mut game = LeapGame::new([172.0e9, 0.0, 0.0], [0.0; 3], 0.0);
+        let overlay = LocalOverlay { preferred_ship_name: wanted.map(str::to_owned), ..LocalOverlay::default() };
+        begin(&mut game, &config, &overlay).await;
+        assert_eq!(game.calls.get("rename_ship").copied().unwrap_or(0), renames, "{wanted:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_wait_for_the_next_tick_ends_with_an_event_or_with_the_leap() {
+    let (signals, options) = (EventSignals::new(), RunOptions::default());
+    let mut client = MockClient::new();
+    client.set_default("get_ship_state", json!({"position": [1.0e6, 0.0, 0.0], "speed": 0.0}));
+    client.set_default("get_flight_input", json!({"forward": [-1.0, 0.0, 0.0]}));
+    let tick = Duration::from_secs(1);
+    let looks = |client: &MockClient| {
+        client.history().iter().filter(|call| call.command == "get_flight_input").count()
+    };
+
+    let started = Instant::now();
+    let leg = LeapLeg::toward(&mut client, json!(1), [0.0; 3], 0.0, &RunOptions::default()).await;
+    let leap = LeapUnderWay { goal_id: "flight".into(), leg, due: started + tick / 2 };
+    let leap = leap.look(&mut client, &options).await;
+    assert_eq!(looks(&client), 0, "it looked before the look was due");
+
+    signals.ingest(&json!({"event": "came_to_rest", "payload": {}}), None);
+    let leap = wait_for_tick(started + tick, leap, &signals, &mut client, &options).await;
+    assert!(leap.is_some() && started.elapsed().is_zero(), "the event did not end the wait");
+
+    // The game refuses the Leap at the first look.
+    client.push_error("activate_module", GameError::new(-32000, "client", "no capacitor"));
+    let leap = wait_for_tick(started + tick, leap, &signals, &mut client, &options).await;
+    assert!(leap.is_none());
+    assert_eq!((looks(&client), started.elapsed()), (1, tick / 2), "the next tick is late");
+
+    let leap = wait_for_tick(started + tick, None, &signals, &mut client, &options).await;
+    assert!(leap.is_none());
+    assert_eq!(started.elapsed(), tick);
+}
+
+/// For sessions that have one connection only.
+pub(crate) async fn no_connection() -> Result<MockClient> {
+    Err(anyhow!("no other connection"))
+}
+
+#[tokio::test]
+async fn arbiter_daemon_runs_foreground_travel_and_background_craft_concurrently_and_preempts_on_pipe1_hit()
+{
+    let dir = temp_dir("concurrent");
+    let stack_path = dir.join("stack.toml");
+    let travel_path = dir.join("travel.json");
+    let craft_path = dir.join("craft.json");
+    std::fs::write(
+        &travel_path,
+        r#"[{"do": "travel", "point": [50000.0, 0.0, 0.0], "gap": 50.0}]"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &craft_path,
+        r#"[{"do": "craft", "module": "Emergency Printer", "recipe_id": 77, "runs": 1}]"#,
+    )
+    .unwrap();
+    crate::stack::save_stack_file(
+        &stack_path,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![
+                crate::stack::StackFileEntry {
+                    id: "fg-travel".into(),
+                    priority: 1,
+                    path: travel_path.display().to_string(),
+                    params: BTreeMap::new(),
+                },
+                crate::stack::StackFileEntry {
+                    id: "bg-craft".into(),
+                    priority: 2,
+                    path: craft_path.display().to_string(),
+                    params: BTreeMap::new(),
+                },
+            ],
+        },
+    )
+    .unwrap();
+
+    let mut client = MockClient::new();
+    client.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    client.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+    );
+    client.set_default(
+        "get_shell_status",
+        json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+    );
+    client.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+    );
+    client.set_default("list_ships", json!({"ships": []}));
+    client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    client.set_default("get_cast_status", json!({"plotted": false}));
+    client.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+    client.set_default("list_modules", json!({"modules": []}));
+    client.set_default("list_cargo", json!({"items": []}));
+    client.set_default(
+        "list_landmarks",
+        json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}),
+    );
+    client.set_default(
+        "list_nearby",
+        json!({"objects": [{"ball_id": "ast-1", "category_name": "Asteroid", "type_name": "Silicate", "distance": 1_500.0}]}),
+    );
+    client.set_default(
+        "get_direction",
+        json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 1_700.0, "distance": 1_500.0}),
+    );
+    client.set_default("get_collision_shapes", json!({"shapes": []}));
+    client.push_reply(
+        "list_industry",
+        json!({"modules": [{"module_id": 11, "name": "Emergency Printer", "job": {"state": "idle"}}]}),
+    );
+    client.set_default(
+        "list_industry",
+        json!({"modules": [{"module_id": 11, "name": "Emergency Printer", "job": {"state": "ready"}}]}),
+    );
+    client.set_default("fly_to", json!({"ok": true}));
+    client.set_default("start_job", json!({"ok": true}));
+    client.set_default("collect_output", json!({"ok": true}));
+    client.set_default("stop", json!({"ok": true}));
+
+    let cfg = DaemonConfig {
+        stack_file: stack_path,
+        control_file: dir.join("daemon.control.json"),
+        status_file: dir.join("daemon.status.json"),
+        atlas_path: Some(dir.join("atlas.json")),
+        overlay_path: None,
+        duel_policy_path: None,
+        fight_back: false,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 2,
+    };
+    let signals = EventSignals::new();
+    let heartbeat = LeaseHeartbeat::new();
+    // Tick 1: both fg-travel (`fly_to`) AND bg-craft (`start_job`) fire on the SAME tick!
+    // Tick 2: simulate Pipe 1 `industry_job_ready` -> collects craft while continuing travel!
+    let rep = run_arbiter_daemon_session(
+        &mut client,
+        &no_connection,
+        &cfg,
+        &LocalOverlay::default(),
+        &RunOptions {
+            external_lease_renewer: true,
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        },
+        0,
+        Arc::clone(&signals),
+        Arc::clone(&heartbeat),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.ticks, 2);
+    assert!(
+        client.history().iter().any(|c| c.command == "fly_to"),
+        "foreground travel must run"
+    );
+    assert!(
+        client.history().iter().any(|c| c.command == "start_job"),
+        "background craft must run concurrently on free Printer slot"
+    );
+
+    // Now inject a Pipe 1 manual Cutting Laser hit -> P0 Safety Shield preempts immediately!
+    signals.ingest(
+        &json!({"event": "game_message", "payload": {"kind": "combat", "text": "95 hits from RaiderLaser"}}),
+        None,
+    );
+    let cfg2 = DaemonConfig { max_ticks: 1, ..cfg };
+    let rep2 = run_arbiter_daemon_session(
+        &mut client,
+        &no_connection,
+        &cfg2,
+        &LocalOverlay::default(),
+        &RunOptions {
+            external_lease_renewer: true,
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        },
+        0,
+        signals,
+        heartbeat,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep2.guard_escapes, 1, "Pipe 1 combat hit must trigger P0 safety escape");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn arbiter_swap_waits_for_safe_boundary_then_persists_state_and_exits() {
+    let dir = temp_dir("swap");
+    let ctrl_path = dir.join("daemon.control.json");
+    let status_path = dir.join("daemon.status.json");
+    let state_path = dir.join("daemon_state.json");
+    crate::daemon::write_swap_request(&ctrl_path, "upgrade to v0.2.0").unwrap();
+
+    let mut client = MockClient::new();
+    client.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    // Tick 1: hot sunlit + hostile raider -> P0 escape active -> swap MUST WAIT!
+    // Tick 2: safe shaded + no threats -> chain closes -> swap saves state and exits cleanly!
+    client.push_reply(
+        "get_temperature",
+        json!({"external": 650.0, "internal": 460.0, "overheat_at": 500.0}),
+    );
+    client.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+    );
+    client.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+    client.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+    );
+    client.push_reply(
+        "list_ships",
+        json!({"ships": [{"ball_id": "r-1", "npc": true, "name": "Raider", "distance": 5_000.0, "attacking_me": true}]}),
+    );
+    client.set_default("list_ships", json!({"ships": []}));
+    client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    client.set_default("get_cast_status", json!({"plotted": false}));
+    client.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+    client.set_default("list_modules", json!({"modules": []}));
+    client.set_default("list_cargo", json!({"items": []}));
+    client.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+    client.set_default(
+        "list_nearby",
+        json!({"objects": [{"ball_id": "ast-1", "category_name": "Asteroid", "type_name": "Silicate", "distance": 1_500.0}]}),
+    );
+    client.set_default(
+        "get_direction",
+        json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 1_700.0, "distance": 1_500.0}),
+    );
+    client.set_default("get_collision_shapes", json!({"shapes": []}));
+    client.set_default("fly_to", json!({"ok": true}));
+    client.set_default("stop", json!({"ok": true}));
+
+    let cfg = DaemonConfig {
+        stack_file: dir.join("missing.toml"),
+        control_file: ctrl_path.clone(),
+        status_file: status_path.clone(),
+        atlas_path: Some(dir.join("atlas.json")),
+        overlay_path: None,
+        duel_policy_path: None,
+        fight_back: false,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 10,
+    };
+    let rep = run_arbiter_daemon_session(
+        &mut client,
+        &no_connection,
+        &cfg,
+        &LocalOverlay::default(),
+        &RunOptions {
+            external_lease_renewer: true,
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        },
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+
+    assert!(rep.stopped_cleanly);
+    assert!(rep.ticks >= 2, "swap must defer past tick 1 active escape");
+    assert!(
+        rep.stop_reason.as_deref().is_some_and(|r| r.starts_with("swap:")),
+        "{:?}",
+        rep.stop_reason
+    );
+    assert!(!ctrl_path.exists(), "swap control file must be cleared on handoff");
+    assert!(state_path.exists(), "daemon_state.json must be flushed before swap exit");
+    let st = crate::daemon::read_daemon_status(&status_path).unwrap().unwrap();
+    assert_eq!(st.state, "ready_for_swap");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn arbiter_emits_mode_transitions_craft_decisions_beam_overview_and_reloads_overlay() {
+    let dir = temp_dir("watch_parity");
+    let log_path = dir.join("watch.ndjson");
+    let overlay_path = dir.join("overlay.toml");
+    let stack_path = dir.join("stack.toml");
+    let craft_path = dir.join("craft.json");
+    std::fs::write(&overlay_path, "avoid_pilots = []\n").unwrap();
+    std::fs::write(
+        &craft_path,
+        r#"[{"do": "craft", "module": "Emergency Printer", "recipe_id": 77, "runs": 1, "keep": ["Platinoids"]}]"#,
+    )
+    .unwrap();
+    crate::stack::save_stack_file(
+        &stack_path,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![crate::stack::StackFileEntry {
+                id: "salves".into(),
+                priority: 2,
+                path: craft_path.display().to_string(),
+                params: BTreeMap::new(),
+            }],
+        },
+    )
+    .unwrap();
+
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+    let mut raw = MockClient::new();
+    raw.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    raw.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+    );
+    raw.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+    raw.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+    );
+    raw.set_default("list_ships", json!({"ships": []}));
+    raw.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    raw.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    raw.set_default("get_cast_status", json!({"plotted": false}));
+    raw.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+    raw.set_default("get_beam_state", json!({"firing": false}));
+    raw.set_default("list_overview", json!({"objects": []}));
+    raw.set_default(
+        "list_modules",
+        json!({"modules": [{"module_id": 55, "type_name": "Cutting Laser"}]}),
+    );
+    let stacks = crate::exec::craft::tests::stock_up(&mut raw, 77);
+    raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+    raw.set_default("list_nearby", json!({"objects": []}));
+    raw.push_reply(
+        "list_industry",
+        json!({"modules": [{"module_id": 11, "name": "Emergency Printer", "job": {"state": "idle"}}]}),
+    );
+    raw.set_default(
+        "list_industry",
+        json!({"modules": [{"module_id": 11, "name": "Emergency Printer", "job": {"state": "ready"}}]}),
+    );
+    raw.set_default("start_job", json!({"ok": true}));
+    raw.set_default("collect_output", json!({"ok": true}));
+
+    let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
+    let cfg = DaemonConfig {
+        stack_file: stack_path,
+        control_file: dir.join("daemon.control.json"),
+        status_file: dir.join("daemon.status.json"),
+        atlas_path: Some(dir.join("atlas.json")),
+        overlay_path: Some(overlay_path),
+        duel_policy_path: None,
+        fight_back: false,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 32,
+    };
+    let signals = EventSignals::new();
+    let _rep = run_arbiter_daemon_session(
+        &mut logged,
+        &no_connection,
+        &cfg,
+        &LocalOverlay::default(),
+        &RunOptions {
+            external_lease_renewer: true,
+            poll_interval: Duration::ZERO,
+            log: Some(sink.clone()),
+            ..RunOptions::default()
+        },
+        0,
+        signals,
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    sink.flush();
+    drop(logged);
+    drop(sink);
+
+    let body = std::fs::read_to_string(&log_path).unwrap();
+    assert!(body.contains("\"args\":{\"module_id\":55},\"kind\":\"poll\",\"name\":\"get_beam_state\""), "{body}");
+    let job = format!("\"args\":{{\"item_ids\":{stacks},\"module_id\":11,\"recipe_id\":77,\"runs\":1}},\"kind\":\"poll\",\"name\":\"start_job\"");
+    assert!(body.contains(&job), "{body}");
+    assert!(body.contains("\"args\":{\"module_id\":11},\"kind\":\"poll\",\"name\":\"collect_output\""), "{body}");
+    assert!(body.contains("\"name\":\"list_overview\""), "{body}");
+    assert!(body.contains("\"from\":\"Rest\",\"to\":\"Mission\""), "{body}");
+    assert!(body.contains("\"kind\":\"decision\",\"name\":\"craft_started\""), "{body}");
+    assert!(body.contains("\"kind\":\"decision\",\"name\":\"crafted\""), "{body}");
+
+    let state_path = dir.join("daemon_state.json");
+    assert!(state_path.exists(), "daemon_state.json must be saved");
+    let persisted = ArbiterState::load(&state_path).unwrap();
+    assert!(
+        persisted.active_jobs.is_empty(),
+        "CollectCraft must clear active_jobs in daemon_state.json, found {:?}",
+        persisted.active_jobs
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn emergency_park_preempts_missions_flies_to_nearest_shade_and_holds() {
+    let dir = temp_dir("park_now");
+    let ctrl_path = dir.join("daemon.control.json");
+    let status_path = dir.join("daemon.status.json");
+    let stack_path = dir.join("stack.toml");
+    let travel_path = dir.join("travel.json");
+    std::fs::write(&travel_path, r#"[{"do": "travel", "point": [90000.0, 0.0, 0.0]}]"#).unwrap();
+    crate::stack::save_stack_file(
+        &stack_path,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![crate::stack::StackFileEntry {
+                id: "far-trip".into(),
+                priority: 1,
+                path: travel_path.display().to_string(),
+                params: BTreeMap::new(),
+            }],
+        },
+    )
+    .unwrap();
+    crate::daemon::write_park_request(&ctrl_path, "alarm triggered").unwrap();
+
+    let mut client = MockClient::new();
+    client.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 20.0}),
+    );
+    // Tick 1: sunlit -> park flies to nearest shade behind ast-1.
+    // Tick 2: shaded and moving -> park issues Stop and transitions to parked_in_shade.
+    client.push_reply(
+        "get_temperature",
+        json!({"external": 480.0, "internal": 200.0, "overheat_at": 500.0}),
+    );
+    client.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+    );
+    client.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+    client.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+    );
+    client.set_default("list_ships", json!({"ships": []}));
+    client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    client.set_default("get_cast_status", json!({"plotted": false}));
+    client.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+    client.set_default("list_modules", json!({"modules": []}));
+    client.set_default("list_cargo", json!({"items": []}));
+    client.set_default("list_overview", json!({"objects": []}));
+    client.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+    client.set_default(
+        "list_nearby",
+        json!({"objects": [{"ball_id": "ast-1", "category_name": "Asteroid", "type_name": "Silicate", "distance": 1_500.0}]}),
+    );
+    client.set_default(
+        "get_direction",
+        json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 1_700.0, "distance": 1_500.0}),
+    );
+    client.set_default("get_collision_shapes", json!({"shapes": []}));
+    client.set_default("fly_to", json!({"ok": true}));
+    client.set_default("stop", json!({"ok": true}));
+
+    let cfg = DaemonConfig {
+        stack_file: stack_path,
+        control_file: ctrl_path.clone(),
+        status_file: status_path.clone(),
+        atlas_path: Some(dir.join("atlas.json")),
+        overlay_path: None,
+        duel_policy_path: None,
+        fight_back: false,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 2,
+    };
+    let _rep = run_arbiter_daemon_session(
+        &mut client,
+        &no_connection,
+        &cfg,
+        &LocalOverlay::default(),
+        &RunOptions {
+            external_lease_renewer: true,
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        },
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+
+    let fly_calls: Vec<_> = client.history().iter().filter(|c| c.command == "fly_to").collect();
+    assert!(!fly_calls.is_empty(), "park while sunlit must fly to nearest certified shade");
+    assert!(
+        fly_calls.iter().all(|c| c.arguments["x"].as_f64().unwrap_or(0.0) < 50_000.0),
+        "park must preempt the 90 km mission destination: {fly_calls:?}"
+    );
+    assert!(client.history().iter().any(|c| c.command == "stop"), "park in shade must stop");
+    let persisted = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
+    assert!(persisted.goals.is_empty(), "park must clear active mission goals");
+    assert!(ctrl_path.exists(), "park control file must remain active until cleared");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn idle_arbiter_refuels_from_cargo_restores_power_and_alarms_on_low_fuel_reserve() {
+    let dir = temp_dir("fuel_guard");
+    let log_path = dir.join("watch.ndjson");
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+
+    let mut raw = MockClient::new();
+    raw.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    raw.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+    );
+    raw.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+    // Tick 1: bays dry (0 kg) + ship unpowered; after refuel bays are 200 kg so tick 2 restores power,
+    // while total fuel (200 + 100 = 300 kg < 500 kg reserve) emits decision/fuel_low.
+    raw.push_reply(
+        "get_vitals",
+        json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 0.0}),
+    );
+    raw.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 200.0}),
+    );
+    raw.set_default("list_ships", json!({"ships": []}));
+    raw.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    raw.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    raw.set_default("get_cast_status", json!({"plotted": false}));
+    raw.set_default("list_abilities", json!({"ship_powered": false, "abilities": []}));
+    raw.set_default("list_modules", json!({"modules": []}));
+    raw.set_default(
+        "list_cargo",
+        json!({"items": [{"item_id": 5001, "type_name": "D-Fuel", "type_id": 98667, "is_fuel": true, "quantity": 100.0}]}),
+    );
+    raw.set_default("list_overview", json!({"objects": []}));
+    raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+    raw.set_default("list_nearby", json!({"objects": []}));
+    raw.set_default("refuel", json!({"loads": 1, "pending": false}));
+    raw.set_default("set_ship_power", json!({"ok": true}));
+
+    let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
+    let cfg = DaemonConfig {
+        stack_file: dir.join("missing.toml"),
+        control_file: dir.join("daemon.control.json"),
+        status_file: dir.join("daemon.status.json"),
+        atlas_path: Some(dir.join("atlas.json")),
+        overlay_path: None,
+        duel_policy_path: None,
+        fight_back: false,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 2,
+    };
+    let _rep = run_arbiter_daemon_session(
+        &mut logged,
+        &no_connection,
+        &cfg,
+        &LocalOverlay::default(),
+        &RunOptions {
+            external_lease_renewer: true,
+            poll_interval: Duration::ZERO,
+            log: Some(sink.clone()),
+            ..RunOptions::default()
+        },
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    sink.flush();
+    let inner = logged.into_inner();
+    drop(sink);
+
+    assert!(inner.history().iter().any(|c| c.command == "refuel" && c.arguments == json!({"item_id": 5001})));
+    assert!(inner.history().iter().any(|c| c.command == "set_ship_power" && c.arguments == json!({"on": true})));
+    let body = std::fs::read_to_string(&log_path).unwrap();
+    assert!(body.contains("\"kind\":\"decision\",\"name\":\"fuel_guard\""), "{body}");
+    assert!(body.contains("\"kind\":\"decision\",\"name\":\"fuel_low\""), "{body}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn arbiter_drops_failing_goal_with_goal_failed_and_reconciles_stack_removals() {
+    let dir = temp_dir("fail_reconcile");
+    let log_path = dir.join("watch.ndjson");
+    let status_path = dir.join("daemon.status.json");
+    let stack_path = dir.join("stack.toml");
+    let bad_cast = dir.join("bad_cast.json");
+    let keep_travel = dir.join("keep_travel.json");
+    std::fs::write(&bad_cast, r#"[{"do": "cast", "point": [100000.0, 0.0, 0.0]}]"#).unwrap();
+    std::fs::write(&keep_travel, r#"[{"do": "travel", "point": [90000.0, 0.0, 0.0]}]"#).unwrap();
+    crate::stack::save_stack_file(
+        &stack_path,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![
+                crate::stack::StackFileEntry {
+                    id: "bad-cast".into(),
+                    priority: 1,
+                    path: bad_cast.display().to_string(),
+                    params: BTreeMap::new(),
+                },
+                crate::stack::StackFileEntry {
+                    id: "long-route".into(),
+                    priority: 2,
+                    path: keep_travel.display().to_string(),
+                    params: BTreeMap::new(),
+                },
+            ],
+        },
+    )
+    .unwrap();
+
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+    let mut raw = MockClient::new();
+    raw.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    raw.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+    );
+    raw.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+    raw.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 500.0}),
+    );
+    raw.set_default("list_ships", json!({"ships": []}));
+    raw.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    raw.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    raw.set_default("get_cast_status", json!({"plotted": false}));
+    raw.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+    raw.set_default("list_modules", json!({"modules": []}));
+    raw.set_default("list_cargo", json!({"items": []}));
+    raw.set_default("list_overview", json!({"objects": []}));
+    raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+    raw.set_default("list_nearby", json!({"objects": []}));
+    raw.set_default("fly_to", json!({"ok": true}));
+    // Force invalid_params on get_cast_quote so bad-cast drops immediately on attempt 1!
+    raw.push_error(
+        "get_cast_quote",
+        gmind_client::GameError::new(-32602, "invalid_params", "bad cast param"),
+    );
+
+    let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
+    let cfg = DaemonConfig {
+        stack_file: stack_path.clone(),
+        control_file: dir.join("daemon.control.json"),
+        status_file: status_path.clone(),
+        atlas_path: Some(dir.join("atlas.json")),
+        overlay_path: None,
+        duel_policy_path: None,
+        fight_back: false,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 2,
+    };
+    let _ = run_arbiter_daemon_session(
+        &mut logged,
+        &no_connection,
+        &cfg,
+        &LocalOverlay::default(),
+        &RunOptions {
+            external_lease_renewer: true,
+            poll_interval: Duration::ZERO,
+            log: Some(sink.clone()),
+            ..RunOptions::default()
+        },
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    sink.flush();
+
+    let state_after_fail = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
+    assert!(
+        !state_after_fail.goals.iter().any(|g| g.id == "bad-cast"),
+        "fatal invalid_params must drop failing goal immediately"
+    );
+    assert!(
+        state_after_fail.goals.iter().any(|g| g.id == "long-route"),
+        "other valid goals stay active"
+    );
+    let body = std::fs::read_to_string(&log_path).unwrap();
+    assert!(body.contains("\"kind\":\"decision\",\"name\":\"goal_failed\""), "{body}");
+    let removals = || {
+        let removed = decisions(&log_path).into_iter().filter(|r| r["name"] == "goal_removed");
+        removed.map(|r| r["payload"].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(removals(), [json!(null); 0], "a failed goal is not a removed one");
+
+    // Now empty stack.toml (missions = []) -> declarative reconciliation must remove long-route!
+    crate::stack::save_stack_file(
+        &stack_path,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![],
+        },
+    )
+    .unwrap();
+    let _ = run_arbiter_daemon_session(
+        &mut logged,
+        &no_connection,
+        &cfg,
+        &LocalOverlay::default(),
+        &RunOptions {
+            external_lease_renewer: true,
+            poll_interval: Duration::ZERO,
+            log: Some(sink.clone()),
+            ..RunOptions::default()
+        },
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    let state_after_empty = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
+    assert!(
+        state_after_empty.goals.is_empty(),
+        "emptying stack.toml must remove active goals from daemon_state.json"
+    );
+    sink.flush();
+    let reason = "removed from stack manifest";
+    assert_eq!(removals(), [json!({"goal_id": "long-route", "reason": reason})]);
+
+    drop(logged);
+    drop(sink);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn arbiter_preemptively_prints_field_fuel_and_logs_fuel_headroom() {
+    let dir = temp_dir("preemptive_fuel");
+    let log_path = dir.join("watch.ndjson");
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+
+    let mut raw = MockClient::new();
+    raw.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_002, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    raw.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+    );
+    raw.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+    raw.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 257.0, "fuel": 350.0}),
+    );
+    raw.set_default("list_ships", json!({"ships": []}));
+    raw.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    raw.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    raw.set_default("get_cast_status", json!({"plotted": false}));
+    raw.set_default("list_abilities", json!({"ship_powered": true, "modules": []}));
+    raw.set_default("list_modules", json!({"modules": []}));
+    raw.set_default(
+        "list_cargo",
+        json!({"items": [
+            {"type_name": "D-Fuel", "type_id": 98667, "is_fuel": true, "quantity": 100.0},
+            {"type_name": "Oxidiser", "type_id": 98215, "quantity": 45.0},
+            {"type_name": "Organics", "type_id": 96697, "quantity": 600.0}
+        ]}),
+    );
+    raw.push_reply(
+        "list_industry",
+        json!({"modules": [{"module_id": 88, "name": "Emergency Printer", "job": {"state": "idle"}}]}),
+    );
+    raw.set_default(
+        "list_industry",
+        json!({"modules": [{"module_id": 88, "name": "Emergency Printer", "job": {"state": "ready"}}]}),
+    );
+    raw.set_default("list_overview", json!({"objects": []}));
+    raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+    raw.set_default("list_nearby", json!({"objects": []}));
+    raw.set_default("start_job", json!({"ok": true}));
+    raw.set_default("collect_output", json!({"ok": true}));
+
+    let mut overlay = LocalOverlay::default();
+    overlay.fuel.home_system_id = Some(30_000_001);
+    overlay.fuel.return_casts_from_away = Some(4);
+    overlay.fuel.per_cast_fuel_kg = Some(170.0);
+    overlay.fuel.escape_reserve_kg = Some(200.0);
+
+    let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
+    let cfg = DaemonConfig {
+        stack_file: dir.join("missing.toml"),
+        control_file: dir.join("daemon.control.json"),
+        status_file: dir.join("daemon.status.json"),
+        atlas_path: Some(dir.join("atlas.json")),
+        overlay_path: None,
+        duel_policy_path: None,
+        fight_back: false,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 2,
+    };
+    let signals = EventSignals::new();
+    let _rep = run_arbiter_daemon_session(
+        &mut logged,
+        &no_connection,
+        &cfg,
+        &overlay,
+        &RunOptions {
+            external_lease_renewer: true,
+            poll_interval: Duration::ZERO,
+            log: Some(sink.clone()),
+            ..RunOptions::default()
+        },
+        0,
+        signals,
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    sink.flush();
+    let inner = logged.into_inner();
+    drop(sink);
+
+    assert!(
+        inner.history().iter().any(|c| c.command == "start_job"
+            && c.arguments["module_id"] == json!(88)
+            && c.arguments["recipe_id"] == json!(RECIPE_FIELD_FUEL_ID)
+            && c.arguments["runs"].as_u64().is_some_and(|r| (1..=5).contains(&r))),
+        "expected pre-emptive r300 Field Fuel print on Emergency Printer: {:?}",
+        inner.history()
+    );
+    let body = std::fs::read_to_string(&log_path).unwrap();
+    assert!(body.contains("\"name\":\"fuel_headroom\""), "{body}");
+    assert!(body.contains("\"name\":\"fuel_print\""), "{body}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn bingo_fuel_refuses_outbound_cast_and_auto_queues_configured_home_mission() {
+    let dir = temp_dir("bingo_home");
+    let log_path = dir.join("watch.ndjson");
+    let stack_path = dir.join("stack.toml");
+    let survey_path = dir.join("survey.json");
+    let home_path = dir.join("home.json");
+    std::fs::write(&survey_path, r#"[{"do": "cast", "target_id": 600001}]"#).unwrap();
+    std::fs::write(&home_path, r#"[{"do": "wait", "seconds": 1}]"#).unwrap();
+    crate::stack::save_stack_file(
+        &stack_path,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![crate::stack::StackFileEntry {
+                id: "survey-1".into(),
+                priority: 2,
+                path: survey_path.display().to_string(),
+                params: BTreeMap::new(),
+            }],
+        },
+    )
+    .unwrap();
+
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+    let mut raw = MockClient::new();
+    raw.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_002, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    raw.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+    );
+    raw.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+    // Away system with 700 kg fuel (0 cargo): 4 return casts * 170 + 200 escape = 880 kg floor.
+    raw.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 257.0, "fuel": 700.0}),
+    );
+    raw.set_default("list_ships", json!({"ships": []}));
+    raw.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    raw.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    raw.set_default("get_cast_status", json!({"plotted": false}));
+    raw.set_default("list_abilities", json!({"ship_powered": true, "modules": []}));
+    raw.set_default("list_modules", json!({"modules": []}));
+    raw.set_default("list_cargo", json!({"items": []}));
+    raw.set_default("list_overview", json!({"objects": []}));
+    raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+    raw.set_default("list_nearby", json!({"objects": []}));
+    raw.set_default(
+        "get_cast_quote",
+        json!({"castable": true, "arrival": 1.0, "fuel_kg": 170.0, "landing_spread": 50.0, "external_k": 2.7}),
+    );
+    raw.set_default("cast_plot", json!({"ok": true}));
+
+    let mut overlay = LocalOverlay::default();
+    overlay.fuel.home_system_id = Some(30_000_001);
+    overlay.fuel.home_mission = Some(home_path.display().to_string());
+    overlay.fuel.return_casts_from_away = Some(4);
+    overlay.fuel.escape_reserve_kg = Some(200.0);
+
+    let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
+    let cfg = DaemonConfig {
+        stack_file: stack_path,
+        control_file: dir.join("daemon.control.json"),
+        status_file: dir.join("daemon.status.json"),
+        atlas_path: Some(dir.join("atlas.json")),
+        overlay_path: None,
+        duel_policy_path: None,
+        fight_back: false,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 2,
+    };
+    let _rep = run_arbiter_daemon_session(
+        &mut logged,
+        &no_connection,
+        &cfg,
+        &overlay,
+        &RunOptions {
+            external_lease_renewer: true,
+            poll_interval: Duration::ZERO,
+            log: Some(sink.clone()),
+            ..RunOptions::default()
+        },
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    sink.flush();
+    let inner = logged.into_inner();
+    drop(sink);
+
+    // Cast MUST NOT have been plotted (refused at bingo_fuel before cast_plot!).
+    assert!(
+        !inner.history().iter().any(|c| c.command == "cast_plot"),
+        "bingo fuel must refuse outbound cast before cast_plot"
+    );
+    let body = std::fs::read_to_string(&log_path).unwrap();
+    assert!(body.contains("\"name\":\"bingo_fuel\""), "{body}");
+    assert!(body.contains("\"name\":\"bingo_home_queued\""), "{body}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn escape_resolved_drop_foreground_emits_goal_failed_and_logs_sunlit_harvest_search() {
+    let dir = temp_dir("escape_drop_goal_failed");
+    let log_path = dir.join("watch.ndjson");
+    let status_path = dir.join("daemon.status.json");
+    let stack_path = dir.join("stack.toml");
+    let harvest_path = dir.join("harvest.json");
+    std::fs::write(
+        &harvest_path,
+        r#"[{"do": "harvest", "kind": "Ingot", "stock": 100.0, "yields": {"Tetrataenite": 1.0}}]"#,
+    )
+    .unwrap();
+    crate::stack::save_stack_file(
+        &stack_path,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![crate::stack::StackFileEntry {
+                id: "survey-hot-site".into(),
+                priority: 1,
+                path: harvest_path.display().to_string(),
+                params: BTreeMap::new(),
+            }],
+        },
+    )
+    .unwrap();
+
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+    let mut raw = MockClient::new();
+    raw.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_002, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    // Tick 1: extreme 1,100 K sunlight + internal 470 K (Inflight heat escape, drops foreground).
+    // Tick 2: shaded (2.7 K) + cool (120 K) -> EscapeTick::Resolved { drop_foreground: true }.
+    raw.push_reply(
+        "get_temperature",
+        json!({"external": 1100.0, "internal": 470.0, "overheat_at": 500.0}),
+    );
+    raw.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 120.0, "overheat_at": 500.0}),
+    );
+    raw.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+    raw.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 257.0, "fuel": 800.0}),
+    );
+    raw.set_default("list_ships", json!({"ships": []}));
+    raw.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    raw.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    raw.set_default("get_cast_status", json!({"plotted": false}));
+    raw.set_default("list_abilities", json!({"ship_powered": true, "modules": []}));
+    raw.set_default("list_modules", json!({"modules": []}));
+    raw.set_default("list_cargo", json!({"items": []}));
+    raw.set_default("list_overview", json!({"objects": []}));
+    raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+    raw.set_default(
+        "list_nearby",
+        json!({"objects": [{"ball_id": "grist-1", "type_name": "Grist", "group_name": "Asteroid", "distance": 6_000.0}]}),
+    );
+    raw.set_default(
+        "list_signatures",
+        json!({"signatures": [{"scan_id": "-1000000000000000099", "title": "Belt", "distance": 260_000.0}]}),
+    );
+    raw.set_default("stop", json!({"ok": true}));
+
+    let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
+    let cfg = DaemonConfig {
+        stack_file: stack_path,
+        control_file: dir.join("daemon.control.json"),
+        status_file: status_path.clone(),
+        atlas_path: Some(dir.join("atlas.json")),
+        overlay_path: None,
+        duel_policy_path: None,
+        fight_back: false,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 2,
+    };
+    let _rep = run_arbiter_daemon_session(
+        &mut logged,
+        &no_connection,
+        &cfg,
+        &LocalOverlay::default(),
+        &RunOptions {
+            external_lease_renewer: true,
+            poll_interval: Duration::ZERO,
+            auto_resume: false,
+            log: Some(sink.clone()),
+            ..RunOptions::default()
+        },
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    sink.flush();
+    drop(logged);
+    drop(sink);
+
+    let body = std::fs::read_to_string(&log_path).unwrap();
+    assert!(body.contains("\"name\":\"harvest_search\""), "sunlit heat escape must still log harvest_search: {body}");
+    assert!(body.contains("\"Grist\":1"), "{body}");
+    assert!(body.contains("\"name\":\"goal_failed\""), "displaced foreground goal must emit goal_failed: {body}");
+    assert!(body.contains("\"goal_id\":\"survey-hot-site\""), "{body}");
+    assert!(body.contains("displaced by escape"), "{body}");
+
+    let st = crate::daemon::read_daemon_status(&status_path).unwrap().unwrap();
+    assert_eq!(st.last_event.as_deref(), Some("goal_failed: survey-hot-site"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn bingo_fuel_with_home_mission_route_queues_go_home_automatically() {
+    let dir = temp_dir("bingo_home_route");
+    let log_path = dir.join("watch.ndjson");
+    let stack_path = dir.join("stack.toml");
+    let survey_path = dir.join("survey.json");
+    std::fs::write(&survey_path, r#"[{"do": "cast", "target_id": 600001}]"#).unwrap();
+    crate::stack::save_stack_file(
+        &stack_path,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![crate::stack::StackFileEntry {
+                id: "survey-away".into(),
+                priority: 2,
+                path: survey_path.display().to_string(),
+                params: BTreeMap::new(),
+            }],
+        },
+    )
+    .unwrap();
+
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+    let mut raw = MockClient::new();
+    raw.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_003, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    raw.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+    );
+    raw.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+    raw.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 257.0, "fuel": 700.0}),
+    );
+    raw.set_default("list_ships", json!({"ships": []}));
+    raw.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    raw.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    raw.set_default("get_cast_status", json!({"plotted": false}));
+    raw.set_default("list_abilities", json!({"ship_powered": true, "modules": []}));
+    raw.set_default("list_modules", json!({"modules": []}));
+    raw.set_default("list_cargo", json!({"items": []}));
+    raw.set_default("list_overview", json!({"objects": []}));
+    raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+    raw.set_default("list_nearby", json!({"objects": []}));
+    raw.set_default(
+        "get_cast_quote",
+        json!({"castable": true, "arrival": 1.0, "fuel_kg": 170.0, "landing_spread": 50.0, "external_k": 2.7}),
+    );
+    raw.set_default("cast_plot", json!({"ok": true}));
+
+    let mut overlay = LocalOverlay::default();
+    overlay.fuel.home_system_id = Some(30_000_001);
+    overlay.fuel.home_system_name = Some("SYS-HOME".into());
+    overlay.fuel.home_point = Some([10_000.0, 0.0, 0.0]);
+    overlay.fuel.home_mission = Some("route".into());
+    overlay.fuel.return_casts_from_away = Some(4);
+    overlay.fuel.escape_reserve_kg = Some(200.0);
+
+    let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
+    let cfg = DaemonConfig {
+        stack_file: stack_path,
+        control_file: dir.join("daemon.control.json"),
+        status_file: dir.join("daemon.status.json"),
+        atlas_path: Some(dir.join("atlas.json")),
+        overlay_path: None,
+        duel_policy_path: None,
+        fight_back: false,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 1,
+    };
+    let _rep = run_arbiter_daemon_session(
+        &mut logged,
+        &no_connection,
+        &cfg,
+        &overlay,
+        &RunOptions {
+            external_lease_renewer: true,
+            poll_interval: Duration::ZERO,
+            log: Some(sink.clone()),
+            ..RunOptions::default()
+        },
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    sink.flush();
+    drop(logged);
+    drop(sink);
+
+    let body = std::fs::read_to_string(&log_path).unwrap();
+    assert!(body.contains("\"name\":\"bingo_fuel\""), "{body}");
+    assert!(body.contains("\"name\":\"bingo_home_queued\""), "{body}");
+    assert!(body.contains("\"mode\":\"route\""), "{body}");
+
+    let st = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
+    assert!(
+        st.goals.iter().any(|g| g.id == "bingo-home"
+            && matches!(&g.goal, GoalKind::DelegatedStep { step, .. } if matches!(step.as_ref(), Step::GoHome { .. }))),
+        "expected bingo-home GoHome goal in daemon_state.json: {:?}",
+        st.goals
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_session_claims_the_lease_to_act_and_ends_without_acting_once_it_is_lost() {
+    let dir = temp_dir("lease_gone");
+    let mut client = MockClient::new();
+    client.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    client.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+    );
+    client.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+    client.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 100.0}),
+    );
+    client.set_default("list_ships", json!({"ships": []}));
+    client.set_default(
+        "list_cargo",
+        json!({"items": [{"item_id": 5001, "type_name": "D-Fuel", "type_id": 98667, "quantity": 100.0}]}),
+    );
+    client.set_default("refuel", json!({"loads": 1, "pending": false}));
+    let cfg = DaemonConfig {
+        stack_file: dir.join("missing.toml"),
+        control_file: dir.join("daemon.control.json"),
+        status_file: dir.join("daemon.status.json"),
+        atlas_path: None,
+        overlay_path: None,
+        duel_policy_path: None,
+        fight_back: false,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 1,
+    };
+    let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+    let refuels = |c: &MockClient| c.history().iter().filter(|r| r.command == "refuel").count();
+
+    // A ship this low on fuel is refuelled at once.
+    client.set_holds_lease(false);
+    run_arbiter_daemon_session(
+        &mut client,
+        &no_connection,
+        &cfg,
+        &LocalOverlay::default(),
+        &opts,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    let sent = refuels(&client);
+    assert!(sent > 0 && client.holds_lease());
+
+    // Nothing would renew it any more.
+    let heartbeat = LeaseHeartbeat::new();
+    heartbeat.mark_lost();
+    let err = run_arbiter_daemon_session(
+        &mut client,
+        &no_connection,
+        &cfg,
+        &LocalOverlay::default(),
+        &opts,
+        0,
+        EventSignals::new(),
+        heartbeat,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("writer lease"), "{err:#}");
+    assert_eq!(refuels(&client), sent);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Scripted printer that holds one job at a time, finished once somebody has looked `looks` times.
+struct PrinterGame {
+    mock: MockClient,
+    name: &'static str,
+    job: Option<u64>,
+    looks: u32,
+    started: Vec<u64>,
+    collected: Vec<u64>,
+    /// Each claim of the writer lease, and each time it was given back.
+    leases: Vec<bool>,
+}
+
+impl GhostClient for PrinterGame {
+    async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+        match command {
+            "list_industry" => {
+                let state = if self.looks == 0 { "ready" } else { "running" };
+                self.looks = self.looks.saturating_sub(1);
+                Ok(json!({"modules": [{
+                    "job": self.job.map(|recipe| json!({"recipe_id": recipe, "state": state})),
+                    "kind": "printer",
+                    "module_id": 11,
+                    "name": self.name,
+                    "online": true
+                }]}))
+            }
+            "start_job" => {
+                assert!(self.mock.holds_lease(), "another program could act now");
+                anyhow::ensure!(self.job.is_none(), "the printer still holds a job");
+                let recipe = arguments["recipe_id"].as_u64().unwrap();
+                self.job = Some(recipe);
+                self.started.push(recipe);
+                Ok(json!({"started": true}))
+            }
+            "collect_output" => {
+                anyhow::ensure!(self.looks == 0, "the job is not finished");
+                self.collected.extend(self.job.take());
+                Ok(json!({"collected": true}))
+            }
+            _ => self.mock.call(command, arguments).await,
+        }
+    }
+
+    fn kept_temperature(&mut self) -> Option<&mut Option<gmind_client::KeptReply>> {
+        None
+    }
+
+    fn since_landing(&self) -> Option<Duration> {
+        None
+    }
+
+    fn holds_lease(&self) -> bool {
+        self.mock.holds_lease()
+    }
+
+    async fn try_claim(&mut self, controller_id: &str, ttl_seconds: u32) -> Result<Value> {
+        self.leases.push(true);
+        self.mock.try_claim(controller_id, ttl_seconds).await
+    }
+
+    async fn renew(&mut self, ttl_seconds: u32) -> Result<Value> {
+        self.mock.renew(ttl_seconds).await
+    }
+
+    async fn release(&mut self) -> Result<()> {
+        self.leases.push(false);
+        self.mock.release().await
+    }
+
+    async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+        self.mock.wait_event(names, timeout).await
+    }
+}
+
+impl PrinterGame {
+    /// A ship at rest in the shade whose printer holds a job of recipe `job`.
+    fn holding(name: &'static str, job: u64) -> Self {
+        let mut mock = MockClient::new();
+        mock.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        mock.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        mock.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+        mock.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 900.0}),
+        );
+        mock.set_default("list_ships", json!({"ships": []}));
+        let module = json!({"module_id": 11, "type_name": name, "group_name": "Manufacturing", "online": true});
+        mock.set_default("list_modules", json!({"modules": [module]}));
+        let (job, looks) = (Some(job), 0);
+        Self { mock, name, job, looks, started: Vec::new(), collected: Vec::new(), leases: Vec::new() }
+    }
+
+    /// Runs the daemon for `max_ticks` on the stack file in `dir`, and returns how many missions it finished.
+    async fn run_daemon(&mut self, dir: &Path, sink: &crate::telemetry::LogSink, max_ticks: u64) -> u64 {
+        let cfg = DaemonConfig {
+            stack_file: dir.join("stack.toml"),
+            control_file: dir.join("daemon.control.json"),
+            status_file: dir.join("daemon.status.json"),
+            atlas_path: None,
+            overlay_path: None,
+            duel_policy_path: None,
+            fight_back: false,
+            hooks: Vec::new(),
+            detour_hook: None,
+            render_off: false,
+            tick_interval: Duration::ZERO,
+            max_ticks,
+        };
+        let options = RunOptions {
+            poll_interval: Duration::ZERO,
+            log: Some(sink.clone()),
+            ..RunOptions::default()
+        };
+        let overlay = LocalOverlay::default();
+        let session = run_arbiter_daemon_session(
+            self,
+            &no_connection,
+            &cfg,
+            &overlay,
+            &options,
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        );
+        session.await.unwrap().stack_runs
+    }
+}
+
+#[tokio::test]
+async fn the_fuel_mission_empties_the_printer_and_prints_two_batches() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../missions/print-fuel.gmind");
+    for name in ["Emergency Printer", "Printer"] {
+        // The printer is done with the last job, or still at it.
+        for looks in [0, 3] {
+            let params = BTreeMap::from([("printer".to_owned(), name.to_owned())]);
+            let mission = crate::mission::parse_mission_doc_file(&file, &params).unwrap();
+            let mut game = PrinterGame { looks, ..PrinterGame::holding(name, 315) };
+            game.try_claim("test", 30).await.unwrap();
+            let options = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+            crate::runner::run_mission(&mut game, &mission.steps, &options).await.unwrap();
+            assert_eq!((game.collected, game.started), (vec![315, 300, 300], vec![300, 300]), "{name}, {looks}");
+
+            let dir = temp_dir(&format!("fuel_{looks}_{}", name.len()));
+            let entry = crate::stack::StackFileEntry {
+                id: "fuel".into(),
+                priority: 2,
+                path: file.display().to_string(),
+                params,
+            };
+            let stack = crate::stack::StackFile { format: 1, missions: vec![entry] };
+            crate::stack::save_stack_file(&dir.join("stack.toml"), &stack).unwrap();
+            let sink = crate::telemetry::LogSink::spawn(dir.join("watch.ndjson"), "gmind-daemon").unwrap();
+            let mut game = PrinterGame { looks, ..PrinterGame::holding(name, 315) };
+            let done = game.run_daemon(&dir, &sink, 200).await;
+            assert_eq!((game.collected, game.started), (vec![315, 300, 300], vec![300, 300]), "{name}, {looks}");
+            assert_eq!(done, 1, "{name}, {looks}");
+            sink.flush();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+#[tokio::test]
+async fn craft_goal_counts_only_the_batches_it_started_across_a_restart() {
+    // What an earlier mission left in the printer: another recipe, or one of the same kind.
+    for (leftover, machine) in [(315, r#""module_id": 11"#), (300, r#""module": "Emergency Printer""#)] {
+        let dir = temp_dir(&format!("craft_leftover_{leftover}"));
+        let log_path = dir.join("watch.ndjson");
+        let stack_path = dir.join("stack.toml");
+        let craft_path = dir.join("fuel.json");
+        let step = format!(r#"{{"do": "craft", {machine}, "recipe_id": 300, "runs": 5}}"#);
+        std::fs::write(&craft_path, format!("[{step}, {step}]")).unwrap();
+        crate::stack::save_stack_file(
+            &stack_path,
+            &crate::stack::StackFile {
+                format: 1,
+                missions: vec![crate::stack::StackFileEntry {
+                    id: "fuel".into(),
+                    priority: 2,
+                    path: craft_path.display().to_string(),
+                    params: BTreeMap::new(),
+                }],
+            },
+        )
+        .unwrap();
+
+        // The first session ends while the goal's first batch is still in the printer.
+        let mut game = PrinterGame::holding("Emergency Printer", leftover);
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+        let mut goals_done = 0;
+        for max_ticks in [5, 80] {
+            goals_done += game.run_daemon(&dir, &sink, max_ticks).await;
+        }
+        sink.flush();
+
+        assert_eq!(game.collected, [leftover, 300, 300], "leftover {leftover}");
+        assert_eq!((game.started, goals_done), (vec![300, 300], 1), "leftover {leftover}");
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        let records = log.lines().map(|l| serde_json::from_str::<Value>(l).unwrap());
+        let crafted: Vec<Value> = records
+            .filter(|r| r["name"] == "crafted")
+            .map(|r| r["payload"]["recipe_id"].clone())
+            .collect();
+        assert_eq!(crafted, [leftover, 300, 300], "leftover {leftover}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Ticks the daemon once a second against `game`, with `mission` (if any) on its stack, and
+/// returns the state it saved and the decisions it logged.
+async fn watch_game(
+    game: &mut LeapGame,
+    tag: &str,
+    max_ticks: u64,
+    mission: Option<&str>,
+) -> (ArbiterState, Vec<Value>) {
+    watch_game_with(game, tag, max_ticks, mission, None).await
+}
+
+async fn watch_game_with(
+    game: &mut LeapGame,
+    tag: &str,
+    max_ticks: u64,
+    mission: Option<&str>,
+    overlay_path: Option<std::path::PathBuf>,
+) -> (ArbiterState, Vec<Value>) {
+    let dir = temp_dir(tag);
+    if let Some(steps) = mission {
+        put_on_stack(&dir, steps);
+    }
+    let watched = Box::pin(watch_session(game, &dir, max_ticks, overlay_path)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    watched
+}
+
+fn put_on_stack(dir: &Path, mission: &str) {
+    put_all_on_stack(dir, &[("flight", mission)]);
+}
+
+/// Puts missions on the stack by name, the most urgent one first.
+fn put_all_on_stack<M: AsRef<str>>(dir: &Path, missions: &[(&str, M)]) {
+    let entry = |(priority, (id, mission)): (u32, &(&str, M))| {
+        let path = dir.join(format!("{id}.json"));
+        std::fs::write(&path, mission.as_ref()).unwrap();
+        let (id, path) = (id.to_string(), path.display().to_string());
+        crate::stack::StackFileEntry { id, priority, path, params: BTreeMap::new() }
+    };
+    let stack = crate::stack::StackFile { format: 1, missions: (1..).zip(missions).map(entry).collect() };
+    crate::stack::save_stack_file(&dir.join("stack.toml"), &stack).unwrap();
+}
+
+/// One session of the daemon that keeps its files in `dir`, with all decisions logged there so far. A file `hook` in
+/// it names a hook.
+async fn watch_session(
+    game: &mut LeapGame,
+    dir: &Path,
+    max_ticks: u64,
+    overlay_path: Option<std::path::PathBuf>,
+) -> Result<(ArbiterState, Vec<Value>)> {
+    let known = overlay_path.as_deref().map(|path| load_overlay_from(path).unwrap());
+    Box::pin(watch_session_from(game, dir, max_ticks, overlay_path, known.unwrap_or_default())).await
+}
+
+async fn watch_session_from(
+    game: &mut LeapGame,
+    dir: &Path,
+    max_ticks: u64,
+    overlay_path: Option<std::path::PathBuf>,
+    overlay: LocalOverlay,
+) -> Result<(ArbiterState, Vec<Value>)> {
+    let cfg = DaemonConfig {
+        stack_file: dir.join("stack.toml"),
+        control_file: dir.join("daemon.control.json"),
+        status_file: dir.join("daemon.status.json"),
+        atlas_path: Some(dir.join("atlas.json")),
+        overlay_path,
+        duel_policy_path: None,
+        fight_back: false,
+        hooks: std::fs::read_to_string(dir.join("hook")).iter().map(|hook| PluginHook::parse_spec(hook).unwrap()).collect(),
+        detour_hook: None,
+        render_off: !game.drawing.is_empty(),
+        tick_interval: Duration::from_secs(1),
+        max_ticks,
+    };
+    let log_path = dir.join("watch.ndjson");
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+    let signals = Arc::clone(&game.signals);
+    game.mock.set_holds_lease(false);
+    let link = game.printer_link();
+    let connect = async || Ok(link.clone());
+    let elsewhere = LeapGame::new([1.0, 0.0, 0.0], [0.0; 3], 0.0);
+    let mut client = LoggingClient::new(std::mem::replace(game, elsewhere), sink.clone());
+    let heartbeat = LeaseHeartbeat::new();
+    let watched = Arc::clone(&heartbeat);
+    // Like the task that renews the lease, and gives it up for a silent owner loop.
+    let silence = tokio::spawn(async move {
+        while watched.is_alive(Duration::from_secs(DEFAULT_DEADMAN_TIMEOUT_S)) {
+            tokio::time::sleep(Duration::from_secs(DAEMON_LEASE_RENEW_S)).await;
+        }
+    });
+    let options = RunOptions {
+        external_lease_renewer: true,
+        allow_raw_call: true,
+        log: Some(sink.clone()),
+        ..RunOptions::default()
+    };
+    // Boxed, because the futures of a debug build overflow a small stack.
+    let session = Box::pin(run_arbiter_daemon_session(
+        &mut client,
+        &connect,
+        &cfg,
+        &overlay,
+        &options,
+        0,
+        signals,
+        heartbeat,
+    ));
+    let (looked_dead, ended) = tokio::select! {
+        ended = session => (false, ended.map(|_| ())),
+        _ = silence => (true, Ok(())),
+    };
+    *game = client.into_inner();
+    assert!(!looked_dead, "the owner loop looked dead");
+    sink.flush();
+    ended.map(|()| {
+        let state = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
+        (state, decisions(&log_path))
+    })
+}
+
+fn decisions(log_path: &Path) -> Vec<Value> {
+    let log = std::fs::read_to_string(log_path).unwrap();
+    let records = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+    records.filter(|record| record["kind"] == "decision").collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_added_during_a_flight_goes_first_and_the_mission_then_goes_on() {
+    let dir = temp_dir("by_hand");
+    let entry = |id: &str, priority: u32, point: Vec3| {
+        let path = dir.join(format!("{id}.json"));
+        std::fs::write(&path, json!([{"do": "travel", "point": point, "gap": 100}]).to_string()).unwrap();
+        let (id, path) = (id.to_owned(), path.display().to_string());
+        crate::stack::StackFileEntry { id, priority, path, params: BTreeMap::new() }
+    };
+    let stack = |missions| crate::stack::StackFile { format: 1, missions };
+    let (stack_path, far, side) = (dir.join("stack.toml"), [503_000.0, 0.0, 0.0], [500_000.0, 0.0, 2_000.0]);
+    let (flight, by_hand) = (entry("flight", 2, far), entry("by-hand", 1, side));
+    crate::stack::save_stack_file(&stack_path, &stack(vec![flight.clone()])).unwrap();
+    let mut game = LeapGame::new([500_000.0, 0.0, 0.0], far, 0.0);
+    let both = stack(vec![by_hand, flight]);
+    game.then = Some((10.0, Box::new(move || crate::stack::save_stack_file(&stack_path, &both).unwrap())));
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 120, None)).await.unwrap();
+    let done: Vec<Value> = named(&log, "mission_done").iter().map(|what| what["goal_id"].clone()).collect();
+    assert_eq!(done, ["by-hand", "flight"], "{:?}", game.flown_from);
+    assert!(norm(sub(game.position, far)) <= 160.0, "ended at {:?}", game.position);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Hot in sunlight with no cast drive, and a 6 km rock 60 km off that casts the only shade.
+fn game_with_far_shade() -> (LeapGame, Vec3) {
+    let rock = [500_000.0, 0.0, 60_000.0];
+    let mut game = LeapGame::new([500_000.0, 0.0, 0.0], rock, 102.0);
+    game.rock = Some((rock, 6_000.0));
+    (game, add(rock, scale(normalize(rock).unwrap(), 7_200.0)))
+}
+
+#[tokio::test(start_paused = true)]
+async fn daemon_escape_turns_leaps_and_lets_go_in_the_shade_it_chose() {
+    let (mut game, shade) = game_with_far_shade();
+    // Someone has plotted a cast by hand.
+    game.call("cast_plot", json!({"x": 9e9, "y": 0.0, "z": 0.0})).await.unwrap();
+    watch_game(&mut game, "escape_leap", 90, None).await;
+    assert_eq!((game.aborts, game.calls["get_cast_status"]), (1, 2));
+    assert_eq!((game.engaged.len(), game.refused_flights), (1, 0));
+    assert!(!game.leaping(), "the Leap was never let go");
+    let left = norm(sub(shade, game.position));
+    assert!(left < 5_000.0, "ended {left:.0} m from the shade");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_counts_for_the_mission_that_started_it() {
+    let dir = temp_dir("whose_batch");
+    // The one names the printer by its id, the other by its type.
+    let entry = |id: &str, priority: u32, batches: usize, printer: Value| {
+        let path = dir.join(format!("{id}.json"));
+        let mut print = json!({"do": "craft", "recipe_id": 300, "runs": 5});
+        print.as_object_mut().unwrap().extend(printer.as_object().unwrap().clone());
+        std::fs::write(&path, json!(vec![print; batches]).to_string()).unwrap();
+        let (id, path) = (id.to_owned(), path.display().to_string());
+        crate::stack::StackFileEntry { id, priority, path, params: BTreeMap::new() }
+    };
+    let stack = |missions| crate::stack::StackFile { format: 1, missions };
+    let stack_path = dir.join("stack.toml");
+    let prints = entry("prints", 2, 2, json!({"module": "Printer"}));
+    crate::stack::save_stack_file(&stack_path, &stack(vec![prints.clone()])).unwrap();
+    let (mut game, _) = game_at_rest();
+    game.printer.borrow_mut().job_s = Some(10.0);
+    // The more urgent mission is there by the time the first batch is done, and so collects it.
+    let both = stack(vec![entry("urgent", 1, 1, json!({"module_id": PRINTER_ID})), prints]);
+    game.then = Some((5.0, Box::new(move || crate::stack::save_stack_file(&stack_path, &both).unwrap())));
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+    let done: Vec<Value> = named(&log, "mission_done").iter().map(|what| what["goal_id"].clone()).collect();
+    let printer = game.printer.borrow();
+    assert_eq!(done, ["urgent", "prints"], "{:?}", printer.started);
+    assert_eq!((printer.started.len(), printer.collected.len()), (3, 3), "{:?}", printer.started);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One session of the daemon with a mission that flies and one that prints.
+async fn watch_flight_and_prints(
+    game: &mut LeapGame,
+    tag: &str,
+    max_ticks: u64,
+    [flight, prints]: [&str; 2],
+) -> (ArbiterState, Vec<Value>) {
+    let dir = temp_dir(tag);
+    put_all_on_stack(&dir, &[("flight", flight), ("prints", prints)]);
+    let watched = Box::pin(watch_session(game, &dir, max_ticks, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    watched
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_printer_goes_on_while_a_step_has_the_ship() {
+    let wait = r#"[{"do": "wait", "seconds": 90, "parked_ok": 12}]"#;
+    // While the ship is the daemon's and has no charge for a Leap, it starts no job with a neighbour this near.
+    let neighbour = ("Neighbour", [501_505.0, 15_000.0, 0.0], [0.0; 3]);
+    for (has_no_link, players) in [(false, vec![]), (false, vec![neighbour]), (true, vec![])] {
+        let (mut game, _) = game_at_rest();
+        (game.players, game.capacitor_mj) = (players, 0.0);
+        (game.printer.borrow_mut().job_s, game.printer.borrow_mut().has_no_link) = (Some(10.0), has_no_link);
+        let (state, log) = watch_flight_and_prints(&mut game, "print_beside", 100, [wait, &prints(5)]).await;
+        let printer = game.printer.borrow();
+        // A job takes 1 s to start and 2.5 s to collect. Without a connection for it, all of them wait for the step.
+        let expected = if has_no_link { 90.0..165.0 } else { 0.0..70.0 };
+        assert!(expected.contains(&printer.started[0]) && expected.contains(&printer.collected[4]), "{printer:?}");
+        assert_eq!((state.goals.len(), printer.collected.len()), (0, 5), "{printer:?}");
+        let done: Vec<Value> = named(&log, "mission_done").iter().map(|done| done["goal_id"].clone()).collect();
+        assert_eq!(done, if has_no_link { ["flight", "prints"] } else { ["prints", "flight"] });
+    }
+}
+
+/// One session of the daemon in which the stack changes from `before` to `after` at `at_s`.
+async fn watch_change(
+    game: &mut LeapGame,
+    tag: &str,
+    at_s: f64,
+    before: Vec<(&'static str, String)>,
+    after: Vec<(&'static str, String)>,
+) -> (ArbiterState, Vec<Value>) {
+    let dir = temp_dir(tag);
+    put_all_on_stack(&dir, &before);
+    let same_dir = dir.clone();
+    game.then = Some((at_s, Box::new(move || put_all_on_stack(&same_dir, &after))));
+    let watched = Box::pin(watch_session(game, &dir, 100, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    watched
+}
+
+/// The spans in which the daemon was in the mode of an escape, in seconds since the first record.
+fn escapes(log: &[Value]) -> Vec<std::ops::Range<f64>> {
+    let mut spans: Vec<std::ops::Range<f64>> = Vec::new();
+    for mode in log.iter().filter(|record| record["name"] == "mode") {
+        let at_s = (mode["ts_ms"].as_f64().unwrap() - log[0]["ts_ms"].as_f64().unwrap()) / 1e3;
+        if mode["payload"]["to"] == "Escape" {
+            spans.push(at_s..f64::INFINITY);
+        } else if let Some(span) = spans.last_mut() {
+            span.end = span.end.min(at_s);
+        }
+    }
+    spans
+}
+
+/// The goals that a record of this name was written for, and when.
+fn told(log: &[Value], name: &str) -> Vec<(String, f64)> {
+    let since_start_s = |record: &Value| (record["ts_ms"].as_f64().unwrap() - log[0]["ts_ms"].as_f64().unwrap()) / 1e3;
+    let records = log.iter().filter(|record| record["name"] == name);
+    records.map(|r| (r["payload"]["goal_id"].as_str().unwrap().to_owned(), since_start_s(r))).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn prints_that_come_or_go_while_a_step_has_the_ship_count_at_once() {
+    let flight = || ("flight", r#"[{"do": "wait", "seconds": 90, "parked_ok": 12}]"#.to_string());
+    let jobs = |jobs| ("prints", prints(jobs));
+    for (tag, before, after, orders) in [
+        ("print_comes", vec![flight()], vec![flight(), jobs(2)], (2, 2)),
+        ("more_come", vec![flight(), jobs(1)], vec![flight(), ("more", prints(1))], (2, 2)),
+        // The job in the printer at that time is left there.
+        ("print_goes", vec![flight(), jobs(20)], vec![flight()], (2, 1)),
+        ("flight_goes", vec![flight(), jobs(5)], vec![jobs(5)], (5, 5)),
+    ] {
+        let (mut game, _) = game_at_rest();
+        game.printer.borrow_mut().job_s = Some(10.0);
+        let (state, log) = watch_change(&mut game, tag, 20.0, before, after).await;
+        let printer = game.printer.borrow();
+        assert_eq!((printer.started.len(), printer.collected.len()), orders, "{tag}: {printer:?}");
+        assert!(state.goals.is_empty(), "{tag}: {:?}", state.goals);
+        let (done, removed) = (told(&log, "mission_done"), told(&log, "goal_removed"));
+        let is_at = |what: &[(String, f64)], expected: &[(&str, std::ops::Range<f64>)]| {
+            what.len() == expected.len()
+                && what.iter().zip(expected).all(|((id, at), (goal, when))| id == goal && when.contains(at))
+        };
+        let (is_done, is_removed) = match tag {
+            "print_comes" => (is_at(&done, &[("prints", 40.0..55.0), ("flight", 89.0..95.0)]), removed.is_empty()),
+            "more_come" => {
+                let expected = [("prints", 10.0..18.0), ("more", 30.0..40.0), ("flight", 89.0..95.0)];
+                (is_at(&done, &expected), removed.is_empty())
+            }
+            "print_goes" => (is_at(&done, &[("flight", 89.0..95.0)]), is_at(&removed, &[("prints", 19.0..23.0)])),
+            _ => (is_at(&done, &[("prints", 65.0..75.0)]), is_at(&removed, &[("flight", 19.0..25.0)])),
+        };
+        assert!(is_done && is_removed, "{tag}: done {done:?}, removed {removed:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_replaced_during_its_step_begins_with_its_first_step_after_that() {
+    let (mut game, there) = game_at_rest();
+    game.printer.borrow_mut().job_s = Some(5.0);
+    let flight = |step: Value| ("flight", json!([step]).to_string());
+    let before = vec![flight(json!({"do": "wait", "seconds": 30, "parked_ok": 12}))];
+    let after = vec![flight(json!({"do": "travel", "point": there, "gap": 100.0})), ("prints", prints(1))];
+    let (_, log) = watch_change(&mut game, "replaced", 10.0, before, after).await;
+    assert!(game.flown_from.first().is_some_and(|(at_s, _)| *at_s > 30.0), "{:?}", game.flown_from);
+    assert!(norm(sub(game.position, there)) <= 160.0, "ended at {:?}", game.position);
+    let done: Vec<String> = told(&log, "mission_done").into_iter().map(|(goal, _)| goal).collect();
+    assert_eq!(done, ["prints", "flight"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_that_takes_the_place_of_a_failing_one_has_all_its_attempts() {
+    let (mut game, _) = game_at_rest();
+    game.printer.borrow_mut().job_s = Some(5.0);
+    for _ in 0..20 {
+        game.mock.push_error("set_module_online", GameError::new(-32000, "game_error", "module busy"));
+    }
+    let switch = |online: bool| {
+        ("flight", json!([{"do": "set_module_online", "module": "Leap", "online": online}]).to_string())
+    };
+    let after = vec![switch(true), ("prints", prints(1))];
+    let (_, log) = watch_change(&mut game, "replaced_failing", 3.0, vec![switch(false)], after).await;
+    let changed_s = told(&log, "goal_removed")[0].1;
+    let (before, after): (Vec<_>, Vec<_>) =
+        told(&log, "goal_error").into_iter().partition(|(_, at_s)| *at_s < changed_s);
+    assert!((1..5).contains(&before.len()) && after.len() == 5, "before {before:?}, after {after:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_that_waits_for_the_end_of_a_leap_goes_with_its_mission() {
+    let (gate, far) = ([500_000.0, 0.0, 0.0], [600_000.0, 0.0, 0.0]);
+    let jump = || ("flight", r#"[{"do": "jump", "gate_to": "SYS-B"}]"#.to_string());
+    let print = |id: &'static str| (id, prints(20));
+    let mut drop_at_s = f64::INFINITY;
+    for is_dropped in [false, true] {
+        let mut game = LeapGame::new(far, gate, 0.0);
+        game.gate = Some((gate, 18_200.0));
+        // The first job is collected as the Leap begins, so the order for the second has to wait.
+        game.printer.borrow_mut().job_s = Some(1.0);
+        let all = vec![jump(), print("prints"), print("others")];
+        let (_, log) = watch_change(&mut game, "drop_in_leap", drop_at_s, all, vec![jump(), print("others")]).await;
+        let (from_s, to_s) = (game.engaged[0].0, game.released[0].0);
+        let mut started = told(&log, "craft_started");
+        started.retain(|(goal, at_s)| goal == "prints" && *at_s > from_s);
+        assert_eq!(started.is_empty(), is_dropped, "{started:?}, Leap from {from_s} to {to_s} s");
+        drop_at_s = (from_s + to_s) / 2.0;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn the_hooks_are_told_of_each_finished_mission_once() {
+    let dir = temp_dir("hook");
+    let told = dir.join("told");
+    std::fs::write(dir.join("hook"), format!("stack_complete=tee -a {}", told.display())).unwrap();
+    put_all_on_stack(&dir, &[("flight", r#"[{"do": "wait", "seconds": 40, "parked_ok": 12}]"#), ("prints", &prints(1))]);
+    let (mut game, _) = game_at_rest();
+    game.printer.borrow_mut().job_s = Some(10.0);
+    Box::pin(watch_session(&mut game, &dir, 50, None)).await.unwrap();
+    let told = std::fs::read_to_string(&told).unwrap();
+    let goals: Vec<_> = told.split("\"goal_id\":\"").skip(1).map(|rest| rest.split('"').next().unwrap()).collect();
+    assert_eq!(goals, ["prints", "flight"], "{told}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_print_to_be_fitted_is_collected_between_two_steps() {
+    let wait = json!({"do": "wait", "seconds": 30, "parked_ok": 12});
+    let flight = json!([wait, wait]).to_string();
+    for (fit, collected_s, fitted) in [(false, 15.0..25.0, vec![]), (true, 30.0..40.0, vec![json!(7)])] {
+        let (mut game, _) = game_at_rest();
+        game.printer.borrow_mut().job_s = Some(7.0);
+        // This one is another's, so it is collected at once and stays in the hold.
+        game.call("start_job", json!({"module_id": PRINTER_ID, "recipe_id": 1})).await.unwrap();
+        for (command, reply) in [
+            ("list_cargo", json!({"items": [{"item_id": 7, "type_name": "Railgun", "quantity": 1}]})),
+            ("show_info", json!({"attributes": []})),
+            ("list_fit_spots", json!({"spots": [{"section_id": 1, "level": 0, "rotation": 0, "x": 2, "y": 3}]})),
+            ("install_module", json!({"installed": true})),
+        ] {
+            game.mock.set_default(command, reply);
+        }
+        let print = json!([{"do": "craft", "module_id": PRINTER_ID, "recipe_id": 300, "fit": fit}]).to_string();
+        let (state, _) = watch_flight_and_prints(&mut game, "print_to_fit", 100, [&flight, &print]).await;
+        assert!(state.goals.is_empty(), "{:?}", state.goals);
+        let printer = game.printer.borrow();
+        assert!(printer.collected[0] < 15.0 && collected_s.contains(&printer.collected[1]), "{printer:?}");
+        let calls = game.mock.history().iter().filter(|call| call.command == "install_module");
+        assert_eq!(calls.map(|call| call.arguments["item_id"].clone()).collect::<Vec<_>>(), fitted);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_order_to_a_printer_goes_out_during_a_leap_of_a_step_or_once_the_ship_is_attacked() {
+    let (gate, far) = ([500_000.0, 0.0, 0.0], [600_000.0, 0.0, 0.0]);
+    let jump = r#"[{"do": "jump", "gate_to": "SYS-B"}]"#;
+    let cast = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
+    for (tag, flight, hits, orders) in
+        [("jump", jump, vec![], 13), ("cast", cast, vec![], 10), ("hit", cast, vec![(6.0, 5.0)], 3)]
+    {
+        let mut game = LeapGame::new(far, gate, 0.0);
+        game.gate = Some((gate, 18_200.0));
+        game.printer.borrow_mut().job_s = Some(2.0);
+        game.raiders = vec![("Raider", [605_000.0, 0.0, 0.0], [0.0; 3])];
+        game.hits = hits.clone();
+        watch_flight_and_prints(&mut game, tag, 30, [flight, &prints(20)]).await;
+        let quiet = match (game.engaged.first(), hits.first()) {
+            (Some((engaged_s, _)), _) => *engaged_s..game.released[0].0,
+            (_, Some((hit_s, _))) => *hit_s..game.landed_s,
+            _ => 0.0..0.0,
+        };
+        let printer = game.printer.borrow();
+        let sent: Vec<f64> = printer.started.iter().chain(&printer.collected).copied().collect();
+        assert!(!sent.iter().any(|at| quiet.contains(at)), "{tag}: {sent:?}, but quiet in {quiet:?}");
+        let ends_s = game.jumped_s.unwrap_or(game.landed_s);
+        assert_eq!(sent.iter().filter(|at| **at < ends_s).count(), orders, "{tag}: {sent:?} until {ends_s}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_the_game_refuses_beside_a_step_is_tried_again_and_ends_its_mission_only_between_steps() {
+    let wait = r#"{"do": "wait", "seconds": 40, "parked_ok": 12}"#;
+    let flight = format!("[{}]", [wait; 5].join(", "));
+    type Lacks = fn(usize) -> bool;
+    let cases: [(Lacks, [usize; 3], &[u64]); 3] = [
+        // Two orders beside the first step, one after it and one beside the second.
+        (|before| before < 4, [3, 0, 2], &[1]),
+        (|_| true, [4, 1, 1], &[1, 2]),
+        // The fourth starts a job, so the count of failed attempts starts over.
+        (|before| before < 6 && before != 3, [3, 0, 2], &[1, 1]),
+    ];
+    for (lacks, ends, attempts) in cases {
+        let (mut game, _) = game_at_rest();
+        (game.printer.borrow_mut().job_s, game.printer.borrow_mut().lacks) = (Some(10.0), Some(lacks));
+        let (_, log) = watch_flight_and_prints(&mut game, "print_later", 30, [&flight, &prints(2)]).await;
+        let names = ["craft_refused", "goal_failed", "mission_done"];
+        let printer = game.printer.borrow();
+        assert_eq!(names.map(|name| named(&log, name).len()), ends, "{printer:?}");
+        assert_eq!(printer.collected.len(), if ends[1] == 0 { 2 } else { 0 }, "{printer:?}");
+        let errors = named(&log, "goal_error");
+        assert_eq!(errors.iter().filter_map(|error| error["attempt"].as_u64()).collect::<Vec<_>>(), attempts);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_printer_goes_on_beside_the_next_step_after_an_attack() {
+    let cast = json!({"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false});
+    let flight = json!([cast, {"do": "wait", "seconds": 60, "parked_ok": 12}]).to_string();
+    let mut game = LeapGame::new([600_000.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
+    (game.printer.borrow_mut().job_s, game.hits) = (Some(10.0), vec![(6.0, 5.0)]);
+    let (_, log) = watch_flight_and_prints(&mut game, "print_after_hit", 30, [&flight, &prints(4)]).await;
+    let done: Vec<Value> = named(&log, "mission_done").iter().map(|done| done["goal_id"].clone()).collect();
+    assert_eq!(done, ["prints", "flight"], "{:?} landed at {} s", game.printer.borrow(), game.landed_s);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_to_the_printer_that_is_out_when_a_step_ends_counts_once() {
+    for seconds in (0..32).map(|halves| f64::from(halves) / 2.0) {
+        let (mut game, _) = game_at_rest();
+        game.printer.borrow_mut().job_s = Some(10.0);
+        let wait = json!([{"do": "wait", "seconds": seconds, "parked_ok": 12}]).to_string();
+        let (state, log) = watch_flight_and_prints(&mut game, "print_ends", 40, [&wait, &prints(2)]).await;
+        let printer = game.printer.borrow();
+        let refused = ["craft_refused", "goal_error"].map(|name| named(&log, name).len());
+        assert_eq!((printer.started.len(), printer.collected.len(), refused), (2, 2, [0, 0]), "{seconds} s: {printer:?}");
+        assert_eq!((state.goals.len(), named(&log, "crafted").len()), (0, 2), "{seconds} s");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_that_works_the_printer_itself_has_it_alone() {
+    let (mut game, _) = game_at_rest();
+    game.printer.borrow_mut().job_s = Some(10.0);
+    let modules = json!([{"module_id": PRINTER_ID, "name": "Printer", "type_name": "Printer", "online": true}]);
+    game.mock.set_default("list_modules", json!({"modules": modules}));
+    let own = prints(1).replace('}', r#", "parked_ok": 12}"#);
+    let (_, log) = watch_flight_and_prints(&mut game, "print_itself", 60, [&own, &prints(2)]).await;
+    let printer = game.printer.borrow();
+    assert_eq!((printer.collected.len(), named(&log, "goal_error")), (3, vec![]), "{printer:?}");
+    assert_eq!(named(&log, "mission_done").len(), 2);
+    // The step collects what it made, which takes long enough for a record of its own, before the other
+    // mission gives its first order.
+    let first = |name: &str| log.iter().position(|line| line["name"] == name);
+    assert!(first("slow_answer") < first("craft_started"), "{printer:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_that_waits_for_the_ship_prints_first_but_flies_only_after_the_other() {
+    let (mut game, there) = game_at_rest();
+    game.printer.borrow_mut().job_s = Some(10.0);
+    let wait = r#"[{"do": "wait", "seconds": 60, "parked_ok": 12}]"#;
+    let mut steps: Vec<Value> = serde_json::from_str(&prints(1)).unwrap();
+    steps.extend([json!({"do": "travel", "point": there, "gap": 100.0}), steps[0].clone()]);
+    let (_, log) = watch_flight_and_prints(&mut game, "print_then_fly", 140, [wait, &json!(steps).to_string()]).await;
+    let printer = game.printer.borrow();
+    let (printed_s, flies_s) = (printer.collected[0], game.flown_from[0].0);
+    assert!(printed_s < 15.0 && 60.0 < flies_s && flies_s < printer.started[1], "{printer:?}, flies at {flies_s} s");
+    assert_eq!(named(&log, "mission_done").len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_emergency_printer_is_left_alone_beside_a_step_while_fuel_runs_short() {
+    let dir = temp_dir("fuel_first");
+    let overlay = dir.join("overlay.toml");
+    let policy = "home_system_id = 30000009\nreturn_casts_from_away = 4\nper_cast_fuel_kg = 170.0\n";
+    std::fs::write(&overlay, format!("[fuel]\n{policy}")).unwrap();
+    let (mut game, _) = game_at_rest();
+    (game.printer.borrow_mut().job_s, game.printer.borrow_mut().is_for_emergencies) = (Some(10.0), true);
+    game.fuel_kg = 350.0;
+    game.mock.set_default("list_cargo", json!({"items": [
+        {"type_name": "D-Fuel", "type_id": 98667, "is_fuel": true, "quantity": 100.0},
+        {"type_name": "Oxidiser", "type_id": 98215, "quantity": 45.0},
+        {"type_name": "Organics", "type_id": 96697, "quantity": 600.0},
+    ]}));
+    let wait = r#"[{"do": "wait", "seconds": 60, "parked_ok": 12}]"#;
+    put_all_on_stack(&dir, &[("flight", wait), ("prints", &prints(4))]);
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, Some(overlay))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    for name in ["craft_started", "crafted"] {
+        let goals: Vec<Value> = named(&log, name).iter().map(|job| job["goal_id"].clone()).collect();
+        assert_eq!(goals[..2], ["P1:fuel_print", "prints"], "{name}");
+    }
+    let printer = game.printer.borrow();
+    assert!(printer.started[0] < 5.0 && printer.started[1] > 60.0, "{printer:?}");
+    assert_eq!(named(&log, "goal_error"), Vec::<Value>::new());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_escape_waits_for_no_printer_and_no_refuelling_unless_the_ship_cannot_move() {
+    let prints = || ("prints", prints(30));
+    let refuel = ("fuel", r#"[{"do": "refuel", "to_kg": 5000.0}]"#.to_owned());
+    for (cruise_mps, goes_on) in [(777.0, false), (0.0, true)] {
+        let mut game = game_in_sunlight(cruise_mps);
+        game.printer.borrow_mut().job_s = Some(2.0);
+        game.mock.set_default("refuel", json!({"loads": 1, "pending": false}));
+        game.raiders = vec![("Frail Mycena", [501_505.0, 9_000.0, 0.0], [0.0, 1_000.0, 0.0])];
+        game.hits = vec![(12.0, 26.0), (15.0, 26.0)];
+        let (_, log) = watch_change(&mut game, "flee", 14.0, vec![prints()], vec![prints(), refuel.clone()]).await;
+        let (escape, orders) = (escapes(&log)[0].clone(), told(&log, "arbiter"));
+        let is_ordered = |goal: &str| orders.iter().any(|order| order.0 == goal && escape.contains(&order.1));
+        assert_eq!([is_ordered("prints"), is_ordered("fuel")], [goes_on; 2], "in {escape:?}: {orders:?}");
+        assert!(orders.iter().any(|order| order.0 == "prints" && order.1 >= escape.end), "after {escape:?}: {orders:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_printer_goes_on_while_the_ship_cools_down_in_shade() {
+    let (mut game, _) = game_with_far_shade();
+    game.printer.borrow_mut().job_s = Some(2.0);
+    game.ship.internal_k = 480.0;
+    let (_, log) = watch_game(&mut game, "print_and_cool", 120, Some(&prints(5))).await;
+    let escape = escapes(&log).remove(0);
+    let (in_shade_s, printer) = (game.released[0].0, game.printer.borrow());
+    assert_eq!((escape.end, printer.collected.len()), (f64::INFINITY, 5), "{printer:?}");
+    assert!(printer.started[0] > in_shade_s, "in shade at {in_shade_s} s: {printer:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_ship_is_looked_at_between_two_orders_to_machines() {
+    let dir = temp_dir("two_machines");
+    let (mut game, _) = game_at_rest();
+    let done = |id: u64, name: &str| json!({"module_id": id, "name": name, "job": {"recipe_id": 300, "state": "ready"}});
+    game.mock.set_default("list_industry", json!({"modules": [done(1, "Printer"), done(2, "Refinery")]}));
+    game.mock.set_default("collect_output", json!({}));
+    let made_by = |id: u64| json!([{"do": "craft", "module_id": id, "recipe_id": 300}]).to_string();
+    put_all_on_stack(&dir, &[("one", &made_by(1)), ("two", &made_by(2))]);
+    Box::pin(watch_session(&mut game, &dir, 4, None)).await.unwrap();
+    let log = std::fs::read_to_string(dir.join("watch.ndjson")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let told: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let calls = told.iter().filter(|record| record["kind"] == "poll").map(|record| record["name"].as_str().unwrap());
+    let calls: Vec<&str> = calls.filter(|name| ["get_ship_state", "collect_output"].contains(name)).collect();
+    assert!(calls.iter().filter(|name| **name == "collect_output").count() > 1, "{calls:?}");
+    assert!(!calls.windows(2).any(|two| two == ["collect_output"; 2]), "{calls:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_order_to_a_printer_goes_out_while_the_daemon_flies_a_leap() {
+    let (in_the_sun, shade) = game_with_far_shade();
+    let far = [501_505.0, 60_000.0, 0.0];
+    let travel = json!([{"do": "travel", "point": far, "gap": 100.0}]).to_string();
+    let games = [("escapes", in_the_sun, "[]", shade), ("travels", game_in_sunlight(777.0), &travel, far)];
+    for (tag, mut game, flight, there) in games {
+        game.printer.borrow_mut().job_s = Some(2.0);
+        watch_flight_and_prints(&mut game, tag, 120, [flight, &prints(10)]).await;
+        let (turns_s, engaged_s, released_s) = (game.flown_from[0].0, game.engaged[0].0, game.released[0].0);
+        let printer = game.printer.borrow();
+        let mut orders = printer.started.iter().chain(&printer.collected);
+        assert!(orders.all(|at_s| !(turns_s..released_s).contains(at_s)), "{orders:?} between {turns_s} and {released_s} s");
+        assert!(engaged_s - turns_s < 4.0, "turns at {turns_s} s, Leap at {engaged_s} s");
+        assert_eq!(printer.collected.len(), 10, "the printer goes on after the Leap");
+        assert!(norm(sub(there, game.position)) < 5_000.0, "ended at {:?}", game.position);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_escape_finds_the_shade_of_what_it_first_saw_at_the_speed_of_a_leap() {
+    for speed_mps in [500.0, 2_000.0, 6_000.0] {
+        let mut game = LeapGame::with_small_rock();
+        (game.velocity, game.reply_gap_s) = ([0.0, 0.0, speed_mps], 0.02);
+        // It comes to rest beside the rock, whose outline the game may tell.
+        game.position = [499_000.0, 0.0, 2_000.0 - 3.7 * speed_mps];
+        game.rock_hull = game.rock_hull.filter(|_| speed_mps > 1_000.0);
+        let (_, log) = watch_game(&mut game, "seen_fast", 120, None).await;
+        assert!(game.shaded(), "{speed_mps} m/s: {:?} {:?}", game.position, game.flown_from);
+        assert_eq!(named(&log, "no_shade").len(), 0, "{speed_mps} m/s");
+        // Not for every correction of the place.
+        assert!(game.flown_from.len() <= 3, "{speed_mps} m/s: {:?}", game.flown_from);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flight_into_a_small_shade_is_not_given_up_before_the_ship_stands() {
+    for start_m in 0..8 {
+        let mut game = LeapGame::with_small_rock();
+        game.arrives_mps = 27.0;
+        game.position[2] = 10.0 * f64::from(start_m);
+        let (_, log) = watch_game(&mut game, "small_shade", 90, None).await;
+        assert!(game.shaded(), "{start_m}: {:?}", game.position);
+        assert_eq!(named(&log, "no_shade").len(), 0, "{start_m}: {:?}", game.flown_from);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_escape_goes_on_to_the_next_shade_when_it_finds_no_way_to_one() {
+    let mut game = LeapGame::with_small_rock();
+    game.wall = |from, to| (from[2] < 1_000.0) != (to[2] < 1_000.0);
+    game.others = vec![("rock-2", [500_000.0, 0.0, -6_000.0], 60.0)];
+    let (_, log) = watch_game(&mut game, "blocked_shade", 200, None).await;
+    assert_eq!(named(&log, "no_shade").len(), 1, "{:?}", game.flown_from);
+    assert!(game.shaded(), "{:?} {:?}", game.position, game.flown_from);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_escape_ends_in_the_sun_only_when_there_is_no_shade_away_from_those_it_left() {
+    let beside = |name, y: f64| (name, [503_000.0, y, 0.0], [0.0; 3]);
+    // The shade of a large rock reaches far beyond those beside it.
+    for (tag, radius_m, hits) in [
+        ("no_shade_at_all", 1.0, vec![]),
+        ("hit_without_shade", 1.0, vec![(1.0, 16.0)]),
+        ("shade_beside_them", 1_000.0, vec![]),
+    ] {
+        let mut game = LeapGame::new([501_100.0, 0.0, 0.0], [0.0; 3], 0.0);
+        (game.rock, game.sunny_k) = (Some(([500_000.0, 0.0, 0.0], radius_m)), 300.0);
+        game.players = vec![beside("First", 0.0), beside("Second", 500.0), beside("Third", 1_000.0)];
+        game.hits = hits;
+        let (_, log) = watch_game(&mut game, tag, 150, None).await;
+        let modes = named(&log, "mode");
+        let modes: Vec<_> = modes.iter().map(|mode| mode["to"].as_str().unwrap()).collect();
+        assert_eq!(modes, ["Rest", "Escape", "Rest"], "{tag}: {:?}", game.flown_from);
+        assert_eq!(game.shaded(), radius_m > 1.0, "{tag}: {:?}", game.position);
+        assert!(norm(sub(game.position, [503_000.0, 0.0, 0.0])) > 25_000.0, "{tag}: {:?}", game.position);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_escape_flies_straight_to_the_shade_of_the_outline_a_body_has() {
+    // The outline is beside the centre, or too thin for a ship, which then goes to the next body.
+    for (tag, outline) in [("beside", ([0.0, 300.0, 0.0], 60.0)), ("thin", ([0.0, 30.0, 0.0], 5.0))] {
+        let mut game = LeapGame::with_small_rock();
+        game.rock_hull = Some(outline);
+        game.others = vec![("rock-2", [500_000.0, 0.0, -6_000.0], 60.0)];
+        watch_game(&mut game, tag, 200, None).await;
+        assert!(game.shaded(), "{tag}: {:?}", game.position);
+        assert_eq!(game.flown_from.len(), 1, "{tag}: {:?}", game.flown_from);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_escape_goes_on_from_a_place_that_is_in_the_sun_after_all() {
+    // Another rock, or a place where the ship once rested in the cold.
+    let (centre, cold) = ([500_000.0, 0.0, -6_000.0], [500_148.0, 0.0, -6_000.0]);
+    for (tag, id) in [("next_rock", "rock-2"), ("last_cold_place", "hidden")] {
+        let mut game = LeapGame::with_deceptive_rock();
+        game.others = vec![(id, centre, 60.0)];
+        let dir = temp_dir(tag);
+        if id == "hidden" {
+            let mut atlas = Atlas::default();
+            let shade = json!({"point": cold, "external_k": 2.7, "verified_ms": 1});
+            let shade = serde_json::from_value(shade).unwrap();
+            atlas.system_mut(game.system_id()).record_verified_shade(shade);
+            atlas.save(&dir.join("atlas.json")).unwrap();
+        }
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 200, None)).await.unwrap();
+        let tried = named(&log, "no_shade");
+        assert!(game.shaded(), "{tag}: {:?} {tried:?}", game.position);
+        assert_eq!(tried.len(), 1, "{tag}: {tried:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn in_shade_the_ship_knows_how_hot_the_sun_outside_is_even_after_a_restart() {
+    let dir = temp_dir("sunlight");
+    let mut game = LeapGame::with_small_rock();
+    for start in ["in the sun", "in shade"] {
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+        let states = named(&log, "psf_snapshot");
+        let state = &states.last().unwrap()["state"];
+        assert_eq!(state["external_k"], 2.7, "started {start}");
+        let sunlit_k = state["sunlit_external_k"].as_f64().unwrap();
+        assert!((sunlit_k - game.sun_k).abs() < 1.0, "started {start}: {sunlit_k}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shade_goal_goes_on_from_a_place_that_is_in_the_sun_after_all() {
+    for (tag, mut game, tried) in [("small", LeapGame::with_small_rock(), 0), ("next", LeapGame::with_deceptive_rock(), 1)] {
+        game.sunny_k = 200.0;
+        if tried > 0 {
+            game.others = vec![("rock-2", [500_000.0, 0.0, -6_000.0], 60.0)];
+        }
+        let (_, log) = watch_game(&mut game, tag, 200, Some(r#"[{"do": "shade"}]"#)).await;
+        assert_eq!(named(&log, "mission_done").len(), 1, "{tag}: {:?}", named(&log, "arbiter"));
+        assert!(game.shaded(), "{tag}: {:?}", game.position);
+        assert_eq!(named(&log, "no_shade").len(), tried, "{tag}: {:?}", game.flown_from);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_that_found_no_shade_casts_away_when_the_next_one_is_far() {
+    // It has more injuries than a goal may cast with.
+    for (tag, next_m, casts) in [("near", 3_000.0, 0), ("far", -5_000.0, 1)] {
+        let mut game = LeapGame::with_deceptive_rock();
+        game.fit_cast_gear();
+        game.mock.set_default("get_shell_status", json!({"shell_points": 65.0, "shell_points_cap": 100.0}));
+        game.others = vec![("rock-2", [500_000.0, 0.0, next_m], 60.0)];
+        let (_, log) = watch_game(&mut game, tag, 150, None).await;
+        assert_eq!(named(&log, "no_shade").len(), 1, "{tag}");
+        assert_eq!(game.casts.len(), casts, "{tag}: {:?}", named(&log, "arbiter"));
+        assert!(game.shaded(), "{tag}: {:?}", game.position);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_escape_from_company_ends_in_shade_unless_a_goal_flies_on() {
+    // The ship leaves the shade of one rock, and is in the sun when they are out of reach.
+    let (rock, other) = ([500_000.0, 0.0, 68_000.0], [500_000.0, 0.0, 0.0]);
+    let beside = |name, y: f64| (name, [503_000.0, y, 0.0], [0.0; 3]);
+    let goal = r#"[{"do": "wait", "seconds": 40, "parked_ok": 12}]"#;
+    for (tag, mission, ends) in [
+        ("no_goal", None, (vec!["Rest", "Escape", "Rest"], true)),
+        ("goal", Some(goal), (vec!["Rest", "Escape", "Mission", "Rest"], false)),
+        // This one has flown its round before they come, and the next is not due yet.
+        ("next_round", Some(ROUNDS), (vec!["Rest", "Mission", "Rest", "Rest", "Escape", "Rest"], true)),
+    ] {
+        let mut game = LeapGame::new([501_100.0, 0.0, 0.0], [0.0; 3], 0.0);
+        (game.rock, game.others) = (Some((rock, 1_000.0)), vec![("rock-2", other, 1_000.0)]);
+        game.sunny_k = 300.0;
+        let dir = temp_dir(tag);
+        mission.inspect(|steps| put_on_stack(&dir, steps));
+        if tag == "next_round" {
+            Box::pin(watch_session(&mut game, &dir, 5, None)).await.unwrap();
+        }
+        game.players = vec![beside("First", 0.0), beside("Second", 500.0), beside("Third", 1_000.0)];
+        // It leaves in a direction of its own each time, and the longest way back into shade takes 130 s.
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 150, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let modes = named(&log, "mode");
+        let modes: Vec<_> = modes.iter().map(|mode| mode["to"].as_str().unwrap()).collect();
+        assert_eq!((modes, game.shaded()), ends, "{tag}: {:?} {:?}", game.position, game.flown_from);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_escape_of_a_ship_that_cannot_move_ends_when_the_fight_is_over() {
+    let mut game = LeapGame::new([501_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+    (game.rock, game.sunny_k) = (Some(([500_000.0, 0.0, 1_500.0], 1_000.0)), 300.0);
+    (game.cruise_mps, game.leap_mps, game.hits) = (0.0, 0.0, vec![(5.0, 16.0)]);
+    let (_, log) = watch_game(&mut game, "held", 90, None).await;
+    let modes = named(&log, "mode");
+    let modes: Vec<_> = modes.iter().map(|mode| mode["to"].as_str().unwrap()).collect();
+    assert_eq!(modes, ["Rest", "Escape", "Rest"], "{:?} {:?}", game.position, game.flown_from);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_atlas_forgets_a_shade_that_is_gone() {
+    let mut game = LeapGame::with_small_rock();
+    (game.rock, game.others) = (Some(([9e8, 0.0, 0.0], 60.0)), Vec::new());
+    let dir = temp_dir("shade_gone");
+    let path = dir.join("atlas.json");
+    let mut atlas = Atlas::default();
+    for z in [2_000.0, 1e8] {
+        let shade = json!({"point": [500_000.0, 0.0, z], "external_k": 2.7, "verified_ms": 1});
+        atlas.system_mut(game.system_id()).record_verified_shade(serde_json::from_value(shade).unwrap());
+    }
+    atlas.save(&path).unwrap();
+    Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+    let left = &Atlas::load(&path).unwrap().systems[&game.system_id()].shades;
+    assert_eq!(left.iter().map(|shade| shade.point[2]).collect::<Vec<_>>(), [1e8]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_atlas_keeps_no_shade_that_the_ship_only_flew_through() {
+    for (speed_mps, kept) in [(0.0, 1), (400.0, 0)] {
+        let mut game = LeapGame::new([510_000.0, 0.0, -400.0], [0.0; 3], 0.0);
+        (game.rock, game.velocity) = (Some(([500_000.0, 0.0, 0.0], 1_000.0)), [0.0, 0.0, speed_mps]);
+        (game.sunny_k, game.sun_k) = (200.0, 250.0);
+        let dir = temp_dir("flown_through");
+        Box::pin(watch_session(&mut game, &dir, 20, None)).await.unwrap();
+        let atlas = Atlas::load(&dir.join("atlas.json")).unwrap_or_default();
+        let shades = atlas.systems.values().map(|system| system.shades.len()).sum::<usize>();
+        assert_eq!(shades, kept, "{speed_mps} m/s: {:?}", game.position);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn daemon_escape_after_a_landing_starts_the_moment_the_game_gives_the_ship_back() {
+    for hold_s in [6.13, 17.41] {
+        let (mut game, _) = game_with_far_shade();
+        (game.landed_s, game.hold_s) = (0.0, hold_s);
+        watch_game(&mut game, "escape_after_landing", 26, None).await;
+        assert_eq!(game.too_early, 1, "the escape did not begin while the game had the ship");
+        let (flown_s, engaged_s) = (game.flown_from[0].0, game.engaged[0].0);
+        assert!(flown_s - hold_s < 0.7, "free at {hold_s} s, off at {flown_s:.2} s");
+        // The nose is 102 degrees off the line to the shade, and comes to rest on it after 3 s.
+        assert!(engaged_s - flown_s < 3.7, "off at {flown_s:.2} s, Leap at {engaged_s:.2} s");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_escape_cast_that_arrives_ends_the_contact_it_answered() {
+    // Hit by raiders the game does not list, a second time while the cast charges. The last hit
+    // finds the ship long after its landing.
+    let before = [(10.0, 16.1), (20.0, 49.2)];
+    for (tag, after, casts) in [("escape_cast", None, 1), ("escape_again", Some((120.0, 30.0)), 2)] {
+        let mut game = LeapGame::new([4.0e9, 0.0, 0.0], [0.0; 3], 0.0);
+        game.fit_cast_gear();
+        // The client lost the server during an earlier cast.
+        game.phase = Some("formation");
+        game.hits = before.into_iter().chain(after).collect();
+        let (_, log) = watch_game(&mut game, tag, 240, None).await;
+        assert!(game.time_s > 200.0, "{tag}: watched for only {:.0} s", game.time_s);
+        let landed_s = game.landed_s - after.map_or(0.0, |hit| hit.0);
+        assert!((10.0..60.0).contains(&landed_s), "{tag}: landed {landed_s:.1} s after the hit");
+        assert_eq!(game.casts.len(), casts, "{tag}: {:?}", named(&log, "arbiter"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_with_nothing_to_get_away_with_goes_on_among_strangers() {
+    let place = |z: f64| [4.0e9, 0.0, z];
+    let route = json!([{"do": "travel", "point": place(2_000.0), "gap": 100.0}]).to_string();
+    for (tag, attackers, done) in [("strangers", vec![], 1), ("robber", vec!["Robber"], 0)] {
+        let mut game = LeapGame::new(place(0.0), place(2_000.0), 0.0);
+        game.strip();
+        game.players = vec![("Robber", place(1_000.0), [0.0; 3])];
+        game.attackers = attackers;
+        let (_, log) = watch_game(&mut game, tag, 60, Some(&route)).await;
+        assert_eq!(named(&log, "mission_done").len(), done, "{tag}: {log:#?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fight_ends_without_a_cast_when_nobody_hits_the_resting_ship_any_more() {
+    // Without cast gear, in the light of a weak sun. Two hits 30 s apart belong to one fight.
+    for (tag, more, escapes) in [("one_fight", None, 1), ("two_fights", Some((160.0, 16.0)), 2)] {
+        let mut game = LeapGame::new([4.0e9, 0.0, 0.0], [0.0; 3], 0.0);
+        game.rock = Some(([4.0e9, 0.0, 9.0e9], 1_000.0));
+        (game.sun_k, game.sunny_k) = (40.0, 120.0);
+        game.hits = [(10.0, 16.0), (40.0, 16.0)].into_iter().chain(more).collect();
+        let (_, log) = watch_game(&mut game, tag, 300, None).await;
+        let modes: Vec<_> = named(&log, "mode").iter().map(|m| m["to"].clone()).collect();
+        let expected = ["Rest"].into_iter().chain([["Escape", "Rest"]; 2].concat());
+        let expected: Vec<_> = expected.take(1 + 2 * escapes).collect();
+        assert_eq!(modes, expected, "{tag}");
+        // It stays where its Leap has taken it, out of reach of whoever hit it.
+        assert_eq!(game.engaged.len(), escapes, "{tag}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_that_lands_beside_a_group_is_off_the_moment_the_game_gives_it_back() {
+    let hold_s = 17.41;
+    let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+    (game.landed_s, game.hold_s) = (0.0, hold_s);
+    // Right before its nose.
+    let place = |km: f64| [500_000.0 - km * 1_000.0, 0.0, 0.0];
+    game.players = [("First", 3.0), ("Second", 4.0), ("Third", 5.0)]
+        .map(|(name, km)| (name, place(km), [0.0; 3]))
+        .into();
+    let (_, log) = watch_game(&mut game, "landing_beside_a_group", 26, None).await;
+    let verdict = &named(&log, "group_fire")[0];
+    assert_eq!(verdict["verdict"], "leave");
+    assert!(verdict["held_s"].as_f64().unwrap() > 6.0, "{verdict}");
+    let (flown_s, engaged_s) = (game.flown_from[0].0, game.engaged[0].0);
+    assert!(flown_s - hold_s < 0.7, "free at {hold_s} s, off at {flown_s:.2} s");
+    // The way out is drawn from 14 to 34 degrees off the line away from them. The Leap may start 60
+    // degrees off it, so the ship turns by up to 106 degrees first, which takes it 2.6 s.
+    assert!(engaged_s - flown_s < 3.1, "off at {flown_s:.2} s, Leap at {engaged_s:.2} s");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_the_sun_would_kill_stays_in_shade_beside_a_group_until_it_has_cooled_down_or_is_hit() {
+    for (tag, injuries, hits, in_shade, leaves_s) in [
+        ("few_injuries", 2.0, vec![], true, 0.0..1.5),
+        ("cools_down", 97.0, vec![], true, 10.0..12.0),
+        ("is_hit", 97.0, vec![(5.0, 26.0)], true, 5.0..6.5),
+        ("in_the_sun", 97.0, vec![], false, 0.0..1.5),
+    ] {
+        let (mut game, _) = if in_shade { game_at_rest() } else { (game_in_sunlight(77.7), [0.0; 3]) };
+        game.players = [("First", 3_000.0), ("Second", 4_000.0), ("Third", 5_000.0)]
+            .map(|(name, y)| (name, add(game.position, [0.0, y, 0.0]), [0.0; 3]))
+            .into();
+        game.hits = hits;
+        game.ship.internal_k = 300.0;
+        let shell = |heat| json!({"shell_points": injuries, "shell_points_cap": 100.0, "effects": [{"key": "heat", "grace": heat}]});
+        for _ in 0..10 {
+            game.mock.push_reply("get_shell_status", shell(0.95));
+        }
+        game.mock.set_default("get_shell_status", shell(0.0));
+        let (_, log) = watch_game(&mut game, tag, 30, None).await;
+        assert_eq!(named(&log, "group_fire")[0]["verdict"], "leave");
+        let flown_s = game.flown_from[0].0;
+        assert!(leaves_s.contains(&flown_s), "{tag}: off at {flown_s:.1} s");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_known_of_one_ship_does_not_hold_for_another_but_a_hit_on_it_counts() {
+    // The last case is that of a pilot who has died and wakes up in a new ship somewhere else.
+    for (hit, elsewhere) in [(false, false), (true, false), (false, true)] {
+        let mut game = LeapGame::with_two_ships().await;
+        game.boards_s = vec![2.5, 12.5];
+        if hit {
+            game.hits = vec![(16.0, 30.0)];
+        }
+        if elsewhere {
+            game.other_ship.as_mut().unwrap().solar_system_id += 1;
+        }
+        let tag = format!("two_ships_{hit}_{elsewhere}");
+        let (_, log) = watch_game(&mut game, &tag, 20, None).await;
+        assert_eq!((game.ship.item_id, game.boards_s.len()), (1, 0));
+        let modes = named(&log, "mode");
+        assert_eq!(modes.iter().any(|mode| mode["to"] == "Escape"), hit, "{modes:?}");
+        for never in ["repair", "gate_jump"] {
+            assert_eq!(named(&log, never), Vec::<Value>::new(), "{never}");
+        }
+        assert_eq!(named(&log, "fuel_headroom").len(), 3, "once for each ship boarded");
+        assert!(!game.calls.contains_key("refuel"), "both ships have fuel");
+        // The batch of reads that first shows the other ship can still ask for it.
+        assert!(game.strange_modules <= 1, "{} reads of a beam that is not there", game.strange_modules);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_group_in_the_creche_does_not_stop_the_way_out_though_the_ship_has_a_leap() {
+    for (step, begun) in [(r#"{"do": "creche_exit"}"#, true), (r#"{"do": "shade"}"#, false)] {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        let beside = |z: f64| [500_000.0, 0.0, z];
+        game.players = [("First", 3_000.0), ("Second", 4_000.0), ("Third", 5_000.0)]
+            .map(|(name, z)| (name, beside(z), [0.0; 3]))
+            .into();
+        let tag = format!("indoors_{begun}");
+        let (_, log) = watch_game(&mut game, &tag, 2, Some(&format!("[{step}]"))).await;
+        let modes: Vec<_> = named(&log, "mode").iter().map(|mode| mode["to"].clone()).collect();
+        assert_eq!(modes.contains(&json!("Escape")), !begun, "{step}: {modes:?}");
+        assert_eq!(game.calls.contains_key("set_ship_power"), begun, "{step}");
+        let verdicts = named(&log, "group_fire");
+        assert_eq!(verdicts.last().unwrap()["verdict"], if begun { "stranded" } else { "leave" });
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_hold_after_a_landing_is_no_reason_to_leave_a_single_stranger() {
+    let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+    game.landed_s = 0.0;
+    game.players = vec![("Stranger", [500_000.0, 3_000.0, 0.0], [0.0; 3])];
+    let (_, log) = watch_game(&mut game, "landing_beside_a_stranger", 12, None).await;
+    let verdicts = named(&log, "group_fire");
+    assert!(verdicts.iter().all(|verdict| verdict["verdict"] == "stay"), "{verdicts:?}");
+    assert!(verdicts[0]["held_s"].as_f64().unwrap() > 6.0, "{verdicts:?}");
+}
+
+fn named(log: &[Value], name: &str) -> Vec<Value> {
+    log.iter().filter(|r| r["name"] == name).map(|r| r["payload"].clone()).collect()
+}
+
+/// A ship at rest in the shade of a rock, and a point 1.5 km further into that shade.
+fn game_at_rest() -> (LeapGame, Vec3) {
+    let mut game = LeapGame::new([501_505.0, 0.0, 0.0], [600_000.0, 0.0, 0.0], 0.0);
+    game.rock = Some(([500_000.0, 0.0, 0.0], 325.0));
+    (game, [503_005.0, 0.0, 0.0])
+}
+
+/// A ship at rest in sunlight that does not heat it too much.
+fn game_in_sunlight(cruise_mps: f64) -> LeapGame {
+    let (mut game, _) = game_at_rest();
+    game.rock = Some(([500_000.0, 0.0, 60_000.0], 325.0));
+    (game.sunny_k, game.cruise_mps) = (300.0, cruise_mps);
+    game
+}
+
+/// Fills the hold with fuel and leaves so little in the bays that the daemon refuels at once.
+fn run_low_on_fuel(game: &mut LeapGame) {
+    game.fuel_kg = 100.0;
+    let fuel = json!({"items": [{"item_id": 5001, "type_name": "D-Fuel", "type_id": 98667, "quantity": 100.0}]});
+    game.mock.set_default("list_cargo", fuel);
+    game.mock.set_default("refuel", json!({"loads": 1, "pending": false}));
+}
+
+/// Runs the daemon with `steps` put on its stack after 10 s.
+async fn watch_mission_at_10_s(game: &mut LeapGame, tag: &str, steps: Value) -> Vec<Value> {
+    let dir = temp_dir(tag);
+    let stack = dir.clone();
+    game.then = Some((10.0, Box::new(move || put_on_stack(&stack, &steps.to_string()))));
+    let (_, log) = Box::pin(watch_session(game, &dir, 90, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    log
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_writer_lease_is_held_just_while_the_ship_is_under_way() {
+    let (_, there) = game_at_rest();
+    let raw = json!([{"do": "call", "command": "fly_to", "arguments": {
+        "x": there[0], "y": there[1], "z": there[2], "distance": 100
+    }}]);
+    // The game would end the flight that a mission leaves behind together with the lease.
+    for (tag, steps) in [("leased", json!([{"do": "travel", "point": there, "gap": 100}])), ("leased_raw", raw)] {
+        let (mut game, _) = game_at_rest();
+        let log = watch_mission_at_10_s(&mut game, tag, steps).await;
+        assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_error"));
+        let [(from_s, true), (until_s, false)] = game.leases[..] else { panic!("{tag}: {:?}", game.leases) };
+        assert!((10.0..12.0).contains(&from_s), "{tag}: held from {from_s} s on");
+        assert!((30.0..45.0).contains(&until_s), "{tag}: held until {until_s} s");
+        let left_m = norm(sub(there, game.position));
+        assert!(left_m < 160.0, "{tag}: ended {left_m:.0} m short");
+    }
+    // These waits take no end, because they go by the time of day.
+    let wait = json!({"do": "wait", "seconds": 60});
+    let (mut game, _) = game_at_rest();
+    watch_mission_at_10_s(&mut game, "leased_wait", json!([{"do": "travel", "point": there, "gap": 100}, wait])).await;
+    assert!(matches!(game.leases[..], [(_, true)]), "a mission on its way: {:?}", game.leases);
+    let (mut game, _) = game_at_rest();
+    run_low_on_fuel(&mut game);
+    watch_game(&mut game, "unleased_wait", 9, Some(&json!([wait]).to_string())).await;
+    let only_refuels = matches!(game.leases[..], [(_, true), (_, false)]);
+    assert!(only_refuels, "a mission that only waits keeps no one from acting: {:?}", game.leases);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_begins_when_another_program_gives_the_lease_back() {
+    let (mut game, there) = game_at_rest();
+    game.other_writer_s = (5.0, 20.0);
+    let log = watch_mission_at_10_s(&mut game, "lease_taken", json!([{"do": "travel", "point": there, "gap": 100}])).await;
+    let [(from_s, true), (_, false)] = game.leases[..] else { panic!("{:?}", game.leases) };
+    assert!((20.0..21.5).contains(&from_s), "held from {from_s} s on");
+    let told = named(&log, "lease");
+    assert!(told[0]["error"].as_str().unwrap().contains("held by \"other\""), "{told:?}");
+    assert_eq!(told[1..], [json!({"claimed": true, "error": ""})]);
+    assert_eq!((named(&log, "goal_error").len(), named(&log, "mission_done").len()), (0, 1));
+    assert_eq!(game.flown_from.len(), 1, "one flight, ordered when the ship was free: {:?}", game.flown_from);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_escape_flies_off_as_soon_as_another_program_gives_the_lease_back() {
+    let mut game = game_in_sunlight(77.7);
+    game.other_writer_s = (5.0, 16.0);
+    game.raiders = vec![("Frail Mycena", [501_505.0, 9_000.0, 0.0], [0.0; 3])];
+    game.hits = vec![(12.0, 26.0)];
+    watch_game(&mut game, "escape_lease", 25, None).await;
+    let off_s = game.flown_from.first().map(|flight| flight.0);
+    assert!(off_s.is_some_and(|at| (16.0..17.5).contains(&at)), "{:?}, leases {:?}", game.flown_from, game.leases);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_act_in_between_neither_ends_nor_waits_for_the_flight_of_another() {
+    let (mut game, there) = game_at_rest();
+    game.mock.set_holds_lease(false);
+    // Someone flies by hand.
+    game.call("fly_to", json!({"x": there[0], "y": 0.0, "z": 0.0, "distance": 100})).await.unwrap();
+    run_low_on_fuel(&mut game);
+    watch_game(&mut game, "flown_by_hand", 9, None).await;
+    let [(from_s, true), (until_s, false)] = game.leases[..] else { panic!("{:?}", game.leases) };
+    let left_m = norm(sub(there, game.position));
+    assert!(until_s < 10.0 && left_m > 500.0, "held from {from_s} s until {until_s} s, {left_m:.0} m left");
+    game.advance(30.0);
+    assert!(norm(sub(there, game.position)) < 160.0, "stopped at {:?}", game.position);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_daemon_told_to_stop_before_it_starts_begins_nothing() {
+    let dir = temp_dir("stopped_first");
+    let (mut game, there) = game_at_rest();
+    put_on_stack(&dir, &json!([{"do": "travel", "point": there, "gap": 100}]).to_string());
+    let control = dir.join("daemon.control.json");
+    crate::daemon::write_stop_request(&control, "test").unwrap();
+    Box::pin(watch_session(&mut game, &dir, 10, None)).await.unwrap();
+    assert!(game.flown_from.is_empty() && game.time_s < 1.0, "{:?} until {} s", game.flown_from, game.time_s);
+    assert!(!control.exists(), "the request would stop the next daemon too");
+    let status = crate::daemon::read_daemon_status(&dir.join("daemon.status.json")).unwrap().unwrap();
+    assert_eq!((status.state.as_str(), status.last_event.as_deref()), ("stopped", Some("stop: test")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_daemon_told_to_stop_stops_its_own_flight_and_no_other() {
+    type Ask = fn(&Path, &str) -> Result<()>;
+    let asks: [Ask; 2] = [crate::daemon::write_stop_request, crate::daemon::write_swap_request];
+    for (ask, own) in asks.into_iter().flat_map(|ask| [(ask, false), (ask, true)]) {
+        let dir = temp_dir("told_to_stop");
+        let (mut game, there) = game_at_rest();
+        if own {
+            put_on_stack(&dir, &json!([{"do": "travel", "point": there, "gap": 100}]).to_string());
+        } else {
+            game.mock.set_holds_lease(false);
+            game.call("fly_to", json!({"x": there[0], "y": 0.0, "z": 0.0, "distance": 100})).await.unwrap();
+        }
+        let control = dir.join("daemon.control.json");
+        game.then = Some((5.0, Box::new(move || ask(&control, "test").unwrap())));
+        Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+        assert!((5.0..7.0).contains(&game.time_s), "ended at {} s", game.time_s);
+        assert_eq!(game.stops, usize::from(own));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_that_cannot_move_gives_the_lease_back_in_danger() {
+    let mut game = game_in_sunlight(0.0);
+    run_low_on_fuel(&mut game);
+    game.raiders = vec![("Frail Mycena", [501_505.0, 9_000.0, 0.0], [0.0; 3])];
+    game.hits = vec![(5.0, 26.0)];
+    let (_, log) = watch_game(&mut game, "sealed_refuel", 30, None).await;
+    assert_eq!(named(&log, "mode").last().unwrap()["to"], "Escape");
+    let [(_, true), (until_s, false)] = game.leases[..] else { panic!("{:?}", game.leases) };
+    assert!(until_s < 12.0, "held until {until_s} s");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_that_cannot_move_stays_behind_its_shield_and_leaves_the_lease_free() {
+    // Shot at in sunlight, where a ship that can move flies off.
+    for (cruise_mps, flies) in [(77.7, true), (0.0, false)] {
+        let mut game = game_in_sunlight(cruise_mps);
+        game.raiders = vec![("Frail Mycena", [501_505.0, 9_000.0, 0.0], [0.0, 1_000.0, 0.0])];
+        game.hits = vec![(12.0, 26.0), (15.0, 26.0)];
+        let (_, log) = watch_game(&mut game, "sealed", 90, None).await;
+        let told: Vec<Value> = named(&log, "held_still").iter().map(|what| what["reason"].clone()).collect();
+        let ordered = game.flown_from.len() + game.refused_flights;
+        assert_eq!((ordered > 0, !game.leases.is_empty()), (flies, flies), "{told:?}");
+        let stays = json!(["the ship cannot move and stays where it is", ""]);
+        assert_eq!(json!(told), if flies { json!([]) } else { stays });
+        let modes: Vec<Value> = named(&log, "mode").iter().map(|mode| mode["to"].clone()).collect();
+        assert!(flies || modes == ["Rest", "Escape", "Rest"], "{modes:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_failure_in_the_sun_the_next_cast_waits_until_the_ship_is_in_shade() {
+    let dir = temp_dir("shade_first");
+    let (fails, casts) = (
+        r#"[{"do": "call", "command": "jump", "arguments": {}}]"#,
+        r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#,
+    );
+    put_all_on_stack(&dir, &[("fails", fails), ("casts", casts)]);
+    let mut game = game_in_sunlight(777.0);
+    game.gate = Some(([0.0; 3], 18_000.0));
+    game.fit_cast_gear();
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 200, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(named(&log, "goal_failed")[0]["goal_id"], "fails", "{:?}", named(&log, "goal_failed"));
+    let orders = told(&log, "arbiter");
+    let last = |goal: &str| orders.iter().rfind(|order| order.0 == goal).map(|order| order.1).unwrap();
+    assert!(last("fails") < last("P1:park") && last("P1:park") + 10.0 < last("casts"), "{orders:?}");
+    assert_eq!(told(&log, "mission_done").len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cast_waits_for_the_flight_of_a_more_urgent_mission() {
+    let dir = temp_dir("cast_later");
+    let (mut game, there) = game_at_rest();
+    let flies = json!([{"do": "travel", "point": there, "gap": 100.0}]).to_string();
+    let casts = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
+    put_all_on_stack(&dir, &[("flies", flies.as_str()), ("casts", casts)]);
+    game.fit_cast_gear();
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 200, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let done: Vec<String> = told(&log, "mission_done").into_iter().map(|(goal, _)| goal).collect();
+    assert_eq!(done, ["flies", "casts"], "{:?}", named(&log, "goal_error"));
+    let orders: Vec<String> = told(&log, "arbiter").into_iter().map(|(goal, _)| goal).collect();
+    assert_eq!((orders, game.casts.len()), (vec!["flies".into(), "casts".into()], 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_escape_goes_by_the_overlay_as_it_is_now() {
+    // At 300 K the ship is 200 K short of overheating, and it has 60 km to the next shade.
+    let (dir, long_ago) = (temp_dir("overlay_now"), std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000));
+    let path = dir.join("overlay.toml");
+    let write_first = || {
+        std::fs::write(&path, "avoid_pilots = []\n").unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(long_ago).unwrap();
+    };
+    let write_margin = {
+        let path = path.clone();
+        move || std::fs::write(&path, "min_overheat_margin_k = 250.0\n").unwrap()
+    };
+    // It changes during a session, or between two: the second begins with what the first one was given.
+    for (between, earliest_s) in [(false, 10.0), (true, 0.0)] {
+        write_first();
+        let given = load_overlay_from(&path).unwrap();
+        let mut game = game_in_sunlight(77.7);
+        if between {
+            write_margin();
+        } else {
+            game.then = Some((earliest_s, Box::new(write_margin.clone())));
+        }
+        let _ = std::fs::remove_file(dir.join("watch.ndjson"));
+        let run = watch_session_from(&mut game, &dir, 30, Some(path.clone()), given);
+        let (_, log) = Box::pin(run).await.unwrap();
+        let begun: Vec<f64> = escapes(&log).iter().map(|escape| escape.start).collect();
+        assert!(matches!(begun[..], [at_s] if (earliest_s..earliest_s + 2.0).contains(&at_s)), "{between}: {begun:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_that_failed_aboard_a_ship_that_cannot_move_holds_up_no_other() {
+    let dir = temp_dir("sealed_twice");
+    put_on_stack(&dir, r#"[{"do": "call", "command": "jump", "arguments": {}}]"#);
+    let mut game = game_in_sunlight(0.0);
+    game.gate = Some(([0.0; 3], 18_000.0));
+    let (stack, next) = (dir.join("stack.toml"), dir.join("next.json"));
+    std::fs::write(&next, r#"[{"do": "call", "command": "stop"}]"#).unwrap();
+    let path = next.display().to_string();
+    let entry = crate::stack::StackFileEntry { id: "next".into(), priority: 1, path, params: BTreeMap::new() };
+    let second = crate::stack::StackFile { format: 1, missions: vec![entry] };
+    game.then = Some((20.0, Box::new(move || crate::stack::save_stack_file(&stack, &second).unwrap())));
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 40, None)).await.unwrap();
+    assert_eq!((named(&log, "goal_failed").len(), named(&log, "mission_done").len()), (1, 1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_travel_to_a_point_in_shade_goes_there_from_other_shade() {
+    let point = [500_000.0, 1_500.0, 0.0];
+    let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+    let mission = r#"[{"do": "travel", "point": [500000.0, 1500.0, 0.0], "shade": true}]"#;
+    let (_, log) = watch_game(&mut game, "to_shade", 60, Some(mission)).await;
+    assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_error"));
+    let left_m = norm(sub(point, game.position));
+    assert!(left_m < 110.0, "{left_m:.0} m left");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_travel_to_the_shade_of_an_object_goes_there_from_other_shade() {
+    let mut game = LeapGame::new([508_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+    game.rock = Some(([500_000.0, 0.0, 0.0], 1_000.0));
+    let mission = r#"[{"do": "travel", "target": {"category": "Asteroid"}, "shade": true}]"#;
+    let (_, log) = watch_game(&mut game, "to_its_shade", 60, Some(mission)).await;
+    assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_error"));
+    let left_m = norm(sub([501_300.0, 0.0, 0.0], game.position));
+    assert!(left_m < 110.0, "{left_m:.0} m left");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_goal_goes_on_elsewhere_after_a_group_came_by() {
+    let delegated = r#"[{"do": "wait", "seconds": 90, "parked_ok": 12}]"#;
+    let own = r#"[{"do": "wait", "seconds": 90}, {"do": "shade"}]"#;
+    let back_to_them = r#"[{"do": "travel", "point": [500000.0, 11000.0, 0.0]}]"#;
+    let hit = vec![(9.0, 26.0)];
+    for (mission, hits, ends) in [
+        (delegated, vec![], [1, 0, 0, 0]),
+        (delegated, hit.clone(), [0, 1, 0, 1]),
+        (own, vec![], [1, 0, 0, 0]),
+        (own, hit, [0, 1, 0, 1]),
+        // Without damage, while it turns to leave them.
+        (own, vec![(7.5, 0.0)], [0, 1, 0, 0]),
+        (back_to_them, vec![], [0, 1, 0, 0]),
+    ] {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        let coming = ([500_000.0, 3_000.0, 20_000.0], [0.0, 0.0, -500.0]);
+        game.players = ["First", "Second", "Third"].map(|name| (name, coming.0, coming.1)).into();
+        game.fit_cast_gear();
+        game.hits = hits.clone();
+        let (state, log) = watch_game(&mut game, "a_group", 150, Some(mission)).await;
+        let ended = |name| named(&log, name).len();
+        let failed = named(&log, "goal_failed");
+        let seen = [ended("mission_done"), failed.len(), state.goals.len(), game.plots.len()];
+        assert_eq!(seen, ends, "[done, failed, under way, casts] of {mission}, hits {hits:?}: {failed:?}");
+        assert!(!game.engaged.is_empty(), "{mission} stayed beside them");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_goal_goes_into_shade_beside_players() {
+    let rock = [520_000.0, 0.0, 0.0];
+    let beside_it = |name, y: f64| (name, [521_000.0, y, 0.0], [0.0; 3]);
+    for players in [vec![], vec![beside_it("First", 1_500.0), beside_it("Second", -1_500.0)]] {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], rock, 0.0);
+        (game.rock, game.sunny_k) = (Some((rock, 1_000.0)), 200.0);
+        let is_free = players.is_empty();
+        game.players = players;
+        let (state, log) = watch_game(&mut game, "shade", 60, Some(r#"[{"do": "shade"}]"#)).await;
+        let ends = (named(&log, "mission_done").len(), state.goals.len(), game.flown_from.is_empty());
+        assert_eq!(ends, if is_free { (1, 0, false) } else { (0, 1, true) });
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_drifting_by_does_not_end_a_step_the_leap_could_leave() {
+    let here = [500_000.0, 0.0, 0.0];
+    let step = r#"{"do": "wait", "seconds": 1, "parked_ok": 12}"#;
+    let mission = format!("[{}]", [step; 8].join(", "));
+    for (tag, leap_online, done) in [("drifter", true, 1), ("drifter_no_leap", false, 0)] {
+        let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+        game.players = vec![("Drifter", [500_000.0, 22_900.0, 0.0], [0.0, -14.2, 0.0])];
+        if !leap_online {
+            let offline = json!({"ship_powered": true, "modules": [
+                {"module_id": 102, "name": "Leap", "online": false, "abilities": [
+                    {"ability": "activate_effect", "usable": false, "reason": "offline"}
+                ]}
+            ]});
+            game.mock.set_default("list_abilities", offline);
+        }
+        let (_, log) = watch_game(&mut game, tag, 30, Some(&mission)).await;
+        assert_eq!(named(&log, "mission_done").len(), done, "{tag}: {:?}", named(&log, "contact"));
+        assert_eq!(game.position == here, leap_online, "{tag}: the ship left or stayed");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_daemon_leaps_out_of_a_group_it_could_not_leave_in_time_and_logs_the_verdicts() {
+    let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+    game.players = vec![
+        ("First", [500_000.0, 3_000.0, 0.0], [0.0; 3]),
+        ("Second", [500_000.0, 4_000.0, 0.0], [0.0; 3]),
+        ("Third", [500_000.0, 5_000.0, 0.0], [0.0; 3]),
+    ];
+    let (_, log) = watch_game(&mut game, "group", 60, None).await;
+    assert_eq!(game.engaged.len(), 1);
+    let left = norm(sub(game.position, game.players[0].1));
+    assert!(left > 25_000.0, "stopped {left:.0} m from them");
+    let verdicts = named(&log, "group_fire");
+    let told: Vec<_> = verdicts
+        .iter()
+        .map(|v| (v["verdict"].as_str().unwrap(), v["attackers"].as_array().unwrap().len()))
+        .collect();
+    assert_eq!((told[0], told[told.len() - 1]), (("leave", 3), ("stay", 0)), "{told:?}");
+    assert!(verdicts[0]["death_chance"].as_f64().unwrap() > 0.5);
+    assert!(verdicts[0]["damage_at_escape"].as_f64().unwrap() > 2_100.0);
+    assert!(verdicts[0]["seconds_to_safety"].as_f64().unwrap() > 9.0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_daemon_leaves_a_neighbour_once_the_weapons_file_shows_linked_lasers() {
+    const KNOWN: &str = r#"{"pilots": {"Neighbour": {"Cutting Laser": 4}}}"#;
+    for (tag, written, leaves) in [("weapons", KNOWN, true), ("half_a_file", &KNOWN[..20], false)] {
+        let beside = temp_dir("weapons_file");
+        std::fs::write(beside.join("overlay.toml"), "avoid_pilots = []\n").unwrap();
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.players = vec![("Neighbour", [500_000.0, 3_000.0, 0.0], [0.0; 3])];
+        let weapons = beside.join(crate::overlay::WEAPONS_FILE);
+        game.then = Some((10.0, Box::new(move || std::fs::write(weapons, written).unwrap())));
+        let overlay_path = Some(beside.join("overlay.toml"));
+        let (_, log) = watch_game_with(&mut game, tag, 40, None, overlay_path).await;
+        let _ = std::fs::remove_dir_all(&beside);
+
+        let verdicts = named(&log, "group_fire");
+        let told = |i: usize| (&verdicts[i]["verdict"], &verdicts[i]["attackers"][0]["together"]);
+        assert_eq!(told(0), (&json!("stay"), &Value::Null), "{tag}");
+        if leaves {
+            assert_eq!(told(1), (&json!("leave"), &json!(4.0)));
+            assert_eq!(named(&log, "overlay_reloaded")[0]["known_weapons"], 1);
+            let left_s = game.engaged[0].0;
+            assert!((10.0..20.0).contains(&left_s), "left after {left_s:.1} s");
+        } else {
+            assert_eq!((verdicts.len(), game.engaged.len()), (1, 0));
+            assert_eq!(named(&log, "overlay_refused").len(), 1);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_keeps_out_of_an_avoid_zone_the_overlay_names_while_the_daemon_runs() {
+    const DEN: &str = "[[avoid_zones]]\nname = \"Den\"\nposition = [900000.0, 0.0, 0.0]\nradius_m = 5000.0\n";
+    let here = [500_000.0, 0.0, 0.0];
+    for step in ["travel", "route", "cast"] {
+        for (written, goes) in [(DEN, false), ("avoid_pilots = []\n\n", true)] {
+            let beside = temp_dir("den");
+            let overlay = beside.join("overlay.toml");
+            std::fs::write(&overlay, "avoid_pilots = []\n").unwrap();
+            let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+            let path = overlay.clone();
+            game.then = Some((2.0, Box::new(move || std::fs::write(path, written).unwrap())));
+            let mission = format!(
+                r#"[{{"do": "wait", "seconds": 1, "parked_ok": 12}}, {{"do": "wait", "seconds": 1, "parked_ok": 12}},
+                    {{"do": "wait", "seconds": 1, "parked_ok": 12}}, {{"do": "wait", "seconds": 1, "parked_ok": 12}},
+                    {{"do": "{step}", "point": [900000.0, 0.0, 0.0]}}]"#
+            );
+            let (_, log) = watch_game_with(&mut game, step, 130, Some(&mission), Some(overlay)).await;
+            let _ = std::fs::remove_dir_all(&beside);
+            assert_eq!(named(&log, "overlay_reloaded").len(), 1, "{step}");
+            if goes {
+                assert_eq!(named(&log, "mission_done").len(), 1, "{step}: {:?}", named(&log, "goal_error"));
+            } else {
+                let why = named(&log, "goal_failed")[0]["error"].to_string();
+                assert!(why.contains("avoid zone"), "{step}: {why}");
+                assert_eq!(game.position, here, "{step}");
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_daemon_counts_a_catch_by_our_own_locus_as_arrival_and_ends_a_mission_at_a_strange_one() {
+    let (here, home) = ([172.0e9, 0.0, 0.0], [82.0e9, 0.0, 0.0]);
+    let mission = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
+    for (tag, ours, ended) in [("our_locus", true, "mission_done"), ("trap", false, "goal_failed")] {
+        let mut game = LeapGame::new(here, home, 0.0);
+        game.locus = Some((home, ours));
+        let (_, log) = watch_game(&mut game, tag, 20, Some(mission)).await;
+        let ends = |name: &str| named(&log, name).len();
+        assert_eq!((ends("mission_done"), ends("goal_failed")), (usize::from(ours), usize::from(!ours)));
+        assert_eq!((ends("goal_error"), ends(ended)), (usize::from(!ours), 1), "{tag}");
+        assert_eq!((game.casts.len(), game.flown_from.len()), (1, 0), "{tag}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_daemon_casts_to_another_star_and_ends_the_mission_when_a_hull_stays_behind() {
+    for (tag, distance_m, fails, lays, end) in [
+        ("star", 15.0, None, 1, "mission_done"),
+        ("left_behind", 44.0, None, 1, "goal_failed"),
+        ("nowhere", 15.0, Some("nowhere"), 2, "goal_failed"),
+    ] {
+        let mut game = LeapGame::new([2.0e12, 0.0, 0.0], [0.0; 3], 0.0);
+        (game.laid.torches, game.laid.hulls, game.laid.fails) = (6, vec![("Barge", distance_m)], fails);
+        let dir = temp_dir(tag);
+        put_on_stack(&dir, r#"[{"do": "laid_cast", "system": "SYS-B", "along": ["Barge"]}]"#);
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 20, None)).await.unwrap();
+        let atlas = ghost_world::atlas::Atlas::load(&dir.join("atlas.json")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let count = |name: &str| named(&log, name).len();
+        assert_eq!((count("mission_done") + count("goal_failed"), count(end)), (1, 1), "{tag}");
+        let there = if fails.is_none() { 4 } else { 0 };
+        assert_eq!((game.laid.laid.len(), game.jump_stage()), (lays, there), "{tag}");
+        assert_eq!(atlas.shortest_gate_route(30_000_001, 30_000_002), None, "a cast is no gate");
+        assert_eq!(count("gate_jump"), 0);
+        let landed = named(&log, "cast_completed");
+        assert!(landed.iter().all(|cast| cast["dest_system_id"] == 30_000_002), "{landed:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_daemon_comes_home_from_beyond_a_systems_edge_though_a_cast_misses() {
+    for (tag, misses) in [("home", 0), ("home_at_last", 1)] {
+        let mut game = LeapGame::new([2.0e12, 0.0, 0.0], [0.0; 3], 0.0);
+        (game.laid.torches, game.laid.scatter_m, game.laid.misses) = (9, 9.9e9, misses);
+        let dir = temp_dir(tag);
+        put_on_stack(&dir, r#"[
+            {"do": "laid_cast", "point": [1.0e14, 0, 0]},
+            {"do": "laid_cast", "system": "30000002", "size_ls": 50000}
+        ]"#);
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 40, None)).await.unwrap();
+        let atlas = ghost_world::atlas::Atlas::load(&dir.join("atlas.json")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let errors = named(&log, "goal_error");
+        assert_eq!((named(&log, "mission_done").len(), errors.len()), (1, misses), "{tag}: {errors:?}");
+        assert_eq!((game.system_id(), game.laid.laid.len()), (30_000_002, 2 + misses), "{tag}");
+        assert_eq!(atlas.shortest_gate_route(30_000_001, 30_000_002), None, "a cast is no gate");
+        let between = game.laid.laid.windows(2).map(|lays| lays[1].0 - lays[0].0);
+        let slowest_s = between.fold(0.0, f64::max);
+        assert!(slowest_s < 42.0, "{tag}: {slowest_s:.1} s from one lay to the next");
+    }
+}
+
+/// Watches the game for `ticks` with fight-back on, and a duel policy that says to fight Raider and holds for
+/// `holds_s` more.
+async fn watch_fight(game: &mut LeapGame, tag: &str, holds_s: i64, ticks: u64) -> Vec<Value> {
+    let beside = temp_dir(&format!("{tag}_policy"));
+    let until_s = (now_ms() / 1_000).saturating_add_signed(holds_s);
+    let policy = json!({
+        "schema": "ghost.duel_policy.v1",
+        "valid_until_utc": format!("unix:{until_s}"),
+        "pilots": {"Raider": {"verdict": "fight", "gate_pass": true, "win_p10": 1.0}}
+    });
+    let path = beside.join("policy.json");
+    std::fs::write(&path, policy.to_string()).unwrap();
+    let overlay = beside.join("overlay.toml");
+    std::fs::write(&overlay, format!("fight_back = true\nduel_policy_path = {path:?}\n")).unwrap();
+    let (_, log) = watch_game_with(game, tag, ticks, None, Some(overlay)).await;
+    let _ = std::fs::remove_dir_all(&beside);
+    log
+}
+
+/// A ship with a Railgun that fires with `command`, and Raider 22 km away with this velocity, attacking it.
+fn attacked(command: &str, velocity: Vec3) -> LeapGame {
+    let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+    game.fit_railgun(command);
+    game.players = vec![("Raider", [500_000.0, 0.0, 22_000.0], velocity)];
+    game.attackers = vec!["Raider"];
+    game
+}
+
+/// The hits of the game's Railgun on `ship`, those told and those still on their way.
+fn hits_on(game: &LeapGame, ship: &str) -> usize {
+    let gun = game.gun.as_ref().unwrap();
+    let told = gun.told.iter().filter(|(_, text)| text.contains(&format!("to {ship} - Railgun - Hits")));
+    told.count() + gun.hits.iter().filter(|hit| hit.1 == ship).count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_daemon_fights_by_a_duel_policy_until_its_end_with_a_gun_it_activates_or_aims() {
+    for (tag, holds_s, fires_with, passes, leaves) in [
+        ("policy", 3_600, "activate_module", true, false),
+        ("old_policy", -1, "activate_module", false, true),
+        ("aimed", 3_600, "fire_weapon", true, false),
+    ] {
+        let mut game = attacked(fires_with, [0.0; 3]);
+        let log = watch_fight(&mut game, tag, holds_s, 60).await;
+        let gate = &named(&log, "duel_gate")[0];
+        assert_eq!((&gate["attacker_name"], &gate["gate_pass"]), (&json!("Raider"), &json!(passes)), "{gate}");
+        let left_m = norm(sub(game.position, game.players[0].1));
+        assert_eq!(left_m > 25_000.0, leaves, "{tag}: {left_m:.0} m from the attacker");
+        if let Some(gun) = &game.gun {
+            assert!(!gun.shots.is_empty() && hits_on(&game, "Raider") == gun.shots.len(), "{tag}: {:?}", gun.told);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fight_back_leads_its_shots_at_a_moving_attacker_and_loads_the_gun() {
+    let mut game = attacked("fire_weapon", [70.0, -40.0, 20.0]);
+    game.gun.as_mut().unwrap().loaded = 2;
+    let log = watch_fight(&mut game, "moving_attacker", 3_600, 40).await;
+    let gun = game.gun.as_ref().unwrap();
+    assert!(gun.shots.len() >= 4 && gun.loads >= 1, "{} shots, {} loads", gun.shots.len(), gun.loads);
+    assert_eq!((hits_on(&game, "Raider"), named(&log, "fight_shot").len()), (gun.shots.len(), gun.shots.len()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn fight_back_holds_fire_while_another_player_is_near_the_line() {
+    let mut game = attacked("fire_weapon", [0.0; 3]);
+    // Behind the attacker, and leaving the line at 60 m/s.
+    game.players.push(("Bystander", [500_000.0, 0.0, 30_000.0], [60.0, 0.0, 0.0]));
+    watch_fight(&mut game, "bystander", 3_600, 30).await;
+    // A player has to be 25 m + 3 s at 80 m/s + 250 m from the line of a long shot.
+    let clear_s = (25.0 + 3.0 * 80.0 + 250.0) / 60.0;
+    let shots = &game.gun.as_ref().unwrap().shots;
+    assert!(!shots.is_empty() && shots.iter().all(|shot| shot.0 >= clear_s), "{shots:?}");
+    assert_eq!(hits_on(&game, "Bystander"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fight_back_gets_away_when_the_aimed_gun_cannot_fire() {
+    for tag in ["out_of_slugs", "short_of_capacitor"] {
+        let mut game = attacked("fire_weapon", [0.0; 3]);
+        if tag == "out_of_slugs" {
+            let gun = game.gun.as_mut().unwrap();
+            (gun.loaded, gun.spare) = (0, 0);
+        } else {
+            game.capacitor_mj = 20.0;
+        }
+        watch_fight(&mut game, tag, 3_600, 60).await;
+        let left_m = norm(sub(game.position, game.players[0].1));
+        assert!(game.gun.as_ref().unwrap().shots.is_empty() && left_m > 25_000.0, "{tag}: {left_m:.0} m");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_daemon_leaves_a_gun_that_reaches_it_from_beyond_25_km() {
+    const KNOWN: &str = r#"{
+        "pilots": {"Gunner": {"Long Gun": 2}},
+        "weapons": {"Long Gun": {"range_m": 40000, "damage_by_s": [600, 600, 1200]}}
+    }"#;
+    let beside = temp_dir("long_gun");
+    std::fs::write(beside.join("overlay.toml"), "avoid_pilots = []\n").unwrap();
+    let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+    game.players = vec![("Gunner", [500_000.0, 0.0, 30_000.0], [0.0; 3])];
+    let weapons = beside.join(crate::overlay::WEAPONS_FILE);
+    game.then = Some((5.0, Box::new(move || std::fs::write(weapons, KNOWN).unwrap())));
+    let overlay_path = Some(beside.join("overlay.toml"));
+    let (_, log) = watch_game_with(&mut game, "gunner", 60, None, overlay_path).await;
+    let _ = std::fs::remove_dir_all(&beside);
+    let left = norm(sub(game.position, game.players[0].1));
+    assert!(left > 40_000.0, "stopped {left:.0} m from it: {:?}", named(&log, "contact"));
+    assert_eq!(game.engaged.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_chain_of_loots_does_not_look_dead() {
+    let here = [500_000.0, 0.0, 0.0];
+    let names = ["a", "b", "c", "d", "e", "f"];
+    let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+    let beside = |(name, i)| (name, "Spawn Container", add(here, [0.0, 300.0 * i, 0.0]));
+    game.wrecks = names.into_iter().zip([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).map(beside).collect();
+    game.room_m3 = Some(70.0);
+    let round = r#"[{"do": "wreck_round", "refuel": false}]"#;
+    let (_, log) = watch_game(&mut game, "chain_of_loots", 40, Some(round)).await;
+    assert_eq!((named(&log, "mission_done").len(), &game.looted[..]), (1, &names[..]));
+    assert_eq!(game.flown_from.len(), 0, "a chain without a flight in it");
+}
+
+const ROUNDS: &str = r#"[{"do": "wreck_round", "refuel": false, "repeat": true}]"#;
+
+#[tokio::test(start_paused = true)]
+async fn a_round_that_repeats_leaves_the_ship_to_others_until_new_wrecks_are_due() {
+    let here = [500_000.0, 0.0, 0.0];
+    let wreck = |id, km: f64| (id, "Spawn Container", add(here, [0.0, 1_000.0 * km, 0.0]));
+    let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+    (game.wrecks, game.sealed) = (vec![wreck("first", 0.3), wreck("sealed", 0.6)], vec!["sealed"]);
+    game.exchanges = vec![(100.0 * 60.0, vec![wreck("second", 0.3)])];
+    let dir = temp_dir("rounds");
+    put_on_stack(&dir, ROUNDS);
+    let (state_path, copy) = (dir.join("daemon_state.json"), dir.join("after_the_round.json"));
+    game.then = Some((15.0, Box::new(move || drop(std::fs::copy(state_path, copy)))));
+    Box::pin(watch_session(&mut game, &dir, 20, None)).await.unwrap();
+    assert!(matches!(game.leases[..], [(_, true), (_, false)]), "{:?}", game.leases);
+    let saved = std::fs::read_to_string(dir.join("after_the_round.json")).unwrap();
+    assert!(saved.contains("due_ms"), "a crash would bring the next round forward: {saved}");
+
+    // Another mission flies meanwhile, and a restart does not bring the next round forward.
+    let flight = r#"[{"do": "travel", "point": [503000, 0, 0], "gap": 100}]"#;
+    put_all_on_stack(&dir, &[("flight", ROUNDS), ("trip", flight)]);
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+    assert_eq!(named(&log, "mission_done"), [json!({"goal_id": "trip"})], "{:?}", named(&log, "goal_error"));
+    assert_eq!((named(&log, "round_done").len(), &game.looted[..]), (1, &["first"][..]));
+
+    // It finds only what it knows after 63 minutes, and what is new 40 minutes later.
+    for (until_min, looted) in [(62.5, vec!["first"]), (101.0, vec!["first"]), (102.5, vec!["first", "second"])] {
+        game.pass(until_min * 60.0 - game.time_s).await;
+        Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+        assert_eq!(game.looted, looted, "after {until_min} min");
+    }
+    put_all_on_stack(&dir, &[("trip", flight)]);
+    let (state, log) = Box::pin(watch_session(&mut game, &dir, 5, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let rounds = named(&log, "round_done");
+    assert_eq!(rounds.len(), 3, "{rounds:?}");
+    for (round, (new_wrecks, pace_s)) in rounds.iter().zip([(2, 63.0 * 60.0), (0, 40.0 * 60.0), (1, 63.0 * 60.0)]) {
+        // The time goes by the start of a round, and each took some seconds.
+        let took_s = pace_s - round["next_in_s"].as_f64().unwrap();
+        assert_eq!((&round["found"]["new_wrecks"], (1.0..30.0).contains(&took_s)), (&json!(new_wrecks), true), "{round}");
+    }
+    assert_eq!((named(&log, "goal_removed").len(), state.goals), (1, vec![]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_that_fails_brings_the_ship_home_and_flies_again_when_the_next_is_due() {
+    let home = [500_000.0, 0.0, 0.0];
+    let garden = [128.0e9, 0.0, 0.0];
+    let lookout = json!({"point": garden, "beacons": [add(garden, [0.0, 90_000.0, 0.0])]});
+    let round = json!([{
+        "do": "wreck_round", "refuel": false, "repeat": true, "return_to": home, "lookouts": [lookout]
+    }]);
+    let wreck = |id, km: f64| (id, "Spawn Container", add(garden, [0.0, 0.0, 1_000.0 * km]));
+    let attack = || vec![(150.0, 300.0)];
+    let pursuit = vec![(150.0, 300.0), (152.5, 100.0), (155.0, 100.0), (157.5, 100.0)];
+    for (tag, hits, is_home_shut, visited, errors) in [
+        ("attacked", attack(), false, &["first", "second"][..], &["displaced by escape"][..]),
+        // Again and again, also while it turns for its cast home.
+        ("pursued", pursuit, false, &["first", "second"], &["displaced by escape"]),
+        ("home_shut", attack(), true, &["first", "second"], &["displaced by escape", "unreachable"]),
+        ("no_scanner", vec![], false, &[], &["requires an installed Directional Scanner"]),
+    ] {
+        let mut game = LeapGame::new(home, garden, 72.0);
+        (game.fuel_kg, game.hits) = (5_000.0, hits);
+        game.wrecks = vec![wreck("first", 100.0), wreck("second", 200.0), wreck("third", 300.0)];
+        game.cover = is_home_shut.then_some((home, 80_000.0));
+        if visited.is_empty() {
+            game.strip();
+        }
+        let dir = temp_dir(&format!("rounds_{tag}"));
+        put_on_stack(&dir, &round.to_string());
+        let start_ms = now_ms();
+        let (state, log) = Box::pin(watch_session(&mut game, &dir, 150, None)).await.unwrap();
+        let done = named(&log, "round_done");
+        let [done] = &done[..] else { panic!("{tag}: {done:?} {:?}", named(&log, "arbiter")) };
+        let found = &done["found"];
+        assert_eq!((&found["visited"], &found["returned"]), (&json!(visited), &json!(!is_home_shut)), "{tag}: {done}");
+        let told: Vec<_> = found["errors"].as_array().unwrap().iter().map(|why| why.as_str().unwrap()).collect();
+        let are_told = told.iter().zip(errors).all(|(told, why)| told.contains(why));
+        assert!(told.len() == errors.len() && are_told, "{tag}: {told:?}");
+        assert_eq!(norm(sub(game.position, home)) < 700.0, !is_home_shut, "{tag}: at {:?}", game.position);
+        assert_eq!((state.goals.len(), named(&log, "goal_failed").len()), (1, 0), "{tag}");
+        // The next comes at its time, or sooner after one that met no new wrecks.
+        let pace_min = if visited.is_empty() { 40.0 } else { 63.0 };
+        let due_s = (state.goals[0].next_round().unwrap().due_ms - start_ms) as f64 / 1_000.0;
+        assert!((0.0..10.0).contains(&(due_s - pace_min * 60.0)), "{tag}: due after {due_s} s");
+
+        game.cover = None;
+        game.fit_cast_gear();
+        game.pass((pace_min + 1.0) * 60.0 - game.time_s).await;
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((named(&log, "round_done").len(), game.looted.last()), (2, Some(&"third")), "{tag}");
+        assert!(norm(sub(game.position, home)) < 700.0, "{tag}: at {:?}", game.position);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_that_fails_in_the_sun_ends_in_shade_unless_it_has_a_way_home() {
+    let here = [500_000.0, 0.0, 3_000.0];
+    for (tag, home) in [("stranded", None), ("homeward", Some([500_000.0, 0.0, 9_000.0]))] {
+        let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+        // A sun that heats the ship too little for an escape.
+        (game.rock, game.sun_k, game.sunny_k) = (Some(([500_000.0, 0.0, 0.0], 1_000.0)), 350.0, 200.0);
+        game.strip();
+        let round = json!([{
+            "do": "wreck_round", "refuel": false, "repeat": true, "return_to": home,
+            "lookouts": [{"point": here, "beacons": [add(here, [0.0, 0.0, 90_000.0])]}]
+        }]);
+        let (state, log) = watch_game(&mut game, tag, 90, Some(&round.to_string())).await;
+        let found = &named(&log, "round_done")[0]["found"];
+        assert_eq!((state.goals.len(), &found["returned"]), (1, &json!(home.is_some())), "{tag}: {found}");
+        assert_eq!(found["errors"].as_array().unwrap().len(), 1, "{tag}: {found}");
+        let at = game.position;
+        assert!(home.map_or(game.shaded(), |home| norm(sub(at, home)) < 700.0), "{tag}: at {at:?}");
+        let sought_shade = named(&log, "arbiter").iter().any(|won| won["goal_id"] == "P1:park");
+        assert_eq!(sought_shade, home.is_none(), "{tag}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_that_rests_stays_on_the_stack_when_the_ship_has_to_escape() {
+    let here = [500_000.0, 0.0, 0.0];
+    for (away_m, hits, modes) in [
+        (0.0, vec![(60.0, 300.0)], &["Rest", "Mission", "Rest", "Escape", "Rest"][..]),
+        // The first hit interrupts the round.
+        (5_000.0, vec![(10.0, 300.0), (200.0, 300.0)], &["Rest", "Mission", "Escape", "Rest", "Escape", "Rest"]),
+    ] {
+        let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+        (game.wrecks, game.hits) = (vec![("first", "Spawn Container", add(here, [0.0, away_m, 0.0]))], hits);
+        let dir = temp_dir("rounds_escape");
+        put_on_stack(&dir, ROUNDS);
+        let (state, log) = Box::pin(watch_session(&mut game, &dir, 300, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let entered: Vec<_> = named(&log, "mode").iter().map(|mode| mode["to"].clone()).collect();
+        assert_eq!(entered, modes);
+        let rounds = named(&log, "round_done");
+        assert_eq!((rounds.len(), named(&log, "goal_failed").len(), state.goals.len()), (1, 0, 1), "{rounds:?}");
+        assert_eq!(rounds[0]["found"]["errors"].is_array(), away_m > 0.0, "{rounds:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_that_repeats_does_not_take_the_ship_from_a_mission_that_waits() {
+    let here = [500_000.0, 0.0, 0.0];
+    let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+    (game.printer.borrow_mut().job_s, game.wrecks) = (Some(30.0), vec![("first", "Spawn Container", here)]);
+    let print = json!({"do": "craft", "module_id": PRINTER_ID, "recipe_id": 300, "runs": 5});
+    let mission = json!([print, {"do": "travel", "point": [503000, 0, 0], "gap": 100}]).to_string();
+    let dir = temp_dir("rounds_wait");
+    put_all_on_stack(&dir, &[("trip", mission.as_str()), ("rounds", ROUNDS)]);
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 120, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let order: Vec<_> = log.iter().filter_map(|r| r["name"].as_str().filter(|n| n.ends_with("_done"))).collect();
+    assert_eq!(order, ["mission_done", "round_done"], "{:?}", named(&log, "arbiter"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_that_repeats_waits_while_the_ship_is_in_another_system() {
+    let gate = [500_000.0, 0.0, 0.0];
+    let mut game = LeapGame::new([520_000.0, 0.0, 0.0], gate, 0.0);
+    game.gate = Some((gate, 18_200.0));
+    game.wrecks = vec![("first", "Spawn Container", [520_000.0, 0.0, 300.0])];
+    let dir = temp_dir("rounds_elsewhere");
+    put_all_on_stack(&dir, &[("rounds", ROUNDS), ("trip", r#"[{"do": "jump", "gate_to": "SYS-B"}]"#)]);
+    Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+    assert_eq!((&game.looted[..], game.jump_stage()), (&["first"][..], 4));
+    game.pass(70.0 * 60.0).await;
+    let (state, log) = Box::pin(watch_session(&mut game, &dir, 10, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!((named(&log, "round_done").len(), state.goals.len()), (1, 1), "{:?}", named(&log, "arbiter"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_that_stays_open_is_named_and_one_without_an_answer_ends_the_session() {
+    let gate = [500_000.0, 0.0, 0.0];
+    let mission = r#"[{"do": "jump", "gate_to": "SYS-B"}]"#;
+    for (tag, mute_s) in [("held_jump", f64::INFINITY), ("no_answer", 20.0)] {
+        let mut game = LeapGame::new([520_000.0, 0.0, 0.0], gate, 0.0);
+        game.gate = Some((gate, 18_200.0));
+        game.gate_loads_s = [30.0].into();
+        game.mute_s = mute_s;
+        let dir = temp_dir(tag);
+        put_on_stack(&dir, mission);
+        let ended = Box::pin(watch_session(&mut game, &dir, 60, None)).await;
+        let log = decisions(&dir.join("watch.ndjson"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(named(&log, "slow_answer")[1], json!({"calls": ["jump"], "waited_s": 4}), "{tag}");
+        match ended {
+            Ok(_) => assert_eq!((tag, named(&log, "mission_done").len()), ("held_jump", 1)),
+            Err(err) => {
+                assert_eq!((tag, format!("{err:#}").contains("no answer")), ("no_answer", true), "{err:#}");
+                assert!(game.time_s < 20.0 + 45.0 + 15.0, "ended after {:.0} s", game.time_s);
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_jump_neither_ends_the_session_nor_counts_as_strain_to_escape() {
+    let gate = [500_000.0, 0.0, 0.0];
+    let mut game = LeapGame::new([520_000.0, 0.0, 0.0], gate, 0.0);
+    game.gate = Some((gate, 18_200.0));
+    game.call("jump", json!({"ball_id": "gate-1"})).await.unwrap();
+    let dir = temp_dir("jump_by_hand");
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 25, None)).await.unwrap();
+    let atlas = ghost_world::atlas::Atlas::load(&dir.join("atlas.json")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(game.jump_stage(), 4, "the ticks did not cover the whole jump");
+    let route = atlas.shortest_gate_route(30_000_001, 30_000_002).expect("the atlas knows the gate");
+    assert_eq!(route, [(30_000_002, "SYS-B".to_owned())]);
+    let named = |name: &str| log.iter().filter(|r| r["name"] == name).count();
+    assert_eq!((named("gate_jump"), named("arbiter"), game.plots.len()), (1, 0, 0), "{log:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn daemon_route_flies_one_leap_while_its_goal_repeats_the_order_every_tick() {
+    let start = [500_000.0, 0.0, 0.0];
+    let target = [500_000.0, 0.0, 100_000.0];
+    let route = r#"[{"do": "travel", "point": [500000.0, 0.0, 100000.0], "gap": 1500.0}]"#;
+    // With an empty capacitor the way begins at sublight speed.
+    for (tag, capacitor_mj, flights) in [("route_leap", 250.0, 1), ("route_leap_later", 5.0, 2)] {
+        let mut game = LeapGame::new(start, target, 147.0);
+        game.capacitor_mj = capacitor_mj;
+        let (_, log) = watch_game(&mut game, tag, 160, Some(route)).await;
+        assert_eq!((game.engaged.len(), game.refused_flights), (1, 0), "{tag}");
+        let left = norm(sub(target, game.position));
+        assert!(left < 1_600.0, "{tag}: ended {left:.0} m from the point");
+        assert!(game.flown_from.len() >= flights, "{tag}: {:?}", game.flown_from);
+        assert_eq!(named(&log, "mission_done"), [json!({"goal_id": "flight"})], "{tag}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_flight_is_ordered_once_also_when_the_ship_looks_round_before_it_sets_off() {
+    let start = [500_000.0, 0.0, 0.0];
+    let stops = [[500_000.0, 0.0, 800.0], [500_000.0, 600.0, 800.0]];
+    let to = |point: Vec3| json!({"do": "travel", "point": point, "gap": 100.0});
+    // Another step's flight, still under way when the ship should go back to the last stop.
+    let away = json!({"x": 540_000.0, "y": 0.0, "z": 0.0, "distance": 50.0});
+    let route = json!([
+        to(stops[0]),
+        to(stops[1]),
+        {"do": "call", "command": "fly_to", "arguments": away},
+        {"do": "wait", "seconds": 9, "parked_ok": 12},
+        to(stops[1]),
+    ]);
+    for (looks_round_s, blocked) in [(0.0, 0), (4.0, 0), (4.0, 1)] {
+        let mut game = LeapGame::new(start, stops[0], 90.0);
+        (game.looks_round_s, game.blocked) = (looks_round_s, blocked);
+        let tag = format!("looks_round_{looks_round_s}_{blocked}");
+        let (_, log) = watch_game(&mut game, &tag, 100, Some(&route.to_string())).await;
+        let flights = game.flown_from.len();
+        assert_eq!((named(&log, "mission_done").len(), flights), (1, 4 + blocked), "{tag}");
+        let ends = [game.flown_from[1 + blocked].1, game.position];
+        let left = [0, 1].map(|i| norm(sub(stops[i], ends[i])));
+        assert!(left.iter().all(|m| *m < 151.0), "{tag}: ended {left:.0?} m from the stops");
+        assert!(left[0] > 110.0, "{tag}: {:.0} m, where the first flight had ended", left[0]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_goal_whose_flight_is_blocked_again_ends_with_the_reason() {
+    let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [500_000.0, 0.0, 800.0], 90.0);
+    game.blocked = usize::MAX;
+    let fly = r#"[{"do": "travel", "point": [500000.0, 0.0, 800.0]}]"#;
+    let (state, log) = watch_game(&mut game, "blocked_flight", 40, Some(fly)).await;
+    let failed = named(&log, "goal_failed");
+    assert_eq!((failed.len(), state.goals.len(), game.flown_from.len()), (1, 0, 2), "{log:#?}");
+    assert_eq!(failed[0]["error"], "the flight ended blocked: something is in the way");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_goes_on_after_the_client_loses_the_server_during_a_cast() {
+    let start = [500_000.0, 0.0, 0.0];
+    let stops = [[500_000.0, 0.0, 5.0e10], [500_000.0, 3.0e10, 5.0e10]];
+    let casts = stops.map(|point| json!({"do": "cast", "point": point, "refuel": false}));
+    for (tag, landed) in [("lost_and_landed", true), ("lost_and_broken", false)] {
+        let dir = temp_dir(tag);
+        put_on_stack(&dir, &json!(casts).to_string());
+        let mut game = LeapGame::new(start, stops[0], 0.0);
+        game.lost_s = 15.0;
+        let lost = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap_err();
+        assert!(format!("{lost:#}").contains("No character is in session"), "{lost:#}");
+        game.pass(20.0).await;
+        game.lost_s = f64::INFINITY;
+        assert_eq!((&game.casts[..], game.cast_phase()), (&stops[..1], Some(("formation", 0.0))));
+        if !landed {
+            game.position = start;
+        }
+        let (state, log) = Box::pin(watch_session(&mut game, &dir, 120, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let flown = if landed { vec![stops[0], stops[1]] } else { vec![stops[0], stops[0], stops[1]] };
+        assert_eq!((&game.casts, game.position), (&flown, stops[1]), "{tag}: {log:#?}");
+        assert_eq!(named(&log, "cast_already_there").len(), usize::from(landed), "{tag}");
+        assert_eq!(named(&log, "mission_done").len(), 1, "{tag}: {:?}", state.goals);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn daemon_drops_a_route_out_of_reach_without_moving_the_ship() {
+    let start = [500_000.0, 0.0, 0.0];
+    let mut game = LeapGame::new(start, [128.0e9, 0.0, 0.0], 0.0);
+    let route = r#"[{"do": "travel", "point": [128000000000.0, 0.0, 0.0]}]"#;
+    let (state, _) = watch_game(&mut game, "far_route", 12, Some(route)).await;
+    assert!(state.goals.is_empty(), "{:?}", state.goals);
+    assert_eq!((game.position, game.engaged.len()), (start, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn daemon_tries_a_failed_goal_again_only_when_that_can_help() {
+    const MINE: &str = r#"[{"do": "harvest", "kind": "Grist", "stock": 1, "yields": {"Grist": 1}}]"#;
+    const SHOOT: &str = r#"[{"do": "kite_drill", "types": ["Frail Mycena"]}]"#;
+    const SWITCH: &str = r#"[{"do": "set_module_online", "module": "Leap", "online": false}]"#;
+    for (tag, mission, refusal, attempts) in [
+        ("nothing_to_mine", MINE, "", 1),
+        ("nothing_to_shoot", SHOOT, "", 1),
+        ("no_such_module", SWITCH, "no such module", 2),
+        ("module_busy", SWITCH, "module busy", 5),
+    ] {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        if mission == SHOOT {
+            game.fit_railgun("fire_weapon");
+        }
+        for _ in 0..10 {
+            let refusal = GameError::new(-32000, "game_error", refusal);
+            game.mock.push_error("set_module_online", refusal);
+        }
+        let (state, log) = watch_game(&mut game, tag, 12, Some(mission)).await;
+        assert!(state.goals.is_empty(), "{tag}: {:?}", state.goals);
+        let named = |name: &str| {
+            let named = log.iter().filter(|r| r["name"] == name);
+            named.map(|r| r["payload"].clone()).collect::<Vec<_>>()
+        };
+        let (tries, failed) = (named("goal_error"), named("goal_failed"));
+        assert_eq!((tries.len(), failed.len()), (attempts, 1), "{tag}: {tries:#?}");
+        assert_eq!(failed[0]["attempts"], attempts, "{tag}");
+        assert_eq!(named("mission_done").len(), 0, "{tag}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_log_of_a_harvest_tells_a_watch_what_it_brings_and_when_it_ends() {
+    use crate::when::{Condition, When};
+    let (dir, rock) = (temp_dir("watched"), [500_000.0, 0.0, 0.0]);
+    let mut game = LeapGame::new([501_505.0, 0.0, 0.0], rock, 0.0);
+    game.rock = Some((rock, 325.0));
+    let until = |stock: u32| json!({"do": "harvest", "kind": "Silicate", "stock": stock, "yields": {"Silicate Ore": 1}});
+    put_on_stack(&dir, &json!([until(1), until(6)]).to_string());
+    let (_, decisions) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+    let log = std::fs::read_to_string(dir.join("watch.ndjson")).unwrap();
+    for (condition, text) in [
+        (Condition::FirstCut, " pieces cut so far"),
+        (Condition::Hold { item: "Silicate Ore".into(), amount: 6.0 }, "the hold has 6 Silicate Ore"),
+        (Condition::NothingCutFor { minutes: 0.0 }, "nothing cut for 0 min"),
+        (Condition::MissionDone, "mission flight is done"),
+        (Condition::RaiderWithin { km: 45.0 }, "last step of flight: execute delegated step harvest (2 of 2)"),
+    ] {
+        let mut when = When::new(vec![condition], false, None);
+        when.begin();
+        let news = log.lines().find_map(|line| when.read(line)).map(|news| news.text);
+        assert!(news.as_ref().is_some_and(|news| news.contains(text)), "{news:?}, not {text}: {decisions:#?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_daemon_stops_a_client_from_drawing_as_soon_as_the_ship_has_loaded() {
+    // What the client does before and after, and how many orders it gets.
+    for (before, after, orders) in [("on", "off", 1), ("off", "off", 0), ("always", "always", 1), ("", "", 0)] {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        (game.drawing, game.jumped_s) = (before, Some(-6.2)); // the ship is nowhere until 2.2 s
+        let wait = r#"[{"do": "wait", "seconds": 1, "parked_ok": 12}]"#;
+        let (_, log) = watch_game(&mut game, &format!("drawing_{before}"), 40, Some(wait)).await;
+        assert_eq!((game.drawing, game.calls.get("set_render_off").map_or(0, |n| *n)), (after, orders));
+        assert_eq!(game.calls.contains_key("get_render_off"), !before.is_empty());
+        assert_eq!(named(&log, "mission_done").len(), 1, "{before}: {log:#?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn daemon_that_starts_in_the_middle_of_a_leap_lets_it_go() {
+    let (mut game, _) = game_with_far_shade();
+    game.call("activate_module", json!({"module_id": 102})).await.unwrap();
+    game.advance(5.0);
+    watch_game(&mut game, "orphan_leap", 3, None).await;
+    assert_eq!(game.released.len(), 1);
+    assert_eq!(game.refused_flights, 0);
+}
+
+/// Scripted game that aligns every plot at once and lands every committed cast at `home`.
+struct CastingGame {
+    mock: MockClient,
+    home: Value,
+}
+
+impl GhostClient for CastingGame {
+    async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+        match command {
+            "cast_plot" => {
+                self.mock.set_default(
+                    "get_cast_status",
+                    json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 0.0001}}),
+                );
+            }
+            "cast_commit" => {
+                self.mock.set_default(
+                    "get_cast_status",
+                    json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}),
+                );
+                self.mock.set_default("get_ship_state", self.home.clone());
+            }
+            _ => {}
+        }
+        self.mock.call(command, arguments).await
+    }
+
+    fn kept_temperature(&mut self) -> Option<&mut Option<gmind_client::KeptReply>> {
+        None
+    }
+
+    fn since_landing(&self) -> Option<Duration> {
+        None
+    }
+
+    fn holds_lease(&self) -> bool {
+        self.mock.holds_lease()
+    }
+
+    async fn try_claim(&mut self, controller_id: &str, ttl_seconds: u32) -> Result<Value> {
+        self.mock.try_claim(controller_id, ttl_seconds).await
+    }
+
+    async fn renew(&mut self, ttl_seconds: u32) -> Result<Value> {
+        self.mock.renew(ttl_seconds).await
+    }
+
+    async fn release(&mut self) -> Result<()> {
+        self.mock.release().await
+    }
+
+    async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+        self.mock.wait_event(names, timeout).await
+    }
+}
+
+#[tokio::test]
+async fn queued_bingo_home_casts_home_while_the_stack_file_lists_only_other_missions() {
+    let dir = temp_dir("bingo_home_cast");
+    let survey_path = dir.join("survey.json");
+    let home_path = dir.join("home.json");
+    std::fs::write(&survey_path, r#"[{"do": "cast", "target_id": 600001}]"#).unwrap();
+    std::fs::write(&home_path, r#"[{"do": "cast", "target_id": 600002}]"#).unwrap();
+
+    for (form, home_mission) in [("route", "route".to_owned()), ("file", home_path.display().to_string())] {
+        let run_dir = dir.join(form);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let log_path = run_dir.join("watch.ndjson");
+        let stack_path = run_dir.join("stack.toml");
+        crate::stack::save_stack_file(
+            &stack_path,
+            &crate::stack::StackFile {
+                format: 1,
+                missions: vec![crate::stack::StackFileEntry {
+                    id: "survey-1".into(),
+                    priority: 2,
+                    path: survey_path.display().to_string(),
+                    params: BTreeMap::new(),
+                }],
+            },
+        )
+        .unwrap();
+
+        let ship_at = |x: f64| {
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_001, "position": [x, 0.0, 0.0], "speed": 0.0})
+        };
+        let mut mock = MockClient::new();
+        mock.set_default("get_ship_state", ship_at(500_000.0));
+        mock.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        mock.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+        // 500 kg minus a 170 kg cast is under the 370 kg floor (one 170 kg cast home + 200 kg).
+        mock.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 257.0, "fuel": 500.0}),
+        );
+        mock.set_default("list_ships", json!({"ships": []}));
+        mock.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        mock.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        mock.set_default("get_cast_status", json!({"plotted": false}));
+        mock.set_default("list_abilities", json!({"ship_powered": true, "modules": []}));
+        mock.set_default("list_modules", json!({"modules": []}));
+        mock.set_default("list_cargo", json!({"items": []}));
+        mock.set_default("list_overview", json!({"objects": []}));
+        mock.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+        mock.set_default("list_nearby", json!({"objects": []}));
+        mock.set_default(
+            "get_cast_quote",
+            json!({"castable": true, "arrival": 1.0, "fuel_kg": 170.0, "landing_spread": 50.0, "external_k": 2.7}),
+        );
+        for command in ["cast_plot", "cast_commit", "cast_abort", "stop"] {
+            mock.set_default(command, json!({"ok": true}));
+        }
+        let mut game = CastingGame { mock, home: ship_at(10_000.0) };
+
+        let mut overlay = LocalOverlay::default();
+        overlay.fuel.home_system_id = Some(30_000_001);
+        overlay.fuel.home_point = Some([10_000.0, 0.0, 0.0]);
+        overlay.fuel.home_mission = Some(home_mission);
+
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+        let cfg = DaemonConfig {
+            stack_file: stack_path,
+            control_file: run_dir.join("daemon.control.json"),
+            status_file: run_dir.join("daemon.status.json"),
+            atlas_path: Some(run_dir.join("atlas.json")),
+            overlay_path: None,
+            duel_policy_path: None,
+            fight_back: false,
+            hooks: Vec::new(),
+            detour_hook: None,
+            render_off: false,
+            tick_interval: Duration::ZERO,
+            max_ticks: 4,
+        };
+        run_arbiter_daemon_session(
+            &mut game,
+            &no_connection,
+            &cfg,
+            &overlay,
+            &RunOptions {
+                external_lease_renewer: true,
+                poll_interval: Duration::ZERO,
+                log: Some(sink.clone()),
+                ..RunOptions::default()
+            },
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap();
+        sink.flush();
+        drop(sink);
+
+        let body = std::fs::read_to_string(&log_path).unwrap();
+        let decisions: Vec<String> = body
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|r| r["kind"] == "decision")
+            .map(|r| format!("{} {}", r["name"].as_str().unwrap_or(""), r["payload"]))
+            .collect();
+        let logged = |name: &str| decisions.iter().any(|d| d.starts_with(name));
+        assert!(logged("bingo_home_queued"), "{form}: {decisions:#?}");
+        assert!(!logged("goal_removed"), "{form}: {decisions:#?}");
+        let status = crate::daemon::read_daemon_status(&cfg.status_file).unwrap().unwrap();
+        assert_eq!(
+            status.last_event.as_deref(),
+            Some("goal_done: bingo-home"),
+            "{form}: {decisions:#?}"
+        );
+        let calls = |command: &str| {
+            game.mock.history().iter().filter(|c| c.command == command).count()
+        };
+        assert_eq!(calls("cast_commit"), 1, "{form}: only the trip home may cast");
+        assert_eq!(calls("cast_abort"), 0, "{form}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
