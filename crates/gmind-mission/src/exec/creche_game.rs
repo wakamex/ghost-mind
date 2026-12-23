@@ -17,7 +17,7 @@
 use crate::exec::leap_game::LeapGame;
 use anyhow::{Result, anyhow};
 use ghost_world::shapes::{Vec3, norm, sub};
-use gmind_client::{GameError, GhostClient, KeptReply};
+use gmind_client::{GameError, GhostClient, Kept};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -610,8 +610,8 @@ impl GhostClient for CrecheGame {
         Ok(replies)
     }
 
-    fn kept_temperature(&mut self) -> Option<&mut Option<KeptReply>> {
-        self.ship.kept_temperature()
+    fn kept(&mut self) -> Option<&mut Kept> {
+        self.ship.kept()
     }
 
     fn since_landing(&self) -> Option<Duration> {

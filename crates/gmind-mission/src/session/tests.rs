@@ -1401,7 +1401,7 @@ impl GhostClient for PrinterGame {
         }
     }
 
-    fn kept_temperature(&mut self) -> Option<&mut Option<gmind_client::KeptReply>> {
+    fn kept(&mut self) -> Option<&mut gmind_client::Kept> {
         None
     }
 
@@ -3603,7 +3603,7 @@ impl GhostClient for CastingGame {
         self.mock.call(command, arguments).await
     }
 
-    fn kept_temperature(&mut self) -> Option<&mut Option<gmind_client::KeptReply>> {
+    fn kept(&mut self) -> Option<&mut gmind_client::Kept> {
         None
     }
 

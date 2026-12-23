@@ -18,7 +18,7 @@ use crate::overlay::LocalOverlay;
 use crate::resolve::{parse_vec3, place_told};
 use crate::runner::{POINT_GAP_M, RunOptions};
 use crate::safety::{
-    Fight, SafetyLimits, SafetySnapshot, hull_base, judge_company, snapshot_from_values,
+    Fight, SafetyLimits, SafetySnapshot, hull_base, is_told, judge_company, recall_ships, snapshot_from_values,
 };
 use anyhow::{Context, Result};
 use ghost_world::safety_filter::{
@@ -278,6 +278,8 @@ struct RollingWireState {
     shell: Option<Value>,
     vitals: Option<Value>,
     ships: Option<Value>,
+    /// The last entry that told what a ship is, by ball id.
+    ships_known: HashMap<String, Value>,
     cast_status: Option<Value>,
     dock_status: Option<Value>,
     abilities: Option<Value>,
@@ -1366,7 +1368,10 @@ pub fn replay_wire_logs(
                     state.vitals_due = false;
                     state.vitals = Some(result.clone());
                 }
-                "list_ships" => state.ships = Some(result.clone()),
+                "list_ships" => {
+                    let ships = state.ships.insert(result.clone());
+                    recall_ships(ships, &mut state.ships_known);
+                }
                 "get_cast_status" => state.cast_status = Some(result.clone()),
                 "get_dock_status" => state.dock_status = Some(result.clone()),
                 "list_abilities" => state.abilities = Some(result.clone()),
@@ -1492,7 +1497,8 @@ pub fn replay_wire_logs(
                         .into_iter()
                         .flatten()
                         .filter(|s| {
-                            !s["npc"].as_bool().unwrap_or(false)
+                            is_told(s)
+                                && !s["npc"].as_bool().unwrap_or(false)
                                 && s["pilot_id"].is_null()
                                 && !s["attacking_me"].as_bool().unwrap_or(false)
                                 && !s["targeting_me"].as_bool().unwrap_or(false)
@@ -2447,8 +2453,15 @@ mod tests {
         };
         let look = |ts_ms: u64, around: &[(&str, f64)], attacks: bool| {
             let ship = |(name, distance): &(&str, f64)| {
-                json!({"ball_id": name, "pilot_name": name, "npc": false, "distance": distance,
-                    "attacking_me": attacks})
+                let mut ship = json!({"ball_id": name, "pilot_name": name, "npc": false, "distance": distance,
+                    "attacking_me": attacks});
+                if *name == "Husk" {
+                    // A raider. From 600 s on the game no longer tells so.
+                    let told = ts_ms < 600_000;
+                    (ship["type_name"], ship["npc"]) = (json!(if told { name } else { "" }), json!(told));
+                    (ship["pilot_name"], ship["pilot_id"]) = (Value::Null, Value::Null);
+                }
+                ship
             };
             let ships: Vec<Value> = around.iter().map(ship).collect();
             let at_rest = json!({"ball_id": "self", "in_space": true, "position": [0.0, 0.0, 0.0],
@@ -2477,6 +2490,8 @@ mod tests {
             look(380_000, &[("First", 3_000.0)], false).to_vec(),
             look(500_001, &[("Raider", 3_000.0)], true).to_vec(),
             look(510_000, &[("Raider", 200_000.0)], true).to_vec(),
+            look(599_000, &[("Husk", 3_000.0)], true).to_vec(),
+            look(600_000, &[("Husk", 3_000.0)], true).to_vec(),
             vec![poll(700_000, "list_abilities", bare)],
             look(710_000, &[("Last", 3_000.0)], false).to_vec(),
         ];

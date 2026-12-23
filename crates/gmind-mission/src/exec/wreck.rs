@@ -29,7 +29,7 @@ use crate::exec::nav::{
 };
 use crate::resolve::parse_vec3;
 use crate::runner::RunOptions;
-use crate::safety::{SafetyVerdict, evaluate_inflight, read_safety_snapshot};
+use crate::safety::{SafetyVerdict, evaluate_inflight, list_ships, raiders_in, read_safety_snapshot};
 use crate::step::WreckLookout;
 use anyhow::{Context, Result};
 use ghost_world::shapes::{Vec3, add, norm, parse_id_string, scale, sub};
@@ -92,37 +92,9 @@ pub fn wreck_fd_per_min(type_name: &str, dist_m: f64, cast_over_m: f64) -> f64 {
     yield_fd / (travel_s / 60.0)
 }
 
-async fn nearby_raider_within(client: &mut impl GhostClient, range_m: f64) -> Option<(String, f64)> {
-    let ships = client.call("list_ships", json!({})).await.ok()?;
-    ships["ships"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|s| {
-            let is_npc = s["npc"].as_bool().unwrap_or(false)
-                || s["category_id"].as_i64() == Some(11)
-                || s["category_name"].as_str() == Some("Entity");
-            let is_player = s["pilot_name"]
-                .as_str()
-                .is_some_and(|p| !p.trim().is_empty())
-                && !s["npc"].as_bool().unwrap_or(false);
-            is_npc && !is_player
-        })
-        .filter_map(|s| {
-            let d = s["distance"].as_f64()?;
-            if d > 0.0 && d <= range_m {
-                let name = s["name"]
-                    .as_str()
-                    .filter(|n| !n.trim().is_empty())
-                    .or_else(|| s["type_name"].as_str().filter(|n| !n.trim().is_empty()))
-                    .unwrap_or("NPC raider")
-                    .to_owned();
-                Some((name, d))
-            } else {
-                None
-            }
-        })
-        .min_by(|a, b| a.1.total_cmp(&b.1))
+async fn is_raider_within(client: &mut impl GhostClient, range_m: f64) -> bool {
+    let ships = list_ships(client).await.unwrap_or_default();
+    raiders_in(&ships).any(|raider| raider.distance_m <= range_m)
 }
 
 /// Ids of everything around the ship that is ours, or `None` when the game does not say.
@@ -452,7 +424,7 @@ impl Round {
                 continue;
             }
 
-            if nearby_raider_within(client, WRECK_RAIDER_SKIP_RANGE_M).await.is_some() {
+            if is_raider_within(client, WRECK_RAIDER_SKIP_RANGE_M).await {
                 so_far(ctx).raider_skipped += 1;
                 continue;
             }
@@ -591,6 +563,18 @@ mod tests {
 
     async fn round(game: &mut LeapGame, lookouts: &[Vec3], home: Vec3) -> Value {
         round_with(game, lookouts, home, RunOptions::default()).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_raider_near_a_wreck_counts_when_the_game_no_longer_tells_what_it_is() {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        for (kind, npc) in [("Husk", true), ("", false)] {
+            let ship = json!({"ball_id": "1", "type_name": kind, "npc": npc, "pilot_id": null, "distance": 3_000.0});
+            game.mock.set_default("list_ships", json!({"ships": [ship]}));
+            for (range_m, near) in [(3_100.0, true), (2_900.0, false)] {
+                assert_eq!(is_raider_within(&mut game, range_m).await, near, "{kind:?}");
+            }
+        }
     }
 
     async fn round_with(
@@ -1005,7 +989,7 @@ mod tests {
             json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 2_000.0, "distance": 2_000.0}),
         );
         // First wreck check sees an NPC raider at 25 km -> skipped; second wreck check is clean -> looted.
-        // We queue enough clean list_ships for preflight/travel polls, then one raider on w-high's nearby_raider_within!
+        // We queue enough clean list_ships for preflight/travel polls, then one raider on w-high's is_raider_within!
         client.push_reply("list_ships", json!({"ships": []})); // lookout snap
         client.push_reply("list_ships", json!({"ships": []})); // lookout travel
         client.push_reply("list_ships", json!({"ships": []})); // drain loop snap 1

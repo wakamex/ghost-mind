@@ -42,7 +42,7 @@ use crate::daemon::EventSignals;
 use crate::exec::gun_game::{Gun, Npc};
 use anyhow::{Result, anyhow, bail, ensure};
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
-use gmind_client::{GameError, GhostClient, KeptReply, MockClient};
+use gmind_client::{GameError, GhostClient, Kept, MockClient};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -231,7 +231,7 @@ impl GhostClient for PrinterLink {
         unreachable!()
     }
 
-    fn kept_temperature(&mut self) -> Option<&mut Option<KeptReply>> {
+    fn kept(&mut self) -> Option<&mut Kept> {
         None
     }
 
@@ -529,7 +529,7 @@ pub(crate) struct LeapGame {
     /// Whether the last flight goes around what is in its way.
     pub goes_around: bool,
     last_end: Value,
-    temperature: Option<KeptReply>,
+    kept: Kept,
     /// The clock at `time_s`.
     clock: Instant,
 }
@@ -757,7 +757,7 @@ impl LeapGame {
             hides: |_, _| false,
             goes_around: false,
             last_end: Value::Null,
-            temperature: None,
+            kept: Kept::default(),
             clock: Instant::now(),
         }
     }
@@ -1891,8 +1891,8 @@ impl GhostClient for LeapGame {
         Ok(replies)
     }
 
-    fn kept_temperature(&mut self) -> Option<&mut Option<KeptReply>> {
-        Some(&mut self.temperature)
+    fn kept(&mut self) -> Option<&mut Kept> {
+        Some(&mut self.kept)
     }
 
     fn since_landing(&self) -> Option<Duration> {

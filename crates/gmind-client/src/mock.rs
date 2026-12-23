@@ -1,7 +1,7 @@
 //! Offline scripted `GhostClient` implementation for deterministic unit and mission tests.
 
 use crate::catalog::CatalogSchema;
-use crate::traits::{GameError, GhostClient, KeptReply};
+use crate::traits::{GameError, GhostClient, Kept};
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -327,7 +327,7 @@ impl GhostClient for MockClient {
         )))
     }
 
-    fn kept_temperature(&mut self) -> Option<&mut Option<KeptReply>> {
+    fn kept(&mut self) -> Option<&mut Kept> {
         None
     }
 

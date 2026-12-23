@@ -134,7 +134,7 @@ fn seed_real_stillness_combat_env(client: &mut MockClient, cast_gear_online: boo
                 {"ball_id": "9000000000000000013", "name": "Frail Mycena", "npc": true, "distance": 1508.0, "speed": 60.0, "attacking_me": true, "targeting_me": true},
                 {"ball_id": "9000000000000000014", "name": "Frail Mycena", "npc": true, "distance": 2075.0, "speed": 60.0, "attacking_me": true, "targeting_me": true},
                 {"ball_id": "9000000000000000020", "name": "Own Parked Hull", "npc": false, "owner_id": 1000001, "pilot_id": 1000001, "pilot_name": "Self Pilot", "distance": 2400.0, "speed": 0.0, "attacking_me": false, "targeting_me": false},
-                {"ball_id": "9000000000000000021", "name": "Empty Hull", "npc": false, "owner_id": 1000002, "pilot_id": null, "distance": 300.0, "speed": 0.0, "attacking_me": false, "targeting_me": false}
+                {"ball_id": "9000000000000000021", "name": "Empty Hull", "type_name": "Assembly", "npc": false, "owner_id": 1000002, "pilot_id": null, "distance": 300.0, "speed": 0.0, "attacking_me": false, "targeting_me": false}
             ]
         }),
     );

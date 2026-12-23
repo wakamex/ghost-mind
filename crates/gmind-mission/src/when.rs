@@ -5,7 +5,7 @@
 
 use crate::daemon::now_ms;
 use crate::resolve::{cargo_qty, norm, parse_vec3, sub};
-use crate::safety::{NearbyShipSummary, SafetyLimits, raiders_in, snapshot_from_values};
+use crate::safety::{NearbyShipSummary, SafetyLimits, raiders_in, recall_ships, snapshot_from_values};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -119,6 +119,8 @@ pub struct When {
     cuts: u64,
     pieces: u64,
     cargo: Value,
+    /// The last entry that told what a ship is, by ball id.
+    ships_known: HashMap<String, Value>,
     told: BTreeMap<String, Told>,
     told_ms: u64,
 }
@@ -147,7 +149,10 @@ impl When {
         if !self.live && line.contains(r#""kind":"poll""#) && !line.contains(r#""name":"get_map_info""#) {
             return None;
         }
-        let entry: Value = serde_json::from_str(line).ok()?;
+        let mut entry: Value = serde_json::from_str(line).ok()?;
+        if entry["name"] == "list_ships" {
+            recall_ships(&mut entry["result"], &mut self.ships_known);
+        }
         self.line_ms = entry["ts_ms"].as_u64()?;
         let name = entry["name"].as_str()?;
         let what = if entry["kind"] == "poll" { &entry["result"] } else { &entry["payload"] };
@@ -572,7 +577,10 @@ mod tests {
         let jumped = json!({"to_solar_system_id": 2, "to_solar_system_name": "Beta"});
         let (here, there) = (json!([1.0e9, 0.0, 0.0]), json!([-3.0e9, 0.0, 0.0]));
         let mut empty_hull = player("Nobody", 2.0);
-        empty_hull["pilot_id"] = Value::Null;
+        (empty_hull["pilot_id"], empty_hull["type_name"]) = (Value::Null, json!("Assembly"));
+        // The game has lost the details of this one.
+        let mut lost = raider(3.0);
+        (lost["npc"], lost["type_name"]) = (json!(false), json!(""));
         let mut our_hull = player("Us", 1.0);
         our_hull["pilot_id"] = json!(US);
         let cases = [
@@ -590,6 +598,7 @@ mod tests {
                 vec![
                     ships(1, &[player("Stranger", 5.0)]),
                     ships(2, &[player("Stranger", 60.1), our_hull, empty_hull, raider(3.0)]),
+                    ships(3, &[player("Stranger", 60.1), lost]),
                     ships(3_661, &[player("Stranger", 59.5)]),
                 ],
                 "01:01:01 UTC: player \"Stranger\" 59.5 km away",

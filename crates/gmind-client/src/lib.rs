@@ -23,5 +23,5 @@ pub use registry::{
     instances_in, process_alive, registry_dir, scan_registry, scan_registry_in, select_instance,
 };
 pub use token_store::{TokenRecord, default_token_dir, load_token, save_token};
-pub use traits::{GameError, GhostClient, KeptReply, MAX_BATCH_CALLS, rate_limit_wait};
+pub use traits::{GameError, GhostClient, Kept, KeptReply, MAX_BATCH_CALLS, rate_limit_wait};
 pub use transport::{MAX_REPLY_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES};

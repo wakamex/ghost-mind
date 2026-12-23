@@ -9,7 +9,7 @@ use crate::daemon::now_ms;
 use anyhow::{Context, Result};
 use ghost_world::decision_replay::{DecisionSnapshot, SnapshotKind};
 use ghost_world::safety_filter::{ChainState, RiskEnvelope, SafetyCalibration, WorldState};
-use gmind_client::{GhostClient, KeptReply};
+use gmind_client::{GhostClient, Kept};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -330,8 +330,8 @@ impl<T: GhostClient> GhostClient for LoggingClient<T> {
         }
     }
 
-    fn kept_temperature(&mut self) -> Option<&mut Option<KeptReply>> {
-        self.inner.kept_temperature()
+    fn kept(&mut self) -> Option<&mut Kept> {
+        self.inner.kept()
     }
 
     fn since_landing(&self) -> Option<Duration> {

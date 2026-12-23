@@ -152,6 +152,42 @@ pub(crate) fn raiders_in(ships: &Value) -> impl Iterator<Item = NearbyShipSummar
     entries.filter(|entry| entry["npc"] == true).map(NearbyShipSummary::read)
 }
 
+/// What an entry of `list_ships` tells of the ship itself, and not of this moment.
+const SHIP_DETAILS: [&str; 7] = ["name", "npc", "owner_id", "owner_name", "pilot_id", "pilot_name", "type_name"];
+
+/// Whether an entry of `list_ships` tells what the ship is. Its details can come late, and drop out while it is still
+/// there. The entry then has no type, and `npc: false` and a missing pilot mean nothing.
+pub(crate) fn is_told(entry: &Value) -> bool {
+    entry["type_name"].as_str().is_some_and(|kind| !kind.trim().is_empty())
+}
+
+/// Fills in what a reply to `list_ships` leaves out of the ships in `known`, and adds those it tells of.
+pub(crate) fn recall_ships(ships: &mut Value, known: &mut HashMap<String, Value>) {
+    for entry in ships.get_mut("ships").and_then(Value::as_array_mut).into_iter().flatten() {
+        let Some(ball_id) = parse_id_string(&entry["ball_id"]) else { continue };
+        if is_told(entry) {
+            known.insert(ball_id, entry.clone());
+        } else if let Some(before) = known.get(&ball_id) {
+            for detail in SHIP_DETAILS {
+                entry[detail] = before[detail].clone();
+            }
+        }
+    }
+}
+
+fn recall(client: &mut impl GhostClient, ships: &mut Value) {
+    if let Some(kept) = client.kept() {
+        recall_ships(ships, &mut kept.ships);
+    }
+}
+
+/// The ships around, with what the game has told of them so far.
+pub(crate) async fn list_ships(client: &mut impl GhostClient) -> Result<Value> {
+    let mut ships = client.call("list_ships", json!({})).await?;
+    recall(client, &mut ships);
+    Ok(ships)
+}
+
 /// Default player clearance radius (m) for crafting in sunlit space or with moving players.
 pub const CRAFT_CLEAR_M: f64 = 100_000.0;
 /// Tighter clearance radius (m) for parked non-hostiles when already in verified shade (`< 50 K`).
@@ -1435,7 +1471,7 @@ async fn read_temperature(
     let moving = ship["speed"].as_f64().unwrap_or(0.0) >= CRAFT_PARKED_SPEED_MPS;
     let mut others = ships["ships"].as_array().into_iter().flatten();
     let attacked = others.any(|s| s["attacking_me"] == true || s["targeting_me"] == true);
-    let kept = client.kept_temperature().and_then(|kept| kept.as_ref()).filter(|kept| {
+    let kept = client.kept().and_then(|kept| kept.temperature.as_ref()).filter(|kept| {
         let here = match (place, kept.place) {
             (Some(now), Some(then)) => norm(sub(now, then)) < SAME_PLACE_M,
             (now, then) => now == then,
@@ -1451,9 +1487,9 @@ async fn read_temperature(
     }
     let reply =
         client.call("get_temperature", json!({})).await.context("get_temperature failed")?;
-    if let Some(kept) = client.kept_temperature() {
+    if let Some(kept) = client.kept() {
         let at = Instant::now();
-        *kept = Some(KeptReply { at, ship_item_id, place, reply: reply.clone() });
+        kept.temperature = Some(KeptReply { at, ship_item_id, place, reply: reply.clone() });
     }
     Ok(reply)
 }
@@ -1479,7 +1515,8 @@ pub async fn read_live_tick_batch(
     if new_ship {
         read = read_batch(client, cache).await?;
     }
-    let [ship, shell, vitals, ships] = read;
+    let [ship, shell, vitals, mut ships] = read;
+    recall(client, &mut ships);
 
     let temp = read_temperature(client, &ship, &ships, limits).await?;
     let mut snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
@@ -1598,10 +1635,11 @@ pub async fn read_safety_snapshot(
         .next()
         .context("missing get_vitals reply")?
         .context("get_vitals failed")?;
-    let ships = iter
+    let mut ships = iter
         .next()
         .context("missing list_ships reply")?
         .context("list_ships failed")?;
+    recall(client, &mut ships);
 
     let temp = read_temperature(client, &ship, &ships, limits).await?;
     let mut snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
@@ -1788,8 +1826,9 @@ pub fn snapshot_from_values(
         // Ignore unpiloted empty hulls (e.g. parked depot hulls with explicit `"pilot_id": null`)
         // and our own second owned hulls (e.g. a parked crowned-Shell hull reporting
         // `pilot_id == self_character_id` or `owner_id == self_character_id`), unless actively
-        // targeting or attacking us.
-        let unpiloted = entry.get("pilot_id").is_some_and(Value::is_null);
+        // targeting or attacking us. A ship of which the game does not tell what it is may be a player's: of those
+        // within 100 km in five days of logs 47 were, 46 were raiders, which all attacked, and none was an empty hull.
+        let unpiloted = is_told(entry) && entry.get("pilot_id").is_some_and(Value::is_null);
         let entry_pilot_id = entry["pilot_id"]
             .as_u64()
             .or_else(|| entry["pilot_id"].as_str().and_then(|s| s.parse().ok()));
@@ -2841,8 +2880,8 @@ tier = "hunter"
             &json!({"hull_hp": 2000.0, "hull_damage": 0.0}),
             &json!({
                 "ships": [
-                    {"ball_id": "empty-1", "npc": false, "pilot_id": null, "name": "Empty Hull A", "distance": 120.0, "speed": 0.0},
-                    {"ball_id": "empty-2", "npc": false, "pilot_id": null, "name": "Empty Hull B", "distance": 2_100.0, "speed": 0.0},
+                    {"ball_id": "empty-1", "npc": false, "pilot_id": null, "name": "Empty Hull A", "type_name": "Assembly", "distance": 120.0, "speed": 0.0},
+                    {"ball_id": "empty-2", "npc": false, "pilot_id": null, "name": "Empty Hull B", "type_name": "Assembly", "distance": 2_100.0, "speed": 0.0},
                     {"ball_id": "piloted-1", "npc": false, "pilot_id": 9001, "pilot_name": "LivePilot", "distance": 12_000.0, "speed": 0.0},
                     {"ball_id": "turret-1", "npc": false, "pilot_id": null, "name": "HostileDrone", "distance": 4_000.0, "attacking_me": true}
                 ]
@@ -2854,6 +2893,63 @@ tier = "hunter"
         assert!(snap.nearby_players.iter().any(|p| p.ball_id == "turret-1"));
         assert!(!snap.all_players.iter().any(|p| p.ball_id == "empty-1"));
         assert!(!snap.all_players.iter().any(|p| p.ball_id == "empty-2"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_stays_what_it_was_when_its_details_drop_out() {
+        // Two ways in which the game has listed a ship that it told nothing of.
+        let untold = |ball_id: &str, distance: f64, attacks: bool| {
+            json!({"ball_id": ball_id, "type_name": "", "name": "", "npc": false, "owner_id": 0, "owner_name": "",
+                "pilot_id": null, "pilot_name": null, "resolved": true, "distance": distance, "attacking_me": attacks})
+        };
+        let unresolved = |ball_id: &str, distance: f64| {
+            json!({"ball_id": ball_id, "type_name": null, "name": null, "npc": null, "owner_id": null,
+                "owner_name": null, "pilot_id": null, "pilot_name": null, "resolved": false, "distance": distance})
+        };
+        let told = |ball_id: &str, kind: &str, pilot: Option<&str>| {
+            json!({"ball_id": ball_id, "type_name": kind, "name": "", "npc": kind == "Husk", "owner_id": 9_002,
+                "owner_name": "", "pilot_id": pilot.map(|_| 9_001), "pilot_name": pilot, "resolved": true,
+                "distance": 90_000.0})
+        };
+        let looks = [
+            vec![
+                told("raider", "Husk", None),
+                told("player", "Assembly", Some("Stranger")),
+                told("hull", "Assembly", None),
+                told("boarded", "Assembly", None),
+            ],
+            vec![told("boarded", "Assembly", Some("Boarder"))],
+            vec![
+                untold("raider", 8_600.0, true),
+                untold("hull", 9_000.0, false),
+                untold("boarded", 19_000.0, false),
+                untold("player", 20_000.0, false),
+                untold("new", 21_000.0, false),
+                unresolved("newer", 22_000.0),
+            ],
+        ];
+        let limits = SafetyLimits { flee_raiders: true, ..SafetyLimits::default() };
+        for of_daemon in [false, true] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            let mut cache = StaggeredPollCache::new();
+            let mut last = None;
+            for ships in &looks {
+                game.mock.set_default("list_ships", json!({"ships": ships}));
+                game.pass(1.0).await;
+                last = Some(if of_daemon {
+                    read_live_tick_batch(&mut game, &limits, &mut cache).await.unwrap().0
+                } else {
+                    read_safety_snapshot(&mut game, &limits).await.unwrap()
+                });
+            }
+            let snap = last.unwrap();
+            let players: Vec<_> = snap.all_players.iter().map(|p| (p.ball_id.as_str(), p.name.as_str())).collect();
+            let expected = [("boarded", "Boarder"), ("player", "Stranger"), ("new", ""), ("newer", "")];
+            assert_eq!(players, expected, "{of_daemon}");
+            let attacker = &snap.aggressors[0];
+            assert_eq!((attacker.npc, attacker.label(), attacker.distance_m), (true, "Husk", 8_600.0), "{of_daemon}");
+            assert_eq!(snap.raid.unwrap().raiders, snap.aggressors, "{of_daemon}");
+        }
     }
 
     #[test]

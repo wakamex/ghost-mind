@@ -2,6 +2,7 @@
 
 use anyhow::{Result, anyhow};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -57,6 +58,15 @@ pub struct KeptReply {
     pub reply: Value,
 }
 
+/// What a client keeps from earlier replies.
+#[derive(Debug, Default)]
+pub struct Kept {
+    /// The last temperature reading, for callers that can do without a new one while it holds.
+    pub temperature: Option<KeptReply>,
+    /// The last entry of `list_ships` that told what a ship is, by ball id.
+    pub ships: HashMap<String, Value>,
+}
+
 /// Minimal async client interface shared between live `Client` and offline test clients.
 #[allow(async_fn_in_trait)]
 pub trait GhostClient {
@@ -96,10 +106,9 @@ pub trait GhostClient {
     /// is taken to be empty. A client without a log, as here, drops it.
     fn log_change(&mut self, _name: &str, _key: &str, _payload: Value) {}
 
-    /// Room for the last temperature reading, for callers that can do without a new one while it holds.
-    /// A client without such room has the temperature read at every look. There is no default, because a
-    /// wrapper that forgets to pass this on would go unnoticed.
-    fn kept_temperature(&mut self) -> Option<&mut Option<KeptReply>>;
+    /// What is kept from earlier replies. A client without room for it has everything read at every look. There
+    /// is no default, because a wrapper that forgets to pass this on would go unnoticed.
+    fn kept(&mut self) -> Option<&mut Kept>;
 
     /// Time since the ship last landed from a cast, after which the game keeps hold of it for some
     /// seconds. `None` when this client has heard of no landing. No default either, for the same reason.
