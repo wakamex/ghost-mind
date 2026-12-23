@@ -13,8 +13,9 @@ use crate::duel::{
     normalize_attacker_name,
 };
 use crate::exec::combat::{SHOT_MIN_CAP_MJ, shoot_back};
-use crate::exec::craft::start_job;
+use crate::exec::craft::{is_no_active_job_error, start_job};
 use crate::exec::dock::undock;
+use crate::exec::escape::execute_step_with_guard_resume;
 use crate::exec::fit::fit_collected;
 use crate::exec::nav::{DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M, ensure_within_travel, order_flight};
 use crate::exec::wreck::NextRound;
@@ -23,10 +24,7 @@ use crate::guard::{
     recent_escape_points, record_recent_escape_point, should_cast_for_escape, vary_away_escape_point,
 };
 use crate::mission::mission_sha256;
-use crate::resolve::{SHADE_GAP_M, anti_sun_point};
-use crate::exec::craft::is_no_active_job_error;
-use crate::exec::escape::execute_step_with_guard_resume;
-use crate::resolve::find_cargo_item;
+use crate::resolve::{SHADE_GAP_M, anti_sun_point, find_cargo_item};
 use crate::runner::RunOptions;
 use crate::safety::{
     CRAFT_VERIFIED_SHADE_K, SafetyLimits, SafetySnapshot, company_in, evaluate_backup_decision, stays_in_shade,

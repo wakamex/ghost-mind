@@ -5,8 +5,7 @@
 
 use crate::exec::ExecContext;
 use crate::exec::pace::{Patience, Trend};
-use crate::resolve::resolve_module;
-use crate::resolve::find_cargo_item;
+use crate::resolve::{find_cargo_item, resolve_module};
 use crate::step::ModuleTarget;
 use anyhow::{Context, Result, bail};
 use gmind_client::GhostClient;

@@ -4,13 +4,13 @@
 //! hook is told what stands around the ship and plans the whole way, and the ship keeps close to it.
 
 use crate::exec::ExecContext;
+use crate::exec::flight::{fly_point_guarded, steer_to_object, wait_for_flight_unsuppressed};
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
     DetourQuery, DetourReply, Surroundings, WaypointDetourHook, ensure_arrived, fly_point, order_flight,
 };
 use crate::exec::pace::{Patience, SOON, arrival_due, coast_due};
 use crate::resolve::{parse_vec3, place_told};
-use crate::exec::flight::{fly_point_guarded, steer_to_object, wait_for_flight_unsuppressed};
 use crate::safety::SafetySnapshot;
 use anyhow::{Context, Result, bail};
 use ghost_world::shapes::{Vec3, add, norm, scale, sub};

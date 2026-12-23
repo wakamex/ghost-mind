@@ -2,6 +2,9 @@
 //! clear cast, system scouting, static cast, and Creche exit.
 
 use crate::exec::ExecContext;
+use crate::exec::cast::surroundings_listed;
+use crate::exec::escape::{check_stop_or_combat_signal, handle_inflight_abort};
+use crate::exec::flight::{fly_object_guarded, fly_point_guarded, wait_for_flight_unsuppressed};
 use crate::exec::leap::{Around, LONGEST_LOOK_M, LeapLeg, LegState, coast_tau_s, look_around};
 use crate::exec::pace::{Patience, SOON, Trend, arrival_due, coast_due};
 use crate::group_fire::Exposure;
@@ -9,9 +12,6 @@ use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
 use crate::resolve::{
     ShadeGeometry, compute_anti_sun_shade_point, parse_vec3, place_told, resolve_ability, resolve_target,
 };
-use crate::exec::cast::surroundings_listed;
-use crate::exec::escape::{check_stop_or_combat_signal, handle_inflight_abort};
-use crate::exec::flight::{fly_object_guarded, fly_point_guarded, wait_for_flight_unsuppressed};
 use crate::runner::{POINT_GAP_M, RunOptions};
 use crate::safety::{SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safety_snapshot, see_company};
 use crate::step::Target;

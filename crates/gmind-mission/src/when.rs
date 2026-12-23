@@ -4,8 +4,7 @@
 //! log that grows, and outlasts a restart of the daemon.
 
 use crate::daemon::now_ms;
-use crate::resolve::{norm, parse_vec3, sub};
-use crate::resolve::cargo_qty;
+use crate::resolve::{cargo_qty, norm, parse_vec3, sub};
 use crate::safety::{NearbyShipSummary, SafetyLimits, raiders_in, snapshot_from_values};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};

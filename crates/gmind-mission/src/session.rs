@@ -22,6 +22,7 @@ use crate::daemon::{
     swap_requested, write_daemon_status,
 };
 use crate::duel::{DuelAssessment, DuelPolicy, InFightLensTracker};
+use crate::exec::cast::CAUGHT_BY_OTHERS;
 use crate::exec::combat::NO_TARGET;
 use crate::exec::harvest::summarize_harvest_site_snapshot;
 use crate::exec::laid_cast::LEFT_BEHIND;
@@ -38,7 +39,6 @@ use crate::machines::MachineWork;
 use crate::mission::{mission_sha256, parse_mission_doc_file};
 use crate::overlay::{LocalOverlay, load_overlay_from, overlay_written};
 use crate::resolve::SHADE_GAP_M;
-use crate::exec::cast::CAUGHT_BY_OTHERS;
 use crate::runner::RunOptions;
 use crate::safety::{
     CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K, Fight, LiveTickExtras, SafetyLimits, SafetySnapshot,

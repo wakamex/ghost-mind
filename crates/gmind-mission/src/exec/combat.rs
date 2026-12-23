@@ -7,11 +7,11 @@
 
 use crate::daemon::{now_ms, parse_combat_game_message};
 use crate::exec::ExecContext;
+use crate::exec::escape::{check_stop_or_combat_signal, handle_inflight_abort};
 use crate::exec::leap::LeapLeg;
 use crate::exec::nav::order_flight;
 use crate::exec::pace::{Patience, SOON, wait_for};
 use crate::resolve::{ResolvedModule, parse_vec3, resolve_ability, resolve_module};
-use crate::exec::escape::{check_stop_or_combat_signal, handle_inflight_abort};
 use crate::runner::RunOptions;
 use crate::safety::{NearbyShipSummary, SafetyVerdict, evaluate_inflight, read_safety_snapshot};
 use crate::step::ModuleTarget;

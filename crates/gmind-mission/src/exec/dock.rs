@@ -2,12 +2,12 @@
 //! `loot_with_room`).
 
 use crate::exec::ExecContext;
+use crate::exec::escape::handle_inflight_abort;
+use crate::exec::flight::{Destination, fly_object_guarded, monitor_guided_flight, wait_for_flight_unsuppressed};
 use crate::exec::nav::order_flight;
 use crate::exec::pace::{Patience, SOON};
 use crate::fuel::MIN_LOADABLE_FUEL_STACK_KG;
 use crate::resolve::{ball_id_json_value, resolve_target};
-use crate::exec::escape::handle_inflight_abort;
-use crate::exec::flight::{Destination, fly_object_guarded, monitor_guided_flight, wait_for_flight_unsuppressed};
 use crate::runner::RunOptions;
 use crate::safety::{SafetyVerdict, evaluate_inflight, read_safety_snapshot};
 use crate::step::{ModuleTarget, Target};

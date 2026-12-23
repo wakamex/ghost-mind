@@ -6,6 +6,8 @@
 
 use crate::exec::ExecContext;
 use crate::exec::beam::{Rock, cut};
+use crate::exec::escape::{check_stop_or_combat_signal, handle_inflight_abort};
+use crate::exec::flight::wait_for_flight_unsuppressed;
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
     NoWay, cast_out_cold_space, fly_into_shade, go_beside, order_flight, safe_unit_toward, travel_near,
@@ -16,8 +18,6 @@ use crate::exec::pickup::pick_up;
 use crate::resolve::{
     compute_anti_sun_shade_point, parse_vec3, resolve_mining_module, resolve_target,
 };
-use crate::exec::escape::{check_stop_or_combat_signal, handle_inflight_abort};
-use crate::exec::flight::wait_for_flight_unsuppressed;
 use crate::runner::POINT_GAP_M;
 use crate::safety::{
     SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safety_snapshot,

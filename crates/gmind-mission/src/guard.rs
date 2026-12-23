@@ -6,17 +6,16 @@
 //! escapes, and supports cooling in shade until the safety chain closes so recoverable contacts
 //! (`Heat`, `StrainAndCorruption`) can auto-resume the interrupted mission step.
 
+use crate::exec::cast::CAST_WAY_BLOCKED;
+use crate::exec::flight::wait_for_flight_unsuppressed;
 use crate::exec::leap::LeapLeg;
 use crate::exec::nav::{NoWay, flight_end, order_flight, safe_unit_toward};
 use crate::exec::pace::{Patience, SOON, Trend, up_to};
 use crate::group_fire::{Company, all_round};
 use crate::resolve::{
-    DEFAULT_SHADE_CLEARANCE_M, SHADE_GAP_M, compute_anti_sun_shade_point, find_nearest_occluder,
+    DEFAULT_SHADE_CLEARANCE_M, SHADE_GAP_M, compute_anti_sun_shade_point, find_cargo_item, find_nearest_occluder,
     resolve_ability,
 };
-use crate::exec::cast::CAST_WAY_BLOCKED;
-use crate::exec::flight::wait_for_flight_unsuppressed;
-use crate::resolve::find_cargo_item;
 use crate::runner::{LeaseKeeper, RunOptions};
 use crate::safety::{
     SafetySnapshot, StaggeredPollCache, build_live_world_state, build_live_world_state_cached,
