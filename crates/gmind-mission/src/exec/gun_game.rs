@@ -17,6 +17,8 @@ pub(crate) const SLUG_MJ: f64 = 30.0;
 const ONLINE_S: f64 = 2.6;
 const OFFLINE_S: f64 = 0.2;
 const CYCLE_S: f64 = 4.0;
+/// The game starts the cycle of an order to fire within some 0.35 s, and the weapon looks ready until then.
+const STARTS_S: f64 = 0.2;
 const LOAD_S: f64 = 5.0;
 const MAGAZINE: u32 = 4;
 const NPC_RADIUS_M: f64 = 25.0;
@@ -60,6 +62,8 @@ pub(crate) struct Gun {
     pub spare: u32,
     /// When it can fire again.
     pub ready_s: f64,
+    /// When it starts the cycle of the last order to fire.
+    pub starts_s: f64,
     pub damage: f64,
     /// Orders to fire still to come of which nothing leaves the gun, and those the game refuses.
     pub jams: usize,
@@ -81,6 +85,7 @@ impl Default for Gun {
             loaded: MAGAZINE,
             spare: 46,
             ready_s: 0.0,
+            starts_s: 0.0,
             damage: 142.0,
             jams: 0,
             refusals: 0,
@@ -156,6 +161,9 @@ impl LeapGame {
     fn held_up(&self, gun: &Gun) -> Option<&'static str> {
         if !gun.is_online(self.time_s) {
             Some("offline")
+        } else if self.time_s < gun.starts_s {
+            // An order to fire is under way.
+            None
         } else if self.time_s < gun.ready_s {
             Some("cooldown")
         } else {
@@ -242,10 +250,11 @@ impl LeapGame {
                 if let Some(why) = self.held_up(gun) {
                     panic!("fired at {now_s:.2} s while {why}");
                 }
+                assert!(now_s >= gun.starts_s, "fired at {now_s:.2} s, before the last order started its cycle");
                 assert!(self.capacitor_mj >= SLUG_MJ && !self.leaping(), "fired without the means to");
                 let aim = ["x", "y", "z"].map(|axis| args[axis].as_f64().unwrap());
                 assert!((norm(aim) - 1.0).abs() < 1e-6, "{aim:?}");
-                gun.ready_s = now_s + CYCLE_S;
+                (gun.starts_s, gun.ready_s) = (now_s + STARTS_S, now_s + CYCLE_S);
                 if gun.jams > 0 {
                     gun.jams -= 1;
                     return Some(Ok(json!({"issued": true})));

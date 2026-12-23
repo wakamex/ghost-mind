@@ -50,6 +50,10 @@ pub(crate) const SHOT_MIN_CAP_MJ: f64 = 30.0 + ESCAPE_LEAP_MIN_CAP_MJ;
 const READY_LOOKS: usize = 80;
 /// Time between looks at the ship and its target.
 const LOOK: Duration = Duration::from_secs(1);
+/// Time between looks at a weapon from the time after a shot at which it could fire again after an earlier one,
+/// since the game tells of no weapon that is ready. With a read taking some 25 ms, these looks and those at the
+/// ship stay within the 20 requests a second that the game takes.
+const QUICK: Duration = Duration::from_millis(50);
 /// Two looks at a target this far apart tell how it moves.
 const COURSE: Duration = Duration::from_millis(900);
 /// The game tells of a hit within this time after the slug should be there.
@@ -292,6 +296,8 @@ struct Shot {
     told: Option<Value>,
     /// Time until the weapon could fire again.
     ready_s: Option<f64>,
+    /// Its `drill_shot` record but for `ready_s`, once the drill knows what it did.
+    outcome: Option<Value>,
 }
 
 struct Drill<'a> {
@@ -315,6 +321,10 @@ struct Drill<'a> {
     leap_pulses: usize,
     /// Why the last attempts to fire failed, since a shot.
     misfires: Vec<String>,
+    /// Charges aboard, as the drill counted them after the last shot.
+    slugs: Option<f64>,
+    /// How soon after a shot the weapon could fire again, at the soonest that the drill has seen.
+    ready_after_s: Option<f64>,
     shots: usize,
     hits: usize,
     kills: u32,
@@ -350,6 +360,8 @@ pub async fn execute_kite_drill(
         leaps: true,
         leap_pulses: 0,
         misfires: Vec::new(),
+        slugs: None,
+        ready_after_s: None,
         shots: 0,
         hits: 0,
         kills: 0,
@@ -393,8 +405,10 @@ impl Drill<'_> {
         let mut shot = None;
         loop {
             let settled = self.settle(client, &mut shot, ctx).await;
-            if let Some(shot) = shot.take() {
-                self.record(client, shot, settled.is_ok(), ctx.options.log.as_ref()).await;
+            if let Some(mut fired) = shot.take()
+                && (fired.outcome.is_some() || self.judge(client, &mut fired, settled.is_ok()).await)
+            {
+                fired.log(ctx.options.log.as_ref());
             }
             if let Some(why) = settled? {
                 return Ok(format!("the {weapon} stays \"{why}\""));
@@ -443,7 +457,9 @@ impl Drill<'_> {
     }
 
     /// Waits until the weapon can fire and the course of the target is known, and until it is known what
-    /// `shot` did. Returns what is still missing when the time for that is over.
+    /// `shot` did. The shot counts as soon as that is known, and is logged once the weapon could fire again, or
+    /// at once when it ends the drill, which then waits for nothing more. Returns what is still missing when the
+    /// time for that is over.
     async fn settle(
         &mut self,
         client: &mut impl GhostClient,
@@ -464,6 +480,32 @@ impl Drill<'_> {
                 Some(shot) => shot.follow(client, held_up.is_none()).await,
                 None => true,
             };
+            let misfired = match shot.as_mut() {
+                Some(fired) if known && fired.outcome.is_none() => !self.judge(client, fired, true).await,
+                _ => false,
+            };
+            if misfired {
+                *shot = None;
+            }
+            let done = self.is_done();
+            if let Some(fired) = shot.take_if(|fired| fired.outcome.is_some() && (held_up.is_none() || done)) {
+                // The weapon may still look ready just after an order to fire, before it starts its cycle, but
+                // not as late as the game tells what the shot did.
+                if let Some(ready_s) = fired.ready_s {
+                    self.ready_after_s = Some(self.ready_after_s.map_or(ready_s, |soonest| soonest.min(ready_s)));
+                }
+                fired.log(ctx.options.log.as_ref());
+            }
+            if done {
+                return Ok(None);
+            }
+            // A weapon that cools down may soon be ready, as it was that long after an earlier shot. The drill may
+            // have seen that a pause late, and the next pause may end past it.
+            let since_s = shot.as_ref().map(|fired| fired.at.elapsed().as_secs_f64());
+            let due = since_s.zip(self.ready_after_s).is_some_and(|(since_s, soonest)| {
+                held_up.as_deref() == Some("cooldown") && since_s + 2.0 * pause.as_secs_f64() >= soonest
+            });
+            let wait = if due { QUICK } else { pause };
             if held_up.as_deref() == Some("empty") && !loading {
                 loading = true;
                 if !self.load(client).await {
@@ -483,10 +525,10 @@ impl Drill<'_> {
                 let has_aim = known && self.has_looked_enough();
                 (!has_aim).then(|| "without an aim".into())
             };
-            if missing.is_none() || !patience.lasts(pause) {
+            if missing.is_none() || !patience.lasts(wait) {
                 return Ok(missing);
             }
-            if let Ok(Some(_)) = client.wait_event(&[], pause).await {
+            if let Ok(Some(_)) = client.wait_event(&[], wait).await {
                 looked = None;
             }
         }
@@ -657,7 +699,10 @@ impl Drill<'_> {
     /// Fires. `None` when the game refuses that.
     async fn fire(&mut self, client: &mut impl GhostClient, sight: Sight) -> Option<Shot> {
         let target = self.target.clone()?;
-        let slugs = self.charges(client).await.map(|charges| count(&charges));
+        let slugs = match self.slugs {
+            Some(slugs) => Some(slugs),
+            None => self.charges(client).await.map(|charges| count(&charges)),
+        };
         let after = messages(client).await.map(|told| told.last().and_then(|m| m["time"].as_f64()).unwrap_or(0.0));
         let (aim, flight_s) = aim_at(&sight, self.params.slug_speed_mps)?;
         let [x, y, z] = aim;
@@ -667,26 +712,26 @@ impl Drill<'_> {
             return None;
         }
         let (at, at_ms) = (Instant::now(), now_ms());
-        Some(Shot { at, at_ms, target, sight, aim, flight_s, after, slugs, told: None, ready_s: None })
+        Some(Shot { at, at_ms, target, sight, aim, flight_s, after, slugs, told: None, ready_s: None, outcome: None })
     }
 
-    /// Counts and logs a shot, unless no slug left the weapon. A target that was hit and is gone while the
-    /// ship `stayed` is destroyed.
-    async fn record(
-        &mut self,
-        client: &mut impl GhostClient,
-        shot: Shot,
-        stayed: bool,
-        log: Option<&LogSink>,
-    ) {
-        let told = match shot.told {
-            Some(told) => Some(told),
+    /// Whether the drill has fired all its shots, or destroyed as many targets as it may.
+    fn is_done(&self) -> bool {
+        self.shots >= self.params.max_shots.max(1) || self.params.max_kills.is_some_and(|most| self.kills >= most)
+    }
+
+    /// Counts what `shot` did and keeps its record in it. False when no slug left the weapon. A target that was
+    /// hit and is gone while the ship `stayed` is destroyed.
+    async fn judge(&mut self, client: &mut impl GhostClient, shot: &mut Shot, stayed: bool) -> bool {
+        let told = match &shot.told {
+            Some(told) => Some(told.clone()),
             None => told_after(client, shot.after).await,
         };
         let left = self.charges(client).await.map(|charges| count(&charges));
+        self.slugs = left;
         if told.is_none() && shot.slugs.zip(left).is_some_and(|(before, left)| left >= before) {
             self.misfires.push("no slug left it".into());
-            return;
+            return false;
         }
         self.misfires.clear();
         let told = told.unwrap_or_default();
@@ -699,32 +744,29 @@ impl Drill<'_> {
         self.hits += usize::from(hit);
         self.kills += u32::from(kill);
         self.damage += damage;
-        if let Some(sink) = log {
-            let Sight { at: looked, ship, ship_velocity, target, target_velocity, bearing } = shot.sight;
-            // Where the slug was to meet the target, which is where a target that it destroys leaves its wreck.
-            let meets_at = add(target, scale(target_velocity, (shot.at - looked).as_secs_f64() + shot.flight_s));
-            let shot = json!({
-                "shot": self.shots,
-                "fired_ms": shot.at_ms,
-                "weapon": self.weapon.type_name,
-                "target_ball_id": ball_id,
-                "target_type": ship_type_label(&shot.target),
-                "range_m": norm(sub(target, ship)),
-                "target_mps": norm(target_velocity),
-                "ship_mps": norm(ship_velocity),
-                "ahead_right_up": bearing,
-                "aim": shot.aim,
-                "meets_at": meets_at,
-                "lead_s": shot.flight_s,
-                "hit": hit,
-                "damage": damage,
-                "text": told["text"],
-                "kill": kill,
-                "slugs_left": left,
-                "ready_s": shot.ready_s,
-            });
-            sink.write("decision", "drill_shot", shot);
-        }
+        let Sight { at: looked, ship, ship_velocity, target, target_velocity, ref bearing } = shot.sight;
+        // Where the slug was to meet the target, which is where a target that it destroys leaves its wreck.
+        let meets_at = add(target, scale(target_velocity, (shot.at - looked).as_secs_f64() + shot.flight_s));
+        shot.outcome = Some(json!({
+            "shot": self.shots,
+            "fired_ms": shot.at_ms,
+            "weapon": self.weapon.type_name,
+            "target_ball_id": ball_id,
+            "target_type": ship_type_label(&shot.target),
+            "range_m": norm(sub(target, ship)),
+            "target_mps": norm(target_velocity),
+            "ship_mps": norm(ship_velocity),
+            "ahead_right_up": bearing,
+            "aim": shot.aim,
+            "meets_at": meets_at,
+            "lead_s": shot.flight_s,
+            "hit": hit,
+            "damage": damage,
+            "text": told["text"],
+            "kill": kill,
+            "slugs_left": left,
+        }));
+        true
     }
 }
 
@@ -733,10 +775,22 @@ impl Shot {
     async fn follow(&mut self, client: &mut impl GhostClient, ready: bool) -> bool {
         let since_s = self.at.elapsed().as_secs_f64();
         self.ready_s = ready.then(|| self.ready_s.unwrap_or(since_s));
+        if self.outcome.is_some() {
+            return true;
+        }
         if self.told.is_none() && since_s >= self.flight_s {
             self.told = told_after(client, self.after).await;
         }
         self.told.is_some() || since_s >= self.flight_s + TOLD_WITHIN_S
+    }
+
+    /// Logs the `drill_shot` record, with the time until the weapon could fire again, which is null when the
+    /// drill ended before it could.
+    fn log(self, log: Option<&LogSink>) {
+        if let (Some(mut record), Some(sink)) = (self.outcome, log) {
+            record["ready_s"] = json!(self.ready_s);
+            sink.write("decision", "drill_shot", record);
+        }
     }
 }
 
@@ -1065,6 +1119,8 @@ mod tests {
         assert_eq!((&out["hits"], &out["misses"], &out["damage"]), (&json!(6), &json!(0), &json!(852.0)));
         assert_eq!((&out["ended"], &out["kills"]), (&json!("all shots fired"), &json!(0)));
         assert!(game.engaged.is_empty(), "leapt without a distance to keep");
+        // The drill counts the charges after each shot, and before the first and the load.
+        assert_eq!(game.calls["list_charges"], 8);
         let gun = game.gun.unwrap();
         assert_eq!(gun.loads, 1);
         // The game tells of a hit 0.2 s after it.
@@ -1090,7 +1146,14 @@ mod tests {
             assert!(norm(sub(meets_at, met)) < 5.0, "shot {}: meets at {meets_at:?}, not {met:?}", n + 1);
             near("target_mps", 42.94, 0.5);
             near("lead_s", 0.5 + norm(place) / 8_000.0, 0.05);
-            near("ready_s", if n == 3 { 9.6 } else { 4.2 }, 0.4);
+            // The weapon cools down for 4 s, and loads for 5 s more after the fourth shot. The drill looks at it
+            // often from when it was ready after the shot before, and waits for it no more after its last shot.
+            match n {
+                0 => near("ready_s", 4.2, 0.4),
+                3 => near("ready_s", 9.6, 0.4),
+                5 => assert!(shot["ready_s"].is_null(), "after the last shot: {}", shot["ready_s"]),
+                _ => near("ready_s", 4.05, 0.05),
+            }
             let ahead = shot["ahead_right_up"][0].as_f64().unwrap();
             assert!((ahead + dot(normalize(place).unwrap(), [1.0, 0.0, 0.0])).abs() < 0.01, "{ahead}");
         }
@@ -1122,6 +1185,22 @@ mod tests {
             let killed: Vec<_> = shots.iter().map(|shot| shot["kill"] == true).collect();
             assert_eq!(killed, [false, true, false, true][..shots_fired]);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_ends_once_it_knows_that_its_last_target_is_destroyed() {
+        let mut game = range(&[[0.0, 14_000.0, 0.0]]);
+        game.npcs[0].hull = 250.0;
+        // The shot that destroys the target is the last one loaded, so the weapon would cool down and load.
+        game.gun.as_mut().unwrap().loaded = 2;
+        let (out, shots) = drill(&mut game, json!({"max_kills": 1}), RunOptions::default()).await;
+        let out = out.unwrap();
+        assert_eq!((&out["ended"], &out["kills"]), (&json!("enough targets destroyed"), &json!(1)), "{out}");
+        assert_eq!((&shots[1]["kill"], &shots[1]["ready_s"]), (&json!(true), &Value::Null));
+        let gun = game.gun.unwrap();
+        let told_s = gun.told.iter().rfind(|(_, text)| text.ends_with("Railgun - Hits")).unwrap().0;
+        assert!(game.time_s < told_s + 1.0, "ended {:.2} s after the game told of the hit", game.time_s - told_s);
+        assert_eq!(gun.loads, 0);
     }
 
     #[tokio::test(start_paused = true)]
