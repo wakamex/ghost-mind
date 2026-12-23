@@ -6410,6 +6410,7 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("writer lease"), "{err:#}");
         assert_eq!(refuels(&client), sent);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Scripted printer that holds one job at a time, finished once somebody has looked `looks` times.
