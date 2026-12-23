@@ -5,15 +5,16 @@
 //! every unknown field is refused.
 
 use anyhow::{Context, Result, bail};
+use schemars::{JsonSchema, schema_for};
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 /// A spatial target resolved at runtime by object type, category, Assembly name/ship_item_id,
 /// or explicit ball ID.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Target {
     ByType(TypeTarget),
@@ -44,7 +45,7 @@ impl Target {
 
 /// Target matching an Assembly / ship by stable name (and optional `ship_item_id`) via
 /// `list_ships`, resolving the current session's live `ball_id` safely across server restarts.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AssemblyTarget {
     pub assembly: String,
@@ -55,7 +56,7 @@ pub struct AssemblyTarget {
 }
 
 /// Target matching an Assembly / ship by persistent `ship_item_id` via `list_ships`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShipItemIdTarget {
     pub ship_item_id: u64,
@@ -64,7 +65,7 @@ pub struct ShipItemIdTarget {
 }
 
 /// Target matching the nearest object with `type_name == type`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TypeTarget {
     #[serde(rename = "type")]
@@ -74,7 +75,7 @@ pub struct TypeTarget {
 }
 
 /// Target matching the nearest object with `category_name == category` (for example `"Asteroid"`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CategoryTarget {
     pub category: String,
@@ -84,7 +85,7 @@ pub struct CategoryTarget {
 
 /// A fitted ship module resolved by type name (for example `"Emergency Printer"` or `"Leap"`),
 /// or by legacy numeric `module_id`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum ModuleTarget {
     ByType(ModuleTypeTarget),
@@ -107,7 +108,7 @@ impl ModuleTarget {
 }
 
 /// Explicit object form `{"type": "Emergency Printer"}` for module targets.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModuleTypeTarget {
     #[serde(rename = "type")]
@@ -115,7 +116,7 @@ pub struct ModuleTypeTarget {
 }
 
 /// One lookout vantage point and optional beacon directions for a `wreck_round` step.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WreckLookout {
     pub point: [f64; 3],
@@ -126,7 +127,7 @@ pub struct WreckLookout {
 /// Optional per-step risk-envelope overrides parsed for compatibility with downstream pilots.
 ///
 /// `gmind run` refuses risk-widening overrides; `gmind lint --strict` reports them as errors.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RiskOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,7 +170,7 @@ impl RiskOverrides {
 }
 
 /// One typed mission step. Every variant refuses unknown fields.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "do", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Step {
     Travel {
@@ -178,6 +179,7 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         point: Option<[f64; 3]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 0.0))]
         gap: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shade: Option<bool>,
@@ -185,15 +187,21 @@ pub enum Step {
     Route {
         point: [f64; 3],
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 0.0))]
         gap: Option<f64>,
     },
     Shade {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("exclusiveMinimum" = 0))]
         radius: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 0.0))]
         clearance: Option<f64>,
     },
-    Wait { seconds: f64 },
+    Wait {
+        #[schemars(range(min = 0.0))]
+        seconds: f64,
+    },
     Use {
         #[serde(rename = "type")]
         item_type: String,
@@ -283,6 +291,7 @@ pub enum Step {
         point: Option<[f64; 3]>,
         /// The size of a system the pilot has not been to, where the star map only guesses it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("exclusiveMinimum" = 0))]
         size_ls: Option<f64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         along: Vec<String>,
@@ -307,7 +316,10 @@ pub enum Step {
         log_path: Option<String>,
     },
     CrecheExit {},
-    Recharge { to: f64 },
+    Recharge {
+        #[schemars(extend("exclusiveMinimum" = 0))]
+        to: f64,
+    },
     TakeNearby {
         #[serde(rename = "type")]
         object_type: String,
@@ -328,6 +340,7 @@ pub enum Step {
         kind: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<Target>,
+        #[schemars(extend("exclusiveMinimum" = 0))]
         stock: f64,
         yields: BTreeMap<String, f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -433,6 +446,7 @@ pub enum Step {
         command: String,
         #[serde(default = "default_empty_object")]
         arguments: Value,
+        /// Tells other linters that this may drop the shield. ghost-mind does nothing with it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shield_drop_ok: Option<bool>,
     },
@@ -757,7 +771,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "call",
         executable: true,
-        fields: "command, arguments?",
+        fields: "command, arguments?, shield_drop_ok?",
         summary: "Run a raw catalog command (requires --allow-raw-call; rejected by lint --strict)",
     },
     StepDoc {
@@ -838,382 +852,33 @@ pub const STEP_DOCS: &[StepDoc] = &[
         fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, min_range_m?, max_range_m?, hop_trigger_m?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, offline_after?",
         summary: "ROE-gated NPC kiting drill with Leap pulses, lead ballistics, and player-free line checks",
     },
+    StepDoc {
+        kind: "go_home",
+        executable: true,
+        fields: "system_id? | system_name?, point?, refuel?, shade?",
+        summary: "Cast and jump gate by gate to the home of the overlay's [fuel] table or the one named here, then come to rest in shade",
+    },
 ];
 
-/// Returns a JSON Schema (Draft 2020-12) describing the bare JSON array mission format accepted
-/// by `gmind-mission`, suitable for editor validation and autocompletion.
+/// Returns a JSON Schema (Draft 2020-12) of the JSON array of steps that a mission is, with which an editor can check
+/// and complete one. It comes from the types that read the steps, so it has every kind and field that they take.
 pub fn mission_json_schema() -> Value {
-    use serde_json::json;
-
-    let vec3 = json!({
-        "type": "array",
-        "items": { "type": "number" },
-        "minItems": 3,
-        "maxItems": 3
-    });
-
-    let target_ref = json!({ "$ref": "#/$defs/target" });
-    let module_target_ref = json!({ "$ref": "#/$defs/module_target" });
-
-    let step_variants = vec![
-        json!({
-            "type": "object",
-            "required": ["do"],
-            "properties": {
-                "do": { "const": "travel" },
-                "target": target_ref,
-                "point": vec3,
-                "gap": { "type": "number", "minimum": 0 },
-                "shade": { "type": "boolean" },
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        json!({
-            "type": "object",
-            "required": ["do", "point"],
-            "properties": {
-                "do": { "const": "route" },
-                "point": vec3,
-                "gap": { "type": "number", "minimum": 0 },
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        json!({
-            "type": "object",
-            "required": ["do"],
-            "properties": {
-                "do": { "const": "shade" },
-                "radius": { "type": "number", "exclusiveMinimum": 0 },
-                "clearance": { "type": "number", "minimum": 0 },
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        json!({
-            "type": "object",
-            "required": ["do", "seconds"],
-            "properties": {
-                "do": { "const": "wait" },
-                "seconds": { "type": "number", "minimum": 0 },
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        json!({
-            "type": "object",
-            "required": ["do", "to"],
-            "properties": {
-                "do": { "const": "recharge" },
-                "to": { "type": "number", "exclusiveMinimum": 0 },
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        json!({
-            "type": "object",
-            "required": ["do", "type"],
-            "properties": {
-                "do": { "const": "use" },
-                "type": { "type": "string" },
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        json!({
-            "type": "object",
-            "required": ["do"],
-            "properties": {
-                "do": { "const": "refuel" },
-                "amount": { "type": "integer", "minimum": 0 },
-                "fuel_type": { "type": "string" },
-                "floor_kg": { "type": "number", "minimum": 0 },
-                "to_kg": { "type": "number", "minimum": 0 },
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        json!({
-            "type": "object",
-            "required": ["do", "target"],
-            "properties": {
-                "do": { "const": "dock" },
-                "target": target_ref,
-                "take": { "type": "boolean" },
-                "stay": { "type": "boolean" },
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        json!({
-            "type": "object",
-            "required": ["do"],
-            "properties": {
-                "do": { "const": "undock" },
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        json!({
-            "type": "object",
-            "required": ["do", "type"],
-            "properties": {
-                "do": { "const": "install" },
-                "type": { "type": "string" },
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        json!({
-            "type": "object",
-            "required": ["do", "type"],
-            "properties": {
-                "do": { "const": "install_exterior" },
-                "type": { "type": "string" },
-                "facing": { "type": "string", "enum": ["x+", "x-", "y+", "y-", "up", "down"] },
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        json!({
-            "type": "object",
-            "required": ["do", "type"],
-            "properties": {
-                "do": { "const": "uninstall" },
-                "type": { "type": "string" },
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        json!({
-            "type": "object",
-            "required": ["do", "module"],
-            "properties": {
-                "do": { "const": "set_module_online" },
-                "module": module_target_ref,
-                "online": { "type": "boolean" },
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        json!({
-            "type": "object",
-            "required": ["do", "target"],
-            "properties": {
-                "do": { "const": "board_ship" },
-                "target": target_ref,
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        json!({
-            "type": "object",
-            "required": ["do", "target"],
-            "properties": {
-                "do": { "const": "set_assembly_power" },
-                "target": target_ref,
-                "on": { "type": "boolean" },
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        json!({
-            "type": "object",
-            "required": ["do", "target", "module"],
-            "properties": {
-                "do": { "const": "set_assembly_module_online" },
-                "target": target_ref,
-                "module": module_target_ref,
-                "online": { "type": "boolean" },
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        json!({
-            "type": "object",
-            "required": ["do", "type"],
-            "properties": {
-                "do": { "const": "take_nearby" },
-                "type": { "type": "string" },
-                "count": { "type": "integer", "minimum": 1 },
-                "radius": { "type": "number", "exclusiveMinimum": 0 },
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        json!({
-            "type": "object",
-            "required": ["do"],
-            "properties": {
-                "do": { "const": "loot_nearby" },
-                "type": { "type": "string" },
-                "radius": { "type": "number", "exclusiveMinimum": 0 },
-                "room": { "type": "number", "minimum": 0 },
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        json!({
-            "type": "object",
-            "required": ["do"],
-            "properties": {
-                "do": { "const": "cast" },
-                "gate_to": { "type": "string" },
-                "point": vec3,
-                "target_id": { "type": "integer", "minimum": 1 },
-                "refuel": { "type": "boolean" },
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        json!({
-            "type": "object",
-            "required": ["do"],
-            "properties": {
-                "do": { "const": "laid_cast" },
-                "system": { "type": "string" },
-                "point": vec3,
-                "size_ls": { "type": "number", "exclusiveMinimum": 0 },
-                "along": { "type": "array", "items": { "type": "string" } },
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        json!({
-            "type": "object",
-            "required": ["do"],
-            "properties": {
-                "do": { "const": "jump" },
-                "gate_to": { "type": "string" },
-                "target": target_ref,
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        json!({
-            "type": "object",
-            "required": ["do", "kind", "stock", "yields"],
-            "properties": {
-                "do": { "const": "harvest" },
-                "kind": { "type": "string" },
-                "target": target_ref,
-                "stock": { "type": "number", "exclusiveMinimum": 0 },
-                "yields": { "type": "object", "additionalProperties": { "type": "number" } },
-                "max_cuts": { "type": "integer", "minimum": 1 },
-                "cut_s": { "type": "integer", "minimum": 1 },
-                "max_rock_s": { "type": "integer", "minimum": 1 },
-                "search_range_m": { "type": "number", "exclusiveMinimum": 0 },
-                "require_clear_exit": { "type": "array" },
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        json!({
-            "type": "object",
-            "required": ["do", "recipe_id"],
-            "properties": {
-                "do": { "const": "craft" },
-                "module": module_target_ref,
-                "recipe_id": { "type": "integer", "minimum": 1 },
-                "runs": { "type": "integer", "minimum": 1 },
-                "keep": { "type": "array", "items": { "type": "string" } },
-                "fit": { "type": "boolean" },
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        json!({
-            "type": "object",
-            "required": ["do", "command"],
-            "properties": {
-                "do": { "const": "call" },
-                "command": { "type": "string" },
-                "arguments": { "type": "object" },
-                "note": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-    ];
-
-    json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "gmind mission",
-        "description": "Portable EVE Frontier Ghost Protocol mission array",
-        "type": "array",
-        "minItems": 1,
-        "items": {
-            "oneOf": step_variants
-        },
-        "$defs": {
-            "target": {
-                "oneOf": [
-                    {
-                        "type": "object",
-                        "required": ["type"],
-                        "properties": {
-                            "type": { "type": "string" },
-                            "max_distance": { "type": "number", "exclusiveMinimum": 0 }
-                        },
-                        "additionalProperties": false
-                    },
-                    {
-                        "type": "object",
-                        "required": ["category"],
-                        "properties": {
-                            "category": { "type": "string" },
-                            "max_distance": { "type": "number", "exclusiveMinimum": 0 }
-                        },
-                        "additionalProperties": false
-                    },
-                    {
-                        "type": "object",
-                        "required": ["assembly"],
-                        "properties": {
-                            "assembly": { "type": "string" },
-                            "ship_item_id": { "type": "integer", "minimum": 1 },
-                            "max_distance": { "type": "number", "exclusiveMinimum": 0 }
-                        },
-                        "additionalProperties": false
-                    },
-                    {
-                        "type": "object",
-                        "required": ["ship_item_id"],
-                        "properties": {
-                            "ship_item_id": { "type": "integer", "minimum": 1 },
-                            "max_distance": { "type": "number", "exclusiveMinimum": 0 }
-                        },
-                        "additionalProperties": false
-                    },
-                    {
-                        "type": "string",
-                        "description": "Explicit ball_id (discouraged in portable missions; rotates on server restart)"
-                    }
-                ]
-            },
-            "module_target": {
-                "oneOf": [
-                    {
-                        "type": "string",
-                        "description": "Module type or group name, such as Emergency Printer"
-                    },
-                    {
-                        "type": "object",
-                        "required": ["type"],
-                        "properties": {
-                            "type": { "type": "string" }
-                        },
-                        "additionalProperties": false
-                    },
-                    {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Legacy numeric module_id (discouraged in portable missions)"
-                    }
-                ]
-            }
+    let mut schema = json!(schema_for!(Vec<Step>));
+    schema["title"] = json!("gmind mission");
+    schema["description"] = json!("Portable EVE Frontier Ghost Protocol mission array");
+    schema["minItems"] = json!(1);
+    // What a step of any kind can have besides its own fields.
+    let mut common = json!(schema_for!(RiskOverrides))["properties"].take();
+    common["note"] = json!({"type": ["string", "null"]});
+    for kind in schema["$defs"]["Step"]["oneOf"].as_array_mut().into_iter().flatten() {
+        if let Some(doc) = STEP_DOCS.iter().find(|doc| kind["properties"]["do"]["const"] == doc.kind) {
+            kind["description"] = json!(doc.summary);
         }
-    })
+        for (name, field) in common.as_object().into_iter().flatten() {
+            kind["properties"][name] = field.clone();
+        }
+    }
+    schema
 }
 
 /// Refuses a mission that never ends, where nothing would fly it more than once.
@@ -1409,6 +1074,31 @@ mod tests {
                 }
             }
             read(&format!("[{step}}}]")).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_schema_and_the_list_of_steps_have_every_kind_and_field_that_a_mission_can_have() {
+        let schema = mission_json_schema();
+        let kinds = schema["$defs"]["Step"]["oneOf"].as_array().unwrap();
+        assert_eq!(kinds.len(), STEP_DOCS.len());
+        for kind in kinds {
+            let name = kind["properties"]["do"]["const"].as_str().unwrap();
+            let doc = STEP_DOCS.iter().find(|doc| doc.kind == name).unwrap_or_else(|| panic!("{name} is not listed"));
+            assert_eq!(kind["description"], doc.summary);
+            let words: Vec<&str> = doc.fields.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
+            // The reader names every field of a kind when it meets one that it does not know.
+            let refusal = serde_json::from_value::<Step>(json!({"do": name, "?": 0})).unwrap_err().to_string();
+            let (_, fields) = refusal.split_once("expected").unwrap_or_default();
+            let fields: Vec<&str> = fields.split('`').skip(1).step_by(2).collect();
+            for field in &fields {
+                assert!(words.contains(field), "{name}: the list leaves out {field}");
+            }
+            let common = RISK_KEYS.iter().chain(&["note", "do"]);
+            let mut expected: Vec<&str> = fields.into_iter().chain(common.copied()).collect();
+            expected.sort_unstable();
+            let in_schema: Vec<&String> = kind["properties"].as_object().unwrap().keys().collect();
+            assert_eq!(in_schema, expected, "{name}");
         }
     }
 

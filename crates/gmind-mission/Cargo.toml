@@ -14,6 +14,7 @@ fips204.workspace = true
 getrandom.workspace = true
 ghost-world = { path = "../ghost-world" }
 gmind-client = { path = "../gmind-client" }
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

@@ -169,7 +169,7 @@ fn steps_and_doctor_run_offline() {
     assert!(schema.status.success());
     let schema_json: serde_json::Value = serde_json::from_slice(&schema.stdout).unwrap();
     assert_eq!(schema_json["type"], "array");
-    assert!(schema_json["items"]["oneOf"].as_array().is_some_and(|a| a.len() >= 15));
+    assert_eq!(schema_json["$defs"]["Step"]["oneOf"].as_array().map(Vec::len), parsed.as_array().map(Vec::len));
 
     let doc = Command::new(gmind_bin())
         .args(["doctor", "--json"])
