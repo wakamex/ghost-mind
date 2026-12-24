@@ -7,8 +7,9 @@
 //! `return_to`. A leg longer than `cast_over_m` goes by cast, and the ship flies only what is left after
 //! landing. Near a lookout it scans from where it lands, also when that is 20 or 50 km beside it.
 //!
-//! The ship loots beside raiders as long as they could not kill it, by what [`Raid`] adds up. A wreck where they could
-//! is put off until the others within reach of the Leap are looted, and given up when they still can by then.
+//! The ship loots beside raiders as long as they could not kill it, by what [`Raid`] adds up, even while they shoot. A
+//! wreck where they could is put off until the others within reach of the Leap are looted, and given up when they still
+//! can by then.
 //!
 //! A scan shows wrecks at any distance about 1.1 s after it starts, and may stop showing them 3.3 s
 //! later, long before it ends. So the round looks whenever something comes into view during a scan, and

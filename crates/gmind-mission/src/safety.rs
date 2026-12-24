@@ -43,7 +43,8 @@ pub struct SafetyLimits {
     /// Whether raiders who could kill the ship before a cast gets it away are a reason to leave even before they
     /// attack. Only for a harvest that has not cut anything yet.
     pub flee_raiders: bool,
-    /// Whether raiders who could not are no reason to leave even when they attack. Only for a mission from its drill on.
+    /// Whether raiders who could not are no reason to leave even when they attack. Only for a wreck round, and for a mission
+    /// from its drill on.
     pub stands_raiders: bool,
     /// Maximum tolerated shell injury points before refusing flight.
     pub max_shell_injuries: f64,

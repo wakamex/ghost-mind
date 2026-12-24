@@ -1718,9 +1718,14 @@ pub(crate) fn flees_raiders(goals: &[ActiveGoal], solar_system_id: u64) -> bool 
     matches!(first_step(goals, solar_system_id), Some(Step::Harvest { .. }))
 }
 
-/// Whether a goal is at its drill or past it, so that raiders who attack the ship are no reason to leave by themselves.
-/// They are for a drill that breaks off when its targets lock the ship, and for what comes after it.
+/// Whether raiders who attack the ship are no reason to leave by themselves: for a goal that is at a wreck round, or at its
+/// drill or past it. They are for a drill that breaks off when its targets lock the ship, and for what comes after it.
 pub(crate) fn stands_raiders(goal: &GoalKind) -> bool {
+    if let Some(GoalKind::DelegatedStep { step, .. }) = current_step(goal)
+        && matches!(**step, Step::WreckRound { .. })
+    {
+        return true;
+    }
     let flown = match goal {
         GoalKind::Sequence { steps, cursor } => &steps[..steps.len().min(cursor + 1)],
         step => std::slice::from_ref(step),
@@ -2286,10 +2291,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_goal_stands_raiders_from_a_drill_on_unless_that_breaks_off_when_they_lock_the_ship() {
+    fn a_goal_stands_raiders_in_a_round_and_from_a_drill_on_unless_that_breaks_off_when_they_lock_the_ship() {
         let (wait, drill) = (r#"{"do": "wait", "seconds": 5}"#, r#"{"do": "kite_drill"}"#);
-        let breaks_off = r#"{"do": "kite_drill", "break_on_lock": true}"#;
+        let (breaks_off, round) = (r#"{"do": "kite_drill", "break_on_lock": true}"#, r#"{"do": "wreck_round"}"#);
         for (steps, expected) in [
+            ([wait, round, wait], [false, true, false]),
+            ([drill, round, wait], [true, true, true]),
+            ([breaks_off, round, wait], [false, true, false]),
             ([wait, drill, wait], [false, true, true]),
             ([drill, breaks_off, wait], [true, false, false]),
             ([breaks_off, wait, drill], [false, false, true]),

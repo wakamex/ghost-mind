@@ -2296,6 +2296,14 @@ async fn the_ship_gets_away_while_the_game_still_works_on_an_order() {
     }
 }
 
+/// Raiders who could kill the ship are beside it from this time on, for 100 s.
+fn strong_raiders_come(at_s: f64) -> Vec<(f64, Change)> {
+    vec![
+        (at_s, |game| game.raiders = vec![("Shambler", game.position, [0.0; 3]); 6]),
+        (at_s + 100.0, |game| game.raiders.clear()),
+    ]
+}
+
 /// A step does not leave the ship alone either while it waits for such an answer.
 #[tokio::test(start_paused = true)]
 async fn the_ship_gets_away_while_a_step_waits_for_an_order_on_the_hold() {
@@ -2315,7 +2323,7 @@ async fn the_ship_gets_away_while_a_step_waits_for_an_order_on_the_hold() {
         let mut game = game_in_sunlight(777.0);
         (game.hold_slow_s, game.holds_back, game.sunny_k) = (10.0, holds_back, 200.0);
         game.wrecks = vec![("wreck", "Wreck", [501_505.0, 1_000.0, 0.0])];
-        game.raiders = vec![("Frail Mycena", [501_505.0, 9_000.0, 0.0], [0.0, 1_000.0, 0.0])];
+        game.later = strong_raiders_come(hit_s - 0.5);
         game.hits = vec![(*hit_s, 26.0), (hit_s + 3.0, 26.0)];
         if let Some(prepare) = prepare {
             prepare(&mut game);
@@ -4103,7 +4111,7 @@ async fn a_round_that_fails_brings_the_ship_home_and_flies_again_when_the_next_i
         ("no_scanner", vec![], false, &[], &["requires an installed Directional Scanner"]),
     ] {
         let mut game = LeapGame::new(home, garden, 72.0);
-        (game.fuel_kg, game.hits) = (5_000.0, hits);
+        (game.fuel_kg, game.hits, game.later) = (5_000.0, hits, strong_raiders_come(149.0));
         game.wrecks = vec![wreck("first", 100.0), wreck("second", 200.0), wreck("third", 300.0)];
         game.cover = is_home_shut.then_some((home, 80_000.0));
         if visited.is_empty() {
@@ -4153,6 +4161,7 @@ async fn a_round_that_cannot_go_on_at_one_lookout_flies_to_the_next() {
         let begin = || {
             let mut game = LeapGame::new(home, north, 72.0);
             (game.fuel_kg, game.hits, game.reach_m) = (5_000.0, hits.clone(), reach_m);
+            game.later = strong_raiders_come(149.0);
             let wreck = |id, km: f64| (id, "Spawn Container", add(north, [0.0, 0.0, 1_000.0 * km]));
             game.wrecks = vec![wreck("first", 100.0), wreck("second", 200.0), wreck("third", 300.0)];
             game.wrecks.push(("next", "Spawn Container", south));
@@ -4186,6 +4195,30 @@ async fn a_round_that_cannot_go_on_at_one_lookout_flies_to_the_next() {
             assert!(left_out.starts_with("North: ") && left_out.contains(why), "{left_out}");
             assert_eq!((&game.looted[..], report.escapes), (looted, 1));
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_loots_on_while_raiders_shoot_who_could_not_kill_the_ship() {
+    let here = [500_000.0, 0.0, 0.0];
+    let at = |km: f64| add(here, [0.0, 0.0, 1_000.0 * km]);
+    let four_mycenas: Change = |game| game.raiders = vec![("Frail Mycena", game.position, [0.0; 3]); 4];
+    let round = r#"[{"do": "wreck_round", "refuel": false}]"#;
+    for (tag, later, looted) in [
+        ("weak_raiders", vec![(1.0, four_mycenas)], &["first", "beside", "farther"][..]),
+        ("strong_raiders", strong_raiders_come(1.0), &["first"]),
+    ] {
+        let mut game = LeapGame::new(here, at(1.0), 0.0);
+        game.sunny_k = 200.0;
+        let wrecks = [("first", 1.0), ("beside", 2.2), ("farther", 34.0)];
+        game.wrecks = wrecks.map(|(id, km)| (id, "Spawn Container", at(km))).into();
+        (game.hits, game.later) = ((1..30).map(|n| (3.0 * f64::from(n), 26.0)).collect(), later);
+        let (_, log) = watch_game(&mut game, tag, 100, Some(round)).await;
+        assert_eq!(game.looted, looted, "{tag}: {:?}", named(&log, "goal_error"));
+        // They shoot from 3 s on, and are a reason to leave once the round is over.
+        let from_s = told(&log, "mission_done").first().map_or(3.0, |done| done.1);
+        let left_s: Vec<f64> = escapes(&log).iter().map(|span| span.start).collect();
+        assert!(left_s.len() == 1 && (from_s..from_s + 4.0).contains(&left_s[0]), "{tag}: {left_s:?}, not from {from_s} s");
     }
 }
 
@@ -4249,6 +4282,7 @@ async fn a_round_that_rests_stays_on_the_stack_when_the_ship_has_to_escape() {
     ] {
         let mut game = LeapGame::new(here, [0.0; 3], 0.0);
         (game.wrecks, game.hits) = (vec![("first", "Spawn Container", add(here, [0.0, away_m, 0.0]))], hits);
+        game.later = strong_raiders_come(9.0);
         let dir = temp_dir("rounds_escape");
         put_on_stack(&dir, ROUNDS);
         let (state, log) = Box::pin(watch_session(&mut game, &dir, 300, None)).await.unwrap();
