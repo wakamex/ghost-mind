@@ -383,6 +383,7 @@ async fn wait_for_fuel(
 /// What a refuelling is to load. By default it fills the bays with the best fuel in the hold that they take.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FuelWanted<'a> {
+    /// One load of this much, or with 0 of as much as fits.
     pub amount: Option<u64>,
     pub fuel_type: Option<&'a str>,
     /// Loads nothing when the bays hold this much already.
@@ -460,7 +461,6 @@ pub async fn execute_refuel(
             skipped.insert(stack);
         }
         last = reply;
-        // An amount is one load.
         if amount.is_some() && loads > 0 {
             break;
         }

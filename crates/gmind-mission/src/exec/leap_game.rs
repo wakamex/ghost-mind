@@ -396,6 +396,8 @@ pub(crate) struct LeapGame {
     /// How much fuel the ship takes, and how much more of it the hold has.
     pub tank_kg: f64,
     pub hold_kg: f64,
+    /// How much of that one stack holds, and so one load brings at most.
+    pub stack_kg: f64,
     /// What the game's own steering left on the pitch axis.
     pub pitch: f64,
     /// Time an order takes to reach the ship.
@@ -730,6 +732,7 @@ impl LeapGame {
             fuel_kg: 900.0,
             tank_kg: f64::INFINITY,
             hold_kg: 0.0,
+            stack_kg: f64::INFINITY,
             pitch: 0.0,
             order_s: 0.25,
             limit_shown_s: 0.35,
@@ -1672,14 +1675,15 @@ impl LeapGame {
                 {"id": SYS_B, "name": "SYS-B", "stargate_jumps": self.laid.by_gates.then_some(1)}
             ]}),
             "list_cargo" if self.hold_kg > 0.0 => {
-                json!({"items": [{"item_id": 5_003, "type_name": "D-Fuel", "quantity": self.hold_kg}]})
+                let stack_kg = self.hold_kg.min(self.stack_kg);
+                json!({"items": [{"item_id": 5_003, "type_name": "D-Fuel", "quantity": stack_kg}]})
             }
             "refuel" if !self.emptying.is_empty() => {
                 let why = "The game refused it (CustomNotify); the same call fails again until the situation changes";
                 return Some(Err(anyhow!(GameError::new(-32000, "client", why))));
             }
             "refuel" if self.hold_kg > 0.0 => {
-                let amount = self.hold_kg.min(self.tank_kg - self.fuel_kg);
+                let amount = self.hold_kg.min(self.stack_kg).min(self.tank_kg - self.fuel_kg);
                 (self.fuel_kg, self.hold_kg) = (self.fuel_kg + amount, self.hold_kg - amount);
                 json!({"loads": 1, "amount": amount})
             }

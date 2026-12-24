@@ -308,7 +308,8 @@ async fn live_wire_replay_mission1_refuel_cast_harvest_and_cooldown_return_cast(
     client.push_error("get_direction", gone);
     client.set_default("get_collision_shapes", json!({"shapes": []}));
 
-    // Step 0 pre-cast refuel: first load pending: true, second hits CustomNotify (bays now full).
+    // Step 0 refuels first, as the quote does not tell how much the cast takes: first load pending: true, second hits
+    // CustomNotify (bays now full).
     client.push_reply(
         "refuel",
         json!({"issued": true, "item_id": 1000000000301u64, "loads": 1, "pending": true, "requested": 30}),
@@ -318,11 +319,14 @@ async fn live_wire_replay_mission1_refuel_cast_harvest_and_cooldown_return_cast(
         gmind_client::GameError::new(-32000, "game_error", "The game refused it (CustomNotify)"),
     );
 
-    // Cast quotes: step 0 ready immediately; step 2 hits post-cast cooldown_s first then ready.
-    client.push_reply(
-        "get_cast_quote",
-        json!({"arrival": 1.0, "castable": true, "cooldown_s": 0.0, "landing_spread": 8.2, "external_k": 2.7}),
-    );
+    // Cast quotes: step 0 ready immediately, before its refuel and after it; step 2 hits post-cast cooldown_s first then
+    // ready.
+    for _ in 0..2 {
+        client.push_reply(
+            "get_cast_quote",
+            json!({"arrival": 1.0, "castable": true, "cooldown_s": 0.0, "landing_spread": 8.2, "external_k": 2.7}),
+        );
+    }
     client.push_reply(
         "get_cast_quote",
         json!({"arrival": 1.0, "castable": false, "cooldown_s": 18.0, "landing_spread": 8.2, "external_k": 2.7}),
@@ -366,14 +370,14 @@ async fn live_wire_replay_mission1_refuel_cast_harvest_and_cooldown_return_cast(
     client.set_default("stop_mining", json!({"ok": true}));
     client.set_default("take", json!({"ok": true}));
 
-    // Cargo sequence: D-Fuel for pre-cast refuel + salves, then Grist Ore once the piece is aboard.
+    // Cargo sequence: D-Fuel for the refuels round the cast + salves, then Grist Ore once the piece is aboard.
     let base_cargo = json!({
         "items": [
             {"item_id": 1000000000301u64, "type_id": 98667, "type_name": "D-Fuel", "is_fuel": true, "quantity": 30.0},
             {"item_id": 1000000000302u64, "type_name": "Thermal Salve", "quantity": 10.0}
         ]
     });
-    for _ in 0..8 {
+    for _ in 0..9 {
         client.push_reply("list_cargo", base_cargo.clone());
     }
     client.set_default(

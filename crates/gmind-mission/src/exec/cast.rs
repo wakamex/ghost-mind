@@ -148,7 +148,9 @@ pub(crate) async fn cast_near(
         {
             options.log_decision("cast_way_blocked", json!({"via": place, "by": "landing"}));
             let (landing, hull_damage, depth) = (Some(place), baseline_hull_damage, MAX_POINT_HOP_SPLIT_DEPTH);
-            let cast = on_heap(|| execute_cast_depth(client, None, landing, None, false, hull_damage, options, depth));
+            let cast = on_heap(|| {
+                execute_cast_depth(client, None, landing, None, do_refuel, hull_damage, options, depth)
+            });
             let mut cast = cast.await?;
             cast["beside"] = json!(place);
             return Ok(cast);
@@ -255,7 +257,13 @@ async fn execute_cast_depth(
 
     let mut ctx = ExecContext::new(baseline_hull_damage, options);
     if do_refuel {
-        on_heap(|| execute_refuel(client, FuelWanted::default(), options, Some(&mut ctx))).await?;
+        // Most fuel comes aboard after the landings. Here the ship fills up only when its bays do not cover this cast, a
+        // second one in case it has to be split, and an escape from where it lands.
+        let quote = client.call("get_cast_quote", args.clone()).await?;
+        let cast_kg = parse_cast_quote(&quote).and_then(|quote| quote.fuel_kg);
+        let floor_kg = cast_kg.map(|kg| 2.0 * kg + kg.max(SPLIT_FUEL_RESERVE_KG));
+        let wanted = FuelWanted { floor_kg, ..FuelWanted::default() };
+        on_heap(|| execute_refuel(client, wanted, options, Some(&mut ctx))).await?;
     }
     if snap.speed > COASTED_MPS {
         // The game quotes and aims a cast from where the ship is as it plots it, so both wait until it has slowed down. Until
@@ -264,7 +272,9 @@ async fn execute_cast_depth(
         on_heap(|| coast_down(client, COASTED_MPS, &mut ctx)).await?;
         let _ = client.call("cast_abort", json!({})).await;
         let hull_damage = ctx.baseline_hull_damage;
-        let slower = on_heap(|| execute_cast_depth(client, gate_to, point, target_id, false, hull_damage, options, split_depth));
+        let slower = on_heap(|| {
+            execute_cast_depth(client, gate_to, point, target_id, do_refuel, hull_damage, options, split_depth)
+        });
         return slower.await;
     }
 
@@ -501,6 +511,16 @@ async fn execute_cast_depth(
         options,
     )
     .await?;
+    if do_refuel {
+        // The game holds the ship for some 5 s after a landing, but it takes fuel meanwhile, and a load takes some 3 s.
+        let one_load = FuelWanted { amount: Some(0), ..FuelWanted::default() };
+        let loaded = on_heap(|| execute_refuel(client, one_load, options, Some(&mut ctx))).await;
+        if let Err(err) = loaded
+            && err.is::<Interrupted>()
+        {
+            return Err(err);
+        }
+    }
 
     Ok(json!({
         "destination": label,
@@ -1283,6 +1303,52 @@ mod tests {
             }
             assert_eq!(game.flown_from.len(), 1 - casts, "a second run of the step finds the ship there");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cast_loads_fuel_while_the_game_holds_the_ship_after_its_landing() {
+        const TO: Vec3 = [500_000.0, 0.0, 5.0e10];
+        // How much is in the bays before, and in the end. A cast takes 165 kg, a load brings 140.
+        type Case = (&'static str, f64, bool, fn(&mut LeapGame), usize, f64);
+        let cases: [Case; 7] = [
+            ("enough for two casts and an escape", 530.0, true, |_| (), 1, 505.0),
+            ("too little for them", 529.0, true, |_| (), 4 + 1, 974.0),
+            ("not asked to", 529.0, false, |_| (), 0, 364.0),
+            ("nothing in the hold", 900.0, true, |game| game.hold_kg = 0.0, 0, 735.0),
+            ("the game takes no fuel", 900.0, true, |game| {
+                let fuel = json!({"item_id": 5_003, "type_name": "D-Fuel", "quantity": 140.0});
+                let refusal = gmind_client::GameError::new(-32000, "game_error", "The ship has no power");
+                game.hold_kg = 0.0;
+                game.mock.set_default("list_cargo", json!({"items": [fuel]}));
+                game.mock.push_error("refuel", refusal);
+            }, 1, 735.0),
+            ("a ship that still coasts", 900.0, true, |game| game.velocity = [0.0, 400.0, 0.0], 1, 875.0),
+            ("a landing beside what is in the way", 900.0, true, |game| {
+                game.cover = Some((add(TO, [0.0, 0.0, -10_000.0]), 5_000.0));
+            }, 1, 875.0),
+        ];
+        let mut landed_s = 0.0;
+        for (case, fuel_kg, refuel, change, loads, left_kg) in cases {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], TO, 0.0);
+            (game.fuel_kg, game.tank_kg, game.hold_kg, game.stack_kg) = (fuel_kg, 999.0, 2_000.0, 140.0);
+            change(&mut game);
+            let options = RunOptions::default();
+            Box::pin(cast_near(&mut game, None, Some(TO), None, refuel, 0.0, &options)).await.unwrap();
+            let loaded = game.calls.get("refuel").copied().unwrap_or(0);
+            assert_eq!((loaded, game.fuel_kg), (loads, left_kg), "{case}");
+            let since_s = game.time_s - game.landed_s;
+            assert!(since_s < game.hold_s, "{case}: {since_s:.1} s after the landing");
+            landed_s = game.landed_s;
+        }
+
+        // Danger to the ship ends the step then as well.
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], TO, 0.0);
+        (game.tank_kg, game.hold_kg, game.hits) = (999.0, 2_000.0, vec![(landed_s + 1.0, 26.0)]);
+        put_beside(&mut game, "Stranger", 8.0);
+        let options = RunOptions { signals: Some(Arc::clone(&game.signals)), ..RunOptions::default() };
+        let ended = Box::pin(cast_near(&mut game, None, Some(TO), None, true, 0.0, &options)).await;
+        assert!(ended.unwrap_err().is::<Interrupted>());
+        assert_eq!(game.casts.len(), 1);
     }
 
     const CAST_HOME: &str = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
