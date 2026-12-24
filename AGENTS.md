@@ -15,3 +15,7 @@ Solve real, observed requirements with the smallest clean change that works.
 ## Verification
 
 Run the full workspace tests, 3-OS clippy (`-D warnings`), and bundled mission strict lint before every commit. The public-hygiene test in `crates/gmind/tests/cli_smoke.rs` runs automatically with `cargo test --workspace`.
+
+## Edge builds
+
+Every push to `main` that passes `release-eligibility.yml` is published as the prerelease `edge-SHA`, for `gmind update --edge`. These are test builds without a version or release notes. A release is still only a `v*` tag that the maintainer asks for.
