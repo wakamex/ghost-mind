@@ -4,6 +4,7 @@
 //! intel/alarm overlays.
 
 use crate::exec::nav::WaypointDetourHook;
+use crate::exec::wreck_clock::{Exchange, WreckWatch};
 use crate::overlay::{
     LocalOverlay, PilotThreatAction, default_atlas_path, load_overlay_from, overlay_written,
 };
@@ -157,6 +158,7 @@ pub struct EventSignals {
     /// Every event, for the client whose waits inside a step end when theirs arrives.
     pub feed: Arc<EventFeed>,
     combat_messages: Mutex<VecDeque<(u64, Value)>>,
+    wrecks: Mutex<WreckWatch>,
     wake: tokio::sync::Notify,
 }
 
@@ -207,6 +209,7 @@ impl EventSignals {
             .unwrap_or_else(|| body.clone());
         // Seconds by the clock of the game's machine. The message may arrive much later.
         let game_time = body["time"].as_f64();
+        let at_ms = game_time.map_or_else(now_ms, |s| (s * 1_000.0) as u64);
 
         self.events_received.fetch_add(1, Ordering::Relaxed);
         if let Some(s) = sink {
@@ -243,8 +246,7 @@ impl EventSignals {
                         while q.len() >= 128 {
                             q.pop_front();
                         }
-                        let hit_ms = game_time.map_or_else(now_ms, |s| (s * 1_000.0) as u64);
-                        q.push_back((hit_ms, payload.clone()));
+                        q.push_back((at_ms, payload.clone()));
                     }
                     combat = true;
                 }
@@ -311,6 +313,9 @@ impl EventSignals {
             }
             _ => {}
         }
+        if let Ok(mut wrecks) = self.wrecks.lock() {
+            wrecks.note(event_name, &payload, at_ms);
+        }
         if matches!(
             event_name,
             "object_added" | "object_removed" | "scan_finished" | "industry_job_ready"
@@ -362,6 +367,11 @@ impl EventSignals {
     /// The system a cast has come down in since the last call, 0 when the game did not say.
     pub fn take_cast_arrived(&self) -> Option<u64> {
         self.cast_arrived.lock().ok().and_then(|mut arrived| arrived.take())
+    }
+
+    /// The last exchange of the wrecks around the ship since the last call.
+    pub(crate) fn take_exchange(&self) -> Option<Exchange> {
+        self.wrecks.lock().ok().and_then(|mut wrecks| wrecks.take(now_ms()))
     }
 
     pub fn take_got_away(&self) -> bool {

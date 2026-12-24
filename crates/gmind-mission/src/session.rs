@@ -842,6 +842,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         {
             options.log_decision("scan_event", summarize_scan_signatures(&found));
         }
+        self.state.note_exchange(snap.solar_system_id, options);
     }
 
     /// Looks at what only the log and those who follow it want to know: the overview, more often while the ship moves,

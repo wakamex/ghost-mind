@@ -4055,6 +4055,58 @@ async fn a_round_that_repeats_leaves_the_ship_to_others_until_new_wrecks_are_due
     assert_eq!((named(&log, "goal_removed").len(), state.goals), (1, vec![]));
 }
 
+/// The wrecks beside the ship go, and the events tell of it.
+fn wrecks_go(game: &mut LeapGame) {
+    for (id, ..) in std::mem::take(&mut game.wrecks) {
+        game.signals.ingest(&json!({"event": "object_removed", "payload": {"ball_id": id}}), None);
+    }
+}
+
+/// The wrecks of the first, second or third hour come, and the events tell of it.
+fn new_wrecks_come(game: &mut LeapGame) {
+    let hour = (game.time_s / 3_600.0) as usize;
+    for (at, id) in [["a1", "a2"], ["b1", "b2"], ["c1", "c2"]][hour].into_iter().enumerate() {
+        game.wrecks.push((id, "Spawn Container", add(game.position, [0.0, 300.0, 300.0 * at as f64])));
+        let what = json!({"ball_id": id, "item_id": 5_000_000_010 + 10 * hour + at, "group_name": "Spawn Container"});
+        game.signals.ingest(&json!({"event": "object_added", "payload": what}), None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rounds_that_repeat_go_when_the_wrecks_are_exchanged() {
+    const MIN: f64 = 60.0;
+    let here = [500_000.0, 0.0, 0.0];
+    let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+    // The game exchanges the wrecks every 66 minutes, and no event tells of the last time.
+    let come_and_go = [(0.0, 60.0), (60.1, 126.0), (126.1, 1_000.0)];
+    let changes = come_and_go.map(|(come, go)| [(come * MIN, new_wrecks_come as _), (go * MIN, wrecks_go as _)]);
+    game.later = changes.concat();
+    game.exchanges = vec![(192.0 * MIN, vec![("d1", "Spawn Container", add(here, [0.0, 300.0, 0.0]))])];
+    let dir = temp_dir("exchanges");
+    put_on_stack(&dir, ROUNDS);
+    for (until_min, looted) in [
+        (0.0, "a1 a2"),
+        (59.0, "a1 a2"),
+        // The next round would be due at 63 and at 123 minutes, but the wrecks have gone already.
+        (60.5, "a1 a2 b1 b2"),
+        (126.5, "a1 a2 b1 b2 c1 c2"),
+        (191.0, "a1 a2 b1 b2 c1 c2"),
+        (192.1, "a1 a2 b1 b2 c1 c2 d1"),
+    ] {
+        game.pass(until_min * MIN - game.time_s).await;
+        Box::pin(watch_session(&mut game, &dir, 45, None)).await.unwrap();
+        assert_eq!(game.looted.join(" "), looted, "after {until_min} min");
+    }
+    let (state, log) = Box::pin(watch_session(&mut game, &dir, 2, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let told = named(&log, "wreck_exchange");
+    assert_eq!(told.iter().map(|told| &told["every_s"]).collect::<Vec<_>>(), [&json!(null), &json!(3_960)]);
+    let clock = state.wreck_clock.as_ref().unwrap();
+    assert_eq!(json!([clock.last_ms, clock.solar_system_id]), json!([told[1]["at_ms"], told[1]["solar_system_id"]]));
+    let next = state.goals[0].next_round().unwrap();
+    assert_eq!(next.due_ms, clock.last_ms + 2 * clock.every_ms.unwrap());
+}
+
 /// The next round belongs to what the mission says, and not to its name on the stack.
 #[tokio::test(start_paused = true)]
 async fn a_mission_that_comes_back_to_the_stack_waits_until_its_next_round_is_due() {

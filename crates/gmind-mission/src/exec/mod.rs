@@ -34,6 +34,7 @@ pub(crate) mod repair;
 pub(crate) mod route;
 pub(crate) mod shade;
 pub mod wreck;
+pub mod wreck_clock;
 
 use crate::exec::escape::{break_off, check_stop_or_combat_signal};
 use crate::exec::repair::repair_hull;

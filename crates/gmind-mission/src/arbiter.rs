@@ -19,6 +19,7 @@ use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, ensure_within_travel, order_flight};
 use crate::exec::repair::repair_hull;
 use crate::exec::shade::known_shades;
 use crate::exec::wreck::{self, NextRound, found_by_then};
+use crate::exec::wreck_clock::WreckClock;
 use crate::guard::{
     LASER_KILL_RANGE_M, cast_away, close_armed_attacker_needs_leap_first, next_escape_seed, open_range_escape_point,
     place_aside, recent_escape_points, record_recent_escape_point, should_cast_for_escape, vary_away_escape_point,
@@ -1386,6 +1387,8 @@ pub struct ArbiterState {
     /// mission may come back under another id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub next_rounds: BTreeMap<String, NextRound>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wreck_clock: Option<WreckClock>,
     pub updated_ms: u64,
     /// The file that [`ArbiterState::save`] writes to, if there is one.
     #[serde(skip)]
@@ -1401,6 +1404,7 @@ impl Default for ArbiterState {
             active_jobs: BTreeMap::new(),
             recent_escape_points: Vec::new(),
             next_rounds: BTreeMap::new(),
+            wreck_clock: None,
             updated_ms: now_ms(),
             file: None,
         }
@@ -1436,6 +1440,24 @@ impl ArbiterState {
         std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
         std::fs::rename(&tmp, path)?;
         Ok(())
+    }
+
+    /// Sets the clock by the exchange of the wrecks around the ship, if there has been one since the last call, and has
+    /// the rounds go that wait for new ones.
+    pub(crate) fn note_exchange(&mut self, solar_system_id: u64, options: &RunOptions) {
+        let Some(exchange) = options.signals.as_ref().and_then(|signals| signals.take_exchange()) else { return };
+        let clock = WreckClock::set(self.wreck_clock.take(), solar_system_id, exchange);
+        let every_s = clock.every_ms.map(|ms| ms / 1_000);
+        let what = json!({"solar_system_id": solar_system_id, "at_ms": clock.last_ms, "every_s": every_s});
+        options.log_decision("wreck_exchange", what);
+        self.wreck_clock = Some(clock);
+        for goal in &mut self.goals {
+            if let Some(GoalKind::DelegatedStep { next: Some(next), .. }) = current_step_mut(&mut goal.goal)
+                && next.solar_system_id == solar_system_id
+            {
+                next.due_ms = next.due_ms.min(exchange.at_ms);
+            }
+        }
     }
 
     /// Remembers the mission of a goal that is over, so that the stack file does not bring it back.
@@ -1787,6 +1809,9 @@ pub(crate) fn book_round(
     solar_system_id: u64,
     options: &RunOptions,
 ) -> bool {
+    state.note_exchange(solar_system_id, options);
+    let clock = state.wreck_clock.as_ref().filter(|clock| clock.solar_system_id == solar_system_id);
+    let by_clock = clock.and_then(|clock| clock.next_for(started_ms, now_ms()));
     let goal = state.goals.iter_mut().find(|goal| goal.id == goal_id && goal.repeats());
     let step = goal.and_then(|goal| current_step_mut(&mut goal.goal));
     let Some(GoalKind::DelegatedStep { step, next, progress, .. }) = step else { return false };
@@ -1797,7 +1822,7 @@ pub(crate) fn book_round(
     let mut found = ended_early.or(end.ok().cloned()).unwrap_or(so_far);
     let mut after = match last {
         Some(booked) if was_way_home => booked,
-        last => NextRound::after(&found, started_ms, solar_system_id, last),
+        last => NextRound::after(&found, started_ms, solar_system_id, last, by_clock),
     };
     if let Err(why) = end {
         let mut errors = found["errors"].as_array().cloned().unwrap_or_default();
@@ -3446,6 +3471,49 @@ pub(crate) mod tests {
         // The ship hid for half an hour first.
         assert!(book_round(&mut state, "rounds", Ok(&json!({})), start_ms + 30 * 60_000, 7, &options));
         assert_eq!(state.goals[0].next_round(), Some(&NextRound { ended_early: None, ..booked }));
+    }
+
+    #[test]
+    fn a_round_that_saw_the_wrecks_exchanged_comes_back_at_the_next_exchange() {
+        const MIN: u64 = 60_000;
+        let steps = crate::step::parse_mission_str(r#"[{"do": "wreck_round", "repeat": true}]"#).unwrap();
+        let found = json!({"new_wrecks": 3, "visited": []});
+        let now = now_ms() / 1_000 * 1_000;
+        let at_ms = now - 30 * MIN;
+        // The system, how many minutes ago the round began, and how long after the exchange the next one is due.
+        for (system, began, due_after) in [(7, 35, 66), (7, 45, 0), (8, 45, 43)] {
+            let rests = [("rounds", system, now - 50 * MIN), ("waits", system, now + MIN), ("elsewhere", 9, now + MIN)];
+            let goals = rests.map(|(id, solar_system_id, due_ms)| {
+                let mut goal = mission_to_active_goal(id, 1, "sha", &steps).unwrap();
+                let GoalKind::DelegatedStep { next, .. } = &mut goal.goal else { panic!("{goal:?}") };
+                *next = Some(NextRound { due_ms, solar_system_id, ..NextRound::default() });
+                goal
+            });
+            let mut state = ArbiterState { goals: goals.into(), ..ArbiterState::default() };
+            let before = crate::exec::wreck_clock::Exchange { at_ms: at_ms - 66 * MIN, server_run: 5 };
+            state.wreck_clock = Some(WreckClock::set(None, 7, before));
+            let options = RunOptions { signals: Some(crate::daemon::EventSignals::new()), ..RunOptions::default() };
+            for (event, after_s, wreck) in [
+                ("object_added", -60.0, 1),
+                ("object_added", -50.0, 2),
+                ("object_removed", 0.0, 1),
+                ("object_removed", 0.5, 2),
+                ("object_added", 5.0, 9),
+            ] {
+                let id = (5_000_000_000_u64 + wreck).to_string();
+                let what = json!({"ball_id": id, "item_id": id, "group_name": "Spawn Container"});
+                let time = at_ms as f64 / 1_000.0 + after_s;
+                options.signals.as_ref().unwrap().ingest(&json!({"event": event, "time": time, "payload": what}), None);
+            }
+            assert!(book_round(&mut state, "rounds", Ok(&found), now - began * MIN, system, &options));
+            // It is saved for the rounds of the next session.
+            let mut state: ArbiterState = serde_json::from_value(json!(state)).unwrap();
+            let due = |state: &ArbiterState| [0, 1, 2].map(|goal| state.goals[goal].next_round().unwrap().due_ms);
+            assert_eq!(due(&state), [at_ms + due_after * MIN, at_ms, now + MIN], "{system} {began}");
+            // The clock tells nothing of another system, where no round comes sooner than after 40 minutes.
+            assert!(book_round(&mut state, "rounds", Ok(&found), now, 9, &options));
+            assert!(due(&state)[0] >= now + 40 * MIN, "{system} {began}");
+        }
     }
 
     #[test]

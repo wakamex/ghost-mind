@@ -236,8 +236,15 @@ pub struct NextRound {
 }
 
 impl NextRound {
-    /// The round after one that began at `started_ms`, was the `last` one planned and found this.
-    pub(crate) fn after(found: &Value, started_ms: u64, solar_system_id: u64, last: Option<Self>) -> Self {
+    /// The round after one that began at `started_ms`, was the `last` one planned and found this. It is due when the
+    /// wrecks are exchanged [by the clock](crate::exec::wreck_clock::WreckClock), if that is known.
+    pub(crate) fn after(
+        found: &Value,
+        started_ms: u64,
+        solar_system_id: u64,
+        last: Option<Self>,
+        by_clock: Option<u64>,
+    ) -> Self {
         let mut known: Vec<String> = serde_json::from_value(found["visited"].clone()).unwrap_or_default();
         let (mut due_ms, seen) = last.map_or((started_ms, Vec::new()), |last| (last.due_ms, last.known));
         let soonest_ms = started_ms + SOONEST_MS;
@@ -250,7 +257,7 @@ impl NextRound {
         while due_ms < soonest_ms {
             due_ms += EXCHANGE_MS;
         }
-        Self { due_ms, solar_system_id, known, ended_early: None }
+        Self { due_ms: by_clock.unwrap_or(due_ms), solar_system_id, known, ended_early: None }
     }
 
     /// Whether the round, or the way home from the last one, can go now, which it cannot from another system.
@@ -798,6 +805,7 @@ pub async fn execute_wreck_round(
 mod tests {
     use super::*;
     use crate::exec::leap_game::{CAST_S, Change, LeapGame, MERGES_PER_S, SCAN_S};
+    use crate::exec::wreck_clock::WreckClock;
     use std::sync::Arc;
 
     async fn round(game: &mut LeapGame, lookouts: &[Vec3], home: Vec3) -> Value {
@@ -1453,18 +1461,21 @@ mod tests {
                 ..NextRound::default()
             });
             let found = json!({"new_wrecks": new_wrecks, "visited": ["a"]});
-            let next = NextRound::after(&found, started * MIN, 7, last);
+            let next = NextRound::after(&found, started * MIN, 7, last.clone(), None);
             assert_eq!((next.due_ms / MIN, next.known.iter().map(String::as_str).collect()), (due, known), "{what}");
             assert!(next.is_due(due * MIN, 7) && !next.is_due(due * MIN - 1, 7) && !next.is_due(due * MIN, 8));
+            let by_clock = NextRound::after(&found, started * MIN, 7, last, Some(9));
+            assert_eq!(by_clock, NextRound { due_ms: 9, ..next }, "{what}");
         }
     }
 
     #[test]
     fn rounds_that_repeat_miss_few_of_the_new_wrecks() {
         // The times between two exchanges on four days. Each brings 8 wrecks, and a round visits one a minute.
-        for (apart_s, late_s, percent) in
-            [3_789, 3_831, 3_972, 4_242].into_iter().flat_map(|apart_s| [(apart_s, 0, 100), (apart_s, 1_200, 93)])
-        {
+        for (apart_s, late_s, by_clock, percent) in [3_789, 3_831, 3_972, 4_242].into_iter().flat_map(|apart_s| {
+            [(apart_s, 0, false, 100), (apart_s, 1_200, false, 93), (apart_s, 1_200, true, 100)]
+        }) {
+            let clock = WreckClock { solar_system_id: 7, server_run: 5, last_ms: 0, every_ms: Some(apart_s * 1_000) };
             let (mut next_s, mut out, mut left, mut looted, mut last) = (0, 0, 0, 0, None);
             for round in 0..1_000 {
                 let due_s = last.as_ref().map_or(0, |next: &NextRound| next.due_ms / 1_000);
@@ -1480,9 +1491,13 @@ mod tests {
                 }
                 looted += new_wrecks;
                 let found = json!({"new_wrecks": new_wrecks, "visited": []});
-                last = Some(NextRound::after(&found, started_s * 1_000, 7, last));
+                let due_ms = clock.next_for(started_s * 1_000, (started_s + 480) * 1_000).filter(|_| by_clock);
+                last = Some(NextRound::after(&found, started_s * 1_000, 7, last, due_ms));
             }
-            assert!(looted * 100 >= out * percent, "{looted} of {out} when {apart_s} s apart and {late_s} s late");
+            assert!(
+                looted * 100 >= out * percent,
+                "{looted} of {out} when {apart_s} s apart and {late_s} s late, by the clock: {by_clock}"
+            );
         }
     }
 
