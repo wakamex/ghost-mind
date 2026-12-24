@@ -1,7 +1,7 @@
 //! Channel-decoupled `watch.ndjson` telemetry logger and `LoggingClient` wrapper.
 //!
 //! Emits records matching the `watch.ndjson` v1 schema (`v`, monotonic `seq`, Unix `ts_ms`,
-//! `src`, `kind`, `name`, plus `args`/`result`/`error` for polls and `payload` for meta, event,
+//! `src`, `kind`, `name`, plus `args`, `result` or `error`, and `took_ms` for polls and `payload` for meta, event,
 //! and `psf_snapshot` / `psf_calibration` decision records) so logs replay directly through
 //! `ghost_world::decision_replay::{replay_log_files, audit_thermal_logs}`.
 
@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 const DAY_MS: u64 = 86_400_000;
 const QUEUE: usize = 4096;
@@ -248,23 +249,13 @@ impl LogSink {
         }
     }
 
-    pub fn write_poll_ok(&self, name: &str, args: &Value, result: Value) {
-        self.send("poll", name, json!({"args": args, "result": result}));
-    }
-
-    pub fn write_poll_error(
-        &self,
-        name: &str,
-        args: &Value,
-        code: Option<i64>,
-        reason: &str,
-        message: &str,
-    ) {
-        self.send(
-            "poll",
-            name,
-            json!({"args": args, "error": {"code": code, "reason": reason, "message": message}}),
-        );
+    /// Writes what came of a call that was sent `took` ago.
+    pub fn write_poll(&self, name: &str, args: &Value, outcome: &Result<Value>, took: Duration) {
+        let (what, came) = match outcome {
+            Ok(result) => ("result", result.clone()),
+            Err(error) => ("error", json!({"code": null, "reason": "client", "message": format!("{error:#}")})),
+        };
+        self.send("poll", name, json!({"args": args, (what): came, "took_ms": took.as_millis() as u64}));
     }
 }
 
@@ -298,7 +289,7 @@ const SLOW_ANSWER: Duration = Duration::from_secs(2);
 /// the daemon's watchdog that its loop is alive, until the client gives up on the answer.
 async fn answer_to<R>(calls: &[&str], log: &LogSink, answer: impl Future<Output = R>) -> R {
     let mut answer = std::pin::pin!(answer);
-    let asked = tokio::time::Instant::now();
+    let asked = Instant::now();
     loop {
         if let Ok(answer) = tokio::time::timeout(SLOW_ANSWER, &mut answer).await {
             return answer;
@@ -318,12 +309,9 @@ impl<T: GhostClient> GhostClient for LoggingClient<T> {
 
     async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
         let Some(log) = &self.log else { return self.inner.call(command, arguments).await };
-        let answer = self.inner.call(command, arguments.clone());
-        let outcome = answer_to(&[command], log, answer).await;
-        match &outcome {
-            Ok(result) => log.write_poll_ok(command, &arguments, result.clone()),
-            Err(error) => log.write_poll_error(command, &arguments, None, "client", &format!("{error:#}")),
-        }
+        let sent = Instant::now();
+        let outcome = answer_to(&[command], log, self.inner.call(command, arguments.clone())).await;
+        log.write_poll(command, &arguments, &outcome, sent.elapsed());
         outcome
     }
 
@@ -371,12 +359,10 @@ impl<T: GhostClient> GhostClient for LoggingClient<T> {
     async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
         let Some(log) = &self.log else { return self.inner.call_batch(calls).await };
         let names: Vec<_> = calls.iter().map(|(command, _)| *command).collect();
+        let sent = Instant::now();
         let results = answer_to(&names, log, self.inner.call_batch(calls)).await?;
-        for ((command, args), outcome) in calls.iter().zip(results.iter()) {
-            match outcome {
-                Ok(result) => log.write_poll_ok(command, args, result.clone()),
-                Err(error) => log.write_poll_error(command, args, None, "client", &format!("{error:#}")),
-            }
+        for ((command, args), outcome) in calls.iter().zip(&results) {
+            log.write_poll(command, args, outcome, sent.elapsed());
         }
         Ok(results)
     }
@@ -385,7 +371,7 @@ impl<T: GhostClient> GhostClient for LoggingClient<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::leap_game::LeapGame;
+    use crate::exec::leap_game::{LeapGame, READ_S};
     use crate::safety::{SafetyLimits, read_safety_snapshot};
     use ghost_world::decision_replay::replay_log_files;
     use ghost_world::safety_filter::chain;
@@ -421,6 +407,28 @@ mod tests {
         let names = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()["name"].clone());
         // The first is what every log begins with.
         assert_eq!(names.skip(1).collect::<Vec<_>>(), ["outside", "get_vitals"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_answer_in_the_log_tells_how_long_it_took() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("watch.ndjson");
+        let sink = LogSink::spawn(&path, "gmind-test").unwrap();
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.order_s = 5.0;
+        let mut client = LoggingClient::new(game, sink.clone());
+        client.call("stop", json!({})).await.unwrap();
+        let reads = [("get_vitals", json!({})), ("get_direction", json!({"ball_id": "nothing"}))];
+        client.call_batch(&reads).await.unwrap();
+        sink.flush();
+        let log = std::fs::read_to_string(&path).unwrap();
+        let records: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let polls = records.iter().filter(|record| record["kind"] == "poll");
+        let polls: Vec<_> =
+            polls.map(|poll| (poll["name"].as_str().unwrap(), &poll["took_ms"], poll["error"].is_null())).collect();
+        let read_ms = &json!((READ_S * 1e3) as u64);
+        let order_ms = &json!(5_000);
+        assert_eq!(polls, [("stop", order_ms, true), ("get_vitals", read_ms, true), ("get_direction", read_ms, false)]);
     }
 
     /// The decisions of this name that two minutes of looks around `game` leave in the log.
@@ -537,7 +545,7 @@ mod tests {
 
         {
             let sink = LogSink::spawn(&path, "gmind-test").unwrap();
-            sink.write_poll_ok("get_temperature", &json!({}), json!({"external": 90.0}));
+            sink.write_poll("get_temperature", &json!({}), &Ok(json!({"external": 90.0})), Duration::ZERO);
             sink.write_chain_snapshot("tick", Some(0), &ws, &env, &state);
         }
 

@@ -496,7 +496,7 @@ async fn execute_cast_depth(
         pre_commit.certify_cast(dest_pos, spread, dest_k, salves, &options.overlay.avoid_zones),
     )?;
 
-    commit_and_land_cast(client, &args, &label, prior_arrival.as_ref(), options).await?;
+    on_heap(|| commit_and_land_cast(client, &args, &label, prior_arrival.as_ref(), options)).await?;
     if do_refuel {
         // The game holds the ship for some 5 s after a landing, but it takes fuel meanwhile, and a load takes some 3 s.
         let one_load = FuelWanted { amount: Some(0), ..FuelWanted::default() };

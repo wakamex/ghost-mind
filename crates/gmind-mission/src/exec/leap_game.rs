@@ -67,7 +67,7 @@ const SETTLES_S: f64 = 0.1;
 const LEAP_TURN_RAD_S: f64 = 0.11;
 const SPIN_FADES_S: f64 = 0.6;
 const STEP_S: f64 = 0.01;
-const READ_S: f64 = 0.015;
+pub const READ_S: f64 = 0.015;
 /// How near to a point a guided flight ends that has no gap to keep.
 const NEAREST_STOP_M: f64 = 2.8;
 /// How far from the star a ship is as cold as in the shade.

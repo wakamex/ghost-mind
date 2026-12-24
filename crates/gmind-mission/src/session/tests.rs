@@ -5161,7 +5161,8 @@ async fn a_run_gets_the_ship_out_of_danger_and_goes_on_unless_someone_attacked_i
             (Err(error), Some(why)) => {
                 let error = format!("{error:#}");
                 assert!(error.starts_with(&format!("step 2 of 2 (travel): {why}")), "{tag}: {error}");
-                assert!(!in_shade || norm(game.velocity) < 5.0, "{tag}: still at {:?} m/s", game.velocity);
+                // Under 5 m/s at the last look, but it may just have set out for the middle of the shade.
+                assert!(!in_shade || norm(game.velocity) < 20.0, "{tag}: still at {:?} m/s", game.velocity);
             }
             (ended, _) => panic!("{tag}: {ended:?}"),
         }

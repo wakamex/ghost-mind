@@ -1,9 +1,9 @@
 //! When a system gets new wrecks, by what the events tell of those around the ship.
 //!
 //! The game takes all wrecks of a system away at the same moment and puts out new ones 2 to 16 s later. The time from
-//! one such exchange to the next lies between 63 and 71 minutes and stays the same within about half a minute until the
-//! server restarts. Nothing tells of an exchange from afar. But a ship beside wrecks sees all of them go together, and
-//! the ids of the new ones are higher than those of any before.
+//! one such exchange to the next lies between 62 and 71 minutes. It is much the same from one to the next, though within
+//! one run of the server it has once gone from 66 to 62.5. Nothing tells of an exchange from afar. But a ship beside
+//! wrecks sees all of them go together, and the ids of the new ones are higher than those of any before.
 
 use ghost_world::shapes::parse_id_string;
 use serde::{Deserialize, Serialize};
@@ -11,8 +11,8 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
 
-/// The time from one exchange to the next, with some to spare: 63 to 71 minutes have been seen.
-const EVERY_MS: RangeInclusive<u64> = 62 * 60_000..=73 * 60_000;
+/// The time from one exchange to the next, with some to spare: 62.4 to 71 minutes have been seen.
+const EVERY_MS: RangeInclusive<u64> = 61 * 60_000..=73 * 60_000;
 /// Within this time all wrecks in view go when the game exchanges them.
 const TOGETHER_MS: u64 = 1_000;
 /// Within this time the first new ones come.
