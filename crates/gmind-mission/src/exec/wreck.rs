@@ -39,7 +39,7 @@ use crate::exec::cast::cast_near;
 use crate::exec::dock::{FuelWanted, execute_refuel, loot_with_room, see_emptied};
 use crate::exec::escape::Interrupted;
 use crate::exec::harvest::start_scan;
-use crate::exec::nav::{NoWay, safe_unit_toward, travel_into_reach, travel_point_multihop};
+use crate::exec::nav::{NoWay, order_flight, safe_unit_toward, travel_into_reach, travel_point_multihop};
 use crate::exec::route::come_to_rest;
 use crate::fuel::{BINGO_FUEL, compute_fuel_headroom};
 use crate::group_fire::Raid;
@@ -280,8 +280,8 @@ async fn cast_if_far(
 }
 
 /// A flight that turns the ship toward `place`.
-fn toward([x, y, z]: Vec3) -> Option<Value> {
-    Some(json!({"ball_id": 0, "x": x, "y": y, "z": z}))
+fn toward([x, y, z]: Vec3) -> Value {
+    json!({"ball_id": 0, "x": x, "y": y, "z": z})
 }
 
 /// Where to aim from `here` to scan toward all `beacons`. Those near each other share a scan, aimed between them.
@@ -512,8 +512,9 @@ impl Round {
             // Scans reach hundreds of km, so they show as much from beside a lookout.
             return Ok(());
         }
-        if !has_cast && norm(sub(place, here)) > gap_m {
-            see_emptied(client, toward(place), ctx).await?;
+        if ctx.looted_last.is_some() && norm(sub(place, here)) > gap_m {
+            // It turns while the goods come aboard, and the Leap waits for them.
+            order_flight(client, toward(place)).await?;
         }
         travel_into_reach(client, place, gap_m, ctx).await.map(drop)
     }
@@ -762,7 +763,7 @@ pub async fn execute_wreck_round(
     if let Some(home) = params.return_to {
         let options = RunOptions { exempt_from_bingo: true, ..ctx.options.clone() };
         if !cast_if_far(client, home, 0.0, round.cast_over_m, round.refuel, &options, ctx).await? {
-            see_emptied(client, toward(home), ctx).await?;
+            see_emptied(client, Some(toward(home)), ctx).await?;
         }
         let mut ctx = ExecContext::new(ctx.baseline_hull_damage, &options);
         travel_point_multihop(client, home, 500.0, &mut ctx).await?;
@@ -1072,9 +1073,26 @@ mod tests {
             whole_s.push(game.time_s);
         }
         let longer_s: Vec<f64> = whole_s.iter().map(|s| s - whole_s[0]).collect();
-        // It leaves the reach of one twice, turns meanwhile, and gives up after 30 s or when it is out of reach.
-        let most_s = [0.1, 3.0, 6.0, 12.0, 40.0];
+        // It leaves the reach of one twice, and each time it takes 3 s to turn. It gives up after 30 s or when it is out
+        // of reach.
+        let most_s = [0.1, 0.1, 8.0, 8.0, 40.0];
         assert!(longer_s.iter().zip(most_s).all(|(longer_s, most_s)| *longer_s < most_s), "{longer_s:?} s longer");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_ship_is_ready_to_leap_when_the_goods_are_aboard() {
+        let home = [500_000.0, 0.0, 0.0];
+        let wreck = |id, km: f64| (id, "Spawn Container", add(home, [0.0, 1_000.0 * km, 0.0]));
+        // The game answers the loot after 3.8 s, or 5 s when it takes longer for each look. The turn takes 3 s.
+        for (emptied_s, gap_s, most_s) in [(3.0, 0.0, 7.2), (3.0, 0.1, 8.2), (7.0, 0.0, 11.0)] {
+            let mut game = LeapGame::new(home, [0.0; 3], 0.0);
+            game.wrecks = vec![wreck("beside", 1.0), wreck("far", 60.0)];
+            (game.emptied_s, game.reply_gap_s) = (emptied_s, gap_s);
+            let out = round_with(&mut game, &[], home, RunOptions::default()).await;
+            assert_eq!(game.looted, ["beside", "far"], "{emptied_s} s: {out}");
+            let leaped_s = game.engaged[0].0;
+            assert!(leaped_s < most_s, "goods after {emptied_s} s, answers {gap_s} s apart: on after {leaped_s:.2} s");
+        }
     }
 
     #[tokio::test(start_paused = true)]

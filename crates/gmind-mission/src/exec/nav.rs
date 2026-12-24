@@ -3,7 +3,7 @@
 
 use crate::exec::ExecContext;
 use crate::exec::cast::{FORMS_S, surroundings_listed, watch_cast};
-use crate::exec::dock::{FuelWanted, execute_refuel};
+use crate::exec::dock::{FuelWanted, execute_refuel, see_emptied};
 use crate::exec::escape::{break_off, check_stop_or_combat_signal};
 use crate::exec::flight::{fly_object_guarded, fly_point_guarded, wait_for_flight_unsuppressed};
 use crate::exec::leap::{Around, LONGEST_LOOK_M, LeapLeg, LegState, coast_tau_s, look_around};
@@ -808,13 +808,16 @@ async fn travel(
         });
         order_flight(client, flight).await.context("fly_to multi-hop leg failed")?;
 
-        let leap = match (leap_id, beside) {
+        let mut leap = match (leap_id, beside) {
             (Some(id), Some(Beside { aim, reach })) => {
                 Some(LeapLeg::resting(client, id, aim, reach, ctx.options).await)
             }
             (Some(id), None) => Some(LeapLeg::toward(client, id, leg_target, gap_m, ctx.options).await),
             (None, _) => None,
         };
+        if let Some(ref mut leap) = leap {
+            leap.is_held = ctx.looted_last.is_some();
+        }
         let tau_s = match leap {
             Some(ref leap) => leap.tau_s,
             None => coast_tau_s(client).await,
@@ -910,6 +913,12 @@ impl TravelLeg {
                         log_sublight_leg(options, &snap, self.target, &format!("Leap refused: {err:#}"));
                     }
                     LegState::Flying(next) | LegState::Coasting(next) if !has_arrived => wait = next.min(poll),
+                    // Goods that are still on their way mostly do not come once the ship is out of reach.
+                    LegState::Ready => {
+                        see_emptied(client, None, ctx).await?;
+                        leap.is_held = false;
+                        wait = Duration::ZERO;
+                    }
                     _ => return Ok(()),
                 }
                 continue;

@@ -116,6 +116,8 @@ pub(crate) enum LegState {
     Flying(Duration),
     /// Released and slowing down. Look again after this long.
     Coasting(Duration),
+    /// On its line, with the way free, and [held](LeapLeg::is_held) there.
+    Ready,
     /// Coasted down, or the nose never came onto the line.
     Over,
     /// The game did not engage the Leap. The guided flight is still under way.
@@ -138,6 +140,8 @@ pub(crate) struct LeapLeg {
     is_away: bool,
     /// It engages while the nose still turns onto the line.
     swings_in: bool,
+    /// It does not engage before the caller takes this back, but turns onto its line until then.
+    pub(crate) is_held: bool,
     /// The way was seen to be free up to this far from `target`.
     unseen_m: f64,
     pub(crate) tau_s: f64,
@@ -181,6 +185,7 @@ impl LeapLeg {
             spare_s: RELEASE_SPARE_S,
             is_away: false,
             swings_in: false,
+            is_held: false,
             unseen_m: 0.0,
             tau_s,
             inertia_times: 1.0,
@@ -346,6 +351,9 @@ impl LeapLeg {
                         self.turn.due(off.sqrt(), TURN_LOOK)
                     };
                     return Ok(if self.patience.lasts(wait) { LegState::Flying(wait) } else { LegState::Over });
+                }
+                if self.is_held {
+                    return Ok(LegState::Ready);
                 }
                 self.unseen_m = norm(to_target) - LONGEST_LOOK_M;
                 self.start = Some((Instant::now(), position, speed));
