@@ -12,6 +12,7 @@
 //! - `MockClient` enforces the authoritative 44-command Ghost Protocol argument schema.
 
 use crate::daemon::{DaemonConfig, EventSignals, LeaseHeartbeat};
+use crate::mission::declared;
 use crate::overlay::LocalOverlay;
 use crate::runner::{RunOptions, run_mission, run_steps};
 use crate::safety::SafetyLimits;
@@ -682,7 +683,7 @@ async fn sunlit_goal_failed_seeks_shade_automatically_never_parks_sunlit() {
     let dir = temp_dir("goal_failed_shade");
     let stack_path = dir.join("stack.toml");
     let bad_mission = dir.join("bad_cast.json");
-    std::fs::write(&bad_mission, r#"[{"do": "cast", "point": [100000.0, 0.0, 0.0]}]"#).unwrap();
+    std::fs::write(&bad_mission, declared(r#"[{"do": "cast", "point": [100000.0, 0.0, 0.0]}]"#)).unwrap();
     crate::stack::save_stack_file(
         &stack_path,
         &crate::stack::StackFile {
@@ -1461,6 +1462,7 @@ async fn harvest_parked_ok_verifies_null_speed_ships_and_blocks_movers_or_excess
         r#"{
             "format": 1,
             "name": "Parked Harvest",
+            "allow": {"scopes": ["observe", "nav", "cargo", "industry", "ship"]},
             "steps": [
                 {
                     "do": "harvest",
@@ -1649,7 +1651,7 @@ async fn harvest_parked_ok_verifies_null_speed_ships_and_blocks_movers_or_excess
 async fn emptying_stack_clears_completed_mission_so_re_adding_same_id_reruns_it() {
     let dir = temp_dir("stack_rerun_same_id");
     let mission_path = dir.join("wait.json");
-    std::fs::write(&mission_path, r#"[{"do": "wait", "seconds": 0}]"#).unwrap();
+    std::fs::write(&mission_path, declared(r#"[{"do": "wait", "seconds": 0}]"#)).unwrap();
     let stack_path = dir.join("stack.toml");
     let full_stack = format!(
         "format = 1\n\n[[missions]]\nid = \"m-repeat\"\npath = {:?}\npriority = 1\n",

@@ -1814,7 +1814,7 @@ pub(crate) fn leave_lookout(goals: &mut [ActiveGoal], goal_id: &str, why: &str, 
 #[derive(Default)]
 pub(crate) struct StackWatch {
     pub path: Option<PathBuf>,
-    /// What a mission has to pass before it joins the goals.
+    /// What a mission has to pass to be flown. Without it, it only has to declare what its steps need.
     pub vet: Option<fn(&StackedMission) -> Result<()>>,
     taken_up: Option<String>,
     /// Whether a goal was left as it was then, because a step of it was under way.
@@ -1828,8 +1828,8 @@ impl StackWatch {
 
     /// Sets the goals by the stack file when it has changed: those that are gone from it or whose mission is another
     /// one now go, the new ones come, and all have the file's priorities. A finished mission stays finished for as long
-    /// as the file lists it. The goal `flying` has a step under way, which ends before the mission changes. Returns what
-    /// has changed.
+    /// as the file lists it, and one that may not be flown is given up at once. The goal `flying` has a step under way,
+    /// which ends before the mission changes. Returns what has changed.
     pub(crate) fn follow(
         &mut self,
         state: &mut ArbiterState,
@@ -1868,12 +1868,16 @@ impl StackWatch {
         };
         let listed: HashMap<String, String> =
             loaded.iter().filter_map(|sm| Some((sm.id.clone(), mission_sha256(&sm.mission).ok()?))).collect();
+        let vet = self.vet.unwrap_or(|sm| sm.mission.check_allow());
+        let refused = |sm: &StackedMission| Some((sm.id.clone(), format!("{:#}", vet(sm).err()?)));
+        let refused: HashMap<String, String> =
+            loaded.iter().filter(|sm| flying != Some(&sm.id)).filter_map(refused).collect();
         let before = state.clone();
         state.goals.retain(|goal| {
             let sha = listed.get(&goal.id);
             let stays = goal.id == "bingo-home" || flying == Some(&goal.id);
             if stays || (sha.is_some() && sha == goal.mission_sha256.as_ref()) {
-                return true;
+                return !refused.contains_key(&goal.id);
             }
             let reason = if sha.is_some() { "mission changed in stack manifest" } else { "removed from stack manifest" };
             status.last_event = Some(format!("goal_removed: {}", goal.id));
@@ -1894,10 +1898,13 @@ impl StackWatch {
             if state.completed_missions.contains(&key) {
                 status.last_event = Some(format!("stack_skipped_completed: {}", sm.id));
                 tell("stack_skipped", json!({"goal_id": sm.id, "reason": "already_completed", "key": key}));
+            } else if let Some(why) = refused.get(&sm.id) {
+                status.last_event = Some(format!("goal_failed: {}: {why}", sm.id));
+                tell("goal_failed", json!({"goal_id": sm.id, "error": why}));
+                note("rejected", &sm.id, Some(sm.priority), why.clone());
+                state.completed_missions.insert(key);
             } else if let Some(goal) = state.goals.iter_mut().find(|goal| goal.id == sm.id) {
                 goal.priority = goal_priority(sm.priority);
-            } else if let Some(Err(why)) = self.vet.map(|vet| vet(&sm)) {
-                note("rejected", &sm.id, Some(sm.priority), format!("{why:#}"));
             } else {
                 state.goals.extend(stacked_goal(&sm, sha));
                 note("added", &sm.id, Some(sm.priority), format!("{} step(s)", sm.mission.steps.len()));
@@ -2054,6 +2061,7 @@ pub(crate) fn parse_industry_slots(ind: &Value) -> HashMap<String, IndustrySlot>
 pub(crate) mod tests {
     use super::*;
     use crate::exec::leap_game::PRINTER_ID;
+    use crate::mission::parse_mission_doc_str;
     use gmind_client::MockClient;
 
     pub(crate) fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -3247,7 +3255,7 @@ pub(crate) mod tests {
 
         /// Puts a mission on the stack, and lets the daemon take that up. Returns what is on it then.
         fn add(&mut self, id: &str, mission: &str) -> Vec<(String, u32)> {
-            std::fs::write(self.dir.join(format!("{id}.json")), mission).unwrap();
+            std::fs::write(self.dir.join(format!("{id}.json")), crate::mission::declared(mission)).unwrap();
             self.add_file(id, &format!("{id}.json"))
         }
 
@@ -3314,6 +3322,40 @@ pub(crate) mod tests {
         let entries = crate::stack::load_stack_file(&path).unwrap().missions;
         let error = saved.progress(&path, &entries[1]).unwrap_err();
         assert!(format!("{error:#}").contains("print-3"), "one that has not ended needs its file: {error:#}");
+        let _ = std::fs::remove_dir_all(&stack.dir);
+    }
+
+    #[test]
+    fn a_mission_that_needs_more_than_it_declares_neither_joins_the_goals_nor_stays_among_them() {
+        use crate::stack::StackedState::{Ended, Machines};
+        let mut stack = SharedStack::new("undeclared");
+        stack.add("prints", &prints(1));
+        let bare = SharedStack::FLIGHT;
+        let sneaky = r#"{"allow": {"scopes": ["observe"]}, "steps": [{"do": "call", "command": "set_throttle"}]}"#;
+        for (id, mission, why) in [("bare", bare, "allow actions shade, undock, wait"), ("sneaky", sneaky, "\"nav\"")] {
+            std::fs::write(stack.dir.join(format!("{id}.json")), mission).unwrap();
+            // A version that did not ask has taken it up already, or it is new.
+            for is_known in [false, true] {
+                if is_known {
+                    let mission = parse_mission_doc_str(mission).unwrap();
+                    let sha = mission_sha256(&mission).unwrap();
+                    stack.state.goals.extend(mission_to_active_goal(id, 1, &sha, &mission.steps));
+                    stack.state.completed_missions.clear();
+                    stack.watch = StackWatch::new(stack.path());
+                }
+                stack.add_file(id, &format!("{id}.json"));
+                let goals: Vec<_> = stack.state.goals.iter().map(|goal| &goal.id[..]).collect();
+                assert_eq!(goals, ["prints"], "{id}, known: {is_known}");
+                let told = stack.status.last_event.clone().unwrap();
+                assert!(told.starts_with(&format!("goal_failed: {id}: ")) && told.contains(why), "{told}");
+                let listed: Vec<_> = stack.list().into_iter().map(|(id, state, ..)| (id, state)).collect();
+                assert!(listed.contains(&(id.to_owned(), Ended)), "{listed:?}");
+                assert!(listed.contains(&("prints".to_owned(), Machines)), "{listed:?}");
+            }
+        }
+        // Once it declares what it needs, it flies.
+        stack.add("bare", bare);
+        assert_eq!(stack.state.goals[0].id, "bare");
         let _ = std::fs::remove_dir_all(&stack.dir);
     }
 

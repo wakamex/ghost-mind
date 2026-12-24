@@ -28,6 +28,7 @@ ghost-mind uses the shared `ghost-world` safety certifier, thermal model, exact 
 
 ## Limits
 
+- No mission flies whose steps need more than it [declares at its top](missions.md#format), or that declares nothing.
 - `gmind run` refuses risk-override fields and refuses raw `call` steps unless `--allow-raw-call` is passed explicitly.
 - Pass `--scopes observe,nav,cargo,ship,industry` to `gmind pair` if you plan to run `harvest` or `craft` missions.
 - The macOS Unix socket transport follows the client's documented 4-byte big-endian framing and registry layout, tested locally against a framed Unix socket test server; verify `gmind instances` and `gmind status` first against a live macOS client before flying.

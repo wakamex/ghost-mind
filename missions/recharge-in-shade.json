@@ -1,11 +1,15 @@
-[
-  {
-    "do": "shade",
-    "note": "Move into shade behind the nearest asteroid or occluder if sunlit"
-  },
-  {
-    "do": "recharge",
-    "to": 200,
-    "note": "Hold in shade until capacitor charge reaches 200 MJ"
-  }
-]
+{
+  "format": 1,
+  "allow": { "scopes": ["observe", "nav", "ship"], "actions": ["recharge", "shade"] },
+  "steps": [
+    {
+      "do": "shade",
+      "note": "Move into shade behind the nearest asteroid or occluder if sunlit"
+    },
+    {
+      "do": "recharge",
+      "to": 200,
+      "note": "Hold in shade until capacitor charge reaches 200 MJ"
+    }
+  ]
+}

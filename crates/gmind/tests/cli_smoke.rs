@@ -168,7 +168,7 @@ fn steps_and_doctor_run_offline() {
         .unwrap();
     assert!(schema.status.success());
     let schema_json: serde_json::Value = serde_json::from_slice(&schema.stdout).unwrap();
-    assert_eq!(schema_json["type"], "array");
+    assert_eq!(schema_json["required"], serde_json::json!(["allow", "steps"]), "{schema_json}");
     assert_eq!(schema_json["$defs"]["Step"]["oneOf"].as_array().map(Vec::len), parsed.as_array().map(Vec::len));
 
     let doc = Command::new(gmind_bin())
@@ -506,13 +506,59 @@ fn stack_cli_add_explain_and_remove_work_offline() {
 }
 
 #[test]
+fn a_mission_that_declares_too_little_gets_in_nowhere() {
+    let tmp = std::env::temp_dir().join(format!("gmind-declares-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let gmind = |args: &[&str]| {
+        let mut gmind = Command::new(gmind_bin());
+        let out = gmind.current_dir(&tmp).env("GMIND_DAEMON_DIR", &tmp).args(args).output().unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (out.status.success(), text(&out.stderr) + &text(&out.stdout))
+    };
+    let raw_call = r#"{"do": "call", "command": "set_throttle", "arguments": {"fraction": 0}}"#;
+    let raw = format!(r#"{{"allow": {{"scopes": ["observe"]}}, "steps": [{raw_call}]}}"#);
+    for (name, text) in [
+        ("bare.json", r#"[{"do": "undock"}]"#),
+        ("sneaky.gmind", "mission \"Look around\"\nallow scopes observe\n---\nundock\n"),
+        ("raw.json", &raw),
+        ("overlay.toml", "[fuel]\nhome_mission = \"bare.json\"\n"),
+    ] {
+        std::fs::write(tmp.join(name), text).unwrap();
+    }
+    let lines = "`allow scopes nav, observe` and `allow actions undock`";
+    for (mission, why) in [("bare.json", lines), ("sneaky.gmind", "scope \"nav\""), ("raw.json", "scope \"nav\"")] {
+        for way in [
+            &["lint", mission][..], &["run", mission], &["run", "--dry-run", mission], &["plan", mission],
+            &["stack", "add", "stack.toml", mission],
+        ] {
+            let (done, said) = gmind(way);
+            assert!(!done && said.contains(why), "{way:?}: {said}");
+        }
+    }
+    assert!(!tmp.join("stack.toml").exists());
+    let (done, said) = gmind(&["daemon", "run", "--stack", "stack.toml", "--overlay", "overlay.toml"]);
+    assert!(!done && said.contains("the home mission bare.json") && said.contains(lines), "{said}");
+
+    // Whoever types a step has to declare nothing, not even for a raw call.
+    for step in ["undock", raw_call] {
+        let (added, said) = gmind(&["stack", "add", "stack.toml", "--step", step]);
+        assert!(added, "{step}: {said}");
+        let (passes, said) = gmind(&["lint", "by-hand.json"]);
+        assert!(passes, "{step}: {said}");
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn stack_add_shares_the_stack_and_tells_a_program_what_is_on_it() {
     let tmp = std::env::temp_dir().join(format!("gmind-stack-share-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(tmp.join("elsewhere")).unwrap();
     let craft = r#"[{"do": "recharge", "to": 9.0}, {"do": "use", "type": "Salve"}]"#;
     for (name, steps) in [("trip", r#"[{"do": "undock"}, {"do": "shade"}]"#), ("prints", craft), ("more", craft)] {
-        std::fs::write(tmp.join(format!("{name}.json")), steps).unwrap();
+        let mission = format!(r#"{{"allow": {{"scopes": ["observe", "nav", "ship"]}}, "steps": {steps}}}"#);
+        std::fs::write(tmp.join(format!("{name}.json")), mission).unwrap();
     }
     let stack = |folder: &str, args: &[&str]| {
         let mut gmind = Command::new(gmind_bin());

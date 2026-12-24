@@ -4,10 +4,13 @@
 //! All personal home coordinates, system IDs, and return-home mission paths stay in local
 //! `overlay.toml` under `[fuel]` so the public crate remains completely generic.
 
+use crate::mission::{Mission, parse_mission_doc_file};
+use anyhow::{Context, Result};
 use ghost_world::shapes::{Vec3, norm, sub};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::Duration;
 
 /// Emergency Printer recipe ID for Field Fuel (outputs D-Fuel).
@@ -125,6 +128,15 @@ impl FuelPolicy {
         self.home_mission
             .as_deref()
             .is_some_and(|s| s.trim().eq_ignore_ascii_case("route"))
+    }
+
+    /// The mission of the file that the policy names for the way home. Fails when nothing may fly it, so whoever takes up
+    /// the policy asks for it at once and not only when the fuel runs short.
+    pub fn load_home_mission(&self) -> Result<Option<Mission>> {
+        let Some(path) = self.home_mission.as_deref().filter(|_| !self.uses_route_home()) else { return Ok(None) };
+        let mission = parse_mission_doc_file(Path::new(path), &BTreeMap::new());
+        let mission = mission.and_then(|mission| mission.check_allow().map(|()| mission));
+        mission.map(Some).with_context(|| format!("the home mission {path}"))
     }
 
     /// True when bingo-fuel enforcement is active (explicitly enabled, or any home setting is
@@ -459,7 +471,27 @@ pub fn check_bingo_fuel_for_cast(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mission::declared;
     use serde_json::json;
+
+    #[test]
+    fn a_home_mission_that_nothing_may_fly_is_refused_when_the_policy_is_taken_up() {
+        let path = std::env::temp_dir().join(format!("gmind-home-{}.json", std::process::id()));
+        let policy = |way: &str| FuelPolicy { home_mission: Some(way.into()), ..FuelPolicy::default() };
+        for no_file in [FuelPolicy::default(), policy("route")] {
+            assert_eq!(no_file.load_home_mission().unwrap(), None);
+        }
+        let bare = r#"[{"do": "go_home"}]"#;
+        let read = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            policy(&path.display().to_string()).load_home_mission()
+        };
+        let why = format!("{:#}", read(bare).unwrap_err());
+        assert!(why.contains("the home mission") && why.contains("allow actions go_home"), "{why}");
+        assert_eq!(read(&declared(bare)).unwrap().unwrap().steps.len(), 1);
+        std::fs::remove_file(&path).unwrap();
+        assert!(policy(&path.display().to_string()).load_home_mission().is_err(), "there is no file");
+    }
 
     #[test]
     fn headroom_enforces_single_material_per_input_and_plans_r300_and_r73() {

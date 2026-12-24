@@ -6,7 +6,9 @@
 //! steps under continuous safety monitoring.
 
 use crate::lint::Severity;
-use crate::mission::{Mission, Requirements, check_mission_permissions, derive_mission_permissions, mission_sha256};
+use crate::mission::{
+    Mission, PermissionBlock, Requirements, check_mission_permissions, derive_mission_permissions, mission_sha256,
+};
 use crate::exec::jump::{Gate, casts_to_gate};
 use crate::exec::shade;
 use crate::overlay::LocalOverlay;
@@ -665,6 +667,9 @@ pub async fn apply_plan(
     options: &RunOptions,
 ) -> Result<RunReport> {
     plan.verify_hash()?;
+    let mission_steps: Vec<_> = plan.steps.iter().map(|planned| MissionStep::new(planned.step.clone())).collect();
+    PermissionBlock { scopes: plan.allowed_scopes.clone(), actions: plan.allowed_actions.clone() }
+        .cover(&mission_steps)?;
 
     let (overlay, limits) = (&options.overlay, &options.limits);
     let current_overlay_hash = overlay.sha256()?;
@@ -718,11 +723,6 @@ pub async fn apply_plan(
     // Re-run pre-apply sunlit-end, hold-capacity, and Thermal Salve checks against live cargo/space.
     let _ = check_pre_apply_safety(client, &plan.steps, &snap, limits, plan.required_salves).await?;
 
-    let mission_steps: Vec<MissionStep> = plan
-        .steps
-        .iter()
-        .map(|ps| MissionStep::new(ps.step.clone()))
-        .collect();
     run_mission(client, &mission_steps, options).await
 }
 
@@ -1042,6 +1042,13 @@ mod tests {
         let mut tampered = plan.clone();
         tampered.steps[0].destination = Some([99_999.0, 0.0, 0.0]);
         assert!(apply_plan(&mut client, &tampered, &opts).await.is_err());
+
+        // Its steps may not need more than it allows, also when the hash is right.
+        let mut narrow = plan.clone();
+        narrow.allowed_scopes = vec!["observe".into()];
+        narrow.plan_sha256 = narrow.compute_hash().unwrap();
+        let why = format!("{:#}", apply_plan(&mut client, &narrow, &opts).await.unwrap_err());
+        assert!(why.contains("scope \"nav\""), "{why}");
 
         // Applying cleanly flies to the exact frozen coordinates.
         let report = apply_plan(&mut client, &plan, &opts)

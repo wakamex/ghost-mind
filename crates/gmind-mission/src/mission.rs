@@ -7,7 +7,9 @@ use crate::step::{
     AssemblyTarget, CategoryTarget, MissionStep, ModuleTarget, ShipItemIdTarget, Step, Target,
     TypeTarget, deserialize_steps, parse_mission_values, refuse_old_field,
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use gmind_client::catalog::scope_of;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -15,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Declared permission and scope ceiling at the top of a shared mission.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionBlock {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -28,10 +30,48 @@ impl PermissionBlock {
     pub fn is_empty(&self) -> bool {
         self.scopes.is_empty() && self.actions.is_empty()
     }
+
+    /// What these steps need.
+    pub fn of(steps: &[MissionStep]) -> Self {
+        let (scopes, actions) = derive_mission_permissions(steps);
+        Self { scopes: scopes.into_iter().collect(), actions: actions.into_iter().collect() }
+    }
+
+    /// Refuses steps that need more than this.
+    pub(crate) fn cover(&self, steps: &[MissionStep]) -> Result<()> {
+        let exceeded: BTreeSet<_> = self.exceeded_by(steps).into_iter().map(|error| error.message).collect();
+        ensure!(exceeded.is_empty(), "{}", Vec::from_iter(exceeded).join("; "));
+        Ok(())
+    }
+
+    /// An error for each step that needs more than this.
+    fn exceeded_by(&self, steps: &[MissionStep]) -> Vec<Diagnostic> {
+        let mut exceeded = Vec::new();
+        for (idx, ms) in steps.iter().enumerate() {
+            let kind = ms.step.kind();
+            let what = match &ms.step {
+                Step::Call { command, .. } => format!("{kind} {command}"),
+                _ => kind.to_owned(),
+            };
+            let mut add = |code: &str, message: String| {
+                exceeded.push(Diagnostic { severity: Severity::Error, step: Some(idx), code: code.into(), message });
+            };
+            for scope in step_required_scopes(&ms.step) {
+                if !self.scopes.iter().any(|declared| declared == scope) {
+                    let lacks = "which is not granted by the top allow scopes block";
+                    add("permission_exceeded", format!("step {what} requires scope \"{scope}\", {lacks}"));
+                }
+            }
+            if !self.actions.is_empty() && !self.actions.iter().any(|declared| declared == kind) {
+                add("action_not_allowed", format!("step action \"{kind}\" is not listed in the top allow actions block"));
+            }
+        }
+        exceeded
+    }
 }
 
 /// Supported parameter types for parameterized tribe mission templates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ParamType {
     Number,
@@ -65,7 +105,7 @@ impl ParamType {
 }
 
 /// One typed, bounded parameter declared in a mission header.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ParamSpec {
     #[serde(rename = "type")]
@@ -134,7 +174,7 @@ impl ParamSpec {
 }
 
 /// Ship and cargo requirements checked before executing step 1.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Requirements {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -153,7 +193,7 @@ impl Requirements {
 
 /// Complete mission representation shared across bare JSON arrays, `format: 1` JSON envelopes,
 /// and strict ASCII plain-text `.gmind` files.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Mission {
     #[serde(default = "default_format")]
@@ -163,13 +203,38 @@ pub struct Mission {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(required)]
     pub allow: Option<PermissionBlock>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, ParamSpec>,
     #[serde(default, skip_serializing_if = "Requirements::is_empty")]
     pub requires: Requirements,
     #[serde(deserialize_with = "deserialize_steps")]
+    #[schemars(with = "Vec<Step>")]
     pub steps: Vec<MissionStep>,
+}
+
+impl Mission {
+    /// A mission of these steps that declares what they need, as a mission file has to.
+    pub fn declaring(steps: Vec<MissionStep>) -> Self {
+        Self {
+            format: 1,
+            name: None,
+            description: None,
+            allow: Some(PermissionBlock::of(&steps)),
+            params: BTreeMap::new(),
+            requires: Requirements::default(),
+            steps,
+        }
+    }
+
+    /// Refuses a mission whose steps need more than it declares, or that declares nothing.
+    pub fn check_allow(&self) -> Result<()> {
+        match &self.allow {
+            Some(allow) => allow.cover(&self.steps),
+            None => undeclared(&self.steps).map_or(Ok(()), |why| bail!(why)),
+        }
+    }
 }
 
 fn default_format() -> u32 {
@@ -1381,10 +1446,15 @@ fn parse_comma_list(tokens: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// What a mission has to declare for a raw call whose command this version does not know, and whose scope it therefore
+/// cannot tell.
+const UNKNOWN_SCOPE: &str = "unknown";
+
 /// Returns the Ghost Protocol scopes required to execute `step`, with those for what it does on the way: a Leap,
-/// a refuel, a directional scan and the end of a cast before its time all need `ship`.
-pub fn step_required_scopes(step: &Step) -> &'static [&'static str] {
-    match step {
+/// a refuel, a directional scan and the end of a cast before its time all need `ship`. A raw call needs the scope of its
+/// command, or [`UNKNOWN_SCOPE`].
+pub fn step_required_scopes(step: &Step) -> Vec<&'static str> {
+    let scopes: &[&str] = match step {
         Step::Undock {} | Step::Backtrack { .. } => &["observe", "nav"],
         Step::Dock { take: false, .. }
         | Step::Shade { .. }
@@ -1416,8 +1486,12 @@ pub fn step_required_scopes(step: &Step) -> &'static [&'static str] {
         }
         Step::Craft { .. } | Step::FinishOrders { .. } => &["observe", "nav", "cargo", "industry"],
         Step::KiteDrill { .. } => &["observe", "nav", "ship", "combat"],
-        Step::Call { .. } => &["observe"],
-    }
+        Step::Call { command, .. } => match scope_of(command) {
+            Some("observe") => &["observe"],
+            scope => return vec!["observe", scope.unwrap_or(UNKNOWN_SCOPE)],
+        },
+    };
+    scopes.to_vec()
 }
 
 /// Computes the exact sorted set of scopes and action verbs used by a mission's steps.
@@ -1435,43 +1509,22 @@ pub fn derive_mission_permissions(steps: &[MissionStep]) -> (BTreeSet<String>, B
 
 /// Validates a mission's top-of-file `allow` permission/scope block against its body steps.
 ///
-/// Rejects any step whose required scopes or action kind exceed what the `allow` block declares,
-/// and warns on unused permissions so headers remain tight.
+/// Rejects a mission without one, and any step whose required scopes or action kind exceed what the block declares, and
+/// warns on unused permissions so headers remain tight.
 pub fn check_mission_permissions(mission: &Mission) -> Vec<Diagnostic> {
-    let Some(ref allow) = mission.allow else {
-        return Vec::new();
-    };
-    let mut diags = Vec::new();
-    let declared_scopes: BTreeSet<&str> = allow.scopes.iter().map(String::as_str).collect();
-    let declared_actions: BTreeSet<&str> = allow.actions.iter().map(String::as_str).collect();
-    let (used_scopes, used_actions) = derive_mission_permissions(&mission.steps);
-
-    for (idx, ms) in mission.steps.iter().enumerate() {
-        for req_scope in step_required_scopes(&ms.step) {
-            if !declared_scopes.contains(req_scope) {
-                diags.push(Diagnostic {
-                    severity: Severity::Error,
-                    step: Some(idx),
-                    code: "permission_exceeded".into(),
-                    message: format!(
-                        "step {} requires scope \"{req_scope}\", which is not granted by the top allow scopes block",
-                        ms.step.kind()
-                    ),
-                });
-            }
-        }
-        if !declared_actions.is_empty() && !declared_actions.contains(ms.step.kind()) {
-            diags.push(Diagnostic {
+    let Some(allow) = &mission.allow else {
+        return match undeclared(&mission.steps) {
+            Some(message) => vec![Diagnostic {
                 severity: Severity::Error,
-                step: Some(idx),
-                code: "action_not_allowed".into(),
-                message: format!(
-                    "step action \"{}\" is not listed in the top allow actions block",
-                    ms.step.kind()
-                ),
-            });
-        }
-    }
+                step: None,
+                code: "undeclared".into(),
+                message,
+            }],
+            None => Vec::new(),
+        };
+    };
+    let (used_scopes, used_actions) = derive_mission_permissions(&mission.steps);
+    let mut diags = allow.exceeded_by(&mission.steps);
 
     for s in &allow.scopes {
         if !used_scopes.contains(s) {
@@ -1495,6 +1548,25 @@ pub fn check_mission_permissions(mission: &Mission) -> Vec<Diagnostic> {
     }
 
     diags
+}
+
+/// Says what a mission has to declare that declares nothing. `None` without steps.
+fn undeclared(steps: &[MissionStep]) -> Option<String> {
+    let needs = PermissionBlock::of(steps);
+    let json = serde_json::to_string(&needs).ok().filter(|_| !steps.is_empty())?;
+    let (scopes, actions) = (needs.scopes.join(", "), needs.actions.join(", "));
+    Some(format!(
+        "the mission does not declare what its steps may do. These lines above its `---` say it: `allow scopes {scopes}` \
+         and `allow actions {actions}`. In JSON it is `{{\"format\": 1, \"allow\": {json}, \"steps\": [...]}}`"
+    ))
+}
+
+/// The file of a mission that declares what its steps need, for a test that names only the steps.
+#[cfg(test)]
+pub(crate) fn declared(mission: &str) -> String {
+    let mission = parse_mission_doc_str(mission).unwrap();
+    let allow = mission.allow.or_else(|| Some(PermissionBlock::of(&mission.steps)));
+    serde_json::to_string(&Mission { allow, ..mission }).unwrap()
 }
 
 /// Computes the deterministic SHA-256 hex digest of a normalized `Mission`.
@@ -2102,7 +2174,7 @@ pub fn explain_mission(mission: &Mission, routine_scopes: &[String]) -> Result<S
             allow.scopes.join(", ")
         ));
     } else {
-        out.push("Declared allow block: none (bare mission)".into());
+        out.push("Declared allow block: none, so nothing flies it (`gmind lint` says what to add)".into());
     }
     if !mission.requires.is_empty() {
         let mut reqs = Vec::new();
@@ -2486,6 +2558,43 @@ uninstall "Leap Booster"
         let diags = check_mission_permissions(&m);
         assert!(diags.iter().any(|d| d.code == "permission_exceeded"));
         assert!(diags.iter().any(|d| d.code == "action_not_allowed"));
+    }
+
+    #[test]
+    fn a_mission_has_to_declare_what_its_steps_need() {
+        let refused = |mission: &str| {
+            let checked = parse_mission_doc_str(mission).unwrap().check_allow();
+            checked.err().map(|why| why.to_string()).unwrap_or_default()
+        };
+        // Whoever declares nothing hears what to declare, in both ways to write a mission.
+        let bare = r#"[{"do": "undock"}, {"do": "wait", "seconds": 5}]"#;
+        for silent in [bare, "mission \"Trip\"\n---\nundock\nwait 5\n"] {
+            let why = refused(silent);
+            for line in [
+                "`allow scopes nav, observe`", "`allow actions undock, wait`",
+                r#"{"format": 1, "allow": {"scopes":["nav","observe"],"actions":["undock","wait"]}, "steps": [...]}"#,
+            ] {
+                assert!(why.contains(line), "{line} is not in: {why}");
+            }
+        }
+        assert_eq!(refused(&declared(bare)), "");
+
+        // A raw call needs the scope of its command as well.
+        let call = |command: &str, scopes: &str| {
+            refused(&format!(r#"{{"allow": {{"scopes": {scopes}}}, "steps": [{{"do": "call", "command": "{command}"}}]}}"#))
+        };
+        assert_eq!(call("get_vitals", r#"["observe"]"#), "");
+        let why = call("set_throttle", r#"["observe"]"#);
+        assert!(why.contains("set_throttle") && why.contains("\"nav\""), "{why}");
+        assert!(call("set_throttle", r#"["nav"]"#).contains("\"observe\""));
+        assert_eq!(call("set_throttle", r#"["observe", "nav"]"#), "");
+        let why = call("sell_everything", r#"["observe", "nav", "cargo", "ship"]"#);
+        assert!(why.contains("sell_everything") && why.contains("\"unknown\""), "{why}");
+        assert_eq!(call("sell_everything", r#"["observe", "unknown"]"#), "");
+        assert_eq!(refused(&declared(r#"[{"do": "call", "command": "sell_everything"}]"#)), "");
+        // Many steps that lack the same are one reason.
+        let why = refused(r#"{"allow": {"scopes": ["observe"]}, "steps": [{"do": "undock"}, {"do": "undock"}]}"#);
+        assert_eq!(why.matches("undock").count(), 1, "{why}");
     }
 
     #[test]

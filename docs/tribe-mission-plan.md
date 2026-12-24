@@ -22,7 +22,7 @@ The single-pilot foundation remains the base layer and is not replaced by a poli
 
 ## Plain-text mission format
 
-A mission can be written either as bare JSON (for tooling compatibility), a versioned JSON envelope (`{"format": 1, ...}`), or a compact plain-text format designed to paste directly into chat and audit by eye in seconds. All three compile into the exact same typed `Mission` (`Vec<MissionStep>` plus header, permissions, params, and requirements).
+A mission can be written either as a versioned JSON envelope (`{"format": 1, ...}`) or in a compact plain-text format designed to paste directly into chat and audit by eye in seconds. Both compile into the exact same typed `Mission` (`Vec<MissionStep>` plus header, permissions, params, and requirements). A bare JSON list of steps is still parsed, so that `gmind lint` can say what its header has to declare, but nothing flies it.
 
 Example plain-text mission:
 
@@ -48,7 +48,7 @@ Input hardening rules for the plain-text parser:
 
 Every plain-text (and `format: 1` JSON) mission begins with a short, machine-enforced permission block (`allow scopes ...` and optionally `allow actions ...`), modelled on [WebAssembly Interface Types (WIT)](https://component-model.bytecodealliance.org/design/wit.html) imports and [Deno](https://docs.deno.com/runtime/fundamentals/security/) least-privilege grants:
 
-- Static soundness (no lying headers): the parser derives the exact scopes and action classes required by every step in the body and rejects the mission if any step exceeds what the top block declares. A spy cannot declare read-only `allow scopes observe` at the top and hide a `dock` or `uninstall` step lower down.
+- Static soundness (no lying headers): the parser derives the exact scopes and action classes required by every step in the body and rejects the mission if any step exceeds what the top block declares, or if there is no such block. A spy cannot declare read-only `allow scopes observe` at the top and hide a `dock` or `uninstall` step lower down.
 - Runtime least privilege: even if the pilot's paired Ghost Protocol token holds broader scopes (for example `observe, nav, cargo, ship, industry`), `gmind` caps execution of that mission to the intersection of the mission's declared permission block, the pilot's local overlay, and the shared-mission stripped-verb ceiling.
 - Diff-only highlighting: because permission walls are skipped by most readers (Felt et al., 2012), `gmind explain` and `gmind plan` highlight any declared scope or action above the pilot's routine baseline (for example flagging `cargo`, `dock`, or `ship` module changes while keeping `observe` and `nav` quiet), and warn on unused permissions so headers stay tight.
 

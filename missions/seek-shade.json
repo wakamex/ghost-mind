@@ -1,11 +1,15 @@
-[
-  {
-    "do": "shade",
-    "note": "If sunlit, fly to the anti-sun shadow behind the nearest asteroid or large occluder"
-  },
-  {
-    "do": "wait",
-    "seconds": 15,
-    "note": "Hold position in shade for 15 seconds while monitoring threats"
-  }
-]
+{
+  "format": 1,
+  "allow": { "scopes": ["observe", "nav", "ship"], "actions": ["shade", "wait"] },
+  "steps": [
+    {
+      "do": "shade",
+      "note": "If sunlit, fly to the anti-sun shadow behind the nearest asteroid or large occluder"
+    },
+    {
+      "do": "wait",
+      "seconds": 15,
+      "note": "Hold position in shade for 15 seconds while monitoring threats"
+    }
+  ]
+}

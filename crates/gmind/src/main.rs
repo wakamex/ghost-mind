@@ -14,7 +14,7 @@ use gmind_mission::when::{Condition, When, follow_log};
 use gmind_mission::{
     AvoidZone, DAEMON_CONTROLLER_ID, DEFAULT_CLIENT_EXIT_AFTER_S,
     DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S, DaemonConfig, EventSignals,
-    ExecutionPlan, LintOptions, LogSink, LoggingClient,
+    ExecutionPlan, LintOptions, LogSink, LoggingClient, Mission,
     OfficerKeypair, PeerEntry, PeerKind, PluginHook, ReconnectState, RunOptions, STEP_DOCS, SafetyLimits,
     SafetyVerdict, SavedWork, Severity, ShadowConfig, StackFile, StackFileEntry, StackRunReport, StackedMission,
     StackedPlan, StackedState, StepLane, StepOutcome, SwapOptions, TribeRoster, UpdateChannel, WaypointDetourHook,
@@ -3768,13 +3768,15 @@ fn write_steps_by_hand(stack_file: &Path, texts: &[String]) -> Result<(PathBuf, 
         steps.extend(parse_mission_doc_str(&mission).with_context(|| format!("step `{text}`"))?.steps);
     }
     let kind = steps.first().context("--step holds no step")?.step.kind();
-    let text = serde_json::to_string_pretty(&steps)?;
-    let lint = lint_mission(&parse_mission_doc_str(&text)?, LintOptions { strict: false });
+    // Whoever types a step means what it does, so nobody has to declare it.
+    let mission = Mission::declaring(steps);
+    let lint = lint_mission(&mission, LintOptions { strict: false });
     if let Some(error) = lint.diagnostics.iter().find(|d| d.severity == Severity::Error) {
         bail!("lint error ({}): {}", error.code, error.message);
     }
     let path = std::path::absolute(stack_file)?.with_file_name("by-hand.json");
-    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    std::fs::write(&path, serde_json::to_string_pretty(&mission)?)
+        .with_context(|| format!("writing {}", path.display()))?;
     Ok((path, kind))
 }
 
@@ -3897,6 +3899,7 @@ async fn cmd_stack(
             };
             let params = parse_cli_params(&params)?;
             let loaded = parse_mission_doc_file(&mission, &params)?;
+            loaded.check_allow().with_context(|| format!("not put on the stack: {}", mission.display()))?;
             let stem = || mission.file_stem().and_then(|stem| stem.to_str()).map(str::to_owned);
             let id = id.or(loaded.name).or_else(stem).context("the mission has no name: give it an --id")?;
             // The daemon looks for it from the folder of the stack file.
@@ -4513,6 +4516,7 @@ async fn cmd_daemon_run(
         Some(p) if p.exists() => load_overlay_from(p)?,
         _ => load_default_overlay()?,
     };
+    overlay.fuel.load_home_mission()?;
     let sink = log_path
         .map(|p| LogSink::spawn(p, "gmind-daemon"))
         .transpose()?;

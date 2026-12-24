@@ -1,9 +1,10 @@
 //! Typed mission step definitions with strict unknown-field rejection.
 //!
-//! Missions are bare JSON arrays of `{"do": ...}` objects. Known optional per-step metadata
-//! (`note` and typed risk-override fields) are separated cleanly during deserialization while
-//! every unknown field is refused.
+//! In JSON a step is a `{"do": ...}` object. Known optional per-step metadata (`note` and typed
+//! risk-override fields) are separated cleanly during deserialization while every unknown field is
+//! refused.
 
+use crate::mission::Mission;
 use anyhow::{Context, Result, bail};
 use schemars::{JsonSchema, schema_for};
 use serde::de::{self, Deserializer, MapAccess, Visitor};
@@ -836,13 +837,15 @@ pub const STEP_DOCS: &[StepDoc] = &[
     },
 ];
 
-/// Returns a JSON Schema (Draft 2020-12) of the JSON array of steps that a mission is, with which an editor can check
-/// and complete one. It comes from the types that read the steps, so it has every kind and field that they take.
+/// Returns a JSON Schema (Draft 2020-12) of a mission in JSON, with which an editor can check and complete one. It comes
+/// from the types that read the mission, so it has every kind of step and every field that they take.
 pub fn mission_json_schema() -> Value {
-    let mut schema = json!(schema_for!(Vec<Step>));
+    let mut schema = json!(schema_for!(Mission));
     schema["title"] = json!("gmind mission");
-    schema["description"] = json!("Portable EVE Frontier Ghost Protocol mission array");
-    schema["minItems"] = json!(1);
+    schema["description"] = json!("Portable EVE Frontier Ghost Protocol mission");
+    schema["properties"]["steps"]["minItems"] = json!(1);
+    // `gmind lint` reads a mission that declares nothing, and says what is missing.
+    schema["required"] = json!(["allow", "steps"]);
     // What a step of any kind can have besides its own fields.
     let mut common = json!(schema_for!(RiskOverrides))["properties"].take();
     common["note"] = json!({"type": ["string", "null"]});

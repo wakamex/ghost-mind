@@ -7,6 +7,7 @@ use crate::daemon::{
 };
 use crate::exec::gun_game::{Gun, Npc};
 use crate::exec::leap_game::{Change, Changes, LeapGame, PRINTER_ID};
+use crate::mission::declared;
 use crate::overlay::LocalOverlay;
 use crate::runner::{RunReport, run_mission};
 use crate::stack::{
@@ -17,6 +18,7 @@ use crate::step::parse_mission_str;
 use crate::telemetry::LoggingClient;
 use ghost_world::shapes::{add, normalize, scale};
 use gmind_client::{GameError, MockClient};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// A session that has just begun, aboard a ship at rest in shade.
@@ -115,16 +117,10 @@ async fn arbiter_daemon_runs_foreground_travel_and_background_craft_concurrently
     let stack_path = dir.join("stack.toml");
     let travel_path = dir.join("travel.json");
     let craft_path = dir.join("craft.json");
-    std::fs::write(
-        &travel_path,
-        r#"[{"do": "travel", "point": [50000.0, 0.0, 0.0], "gap": 50.0}]"#,
-    )
-    .unwrap();
-    std::fs::write(
-        &craft_path,
-        r#"[{"do": "craft", "module": "Emergency Printer", "recipe_id": 77, "runs": 1}]"#,
-    )
-    .unwrap();
+    let travel = r#"[{"do": "travel", "point": [50000.0, 0.0, 0.0], "gap": 50.0}]"#;
+    let craft = r#"[{"do": "craft", "module": "Emergency Printer", "recipe_id": 77, "runs": 1}]"#;
+    std::fs::write(&travel_path, declared(travel)).unwrap();
+    std::fs::write(&craft_path, declared(craft)).unwrap();
     crate::stack::save_stack_file(
         &stack_path,
         &crate::stack::StackFile {
@@ -365,11 +361,8 @@ async fn arbiter_emits_mode_transitions_craft_decisions_beam_overview_and_reload
     let stack_path = dir.join("stack.toml");
     let craft_path = dir.join("craft.json");
     std::fs::write(&overlay_path, "avoid_pilots = []\n").unwrap();
-    std::fs::write(
-        &craft_path,
-        r#"[{"do": "craft", "module": "Emergency Printer", "recipe_id": 77, "runs": 1, "keep": ["Platinoids"]}]"#,
-    )
-    .unwrap();
+    let craft = r#"[{"do": "craft", "module": "Emergency Printer", "recipe_id": 77, "runs": 1, "keep": ["Platinoids"]}]"#;
+    std::fs::write(&craft_path, declared(craft)).unwrap();
     crate::stack::save_stack_file(
         &stack_path,
         &crate::stack::StackFile {
@@ -487,7 +480,7 @@ async fn emergency_park_preempts_missions_flies_to_nearest_shade_and_holds() {
     let status_path = dir.join("daemon.status.json");
     let stack_path = dir.join("stack.toml");
     let travel_path = dir.join("travel.json");
-    std::fs::write(&travel_path, r#"[{"do": "travel", "point": [90000.0, 0.0, 0.0]}]"#).unwrap();
+    std::fs::write(&travel_path, declared(r#"[{"do": "travel", "point": [90000.0, 0.0, 0.0]}]"#)).unwrap();
     crate::stack::save_stack_file(
         &stack_path,
         &crate::stack::StackFile {
@@ -678,8 +671,8 @@ async fn arbiter_drops_failing_goal_with_goal_failed_and_reconciles_stack_remova
     let stack_path = dir.join("stack.toml");
     let bad_cast = dir.join("bad_cast.json");
     let keep_travel = dir.join("keep_travel.json");
-    std::fs::write(&bad_cast, r#"[{"do": "cast", "point": [100000.0, 0.0, 0.0]}]"#).unwrap();
-    std::fs::write(&keep_travel, r#"[{"do": "travel", "point": [90000.0, 0.0, 0.0]}]"#).unwrap();
+    std::fs::write(&bad_cast, declared(r#"[{"do": "cast", "point": [100000.0, 0.0, 0.0]}]"#)).unwrap();
+    std::fs::write(&keep_travel, declared(r#"[{"do": "travel", "point": [90000.0, 0.0, 0.0]}]"#)).unwrap();
     crate::stack::save_stack_file(
         &stack_path,
         &crate::stack::StackFile {
@@ -929,8 +922,8 @@ async fn bingo_fuel_refuses_outbound_cast_and_auto_queues_configured_home_missio
     let stack_path = dir.join("stack.toml");
     let survey_path = dir.join("survey.json");
     let home_path = dir.join("home.json");
-    std::fs::write(&survey_path, r#"[{"do": "cast", "target_id": 600001}]"#).unwrap();
-    std::fs::write(&home_path, r#"[{"do": "wait", "seconds": 1}]"#).unwrap();
+    std::fs::write(&survey_path, declared(r#"[{"do": "cast", "target_id": 600001}]"#)).unwrap();
+    std::fs::write(&home_path, declared(r#"[{"do": "wait", "seconds": 1}]"#)).unwrap();
     crate::stack::save_stack_file(
         &stack_path,
         &crate::stack::StackFile {
@@ -1035,11 +1028,8 @@ async fn escape_resolved_drop_foreground_emits_goal_failed_and_logs_sunlit_harve
     let status_path = dir.join("daemon.status.json");
     let stack_path = dir.join("stack.toml");
     let harvest_path = dir.join("harvest.json");
-    std::fs::write(
-        &harvest_path,
-        r#"[{"do": "harvest", "kind": "Ingot", "stock": 100.0, "yields": {"Tetrataenite": 1.0}}]"#,
-    )
-    .unwrap();
+    let harvest = r#"[{"do": "harvest", "kind": "Ingot", "stock": 100.0, "yields": {"Tetrataenite": 1.0}}]"#;
+    std::fs::write(&harvest_path, declared(harvest)).unwrap();
     crate::stack::save_stack_file(
         &stack_path,
         &crate::stack::StackFile {
@@ -1149,7 +1139,7 @@ async fn bingo_fuel_with_home_mission_route_queues_go_home_automatically() {
     let log_path = dir.join("watch.ndjson");
     let stack_path = dir.join("stack.toml");
     let survey_path = dir.join("survey.json");
-    std::fs::write(&survey_path, r#"[{"do": "cast", "target_id": 600001}]"#).unwrap();
+    std::fs::write(&survey_path, declared(r#"[{"do": "cast", "target_id": 600001}]"#)).unwrap();
     crate::stack::save_stack_file(
         &stack_path,
         &crate::stack::StackFile {
@@ -1509,7 +1499,7 @@ async fn craft_goal_counts_only_the_batches_it_started_across_a_restart() {
         let stack_path = dir.join("stack.toml");
         let craft_path = dir.join("fuel.json");
         let step = format!(r#"{{"do": "craft", {machine}, "recipe_id": 300, "runs": 5}}"#);
-        std::fs::write(&craft_path, format!("[{step}, {step}]")).unwrap();
+        std::fs::write(&craft_path, declared(&format!("[{step}, {step}]"))).unwrap();
         crate::stack::save_stack_file(
             &stack_path,
             &crate::stack::StackFile {
@@ -1653,7 +1643,7 @@ fn put_on_stack(dir: &Path, mission: &str) {
 fn put_all_on_stack<M: AsRef<str>>(dir: &Path, missions: &[(&str, M)]) {
     let entry = |(priority, (id, mission)): (u32, &(&str, M))| {
         let path = dir.join(format!("{id}.json"));
-        std::fs::write(&path, mission.as_ref()).unwrap();
+        std::fs::write(&path, declared(mission.as_ref())).unwrap();
         let (id, path) = (id.to_string(), path.display().to_string());
         crate::stack::StackFileEntry { id, priority, path, params: BTreeMap::new() }
     };
@@ -1749,7 +1739,7 @@ async fn a_step_added_during_a_flight_goes_right_after_it_and_the_mission_then_g
     let entry = |id: &str, priority: u32, points: &[Vec3]| {
         let path = dir.join(format!("{id}.json"));
         let flights = points.iter().map(|point| json!({"do": "travel", "point": point, "gap": 100}));
-        std::fs::write(&path, flights.collect::<Value>().to_string()).unwrap();
+        std::fs::write(&path, declared(&flights.collect::<Value>().to_string())).unwrap();
         let (id, path) = (id.to_owned(), path.display().to_string());
         crate::stack::StackFileEntry { id, priority, path, params: BTreeMap::new() }
     };
@@ -1801,7 +1791,7 @@ async fn a_batch_counts_for_the_mission_that_started_it() {
         let path = dir.join(format!("{id}.json"));
         let mut print = json!({"do": "craft", "recipe_id": 300, "runs": 5});
         print.as_object_mut().unwrap().extend(printer.as_object().unwrap().clone());
-        std::fs::write(&path, json!(vec![print; batches]).to_string()).unwrap();
+        std::fs::write(&path, declared(&json!(vec![print; batches]).to_string())).unwrap();
         let (id, path) = (id.to_owned(), path.display().to_string());
         crate::stack::StackFileEntry { id, priority, path, params: BTreeMap::new() }
     };
@@ -3399,7 +3389,7 @@ async fn a_mission_that_failed_aboard_a_ship_that_cannot_move_holds_up_no_other(
     let mut game = game_in_sunlight(0.0);
     game.gate = Some(([0.0; 3], 18_000.0));
     let (stack, next) = (dir.join("stack.toml"), dir.join("next.json"));
-    std::fs::write(&next, r#"[{"do": "call", "command": "stop"}]"#).unwrap();
+    std::fs::write(&next, declared(r#"[{"do": "call", "command": "stop"}]"#)).unwrap();
     let path = next.display().to_string();
     let entry = crate::stack::StackFileEntry { id: "next".into(), priority: 1, path, params: BTreeMap::new() };
     let second = crate::stack::StackFile { format: 1, missions: vec![entry] };
@@ -4554,8 +4544,8 @@ async fn queued_bingo_home_casts_home_while_the_stack_file_lists_only_other_miss
     let dir = temp_dir("bingo_home_cast");
     let survey_path = dir.join("survey.json");
     let home_path = dir.join("home.json");
-    std::fs::write(&survey_path, r#"[{"do": "cast", "target_id": 600001}]"#).unwrap();
-    std::fs::write(&home_path, r#"[{"do": "cast", "target_id": 600002}]"#).unwrap();
+    std::fs::write(&survey_path, declared(r#"[{"do": "cast", "target_id": 600001}]"#)).unwrap();
+    std::fs::write(&home_path, declared(r#"[{"do": "cast", "target_id": 600002}]"#)).unwrap();
 
     for (form, home_mission) in [("route", "route".to_owned()), ("file", home_path.display().to_string())] {
         let run_dir = dir.join(form);
@@ -5132,6 +5122,31 @@ async fn a_stack_comes_to_its_steps_in_the_order_of_its_preview() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_daemon_flies_on_without_what_declares_too_little() {
+    let (mut game, there) = game_at_rest();
+    let dir = temp_dir("declares");
+    let flight = json!([{"do": "travel", "point": there}]);
+    let sneaky = json!({"allow": {"scopes": ["observe"]}, "steps": flight}).to_string();
+    put_all_on_stack(&dir, &[("sneaky", &sneaky), ("flight", &flight.to_string())]);
+    let overlay = dir.join("overlay.toml");
+    std::fs::write(&overlay, "avoid_pilots = []\n").unwrap();
+    // While the ship flies, both files change, and with them the mission that has it, which ends its step first.
+    let (home, same_dir, same_overlay) = (dir.join("sneaky.json"), dir.clone(), overlay.clone());
+    game.then = Some((5.0, Box::new(move || {
+        put_all_on_stack(&same_dir, &["sneaky", "flight", "late"].map(|id| (id, &sneaky)));
+        std::fs::write(same_overlay, format!("[fuel]\nhome_mission = {home:?}\n")).unwrap();
+    })));
+    let (_, log) = watch_session(&mut game, &dir, 60, Some(overlay)).await.unwrap();
+    let failed = named(&log, "goal_failed");
+    assert_eq!(failed.iter().map(|told| &told["goal_id"]).collect::<Vec<_>>(), ["sneaky", "late", "flight"]);
+    assert!(failed.iter().all(|told| told["error"].as_str().unwrap().contains("scope \"nav\"")), "{failed:?}");
+    let refused = named(&log, "overlay_refused");
+    assert!(refused.len() == 1 && refused[0]["error"].as_str().unwrap().contains("the home mission"), "{refused:?}");
+    assert!(norm(sub(game.position, there)) < 110.0, "at {:?}", game.position);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_stack_run_takes_up_what_its_file_says_meanwhile() {
     let (mut game, there) = game_at_rest();
     let start = game.position;
@@ -5243,6 +5258,12 @@ async fn a_planned_stack_is_flown_as_planned_or_not_at_all() {
         let mut options = RunOptions { signals: Some(Arc::clone(&game.signals)), ..RunOptions::default() };
         let plan = Box::pin(build_stack_plan(&mut game, &missions, &options)).await.unwrap();
         assert!(game.flown_from.is_empty() && game.printer.borrow().started.is_empty(), "{tag}: it is only a plan");
+        // Its steps may not need more than it allows, also when the hash is right.
+        let mut narrow = plan.clone();
+        narrow.allowed_scopes.retain(|scope| scope != "industry");
+        narrow.plan_sha256 = narrow.compute_hash().unwrap();
+        let why = format!("{:#}", Box::pin(apply_stack_plan(&mut game, &narrow, &options)).await.unwrap_err());
+        assert!(why.contains("step craft requires scope \"industry\""), "{tag}: {why}");
         change(&mut game, &mut options);
         let applied = game.share(async |mut link| Box::pin(apply_stack_plan(&mut link, &plan, &options)).await);
         let flown = applied.await;

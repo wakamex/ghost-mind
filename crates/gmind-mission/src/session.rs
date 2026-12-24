@@ -45,7 +45,7 @@ use crate::guard::{
     close_armed_attacker_needs_leap_first, recent_escape_points, seed_recent_escape_points, should_cast_out_of_heat,
 };
 use crate::machines::{MachineWork, needs_only_a_machine};
-use crate::mission::{Requirements, mission_sha256, parse_mission_doc_file};
+use crate::mission::{Requirements, mission_sha256};
 use crate::overlay::{load_overlay_from, overlay_written};
 use crate::plan::{UNMET, check_requirements, what_is_lacking};
 use crate::resolve::SHADE_GAP_M;
@@ -67,7 +67,7 @@ use ghost_world::shapes::{Vec3, norm, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -575,7 +575,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             && let written @ Some(_) = overlay_written(path)
             && self.options.overlay.written != written
         {
-            match load_overlay_from(path) {
+            let read = load_overlay_from(path).and_then(|overlay| overlay.fuel.load_home_mission().map(|_| overlay));
+            match read {
                 Ok(overlay) => {
                     let what = json!({
                         "avoid_zones": overlay.avoid_zones.len(),
@@ -1901,20 +1902,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
             });
             let steps = vec![MissionStep { step, note, risk: RiskOverrides::default() }];
             ("route".to_owned(), "route".to_owned(), steps, what)
-        } else if let Some(path) = &policy.home_mission {
-            match parse_mission_doc_file(Path::new(path), &BTreeMap::new()) {
-                Ok(mission) => {
-                    let sha = mission_sha256(&mission).unwrap_or_default();
-                    let what = json!({"triggered_by_goal": goal_id, "home_mission": path, "error": error});
-                    (path.clone(), sha, mission.steps, what)
-                }
+        } else {
+            let path = policy.home_mission.clone().unwrap_or_default();
+            let mission = match policy.load_home_mission() {
+                Ok(Some(mission)) => mission,
+                Ok(None) => return,
                 Err(refused) => {
                     let what = json!({"home_mission": path, "error": format!("{refused:#}")});
                     return self.options.log_decision("bingo_home_error", what);
                 }
-            }
-        } else {
-            return;
+            };
+            let sha = mission_sha256(&mission).unwrap_or_default();
+            let what = json!({"triggered_by_goal": goal_id, "home_mission": path, "error": error});
+            (path, sha, mission.steps, what)
         };
         let Some(goal) = mission_to_active_goal("bingo-home", 1, &sha, &steps) else { return };
         self.state.goals.push(goal);

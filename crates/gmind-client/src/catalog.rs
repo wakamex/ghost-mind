@@ -40,6 +40,99 @@ pub(crate) fn time_limit(asked: &str) -> Duration {
     Duration::from_secs(seconds + 5)
 }
 
+/// The commands of the game by the scope that a pairing needs for them, as its `available_commands` names it.
+const COMMANDS_OF: [(&str, &str); 13] = [
+    (
+        "observe",
+        "answer_prompt audit_tribe_member available_commands build_move_call check_placement \
+         dismiss_keeper_message find_character find_services get_assembly_panel get_beam_end get_beam_state \
+         get_berth get_build_plan get_cast_quote get_cast_status get_chain_account get_character_sheet \
+         get_collision_shapes get_deposit get_direction get_dock_services get_dock_status get_fleet \
+         get_fleet_structure get_flight_input get_gate get_guidance get_jump_drive_range get_keeper_message \
+         get_map_info get_merge_preview get_node_fuel get_relay get_render_off get_respawn_state \
+         get_rock_analysis get_room_ammo get_route get_shell_status get_ship_state get_ship_stats \
+         get_structure_chain get_structure_details get_system_map get_temperature get_trader get_transponder_mode \
+         get_tribe get_turret get_view get_vitals get_wallet get_wallet_overview list_abilities list_beacons \
+         list_build_options list_cargo list_cast_targets list_characters list_charges list_collision_objects \
+         list_contacts list_container list_deliver_ports list_dock_hold list_dock_ports list_exterior_spots \
+         list_fit_spots list_fleet_adverts list_fleet_broadcasts list_fleet_moves list_game_messages \
+         list_ghost_starts list_hardpoints list_industry list_keys list_kill_reports list_known_systems \
+         list_landmarks list_markers list_module_links list_modules list_my_structures list_nearby list_nest \
+         list_notifications list_objectives list_overview list_prompts list_recipes list_sections list_ships \
+         list_signatures list_sites list_storage list_targets list_tribe_applications list_tribe_members \
+         list_tribe_pending_expulsions list_tribe_titles list_visible_structures list_wallet_transactions \
+         look_around preview_recipe read_dapp_page restart_tutorial show_info skip_objective skip_tutorial",
+    ),
+    (
+        "nav",
+        "add_waypoint approach berth board_berthed_ship cancel_docking cast_commit cast_plot charge_torches \
+         clear_route deploy_cast dock eject_berthed_ship fly_to initiate_static_cast jump jump_drive jump_gate \
+         launch_berthed_ship remove_waypoint set_flight_input set_flight_mode set_route set_throttle stop undock \
+         undock_berth warp_to warp_to_beacon warp_to_structure",
+    ),
+    (
+        "ship",
+        "abort_self_destruct activate_module board_ship cast_abort clear_spent_charges deactivate_module \
+         deliver_section deploy detach_section directional_scan install_exterior_module install_module \
+         jettison_section link_modules load_charge load_turret_from_rack merge_section move_module ready_module \
+         refuel refuel_at_dock rename_ship self_destruct set_assembly_module_online set_assembly_power \
+         set_module_online set_room_ammo set_root_section set_ship_power set_transponder_mode swap_worn_charges \
+         uninstall_module unlink_modules unload_charge use_item",
+    ),
+    (
+        "cargo",
+        "activate_trade_protocol jettison loot move_to_container put_in_storage repackage_item sell_feral_data \
+         sell_to_trader split_stack stack_all store_shell_in_nest take take_from_container take_from_dock \
+         take_from_storage take_shell_from_nest",
+    ),
+    (
+        "industry",
+        "aim_mining assign_builder collect_output construct_planned_section jettison_industry_items pause_job \
+         plan_section remove_planned_section resume_job select_industry_module start_job start_mining stop_job \
+         stop_mining",
+    ),
+    ("combat", "aim_weapon cancel_lock fire_weapon lock_target select_target stop_weapon unlock_target"),
+    (
+        "build",
+        "build_structure cancel_construction deposit_items dismantle_structure launch_item load_turret \
+         publish_location rename_structure set_gate_destination set_structure_transponder",
+    ),
+    (
+        "fleet",
+        "advertise_fleet answer_fleet_join_request apply_to_fleet clear_watchlist create_fleet create_squad \
+         create_wing delete_squad delete_wing fleet_broadcast invite_to_fleet kick_fleet_member leave_fleet \
+         list_fleet_join_requests make_fleet_leader move_fleet_member regroup_fleet remove_fleet_advert \
+         rename_squad rename_wing respond_fleet_invite set_auto_join_squad set_takes_fleet_warp tag_target \
+         warp_fleet_to warp_to_member watch_squad",
+    ),
+    (
+        "character",
+        "activate_shell ascend awaken_shell create_crown create_ghost crown_shell delete_crown delete_memory \
+         delete_raiment enter_game fit_crown fit_raiment rename_shell respawn_at sedate_shell sever_connection \
+         uncrown_shell",
+    ),
+    (
+        "social",
+        "add_contact answer_tribe_application apply_to_tribe block_contact create_tribe edit_contact \
+         edit_tribe_details edit_tribe_title expel_tribe_member manage_contact_labels quit_tribe remove_contact \
+         send_tribe_invitation set_tribe_contact set_tribe_member",
+    ),
+    (
+        "wallet",
+        "buy_from_trader buy_lenses deposit_fuel edit_structure_details exchange_currency give_money give_shares \
+         link_gate list_shares preview_dapp_transaction publish_move_package set_structure_extension \
+         set_structure_online sign_dapp_message sign_dapp_transaction unlink_gate",
+    ),
+    ("player", "ask_player notify_player"),
+    ("ui", "clear_lines draw_line open_view press_key set_render_off"),
+];
+
+/// The scope that a pairing needs for `command`. `None` for one that the game had not when this was written.
+pub fn scope_of(command: &str) -> Option<&'static str> {
+    let has_it = |(_, commands): &&(&str, &str)| commands.split(' ').any(|known| known == command);
+    COMMANDS_OF.iter().find(has_it).map(|(scope, _)| *scope)
+}
+
 /// Parsed command entry from a Ghost Protocol `catalog --json` document.
 #[derive(Debug, Clone)]
 pub struct CatalogCommand {
@@ -313,6 +406,19 @@ fn validate_property(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn each_command_has_the_scope_that_the_game_asks_for() {
+        for (command, scope) in [
+            ("get_vitals", "observe"), ("fly_to", "nav"), ("refuel", "ship"), ("jettison", "cargo"),
+            ("start_job", "industry"), ("fire_weapon", "combat"), ("sell_everything", ""),
+        ] {
+            assert_eq!(scope_of(command).unwrap_or_default(), scope, "{command}");
+        }
+        let mut commands: Vec<_> = COMMANDS_OF.iter().flat_map(|(_, commands)| commands.split_whitespace()).collect();
+        commands.sort_unstable();
+        assert!(commands.windows(2).all(|pair| pair[0] != pair[1]), "one is listed twice: {commands:?}");
+    }
 
     #[test]
     fn what_the_server_takes_long_for_may_take_longer_than_a_read() {

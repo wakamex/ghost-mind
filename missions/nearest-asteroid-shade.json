@@ -1,13 +1,17 @@
-[
-  {
-    "do": "travel",
-    "target": { "category": "Asteroid" },
-    "shade": true,
-    "note": "Fly to the anti-sun shadow behind the nearest asteroid within 300 km"
-  },
-  {
-    "do": "wait",
-    "seconds": 30,
-    "note": "Hold position in shade for 30 seconds while monitoring threats"
-  }
-]
+{
+  "format": 1,
+  "allow": { "scopes": ["observe", "nav", "ship"], "actions": ["travel", "wait"] },
+  "steps": [
+    {
+      "do": "travel",
+      "target": { "category": "Asteroid" },
+      "shade": true,
+      "note": "Fly to the anti-sun shadow behind the nearest asteroid within 300 km"
+    },
+    {
+      "do": "wait",
+      "seconds": 30,
+      "note": "Hold position in shade for 30 seconds while monitoring threats"
+    }
+  ]
+}

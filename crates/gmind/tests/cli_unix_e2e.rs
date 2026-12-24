@@ -405,11 +405,11 @@ async fn end_to_end_cli_over_framed_unix_socket() {
 
     // 6. run --dry-run plans asteroid shade without calling fly_to.
     let mission_path = home.join("test-mission.json");
-    std::fs::write(
-        &mission_path,
-        r#"[{"do": "travel", "target": {"category": "Asteroid"}, "shade": true}]"#,
-    )
-    .unwrap();
+    let mission = json!({
+        "allow": {"scopes": ["observe", "nav", "ship"]},
+        "steps": [{"do": "travel", "target": {"category": "Asteroid"}, "shade": true}],
+    });
+    std::fs::write(&mission_path, mission.to_string()).unwrap();
     let out = tokio::task::spawn_blocking({
         let home = home.clone();
         let token_dir = token_dir.clone();
@@ -773,8 +773,11 @@ impl FakeGame {
             "solar_system_id": 30000001
         });
         std::fs::write(reg_dir.join(format!("{instance}.json")), reg_entry.to_string()).unwrap();
-        let flight = r#"[{"do": "travel", "point": [12000.0, 0.0, 0.0], "gap": 100}]"#;
-        std::fs::write(home.join("flight.json"), flight).unwrap();
+        let flight = json!({
+            "allow": {"scopes": ["observe", "nav", "ship"]},
+            "steps": [{"do": "travel", "point": [12_000.0, 0.0, 0.0], "gap": 100}],
+        });
+        std::fs::write(home.join("flight.json"), flight.to_string()).unwrap();
 
         let control = Arc::new(Mutex::new(FakeControl::default()));
         let game = Arc::clone(&control);
@@ -902,7 +905,7 @@ async fn a_run_ends_when_another_program_takes_control() {
 async fn a_run_does_not_begin_without_what_its_mission_requires() {
     let game = FakeGame::start(ControlLoss::TakenOver, "requires");
     let mission = json!({
-        "format": 1,
+        "allow": {"scopes": ["observe", "nav", "ship"]},
         "requires": {"modules": ["Refinery"]},
         "steps": [{"do": "travel", "point": [12_000.0, 0.0, 0.0]}],
     });

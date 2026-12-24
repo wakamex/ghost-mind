@@ -4,7 +4,7 @@ A mission is a list of steps, such as "travel to the nearest asteroid's shade, t
 
 ## Format
 
-Missions can be written as bare JSON arrays of `{"do": ...}` steps, `format: 1` JSON envelopes, or strict ASCII plain-text `.gmind` files with a top-of-file `allow` permission/scope block and bounded parameters (`missions/nearest-asteroid-shade.gmind`):
+A mission is a strict ASCII plain-text `.gmind` file or a JSON object with the same parts. At its top it declares which of the game's permissions, called scopes, its steps need. It can take bounded parameters (`missions/nearest-asteroid-shade.gmind`):
 
 ```text
 mission "Nearest Asteroid Shade"
@@ -17,6 +17,21 @@ param wait_s: seconds = 30 [5..180]
 travel category:Asteroid shade
 wait $wait_s
 ```
+
+The same mission without the parameter in JSON:
+
+```json
+{
+  "format": 1,
+  "allow": {"scopes": ["observe", "nav", "ship"], "actions": ["travel", "wait"]},
+  "steps": [
+    {"do": "travel", "target": {"category": "Asteroid"}, "shade": true},
+    {"do": "wait", "seconds": 30}
+  ]
+}
+```
+
+ghost-mind flies no mission that declares nothing or whose steps need more than it declares, whichever way it comes in: `plan`, `run`, a stack file, also one that you edit by hand while the daemon runs, or a home mission that your overlay names. `gmind lint` says which lines are missing, and `gmind fmt` prints a mission with them. The daemon gives up only the mission that it refuses, with the reason in its log, and flies the others. Without `allow actions`, a step of any kind may use the scopes. A raw `call` needs `observe` and the scope of its command, and `unknown` when this version of ghost-mind does not know the command. A step that you type yourself with [`gmind stack add --step`](#stacking) has to declare nothing.
 
 Lines such as `require module "Cutting Laser"`, `require salves >= 5` and `require fuel >= 300` above the `---` name what the ship has to have before the mission begins (in JSON, `"requires": {"modules": ["Cutting Laser"], "min_salves": 5, "min_fuel": 300}`). `gmind plan` and `gmind run` refuse a mission when the ship lacks it. On a stack such a mission waits for the ones before it, which may load or make what it lacks, and is given up once it is the first.
 
@@ -31,7 +46,7 @@ gmind steps
 gmind steps --schema > gmind-mission.schema.json
 ```
 
-`lint` refuses unknown step kinds, unknown fields, non-ASCII or Unicode bidirectional override characters, and any step whose required scopes or action exceed the top `allow` block. That counts what a step does on its way: a flight can Leap, and a cast can refuel or be broken off, so both need the `ship` scope besides `nav`. Only `undock` and `backtrack` move the ship without it. With `--strict`, it also rejects hardcoded ball or module IDs, raw `call` steps, and risk-override fields.
+`lint` refuses unknown step kinds, unknown fields, non-ASCII or Unicode bidirectional override characters, a mission without an `allow` block, and any step whose required scopes or action exceed it. That counts what a step does on its way: a flight can Leap, and a cast can refuel or be broken off, so both need the `ship` scope besides `nav`. Only `undock` and `backtrack` move the ship without it. With `--strict`, it also rejects hardcoded ball or module IDs, raw `call` steps, and risk-override fields.
 
 ## Local overlay and planning
 

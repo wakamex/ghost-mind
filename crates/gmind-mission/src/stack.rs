@@ -7,7 +7,9 @@
 use crate::arbiter::{ActiveGoal, ArbiterState, StackWatch, mission_to_active_goal, stacked_goal};
 use crate::daemon::read_daemon_status;
 use crate::lint::{LintOptions, Severity, lint_mission};
-use crate::mission::{Mission, derive_mission_permissions, describe_step, mission_sha256, parse_mission_doc_file};
+use crate::mission::{
+    Mission, PermissionBlock, derive_mission_permissions, describe_step, mission_sha256, parse_mission_doc_file,
+};
 use crate::plan::{MAX_APPLY_DRIFT_M, check_requirements, resolve_step_for_plan};
 use crate::resolve::{norm, sub};
 use crate::runner::{RunOptions, StepOutcome};
@@ -765,6 +767,8 @@ pub async fn apply_stack_plan(
     options: &RunOptions,
 ) -> Result<StackRunReport> {
     plan.verify_hash()?;
+    let steps: Vec<_> = plan.steps.iter().map(|planned| MissionStep::new(planned.step.clone())).collect();
+    PermissionBlock { scopes: plan.allowed_scopes.clone(), actions: plan.allowed_actions.clone() }.cover(&steps)?;
     if options.overlay.sha256()? != plan.overlay_sha256 {
         bail!("local overlay changed since stacked plan was created; re-run `gmind stack plan` before applying");
     }
@@ -852,7 +856,7 @@ async fn fly_stack(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mission::parse_mission_doc_str;
+    use crate::mission::{declared, parse_mission_doc_str};
 
     /// Missions that are as urgent as they stand in the list, each with its steps in JSON.
     fn stack(missions: &[(&str, &[&str])]) -> Vec<StackedMission> {
@@ -860,7 +864,7 @@ mod tests {
             id: (*id).into(),
             priority,
             source: None,
-            mission: parse_mission_doc_str(&format!("[{}]", steps.join(", "))).unwrap(),
+            mission: parse_mission_doc_str(&declared(&format!("[{}]", steps.join(", ")))).unwrap(),
         };
         (1..).zip(missions).map(stacked).collect()
     }
@@ -936,6 +940,9 @@ mod tests {
         let mut for_safety = stack(&[("a", &[WAIT])]);
         for_safety[0].priority = 0;
         assert!(error(&for_safety).contains("reserved for safety"));
+        let mut silent = stack(&[("a", &[WAIT])]);
+        silent[0].mission.allow = None;
+        assert!(error(&silent).contains("`allow actions wait`"));
         assert!(error(&[]).contains("empty"));
     }
 }
