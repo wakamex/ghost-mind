@@ -1226,6 +1226,12 @@ impl LeapGame {
         self.throttle = throttle;
     }
 
+    /// Leaves the ship without charge from its first Leap until its second one has ended for want of it.
+    pub fn starve_the_second_leap(&mut self) {
+        let starve: Change = |game| game.capacitor_mj = if game.released.len() == 1 { 0.0 } else { 250.0 };
+        self.later = (0..600).map(|n| (f64::from(n) / 10.0, starve)).collect();
+    }
+
     fn end_leap(&mut self) {
         if self.leaping() {
             self.released.push((self.time_s, self.position));

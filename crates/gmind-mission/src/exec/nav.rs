@@ -18,6 +18,7 @@ use crate::runner::{POINT_GAP_M, RunOptions};
 use crate::safety::{SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safety_snapshot, recall, see_company};
 use crate::step::Target;
 use anyhow::{Context, Result, bail, ensure};
+use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use ghost_world::safety_filter::ChainState;
 use ghost_world::shapes::{Sphere, Vec3, add, cross, dot, norm, normalize, scale, sub};
 use gmind_client::GhostClient;
@@ -325,7 +326,7 @@ pub fn leap_resume_cap_mj(
     } else {
         1_500.0
     };
-    let leg_need = (distance_m.max(0.0) / speed) * 2.0 + 30.0;
+    let leg_need = (distance_m.max(0.0) / speed) * LEAP_MJ_PER_S + 30.0;
     if leg_need <= cap_max {
         leg_need.clamp(40.0_f64.min(cap_max), cap_max)
     } else if sunlit {
@@ -412,6 +413,10 @@ const PASS_BESIDE_M: f64 = 1_100.0;
 const PASS_GATE_M: f64 = 2_000.0;
 /// From how far on the ship takes such a Leap. From nearer, even the shortest one can run past the body.
 const PASS_FROM_M: f64 = 4_000.0;
+/// What a Leap takes of the ship's charge.
+const LEAP_MJ_PER_S: f64 = 2.0;
+/// What braking takes at most: the first Leap goes on for up to 0.7 s longer, and the one back takes as long.
+const BRAKE_MJ: f64 = 6.0;
 
 /// How a Leap goes beside the body it is meant for, all distances from the body's surface.
 #[derive(Debug, Clone, Copy)]
@@ -774,6 +779,7 @@ async fn travel(
         // A long leg goes by Leap when the ship has one online and the capacitor covers the distance.
         let mut leap_id: Option<Value> = None;
         let mut recharging_for_mps: Option<f64> = None;
+        let mut can_brake = false;
         if beside.is_some() || leap_m >= MULTIHOP_LEAP_MIN_M {
             let (ws, chain_state) =
                 evaluate_guard_chain(client, &snap, ctx.baseline_hull_damage, None, ctx.options)
@@ -786,6 +792,9 @@ async fn travel(
             if ws.ship_params.has_online_leap {
                 if capacitor_missing_mj(&snap, leap_m, leap_mps, ctx.options) <= 0.0 {
                     leap_id = resolve_ability(client, "Leap").await.ok().and_then(|a| a.module_id);
+                    // The ship keeps the charge that an escape needs, even if it gets none on the way.
+                    let left_mj = snap.capacitor - LEAP_MJ_PER_S * leap_m / leap_mps - BRAKE_MJ;
+                    can_brake = left_mj >= ESCAPE_LEAP_MIN_CAP_MJ;
                 } else {
                     recharging_for_mps = Some(leap_mps);
                     why_not = "recharging the capacitor for a Leap";
@@ -814,7 +823,7 @@ async fn travel(
 
         let mut leap = match (leap_id, beside) {
             (Some(id), Some(Beside { aim, reach })) => {
-                let body = pass.and_then(|pass| pass.ball_id).map(str::to_owned);
+                let body = pass.and_then(|pass| pass.ball_id).filter(|_| can_brake).map(str::to_owned);
                 Some(LeapLeg::resting(client, id, aim, reach, body, ctx.options).await)
             }
             (Some(id), None) => Some(LeapLeg::toward(client, id, leg_target, gap_m, ctx.options).await),
@@ -908,23 +917,20 @@ impl TravelLeg {
 
             let to_go_m = |pos: Vec3| norm(sub(self.to.center, pos)) - self.to.radius - self.gap_m;
             if let Some(ref mut leap) = self.leap {
-                let state = leap.look(client).await?;
-                // The destination going by at Leap speed is not an arrival.
-                let has_arrived = leap.slow_at().is_some_and(|pos| to_go_m(pos) <= 50.0);
-                match state {
+                match leap.look(client).await? {
                     LegState::Refused(err) => {
                         self.leap = None;
                         wait = poll;
                         log_sublight_leg(options, &snap, self.target, &format!("Leap refused: {err:#}"));
                     }
-                    LegState::Flying(next) | LegState::Coasting(next) if !has_arrived => wait = next.min(poll),
+                    LegState::Flying(next) | LegState::Coasting(next) => wait = next.min(poll),
                     // Goods that are still on their way mostly do not come once the ship is out of reach.
                     LegState::Ready => {
                         see_emptied(client, None, ctx).await?;
                         leap.is_held = false;
                         wait = Duration::ZERO;
                     }
-                    _ => return Ok(()),
+                    LegState::Over => return Ok(()),
                 }
                 continue;
             }
@@ -1830,6 +1836,36 @@ mod tests {
             assert!(game.time_s < most_s, "{distance_m} m: {:.1} s", game.time_s);
             // It stops well before what it sees in flight.
             assert!(rock_m < 50e3 || from_m[1] > distance_m - rock_m + radius_m + 2_500.0, "from {from_m:.0?} m");
+        }
+    }
+
+    /// Has the ship of a round go 45 km to a wreck.
+    #[cfg(unix)]
+    async fn brake_at_a_wreck(set: impl FnOnce(&mut LeapGame)) -> LeapGame {
+        let set = |game: &mut LeapGame| {
+            (game.mass_kg, game.leap_mps, game.order_s) = (2.5e6, 6_996.0, 0.12);
+            set(game);
+        };
+        go_to_a_wreck(r#"{"kind":"clear"}"#, 45e3, set).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_whose_leap_back_does_not_push_passes_the_wreck_again() {
+        let as_usual_s = brake_at_a_wreck(|_| {}).await.time_s;
+        let game = brake_at_a_wreck(LeapGame::starve_the_second_leap).await;
+        assert_eq!(game.engaged.len(), 3);
+        // Without a Leap the way back takes a minute.
+        assert!(game.time_s < as_usual_s + 30.0, "{:.1} s, otherwise {as_usual_s:.1} s", game.time_s);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_brakes_only_with_the_charge_for_an_escape_after_it() {
+        // The way takes 14 MJ, the brake up to 6 MJ and an escape 40 MJ.
+        for (charge_mj, leaps) in [(57.0, 1), (62.0, 2)] {
+            let game = brake_at_a_wreck(|game| game.capacitor_mj = charge_mj).await;
+            assert_eq!(game.engaged.len(), leaps, "{charge_mj} MJ");
         }
     }
 
