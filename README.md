@@ -27,7 +27,7 @@ scoop bucket add wakamex https://github.com/wakamex/scoop-bucket
 scoop install wakamex/gmind
 ```
 
-Prebuilt binaries for Linux (`x86_64`), macOS (`arm64`), and Windows (`x86_64`) are also published on GitHub Releases. Verify any downloaded archive before running it:
+Prebuilt binaries for Linux (`x86_64`), macOS (`arm64`), and Windows (`x86_64`) are also published on [GitHub Releases](https://github.com/wakamex/ghost-mind/releases/latest). Each archive also holds the missions used below. On Windows, unpack the zip, open a terminal in its folder, and type `.\gmind` wherever this page says `gmind`. Verify any downloaded archive before running it:
 
 ```bash
 gh attestation verify gmind-vX.Y.Z-aarch64-apple-darwin.tar.gz \
@@ -105,7 +105,7 @@ gmind events --limit 10
 
 ## Fly a first mission
 
-This mission flies into the shadow of the nearest asteroid and waits there. Check it offline, preview it against your own ship, then fly exactly what you previewed:
+This mission flies into the shadow of the nearest asteroid, which has to be within 300 km of your ship, and waits there. Check it offline, preview it against your own ship, then fly exactly what you previewed:
 
 ```bash
 gmind explain missions/nearest-asteroid-shade.gmind
@@ -114,7 +114,7 @@ gmind plan missions/nearest-asteroid-shade.gmind --out run.plan.json
 gmind apply run.plan.json
 ```
 
-Fly it when `gmind status` reports `Preflight: SAFE` and the plan shows the asteroid and shade point you expect. The mission files are in [missions/](missions) in this repository. Another one there, `print-fuel.gmind`, empties your printer and prints two batches of fuel, as described under [printing](docs/missions.md#printing).
+Fly it when `gmind status` reports `Preflight: SAFE` and the plan shows the asteroid and shade point you expect. The mission files are in [missions/](missions) in this repository and in the release archives. If you installed with Homebrew or Scoop, download the file from there. Another one there, `print-fuel.gmind`, empties your printer and prints two batches of fuel, as described under [printing](docs/missions.md#printing).
 
 ## Documentation
 

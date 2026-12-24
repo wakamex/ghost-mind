@@ -63,7 +63,7 @@ jobs:
           stage="gmind-${TAG}-${TARGET}"
           mkdir -p "$stage" out
           cp "target/release/${BIN}" "$stage/${BIN}"
-          cp LICENSE THIRD_PARTY_LICENSES.txt "$stage/"
+          cp -R LICENSE THIRD_PARTY_LICENSES.txt missions "$stage/"
           chmod 0755 "$stage/${BIN}"
           tar -czf "out/${stage}.tar.gz" "$stage"
       - name: Package Windows archive
@@ -78,7 +78,7 @@ jobs:
           $stage = "gmind-$env:TAG-$env:TARGET"
           New-Item -ItemType Directory -Force -Path $stage, out | Out-Null
           Copy-Item "target/release/$env:BIN" "$stage/$env:BIN"
-          Copy-Item LICENSE, THIRD_PARTY_LICENSES.txt "$stage/"
+          Copy-Item -Recurse LICENSE, THIRD_PARTY_LICENSES.txt, missions "$stage/"
           Compress-Archive -Path $stage -DestinationPath "out/$stage.zip"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
