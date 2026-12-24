@@ -10,7 +10,7 @@ use crate::daemon::LIGHT_SECOND_M;
 use crate::exec::ExecContext;
 use crate::exec::cast::{
     emit_cast_completed_decision, ensure_fuel_for_return, fly_instead_of_cast, landing_failure,
-    surroundings_listed,
+    surroundings_listed, watch_cast,
 };
 use crate::exec::leap::LONGEST_LOOK_M;
 use crate::exec::nav::{FLIGHTS_ASIDE, MULTIHOP_LEAP_MIN_M, fly_aside};
@@ -33,6 +33,8 @@ const TORCH: &str = "Cast Torch";
 const TORCHES: usize = 3;
 /// A ship nearer than this might lie in the ring: ten times as far as the Torches lay.
 const BESIDE_M: f64 = 500.0;
+/// Seconds in which a laid cast forms after its charge, before the ship is gone: 7.1 to 7.9 in 17 casts.
+const FORMS_S: f64 = 7.2;
 /// Looks while the Emitters settle, and while the cast is under way.
 const LOOKS: usize = 240;
 /// Looks for the jump that ends a cast to another system: it began 4 s after the arrival, and the ship was
@@ -435,6 +437,7 @@ async fn comes_down(
                 bail!("laid cast to {label} failed: the game stopped the charge");
             }
             charged |= cast.charging;
+            watch_cast(client, &format!("the laid cast to {label}"), &cast, FORMS_S, ctx.options).await?;
             if cast.arrival_outcome.as_deref() == Some("broke") && status["arrival"] != *last_arrival {
                 let reason = landing_failure(client, &cast).await.unwrap_or_default();
                 bail!("cast landing failed for {label}: {reason}");
@@ -531,6 +534,22 @@ mod tests {
         assert_eq!((game.laid.laid.len(), game.jump_stage()), (2, 4));
         let after_s = game.laid.laid[1].0 - back_s;
         assert!(after_s < 40.0, "laid again after {after_s:.1} s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_laid_cast_is_broken_off_when_the_ship_gets_away_from_players_sooner_by_leap() {
+        // The lay takes the whole charge. The ship is gone 19.8 s after the start, or some 10 s after it can Leap.
+        for (charged_s, lands) in [(60.0, true), (10.0, true), (6.0, false)] {
+            let mut game = ship();
+            let players = |game: &mut LeapGame| {
+                game.players = vec![("Stranger", add(HERE, [0.0, 2_000.0, 0.0]), [0.0; 3]); 4];
+            };
+            game.later = vec![(5.0, players), (charged_s, |game| game.capacitor_mj = 100.0)];
+            let ended = cast(&mut game, NEXT, &[], &options()).await;
+            assert_eq!((ended.is_ok(), game.aborts), (lands, usize::from(!lands)), "{ended:?}");
+            assert!(lands || (charged_s..charged_s + 2.5).contains(&game.time_s), "after {:.1} s", game.time_s);
+            assert!(game.unread_s < 2.5, "{:.1} s without a look", game.unread_s);
+        }
     }
 
     #[tokio::test(start_paused = true)]

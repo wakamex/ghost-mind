@@ -1266,7 +1266,9 @@ impl LeapGame {
             self.events.extend(self.hidden.iter().map(|_| "object_added"));
         }
         let reeling_s = self.reel.as_ref().map(|(_, since_s)| self.time_s - since_s);
-        for busy_s in self.scanning.then_some(scanned_s).into_iter().chain(reeling_s) {
+        let is_casting = matches!(self.cast_phase(), Some(("charge" | "formation", _)));
+        let casting_s = self.landing.filter(|_| is_casting).map(|(lands_s, _)| self.time_s - (lands_s - CAST_S));
+        for busy_s in self.scanning.then_some(scanned_s).into_iter().chain(reeling_s).chain(casting_s) {
             self.unread_s = self.unread_s.max(busy_s.min(self.time_s - self.ships_read_s));
         }
         if self.scanning && scanned_s >= SCAN_S {
@@ -1657,6 +1659,10 @@ impl LeapGame {
                 self.fuel_kg -= CAST_FUEL_KG;
                 self.casts.push(point);
                 json!({"committed": true, "charge_s": 13.9})
+            }
+            "cast_abort" if matches!(self.cast_phase(), Some((past, left_s)) if past != "charge" && left_s > 0.0) => {
+                let why = "The cast is committed: past the charge the Aperture forms and the ship goes";
+                return Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
             }
             "cast_abort" => {
                 self.aborts += 1;

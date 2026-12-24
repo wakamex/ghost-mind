@@ -2802,6 +2802,39 @@ fn game_beside_a_raider() -> LeapGame {
     game
 }
 
+/// A mission's cast is committed 3 s after the start, and one that gets the ship away from raiders 9 s after it. Both charge
+/// for 9 s and form for 8 s.
+#[tokio::test(start_paused = true)]
+async fn a_player_who_attacks_during_any_cast_is_left_by_leap_while_the_game_still_stops_the_cast() {
+    const HERE: Vec3 = [600_000.0, 0.0, 0.0];
+    let to = [82e9, 0.0, 0.0];
+    let flight = json!([{"do": "cast", "point": to, "refuel": false}, {"do": "travel", "point": add(to, [0.0, 0.0, 4_100.0])}]);
+    let shoots: fn(&mut LeapGame) = |game| {
+        game.ship.hull_damage += 26.0;
+        game.tell_of_hit("26 from Stranger [TAG] - Cutting Laser - Hits");
+    };
+    let flees: fn(&mut LeapGame) = |game| {
+        game.raiders = vec![("Frail Mycena", add(HERE, [0.0, -20_000.0, 0.0]), [0.0; 3])];
+        game.hits = vec![(5.0, 41.0)];
+    };
+    for (tag, prepare, mission, hit_s, leaps) in [
+        ("cast_charges", (|_| ()) as fn(&mut LeapGame), &flight, 9.0, true),
+        ("cast_forms", |_| (), &flight, 15.0, false),
+        ("escape_charges", flees, &json!([{"do": "wait", "seconds": 60}]), 14.0, true),
+        ("escape_forms", flees, &json!([{"do": "wait", "seconds": 60}]), 20.0, false),
+    ] {
+        let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
+        game.fit_cast_gear();
+        prepare(&mut game);
+        game.later = vec![(7.0, |game| game.players = vec![("Stranger", add(HERE, [0.0, 8_000.0, 0.0]), [0.0; 3])]), (hit_s, shoots)];
+        watch_game(&mut game, tag, 90, Some(&mission.to_string())).await;
+        let off_s: Vec<f64> = game.engaged.iter().map(|leap| leap.0 - hit_s).collect();
+        assert_eq!((game.aborts, game.casts.len()), (usize::from(leaps), 1 + usize::from(leaps)), "{tag}");
+        assert!(off_s.len() == usize::from(leaps) && off_s.iter().all(|off_s| *off_s < 7.0), "{tag}: {off_s:?}");
+        assert!(game.unread_s < 2.5, "{tag}: {:.1} s without a look", game.unread_s);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_the_ship() {
     // Through the shadow. The raider hits the ship twice while it charges up for the first Leap.

@@ -2,7 +2,7 @@
 //! clear cast, system scouting, static cast, and Creche exit.
 
 use crate::exec::ExecContext;
-use crate::exec::cast::surroundings_listed;
+use crate::exec::cast::{FORMS_S, surroundings_listed, watch_cast};
 use crate::exec::dock::{FuelWanted, execute_refuel};
 use crate::exec::escape::{break_off, check_stop_or_combat_signal};
 use crate::exec::flight::{fly_object_guarded, fly_point_guarded, wait_for_flight_unsuppressed};
@@ -1417,6 +1417,9 @@ pub async fn execute_static_cast(
         if phase_name == "stopped" {
             bail!("static_cast charge was stopped before landing");
         }
+        if let Some(cast) = &parsed {
+            watch_cast(client, "the cast through a static", cast, FORMS_S, ctx.options).await?;
+        }
         let landed = parsed.as_ref().is_some_and(|s| {
             s.arrival_present
                 || (s.phase_name.as_deref() == Some("landing")
@@ -1617,6 +1620,11 @@ mod tests {
             "get_cast_status",
             json!({"static": {"inside": true, "ready": true, "refused": null}}),
         );
+        for (phase, left_s) in [("charge", 5.0), ("formation", 3.0), ("transit", 2.0)] {
+            let phase = json!({"name": phase, "left_s": left_s});
+            let status = json!({"charging": phase["name"] != "transit", "phase": phase, "static": {}});
+            client.push_reply("get_cast_status", status);
+        }
         client.set_default(
             "get_cast_status",
             json!({"phase": {"name": "landing", "left_s": 0.0}, "arrival": {"ok": true}}),
@@ -1633,7 +1641,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out["target_ball_id"], json!("55"));
-        assert!(client.history().iter().any(|c| c.command == "cast_commit"));
+        let mut calls = client.history().iter().map(|call| call.command.as_str());
+        assert!(calls.any(|command| command == "cast_commit"));
+        assert_eq!(calls.filter(|command| *command == "get_vitals").count(), 2, "looks while it charges and forms");
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 use crate::exec::cast::CAST_WAY_BLOCKED;
 use crate::exec::dock::{FuelWanted, execute_refuel};
+use crate::exec::escape::Interrupted;
 use crate::exec::nav::NoWay;
 use crate::exec::pace::{Patience, up_to};
 use crate::group_fire::{Company, all_round};
@@ -653,7 +654,8 @@ pub async fn cast_away(
             ));
         }
         Err(err)
-            if err.to_string().contains("Displacement Shield")
+            if err.is::<Interrupted>()
+                || err.to_string().contains("Displacement Shield")
                 || err.to_string().contains("held_still") =>
         {
             return Err(err);
@@ -878,6 +880,17 @@ mod tests {
             let asked = client.history().iter().filter(|call| call.command == "get_cast_quote").count();
             assert_eq!(asked, quotes, "with a reach of {reach_m:.0} m");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_escape_cast_that_is_broken_off_leaves_the_rest_to_a_leap() {
+        let here = [500_000.0, 0.0, 0.0];
+        let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+        game.players = vec![("Stranger", add(here, [0.0, 8_000.0, 0.0]), [0.0; 3])];
+        game.hits = vec![(7.0, 26.0)];
+        let ws = WorldState { pos: here, atlas_shades: vec![[5.0e9, 0.0, 0.0]], ..Default::default() };
+        let error = cast_away(&mut game, &ws, &RunOptions::default()).await.unwrap_err();
+        assert!(error.is::<Interrupted>() && game.plots.len() == 1, "{error:#}");
     }
 
     #[test]

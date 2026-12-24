@@ -337,6 +337,16 @@ fn fired_on<'a>(
     fired.collect()
 }
 
+/// The chance that `players` kill a ship that stays where it is for `gone_s` more seconds, and is then gone.
+pub(crate) fn chance_to_die_by(gone_s: f64, players: &[NearbyShipSummary], arms: &Arms, hull_left: f64) -> f64 {
+    let players = weapons(players, arms);
+    let fired_on = players.iter().filter_map(|shots| {
+        let in_time = shots.iter().filter(|shot| shot.from_s < gone_s).map(|shot| Shot { until_s: gone_s, ..shot.clone() });
+        in_time.max_by(|a, b| arms.usual_damage(a).total_cmp(&arms.usual_damage(b)))
+    });
+    arms.death_chance(&fired_on.collect::<Vec<_>>(), hull_left)
+}
+
 /// A player who could hit the ship before it got away.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Attacker {
@@ -671,6 +681,21 @@ mod tests {
         assert_eq!(e.seconds_to_safety, 9.0);
         let words = e.reason();
         assert!(words.contains("\"Quad\" 20.0 km with 4 x Cutting Laser, in reach after 7.0 s"), "{words}");
+    }
+
+    #[test]
+    fn a_ship_that_stays_is_hit_until_it_is_gone_by_those_who_can_reach_it_by_then() {
+        let arms = serde_json::from_str(ARMS).unwrap();
+        let chance = |name, km, gone_s, hull_left| chance_to_die_by(gone_s, &ships(&[(name, km)]), &arms, hull_left);
+        let staying = [5.0, 10.0, 15.0, 20.0, 25.0, 30.0].map(|gone_s| chance("Single", 3.0, gone_s, 2_100.0));
+        assert!(staying.is_sorted() && staying[0] == 0.0 && staying[5] > 0.9, "{staying:?}");
+        // 28 km at 1,230 m/s take 23.3 s.
+        assert_eq!(chance("Quad", 40.0, 23.0, 1.0), 0.0);
+        assert!(chance("Quad", 40.0, 33.0, 2_100.0) > 0.9);
+        // Each player fires what does the most: two guns 1,800 points in 13 s, where a laser does some 1,200.
+        assert_eq!(chance("Gunner", 3.0, 13.0, 1_800.0), 1.0);
+        assert!(chance("Single", 3.0, 13.0, 1_800.0) < 0.1);
+        assert_eq!(chance("Gunner", 3.0, 13.0, 1_810.0), 0.0);
     }
 
     #[test]

@@ -9,6 +9,7 @@ use crate::exec::nav::{FLIGHTS_ASIDE, MULTIHOP_LEAP_MIN_M, NoWay, fly_aside, squ
 use crate::exec::pace::{FIRST_OBJECT, Patience, Trend, up_to, wait_for};
 use crate::exec::wreck::own_objects;
 use crate::fuel::{check_bingo_fuel_for_cast, compute_fuel_headroom};
+use crate::group_fire::chance_to_die_by;
 use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
 use crate::resolve::{add, count_cargo_qty, norm, parse_vec3, resolve_stargate, scale, sub};
 use crate::runner::{RunOptions, on_heap};
@@ -17,8 +18,8 @@ use crate::safety::{
 };
 use anyhow::{Context, Result, bail};
 use ghost_world::cast::{
-    CastProgress, CastQuoteVerdict, CastStatus, HOP_MIN_M, cast_arrival_failure_reason, evaluate_cast_quote,
-    evaluate_hop_quote, next_cast_action, parse_cast_quote, parse_cast_status,
+    CastProgress, CastQuoteVerdict, CastStatus, FCU_LEAP_CLEAR_RANGE_M, HOP_MIN_M, cast_arrival_failure_reason,
+    evaluate_cast_quote, evaluate_hop_quote, next_cast_action, parse_cast_quote, parse_cast_status,
 };
 use ghost_world::leap::simulate_leap_leg;
 use ghost_world::safety_filter::{ChainState, SafetyCalibration, WorldState};
@@ -43,6 +44,9 @@ const CAST_CHARGE_START_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Hard timeout after `cast_commit` for landing to complete.
 const CAST_LAND_TIMEOUT: Duration = Duration::from_secs(240);
+
+/// Seconds in which a cast forms after its charge, before the ship is gone: 18.3 to 19.4 in 64 casts.
+pub(crate) const FORMS_S: f64 = 18.6;
 
 /// Maximum midpoint split depth for long in-system point hops with partial miss/break risk
 /// (depth 1 => at most one midpoint split = 2 total legs; prevents runaway half-hop fuel burn).
@@ -827,6 +831,42 @@ pub(crate) async fn landing_failure(client: &mut impl GhostClient, landed: &Cast
     (!ours).then(|| format!("{CAUGHT_BY_OTHERS}: {reason}"))
 }
 
+/// Looks at the ship while `what`, its cast, charges and then forms for `forms_s`, because it stands still that long. Breaks
+/// the cast off when players are a reason to Leap away first, if they could kill the ship until its cast takes it away and a
+/// Leap gets it away sooner. From raiders only a cast does. The game stops no cast whose charge is over.
+pub(crate) async fn watch_cast(
+    client: &mut impl GhostClient,
+    what: &str,
+    cast: &CastStatus,
+    forms_s: f64,
+    options: &RunOptions,
+) -> Result<()> {
+    if !cast.charging {
+        return Ok(());
+    }
+    let limits = SafetyLimits { stands_raiders: true, ..options.limits.clone() };
+    let Ok(snap) = read_safety_snapshot(client, &limits).await else { return Ok(()) };
+    let is_charged = matches!(cast.phase_name.as_deref(), Some("formation" | "transit"));
+    let Some(leap) = snap.danger.as_ref().filter(|_| !is_charged) else { return Ok(()) };
+    let is_attacked = snap.hit_by_another || snap.aggressors.iter().any(|who| !who.npc);
+    let is_close = snap.all_players.iter().any(|player| player.distance_m <= FCU_LEAP_CLEAR_RANGE_M);
+    // A charge that has not begun yet says 0 s.
+    let gone_s = cast.phase_left_s.unwrap_or(0.0) + forms_s;
+    let chance = chance_to_die_by(gone_s, &snap.all_players, &limits.arms, leap.hull_left);
+    let leaps_first = leap.must_leave() || is_attacked && is_close;
+    let is_better_off = chance > 0.0 && gone_s > leap.seconds_to_safety;
+    if !(leaps_first && is_better_off) || client.call("cast_abort", json!({})).await.is_err() {
+        return Ok(());
+    }
+    let why = format!(
+        "staying {gone_s:.0} s more until it takes the ship away has a {:.0}% chance of dying; {}{}",
+        100.0 * chance,
+        if is_attacked { "a player attacks the ship, and " } else { "" },
+        leap.reason(),
+    );
+    Err(break_off(client, &format!("broke off {what}"), &[why]).await)
+}
+
 /// Commits an aligned cast once (honoring `pending: true` without double-committing) and waits
 /// for landing while beating `LeaseHeartbeat` on every poll, failing when the cast broke or someone
 /// else's Locus caught it, enforcing charge-start and landing timeouts, and recording
@@ -839,7 +879,6 @@ async fn commit_and_land_cast(
     target_id: Option<u64>,
     options: &RunOptions,
 ) -> Result<()> {
-
     let (origin_pos, origin_sys) = if options.log.is_some() {
         match client.call("get_ship_state", json!({})).await {
             Ok(st) => (parse_vec3(&st["position"]), st["solar_system_id"].as_u64()),
@@ -875,6 +914,7 @@ async fn commit_and_land_cast(
             CastProgress::WaitTransit if parsed.under_way() => {
                 saw_active_charge = true;
                 cleared_without_arrival_polls = 0;
+                watch_cast(client, &format!("the cast to {label}"), &parsed, FORMS_S, options).await?;
                 continue;
             }
             CastProgress::Landed { .. } => {
@@ -1067,6 +1107,110 @@ mod tests {
         assert!((left_m - 100.0).abs() < 60.0, "{left_m:.0} m left");
         let took_s = game.time_s - game.landed_s;
         assert!(took_s < 28.0, "at the point {took_s:.1} s after the landing");
+    }
+
+    /// A cast that is charging 7 s after the start and forming 15 s after it.
+    async fn cast_beside(change: impl FnOnce(&mut LeapGame)) -> (LeapGame, Result<Value>) {
+        const WEAK: &str = r#"{"pilots": {"Weak": {"Ray": 1}}, "weapons": {"Ray": {"range_m": 9000, "damage_by_s": [9]}}}"#;
+        let to = [500_000.0, 0.0, 5.0e10];
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], to, 0.0);
+        change(&mut game);
+        let mut options = RunOptions::default();
+        options.limits.arms = Arc::new(serde_json::from_str(WEAK).unwrap());
+        let ended = Box::pin(execute_cast(&mut game, None, Some(to), None, false, 0.0, &options)).await;
+        (game, ended)
+    }
+
+    const RAIDER: &str = "Shambler";
+
+    fn put_beside(game: &mut LeapGame, name: &'static str, km: f64) {
+        let ships = if name == RAIDER { &mut game.raiders } else { &mut game.players };
+        ships.push((name, [500_000.0, km * 1_000.0, 0.0], [0.0; 3]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cast_is_broken_off_only_when_a_leap_gets_the_ship_away_from_players_sooner() {
+        type Case = (&'static str, fn(&mut LeapGame), bool);
+        let cases: [Case; 12] = [
+            ("nobody is there", |_| (), false),
+            ("a player only stands there", |game| put_beside(game, "Stranger", 8.0), false),
+            ("a player hits the ship", |game| {
+                put_beside(game, "Stranger", 8.0);
+                game.hits = vec![(7.0, 26.0)];
+            }, true),
+            ("a player locks the ship", |game| {
+                put_beside(game, "Stranger", 8.0);
+                game.later = vec![(7.0, |game| game.attackers = vec!["Stranger"])];
+            }, true),
+            ("players come who could kill it before it got away", |game| {
+                game.later = vec![(7.0, |game| (0..4).for_each(|_| put_beside(game, "Stranger", 2.0)))];
+            }, true),
+            ("a player hits it once the charge is over", |game| {
+                put_beside(game, "Stranger", 8.0);
+                game.hits = vec![(15.0, 26.0)];
+            }, false),
+            ("a player hits it who cannot kill it", |game| {
+                put_beside(game, "Weak", 8.0);
+                game.hits = vec![(7.0, 9.0)];
+            }, false),
+            ("a player hits it from where an escape would cast away as well", |game| {
+                put_beside(game, "Stranger", 30.0);
+                game.hits = vec![(7.0, 26.0)];
+            }, false),
+            ("a player hits it while it has too little charge for a Leap", |game| {
+                put_beside(game, "Stranger", 8.0);
+                game.later = vec![(6.0, |game| game.capacitor_mj = 5.0)];
+                game.hits = vec![(7.0, 26.0)];
+            }, false),
+            ("raiders lock it", |game| {
+                put_beside(game, RAIDER, 20.0);
+                game.later = vec![(7.0, |game| game.attackers = vec![RAIDER])];
+            }, false),
+            ("raiders lock it beside a player", |game| {
+                put_beside(game, "Stranger", 8.0);
+                put_beside(game, RAIDER, 20.0);
+                game.later = vec![(7.0, |game| game.attackers = vec![RAIDER])];
+            }, false),
+            ("raiders who could kill it lock it beside a player", |game| {
+                put_beside(game, "Stranger", 8.0);
+                (0..4).for_each(|_| put_beside(game, RAIDER, 20.0));
+                game.later = vec![(7.0, |game| game.attackers = vec![RAIDER])];
+            }, false),
+        ];
+        for (case, change, is_broken_off) in cases {
+            let (game, ended) = cast_beside(change).await;
+            assert!(game.unread_s < 2.5, "{case}: {:.1} s without a look", game.unread_s);
+            if !is_broken_off {
+                assert!(ended.is_ok() && !game.calls.contains_key("cast_abort"), "{case}: {ended:?}");
+                continue;
+            }
+            let error = ended.unwrap_err();
+            assert!(error.is::<Interrupted>() && game.aborts == 1, "{case}: {error:#}");
+            assert!((7.0..9.5).contains(&game.time_s), "{case}: after {:.1} s", game.time_s);
+            assert!(error.to_string().contains("staying 24 s more"), "{case}: {error:#}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cast_whose_charge_ends_before_the_game_can_stop_it_goes_on() {
+        let landed_s = cast_beside(|_| ()).await.0.landed_s;
+        let (game, ended) = cast_beside(|game| {
+            put_beside(game, "Stranger", 8.0);
+            game.hits = vec![(landed_s - 11.05, 26.0)];
+        })
+        .await;
+        assert_eq!((game.calls.get("cast_abort"), game.aborts), (Some(&1), 0));
+        ended.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_charge_that_the_game_has_not_begun_yet_can_be_stopped_too() {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        (0..4).for_each(|_| put_beside(&mut game, "Stranger", 2.0));
+        let cast = json!({"charging": true, "phase": {"name": "landing", "left_s": 0.0}, "plot": null});
+        let cast = parse_cast_status(&cast).unwrap();
+        let ended = watch_cast(&mut game, "the cast", &cast, FORMS_S, &RunOptions::default()).await;
+        assert!(ended.unwrap_err().to_string().contains("broke off the cast: staying 19 s more"));
     }
 
     #[tokio::test(start_paused = true)]
