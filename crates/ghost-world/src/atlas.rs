@@ -5,10 +5,7 @@
 //! Feeds directly into `ghost_world::safety_filter::WorldState` so cross-run escape and routing
 //! decisions remember proven safe shade cover and avoid recorded kill/hazard zones.
 
-use crate::safety_filter::{
-    PLAYER_KILL_ZONE_RADIUS_M, SAME_SHADE_M, WorldState, point_in_hazard_zone,
-    point_in_kill_zone,
-};
+use crate::safety_filter::{PLAYER_KILL_ZONE_RADIUS_M, WorldState, point_in_hazard_zone, point_in_kill_zone};
 use crate::shapes::{Vec3, norm, sub};
 use crate::thermal::{is_sunlight, star_external_temp_k};
 use anyhow::{Context, Result};
@@ -178,10 +175,10 @@ impl SystemAtlas {
         self.shades.push(shade);
     }
 
-    /// Forgets the shades remembered at `points`, where a ship found none. Returns whether there were any.
-    pub fn forget_shades(&mut self, points: &[Vec3]) -> bool {
+    /// Forgets the shades in which the ship of `ws` found none. Returns whether there were any.
+    pub fn forget_shades(&mut self, ws: &WorldState) -> bool {
         let before = self.shades.len();
-        self.shades.retain(|shade| points.iter().all(|&point| norm(sub(shade.point, point)) > SAME_SHADE_M));
+        self.shades.retain(|shade| !ws.gives_no_shade(shade.point));
         self.shades.len() < before
     }
 

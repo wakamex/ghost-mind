@@ -16,7 +16,7 @@ use crate::exec::combat::{SHOT_MIN_CAP_MJ, shoot_back};
 use crate::exec::craft::{is_no_active_job_error, start_job};
 use crate::exec::fit::fit_collected;
 use crate::exec::leap::AT_REST_MPS;
-use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, ensure_within_travel, order_flight};
+use crate::exec::nav::{ensure_within_travel, order_flight};
 use crate::exec::repair::repair_hull;
 use crate::exec::shade::ways_into_shade;
 use crate::exec::wreck::{self, NextRound, found_by_then};
@@ -755,7 +755,7 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
 }
 
 pub(crate) fn should_use_leap(world: &ArbiterWorld, dist_m: f64) -> bool {
-    if dist_m < MULTIHOP_LEAP_MIN_M
+    if dist_m < BACKUP_LEAP_MIN_DISTANCE_M
         || !world.ws.ship_params.has_online_leap
         || world.fitted_leap_id.is_none()
     {

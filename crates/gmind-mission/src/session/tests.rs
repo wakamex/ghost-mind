@@ -1790,6 +1790,7 @@ async fn one_leap_takes_a_ship_into_a_narrow_shade_from_any_speed() {
         [[500_000.0, 0.0, 40_000.0], [495_000.0, 0.0, -45_000.0], [460_000.0, 0.0, 30_000.0]],
         [[505_000.0, 20_000.0, 40_000.0], [495_000.0, 0.0, -45_000.0], [490_000.0, 30_000.0, 30_000.0]],
         [[505_000.0, 20_000.0, 14_000.0], [495_000.0, 0.0, -55_000.0], [490_000.0, 30_000.0, 50_000.0]],
+        [[499_000.0, 0.0, 3_300.0], [500_000.0, 5_000.0, -4_000.0], [502_000.0, -8_000.0, 0.0]],
     ];
     for velocity in [[0.0; 3], [0.0, 0.0, 4_000.0], [-2_000.0, 1_000.0, 0.0]] {
         for rocks in fields {
@@ -1903,6 +1904,18 @@ async fn the_daemon_does_not_refuel_during_a_leap_of_its_own() {
     let [(engaged_s, _)] = game.engaged[..] else { panic!("{:?}", game.engaged) };
     let released_s = game.released[0].0;
     assert!(engaged_s < 5.0 && 5.0 < released_s && released_s < refuelled_s, "{released_s} s, {refuelled_s} s");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_parks_by_leap_from_a_few_km_beside_its_shade() {
+    let (mut game, _) = game_at_rest();
+    // Its way across the shade is some 10 km long.
+    (game.position[1], game.sunny_k) = (2_500.0, 200.0);
+    let dir = temp_dir("parks_by_leap");
+    write_park_request(&dir.join("daemon.control.json"), "test").unwrap();
+    Box::pin(watch_session(&mut game, &dir, 45, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!((game.engaged.len(), game.shaded()), (1, true), "at {:?}", game.position);
 }
 
 /// One session of the daemon in which the stack changes from `before` to `after` at `at_s`.
@@ -2577,7 +2590,8 @@ async fn an_escape_finds_the_shade_of_what_it_first_saw_at_the_speed_of_a_leap()
         assert!(game.shaded(), "{speed_mps} m/s: {:?} {:?}", game.position, game.flown_from);
         assert_eq!(named(&log, "no_shade").len(), 0, "{speed_mps} m/s");
         // Not for every correction of the place.
-        assert!(game.flown_from.len() <= 3, "{speed_mps} m/s: {:?}", game.flown_from);
+        let orders = named(&log, "arbiter");
+        assert!(orders.len() <= 3, "{speed_mps} m/s: {orders:?}");
     }
 }
 
@@ -2596,7 +2610,9 @@ async fn a_flight_into_a_small_shade_is_not_given_up_before_the_ship_stands() {
 #[tokio::test(start_paused = true)]
 async fn an_escape_goes_on_to_the_next_shade_when_it_finds_no_way_to_one() {
     let mut game = LeapGame::with_small_rock();
-    game.wall = |from, to| (from[2] < 1_000.0) != (to[2] < 1_000.0);
+    // So near the ship goes there by sublight.
+    game.rock = Some(([500_000.0, 0.0, 500.0], 60.0));
+    game.wall = |from, to| (from[2] < 250.0) != (to[2] < 250.0);
     game.others = vec![("rock-2", [500_000.0, 0.0, -6_000.0], 60.0)];
     let (_, log) = watch_game(&mut game, "blocked_shade", 200, None).await;
     assert_eq!(named(&log, "no_shade").len(), 1, "{:?}", game.flown_from);
@@ -2632,9 +2648,9 @@ async fn an_escape_flies_straight_to_the_shade_of_the_outline_a_body_has() {
         let mut game = LeapGame::with_small_rock();
         game.rock_hull = Some(outline);
         game.others = vec![("rock-2", [500_000.0, 0.0, -6_000.0], 60.0)];
-        watch_game(&mut game, tag, 200, None).await;
+        let (_, log) = watch_game(&mut game, tag, 200, None).await;
         assert!(game.shaded(), "{tag}: {:?}", game.position);
-        assert_eq!(game.flown_from.len(), 1, "{tag}: {:?}", game.flown_from);
+        assert_eq!((game.engaged.len(), named(&log, "no_shade").len()), (1, 0), "{tag}: {:?}", game.flown_from);
     }
 }
 
@@ -2693,7 +2709,7 @@ async fn a_shade_goal_goes_on_from_a_place_that_is_in_the_sun_after_all() {
 #[tokio::test(start_paused = true)]
 async fn a_ship_that_found_no_shade_casts_away_when_the_next_one_is_far() {
     // It has more injuries than a goal may cast with.
-    for (tag, next_m, casts) in [("near", 3_000.0, 0), ("far", -5_000.0, 1)] {
+    for (tag, next_m, casts) in [("near", 3_000.0, 0), ("far", -200_000.0, 1)] {
         let mut game = LeapGame::with_deceptive_rock();
         game.fit_cast_gear();
         game.mock.set_default("get_shell_status", json!({"shell_points": 65.0, "shell_points_cap": 100.0}));

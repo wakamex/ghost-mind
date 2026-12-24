@@ -375,6 +375,8 @@ pub(crate) struct LeapGame {
     pub inertia_times: f64,
     /// How long after an order has taken effect its reply arrives.
     pub late_reply_s: f64,
+    /// From when a Leap engages until the game answers the order for it. The live one took 0.08 to 0.31 s.
+    pub engaged_s: f64,
     pub capacitor_mj: f64,
     /// The game holds the ship, as it does for a while after a cast lands: it does not turn.
     pub held: bool,
@@ -726,6 +728,7 @@ impl LeapGame {
             across_drag: 1.0,
             inertia_times: 1.0,
             late_reply_s: 0.0,
+            engaged_s: 0.19,
             capacitor_mj: 250.0,
             held: false,
             rock: None,
@@ -2265,7 +2268,7 @@ async fn call_on(link: &mut impl Reach, command: &str, arguments: Value) -> Resu
         anyhow::Ok(reply)
     })?;
     pass_on(link, if is_at_once { takes_s } else { 0.0 }).await;
-    if takes_s == order_s {
+    if takes_s == order_s || command == "activate_module" {
         let late_s = link.on(|game, _| game.late_reply_s);
         pass_on(link, late_s).await;
     }
@@ -2410,6 +2413,7 @@ impl LeapGame {
             "collect_output" => COLLECT_S + self.hold_slow_s,
             "stack_all" => self.order_s + self.hold_slow_s,
             "look_around" => READ_S,
+            "activate_module" => self.engaged_s,
             "jump" => self.gate_loads_s.front().copied().unwrap_or(self.order_s),
             _ if command.starts_with("get_") || command.starts_with("list_") => READ_S,
             _ => self.order_s,

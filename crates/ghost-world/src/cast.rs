@@ -1321,11 +1321,11 @@ mod tests {
         };
         // Cool enough inside to get to either unharmed, and too hot for that.
         for internal_k in [300.0, 600.0] {
-            assert_eq!([2_000.0, 7_000.0].map(|shade_m| casts(&st, internal_k, shade_m)), [false; 2]);
+            assert_eq!([7_000.0, 100_000.0].map(|shade_m| casts(&st, internal_k, shade_m)), [false; 2]);
         }
         st.failed_shades_in_system = 1;
         for internal_k in [300.0, 600.0] {
-            let seen = [2_000.0, 7_000.0].map(|shade_m| casts(&st, internal_k, shade_m));
+            let seen = [7_000.0, 100_000.0].map(|shade_m| casts(&st, internal_k, shade_m));
             assert_eq!(seen, [false, true], "{internal_k} K inside");
         }
         // Burning already, it would not live to see the end of a cast.

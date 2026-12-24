@@ -61,8 +61,7 @@ use crate::under_way::{Order, UnderWay, danger_meanwhile, drive, is_for_machine,
 use anyhow::Result;
 use ghost_world::atlas::{Atlas, AtlasShade};
 use ghost_world::safety_filter::{
-    BACKUP_LEAP_MIN_DISTANCE_M, BackupPrimitive, ChainState, RECENT_ESCAPE_MEMORY_S, RiskEnvelope, SafetyCalibration,
-    WorldState, chain,
+    BackupPrimitive, ChainState, RECENT_ESCAPE_MEMORY_S, RiskEnvelope, SafetyCalibration, WorldState, chain,
 };
 use ghost_world::shapes::{Vec3, norm, sub};
 use gmind_client::GhostClient;
@@ -883,7 +882,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             build_live_world_state_from_tick(self.client, snap, extras, &self.options.overlay, &mut self.polls).await;
         let system = snap.solar_system_id;
         self.options.no_shade.leave_out(system, &mut ws);
-        if !ws.no_shade.is_empty() && self.atlas.system_mut(system).forget_shades(&ws.no_shade) {
+        if !ws.no_shade.is_empty() && self.atlas.system_mut(system).forget_shades(&ws) {
             self.save_atlas();
         }
         if system != 0 {
@@ -1287,7 +1286,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             Some(DetourReply::RockPath { waypoints }) if !waypoints.is_empty() => (waypoints[0], false),
             _ => (shade, true),
         };
-        let activate_leap = dist >= BACKUP_LEAP_MIN_DISTANCE_M && should_use_leap(world, dist);
+        let activate_leap = should_use_leap(world, dist);
         let fly = ShipCommand::FlyToPoint {
             point,
             distance: SHADE_GAP_M,
@@ -1815,7 +1814,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     let leg = if close_armed_attacker_needs_leap_first(&world.ws, is_attacked) {
                         LeapLeg::away(self.client, id, *point, &self.options).await
                     } else if *into_shade {
-                        LeapLeg::into(self.client, id, *point, &self.options).await
+                        let leap_mps = world.ws.ship_params.leap_speed_mps;
+                        LeapLeg::into(self.client, id, *point, leap_mps, &self.options).await
                     } else {
                         LeapLeg::toward(self.client, id, *point, *distance, &self.options).await
                     };
