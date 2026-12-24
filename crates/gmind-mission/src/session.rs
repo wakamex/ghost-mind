@@ -1,9 +1,9 @@
 //! The daemon's loop: what a session keeps from tick to tick, and the phases that each tick goes through.
 //!
 //! [`Session::run`] has the phases in their order. After a look at the game the escape decides before everything else,
-//! then come a request to park, the fuel, and the goals. A phase only adds orders to the [`Tick`]. When all of them are
-//! in, [`Session::act`] carries out the one that wins each slot, so a print goes on beside a flight, and the more
-//! urgent of two flights is the one that is flown.
+//! then come a request to park, the fuel, the hull, and the goals. A phase only adds orders to the [`Tick`]. When all of
+//! them are in, [`Session::act`] carries out the one that wins each slot, so a print goes on beside a flight, and the
+//! more urgent of two flights is the one that is flown.
 //!
 //! A tick lasts at most `tick_interval`, and an event ends it at once. The daemon holds the writer lease only while
 //! something is under way, and keeps what cannot be seen in the game in `daemon_state.json` for the next session.
@@ -37,6 +37,7 @@ use crate::exec::laid_cast::LEFT_BEHIND;
 use crate::exec::leap::{LEAPING_MPS, LeapLeg, LegState};
 use crate::exec::nav::{DetourQuery, DetourReply, flight_end};
 use crate::exec::pace::SOON;
+use crate::exec::repair::{has_repair_unit, idle_repair_unit, wants_repair};
 use crate::fuel::{
     BINGO_FUEL, FUEL_HEADROOM_LOG_INTERVAL, FuelHeadroom, RECIPE_FIELD_FUEL_ID, RECIPE_OXIDISER_ID,
     compute_fuel_headroom,
@@ -213,8 +214,8 @@ struct Aboard {
     system: Option<u64>,
     place: Option<Vec3>,
     hull_damage: Option<(f64, Instant)>,
-    /// The hull damage that is no new hit.
-    base_hull: Option<f64>,
+    /// What [`hull_base`] keeps.
+    base_hull: Option<(f64, f64)>,
     /// Whether a pilot has opened the throttle in the game's window, or a mission with a raw call. The ship then flies on,
     /// whatever window is in front.
     flown_by_hand: bool,
@@ -419,6 +420,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
             let is_parking = self.park(&mut tick);
             self.watch_fuel(&mut tick);
+            self.watch_hull(&mut tick);
             self.hold_if_stuck(&mut tick);
             if !is_parking {
                 self.check_requirements(&tick.world).await;
@@ -1360,6 +1362,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
     }
 
+    /// Has the hull repaired at rest, between two steps and during an escape. During a step its own looks see to that.
+    fn watch_hull(&mut self, tick: &mut Tick) {
+        // A Leap has to be let go of on time.
+        let is_free = !self.signals.needs_answers() && !tick.world.ws.docked;
+        let can_run = self.polls.cached_abilities().is_some_and(|abilities| idle_repair_unit(abilities).is_some());
+        if is_free && can_run && wants_repair(&tick.world.snap) {
+            let why = format!("repair {:.0} points of hull damage", tick.world.snap.hull_damage);
+            tick.orders.push(own_order("P1:repair", ResourceSlot::RepairUnit, ShipCommand::RepairHull, why));
+            // The next look has to tell whether the unit runs now.
+            self.polls.forget_abilities();
+        }
+    }
+
     /// Logs the fuel every few minutes and when it falls below what the way home takes. Of that, or of less than the next
     /// cast takes, it tells the hooks once.
     fn log_headroom(&mut self, headroom: &FuelHeadroom) {
@@ -1622,7 +1637,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
     async fn execute(&mut self, win: CommandProposal, tick: &mut Tick) {
         let (takes_long, is_step) = (takes_long(&win), matches!(win.command, ShipCommand::ExecuteStep { .. }));
         // One such order at a time, and none beside a step from here: the loop books the answer, and a step keeps it from that.
-        if self.is_order_out() && (takes_long || is_step) {
+        // The game's client would hold one to repair the hull back until then, and the loop with it.
+        let is_repair = matches!(win.command, ShipCommand::RepairHull);
+        if self.is_order_out() && (takes_long || is_step || is_repair) {
             self.step_waits |= is_step && !takes_long;
             return;
         }
@@ -1649,6 +1666,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
         let mut options = self.options.clone();
         options.atlas = Some(self.atlas.clone());
+        options.has_repair_unit = self.polls.cached_modules().is_some_and(has_repair_unit);
         // The stack file does not list the daemon's own orders and its way home, so not being in there must not
         // interrupt them.
         options.exempt_from_bingo |= win.goal_id == "bingo-home";

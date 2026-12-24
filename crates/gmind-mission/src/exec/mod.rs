@@ -30,11 +30,13 @@ pub(crate) mod leap_game;
 pub mod nav;
 pub(crate) mod pace;
 pub(crate) mod pickup;
+pub(crate) mod repair;
 pub(crate) mod route;
 pub(crate) mod shade;
 pub mod wreck;
 
 use crate::exec::escape::{break_off, check_stop_or_combat_signal};
+use crate::exec::repair::repair_hull;
 use crate::runner::RunOptions;
 use crate::safety::{
     ObservedShipSample, SafetyLimits, SafetySnapshot, SafetyVerdict,
@@ -112,6 +114,7 @@ impl<'a> ExecContext<'a> {
 
     /// Looks after the ship while a step waits. Ends the step with an error when a stop was asked for,
     /// or when the ship is in danger, from which it gets away first. `doing` names the step in it.
+    /// Otherwise the ship [repairs its hull](repair_hull) on the way.
     pub(crate) async fn look(
         &mut self,
         client: &mut impl GhostClient,
@@ -131,6 +134,7 @@ impl<'a> ExecContext<'a> {
             reasons.extend(more);
         }
         if reasons.is_empty() {
+            repair_hull(client, &snap, options).await;
             return Ok(snap);
         }
         let label = format!("aborted while {doing}");
@@ -141,6 +145,8 @@ impl<'a> ExecContext<'a> {
     pub(crate) async fn read(&mut self, client: &mut impl GhostClient) -> Result<SafetySnapshot> {
         let snap = read_safety_snapshot(client, &self.limits).await?;
         self.looked = Instant::now();
+        // Damage that comes after a repair is new, also where there was as much before.
+        self.baseline_hull_damage = self.baseline_hull_damage.min(snap.hull_damage);
         if let Some(position) = snap.position {
             self.record_position(snap.solar_system_id, position);
         }

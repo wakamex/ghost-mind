@@ -16,6 +16,7 @@ use crate::exec::combat::{SHOT_MIN_CAP_MJ, shoot_back};
 use crate::exec::craft::{is_no_active_job_error, start_job};
 use crate::exec::fit::fit_collected;
 use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, ensure_within_travel, order_flight};
+use crate::exec::repair::repair_hull;
 use crate::exec::shade::known_shades;
 use crate::exec::wreck::{self, NextRound, found_by_then};
 use crate::guard::{
@@ -99,6 +100,8 @@ pub enum ResourceSlot {
     CargoTransfer,
     /// Ship power, thermal/psyche consumables, hull rename.
     ShipSystem,
+    /// The unit that repairs the hull. An order to it is answered at once, so not even an escape keeps it back.
+    RepairUnit,
 }
 
 impl ResourceSlot {
@@ -145,6 +148,8 @@ pub enum ShipCommand {
         fit: bool,
     },
     StopMining,
+    /// One run of the unit that repairs the hull.
+    RepairHull,
     /// Policy-gated defensive engagement (`lock_target` + `select_target` + `activate_module`), or with a weapon
     /// that the pilot aims, one shot along a lead when the weapon can fire (`fire_weapon`).
     /// Only emitted when `fight_back` is explicitly enabled and `DuelAssessment::gate_pass` holds.
@@ -1640,6 +1645,10 @@ pub(crate) async fn execute_arbiter_command(
             Some(id) => client.call("stop_mining", json!({"module_id": id})).await,
             None => Ok(Value::Null),
         },
+        ShipCommand::RepairHull => {
+            repair_hull(client, &world.snap, options).await;
+            Ok(Value::Null)
+        }
         ShipCommand::EngageTarget {
             target_ball_id,
             weapon_module_id,

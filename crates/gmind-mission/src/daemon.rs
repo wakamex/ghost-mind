@@ -1483,7 +1483,7 @@ pub async fn run_shadow_session(
     let mut poll_cache = StaggeredPollCache::new();
     let mut contacts = ContactTracker::default();
     let mut last_chain_key: Option<String> = None;
-    let mut baseline_hull: Option<f64> = None;
+    let mut baseline_hull = None;
     let mut prev_hull_damage: Option<(f64, Instant)> = None;
     let mut prev_pos: Option<ghost_world::shapes::Vec3> = None;
     let mut prev_sys: Option<u64> = None;

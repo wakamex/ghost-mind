@@ -344,6 +344,16 @@ impl StaggeredPollCache {
         self.cached_modules.as_ref()
     }
 
+    /// Returns the last reply to `list_abilities`, until something may have changed it.
+    pub(crate) fn cached_abilities(&self) -> Option<&Value> {
+        self.cached_abilities.as_ref()
+    }
+
+    /// Has the next look read again what the modules can do.
+    pub(crate) fn forget_abilities(&mut self) {
+        self.cached_abilities = None;
+    }
+
     /// Returns the cached online `"Leap"` engine `module_id` from `list_modules`, if any.
     pub fn leap_module_id(&self) -> Option<Value> {
         self.cached_modules
@@ -2188,11 +2198,12 @@ impl Fight {
     }
 }
 
-/// The hull damage that is no new hit: the least the ship has had since the pilot has been in it, or
-/// since it last `got_away` from whoever hit it.
-pub(crate) fn hull_base(base: &mut Option<f64>, damage: f64, got_away: bool) -> f64 {
-    let least = base.filter(|_| !got_away).map_or(damage, |base| base.min(damage));
-    *base.insert(least)
+/// The hull damage that is no new hit: what the ship had when the pilot came aboard, or when it last `got_away` from
+/// whoever hit it. A repair takes as much off this as off the damage, because the hits from before it still count. `seen`
+/// keeps this and the damage at the last look.
+pub(crate) fn hull_base(seen: &mut Option<(f64, f64)>, damage: f64, got_away: bool) -> f64 {
+    let base = seen.filter(|_| !got_away).map_or(damage, |(base, last)| base - (last - damage).max(0.0));
+    seen.insert((base, damage)).0
 }
 
 /// Evaluates safety during an active flight or wait step.
@@ -2322,12 +2333,12 @@ mod tests {
     }
 
     #[test]
-    fn a_new_hit_is_damage_above_the_least_since_the_last_escape() {
-        let mut base = None;
-        let mut base_at = |damage, got_away| hull_base(&mut base, damage, got_away);
-        assert_eq!([base_at(5.0, false), base_at(40.0, false), base_at(40.0, false)], [5.0; 3]);
-        assert_eq!([base_at(3.0, false), base_at(30.0, false)], [3.0; 2], "after a repair");
-        assert_eq!([base_at(60.0, true), base_at(90.0, false)], [60.0; 2], "after a cast");
+    fn a_hit_counts_until_the_ship_has_got_away_also_after_a_repair() {
+        let mut seen = None;
+        let mut new_at = |damage, got_away| damage - hull_base(&mut seen, damage, got_away);
+        assert_eq!([new_at(50.0, false), new_at(85.0, false), new_at(85.0, false)], [0.0, 35.0, 35.0]);
+        assert_eq!([new_at(15.0, false), new_at(20.0, false)], [35.0, 40.0], "a repair makes no hit undone");
+        assert_eq!([new_at(20.0, true), new_at(5.0, false), new_at(9.0, false)], [0.0, 0.0, 4.0], "after a cast");
     }
 
     #[test]

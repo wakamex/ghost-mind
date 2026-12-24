@@ -118,6 +118,8 @@ pub struct RunOptions {
     pub progress: Arc<Progress>,
     /// Where fight-back has seen the ship it shoots at, shared in the same way.
     pub fight_track: Arc<FightTrack>,
+    /// Whether the ship has a unit fitted that repairs its hull.
+    pub has_repair_unit: bool,
 }
 
 impl Default for RunOptions {
@@ -149,6 +151,7 @@ impl Default for RunOptions {
             known_wrecks: Vec::new(),
             progress: Arc::default(),
             fight_track: Arc::default(),
+            has_repair_unit: false,
         }
     }
 }

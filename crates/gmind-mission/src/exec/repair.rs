@@ -1,0 +1,178 @@
+//! Repairs the hull of the ship with the unit that it has fitted for that, one run at a time, whenever a look at the
+//! ship finds damage and charge to spare.
+//!
+//! A run lasts 12 to 13 s. It takes 30 MJ as it begins and gives back up to 300 hull points as it ends. It goes on
+//! through flights and Leaps, and while a cast charges and forms, but the transit of a cast cuts it off.
+
+use crate::runner::RunOptions;
+use crate::safety::SafetySnapshot;
+use gmind_client::GhostClient;
+use serde_json::{Value, json};
+
+/// How full the capacitor is when a run may begin. A ship with a single Capacitor then keeps 85 MJ, twice what a Leap
+/// starts with, and one with two keeps 200 MJ. So an escape finds its charge, and so do a cast and most flights.
+const CHARGED: f64 = 0.9;
+
+/// The units that repair the hull of the ship itself, by the answer to `list_modules` or `list_abilities`. An "External
+/// Section Repair Unit" repairs others.
+fn repair_units(modules: &Value) -> impl Iterator<Item = &Value> {
+    modules["modules"].as_array().into_iter().flatten().filter(|module| {
+        let name = module["type_name"].as_str().or(module["name"].as_str());
+        name.is_some_and(|name| name.starts_with("Section Repair Unit"))
+    })
+}
+
+pub(crate) fn has_repair_unit(modules: &Value) -> bool {
+    repair_units(modules).next().is_some()
+}
+
+/// The id of a unit that can begin a run now, by the answer to `list_abilities`.
+pub(crate) fn idle_repair_unit(abilities: &Value) -> Option<&Value> {
+    let can_run = |unit: &&Value| {
+        let mut abilities = unit["abilities"].as_array().into_iter().flatten();
+        abilities.any(|ability| ability["ability"] == "activate_effect" && ability["usable"] == true)
+    };
+    repair_units(abilities).find(can_run).map(|unit| &unit["module_id"])
+}
+
+/// Whether the hull is damaged and the capacitor full enough for a run.
+pub(crate) fn wants_repair(snap: &SafetySnapshot) -> bool {
+    let is_charged = snap.capacitor_capacity > 0.0 && snap.capacitor >= CHARGED * snap.capacitor_capacity;
+    snap.hull_damage > 0.5 && is_charged
+}
+
+/// Has the unit do one run if the hull [wants it](wants_repair). The orders take some 0.4 s, so this is not for a look at
+/// a Leap, which has to be let go of on time. A run that the game refuses is tried again at the next look.
+pub(crate) async fn repair_hull(client: &mut impl GhostClient, snap: &SafetySnapshot, options: &RunOptions) {
+    if !options.has_repair_unit || !wants_repair(snap) {
+        return;
+    }
+    let Ok(abilities) = client.call("list_abilities", json!({})).await else { return };
+    let Some(unit) = idle_repair_unit(&abilities).map(|id| json!({"module_id": id})) else { return };
+    if client.call("activate_module", unit.clone()).await.is_ok() {
+        // Switched off at once, it still ends this run. Left on, it would do one after the other, also with a whole hull.
+        let _ = client.call("deactivate_module", unit).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::ExecContext;
+    use crate::exec::cast::execute_cast;
+    use crate::exec::flight::fly_point_guarded;
+    use crate::exec::leap_game::{LeapGame, RUN_HP, RepairUnit};
+    use crate::exec::nav::{fly_rock_waypoints, travel_point_multihop};
+    use anyhow::Result;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// A ship at rest with a unit and so much hull damage, and the options of a step that knows of the unit.
+    fn worn(hull_damage: f64) -> (LeapGame, RunOptions) {
+        let mut game = LeapGame::new([0.0; 3], [100_000.0, 0.0, 0.0], 0.0);
+        (game.sunny_k, game.ship.hull_damage) = (200.0, hull_damage);
+        game.repair_unit = Some(RepairUnit::default());
+        let signals = Some(Arc::clone(&game.signals));
+        (game, RunOptions { has_repair_unit: true, signals, ..RunOptions::default() })
+    }
+
+    /// When the unit began each run.
+    fn runs(game: &LeapGame) -> &[f64] {
+        &game.repair_unit.as_ref().unwrap().runs
+    }
+
+    /// When it did while a step waited for so long, and how the wait ended.
+    async fn wait(game: &mut LeapGame, seconds: u64, options: &RunOptions) -> (Vec<f64>, Result<Option<Value>>) {
+        let mut ctx = ExecContext::new(game.hull_damage(), options);
+        let ended = ctx.watch(game, &[], Duration::from_secs(seconds), "waiting").await;
+        (runs(game).to_vec(), ended)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_step_repairs_the_hull_run_by_run_and_leaves_the_unit_switched_off() {
+        let (mut game, options) = worn(2.0 * RUN_HP + 50.0);
+        let (runs, ended) = wait(&mut game, 120, &options).await;
+        assert!(ended.is_ok() && runs.len() == 3 && game.hull_damage() == 0.0, "{runs:?}, {} left", game.hull_damage());
+
+        // As much damage as before the repair is new after it.
+        game.later = vec![(game.time_s + 10.0, |game| game.ship.hull_damage += 50.0)];
+        let mut ctx = ExecContext::new(2.0 * RUN_HP + 50.0, &options);
+        let hurt = ctx.watch(&mut game, &[], Duration::from_secs(60), "waiting").await.unwrap_err();
+        assert!(format!("{hurt:#}").contains("hull damage increased from 0.0 to 50.0"), "{hurt:#}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_run_waits_for_charge_and_for_the_end_of_a_landing() {
+        // The simulated ship charges by 2 MJ a second, and a run begins from 225 of its 250 MJ on.
+        let (mut game, options) = worn(100.0);
+        game.capacitor_mj = 100.0;
+        let (runs, _) = wait(&mut game, 120, &options).await;
+        assert!(runs.len() == 1 && (62.5..65.0).contains(&runs[0]), "{runs:?}");
+
+        // The game holds the ship for 6.1 s after a landing.
+        let (mut game, options) = worn(100.0);
+        game.landed_s = 0.0;
+        let (runs, _) = wait(&mut game, 60, &options).await;
+        assert!(runs.len() == 1 && (6.1..9.0).contains(&runs[0]), "{runs:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_asked_with_a_whole_hull_or_without_a_unit() {
+        for (hull_damage, has_repair_unit) in [(0.4, true), (900.0, false)] {
+            let (mut game, options) = worn(hull_damage);
+            let (runs, _) = wait(&mut game, 60, &RunOptions { has_repair_unit, ..options }).await;
+            assert_eq!((runs.len(), game.calls.get("list_abilities")), (0, None), "{hull_damage} of damage");
+        }
+    }
+
+    #[test]
+    fn a_unit_for_the_hulls_of_others_is_none_and_one_that_runs_or_is_offline_can_begin_no_run() {
+        let told = |name: &str, usable: bool| {
+            let [stop, start] = [("deactivate_effect", true), ("activate_effect", usable)]
+                .map(|(ability, usable)| json!({"ability": ability, "usable": usable}));
+            let module = |id: u64, name: &str| json!({"module_id": id, "name": name, "abilities": [stop, start]});
+            json!({"modules": [module(1, "Leap"), module(2, name)]})
+        };
+        let own = "Section Repair Unit (SRU)";
+        let external = told("External Section Repair Unit (ESRU)", true);
+        assert_eq!((has_repair_unit(&external), idle_repair_unit(&external)), (false, None));
+        assert_eq!(idle_repair_unit(&told(own, true)), Some(&json!(2)));
+        assert_eq!((has_repair_unit(&told(own, false)), idle_repair_unit(&told(own, false))), (true, None));
+        assert!(has_repair_unit(&json!({"modules": [{"module_id": 2, "type_name": own}]})), "as `list_modules` names it");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cast_repairs_the_hull_while_it_charges_and_forms() {
+        let (mut game, options) = worn(500.0);
+        game.fit_cast_gear();
+        let to = Some([50.0e9, 0.0, 0.0]);
+        execute_cast(&mut game, None, to, None, false, 500.0, &options).await.unwrap();
+        // The simulated cast charges for 9 s, forms for 8 s and flies for 3 s, which cuts the second run off.
+        let found = (game.casts.len(), runs(&game).len(), game.hull_damage());
+        assert_eq!(found, (1, 2, 500.0 - RUN_HP), "{:?}", runs(&game));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flight_repairs_the_hull_but_for_its_leap_and_the_charge_that_this_takes() {
+        let near = [3_000.0, 0.0, 0.0];
+        let (mut game, options) = worn(100.0);
+        travel_point_multihop(&mut game, near, 100.0, &mut ExecContext::new(100.0, &options)).await.unwrap();
+        assert_eq!(runs(&game).len(), 1);
+        let (mut game, options) = worn(100.0);
+        fly_rock_waypoints(&mut game, &[near], 100.0, &mut ExecContext::new(100.0, &options)).await.unwrap();
+        assert_eq!(runs(&game).len(), 1);
+        let (mut game, options) = worn(100.0);
+        fly_point_guarded(&mut game, near, 100.0, 100.0, &options).await.unwrap();
+        assert_eq!(runs(&game).len(), 1);
+
+        // The farther way takes 225 MJ, which the ship has after 10 s.
+        for (charge_mj, to_km) in [(250.0, 124.0), (205.0, 700.0)] {
+            let (mut game, options) = worn(100.0);
+            game.capacitor_mj = charge_mj;
+            let to = [1_000.0 * to_km, 0.0, 0.0];
+            travel_point_multihop(&mut game, to, 2_000.0, &mut ExecContext::new(100.0, &options)).await.unwrap();
+            let (leaps_s, runs) = (game.engaged[0].0, runs(&game));
+            assert!(runs.iter().all(|at| *at > leaps_s), "{to_km} km: leaps at {leaps_s} s, repairs at {runs:?}");
+        }
+    }
+}

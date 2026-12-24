@@ -296,7 +296,7 @@ struct RollingWireState {
     /// Whether the vitals of the ship just boarded are still to come.
     vitals_due: bool,
     self_character_id: Option<u64>,
-    baseline_hull: Option<f64>,
+    baseline_hull: Option<(f64, f64)>,
     fight: Fight,
     got_away: bool,
     pending_under_fire: bool,
@@ -433,6 +433,9 @@ fn ship_command_to_wire_calls(
         )],
         ShipCommand::CollectCraft { .. } => vec![("collect_output", json!({"module_id": 1}))],
         ShipCommand::StopMining => vec![("stop_mining", json!({"module_id": 1}))],
+        ShipCommand::RepairHull => {
+            ["activate_module", "deactivate_module"].map(|order| (order, json!({"module_id": 1}))).to_vec()
+        }
         ShipCommand::EngageTarget {
             target_ball_id,
             weapon_module_id,
@@ -465,6 +468,7 @@ fn command_label(cmd: &ShipCommand) -> &'static str {
         ShipCommand::StartCraft { .. } => "StartCraft",
         ShipCommand::CollectCraft { .. } => "CollectCraft",
         ShipCommand::StopMining => "StopMining",
+        ShipCommand::RepairHull => "RepairHull",
         ShipCommand::EngageTarget { .. } => "EngageTarget",
         ShipCommand::ExecuteStep { .. } => "ExecuteStep",
     }

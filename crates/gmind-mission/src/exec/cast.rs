@@ -7,6 +7,7 @@ use crate::exec::escape::{Interrupted, break_off, check_stop_or_combat_signal};
 use crate::exec::leap::LONGEST_LOOK_M;
 use crate::exec::nav::{FLIGHTS_ASIDE, MULTIHOP_LEAP_MIN_M, NoWay, fly_aside, square_to, travel_point_multihop};
 use crate::exec::pace::{FIRST_OBJECT, Patience, Trend, up_to, wait_for};
+use crate::exec::repair::repair_hull;
 use crate::exec::wreck::own_objects;
 use crate::fuel::{check_bingo_fuel_for_cast, compute_fuel_headroom};
 use crate::group_fire::chance_to_die_by;
@@ -840,8 +841,7 @@ pub(crate) async fn landing_failure(client: &mut impl GhostClient, landed: &Cast
 }
 
 /// Looks at the ship while `what`, its cast, charges and then forms for `forms_s`, because it stands still that long. Breaks
-/// the cast off when players are a reason to Leap away first, if they could kill the ship until its cast takes it away and a
-/// Leap gets it away sooner. From raiders only a cast does. The game stops no cast whose charge is over.
+/// the cast off when there is a reason to [Leap away first](why_leap_first), and otherwise repairs the hull.
 pub(crate) async fn watch_cast(
     client: &mut impl GhostClient,
     what: &str,
@@ -854,8 +854,20 @@ pub(crate) async fn watch_cast(
     }
     let limits = SafetyLimits { stands_raiders: true, ..options.limits.clone() };
     let Ok(snap) = read_safety_snapshot(client, &limits).await else { return Ok(()) };
+    if let Some(why) = why_leap_first(&snap, cast, forms_s, &limits)
+        && client.call("cast_abort", json!({})).await.is_ok()
+    {
+        return Err(break_off(client, &format!("broke off {what}"), &[why]).await);
+    }
+    repair_hull(client, &snap, options).await;
+    Ok(())
+}
+
+/// Why the ship is better off when it breaks off its cast and Leaps away: players could kill it until the cast takes it away,
+/// and a Leap gets it away sooner. From raiders only a cast does. The game stops no cast whose charge is over.
+fn why_leap_first(snap: &SafetySnapshot, cast: &CastStatus, forms_s: f64, limits: &SafetyLimits) -> Option<String> {
     let is_charged = matches!(cast.phase_name.as_deref(), Some("formation" | "transit"));
-    let Some(leap) = snap.danger.as_ref().filter(|_| !is_charged) else { return Ok(()) };
+    let leap = snap.danger.as_ref().filter(|_| !is_charged)?;
     let is_attacked = snap.hit_by_another || snap.aggressors.iter().any(|who| !who.npc);
     let is_close = snap.all_players.iter().any(|player| player.distance_m <= FCU_LEAP_CLEAR_RANGE_M);
     // A charge that has not begun yet says 0 s.
@@ -863,16 +875,14 @@ pub(crate) async fn watch_cast(
     let chance = chance_to_die_by(gone_s, &snap.all_players, &limits.arms, leap.hull_left);
     let leaps_first = leap.must_leave() || is_attacked && is_close;
     let is_better_off = chance > 0.0 && gone_s > leap.seconds_to_safety;
-    if !(leaps_first && is_better_off) || client.call("cast_abort", json!({})).await.is_err() {
-        return Ok(());
-    }
-    let why = format!(
-        "staying {gone_s:.0} s more until it takes the ship away has a {:.0}% chance of dying; {}{}",
-        100.0 * chance,
-        if is_attacked { "a player attacks the ship, and " } else { "" },
-        leap.reason(),
-    );
-    Err(break_off(client, &format!("broke off {what}"), &[why]).await)
+    (leaps_first && is_better_off).then(|| {
+        format!(
+            "staying {gone_s:.0} s more until it takes the ship away has a {:.0}% chance of dying; {}{}",
+            100.0 * chance,
+            if is_attacked { "a player attacks the ship, and " } else { "" },
+            leap.reason(),
+        )
+    })
 }
 
 /// Commits an aligned cast once (honoring `pending: true` without double-committing) and waits

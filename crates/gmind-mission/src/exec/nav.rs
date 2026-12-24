@@ -8,6 +8,7 @@ use crate::exec::escape::{break_off, check_stop_or_combat_signal};
 use crate::exec::flight::{fly_object_guarded, fly_point_guarded, wait_for_flight_unsuppressed};
 use crate::exec::leap::{Around, LONGEST_LOOK_M, LeapLeg, LegState, coast_tau_s, look_around};
 use crate::exec::pace::{Patience, SOON, Trend, arrival_due, coast_due};
+use crate::exec::repair::repair_hull;
 use crate::group_fire::Exposure;
 use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
 use crate::resolve::{
@@ -274,6 +275,7 @@ pub async fn fly_rock_waypoints(
             {
                 return Err(break_off(client, "aborted during rock waypoint flight", &reasons).await);
             }
+            repair_hull(client, &snap, ctx.options).await;
 
             let dist = snap
                 .position
@@ -883,6 +885,10 @@ impl TravelLeg {
                         leap.release(client).await;
                     }
                     return Err(break_off(client, "aborted during multi-hop travel", &reasons).await);
+                }
+                // A flight that waits for the charge of its next Leap has none to spare.
+                if self.leap.is_none() && self.recharging_for_mps.is_none() {
+                    repair_hull(client, &snap, options).await;
                 }
             }
 

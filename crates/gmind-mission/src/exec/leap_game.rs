@@ -146,6 +146,11 @@ pub(crate) fn heard() -> Vec<String> {
     HEARD.take()
 }
 pub(crate) const RAILGUN_ID: u64 = 111;
+const REPAIR_ID: u64 = 112;
+/// How long a run of the unit that repairs the hull lasts, what it takes as it begins, and what it gives back as it ends.
+const RUN_S: f64 = 12.5;
+const RUN_MJ: f64 = 30.0;
+pub(crate) const RUN_HP: f64 = 300.0;
 const SWING_S: f64 = 0.2;
 const HOLE_M: f64 = 12.0;
 const PIECE_S: f64 = 8.0;
@@ -277,6 +282,17 @@ pub(crate) struct OwnShip {
     pub internal_k: f64,
     /// What the game says of its fittings and hold, by command, once the pilot has boarded it.
     pub says: Vec<(&'static str, Value)>,
+}
+
+/// A unit that repairs the hull. It does one run after the other until it is switched off or lacks charge, and ends the one
+/// under way in any case, unless the ship is cast elsewhere meanwhile.
+#[derive(Default)]
+pub(crate) struct RepairUnit {
+    /// When each run began.
+    pub runs: Vec<f64>,
+    ends_s: Option<f64>,
+    is_on: bool,
+    repaired: f64,
 }
 
 /// What the casts from laid Torches go by.
@@ -497,6 +513,7 @@ pub(crate) struct LeapGame {
     /// and of each landing.
     pub hits: Vec<(f64, f64)>,
     pub signals: Arc<EventSignals>,
+    pub repair_unit: Option<RepairUnit>,
     /// A gun on the ship, with NPC ships around.
     pub gun: Option<Gun>,
     pub npcs: Vec<Npc>,
@@ -763,6 +780,7 @@ impl LeapGame {
             news: Vec::new(),
             hits: Vec::new(),
             signals: EventSignals::new(),
+            repair_unit: None,
             gun: None,
             npcs: Vec::new(),
             mute_s: f64::INFINITY,
@@ -876,6 +894,55 @@ impl LeapGame {
 
     pub fn leaping(&self) -> bool {
         self.engaged.len() > self.released.len()
+    }
+
+    pub fn hull_damage(&self) -> f64 {
+        let hits = self.hits.iter().filter(|hit| hit.0 < self.time_s + STEP_S / 2.0);
+        let repaired = self.repair_unit.as_ref().map_or(0.0, |unit| unit.repaired);
+        self.ship.hull_damage + hits.map(|hit| hit.1).sum::<f64>() - repaired
+    }
+
+    /// Ends the run that is due to end, and begins the next one.
+    fn run_repair_unit(&mut self) {
+        let damage = self.hull_damage();
+        let Some(unit) = &mut self.repair_unit else { return };
+        if unit.ends_s.take_if(|at| self.time_s >= *at).is_some() {
+            unit.repaired += damage.min(RUN_HP);
+        }
+        unit.is_on &= unit.ends_s.is_some() || self.capacitor_mj >= RUN_MJ;
+        if unit.is_on && unit.ends_s.is_none() {
+            self.capacitor_mj -= RUN_MJ;
+            unit.runs.push(self.time_s);
+            unit.ends_s = Some(self.time_s + RUN_S);
+        }
+    }
+
+    fn repair_reply(&mut self, command: &str, args: &Value) -> Option<Result<Value>> {
+        let runs = self.repair_unit.as_ref()?.ends_s.is_some();
+        match command {
+            "list_abilities" | "list_modules" => {
+                let mut told = self.mock.answer(command, args.clone()).unwrap();
+                let name = "Section Repair Unit (SRU)";
+                told["modules"].as_array_mut().unwrap().push(json!({
+                    "module_id": REPAIR_ID, "name": name, "type_name": name, "online": true, "slot_online": true,
+                    "abilities": [{"ability": "activate_effect", "commands": ["activate_module"], "usable": !runs}]
+                }));
+                Some(Ok(told))
+            }
+            "activate_module" | "deactivate_module" if args["module_id"] == REPAIR_ID => {
+                assert!(!self.leaping(), "{command} of the repair unit in the middle of a Leap at {:.1} s", self.time_s);
+                let is_on = command == "activate_module";
+                if !is_on && !runs {
+                    return Some(Err(anyhow!(GameError::new(-32000, "game_error", "not_active"))));
+                }
+                // The game takes the order also while it holds the ship after a landing, but then nothing comes of it.
+                self.repair_unit.as_mut()?.is_on = is_on && !self.taken();
+                self.run_repair_unit();
+                let runs = self.repair_unit.as_ref()?.ends_s.is_some();
+                Some(Ok(json!({"active": runs, "issued": true, "pending": false})))
+            }
+            _ => None,
+        }
     }
 
     /// A Leap and a guided flight hold it open.
@@ -1200,6 +1267,7 @@ impl LeapGame {
                 self.closest_m = self.closest_m.min(norm(sub(centre, self.position)) - radius);
             }
             self.see_npcs();
+            self.run_repair_unit();
             self.happen();
         }
     }
@@ -1283,6 +1351,9 @@ impl LeapGame {
                 point = add(locus, scale(front, LOCUS_FRONT_M));
             }
             (self.position, self.velocity) = (point, [0.0; 3]);
+            if let Some(unit) = &mut self.repair_unit {
+                (unit.ends_s, unit.is_on) = (None, false);
+            }
             self.laid.hulls.retain(|(_, distance_m)| distance_m + HULL_M < RING_M);
             if self.time_s < self.lost_s {
                 let outcome = if caught.is_some() { "locus" } else { self.laid.fails.unwrap_or("arrived") };
@@ -1389,7 +1460,7 @@ impl LeapGame {
         if command == "get_shell_status" && self.danger.is_some_and(|(at, locks)| !locks && self.requests > at) {
             return Some(Ok(json!({"shell_points": 65.0, "shell_points_cap": 100.0})));
         }
-        if let Some(reply) = self.gun_reply(command, args) {
+        if let Some(reply) = self.repair_reply(command, args).or_else(|| self.gun_reply(command, args)) {
             return Some(reply);
         }
         let reply = self.printer.borrow_mut().reply(command, args, self.time_s);
@@ -1751,8 +1822,7 @@ impl LeapGame {
                 "hull_hp": 2_100.0,
                 "fuel": (self.time_s >= self.fuel_unknown_s).then_some(self.fuel_kg),
                 "fuel_capacity": self.tank_kg,
-                "hull_damage": self.ship.hull_damage
-                    + self.hits.iter().filter(|h| h.0 < self.time_s + STEP_S / 2.0).map(|h| h.1).sum::<f64>(),
+                "hull_damage": self.hull_damage(),
                 "capacitor": self.capacitor_mj, "capacitor_capacity": 250.0
             }),
             "get_temperature" if self.shaded() => {
@@ -2097,7 +2167,7 @@ async fn call_on(link: &mut impl Reach, command: &str, arguments: Value) -> Resu
         if takes_s != READ_S && !game.holds_lease() {
             game.busy()?;
         }
-        if ["fly_to", "activate_module"].contains(&command) {
+        if ["fly_to", "activate_module"].contains(&command) && arguments["module_id"] != REPAIR_ID {
             game.leased_flight = game.holds_lease();
         }
         let reply = game.answer(command, arguments);

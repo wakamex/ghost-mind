@@ -6,7 +6,7 @@ use crate::daemon::{
     DAEMON_LEASE_RENEW_S, DEFAULT_DEADMAN_TIMEOUT_S, PluginHook, write_park_request, write_stop_request,
 };
 use crate::exec::gun_game::{Gun, Npc};
-use crate::exec::leap_game::{Change, Changes, LeapGame, PRINTER_ID, heard, listen};
+use crate::exec::leap_game::{Change, Changes, LeapGame, PRINTER_ID, RepairUnit, heard, listen};
 use crate::mission::{Mission, declared};
 use crate::overlay::LocalOverlay;
 use crate::plan::{ExecutionPlan, apply_plan, build_plan};
@@ -4220,6 +4220,99 @@ async fn a_round_loots_on_while_raiders_shoot_who_could_not_kill_the_ship() {
         let left_s: Vec<f64> = escapes(&log).iter().map(|span| span.start).collect();
         assert!(left_s.len() == 1 && (from_s..from_s + 4.0).contains(&left_s[0]), "{tag}: {left_s:?}, not from {from_s} s");
     }
+}
+
+/// When the unit that repairs the hull began each run.
+fn repairs(game: &LeapGame) -> &[f64] {
+    &game.repair_unit.as_ref().unwrap().runs
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_at_rest_repairs_its_hull_and_gives_the_lease_back_after_each_run() {
+    let (mut game, _) = game_at_rest();
+    (game.repair_unit, game.ship.hull_damage) = (Some(RepairUnit::default()), 500.0);
+    let (_, log) = watch_game(&mut game, "worn", 60, None).await;
+    assert_eq!((repairs(&game).len(), game.hull_damage()), (2, 0.0), "{:?}", repairs(&game));
+    let ordered = named(&log, "arbiter").iter().filter(|order| order["goal_id"] == "P1:repair").count();
+    let held: Vec<bool> = game.leases.iter().map(|lease| lease.1).collect();
+    assert_eq!((ordered, held), (2, vec![true, false, true, false]));
+
+    // A ship at a dock does nothing about it, and `gmind run` does as much as the daemon.
+    let (mut game, _) = game_at_rest();
+    (game.repair_unit, game.ship.hull_damage) = (Some(RepairUnit::default()), 500.0);
+    game.mock.set_default("get_dock_status", json!({"docked": true, "docking_mode": false}));
+    watch_game(&mut game, "worn_docked", 60, None).await;
+    assert!(repairs(&game).is_empty());
+
+    let (mut game, _) = game_at_rest();
+    (game.repair_unit, game.ship.hull_damage) = (Some(RepairUnit::default()), 500.0);
+    run(&mut game, &json!([{"do": "wait", "seconds": 60}]), RunOptions::default()).await.unwrap();
+    assert_eq!((repairs(&game).len(), game.hull_damage()), (2, 0.0));
+}
+
+/// The client would hold the order back until that one is answered, and the daemon would not look meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_repair_waits_for_the_answer_of_a_machine_and_of_a_refuelling() {
+    let printer: fn(&mut LeapGame) = |game| game.printer.borrow_mut().job_s = Some(60.0);
+    let print = prints(1);
+    // The ship gets the charge for a run while the printer keeps the client busy. It has it from the start when it refuels,
+    // which has the hull repaired by itself before it begins.
+    for (tag, prepare, mission, charge_mj, from_s) in [
+        ("worn_prints", printer, Some(&print[..]), 215.0, 11.0),
+        ("worn_refuels", run_low_on_fuel, None, 250.0, 0.0),
+    ] {
+        let (mut game, _) = game_at_rest();
+        (game.repair_unit, game.ship.hull_damage) = (Some(RepairUnit::default()), 100.0);
+        (game.hold_slow_s, game.capacitor_mj) = (10.0, charge_mj);
+        prepare(&mut game);
+        watch_game(&mut game, tag, 20, mission).await;
+        assert!(repairs(&game).len() == 1 && repairs(&game)[0] > from_s, "{tag}: {:?}", repairs(&game));
+        assert!(game.time_s < 21.0, "{tag}: 20 ticks took {:.1} s", game.time_s);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_repairs_the_hull_under_fire_on_its_way() {
+    let here = [500_000.0, 0.0, 0.0];
+    let at = |km: f64| add(here, [0.0, 0.0, 1_000.0 * km]);
+    let mut game = LeapGame::new(here, at(1.0), 0.0);
+    (game.sunny_k, game.repair_unit, game.ship.hull_damage) = (200.0, Some(RepairUnit::default()), 600.0);
+    game.wrecks = [("first", 1.0), ("beside", 2.2), ("farther", 34.0)].map(|(id, km)| (id, "Spawn Container", at(km))).into();
+    game.later = vec![(1.0, |game| game.raiders = vec![("Frail Mycena", game.position, [0.0; 3]); 4])];
+    game.hits = (1..15).map(|n| (3.0 * f64::from(n), 26.0)).collect();
+    let round = r#"[{"do": "wreck_round", "refuel": false}]"#;
+    let (_, log) = watch_game(&mut game, "worn_round", 100, Some(round)).await;
+    let ends_s = told(&log, "mission_done")[0].1;
+    let on_the_way = repairs(&game).iter().filter(|at| (2.0..ends_s).contains(*at)).count();
+    assert!(game.looted.len() == 3 && on_the_way >= 2, "{:?} looted until {ends_s} s, {:?}", game.looted, repairs(&game));
+}
+
+/// An escape keeps other orders to the ship back, but not this one, which is answered at once.
+#[tokio::test(start_paused = true)]
+async fn an_escape_repairs_the_hull_but_for_its_leap() {
+    let fled = async |tag: &str, hits: Vec<(f64, f64)>, prepare: fn(&mut LeapGame)| {
+        let (mut game, _) = game_at_rest();
+        (game.repair_unit, game.hits) = (Some(RepairUnit::default()), hits);
+        game.raiders = vec![("Frail Mycena", add(game.position, [0.0, -20_000.0, 0.0]), [0.0; 3])];
+        prepare(&mut game);
+        let (_, log) = watch_game(&mut game, tag, 90, None).await;
+        (game, escapes(&log).remove(0))
+    };
+    // The hit that hurts it comes as soon as it Leaps.
+    fn hurt(game: &mut LeapGame) {
+        match game.leaping() {
+            true => game.ship.hull_damage += 100.0,
+            false => game.later.push((game.time_s + 0.1, hurt)),
+        }
+    }
+    let (game, _) = fled("worn_leaps", vec![(5.0, 0.4)], |game| game.later = vec![(5.0, hurt)]).await;
+    assert!(repairs(&game).len() == 1 && repairs(&game)[0] > game.released[0].0, "{:?}", repairs(&game));
+
+    // Without a Leap it is shot at until the end.
+    let shots = (0..45).map(|n| (5.0 + 2.0 * f64::from(n), 20.0)).collect();
+    let (game, escape) = fled("worn_flies", shots, LeapGame::strip).await;
+    let meanwhile = repairs(&game).iter().filter(|at| escape.contains(at)).count();
+    assert!(meanwhile > 2, "{:?} in {escape:?}", repairs(&game));
 }
 
 #[tokio::test(start_paused = true)]
