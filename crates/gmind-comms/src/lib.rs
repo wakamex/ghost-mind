@@ -502,8 +502,8 @@ fn listed_relays(list: &Event, ours: &[RelayUrl]) -> Vec<RelayUrl> {
     relays.filter(|relay| at_home || !relay.is_local_addr()).take(MAX_LISTED_RELAYS).collect()
 }
 
-/// Builds an unsigned NIP-17 kind 14 private direct message rumor with all recipient `p` tags,
-/// optional reply `e` tag (`thread`), and optional `subject` tag.
+/// Builds an unsigned NIP-17 kind 14 private direct message rumor with a `p` tag for each recipient, and for the
+/// sender when there are several, optional reply `e` tag (`thread`), and optional `subject` tag.
 pub fn build_private_message_rumor(
     sender_pubkey: PublicKey,
     recipients: &[PublicKey],
@@ -534,6 +534,11 @@ pub fn build_private_message_rumor(
     let mut tags = Vec::with_capacity(recipients.len() + 2);
     for pk in recipients {
         tags.push(Tag::public_key(*pk));
+    }
+    // To 0xchat a message belongs to the group of the people in these tags. Without its sender, one to two people would
+    // count as private, and one to more would stand in another group than the answers to it.
+    if recipients.len() > 1 {
+        tags.push(Tag::public_key(sender_pubkey));
     }
     if let Some(th) = thread_rumor_id.map(str::trim).filter(|s| !s.is_empty()) {
         tags.push(Tag::parse(["e", th])?);
@@ -1308,6 +1313,17 @@ mod tests {
             }
             other => panic!("expected SelfCopy, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_message_to_several_names_its_sender_among_the_people_in_the_group() {
+        let [us, a, b] = std::array::from_fn(|_| Keys::generate().public_key());
+        let listed = |to: &[PublicKey]| {
+            let rumor = build_private_message_rumor(us, to, "x", None, None).unwrap();
+            rumor.tags.iter().filter_map(|t| t.clone().to_vec().into_iter().nth(1)).collect::<Vec<_>>()
+        };
+        assert_eq!(listed(&[a, b]), [a, b, us].map(|k| k.to_hex()));
+        assert_eq!(listed(&[a]), [a.to_hex()]);
     }
 
     #[test]

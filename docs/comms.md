@@ -54,7 +54,7 @@ A message counts as a mission only when it holds the mission file and nothing el
 
 ## Phone apps
 
-A member can use a phone app for Nostr's private messages instead of `gmind comms`. Add the app's `npub1...` to your roster as for anyone else. [0xchat](https://0xchat.com/) is the one tested so far, and messages between two people work both ways. It shows a message to the whole tribe (`--tribe`) as a private one from its sender, does not name the other receivers, and sends the answer to that sender only. So say in the text that a message went to everyone, and pass on an answer that the others need.
+A member can use a phone app for Nostr's private messages instead of `gmind comms`. Add the app's `npub1...` to your roster as for anyone else. [0xchat](https://0xchat.com/) is the one tested so far, and messages between two people work both ways. A message to the whole tribe (`--tribe`) shows there as a group with the name that you give it with `--subject`, and an answer in the group goes to everyone in it. Apple's App Store no longer has 0xchat. On an iPhone, [Nostur](https://nostur.com/) is free and its code knows such groups too, but nobody has tried it with ghost-mind yet.
 
 ## Wake an agent
 
