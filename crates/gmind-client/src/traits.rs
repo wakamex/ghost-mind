@@ -65,6 +65,8 @@ pub struct Kept {
     pub temperature: Option<KeptReply>,
     /// The last entry of `list_ships` that told what a ship is, by ball id.
     pub ships: HashMap<String, Value>,
+    /// The ball id of the ship that last leapt, and how fast its Leap was in m/s.
+    pub leap: Option<(String, f64)>,
 }
 
 /// Minimal async client interface shared between live `Client` and offline test clients.

@@ -10,6 +10,7 @@ use crate::overlay::{AvoidZone, LocalOverlay, PilotProfile, PilotThreatAction};
 use crate::resolve::{add, norm, parse_vec3, place_told, scale, shades_behind, sub};
 use anyhow::{Context, Result};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
+use ghost_world::leap::LeapShipParams;
 use ghost_world::safety_filter::{
     BackupPlan, ChainState, LiveOccluder, NearbyPlayer, NearbyRaider, ProposedAction, SafetyCalibration,
     SafetyContact, SafetyDecision, ThreatSnapshot, WorldState, evaluate_safety_filter,
@@ -320,6 +321,7 @@ pub struct StaggeredPollCache {
     cached_cargo: Option<Value>,
     cached_suns: Option<Vec<[f64; 3]>>,
     cached_modules: Option<Value>,
+    cached_stats: Option<Value>,
     cached_beam_module_id: Option<Value>,
     cached_dock_status: Option<Value>,
     cached_flight_input: Option<Value>,
@@ -1412,21 +1414,21 @@ async fn build_live_world_state_inner(
         }
     }
 
-    // 6. Fitted modules (cached per system / refreshed every 60 ticks or on dock_changed).
-    let need_mods = cache.as_deref().is_none_or(StaggeredPollCache::need_modules);
-    let mods_val = if need_mods {
-        if let Ok(mods) = client.call("list_modules", json!({})).await {
-            if let Some(c) = cache.as_deref_mut() {
-                c.record_modules(mods.clone());
-            }
-            Some(mods)
-        } else {
-            cache.as_deref().and_then(|c| c.cached_modules.clone())
+    // 6. Fitted modules and the ship's mass (cached per system / refreshed every 60 ticks or on dock_changed).
+    let (mut mods, mut stats) = (None, None);
+    if cache.as_deref().is_none_or(StaggeredPollCache::need_modules) {
+        let both = [("list_modules", json!({})), ("get_ship_stats", json!({}))];
+        let mut replies = client.call_batch(&both).await.unwrap_or_default().into_iter().map(Result::ok);
+        (mods, stats) = (replies.next().flatten(), replies.next().flatten());
+    }
+    if let Some(c) = cache {
+        if let Some(mods) = mods {
+            c.record_modules(mods);
         }
-    } else {
-        cache.as_deref().and_then(|c| c.cached_modules.clone())
-    };
-    if let Some(mods) = mods_val {
+        c.cached_stats = stats.or(c.cached_stats.take());
+        (mods, stats) = (c.cached_modules.clone(), c.cached_stats.clone());
+    }
+    if let Some(mods) = mods {
         let parsed = ghost_world::wire::parse_fitted_modules(&mods);
         if parsed.has_online_leap {
             ws.ship_params.has_online_leap = true;
@@ -1438,8 +1440,19 @@ async fn build_live_world_state_inner(
             ws.ship_params.leap_speed_mps = parsed.estimated_leap_speed_mps;
         }
     }
+    let last_leap = client.kept().and_then(|kept| kept.leap.clone());
+    let leap_mps = last_leap.filter(|(id, _)| Some(id) == snapshot.ship_ball_id.as_ref()).map(|(_, mps)| mps);
+    count_with(&mut ws.ship_params, stats.as_ref(), leap_mps);
 
     ws
+}
+
+/// Has plans count with the mass and inertia of the ship's `stats`, and with how fast its last Leap was.
+pub(crate) fn count_with(ship: &mut LeapShipParams, stats: Option<&Value>, leap_mps: Option<f64>) {
+    if let Some(told) = stats.and_then(|stats| LeapShipParams::from_ship_stats_json(stats, 0.0, true, 1)) {
+        (ship.mass_kg, ship.agility) = (told.mass_kg, told.agility);
+    }
+    ship.leap_speed_mps = leap_mps.unwrap_or(ship.leap_speed_mps);
 }
 
 /// Evaluates `ghost_world::safety_filter` against `world`, returning both the full

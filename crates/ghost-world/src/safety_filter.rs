@@ -1720,8 +1720,9 @@ fn simulate_backup(
                     fuel_ok = false;
                 }
             } else {
-                let speed = state.ship_params.cruise_speed_mps.max(20.0);
-                let transit_s = (d / speed).min(600.0);
+                // It turns, and falls behind by `tau_s` while it gets up to speed.
+                let gets_going_s = estimate_align_seconds(state, *point) + state.ship_params.tau_s();
+                let transit_s = (gets_going_s + d / state.ship_params.cruise_speed_mps.max(20.0)).min(600.0);
                 // Charge crawl DPS only when the sublight path passes within weapon range (35 km)
                 // of `attacker_pos` (or fail closed when `attacker_pos` is unknown).
                 let crawl_under_fire = state.threats.under_active_fire
@@ -4667,9 +4668,27 @@ mod tests {
             BackupPrimitive::Shade { point, in_kill_zone: false, .. } => Some(point),
             _ => None,
         };
-        let mut places: Vec<Vec3> = plans.iter().filter_map(point).collect();
-        places.dedup();
+        let mut places: Vec<Vec3> = Vec::new();
+        for place in plans.iter().filter_map(point) {
+            // Each has a plan with salves and one without.
+            if !places.contains(&place) {
+                places.push(place);
+            }
+        }
         places
+    }
+
+    #[test]
+    fn a_heavy_ship_takes_longer_to_get_going() {
+        let mut st = WorldState { pos: [1.0e11 + 300.0, 2_000.0, 0.0], sun_pos: [0.0; 3], ..WorldState::default() };
+        st.occluders = vec![rock("rock", [1.0e11, 0.0, 0.0], 90.0, false)];
+        let took_s = [1.0e6, 3.0e6].map(|mass_kg| {
+            st.ship_params.mass_kg = mass_kg;
+            let plans = enumerate_backups(&st, &SafetyCalibration::default());
+            let shade = plans.iter().find(|plan| matches!(plan.primitive, BackupPrimitive::Shade { .. }));
+            shade.unwrap().outcome.time_to_safe_s
+        });
+        assert!(took_s[1] - took_s[0] > 4.0, "{took_s:?} s");
     }
 
     #[test]

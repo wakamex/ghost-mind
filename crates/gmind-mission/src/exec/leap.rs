@@ -493,6 +493,9 @@ impl LeapLeg {
                 if leap_mps < LEAPING_MPS && starting {
                     return Ok(LegState::Flying(FIRST_LOOK));
                 }
+                if leap_mps >= LEAPING_MPS && let (Some(kept), Some(id)) = (client.kept(), ship["ball_id"].as_str()) {
+                    kept.leap = Some((id.to_owned(), leap_mps));
+                }
                 let pushing = leap_mps >= LEAPING_MPS && (speed >= LEAPING_MPS || starting);
                 let velocity = parse_vec3(&ship["velocity"]).unwrap_or(scale(forward, speed));
                 self.check_tau(position, speed, leap_mps);
@@ -754,6 +757,7 @@ mod tests {
     use super::*;
     use crate::exec::leap_game::{LEAP_ID, LeapGame};
     use crate::runner::RunOptions;
+    use crate::safety::{SafetyLimits, build_live_world_state, read_safety_snapshot};
 
     /// Flies one leg to `target` past a rock at `centre`, which the model does not let a Leap touch, with the
     /// nose turned `off_deg` away from the target. Returns the game and whether the Leap engaged.
@@ -913,6 +917,23 @@ mod tests {
             assert!(leg.fly(&mut game, false).await);
             let left_m = norm(sub(target, game.position));
             assert!((3_600.0..=4_000.0).contains(&left_m), "{away_m} m: over {left_m:.0} m before the target");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plans_count_with_the_ships_own_mass_and_the_speed_of_its_last_leap() {
+        let target = [100_000.0, 0.0, 0.0];
+        let mut game = LeapGame::new([0.0; 3], target, 0.0);
+        (game.mass_kg, game.leap_mps) = (2.5e6, 5_000.0);
+        // The last look is from another ship.
+        for (leaps, id, leap_mps) in [(0, "self-1", 6_500.0), (1, "self-1", 5_000.0), (2, "self-2", 6_500.0)] {
+            assert_eq!(game.engaged.len(), leaps);
+            game.ship.id = id;
+            let snap = read_safety_snapshot(&mut game, &SafetyLimits::default()).await.unwrap();
+            let ship = build_live_world_state(&mut game, &snap, &[]).await.ship_params;
+            assert!((ship.tau_s() - 5.25).abs() < 1e-6, "{ship:?}");
+            assert_eq!(ship.leap_speed_mps, leap_mps, "after {leaps} Leaps");
+            fly_leg(&mut game, target, false).await;
         }
     }
 

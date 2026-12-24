@@ -1798,8 +1798,11 @@ async fn one_leap_takes_a_ship_into_a_narrow_shade_from_any_speed() {
             (game.across_drag, game.velocity, game.sun_k) = (ACROSS_THE_NOSE, velocity, 666.0);
             game.rock = Some((rocks[0], 175.0));
             game.others = vec![("rock-2", rocks[1], 175.0), ("rock-3", rocks[2], 175.0)];
-            watch_game(&mut game, "narrow_shade", 45, None).await;
+            let (_, log) = watch_game(&mut game, "narrow_shade", 45, None).await;
             let case = format!("at {velocity:?} among {rocks:?}");
+            for look in named(&log, "psf_snapshot") {
+                assert_eq!(look["state"]["ship_params"]["mass_kg"], game.mass_kg, "{case}");
+            }
             assert!(game.shaded(), "{case}: comes to {:?}", game.position);
             assert_eq!(game.engaged.len(), 1, "{case}: {:?}", game.flown_from);
         }

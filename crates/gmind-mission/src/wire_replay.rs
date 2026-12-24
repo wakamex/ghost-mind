@@ -12,13 +12,15 @@ use crate::duel::{
     DuelPolicy, InFightLensTracker, LensModelConfig, evaluate_duel_gate, update_lens_from_hits,
 };
 use crate::exec::harvest::CUT_REACH_M;
+use crate::exec::leap::LEAPING_MPS;
 use crate::group_fire::{Company, Exposure, leap_out_mps};
 use crate::guard::{close_armed_attacker_needs_leap_first, open_range_escape_point, place_aside};
 use crate::overlay::LocalOverlay;
 use crate::resolve::{parse_vec3, place_told};
 use crate::runner::{POINT_GAP_M, RunOptions};
 use crate::safety::{
-    Fight, SafetyLimits, SafetySnapshot, hull_base, is_told, judge_company, recall_ships, snapshot_from_values,
+    Fight, SafetyLimits, SafetySnapshot, count_with, hull_base, is_told, judge_company, recall_ships,
+    snapshot_from_values,
 };
 use anyhow::{Context, Result};
 use ghost_world::safety_filter::{
@@ -284,6 +286,8 @@ struct RollingWireState {
     dock_status: Option<Value>,
     abilities: Option<Value>,
     modules: Option<Value>,
+    stats: Option<Value>,
+    leap_mps: Option<f64>,
     cargo: Option<Value>,
     landmarks: Option<Value>,
     nearby: Option<Value>,
@@ -340,6 +344,7 @@ impl RollingWireState {
             (self.baseline_hull, self.fight) = (None, Fight::default());
             (self.dock_status, self.abilities) = (None, None);
             (self.modules, self.cargo) = (None, None);
+            (self.stats, self.leap_mps) = (None, None);
             self.vitals_due = self.vitals.take().is_some();
         }
     }
@@ -967,6 +972,7 @@ fn build_replay_world_state(
             synthetic_fit_from_policy = true;
         }
     }
+    count_with(&mut ws.ship_params, state.stats.as_ref(), state.leap_mps);
 
     ReplayWorldBuild {
         ws,
@@ -1372,6 +1378,7 @@ pub fn replay_wire_logs(
                 "get_dock_status" => state.dock_status = Some(result.clone()),
                 "list_abilities" => state.abilities = Some(result.clone()),
                 "list_modules" => state.modules = Some(result.clone()),
+                "get_ship_stats" => state.stats = Some(result.clone()),
                 "list_cargo" => state.cargo = Some(result.clone()),
                 "list_landmarks" => state.landmarks = Some(result.clone()),
                 "list_nearby" => state.nearby = Some(result.clone()),
@@ -1391,6 +1398,8 @@ pub fn replay_wire_logs(
                         state.set_system(sys);
                     }
                     state.set_ship(result);
+                    let leap_mps = result["max_speed"].as_f64().filter(|mps| *mps >= LEAPING_MPS);
+                    state.leap_mps = leap_mps.or(state.leap_mps);
                     // Post-jump system-loading tick (`ball_id: null, position: null`): observe-only.
                     let loading = result["ball_id"].is_null() && parse_vec3(&result["position"]).is_none();
                     if loading || state.vitals_due {
