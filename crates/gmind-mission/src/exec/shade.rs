@@ -7,7 +7,7 @@ use crate::resolve::{SHADE_GAP_M, compute_anti_sun_shade_point};
 use crate::runner::RunOptions;
 use crate::safety::{CRAFT_VERIFIED_SHADE_K, SHADE_STANDOFF_M, SafetySnapshot, build_live_world_state, see_company};
 use anyhow::Result;
-use ghost_world::safety_filter::{SafetyCalibration, WorldState, eligible_occluders};
+use ghost_world::safety_filter::{LiveOccluder, SafetyCalibration, WorldState, eligible_occluders};
 use ghost_world::shapes::{Vec3, norm, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
@@ -25,12 +25,23 @@ pub(crate) struct Shade {
 }
 
 /// The shade that `ws` knows of within the reach of a flight: the nearest first, but places in a kill zone last.
-pub(crate) fn known_shades(ws: &WorldState) -> Vec<Shade> {
+fn known_shades(ws: &WorldState) -> Vec<Shade> {
+    shades(ws, |point, _| point)
+}
+
+/// Where the ship gets into each of them, in the same order.
+pub(crate) fn ways_into_shade(ws: &WorldState) -> Vec<Vec3> {
+    shades(ws, |point, body| ws.way_into_shade(point, body)).into_iter().map(|shade| shade.point).collect()
+}
+
+fn shades(ws: &WorldState, place: impl Fn(Vec3, Option<&LiveOccluder>) -> Vec3) -> Vec<Shade> {
     let bodies = eligible_occluders(ws, &SafetyCalibration::default()).into_iter();
-    let bodies = bodies.map(|(body, point, in_zone, _)| (in_zone, Shade { point, behind: Some(body.ball_id.clone()) }));
+    let bodies = bodies.map(|(body, point, in_zone, _)| {
+        (in_zone, Shade { point: place(point, Some(body)), behind: Some(body.ball_id.clone()) })
+    });
     // (the atlas gives none that is in one)
-    let remembered = ws.atlas_shades.iter().map(|&point| (false, Shade { point, behind: None }));
-    let way_m = |shade: &Shade| norm(sub(shade.point, ws.pos));
+    let remembered = ws.atlas_shades.iter().map(|&point| (false, Shade { point: place(point, None), behind: None }));
+    let way_m = |shade: &Shade| norm(sub(shade.point, ws.rests()));
     let mut shades: Vec<(bool, Shade)> = bodies.chain(remembered).collect();
     shades.retain(|(_, shade)| way_m(shade) <= TRAVEL_MAX_M && !ws.gives_no_shade(shade.point));
     shades.sort_by(|(zone_a, a), (zone_b, b)| zone_a.cmp(zone_b).then(way_m(a).total_cmp(&way_m(b))));
@@ -175,6 +186,28 @@ mod tests {
         let position = [HERE[0], 0.0, off_m];
         let zone = AvoidZone { name: "Ambush".into(), solar_system_id: None, position, radius_m: 1_000.0 };
         RunOptions::out_of(vec![zone])
+    }
+
+    #[test]
+    fn a_ship_gets_into_shade_well_behind_the_body_nearest_to_where_it_comes_to_rest() {
+        let rock = |id: &str, off_m: f64| LiveOccluder {
+            ball_id: id.into(),
+            name: id.into(),
+            pos: [HERE[0], 0.0, off_m],
+            radius_m: 200.0,
+            despawnable: false,
+            is_decor: false,
+            exact_shade_point: None,
+        };
+        for (speed_mps, ends_m) in [(0.0, -20_000.0), (6_000.0, 40_000.0)] {
+            let occluders = vec![rock("beside", -20_000.0), rock("ahead", 40_000.0)];
+            let ws = WorldState { pos: HERE, vel: [0.0, 0.0, speed_mps], occluders, ..WorldState::default() };
+            let ways = ways_into_shade(&ws);
+            assert_eq!(ways.len(), 2, "{ways:?}");
+            let [x, _, z] = ways[0];
+            // (the place lies on the line from the star through the rock)
+            assert!((z - ends_m).abs() < 0.02 * ends_m.abs() && x >= HERE[0] + 2_000.0, "{speed_mps} m/s: {ways:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -728,8 +728,12 @@ pub struct WorldState {
 /// How long a ship that casts away stays in the sun, from the order until it lands: 37 to 52 s in 15 of 16
 /// casts.
 const CAST_IN_THE_SUN_S: f64 = 47.0;
-/// How far apart two points are at most that give the same shade.
+/// How far apart two points are at most that give the same shade, unless one is farther behind the same thing.
 pub const SAME_SHADE_M: f64 = 10.0;
+/// How far from the star side of a shade a Leap into it ends at least, since it may come to rest some 2 km from there.
+const LEAP_STANDOFF_M: f64 = 2_000.0;
+/// How far behind a body its shade is counted on. The ship has rested in one at 40 km (2026-12-18).
+const SHADE_LENGTH_M: f64 = 50_000.0;
 
 /// Grace from which armed Strain is a danger. It grows by 1/30 a second, and Strain begins to harm the
 /// Shell at 1. Every change of system arms it too, for up to 8 s and a grace of up to 0.17.
@@ -756,9 +760,51 @@ impl WorldState {
         }
     }
 
-    /// Whether the ship has flown to `point`, or as good as there, for shade and found none.
+    /// Whether the ship has flown to `point`, or to another place in the same shade, and found none.
     pub fn gives_no_shade(&self, point: Vec3) -> bool {
-        self.no_shade.iter().any(|&tried| dist(point, tried) <= SAME_SHADE_M)
+        self.no_shade.iter().any(|&tried| self.beside_shade_m(point, tried) <= SAME_SHADE_M)
+    }
+
+    /// How far `place` is beside the shade in which `point` is, however much nearer to the star or farther from it.
+    pub fn beside_shade_m(&self, point: Vec3, place: Vec3) -> f64 {
+        let level_m = self.level_in_shade(point, place);
+        if level_m.abs() > SHADE_LENGTH_M {
+            return f64::INFINITY;
+        }
+        dist(self.farther_behind(point, level_m), place)
+    }
+
+    /// How much farther from the star `place` is than `point`.
+    fn level_in_shade(&self, point: Vec3, place: Vec3) -> f64 {
+        normalize(sub(point, self.nearest_sun(point))).map_or(0.0, |away| dot(sub(place, point), away))
+    }
+
+    /// The place `by_m` farther from the star than `point`, behind the same thing.
+    fn farther_behind(&self, point: Vec3, by_m: f64) -> Vec3 {
+        add(point, scale(normalize(sub(point, self.nearest_sun(point))).unwrap_or_default(), by_m))
+    }
+
+    /// The place where the ship gets into the shade of which `point` is the star side, behind `body` when that is known.
+    /// What lies behind a body is dark however far off it is, so a ship beside its shade goes straight across.
+    pub fn way_into_shade(&self, point: Vec3, body: Option<&LiveOccluder>) -> Vec3 {
+        let from = self.rests();
+        let level_m = self.level_in_shade(point, from);
+        let behind = |at_least_m: f64| self.farther_behind(point, level_m.clamp(at_least_m, SHADE_LENGTH_M));
+        let mut place = behind(0.0);
+        if self.ship_params.has_online_leap && dist(from, place) >= BACKUP_LEAP_MIN_DISTANCE_M {
+            place = behind(LEAP_STANDOFF_M);
+        }
+        // What is dark for two stars comes to an end.
+        let covers = |body: &LiveOccluder, sun: &Vec3| {
+            sphere_occludes_star(body.pos, body.radius_m, place, *sun, self.ship_radius_m * 0.5)
+        };
+        let is_dark = self.suns.len() < 2 || body.is_some_and(|body| self.suns.iter().all(|sun| covers(body, sun)));
+        if is_dark { place } else { point }
+    }
+
+    /// Where the ship would come to rest if it only coasted. A flight takes as long as one from rest there.
+    pub fn rests(&self) -> Vec3 {
+        add(self.pos, scale(self.vel, self.ship_params.tau_s()))
     }
 
     /// The star nearest to `point` in the current system.
@@ -1174,7 +1220,7 @@ pub fn eligible_occluders<'a>(
                 || point_in_kill_zone(o.pos, &state.kill_zones)
                 || point_in_hazard_zone(pt, &state.hazard_zones)
                 || point_in_hazard_zone(o.pos, &state.hazard_zones);
-            let d = dist(state.pos, pt);
+            let d = dist(state.rests(), state.way_into_shade(pt, Some(o)));
             Some((o, pt, in_kz, d))
         })
         .collect();
@@ -1569,15 +1615,7 @@ fn simulate_backup(
                 || state.strain_active()
                 || state.corruption_active();
             if hold_is_thermally_safe && !hold_has_threat {
-                // Cool down any residual overheat tail.
-                let brake_s = if state.speed_mps > cal.rest_speed_mps {
-                    5.0
-                } else {
-                    0.0
-                };
-                if brake_s > 0.0 {
-                    sim.step_segment(brake_s, hold_ext, cal.idle_heat_offset_k, 0.0, 0.0, 0.0, cal);
-                }
+                // (a ship that still coasts cools down all the same)
                 sim.finish_cooling_in_shade(hold_ext, 0.0, cal);
                 reached_safe = sim.alive;
             } else {
@@ -1606,7 +1644,7 @@ fn simulate_backup(
                     cal,
                 );
             }
-            let d = dist(state.pos, *point);
+            let d = dist(state.rests(), *point);
             let can_leap = *use_leap
                 && state.ship_params.has_online_leap
                 && state.ship_params.leap_speed_mps > state.ship_params.cruise_speed_mps * 2.0;
@@ -2058,14 +2096,15 @@ pub fn enumerate_backups(state: &WorldState, cal: &SafetyCalibration) -> Vec<Bac
                 .active_harvest_ball_id
                 .as_deref()
                 .is_some_and(|id| id == occ.ball_id);
+            let place = state.way_into_shade(*pt, Some(occ));
             let polluted = *in_kz
                 || (player_hazard && cold_open_space)
                 || used_recent_rock(&occ.ball_id)
-                || near_active_player(*pt, hunter_clear_m)
-                || near_raider(*pt, RAIDER_COMPANY_RANGE_M);
+                || near_active_player(place, hunter_clear_m)
+                || near_raider(place, RAIDER_COMPANY_RANGE_M);
             (
                 occ.ball_id.clone(),
-                *pt,
+                place,
                 false,
                 polluted,
                 occ.despawnable || is_active_harvest,
@@ -2190,11 +2229,12 @@ pub fn enumerate_backups(state: &WorldState, cal: &SafetyCalibration) -> Vec<Bac
             .atlas_shades
             .iter()
             .map(|&pt| {
+                let pt = state.way_into_shade(pt, None);
                 let polluted = point_in_kill_zone(pt, &state.kill_zones)
                     || point_in_hazard_zone(pt, &state.hazard_zones)
                     || near_active_player(pt, hunter_clear_m)
                     || near_raider(pt, RAIDER_COMPANY_RANGE_M);
-                (pt, polluted, dist(state.pos, pt))
+                (pt, polluted, dist(state.rests(), pt))
             })
             .collect();
         if player_hazard {
@@ -2246,7 +2286,7 @@ pub fn enumerate_backups(state: &WorldState, cal: &SafetyCalibration) -> Vec<Bac
             && (!state.strain_active() || point_clears_rift_strain(target.1, state))
     });
     for (id, pt, from_atlas, in_kz, despawnable) in &shade_targets {
-        let d = dist(state.pos, *pt);
+        let d = dist(state.rests(), *pt);
         primitives.push(BackupPrimitive::Shade {
             occluder_ball_id: id.clone(),
             point: *pt,
@@ -2516,7 +2556,10 @@ fn project_after_commit(
                 fuel_rate,
                 cal,
             );
-            next.pos = add(state.pos, scale(state.vel, cal.commit_jitter_s));
+            // It slows down meanwhile, and comes to rest where it would have before.
+            let slowed = (-cal.commit_jitter_s / state.ship_params.tau_s()).exp();
+            next.vel = scale(state.vel, slowed);
+            next.pos = sub(state.rests(), scale(next.vel, state.ship_params.tau_s()));
             if sim.peak_internal_k >= MAX_SAFE_LEAP_INTERNAL_K {
                 next.internal_k = sim.internal_k;
                 next.heat_grace = sim.heat_grace;
@@ -4630,6 +4673,115 @@ mod tests {
     }
 
     #[test]
+    fn a_ship_enters_a_shade_where_it_gets_there_soonest() {
+        let (star, rock_at) = ([0.0; 3], [1.0e11, 0.0, 0.0]);
+        let (body, point) = (rock("rock", rock_at, 175.0, false), add(rock_at, [300.0, 0.0, 0.0]));
+        let mut st = WorldState { sun_pos: star, ..WorldState::default() };
+        st.ship_params.has_online_leap = true;
+        // How far behind the rock the ship is and how far beside its shade, and where it goes.
+        for (behind_m, beside_m, goes_m) in [
+            (10_000.0, 5_000.0, 10_000.0),
+            (300.0, 5_000.0, 300.0),
+            (-50_000.0, 5_000.0, 2_300.0),
+            (300.0, 60_000.0, 2_300.0),
+            (90_000.0, 5_000.0, 50_300.0),
+        ] {
+            st.pos = add(rock_at, [behind_m, beside_m, 0.0]);
+            let goes = sub(st.way_into_shade(point, Some(&body)), rock_at);
+            assert!(dist(goes, [goes_m, 0.0, 0.0]) < 1.0, "from {behind_m}, {beside_m}: {goes:?}");
+        }
+        // Two stars leave it dark only close by, and whoever does not know the rock does not know how far.
+        st.suns = vec![[0.0, 0.0, 1.0e9], [0.0, 0.0, -1.0e9]];
+        let known = Some(&body);
+        for (behind_m, body, goes_m) in [(5_000.0, known, 5_000.0), (30_000.0, known, 300.0), (5_000.0, None, 300.0)] {
+            st.pos = add(rock_at, [behind_m, 5_000.0, 0.0]);
+            let goes = sub(st.way_into_shade(point, body), rock_at);
+            assert!(dist(goes, [goes_m, 0.0, 0.0]) < 60.0, "from {behind_m}: {goes:?}");
+        }
+        st.suns.clear();
+        // No Leap has to stay clear of the rock.
+        st.ship_params.has_online_leap = false;
+        st.pos = add(rock_at, [-50_000.0, 5_000.0, 0.0]);
+        assert!(dist(st.way_into_shade(point, Some(&body)), point) < 1.0);
+    }
+
+    #[test]
+    fn a_coasting_ship_goes_to_the_shade_nearest_to_where_it_would_come_to_rest() {
+        let mut st = WorldState { pos: [1.0e11, 0.0, 0.0], sun_pos: [0.0; 3], ..WorldState::default() };
+        st.ship_params.has_online_leap = true;
+        let beside = |z: f64| [1.0e11 - 300.0, 0.0, z];
+        let (behind, ahead) = (beside(-12_000.0), beside(22_500.0));
+        st.occluders = vec![rock("behind", behind, 175.0, false), rock("ahead", ahead, 175.0, false)];
+        // At 6 km/s it would come to rest 22 km on, which leaves it 500 m to fly.
+        for (mps, goes_to, leaps) in [(0.0, "behind", true), (6_000.0, "ahead", false), (-6_000.0, "behind", true)] {
+            st.vel = [0.0, 0.0, mps];
+            let ways = enumerate_backups(&st, &SafetyCalibration::default());
+            let first = ways.iter().find_map(|way| match &way.primitive {
+                BackupPrimitive::Shade { occluder_ball_id: id, use_leap, .. } => Some((id.as_str(), *use_leap)),
+                _ => None,
+            });
+            assert_eq!(first, Some((goes_to, leaps)), "at {mps} m/s");
+        }
+    }
+
+    #[test]
+    fn a_ship_that_coasts_in_shade_stays_there() {
+        let mut st = WorldState { pos: [1.0e11, 0.0, 0.0], sun_pos: [0.0; 3], ..WorldState::default() };
+        (st.external_k, st.sunlit_external_k) = (2.7, 666.0);
+        // It is far down the shadow of one rock and close behind the other.
+        let behind = |off_m: f64, z: f64| [1.0e11 - off_m, 0.0, z];
+        let (far, near) = (behind(20_000.0, 0.0), behind(300.0, 100.0));
+        st.occluders = vec![rock("far", far, 90.0, false), rock("near", near, 90.0, false)];
+        for (mps, internal_k) in [(0.0, 560.0), (13.0, 480.0), (60.0, 560.0), (60.0, 300.0)] {
+            (st.vel, st.speed_mps, st.internal_k) = ([0.0, 0.0, mps], mps, internal_k);
+            let ChainState::Closed { best_backup, .. } =
+                chain(&st, &RiskEnvelope::default(), &SafetyCalibration::default())
+            else {
+                panic!("nothing threatens it");
+            };
+            assert!(best_backup.outcome.is_hold, "{mps} m/s, {internal_k} K: {best_backup:?}");
+        }
+    }
+
+    #[test]
+    fn a_coasting_ship_takes_no_shade_for_near_that_it_would_not_reach() {
+        let mut st = WorldState { pos: [1.0e11, 0.0, 0.0], sun_pos: [0.0; 3], ..WorldState::default() };
+        (st.external_k, st.sunlit_external_k, st.internal_k) = (666.0, 666.0, 480.0);
+        (st.vel, st.speed_mps) = ([0.0, 0.0, 1_200.0], 1_200.0);
+        // It comes to rest 4.4 km on, which leaves 4.5 km to the one ahead: a minute without the Leap.
+        let beside = |z: f64| [1.0e11 - 300.0, 0.0, z];
+        st.occluders = vec![rock("ahead", beside(8_900.0), 90.0, false), rock("far", beside(-24_000.0), 90.0, false)];
+        let first = |plan: &BackupPlan| match &plan.primitive {
+            BackupPrimitive::Shade { occluder_ball_id, use_leap, .. } => (occluder_ball_id.clone(), *use_leap),
+            other => panic!("{other:?}"),
+        };
+        let cal = SafetyCalibration::default();
+        let ways = enumerate_backups(&st, &cal);
+        assert_eq!(first(&ways[0]), ("far".to_owned(), true), "{ways:?}");
+        let (ChainState::Closed { best_backup: way, .. } | ChainState::Open { plan: Some(way), .. }) =
+            chain(&st, &RiskEnvelope::default(), &cal)
+        else {
+            panic!("it knows of two ways");
+        };
+        assert_eq!(first(&way), first(&ways[0]));
+    }
+
+    #[test]
+    fn a_shade_that_was_none_is_none_farther_behind_the_same_thing() {
+        let point = [1.0e11, 0.0, 0.0];
+        let mut st = WorldState { sun_pos: [0.0; 3], ..WorldState::default() };
+        for (tried, is_none) in [
+            ([20_000.0, 0.0, 0.0], true),
+            ([-20_000.0, 5.0, 0.0], true),
+            ([20_000.0, 15.0, 0.0], false),
+            ([60_000.0, 0.0, 0.0], false),
+        ] {
+            st.no_shade = vec![add(point, tried)];
+            assert_eq!(st.gives_no_shade(point), is_none, "{tried:?}");
+        }
+    }
+
+    #[test]
     fn a_place_that_gave_no_shade_is_left_out_and_so_is_one_near_people_the_ship_leaves() {
         let mut st = WorldState::default();
         st.sun_pos = [-1.0e10, 0.0, 0.0];
@@ -4886,17 +5038,18 @@ mod tests {
         let beside = ThreatSnapshot { known_hostile_pos: Some(add(here, [0.0, 3_000.0, 0.0])), ..players.clone() };
         // Someone to leave who could not kill it so fast.
         let others = ThreatSnapshot { leap_first: false, ..beside.clone() };
+        // A Leap goes 2 km behind the star side of a shade.
         for (threats, shades_km, shell_points, heat_grace, thermal_salves, cap_mj, goes) in [
-            (&players, vec![100.0], 2.0, 0.95, 0, 250.0, Some((100.0, false))),
+            (&players, vec![100.0], 2.0, 0.95, 0, 250.0, Some((102.0, false))),
             (&others, vec![100.0], 2.0, 0.95, 0, 250.0, None),
             (&others, vec![0.0, 400.0], 2.0, 0.0, 0, 250.0, Some((0.0, false))),
-            (&players, vec![40.0], 80.0, 0.95, 0, 250.0, Some((40.0, false))),
+            (&players, vec![40.0], 80.0, 0.95, 0, 250.0, Some((42.0, false))),
             // The Leap out of their reach comes first, or else the ship would live.
             (&players, vec![40.0], 88.0, 0.95, 0, 250.0, None),
-            (&players, vec![20.0], 88.0, 0.95, 0, 30.0, Some((20.0, false))),
-            (&players, vec![40.0], 88.0, 0.95, 4, 250.0, Some((40.0, true))),
+            (&players, vec![20.0], 88.0, 0.95, 0, 30.0, Some((22.0, false))),
+            (&players, vec![40.0], 88.0, 0.95, 4, 250.0, Some((42.0, true))),
             (&players, vec![40.0], 97.0, 0.95, 4, 250.0, None),
-            (&players, vec![40.0], 97.0, 0.0, 0, 250.0, Some((40.0, false))),
+            (&players, vec![40.0], 97.0, 0.0, 0, 250.0, Some((42.0, false))),
             // Out in the open it still needs a cast to get out of the sun.
             (&players, vec![400.0], 2.0, 0.95, 0, 250.0, Some((60.0, false))),
             (&beside, vec![0.0, 400.0], 84.0, 0.8, 0, 250.0, Some((60.0, false))),

@@ -6,6 +6,7 @@ use crate::daemon::{
     DAEMON_LEASE_RENEW_S, DEFAULT_DEADMAN_TIMEOUT_S, PluginHook, write_park_request, write_stop_request,
 };
 use crate::exec::gun_game::{Gun, Npc};
+use crate::exec::leap::ACROSS_THE_NOSE;
 use crate::exec::leap_game::{Change, Changes, LeapGame, PRINTER_ID, RepairUnit, heard, listen};
 use crate::mission::{Mission, declared};
 use crate::overlay::LocalOverlay;
@@ -1779,6 +1780,30 @@ async fn daemon_escape_turns_leaps_and_lets_go_in_the_shade_it_chose() {
     assert!(!game.leaping(), "the Leap was never let go");
     let left = norm(sub(shade, game.position));
     assert!(left < 5_000.0, "ended {left:.0} m from the shade");
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_leap_takes_a_ship_into_a_narrow_shade_from_any_speed() {
+    // Such small things float around a station. Their shades are 350 m wide.
+    let fields = [
+        [[530_000.0, 0.0, 25_000.0], [500_000.0, 0.0, -45_000.0], [470_000.0, 0.0, 30_000.0]],
+        [[500_000.0, 0.0, 40_000.0], [495_000.0, 0.0, -45_000.0], [460_000.0, 0.0, 30_000.0]],
+        [[505_000.0, 20_000.0, 40_000.0], [495_000.0, 0.0, -45_000.0], [490_000.0, 30_000.0, 30_000.0]],
+        [[505_000.0, 20_000.0, 14_000.0], [495_000.0, 0.0, -55_000.0], [490_000.0, 30_000.0, 50_000.0]],
+    ];
+    for velocity in [[0.0; 3], [0.0, 0.0, 4_000.0], [-2_000.0, 1_000.0, 0.0]] {
+        for rocks in fields {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [560_000.0, 0.0, 0.0], 40.0);
+            (game.mass_kg, game.leap_mps, game.order_s) = (2.5e6, 6_996.0, 0.12);
+            (game.across_drag, game.velocity, game.sun_k) = (ACROSS_THE_NOSE, velocity, 666.0);
+            game.rock = Some((rocks[0], 175.0));
+            game.others = vec![("rock-2", rocks[1], 175.0), ("rock-3", rocks[2], 175.0)];
+            watch_game(&mut game, "narrow_shade", 45, None).await;
+            let case = format!("at {velocity:?} among {rocks:?}");
+            assert!(game.shaded(), "{case}: comes to {:?}", game.position);
+            assert_eq!(game.engaged.len(), 1, "{case}: {:?}", game.flown_from);
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

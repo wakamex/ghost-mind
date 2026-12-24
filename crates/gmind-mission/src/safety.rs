@@ -573,6 +573,8 @@ pub struct SafetySnapshot {
     pub ship_type: String,
     pub solar_system_id: u64,
     pub position: Option<[f64; 3]>,
+    #[serde(default)]
+    pub velocity: [f64; 3],
     pub speed: f64,
     pub max_speed: Option<f64>,
     /// How far the throttle is open, from -0.25 for reverse to 1. `None` while the ship has no place in space, as in a cast.
@@ -708,6 +710,7 @@ impl SafetySnapshot {
             if is_sunlight(self.external_k) { self.external_k } else { WorldState::default().sunlit_external_k };
         WorldState {
             pos: self.position.unwrap_or([0.0, 0.0, 0.0]),
+            vel: self.velocity,
             speed_mps: self.speed,
             leaping: self.speed > 500.0,
             external_k: self.external_k,
@@ -1953,6 +1956,7 @@ pub fn snapshot_from_values(
         ship_type: ship["type_name"].as_str().unwrap_or("").to_owned(),
         solar_system_id: ship["solar_system_id"].as_u64().unwrap_or(0),
         position: parse_vec3(&ship["position"]),
+        velocity: parse_vec3(&ship["velocity"]).unwrap_or_default(),
         speed: ship["speed"].as_f64().unwrap_or(0.0),
         max_speed: ship["max_speed"].as_f64(),
         throttle: ship["speed_fraction"].as_f64(),

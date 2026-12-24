@@ -67,9 +67,6 @@ const SETTLES_S: f64 = 0.1;
 const LEAP_TURN_RAD_S: f64 = 0.11;
 const SPIN_FADES_S: f64 = 0.6;
 const STEP_S: f64 = 0.01;
-/// How much stronger the live ship's drag is across its nose than along it. A ship that turns at speed so leaves its line
-/// toward the side by which its nose goes round, as 22 turns showed within a few dozen metres.
-pub(crate) const ACROSS_THE_NOSE: f64 = 1.5;
 const READ_S: f64 = 0.015;
 /// How near to a point a guided flight ends that has no gap to keep.
 const NEAREST_STOP_M: f64 = 2.8;
@@ -372,7 +369,7 @@ pub(crate) struct LeapGame {
     /// Its top speed without a Leap. At 0 the game refuses to fly it.
     pub cruise_mps: f64,
     pub mass_kg: f64,
-    /// How many times as strong its drag is across the nose as along it, [`ACROSS_THE_NOSE`] for the live ship.
+    /// How many times as strong its drag is across the nose as along it, `ACROSS_THE_NOSE` for the live ship.
     pub across_drag: f64,
     /// How many times the ship's real inertia its stats give.
     pub inertia_times: f64,

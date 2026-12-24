@@ -3287,6 +3287,7 @@ mod tests {
                 ship_type: "Hull".into(),
                 solar_system_id: 1,
                 position: Some([0.0, 0.0, 0.0]),
+                velocity: [0.0; 3],
                 speed: 0.0,
                 max_speed: None,
                 throttle: None,

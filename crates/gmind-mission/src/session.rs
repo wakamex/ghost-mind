@@ -1081,6 +1081,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         self.escape.rests_here = self.escape.has_fled
             && is_safe_but_hurt(&world.ws, &tick.envelope, &SafetyCalibration::default());
+        self.escape.is_leaping = self.ship.leap.as_ref().is_some_and(LeapUnderWay::flees);
         match self.escape.tick(world, tick.base_hull, &options) {
             EscapeTick::Nominal => {}
             EscapeTick::Active { proposals, blocked_slots, contact_label, reason } => {
@@ -1739,7 +1740,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return true;
         }
         let gap_m = distance.max(SAME_FLIGHT_M);
-        let is_same = |(to, around): (Vec3, bool)| around == go_around && norm(sub(point, to)) <= gap_m;
+        // A ship that drifts along a shade on its way there keeps to where it was sent.
+        let apart_m = |to: Vec3| if into_shade { world.ws.beside_shade_m(point, to) } else { norm(sub(point, to)) };
+        let is_same = |(to, around): (Vec3, bool)| around == go_around && apart_m(to) <= gap_m;
         if !self.ordered_flight.is_some_and(is_same) {
             return false;
         }
@@ -1806,11 +1809,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 }
                 book_craft(&mut self.state, &mut self.ship.machines, win, found, options);
             }
-            ShipCommand::FlyToPoint { point, distance, activate_leap: true, .. } => {
+            ShipCommand::FlyToPoint { point, distance, activate_leap: true, into_shade, .. } => {
                 if let Some(id) = world.fitted_leap_id.clone() {
                     let is_attacked = !world.snap.aggressors.is_empty();
                     let leg = if close_armed_attacker_needs_leap_first(&world.ws, is_attacked) {
                         LeapLeg::away(self.client, id, *point, &self.options).await
+                    } else if *into_shade {
+                        LeapLeg::into(self.client, id, *point, &self.options).await
                     } else {
                         LeapLeg::toward(self.client, id, *point, *distance, &self.options).await
                     };
@@ -1989,7 +1994,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// Waits for the next tick, or for an event that calls for one at once.
     async fn wait_until(&mut self, tick_ends: Instant) {
         let leap = self.ship.leap.take();
-        let flees = leap.as_ref().is_some_and(|leap| leap.goal_id == "P0:safety");
+        let flees = leap.as_ref().is_some_and(LeapUnderWay::flees);
         self.ship.leap = wait_for_tick(tick_ends, leap, &self.signals, self.client, &self.options).await;
         self.escape.has_fled |= flees && self.ship.leap.is_none();
     }
@@ -2024,6 +2029,11 @@ struct LeapUnderWay {
 }
 
 impl LeapUnderWay {
+    /// Whether it takes the ship out of danger.
+    fn flees(&self) -> bool {
+        self.goal_id == "P0:safety"
+    }
+
     /// Engages or releases the Leap when a look is due. `None` once the leg is over.
     async fn look(mut self, client: &mut impl GhostClient, options: &RunOptions) -> Option<Self> {
         if Instant::now() < self.due {

@@ -15,9 +15,10 @@ use crate::duel::{
 use crate::exec::combat::{SHOT_MIN_CAP_MJ, shoot_back};
 use crate::exec::craft::{is_no_active_job_error, start_job};
 use crate::exec::fit::fit_collected;
+use crate::exec::leap::AT_REST_MPS;
 use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, ensure_within_travel, order_flight};
 use crate::exec::repair::repair_hull;
-use crate::exec::shade::known_shades;
+use crate::exec::shade::ways_into_shade;
 use crate::exec::wreck::{self, NextRound, found_by_then};
 use crate::exec::wreck_clock::WreckClock;
 use crate::guard::{
@@ -347,14 +348,14 @@ impl ArbiterWorld {
 
     /// The nearest shade that the ship knows of.
     pub fn nearest_shade_point(&self) -> Option<Vec3> {
-        known_shades(&self.ws).first().map(|shade| shade.point)
+        ways_into_shade(&self.ws).first().copied()
     }
 
     /// The nearest shade that the players around the ship leave safe enough to stay in.
     pub(crate) fn place_to_rest(&self, limits: &SafetyLimits) -> Option<Vec3> {
         let company = company_in(&self.ws, &self.snap, limits);
         let is_safe = |place: &Vec3| company.as_ref().is_none_or(|c| !c.danger_at(*place).must_leave());
-        known_shades(&self.ws).into_iter().map(|shade| shade.point).find(is_safe)
+        ways_into_shade(&self.ws).into_iter().find(is_safe)
     }
 }
 
@@ -791,6 +792,8 @@ pub struct EscapeMode {
     pub stepped_aside: bool,
     /// Whether it is, or was, from anyone, and not from heat or Strain alone.
     pub from_someone: bool,
+    /// Whether the last Leap of the escape is not over yet. The ship may still coast.
+    pub is_leaping: bool,
     /// Whether a Leap has taken the ship away since it was last attacked.
     pub has_fled: bool,
     /// Whether it did, and to where the ship is safe but for the damage it has taken, with no shade to go to.
@@ -1157,6 +1160,9 @@ impl EscapeMode {
                     command: ShipCommand::EscapeCast,
                     reason: format!("escape cast away ({contact_label})"),
                 });
+            } else if self.is_leaping {
+                // Where the ship goes next shows from where the Leap has brought it.
+                self.last_escape_fly = None;
             } else if self.rests_here || stays_in_shade(&world.chain_state, &world.snap, &options.limits) {
                 // Nothing to do until the fight counts as over, or the ship has cooled down.
             } else if backup.is_some() || leap_first_open_range {
@@ -1244,7 +1250,7 @@ impl EscapeMode {
                             (chosen, true, 0)
                         }
                     };
-                    let dist = norm(sub(point, here));
+                    let dist = norm(sub(point, world.ws.rests()));
                     // Under P0 emergency escape, engage Leap whenever fitted and cap >= 40 MJ
                     // (or normal should_use_leap), never sublight crawling 50-250 km under fire.
                     let emergency_leap = dist >= BACKUP_LEAP_MIN_DISTANCE_M
@@ -1302,7 +1308,7 @@ impl EscapeMode {
             blocked.insert(ResourceSlot::MinerOrWeapon);
             blocked.insert(ResourceSlot::CastSlot);
             // Whether a way into shade leads past those it left shows only from where its Leap has brought it.
-            if world.ws.leaping && !ends_anywhere {
+            if (world.ws.leaping || self.is_leaping) && !ends_anywhere {
                 return EscapeTick::Active {
                     proposals: Vec::new(),
                     blocked_slots: blocked,
@@ -1311,7 +1317,9 @@ impl EscapeMode {
                 };
             }
             let cool = world.snap.internal_k <= world.snap.overheat_at_k - 50.0;
-            if cool || !world.chain_state.is_closed() {
+            // A ship that still coasts may only be passing through a shade.
+            let stays = world.snap.speed < AT_REST_MPS || ends_anywhere;
+            if (cool && stays) || !world.chain_state.is_closed() {
                 self.active = false;
                 self.last_escape_fly = None;
                 self.has_fled = false;
@@ -1325,17 +1333,19 @@ impl EscapeMode {
                     .unwrap_or_else(|| "Safety".into());
                 return EscapeTick::Resolved { drop_foreground: drop_fg, contact_label };
             }
+            let stop = CommandProposal {
+                priority: 0,
+                goal_id: "P0:safety".into(),
+                resource: ResourceSlot::HullMotion,
+                command: ShipCommand::Stop,
+                reason: format!(
+                    "cooling in shade ({:.0} K / {:.0} K)",
+                    world.snap.internal_k, world.snap.overheat_at_k
+                ),
+            };
             return EscapeTick::Active {
-                proposals: vec![CommandProposal {
-                    priority: 0,
-                    goal_id: "P0:safety".into(),
-                    resource: ResourceSlot::HullMotion,
-                    command: ShipCommand::Stop,
-                    reason: format!(
-                        "cooling in shade ({:.0} K / {:.0} K)",
-                        world.snap.internal_k, world.snap.overheat_at_k
-                    ),
-                }],
+                // Its flight into the shade brakes the ship there. After a stop it might coast on out of the shade.
+                proposals: Vec::from_iter(self.last_escape_fly.is_none().then_some(stop)),
                 blocked_slots: blocked,
                 contact_label: "Cooldown".into(),
                 reason: "waiting for thermal cooldown in shade".into(),
@@ -2652,7 +2662,21 @@ pub(crate) mod tests {
             EscapeTick::Active { proposals, .. } => assert!(proposals.is_empty(), "{proposals:?}"),
             over => panic!("the ship still flies: {over:?}"),
         }
-        let at_rest = waits.tick(&speed_after(60.0), 0.0, &options);
+        // It may only be passing through a shade, on its way to one in which it stays.
+        for (flies_there, orders) in [(true, 0), (false, 1)] {
+            let last_escape_fly = flies_there.then_some(([10_000.0, 0.0, 0.0], 0));
+            let mut passes = EscapeMode { last_escape_fly, ..escape.clone() };
+            match passes.tick(&speed_after(60.0), 0.0, &options) {
+                EscapeTick::Active { proposals, .. } => assert_eq!(proposals.len(), orders, "{proposals:?}"),
+                over => panic!("the ship still coasts: {over:?}"),
+            }
+        }
+        let mut turns = EscapeMode { is_leaping: true, ..escape.clone() };
+        match turns.tick(&speed_after(15.0), 0.0, &options) {
+            EscapeTick::Active { proposals, .. } => assert!(proposals.is_empty(), "{proposals:?}"),
+            over => panic!("the ship still turns for its Leap: {over:?}"),
+        }
+        let at_rest = waits.tick(&speed_after(15.0), 0.0, &options);
         assert!(matches!(at_rest, EscapeTick::Resolved { .. }), "{at_rest:?}");
         // A goal that flies on takes the ship over at any speed.
         let mut stepped_aside = EscapeMode { stepped_aside: true, goal_flies_on: true, ..escape };
@@ -2670,6 +2694,34 @@ pub(crate) mod tests {
             &json!({"ships": []}),
             &SafetyLimits::default(),
         ))
+    }
+
+    #[test]
+    fn a_ship_that_coasts_into_its_shade_gets_no_leap_there() {
+        let mut world = hot_world();
+        let mut plan = evaluate_backup_decision(&world.ws).1.unwrap();
+        let point = [40_000.0, 0.0, 0.0];
+        plan.primitive = BackupPrimitive::Shade {
+            occluder_ball_id: "rock-1".into(),
+            point,
+            use_leap: true,
+            from_atlas_fallback: false,
+            in_kill_zone: false,
+            despawnable: false,
+            undock_first: false,
+        };
+        world.chain_state = ChainState::Closed { best_backup: plan, reason: String::new() };
+        world.fitted_leap_id = Some("9".into());
+        for (coasts_m, leaps) in [(0.0, true), (30_000.0, false)] {
+            world.ws.vel = [coasts_m / world.ws.ship_params.tau_s(), 0.0, 0.0];
+            let tick = EscapeMode::default().tick(&world, 0.0, &RunOptions::default());
+            let EscapeTick::Active { proposals, .. } = tick else { panic!("{tick:?}") };
+            let flies = |order: &CommandProposal| match order.command {
+                ShipCommand::FlyToPoint { point: to, activate_leap, .. } => Some((to, activate_leap)),
+                _ => None,
+            };
+            assert_eq!(proposals.iter().find_map(flies), Some((point, leaps)), "coasts {coasts_m} m");
+        }
     }
 
     #[test]
@@ -2978,6 +3030,7 @@ pub(crate) mod tests {
             ship_type: "Reflex".into(),
             solar_system_id: 30_000_001,
             position: Some([0.0, 0.0, 0.0]),
+            velocity: [0.0; 3],
             speed: 0.0,
             max_speed: None,
             throttle: None,
@@ -3100,6 +3153,7 @@ pub(crate) mod tests {
             ship_type: "Reflex".into(),
             solar_system_id: 30_000_001,
             position: Some([0.0, 0.0, 0.0]),
+            velocity: [0.0; 3],
             speed: 0.0,
             max_speed: None,
             throttle: None,
