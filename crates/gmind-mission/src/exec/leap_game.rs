@@ -78,6 +78,9 @@ const REQUESTS_AT_ONCE: f64 = 40.0;
 /// than there is room for.
 const NO_ROOM_S: f64 = 2.6;
 const CAST_FUEL_KG: f64 = 165.0;
+/// How near a ship or a wreck is to come along with a cast, and what it weighs.
+const FIELD_M: f64 = 100.0;
+const OTHERS_KG: f64 = 2.6e6;
 /// Time from the commit of a cast to its landing.
 pub const CAST_S: f64 = 20.0;
 /// The phases of a cast, and how long before the landing each ends.
@@ -292,14 +295,13 @@ pub(crate) struct OwnShip {
     pub says: Vec<(&'static str, Value)>,
 }
 
-/// A plotted cast. The game aims and quotes it from where the ship was then, so one to a point flies parallel to that line
-/// when the ship has moved on.
+/// A plotted cast. The game aims it from where the ship was then, so one to a point flies parallel to that line when the
+/// ship has moved on.
 #[derive(Debug)]
 struct Plot {
     to: Vec3,
     /// Where the ship was, for a cast to a point.
     from: Option<Vec3>,
-    quote: Value,
 }
 
 /// A unit that repairs the hull. It does one run after the other until it is switched off or lacks charge, and ends the one
@@ -467,6 +469,14 @@ pub(crate) struct LeapGame {
     /// Centre and radius of something the game does not list, and the chance that it breaks a cast through it.
     pub cover: Option<(Vec3, f64)>,
     pub cover_breaks: f64,
+    /// Centre and radius of something that breaks casts as well, and of which only the quote of a plot tells.
+    pub snag: Option<(Vec3, f64)>,
+    /// The players whose ships casts took along.
+    pub carried: Vec<&'static str>,
+    /// How long after a plot the game weighs the ship and what would come along, when it does next, and what it found.
+    pub weighs_after_s: f64,
+    weighs_s: f64,
+    weighed_kg: Option<f64>,
     /// How far a cast goes without a risk to break.
     pub reach_m: f64,
     /// Time between each cast being lined up and committed.
@@ -782,6 +792,11 @@ impl LeapGame {
             danger: None,
             cover: None,
             cover_breaks: 1.0,
+            snag: None,
+            carried: Vec::new(),
+            weighs_after_s: 3.0,
+            weighs_s: f64::INFINITY,
+            weighed_kg: None,
             reach_m: 1.7e16,
             commit_delays_s: Vec::new(),
             too_early: 0,
@@ -1054,9 +1069,13 @@ impl LeapGame {
 
     /// Whether something is in the line of a cast to a point, or to SYS-B.
     fn is_shut(&self, to: Option<Vec3>) -> bool {
+        self.is_shut_by(to, self.cover.iter().chain(&self.gate))
+    }
+
+    fn is_shut_by<'a>(&self, to: Option<Vec3>, mut bodies: impl Iterator<Item = &'a (Vec3, f64)>) -> bool {
         let to = to.map(|to| sub(to, self.position));
         let way = to.map_or(self.laid.star, |to| normalize(to).unwrap());
-        self.cover.iter().chain(&self.gate).any(|(centre, radius)| {
+        bodies.any(|(centre, radius)| {
             let from_ship = sub(*centre, self.position);
             let along = dot(from_ship, way).min(to.map_or(f64::INFINITY, norm));
             along > 0.0 && norm(sub(from_ship, scale(way, along))) < *radius
@@ -1116,8 +1135,29 @@ impl LeapGame {
             "castable": true, "cooldown_s": 0.0, "landing_spread": 8.2, "external_k": self.landing_k,
             "distance": distance_m,
             "fuel_kg": CAST_FUEL_KG, "fuel_held_kg": self.fuel_kg, "fuel_short": false,
+            "payload_kg": self.weighed_kg.unwrap_or(self.mass_kg),
             "reaches": {"charge": 4.1e16, "fathom": self.reach_m}
         })
+    }
+
+    /// Where a plotted cast goes from where the ship is now.
+    fn goal_of(&self, plot: &Plot) -> Vec3 {
+        plot.from.map_or(plot.to, |from| add(plot.to, sub(self.position, from)))
+    }
+
+    fn quote_plotted(&self, plot: &Plot) -> Value {
+        let to = self.goal_of(plot);
+        let mut quote = self.quote(to);
+        if self.is_shut_by(Some(to), self.snag.iter()) {
+            (quote["arrival"], quote["break_chance"]) = (json!(0.0), json!(1.0));
+        }
+        quote
+    }
+
+    /// Those of the `ships` that a cast takes along.
+    fn in_field(&self, ships: &[(&'static str, Vec3, Vec3)]) -> Vec<&'static str> {
+        let near = self.now_at(ships).filter(|(_, place)| norm(sub(*place, self.position)) < FIELD_M);
+        near.map(|(name, _)| name).collect()
     }
 
     /// Whether the mining beam is on its rock, when it is on.
@@ -1409,10 +1449,17 @@ impl LeapGame {
         if (self.time_s - self.lost_s).abs() < STEP_S / 2.0 {
             self.phase = self.cast_phase().map(|(name, _)| name);
         }
+        if self.time_s >= self.weighs_s {
+            let wrecks = self.wrecks.iter().filter(|wreck| norm(sub(wreck.2, self.position)) < FIELD_M).count();
+            let along = wrecks + self.in_field(&self.players).len() + self.in_field(&self.raiders).len();
+            (self.weighed_kg, self.weighs_s) = (Some(self.mass_kg + OTHERS_KG * along as f64), f64::INFINITY);
+        }
         if let Some((_, mut point)) = self.landing.take_if(|(at, _)| self.time_s >= *at) {
             if let Some(from) = self.cast_from.take() {
                 point = add(point, sub(self.position, from));
-                assert!(!self.is_shut(Some(point)), "the cast broke on its way from where the ship had come to");
+                let bodies = self.cover.iter().chain(&self.gate).chain(&self.snag);
+                let is_shut = self.is_shut_by(Some(point), bodies);
+                assert!(!is_shut, "the cast broke on its way from where the ship had come to");
             }
             let near = |(locus, _): &(Vec3, bool)| norm(sub(*locus, point)) < LOCUS_REACH_M;
             let caught = self.locus.filter(near);
@@ -1420,6 +1467,11 @@ impl LeapGame {
                 let front = normalize(sub(self.position, locus)).unwrap();
                 point = add(locus, scale(front, LOCUS_FRONT_M));
             }
+            let carried = self.in_field(&self.players);
+            for (_, start, _) in self.players.iter_mut().filter(|ship| carried.contains(&ship.0)) {
+                *start = add(*start, sub(point, self.position));
+            }
+            self.carried.extend(carried);
             (self.position, self.velocity) = (point, [0.0; 3]);
             if let Some(unit) = &mut self.repair_unit {
                 (unit.ends_s, unit.is_on) = (None, false);
@@ -1859,8 +1911,9 @@ impl LeapGame {
             "cast_plot" => {
                 let to = self.cast_to(args);
                 let from = (args["target_id"] == 0).then_some(self.position);
-                self.plotted = Some(Plot { to, from, quote: self.quote(to) });
+                self.plotted = Some(Plot { to, from });
                 self.plots.push(to);
+                self.weighs_s = self.time_s + self.weighs_after_s;
                 let way = normalize(sub(to, self.position)).unwrap();
                 if dot(way, self.cast_way) < CIRCLE_RAD.cos() {
                     self.lined_up_s = self.time_s + 3.0;
@@ -1871,8 +1924,10 @@ impl LeapGame {
             "cast_commit" if self.dud => json!({"committed": true}),
             "cast_commit" => {
                 assert!(self.off_line_rad() <= CIRCLE_RAD, "committed before the cast was lined up");
-                let Plot { to: point, from, .. } = self.plotted.take().expect("a cast is plotted before it is committed");
+                let plot = self.plotted.take().expect("a cast is plotted before it is committed");
+                let (point, from) = (plot.to, plot.from);
                 assert_eq!(self.quote(point)["arrival"], 1.0, "committed a cast that will break");
+                assert_eq!(self.quote_plotted(&plot)["arrival"], 1.0, "committed a plot that will break");
                 self.cast_from = from;
                 let lined_up_s = self.lined_up_s - CIRCLE_RAD / TURN_RAD_S;
                 self.commit_delays_s.push(self.time_s - lined_up_s);
@@ -1906,7 +1961,7 @@ impl LeapGame {
                 })),
                 "plotted": self.plotted.is_some(),
                 "plot": self.plotted.as_ref().map(|plot| json!({
-                    "quote": plot.quote,
+                    "quote": self.quote_plotted(plot),
                     "aligned": self.off_line_rad() <= CIRCLE_RAD,
                     "off_rad": self.off_line_rad(),
                     "circle_rad": CIRCLE_RAD

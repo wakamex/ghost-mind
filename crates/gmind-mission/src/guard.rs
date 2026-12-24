@@ -638,6 +638,7 @@ pub async fn cast_away(
     state: &WorldState,
     options: &RunOptions,
 ) -> Result<String> {
+    let options = &RunOptions { is_fleeing: true, ..options.clone() };
     match cast_to_cold_space(client, state, options).await {
         Ok(pt) => {
             return Ok(format!(
@@ -882,6 +883,26 @@ mod tests {
         let ws = WorldState { pos: here, atlas_shades: vec![[5.0e9, 0.0, 0.0]], ..Default::default() };
         let error = cast_away(&mut game, &ws, &RunOptions::default()).await.unwrap_err();
         assert!(error.is::<Interrupted>() && game.plots.len() == 1, "{error:#}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_escape_cast_goes_although_it_takes_somebody_along() {
+        let here = [500_000.0, 0.0, 0.0];
+        let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+        game.players = vec![("Stranger", add(here, [0.0, 38.0, 0.0]), [0.0; 3])];
+        let ws = WorldState { pos: here, ..Default::default() };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("watch.ndjson");
+        let sink = crate::telemetry::LogSink::spawn(&path, "gmind-test").unwrap();
+        cast_away(&mut game, &ws, &RunOptions { log: Some(sink.clone()), ..Default::default() }).await.unwrap();
+        assert_eq!((game.carried, game.plots.len()), (vec!["Stranger"], 1));
+        sink.flush();
+        let log = std::fs::read_to_string(&path).unwrap();
+        let records = log.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
+        let told: Vec<_> = records.filter(|r| r["name"] == "cast_would_carry").map(|r| r["payload"].clone()).collect();
+        let who = json!({"ship": "Stranger", "distance_m": 38.0, "payload_kg": 4_350_000.0, "own_kg": 1_750_000.0,
+            "goes": true});
+        assert_eq!(told, [who]);
     }
 
     #[test]

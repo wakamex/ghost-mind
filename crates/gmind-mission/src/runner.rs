@@ -102,6 +102,8 @@ pub struct RunOptions {
     pub active_goal_id: Option<String>,
     /// Lets casts commit below the bingo-fuel floor because they are part of the trip home.
     pub exempt_from_bingo: bool,
+    /// Lets casts go although they take somebody along, because the ship is in danger where it is.
+    pub is_fleeing: bool,
     /// Optional local `ghost.duel_policy.v1` uncertainty-band duel policy.
     pub duel_policy: Option<Arc<DuelPolicy>>,
     /// Strictly opt-in toggle for policy-gated fight-back in `EscapeMode` (default `false`).
@@ -143,6 +145,7 @@ impl Default for RunOptions {
             stack_file: None,
             active_goal_id: None,
             exempt_from_bingo: false,
+            is_fleeing: false,
             duel_policy: None,
             fight_back: false,
             faces: Arc::default(),

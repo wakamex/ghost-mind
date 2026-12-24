@@ -31,8 +31,9 @@ use serde_json::{Value, json};
 const TORCH: &str = "Cast Torch";
 /// The game lays up to three. From one Torch, a cast between two stars scatters over the whole way.
 const TORCHES: usize = 3;
-/// A ship nearer than this might lie in the ring: ten times as far as the Torches lay.
-const BESIDE_M: f64 = 500.0;
+/// A ship nearer than this might lie in the ring: ten times as far as the Torches lay. A fitted cast took one 38 m away
+/// along, and none from 346 m on.
+pub(crate) const BESIDE_M: f64 = 500.0;
 /// Seconds in which a laid cast forms after its charge, before the ship is gone: 7.1 to 7.9 in 17 casts.
 const FORMS_S: f64 = 7.2;
 /// Looks while the Emitters settle, and while the cast is under way.

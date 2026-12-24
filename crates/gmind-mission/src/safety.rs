@@ -135,7 +135,7 @@ pub struct NearbyShipSummary {
 
 impl NearbyShipSummary {
     /// One entry of a reply to `list_ships`.
-    fn read(entry: &Value) -> Self {
+    pub(crate) fn read(entry: &Value) -> Self {
         let raw_speed = entry["speed"].as_f64().filter(|v| v.is_finite());
         let told = |detail: &str| entry[detail].as_str().filter(|text| !text.trim().is_empty());
         let pilot = told("pilot_name");
