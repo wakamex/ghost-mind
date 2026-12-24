@@ -305,15 +305,16 @@ fn weapons<'a>(players: &'a [NearbyShipSummary], arms: &'a Arms) -> Vec<Vec<Shot
 }
 
 /// What `players`, nearest first and each with their weapons, fire at the ship before it is out of their
-/// reach, if its Leap starts `start_s` after the order.
+/// reach, if it can give no order for `busy_s` and its Leap starts `start_s` after the order.
 fn fired_on<'a>(
     players: &[Vec<Shot<'a>>],
     arms: &Arms,
     leap_out_mps: f64,
+    busy_s: f64,
     start_s: f64,
 ) -> Vec<Shot<'a>> {
     let first_shot_s = players.iter().flatten().map(|shot| shot.from_s).fold(f64::INFINITY, f64::min);
-    let off_s = (first_shot_s + REACT_S).min(SEE_APPROACH_S) + start_s;
+    let off_s = (first_shot_s + REACT_S).min(SEE_APPROACH_S).max(busy_s) + start_s;
     let fired = players.iter().enumerate().filter_map(|(i, shots)| {
         // Everyone uses the weapon that does the most before the ship is out of its reach.
         let in_time = shots.iter().filter_map(|shot| {
@@ -373,8 +374,19 @@ pub struct Exposure {
 impl Exposure {
     /// `players` are the player ships around the ship, and `leap_out_mps` is its [`leap_out_mps`].
     pub fn new(players: &[NearbyShipSummary], arms: &Arms, hull_left: f64, leap_out_mps: f64) -> Self {
+        Self::when_busy(players, arms, hull_left, leap_out_mps, 0.0)
+    }
+
+    /// The same for a ship that can give no order to leave for `busy_s` from now.
+    pub(crate) fn when_busy(
+        players: &[NearbyShipSummary],
+        arms: &Arms,
+        hull_left: f64,
+        leap_out_mps: f64,
+        busy_s: f64,
+    ) -> Self {
         let players = weapons(players, arms);
-        let fired_on = LEAP_STARTS_S.map(|start_s| fired_on(&players, arms, leap_out_mps, start_s));
+        let fired_on = LEAP_STARTS_S.map(|start_s| fired_on(&players, arms, leap_out_mps, busy_s, start_s));
         let chances = fired_on.iter().map(|shots| arms.death_chance(shots, hull_left));
         let death_chance = chances.sum::<f64>() / LEAP_STARTS_S.len() as f64;
         // When only a slow start would let anyone hit the ship, the slowest one tells who.
@@ -553,7 +565,7 @@ impl Company {
         for player in &mut players {
             player.distance_m = (player.distance_m - around_m).max(0.0);
         }
-        fired_on(&weapons(&players, &self.arms), &self.arms, self.leap_out_mps, slowest_s).is_empty()
+        fired_on(&weapons(&players, &self.arms), &self.arms, self.leap_out_mps, 0.0, slowest_s).is_empty()
     }
 
     /// Where the ship can go and stay to work on `body`: `wanted`, or else the safest place `gap_m` from its

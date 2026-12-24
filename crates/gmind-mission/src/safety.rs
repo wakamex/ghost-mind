@@ -370,6 +370,11 @@ impl StaggeredPollCache {
         self.cached_cargo.as_ref()
     }
 
+    /// How many stacks the hold had at the last look into it.
+    pub(crate) fn stacks(&self) -> usize {
+        self.cached_cargo.as_ref().and_then(|cargo| cargo["items"].as_array()).map_or(0, Vec::len)
+    }
+
     /// Returns the fuel (kg) in cargo stacks the game can load, from the most recent cached
     /// `list_cargo` reply (`None` if `list_cargo` has not been polled yet).
     pub fn cached_cargo_fuel_kg(&self) -> Option<f64> {

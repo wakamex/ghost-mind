@@ -2062,7 +2062,7 @@ async fn no_order_to_a_printer_goes_out_during_a_leap_of_a_step_or_once_the_ship
     let jump = r#"[{"do": "jump", "gate_to": "SYS-B"}]"#;
     let cast = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
     for (tag, flight, hits, orders) in
-        [("jump", jump, vec![], 15), ("cast", cast, vec![], 11), ("hit", cast, vec![(6.0, 5.0)], 3)]
+        [("jump", jump, vec![], 13), ("cast", cast, vec![], 11), ("hit", cast, vec![(6.0, 5.0)], 3)]
     {
         let mut game = LeapGame::new(far, gate, 0.0);
         game.gate = Some((gate, 18_200.0));
@@ -2327,6 +2327,47 @@ async fn the_ship_gets_away_while_a_step_waits_for_an_order_on_the_hold() {
         let errors = named(&log, "goal_error");
         assert!(errors[0]["error"].as_str().unwrap().starts_with("aborted while "), "{tag}: {errors:?}");
         assert_eq!((errors.len(), game.calls[*order]), (1, 1), "{tag}");
+    }
+}
+
+/// Fills the hold with so many stacks.
+fn put_aboard(game: &mut LeapGame, stacks: usize) {
+    let stack = |id| json!({"item_id": id, "type_name": "Silicate Ore", "quantity": 1.0, "volume": 1.0});
+    game.mock.set_default("list_cargo", json!({"items": (0..stacks).map(stack).collect::<Vec<_>>()}));
+}
+
+/// The game's client can hold back an order to fly for as long as such an order takes, and somebody near could use that.
+#[tokio::test(start_paused = true)]
+async fn an_order_that_takes_long_waits_for_a_player_who_could_kill_the_ship_meanwhile() {
+    // How far the neighbour is, the stacks in the hold, and whether a collect waits until the neighbour has gone.
+    for (km, stacks, waits) in [(10.0, 900, true), (10.0, 5, false), (25.0, 900, false)] {
+        for flight in ["[]".to_owned(), json!([flight_for(100.0)]).to_string()] {
+            let tag = format!("neighbour_{km}_{stacks}_{waits}");
+            let (mut game, _) = game_at_rest();
+            put_aboard(&mut game, stacks);
+            game.printer.borrow_mut().job_s = Some(5.0);
+            game.players = vec![("Neighbour", [501_505.0, km * 1_000.0, 0.0], [0.0; 3])];
+            game.later = vec![(40.0, |game| game.players.clear())];
+            let (_, log) = watch_flight_and_prints(&mut game, &tag, 120, [&flight, &prints(1)]).await;
+            let (printer, held) = (game.printer.borrow(), named(&log, "held"));
+            assert!(printer.started[0] < 3.0, "{tag}: {printer:?}");
+            assert_eq!(printer.collected[0] > 40.0, waits, "{tag}: {printer:?}");
+            let told = held.iter().any(|held| held["goals"][0].as_str().is_some_and(|why| why.contains("Neighbour")));
+            assert_eq!(told, waits, "{tag}: {held:?}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refuelling_waits_for_somebody_very_near_unless_the_ship_cannot_move() {
+    for (cruise_mps, km, waits) in [(777.0, 3.0, true), (777.0, 15.0, false), (0.0, 3.0, false)] {
+        let (mut game, _) = game_at_rest();
+        (game.cruise_mps, game.fuel_kg, game.hold_kg) = (cruise_mps, 500.0, 700.0);
+        game.players = vec![("Neighbour", [501_505.0, km * 1_000.0, 0.0], [0.0; 3])];
+        game.later = vec![(40.0, |game| game.players.clear())];
+        let (_, log) = watch_game(&mut game, "refuel_beside", 60, Some(r#"[{"do": "refuel", "to_kg": 900.0}]"#)).await;
+        let done_s = told(&log, "mission_done").first().map(|done| done.1);
+        assert_eq!(done_s.unwrap() > 40.0, waits, "{km} km: {:?}", named(&log, "held"));
     }
 }
 

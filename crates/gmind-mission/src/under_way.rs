@@ -3,10 +3,15 @@
 //! The game takes seconds, and with many hundred stacks in the hold up to half a minute, to answer an order that changes
 //! the hold. What it is asked on another connection it answers meanwhile. So such an order gets a connection of its own,
 //! and the loop goes on looking at the ship and can get it away.
+//!
+//! The game's client may pass on an order to fly only after that answer. So an order that takes long waits while the ship
+//! may have to leave before it is answered.
 
 use crate::arbiter::{ArbiterWorld, CommandProposal, ResourceSlot, ShipCommand, execute_arbiter_command};
 use crate::daemon::{EventSignals, now_ms};
+use crate::group_fire::{Arms, Exposure};
 use crate::runner::RunOptions;
+use crate::safety::SafetySnapshot;
 use crate::step::Step;
 use anyhow::Result;
 use gmind_client::GhostClient;
@@ -94,6 +99,24 @@ pub(crate) async fn drive<T>(
 /// Whether the game takes long to answer an order, because it changes the hold.
 pub(crate) fn takes_long(order: &CommandProposal) -> bool {
     refuels(order) || is_for_machine(order)
+}
+
+/// How many seconds the game usually takes to answer an order that [takes long](takes_long), with so many stacks in the
+/// hold. Half of 424 collects, 425 starts of a job and 589 refuellings took longer.
+pub(crate) fn usual_s(order: &CommandProposal, stacks: usize) -> f64 {
+    match order.command {
+        ShipCommand::CollectCraft { .. } => 1.1 + 0.007 * stacks as f64,
+        ShipCommand::StartCraft { .. } => 1.1,
+        _ => 3.2,
+    }
+}
+
+/// Why a ship among other players cannot spare the `busy_s` in which it could not leave: if they attacked now, they might
+/// kill it before it got away.
+pub(crate) fn danger_meanwhile(snap: &SafetySnapshot, arms: &Arms, busy_s: f64) -> Option<String> {
+    let now = snap.danger.as_ref()?;
+    let danger = Exposure::when_busy(&snap.all_players, arms, now.hull_left, now.leap_out_mps, busy_s);
+    danger.must_leave().then(|| format!("the ship could not leave for {busy_s:.1} s, and {}", danger.reason()))
 }
 
 pub(crate) fn refuels(order: &CommandProposal) -> bool {

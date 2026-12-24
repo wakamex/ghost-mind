@@ -56,7 +56,7 @@ use crate::safety::{
     is_cast_plotted, is_system_loading, mark_raid, read_live_tick_batch,
 };
 use crate::step::{MissionStep, RiskOverrides, Step};
-use crate::under_way::{Order, UnderWay, drive, is_for_machine, refuels, takes_long};
+use crate::under_way::{Order, UnderWay, danger_meanwhile, drive, is_for_machine, refuels, takes_long, usual_s};
 use anyhow::Result;
 use ghost_world::atlas::{Atlas, AtlasShade};
 use ghost_world::safety_filter::{
@@ -265,6 +265,8 @@ struct Tick {
     /// Whether the daemon wants the Emergency Printer for fuel.
     wants_fuel: bool,
     orders: Vec<CommandProposal>,
+    /// The goals that have to wait until they may go on, each with the reason.
+    held: Vec<String>,
     blocked_slots: HashSet<ResourceSlot>,
     /// Whether an order that takes long, or a step, has been seen through since the loop looked at the ship.
     is_out_of_date: bool,
@@ -751,6 +753,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             headroom,
             wants_fuel,
             orders: Vec::new(),
+            held: Vec::new(),
             blocked_slots: HashSet::new(),
             is_out_of_date: false,
         }))
@@ -1476,7 +1479,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     fn ask_goals(&mut self, tick: &mut Tick) {
         let system = tick.world.snap.solar_system_id;
         let first = want_ship(&self.state.goals, system).next().map(|goal| goal.id.clone());
-        let (mut done, mut held, mut failed) = (Vec::new(), Vec::new(), None);
+        let (mut done, mut failed) = (Vec::new(), None);
         let mut is_first = true;
         for (idx, goal) in self.state.goals.iter_mut().enumerate() {
             // The first mission has the ship also while it waits in the middle of its way, for a print or for charge,
@@ -1499,7 +1502,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 GoalTick::Done => done.push(idx),
                 GoalTick::Blocked(_) => {}
                 // The daemon has the time until it is allowed.
-                GoalTick::Held(why) if self.daemon.is_some() => held.push(format!("{}: {why}", goal.id)),
+                GoalTick::Held(why) if self.daemon.is_some() => tick.held.push(format!("{}: {why}", goal.id)),
                 GoalTick::Held(why) | GoalTick::Failed(why) if is_first => {
                     let refused = self.ship.machines_refused.clone().filter(|_| needs_only_a_machine(goal));
                     failed = Some((goal.id.clone(), refused.unwrap_or(why)));
@@ -1509,9 +1512,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
             is_first &= goal.rests_until(Some(system)).is_some();
         }
-        // The distances and temperatures in a reason differ from tick to tick.
-        let what: String = held.join("; ").chars().filter(|c| !c.is_ascii_digit()).collect();
-        self.client.log_change("held", &what, json!({"goals": held}));
         if !done.is_empty() {
             for idx in done.into_iter().rev() {
                 let told = retire(&mut self.state, idx, &mut self.status, &self.options);
@@ -1548,6 +1548,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let is_lost = self.heartbeat.is_lost() || (self.daemon.is_none() && !self.client.holds_lease());
         anyhow::ensure!(!is_lost, "the writer lease is no longer held");
         let mut winners = arbitrate(std::mem::take(&mut tick.orders), &tick.blocked_slots);
+        let mut held = std::mem::take(&mut tick.held);
+        winners.retain(|win| {
+            let why = self.why_to_wait(win, &tick.world);
+            held.extend(why.iter().map(|why| format!("{}: {why}", win.goal_id)));
+            why.is_none()
+        });
+        // The distances and temperatures in a reason differ from tick to tick.
+        let what: String = held.join("; ").chars().filter(|c| !c.is_ascii_digit()).collect();
+        self.client.log_change("held", &what, json!({"goals": held}));
         // One mission alone keeps it to its end.
         let mut under_way = self.daemon.is_none() || !winners.is_empty();
         if under_way && !self.claim_lease().await {
@@ -1581,6 +1590,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         self.write_status();
         Ok(())
+    }
+
+    /// Why an order that takes long has to wait: the ship would not get away in time from the players around it, if it could
+    /// give its next order only after the answer.
+    fn why_to_wait(&self, win: &CommandProposal, world: &ArbiterWorld) -> Option<String> {
+        if !takes_long(win) || world.is_held_still() {
+            return None;
+        }
+        danger_meanwhile(&world.snap, &self.options.limits.arms, usual_s(win, self.polls.stacks()))
     }
 
     /// Claims the lease unless it is held. While another program has it, that one acts on the ship, and the next look
@@ -1726,6 +1744,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             wants_fuel: tick.wants_fuel,
             options: &self.options,
             signals: &self.signals,
+            stacks: self.polls.stacks(),
         };
         let flown = Box::pin(work.beside(step, other.as_ref())).await;
         self.refused_beside = flown.refused;

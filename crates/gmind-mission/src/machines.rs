@@ -11,7 +11,8 @@ use crate::arbiter::{
 };
 use crate::daemon::{DaemonStatus, EventSignals, now_ms};
 use crate::runner::RunOptions;
-use crate::under_way::{Order, UnderWay};
+use crate::safety::{SafetySnapshot, read_safety_snapshot};
+use crate::under_way::{Order, UnderWay, danger_meanwhile, usual_s};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -44,6 +45,8 @@ pub(crate) struct MachineWork<'a> {
     pub wants_fuel: bool,
     pub options: &'a RunOptions,
     pub signals: &'a EventSignals,
+    /// How many stacks were in the hold before the step.
+    pub stacks: usize,
 }
 
 /// How a step ended, and what the machines did meanwhile.
@@ -61,10 +64,13 @@ impl MachineWork<'_> {
     /// Sees `step` through, and meanwhile gives the machines their orders, one at a time and each on a connection that is
     /// opened for it beside `other`, because the step needs its own and the game closes one that is idle for 30 s. The
     /// game's client holds an order to fly back until one to a machine is answered, which can take seconds, so none goes
-    /// out while a Leap or an escape is under way, or once something has attacked the ship. What the stack file gains or
-    /// loses meanwhile counts at once, but for the step's own goal.
+    /// out while a Leap or an escape is under way, once something has attacked the ship, or while the players around it
+    /// could kill it before it got away after that. What the stack file gains or loses meanwhile counts at once, but for the
+    /// step's own goal.
     pub async fn beside<T>(self, step: impl Future<Output = T>, other: Option<&impl GhostClient>) -> Flown<T> {
-        let Self { state, failures, slots, stack, status, mut outcome, flying, world, wants_fuel, options, signals } = self;
+        let Self {
+            state, failures, slots, stack, status, mut outcome, flying, world, wants_fuel, options, signals, stacks,
+        } = self;
         let mut step = pin!(step);
         // The step looks out for other ships itself, and a job goes on wherever the ship goes.
         let mut world = ArbiterWorld { ship_is_busy: true, craft_held_reason: None, ..world.clone() };
@@ -131,10 +137,10 @@ impl MachineWork<'_> {
             let looked = tokio::select! {
                 biased;
                 ended = &mut step => break ended,
-                looked = look_at_machines(other) => looked,
+                looked = look_at_machines(other, options) => looked,
             };
             look_at = Instant::now() + LOOK_AGAIN;
-            let Some((client, now)) = looked else {
+            let Some((client, now, snap)) = looked else {
                 let goals = state.goals.iter().filter(|goal| needs_only_a_machine(goal));
                 refused.extend(goals.map(|goal| (goal.id.clone(), Instant::now())));
                 continue;
@@ -167,13 +173,21 @@ impl MachineWork<'_> {
                 done.extend(finished.into_iter().rev().map(|idx| retire(state, idx, status, options)));
                 let _ = state.save();
             }
-            if let Some(win) = arbitrate(orders, &HashSet::new()).into_iter().next() {
-                look_at = Instant::now();
-                // A Leap can have begun since.
-                if !signals.needs_answers() {
-                    log_order(&state.goals, &win, options);
-                    under_way = Some(UnderWay::new(Order::new(win, options.clone()), &world, 0.0, client));
-                }
+            let mut held = Vec::new();
+            let win = arbitrate(orders, &HashSet::new()).into_iter().find(|win| {
+                let why = danger_meanwhile(&snap, &options.limits.arms, usual_s(win, stacks));
+                held.extend(why.iter().map(|why| format!("{}: {why}", win.goal_id)));
+                why.is_none()
+            });
+            if !held.is_empty() {
+                options.log_decision("held", json!({"goals": held}));
+            }
+            let Some(win) = win else { continue };
+            look_at = Instant::now();
+            // A Leap can have begun since.
+            if !signals.needs_answers() {
+                log_order(&state.goals, &win, options);
+                under_way = Some(UnderWay::new(Order::new(win, options.clone()), &world, 0.0, client));
             }
         };
         Flown { step: ended, refused: refused.into_keys().collect(), done, under_way }
@@ -185,9 +199,14 @@ pub(crate) fn needs_only_a_machine(goal: &ActiveGoal) -> bool {
     matches!(current_step(&goal.goal), Some(GoalKind::CraftOrder { .. } | GoalKind::FinishOrders))
 }
 
-/// Looks at the machines on a connection of its own, which an order can then go out on.
-async fn look_at_machines<C: GhostClient>(other: Option<&C>) -> Option<(C::Beside, HashMap<String, IndustrySlot>)> {
+/// Looks at the machines, and at the ship, because the step may have brought it near others, on a connection of its own,
+/// which an order can then go out on.
+async fn look_at_machines<C: GhostClient>(
+    other: Option<&C>,
+    options: &RunOptions,
+) -> Option<(C::Beside, HashMap<String, IndustrySlot>, SafetySnapshot)> {
     let mut client = other?.beside().await.ok()?;
     let machines = client.call("list_industry", json!({})).await.ok()?;
-    Some((client, parse_industry_slots(&machines)))
+    let snap = read_safety_snapshot(&mut client, &options.limits).await.ok()?;
+    Some((client, parse_industry_slots(&machines), snap))
 }
