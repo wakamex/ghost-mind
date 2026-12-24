@@ -67,6 +67,9 @@ const SETTLES_S: f64 = 0.1;
 const LEAP_TURN_RAD_S: f64 = 0.11;
 const SPIN_FADES_S: f64 = 0.6;
 const STEP_S: f64 = 0.01;
+/// How much stronger the live ship's drag is across its nose than along it. A ship that turns at speed so leaves its line
+/// toward the side by which its nose goes round, as 22 turns showed within a few dozen metres.
+pub(crate) const ACROSS_THE_NOSE: f64 = 1.5;
 const READ_S: f64 = 0.015;
 /// How near to a point a guided flight ends that has no gap to keep.
 const NEAREST_STOP_M: f64 = 2.8;
@@ -366,6 +369,8 @@ pub(crate) struct LeapGame {
     /// Its top speed without a Leap. At 0 the game refuses to fly it.
     pub cruise_mps: f64,
     pub mass_kg: f64,
+    /// How many times as strong its drag is across the nose as along it, [`ACROSS_THE_NOSE`] for the live ship.
+    pub across_drag: f64,
     /// How many times the ship's real inertia its stats give.
     pub inertia_times: f64,
     /// How long after an order has taken effect its reply arrives.
@@ -716,6 +721,7 @@ impl LeapGame {
             leap_mps: 6_996.0,
             cruise_mps: 77.7,
             mass_kg: 1_750_000.0,
+            across_drag: 1.0,
             inertia_times: 1.0,
             late_reply_s: 0.0,
             capacitor_mj: 250.0,
@@ -1284,8 +1290,10 @@ impl LeapGame {
             if !self.leaping() {
                 self.capacitor_mj = (self.capacitor_mj + 2.0 * STEP_S).min(250.0);
             }
-            self.velocity =
-                add(self.velocity, scale(sub(push, self.velocity), STEP_S / tau));
+            let slows = sub(push, self.velocity);
+            let across = sub(slows, scale(self.nose, dot(slows, self.nose)));
+            let drag = add(slows, scale(across, self.across_drag - 1.0));
+            self.velocity = add(self.velocity, scale(drag, STEP_S / tau));
             let next = add(self.position, scale(self.velocity, STEP_S));
             if (self.wall)(self.position, next) {
                 assert!(!self.leaping(), "a Leap into the wall at {next:?}");
@@ -1776,20 +1784,25 @@ impl LeapGame {
                     let along = [self.nose, right, up];
                     let sum = (0..3).fold([0.0; 3], |sum, i| add(sum, scale(along[i], f64::from(parts[i]))));
                     let direction = normalize(sum).unwrap();
-                    let hits = self.rock.iter().chain(&self.gate).filter_map(|(centre, radius)| {
+                    ((0..3).filter_map(name).collect::<Vec<_>>().join("-"), direction)
+                });
+                let toward = args["ball_id"].as_str().and_then(|id| self.ball(id));
+                let toward = toward.and_then(|(centre, _)| normalize(sub(centre, self.position)));
+                let wrecks = self.wrecks.iter().map(|wreck| (wreck.2, HULL_M));
+                let hulls: Vec<_> = wrecks.chain(self.rock).chain(self.gate).collect();
+                // What a beam touches from the start blinds the whole look.
+                let from_m = |(centre, radius): &(Vec3, f64)| norm(sub(*centre, self.position)) - radius;
+                let is_blind = hulls.iter().any(|hull| from_m(hull) < width_m);
+                let looks = looks.chain(toward.map(|way| ("toward".into(), way))).map(|(name, direction)| {
+                    let hits = hulls.iter().filter(|_| !is_blind).filter_map(|(centre, radius)| {
                         let to = sub(*centre, self.position);
                         let (level, around) = (dot(to, direction), radius + width_m);
                         let half = around * around - dot(to, to) + level * level;
-                        // The game leaves out what is nearer than the look is wide.
                         (half > 0.0).then(|| level - half.sqrt()).filter(|m| *m > 0.0 && *m < reach_m)
                     });
                     let hit_m = hits.min_by(f64::total_cmp);
-                    json!({
-                        "name": (0..3).filter_map(name).collect::<Vec<_>>().join("-"),
-                        "direction": direction,
-                        "distance": hit_m,
-                        "type_name": hit_m.map(|_| "Rock"),
-                    })
+                    let what = hit_m.map(|_| "Rock");
+                    json!({"name": name, "direction": direction, "distance": hit_m, "type_name": what})
                 });
                 json!({"looks": looks.collect::<Vec<_>>()})
             }

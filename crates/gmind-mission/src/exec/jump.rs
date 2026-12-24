@@ -192,7 +192,7 @@ pub(crate) async fn execute_jump(
     {
         wait_for_flight_unsuppressed(client, options).await;
         let mut exec_ctx = ExecContext::new(baseline_hull_damage, options);
-        travel_to_gate(client, &ball, JUMP_APPROACH_TARGET_M - 50.0, &mut exec_ctx).await?;
+        travel_to_gate(client, &ball, &ball_id, JUMP_APPROACH_TARGET_M - 50.0, &mut exec_ctx).await?;
         dist = client
             .call("get_direction", json!({"ball_id": ball_id}))
             .await
@@ -454,10 +454,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_leap_to_a_gate_passes_beside_its_ball_and_the_ship_jumps_while_it_coasts() {
         for radius_m in [18_200.0, 6_000.0] {
-            for away_m in [14_000.0, 76_000.0, 330_000.0] {
-                let game = jump_with(CLEAR, radius_m, away_m, |_, _| ()).await;
-                let case = format!("{away_m} m from a ball of {radius_m} m");
-                assert_eq!((game.flown_from.len(), game.engaged.len()), (1, 1), "{case}: turned for one Leap");
+            // A ship that slows down slowly brakes with a second Leap, for which it turns round.
+            for (away_m, mass_kg, leaps) in
+                [(14e3, 1.75e6, 1), (76e3, 1.75e6, 1), (330e3, 1.75e6, 1), (76e3, 2.5e6, 2), (330e3, 2.5e6, 2)]
+            {
+                let game = jump_with(CLEAR, radius_m, away_m, |game, _| game.mass_kg = mass_kg).await;
+                let case = format!("{mass_kg} kg {away_m} m from a ball of {radius_m} m");
+                assert_eq!((game.flown_from.len(), game.engaged.len()), (leaps, leaps), "{case}: turned for each Leap");
                 let after_s = game.jumped_s.unwrap() - game.released[0].0;
                 assert!(after_s < 12.0, "{case}: jumped {after_s:.1} s after the Leap");
                 assert!((1_900.0..2_450.0).contains(&game.closest_m), "{case}: passed at {:.0} m", game.closest_m);

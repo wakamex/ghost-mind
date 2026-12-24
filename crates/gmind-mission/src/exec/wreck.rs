@@ -511,18 +511,19 @@ impl Round {
         Ok(is_gone)
     }
 
-    /// Goes from `here` to `place`, by cast when that is far: near enough `to_loot` the wreck there, or to a lookout.
+    /// Goes from `here` to `place`, by cast when that is far: near enough to loot the `wreck` there, or to a lookout.
     async fn go(
         &self,
         client: &mut impl GhostClient,
         [here, place]: [Vec3; 2],
-        to_loot: bool,
+        wreck: Option<&str>,
         ctx: &mut ExecContext<'_>,
     ) -> Result<()> {
         // Near enough to loot from, and clear of the wreck.
-        let (short_m, gap_m) = if to_loot { (0.7 * self.standoff_m, self.standoff_m) } else { (0.0, 2_000.0) };
+        let (short_m, gap_m) =
+            if wreck.is_some() { (0.7 * self.standoff_m, self.standoff_m) } else { (0.0, 2_000.0) };
         let has_cast = cast_if_far(client, place, short_m, self.cast_over_m, self.refuel, ctx.options, ctx).await?;
-        if has_cast && !to_loot {
+        if has_cast && wreck.is_none() {
             // Scans reach hundreds of km, so they show as much from beside a lookout.
             return Ok(());
         }
@@ -530,7 +531,7 @@ impl Round {
             // It turns while the goods come aboard, and the Leap waits for them.
             order_flight(client, toward(place)).await?;
         }
-        travel_into_reach(client, place, gap_m, ctx).await.map(drop)
+        travel_into_reach(client, place, wreck, gap_m, ctx).await.map(drop)
     }
 
     /// Loots `wreck` beside the ship, and tries once again when the game refuses it. Some wrecks show only while a scan
@@ -555,7 +556,7 @@ impl Round {
                 }
             } else {
                 come_to_rest(client, ctx).await?;
-                travel_into_reach(client, wreck.position, self.standoff_m, ctx).await?;
+                travel_into_reach(client, wreck.position, Some(id), self.standoff_m, ctx).await?;
             }
             looted = loot_with_room(client, id, self.room_m3, ctx).await?;
         }
@@ -630,7 +631,7 @@ impl Round {
             self.low_fuel = Some((name.to_owned(), why));
             return Ok(());
         }
-        if let Err(err) = self.go(client, [here, lookout.point], false, ctx).await {
+        if let Err(err) = self.go(client, [here, lookout.point], None, ctx).await {
             self.leave_out(name, err, ctx)?;
         } else {
             let here = ctx.look(client, "on a wreck round").await?.position.unwrap_or(lookout.point);
@@ -684,7 +685,7 @@ impl Round {
                 so_far.finds.visited.push(id.clone());
             });
 
-            if let Err(err) = self.go(client, [here, position], true, ctx).await {
+            if let Err(err) = self.go(client, [here, position], Some(&id), ctx).await {
                 self.leave_out(&wreck.kind, err, ctx)?;
                 continue;
             }
@@ -1037,16 +1038,19 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
-    async fn a_leap_to_a_lookout_ends_there() {
+    async fn a_leap_to_a_lookout_ends_there_and_one_to_a_wreck_brakes_beside_it() {
         let (home, first) = ([500_000.0, 0.0, 0.0], [128.0e9, 0.0, 0.0]);
         let clear = r#"echo {"kind":"clear"}"#;
         let detour_hook = Some(crate::exec::nav::WaypointDetourHook::parse_spec(clear).unwrap());
         let mut game = LeapGame::new(home, first, 72.0);
         let options = RunOptions { detour_hook, ..RunOptions::default() };
-        let out = round_with(&mut game, &[first, add(first, [0.0, 0.0, 300_000.0])], home, options).await;
-        // The second flight turns the ship round for the Leap that brakes it.
+        let out = round_with(&mut game, &[first, add(first, [0.0, 0.0, 300_000.0])], home, options.clone()).await;
         let (scans, flights, leaps) = (game.scans.len(), game.flown_from.len(), game.engaged.len());
-        assert_eq!((scans, flights, leaps), (4, 2, 2), "flew the rest at sublight speed: {out}");
+        assert_eq!((scans, flights, leaps), (4, 1, 1), "flew the rest at sublight speed: {out}");
+        let mut game = LeapGame::new(home, [0.0; 3], 0.0);
+        game.wrecks = vec![("far", "Spawn Container", add(home, [0.0, 150_000.0, 0.0]))];
+        let out = round_with(&mut game, &[], home, options).await;
+        assert_eq!((&game.looted[..], game.engaged.len()), (&["far"][..], 3), "one there, one back and one home: {out}");
     }
 
     #[cfg(unix)]
@@ -1103,7 +1107,9 @@ mod tests {
         // The game answers the loot after 3.8 s, or 5 s when it takes longer for each look. The turn takes 3 s.
         for (emptied_s, gap_s, most_s) in [(3.0, 0.0, 7.2), (3.0, 0.1, 8.2), (7.0, 0.0, 11.0)] {
             let mut game = LeapGame::new(home, [0.0; 3], 0.0);
-            game.wrecks = vec![wreck("beside", 1.0), wreck("far", 60.0)];
+            // The first one does not stand in the way to the second.
+            let beside = ("beside", "Spawn Container", add(home, [0.0, 0.0, 1_000.0]));
+            game.wrecks = vec![beside, wreck("far", 60.0)];
             (game.emptied_s, game.reply_gap_s) = (emptied_s, gap_s);
             let out = round_with(&mut game, &[], home, RunOptions::default()).await;
             assert_eq!(game.looted, ["beside", "far"], "{emptied_s} s: {out}");

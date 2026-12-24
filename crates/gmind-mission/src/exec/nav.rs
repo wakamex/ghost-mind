@@ -404,9 +404,9 @@ pub(crate) async fn ensure_arrived(client: &mut impl GhostClient) -> Result<()> 
     Ok(())
 }
 
-/// How far beside an object a Leap passes it. Leaps keep to their line within 30 m, so one that is released
-/// late goes by at this distance instead of hitting.
-const PASS_BESIDE_M: f64 = 1_000.0;
+/// How far beside an object a Leap passes it, so that one that is released late goes by instead of hitting. A ship that
+/// turns round to brake leaves this line by up to 870 m, and Leaps keep to it within 40 m.
+const PASS_BESIDE_M: f64 = 1_100.0;
 /// The same for the ball of a Stargate, beside which the ship also comes to rest. A jump works from 2.5 km, so a
 /// ship that is up to 4 km too far or not far enough along the line can still jump from there.
 const PASS_GATE_M: f64 = 2_000.0;
@@ -415,7 +415,9 @@ const PASS_FROM_M: f64 = 4_000.0;
 
 /// How a Leap goes beside the body it is meant for, all distances from the body's surface.
 #[derive(Debug, Clone, Copy)]
-struct Pass {
+struct Pass<'a> {
+    /// Which body that is, unless it is only a place.
+    ball_id: Option<&'a str>,
     /// Where its line runs.
     beside_m: f64,
     /// From where on the coasting ship has arrived at any speed, provided that it also comes to rest that near.
@@ -437,7 +439,7 @@ struct Beside {
 /// line leaves the reach. The ship then comes into reach faster, and so some 2 s sooner, than if it were to rest at the
 /// nearest point, and one that lets go of the Leap 0.1 s late still comes to rest in reach. `None` when the ship is too
 /// close to the body for such a line.
-fn aim_beside(here: Vec3, body: &Sphere, pass: Pass) -> Option<Beside> {
+fn aim_beside(here: Vec3, body: &Sphere, pass: Pass<'_>) -> Option<Beside> {
     let near_m = body.radius + pass.beside_m;
     let nearest = past(here, sub(body.center, here), body.center, near_m)?;
     let reach = Sphere { center: body.center, radius: body.radius + pass.reach_m };
@@ -509,10 +511,11 @@ pub(crate) async fn fly_point(
 pub(crate) async fn travel_into_reach(
     client: &mut impl GhostClient,
     destination: Vec3,
+    ball_id: Option<&str>,
     gap_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    let pass = Pass { beside_m: PASS_BESIDE_M, reach_m: gap_m, is_free: false };
+    let pass = Pass { ball_id, beside_m: PASS_BESIDE_M, reach_m: gap_m, is_free: false };
     travel(client, &spot(destination), gap_m, Some(pass), None, ctx).await
 }
 
@@ -521,10 +524,11 @@ pub(crate) async fn travel_into_reach(
 pub(crate) async fn travel_to_gate(
     client: &mut impl GhostClient,
     ball: &Sphere,
+    ball_id: &str,
     gap_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    let pass = Pass { beside_m: PASS_GATE_M, reach_m: gap_m, is_free: false };
+    let pass = Pass { ball_id: Some(ball_id), beside_m: PASS_GATE_M, reach_m: gap_m, is_free: false };
     travel(client, ball, gap_m, Some(pass), None, ctx).await
 }
 
@@ -650,7 +654,7 @@ pub(crate) async fn fly_aside(
     if let Some(ref sink) = ctx.options.log {
         sink.write("decision", "cast_way_blocked", json!({"via": place, "by": "flight"}));
     }
-    let pass = Pass { beside_m: 0.0, reach_m: ASIDE_GAP_M, is_free: true };
+    let pass = Pass { ball_id: None, beside_m: 0.0, reach_m: ASIDE_GAP_M, is_free: true };
     travel(client, &spot(place), ASIDE_GAP_M, Some(pass), None, ctx).await?;
     Ok(())
 }
@@ -661,7 +665,7 @@ async fn travel(
     client: &mut impl GhostClient,
     to: &Sphere,
     gap_m: f64,
-    pass: Option<Pass>,
+    pass: Option<Pass<'_>>,
     around: Option<&Sphere>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
@@ -810,7 +814,8 @@ async fn travel(
 
         let mut leap = match (leap_id, beside) {
             (Some(id), Some(Beside { aim, reach })) => {
-                Some(LeapLeg::resting(client, id, aim, reach, ctx.options).await)
+                let body = pass.and_then(|pass| pass.ball_id).map(str::to_owned);
+                Some(LeapLeg::resting(client, id, aim, reach, body, ctx.options).await)
             }
             (Some(id), None) => Some(LeapLeg::toward(client, id, leg_target, gap_m, ctx.options).await),
             (None, _) => None,
@@ -1719,16 +1724,16 @@ mod tests {
             }
             let line = normalize(sub(aim, here)).unwrap();
             let beside_m = norm(cross(sub(body.center, here), line));
-            assert!((beside_m - 1_500.0).abs() < 1.0, "{deg} degrees: passes at {beside_m:.0} m");
+            assert!((beside_m - 1_600.0).abs() < 1.0, "{deg} degrees: passes at {beside_m:.0} m");
             let off_m = norm(sub(aim, place));
-            assert!(off_m < 1_550.0, "{deg} degrees: aimed {off_m:.0} m beside the place");
+            assert!(off_m < 1_650.0, "{deg} degrees: aimed {off_m:.0} m beside the place");
         }
         for (x, y, z) in [(0.6, 0.0, -0.8), (0.3, -0.7, 0.2), (-0.1, 0.45, 0.9)] {
             let far = add(body.center, scale([x, y, z], -70_123.4));
             let behind = add(body.center, scale([x, y, z], 9_876.5));
             let line = normalize(sub(aim_past(far, behind, &body).unwrap(), far)).unwrap();
             let beside_m = norm(cross(sub(body.center, far), line));
-            assert!((beside_m - 1_500.0).abs() < 1.0, "straight behind the body: passes at {beside_m:.0} m");
+            assert!((beside_m - 1_600.0).abs() < 1.0, "straight behind the body: passes at {beside_m:.0} m");
         }
         assert_eq!(aim_past([-1_000.0, 0.0, 0.0], place, &body), None, "no such line from so close");
         let onward = [60_000.0, 0.0, 0.0];
@@ -1746,7 +1751,7 @@ mod tests {
         let detour_hook = Some(WaypointDetourHook::parse_spec(&format!("echo {reply}")).unwrap());
         let opts = RunOptions { detour_hook, ..RunOptions::default() };
         let mut ctx = ExecContext::new(0.0, &opts);
-        let done = travel_into_reach(&mut game, wreck, 2_400.0, &mut ctx).await.unwrap();
+        let done = travel_into_reach(&mut game, wreck, Some("wreck-1"), 2_400.0, &mut ctx).await.unwrap();
         assert!(done["remaining_m"].as_f64().unwrap() <= 2_450.0, "{distance_m} m: {done}");
         game
     }
@@ -1773,7 +1778,7 @@ mod tests {
         for distance_m in [4_100.0, 5_000.0, 7_000.0, 10_000.0, 14_000.0, 80_000.0, 360_000.0] {
             for mass_kg in [900_000.0, 1_750_000.0, 2_600_000.0] {
                 // A ship that slows down slowly brakes with a second Leap, for which it turns round.
-                let slow_from_m = if mass_kg > 2.0e6 { 20_000.0 } else { 100_000.0 };
+                let slow_from_m = if mass_kg > 2.0e6 { 20_000.0 } else { 70_000.0 };
                 let leaps = if mass_kg > 1.0e6 && distance_m > slow_from_m { 2 } else { 1 };
                 for order_s in [0.05, 0.11, 0.2, 0.25] {
                     let set = |game: &mut LeapGame| (game.mass_kg, game.order_s) = (mass_kg, order_s);
@@ -1808,10 +1813,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn after_a_leap_that_ended_elsewhere_the_next_one_ends_in_reach_of_the_wreck() {
         // The hook does not know of the rock, and the ship sees the last one only in flight. Clear flights of 80 and 150 km
-        // take 23 and 33 s. At the end of the second one the ship brakes with a Leap back.
+        // take 23 and 33 s. A ship that still drifts from the Leap before comes too near to the wreck to brake there.
         for (distance_m, rock_m, radius_m, leaps, most_s) in [
             (80e3, 30e3, 3e3, 2, 45.0),
-            (150e3, 10e3, 3e3, 3, 50.0),
+            (150e3, 10e3, 3e3, 2, 50.0),
             (14_500.0, 2_700.0, 500.0, 2, 30.0),
             (56_600.0, 52_800.0, 1_200.0, 3, 50.0),
         ] {
@@ -1876,7 +1881,7 @@ mod tests {
         let detour_hook = Some(WaypointDetourHook::parse_spec(r#"echo {"kind":"shut"}"#).unwrap());
         let opts = RunOptions { detour_hook, ..RunOptions::default() };
         let mut game = LeapGame::new(start, place, 30.0);
-        let went = travel_into_reach(&mut game, place, 2_400.0, &mut ExecContext::new(0.0, &opts)).await;
+        let went = travel_into_reach(&mut game, place, None, 2_400.0, &mut ExecContext::new(0.0, &opts)).await;
         assert!(went.unwrap_err().is::<NoWay>());
         assert_eq!((game.flown_from.len(), game.engaged.len()), (0, 0));
     }
