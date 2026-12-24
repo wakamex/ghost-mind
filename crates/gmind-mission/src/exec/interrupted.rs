@@ -111,17 +111,6 @@ async fn an_interrupted_pickup_takes_no_more_than_asked_for() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_interrupted_wait_lasts_no_longer() {
-    interrupt_everywhere(Scene {
-        step: json!({"do": "wait", "seconds": 30}),
-        begin: || in_mild_sunlight([0.0; 3], 0.0),
-        away: AWAY,
-        end: |_, took_s| json!((30.0..34.5).contains(&took_s)),
-    })
-    .await;
-}
-
-#[tokio::test(start_paused = true)]
 async fn an_interrupted_flight_ends_at_its_goal() {
     const GOAL: Vec3 = [500_000.0, 0.0, 300_000.0];
     interrupt_everywhere(Scene {
@@ -140,21 +129,6 @@ async fn a_ship_interrupted_on_its_way_into_shade_ends_there() {
         begin: beside_a_rock,
         away: [0.0; 3],
         end: |game, _| json!(game.shaded()),
-    })
-    .await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_interrupted_ship_still_charges_up() {
-    interrupt_everywhere(Scene {
-        step: json!({"do": "recharge", "to": 200}),
-        begin: || {
-            let mut game = in_mild_sunlight([0.0; 3], 0.0);
-            game.capacitor_mj = 150.0;
-            game
-        },
-        away: AWAY,
-        end: |game, _| json!(game.capacitor_mj >= 200.0),
     })
     .await;
 }

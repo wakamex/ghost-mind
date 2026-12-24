@@ -1564,11 +1564,11 @@ async fn craft_goal_counts_only_the_batches_it_started_across_a_restart() {
 #[tokio::test(start_paused = true)]
 async fn a_craft_goes_on_with_the_runs_that_one_job_does_not_take() {
     let craft = json!([{"do": "craft", "module_id": PRINTER_ID, "recipe_id": 300, "runs": 12}]).to_string();
-    let flight = r#"[{"do": "wait", "seconds": 90, "parked_ok": 12}]"#;
+    let flight = json!([flight_for(90.0)]).to_string();
     // The daemon starts again while the first job, or the last one, is in the printer.
     for (tag, missions, sessions) in [
         ("alone", vec![("prints", craft.as_str())], vec![80]),
-        ("beside_a_flight", vec![("flight", flight), ("prints", &craft)], vec![110]),
+        ("beside_a_flight", vec![("flight", &flight), ("prints", &craft)], vec![110]),
         ("restarted_at_the_first", vec![("prints", &craft)], vec![5, 80]),
         ("restarted_at_the_last", vec![("prints", &craft)], vec![32, 40]),
     ] {
@@ -1854,17 +1854,18 @@ async fn watch_flight_and_prints(
 
 #[tokio::test(start_paused = true)]
 async fn the_printer_goes_on_while_a_step_has_the_ship() {
-    let wait = r#"[{"do": "wait", "seconds": 90, "parked_ok": 12}]"#;
+    let mut flight = flight_for(90.0);
+    flight["parked_ok"] = json!(12);
     // While the ship is the daemon's and has no charge for a Leap, it starts no job with a neighbour this near.
     let neighbour = ("Neighbour", [501_505.0, 15_000.0, 0.0], [0.0; 3]);
     for (has_no_link, players) in [(false, vec![]), (false, vec![neighbour]), (true, vec![])] {
         let (mut game, _) = game_at_rest();
         (game.players, game.capacitor_mj) = (players, 0.0);
         (game.printer.borrow_mut().job_s, game.printer.borrow_mut().has_no_link) = (Some(10.0), has_no_link);
-        let (state, log) = watch_flight_and_prints(&mut game, "print_beside", 100, [wait, &prints(5)]).await;
+        let (state, log) = watch_flight_and_prints(&mut game, "print_beside", 100, [&json!([flight]).to_string(), &prints(5)]).await;
         let printer = game.printer.borrow();
         // A job takes 1 s to start and 2.5 s to collect. Without a connection for it, all of them wait for the step.
-        let expected = if has_no_link { 90.0..165.0 } else { 0.0..70.0 };
+        let expected = if has_no_link { 88.0..165.0 } else { 0.0..70.0 };
         assert!(expected.contains(&printer.started[0]) && expected.contains(&printer.collected[4]), "{printer:?}");
         assert_eq!((state.goals.len(), printer.collected.len()), (0, 5), "{printer:?}");
         let done: Vec<Value> = named(&log, "mission_done").iter().map(|done| done["goal_id"].clone()).collect();
@@ -1923,7 +1924,7 @@ fn told(log: &[Value], name: &str) -> Vec<(String, f64)> {
 
 #[tokio::test(start_paused = true)]
 async fn prints_that_come_or_go_while_a_step_has_the_ship_count_at_once() {
-    let flight = || ("flight", r#"[{"do": "wait", "seconds": 90, "parked_ok": 12}]"#.to_string());
+    let flight = || ("flight", json!([flight_for(90.0)]).to_string());
     let jobs = |jobs| ("prints", prints(jobs));
     for (tag, before, after, orders) in [
         ("print_comes", vec![flight()], vec![flight(), jobs(2)], (2, 2)),
@@ -1944,12 +1945,12 @@ async fn prints_that_come_or_go_while_a_step_has_the_ship_count_at_once() {
                 && what.iter().zip(expected).all(|((id, at), (goal, when))| id == goal && when.contains(at))
         };
         let (is_done, is_removed) = match tag {
-            "print_comes" => (is_at(&done, &[("prints", 40.0..55.0), ("flight", 89.0..95.0)]), removed.is_empty()),
+            "print_comes" => (is_at(&done, &[("prints", 40.0..55.0), ("flight", 88.0..95.0)]), removed.is_empty()),
             "more_come" => {
-                let expected = [("prints", 10.0..18.0), ("more", 30.0..40.0), ("flight", 89.0..95.0)];
+                let expected = [("prints", 10.0..18.0), ("more", 30.0..40.0), ("flight", 88.0..95.0)];
                 (is_at(&done, &expected), removed.is_empty())
             }
-            "print_goes" => (is_at(&done, &[("flight", 89.0..95.0)]), is_at(&removed, &[("prints", 19.0..23.0)])),
+            "print_goes" => (is_at(&done, &[("flight", 88.0..95.0)]), is_at(&removed, &[("prints", 19.0..23.0)])),
             _ => (is_at(&done, &[("prints", 65.0..75.0)]), is_at(&removed, &[("flight", 19.0..25.0)])),
         };
         assert!(is_done && is_removed, "{tag}: done {done:?}, removed {removed:?}");
@@ -1961,10 +1962,10 @@ async fn a_mission_replaced_during_its_step_begins_with_its_first_step_after_tha
     let (mut game, there) = game_at_rest();
     game.printer.borrow_mut().job_s = Some(5.0);
     let flight = |step: Value| ("flight", json!([step]).to_string());
-    let before = vec![flight(json!({"do": "wait", "seconds": 30, "parked_ok": 12}))];
+    let before = vec![flight(flight_for(30.0))];
     let after = vec![flight(json!({"do": "travel", "point": there, "gap": 100.0})), ("prints", prints(1))];
     let (_, log) = watch_change(&mut game, "replaced", 10.0, before, after).await;
-    assert!(game.flown_from.first().is_some_and(|(at_s, _)| *at_s > 30.0), "{:?}", game.flown_from);
+    assert!(game.flown_from.get(1).is_some_and(|(at_s, _)| *at_s > 28.0), "{:?}", game.flown_from);
     assert!(norm(sub(game.position, there)) <= 160.0, "ended at {:?}", game.position);
     let done: Vec<String> = told(&log, "mission_done").into_iter().map(|(goal, _)| goal).collect();
     assert_eq!(done, ["prints", "flight"]);
@@ -2015,7 +2016,7 @@ async fn the_hooks_are_told_of_each_finished_mission_once() {
     let dir = temp_dir("hook");
     let told = dir.join("told");
     std::fs::write(dir.join("hook"), format!("stack_complete=tee -a {}", told.display())).unwrap();
-    put_all_on_stack(&dir, &[("flight", r#"[{"do": "wait", "seconds": 40, "parked_ok": 12}]"#), ("prints", &prints(1))]);
+    put_all_on_stack(&dir, &[("flight", json!([flight_for(40.0)]).to_string()), ("prints", prints(1))]);
     let (mut game, _) = game_at_rest();
     game.printer.borrow_mut().job_s = Some(10.0);
     Box::pin(watch_session(&mut game, &dir, 50, None)).await.unwrap();
@@ -2027,9 +2028,8 @@ async fn the_hooks_are_told_of_each_finished_mission_once() {
 
 #[tokio::test(start_paused = true)]
 async fn a_print_to_be_fitted_is_collected_between_two_steps() {
-    let wait = json!({"do": "wait", "seconds": 30, "parked_ok": 12});
-    let flight = json!([wait, wait]).to_string();
-    for (fit, collected_s, fitted) in [(false, 15.0..25.0, vec![]), (true, 30.0..40.0, vec![json!(7)])] {
+    let flight = json!([flight_for(30.0), flight_for(7.0)]).to_string();
+    for (fit, collected_s, fitted) in [(false, 15.0..25.0, vec![]), (true, 28.0..40.0, vec![json!(7)])] {
         let (mut game, _) = game_at_rest();
         game.printer.borrow_mut().job_s = Some(7.0);
         // This one is another's, so it is collected at once and stays in the hold.
@@ -2081,13 +2081,14 @@ async fn no_order_to_a_printer_goes_out_during_a_leap_of_a_step_or_once_the_ship
 
 #[tokio::test(start_paused = true)]
 async fn an_order_the_game_refuses_beside_a_step_is_tried_again_and_ends_its_mission_only_between_steps() {
-    let wait = r#"{"do": "wait", "seconds": 40, "parked_ok": 12}"#;
-    let flight = format!("[{}]", [wait; 5].join(", "));
+    let [there, back] = [40.0, 7.0].map(flight_for);
+    let flight = json!([there, back, there, back, there]).to_string();
     type Lacks = fn(usize) -> bool;
     let cases: [(Lacks, [usize; 3], &[u64]); 3] = [
         // Two orders beside the first step, one after it and one beside the second.
         (|before| before < 4, [3, 0, 2], &[1]),
-        (|_| true, [4, 1, 1], &[1, 2]),
+        // (the ship is elsewhere after each step, so the same failure counts anew)
+        (|_| true, [10, 1, 1], &[1, 2, 3, 4, 5]),
         // The fourth starts a job, so the count of failed attempts starts over.
         (|before| before < 6 && before != 3, [3, 0, 2], &[1, 1]),
     ];
@@ -2107,7 +2108,7 @@ async fn an_order_the_game_refuses_beside_a_step_is_tried_again_and_ends_its_mis
 #[tokio::test(start_paused = true)]
 async fn the_printer_goes_on_beside_the_next_step_after_an_attack() {
     let cast = json!({"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false});
-    let flight = json!([cast, {"do": "wait", "seconds": 60, "parked_ok": 12}]).to_string();
+    let flight = json!([cast, {"do": "travel", "point": [82e9, 0.0, 4_100.0]}]).to_string();
     let mut game = LeapGame::new([600_000.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
     (game.printer.borrow_mut().job_s, game.hits) = (Some(10.0), vec![(6.0, 5.0)]);
     let (_, log) = watch_flight_and_prints(&mut game, "print_after_hit", 30, [&flight, &prints(4)]).await;
@@ -2117,46 +2118,56 @@ async fn the_printer_goes_on_beside_the_next_step_after_an_attack() {
 
 #[tokio::test(start_paused = true)]
 async fn an_order_to_the_printer_that_is_out_when_a_step_ends_counts_once() {
-    for seconds in (0..32).map(|halves| f64::from(halves) / 2.0) {
+    for way_m in (0..32).map(|n| f64::from(n) * 30.0) {
         let (mut game, _) = game_at_rest();
         game.printer.borrow_mut().job_s = Some(10.0);
-        let wait = json!([{"do": "wait", "seconds": seconds, "parked_ok": 12}]).to_string();
-        let (state, log) = watch_flight_and_prints(&mut game, "print_ends", 40, [&wait, &prints(2)]).await;
+        let flight = json!([{"do": "travel", "point": [501_505.0 + way_m, 0.0, 0.0]}]).to_string();
+        let (state, log) = watch_flight_and_prints(&mut game, "print_ends", 40, [&flight, &prints(2)]).await;
         let printer = game.printer.borrow();
         let refused = ["craft_refused", "goal_error"].map(|name| named(&log, name).len());
-        assert_eq!((printer.started.len(), printer.collected.len(), refused), (2, 2, [0, 0]), "{seconds} s: {printer:?}");
-        assert_eq!((state.goals.len(), named(&log, "crafted").len()), (0, 2), "{seconds} s");
+        assert_eq!((printer.started.len(), printer.collected.len(), refused), (2, 2, [0, 0]), "{way_m} m: {printer:?}");
+        assert_eq!((state.goals.len(), named(&log, "crafted").len()), (0, 2), "{way_m} m");
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_step_that_works_the_printer_itself_has_it_alone() {
+async fn a_craft_waits_for_a_job_that_somebody_else_starts_after_the_last_look() {
     let (mut game, _) = game_at_rest();
     game.printer.borrow_mut().job_s = Some(10.0);
-    let modules = json!([{"module_id": PRINTER_ID, "name": "Printer", "type_name": "Printer", "online": true}]);
-    game.mock.set_default("list_modules", json!({"modules": modules}));
-    let own = prints(1).replace('}', r#", "parked_ok": 12}"#);
+    let by_hand: Change = |game| {
+        _ = game.reply("start_job", &json!({"module_id": PRINTER_ID, "recipe_id": 1, "runs": 1})).unwrap().unwrap();
+    };
+    game.later = vec![(3.5, by_hand)];
+    let mission = json!([{"do": "wait", "seconds": 5}, {"do": "craft", "module_id": PRINTER_ID, "recipe_id": 300}]);
+    let (_, log) = watch_game(&mut game, "by_hand", 60, Some(&mission.to_string())).await;
+    let printer = game.printer.borrow();
+    assert_eq!((printer.runs.len(), printer.collected.len()), (2, 2), "{printer:?}");
+    assert_eq!(["goal_error", "mission_done"].map(|name| named(&log, name).len()), [1, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_job_that_a_raw_call_starts_is_waited_for() {
+    let (mut game, _) = game_at_rest();
+    game.printer.borrow_mut().job_s = Some(10.0);
+    let job = json!({"module_id": PRINTER_ID, "recipe_id": 1, "runs": 1});
+    let own = json!([{"do": "call", "command": "start_job", "arguments": job}]).to_string();
     let (_, log) = watch_flight_and_prints(&mut game, "print_itself", 60, [&own, &prints(2)]).await;
     let printer = game.printer.borrow();
     assert_eq!((printer.collected.len(), named(&log, "goal_error")), (3, vec![]), "{printer:?}");
-    assert_eq!(named(&log, "mission_done").len(), 2);
-    // The step collects what it made, which takes long enough for a record of its own, before the other
-    // mission gives its first order.
-    let first = |name: &str| log.iter().position(|line| line["name"] == name);
-    assert!(first("slow_answer") < first("craft_started"), "{printer:?}");
+    assert_eq!((&printer.runs[..], named(&log, "mission_done").len()), (&[1, 5, 5][..], 2));
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_mission_that_waits_for_the_ship_prints_first_but_flies_only_after_the_other() {
     let (mut game, there) = game_at_rest();
     game.printer.borrow_mut().job_s = Some(10.0);
-    let wait = r#"[{"do": "wait", "seconds": 60, "parked_ok": 12}]"#;
+    let first = json!([flight_for(60.0)]).to_string();
     let mut steps: Vec<Value> = serde_json::from_str(&prints(1)).unwrap();
     steps.extend([json!({"do": "travel", "point": there, "gap": 100.0}), steps[0].clone()]);
-    let (_, log) = watch_flight_and_prints(&mut game, "print_then_fly", 140, [wait, &json!(steps).to_string()]).await;
+    let (_, log) = watch_flight_and_prints(&mut game, "print_then_fly", 140, [&first, &json!(steps).to_string()]).await;
     let printer = game.printer.borrow();
-    let (printed_s, flies_s) = (printer.collected[0], game.flown_from[0].0);
-    assert!(printed_s < 15.0 && 60.0 < flies_s && flies_s < printer.started[1], "{printer:?}, flies at {flies_s} s");
+    let (printed_s, flies_s) = (printer.collected[0], game.flown_from[1].0);
+    assert!(printed_s < 15.0 && 58.0 < flies_s && flies_s < printer.started[1], "{printer:?}, flies at {flies_s} s");
     assert_eq!(named(&log, "mission_done").len(), 2);
 }
 
@@ -2208,8 +2219,7 @@ async fn the_emergency_printer_is_left_alone_beside_a_step_while_fuel_runs_short
         {"type_name": "Oxidiser", "type_id": 98215, "quantity": 45.0},
         {"type_name": "Organics", "type_id": 96697, "quantity": 600.0},
     ]}));
-    let wait = r#"[{"do": "wait", "seconds": 60, "parked_ok": 12}]"#;
-    put_all_on_stack(&dir, &[("flight", wait), ("prints", &prints(4))]);
+    put_all_on_stack(&dir, &[("flight", json!([flight_for(60.0)]).to_string()), ("prints", prints(4))]);
     let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, Some(overlay))).await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     for name in ["craft_started", "crafted"] {
@@ -2217,7 +2227,7 @@ async fn the_emergency_printer_is_left_alone_beside_a_step_while_fuel_runs_short
         assert_eq!(goals[..2], ["P1:fuel_print", "prints"], "{name}");
     }
     let printer = game.printer.borrow();
-    assert!(printer.started[0] < 5.0 && printer.started[1] > 60.0, "{printer:?}");
+    assert!(printer.started[0] < 5.0 && printer.started[1] > 58.0, "{printer:?}");
     assert_eq!(named(&log, "goal_error"), Vec::<Value>::new());
 }
 
@@ -2434,7 +2444,7 @@ async fn an_escape_from_company_ends_in_shade_unless_a_goal_flies_on() {
     // The ship leaves the shade of one rock, and is in the sun when they are out of reach.
     let (rock, other) = ([500_000.0, 0.0, 68_000.0], [500_000.0, 0.0, 0.0]);
     let beside = |name, y: f64| (name, [503_000.0, y, 0.0], [0.0; 3]);
-    let goal = r#"[{"do": "wait", "seconds": 40, "parked_ok": 12}]"#;
+    let goal = r#"[{"do": "travel", "point": [500000.0, 100000.0, 0.0]}]"#;
     for (tag, mission, ends) in [
         ("no_goal", None, (vec!["Rest", "Escape", "Rest"], true)),
         ("goal", Some(goal), (vec!["Rest", "Escape", "Mission", "Rest"], false)),
@@ -2781,6 +2791,11 @@ fn game_at_rest() -> (LeapGame, Vec3) {
     let mut game = LeapGame::new([501_505.0, 0.0, 0.0], [600_000.0, 0.0, 0.0], 0.0);
     game.rock = Some(([500_000.0, 0.0, 0.0], 325.0));
     (game, [503_005.0, 0.0, 0.0])
+}
+
+/// A flight from there that has the ship for some `seconds`, and is too short for a Leap.
+fn flight_for(seconds: f64) -> Value {
+    json!({"do": "travel", "point": [501_505.0 + 77.7 * (seconds - 7.0), 0.0, 0.0]})
 }
 
 /// A ship at rest in sunlight that does not heat it too much.
@@ -3217,13 +3232,13 @@ async fn a_travel_to_the_shade_of_an_object_goes_there_from_other_shade() {
 
 #[tokio::test(start_paused = true)]
 async fn a_goal_goes_on_elsewhere_after_a_group_came_by() {
-    let delegated = r#"[{"do": "wait", "seconds": 90, "parked_ok": 12}]"#;
+    let among_players = r#"[{"do": "wait", "seconds": 90, "parked_ok": 12}]"#;
     let own = r#"[{"do": "wait", "seconds": 90}, {"do": "shade"}]"#;
     let back_to_them = r#"[{"do": "travel", "point": [500000.0, 11000.0, 0.0]}]"#;
     let hit = vec![(9.0, 26.0)];
     for (mission, hits, ends) in [
-        (delegated, vec![], [1, 0, 0, 0]),
-        (delegated, hit.clone(), [0, 1, 0, 1]),
+        (among_players, vec![], [1, 0, 0, 0]),
+        (among_players, hit.clone(), [0, 1, 0, 1]),
         (own, vec![], [1, 0, 0, 0]),
         (own, hit, [0, 1, 0, 1]),
         // Without damage, while it turns to leave them.
@@ -3261,7 +3276,8 @@ async fn a_flight_goes_on_after_players_came_by_while_the_ship_turned() {
 
 #[tokio::test(start_paused = true)]
 async fn in_danger_a_step_only_stops_and_the_loop_gets_the_ship_away() {
-    const WAIT: &str = r#"[{"do": "wait", "seconds": 30, "parked_ok": 12}]"#;
+    const INTO_SHADE: &str = r#"[{"do": "travel", "point": [501500.0, 0.0, 60000.0]}]"#;
+    const DOWN_THE_SHADE: &str = r#"[{"do": "travel", "point": [503005.0, 0.0, 0.0]}]"#;
     const MINE: &str = r#"[{"do": "harvest", "kind": "Silicate", "stock": 1, "yields": {"Silicate Ore": 1.0}}]"#;
     const BESIDE: Vec3 = [440_000.0, 34_000.0, 0.0];
     const COMING: Vec3 = [470_000.0, 100_000.0, 0.0];
@@ -3283,10 +3299,10 @@ async fn in_danger_a_step_only_stops_and_the_loop_gets_the_ship_away() {
     type Case = (&'static str, &'static str, fn() -> LeapGame, Vec<(f64, Change)>, [usize; 5]);
     let cases: [Case; 7] = [
         // The sun gets too hot, at first without telling the injuries that it leads to.
-        ("margin", WAIT, || game_in_sunlight(777.0), vec![(8.0, |game| game.sunny_k = 470.0)], [1, 1, 1, 0, 0]),
+        ("margin", INTO_SHADE, || game_in_sunlight(777.0), vec![(8.0, |game| game.sunny_k = 470.0)], [1, 1, 1, 0, 0]),
         (
             "heat",
-            WAIT,
+            INTO_SHADE,
             || game_in_sunlight(777.0),
             vec![
                 (8.0, |game| (game.sunny_k, _) = (470.0, shell(game, 2.0, 0.92))),
@@ -3295,11 +3311,11 @@ async fn in_danger_a_step_only_stops_and_the_loop_gets_the_ship_away() {
             [1, 1, 1, 0, 0],
         ),
         // Nothing that the ship could get away from.
-        ("injuries", WAIT, || game_at_rest().0, vec![(8.0, |game| shell(game, 65.0, 0.0))], [5, 0, 0, 1, 0]),
+        ("injuries", DOWN_THE_SHADE, || game_at_rest().0, vec![(8.0, |game| shell(game, 65.0, 0.0))], [5, 0, 0, 1, 0]),
         ("raiders", MINE, || mine(BESIDE, [0.0; 3], true), vec![], [1, 1, 0, 1, 1]),
         ("raiders_come", MINE, || mine(COMING, [0.0, -3_000.0, 0.0], true), vec![], [1, 1, 0, 1, 1]),
         ("raiders_no_gear", MINE, || mine(BESIDE, [0.0; 3], false), vec![], [1, 1, 0, 1, 0]),
-        ("nobody", WAIT, || game_at_rest().0, vec![], [0, 0, 1, 0, 0]),
+        ("nobody", DOWN_THE_SHADE, || game_at_rest().0, vec![], [0, 0, 1, 0, 0]),
     ];
     for (tag, mission, begin, later, ends) in cases {
         let mut game = begin();
@@ -3309,7 +3325,6 @@ async fn in_danger_a_step_only_stops_and_the_loop_gets_the_ship_away() {
         let seen = [count("goal_error"), escapes(&log).len(), count("mission_done"), count("goal_failed"), game.casts.len()];
         let why = (named(&log, "goal_error"), named(&log, "goal_failed"), named(&log, "arbiter"));
         assert_eq!(seen, ends, "{tag}: [interrupted, escapes, done, failed, casts]: {why:#?}");
-        assert!(ends[1] > 0 || game.flown_from.is_empty(), "{tag}: {:?}", game.flown_from);
         assert!(game.cuts_s.is_empty(), "{tag}");
         assert!(game.stops >= ends[0], "{tag}: {} stops", game.stops);
     }
@@ -3335,7 +3350,7 @@ async fn a_cast_that_a_group_interrupts_half_way_goes_on_from_beside_them() {
 
 #[tokio::test(start_paused = true)]
 async fn after_a_step_the_loop_looks_again_at_what_is_around_the_ship() {
-    let step = r#"{"do": "wait", "seconds": 1, "parked_ok": 12}"#;
+    let step = r#"{"do": "call", "command": "stop"}"#;
     let mut looks = Vec::new();
     for steps in [1, 4] {
         let (mut game, _) = game_at_rest();
@@ -3375,8 +3390,7 @@ async fn no_goal_goes_into_shade_beside_players() {
 #[tokio::test(start_paused = true)]
 async fn a_ship_drifting_by_does_not_end_a_step_the_leap_could_leave() {
     let here = [500_000.0, 0.0, 0.0];
-    let step = r#"{"do": "wait", "seconds": 1, "parked_ok": 12}"#;
-    let mission = format!("[{}]", [step; 8].join(", "));
+    let mission = format!("[{}]", [r#"{"do": "call", "command": "stop", "parked_ok": 12}"#; 8].join(", "));
     for (tag, leap_online, done) in [("drifter", true, 1), ("drifter_no_leap", false, 0)] {
         let mut game = LeapGame::new(here, [0.0; 3], 0.0);
         game.players = vec![("Drifter", [500_000.0, 22_900.0, 0.0], [0.0, -14.2, 0.0])];
@@ -3391,6 +3405,37 @@ async fn a_ship_drifting_by_does_not_end_a_step_the_leap_could_leave() {
         let (_, log) = watch_game(&mut game, tag, 30, Some(&mission)).await;
         assert_eq!(named(&log, "mission_done").len(), done, "{tag}: {:?}", named(&log, "contact"));
         assert_eq!(game.position == here, leap_online, "{tag}: the ship left or stayed");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_that_says_so_goes_on_beside_parked_players_whom_the_overlay_would_leave() {
+    let joins: Change = |game| game.players.push(("Second", [501_505.0, 16_000.0, 0.0], [0.0; 3]));
+    for (parked_ok, is_joined, done) in
+        [(None, false, 0), (Some(1), false, 1), (Some(1), true, 0), (Some(2), true, 1)]
+    {
+        let dir = temp_dir("parked");
+        let overlay = dir.join("overlay.toml");
+        std::fs::write(&overlay, "parked_ok = false\n").unwrap();
+        let (mut game, _) = game_at_rest();
+        game.players = vec![("First", [501_505.0, 15_000.0, 0.0], [0.0; 3])];
+        if is_joined {
+            // In the middle of the flight, when only the step looks around.
+            game.later = vec![(20.0, joins)];
+        }
+        let mission = |parked_ok: Option<usize>| {
+            let mut flight = flight_for(20.0);
+            flight["parked_ok"] = json!(parked_ok);
+            json!([{"do": "wait", "seconds": 8, "parked_ok": 1}, flight]).to_string()
+        };
+        // What the next mission allows does not count for the one that flies.
+        let missions = [("flies", mission(parked_ok)), ("next", mission(Some(2)))];
+        put_all_on_stack(&dir, if parked_ok.is_none() { &missions } else { &missions[..1] });
+        // The daemon starts again before the flight.
+        Box::pin(watch_session(&mut game, &dir, 4, Some(overlay.clone()))).await.unwrap();
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 40, Some(overlay))).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(named(&log, "mission_done").len(), done, "{parked_ok:?} {is_joined}: {:?}", named(&log, "goal_error"));
     }
 }
 
@@ -3476,9 +3521,7 @@ async fn a_mission_keeps_out_of_an_avoid_zone_the_overlay_names_while_the_daemon
             let path = overlay.clone();
             game.then = Some((2.0, Box::new(move || std::fs::write(path, written).unwrap())));
             let mission = format!(
-                r#"[{{"do": "wait", "seconds": 1, "parked_ok": 12}}, {{"do": "wait", "seconds": 1, "parked_ok": 12}},
-                    {{"do": "wait", "seconds": 1, "parked_ok": 12}}, {{"do": "wait", "seconds": 1, "parked_ok": 12}},
-                    {{"do": "{step}", "point": [900000.0, 0.0, 0.0]}}]"#
+                r#"[{{"do": "wait", "seconds": 4}}, {{"do": "{step}", "point": [900000.0, 0.0, 0.0]}}]"#
             );
             let (_, log) = watch_game_with(&mut game, step, 130, Some(&mission), Some(overlay)).await;
             let _ = std::fs::remove_dir_all(&beside);
@@ -4032,7 +4075,7 @@ async fn each_flight_is_ordered_once_also_when_the_ship_looks_round_before_it_se
         to(stops[0]),
         to(stops[1]),
         {"do": "call", "command": "fly_to", "arguments": away},
-        {"do": "wait", "seconds": 9, "parked_ok": 12},
+        {"do": "wait", "seconds": 9},
         to(stops[1]),
     ]);
     for (looks_round_s, blocked) in [(0.0, 0), (4.0, 0), (4.0, 1)] {
@@ -4182,8 +4225,8 @@ async fn the_daemon_stops_a_client_from_drawing_as_soon_as_the_ship_has_loaded()
     for (before, after, orders) in [("on", "off", 1), ("off", "off", 0), ("always", "always", 1), ("", "", 0)] {
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
         (game.drawing, game.jumped_s) = (before, Some(-6.2)); // the ship is nowhere until 2.2 s
-        let wait = r#"[{"do": "wait", "seconds": 1, "parked_ok": 12}]"#;
-        let (_, log) = watch_game(&mut game, &format!("drawing_{before}"), 40, Some(wait)).await;
+        let stop = r#"[{"do": "call", "command": "stop"}]"#;
+        let (_, log) = watch_game(&mut game, &format!("drawing_{before}"), 40, Some(stop)).await;
         assert_eq!((game.drawing, game.calls.get("set_render_off").map_or(0, |n| *n)), (after, orders));
         assert_eq!(game.calls.contains_key("get_render_off"), !before.is_empty());
         assert_eq!(named(&log, "mission_done").len(), 1, "{before}: {log:#?}");

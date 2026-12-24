@@ -152,10 +152,9 @@ pub enum ShipCommand {
         target_ball_id: String,
         weapon_module_id: Value,
     },
-    /// A step in the runner's version (`runner::execute_step`), which also runs for `gmind run`.
+    /// A step of a mission that takes the ship, see `runner::execute_step`.
     ExecuteStep {
         step: Box<Step>,
-        parked_ok: Option<usize>,
         /// The wrecks that a round leaves out.
         known_wrecks: Vec<String>,
     },
@@ -392,14 +391,11 @@ pub enum GoalKind {
     },
     /// Level-triggered wait/collect until all fitted onboard printers are idle.
     FinishOrders,
-    /// Everything that takes the ship, which the runner's version of the step (`runner::execute_step`) sees through.
+    /// Everything that takes the ship, which `runner::execute_step` sees through.
     DelegatedStep {
         step: Box<Step>,
         #[serde(default)]
         completed: bool,
-        /// Optional per-step parked-player count exception (`MissionStep.risk.parked_ok`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        parked_ok: Option<usize>,
         /// When a wreck round that repeats flies again, once the first one is over.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         next: Option<NextRound>,
@@ -428,6 +424,9 @@ pub struct ActiveGoal {
     /// What the ship has to have before the mission begins, until it is known to have that.
     #[serde(default, skip_serializing_if = "Requirements::is_empty")]
     pub requires: Requirements,
+    /// How many players may be near the ship as long as they stay where they are, by the steps that say so (`parked_ok`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parked_ok: BTreeMap<usize, usize>,
     pub goal: GoalKind,
 }
 
@@ -441,14 +440,12 @@ impl ActiveGoal {
         tick_goal_kind(&self.id, arbiter_prio, &mut self.goal, world)
     }
 
-    /// Whether it has more to do than to work the machines. Until then no mission after it may take the ship elsewhere.
+    /// Whether it has more to do than to work the machines, or has to do that where the ship is. Until then no mission
+    /// after it may take the ship elsewhere.
     pub(crate) fn needs_ship(&self) -> bool {
         let is_for_machines = |step: &GoalKind| matches!(step, GoalKind::CraftOrder { .. } | GoalKind::FinishOrders);
-        !self.background
-            && match &self.goal {
-                GoalKind::Sequence { steps, cursor } => !steps.iter().skip(*cursor).all(is_for_machines),
-                step => !is_for_machines(step),
-            }
+        let mut left = self.steps().iter().enumerate().skip(self.steps_done());
+        !self.background && left.any(|(at, step)| !is_for_machines(step) || self.parked_ok.contains_key(&at))
     }
 
     /// Whether it is at a step that comes back for as long as it is on the stack.
@@ -683,7 +680,6 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
         GoalKind::DelegatedStep {
             step,
             completed,
-            parked_ok,
             next,
             progress,
         } => {
@@ -739,7 +735,6 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                 resource,
                 command: ShipCommand::ExecuteStep {
                     step,
-                    parked_ok: *parked_ok,
                     known_wrecks: next.as_ref().map(|next| next.known.clone()).unwrap_or_default(),
                 },
                 reason,
@@ -1512,18 +1507,21 @@ pub fn mission_to_active_goal(
     mission_sha: &str,
     steps: &[MissionStep],
 ) -> Option<ActiveGoal> {
-    let mut lifted: Vec<GoalKind> = steps.iter().map(lift).collect();
+    let mut lifted: Vec<GoalKind> = steps.iter().map(|ms| lift(&ms.step)).collect();
     let goal = match lifted.len() {
         0 => return None,
         1 => lifted.remove(0),
         _ => GoalKind::Sequence { steps: lifted, cursor: 0 },
     };
+    let parked_ok = steps.iter().enumerate().filter_map(|(at, ms)| Some((at, ms.risk.parked_ok? as usize)));
+    let parked_ok: BTreeMap<_, _> = parked_ok.collect();
     Some(ActiveGoal {
         id: mission_id.to_owned(),
         priority: goal_priority(priority),
         mission_sha256: Some(mission_sha.to_owned()),
-        background: steps.iter().all(|ms| ms.step.is_background() && ms.risk.parked_ok.is_none()),
+        background: steps.iter().all(|ms| ms.step.is_background()) && parked_ok.is_empty(),
         requires: Requirements::default(),
+        parked_ok,
         goal,
     })
 }
@@ -1534,15 +1532,14 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str) -> Option<ActiveGoal>
     Some(ActiveGoal { requires: sm.mission.requires.clone(), ..goal })
 }
 
-/// The loop itself waits and works the machines, and the runner's version of the step does everything else.
-fn lift(ms: &MissionStep) -> GoalKind {
-    let parked_ok = ms.risk.parked_ok.map(|n| n as usize);
-    match &ms.step {
-        Step::Wait { seconds } if parked_ok.is_none() => {
+/// The loop itself waits and works the machines, and `runner::execute_step` does everything else.
+fn lift(step: &Step) -> GoalKind {
+    match step {
+        Step::Wait { seconds } => {
             GoalKind::WaitUntil { duration_ms: (*seconds * 1000.0).max(0.0) as u64, until_ms: None }
         }
-        Step::Recharge { to } if parked_ok.is_none() => GoalKind::RechargeCap { target_mj: *to, stays: None },
-        Step::Craft { module, module_id, recipe_id, runs, keep, fit } if parked_ok.is_none() => {
+        Step::Recharge { to } => GoalKind::RechargeCap { target_mj: *to, stays: None },
+        Step::Craft { module, module_id, recipe_id, runs, keep, fit } => {
             let machine_key = match (module, module_id) {
                 (Some(ModuleTarget::ByName(name)), _) => format!("type:{}", name.to_ascii_lowercase()),
                 (Some(ModuleTarget::ByType(by)), _) => format!("type:{}", by.type_name.to_ascii_lowercase()),
@@ -1561,11 +1558,10 @@ fn lift(ms: &MissionStep) -> GoalKind {
                 fit: *fit,
             }
         }
-        Step::FinishOrders { .. } if parked_ok.is_none() => GoalKind::FinishOrders,
+        Step::FinishOrders { .. } => GoalKind::FinishOrders,
         step => GoalKind::DelegatedStep {
             step: Box::new(step.clone()),
             completed: false,
-            parked_ok,
             next: None,
             progress: Value::Null,
         },
@@ -1691,13 +1687,9 @@ pub(crate) async fn execute_arbiter_command(
                 .await;
             client.call("activate_module", json!({"module_id": weapon_module_id})).await
         }
-        ShipCommand::ExecuteStep { step, parked_ok, known_wrecks } => {
-            let mut step_opts = RunOptions { known_wrecks: known_wrecks.clone(), ..options.clone() };
-            if let Some(limit) = parked_ok {
-                step_opts.limits.parked_ok = true;
-                step_opts.limits.parked_ok_limit = Some(*limit);
-            }
-            fly_step(client, step, baseline_hull_damage, &step_opts).await
+        ShipCommand::ExecuteStep { step, known_wrecks } => {
+            let options = RunOptions { known_wrecks: known_wrecks.clone(), ..options.clone() };
+            fly_step(client, step, baseline_hull_damage, options).await
         }
     }
 }
@@ -1707,9 +1699,8 @@ async fn fly_step(
     client: &mut impl GhostClient,
     step: &Step,
     baseline_hull_damage: f64,
-    options: &RunOptions,
+    mut options: RunOptions,
 ) -> Result<Value> {
-    let mut options = options.clone();
     options.limits.indoors = step.is_indoors();
     let flown = Box::pin(execute_step(client, 0, step, baseline_hull_damage, &options)).await?;
     Ok(flown.detail)
@@ -1720,11 +1711,10 @@ pub(crate) fn want_ship(goals: &[ActiveGoal], solar_system_id: u64) -> impl Iter
     goals.iter().filter(move |goal| goal.needs_ship() && goal.rests_until(Some(solar_system_id)).is_none())
 }
 
+/// How many players may be near the ship, by the step of the first goal that wants it.
 pub(crate) fn active_step_parked_ok(goals: &[ActiveGoal], solar_system_id: u64) -> Option<usize> {
-    want_ship(goals, solar_system_id).find_map(|goal| match current_step(&goal.goal)? {
-        GoalKind::DelegatedStep { parked_ok, .. } => *parked_ok,
-        _ => None,
-    })
+    let goal = want_ship(goals, solar_system_id).next()?;
+    goal.parked_ok.get(&goal.steps_done()).copied()
 }
 
 /// The step that a goal is at.
@@ -2241,6 +2231,7 @@ pub(crate) mod tests {
             mission_sha256: Some("abc123".into()),
             background: true,
             requires: Requirements::default(),
+            parked_ok: BTreeMap::from([(0, 12)]),
             goal: GoalKind::CraftOrder {
                 machine_key: "type:emergency printer".into(),
                 recipe_id: 77,
@@ -2289,11 +2280,13 @@ pub(crate) mod tests {
             r#"{"do": "travel", "point": [1000, 0, 0]}"#,
             r#"{"do": "jump", "gate_to": "SYS-B"}"#,
             r#"{"do": "harvest", "kind": "Grist", "stock": 100, "yields": {"Grist Ore": 10}}"#,
-            r#"{"do": "wait", "seconds": 5, "parked_ok": 2}"#,
         ] {
             let goal = goal_of(&format!("[{beside}, {more}]"));
             assert_eq!((goal.background, is_own(&goal)[6]), (false, false), "{more}");
         }
+        // One that waits where others are parked keeps the ship there.
+        let among_players = goal_of(&format!(r#"[{beside}, {{"do": "wait", "seconds": 5, "parked_ok": 2}}]"#));
+        assert_eq!((among_players.background, is_own(&among_players)[6]), (false, true));
     }
 
     #[test]
@@ -2317,6 +2310,11 @@ pub(crate) mod tests {
         };
         assert_eq!([2, 3].map(has_ship), ["mission", "next"].map(|id| Some(id.to_owned())));
         assert!(!goal_of(r#"[{"do": "wait", "seconds": 5}, {"do": "craft", "recipe_id": 1}]"#).needs_ship());
+        let mut goal = goal_of(r#"[{"do": "craft", "recipe_id": 1, "parked_ok": 2}, {"do": "craft", "recipe_id": 1}]"#);
+        assert!(goal.needs_ship(), "among parked players");
+        let GoalKind::Sequence { cursor, .. } = &mut goal.goal else { panic!("{goal:?}") };
+        *cursor = 1;
+        assert!(!goal.needs_ship(), "after that");
     }
 
     #[test]
@@ -3422,6 +3420,9 @@ pub(crate) mod tests {
             let expected = if rests { (None, true) } else { (Some(3), false) };
             assert_eq!((active_step_parked_ok(&goals, system), is_indoors(&goals, system)), expected, "{due_ms} {system}");
         }
+        // Nor has one that is still to come.
+        goals.swap(0, 1);
+        assert_eq!(active_step_parked_ok(&goals, 7), None);
     }
 
     #[test]

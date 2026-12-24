@@ -1310,7 +1310,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 "auto-refuel bays ({fuel_kg:.0} kg < {FUEL_GUARD_LOW_KG:.0} kg; {cargo_kg:.0} kg fuel in cargo)"
             );
             let step = Box::new(Step::Refuel { amount: None, fuel_type: None, floor_kg: None, to_kg: None });
-            tick.orders.push(order(ShipCommand::ExecuteStep { step, parked_ok: None, known_wrecks: Vec::new() }, why));
+            tick.orders.push(order(ShipCommand::ExecuteStep { step, known_wrecks: Vec::new() }, why));
             let what = json!({"action": "refuel", "fuel_kg": fuel_kg, "cargo_fuel_kg": cargo_kg});
             self.options.log_decision("fuel_guard", what);
         }
@@ -1594,6 +1594,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let goal = self.state.goals.iter().find(|goal| goal.id == win.goal_id);
         options.limits.stands_raiders = goal.is_some_and(|goal| stands_raiders(&goal.goal));
+        let parked_ok = active_step_parked_ok(&self.state.goals, tick.world.snap.solar_system_id);
+        options.limits.parked_ok |= parked_ok.is_some();
+        options.limits.parked_ok_limit = parked_ok;
         let before = progress_of(&mut self.state.goals, &win.goal_id).map(|kept| kept.clone()).unwrap_or_default();
         options.progress = Arc::new(Progress::from(before.clone()));
         let started_ms = now_ms();
@@ -1658,8 +1661,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     ) -> Result<Value> {
         let step = execute_arbiter_command(self.client, &tick.world, &win.command, tick.base_hull, options);
         let step = Box::pin(step);
-        let is_long = matches!(&win.command, ShipCommand::ExecuteStep { step, .. } if !step.works_machines());
-        if !is_long || options.active_goal_id.is_none() {
+        if !matches!(win.command, ShipCommand::ExecuteStep { .. }) || options.active_goal_id.is_none() {
             return step.await;
         }
         let work = MachineWork {
@@ -1740,6 +1742,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
     fn book_failure(&mut self, win: &CommandProposal, error: &str, started_ms: u64, world: &ArbiterWorld) {
         if matches!(win.command, ShipCommand::EscapeCast) {
             self.escape.note_cast_failed(world.now_ms);
+        }
+        // The machine can have a job that somebody else has started.
+        if matches!(win.resource, ResourceSlot::Printer { .. }) {
+            self.ship.machines_tick = 0;
         }
         // An aimed gun that cannot fire now will not before the escape ends.
         if matches!(win.command, ShipCommand::EngageTarget { .. }) && world.fitted_weapon_aimed {

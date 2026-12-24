@@ -464,11 +464,6 @@ impl Step {
         matches!(self, Step::CrecheExit {})
     }
 
-    /// Whether this step gives orders to the ship's printers and refineries, or can do so.
-    pub(crate) fn works_machines(&self) -> bool {
-        matches!(self, Step::Craft { .. } | Step::FinishOrders { .. } | Step::Call { .. })
-    }
-
     /// Whether a mission of nothing but such steps leaves the ship to the others.
     pub(crate) fn is_background(&self) -> bool {
         let waits = matches!(self, Step::Wait { .. } | Step::Recharge { .. });

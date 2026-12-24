@@ -1,16 +1,9 @@
-//! Jobs in printers and other facilities: starting one, and taking out what it has made.
+//! Jobs in printers and other facilities.
 
-use crate::exec::fit::fit_collected;
-use crate::exec::pace::Patience;
-use crate::resolve::{ResolvedModule, resolve_module};
-use crate::runner::RunOptions;
-use crate::safety::{SafetyVerdict, evaluate_inflight, read_safety_snapshot};
-use crate::step::ModuleTarget;
 use anyhow::{Result, bail, ensure};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 /// Starts a job, which takes nothing of the materials that `keep` names. When an input fits nothing else aboard, no
 /// job starts. Of more runs than the game takes in one job it starts as many as that, which the answer tells.
@@ -95,112 +88,9 @@ fn density(cargo: &Value, material: &str) -> Option<f64> {
     (kg > 0.0 && m3 > 0.0).then(|| kg / m3)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn execute_craft(
-    client: &mut impl GhostClient,
-    module: Option<&ModuleTarget>,
-    module_id: Option<u64>,
-    recipe_id: u64,
-    runs: Option<u64>,
-    keep: &[String],
-    fit: bool,
-    baseline_hull_damage: f64,
-    options: &RunOptions,
-) -> Result<Value> {
-    let mtarget = match (module, module_id) {
-        (Some(m), _) => m.clone(),
-        (None, Some(id)) => ModuleTarget::ById(id),
-        (None, None) => bail!("craft requires module or module_id"),
-    };
-    let snap = read_safety_snapshot(client, &options.limits).await?;
-    if let Some((dist_m, why)) = crate::safety::craft_player_hold(&snap, false, &[]) {
-        bail!(
-            "craft held: {why} ({:.1} km away)",
-            dist_m / 1000.0
-        );
-    }
-    let resolved = resolve_module(client, &mtarget).await?;
-
-    // A facility takes one job at a time, so what it has made or is still making comes out first.
-    if let Ok(ind) = client.call("list_industry", json!({})).await {
-        match module_job_state(&ind, &resolved.module_id).as_deref() {
-            Some("ready") => {
-                client.call("collect_output", json!({"module_id": resolved.module_id})).await?;
-            }
-            Some("running") => {
-                collect_when_done(client, &resolved, baseline_hull_damage, options).await?;
-            }
-            _ => {}
-        }
-    }
-
-    start_job(client, &resolved.module_id, recipe_id, Some(runs.unwrap_or(1)), keep).await?;
-    let Some(collected) = collect_when_done(client, &resolved, baseline_hull_damage, options).await? else {
-        return Ok(json!({
-            "module": resolved.type_name,
-            "recipe_id": recipe_id,
-            "state": "idle",
-        }));
-    };
-    if fit {
-        fit_collected(client, &collected).await;
-    }
-    Ok(json!({
-        "module": resolved.type_name,
-        "recipe_id": recipe_id,
-        "collected": collected,
-    }))
-}
-
-/// Waits for the job that a facility runs, and collects it. `None` when the facility turns out to have none.
-///
-/// Monitors safety meanwhile, wakes at once on `industry_job_ready`, and otherwise looks again within 30 s.
-async fn collect_when_done(
-    client: &mut impl GhostClient,
-    facility: &ResolvedModule,
-    baseline_hull_damage: f64,
-    options: &RunOptions,
-) -> Result<Option<Value>> {
-    let industry_poll = options.poll_interval.min(Duration::from_secs(30));
-    let mut patience = Patience::new(options.max_flight_polls, industry_poll);
-    while patience.wait(client, &["industry_job_ready"], industry_poll).await {
-        let snap = read_safety_snapshot(client, &options.limits).await?;
-        if let SafetyVerdict::Refuse(reasons) =
-            evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
-        {
-            bail!("craft aborted while waiting on job for safety: {}", reasons.join("; "));
-        }
-        let ind = client.call("list_industry", json!({})).await?;
-        match module_job_state(&ind, &facility.module_id).as_deref() {
-            Some("ready") | Some("complete") | Some("done") => {
-                return match client.call("collect_output", json!({"module_id": facility.module_id})).await {
-                    Ok(v) => Ok(Some(v)),
-                    Err(err) if is_no_active_job_error(&err.to_string()) => {
-                        Ok(Some(json!({"skipped": true, "reason": err.to_string()})))
-                    }
-                    Err(err) => Err(err),
-                };
-            }
-            Some("idle") | None => return Ok(None),
-            _ => {}
-        }
-    }
-    bail!("craft job on {} did not finish before timeout", facility.type_name)
-}
-
 pub(crate) fn is_no_active_job_error(reason: &str) -> bool {
     let low = reason.to_ascii_lowercase();
     low.contains("facility has no job") || low.contains("start_job first")
-}
-
-pub(crate) fn module_job_state(industry: &Value, module_id: &Value) -> Option<String> {
-    industry["modules"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|m| m.get("module_id") == Some(module_id))
-        .and_then(|m| m["job"]["state"].as_str())
-        .map(str::to_owned)
 }
 
 #[cfg(test)]

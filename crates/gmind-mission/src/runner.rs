@@ -7,9 +7,8 @@ use crate::duel::DuelPolicy;
 use crate::exec::beam::Faces;
 use crate::exec::cast::execute_cast;
 use crate::exec::combat::FightTrack;
-use crate::exec::craft::{execute_craft, is_no_active_job_error};
+use crate::exec::craft::is_no_active_job_error;
 use crate::exec::dock::{docked, is_full_hold_error, undock};
-use crate::exec::escape::{break_off, check_stop_or_combat_signal};
 use crate::exec::fit::{execute_install, execute_install_exterior, execute_set_module_online};
 use crate::exec::flight::fly_object_guarded;
 use crate::exec::harvest::RocksSeen;
@@ -17,7 +16,6 @@ use crate::exec::home::execute_go_home;
 use crate::exec::jump::execute_jump;
 use crate::exec::laid_cast::execute_laid_cast;
 use crate::exec::nav::{WaypointDetourHook, ensure_arrived, fly_into_shade, fly_point};
-use crate::exec::pace::{Patience, Trend, wait_for};
 use crate::exec::pickup::{come_into_reach, lootable_within, matching_loot_targets, reel_in};
 use crate::exec::route::{fly_route, place_of};
 use crate::exec::shade::seek_shade;
@@ -31,7 +29,7 @@ use crate::resolve::{
     resolve_target,
 };
 use crate::safety::{
-    SafetyLimits, SafetySnapshot, SafetyVerdict, evaluate_inflight, evaluate_preflight, read_safety_snapshot,
+    SafetyLimits, SafetySnapshot, SafetyVerdict, evaluate_preflight, read_safety_snapshot,
 };
 use crate::session::fly;
 use crate::step::{MissionStep, Step, refuse_repeating};
@@ -298,6 +296,10 @@ pub(crate) async fn execute_step(
         named.iter().try_for_each(|point| options.check_destination(system, *point))?;
     }
     let detail = match step {
+        // The loop sees to these itself, see `arbiter::lift`.
+        Step::Wait { .. } | Step::Recharge { .. } | Step::Craft { .. } | Step::FinishOrders { .. } => {
+            bail!("step {idx} ({}) takes no flight", step.kind())
+        }
         Step::Travel {
             target: Some(target),
             point: _,
@@ -342,39 +344,6 @@ pub(crate) async fn execute_step(
         Step::Route { point, gap } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             on_heap(|| fly_route(client, *point, gap.unwrap_or(POINT_GAP_M), &mut ctx)).await?
-        }
-        Step::Recharge { to } => {
-            let mut patience = Patience::new(options.max_flight_polls, options.poll_interval);
-            let mut charge = Trend::default();
-            let last_cap = loop {
-                if let Some((is_stop, reason)) = check_stop_or_combat_signal(options) {
-                    if is_stop {
-                        bail!("recharge stopped cleanly: {reason}");
-                    }
-                    return Err(break_off(client, "aborted during recharge", &[reason]).await);
-                }
-                let snap = read_safety_snapshot(client, &options.limits).await?;
-                if let SafetyVerdict::Refuse(reasons) =
-                    evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
-                {
-                    return Err(break_off(client, "aborted during recharge", &reasons).await);
-                }
-                if snap.capacitor >= *to {
-                    return Ok(StepOutcome {
-                        index: idx,
-                        step: step.kind().into(),
-                        status: "ok".into(),
-                        detail: json!({"capacitor_mj": snap.capacitor, "target_mj": to}),
-                    });
-                }
-                let full = charge.due(to - snap.capacitor, options.poll_interval);
-                if !patience.wait(client, &[], full).await {
-                    break snap.capacitor;
-                }
-            };
-            bail!(
-                "capacitor did not reach {to:.1} MJ before timeout (last reading {last_cap:.1} MJ)"
-            );
         }
         Step::TakeNearby {
             object_type,
@@ -477,28 +446,6 @@ pub(crate) async fn execute_step(
         Step::Shade { radius, clearance } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             on_heap(|| seek_shade(client, *radius, *clearance, &mut ctx)).await?
-        }
-        Step::Wait { seconds } => {
-            let total = Duration::from_secs_f64(seconds.max(0.0));
-            let mut waited = Duration::from_secs_f64(options.progress.get());
-            let step_chunk = options.poll_interval.max(Duration::from_millis(1));
-            while waited < total {
-                if let Some((is_stop, reason)) = check_stop_or_combat_signal(options) {
-                    if is_stop {
-                        bail!("wait stopped cleanly: {reason}");
-                    }
-                    return Err(break_off(client, "aborted during wait", &[reason]).await);
-                }
-                waited += wait_for(client, &[], (total - waited).min(step_chunk)).await;
-                let snap = read_safety_snapshot(client, &options.limits).await?;
-                if let SafetyVerdict::Refuse(reasons) =
-                    evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
-                {
-                    return Err(break_off(client, "aborted during wait", &reasons).await);
-                }
-                options.progress.set(&waited.as_secs_f64());
-            }
-            json!({"waited_s": seconds})
         }
         Step::Use { item_type } => {
             let item_id = find_cargo_item(client, item_type)
@@ -634,67 +581,6 @@ pub(crate) async fn execute_step(
                 require_clear_exit: require_clear_exit.as_deref(),
             };
             on_heap(|| crate::exec::harvest::execute_harvest(client, &params, &mut ctx)).await?
-        }
-        Step::Craft {
-            module,
-            module_id,
-            recipe_id,
-            runs,
-            keep,
-            fit,
-        } => {
-            on_heap(|| execute_craft(
-                client,
-                module.as_ref(),
-                *module_id,
-                *recipe_id,
-                *runs,
-                keep,
-                *fit,
-                baseline_hull_damage,
-                options,
-            ))
-            .await?
-        }
-        Step::FinishOrders { .. } => {
-            let mut collected = Vec::new();
-            for _ in 0..options.max_flight_polls {
-                let snap = read_safety_snapshot(client, &options.limits).await?;
-                if let SafetyVerdict::Refuse(reasons) =
-                    evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
-                {
-                    return Err(break_off(client, "aborted during finish_orders", &reasons).await);
-                }
-                let ind = client.call("list_industry", json!({})).await?;
-                let mut any_running = false;
-                for m in ind["modules"].as_array().into_iter().flatten() {
-                    let Some(mid) = m.get("module_id").filter(|v| !v.is_null()) else {
-                        continue;
-                    };
-                    match m["job"]["state"].as_str() {
-                        Some("ready") | Some("complete") | Some("done") => {
-                            let res = client
-                                .call("collect_output", json!({"module_id": mid}))
-                                .await?;
-                            collected.push(json!({"module_id": mid, "collected": res}));
-                        }
-                        Some("running") | Some("active") | Some("in_progress") => {
-                            any_running = true;
-                        }
-                        _ => {}
-                    }
-                }
-                if !any_running {
-                    break;
-                }
-                client
-                    .wait_event(
-                        &["industry_job_ready"],
-                        options.poll_interval.min(Duration::from_secs(30)),
-                    )
-                    .await?;
-            }
-            json!({"collected_count": collected.len(), "collected": collected})
         }
         Step::StaticCast { target } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
@@ -1067,21 +953,12 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn recharge_waits_until_target_mj_and_route_flies_to_point() {
+    async fn a_route_flies_to_its_point() {
         let mut client = MockClient::new();
         seed_safe_space(&mut client);
         client.set_default(
             "get_temperature",
             json!({"external": 90.0, "internal": 120.0, "overheat_at": 500.0}),
-        );
-        // Preflight reads 120 MJ, first recharge poll 150 MJ, second poll 210 MJ.
-        client.push_reply(
-            "get_vitals",
-            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 120.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
-        );
-        client.push_reply(
-            "get_vitals",
-            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 150.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
         );
         client.set_default(
             "get_vitals",
@@ -1090,8 +967,7 @@ pub(crate) mod tests {
 
         let steps = parse_mission_str(
             r#"[
-                {"do": "route", "point": [10500.0, 200.0, 0.0], "gap": 40},
-                {"do": "recharge", "to": 200}
+                {"do": "route", "point": [10500.0, 200.0, 0.0], "gap": 40}
             ]"#,
         )
         .unwrap();
@@ -1106,8 +982,7 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(report.steps.len(), 2);
-        assert_eq!(report.steps[1].detail["capacitor_mj"], json!(210.0));
+        assert_eq!(report.steps.len(), 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1192,7 +1067,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn harvest_and_craft_resolve_modules_by_type_and_complete() {
+    async fn harvest_finds_its_laser_by_type_and_completes() {
         let mut client = MockClient::new();
         seed_safe_space(&mut client);
         client.set_default(
@@ -1217,21 +1092,13 @@ pub(crate) mod tests {
         client.set_default("stop_mining", json!({"ok": true}));
         client.push_reply("list_cargo", json!({"items": []}));
         client.set_default("list_cargo", json!({"items": [{"type_name": "Lampblack", "quantity": 2.0}]}));
-        client.push_reply("list_industry", json!({"modules": [{"module_id": 7, "job": {"state": "idle"}}]}));
-        client.set_default("start_job", json!({"ok": true}));
-        client.set_default("list_industry", json!({"modules": [{"module_id": 7, "job": {"state": "ready"}}]}));
-        client.set_default("collect_output", json!({"items": [{"type_name": "Thermal Salve", "quantity": 1.0}]}));
 
         let steps = parse_mission_str(
             r#"[
-                {"do": "harvest", "kind": "Bone", "stock": 1000, "yields": {"Lampblack": 800}, "max_cuts": 2, "cut_s": 1},
-                {"do": "craft", "module": "Emergency Printer", "recipe_id": 68, "runs": 1, "keep": ["Platinoids"]}
+                {"do": "harvest", "kind": "Bone", "stock": 1000, "yields": {"Lampblack": 800}, "max_cuts": 2, "cut_s": 1}
             ]"#,
         )
         .unwrap();
-        let stacks = json!([{"item_id": 5, "type_name": "Platinoids"}, {"item_id": 6, "type_name": "Lampblack"}]);
-        let recipe = json!({"recipe_id": 68, "inputs_per_run": [{"name": "Any", "stacks": stacks}]});
-        client.set_default("list_recipes", json!({"recipes": [recipe]}));
         let report = run_steps(
             &mut client,
             &steps,
@@ -1246,8 +1113,6 @@ pub(crate) mod tests {
         assert_eq!(report.steps[0].detail["gained_stock"], json!(1600.0));
         assert!(client.history().iter().any(|c| c.command == "start_mining"));
         assert!(client.history().iter().any(|c| c.command == "stop_mining"));
-        assert!(client.history().iter().any(|c| c.command == "start_job" && c.arguments["item_ids"] == json!([6])));
-        assert!(client.history().iter().any(|c| c.command == "collect_output"));
     }
 
     #[tokio::test]

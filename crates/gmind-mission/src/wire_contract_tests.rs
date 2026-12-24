@@ -829,7 +829,7 @@ async fn removing_mission_from_stack_manifest_interrupts_running_step_immediatel
     seed_real_stillness_combat_env(&mut client, true);
     client.set_default("list_ships", json!({"count": 0, "ships": []}));
 
-    let steps = parse_mission_str(r#"[{"do": "wait", "seconds": 60}]"#).unwrap();
+    let steps = parse_mission_str(r#"[{"do": "travel", "point": [20000, 0, 0]}]"#).unwrap();
     let err = run_steps(
         &mut client,
         &steps,
