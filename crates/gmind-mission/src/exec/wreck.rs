@@ -1336,23 +1336,25 @@ mod tests {
     async fn wreck_round_visits_each_wreck_once_and_none_of_the_cans_it_threw_out() {
         let here = [500_000.0, 0.0, 0.0];
         let beside = |km: f64| add(here, [0.0, 1_000.0 * km, 0.0]);
-        let mut game = LeapGame::new(here, [0.0; 3], 0.0);
-        game.wrecks = vec![
-            ("first", "Spawn Container", beside(0.3)),
-            ("sealed", "Spawn Container", beside(0.6)),
-            ("someone's can", "Cargo Container", beside(0.9)),
-            ("third", "Spawn Container", beside(12.0)),
-            ("fourth", "Spawn Container", beside(24.0)),
-        ];
-        game.sealed = vec!["sealed"];
-        // Each one looted takes up the room that the next one needs.
-        game.room_m3 = Some(70.0);
-        let out = round(&mut game, &[], here).await;
-        assert_eq!(game.looted, ["first", "someone's can", "third", "fourth"], "{out}");
-        assert_eq!((&out["total_looted"], game.cans.len()), (&json!(4), 3), "{:?}", game.cans);
-        // Shade on the way is no reason to end the way home.
-        let left_m = norm(sub(here, game.position));
-        assert!(left_m < 600.0, "ended {left_m:.0} m from home");
+        // Each one looted takes up the room that the next one needs, unless there was enough to throw out for two.
+        for (room_m3, junk, cans) in [(70.0, 0, 3), (142.0, 3, 2)] {
+            let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+            game.wrecks = vec![
+                ("first", "Spawn Container", beside(0.3)),
+                ("sealed", "Spawn Container", beside(0.6)),
+                ("someone's can", "Cargo Container", beside(0.9)),
+                ("third", "Spawn Container", beside(12.0)),
+                ("fourth", "Spawn Container", beside(24.0)),
+            ];
+            game.sealed = vec!["sealed"];
+            (game.room_m3, game.junk) = (Some(room_m3), (1_000..1_000 + junk).collect());
+            let out = round(&mut game, &[], here).await;
+            assert_eq!(game.looted, ["first", "someone's can", "third", "fourth"], "{out}");
+            assert_eq!((&out["total_looted"], game.cans.len()), (&json!(4), cans), "{:?}", game.cans);
+            // Shade on the way is no reason to end the way home.
+            let left_m = norm(sub(here, game.position));
+            assert!(left_m < 600.0, "ended {left_m:.0} m from home");
+        }
     }
 
     #[tokio::test(start_paused = true)]
