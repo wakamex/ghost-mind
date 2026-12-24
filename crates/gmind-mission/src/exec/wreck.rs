@@ -5,7 +5,7 @@
 //! wrecks of the whole round, and each is visited once, whatever comes of it. Dead raiders are looted when they lie
 //! close by, cheap junk makes room via `make_loot_room` and stays where it was thrown out, and the round ends at
 //! `return_to`. A leg longer than `cast_over_m` goes by cast, and the ship flies only what is left after
-//! landing.
+//! landing. Near a lookout it scans from where it lands, also when that is 20 or 50 km beside it.
 //!
 //! The ship loots beside raiders as long as they could not kill it, by what [`Raid`] adds up. A wreck where they could
 //! is put off until the others within reach of the Leap are looted, and given up when they still can by then.
@@ -34,7 +34,7 @@
 
 use crate::daemon::NeedsAnswers;
 use crate::exec::ExecContext;
-use crate::exec::cast::execute_cast;
+use crate::exec::cast::cast_near;
 use crate::exec::dock::{FuelWanted, execute_refuel, loot_with_room, see_emptied};
 use crate::exec::escape::Interrupted;
 use crate::exec::harvest::start_scan;
@@ -251,7 +251,8 @@ impl NextRound {
     }
 }
 
-/// Casts to `short_m` short of `point` when it is farther than `over_m`. Returns whether it did.
+/// Casts to `short_m` short of `point`, or [beside](cast_near) that, when it is farther than `over_m`. Returns whether
+/// it did.
 async fn cast_if_far(
     client: &mut impl GhostClient,
     point: Vec3,
@@ -267,7 +268,7 @@ async fn cast_if_far(
     if is_far {
         let landing = add(point, scale(safe_unit_toward(point, here), short_m));
         let baseline = ctx.baseline_hull_damage;
-        Box::pin(execute_cast(client, None, Some(landing), None, refuel, baseline, options)).await?;
+        Box::pin(cast_near(client, None, Some(landing), None, refuel, baseline, options)).await?;
     }
     Ok(is_far)
 }
@@ -479,16 +480,21 @@ impl Round {
         Ok(is_gone)
     }
 
-    /// Goes from `here` to within `gap_m` of `place`, by a cast to `short_m` short of it when that is far.
+    /// Goes from `here` to `place`, by cast when that is far: near enough `to_loot` the wreck there, or to a lookout.
     async fn go(
         &self,
         client: &mut impl GhostClient,
         [here, place]: [Vec3; 2],
-        short_m: f64,
-        gap_m: f64,
+        to_loot: bool,
         ctx: &mut ExecContext<'_>,
     ) -> Result<()> {
+        // Near enough to loot from, and clear of the wreck.
+        let (short_m, gap_m) = if to_loot { (0.7 * self.standoff_m, self.standoff_m) } else { (0.0, 2_000.0) };
         let has_cast = cast_if_far(client, place, short_m, self.cast_over_m, self.refuel, ctx.options, ctx).await?;
+        if has_cast && !to_loot {
+            // Scans reach hundreds of km, so they show as much from beside a lookout.
+            return Ok(());
+        }
         if !has_cast && norm(sub(place, here)) > gap_m {
             see_emptied(client, toward(place), ctx).await?;
         }
@@ -592,11 +598,10 @@ impl Round {
             self.low_fuel = Some((name.to_owned(), why));
             return Ok(());
         }
-        if let Err(err) = self.go(client, [here, lookout.point], 0.0, 2_000.0, ctx).await {
+        if let Err(err) = self.go(client, [here, lookout.point], false, ctx).await {
             self.leave_out(name, err, ctx)?;
         } else {
-            let ship = client.call("get_ship_state", json!({})).await.unwrap_or_default();
-            let here = parse_vec3(&ship["position"]).unwrap_or(lookout.point);
+            let here = ctx.look(client, "on a wreck round").await?.position.unwrap_or(lookout.point);
             for &beacon in &lookout.beacons {
                 self.scan_toward(client, here, beacon, None, ctx).await?;
             }
@@ -647,9 +652,7 @@ impl Round {
                 so_far.finds.visited.push(id.clone());
             });
 
-            // Near enough to loot from, and clear of the wreck.
-            let beside_m = 0.7 * self.standoff_m;
-            if let Err(err) = self.go(client, [here, position], beside_m, self.standoff_m, ctx).await {
+            if let Err(err) = self.go(client, [here, position], true, ctx).await {
                 self.leave_out(&wreck.kind, err, ctx)?;
                 continue;
             }
@@ -1481,6 +1484,44 @@ mod tests {
         let left_out: Vec<_> = left_out.iter().map(|why| why.split(':').next().unwrap()).collect();
         assert_eq!(left_out, ["lookout 2", "Miner Wreck"], "{out}");
         assert_eq!((game.casts.len(), game.casts[0], game.casts[2]), (3, garden, home), "{:?}", game.casts);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_round_scans_from_where_a_blocked_cast_lands_and_leaps_from_there_to_a_wreck() {
+        let (home, garden) = ([500_000.0, 0.0, 0.0], [128.0e9, 0.0, 0.0]);
+        let far = add(garden, [0.0, 0.0, 900_000.0]);
+        let mut took_s = Vec::new();
+        // Something stands 10 km before the lookout or the wreck, and the ship lands 20 km beside it.
+        for (place, landed_m) in [
+            (None, [0.0, 1_680.0]),
+            (Some(add(garden, [-10_000.0, 0.0, 0.0])), [20_000.0, 1_680.0]),
+            (Some(add(far, [0.0, 0.0, -10_000.0])), [0.0, 20_070.0]),
+        ] {
+            let clear = r#"echo {"kind":"clear"}"#;
+            let detour_hook = Some(crate::exec::nav::WaypointDetourHook::parse_spec(clear).unwrap());
+            let options = RunOptions { detour_hook, ..RunOptions::default() };
+            let mut game = LeapGame::new(home, garden, 72.0);
+            (game.fuel_kg, game.cover) = (5_000.0, place.map(|place| (place, 5_000.0)));
+            (game.wrecks, game.hidden) = (vec![("far", "Spawn Container", far)], vec!["far"]);
+            game.scan_reach_m = 950_000.0;
+            let out = round_with(&mut game, &[garden], home, options).await;
+            let done = (&game.looted[..], game.casts.len(), game.calls["loot"]);
+            assert_eq!(done, (&["far"][..], 3, 1), "{place:?}: {out}");
+            for ((cast, goal), beside_m) in game.casts.iter().zip([garden, far]).zip(landed_m) {
+                assert!((norm(sub(*cast, goal)) - beside_m).abs() < 5.0, "{place:?}: cast to {:?}", game.casts);
+            }
+            took_s.push(game.time_s);
+        }
+        let longer_s: Vec<f64> = took_s.iter().map(|s| s - took_s[0]).collect();
+        assert!(longer_s[1] < 2.0 && longer_s[2] < 25.0, "{longer_s:?} s longer");
+
+        // Before the first scan it looks who is where it has landed.
+        let mut game = LeapGame::new(home, garden, 72.0);
+        game.fuel_kg = 5_000.0;
+        game.players = (0..4).map(|_| ("Stranger", add(garden, [0.0, 2_000.0, 0.0]), [0.0; 3])).collect();
+        try_round(&mut game, &[garden], home, &RunOptions::default()).await.unwrap_err();
+        assert_eq!((game.casts.len(), game.scans.len()), (1, 0));
     }
 
     #[tokio::test(start_paused = true)]

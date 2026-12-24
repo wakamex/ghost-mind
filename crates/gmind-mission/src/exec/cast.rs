@@ -76,7 +76,28 @@ pub(crate) const CAST_UNREACHABLE: &str = "cast destination unreachable";
 /// Error of a cast that ended at someone else's Locus, which may be a trap.
 pub(crate) const CAUGHT_BY_OTHERS: &str = "caught by a Locus that is not ours";
 
+/// Casts to the goal. When the ship can only land beside a `point`, it flies the rest.
 pub(crate) async fn execute_cast(
+    client: &mut impl GhostClient,
+    gate_to: Option<&str>,
+    point: Option<[f64; 3]>,
+    target_id: Option<u64>,
+    do_refuel: bool,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<Value> {
+    let cast = on_heap(|| cast_near(client, gate_to, point, target_id, do_refuel, baseline_hull_damage, options));
+    let mut cast = cast.await?;
+    if let Some(to) = point.filter(|_| cast["beside"].is_array()) {
+        let mut ctx = ExecContext::new(baseline_hull_damage, options);
+        cast["flown"] = on_heap(|| travel_point_multihop(client, to, HOP_MIN_M / 2.0, &mut ctx)).await?;
+    }
+    Ok(cast)
+}
+
+/// Casts to the goal, or to a place 20 or 50 km beside a `point` to which the way is blocked. It tells that place as
+/// `beside` and leaves the rest of the way to the caller.
+pub(crate) async fn cast_near(
     client: &mut impl GhostClient,
     gate_to: Option<&str>,
     point: Option<[f64; 3]>,
@@ -123,7 +144,12 @@ pub(crate) async fn execute_cast(
             && let Some(to) = point
             && let Some(place) = place_beside(client, &snap, to, options).await
         {
-            return on_heap(|| land_beside(client, place, to, &mut ctx)).await;
+            options.log_decision("cast_way_blocked", json!({"via": place, "by": "landing"}));
+            let (landing, hull_damage, depth) = (Some(place), baseline_hull_damage, MAX_POINT_HOP_SPLIT_DEPTH);
+            let cast = on_heap(|| execute_cast_depth(client, None, landing, None, false, hull_damage, options, depth));
+            let mut cast = cast.await?;
+            cast["beside"] = json!(place);
+            return Ok(cast);
         }
         if !is_blocked_here {
             return Err(err);
@@ -156,24 +182,6 @@ async fn place_beside(
         }
     }
     None
-}
-
-/// Casts to a `place` beside the point `to` and flies the rest.
-async fn land_beside(
-    client: &mut impl GhostClient,
-    place: Vec3,
-    to: Vec3,
-    ctx: &mut ExecContext<'_>,
-) -> Result<Value> {
-    if let Some(ref sink) = ctx.options.log {
-        sink.write("decision", "cast_way_blocked", json!({"via": place, "by": "landing"}));
-    }
-    let (hull_damage, options) = (ctx.baseline_hull_damage, ctx.options);
-    let depth = MAX_POINT_HOP_SPLIT_DEPTH;
-    let cast = on_heap(|| execute_cast_depth(client, None, Some(place), None, false, hull_damage, options, depth));
-    let mut cast = cast.await?;
-    cast["flown"] = travel_point_multihop(client, to, HOP_MIN_M / 2.0, ctx).await?;
-    Ok(cast)
 }
 
 /// What a cast step returns when the ship is nearer to the target than the shortest hop. A step finds
