@@ -14,7 +14,7 @@ use gmind_mission::when::{Condition, When, follow_log};
 use gmind_mission::{
     AvoidZone, DAEMON_CONTROLLER_ID, DEFAULT_CLIENT_EXIT_AFTER_S,
     DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S, DaemonConfig, EventSignals,
-    ExecutionPlan, LintOptions, LogSink, LoggingClient, Mission,
+    ExecutionPlan, LintOptions, LintReport, LocalOverlay, LogSink, LoggingClient, Mission,
     OfficerKeypair, PeerEntry, PeerKind, PluginHook, ReconnectState, RunOptions, RunReport, STEP_DOCS, SafetyLimits,
     SafetyVerdict, SavedWork, Severity, ShadowConfig, StackFile, StackFileEntry, StackedMission, StackedState,
     SwapOptions, TribeRoster, UpdateChannel, WaypointDetourHook, apply_plan,
@@ -25,7 +25,7 @@ use gmind_mission::{
     ghost_world, import_pack, lint_mission, list_pack_missions, load_default_atlas,
     load_default_overlay, load_default_roster, load_overlay_from, load_roster_from,
     load_stack_file, load_stacked_missions_from_file, lock_stack_file, mission_json_schema, mission_sha256,
-    parse_mission_doc_file, parse_mission_doc_str, parse_officer_snippet, probe_live_wire_schema,
+    parse_mission_doc_file, parse_mission_doc_str, parse_officer_snippet, printable, probe_live_wire_schema,
     read_daemon_status, read_safety_snapshot, replay_wire_logs, resolve_mission_path, run_arbiter_daemon_session,
     run_missions, run_shadow_session, run_update, save_overlay_to,
     save_roster_to, save_stack_file, spawn_detached_command, split_signed_mission_text,
@@ -794,6 +794,47 @@ enum CommsCommand {
         /// Output JSON envelope with `untrusted_body`.
         #[arg(long)]
         json: bool,
+    },
+
+    /// List the missions that people on your roster have sent you and that wait for your answer, each with what it does
+    /// and needs and what the strict lint finds. They wait for a day, and only the last 5 of a sender count.
+    Missions {
+        /// Path to comms.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Path to roster.toml.
+        #[arg(long)]
+        roster: Option<PathBuf>,
+        /// Fetch every message that your relays got since they last told all of them, before listing.
+        #[arg(long)]
+        sync: bool,
+        /// Output JSON, with the text of each mission as `untrusted_text`.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Save a mission that `gmind comms missions` lists as a mission file, exactly as it was sent. Nothing flies it yet.
+    Accept {
+        /// Its whole id.
+        id: String,
+        /// Path to comms.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Path to roster.toml.
+        #[arg(long)]
+        roster: Option<PathBuf>,
+    },
+
+    /// Turn down a mission that `gmind comms missions` lists. Its sender is not told.
+    Decline {
+        /// Its whole id.
+        id: String,
+        /// Path to comms.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Path to roster.toml.
+        #[arg(long)]
+        roster: Option<PathBuf>,
     },
 
     /// Standalone watcher subscribing to kind 1059 gift wraps with local receiver-side wake policy.
@@ -2336,6 +2377,15 @@ fn cmd_pack(action: PackCommand) -> Result<()> {
     }
 }
 
+/// All that a lint has found, a line each.
+fn findings(report: &LintReport) -> impl Iterator<Item = String> {
+    let name = |severity| match severity {
+        Severity::Error => "ERROR",
+        Severity::Warning => "WARN",
+    };
+    report.diagnostics.iter().map(move |diag| format!("{} {diag}", name(diag.severity)))
+}
+
 fn cmd_lint(path: &Path, params_raw: &[String], strict: bool, as_json: bool) -> Result<()> {
     let resolved = resolve_cli_mission(path)?;
     let path = resolved.as_path();
@@ -2375,13 +2425,7 @@ fn cmd_lint(path: &Path, params_raw: &[String], strict: bool, as_json: bool) -> 
             }))?
         );
     } else {
-        for diag in &report.diagnostics {
-            let sev = match diag.severity {
-                Severity::Error => "ERROR",
-                Severity::Warning => "WARN",
-            };
-            println!("{sev} {diag}");
-        }
+        findings(&report).for_each(|finding| println!("{finding}"));
         println!(
             "{}: {} step(s), {} error(s), {} warning(s)",
             path.display(),
@@ -2412,29 +2456,31 @@ fn cmd_hash(path: &Path, params_raw: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Whose signature the text of a mission carries and whether it holds, if it carries one.
+fn signature_state(raw: &str, roster: &TribeRoster) -> Option<String> {
+    let (_, sig) = split_signed_mission_text(raw).ok()?;
+    let sig = sig?;
+    Some(match verify_signed_mission_text(raw, roster) {
+        Ok(v) => format!("VERIFIED ({}, officer \"{}\" [{}], kid {})", v.alg, v.officer_name, v.officer_role, v.kid),
+        Err(err) => format!("PRESENT BUT UNVERIFIED ({}, kid {}, reason: {err:#})", sig.alg, sig.kid),
+    })
+}
+
 fn cmd_explain(missions: &MissionArgs) -> Result<()> {
     let (loaded, _) = missions.load()?;
-    let routine_scopes = load_default_overlay()?.routine_scopes;
+    let overlay = load_default_overlay()?;
     if let [only] = &loaded[..] {
-        println!("{}", explain_mission(&only.mission, &routine_scopes)?);
+        println!("{}", explain_mission(&only.mission, &overlay)?);
     } else {
-        print!("{}", explain_stack(&loaded, &routine_scopes)?);
+        print!("{}", explain_stack(&loaded, &overlay.routine_scopes)?);
     }
     let roster = load_default_roster().unwrap_or_default();
     for sm in &loaded {
         let file = sm.source.as_deref().context("the mission stands in no file")?;
         let raw = std::fs::read_to_string(file).with_context(|| format!("reading mission file {file}"))?;
-        let Ok((_, Some(sig))) = split_signed_mission_text(&raw) else { continue };
         let whose = if loaded.len() == 1 { String::new() } else { format!(" of \"{}\"", sm.id) };
-        match verify_signed_mission_text(&raw, &roster) {
-            Ok(v) => println!(
-                "Signature{whose}: VERIFIED ({}, officer \"{}\" [{}], kid {})",
-                v.alg, v.officer_name, v.officer_role, v.kid
-            ),
-            Err(err) => println!(
-                "Signature{whose}: PRESENT BUT UNVERIFIED ({}, kid {}, reason: {err:#})",
-                sig.alg, sig.kid
-            ),
+        if let Some(state) = signature_state(&raw, &roster) {
+            println!("Signature{whose}: {state}");
         }
     }
     Ok(())
@@ -2853,6 +2899,31 @@ fn parse_duration_secs(raw: &str) -> Result<u64> {
 const RELAYS_NOT_PUBLISHED: &str = "Not published: others write to you by your last published list, and not at all without \
                                     one. Publish this one with `gmind comms relays --publish`.";
 
+/// The comms.toml and the roster.toml that a command works with.
+#[cfg(feature = "comms")]
+fn comms_files(config: Option<PathBuf>, roster: Option<PathBuf>) -> Result<(PathBuf, PathBuf)> {
+    let config = config.map_or_else(gmind_comms::default_comms_config_path, Ok)?;
+    Ok((config, roster.map_or_else(default_roster_path, Ok)?))
+}
+
+#[cfg(feature = "comms")]
+fn tell_not_synced(not_synced: &BTreeMap<impl std::fmt::Display, String>) {
+    for (relay, why) in not_synced {
+        println!("{relay} did not tell all it has ({why}). The next sync asks it for the rest.");
+    }
+}
+
+/// All that there is to know about a mission that somebody has sent, for whoever answers it.
+#[cfg(feature = "comms")]
+fn explain_offer(offer: &gmind_comms::Offer, overlay: &LocalOverlay, officers: &TribeRoster) -> Result<String> {
+    let mut lines = vec![explain_mission(&offer.mission, overlay)?];
+    lines.extend(signature_state(&offer.untrusted_text, officers).map(|state| format!("Signature: {state}")));
+    let report = lint_mission(&offer.mission, LintOptions { strict: true });
+    lines.extend(findings(&report).map(|finding| printable(&finding)));
+    lines.push(format!("Strict lint: {} error(s), {} warning(s)", report.error_count(), report.warning_count()));
+    Ok(lines.join("\n"))
+}
+
 #[cfg(feature = "comms")]
 async fn cmd_comms(action: CommsCommand) -> Result<()> {
     match action {
@@ -2942,14 +3013,7 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
             message,
             json: as_json,
         } => {
-            let cfg_path = match config {
-                Some(p) => p,
-                None => gmind_comms::default_comms_config_path()?,
-            };
-            let roster_path = match roster {
-                Some(p) => p,
-                None => default_roster_path()?,
-            };
+            let (cfg_path, roster_path) = comms_files(config, roster)?;
             let body = if let Some(src_path) = file {
                 if src_path == Path::new("-") {
                     let mut buf = String::new();
@@ -2996,14 +3060,7 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
             limit,
             json: as_json,
         } => {
-            let cfg_path = match config {
-                Some(p) => p,
-                None => gmind_comms::default_comms_config_path()?,
-            };
-            let roster_path = match roster {
-                Some(p) => p,
-                None => default_roster_path()?,
-            };
+            let (cfg_path, roster_path) = comms_files(config, roster)?;
             let since_secs = match since {
                 Some(ref raw) => Some(parse_duration_secs(raw)?),
                 None => None,
@@ -3028,9 +3085,7 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
                 "Inbox: {} message(s) (synced {}, total {})",
                 rep.returned, rep.synced_new, rep.total_lines
             );
-            for (relay, why) in &rep.not_synced {
-                println!("{relay} did not tell all it has ({why}). The next sync asks it for the rest.");
-            }
+            tell_not_synced(&rep.not_synced);
             for rec in &rep.records {
                 let dir = match rec.direction {
                     gmind_comms::MessageDirection::In => "IN ",
@@ -3039,16 +3094,69 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
                 let subj = rec
                     .subject
                     .as_deref()
-                    .map(|s| format!(" [subject: {s}]"))
+                    .map(|s| format!(" [subject: {}]", printable(s)))
                     .unwrap_or_default();
                 println!(
-                    "[{dir}] {} ({}) rumor={}{subj}: {}",
+                    "[{dir}] {} ({}) rumor={}{subj}:",
                     rec.alias,
                     rec.sender_kind.as_str(),
-                    &rec.rumor_id[..rec.rumor_id.len().min(12)],
-                    rec.untrusted_body
+                    &rec.rumor_id[..rec.rumor_id.len().min(12)]
                 );
+                for line in rec.untrusted_body.lines() {
+                    println!("    {}", printable(line));
+                }
             }
+            Ok(())
+        }
+        CommsCommand::Missions { config, roster, sync, json: as_json } => {
+            let (cfg_path, roster_path) = comms_files(config, roster)?;
+            let mut not_synced = BTreeMap::new();
+            if sync {
+                not_synced = gmind_comms::sync_inbox(&cfg_path, &roster_path).await?.not_synced;
+            }
+            let offers = gmind_comms::waiting_offers(&cfg_path, &roster_path)?;
+            let (overlay, officers) = (load_default_overlay()?, load_roster_from(&roster_path).unwrap_or_default());
+            let explain = |offer| explain_offer(offer, &overlay, &officers);
+            if as_json {
+                let mut waiting = Vec::new();
+                for offer in &offers {
+                    let mut told = serde_json::to_value(offer)?;
+                    told["explanation"] = explain(offer)?.into();
+                    waiting.push(told);
+                }
+                let told = json!({"waiting": waiting, "not_synced": not_synced});
+                println!("{}", serde_json::to_string_pretty(&told)?);
+                return Ok(());
+            }
+            tell_not_synced(&not_synced);
+            println!("{} mission(s) wait for your answer.", offers.len());
+            let now_s = gmind_comms::now_unix_secs();
+            let span = |s: u64| format!("{} h {} min", s / 3_600, s % 3_600 / 60);
+            for offer in &offers {
+                let (age, left) = (now_s.saturating_sub(offer.written_at), offer.lapses_at.saturating_sub(now_s));
+                println!("\n{}", offer.id);
+                let kind = offer.sender_kind.as_str();
+                println!("  from {} ({kind}), {} old, lapses in {}", offer.from, span(age), span(left));
+                explain(offer)?.lines().for_each(|line| println!("  {line}"));
+            }
+            if !offers.is_empty() {
+                println!("\nAnswer with `gmind comms accept ID` or `gmind comms decline ID`. Neither flies it.");
+            }
+            Ok(())
+        }
+        CommsCommand::Accept { id, config, roster } => {
+            let (cfg_path, roster_path) = comms_files(config, roster)?;
+            let path = gmind_comms::accept_offer(&cfg_path, &roster_path, &id, &default_missions_dir()?)?;
+            let name = path.file_stem().unwrap_or_default().display();
+            println!("Saved as {}. Nothing flies it yet.", path.display());
+            println!("Preview: gmind plan received/{name}");
+            println!("Fly:     gmind run received/{name}, or gmind stack add STACK received/{name} --id {name}");
+            Ok(())
+        }
+        CommsCommand::Decline { id, config, roster } => {
+            let (cfg_path, roster_path) = comms_files(config, roster)?;
+            gmind_comms::decline_offer(&cfg_path, &roster_path, &id)?;
+            println!("Declined. Its sender is not told.");
             Ok(())
         }
         CommsCommand::Watch {
@@ -3059,14 +3167,7 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
             hook_timeout_s,
             wake_on_backfill,
         } => {
-            let cfg_path = match config {
-                Some(p) => p,
-                None => gmind_comms::default_comms_config_path()?,
-            };
-            let roster_path = match roster {
-                Some(p) => p,
-                None => default_roster_path()?,
-            };
+            let (cfg_path, roster_path) = comms_files(config, roster)?;
             gmind_comms::watch_inbox(gmind_comms::WatchOptions {
                 roster_path,
                 config_path: cfg_path,

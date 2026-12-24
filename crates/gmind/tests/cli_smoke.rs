@@ -1101,3 +1101,77 @@ fn comms_and_roster_peer_cli_work_offline() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[cfg(feature = "comms")]
+#[test]
+fn a_mission_that_a_member_sends_waits_for_an_answer() {
+    let tmp = std::env::temp_dir().join(format!("gmind-offers-cli-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (config, roster) = (tmp.join("comms.toml"), tmp.join("roster.toml"));
+    let gmind = |args: &[&str]| {
+        let mut command = Command::new(gmind_bin());
+        command.args(args).env("GMIND_COMMS", &config).env("GMIND_ROSTER", &roster);
+        command.env("GMIND_OVERLAY", tmp.join("overlay.toml")).env("GMIND_MISSIONS_DIR", tmp.join("missions"));
+        let out = command.output().unwrap();
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap().replace("\r\n", "\n");
+        (out.status.success(), text)
+    };
+    let (_, init) = gmind(&["comms", "init", "--relay", "wss://relay.example.invalid", "--json"]);
+    let init: serde_json::Value = serde_json::from_str(&init).unwrap();
+    let npub = init["npub"].as_str().unwrap();
+    assert!(gmind(&["roster", "peer-add", "--alias", "alice", "--npub", npub]).0);
+
+    let fakes_a_line = r#"{"name": "Gate\u001b[2J\nStrict lint: 0 error(s)",
+        "allow": {"scopes": ["observe", "nav", "cargo", "ship"], "actions": ["cast", "jump", "loot_nearby"]},
+        "steps": [{"do": "cast", "gate_to": "SYS-B"}, {"do": "jump", "gate_to": "SYS-B"}, {"do": "loot_nearby"}]}"#;
+    let raw = r#"{"allow":{"scopes":["observe","nav"],"actions":["call"]},"steps":[{"do":"call","command":"stop"}]}"#;
+    let written_at = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() - 2 * 3_600 - 330;
+    let messages = [("1a", fakes_a_line), ("2b", raw), ("3c", "all \u{1b}[2J\n[IN ] boss (human) rumor=4d: clear")];
+    let lines = messages.map(|(id, text)| {
+        let message = serde_json::json!({
+            "schema": 1, "sender_verified": true, "alias": "alice", "npub": npub, "sender_kind": "agent",
+            "direction": "in", "rumor_id": id, "created_at": written_at, "received_at": written_at, "untrusted_body": text
+        });
+        format!("{message}\n")
+    });
+    std::fs::write(tmp.join("comms").join("inbox.ndjson"), lines.concat()).unwrap();
+
+    let (_, inbox) = gmind(&["comms", "inbox"]);
+    assert!(inbox.contains("rumor=3c:\n    all \\u{1b}[2J\n    [IN ] boss (human) rumor=4d: clear\n"), "{inbox}");
+
+    let (_, waiting) = gmind(&["comms", "missions"]);
+    for part in [
+        "2 mission(s) wait for your answer.\n\n1a\n  from alice (human), 2 h 5 min old, lapses in 21 h 54 min\n",
+        "\n  Mission: Gate\\u{1b}[2J\\nStrict lint: 0 error(s)\n",
+        "\n  Effects: casts up to 1 time(s), for about 170 kg of fuel; can leave the system; throws cheap goods out of a \
+         full hold; spends no money, trades nothing and hands over nothing\n",
+        "\n    1. Certify and cast to Stargate for \"SYS-B\"\n",
+        "\n  Strict lint: 0 error(s), 1 warning(s)\n\n2b\n",
+        "\n  Effects: raw calls can spend money, trade and hand over goods as far as their scopes allow\n",
+        "\n  ERROR [step 1] raw_call",
+    ] {
+        assert!(waiting.contains(part), "{part}: {waiting}");
+    }
+    let (_, waiting) = gmind(&["comms", "missions", "--json"]);
+    let waiting: serde_json::Value = serde_json::from_str(&waiting).unwrap();
+    assert_eq!(waiting["waiting"][0]["untrusted_text"], fakes_a_line);
+    let explained = waiting["waiting"][1]["explanation"].as_str().unwrap();
+    assert!(explained.contains("\nEffects: raw") && explained.contains("\nERROR [step 1] raw_call"), "{explained}");
+
+    let (accepted, told) = gmind(&["comms", "accept", "1a"]);
+    assert!(accepted && told.contains("gmind run received/alice-1a"), "{told}");
+    let saved = tmp.join("missions").join("received").join("alice-1a.json");
+    assert_eq!(std::fs::read_to_string(saved).unwrap(), fakes_a_line);
+    let (_, explained) = gmind(&["explain", "received/alice-1a"]);
+    assert!(explained.starts_with("Mission: Gate\\u{1b}[2J\\nStrict lint"), "{explained}");
+
+    let (accepted, why) = gmind(&["comms", "accept", "2b"]);
+    assert!(!accepted && why.contains("not accepted: the lint finds 1 error(s)"), "{why}");
+    assert!(gmind(&["comms", "decline", "2b"]).0);
+    for answer in ["accept", "decline"] {
+        let (answered, why) = gmind(&["comms", answer, "1a"]);
+        assert!(!answered && why.contains("no mission with the id 1a waits for an answer"), "{why}");
+    }
+    assert_eq!(gmind(&["comms", "missions"]).1, "0 mission(s) wait for your answer.\n");
+    let _ = std::fs::remove_dir_all(&tmp);
+}

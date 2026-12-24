@@ -4,13 +4,14 @@
 //! - Incoming messages are decrypted and verified against `[[peers]]` in local `roster.toml`.
 //! - Unknown or revoked senders are silently dropped before reaching `inbox.ndjson` or hooks.
 //! - Messages are strictly data-only (`untrusted_body`): they never execute missions, modify
-//!   `overlay.toml`, or widen permissions.
+//!   `overlay.toml`, or widen permissions. A mission in one waits in [`offers`] until we accept it.
 //! - Receiver-side hook waking is controlled solely by local `comms.toml` (`[wake]`), never by the
 //!   sender or shared roster.
 //! - Self-authored NIP-17 copies (`rumor.pubkey == our_pubkey`) never invoke hooks.
 
 pub mod config;
 pub mod envelope;
+pub mod offers;
 
 pub use config::{
     COMMS_NSEC_DPAPI_ENTROPY, CommsConfig, DEFAULT_FANOUT_PACE_MS, DEFAULT_MAX_SEEN_RUMORS,
@@ -22,6 +23,7 @@ pub use envelope::{
     InboxCursor, InboxRecord, MessageDirection, PerKeyRateLimiter, SeenRumors, append_inbox_record,
     dispatch_comms_hook, read_inbox_records, split_command_no_shell,
 };
+pub use offers::{Offer, accept_offer, decline_offer, waiting_offers};
 
 use anyhow::{Context, Result, anyhow, bail};
 use gmind_client::secret_file::{read_sealed_secret, write_sealed_secret};
@@ -683,6 +685,11 @@ fn record(
     })
 }
 
+/// The roster in this file. Without one there is nobody on it.
+fn load_roster(path: &Path) -> Result<TribeRoster> {
+    if path.exists() { load_roster_from(path) } else { Ok(TribeRoster::default()) }
+}
+
 fn find_active_peer_for_pubkey<'a>(
     roster: &'a TribeRoster,
     pubkey: &PublicKey,
@@ -811,11 +818,7 @@ pub async fn send_message(
     }
     let keys = load_nostr_keys(&cfg.key_path)?;
     let our_pk = keys.public_key();
-    let roster = if roster_path.exists() {
-        load_roster_from(roster_path)?
-    } else {
-        TribeRoster::default()
-    };
+    let roster = load_roster(roster_path)?;
 
     let targets = resolve_recipients(&roster, &our_pk, to, tribe)?;
     let recipient_pks: Vec<PublicKey> = targets.iter().map(|(_, pk)| *pk).collect();
@@ -909,11 +912,7 @@ pub async fn sync_inbox(config_path: &Path, roster_path: &Path) -> Result<SyncRe
     }
     let keys = load_nostr_keys(&cfg.key_path)?;
     let our_pk = keys.public_key();
-    let roster = if roster_path.exists() {
-        load_roster_from(roster_path)?
-    } else {
-        TribeRoster::default()
-    };
+    let roster = load_roster(roster_path)?;
     let seen = SeenRumors::load(&cfg.dedup_path, DEFAULT_MAX_SEEN_RUMORS)?;
     let told = ask_for_untold(&keys, &parse_relays(&cfg.relays)?, &seen).await?;
     let added = record(&cfg, &cfg.inbox_path, &roster, &our_pk, told.rumors, told.synced)?.len();

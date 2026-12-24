@@ -5656,9 +5656,9 @@ async fn a_plan_refuses_more_than_a_run() {
     let of_this_ship = json!({"do": "craft", "module_id": PRINTER_ID, "recipe_id": 300});
     for (step, in_a_run, in_a_plan) in [
         (step(json!({})), None, None),
-        (step(json!({"accept_risk": true})), Some("refuses to widen safety limits"), Some("[step 0] risk_override")),
-        (step(json!({"parked_ok": 1})), Some("refuses to widen safety limits"), Some("[step 0] risk_override")),
-        (of_this_ship, None, Some("[step 0] non_portable_id")),
+        (step(json!({"accept_risk": true})), Some("refuses to widen safety limits"), Some("[step 1] risk_override")),
+        (step(json!({"parked_ok": 1})), Some("refuses to widen safety limits"), Some("[step 1] risk_override")),
+        (of_this_ship, None, Some("[step 1] non_portable_id")),
     ] {
         let (mut game, _) = game_at_rest();
         game.printer.borrow_mut().job_s = Some(5.0);

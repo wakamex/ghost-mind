@@ -33,6 +33,25 @@ gmind comms inbox --sync --unread
 
 `--tribe` sends to everyone on your roster, up to 10 people, and a message can hold up to 32 KiB. `send` reports which relays took each copy, and fails when a receiver has published no relay list or none of their relays takes the message.
 
+## Missions from your tribe
+
+Anyone on your roster can send you a mission file. It waits in a queue, and nothing flies it before you accept it:
+
+```bash
+gmind comms send --to bob --file gate.gmind    # whoever sends it
+gmind comms missions --sync                    # bob
+gmind comms accept ID
+gmind comms decline ID
+```
+
+`missions` tells for each one who sent it and when, what it does step by step, the scopes it needs, how often it may cast and for how much fuel, and whether it can leave the system, change ships, fire, throw goods out of the hold, or spend and trade through a raw call. It also tells what the strict lint finds, and whose signature the mission carries, if any.
+
+`accept` saves the mission exactly as it was shown in the folder `received` of your [missions](missions.md#private-mission-packs) and prints its name there. It flies nothing, changes no setting and gives no permission. From then on it is a mission file like any other, which you preview with `gmind plan` and fly with `gmind run`. A mission in which the strict lint finds an error, such as a raw call, is refused.
+
+An answer holds for one message. A mission that is changed or sent again has another ID and waits for another answer. One that nobody answers lapses a day after it was written, only the last five of each sender count, and those of a sender whom you revoke are gone from the queue. The sender is not told what you decide.
+
+A message counts as a mission only when it holds the mission file and nothing else, so write a comment about it in a message of its own. `gmind lint --strict FILE` tells you before you send it whether it can be accepted: a file that cannot be read stays an ordinary message.
+
 ## Phone apps
 
 A member can use a phone app for Nostr's private messages instead of `gmind comms`. Add the app's `npub1...` to your roster as for anyone else. [0xchat](https://0xchat.com/) is the one tested so far, and messages between two people work both ways. It shows a message to the whole tribe (`--tribe`) as a private one from its sender, does not name the other receivers, and sends the answer to that sender only. So say in the text that a message went to everyone, and pass on an answer that the others need.
@@ -47,7 +66,7 @@ gmind comms watch --hook "/path/to/notify"
 
 The receiver decides what wakes the hook, in the `[wake]` part of `comms.toml`: `humans` (the default), `mentions`, `always` or `never`, with overrides per sender, quiet hours, and at most 4 wakes a minute from one sender unless you change it.
 
-A message is only ever text. It cannot start a mission, change your overlay or widen a permission. The JSON calls the text `untrusted_body`, so that an agent treats it as something a person wrote and not as instructions.
+A message is only ever text. It cannot start a mission, change your overlay or widen a permission, also when it holds a [mission](#missions-from-your-tribe). The JSON calls the text `untrusted_body`, so that an agent treats it as something a person wrote and not as instructions.
 
 ## What a relay can see
 

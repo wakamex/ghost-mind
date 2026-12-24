@@ -107,6 +107,8 @@ gmind plan tribe-missions/my-mission --out run.plan.json
 gmind run run.plan.json
 ```
 
+A member of your tribe can also send you a single mission as a message. It [waits until you accept it](comms.md#missions-from-your-tribe), and then stands under `received/`.
+
 ## Stacking
 
 `explain`, `plan` and `run` take several missions at once, the most urgent first, so that a batch of prints goes on beside a flight without a mission file that splices the two:

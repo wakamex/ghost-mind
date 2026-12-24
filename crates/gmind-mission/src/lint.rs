@@ -36,7 +36,7 @@ pub struct Diagnostic {
 
 impl fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let place = self.step.map_or("mission".into(), |step| format!("step {step}"));
+        let place = self.step.map_or("mission".into(), |step| format!("step {}", step + 1));
         write!(f, "[{place}] {}: {}", self.code, self.message)
     }
 }

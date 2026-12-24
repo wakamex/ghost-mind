@@ -2,7 +2,9 @@
 //! strict ASCII plain-text `.gmind` missions with top-of-file permission blocks, bounded
 //! parameters, requirements, canonical formatting, SHA-256 hashing, and plain-English explanation.
 
+use crate::exec::jump::most_casts;
 use crate::lint::{Diagnostic, Severity};
+use crate::overlay::LocalOverlay;
 use crate::step::{
     AssemblyTarget, CategoryTarget, MissionStep, ModuleTarget, STEP_DOCS, ShipItemIdTarget, Step, Target,
     TypeTarget, deserialize_steps, parse_mission_values, refuse_old_field,
@@ -2125,12 +2127,12 @@ fn format_plain_target(t: &Target) -> Result<String> {
     }
 }
 
-/// Produces a concise plain-English explanation of a mission, highlighting non-routine scopes
-/// and actions above `routine_scopes`.
-pub fn explain_mission(mission: &Mission, routine_scopes: &[String]) -> Result<String> {
+/// Produces a concise plain-English explanation of a mission: the scopes and actions it uses, with those scopes set off
+/// that this overlay does not call routine, what it costs and brings about, and its steps.
+pub fn explain_mission(mission: &Mission, overlay: &LocalOverlay) -> Result<String> {
     let hash = mission_sha256(mission)?;
     let (used_scopes, used_actions) = derive_mission_permissions(&mission.steps);
-    let elevated = beyond_routine(&used_scopes, routine_scopes);
+    let elevated = beyond_routine(&used_scopes, &overlay.routine_scopes);
 
     let mut out = Vec::new();
     out.push(format!(
@@ -2176,11 +2178,45 @@ pub fn explain_mission(mission: &Mission, routine_scopes: &[String]) -> Result<S
         }
         out.push(format!("Requires: {}", reqs.join(", ")));
     }
+    out.push(format!("Effects: {}", effects(&mission.steps, overlay.fuel.effective_per_cast_kg())));
     out.push("Steps:".into());
     for (idx, ms) in mission.steps.iter().enumerate() {
         out.push(format!("  {}. {}", idx + 1, describe_step(&ms.step)));
     }
-    Ok(out.join("\n"))
+    Ok(out.iter().map(|line| printable(line)).collect::<Vec<_>>().join("\n"))
+}
+
+/// What the steps of a mission cost and bring about, for a pilot who has to decide whether to fly it.
+fn effects(steps: &[MissionStep], per_cast_kg: f64) -> String {
+    let has = |is: fn(&Step) -> bool| steps.iter().any(|step| is(&step.step));
+    let casts = most_casts(steps, 0);
+    let calls = has(|step| matches!(step, Step::Call { .. }));
+    let effects = [
+        (casts > 0, format!("casts up to {casts} time(s), for about {:.0} kg of fuel", casts as f64 * per_cast_kg)),
+        (has(|step| matches!(step, Step::GoHome { .. })), "casts to each gate on the way home, and then home".into()),
+        (has(|step| matches!(step, Step::WreckRound { .. })), "casts between its lookouts while the fuel lasts".into()),
+        (has(Step::leaves_system), "can leave the system".into()),
+        (has(|step| matches!(step, Step::BoardShip { .. })), "changes to another ship and leaves this one there".into()),
+        (
+            has(|step| matches!(step, Step::LootNearby { .. } | Step::WreckRound { .. })),
+            "throws cheap goods out of a full hold".into(),
+        ),
+        (has(|step| matches!(step, Step::KiteDrill { .. })), "fires at raiders".into()),
+        (calls, "raw calls can spend money, trade and hand over goods as far as their scopes allow".into()),
+        (!calls, "spends no money, trades nothing and hands over nothing".into()),
+    ];
+    let effects = effects.into_iter().filter_map(|(applies, effect)| applies.then_some(effect));
+    effects.collect::<Vec<_>>().join("; ")
+}
+
+/// A line of text that somebody else may have written, without anything that breaks the line, moves the cursor or turns
+/// the direction of the text.
+pub fn printable(line: &str) -> String {
+    let mut printable = String::new();
+    for c in line.chars() {
+        if matches!(c, '"' | '\'' | '\\') { printable.push(c) } else { printable.extend(c.escape_debug()) }
+    }
+    printable
 }
 
 /// The scopes that the pilot's overlay does not call routine. When it names none, `observe` and `nav` are.
@@ -2637,6 +2673,43 @@ uninstall "Leap Booster"
     }
 
     #[test]
+    fn an_explanation_tells_what_a_mission_costs_and_brings_about() {
+        const NOTHING: &str = "spends no money, trades nothing and hands over nothing";
+        const THROWS: &str = "throws cheap goods out of a full hold";
+        let mut overlay = LocalOverlay::default();
+        overlay.fuel.per_cast_fuel_kg = Some(200.0);
+        let (cast, home) = (r#"{"do": "cast", "point": [9e9, 0, 0]}"#, r#"{"do": "go_home"}"#);
+        let extract = r#"{"do": "extract"}"#;
+        let call = r#"{"do": "call", "command": "stop"}"#;
+        for (steps, effects) in [
+            (r#"{"do": "wait", "seconds": 5}"#.into(), NOTHING.to_owned()),
+            ([cast, extract, cast].join(", "), format!("casts up to 3 time(s), for about 600 kg of fuel; {NOTHING}")),
+            (
+                [cast, home].join(", "),
+                format!(
+                    "casts up to 1 time(s), for about 200 kg of fuel; casts to each gate on the way home, and then home; \
+                     can leave the system; {NOTHING}"
+                ),
+            ),
+            (
+                r#"{"do": "wreck_round", "lookouts": [{"point": [0, 0, 0], "beacons": [[9e5, 0, 0]]}]}"#.into(),
+                format!("casts between its lookouts while the fuel lasts; {THROWS}; {NOTHING}"),
+            ),
+            (r#"{"do": "loot_nearby"}"#.into(), format!("{THROWS}; {NOTHING}")),
+            (
+                r#"{"do": "board_ship", "target": {"assembly": "Barge 1"}}"#.into(),
+                format!("changes to another ship and leaves this one there; {NOTHING}"),
+            ),
+            (r#"{"do": "kite_drill", "weapon": "Railgun"}"#.into(), format!("fires at raiders; {NOTHING}")),
+            (call.into(), "raw calls can spend money, trade and hand over goods as far as their scopes allow".into()),
+        ] {
+            let mission = parse_mission_doc_str(&declared(&format!("[{steps}]"))).unwrap();
+            let explanation = explain_mission(&mission, &overlay).unwrap();
+            assert!(explanation.contains(&format!("\nEffects: {effects}\nSteps:\n")), "{steps}: {explanation}");
+        }
+    }
+
+    #[test]
     fn round_trips_cast_jump_harvest_and_craft_plain_text() {
         let src = r#"
 mission "Gate Mine and Craft"
@@ -2660,7 +2733,7 @@ shade
         let reparsed = parse_mission_doc_str(&formatted).unwrap();
         assert_eq!(mission_sha256(&m).unwrap(), mission_sha256(&reparsed).unwrap());
 
-        let explanation = explain_mission(&m, &[]).unwrap();
+        let explanation = explain_mission(&m, &LocalOverlay::default()).unwrap();
         assert!(explanation.contains("Certify and cast to Stargate for \"System Beta\""));
         assert!(explanation.contains("Approach and jump Stargate to \"System Beta\""));
         assert!(explanation.contains("Mine \"Bone\" asteroids"));
@@ -2696,7 +2769,7 @@ shade
         let formatted = format_mission_text(&m).unwrap();
         let reparsed = parse_mission_doc_str(&formatted).unwrap();
         assert_eq!(mission_sha256(&m).unwrap(), mission_sha256(&reparsed).unwrap());
-        let explanation = explain_mission(&m, &[]).unwrap();
+        let explanation = explain_mission(&m, &LocalOverlay::default()).unwrap();
         assert!(explanation.contains("  1. Merge with the Keeper's Assemblies for a Thruster"), "{explanation}");
     }
 
@@ -2744,7 +2817,7 @@ go_home system_id=30000001 system="SYS-HOME" point=10000,20000,-30000 refuel=fal
         let reparsed = parse_mission_doc_str(&formatted).unwrap();
         assert_eq!(mission_sha256(&m).unwrap(), mission_sha256(&reparsed).unwrap());
 
-        let explanation = explain_mission(&m, &[]).unwrap();
+        let explanation = explain_mission(&m, &LocalOverlay::default()).unwrap();
         assert!(explanation.contains("Route home to configured [fuel] home"));
         assert!(explanation.contains("Route home to system \"SYS-HOME\" (30000001)"));
     }

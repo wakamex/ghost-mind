@@ -667,7 +667,7 @@ mod tests {
         let repeats = r#"{"do": "wreck_round", "lookouts": [{"point": [9e9, 0, 0]}], "repeat": true}"#;
         assert!(error(&stack(&[("a", &[repeats])])).contains("only the daemon does"));
         let raw_call = r#"{"do": "call", "command": "stop"}"#;
-        assert!(error(&stack(&[("a", &[raw_call])])).contains("[step 0] raw_call"));
+        assert!(error(&stack(&[("a", &[raw_call])])).contains("[step 1] raw_call"));
         assert!(error(&stack(&[("a", &[WAIT]), ("b", &[raw_call])])).starts_with("mission \"b\": "));
         assert!(error(&stack(&[("a", &[WAIT]), ("a", &[FLY])])).contains("two missions are named \"a\""));
         let mut for_safety = stack(&[("a", &[WAIT])]);

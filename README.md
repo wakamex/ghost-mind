@@ -10,7 +10,7 @@ ghost-mind is built so that you don't have to trust its author. Every tribe gets
 - Local: it runs on your machine and talks to your own game client. There is no ghost-mind server or account.
 - Private: your missions and your [threat list](docs/daemon.md#threat-list), which says who is dangerous and what they shoot with, stay in your own files. A tribe can share both through a private git repository.
 - Encrypted messages: `gmind comms` goes through public [Nostr](https://nostr.com/) relays, which you can swap for your own. Relays can't read a message, but they can see [who receives it and when it arrives](docs/comms.md#what-a-relay-can-see).
-- Your call: it updates only when you run `gmind update`. A mission has to declare what it may do, and is refused if it doesn't or if its steps go beyond that.
+- Your call: it updates only when you run `gmind update`. A mission has to declare what it may do, and is refused if it doesn't or if its steps go beyond that. One that a member of your tribe sends you [waits until you accept it](docs/comms.md#missions-from-your-tribe).
 
 Not there yet: ghost-mind has one maintainer and no outside review. If your tribe wants to change that, see [CONTRIBUTING.md](CONTRIBUTING.md).
 

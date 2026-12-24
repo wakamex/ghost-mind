@@ -90,7 +90,7 @@ pub use mission::{
     Mission, MissionDiff, ParamSpec, ParamType, PermissionBlock, Requirements,
     check_mission_permissions, derive_mission_permissions, diff_missions, explain_mission,
     format_mission_diff, format_mission_text, mission_sha256, parse_mission_doc_file,
-    parse_mission_doc_str, parse_mission_with_params, step_required_scopes, verify_safe_ascii,
+    parse_mission_doc_str, parse_mission_with_params, printable, step_required_scopes, verify_safe_ascii,
 };
 pub use overlay::{
     AvoidZone, CastCapability, DEFAULT_ARMED_UNKNOWN_RADIUS_M, DEFAULT_OPPORTUNIST_PARKED_RADIUS_M,
