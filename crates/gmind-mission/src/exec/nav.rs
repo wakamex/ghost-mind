@@ -670,7 +670,8 @@ async fn travel(
     let mut hops = 0usize;
     let mut leaps_used = 0usize;
     let max_hops = 8usize;
-    // A Leap beside the body that ended out of reach of it may do so again, so the rest of the way takes none.
+    // A Leap beside the body that ended out of reach of it may do so again, so the rest of the way takes none. One that
+    // had to go aside has not been there yet.
     let mut passed = false;
     let mut leg_from_m = 0.0;
     let mut leg_since = tokio::time::Instant::now();
@@ -801,7 +802,6 @@ async fn travel(
 
         let leap = match (leap_id, beside) {
             (Some(id), Some(Beside { aim, done_within_m })) => {
-                passed = true;
                 Some(LeapLeg::resting(client, id, aim, done_within_m, ctx.options).await)
             }
             (Some(id), None) => Some(LeapLeg::toward(client, id, leg_target, gap_m, ctx.options).await),
@@ -817,6 +817,7 @@ async fn travel(
         if let Some(ref mut leap) = leg.leap {
             leap.release(client).await;
             leaps_used += usize::from(leap.engaged());
+            passed |= leap.passes();
         }
         flown?;
     }
@@ -1781,14 +1782,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn after_a_leap_around_a_rock_the_next_one_ends_in_reach_of_the_wreck() {
         // The hook does not know of the rock.
-        let set = |game: &mut LeapGame| {
-            game.rock = Some((add(game.position, [18_000.0, 0.0, -24_000.0]), 3_000.0));
-            game.sunny_k = 200.0;
-        };
-        let game = go_to_a_wreck(r#"{"kind":"clear"}"#, 80_000.0, set).await;
-        let last_m = norm(sub(game.wrecks[0].2, game.flown_from.last().unwrap().1));
-        assert!(game.engaged.len() > 1, "{} Leap", game.engaged.len());
-        assert!(last_m >= MULTIHOP_LEAP_MIN_M, "flew the last {last_m:.0} m at sublight speed");
+        for (distance_m, rock_m, radius_m, most_s) in [(80e3, 30e3, 3e3, 55.0), (14_500.0, 2_700.0, 500.0, 30.0)] {
+            let set = |game: &mut LeapGame| {
+                game.rock = Some((add(game.position, scale([0.6, 0.0, -0.8], rock_m)), radius_m));
+                game.sunny_k = 200.0;
+            };
+            let game = go_to_a_wreck(r#"{"kind":"clear"}"#, distance_m, set).await;
+            let from_m = game.flown_from.iter().map(|(_, from)| norm(sub(game.wrecks[0].2, *from))).collect::<Vec<_>>();
+            // One flight turns the ship to the wreck, one aside, and the last one to the wreck again.
+            assert_eq!((game.engaged.len(), from_m.len()), (2, 3), "{distance_m} m: flights from {from_m:.0?} m");
+            assert!(game.time_s < most_s, "{distance_m} m: {:.1} s", game.time_s);
+        }
     }
 
     #[cfg(unix)]

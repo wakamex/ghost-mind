@@ -222,6 +222,11 @@ impl LeapLeg {
         self.engaged
     }
 
+    /// Whether the leg goes to where it was meant to pass, and has not had to go aside.
+    pub(crate) fn passes(&self) -> bool {
+        self.done_within_m > 0.0
+    }
+
     /// Where the ship coasts, once it is slow enough for passing a place to count as arriving there.
     pub(crate) fn slow_at(&self) -> Option<Vec3> {
         (self.phase == Phase::Coast && self.speed_mps < COASTED_MPS).then_some(self.position)
@@ -284,7 +289,9 @@ impl LeapLeg {
                         self.order_turn(client, true).await?;
                         return Ok(LegState::Refused(anyhow!("something is in the way of the Leap")));
                     };
+                    // From there the next leg goes on, so the ship need not come to rest first.
                     self.target = add(position, scale(aside, norm(to_target)));
+                    (self.done_within_m, self.spare_s) = (0.0, RELEASE_SPARE_S);
                     self.swings_in = false;
                     self.patience = Patience::new(TURN_LOOKS, TURN_LOOK);
                     self.order_turn(client, false).await?;
