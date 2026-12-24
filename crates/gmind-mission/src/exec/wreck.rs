@@ -264,12 +264,14 @@ async fn cast_if_far(
     over_m: f64,
     refuel: bool,
     options: &RunOptions,
-    ctx: &ExecContext<'_>,
+    ctx: &mut ExecContext<'_>,
 ) -> Result<bool> {
     let ship = client.call("get_ship_state", json!({})).await?;
     let here = parse_vec3(&ship["position"]).context("ship position unavailable")?;
     let is_far = norm(sub(point, here)) > over_m;
     if is_far {
+        // An order to load fuel can hold up the goods of a loot until the game refuses it, which takes 10 s.
+        see_emptied(client, None, ctx).await?;
         let landing = add(point, scale(safe_unit_toward(point, here), short_m));
         let baseline = ctx.baseline_hull_damage;
         Box::pin(cast_near(client, None, Some(landing), None, refuel, baseline, options)).await?;
@@ -940,7 +942,7 @@ mod tests {
             ("far", "Spawn Container", add(garden, [0.0, 0.0, -250_000.0])),
         ];
         // Three casts leave 605 kg, and the floor (530 kg) would stop a fourth unless it goes home.
-        game.fuel_kg = 1_100.0;
+        (game.fuel_kg, game.tank_kg, game.hold_kg) = (900.0, 999.0, 200.0);
         let out = round(&mut game, &[garden, second], home).await;
         assert_eq!((&out["total_looted"], &out["returned"]), (&json!(2), &json!(true)), "{out}");
         assert_eq!(game.casts.len(), 4, "{:?}", game.casts);
@@ -948,6 +950,7 @@ mod tests {
         let beside_m = norm(sub(game.casts[1], game.wrecks[1].2));
         assert!((beside_m - 1_680.0).abs() < 1.0, "cast to {beside_m:.0} m from the wreck");
         assert!(game.longest_flight_m <= DEFAULT_CAST_OVER_M, "{} m flown", game.longest_flight_m);
+        assert_eq!(game.calls["refuel"], 2, "once as it sets out and once after the first cast");
     }
 
     #[tokio::test(start_paused = true)]

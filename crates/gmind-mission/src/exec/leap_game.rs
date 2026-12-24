@@ -108,6 +108,9 @@ const EMPTIED_S: f64 = 3.0;
 const OPENED_S: f64 = 0.3;
 /// Time to loot, to load fuel, or to throw something out, which the game asks to confirm.
 const CARGO_S: f64 = 3.0;
+/// How long the game takes to refuse an order to load fuel while the goods of a loot are on their way. The real one
+/// refuses about one in ten of them.
+const FUEL_LOCKED_S: f64 = 10.0;
 /// A stack of junk, of which every wreck holds one.
 const JUNK_M3: f64 = 24.0;
 const GATE_REACH_M: f64 = 2_500.0;
@@ -1671,6 +1674,10 @@ impl LeapGame {
             "list_cargo" if self.hold_kg > 0.0 => {
                 json!({"items": [{"item_id": 5_003, "type_name": "D-Fuel", "quantity": self.hold_kg}]})
             }
+            "refuel" if !self.emptying.is_empty() => {
+                let why = "The game refused it (CustomNotify); the same call fails again until the situation changes";
+                return Some(Err(anyhow!(GameError::new(-32000, "client", why))));
+            }
             "refuel" if self.hold_kg > 0.0 => {
                 let amount = self.hold_kg.min(self.tank_kg - self.fuel_kg);
                 (self.fuel_kg, self.hold_kg) = (self.fuel_kg + amount, self.hold_kg - amount);
@@ -2203,7 +2210,8 @@ async fn call_on(link: &mut impl Reach, command: &str, arguments: Value) -> Resu
     pass_on(link, held_s).await;
     // A Leap engages at once, and the game answers when the ship shows it. A printer is as quick, and only a wreck that is
     // in view when the order comes can be looted.
-    let is_at_once = matches!(command, "activate_module" | "start_job" | "collect_output" | "loot");
+    let is_at_once = matches!(command, "activate_module" | "start_job" | "collect_output" | "loot")
+        || takes_s == FUEL_LOCKED_S;
     pass_on(link, if is_at_once { 0.0 } else { takes_s }).await;
     hear(link).await?;
     let reply = link.on(|game, wire| {
@@ -2352,6 +2360,7 @@ impl LeapGame {
     /// How long the game takes for a command.
     fn takes_s(&self, command: &str) -> f64 {
         match command {
+            "refuel" if !self.emptying.is_empty() => FUEL_LOCKED_S,
             "loot" | "refuel" | "jettison" => CARGO_S + self.hold_slow_s,
             "start_job" => START_JOB_S + self.hold_slow_s,
             "collect_output" => COLLECT_S + self.hold_slow_s,
