@@ -386,6 +386,8 @@ pub(crate) struct LeapGame {
     /// Time and position of every Leap engagement and release.
     pub engaged: Vec<(f64, Vec3)>,
     pub released: Vec<(f64, Vec3)>,
+    /// How many Leaps the game lets start.
+    pub most_leaps: usize,
     pub stops: usize,
     pub refused_flights: usize,
     /// Time and position of every flight ordered.
@@ -725,6 +727,7 @@ impl LeapGame {
             sun_k: 560.0,
             engaged: Vec::new(),
             released: Vec::new(),
+            most_leaps: usize::MAX,
             stops: 0,
             refused_flights: 0,
             flown_from: Vec::new(),
@@ -1571,6 +1574,9 @@ impl LeapGame {
             "activate_module" if args["module_id"] == RAILGUN_ID => json!({"active": true, "issued": true}),
             "activate_module" => {
                 assert_eq!(args["module_id"], json!(LEAP_ID));
+                if self.engaged.len() >= self.most_leaps {
+                    return Some(Err(anyhow!(GameError::new(-32000, "game_error", "The game refused it"))));
+                }
                 self.end_flight("leap engaged: the Leap holds the throttle at full; release it with deactivate_module or stop");
                 self.engaged.push((self.time_s, self.position));
                 if let Some(ref file) = self.stop_file {

@@ -4,6 +4,10 @@
 //! So the nose has to rest on the line before the Leap starts, and the Leap has to be released a
 //! coasting distance before the point. Neither the guided flight ending nor a repeated `fly_to`
 //! (which the game refuses while a Leap runs) says anything about arrival.
+//!
+//! From full speed a ship coasts for some 12 s until it is slow enough. A leg that passes a place, such as a wreck, gets
+//! there some 5 s sooner by braking: it holds the Leap for about 1 s longer, turns the ship round when it has let go, and
+//! Leaps back for as long.
 
 use crate::daemon::NeedsAnswers;
 use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, order_flight};
@@ -55,6 +59,11 @@ const RELEASE_HORIZON_S: f64 = 2.5;
 const RELEASE_DELAY_S: f64 = 0.11;
 /// Allowed on top where a late release must not bring the ship closer than planned.
 const RELEASE_SPARE_S: f64 = 0.19;
+/// From letting go of a Leap until the one back starts, at the least. The turn takes nearly all of it, and turns from 160
+/// degrees on took 4.5 to 5.4 s.
+const TURN_BACK_S: f64 = 4.5;
+/// The ship brakes only when that saves this much, because some turns take 1 s longer.
+const BRAKE_PAYS_S: f64 = 2.0;
 /// A ship whose speed or speed limit is lower than this after `STALLED_LOOKS` is not leaping.
 pub(crate) const LEAPING_MPS: f64 = 500.0;
 const STALLED_LOOKS: u32 = 10;
@@ -64,6 +73,14 @@ const AT_REST_MPS: f64 = 20.0;
 const COAST_LOOKS: usize = 40;
 /// Coasting time constant used when the ship's mass cannot be read. High is early, which is safe.
 const FALLBACK_TAU_S: f64 = 4.0;
+
+/// A second Leap, back against the motion.
+#[derive(Debug, Clone, Copy)]
+struct Brake {
+    /// Where the ship would come to rest without it, which is past the target.
+    rest: Vec3,
+    leap_mps: f64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -142,6 +159,8 @@ pub(crate) struct LeapLeg {
     swings_in: bool,
     /// It does not engage before the caller takes this back, but turns onto its line until then.
     pub(crate) is_held: bool,
+    /// Set from when the ship lets go of its first Leap to brake with another.
+    brake: Option<Brake>,
     /// The way was seen to be free up to this far from `target`.
     unseen_m: f64,
     pub(crate) tau_s: f64,
@@ -186,6 +205,7 @@ impl LeapLeg {
             is_away: false,
             swings_in: false,
             is_held: false,
+            brake: None,
             unseen_m: 0.0,
             tau_s,
             inertia_times: 1.0,
@@ -295,6 +315,7 @@ impl LeapLeg {
         match self.phase {
             Phase::Turn => {
                 let forward = heading()?;
+                let to_target = sub(self.turns_to(), position);
                 let line = normalize(to_target).unwrap_or(scale(forward, -1.0));
                 let off_line = |way: Vec3| dot(line, way).clamp(-1.0, 1.0).acos();
                 let off = off_line(forward);
@@ -309,8 +330,10 @@ impl LeapLeg {
                 } else {
                     (swing.is_some() && off.max(swings_off) <= ON_LINE_RAD, STRAIGHT_AHEAD_RAD)
                 };
-                // Whoever only opens range does not even turn to a line with something near it.
+                // Whoever only opens range does not even turn to a line with something near it. A Leap back only slows
+                // the ship down, so what stands on its line is not in the way.
                 if (is_ready || (self.swings_in && last_look.is_none()))
+                    && self.brake.is_none()
                     && let Ok(around) = look_around(client, norm(to_target) - self.stop_short_m).await
                     && let Some((_, met)) = around.blocked.iter().find(|(way, _)| off_line(*way) <= near_rad)
                 {
@@ -350,10 +373,22 @@ impl LeapLeg {
                         // The game brakes a turn evenly, so the root of the angle runs out at an even pace.
                         self.turn.due(off.sqrt(), TURN_LOOK)
                     };
-                    return Ok(if self.patience.lasts(wait) { LegState::Flying(wait) } else { LegState::Over });
+                    return Ok(if self.patience.lasts(wait) {
+                        LegState::Flying(wait)
+                    } else if self.brake.is_some() {
+                        self.coast_past(client, "the ship does not turn round to brake").await
+                    } else {
+                        LegState::Over
+                    });
                 }
                 if self.is_held {
                     return Ok(LegState::Ready);
+                }
+                if let Some(Brake { leap_mps, .. }) = self.brake {
+                    let velocity = parse_vec3(&ship["velocity"]).unwrap_or_default();
+                    let way = sub(self.target, position);
+                    let hold_s = leap_hold_left_s(way, velocity, forward, leap_mps, self.tau_s);
+                    return Ok(self.leap_back(client, hold_s).await);
                 }
                 self.unseen_m = norm(to_target) - LONGEST_LOOK_M;
                 self.start = Some((Instant::now(), position, speed));
@@ -389,6 +424,8 @@ impl LeapLeg {
                 }
                 let seen_s = left_s(self, self.unseen_m + SHORTEST_STOP_M);
                 let left_s = left_s(self, self.stop_short_m);
+                let brake_s = self.brake_s(position, speed, leap_mps, left_s).filter(|_| pushing);
+                let left_s = left_s + brake_s.unwrap_or(0.0);
                 let is_unseen = self.is_unseen();
                 let near_s = if is_unseen { 2.0 * SOON.as_secs_f64() } else { RELEASE_HORIZON_S };
                 if pushing && left_s > near_s {
@@ -401,6 +438,13 @@ impl LeapLeg {
                 if !pushing {
                     let left = sub(to_target, scale(velocity, self.tau_s));
                     self.ends_elsewhere("the Leap gives no thrust", norm(left), &Value::Null);
+                }
+                if let Some(brake_s) = brake_s {
+                    // The ship would come to rest level with this point, beside it by what it has drifted off its line.
+                    let past = add(self.target, scale(forward, leap_mps * brake_s));
+                    let rests = add(position, scale(velocity, self.tau_s));
+                    let rest = add(rests, scale(forward, dot(sub(past, rests), forward)));
+                    return Ok(self.turn_back(client, Brake { rest, leap_mps }).await);
                 }
                 self.release(client).await;
                 Ok(LegState::Coasting(coast_due(speed, COASTED_MPS, self.tau_s, COAST_LOOK)))
@@ -424,6 +468,65 @@ impl LeapLeg {
                 })
             }
         }
+    }
+
+    /// How long a Leap back has to push to leave the ship as slow as one that coasts into reach, provided that the ship
+    /// gets there sooner that way. The first Leap, due to end in `left_s`, has to be held for that much longer, because
+    /// both move the place where the ship would come to rest at the same pace.
+    fn brake_s(&self, position: Vec3, speed: f64, leap_mps: f64, left_s: f64) -> Option<f64> {
+        let reach = self.reach.as_ref()?;
+        let way = sub(self.target, position);
+        let slow_mps = (norm(way) - way_into(reach, position, way)) / self.tau_s;
+        let fades = |after_s: f64| (-after_s / self.tau_s).exp();
+        let lets_go_mps = |later_s: f64| leap_mps - (leap_mps - speed) * fades(left_s.max(0.0) + later_s);
+        let mut brake_s = 0.0;
+        for _ in 0..3 {
+            let turned_mps = lets_go_mps(brake_s) * fades(TURN_BACK_S);
+            brake_s = self.tau_s * ((turned_mps + leap_mps) / (slow_mps + leap_mps)).ln();
+        }
+        let coast_s = self.tau_s * (lets_go_mps(0.0) / slow_mps).ln();
+        (coast_s - TURN_BACK_S - 2.0 * brake_s > BRAKE_PAYS_S).then_some(brake_s)
+    }
+
+    /// Where the nose has to point: at the target, or for a Leap back from its rest along the line to there.
+    fn turns_to(&self) -> Vec3 {
+        self.brake.map_or(self.target, |Brake { rest, .. }| {
+            add(rest, scale(normalize(sub(self.target, rest)).unwrap_or_default(), LONGEST_LOOK_M))
+        })
+    }
+
+    /// Lets go of the Leap and turns the ship round for one back.
+    async fn turn_back(&mut self, client: &mut impl GhostClient, brake: Brake) -> LegState {
+        self.release(client).await;
+        self.brake = Some(brake);
+        // A refused order goes out again after the next look.
+        let _ = self.order_turn(client, false).await;
+        self.enter(Phase::Turn);
+        (self.patience, self.sent_again) = (Patience::new(TURN_LOOKS, TURN_LOOK), false);
+        LegState::Flying(TURN_LOOK)
+    }
+
+    /// Leaps back for `hold_s`, after which the ship will come to rest at the target. That time is known before, because
+    /// the place where a coasting ship will come to rest does not change.
+    async fn leap_back(&mut self, client: &mut impl GhostClient, hold_s: f64) -> LegState {
+        let ordered = Instant::now();
+        if let Err(err) = client.call("activate_module", json!({"module_id": self.module_id})).await {
+            return self.coast_past(client, &format!("the Leap back was refused: {err:#}")).await;
+        }
+        self.enter(Phase::Hold);
+        let hold = Duration::from_secs_f64((hold_s - RELEASE_DELAY_S).max(0.0));
+        wait_out(client, hold.saturating_sub(ordered.elapsed())).await;
+        self.release(client).await;
+        LegState::Coasting(Duration::ZERO)
+    }
+
+    /// Has a ship that cannot brake coast to rest past its target.
+    async fn coast_past(&mut self, client: &mut impl GhostClient, why: &str) -> LegState {
+        let past_m = self.brake.map_or(0.0, |brake| norm(sub(self.target, brake.rest)));
+        self.ends_elsewhere(why, past_m, &Value::Null);
+        let _ = client.call("stop", json!({})).await;
+        self.enter(Phase::Coast);
+        LegState::Coasting(SOON)
     }
 
     /// Whether a part of the way that the leg flies has not been seen yet.
@@ -461,7 +564,7 @@ impl LeapLeg {
 
     /// Sends the ship toward the target with a guided flight, which turns it.
     async fn order_turn(&self, client: &mut impl GhostClient, go_around: bool) -> Result<()> {
-        let ([x, y, z], gap_m) = (self.target, self.gap_m.max(50.0));
+        let ([x, y, z], gap_m) = (self.turns_to(), self.gap_m.max(50.0));
         let flight = json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": gap_m, "go_around": go_around});
         order_flight(client, flight).await.map(drop)
     }
@@ -670,6 +773,65 @@ mod tests {
             assert!(leg.fly(&mut game, false).await);
             let left_m = norm(sub(target, game.position));
             assert!((3_600.0..=4_000.0).contains(&left_m), "{away_m} m: over {left_m:.0} m before the target");
+        }
+    }
+
+    /// Flies a leg to a target from which the ship reaches 3.3 km far.
+    async fn fly_to_pass(game: &mut LeapGame, target: Vec3) -> LeapLeg {
+        let [x, y, z] = target;
+        let flight = json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": 50.0, "go_around": false});
+        order_flight(game, flight).await.unwrap();
+        let reach = around(target, 3_300.0);
+        let mut leg = LeapLeg::resting(game, json!(LEAP_ID), target, reach, &RunOptions::default()).await;
+        assert!(leg.fly(game, false).await);
+        leg
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_brakes_with_a_leap_back_where_that_brings_it_into_reach_sooner() {
+        let start = [500_000.0, 0.0, 0.0];
+        // Without that, 20 km take 10.9 s, 45 km 17.2 s and 240 km 46.9 s. Something stands behind the start, where the
+        // ship sees it when it has turned round, or close behind the target.
+        for (way_m, most_s, leaps) in [(16e3, 9.5, 1), (20e3, 8.8, 2), (45e3, 13.5, 2), (240e3, 42.2, 2)] {
+            for (rock_m, drifts_mps) in [(-4_000.0, 0.0), (way_m + 4_000.0, 0.0), (way_m + 4_000.0, 100.0)] {
+                let target = add(start, [way_m, 0.0, 0.0]);
+                let mut game = LeapGame::new(start, target, 60.0);
+                (game.mass_kg, game.leap_mps, game.order_s) = (2.5e6, 6_996.0, 0.12);
+                game.velocity = [0.0, drifts_mps, 0.0];
+                game.rock = Some((add(start, [rock_m, 0.0, 0.0]), 2_500.0));
+                let leg = fly_to_pass(&mut game, target).await;
+                let took_s = game.time_s - game.engaged[0].0;
+                let left_m = norm(sub(target, game.position));
+                let case = format!("{way_m} m, a rock after {rock_m} m, drifts at {drifts_mps} m/s");
+                assert!(leg.passes() && left_m <= 3_300.0 && took_s < most_s, "{case}: {took_s:.1} s, {left_m:.0} m");
+                assert_eq!((game.engaged.len(), game.flown_from.len()), (leaps, leaps), "{case}");
+                game.pass(60.0).await;
+                let off_m = norm(sub(target, game.position));
+                assert!(off_m < if leaps == 1 { 700.0 } else { 250.0 }, "{case}: rests {off_m:.0} m off");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_that_cannot_brake_comes_to_rest_past_its_target() {
+        let (start, target) = ([500_000.0, 0.0, 0.0], [545_000.0, 0.0, 0.0]);
+        // The game refuses the second Leap. Or it ends flights that turn the ship, which go out again once in each turn.
+        let cases = [(1, vec![], false), (2, vec![1.0, 11.6], true), (2, vec![11.6, 12.6], false)];
+        for (most_leaps, ends_s, brakes) in cases {
+            let mut game = LeapGame::new(start, target, 60.0);
+            (game.mass_kg, game.leap_mps, game.order_s) = (2.5e6, 6_996.0, 0.12);
+            game.most_leaps = most_leaps;
+            let end = |at_s: f64| -> (f64, crate::exec::leap_game::Change) {
+                (at_s, |game| _ = game.reply("stop", &json!({})).unwrap())
+            };
+            game.later = ends_s.iter().copied().map(end).collect();
+            let leg = fly_to_pass(&mut game, target).await;
+            let past_m = game.position[0] - target[0];
+            let case = format!("{most_leaps} Leaps, flights end at {ends_s:?}: {past_m:.0} m past it");
+            assert_eq!((leg.passes(), game.engaged.len()), (brakes, 1 + usize::from(brakes)), "{case}");
+            assert_eq!(game.stops, 2 + ends_s.len(), "{case}");
+            assert!(brakes || (4_000.0..9_000.0).contains(&past_m), "{case}");
+            assert!(brakes || (norm(game.velocity) < COASTED_MPS && game.time_s < 40.0), "{case}, {:.1} s", game.time_s);
         }
     }
 

@@ -1036,7 +1036,9 @@ mod tests {
         let mut game = LeapGame::new(home, first, 72.0);
         let options = RunOptions { detour_hook, ..RunOptions::default() };
         let out = round_with(&mut game, &[first, add(first, [0.0, 0.0, 300_000.0])], home, options).await;
-        assert_eq!((game.scans.len(), game.flown_from.len()), (4, 1), "flew the rest at sublight speed: {out}");
+        // The second flight turns the ship round for the Leap that brakes it.
+        let (scans, flights, leaps) = (game.scans.len(), game.flown_from.len(), game.engaged.len());
+        assert_eq!((scans, flights, leaps), (4, 2, 2), "flew the rest at sublight speed: {out}");
     }
 
     #[cfg(unix)]

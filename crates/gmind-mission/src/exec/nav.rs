@@ -1772,18 +1772,22 @@ mod tests {
         const CLEAR: &str = r#"{"kind":"clear"}"#;
         for distance_m in [4_100.0, 5_000.0, 7_000.0, 10_000.0, 14_000.0, 80_000.0, 360_000.0] {
             for mass_kg in [900_000.0, 1_750_000.0, 2_600_000.0] {
+                // A ship that slows down slowly brakes with a second Leap, for which it turns round.
+                let slow_from_m = if mass_kg > 2.0e6 { 20_000.0 } else { 100_000.0 };
+                let leaps = if mass_kg > 1.0e6 && distance_m > slow_from_m { 2 } else { 1 };
                 for order_s in [0.05, 0.11, 0.2, 0.25] {
                     let set = |game: &mut LeapGame| (game.mass_kg, game.order_s) = (mass_kg, order_s);
                     let mut game = go_to_a_wreck(CLEAR, distance_m, set).await;
                     let case = format!("{distance_m} m, {mass_kg} kg, released in {order_s} s");
                     let from = game.position;
                     game.pass(40.0).await;
+                    assert_eq!(game.engaged.len(), leaps, "{case}");
                     let coasted_m = norm(sub(game.position, from));
-                    assert!(coasted_m > 2_200.0, "{case}: in reach only when it had {coasted_m:.0} m left to coast");
+                    let is_late = leaps == 1 && coasted_m < 2_200.0;
+                    assert!(!is_late, "{case}: in reach only when it had {coasted_m:.0} m left to coast");
                     let rest_m = norm(sub(game.wrecks[0].2, game.position));
                     assert!(rest_m <= 2_450.0, "{case}: came to rest {rest_m:.0} m away");
-                    assert_eq!(game.engaged.len(), 1, "{case}");
-                    assert_eq!(game.flown_from.len(), 1, "{case}: flew the rest at sublight speed");
+                    assert_eq!(game.flown_from.len(), leaps, "{case}: flew the rest at sublight speed");
                     assert!(game.closest_m > 900.0, "{case}: came within {:.0} m", game.closest_m);
                 }
                 // The release takes long, or the game shows only after a while that the Leap is on.
@@ -1793,7 +1797,7 @@ mod tests {
                     };
                     let late = go_to_a_wreck(CLEAR, distance_m, set).await;
                     let case = format!("{distance_m} m, {mass_kg} kg, {order_s} s, {limit_shown_s} s");
-                    assert_eq!(late.engaged.len(), 1, "{case}: a second Leap would run past it as well");
+                    assert_eq!(late.engaged.len(), leaps, "{case}: one more Leap would run past it as well");
                     assert!(late.closest_m > 900.0, "{case}: came within {:.0} m", late.closest_m);
                 }
             }
@@ -1804,10 +1808,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn after_a_leap_that_ended_elsewhere_the_next_one_ends_in_reach_of_the_wreck() {
         // The hook does not know of the rock, and the ship sees the last one only in flight. Clear flights of 80 and 150 km
-        // take 23 and 33 s.
+        // take 23 and 33 s. At the end of the second one the ship brakes with a Leap back.
         for (distance_m, rock_m, radius_m, leaps, most_s) in [
             (80e3, 30e3, 3e3, 2, 45.0),
-            (150e3, 10e3, 3e3, 2, 50.0),
+            (150e3, 10e3, 3e3, 3, 50.0),
             (14_500.0, 2_700.0, 500.0, 2, 30.0),
             (56_600.0, 52_800.0, 1_200.0, 3, 50.0),
         ] {
@@ -1820,7 +1824,7 @@ mod tests {
             assert_eq!(game.engaged.len(), leaps, "{distance_m} m: flights from {from_m:.0?} m");
             assert!(game.time_s < most_s, "{distance_m} m: {:.1} s", game.time_s);
             // It stops well before what it sees in flight.
-            assert!(leaps == 2 || from_m[1] > distance_m - rock_m + radius_m + 2_500.0, "from {from_m:.0?} m");
+            assert!(rock_m < 50e3 || from_m[1] > distance_m - rock_m + radius_m + 2_500.0, "from {from_m:.0?} m");
         }
     }
 
