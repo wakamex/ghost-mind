@@ -1,10 +1,12 @@
 //! Opt-in release and rolling edge-build updater with strict SHA-256 verification.
 //!
-//! - `UpdateChannel::Stable`: checks and downloads from immutable GitHub Releases over HTTPS
-//!   (`curl`, zero auth required) and verifies the downloaded archive against `SHA256SUMS`.
-//! - `UpdateChannel::Edge`: checks and downloads the latest passing `release-eligibility.yml`
-//!   `main` build artifact via GitHub CLI (`gh`) and verifies `SHA256SUMS`, allowing agents to
-//!   pull emergency fixes minutes after push without a local Rust toolchain.
+//! Both channels download from immutable GitHub Releases over HTTPS (`curl`, zero auth required)
+//! and verify the downloaded archive against `SHA256SUMS`.
+//!
+//! - `UpdateChannel::Stable`: the latest release.
+//! - `UpdateChannel::Edge`: the prerelease `edge-SHA` of the newest `main` commit that passed
+//!   `release-eligibility.yml`, so that agents can pull emergency fixes minutes after push without
+//!   a local Rust toolchain.
 //! - Never auto-runs on startup; invoked strictly when the operator runs `gmind update`.
 
 use crate::daemon::{SwapOptions, SwapReport, execute_daemon_swap};
@@ -17,8 +19,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Canonical GitHub repository hosting `gmind` releases and CI artifacts.
+/// Canonical GitHub repository hosting `gmind` releases and edge builds.
 pub const DEFAULT_RELEASE_REPO: &str = "wakamex/ghost-mind";
+
+/// What the tag of an edge build begins with; the commit's short SHA follows.
+const EDGE_TAG: &str = "edge-";
 
 /// Update channel selected by the operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,14 +45,9 @@ pub struct UpdateCheck {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available_sha: Option<String>,
     pub update_available: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub asset_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub download_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sums_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<u64>,
+    pub asset_name: String,
+    pub download_url: String,
+    pub sums_url: String,
 }
 
 /// Structured result returned by `run_update`.
@@ -146,7 +146,22 @@ pub fn verify_archive_checksum(archive_path: &Path, sums_text: &str) -> Result<S
     Ok(actual)
 }
 
-/// Selects the matching platform archive and `SHA256SUMS` asset URLs from GitHub's latest release JSON.
+/// The edge prerelease of the newest commit. One whose checks took longer is published after that of a later commit, so
+/// `created_at`, the time of the commit, decides.
+pub fn newest_edge_release(releases: &Value) -> Result<&Value> {
+    releases
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|release| {
+            release["prerelease"] == true
+                && release["tag_name"].as_str().is_some_and(|tag| tag.starts_with(EDGE_TAG))
+        })
+        .max_by_key(|release| release["created_at"].as_str())
+        .context("no edge build is published")
+}
+
+/// Selects the matching platform archive and `SHA256SUMS` asset URLs from a GitHub release's JSON.
 pub fn select_release_assets(
     release_json: &Value,
     target: &str,
@@ -319,88 +334,35 @@ pub fn check_for_update(repo: &str, channel: UpdateChannel) -> Result<UpdateChec
     let current_version = crate::BUILD_VERSION.to_owned();
     let current_sha = crate::GIT_SHA.to_owned();
 
-    match channel {
-        UpdateChannel::Stable => {
-            let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-            let raw = curl_get_text(&url)?;
-            let rel: Value =
-                serde_json::from_str(&raw).context("parsing GitHub latest release JSON")?;
-            let (tag, asset_name, download_url, sums_url) = select_release_assets(&rel, &target)?;
-            let update_available = stable_tag_is_newer(&tag, &current_version);
-            Ok(UpdateCheck {
-                channel,
-                repo: repo.to_owned(),
-                target,
-                current_version,
-                current_sha,
-                available_version: tag,
-                available_sha: None,
-                update_available,
-                asset_name: Some(asset_name),
-                download_url: Some(download_url),
-                sums_url: Some(sums_url),
-                run_id: None,
-            })
-        }
-        UpdateChannel::Edge => {
-            let out = Command::new("gh")
-                .args([
-                    "run",
-                    "list",
-                    "--repo",
-                    repo,
-                    "--workflow",
-                    "release-eligibility.yml",
-                    "--branch",
-                    "main",
-                    "--status",
-                    "success",
-                    "--limit",
-                    "1",
-                    "--json",
-                    "databaseId,headSha,createdAt",
-                ])
-                .output()
-                .context(
-                    "invoking `gh` CLI for --edge builds (install GitHub CLI and run `gh auth login`, or use stable channel without --edge)",
-                )?;
-            if !out.status.success() {
-                bail!(
-                    "`gh run list` failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
-            let runs: Vec<Value> = serde_json::from_slice(&out.stdout)
-                .context("parsing `gh run list` JSON output")?;
-            let latest = runs
-                .first()
-                .context("no successful release-eligibility.yml run found on main")?;
-            let run_id = latest["databaseId"]
-                .as_u64()
-                .context("missing databaseId in gh run list output")?;
-            let full_sha = latest["headSha"]
-                .as_str()
-                .context("missing headSha in gh run list output")?;
-            let short_sha: String = full_sha.chars().take(7).collect();
-            let cur_clean = current_sha.trim_end_matches("-dirty");
-            let update_available = cur_clean != short_sha;
-            let artifact_name = format!("gmind-edge-{target}");
-            Ok(UpdateCheck {
-                channel,
-                repo: repo.to_owned(),
-                target,
-                current_version,
-                current_sha,
-                available_version: format!("edge+{short_sha}"),
-                available_sha: Some(short_sha),
-                update_available,
-                asset_name: Some(artifact_name),
-                download_url: None,
-                sums_url: None,
-                run_id: Some(run_id),
-            })
-        }
-    }
+    let newest = match channel {
+        UpdateChannel::Stable => "releases/latest",
+        UpdateChannel::Edge => "releases?per_page=50",
+    };
+    let raw = curl_get_text(&format!("https://api.github.com/repos/{repo}/{newest}"))?;
+    let answer: Value = serde_json::from_str(&raw).context("parsing GitHub release JSON")?;
+    let release = match channel {
+        UpdateChannel::Stable => &answer,
+        UpdateChannel::Edge => newest_edge_release(&answer)?,
+    };
+    let (tag, asset_name, download_url, sums_url) = select_release_assets(release, &target)?;
+    let available_sha = tag.strip_prefix(EDGE_TAG).map(str::to_owned);
+    let update_available = match &available_sha {
+        Some(sha) => current_sha.trim_end_matches("-dirty") != sha,
+        None => stable_tag_is_newer(&tag, &current_version),
+    };
+    Ok(UpdateCheck {
+        channel,
+        repo: repo.to_owned(),
+        target,
+        current_version,
+        current_sha,
+        available_version: tag,
+        available_sha,
+        update_available,
+        asset_name,
+        download_url,
+        sums_url,
+    })
 }
 
 /// Downloads, SHA-256 verifies, extracts, and installs (or swaps into a running daemon) the
@@ -431,71 +393,9 @@ pub fn run_update(
     std::fs::create_dir_all(&tmp_dir)?;
 
     let result = (|| -> Result<UpdateResult> {
-        let (archive_path, sums_text) = match channel {
-            UpdateChannel::Stable => {
-                let asset_name = check
-                    .asset_name
-                    .as_deref()
-                    .context("missing asset name for stable release")?;
-                let dl_url = check
-                    .download_url
-                    .as_deref()
-                    .context("missing download URL for stable release")?;
-                let sums_url = check
-                    .sums_url
-                    .as_deref()
-                    .context("missing SHA256SUMS URL for stable release")?;
-                let archive = tmp_dir.join(asset_name);
-                curl_download_file(dl_url, &archive)?;
-                let sums_raw = curl_get_text(sums_url)?;
-                (archive, sums_raw)
-            }
-            UpdateChannel::Edge => {
-                let run_id = check.run_id.context("missing run_id for edge build")?;
-                let artifact = check
-                    .asset_name
-                    .as_deref()
-                    .context("missing edge artifact name")?;
-                let dl_dir = tmp_dir.join("artifact");
-                std::fs::create_dir_all(&dl_dir)?;
-                let out = Command::new("gh")
-                    .args([
-                        "run",
-                        "download",
-                        &run_id.to_string(),
-                        "--repo",
-                        repo,
-                        "--name",
-                        artifact,
-                        "--dir",
-                    ])
-                    .arg(&dl_dir)
-                    .output()
-                    .context("invoking `gh run download` for edge build")?;
-                if !out.status.success() {
-                    bail!(
-                        "`gh run download` failed for run {run_id} artifact {artifact}: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    );
-                }
-                let sums_raw = std::fs::read_to_string(dl_dir.join("SHA256SUMS"))
-                    .context("edge artifact missing SHA256SUMS")?;
-                let mut found_archive = None;
-                for entry in std::fs::read_dir(&dl_dir)? {
-                    let p = entry?.path();
-                    if let Some(n) = p.file_name().and_then(|n| n.to_str())
-                        && (n.ends_with(".zip") || n.ends_with(".tar.gz"))
-                    {
-                        found_archive = Some(p);
-                        break;
-                    }
-                }
-                let archive = found_archive
-                    .context("edge artifact contained no .zip or .tar.gz archive")?;
-                (archive, sums_raw)
-            }
-        };
-
+        let archive_path = tmp_dir.join(&check.asset_name);
+        curl_download_file(&check.download_url, &archive_path)?;
+        let sums_text = curl_get_text(&check.sums_url)?;
         let verified_sha = verify_archive_checksum(&archive_path, &sums_text)?;
         let extract_dir = tmp_dir.join("extracted");
         let binary = extract_binary_from_archive(&archive_path, &extract_dir)?;
@@ -585,6 +485,20 @@ mod tests {
         assert!(stable_tag_is_newer("v0.2.2", "0.2.1+9e41fc3"));
         assert!(!stable_tag_is_newer("v0.2.1", "0.2.1+9e41fc3"));
         assert!(!stable_tag_is_newer("v0.2.0", "0.2.1+9e41fc3"));
+    }
+
+    #[test]
+    fn the_edge_build_of_the_newest_commit_is_taken_whatever_was_published_last() {
+        let release = |tag: &str, prerelease: bool, created: &str| json!({"tag_name": tag, "prerelease": prerelease, "created_at": created});
+        let releases = json!([
+            release("edge-aaaaaaa", true, "2026-12-24T22:00:00Z"),
+            release("v0.6.0", false, "2026-12-24T23:59:00Z"),
+            release("edge-bbbbbbb", true, "2026-12-24T23:00:00Z"),
+            release("v0.7.0-rc1", true, "2026-12-24T23:58:00Z"),
+        ]);
+        assert_eq!(newest_edge_release(&releases).unwrap()["tag_name"], "edge-bbbbbbb");
+        assert!(newest_edge_release(&json!([release("v0.6.0", false, "2026-12-24T23:59:00Z")])).is_err());
+        assert!(newest_edge_release(&json!({"message": "Not Found"})).is_err());
     }
 
     #[test]

@@ -312,7 +312,7 @@ enum Command {
     /// Check for or install a SHA-256 verified `gmind` release (or rolling `--edge` main CI build),
     /// optionally pre-checking and atomically swapping into a running daemon.
     Update {
-        /// Pull the latest passing `main` CI build artifact via `gh` instead of the latest stable release.
+        /// Take the build of the newest `main` commit that passed all tests instead of the latest stable release.
         #[arg(long)]
         edge: bool,
         /// Check whether an update is available without downloading or replacing anything.
