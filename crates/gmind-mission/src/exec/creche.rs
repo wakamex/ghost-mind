@@ -5,7 +5,7 @@
 //! what is done already, so that it can run again after a failure.
 
 use crate::exec::ExecContext;
-use crate::exec::dock::{Docking, dock_at, docked, undock};
+use crate::exec::dock::{BESIDE_M, Docking, dock_at, docked, undock};
 use crate::exec::fit::{fit_inside, fit_outside, modules};
 use crate::exec::nav::ensure_arrived;
 use crate::exec::pace::Patience;
@@ -27,8 +27,6 @@ const BOOSTERS: usize = 2;
 /// How many of the Keeper's Assemblies to try. One brought no Leap where the next one brought two.
 const ASSEMBLIES: usize = 3;
 const SIGHT_M: f64 = 30_000.0;
-/// How near to fly to what the ship docks with.
-const BESIDE_M: f64 = 150.0;
 const LOOT_REACH_M: f64 = 2_300.0;
 const POINT_GAP_M: f64 = 100.0;
 /// The distances between the boxes of a hull are the same in every copy, but the game rounds their places
@@ -644,7 +642,9 @@ mod tests {
             outfit.hull[number] = there(place);
         }
         outfit.fuel_docks = vec!["fuel-1", "fuel-2"];
-        CrecheGame::new(ship, docks).with_outfit(outfit)
+        let mut game = CrecheGame::new(ship, docks).with_outfit(outfit);
+        game.stops_in_reach = true;
+        game
     }
 
     async fn exit(game: &mut CrecheGame, options: &RunOptions) -> Result<Value> {

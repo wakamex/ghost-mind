@@ -433,6 +433,9 @@ pub async fn execute_refuel(
     }))
 }
 
+/// How near to fly to what the ship docks with. The game can call a flight to a port over once that is within 250 m, and
+/// dockings that began some 160 m away broke off at once. All seven that began after a flight to 65 m closed.
+pub(crate) const BESIDE_M: f64 = 70.0;
 /// How often to try a docking before giving it up.
 const DOCK_TRIES: usize = 4;
 /// Refusals that another try can get around, with another pair of ports or from closer by.
@@ -480,7 +483,7 @@ pub(crate) async fn dock_at(
     let mut asked = 0;
     let mut docking = Err(String::new());
     for _ in 0..DOCK_TRIES {
-        // `dock` flies straight at the port, from at most 250 m.
+        // `dock` flies straight at the port.
         wait_for_flight_unsuppressed(client, options).await;
         let flight = json!({"ball_id": ball, "distance": 1});
         order_flight(client, flight).await.context("fly_to dock failed")?;
@@ -578,8 +581,8 @@ pub async fn execute_dock(
 ) -> Result<Value> {
     let resolved = resolve_target(client, target).await?;
     let id = &resolved.ball_id;
-    if resolved.distance_m > 250.0 {
-        fly_object_guarded(client, id, 150.0, ctx.baseline_hull_damage, ctx.options)
+    if resolved.distance_m > BESIDE_M {
+        fly_object_guarded(client, id, BESIDE_M, ctx.baseline_hull_damage, ctx.options)
             .await
             .context("approaching dock target")?;
     }
@@ -1026,6 +1029,18 @@ mod tests {
             let undock = crate::step::Step::Undock {};
             Box::pin(crate::runner::execute_step(&mut game, &undock, 0.0, &opts)).await.unwrap();
             assert!(!game.is_docked());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_docking_begins_near_enough_also_when_the_last_flight_ends_at_once() {
+        let opts = RunOptions::default();
+        for distance_m in [1_000.0, 200.0, 60.0] {
+            let mut game = ship_at_a_dock(distance_m, quay(|_| true));
+            game.stops_in_reach = true;
+            let mut ctx = ExecContext::new(0.0, &opts);
+            execute_dock(&mut game, &Target::ByBallId("dock-1".into()), false, true, &mut ctx).await.unwrap();
+            assert_eq!((game.is_docked(), game.asked.len()), (true, 1), "from {distance_m} m");
         }
     }
 

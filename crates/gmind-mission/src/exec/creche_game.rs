@@ -22,6 +22,8 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 const DOCK_REACH_M: f64 = 250.0;
+/// A docking that begins farther away breaks off.
+const CLOSES_FROM_M: f64 = 120.0;
 const CAPTURED_S: f64 = 17.0;
 const DOCKED_S: f64 = 21.0;
 const BLOCKED_S: f64 = 22.0;
@@ -349,6 +351,8 @@ pub(crate) struct CrecheGame {
     pub taken: Vec<&'static str>,
     /// How many of the next flights end 300 m early.
     pub short_flights: usize,
+    /// Whether the game calls a flight to a port over as soon as that is in reach.
+    pub stops_in_reach: bool,
     /// Whether the large structure stands around the ship, and its type.
     pub inside: bool,
     pub hull_type: &'static str,
@@ -382,6 +386,7 @@ impl CrecheGame {
             asked: Vec::new(),
             taken: Vec::new(),
             short_flights: 0,
+            stops_in_reach: false,
             inside: true,
             hull_type: "Old Hull",
             outfit: None,
@@ -503,7 +508,8 @@ impl CrecheGame {
             "dock" => self.within_reach(args).map(|dock| {
                 let pair = port("ship_port").zip(port("target_port")).map(|(a, b)| [a, b]);
                 self.asked.push((now_s, pair));
-                self.way_in = Some((dock, now_s, (self.docks[dock].closes)(pair)));
+                let away_m = norm(sub(self.docks[dock].place, self.ship.position));
+                self.way_in = Some((dock, now_s, away_m <= CLOSES_FROM_M && (self.docks[dock].closes)(pair)));
                 if self.docks[dock].lane != "connect" {
                     self.ship.news.push((now_s + DOCKED_S, "dock_changed"));
                 }
@@ -586,6 +592,10 @@ impl GhostClient for CrecheGame {
             if self.short_flights > 0 {
                 self.short_flights -= 1;
                 arguments["distance"] = json!(300);
+            }
+            let to_a_port = arguments["distance"] == 1 && self.docks.iter().any(|dock| arguments["ball_id"] == dock.id);
+            if self.stops_in_reach && to_a_port {
+                arguments["distance"] = json!(DOCK_REACH_M);
             }
         }
         let flown = if command == "loot" && self.outfit.is_some() {
