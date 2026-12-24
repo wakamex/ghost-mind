@@ -2,6 +2,7 @@
 
 use crate::daemon::{LIGHT_SECOND_M, LIGHT_YEAR_M};
 use crate::exec::ExecContext;
+use crate::exec::dock::{FuelWanted, execute_refuel};
 use crate::exec::escape::{Interrupted, break_off, check_stop_or_combat_signal};
 use crate::exec::leap::LONGEST_LOOK_M;
 use crate::exec::nav::{FLIGHTS_ASIDE, MULTIHOP_LEAP_MIN_M, NoWay, fly_aside, square_to, travel_point_multihop};
@@ -256,8 +257,8 @@ async fn execute_cast_depth(
     };
 
     if do_refuel {
-        let _ = crate::exec::dock::refuel_bays_from_cargo(client, None, None, None, None, options)
-            .await?;
+        let mut ctx = ExecContext::new(baseline_hull_damage, options);
+        on_heap(|| execute_refuel(client, FuelWanted::default(), options, Some(&mut ctx))).await?;
     }
 
     let mut quote = Value::Null;

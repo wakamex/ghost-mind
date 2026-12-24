@@ -314,7 +314,7 @@ async fn empty_containers(client: &mut impl GhostClient, ctx: &mut ExecContext<'
         if container["distance"].as_f64().is_some_and(|away_m| away_m > LOOT_REACH_M) {
             fly_near(client, &id, 1_000.0, ctx).await?;
         }
-        let looted = client.call("loot", json!({"ball_id": id})).await;
+        let looted = ctx.order(client, "loot", json!({"ball_id": id}), "emptying a container").await?;
         note(ctx, "loot", looted.unwrap_or_else(|err| json!(err.to_string())));
     }
     Ok(())

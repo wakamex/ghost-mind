@@ -2156,6 +2156,7 @@ impl LeapGame {
             "loot" | "refuel" | "jettison" => CARGO_S + self.hold_slow_s,
             "start_job" => START_JOB_S + self.hold_slow_s,
             "collect_output" => COLLECT_S + self.hold_slow_s,
+            "stack_all" => self.order_s + self.hold_slow_s,
             "look_around" => READ_S,
             "jump" => self.gate_loads_s.front().copied().unwrap_or(self.order_s),
             _ if command.starts_with("get_") || command.starts_with("list_") => READ_S,
@@ -2166,7 +2167,7 @@ impl LeapGame {
     /// How long the client holds back a command.
     fn holds_back_s(&mut self, command: &str) -> f64 {
         let takes_s = self.takes_s(command);
-        if matches!(command, "loot" | "refuel" | "jettison" | "start_job" | "collect_output") {
+        if matches!(command, "loot" | "refuel" | "jettison" | "start_job" | "collect_output" | "stack_all") {
             self.hold_free_s = self.time_s + takes_s;
         } else if self.holds_back && takes_s != READ_S {
             return (self.hold_free_s - self.time_s).max(0.0);

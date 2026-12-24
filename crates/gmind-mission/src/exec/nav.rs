@@ -3,6 +3,7 @@
 
 use crate::exec::ExecContext;
 use crate::exec::cast::surroundings_listed;
+use crate::exec::dock::{FuelWanted, execute_refuel};
 use crate::exec::escape::{break_off, check_stop_or_combat_signal};
 use crate::exec::flight::{fly_object_guarded, fly_point_guarded, wait_for_flight_unsuppressed};
 use crate::exec::leap::{Around, LONGEST_LOOK_M, LeapLeg, LegState, coast_tau_s, look_around};
@@ -1281,18 +1282,8 @@ pub async fn execute_scout_system(
         })
         .collect();
 
-    let mut refueled = false;
     if refuel {
-        let _ = crate::exec::dock::refuel_bays_from_cargo(
-            client,
-            None,
-            None,
-            None,
-            None,
-            ctx.options,
-        )
-        .await?;
-        refueled = true;
+        execute_refuel(client, FuelWanted::default(), ctx.options, Some(ctx)).await?;
     }
 
     Ok(json!({
@@ -1303,7 +1294,7 @@ pub async fn execute_scout_system(
         "sites": sites["sites"].as_array().map_or(0, Vec::len),
         "gates": gates,
         "players": players,
-        "refueled": refueled,
+        "refueled": refuel,
     }))
 }
 

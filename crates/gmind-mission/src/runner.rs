@@ -8,7 +8,7 @@ use crate::exec::beam::Faces;
 use crate::exec::cast::execute_cast;
 use crate::exec::combat::FightTrack;
 use crate::exec::craft::is_no_active_job_error;
-use crate::exec::dock::{docked, is_full_hold_error, undock};
+use crate::exec::dock::{FuelWanted, docked, execute_refuel, is_full_hold_error, undock};
 use crate::exec::fit::{execute_install, execute_install_exterior, execute_set_module_online};
 use crate::exec::flight::fly_object_guarded;
 use crate::exec::harvest::RocksSeen;
@@ -461,16 +461,14 @@ pub(crate) async fn execute_step(
             floor_kg,
             to_kg,
         } => {
-            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            on_heap(|| crate::exec::dock::execute_refuel(
-                client,
-                *amount,
-                fuel_type.as_deref(),
-                *floor_kg,
-                *to_kg,
-                &mut ctx,
-            ))
-            .await?
+            let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            let wanted = FuelWanted {
+                amount: *amount,
+                fuel_type: fuel_type.as_deref(),
+                floor_kg: *floor_kg,
+                to_kg: *to_kg,
+            };
+            on_heap(|| execute_refuel(client, wanted, options, Some(&mut ctx))).await?
         }
         Step::SetModuleOnline { module, online } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);

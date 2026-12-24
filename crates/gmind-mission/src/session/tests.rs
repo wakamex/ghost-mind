@@ -2308,6 +2308,40 @@ async fn the_ship_gets_away_while_the_game_still_works_on_an_order() {
     }
 }
 
+/// A step does not leave the ship alone either while it waits for such an answer.
+#[tokio::test(start_paused = true)]
+async fn the_ship_gets_away_while_a_step_waits_for_an_order_on_the_hold() {
+    let fill: fn(&mut LeapGame) = |game| (game.room_m3, game.junk) = (Some(60.0), vec![1, 2, 3]);
+    let burn: fn(&mut LeapGame) = |game| (game.fuel_kg, game.hold_kg) = (500.0, 700.0);
+    // The order that is out when the ship is hit, and when it is answered.
+    let cases = [
+        ("loot", json!({"do": "loot_nearby"}), None, 3.0, 13.2),
+        ("jettison", json!({"do": "loot_nearby", "room": 60}), Some(fill), 3.0, 13.2),
+        ("refuel", json!({"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": true}), Some(burn), 3.0, 13.2),
+        ("refuel", json!({"do": "wreck_round"}), Some(burn), 3.0, 13.2),
+        ("stack_all", json!({"do": "wreck_round", "refuel": false}), Some(fill), 30.0, 36.9),
+    ];
+    let both = cases.iter().flat_map(|case| [(case, false), (case, true)]);
+    for ((order, step, prepare, hit_s, answered_s), holds_back) in both {
+        let tag = format!("{order}_{holds_back}");
+        let mut game = game_in_sunlight(777.0);
+        (game.hold_slow_s, game.holds_back, game.sunny_k) = (10.0, holds_back, 200.0);
+        game.wrecks = vec![("wreck", "Wreck", [501_505.0, 1_000.0, 0.0])];
+        game.raiders = vec![("Frail Mycena", [501_505.0, 9_000.0, 0.0], [0.0, 1_000.0, 0.0])];
+        game.hits = vec![(*hit_s, 26.0), (hit_s + 3.0, 26.0)];
+        if let Some(prepare) = prepare {
+            prepare(&mut game);
+        }
+        let (_, log) = watch_game(&mut game, &tag, 60, Some(&json!([step]).to_string())).await;
+        let flown_s = game.flown_from.iter().map(|flight| flight.0).find(|at_s| at_s > hit_s).unwrap();
+        let flies_s = if holds_back { *answered_s..answered_s + 0.8 } else { *hit_s..hit_s + 0.8 };
+        assert!(flies_s.contains(&flown_s), "{tag}: hit at {hit_s} s, away at {flown_s} s");
+        let errors = named(&log, "goal_error");
+        assert!(errors[0]["error"].as_str().unwrap().starts_with("aborted while "), "{tag}: {errors:?}");
+        assert_eq!((errors.len(), game.calls[*order]), (1, 1), "{tag}");
+    }
+}
+
 /// A connection of its own knows the ships that the first one has seen.
 #[tokio::test(start_paused = true)]
 async fn a_refuelling_takes_no_raider_for_a_player_whose_details_the_game_has_stopped_to_tell() {
@@ -2337,7 +2371,7 @@ async fn a_session_waits_for_the_answer_of_a_machine_when_it_ends() {
         ("stop", &prints(1), Some(stop), 61.0..62.5),
         ("swap", &prints(1), Some(swap), 61.0..62.5),
         ("stop_refuelling", refuel, Some(stop), 10.0..11.5),
-        ("swap_refuelling", refuel, Some(swap), 62.0..65.0),
+        ("swap_refuelling", refuel, Some(swap), 10.0..11.5),
         ("lost", &prints(1), None, 55.0..57.0),
     ];
     for (tag, mission, ask, ends_s) in cases {

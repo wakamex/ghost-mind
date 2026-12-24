@@ -2,14 +2,12 @@
 //! `loot_with_room`).
 
 use crate::exec::ExecContext;
-use crate::exec::escape::break_off;
 use crate::exec::flight::{Destination, fly_object_guarded, monitor_guided_flight, wait_for_flight_unsuppressed};
 use crate::exec::nav::order_flight;
 use crate::exec::pace::{Patience, SOON};
 use crate::fuel::MIN_LOADABLE_FUEL_STACK_KG;
 use crate::resolve::{ball_id_json_value, resolve_target};
 use crate::runner::RunOptions;
-use crate::safety::{SafetyVerdict, evaluate_inflight, read_safety_snapshot};
 use crate::step::{ModuleTarget, Target};
 use anyhow::{Context, Result, bail};
 use gmind_client::GhostClient;
@@ -35,27 +33,23 @@ pub fn loot_junk_rule(type_name: &str) -> Option<(u8, f64)> {
 }
 
 pub fn is_full_hold_error(reason: &str) -> bool {
-    reason.contains("0.0 m3 free")
+    reason.contains(" m3 free")
         || reason.contains("NotEnoughCargoSpace")
         || reason.contains("DestinationFull")
         || reason.contains("not enough cargo")
 }
 
-pub fn is_emptied_container_error(reason: &str) -> bool {
-    let lower = reason.to_ascii_lowercase();
-    lower.contains("container is emptied") || lower.contains("nothing left to take")
-}
-
 /// Frees at least `min_free_m3` in the largest non-dedicated cargo hold by jettisoning only whole
-/// stacks on `loot_junk_rule` that remain above their per-material floor.
+/// stacks on `loot_junk_rule` that remain above their per-material floor. Whether it threw out any.
 pub async fn make_loot_room(
     client: &mut impl GhostClient,
     min_free_m3: f64,
+    ctx: &mut ExecContext<'_>,
 ) -> Result<bool> {
     if min_free_m3 <= 0.0 {
         return Ok(false);
     }
-    let cargo = client.call("list_cargo", json!({})).await?;
+    let cargo = client.call("list_cargo", json!({})).await.unwrap_or_default();
     let Some((main_cid, free_m3)) = cargo["containers"]
         .as_array()
         .into_iter()
@@ -118,54 +112,27 @@ pub async fn make_loot_room(
     if ids.is_empty() {
         return Ok(false);
     }
-    client.call("jettison", json!({"item_ids": ids})).await?;
-    Ok(true)
+    let thrown = ctx.order(client, "jettison", json!({"item_ids": ids}), "making room in the hold").await?;
+    Ok(thrown.is_ok())
 }
 
-/// Loots `target` (ensuring `min_room_m3` free first if requested, retrying once after freeing
-/// room on full-hold errors, and skipping already-emptied containers cleanly while recording them
-/// in `ctx.emptied_containers`).
+/// Loots `target`, and makes room for `min_room_m3` before that. When the loot does not fit, it makes more room and tries
+/// once again. Returns whether the game has done it.
 pub async fn loot_with_room(
     client: &mut impl GhostClient,
     target: &str,
     min_room_m3: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<bool> {
-    if min_room_m3 > 0.0 {
-        let _ = make_loot_room(client, min_room_m3).await;
+    make_loot_room(client, min_room_m3, ctx).await?;
+    let loot = json!({"ball_id": target});
+    let mut looted = ctx.order(client, "loot", loot.clone(), "looting").await?;
+    if looted.as_ref().is_err_and(|err| is_full_hold_error(&err.to_string()))
+        && make_loot_room(client, min_room_m3.max(80.0), ctx).await?
+    {
+        looted = ctx.order(client, "loot", loot, "looting").await?;
     }
-    match client.call("loot", json!({"ball_id": target})).await {
-        Ok(_) => {
-            ctx.emptied_containers.insert(target.to_owned());
-            Ok(true)
-        }
-        Err(err) => {
-            let reason = err.to_string();
-            if is_emptied_container_error(&reason) {
-                ctx.emptied_containers.insert(target.to_owned());
-                return Ok(false);
-            }
-            if is_full_hold_error(&reason)
-                && make_loot_room(client, min_room_m3.max(80.0))
-                    .await
-                    .unwrap_or(false)
-            {
-                match client.call("loot", json!({"ball_id": target})).await {
-                    Ok(_) => {
-                        ctx.emptied_containers.insert(target.to_owned());
-                        return Ok(true);
-                    }
-                    Err(retry_err) => {
-                        if is_emptied_container_error(&retry_err.to_string()) {
-                            ctx.emptied_containers.insert(target.to_owned());
-                        }
-                        return Ok(false);
-                    }
-                }
-            }
-            Ok(false)
-        }
-    }
+    Ok(looted.is_ok())
 }
 
 /// Default Ghost Protocol type ID for D-Fuel (primary fuel).
@@ -363,252 +330,106 @@ async fn wait_for_fuel(
     }
 }
 
-/// Shared refuel helper used by pre-cast/scout/escape refuels (`exec/cast.rs`, `exec/nav.rs`,
-/// `guard.rs`). Skips immediately if fuel bays are already >= 98% full, tries each compatible
-/// fuel stack in `list_cargo` (skipping stacks that return `loads == 0` or incompatible-bay
-/// errors so mixed cargo fuels never spin), waits briefly for `pending: true` loads to settle,
-/// and either accepts the current bay level (for best-effort top-ups) or fails cleanly when an
-/// explicit `to_kg` target could not be met.
-pub async fn refuel_bays_from_cargo(
+/// What a refuelling is to load. By default it fills the bays with the best fuel in the hold that they take.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FuelWanted<'a> {
+    pub amount: Option<u64>,
+    pub fuel_type: Option<&'a str>,
+    /// Loads nothing when the bays hold this much already.
+    pub floor_kg: Option<f64>,
+    /// Ends with this much in the bays, and fails when no stack in the hold gives any of it.
+    pub to_kg: Option<f64>,
+}
+
+/// How many loads a refuelling orders at most.
+const MOST_LOADS: usize = 16;
+
+/// Fills the fuel bays from the hold, one load after the other, and leaves out the stacks that the bays do not take. With
+/// `ctx` it looks after the ship meanwhile, as a step does. An escape that is short of fuel gives none: it is in danger
+/// already.
+pub async fn execute_refuel(
     client: &mut impl GhostClient,
-    fuel_type: Option<&str>,
-    amount: Option<u64>,
-    floor_kg: Option<f64>,
-    to_kg: Option<f64>,
-    options: &crate::runner::RunOptions,
+    wanted: FuelWanted<'_>,
+    options: &RunOptions,
+    mut ctx: Option<&mut ExecContext<'_>>,
 ) -> Result<Value> {
-    let mut initial_fuel = None;
-    if let Ok(v) = client.call("get_vitals", json!({})).await {
-        let cur = v["fuel"].as_f64().unwrap_or(0.0);
-        initial_fuel = Some(cur);
-        if let Some(floor) = floor_kg
-            && cur >= floor
-        {
-            return Ok(json!({"skipped": true, "fuel_kg": cur, "floor_kg": floor}));
-        }
-        if let Some(goal) = to_kg
-            && cur >= goal
-        {
-            return Ok(json!({"skipped": true, "fuel_kg": cur, "to_kg": goal}));
-        }
-        if fuel_bays_full(&v) {
-            return Ok(json!({"skipped": true, "reason": "bays_full", "fuel_kg": cur}));
-        }
+    const DOING: &str = "refuelling";
+    let FuelWanted { amount, fuel_type, floor_kg, to_kg } = wanted;
+    let vitals = client.call("get_vitals", json!({})).await.unwrap_or_default();
+    let mut fuel_kg = vitals["fuel"].as_f64().unwrap_or(0.0);
+    if let Some(floor) = floor_kg.filter(|floor| fuel_kg >= *floor) {
+        return Ok(json!({"skipped": true, "fuel_kg": fuel_kg, "floor_kg": floor}));
+    }
+    if let Some(goal) = to_kg.filter(|goal| fuel_kg >= *goal) {
+        return Ok(json!({"skipped": true, "fuel_kg": fuel_kg, "to_kg": goal}));
+    }
+    if fuel_bays_full(&vitals) {
+        return Ok(json!({"skipped": true, "reason": "bays_full", "fuel_kg": fuel_kg}));
     }
 
-    let mut loads_total = 0u64;
-    let mut tried_stacks = 0usize;
+    let (mut loads, mut tried, mut last) = (0, 0, Value::Null);
     let mut skipped: HashSet<String> = HashSet::new();
-    let max_rounds = 16usize;
-    let mut last_res = Value::Null;
-    let mut last_fuel = initial_fuel.unwrap_or(0.0);
-
-    for _ in 0..max_rounds {
-        let mut before_round_fuel = last_fuel;
-        if let Ok(v) = client.call("get_vitals", json!({})).await {
-            before_round_fuel = v["fuel"].as_f64().unwrap_or(before_round_fuel);
-            last_fuel = before_round_fuel;
-            if fuel_bays_full(&v) {
-                break;
-            }
-            if let Some(goal) = to_kg
-                && before_round_fuel >= goal
-            {
-                break;
-            }
+    for _ in 0..MOST_LOADS {
+        if let Some(ctx) = &mut ctx {
+            ctx.look(client, DOING).await?;
         }
-        let Some((args, stack_key)) =
-            pick_cargo_fuel_args(client, fuel_type, amount, &skipped).await
-        else {
+        let vitals = client.call("get_vitals", json!({})).await.unwrap_or_default();
+        fuel_kg = vitals["fuel"].as_f64().unwrap_or(fuel_kg);
+        if fuel_bays_full(&vitals) || to_kg.is_some_and(|goal| fuel_kg >= goal) {
+            break;
+        }
+        let Some((order, stack)) = pick_cargo_fuel_args(client, fuel_type, amount, &skipped).await else {
             break;
         };
-        tried_stacks += 1;
-        let res = match client.call("refuel", args).await {
-            Ok(v) => v,
-            Err(err) if is_refuel_other_fuel_error(&format!("{err:#}")) => {
-                // Build 3871971 `other_fuel`: every bay with room holds another fuel type; skip
-                // this stack and try the next cargo fuel stack.
-                skipped.insert(stack_key);
-                continue;
-            }
-            Err(err) if is_refuel_full_refusal(&format!("{err:#}")) => {
-                if let Ok(v) = client.call("get_vitals", json!({})).await {
-                    let cur = v["fuel"].as_f64().unwrap_or(last_fuel);
-                    last_fuel = cur;
-                    if fuel_bays_full(&v)
-                        || (loads_total > 0)
-                        || initial_fuel.is_some_and(|start| cur > start + 0.5)
-                    {
+        tried += 1;
+        let loaded = match &mut ctx {
+            Some(ctx) => ctx.order(client, "refuel", order, DOING).await?,
+            None => client.call("refuel", order).await,
+        };
+        let reply = match loaded {
+            Ok(reply) => reply,
+            Err(err) => {
+                let why = format!("{err:#}");
+                if !is_refuel_other_fuel_error(&why) {
+                    if !is_refuel_full_refusal(&why) {
+                        return Err(err);
+                    }
+                    // It has loaded what there was room for.
+                    if loads > 0 {
                         break;
                     }
                 }
-                skipped.insert(stack_key);
+                skipped.insert(stack);
                 continue;
             }
-            Err(err) => return Err(err),
         };
-        let loads = res["loads"].as_u64().unwrap_or(0);
-        let pending = res["pending"].as_bool().unwrap_or(false);
-        loads_total += loads;
-        last_res = res;
-        if !pending && loads > 0 && amount.is_some() {
+        loads += reply["loads"].as_u64().unwrap_or(0);
+        if reply["pending"] == true {
+            wait_for_fuel(client, fuel_kg, options).await;
+        } else if stack_is_spent(&reply) {
+            skipped.insert(stack);
+        }
+        last = reply;
+        // An amount is one load.
+        if amount.is_some() && loads > 0 {
             break;
-        }
-        if stack_is_spent(&last_res) {
-            // Bay rejected this stack/fuel type (e.g. Field Fuel when bays hold D-Fuel): skip it
-            // and try the next fuel stack in cargo instead of spinning on the same item_id.
-            skipped.insert(stack_key);
-            continue;
-        }
-        if pending {
-            wait_for_fuel(client, before_round_fuel, options).await;
         }
     }
 
-    if let Ok(v) = client.call("get_vitals", json!({})).await {
-        last_fuel = v["fuel"].as_f64().unwrap_or(last_fuel);
-    }
-    if loads_total == 0
-        && tried_stacks > 0
-        && let Some(goal) = to_kg
-        && last_fuel < goal
-    {
+    let vitals = client.call("get_vitals", json!({})).await.unwrap_or_default();
+    fuel_kg = vitals["fuel"].as_f64().unwrap_or(fuel_kg);
+    let is_refused = loads == 0 && tried > 0;
+    if let Some(goal) = to_kg.filter(|goal| is_refused && fuel_kg < *goal) {
         anyhow::bail!(
-            "refuel loaded 0 kg across {tried_stacks} cargo fuel stack(s) (bays at {last_fuel:.0} kg < target {goal:.0} kg; bays full or incompatible fuel type)"
+            "refuel loaded 0 kg across {tried} cargo fuel stack(s) (bays at {fuel_kg:.0} kg < target {goal:.0} kg; bays full or incompatible fuel type)"
         );
     }
-
     Ok(json!({
-        "loads": loads_total,
+        "loads": loads,
         "fuel_type": fuel_type,
-        "fuel_kg": last_fuel,
-        "accepted_current": loads_total == 0 && tried_stacks > 0,
-        "result": last_res,
-    }))
-}
-
-/// Executes `Step::Refuel` with `amount`, `fuel_type`, `floor_kg`, and `to_kg` support, looping
-/// multi-load refuels cleanly until full or target fuel is reached while checking the guard.
-/// Skips cargo fuel stacks that return `loads == 0` (incompatible fuel type) and tries remaining
-/// stacks instead of spinning.
-pub async fn execute_refuel(
-    client: &mut impl GhostClient,
-    amount: Option<u64>,
-    fuel_type: Option<&str>,
-    floor_kg: Option<f64>,
-    to_kg: Option<f64>,
-    ctx: &mut ExecContext<'_>,
-) -> Result<Value> {
-    let mut last_fuel = 0.0_f64;
-    if let Ok(v) = client.call("get_vitals", json!({})).await {
-        let cur = v["fuel"].as_f64().unwrap_or(0.0);
-        last_fuel = cur;
-        if let Some(floor) = floor_kg
-            && cur >= floor
-        {
-            return Ok(json!({
-                "skipped": true,
-                "fuel_kg": cur,
-                "floor_kg": floor,
-            }));
-        }
-        if let Some(goal) = to_kg
-            && cur >= goal
-        {
-            return Ok(json!({
-                "skipped": true,
-                "fuel_kg": cur,
-                "to_kg": goal,
-            }));
-        }
-        if fuel_bays_full(&v) {
-            return Ok(json!({
-                "skipped": true,
-                "reason": "bays_full",
-                "fuel_kg": cur,
-            }));
-        }
-    }
-
-    let mut loads_total = 0u64;
-    let mut tried_stacks = 0usize;
-    let mut skipped: HashSet<String> = HashSet::new();
-    let max_rounds = 16usize;
-    let mut last_res = Value::Null;
-    for _ in 0..max_rounds {
-        let snap = read_safety_snapshot(client, &ctx.limits).await?;
-        last_fuel = snap.fuel.unwrap_or(last_fuel);
-        if let SafetyVerdict::Refuse(reasons) =
-            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
-        {
-            return Err(break_off(client, "aborted during refuel", &reasons).await);
-        }
-        if let Some(goal) = to_kg
-            && last_fuel >= goal
-        {
-            break;
-        }
-        if let Ok(v) = client.call("get_vitals", json!({})).await
-            && fuel_bays_full(&v)
-        {
-            break;
-        }
-        let Some((args, stack_key)) =
-            pick_cargo_fuel_args(client, fuel_type, amount, &skipped).await
-        else {
-            break;
-        };
-        tried_stacks += 1;
-        let res = match client.call("refuel", args).await {
-            Ok(v) => v,
-            Err(err) if is_refuel_other_fuel_error(&format!("{err:#}")) => {
-                skipped.insert(stack_key);
-                continue;
-            }
-            Err(err) if is_refuel_full_refusal(&format!("{err:#}")) => {
-                if loads_total > 0 {
-                    break;
-                }
-                skipped.insert(stack_key);
-                continue;
-            }
-            Err(err) => return Err(err),
-        };
-        let loads = res["loads"].as_u64().unwrap_or(0);
-        let pending = res["pending"].as_bool().unwrap_or(false);
-        loads_total += loads;
-        last_res = res;
-        if !pending && loads > 0 && amount.is_some() {
-            break;
-        }
-        if stack_is_spent(&last_res) {
-            skipped.insert(stack_key);
-            continue;
-        }
-        if pending {
-            wait_for_fuel(client, last_fuel, ctx.options).await;
-        }
-    }
-
-    if let Ok(v) = client.call("get_vitals", json!({})).await {
-        last_fuel = v["fuel"].as_f64().unwrap_or(last_fuel);
-    }
-    if loads_total == 0
-        && tried_stacks > 0
-        && let Some(goal) = to_kg
-        && last_fuel < goal
-    {
-        anyhow::bail!(
-            "refuel loaded 0 kg across {tried_stacks} cargo fuel stack(s) (bays at {last_fuel:.0} kg < target {goal:.0} kg; bays full or incompatible fuel type)"
-        );
-    }
-
-    Ok(json!({
-        "loads": loads_total,
-        "fuel_type": fuel_type,
-        "fuel_kg": last_fuel,
-        "accepted_current": loads_total == 0 && tried_stacks > 0,
-        "result": last_res,
+        "fuel_kg": fuel_kg,
+        "accepted_current": is_refused,
+        "result": last,
     }))
 }
 
@@ -797,13 +618,7 @@ pub async fn execute_board_ship(
             .context("approaching assembly to board")?;
     }
 
-    let snap = read_safety_snapshot(client, &ctx.limits).await?;
-    if let SafetyVerdict::Refuse(reasons) =
-        evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
-    {
-        return Err(break_off(client, "aborted before board_ship", &reasons).await);
-    }
-
+    ctx.look(client, "going aboard").await?;
     let res = client
         .call("board_ship", json!({"ball_id": bid_val}))
         .await
@@ -953,7 +768,7 @@ mod tests {
     use crate::exec::creche_game::{CrecheGame, Dock};
     use crate::exec::leap_game::LeapGame;
     use ghost_world::shapes::{norm, sub};
-    use gmind_client::MockClient;
+    use gmind_client::{GameError, MockClient};
 
     fn fast_opts() -> RunOptions {
         RunOptions {
@@ -985,20 +800,17 @@ mod tests {
         seed_clean(&mut client);
         let opts = fast_opts();
         let mut ctx = ExecContext::new(0.0, &opts);
+        let below = |floor: f64| FuelWanted { floor_kg: Some(floor), ..FuelWanted::default() };
 
         // Fuel 300 >= floor 250 -> skipped without calling refuel.
-        let skipped = execute_refuel(&mut client, None, None, Some(250.0), None, &mut ctx)
-            .await
-            .unwrap();
+        let skipped = execute_refuel(&mut client, below(250.0), &opts, Some(&mut ctx)).await.unwrap();
         assert_eq!(skipped["skipped"], json!(true));
         assert!(!client.history().iter().any(|c| c.command == "refuel"));
 
         // Fuel 300 < floor 500 -> loops until pending=false, loads=0.
         client.push_reply("refuel", json!({"issued": true, "loads": 1, "pending": true}));
         client.set_default("refuel", json!({"issued": true, "loads": 0, "pending": false}));
-        let out = execute_refuel(&mut client, None, None, Some(500.0), None, &mut ctx)
-            .await
-            .unwrap();
+        let out = execute_refuel(&mut client, below(500.0), &opts, Some(&mut ctx)).await.unwrap();
         assert_eq!(out["loads"], json!(1));
         assert_eq!(
             client.history().iter().filter(|c| c.command == "refuel").count(),
@@ -1027,16 +839,106 @@ mod tests {
             calls.map(|c| c.arguments["item_id"].clone()).collect()
         };
 
-        execute_refuel(&mut client, None, None, None, None, &mut ctx).await.unwrap();
-        refuel_bays_from_cargo(&mut client, None, None, None, None, &opts).await.unwrap();
+        let all = FuelWanted::default();
+        execute_refuel(&mut client, all, &opts, Some(&mut ctx)).await.unwrap();
+        execute_refuel(&mut client, all, &opts, None).await.unwrap();
         assert_eq!(refuels(&client), Vec::<Value>::new());
 
         // A stack the game can load is still used, and it is the only one tried.
         items.push(d_fuel(6000, 40.5));
         client.set_default("list_cargo", json!({"items": items}));
-        execute_refuel(&mut client, None, Some("D-Fuel"), None, None, &mut ctx).await.unwrap();
-        refuel_bays_from_cargo(&mut client, None, None, None, None, &opts).await.unwrap();
+        let d_fuel = FuelWanted { fuel_type: Some("D-Fuel"), ..all };
+        execute_refuel(&mut client, d_fuel, &opts, Some(&mut ctx)).await.unwrap();
+        execute_refuel(&mut client, all, &opts, None).await.unwrap();
         assert_eq!(refuels(&client), vec![json!(6000), json!(6000)]);
+    }
+
+    #[tokio::test]
+    async fn an_amount_of_fuel_is_ordered_once() {
+        for pending in [false, true] {
+            let mut client = MockClient::new();
+            seed_clean(&mut client);
+            let stack = json!({"item_id": 1, "type_id": 98667, "type_name": "D-Fuel", "quantity": 500.0});
+            client.set_default("list_cargo", json!({"items": [stack]}));
+            client.set_default("refuel", json!({"issued": true, "loads": 1, "pending": pending}));
+            let wanted = FuelWanted { amount: Some(100), ..FuelWanted::default() };
+            let out = execute_refuel(&mut client, wanted, &fast_opts(), None).await.unwrap();
+            let orders: Vec<_> = client.history().iter().filter(|call| call.command == "refuel").collect();
+            assert_eq!((orders.len(), &orders[0].arguments, &out["loads"]), (1, &json!({"item_id": 1, "amount": 100}), &json!(1)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refuelling_asks_no_stack_again_that_the_bays_refuse() {
+        for why in ["other_fuel: the bay holds another fuel", "tank_full: no bay takes it"] {
+            let mut client = MockClient::new();
+            seed_clean(&mut client);
+            let stack = |id: u64, kind: &str| json!({"item_id": id, "type_name": kind, "quantity": 500.0, "is_fuel": true});
+            client.set_default("list_cargo", json!({"items": [stack(1, "D-Fuel"), stack(2, "C-Fuel")]}));
+            client.push_error("refuel", GameError::new(-32000, "game_error", why));
+            client.set_default("refuel", json!({"amount": 100.0, "loads": 1, "pending": false, "requested": 500}));
+            execute_refuel(&mut client, FuelWanted::default(), &fast_opts(), None).await.unwrap();
+            let orders = client.history().iter().filter(|call| call.command == "refuel");
+            let stacks: Vec<_> = orders.map(|call| &call.arguments["item_id"]).collect();
+            assert_eq!(stacks, [&json!(1), &json!(2)], "{why}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refuelling_ends_with_as_much_as_was_asked_for() {
+        let mut client = MockClient::new();
+        seed_clean(&mut client);
+        let bays = |kg: f64| json!({"hull_hp": 2000.0, "hull_damage": 0.0, "fuel": kg, "fuel_capacity": 1400.0});
+        // One look before the first load, and one before the second.
+        for kg in [300.0, 300.0] {
+            client.push_reply("get_vitals", bays(kg));
+        }
+        client.set_default("get_vitals", bays(700.0));
+        let stack = json!({"item_id": 1, "type_id": TYPE_ID_D_FUEL, "type_name": "D-Fuel", "quantity": 900.0});
+        client.set_default("list_cargo", json!({"items": [stack]}));
+        client.set_default("refuel", json!({"amount": 400.0, "loads": 1, "pending": false, "requested": 400}));
+        let up_to = FuelWanted { to_kg: Some(700.0), ..FuelWanted::default() };
+        let out = execute_refuel(&mut client, up_to, &fast_opts(), None).await.unwrap();
+        assert_eq!((&out["loads"], &out["fuel_kg"]), (&json!(1), &json!(700.0)));
+    }
+
+    #[tokio::test]
+    async fn nobody_goes_aboard_another_ship_in_danger() {
+        for attacked in [false, true] {
+            let mut client = MockClient::new();
+            seed_clean(&mut client);
+            let hull = json!({"ball_id": "77", "name": "Barge 1", "type_name": "Assembly", "distance": 500.0});
+            client.set_default("list_nearby", json!({"objects": [hull]}));
+            client.set_default("list_overview", json!({"objects": [hull]}));
+            client.set_default("board_ship", json!({"settled": true}));
+            let stranger = json!({"ball_id": "9", "type_name": "Reflex", "npc": false, "pilot_id": 5, "distance": 3000.0,
+                "targeting_me": attacked, "attacking_me": attacked, "speed": 0.0});
+            client.set_default("list_ships", json!({"ships": if attacked { vec![stranger] } else { vec![] }}));
+            let opts = fast_opts();
+            let mut ctx = ExecContext::new(0.0, &opts);
+            let aboard = execute_board_ship(&mut client, &Target::ByBallId("77".into()), &mut ctx).await;
+            let ordered = client.history().iter().any(|call| call.command == "board_ship");
+            assert_eq!((aboard.is_ok(), ordered), (!attacked, !attacked), "{aboard:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn loot_that_does_not_fit_is_taken_once_there_is_room() {
+        let mut client = MockClient::new();
+        seed_clean(&mut client);
+        let hold = json!({"container_id": 1, "capacity": 500.0, "free": 70.0, "dedicated": false});
+        let junk = json!({"item_id": 9, "container_id": 1, "type_name": "Iron sulfide", "quantity": 500.0, "volume": 60.0});
+        client.set_default("list_cargo", json!({"containers": [hold], "items": [junk]}));
+        let full = "Your cargo has 1.5 m3 free; the smallest unit here needs 10.0 m3";
+        client.push_error("loot", GameError::new(-32000, "cargo_full", full));
+        client.set_default("loot", json!({"taken": 1}));
+        client.set_default("jettison", json!({"issued": true}));
+        let opts = fast_opts();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        assert!(loot_with_room(&mut client, "wreck", 60.0, &mut ctx).await.unwrap());
+        let orders: Vec<_> = client.history().iter().map(|call| &call.command[..]).collect();
+        let orders: Vec<_> = orders.into_iter().filter(|name| ["loot", "jettison"].contains(name)).collect();
+        assert_eq!(orders, ["loot", "jettison", "loot"]);
     }
 
     #[tokio::test]
@@ -1064,12 +966,9 @@ mod tests {
                 "refuel",
                 json!({"amount": 0.03, "loads": 1, "pending": false, "requested": 1}),
             );
-            if step {
-                let mut ctx = ExecContext::new(0.0, &opts);
-                execute_refuel(&mut client, None, None, None, None, &mut ctx).await.unwrap();
-            } else {
-                refuel_bays_from_cargo(&mut client, None, None, None, None, &opts).await.unwrap();
-            }
+            let mut ctx = ExecContext::new(0.0, &opts);
+            let ctx = step.then_some(&mut ctx);
+            execute_refuel(&mut client, FuelWanted::default(), &opts, ctx).await.unwrap();
             let calls = client.history().iter().filter(|c| c.command == "refuel");
             let stacks: Vec<&Value> = calls.map(|c| &c.arguments["item_id"]).collect();
             assert_eq!(stacks[..2], [&json!(1), &json!(2)]);
@@ -1205,8 +1104,9 @@ mod tests {
         );
         client.set_default("jettison", json!({"ok": true}));
 
-        let freed = make_loot_room(&mut client, 50.0).await.unwrap();
-        assert!(freed);
+        let opts = fast_opts();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        assert!(make_loot_room(&mut client, 50.0, &mut ctx).await.unwrap());
         let call = client
             .history()
             .iter()
@@ -1216,7 +1116,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuel_bays_treats_followup_custom_notify_after_pending_load_as_full() {
+    async fn refuel_treats_followup_custom_notify_after_pending_load_as_full() {
         let mut client = MockClient::new();
         client.set_default(
             "get_vitals",
@@ -1240,7 +1140,7 @@ mod tests {
         );
 
         let opts = fast_opts();
-        let out = refuel_bays_from_cargo(&mut client, None, None, None, None, &opts)
+        let out = execute_refuel(&mut client, FuelWanted::default(), &opts, None)
             .await
             .expect("follow-up CustomNotify after a successful refuel load must stop cleanly");
         assert_eq!(out["loads"], json!(1));
@@ -1280,7 +1180,8 @@ mod tests {
         );
 
         let opts = fast_opts();
-        let out = refuel_bays_from_cargo(&mut client, None, None, None, Some(1400.0), &opts)
+        let up_to = FuelWanted { to_kg: Some(1400.0), ..FuelWanted::default() };
+        let out = execute_refuel(&mut client, up_to, &opts, None)
             .await
             .expect("must skip 0-load stack and load the compatible second stack");
         assert_eq!(out["loads"], json!(1));
@@ -1307,7 +1208,7 @@ mod tests {
             json!({"amount": 0.0, "loads": 0, "pending": false, "requested": 0}),
         );
 
-        let ok_res = refuel_bays_from_cargo(&mut incompat, None, None, None, None, &opts)
+        let ok_res = execute_refuel(&mut incompat, FuelWanted::default(), &opts, None)
             .await
             .expect("best-effort refuel with only incompatible stack must accept current level");
         assert_eq!(ok_res["loads"], json!(0));
@@ -1318,7 +1219,7 @@ mod tests {
             "must try incompatible stack at most once, never spinning"
         );
 
-        let err = refuel_bays_from_cargo(&mut incompat, None, None, None, Some(1400.0), &opts)
+        let err = execute_refuel(&mut incompat, up_to, &opts, None)
             .await
             .expect_err("explicit to_kg target must fail cleanly when 0 kg loaded across all stacks");
         assert!(err.to_string().contains("loaded 0 kg across"), "{err:#}");

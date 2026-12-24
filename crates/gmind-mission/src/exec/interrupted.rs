@@ -2,7 +2,7 @@
 //! away, and the step starts again. It has to end as it does without any danger, with nothing done twice.
 
 use crate::exec::escape::Interrupted;
-use crate::exec::leap_game::LeapGame;
+use crate::exec::leap_game::{GameLink, LeapGame};
 use crate::runner::{RunOptions, execute_step};
 use crate::step::{Step, parse_mission_str};
 use ghost_world::shapes::{Vec3, add, norm, sub};
@@ -30,7 +30,8 @@ async fn fly(game: &mut LeapGame, step: &Step, away: Vec3) -> usize {
     let signals = Some(Arc::clone(&game.signals));
     let options = RunOptions { auto_escape: false, signals, ..RunOptions::default() };
     let mut interrupted = 0;
-    while let Err(error) = Box::pin(execute_step(game, 0, step, 0.0, &options)).await {
+    let try_it = async |mut link: GameLink| Box::pin(execute_step(&mut link, 0, step, 0.0, &options)).await;
+    while let Err(error) = game.share(try_it).await {
         assert!(error.is::<Interrupted>() && game.danger.take().is_some(), "{step:?}: {error:#}");
         interrupted += 1;
         game.signals.take_locked();

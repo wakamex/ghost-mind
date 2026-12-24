@@ -1117,7 +1117,7 @@ fn sigils_contact_tracker_derives_speed_when_list_ships_omits_other_ship_speed()
 
 #[tokio::test]
 async fn sigils_refuel_prefers_higher_impulse_d_fuel_and_falls_back_to_array_stack() {
-    use crate::exec::dock::refuel_bays_from_cargo;
+    use crate::exec::dock::{FuelWanted, execute_refuel};
 
     let mut client = MockClient::new();
     client.set_default("get_vitals", json!({"fuel": 400.0, "fuel_capacity": 1400.0}));
@@ -1138,19 +1138,10 @@ async fn sigils_refuel_prefers_higher_impulse_d_fuel_and_falls_back_to_array_sta
     client.push_reply("get_vitals", json!({"fuel": 400.0, "fuel_capacity": 1400.0}));
     client.push_reply("get_vitals", json!({"fuel": 1400.0, "fuel_capacity": 1400.0}));
 
-    let res = refuel_bays_from_cargo(
-        &mut client,
-        None,
-        None,
-        None,
-        None,
-        &RunOptions {
-            poll_interval: Duration::ZERO,
-            ..RunOptions::default()
-        },
-    )
-    .await
-    .expect("refuel must try refined 21.0 stack first, then fall back to 12.6 Array stack");
+    let options = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+    let res = execute_refuel(&mut client, FuelWanted::default(), &options, None)
+        .await
+        .expect("refuel must try refined 21.0 stack first, then fall back to 12.6 Array stack");
 
     assert_eq!(res["loads"], 1);
     let refuel_ids: Vec<u64> = client
@@ -1205,7 +1196,7 @@ async fn sigils_self_destruct_raw_call_is_unconditionally_refused_in_lint_and_ru
 
 #[tokio::test]
 async fn build_3871971_break_chance_break_warning_held_still_locus_and_other_fuel() {
-    use crate::exec::dock::refuel_bays_from_cargo;
+    use crate::exec::dock::{FuelWanted, execute_refuel};
     use crate::guard::cast_away;
     use ghost_world::safety_filter::WorldState;
 
@@ -1397,19 +1388,10 @@ async fn build_3871971_break_chance_break_warning_held_still_locus_and_other_fue
     fuel_client.push_reply("get_vitals", json!({"fuel": 500.0, "fuel_capacity": 1400.0}));
     fuel_client.push_reply("get_vitals", json!({"fuel": 1400.0, "fuel_capacity": 1400.0}));
 
-    let fuel_res = refuel_bays_from_cargo(
-        &mut fuel_client,
-        None,
-        None,
-        None,
-        None,
-        &RunOptions {
-            poll_interval: Duration::ZERO,
-            ..RunOptions::default()
-        },
-    )
-    .await
-    .expect("other_fuel must skip incompatible stack and load Array D-Fuel stack");
+    let options = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+    let fuel_res = execute_refuel(&mut fuel_client, FuelWanted::default(), &options, None)
+        .await
+        .expect("other_fuel must skip incompatible stack and load Array D-Fuel stack");
     assert_eq!(fuel_res["loads"], 1);
 }
 

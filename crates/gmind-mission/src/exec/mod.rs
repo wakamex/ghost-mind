@@ -47,6 +47,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::pin::pin;
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -167,6 +168,31 @@ impl<'a> ExecContext<'a> {
             }
             if left <= look_due && event.is_none() {
                 return Ok(None);
+            }
+            self.look(client, doing).await?;
+        }
+    }
+
+    /// Gives an order that the game can work on for seconds, such as one that changes the hold, and [looks](Self::look) at
+    /// the ship and its company meanwhile as often as in flight. The order has a connection of its own for that, or is
+    /// waited for without a look where the game takes no other. The outer error ends the step, and the inner one is the
+    /// answer of the game.
+    pub(crate) async fn order(
+        &mut self,
+        client: &mut impl GhostClient,
+        command: &str,
+        arguments: Value,
+        doing: &str,
+    ) -> Result<Result<Value>> {
+        let Ok(mut other) = client.beside().await else {
+            return Ok(client.call(command, arguments).await);
+        };
+        let mut answer = pin!(other.call(command, arguments));
+        loop {
+            tokio::select! {
+                biased;
+                answer = &mut answer => return Ok(answer),
+                event = client.wait_event(&[], self.look_due()) => drop(event?),
             }
             self.look(client, doing).await?;
         }

@@ -2,6 +2,7 @@
 //! neither to where the ship has just been nor to a place without shade. `arbiter.rs` decides when, and which of them.
 
 use crate::exec::cast::CAST_WAY_BLOCKED;
+use crate::exec::dock::{FuelWanted, execute_refuel};
 use crate::exec::nav::NoWay;
 use crate::exec::pace::{Patience, up_to};
 use crate::group_fire::{Company, all_round};
@@ -597,10 +598,7 @@ pub async fn cast_to_cold_space(
             ) && !refueled
             {
                 refueled = true;
-                let _ = crate::exec::dock::refuel_bays_from_cargo(
-                    client, None, None, None, None, options,
-                )
-                .await;
+                let _ = execute_refuel(client, FuelWanted::default(), options, None).await;
                 quote = client.call("get_cast_quote", req).await.unwrap_or_default();
             }
         }
@@ -707,7 +705,7 @@ pub async fn cast_away(
         }
         if quote["fuel_short"] == true && !refueled {
             refueled = true;
-            let _ = crate::exec::dock::refuel_bays_from_cargo(client, None, None, None, None, options).await;
+            let _ = execute_refuel(client, FuelWanted::default(), options, None).await;
             quote = client.call("get_cast_quote", req).await.unwrap_or_default();
         }
         if quote_is_clean(&quote, true) {
@@ -758,7 +756,7 @@ pub async fn cast_away(
         }
         if quote["fuel_short"] == true && !refueled {
             refueled = true;
-            let _ = crate::exec::dock::refuel_bays_from_cargo(client, None, None, None, None, options).await;
+            let _ = execute_refuel(client, FuelWanted::default(), options, None).await;
             quote = client.call("get_cast_quote", req).await.unwrap_or_default();
         }
         if quote_is_clean(&quote, false) {

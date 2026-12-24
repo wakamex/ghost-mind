@@ -29,7 +29,8 @@
 use crate::daemon::NeedsAnswers;
 use crate::exec::ExecContext;
 use crate::exec::cast::execute_cast;
-use crate::exec::dock::{execute_refuel, loot_with_room};
+use crate::exec::dock::{FuelWanted, execute_refuel, loot_with_room};
+use crate::exec::escape::Interrupted;
 use crate::exec::harvest::start_scan;
 use crate::exec::nav::{
     NoWay, rest_in_reach_m, safe_unit_toward, travel_into_reach, travel_point_multihop,
@@ -269,7 +270,8 @@ async fn cast_if_far(
 /// comes as stacks of its own, and the more there are, the longer the game takes for an order on the hold. It answers
 /// when it has merged only the first of them, so this looks until none goes any more.
 async fn merge_stacks(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<Option<usize>> {
-    if client.call("stack_all", json!({})).await.is_err() {
+    const DOING: &str = "merging the stacks in the hold";
+    if ctx.order(client, "stack_all", json!({}), DOING).await?.is_err() {
         return Ok(None);
     }
     let mut before = usize::MAX;
@@ -280,7 +282,7 @@ async fn merge_stacks(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) 
             return Ok(Some(stacks));
         }
         before = stacks;
-        ctx.watch(client, &[], ctx.options.poll_interval, "merging the stacks in the hold").await?;
+        ctx.watch(client, &[], ctx.options.poll_interval, DOING).await?;
     }
 }
 
@@ -663,8 +665,11 @@ pub async fn execute_wreck_round(
         anyhow::bail!("wreck_round with lookouts requires an installed Directional Scanner");
     }
 
-    if round.refuel {
-        let _ = execute_refuel(client, None, None, None, None, ctx).await;
+    if round.refuel
+        && let Err(err) = execute_refuel(client, FuelWanted::default(), ctx.options, Some(ctx)).await
+        && err.is::<Interrupted>()
+    {
+        return Err(err);
     }
 
     if round.nearby_m > 0.0 && !round.so_far.is_on_its_way() {
