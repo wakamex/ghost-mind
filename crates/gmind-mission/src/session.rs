@@ -1447,6 +1447,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 None => goal.tick(&tick.world),
             };
             match told {
+                GoalTick::Propose(_) if goal.takes_up(&self.state.next_rounds, system) => {}
                 GoalTick::Propose(mut orders) => tick.orders.append(&mut orders),
                 GoalTick::Done => done.push(idx),
                 GoalTick::Blocked(_) => {}

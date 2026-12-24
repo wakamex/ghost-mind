@@ -461,6 +461,18 @@ impl ActiveGoal {
         }
     }
 
+    /// Before its first round, takes up the next one of the same mission, which was on the stack before. Returns whether there
+    /// is one in this system that is not due yet.
+    pub(crate) fn takes_up(&mut self, rounds: &BTreeMap<String, NextRound>, solar_system_id: u64) -> bool {
+        let same = self.mission_sha256.as_ref().and_then(|sha| rounds.get(sha));
+        let booked = same.filter(|next| next.solar_system_id == solar_system_id && now_ms() < next.due_ms);
+        match current_step_mut(&mut self.goal) {
+            Some(GoalKind::DelegatedStep { step, next: next @ None, .. }) if step.repeats() => *next = booked.cloned(),
+            _ => return false,
+        }
+        booked.is_some()
+    }
+
     /// Whether its last round had to end early and the ship has not come home from it yet.
     pub(crate) fn comes_home(&self) -> bool {
         self.next_round().is_some_and(|next| next.ended_early.is_some())
@@ -1408,6 +1420,10 @@ pub struct ArbiterState {
     /// `AwayThenShade` escapes do not repeat predictable destinations).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_escape_points: Vec<Vec3>,
+    /// The next rounds of missions that have left the stack, by the checksum of the mission, until they are due. The same
+    /// mission may come back under another id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub next_rounds: BTreeMap<String, NextRound>,
     pub updated_ms: u64,
     /// The file that [`ArbiterState::save`] writes to, if there is one.
     #[serde(skip)]
@@ -1423,6 +1439,7 @@ impl Default for ArbiterState {
             active_jobs: BTreeMap::new(),
             pending_intent: None,
             recent_escape_points: Vec::new(),
+            next_rounds: BTreeMap::new(),
             updated_ms: now_ms(),
             file: None,
         }
@@ -1908,8 +1925,12 @@ impl StackWatch {
             status.last_event = Some(format!("goal_removed: {}", goal.id));
             tell("goal_removed", json!({"goal_id": goal.id, "reason": reason}));
             note("removed", &goal.id, None, reason.into());
+            if let (Some(sha), Some(next)) = (&goal.mission_sha256, goal.next_round()) {
+                state.next_rounds.insert(sha.clone(), next.clone());
+            }
             false
         });
+        state.next_rounds.retain(|_, next| next.due_ms > now_ms());
         failures.retain(|id, _| state.goals.iter().any(|goal| goal.id == *id));
         // A mission that leaves the file and comes back runs again.
         state.completed_missions.retain(|key| listed.iter().any(|(id, sha)| *key == format!("{id}:{sha}")));

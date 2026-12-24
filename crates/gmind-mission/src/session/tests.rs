@@ -3782,6 +3782,45 @@ async fn a_round_that_repeats_leaves_the_ship_to_others_until_new_wrecks_are_due
     assert_eq!((named(&log, "goal_removed").len(), state.goals), (1, vec![]));
 }
 
+/// The next round belongs to what the mission says, and not to its name on the stack.
+#[tokio::test(start_paused = true)]
+async fn a_mission_that_comes_back_to_the_stack_waits_until_its_next_round_is_due() {
+    let after_a_wait = &ROUNDS.replacen('[', r#"[{"do": "wait", "seconds": 2}, "#, 1);
+    let with_more_room = &ROUNDS.replace(r#""repeat""#, r#""room": 41, "repeat""#);
+    // The mission, what comes back and under which name, whether the stack was empty in between, how many minutes later that
+    // is, and the rounds by then.
+    for (tag, mission, back, id, was_empty, after_min, rounds) in [
+        ("same_name", ROUNDS, ROUNDS, "flight", true, 5.0, 1),
+        ("another_name", after_a_wait, after_a_wait, "again", true, 5.0, 1),
+        ("another_name_at_once", ROUNDS, ROUNDS, "again", false, 5.0, 1),
+        ("when_due", ROUNDS, ROUNDS, "again", true, 63.0, 2),
+        ("another_mission", ROUNDS, with_more_room, "again", true, 5.0, 2),
+        ("another_system", ROUNDS, ROUNDS, "again", true, 5.0, 2),
+    ] {
+        let here = [500_000.0, 0.0, 0.0];
+        let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+        game.wrecks = vec![("first", "Spawn Container", add(here, [0.0, 300.0, 0.0]))];
+        let dir = temp_dir(tag);
+        put_on_stack(&dir, mission);
+        Box::pin(watch_session(&mut game, &dir, 20, None)).await.unwrap();
+        if was_empty {
+            put_all_on_stack::<&str>(&dir, &[]);
+            Box::pin(watch_session(&mut game, &dir, 3, None)).await.unwrap();
+        }
+        game.pass(after_min * 60.0).await;
+        if tag == "another_system" {
+            game.ship.solar_system_id += 1;
+        }
+        put_all_on_stack(&dir, &[(id, back)]);
+        let (state, log) = Box::pin(watch_session(&mut game, &dir, 20, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(named(&log, "round_done").len(), rounds, "{tag}: {log:#?}");
+        assert_eq!((state.goals.len(), state.goals[0].next_round().is_some()), (1, true), "{tag}: {state:?}");
+        // The memory of a round is of no use once the next one is due.
+        assert_eq!(state.next_rounds.len(), usize::from(after_min < 60.0), "{tag}: {state:?}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_round_that_fails_brings_the_ship_home_and_flies_again_when_the_next_is_due() {
     let home = [500_000.0, 0.0, 0.0];
