@@ -2345,6 +2345,29 @@ fn strong_raiders_come(at_s: f64) -> Vec<(f64, Change)> {
     ]
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_ship_that_takes_or_loots_gets_away_from_raiders_who_could_destroy_it() {
+    for (step, does) in [
+        (json!({"do": "take_nearby", "type": "Silicate Ore", "count": 12}), "takes"),
+        (json!({"do": "loot_nearby"}), "loots"),
+    ] {
+        // Without an attack, before it begins and while it is at it.
+        for at_s in [0.0, 12.0] {
+            let mut game = game_beside_a_rock();
+            game.fit_cast_gear();
+            let beside = |m: f64| add(game.position, [0.0, 0.0, m]);
+            let wrecks = ["a", "b", "c", "d", "e", "f", "g"].into_iter().zip(2..);
+            game.wrecks = wrecks.map(|(id, n)| (id, "Wreck", beside(800.0 * f64::from(n)))).collect();
+            game.loose = (0..20).map(|n| (format!("piece-{n}"), 3.0, beside(800.0))).collect();
+            game.later = strong_raiders_come(at_s);
+            let (_, log) = watch_game(&mut game, &format!("{does}_{at_s}"), 60, Some(&json!([step]).to_string())).await;
+            let away = escapes(&log);
+            assert!(away.first().is_some_and(|away| (at_s..at_s + 4.0).contains(&away.start)), "{does}: {away:?}");
+            assert_eq!(game.casts.len(), 1, "{does} from {at_s} s on");
+        }
+    }
+}
+
 /// A step does not leave the ship alone either while it waits for such an answer.
 #[tokio::test(start_paused = true)]
 async fn the_ship_gets_away_while_a_step_waits_for_an_order_on_the_hold() {
@@ -3752,7 +3775,8 @@ async fn a_step_that_says_so_goes_on_beside_parked_players_whom_the_overlay_woul
         Box::pin(watch_session(&mut game, &dir, 4, Some(overlay.clone()))).await.unwrap();
         let (_, log) = Box::pin(watch_session(&mut game, &dir, 40, Some(overlay))).await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(named(&log, "mission_done").len(), done, "{parked_ok:?} {is_joined}: {:?}", named(&log, "goal_error"));
+        let flown = named(&log, "mission_done").iter().filter(|mission| mission["goal_id"] == "flies").count();
+        assert_eq!(flown, done, "{parked_ok:?} {is_joined}: {:?}", named(&log, "goal_error"));
     }
 }
 
@@ -5198,6 +5222,14 @@ async fn a_run_says_what_happens_as_it_happens() {
         heard()[2..],
         ["The ship is in danger, so getting away goes first: it has taken damage.", "The ship is out of danger."]
     );
+
+    // Silphids that a laser could provoke, before it begins.
+    let mut game = game_at_rest().0;
+    game.raiders = vec![("Silphid", add(game.position, [0.0, 2_000.0, 0.0]), [0.0; 3])];
+    run(&mut game, &json!([{"do": "wait", "seconds": 1}]), options()).await.unwrap();
+    let heard = heard();
+    assert!(heard[0].starts_with("Warning: \"Silphid\" 2.0 km leave a ship alone until a laser"), "{heard:?}");
+    assert_eq!(heard[1..], ["run: wait is done."]);
 }
 
 #[tokio::test(start_paused = true)]

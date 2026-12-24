@@ -60,7 +60,7 @@ gmind plan missions/nearest-asteroid-shade.gmind --param wait_s=20 --out run.pla
 gmind plan missions/nearest-asteroid-shade.gmind --param wait_s=45 --diff run.plan.json
 ```
 
-When `gmind status` reports `Preflight: SAFE` and the plan shows the asteroid and the shade point that you expect, fly it:
+When `gmind status` reports `Preflight: SAFE` without a warning and the plan shows the asteroid and the shade point that you expect, fly it:
 
 ```bash
 gmind run run.plan.json
@@ -156,7 +156,7 @@ So far `creche_exit` has flown only in a simulated game, not in the live one, so
 
 ## Harvest
 
-To fill in a `harvest` step, look up which asteroids carry the ore you want, and what it refines into, on the [chemistry page](https://ghost.waka.mx/chemistry/) or in [chemistry.json](https://ghost.waka.mx/chemistry.json), which holds the same data for scripts and agents. Name the asteroid type in the step, and let `yields` say how much one unit of each ore counts toward `stock`: `yields="Lampblack:863,Inkstone:49"` counts the kg of Carbon they refine into. A cut lasts `cut_s` seconds on rock: when the beam has bored through, it moves across the asteroid until it hits rock again, and later cuts start at that point. After each cut the ship takes the loose pieces of the ores that `yields` names aboard one after the other, the biggest first, because the game reels in one at a time, and counts only what the hold has gained. It leaves every other ore, so list a by-product you want as well, with worth 0 if it should not count toward `stock`. The step leaves an asteroid only when no aim at it hits, when a whole cut brought nothing you asked for, when the ship finds no way to it, or when other players are too close to it. The game lists only what the ship has a clear line to, so when the asteroids it wants are no longer listed, the ship flies back to where it last saw them; one that is not listed from there either is gone. It ends early when no hold has room for another unit, and gives the reason as `hold_full`.
+To fill in a `harvest` step, look up which asteroids carry the ore you want, and what it refines into, on the [chemistry page](https://ghost.waka.mx/chemistry/) or in [chemistry.json](https://ghost.waka.mx/chemistry.json), which holds the same data for scripts and agents. Name the asteroid type in the step, and let `yields` say how much one unit of each ore counts toward `stock`: `yields="Lampblack:863,Inkstone:49"` counts the kg of Carbon they refine into. A cut lasts `cut_s` seconds on rock: when the beam has bored through, it moves across the asteroid until it hits rock again, and later cuts start at that point. After each cut the ship takes the loose pieces of the ores that `yields` names aboard one after the other, the biggest first, because the game reels in one at a time, and counts only what the hold has gained. It leaves every other ore, so list a by-product you want as well, with worth 0 if it should not count toward `stock`. The step leaves an asteroid only when no aim at it hits, when a whole cut brought nothing you asked for, when the ship finds no way to it, when another ship does not leave the line of its beam, or when other players are too close to it. The game lists only what the ship has a clear line to, so when the asteroids it wants are no longer listed, the ship flies back to where it last saw them; one that is not listed from there either is gone. It ends early when no hold has room for another unit, and gives the reason as `hold_full`.
 
 ## Printing
 

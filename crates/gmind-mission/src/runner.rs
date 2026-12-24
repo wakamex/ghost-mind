@@ -312,7 +312,10 @@ pub(crate) async fn look_before(
     let limits = SafetyLimits { indoors, ..options.limits.clone() };
     let preflight = read_safety_snapshot(client, &limits).await?;
     match evaluate_preflight(&preflight, &limits) {
-        SafetyVerdict::Safe => Ok(preflight),
+        SafetyVerdict::Safe => {
+            preflight.warnings().iter().for_each(|line| options.say(&format!("Warning: {line}.")));
+            Ok(preflight)
+        }
         SafetyVerdict::Refuse(reasons) => bail!("flight refused by safety preflight: {}", reasons.join("; ")),
     }
 }
@@ -467,6 +470,7 @@ pub(crate) async fn execute_step(
                 })
                 .collect();
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            ctx.limits.flee_raiders = true;
             let mut left = None;
             let mut ahead = targets.iter();
             let (mut taken, mut units, mut aboard): (usize, f64, Option<f64>) = options.progress.get();
@@ -511,6 +515,7 @@ pub(crate) async fn execute_step(
             let lootable = lootable_within(client, radius.unwrap_or(30_000.0)).await?;
             let targets = matching_loot_targets(&lootable, object_type.as_deref());
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            ctx.limits.flee_raiders = true;
             let (mut looted, mut left) = (0usize, None);
             for (ball_id, object) in targets {
                 let dist = client

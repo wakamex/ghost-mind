@@ -8,13 +8,14 @@ use crate::daemon::is_incoming_combat_hit;
 use crate::friends::{know_tribe, set_friends_apart};
 use crate::group_fire::{self, Arms, Company, Exposure, Raid};
 use crate::overlay::{AvoidZone, LocalOverlay, PilotProfile, PilotThreatAction};
-use crate::resolve::{add, norm, parse_vec3, place_told, scale, shades_behind, sub};
+use crate::resolve::{add, norm, normalize, parse_vec3, place_told, scale, shades_behind, sub};
 use anyhow::{Context, Result};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use ghost_world::leap::LeapShipParams;
 use ghost_world::safety_filter::{
-    BackupPlan, ChainState, LiveOccluder, NearbyPlayer, NearbyRaider, ProposedAction, SafetyCalibration,
-    SafetyContact, SafetyDecision, ThreatSnapshot, WorldState, evaluate_safety_filter,
+    BEAM_FIRE_PLAYER_MASK_M, BackupPlan, ChainState, LiveOccluder, NearbyPlayer, NearbyRaider, ProposedAction,
+    SafetyCalibration, SafetyContact, SafetyDecision, ThreatSnapshot, WorldState, check_beam_corridor,
+    evaluate_safety_filter,
 };
 use ghost_world::shadow::ShadowCandidate;
 use ghost_world::shapes::parse_id_string;
@@ -43,7 +44,7 @@ pub struct SafetyLimits {
     /// asks for more distance than the default.
     pub keep_distance: bool,
     /// Whether raiders who could kill the ship before a cast gets it away are a reason to leave even before they
-    /// attack. Only for a harvest that has not cut anything yet.
+    /// attack. Only for a harvest that has not cut anything yet, and for steps that extract, take or loot.
     pub flee_raiders: bool,
     /// Whether raiders who could not are no reason to leave even when they attack. Only for a wreck round, and for a mission
     /// from its drill on.
@@ -160,8 +161,8 @@ pub(crate) fn character_id(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
 
-/// The raiders in a reply to `list_ships`.
-pub(crate) fn raiders_in(ships: &Value) -> impl Iterator<Item = NearbyShipSummary> {
+/// The ships of the game in a reply to `list_ships`: raiders, and others that leave ours alone.
+pub(crate) fn npcs_in(ships: &Value) -> impl Iterator<Item = NearbyShipSummary> {
     let entries = ships["ships"].as_array().into_iter().flatten();
     entries.filter(|entry| entry["npc"] == true).map(NearbyShipSummary::read)
 }
@@ -625,6 +626,8 @@ pub struct SafetySnapshot {
     pub all_players: Vec<NearbyShipSummary>,
     /// Friends within the clearance, whom neither of these lists holds. Only the mining beam goes by them.
     pub friends: Vec<NearbyShipSummary>,
+    /// The ships of the game in view, nearest first.
+    pub npcs: Vec<NearbyShipSummary>,
     /// What the raiders around the ship could do to it, where `SafetyLimits::flee_raiders` asks for it, and during an
     /// attack also where `SafetyLimits::stands_raiders` does.
     pub raid: Option<Raid>,
@@ -646,6 +649,11 @@ impl SafetySnapshot {
 
     pub fn is_shaded(&self, sunlit_k: f64) -> bool {
         self.external_k < sunlit_k
+    }
+
+    /// What the pilot has to know of the ships of the game around.
+    pub fn warnings(&self) -> Vec<String> {
+        group_fire::warnings(&self.npcs, self.hull_hp - self.hull_damage)
     }
 
     /// Whether the ship has no speed to fly at, as while its Displacement Shield is up, or without fuel.
@@ -679,13 +687,7 @@ impl SafetySnapshot {
                 } else {
                     ship_pos
                 };
-                NearbyPlayer {
-                    ball_id: p.ball_id.clone(),
-                    name: p.name.clone(),
-                    pos: p.position.unwrap_or(fallback_pos),
-                    radius_m: 30.0,
-                    speed_mps: p.speed_mps,
-                }
+                p.at(p.position.unwrap_or(fallback_pos))
             })
             .collect();
         let targeting_me = self.aggressors.iter().any(|a| a.targeting_me);
@@ -860,6 +862,31 @@ pub async fn certify_aim_mining_live(
         new_aim_pos,
     };
     certify_beam_live(client, snapshot, &action, avoid_zones).await
+}
+
+/// A beam that hits nothing, or that is through its rock, goes on for 14 km.
+pub(crate) const LONGEST_BEAM_M: f64 = 15_000.0;
+
+/// Who is so near to the line of a beam from the ship through `aim` that it could touch them, in words: a player, a
+/// friend or a ship of the game. Without an aim that is everyone within [`BEAM_FIRE_PLAYER_MASK_M`].
+pub(crate) async fn near_the_beam(
+    client: &mut impl GhostClient,
+    snapshot: &SafetySnapshot,
+    aim: Option<[f64; 3]>,
+) -> Option<String> {
+    let here = snapshot.position?;
+    let ships = snapshot.nearby_players.iter().chain(&snapshot.friends).chain(&snapshot.npcs);
+    let within_m = if aim.is_some() { LONGEST_BEAM_M } else { BEAM_FIRE_PLAYER_MASK_M };
+    let mut ships: Vec<_> = ships.filter(|ship| ship.distance_m < within_m).cloned().collect();
+    ships.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+    let nearest = ships.first()?.label().to_owned();
+    let Some(way) = aim.and_then(|aim| normalize(sub(aim, here))) else {
+        return Some(format!("the game does not say where the rock is, and {nearest} is near"));
+    };
+    place_ships(client, here, &mut ships).await;
+    let placed: Vec<_> = ships.iter().filter_map(|ship| Some(ship.at(ship.position?))).collect();
+    let line = check_beam_corridor(here, add(here, scale(way, LONGEST_BEAM_M)), None, &placed);
+    line.blocking_player.map(|name| format!("{name} is {:.0} m from the line of the beam", line.clearance_m))
 }
 
 /// Asks only for what the verdict needs: where the nearby players are now, as `snapshot` can be some seconds old, when
@@ -1958,7 +1985,10 @@ pub fn snapshot_from_values(
     aggressors.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
     let hull_hp = vitals["hull_hp"].as_f64().unwrap_or(0.0);
     let hull_damage = vitals["hull_damage"].as_f64().unwrap_or(0.0);
-    let raid = (limits.flee_raiders || limits.stands_raiders).then(|| Raid::new(raiders_in(ships), hull_hp - hull_damage));
+    let mut npcs: Vec<_> = npcs_in(ships).collect();
+    npcs.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+    let raid = (limits.flee_raiders || limits.stands_raiders)
+        .then(|| Raid::new(npcs.iter().cloned(), hull_hp - hull_damage));
     let could_kill = raid.as_ref().is_some_and(Raid::must_leave);
     let stands_raiders = limits.stands_raiders && !could_kill;
     let raid = raid.filter(|_| limits.flee_raiders || !aggressors.is_empty());
@@ -2052,6 +2082,7 @@ pub fn snapshot_from_values(
         nearby_players,
         all_players,
         friends: Vec::new(),
+        npcs,
         raid,
         stands_raiders,
         hit_by_another: false,
@@ -2060,6 +2091,12 @@ pub fn snapshot_from_values(
 }
 
 impl NearbyShipSummary {
+    /// The ship as the geometry wants it.
+    fn at(&self, pos: [f64; 3]) -> NearbyPlayer {
+        let (ball_id, name) = (self.ball_id.clone(), self.label().to_owned());
+        NearbyPlayer { ball_id, name, pos, radius_m: 30.0, speed_mps: self.speed_mps }
+    }
+
     /// The pilot's name, or else the kind of ship.
     pub fn label(&self) -> &str {
         if !self.name.is_empty() {

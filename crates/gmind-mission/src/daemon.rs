@@ -3283,6 +3283,7 @@ mod tests {
             };
             SafetySnapshot {
                 friends: vec![],
+                npcs: vec![],
                 in_space: true,
                 ship_ball_id: Some("self-1".into()),
                 ship_name: "Self".into(),

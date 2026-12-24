@@ -5,7 +5,7 @@
 
 use crate::daemon::now_ms;
 use crate::resolve::{cargo_qty, norm, parse_vec3, sub};
-use crate::safety::{NearbyShipSummary, SafetyLimits, raiders_in, recall_ships, snapshot_from_values};
+use crate::safety::{NearbyShipSummary, SafetyLimits, npcs_in, recall_ships, snapshot_from_values};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -342,7 +342,7 @@ impl When {
     fn ships(&self, list: &Value, times: f64) -> Vec<NearbyShipSummary> {
         let (us, none) = (json!({"character_id": self.our_character}), Value::Null);
         let mut ships = snapshot_from_values(&us, &none, &none, &none, list, &self.limits).all_players;
-        ships.extend(raiders_in(list));
+        ships.extend(npcs_in(list));
         ships.retain(|ship| {
             self.conditions.iter().any(|wanted| match wanted {
                 Condition::RaiderWithin { km } => ship.npc && ship.distance_m <= km * 1_000.0 * times,

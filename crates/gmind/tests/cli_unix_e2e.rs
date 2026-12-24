@@ -85,7 +85,11 @@ fn handle_catalog_call(
         }),
         // Another hull of the same character, parked beside the ship.
         "list_ships" => json!({"ships": [
-            {"ball_id": "self-2", "pilot_id": 1001, "pilot_name": "MacPilot", "npc": false, "distance": 2_400.0, "speed": 0.0}
+            {
+                "ball_id": "self-2", "pilot_id": 1001, "pilot_name": "MacPilot", "npc": false,
+                "distance": 2_400.0, "speed": 0.0
+            },
+            {"ball_id": "npc-1", "type_name": "Silphid", "npc": true, "distance": 3_100.0, "speed": null}
         ]}),
         "list_modules" => json!({
             "modules": [
@@ -384,6 +388,20 @@ async fn end_to_end_cli_over_framed_unix_socket() {
     let status_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(status_json["preflight_safe"], true);
     assert_eq!(status_json["modules"][0]["type_name"], "Emergency Printer");
+    assert_eq!(status_json["warnings"].as_array().unwrap().len(), 1);
+    let warning = "\"Silphid\" 3.1 km leave a ship alone until a laser touches one of them";
+    assert!(status_json["warnings"][0].as_str().unwrap().starts_with(warning));
+    let out = tokio::task::spawn_blocking({
+        let (home, token_dir) = (home.clone(), token_dir.clone());
+        move || {
+            let mut status = Command::new(gmind_bin());
+            status.arg("status").env("HOME", &home).env("GMIND_TOKEN_DIR", &token_dir).output().unwrap()
+        }
+    });
+    let status = String::from_utf8(out.await.unwrap().stdout).unwrap();
+    for line in ["NPC ships: Silphid at 3.1 km\n", &format!("Warning: {warning}"), "Preflight: SAFE\n"] {
+        assert!(status.contains(line), "no {line:?} in {status}");
+    }
 
     // 5. events streams 2 events and exits cleanly.
     let out = tokio::task::spawn_blocking({

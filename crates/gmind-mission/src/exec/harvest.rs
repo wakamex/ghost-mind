@@ -1140,7 +1140,11 @@ pub async fn execute_harvest(
             rocks_seen.forget(&ball_id);
             used_up.extend(rock);
         }
-        if cut.hit || !cut.used_up {
+        if let Some(why) = &cut.blocked_by {
+            ctx.options.log_decision("rock_left_out", json!({"ball_id": ball_id, "why": why}));
+            left_out.push(why.clone());
+        }
+        if cut.hit || !cut.used_up && cut.blocked_by.is_none() {
             haul.cuts += 1;
         }
 
@@ -1201,6 +1205,7 @@ pub async fn execute_harvest(
                     "lens_health": lens_health,
                     "beam_seconds": cut.seconds,
                     "beam_moves": cut.moves,
+                    "waited_s": cut.waited_s,
                     "used_up": cut.used_up,
                     "pieces_taken": picked.pieces,
                     "pieces_missed": missed,
@@ -1325,6 +1330,7 @@ pub async fn execute_extract(
     cast_away: Option<bool>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
+    ctx.limits.flee_raiders = true;
     let modules = client.call("list_modules", json!({})).await?;
     let extractor = modules["modules"]
         .as_array()
@@ -1542,6 +1548,27 @@ mod tests {
             json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 200.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
         );
         client.set_default("list_ships", json!({"ships": []}));
+    }
+
+    #[tokio::test]
+    async fn an_extraction_does_not_begin_beside_raiders_who_could_destroy_the_ship() {
+        let mut client = MockClient::new();
+        seed_clean(&mut client);
+        let extractor = json!({"module_id": "ext-1", "type_name": "Crude Matter Extractor", "online": true});
+        client.set_default("list_modules", json!({"modules": [extractor]}));
+        client.set_default("get_beam_state", json!({"range": 15_000.0, "firing": false}));
+        let fault = json!({"ball_id": "fault-1", "type_name": "Rift Fault", "distance": 5_000.0});
+        client.set_default("list_nearby", json!({"objects": [fault]}));
+        client.set_default("get_direction", json!({"direction": [1.0, 0.0, 0.0], "distance": 5_000.0}));
+        let raider = json!({"ball_id": "raider-1", "type_name": "Shambler", "npc": true, "distance": 5_000.0});
+        client.set_default("list_ships", json!({"ships": [raider, raider, raider]}));
+        client.set_default("start_mining", json!({"ok": true})).set_default("stop_mining", json!({"ok": true}));
+        let opts = fast_opts();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let out = execute_extract(&mut client, None, Some(1), None, None, None, Some(false), &mut ctx).await;
+        let err = out.unwrap_err().to_string();
+        assert!(err.starts_with("aborted during extract: if every raider attacked now"), "{err}");
+        assert!(client.history().iter().all(|call| call.command != "start_mining"));
     }
 
     #[tokio::test]
@@ -2039,7 +2066,7 @@ mod tests {
         // Some that come near during the first of two cuts.
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [502_000.0, 0.0, 0.0], 0.0);
         game.fit_cast_gear();
-        game.raiders = pack.map(|kind| (kind, [500_000.0, 110_000.0, 0.0], [0.0, -1_000.0, 0.0])).to_vec();
+        game.raiders = pack.map(|kind| (kind, [495_000.0, 110_000.0, 0.0], [0.0, -1_000.0, 0.0])).to_vec();
         cut_for(&mut game, 6.0, 5).await.unwrap();
         assert!(game.time_s > 60.0, "it was not near before the harvest ended after {:.0} s", game.time_s);
         assert_eq!((game.casts.len(), game.cuts_s.len()), (0, 2));

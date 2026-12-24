@@ -116,7 +116,7 @@ gmind plan missions/nearest-asteroid-shade.gmind --out run.plan.json
 gmind run run.plan.json
 ```
 
-Fly it when `gmind status` reports `Preflight: SAFE` and the plan shows the asteroid and shade point you expect. `gmind run` also takes a mission file without a plan, or [several missions](docs/missions.md#stacking) at once, and the [daemon](docs/daemon.md) flies them unattended. The mission files are in [missions/](missions) in this repository and in the release archives. If you installed with Homebrew or Scoop, download the file from there. Another one there, `print-fuel.gmind`, empties your printer and prints two batches of fuel, as described under [printing](docs/missions.md#printing).
+Fly it when `gmind status` reports `Preflight: SAFE` without a warning and the plan shows the asteroid and shade point you expect. `gmind run` also takes a mission file without a plan, or [several missions](docs/missions.md#stacking) at once, and the [daemon](docs/daemon.md) flies them unattended. The mission files are in [missions/](missions) in this repository and in the release archives. If you installed with Homebrew or Scoop, download the file from there. Another one there, `print-fuel.gmind`, empties your printer and prints two batches of fuel, as described under [printing](docs/missions.md#printing).
 
 ## Documentation
 

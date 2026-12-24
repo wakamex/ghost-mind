@@ -2121,6 +2121,7 @@ async fn cmd_status(
                 "snapshot": snap,
                 "preflight_safe": verdict.is_safe(),
                 "preflight_reasons": verdict.reasons(),
+                "warnings": snap.warnings(),
                 "modules": modules["modules"],
             }))?
         );
@@ -2162,9 +2163,11 @@ async fn cmd_status(
         limits.player_clearance_m / 1000.0,
         snap.aggressors.len()
     );
-    if !snap.friends.is_empty() {
-        let friends = snap.friends.iter().map(|ship| format!("{} at {:.1} km", ship.name, ship.distance_m / 1000.0));
-        println!("Friends: {}", friends.collect::<Vec<_>>().join(", "));
+    for (what, ships) in [("Friends", &snap.friends), ("NPC ships", &snap.npcs)] {
+        if !ships.is_empty() {
+            let ships = ships.iter().map(|ship| format!("{} at {:.1} km", ship.label(), ship.distance_m / 1000.0));
+            println!("{what}: {}", ships.collect::<Vec<_>>().join(", "));
+        }
     }
     if let Some(danger) = &snap.danger
         && !danger.attackers.is_empty()
@@ -2190,6 +2193,9 @@ async fn cmd_status(
         println!("Modules: {}", names.join(", "));
     }
 
+    for warning in snap.warnings() {
+        println!("Warning: {warning}.");
+    }
     match verdict {
         SafetyVerdict::Safe => println!("Preflight: SAFE"),
         SafetyVerdict::Refuse(reasons) => {
@@ -2605,6 +2611,7 @@ async fn cmd_plan(
     let baseline = diff_against.map(baseline).transpose()?;
     let (inst, mut client) = connect_authenticated(program, character, pid).await?;
     options.limits.self_character_id = inst.character_id;
+    options.tell = (!as_json).then_some(|line| eprintln!("{line}"));
     let plan = build_plan(&mut client, &loaded, &options).await?;
     let diff = baseline.map(|old| diff_plans(&old, &plan));
 

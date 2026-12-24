@@ -45,8 +45,8 @@ use crate::exec::route::come_to_rest;
 use crate::fuel::{BINGO_FUEL, compute_fuel_headroom};
 use crate::group_fire::Raid;
 use crate::resolve::parse_vec3;
-use crate::runner::RunOptions;
-use crate::safety::{NearbyShipSummary, SafetySnapshot, list_ships, place_ships, raiders_in};
+use crate::runner::{RunOptions, on_heap};
+use crate::safety::{NearbyShipSummary, SafetySnapshot, list_ships, npcs_in, place_ships};
 use crate::step::WreckLookout;
 use anyhow::{Context, Result};
 use ghost_world::shapes::{Vec3, add, dot, norm, normalize, parse_id_string, scale, sub};
@@ -115,7 +115,7 @@ pub fn wreck_fd_per_min(type_name: &str, dist_m: f64, cast_over_m: f64) -> f64 {
 /// What the raiders around the ship, which is `here`, could do to it at `place`.
 async fn raid_at(client: &mut impl GhostClient, here: Vec3, place: Vec3, hull_left: f64) -> Raid {
     let ships = list_ships(client).await.unwrap_or_default();
-    let mut raiders: Vec<_> = raiders_in(&ships).collect();
+    let mut raiders: Vec<_> = npcs_in(&ships).collect();
     let judge = |raiders: &[NearbyShipSummary]| {
         let seen = raiders.iter().map(|raider| {
             let least_m = (raider.distance_m - norm(sub(place, here))).abs();
@@ -685,7 +685,7 @@ impl Round {
                 so_far.finds.visited.push(id.clone());
             });
 
-            if let Err(err) = self.go(client, [here, position], Some(&id), ctx).await {
+            if let Err(err) = on_heap(|| self.go(client, [here, position], Some(&id), ctx)).await {
                 self.leave_out(&wreck.kind, err, ctx)?;
                 continue;
             }
@@ -765,9 +765,9 @@ pub async fn execute_wreck_round(
         let (behind, ahead) = params.lookouts.split_at(round.so_far.lookouts.min(params.lookouts.len()));
         if let Some(lookout) = behind.last().filter(|_| round.so_far.is_on_its_way()) {
             let name = name_of(params.lookouts, behind.len() - 1);
-            round.scan_from(client, lookout, &name, ctx).await?;
+            on_heap(|| round.scan_from(client, lookout, &name, ctx)).await?;
         }
-        round.loot_found(client, ahead, ctx).await?;
+        on_heap(|| round.loot_found(client, ahead, ctx)).await?;
         if round.low_fuel.is_some() || ahead.is_empty() {
             break;
         }

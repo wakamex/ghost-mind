@@ -8,7 +8,7 @@ use crate::exec::pace::{Patience, SOON, up_to, wait_for};
 use crate::resolve::parse_vec3;
 use crate::safety::{
     SafetySnapshot, SafetyVerdict, certify_aim_mining_live, certify_start_mining_live,
-    ensure_certified, evaluate_inflight,
+    ensure_certified, evaluate_inflight, near_the_beam,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
@@ -26,6 +26,10 @@ const SETTLES: Duration = Duration::from_millis(500);
 const LOOKS_IN_PLACE: usize = 7;
 /// Distance from a hole to the next aim. The beam breaks off pieces about 15 m across.
 const BESIDE_M: f64 = 25.0;
+/// How often its line is looked at while a ship keeps the beam off, and how many times at most. Half of the Silphids
+/// moved on within 6 to 15 s, and nine of ten within 13 to 33 s.
+const SHIP_LOOK: Duration = Duration::from_secs(1);
+const SHIP_LOOKS: usize = 30;
 
 /// A rock, which can be part of an asteroid made of several: the beam cuts whichever is in front.
 #[derive(Debug, Clone, Copy)]
@@ -111,6 +115,9 @@ pub(crate) struct Cut {
     pub hit: bool,
     /// Whether no aim at the rock hit it any more.
     pub used_up: bool,
+    /// How long the beam waited for ships to leave its line, and who did not, which ended the cut.
+    pub waited_s: f64,
+    pub blocked_by: Option<String>,
 }
 
 /// The beam of a laser, held on a point of a rock.
@@ -121,12 +128,17 @@ struct Beam<'a> {
     /// The point, given from the rock's centre.
     aim: Vec3,
     moves: usize,
-    /// How the ship and its company were at the last look.
+    /// How the ship and its company were at the last look, and whether the line of the beam was looked at since.
     snap: SafetySnapshot,
+    is_checked: bool,
+    /// How long ships near its line have interrupted it, and who did not leave.
+    paused: Duration,
+    blocked_by: Option<String>,
 }
 
 /// Holds the beam on a rock for `length`, from where the last cut there ended. When it hits nothing any
-/// more it moves across the rock until it does, and the time for that is added.
+/// more it moves across the rock until it does, and the time for that is added. It is off while another ship is near its
+/// line, because a Silphid that it touches brings its Guard down on the ship.
 pub(crate) async fn cut(
     client: &mut impl GhostClient,
     laser: &Value,
@@ -138,14 +150,20 @@ pub(crate) async fn cut(
 ) -> Result<Cut> {
     let options = ctx.options;
     let aim = rock.map_or([0.0; 3], |rock| options.faces.of(&rock));
-    let mut beam = Beam { laser, ball_id, rock, aim, moves: 0, snap: snap.clone() };
-    let zones = &options.overlay.avoid_zones;
-    let start = certify_start_mining_live(client, snap, ball_id, beam.target(aim), zones).await;
-    ensure_certified("harvest", start)?;
-    beam.turn_on(client, ctx).await?;
-    let cut = beam.hold(client, length, ctx).await;
-    let _ = client.call("stop_mining", json!({"module_id": laser})).await;
-    cut
+    let (snap, paused, since) = (snap.clone(), Duration::ZERO, Instant::now());
+    let mut beam = Beam { laser, ball_id, rock, aim, moves: 0, snap, is_checked: true, paused, blocked_by: None };
+    let is_free = beam.has_free_line(client, ctx).await?;
+    let (waited, mut cut) = (since.elapsed(), Cut::default());
+    if is_free {
+        let zones = &options.overlay.avoid_zones;
+        let start = certify_start_mining_live(client, &beam.snap, ball_id, beam.target(aim), zones).await;
+        ensure_certified("harvest", start)?;
+        beam.turn_on(client, ctx).await?;
+        let held = beam.hold(client, length, ctx).await;
+        let _ = client.call("stop_mining", json!({"module_id": laser})).await;
+        cut = held?;
+    }
+    Ok(Cut { waited_s: (waited + beam.paused).as_secs_f64(), blocked_by: beam.blocked_by, ..cut })
 }
 
 impl Beam<'_> {
@@ -178,15 +196,14 @@ impl Beam<'_> {
         let mut searched = Duration::ZERO;
         let mut cut = Cut::default();
         loop {
-            let left = (length + searched).saturating_sub(started.elapsed());
+            let ends = length + searched + self.paused;
+            let left = ends.saturating_sub(started.elapsed());
             let events = ["beam_failed", "beam_hit_changed", "module_empty"];
-            if !patience.wait(client, &events, left.min(poll)).await
-                || started.elapsed() >= length + searched
-            {
+            if !patience.wait(client, &events, left.min(poll)).await || started.elapsed() >= ends {
                 break;
             }
             let state = self.look(client, None, ctx).await?;
-            if state["firing"] == false {
+            if state["firing"] == false || !self.spares_ships(client, ctx).await? {
                 break;
             }
             if !self.misses(&state) {
@@ -199,18 +216,51 @@ impl Beam<'_> {
             }
             let since = Instant::now();
             if !self.find_rock(client, ctx).await? {
-                cut.used_up = true;
+                cut.used_up = self.blocked_by.is_none();
                 break;
             }
             cut.hit = true;
             searched += since.elapsed();
         }
-        cut.seconds = started.elapsed().as_secs_f64();
+        cut.seconds = started.elapsed().saturating_sub(self.paused).as_secs_f64();
         cut.moves = self.moves;
         Ok(cut)
     }
 
-    /// Moves a beam that hits nothing until it is on the rock again. False when it hits nowhere.
+    /// Waits until no ship is near the line of the beam, which is off. False when one stays there.
+    async fn has_free_line(&mut self, client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<bool> {
+        let look = up_to(SHIP_LOOK, ctx.options.poll_interval);
+        let mut patience = Patience::new(SHIP_LOOKS, look);
+        while let Some(who) = near_the_beam(client, &self.snap, self.target(self.aim)).await {
+            if !patience.wait(client, &[], look).await {
+                self.blocked_by = Some(who);
+                return Ok(false);
+            }
+            self.look(client, None, ctx).await?;
+        }
+        Ok(true)
+    }
+
+    /// Interrupts the beam while a ship is near its line, of which each look at the company tells anew. False when one
+    /// stays there.
+    async fn spares_ships(&mut self, client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<bool> {
+        if std::mem::replace(&mut self.is_checked, true)
+            || near_the_beam(client, &self.snap, self.target(self.aim)).await.is_none()
+        {
+            return Ok(true);
+        }
+        let since = Instant::now();
+        let _ = client.call("stop_mining", json!({"module_id": self.laser})).await;
+        let is_free = self.has_free_line(client, ctx).await?;
+        if is_free {
+            self.turn_on(client, ctx).await?;
+        }
+        self.paused += since.elapsed();
+        Ok(is_free)
+    }
+
+    /// Moves a beam that hits nothing until it is on the rock again. False when it hits nowhere, and when ships near the
+    /// line keep it from finding out.
     async fn find_rock(
         &mut self,
         client: &mut impl GhostClient,
@@ -220,6 +270,7 @@ impl Beam<'_> {
         let seen = self.rock.zip(self.snap.position);
         let around = seen.map_or_else(Vec::new, |(rock, ship)| rock.aims_around(self.aim, ship));
         let in_place = if around.is_empty() { LOOKS_IN_PLACE } else { 1 };
+        let mut in_the_way = None;
         for aim in std::iter::repeat_n(self.aim, in_place).chain(around) {
             if aim != self.aim {
                 let (Some(from), Some(to)) = (self.target(self.aim), self.target(aim)) else {
@@ -228,7 +279,10 @@ impl Beam<'_> {
                 let zones = &options.overlay.avoid_zones;
                 let id = self.ball_id;
                 let swing = certify_aim_mining_live(client, &self.snap, id, from, to, zones).await;
-                if ensure_certified("harvest", swing).is_err() {
+                let is_refused = ensure_certified("harvest", swing).is_err();
+                let near = near_the_beam(client, &self.snap, Some(to)).await;
+                if is_refused || near.is_some() {
+                    in_the_way = near.or(in_the_way);
                     continue;
                 }
                 let point = json!({"module_id": self.laser, "x": aim[0], "y": aim[1], "z": aim[2]});
@@ -249,6 +303,7 @@ impl Beam<'_> {
                 return Ok(true);
             }
         }
+        self.blocked_by = in_the_way;
         Ok(false)
     }
 
@@ -310,7 +365,7 @@ impl Beam<'_> {
             bail!("harvest stopped cleanly: {reason}");
         }
         if signal.is_some() || ctx.look_due().is_zero() {
-            self.snap = ctx.read(client).await?;
+            (self.snap, self.is_checked) = (ctx.read(client).await?, false);
             tell_parked_from_moving(client, &mut self.snap, ctx).await;
         }
         let mut reasons: Vec<String> = signal.into_iter().map(|(_, reason)| reason).collect();
@@ -334,7 +389,7 @@ mod tests {
     use crate::exec::harvest::{HarvestParams, execute_harvest};
     use crate::exec::leap_game::LeapGame;
     use crate::runner::RunOptions;
-    use crate::safety::SafetyLimits;
+    use crate::safety::{SafetyLimits, read_safety_snapshot};
     use ghost_world::safety_filter::{NearbyPlayer, check_beam_corridor};
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -553,25 +608,126 @@ mod tests {
         let beside = add(CENTRE, [0.0, 420.0, 0.0]);
         let limits = SafetyLimits { parked_ok: true, parked_ok_limit: Some(12), ..SafetyLimits::default() };
         let opts = RunOptions { limits, ..RunOptions::default() };
-        let mut game = asteroid(2_600.0);
-        game.players = vec![("Bystander", beside, [0.0; 3])];
-        game.gone = vec![([0.0; 3], 1_000.0)];
-        let ship = game.position;
-        let err = format!("{:#}", harvest(&mut game, &opts, 1, 35).await.unwrap_err());
-        assert!(err.contains("nothing left to cut"), "{err}");
-        let bystander = NearbyPlayer {
-            ball_id: "Bystander".into(), name: "Bystander".into(), pos: beside, radius_m: 30.0, speed_mps: 0.0,
-        };
-        let mut from = CENTRE;
-        for (_, aim) in &game.aims {
-            let to = add(CENTRE, *aim);
-            let beam = check_beam_corridor(ship, to, Some(from), std::slice::from_ref(&bystander));
-            assert!(beam.clear, "{}", beam.reason);
-            from = to;
+        for name in ["Bystander", "Silphid"] {
+            let mut game = asteroid(2_600.0);
+            let ships = if name == "Silphid" { &mut game.raiders } else { &mut game.players };
+            ships.push((name, beside, [0.0; 3]));
+            (game.parts, game.gone) = (vec![], vec![([0.0; 3], 1_000.0)]);
+            let ship = game.position;
+            // There may be rock left on that side.
+            let err = format!("{:#}", harvest(&mut game, &opts, 1, 35).await.unwrap_err());
+            assert!(err.contains(&format!("1 left out, the last because {name} is ")), "{err}");
+            assert!(err.contains(" m from the line of the beam"), "{err}");
+            assert!(!err.contains("nothing left to cut"), "{err}");
+            let ball = || name.to_owned();
+            let bystander = NearbyPlayer { ball_id: ball(), name: ball(), pos: beside, radius_m: 30.0, speed_mps: 0.0 };
+            let mut from = CENTRE;
+            for (_, aim) in &game.aims {
+                let to = add(CENTRE, *aim);
+                let swept_from = (name == "Bystander").then_some(from);
+                let beam = check_beam_corridor(ship, to, swept_from, std::slice::from_ref(&bystander));
+                assert!(beam.clear, "{}", beam.reason);
+                from = to;
+            }
+            assert!((15..38).contains(&game.aims.len()), "{} of 39 aims", game.aims.len());
+            // The ship is looked after as often as in flight, and not at each of them.
+            let (looks, time_s) = (game.calls["list_ships"], game.time_s);
+            assert!((0.4..0.7).contains(&(looks as f64 / time_s)), "{looks} looks in {time_s:.0} s");
         }
-        assert!((15..35).contains(&game.aims.len()), "{} of 39 aims", game.aims.len());
-        // The ship is looked after as often as in flight, and not at each of them.
-        let (looks, time_s) = (game.calls["list_ships"], game.time_s);
-        assert!((0.4..0.7).contains(&(looks as f64 / time_s)), "{looks} looks in {time_s:.0} s");
+    }
+
+    /// How long a harvest of one cut takes with nobody around.
+    async fn alone_s() -> f64 {
+        let mut game = asteroid(1_505.0);
+        harvest(&mut game, &RunOptions::default(), 1, 35).await.unwrap();
+        game.time_s
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_that_crosses_its_line_interrupts_the_beam() {
+        // It is within 280 m of the line from 12.4 to 23.6 s after the start.
+        let crossing = ([500_900.0, 900.0, 0.0], [0.0, -50.0, 0.0]);
+        let alone_s = alone_s().await;
+        for name in ["Silphid", "Mate"] {
+            let mut game = asteroid(1_505.0);
+            let ships = if name == "Silphid" { &mut game.raiders } else { &mut game.players };
+            ships.push((name, crossing.0, crossing.1));
+            game.tribe = Some(vec!["Mate"]);
+            let out = harvest(&mut game, &RunOptions::default(), 1, 35).await.unwrap();
+            assert_eq!((&out["cuts"], game.cut_at.len(), game.aims.len()), (&json!(1), 2, 0), "{name}");
+            assert!(game.beam_spared_m > 130.0, "{name} was {:.0} m from the beam", game.beam_spared_m);
+            // It gets as long on the rock as without the ship, and waits hardly longer than for it.
+            assert!((34.0..36.0).contains(&game.on_rock_s), "{name}: {} s on rock", game.on_rock_s);
+            assert!((12.0..14.8).contains(&game.cuts_s[0]), "{name}: {:?}", game.cuts_s);
+            let waited_s = game.time_s - alone_s;
+            assert!((9.0..16.0).contains(&waited_s), "{name}: {waited_s:.1} s");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_beam_looks_on_for_rock_once_a_ship_has_crossed_its_line() {
+        // A ring is left of the rock, which the beam finds after some 11 s. The ship crosses from 5 to 16 s.
+        let mut game = asteroid(1_505.0);
+        game.gone = vec![([0.0; 3], 200.0)];
+        game.raiders = vec![("Silphid", [500_900.0, 530.0, 0.0], [0.0, -50.0, 0.0])];
+        let out = harvest(&mut game, &RunOptions::default(), 1, 35).await.unwrap();
+        assert_eq!((&out["cuts"], game.cut_at.len()), (&json!(1), 2));
+        assert!(game.beam_spared_m > 130.0, "{:.0} m from the beam", game.beam_spared_m);
+        assert!((34.0..36.0).contains(&game.on_rock_s), "{} s on rock", game.on_rock_s);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rock_is_left_out_when_a_ship_stays_near_the_line_to_it() {
+        let alone_s = alone_s().await;
+        // In front of the rock, behind it where the beam ends that is through it, and beside the line or behind the ship.
+        for (place, stays) in [
+            ([500_900.0, 200.0, 0.0], true),
+            ([490_000.0, -200.0, 0.0], true),
+            ([500_900.0, 300.0, 0.0], false),
+            ([485_000.0, 0.0, 0.0], false),
+            ([501_800.0, 0.0, 0.0], false),
+        ] {
+            let field = |others: Vec<(&'static str, Vec3, f64)>| {
+                let mut game = asteroid(1_505.0);
+                (game.parts, game.others, game.raiders) = (vec![], others, vec![("Silphid", place, [0.0; 3])]);
+                game
+            };
+            let mut game = field(vec![("rock-2", [501_505.0, 2_300.0, 0.0], 300.0)]);
+            let out = harvest(&mut game, &RunOptions::default(), 1, 35).await.unwrap();
+            assert_eq!(out["cuts"], 1, "{place:?}");
+            let cut: Vec<&str> = game.cut_at.iter().map(|(id, _)| &id[..]).collect();
+            assert_eq!(cut, [if stays { "rock-2" } else { "rock-1" }], "{place:?}");
+            assert_eq!(game.time_s > alone_s + 29.0, stays, "{place:?}: {:.1} s", game.time_s);
+            if stays {
+                let err = harvest(&mut field(vec![]), &RunOptions::default(), 1, 35).await.unwrap_err();
+                let why = "; 1 left out, the last because Silphid is 200 m from the line of the beam; ";
+                assert!(format!("{err:#}").contains(why), "{err:#}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_ship_gets_away_from_an_attack_while_the_beam_waits_for_a_ship() {
+        let mut game = asteroid(1_505.0);
+        game.fit_cast_gear();
+        (game.raiders, game.hits) = (vec![("Silphid", [500_900.0, 200.0, 0.0], [0.0; 3])], vec![(5.0, 30.0)]);
+        let opts = RunOptions { signals: Some(game.signals.clone()), ..RunOptions::default() };
+        let cuts = r#"[{"do": "harvest", "kind": "Silicate", "yields": {"Silicate Ore": 1}, "stock": 1000}]"#;
+        let cuts = crate::step::parse_mission_str(cuts).unwrap();
+        let err = Box::pin(crate::runner::run_mission(&mut game, &cuts, &opts)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("displaced by escape Hit"), "{err:#}");
+        assert_eq!((game.casts.len(), game.cut_at.len()), (1, 0));
+        assert!(game.time_s < 35.0, "{:.1} s", game.time_s);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_the_place_of_the_rock_every_ship_nearby_is_in_the_way() {
+        let near = Some("the game does not say where the rock is, and Silphid is near");
+        for (away_m, near) in [(4_900.0, near), (5_100.0, None)] {
+            let mut game = asteroid(1_505.0);
+            game.raiders = vec![("Silphid", add(game.position, [away_m, 0.0, 0.0]), [0.0; 3])];
+            let snap = read_safety_snapshot(&mut game, &SafetyLimits::default()).await.unwrap();
+            assert_eq!(near_the_beam(&mut game, &snap, None).await.as_deref(), near);
+        }
     }
 }

@@ -1763,7 +1763,10 @@ pub(crate) fn is_indoors(goals: &[ActiveGoal], solar_system_id: u64) -> bool {
 
 /// Whether that step does not begin beside raiders who could kill the ship.
 pub(crate) fn flees_raiders(goals: &[ActiveGoal], solar_system_id: u64) -> bool {
-    matches!(first_step(goals, solar_system_id), Some(Step::Harvest { .. }))
+    matches!(
+        first_step(goals, solar_system_id),
+        Some(Step::Harvest { .. } | Step::Extract { .. } | Step::TakeNearby { .. } | Step::LootNearby { .. })
+    )
 }
 
 /// Whether raiders who attack the ship are no reason to leave by themselves: for a goal that is at a wreck round, or at its
@@ -2362,6 +2365,21 @@ pub(crate) mod tests {
             assert_eq!([0, 1, 2].map(stands_at), expected, "{steps:?}");
         }
         assert!(stands_raiders(&goal_of(&format!("[{drill}]")).goal));
+    }
+
+    #[test]
+    fn a_goal_flees_raiders_where_it_works_beside_something() {
+        let mine = r#"[{"do": "harvest", "kind": "Silicate", "yields": {"Silicate Ore": 1}, "stock": 1}]"#;
+        for (steps, flees) in [
+            (mine, true),
+            (r#"[{"do": "extract"}]"#, true),
+            (r#"[{"do": "take_nearby", "type": "Silicate Ore"}]"#, true),
+            (r#"[{"do": "loot_nearby"}]"#, true),
+            (r#"[{"do": "wait", "seconds": 5}, {"do": "loot_nearby"}]"#, false),
+            (r#"[{"do": "wreck_round", "lookouts": [{"point": [1, 2, 3], "beacons": [[4, 5, 6]]}]}]"#, false),
+        ] {
+            assert_eq!(flees_raiders(&[goal_of(steps)], 30_000_001), flees, "{steps}");
+        }
     }
 
     /// A cool ship in shade.
@@ -3059,6 +3077,7 @@ pub(crate) mod tests {
             stranded: false,
             nearby_players: Vec::new(),
             all_players: Vec::new(),
+            npcs: Vec::new(),
             raid: None,
             stands_raiders: false,
             hit_by_another: false,
@@ -3183,6 +3202,7 @@ pub(crate) mod tests {
             stranded: false,
             nearby_players: Vec::new(),
             all_players: Vec::new(),
+            npcs: Vec::new(),
             raid: None,
             stands_raiders: false,
             hit_by_another: false,

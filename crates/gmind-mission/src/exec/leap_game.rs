@@ -43,6 +43,7 @@
 use crate::daemon::EventSignals;
 use crate::exec::gun_game::{Gun, Npc};
 use anyhow::{Result, anyhow, bail, ensure};
+use ghost_world::safety_filter::point_to_segment_distance;
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 use gmind_client::{GameError, GhostClient, Kept, MockClient};
 use serde_json::{Value, json};
@@ -164,6 +165,7 @@ pub(crate) const RUN_HP: f64 = 300.0;
 const RUNS_SHOWN_S: f64 = 0.8;
 const SWING_S: f64 = 0.2;
 const HOLE_M: f64 = 12.0;
+const BEAM_RANGE_M: f64 = 14_049.4;
 const PIECE_S: f64 = 8.0;
 /// How far from the ship it lies then, and how long the game takes to reel one in.
 const PIECE_OFF_M: f64 = 800.0;
@@ -282,6 +284,14 @@ struct Beam {
     /// Whether it was on the rock at the last step, and for how long it has been on this aim.
     hit: Option<bool>,
     bored_s: f64,
+}
+
+impl Beam {
+    /// Where it points while it swings to its aim.
+    fn aim(&self, now_s: f64) -> Vec3 {
+        let swung = ((now_s - self.moved_s) / SWING_S).min(1.0);
+        add(self.from, scale(sub(self.to, self.from), swung))
+    }
 }
 
 /// A ship of the pilot's.
@@ -498,6 +508,8 @@ pub(crate) struct LeapGame {
     /// How long each cut lasted, and for how long the beam was on the rock in all of them.
     pub cuts_s: Vec<f64>,
     pub on_rock_s: f64,
+    /// How near to a ship its line has passed.
+    pub beam_spared_m: f64,
     /// Rock and aim of each cut, and the time and aim of each move of the beam.
     pub cut_at: Vec<(String, Vec3)>,
     pub aims: Vec<(f64, Vec3)>,
@@ -809,6 +821,7 @@ impl LeapGame {
             beam_misses_s: (f64::INFINITY, f64::INFINITY),
             cuts_s: Vec::new(),
             on_rock_s: 0.0,
+            beam_spared_m: f64::INFINITY,
             cut_at: Vec::new(),
             aims: Vec::new(),
             fired_hot: 0,
@@ -1165,10 +1178,9 @@ impl LeapGame {
         let beam = self.beam?;
         let (centre, radius) = beam.rock;
         let (from, to) = self.beam_misses_s;
-        let swung = ((self.time_s - beam.moved_s) / SWING_S).min(1.0);
         let sight = normalize(sub(centre, self.position)).unwrap();
         let across = |point: Vec3| sub(point, scale(sight, dot(point, sight)));
-        let at = across(add(beam.from, scale(sub(beam.to, beam.from), swung)));
+        let at = across(beam.aim(self.time_s));
         let gone = |(hole, wide): &(Vec3, f64)| norm(sub(at, across(*hole))) < *wide;
         Some(
             !(from..to).contains(&(self.time_s - beam.since_s))
@@ -1177,9 +1189,22 @@ impl LeapGame {
         )
     }
 
+    /// Notes how near to a ship the beam passes. One that hits nothing goes on to the end of its range.
+    fn see_who_is_spared(&mut self, hits: Option<bool>) {
+        let Some(beam) = self.beam else { return };
+        let to_aim = sub(add(beam.rock.0, beam.aim(self.time_s)), self.position);
+        let reach_m = if hits == Some(true) { norm(to_aim) } else { self.wall_m.unwrap_or(BEAM_RANGE_M) };
+        let end = add(self.position, scale(normalize(to_aim).unwrap(), reach_m));
+        let ships = self.players_now().chain(self.now_at(&self.raiders));
+        let beside_m = ships.map(|(_, place)| point_to_segment_distance(place, self.position, end));
+        self.beam_spared_m = beside_m.fold(self.beam_spared_m, f64::min);
+        assert!(self.beam_spared_m > HULL_M, "the beam touches a ship after {:.1} s", self.time_s);
+    }
+
     /// Lets the beam cut for one step.
     fn burn(&mut self) {
         let hits = self.beam_hits();
+        self.see_who_is_spared(hits);
         let Some(beam) = &mut self.beam else {
             return;
         };
@@ -2144,7 +2169,7 @@ impl LeapGame {
                 let rock_m = self.beam.map(|beam| norm(sub(beam.rock.0, self.position)));
                 let (hits, reach) = match self.beam_hits() {
                     Some(true) => (Some(true), rock_m),
-                    Some(false) => (Some(self.wall_m.is_some()), self.wall_m.or(Some(14_049.4))),
+                    Some(false) => (Some(self.wall_m.is_some()), self.wall_m.or(Some(BEAM_RANGE_M))),
                     None => (None, None),
                 };
                 json!({"firing": self.beam.is_some(), "hitting": hits, "reach": reach})
