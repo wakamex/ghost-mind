@@ -6,7 +6,7 @@
 //! (which the game refuses while a Leap runs) says anything about arrival.
 
 use crate::daemon::NeedsAnswers;
-use crate::exec::nav::order_flight;
+use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, order_flight};
 use crate::exec::pace::{Patience, SOON, Trend, coast_due, due_in, wait_out};
 use crate::resolve::parse_vec3;
 use crate::runner::RunOptions;
@@ -303,8 +303,16 @@ impl LeapLeg {
                         self.order_turn(client, true).await?;
                         return Ok(LegState::Refused(anyhow!("something is in the way of the Leap")));
                     };
-                    self.target = add(position, scale(aside, norm(to_target)));
-                    let left_m = norm(sub(to_target, scale(aside, norm(to_target))));
+                    let goal_m = norm(to_target);
+                    let aside_m = if self.is_away {
+                        goal_m
+                    } else {
+                        // Until what it met stands square to its way, and at least as far as a Leap pays.
+                        let abeam_m = met["distance"].as_f64().unwrap_or(goal_m) * goal_m / gain_m(&aside);
+                        (abeam_m.max(MULTIHOP_LEAP_MIN_M) + self.stop_short_m).min(goal_m)
+                    };
+                    self.target = add(position, scale(aside, aside_m));
+                    let left_m = norm(sub(to_target, scale(aside, aside_m)));
                     self.ends_elsewhere("flies aside of what is in the way", left_m, met);
                     self.swings_in = false;
                     self.patience = Patience::new(TURN_LOOKS, TURN_LOOK);
@@ -644,14 +652,24 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_leap_to_a_point_behind_something_ends_beside_it() {
-        let target = [530_000.0, 0.0, 0.0];
-        // (for the last one the ship turns by 180 degrees and then by 55)
-        for (centre_m, radius, off_deg) in
-            [(1_500.0, 500.0, 0.0), (1_500.0, 500.0, 60.0), (1_500.0, 500.0, 180.0), (3_000.0, 2_300.0, 180.0)]
-        {
-            let (game, leaped) = leap_past([500_000.0 + centre_m, 0.0, 0.0], radius, target, off_deg, false).await;
-            let (left, case) = (norm(sub(target, game.position)), format!("{radius} m, nose {off_deg} degrees off"));
-            assert!(leaped && left < 27_000.0, "{case}: {left:.0} m left");
+        let (start, target) = ([500_000.0, 0.0, 0.0], [530_000.0, 0.0, 0.0]);
+        // It flies on until the rock stands square to its way, for at least 12 km and at most as far as the target was. To
+        // open range it flies that far at once.
+        // (for the fourth one the ship turns by 180 degrees and then by 55)
+        for (centre_m, radius, off_deg, away, flown_m) in [
+            (1_500.0, 500.0, 0.0, false, 12_000.0),
+            (1_500.0, 500.0, 60.0, false, 12_000.0),
+            (1_500.0, 500.0, 180.0, false, 12_000.0),
+            (3_000.0, 2_300.0, 180.0, false, 12_000.0),
+            (15_000.0, 500.0, 0.0, false, 20_500.0),
+            (27_000.0, 500.0, 0.0, false, 28_000.0),
+            (1_500.0, 500.0, 0.0, true, 28_000.0),
+        ] {
+            let rock = add(start, [centre_m, 0.0, 0.0]);
+            let (game, leaped) = leap_past(rock, radius, target, off_deg, away).await;
+            let flown = norm(sub(game.position, start));
+            let case = format!("{radius} m after {centre_m} m, nose {off_deg} degrees off, away: {away}");
+            assert!(leaped && (flown - flown_m).abs() < 1_200.0, "{case}: {flown:.0} m flown");
             assert_eq!((game.engaged.len(), game.flown_from.len()), (1, 2), "{case}");
         }
         // What stands behind the point is not in the way.

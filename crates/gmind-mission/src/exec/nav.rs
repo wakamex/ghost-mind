@@ -1787,9 +1787,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn after_a_leap_that_ended_elsewhere_the_next_one_ends_in_reach_of_the_wreck() {
-        // The hook does not know of the rock, and the ship sees the last one only in flight.
+        // The hook does not know of the rock, and the ship sees the last one only in flight. Clear flights of 80 and 150 km
+        // take 23 and 33 s.
         for (distance_m, rock_m, radius_m, leaps, most_s) in [
-            (80e3, 30e3, 3e3, 2, 55.0),
+            (80e3, 30e3, 3e3, 2, 45.0),
+            (150e3, 10e3, 3e3, 2, 50.0),
             (14_500.0, 2_700.0, 500.0, 2, 30.0),
             (56_600.0, 52_800.0, 1_200.0, 3, 50.0),
         ] {
