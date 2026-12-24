@@ -9,41 +9,41 @@ use crate::resolve::{
 };
 use crate::runner::{OBJECT_GAP_M, POINT_GAP_M, RunOptions, StepOutcome};
 use crate::safety::read_safety_snapshot;
-use crate::step::{MissionStep, ModuleTarget, Step, Target, TypeTarget};
+use crate::stack::MergedStep;
+use crate::step::{ModuleTarget, Step, Target, TypeTarget};
 use anyhow::{Result, bail};
 use gmind_client::GhostClient;
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// Tells what each step would do. The game shows what is around the ship now, so a step whose target will be somewhere else
 /// is told as `unseen`.
 pub(crate) async fn preview(
     client: &mut impl GhostClient,
-    steps: &[MissionStep],
+    steps: &[MergedStep],
     options: &RunOptions,
 ) -> Result<Vec<StepOutcome>> {
     let mut outcomes = Vec::with_capacity(steps.len());
-    for (idx, MissionStep { step, .. }) in steps.iter().enumerate() {
-        let before = || steps[..idx].iter().map(|ms| &ms.step);
+    for (idx, MergedStep { mission_id, step, .. }) in steps.iter().enumerate() {
+        let before = || steps[..idx].iter().map(|merged| &merged.step);
         let is_unseen = match step {
             // The game shows the gates of the whole system.
             Step::Cast { gate_to: Some(_), .. } | Step::Jump { gate_to: Some(_), .. } => before().any(Step::leaves_system),
             _ => has_target_nearby(step) && before().any(Step::goes_far),
         };
-        let mut outcome = if is_unseen {
-            let detail = json!({"action": step.kind(), "unseen": true});
-            StepOutcome { index: idx, step: step.kind().into(), status: "dry_run".into(), detail }
-        } else {
-            plan_step_dry_run(client, idx, step, options).await?
+        let mut detail = match is_unseen {
+            true => json!({"action": step.kind(), "unseen": true}),
+            false => plan_step_dry_run(client, step, options).await?,
         };
         match step {
-            Step::Cast { .. } => outcome.detail["casts"] = json!(1),
+            Step::Cast { .. } => detail["casts"] = json!(1),
             Step::Jump { gate_to, .. } => {
-                let casts = casts_to_gate(gate_to.as_deref(), outcome.detail["casts"] == 1, before());
-                outcome.detail["casts"] = json!(u8::from(casts));
+                let casts = casts_to_gate(gate_to.as_deref(), detail["casts"] == 1, before());
+                detail["casts"] = json!(u8::from(casts));
             }
             _ => {}
         }
-        outcomes.push(outcome);
+        let (mission, step, status) = (mission_id.clone(), step.kind().into(), "dry_run".into());
+        outcomes.push(StepOutcome { mission, index: idx, step, status, detail });
     }
     Ok(outcomes)
 }
@@ -66,12 +66,7 @@ fn has_target_nearby(step: &Step) -> bool {
     )
 }
 
-async fn plan_step_dry_run(
-    client: &mut impl GhostClient,
-    idx: usize,
-    step: &Step,
-    options: &RunOptions,
-) -> Result<StepOutcome> {
+async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: &RunOptions) -> Result<Value> {
     let detail = match step {
         Step::Travel {
             target: Some(target),
@@ -293,7 +288,7 @@ async fn plan_step_dry_run(
             let mtarget = match (module, module_id) {
                 (Some(m), _) => m.clone(),
                 (None, Some(id)) => ModuleTarget::ById(*id),
-                (None, None) => bail!("craft step {idx} requires module or module_id"),
+                (None, None) => bail!("craft requires module or module_id"),
             };
             let resolved = resolve_module(client, &mtarget).await?;
             json!({
@@ -397,7 +392,7 @@ async fn plan_step_dry_run(
             point: None,
             ..
         } => {
-            bail!("travel step {idx} requires either target or point")
+            bail!("travel requires either target or point")
         }
         Step::Call {
             command, arguments, ..
@@ -406,12 +401,7 @@ async fn plan_step_dry_run(
         }
     };
 
-    Ok(StepOutcome {
-        index: idx,
-        step: step.kind().into(),
-        status: "dry_run".into(),
-        detail,
-    })
+    Ok(detail)
 }
 
 #[cfg(test)]

@@ -79,13 +79,13 @@ Each pilot keeps a separate local overlay file (for example `~/.config/gmind/ove
 
 The overlay can only tighten the compiled certifier; it can never loosen survival bounds.
 
-## Two-phase execution: plan then apply
+## Two-phase execution: plan, then run the plan
 
 Copying Terraform's saved-plan workflow, running a shared mission separates resolution from execution:
 
 1. `gmind plan MISSION [--param k=v] --out run.plan.json` connects read-only, checks all `require` entries against the pilot's ship, resolves every target, module, and shade point against live space and the pilot's local overlay, runs preflight certification, and writes a concrete hashed plan file.
 2. `gmind plan` prints a concise human summary focused on what matters: resolved targets, distances, expected thermal exposure, any warnings, and anything that differs from the pilot's defaults.
-3. `gmind apply run.plan.json` verifies the plan hash, checks that ship state and local intel have not materially drifted since planning (refusing and asking to re-plan if they did), claims the writer lease, executes the exact previewed steps under continuous safety monitoring, and releases the lease on exit.
+3. `gmind run run.plan.json` verifies the plan hash, checks that ship state and local intel have not materially drifted since planning (refusing and asking to re-plan if they did), claims the writer lease, executes the exact previewed steps under continuous safety monitoring, and releases the lease on exit.
 
 `gmind explain MISSION` provides an offline plain-English walkthrough of any mission file before even connecting to the game.
 
@@ -101,7 +101,7 @@ Trust tiers are kept flat and optional with no public-key infrastructure or cert
 1. Keep `gmind-client`, `gmind-mission`, and live macOS/Linux/Windows smoke testing rock-solid (done on CI across all three platforms; first live macOS test next).
 2. Add `Mission` (`format: 1` envelope with `name`, `allow`, `params`, `requires`, `steps`) alongside bare JSON arrays in `gmind-mission`, plus strict ASCII plain-text parser, `gmind fmt`, `gmind hash`, and `gmind explain` (landed).
 3. Add local overlay loading (`~/.config/gmind/overlay.toml`: tighter limits, avoid zones, local aliases) and enforce the stripped-verb shared-mission profile by default on imported missions (landed).
-4. Implement two-phase `gmind plan --out FILE` and `gmind apply FILE` with state-drift detection before execution (landed).
+4. Implement two-phase `gmind plan --out FILE` and `gmind run FILE` with state-drift detection before execution (landed).
 5. Move `ghost-world` into the public workspace and wire `cast`, `jump`, `harvest`, `craft`, and live backup escapes through `ghost-world::safety_filter` (landed).
 6. Add optional post-quantum hybrid `mldsa44-ed25519` officer signing (`gmind keygen`, `gmind sign`, `gmind verify`) against a local `roster.toml` (landed).
 

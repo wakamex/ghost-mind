@@ -33,7 +33,7 @@ The same mission without the parameter in JSON:
 
 ghost-mind flies no mission that declares nothing or whose steps need more than it declares, whichever way it comes in: `plan`, `run`, a stack file, also one that you edit by hand while the daemon runs, or a home mission that your overlay names. `gmind lint` says which lines are missing, and `gmind fmt` prints a mission with them. The daemon gives up only the mission that it refuses, with the reason in its log, and flies the others. Without `allow actions`, a step of any kind may use the scopes. A raw `call` needs `observe` and the scope of its command, and `unknown` when this version of ghost-mind does not know the command. A step that you type yourself with [`gmind stack add --step`](#stacking) has to declare nothing.
 
-Lines such as `require module "Cutting Laser"`, `require salves >= 5` and `require fuel >= 300` above the `---` name what the ship has to have before the mission begins (in JSON, `"requires": {"modules": ["Cutting Laser"], "min_salves": 5, "min_fuel": 300}`). `gmind plan` and `gmind run` refuse a mission when the ship lacks it. On a stack such a mission waits for the ones before it, which may load or make what it lacks, and is given up once it is the first.
+Lines such as `require module "Cutting Laser"`, `require salves >= 5` and `require fuel >= 300` above the `---` name what the ship has to have before the mission begins (in JSON, `"requires": {"modules": ["Cutting Laser"], "min_salves": 5, "min_fuel": 300}`). `gmind plan` and a dry run refuse a mission when the ship lacks it now. In flight such a mission waits for the ones before it, which may load or make what it lacks, and is given up once it is the first.
 
 Check, explain, hash, or format a mission offline before connecting to the game, list every supported step kind, or export a JSON Schema for editor validation:
 
@@ -60,15 +60,17 @@ gmind plan missions/nearest-asteroid-shade.gmind --param wait_s=20 --out run.pla
 gmind plan missions/nearest-asteroid-shade.gmind --param wait_s=45 --diff run.plan.json
 ```
 
-You can also run a quick one-step preview with `gmind run --dry-run missions/nearest-asteroid-shade.json`.
-
-When `gmind status` reports `Preflight: SAFE` and `gmind plan` shows the expected target asteroid and shade point, apply the exact saved plan (or run directly):
+When `gmind status` reports `Preflight: SAFE` and the plan shows the asteroid and the shade point that you expect, fly it:
 
 ```bash
-gmind apply run.plan.json
+gmind run run.plan.json
 ```
 
-`gmind plan` and `gmind apply` enforce pre-apply checks: they verify the plan's SHA-256 hash, confirm your ship state and local overlay have not drifted, reject missions that end sunlit with no certified shade or dock cover, reject cargo-collecting missions that exceed available hold capacity, and reject missions requiring more Thermal Salves than currently aboard. On `apply`, `gmind` claims the character's writer lease, executes the previewed steps under continuous threat and heat monitoring, and releases the writer lease on exit.
+`gmind run` then flies exactly what the plan has shown. It refuses when the plan or your overlay has been changed since, or when the ship is another one, has taken damage or is more than 5 km from where it was. `gmind plan` rejects missions that end sunlit with no certified shade or dock cover, that collect more than the hold has room for, or that need more Thermal Salves than are aboard, and `gmind run` checks this again for a plan.
+
+`gmind run` takes a mission file as well. It finds each target when it comes to the step, so it can fly a mission whose later targets show only after a flight or a cast. For such a mission `gmind run --dry-run FILE` tells what each step would do from here, marks those that it cannot tell yet as `unseen`, and counts the casts.
+
+`gmind run` claims the character's writer lease, flies the missions under continuous threat and heat monitoring until all are done, and gives the lease back. It lists the steps that are done. When a mission had to be given up, it says at which step and why, and ends with an error.
 
 ## Signatures
 
@@ -102,25 +104,22 @@ gmind pack list --dir tribe-missions.zip
 ```bash
 gmind explain tribe-missions/my-mission
 gmind plan tribe-missions/my-mission --out run.plan.json
-gmind apply run.plan.json
+gmind run run.plan.json
 ```
 
 ## Stacking
 
-Run multiple missions together with explicit priorities (`P1` beats `P2`; `P0` safety always preempts everything) without splicing files or restarting a mission to queue a craft batch:
+`explain`, `plan` and `run` take several missions at once, the most urgent first, so that a batch of prints goes on beside a flight without a mission file that splices the two:
 
 ```bash
-gmind stack explain \
-  --mission 1:missions/nearest-asteroid-shade.gmind \
-  --mission 2:missions/craft-salves.gmind
-gmind stack plan \
-  --mission 1:missions/nearest-asteroid-shade.gmind \
-  --mission 2:missions/craft-salves.gmind \
-  --out stack.plan.json
-gmind stack apply stack.plan.json
+gmind explain missions/nearest-asteroid-shade.gmind missions/craft-salves.gmind
+gmind plan missions/nearest-asteroid-shade.gmind missions/craft-salves.gmind --out run.plan.json
+gmind run run.plan.json
 ```
 
-The daemon flies the missions that a `stack.toml` lists, and takes up a change of it within a second, also in the middle of a long step. Only the mission that the step belongs to changes after it:
+The first mission is `P1` and goes before `P2`, and safety is `P0` and goes before all.
+
+A `stack.toml` lists missions with a priority and parameters of their own. The daemon flies the missions of one, and takes up a change of it within a second, also in the middle of a long step. Only the mission that the step belongs to changes after it:
 
 ```bash
 gmind stack add stack.toml missions/nearest-asteroid-shade.gmind
@@ -133,9 +132,9 @@ gmind stack remove stack.toml "Print Fuel"
 
 To fly one step by hand while the daemon runs, give `stack add` the step instead of a file, as in `gmind stack add stack.toml --priority 1 --step creche_exit`: a line of a plain-text mission or a JSON step object, and more than one `--step` for a sequence. The daemon flies it as soon as the step under way is done and before every mission with a larger number, and `gmind daemon status` shows how it ended. What is added this way next takes its place.
 
-One mission at a time has the ship: the one with the smallest number, until the last of its steps that needs the ship is done, also while it waits, prints or charges up in between. The ones after it only work the printers and refineries meanwhile, so give a mission that prints for a long time before it flies a larger number than one that can fly now. A mission of nothing but `craft`, `finish_orders`, `wait`, `recharge`, `refuel` and `use` never takes the ship. The printers and refineries go on also while a step of another mission is under way: ghost-mind collects each job when it is done and starts the next one. The game's client holds an order to fly back until one to a machine is answered, which takes seconds, so none goes out from the turn for a Leap until the ship has coasted down, during an escape, or once something has attacked the ship. An order that the game refuses during a step is tried again every 30 seconds, and only a refusal between two steps counts as a failed attempt. A `wreck_round` that repeats also stays on the stack beside the others and flies when it is due, as [below](#wreck-rounds). When two missions contend for the writer lease, hull, printer/refinery machine, capacitor, or material, the higher priority wins and the conflict resolution is shown in `stack explain` and `stack plan`.
+One mission at a time has the ship: the one with the smallest number, until the last of its steps that needs the ship is done, also while it waits, prints or charges up in between. The ones after it only work the printers and refineries meanwhile, so give a mission that prints for a long time before it flies a larger number than one that can fly now. A mission of nothing but `craft`, `finish_orders`, `wait`, `recharge`, `refuel` and `use` never takes the ship. The printers and refineries go on also while a step of another mission is under way: ghost-mind collects each job when it is done and starts the next one. The game's client holds an order to fly back until one to a machine is answered, which takes seconds, so none goes out from the turn for a Leap until the ship has coasted down, during an escape, or once something has attacked the ship. An order that the game refuses during a step is tried again every 30 seconds, and only a refusal between two steps counts as a failed attempt. A `wreck_round` that repeats also stays on the stack beside the others and flies when it is due, as [below](#wreck-rounds). When two missions contend for the writer lease, hull, printer/refinery machine, capacitor, or material, the higher priority wins, and `explain` and `plan` say who waits for whom.
 
-`gmind stack run stack.toml` flies a stack without the daemon, in the same way, until no mission is left. A change of the file counts within a second, and a mission that joins has to pass the strict lint. The report lists the steps that are done, the missions that came and went meanwhile, and those that were given up, with the step and the reason. The command fails when there is one. `gmind stack apply` does the same with the missions of a plan, which no file changes.
+`gmind run stack.toml` flies the same list without the daemon, in the same way, until no mission is left. A change of the file counts within a second here too, a mission that joins has to pass the same checks as those that were there at the start, and the report also names the missions that came and went meanwhile. `gmind explain stack.toml` and `gmind plan stack.toml` show beforehand what it will do.
 
 ## Harvest
 

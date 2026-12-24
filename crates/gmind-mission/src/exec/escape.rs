@@ -24,7 +24,7 @@ impl std::fmt::Display for Interrupted {
 impl std::error::Error for Interrupted {}
 
 /// Checks whether a manual `--stop`/`--park` control file or Pipe 1 combat event requires
-/// immediate preemption during an active mission or stack run.
+/// immediate preemption during an active mission.
 pub(crate) fn check_stop_or_combat_signal(options: &RunOptions) -> Option<(bool, String)> {
     if let Some(ref ctrl) = options.control_file {
         if let Some(reason) = stop_requested(ctrl) {

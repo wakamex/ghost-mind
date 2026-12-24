@@ -44,7 +44,6 @@ fn help_prints_subcommands() {
         "plan",
         "replay",
         "when",
-        "apply",
         "stack",
         "run",
     ] {
@@ -262,6 +261,16 @@ fn keygen_sign_and_verify_cli_round_trip_file_and_stdin() {
         .unwrap();
     assert!(lint.status.success(), "{}", String::from_utf8_lossy(&lint.stderr));
 
+    // Whoever has the officer's key learns from `explain` who has signed.
+    for (missions, told) in [
+        (vec![&signed_path], "Signature: VERIFIED (mldsa44-ed25519, officer \"FleetLead\" [fc]"),
+        (vec![&signed_path, &workspace_root().join("missions/craft-salves.gmind")], "Signature of \"Nearest Asteroid Shade\": VERIFIED"),
+    ] {
+        let explain = Command::new(gmind_bin()).arg("explain").args(missions).env("GMIND_ROSTER", &roster_path).output().unwrap();
+        let said = String::from_utf8_lossy(&explain.stdout);
+        assert!(explain.status.success() && said.contains(told) && said.matches("Signature").count() == 1, "{said}");
+    }
+
     // Verify from file path.
     let verify_file = Command::new(gmind_bin())
         .args(["verify"])
@@ -454,7 +463,7 @@ fn stack_cli_add_explain_and_remove_work_offline() {
     assert!(add2.status.success(), "{}", String::from_utf8_lossy(&add2.stderr));
 
     let explain = Command::new(gmind_bin())
-        .args(["stack", "explain", "--file"])
+        .arg("explain")
         .arg(&stack_path)
         .output()
         .unwrap();
@@ -505,17 +514,94 @@ fn stack_cli_add_explain_and_remove_work_offline() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-#[test]
-fn a_mission_that_declares_too_little_gets_in_nowhere() {
-    let tmp = std::env::temp_dir().join(format!("gmind-declares-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-    let gmind = |args: &[&str]| {
+/// A folder of its own for the test `tag`, and the program in it: it returns whether it succeeded, and what it said.
+fn gmind_in(tag: &str) -> (PathBuf, impl Fn(&[&str]) -> (bool, String)) {
+    let dir = std::env::temp_dir().join(format!("gmind-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let folder = dir.clone();
+    let gmind = move |args: &[&str]| {
         let mut gmind = Command::new(gmind_bin());
-        let out = gmind.current_dir(&tmp).env("GMIND_DAEMON_DIR", &tmp).args(args).output().unwrap();
+        let out = gmind.current_dir(&folder).env("GMIND_DAEMON_DIR", &folder).args(args).output().unwrap();
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         (out.status.success(), text(&out.stderr) + &text(&out.stdout))
     };
+    (dir, gmind)
+}
+
+#[test]
+fn a_command_that_is_gone_names_the_one_that_does_it_now() {
+    let (dir, gmind) = gmind_in("gone");
+    for (typed, now) in [
+        (&["apply", "run.plan.json", "--stop-only"][..], "`gmind run`"),
+        (&["stack", "run", "stack.toml", "--log", "watch.ndjson"], "`gmind run`"),
+        (&["stack", "run", "--json", "stack.toml"], "`gmind run`"),
+        (&["stack", "apply", "stack.plan.json"], "`gmind run`"),
+        (&["stack", "plan", "--mission", "1:a.gmind", "--out", "stack.plan.json"], "`gmind plan`"),
+        (&["stack", "explain", "--file", "stack.toml"], "`gmind explain`"),
+    ] {
+        let (done, said) = gmind(typed);
+        assert!(!done && said.contains(now), "{typed:?}: {said}");
+    }
+    for (help, gone) in [(&["--help"][..], "apply "), (&["stack", "--help"], "Replaced")] {
+        assert!(!gmind(help).1.contains(gone), "{help:?} still offers {gone}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missions_are_given_one_by_one_or_in_a_stack_file() {
+    let (dir, gmind) = gmind_in("several");
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+    write("hold.gmind", "mission \"Hold\"\nallow scopes observe\nallow actions wait\nparam s: seconds = 5\n---\nwait $s\n");
+    write("away.gmind", "allow scopes observe, nav\nallow actions undock\n---\nundock\n");
+    write("stack.toml", "format = 1\n[[missions]]\nid = \"out\"\npriority = 1\npath = \"away.gmind\"\n\
+        [[missions]]\nid = \"rest\"\npriority = 2\npath = \"hold.gmind\"\nparams = { s = \"7\" }\n");
+    for (args, told) in [
+        (&["explain", "hold.gmind", "--param", "s=9"][..], &["Mission: Hold", "9 s"][..]),
+        (&["explain", "hold.gmind", "away.gmind"], &["P1 \"Hold\"", "P2 \"away\"", "1. [P1 Hold | bg]", "2. [P2 away | fg]"]),
+        (&["explain", "stack.toml"], &["P1 \"out\"", "P2 \"rest\"", "7 s"]),
+    ] {
+        let (done, said) = gmind(args);
+        assert!(done && told.iter().all(|part| said.contains(part)), "{args:?}: {said}");
+    }
+    for (args, why) in [
+        (&["hold.gmind", "away.gmind", "--param", "s=9"][..], "--param is for a single mission"),
+        (&["stack.toml", "--param", "s=9"], "give no --param"),
+        (&["stack.toml", "away.gmind"], "give no other file"),
+        (&["away.gmind", "stack.toml"], "give no other file"),
+        (&["away.gmind", "away.gmind"], "two missions are named \"away\""),
+        (&["missing.toml"], "missing.toml"),
+        (&[], "required arguments"),
+    ] {
+        for command in ["plan", "run"] {
+            let (done, said) = gmind(&[&[command], args].concat());
+            assert!(!done && said.contains(why), "{command} {args:?}: {said}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_saved_plan_is_no_mission_and_one_of_another_version_is_refused() {
+    let (dir, gmind) = gmind_in("plans");
+    let plan = |format: u32| format!(r#"{{"format": {format}, "plan_sha256": "ab", "steps": []}}"#);
+    std::fs::write(dir.join("old.plan.json"), plan(1)).unwrap();
+    std::fs::write(dir.join("cut.plan.json"), plan(2)).unwrap();
+    for (args, why) in [
+        (&["run", "old.plan.json"][..], "another version of gmind has saved this plan; re-run `gmind plan`"),
+        (&["run", "cut.plan.json"], "missing field"),
+        (&["plan", "cut.plan.json"], "unknown field"),
+    ] {
+        let (done, said) = gmind(args);
+        assert!(!done && said.contains(why), "{args:?}: {said}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_mission_that_declares_too_little_gets_in_nowhere() {
+    let (tmp, gmind) = gmind_in("declares");
     let raw_call = r#"{"do": "call", "command": "set_throttle", "arguments": {"fraction": 0}}"#;
     let raw = format!(r#"{{"allow": {{"scopes": ["observe"]}}, "steps": [{raw_call}]}}"#);
     for (name, text) in [
@@ -528,9 +614,12 @@ fn a_mission_that_declares_too_little_gets_in_nowhere() {
     }
     let lines = "`allow scopes nav, observe` and `allow actions undock`";
     for (mission, why) in [("bare.json", lines), ("sneaky.gmind", "scope \"nav\""), ("raw.json", "scope \"nav\"")] {
+        // Whoever writes a stack file by hand gets no further with it.
+        let entry = format!("format = 1\n[[missions]]\nid = \"one\"\npriority = 1\npath = \"{mission}\"\n");
+        std::fs::write(tmp.join("by-hand.toml"), entry).unwrap();
         for way in [
             &["lint", mission][..], &["run", mission], &["run", "--dry-run", mission], &["plan", mission],
-            &["stack", "add", "stack.toml", mission],
+            &["stack", "add", "stack.toml", mission], &["run", "by-hand.toml"], &["plan", "by-hand.toml"],
         ] {
             let (done, said) = gmind(way);
             assert!(!done && said.contains(why), "{way:?}: {said}");

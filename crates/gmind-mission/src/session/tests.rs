@@ -7,13 +7,11 @@ use crate::daemon::{
 };
 use crate::exec::gun_game::{Gun, Npc};
 use crate::exec::leap_game::{Change, Changes, LeapGame, PRINTER_ID};
-use crate::mission::declared;
+use crate::mission::{Mission, declared};
 use crate::overlay::LocalOverlay;
-use crate::runner::{RunReport, run_mission};
-use crate::stack::{
-    StackRunReport, apply_stack_plan, build_stack_plan, load_stacked_missions_from_file, merge_mission_stack,
-    run_stack_watched,
-};
+use crate::plan::{ExecutionPlan, apply_plan, build_plan};
+use crate::runner::{RunReport, run_mission, run_missions};
+use crate::stack::{StackedMission, load_stacked_missions_from_file, merge_mission_stack};
 use crate::step::parse_mission_str;
 use crate::telemetry::LoggingClient;
 use ghost_world::shapes::{add, normalize, scale};
@@ -5041,15 +5039,16 @@ async fn a_run_stops_or_parks_when_it_is_asked_to() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---- gmind stack run ----
+// ---- gmind run with a stack ----
 
-/// Flies the stack in `dir` as `gmind stack run` does. Returns its report, and the decisions it logged.
-async fn run_stack(game: &mut LeapGame, dir: &Path, options: RunOptions) -> (Result<StackRunReport>, Vec<Value>) {
+/// Flies the stack in `dir` as `gmind run` does. Returns its report, and the decisions it logged.
+async fn run_stack(game: &mut LeapGame, dir: &Path, options: RunOptions) -> (Result<RunReport>, Vec<Value>) {
     let log_path = dir.join("watch.ndjson");
-    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-stack-run").unwrap();
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-run").unwrap();
     let options = RunOptions { signals: Some(Arc::clone(&game.signals)), log: Some(sink.clone()), ..options };
     let stack = dir.join("stack.toml");
-    let flown = game.share(async |mut link| Box::pin(run_stack_watched(&mut link, &stack, &options)).await);
+    let missions = load_stacked_missions_from_file(&stack).unwrap();
+    let flown = game.share(async |mut link| Box::pin(run_missions(&mut link, &missions, Some(&stack), &options)).await);
     let report = flown.await;
     sink.flush();
     (report, decisions(&log_path))
@@ -5060,8 +5059,14 @@ fn print_step() -> Value {
     json!({"do": "craft", "module": "Printer", "recipe_id": 300, "runs": 5})
 }
 
-fn steps_of(report: &StackRunReport) -> Vec<&str> {
-    report.steps.iter().map(|done| &done.step[..]).collect()
+/// The steps that are done, each after the name of its mission.
+fn steps_of(report: &RunReport) -> Vec<String> {
+    report.steps.iter().map(|done| format!("{} {}", done.mission, done.step)).collect()
+}
+
+/// The missions that were given up, each with the reason.
+fn failures(report: &RunReport) -> Vec<String> {
+    report.failed.iter().map(|failed| format!("{}: {}", failed.mission, failed.error)).collect()
 }
 
 #[tokio::test(start_paused = true)]
@@ -5074,25 +5079,25 @@ async fn a_stack_comes_to_its_steps_in_the_order_of_its_preview() {
             "prints_end_beside",
             10.0,
             vec![("flight", json!([far])), ("prints", json!([print, print]))],
-            vec!["[P2 prints] craft", "[P2 prints] craft", "[P1 flight] travel"],
+            vec!["prints craft", "prints craft", "flight travel"],
         ),
         (
             "prints_beside",
             120.0,
             vec![("flight", json!([fly(0.0), fly(80.0)])), ("prints", json!([print, print]))],
-            vec!["[P1 flight] travel", "[P1 flight] travel", "[P2 prints] craft", "[P2 prints] craft"],
+            vec!["flight travel", "flight travel", "prints craft", "prints craft"],
         ),
         (
             "keeps_the_ship",
             120.0,
             vec![("first", json!([print, fly(0.0)])), ("second", json!([fly(80.0), print]))],
-            vec!["[P1 first] craft", "[P1 first] travel", "[P2 second] travel", "[P2 second] craft"],
+            vec!["first craft", "first travel", "second travel", "second craft"],
         ),
         (
             "shares_the_printer",
             120.0,
             vec![("flight", json!([fly(0.0)])), ("prints", json!([print, print])), ("last", json!([fly(80.0), print]))],
-            vec!["[P1 flight] travel", "[P3 last] travel", "[P2 prints] craft", "[P2 prints] craft", "[P3 last] craft"],
+            vec!["flight travel", "last travel", "prints craft", "prints craft", "last craft"],
         ),
     ] {
         let dir = temp_dir(tag);
@@ -5102,7 +5107,7 @@ async fn a_stack_comes_to_its_steps_in_the_order_of_its_preview() {
         game.printer.borrow_mut().job_s = Some(job_s);
         let (report, log) = run_stack(&mut game, &dir, RunOptions::default()).await;
         let report = report.unwrap();
-        assert_eq!((steps_of(&report), &report.failed[..], report.escapes), (ended, &[][..], 0), "{tag}");
+        assert_eq!((steps_of(&report).join(", "), &report.failed[..], report.escapes), (ended.join(", "), &[][..], 0), "{tag}");
         assert!(report.steps.iter().all(|done| !done.detail.is_null()), "{tag}: {:?}", report.steps);
         // The orders of a job count for the same step.
         let mut begun: Vec<(String, u64)> = Vec::new();
@@ -5159,7 +5164,7 @@ async fn a_stack_run_takes_up_what_its_file_says_meanwhile() {
     game.then = Some((5.0, Box::new(move || put_all_on_stack(&same_dir, &after))));
     let (report, _) = run_stack(&mut game, &dir, RunOptions::default()).await;
     let report = report.unwrap();
-    assert_eq!((steps_of(&report), &report.failed[..]), (vec!["[P1 flight] travel", "[P2 joins] travel"], &[][..]));
+    assert_eq!((steps_of(&report).join(", "), &report.failed[..]), ("flight travel, joins travel".into(), &[][..]));
     let changes: Vec<_> = report.hot_reloads.iter().map(|change| (&change.kind[..], &change.mission_id[..])).collect();
     assert_eq!(changes, [("removed", "leaves"), ("added", "joins"), ("rejected", "unfit")]);
     assert!(norm(sub(game.position, start)) < 100.0, "at {:?}", game.position);
@@ -5191,8 +5196,8 @@ async fn a_stack_run_goes_on_without_the_missions_that_fail_or_have_to_flee() {
             goes_on,
             &missing,
             vec![],
-            vec!["[P2 prints] craft"],
-            vec!["[P1 first] step 1 of 1 (craft): the ship has no machine \"type:refinery\""],
+            vec!["prints craft"],
+            vec!["first: step 1 of 1 (craft): the ship has no machine \"type:refinery\""],
             0,
         ),
         (
@@ -5200,8 +5205,8 @@ async fn a_stack_run_goes_on_without_the_missions_that_fail_or_have_to_flee() {
             goes_on,
             &far,
             hit.clone(),
-            vec!["[P2 prints] craft"],
-            vec!["[P1 first] step 1 of 1 (travel): displaced by escape Hit"],
+            vec!["prints craft"],
+            vec!["first: step 1 of 1 (travel): displaced by escape Hit"],
             1,
         ),
         (
@@ -5210,7 +5215,7 @@ async fn a_stack_run_goes_on_without_the_missions_that_fail_or_have_to_flee() {
             &far,
             hit,
             vec![],
-            vec!["[P1 first] step 1 of 1 (travel): stopped in danger: ", "[P2 prints] step 1 of 1 (craft): stopped in danger: "],
+            vec!["first: step 1 of 1 (travel): stopped in danger: ", "prints: step 1 of 1 (craft): stopped in danger: "],
             0,
         ),
     ] {
@@ -5223,12 +5228,83 @@ async fn a_stack_run_goes_on_without_the_missions_that_fail_or_have_to_flee() {
         by(&mut options);
         let (report, _) = run_stack(&mut game, &dir, options).await;
         let report = report.unwrap();
-        assert_eq!((steps_of(&report), report.escapes), (done, escapes), "{tag}: {:?}", report.failed);
+        assert_eq!((steps_of(&report).join(", "), report.escapes), (done.join(", "), escapes), "{tag}: {:?}", report.failed);
         let is_told = |(why, expected): (&String, &&str)| why.starts_with(*expected);
         assert_eq!(report.failed.len(), failed.len(), "{tag}: {:?}", report.failed);
-        assert!(report.failed.iter().zip(&failed).all(is_told), "{tag}: {:?}", report.failed);
+        assert!(failures(&report).iter().zip(&failed).all(is_told), "{tag}: {:?}", report.failed);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_more_urgent_of_two_missions_goes_first() {
+    let refuel = |to_kg: f64| json!({"do": "refuel", "to_kg": to_kg});
+    for (tag, urgent, other, done) in [
+        ("one_printer", print_step(), print_step(), ["urgent craft", "other craft"]),
+        ("one_tank", refuel(700.0), refuel(800.0), ["urgent refuel", "other refuel"]),
+    ] {
+        let (dir, (mut game, _)) = (temp_dir(tag), game_at_rest());
+        game.printer.borrow_mut().job_s = Some(5.0);
+        (game.fuel_kg, game.hold_kg) = (500.0, 700.0);
+        put_all_on_stack(&dir, &[("urgent", json!([urgent]).to_string()), ("other", json!([other]).to_string())]);
+        let missions = load_stacked_missions_from_file(&dir.join("stack.toml")).unwrap();
+        let options = RunOptions { signals: Some(Arc::clone(&game.signals)), ..RunOptions::default() };
+        let flown = game.share(async |mut link| Box::pin(run_missions(&mut link, &missions, None, &options)).await);
+        assert_eq!(steps_of(&flown.await.unwrap()), done, "{tag}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Missions from others are looked at in a plan, which therefore takes no step that is good for one ship only.
+#[tokio::test(start_paused = true)]
+async fn a_plan_refuses_more_than_a_run() {
+    let step = |more: Value| {
+        let mut step = print_step();
+        step.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        step
+    };
+    let of_this_ship = json!({"do": "craft", "module_id": PRINTER_ID, "recipe_id": 300});
+    for (step, in_a_run, in_a_plan) in [
+        (step(json!({})), None, None),
+        (step(json!({"accept_risk": true})), Some("refuses to widen safety limits"), Some("[step 0] risk_override")),
+        (step(json!({"parked_ok": 1})), Some("refuses to widen safety limits"), Some("[step 0] risk_override")),
+        (of_this_ship, None, Some("[step 0] non_portable_id")),
+    ] {
+        let (mut game, _) = game_at_rest();
+        game.printer.borrow_mut().job_s = Some(5.0);
+        let printer = json!({"module_id": PRINTER_ID, "type_name": "Printer", "online": true});
+        let modules = [game.fitted(), vec![printer]].concat();
+        game.mock.set_default("list_modules", json!({"modules": modules}));
+        let steps = json!([step]);
+        let mission = Mission::declaring(parse_mission_str(&steps.to_string()).unwrap());
+        let mission = StackedMission { id: "print".into(), priority: 1, source: None, mission };
+        let planned = Box::pin(build_plan(&mut game, &[mission], &RunOptions::default())).await.map(|_| ());
+        let flown = run(&mut game, &steps, RunOptions::default()).await.map(|_| ());
+        for (how, ended, refusal) in [("plan", planned, in_a_plan), ("run", flown, in_a_run)] {
+            let why = ended.err().map(|error| format!("{error:#}"));
+            let is_told = match (&why, refusal) {
+                (Some(why), Some(refusal)) => why.contains(refusal),
+                (why, refusal) => why.is_none() && refusal.is_none(),
+            };
+            assert!(is_told, "{how} of {steps}: {why:?}");
+        }
+    }
+}
+
+/// Puts a flight of 3 km into shade on the stack in `dir`, and a print beside it that requires the printer. Returns the
+/// plan of both, made for `game` without a flight.
+async fn plan_a_flight_and_a_print(game: &mut LeapGame, dir: &Path, there: Vec3, options: &RunOptions) -> ExecutionPlan {
+    game.printer.borrow_mut().job_s = Some(60.0);
+    let printer = json!({"module_id": PRINTER_ID, "type_name": "Printer", "online": true});
+    let modules = [game.fitted(), vec![printer]].concat();
+    game.mock.set_default("list_modules", json!({"modules": modules}));
+    let flight = json!([{"do": "travel", "point": there}, {"do": "wait", "seconds": 5}, {"do": "shade"}]).to_string();
+    let prints = json!({"format": 1, "requires": {"modules": ["Printer"]}, "steps": [print_step()]}).to_string();
+    put_all_on_stack(dir, &[("flight", flight), ("prints", prints)]);
+    let missions = load_stacked_missions_from_file(&dir.join("stack.toml")).unwrap();
+    let plan = Box::pin(build_plan(game, &missions, options)).await.unwrap();
+    assert!(game.flown_from.is_empty() && game.printer.borrow().started.is_empty(), "it is only a plan");
+    plan
 }
 
 #[tokio::test(start_paused = true)]
@@ -5236,36 +5312,33 @@ async fn a_planned_stack_is_flown_as_planned_or_not_at_all() {
     type Change = fn(&mut LeapGame, &mut RunOptions);
     let changes: [(&str, Change, Option<&str>); 5] = [
         ("as_it_was", |_, _| {}, None),
-        ("ship_moved", |game, _| game.position[0] += 9_000.0, Some("ship moved 9000 m since stacked plan")),
-        ("ship_hit", |game, _| game.ship.hull_damage += 20.0, Some("hull damage increased since stacked plan")),
+        ("ship_moved", |game, _| game.position[0] += 9_000.0, Some("ship moved 9000 m since plan")),
+        ("ship_hit", |game, _| game.ship.hull_damage += 20.0, Some("hull damage increased since plan")),
         (
             "other_overlay",
             |_, options| Arc::make_mut(&mut options.overlay).preferred_ship_name = Some("Example".into()),
-            Some("local overlay changed since stacked plan was created"),
+            Some("local overlay changed since plan was created"),
         ),
         ("other_system", |game, _| game.ship.solar_system_id += 1, Some("ship changed solar system")),
     ];
     let dir = temp_dir("stack_plan");
     for (tag, change, refusal) in changes {
         let (mut game, there) = game_at_rest();
-        game.printer.borrow_mut().job_s = Some(60.0);
-        let printer = json!({"module_id": PRINTER_ID, "type_name": "Printer", "online": true});
-        let modules = [game.fitted(), vec![printer]].concat();
-        game.mock.set_default("list_modules", json!({"modules": modules}));
-        let flight = json!([{"do": "travel", "point": there}, {"do": "wait", "seconds": 5}]).to_string();
-        put_all_on_stack(&dir, &[("flight", flight), ("prints", json!([print_step()]).to_string())]);
-        let missions = load_stacked_missions_from_file(&dir.join("stack.toml")).unwrap();
         let mut options = RunOptions { signals: Some(Arc::clone(&game.signals)), ..RunOptions::default() };
-        let plan = Box::pin(build_stack_plan(&mut game, &missions, &options)).await.unwrap();
-        assert!(game.flown_from.is_empty() && game.printer.borrow().started.is_empty(), "{tag}: it is only a plan");
-        // Its steps may not need more than it allows, also when the hash is right.
+        let plan = plan_a_flight_and_a_print(&mut game, &dir, there, &options).await;
+        // Its steps may not need more than it allows, and may be no raw calls, also when the hash is right.
         let mut narrow = plan.clone();
-        narrow.allowed_scopes.retain(|scope| scope != "industry");
-        narrow.plan_sha256 = narrow.compute_hash().unwrap();
-        let why = format!("{:#}", Box::pin(apply_stack_plan(&mut game, &narrow, &options)).await.unwrap_err());
-        assert!(why.contains("step craft requires scope \"industry\""), "{tag}: {why}");
+        narrow.allow.scopes.retain(|scope| scope != "industry");
+        let mut raw = plan.clone();
+        raw.steps[1].step = parse_mission_str(r#"[{"do": "call", "command": "stop"}]"#).unwrap()[0].step.clone();
+        raw.allow.actions.push("call".into());
+        for (mut forged, refusal) in [(narrow, "step craft requires scope \"industry\""), (raw, "pass --allow-raw-call")] {
+            forged.plan_sha256 = forged.compute_hash().unwrap();
+            let why = format!("{:#}", Box::pin(apply_plan(&mut game, &forged, &options)).await.unwrap_err());
+            assert!(why.contains(refusal), "{tag}: {why}");
+        }
         change(&mut game, &mut options);
-        let applied = game.share(async |mut link| Box::pin(apply_stack_plan(&mut link, &plan, &options)).await);
+        let applied = game.share(async |mut link| Box::pin(apply_plan(&mut link, &plan, &options)).await);
         let flown = applied.await;
         if let Some(refusal) = refusal {
             let error = format!("{:#}", flown.unwrap_err());
@@ -5273,9 +5346,42 @@ async fn a_planned_stack_is_flown_as_planned_or_not_at_all() {
             continue;
         }
         let report = flown.unwrap();
-        assert_eq!(steps_of(&report), ["[P1 flight] travel", "[P1 flight] wait", "[P2 prints] craft"]);
+        assert_eq!(steps_of(&report), ["flight travel", "flight wait", "flight shade", "prints craft"]);
         assert!(norm(sub(game.position, there)) < 100.0, "at {:?}", game.position);
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_planned_mission_still_needs_what_it_requires_when_its_turn_comes() {
+    let (dir, (mut game, there)) = (temp_dir("plan_requires"), game_at_rest());
+    let options = RunOptions { signals: Some(Arc::clone(&game.signals)), ..RunOptions::default() };
+    let plan = plan_a_flight_and_a_print(&mut game, &dir, there, &options).await;
+    let without_printer = game.fitted();
+    game.mock.set_default("list_modules", json!({"modules": without_printer}));
+    let flown = game.share(async |mut link| Box::pin(apply_plan(&mut link, &plan, &options)).await).await.unwrap();
+    assert_eq!(steps_of(&flown), ["flight travel", "flight wait", "flight shade"]);
+    let lacks = "prints: step 1 of 1 (craft): mission requirement not met: missing module \"Printer\"";
+    assert_eq!(failures(&flown), [lacks]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dry_run_tells_what_several_missions_would_do() {
+    let (dir, (mut game, there)) = (temp_dir("dry_run"), game_at_rest());
+    let dry = RunOptions { dry_run: true, ..RunOptions::default() };
+    let plan = plan_a_flight_and_a_print(&mut game, &dir, there, &dry).await;
+    let (report, _) = run_stack(&mut game, &dir, dry.clone()).await;
+    let planned = game.share(async |mut link| Box::pin(apply_plan(&mut link, &plan, &dry)).await).await;
+    for (how, report) in [("stack", report.unwrap()), ("plan", planned.unwrap())] {
+        assert_eq!(steps_of(&report), ["flight travel", "prints craft", "flight wait", "flight shade"], "{how}");
+        assert!(report.dry_run && report.steps.iter().all(|step| step.status == "dry_run"), "{how}: {:?}", report.steps);
+    }
+    assert!(game.flown_from.is_empty() && game.printer.borrow().started.is_empty(), "it only tells");
+    let without_printer = game.fitted();
+    game.mock.set_default("list_modules", json!({"modules": without_printer}));
+    let why = format!("{:#}", run_stack(&mut game, &dir, dry).await.0.unwrap_err());
+    assert!(why.contains("mission \"prints\": mission requirement not met: missing module \"Printer\""), "{why}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -5316,10 +5422,10 @@ async fn a_mission_needs_what_it_requires_when_its_turn_comes() {
         game.printer.borrow_mut().job_s = Some(30.0);
         let (report, _) = run_stack(&mut game, &dir, RunOptions::default()).await;
         let report = report.unwrap();
-        let mut steps: Vec<&str> = report.steps.iter().filter_map(|done| done.step.split("] ").nth(1)).collect();
+        let mut steps: Vec<&str> = report.steps.iter().map(|done| &done.step[..]).collect();
         steps.sort();
         assert_eq!((steps, report.failed.len()), (done, usize::from(failed.is_some())), "{tag}: {:?}", report.failed);
-        assert!(report.failed.iter().all(|why| why.contains(failed.unwrap())), "{tag}: {:?}", report.failed);
+        assert!(report.failed.iter().all(|given_up| given_up.error.contains(failed.unwrap())), "{tag}: {:?}", report.failed);
         // A mission that waits asks for nothing that the loop does not ask for anyway.
         assert!(game.calls["list_modules"] <= 3, "{tag}: {:?}", game.calls);
         // One that lacks nothing does not wait for the flight of another.
@@ -5360,10 +5466,10 @@ async fn a_stack_run_begins_nothing_when_a_mission_may_not_fly_or_the_ship_is_in
             allow actions {allowed}\n---\n{steps}\n")
     };
     let fly = text("travel", "travel point 503005 0 0");
-    let rounds = text("wreck_round", "wreck_round repeat");
+    let rounds = r#"[{"do": "wreck_round", "lookouts": [{"point": [9e9, 0, 0]}], "repeat": true}]"#.to_owned();
     for (tag, second, attacked, why) in [
         ("repeats", &rounds, false, "only the daemon does"),
-        ("in_danger", &fly, true, "stack run refused by safety preflight"),
+        ("in_danger", &fly, true, "flight refused by safety preflight"),
     ] {
         let dir = temp_dir(tag);
         put_all_on_stack(&dir, &[("first", &fly), ("second", second)]);

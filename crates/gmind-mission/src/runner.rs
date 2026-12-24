@@ -1,6 +1,7 @@
-//! Runs a mission step by step, and has the options that all steps are run with. What a step does is in `exec`.
+//! Flies missions, and has the options that all steps are run with. The loop they fly in is in `session`, and what a step
+//! does is in `exec`.
 
-use crate::arbiter::{StackWatch, mission_to_active_goal};
+use crate::arbiter::{ActiveGoal, Outcome, StackWatch, mission_to_active_goal};
 use crate::daemon::{EventSignals, LeaseHeartbeat};
 use crate::dry_run::preview;
 use crate::duel::DuelPolicy;
@@ -21,9 +22,13 @@ use crate::exec::route::{fly_route, place_of};
 use crate::exec::shade::seek_shade;
 use crate::exec::{ExecContext, Progress};
 use crate::guard::NoShade;
+use crate::lint::is_forbidden_raw_command;
+#[cfg(test)]
+use crate::mission::Mission;
 #[cfg(test)]
 use crate::overlay::AvoidZone;
 use crate::overlay::{LocalOverlay, avoided};
+use crate::plan::check_all_requirements;
 use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, count_cargo_qty, find_cargo_item, resolve_module,
     resolve_target,
@@ -32,6 +37,7 @@ use crate::safety::{
     SafetyLimits, SafetySnapshot, SafetyVerdict, evaluate_preflight, read_safety_snapshot,
 };
 use crate::session::fly;
+use crate::stack::{HotReloadEvent, MergedStep, StackedMission, StackedMissionSummary, merge_mission_stack, vet};
 use crate::step::{MissionStep, Step, refuse_repeating};
 use crate::telemetry::LogSink;
 use anyhow::{Context, Result, bail};
@@ -39,7 +45,9 @@ use ghost_world::safety_filter::{WorldState, is_weak_raider};
 use gmind_client::GhostClient;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -178,40 +186,87 @@ impl RunOptions {
     }
 }
 
-/// Outcome recorded for one executed (or dry-run planned) mission step.
+/// What a step of a flight has come to, or would do in a dry run.
 #[derive(Debug, Clone, Serialize)]
 pub struct StepOutcome {
+    /// The mission that the step belongs to.
+    pub mission: String,
     pub index: usize,
     pub step: String,
     pub status: String,
     pub detail: Value,
 }
 
-/// Full report returned by `run_mission`.
-#[derive(Debug, Clone, Serialize)]
-pub struct RunReport {
-    pub dry_run: bool,
-    pub preflight: SafetySnapshot,
-    pub steps: Vec<StepOutcome>,
-    /// How often the ship had to get away from a danger.
-    pub escapes: u64,
+/// A mission that was given up, at which step and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FailedMission {
+    pub mission: String,
+    pub error: String,
 }
 
-/// Executes (or dry-runs) a mission against `client`, in the loop that the daemon runs too.
+impl fmt::Display for FailedMission {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}: {}", self.mission, self.error)
+    }
+}
+
+/// What has come of a flight.
+#[derive(Debug, Clone, Serialize)]
+pub struct RunReport {
+    /// Whether nothing was flown, and the steps only say what they would do.
+    pub dry_run: bool,
+    pub preflight: SafetySnapshot,
+    pub missions: Vec<StackedMissionSummary>,
+    /// The steps that are done, in the order in which they ended.
+    pub steps: Vec<StepOutcome>,
+    pub failed: Vec<FailedMission>,
+    /// How often the ship had to get away from a danger.
+    pub escapes: u64,
+    /// How the stack file has changed the missions meanwhile.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hot_reloads: Vec<HotReloadEvent>,
+}
+
+/// Flies missions in the loop that the daemon runs too, until none is left. A `stack_file` changes them when it changes.
+/// With `dry_run` in the options it only tells what their steps would do.
 ///
-/// Unless `dry_run` is set, the caller claims the writer lease and keeps it until the mission is over.
-pub async fn run_mission(
+/// For a flight the caller claims the writer lease, and keeps it until the last mission is over.
+pub async fn run_missions(
+    client: &mut impl GhostClient,
+    missions: &[StackedMission],
+    stack_file: Option<&Path>,
+    options: &RunOptions,
+) -> Result<RunReport> {
+    vet(missions, false, options)?;
+    let (missions, steps, _) = merge_mission_stack(missions)?;
+    let preflight = look_before(client, options).await?;
+    let mut stack = stack_file.map_or_else(StackWatch::default, |path| StackWatch::new(path.to_owned()));
+    stack.vet = Some(|joins, options| vet(slice::from_ref(joins), false, options));
+    fly_or_preview(client, preflight, missions, &steps, stack, options).await
+}
+
+/// Flies the steps of one mission as [`run_missions`] does, and fails when it is given up.
+#[cfg(test)]
+pub(crate) async fn run_mission(
     client: &mut impl GhostClient,
     steps: &[MissionStep],
     options: &RunOptions,
 ) -> Result<RunReport> {
-    if steps.is_empty() {
-        bail!("cannot run an empty mission");
+    let mission = Mission::declaring(steps.to_vec());
+    let mission = StackedMission { id: "run".into(), priority: 1, source: None, mission };
+    let report = run_missions(client, &[mission], None, options).await?;
+    match report.failed.first() {
+        Some(failed) => bail!("{}", failed.error),
+        None => Ok(report),
     }
+}
+
+/// Refuses steps that would loosen the safety limits, raw calls that the options do not allow, and rounds that nothing but
+/// the daemon ends.
+pub(crate) fn check_steps(steps: &[MissionStep], options: &RunOptions) -> Result<()> {
     if !options.dry_run {
         refuse_repeating(steps)?;
     }
-
     for (idx, ms) in steps.iter().enumerate() {
         if ms.risk.has_any() {
             bail!(
@@ -220,36 +275,53 @@ pub async fn run_mission(
             );
         }
         if let Step::Call { command, .. } = &ms.step {
-            if crate::lint::is_forbidden_raw_command(command) {
+            if is_forbidden_raw_command(command) {
                 bail!("step {idx} uses forbidden command `{command}`; unconditionally refused");
             }
             if !options.allow_raw_call {
-                bail!(
-                    "step {idx} uses raw `call`; pass --allow-raw-call to run untyped catalog calls"
-                );
+                bail!("step {idx} uses raw `call`; pass --allow-raw-call to run untyped catalog calls");
             }
         }
     }
+    Ok(())
+}
 
+/// Looks at the ship before a flight, and refuses one that would begin in danger.
+pub(crate) async fn look_before(client: &mut impl GhostClient, options: &RunOptions) -> Result<SafetySnapshot> {
     let preflight = read_safety_snapshot(client, &options.limits).await?;
-    if let SafetyVerdict::Refuse(reasons) = evaluate_preflight(&preflight, &options.limits) {
-        bail!(
-            "flight refused by safety preflight: {}",
-            reasons.join("; ")
-        );
+    match evaluate_preflight(&preflight, &options.limits) {
+        SafetyVerdict::Safe => Ok(preflight),
+        SafetyVerdict::Refuse(reasons) => bail!("flight refused by safety preflight: {}", reasons.join("; ")),
     }
+}
 
+/// Flies the `steps` of `missions`, or tells in a dry run what they would do.
+pub(crate) async fn fly_or_preview(
+    client: &mut impl GhostClient,
+    preflight: SafetySnapshot,
+    missions: Vec<StackedMissionSummary>,
+    steps: &[MergedStep],
+    stack: StackWatch,
+    options: &RunOptions,
+) -> Result<RunReport> {
+    let mut flown = Outcome::default();
     if options.dry_run {
-        let steps = preview(client, steps, options).await?;
-        return Ok(RunReport { dry_run: true, preflight, steps, escapes: 0 });
+        check_all_requirements(client, &missions).await?;
+        flown.steps = preview(client, steps, options).await?;
+    } else {
+        let goals = missions.iter().filter_map(|mission| goal_of(mission, steps)).collect();
+        flown = fly(client, goals, stack, options).await?;
     }
-    let goal = mission_to_active_goal("run", 1, "", steps).into_iter().collect();
-    let flown = fly(client, goal, StackWatch::default(), options).await?;
-    if let Some((_, why)) = flown.failed.into_iter().next() {
-        bail!("{why}");
-    }
-    let steps = flown.steps.into_iter().map(|(_, step)| step).collect();
-    Ok(RunReport { dry_run: false, preflight, steps, escapes: flown.escapes })
+    let Outcome { steps, failed, escapes, reloads: hot_reloads, .. } = flown;
+    Ok(RunReport { dry_run: options.dry_run, preflight, missions, steps, failed, escapes, hot_reloads })
+}
+
+/// The goal of a mission, whose steps are among `steps`.
+fn goal_of(mission: &StackedMissionSummary, steps: &[MergedStep]) -> Option<ActiveGoal> {
+    let own = steps.iter().filter(|merged| merged.mission_id == mission.id);
+    let own: Vec<_> = own.map(|merged| MissionStep::new(merged.step.clone())).collect();
+    let goal = mission_to_active_goal(&mission.id, mission.priority, &mission.mission_sha256, &own)?;
+    Some(ActiveGoal { requires: mission.requires.clone(), ..goal })
 }
 
 /// Runs `steps` once and in turn, without the loop of [`run_mission`]. For tests that script the answers of the game or
@@ -265,9 +337,12 @@ pub(crate) async fn run_steps(
     for (idx, MissionStep { step, .. }) in steps.iter().enumerate() {
         let mut options = RunOptions { progress: Arc::default(), ..options.clone() };
         options.limits.indoors = step.is_indoors();
-        done.push(Box::pin(execute_step(client, idx, step, preflight.hull_damage, &options)).await?);
+        let detail = Box::pin(execute_step(client, step, preflight.hull_damage, &options)).await?;
+        let (mission, step, status) = (String::new(), step.kind().into(), "ok".into());
+        done.push(StepOutcome { mission, index: idx, step, status, detail });
     }
-    Ok(RunReport { dry_run: false, preflight, steps: done, escapes: 0 })
+    let (missions, failed, hot_reloads) = (Vec::new(), Vec::new(), Vec::new());
+    Ok(RunReport { dry_run: false, preflight, missions, steps: done, failed, escapes: 0, hot_reloads })
 }
 
 /// Makes the future of a step on the heap. Made in `execute_step` itself, those of all kinds of steps would take their
@@ -276,13 +351,13 @@ pub(crate) fn on_heap<F: Future>(step: impl FnOnce() -> F) -> std::pin::Pin<Box<
     Box::pin(step())
 }
 
+/// Does a step once, and returns what it has found.
 pub(crate) async fn execute_step(
     client: &mut impl GhostClient,
-    idx: usize,
     step: &Step,
     baseline_hull_damage: f64,
     options: &RunOptions,
-) -> Result<StepOutcome> {
+) -> Result<Value> {
     let named: Vec<[f64; 3]> = match step {
         Step::Travel { point: Some(point), .. } | Step::Route { point, .. } => vec![*point],
         Step::WreckRound { lookouts, .. } => lookouts.iter().map(|lookout| lookout.point).collect(),
@@ -296,7 +371,7 @@ pub(crate) async fn execute_step(
     let detail = match step {
         // The loop sees to these itself, see `arbiter::lift`.
         Step::Wait { .. } | Step::Recharge { .. } | Step::Craft { .. } | Step::FinishOrders { .. } => {
-            bail!("step {idx} ({}) takes no flight", step.kind())
+            bail!("{} takes no flight", step.kind())
         }
         Step::Travel {
             target: Some(target),
@@ -440,7 +515,7 @@ pub(crate) async fn execute_step(
             target: None,
             point: None,
             ..
-        } => bail!("travel step {idx} has neither target nor point"),
+        } => bail!("travel has neither target nor point"),
         Step::Shade { radius, clearance } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             on_heap(|| seek_shade(client, *radius, *clearance, &mut ctx)).await?
@@ -740,12 +815,7 @@ pub(crate) async fn execute_step(
         }
     };
 
-    Ok(StepOutcome {
-        index: idx,
-        step: step.kind().into(),
-        status: "ok".into(),
-        detail,
-    })
+    Ok(detail)
 }
 
 #[cfg(test)]
@@ -760,9 +830,11 @@ pub(crate) mod tests {
     async fn only_the_daemon_flies_a_round_that_repeats() {
         let mut client = MockClient::new();
         seed_safe_space(&mut client);
-        let steps = parse_mission_str(r#"[{"do": "undock"}, {"do": "wreck_round", "repeat": true}]"#).unwrap();
+        let steps = r#"[{"do": "undock"}, {"do": "wreck_round", "lookouts": [{"point": [9e9, 0, 0]}], "repeat": true}]"#;
+        let steps = parse_mission_str(steps).unwrap();
         let refused = run_mission(&mut client, &steps, &RunOptions::default()).await.unwrap_err();
-        assert!(refused.to_string().starts_with("step 1 (wreck_round) repeats, which only the daemon does"), "{refused}");
+        let refused = format!("{refused:#}");
+        assert!(refused.contains("step 1 (wreck_round) repeats, which only the daemon does"), "{refused}");
         assert!(client.history().is_empty(), "{:?}", client.history());
         let plan = run_mission(&mut client, &steps, &RunOptions { dry_run: true, ..RunOptions::default() }).await;
         assert_eq!(plan.unwrap().steps[1].detail["repeat"], true);

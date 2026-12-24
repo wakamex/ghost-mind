@@ -1188,7 +1188,7 @@ async fn sigils_self_destruct_raw_call_is_unconditionally_refused_in_lint_and_ru
     )
     .await
     .expect_err("runner must refuse self_destruct even with allow_raw_call=true");
-    assert!(err.to_string().contains("forbidden command"));
+    assert!(format!("{err:#}").contains("unconditionally forbidden"), "{err:#}");
     assert!(
         !client.history().iter().any(|c| c.command == "self_destruct"),
         "self_destruct must never reach GhostClient::call"

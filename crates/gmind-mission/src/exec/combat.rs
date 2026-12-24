@@ -1131,7 +1131,7 @@ mod tests {
         let step = serde_json::from_value(step).unwrap();
         let signals = Some(game.signals.clone());
         let options = RunOptions { log: Some(sink.clone()), signals, ..options };
-        let out = execute_step(game, 0, &step, 0.0, &options).await.map(|out| out.detail);
+        let out = execute_step(game, &step, 0.0, &options).await;
         sink.flush();
         let log = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();

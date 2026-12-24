@@ -102,15 +102,14 @@ pub use pack::{
     is_git_source, list_pack_missions, resolve_mission_path, sanitize_pack_name,
 };
 pub use plan::{
-    ExecutionPlan, MAX_APPLY_DRIFT_M, PlanDiff, PlannedStep, StepPlanDiff, apply_plan, build_plan,
-    check_requirements, diff_plans, format_plan_diff,
+    ExecutionPlan, MAX_APPLY_DRIFT_M, PlanDiff, StepPlanDiff, apply_plan, build_plan, diff_plans, format_plan_diff,
 };
 pub use resolve::{
     ResolvedAbility, ResolvedAssembly, ResolvedGate, ResolvedModule, ResolvedTarget, ShadeGeometry,
     anti_sun_point, ball_id_json_value, compute_anti_sun_shade_point, resolve_ability,
     resolve_assembly, resolve_mining_module, resolve_module, resolve_stargate, resolve_target,
 };
-pub use runner::{RunOptions, RunReport, StepOutcome, run_mission};
+pub use runner::{FailedMission, RunOptions, RunReport, StepOutcome, run_missions};
 pub use safety::{
     CRAFT_CLEAR_M, CRAFT_PARKED_SHADE_CLEAR_M, CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K,
     LiveTickExtras, NearbyShipSummary, PARKED_OK_CLOSE_FLOOR_M, SafetyLimits, SafetySnapshot,
@@ -140,9 +139,8 @@ pub use signature::{
 };
 pub use stack::{
     HotReloadEvent, MergedStep, ResourceClaim, ResourceConflict, SavedWork, StackFile, StackFileEntry, StackProgress,
-    StackRunReport, StackedMission, StackedMissionSummary, StackedPlan, StackedState, StepLane, apply_stack_plan,
-    build_stack_plan, explain_stack, load_stack_file, load_stacked_missions_from_file, lock_stack_file,
-    merge_mission_stack, parse_cli_mission_spec, run_stack_watched, save_stack_file, step_resources,
+    StackedMission, StackedMissionSummary, StackedState, StepLane, explain_stack, load_stack_file,
+    load_stacked_missions_from_file, lock_stack_file, save_stack_file, vet,
 };
 pub use step::{
     AssemblyTarget, MissionStep, ModuleTarget, RiskOverrides, STEP_DOCS, ShipItemIdTarget, Step,

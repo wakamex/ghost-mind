@@ -1,30 +1,24 @@
 //! Several missions together, each with a priority: `P1` comes before `P2`, and `P0` is the safety of the ship.
 //!
-//! A stack is flown by the loop in `session.rs`, whether the daemon does it or `gmind stack run`. One mission at a time has
-//! the ship. The prints of the others, and missions that never need the ship, go on beside it. [`merge_mission_stack`]
-//! tells beforehand in which order the missions come to their steps, for [`explain_stack`] and [`build_stack_plan`].
+//! They fly in the loop in `session.rs`, whether the daemon does it or `gmind run`. One mission at a time has the ship. The
+//! prints of the others, and missions that never need the ship, go on beside it. [`merge_mission_stack`] tells beforehand
+//! in which order the missions come to their steps.
 
-use crate::arbiter::{ActiveGoal, ArbiterState, StackWatch, mission_to_active_goal, stacked_goal};
+use crate::arbiter::{ActiveGoal, ArbiterState, mission_to_active_goal};
 use crate::daemon::read_daemon_status;
-use crate::lint::{LintOptions, Severity, lint_mission};
+use crate::lint::{LintOptions, lint_mission};
 use crate::mission::{
-    Mission, PermissionBlock, derive_mission_permissions, describe_step, mission_sha256, parse_mission_doc_file,
+    Mission, PermissionBlock, Requirements, beyond_routine, describe_step, mission_sha256, parse_mission_doc_file,
 };
-use crate::plan::{MAX_APPLY_DRIFT_M, check_requirements, resolve_step_for_plan};
-use crate::resolve::{norm, sub};
-use crate::runner::{RunOptions, StepOutcome};
-use crate::safety::{SafetySnapshot, SafetyVerdict, evaluate_preflight, read_safety_snapshot};
-use crate::session::fly;
-use crate::step::{MissionStep, ModuleTarget, Step, refuse_repeating};
+use crate::runner::{RunOptions, check_steps};
+use crate::step::{MissionStep, ModuleTarget, Step};
 use anyhow::{Context, Result, bail};
-use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::File;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// On-disk declarative stack manifest (`stack.toml`) listing active missions and priorities.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,7 +53,7 @@ pub struct StackFileEntry {
     pub params: BTreeMap<String, String>,
 }
 
-/// Loaded mission entry ready to merge into a stacked schedule.
+/// A mission to fly, alone or with others. One with a smaller `priority` goes before the others.
 #[derive(Debug, Clone)]
 pub struct StackedMission {
     pub id: String,
@@ -68,12 +62,31 @@ pub struct StackedMission {
     pub mission: Mission,
 }
 
+impl StackedMission {
+    /// Reads the mission in a file, which has the name that it gives itself, or that of the file.
+    pub fn from_file(path: &Path, params: &BTreeMap<String, String>, priority: u32) -> Result<Self> {
+        let mission = parse_mission_doc_file(path, params)?;
+        let stem = || path.file_stem().map(|stem| stem.to_string_lossy().into_owned());
+        let id = mission.name.clone().or_else(stem).context("the mission has no name")?;
+        Ok(Self { id, priority, source: Some(path.display().to_string()), mission })
+    }
+}
+
 /// Whether a step has the ship, or goes on beside the mission that has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepLane {
     Foreground,
     Background,
+}
+
+impl fmt::Display for StepLane {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            StepLane::Foreground => "fg",
+            StepLane::Background => "bg",
+        })
+    }
 }
 
 /// Shared ship or game resources arbitrated across stacked missions by priority.
@@ -125,8 +138,8 @@ pub struct ResourceConflict {
     pub resolution: String,
 }
 
-/// Summary of one mission participating in a `StackedPlan`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One of the missions that fly together, without its steps.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StackedMissionSummary {
     pub id: String,
     pub priority: u32,
@@ -135,64 +148,9 @@ pub struct StackedMissionSummary {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Requirements::is_empty")]
+    pub requires: Requirements,
     pub step_count: usize,
-}
-
-/// Concrete, SHA-256-hashed multi-mission plan created by `build_stack_plan` and executed by
-/// `apply_stack_plan`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StackedPlan {
-    pub format: u32,
-    pub plan_sha256: String,
-    pub missions: Vec<StackedMissionSummary>,
-    pub allowed_scopes: Vec<String>,
-    pub allowed_actions: Vec<String>,
-    pub conflicts: Vec<ResourceConflict>,
-    pub planned_at_epoch_s: u64,
-    pub solar_system_id: u64,
-    pub ship_ball_id: Option<String>,
-    pub ship_position: Option<[f64; 3]>,
-    pub baseline_hull_damage: f64,
-    pub overlay_sha256: String,
-    pub steps: Vec<MergedStep>,
-}
-
-impl StackedPlan {
-    pub fn compute_hash(&self) -> Result<String> {
-        let mut copy = self.clone();
-        copy.plan_sha256.clear();
-        let bytes = serde_json::to_vec(&copy)?;
-        let mut h = Sha256::new();
-        h.update(bytes);
-        Ok(format!("{:x}", h.finalize()))
-    }
-
-    pub fn verify_hash(&self) -> Result<()> {
-        let expected = self.compute_hash()?;
-        if self.plan_sha256 != expected {
-            bail!(
-                "stacked plan hash mismatch (expected {expected}, got {}); re-run `gmind stack plan`",
-                self.plan_sha256
-            );
-        }
-        Ok(())
-    }
-}
-
-/// What has come of the missions that `gmind stack run` or `gmind stack apply` has flown.
-#[derive(Debug, Clone, Serialize)]
-pub struct StackRunReport {
-    pub preflight: SafetySnapshot,
-    pub missions: Vec<StackedMissionSummary>,
-    /// The steps that are done, in the order in which they ended.
-    pub steps: Vec<StepOutcome>,
-    /// The missions that were given up, at which step and why.
-    pub failed: Vec<String>,
-    /// How often the ship had to get away from a danger.
-    pub escapes: u64,
-    /// How the stack file has changed the missions meanwhile.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub hot_reloads: Vec<HotReloadEvent>,
 }
 
 /// A mission that has joined a stack under way or left it, or was refused.
@@ -234,10 +192,11 @@ pub fn lock_stack_file(path: &Path) -> Result<File> {
 }
 
 /// The mission of an entry in the stack file at `stack`, which names it by its full path or from its own folder.
-fn load_entry(stack: &Path, entry: &StackFileEntry) -> Result<Mission> {
+fn load_entry(stack: &Path, entry: &StackFileEntry) -> Result<StackedMission> {
     let path = stack.parent().unwrap_or_else(|| Path::new(".")).join(&entry.path);
-    parse_mission_doc_file(&path, &entry.params)
-        .with_context(|| format!("loading stacked mission \"{}\" ({})", entry.id, path.display()))
+    let loaded = StackedMission::from_file(&path, &entry.params, entry.priority);
+    let loaded = loaded.with_context(|| format!("loading stacked mission \"{}\"", entry.id))?;
+    Ok(StackedMission { id: entry.id.clone(), ..loaded })
 }
 
 /// What a mission on the stack does now.
@@ -299,7 +258,7 @@ impl SavedWork {
         };
         let ended = |sha: &str| self.state.completed_missions.contains(&format!("{}:{sha}", entry.id));
         let mission = match load_entry(stack, entry) {
-            Ok(mission) => mission,
+            Ok(loaded) => loaded.mission,
             // One that has ended needs its file no longer.
             Err(error) => {
                 let is_it = |key: &String| key.rsplit_once(':').is_some_and(|(id, _)| id == entry.id);
@@ -362,62 +321,20 @@ impl StackFile {
 
 /// Resolves all missions referenced in a `StackFile` relative to its folder.
 pub fn load_stacked_missions_from_file(path: &Path) -> Result<Vec<StackedMission>> {
-    let sf = load_stack_file(path)?;
-    let mut out = Vec::with_capacity(sf.missions.len());
-    for entry in sf.missions {
+    let load = |entry: &StackFileEntry| {
         if entry.priority == 0 {
             bail!(
                 "mission \"{}\" uses priority 0; priority 0 is reserved for safety (use 1 or higher)",
                 entry.id
             );
         }
-        let mission = load_entry(path, &entry)?;
-        out.push(StackedMission {
-            id: entry.id,
-            priority: entry.priority,
-            source: Some(entry.path),
-            mission,
-        });
-    }
-    Ok(out)
-}
-
-/// Parses a CLI `--mission PRIORITY:PATH` specification into a loaded `StackedMission`.
-pub fn parse_cli_mission_spec(
-    spec: &str,
-    params: &BTreeMap<String, String>,
-) -> Result<StackedMission> {
-    let (prio_str, path_str) = spec.split_once(':').with_context(|| {
-        format!("invalid --mission \"{spec}\"; expected PRIORITY:PATH (for example 1:missions/nearest-asteroid-shade.gmind)")
-    })?;
-    let priority: u32 = prio_str
-        .trim()
-        .parse()
-        .with_context(|| format!("invalid priority \"{prio_str}\" in \"{spec}\""))?;
-    if priority == 0 {
-        bail!("priority 0 is reserved for safety; use 1 or higher (P1 beats P2)");
-    }
-    let path = Path::new(path_str.trim());
-    let mission = parse_mission_doc_file(path, params)?;
-    let id = mission
-        .name
-        .clone()
-        .or_else(|| {
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| format!("mission-p{priority}"));
-    Ok(StackedMission {
-        id,
-        priority,
-        source: Some(path_str.trim().to_owned()),
-        mission,
-    })
+        load_entry(path, entry)
+    };
+    load_stack_file(path)?.missions.iter().map(load).collect()
 }
 
 /// What a step takes of the ship and of what is aboard.
-pub fn step_resources(step: &Step) -> Vec<ResourceClaim> {
+pub(crate) fn step_resources(step: &Step) -> Vec<ResourceClaim> {
     let mut claims = vec![ResourceClaim::WriterLease];
     match step {
         Step::Craft { module, module_id, recipe_id, .. } => {
@@ -488,43 +405,35 @@ fn canonical_machine_key(module: Option<&ModuleTarget>, module_id: Option<u64>) 
     }
 }
 
-/// Refuses a mission that no flight without the daemon ends, or that does not pass the strict lint.
-pub(crate) fn vet(sm: &StackedMission) -> Result<()> {
-    if sm.priority == 0 {
-        bail!("mission \"{}\" uses priority 0; priority 0 is reserved for safety (use 1 or higher)", sm.id);
+/// Refuses missions that do not fly together outside the daemon: one that the lint finds an error in, one with steps that
+/// the options do not allow, and a second one of the same name. A `strict` lint is for missions from others, which are
+/// looked at before they fly.
+pub fn vet(missions: &[StackedMission], strict: bool, options: &RunOptions) -> Result<()> {
+    if missions.is_empty() {
+        bail!("there is no mission to fly");
     }
-    refuse_repeating(&sm.mission.steps).with_context(|| format!("stacked mission \"{}\"", sm.id))?;
-    let report = lint_mission(&sm.mission, LintOptions { strict: true });
-    let errors: Vec<String> = report
-        .diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Error)
-        .map(|d| format!("{}: {}", d.code, d.message))
-        .collect();
-    if !errors.is_empty() {
-        bail!("stacked mission \"{}\" (P{}) failed strict lint: {}", sm.id, sm.priority, errors.join("; "));
+    let mut ids = BTreeSet::new();
+    for sm in missions {
+        if sm.priority == 0 {
+            bail!("mission \"{}\" uses priority 0; priority 0 is reserved for safety (use 1 or higher)", sm.id);
+        }
+        if !ids.insert(&sm.id) {
+            bail!("two missions are named \"{}\"; each needs a name of its own", sm.id);
+        }
+        let is_sound = lint_mission(&sm.mission, LintOptions { strict }).refuse_errors();
+        is_sound.and_then(|()| check_steps(&sm.mission.steps, options)).with_context(|| format!("mission \"{}\"", sm.id))?;
     }
     Ok(())
 }
 
-/// Checks the missions, and tells in which order the loop begins their steps, and which mission has to wait for another.
+/// Tells in which order the loop begins the steps of these missions, and which mission has to wait for another.
 ///
 /// The most urgent mission that needs the ship has it until the last of its steps that does is done. The machines of the
 /// others and the missions that never need the ship go on beside it. How long a job takes is not known here: it counts as
 /// longer than everything that goes on beside it.
-pub fn merge_mission_stack(
+pub(crate) fn merge_mission_stack(
     missions: &[StackedMission],
 ) -> Result<(Vec<StackedMissionSummary>, Vec<MergedStep>, Vec<ResourceConflict>)> {
-    if missions.is_empty() {
-        bail!("mission stack is empty");
-    }
-    let mut ids = BTreeSet::new();
-    for sm in missions {
-        vet(sm)?;
-        if !ids.insert(&sm.id) {
-            bail!("two missions of the stack are named \"{}\"; each needs a name of its own", sm.id);
-        }
-    }
     let mut ordered: Vec<&StackedMission> = missions.iter().collect();
     ordered.sort_by_key(|sm| sm.priority);
 
@@ -536,6 +445,7 @@ pub fn merge_mission_stack(
             mission_sha256: mission_sha256(&sm.mission)?,
             name: sm.mission.name.clone(),
             source: sm.source.clone(),
+            requires: sm.mission.requires.clone(),
             step_count: sm.mission.steps.len(),
         });
     }
@@ -616,21 +526,14 @@ pub fn merge_mission_stack(
     Ok((summaries, merged, conflicts))
 }
 
-/// Renders an offline plain-English preview of a stacked mission schedule, showing priority order,
-/// P0 safety precedence, combined scopes, resource conflicts, and the merged step sequence.
+/// Tells in plain English what several missions do together, in which order they come to their steps, and what they need.
 pub fn explain_stack(missions: &[StackedMission], routine_scopes: &[String]) -> Result<String> {
     let (summaries, merged, conflicts) = merge_mission_stack(missions)?;
-    let mut all_scopes = BTreeSet::new();
-    let mut all_actions = BTreeSet::new();
-    for sm in missions {
-        let (s, a) = derive_mission_permissions(&sm.mission.steps);
-        all_scopes.extend(s);
-        all_actions.extend(a);
-    }
+    let needs = needs_of(missions);
 
     let mut out = String::new();
     out.push_str("Stacked Mission Schedule (P0 Safety always preempts all missions)\n");
-    out.push_str("Active missions:\n");
+    out.push_str("Missions:\n");
     for s in &summaries {
         out.push_str(&format!(
             "  P{} \"{}\" ({} step(s), sha256 {})\n",
@@ -640,17 +543,10 @@ pub fn explain_stack(missions: &[StackedMission], routine_scopes: &[String]) -> 
             &s.mission_sha256[..12]
         ));
     }
-    let scopes_list: Vec<&str> = all_scopes.iter().map(String::as_str).collect();
-    let actions_list: Vec<&str> = all_actions.iter().map(String::as_str).collect();
-    out.push_str(&format!("Combined scopes: {}\n", scopes_list.join(", ")));
-    out.push_str(&format!("Combined actions: {}\n", actions_list.join(", ")));
+    out.push_str(&format!("Combined scopes: {}\n", needs.scopes.join(", ")));
+    out.push_str(&format!("Combined actions: {}\n", needs.actions.join(", ")));
 
-    let routine: BTreeSet<&str> = routine_scopes.iter().map(String::as_str).collect();
-    let elevated: Vec<&str> = all_scopes
-        .iter()
-        .map(String::as_str)
-        .filter(|s| !routine.contains(s))
-        .collect();
+    let elevated = beyond_routine(&needs.scopes, routine_scopes);
     if !elevated.is_empty() {
         out.push_str(&format!(
             "ATTENTION - elevated scopes above routine baseline: {}\n",
@@ -669,17 +565,13 @@ pub fn explain_stack(missions: &[StackedMission], routine_scopes: &[String]) -> 
 
     out.push_str("Merged execution order:\n");
     for step in &merged {
-        let lane = match step.lane {
-            StepLane::Foreground => "fg",
-            StepLane::Background => "bg",
-        };
         let res: Vec<String> = step.resources.iter().map(ResourceClaim::describe).collect();
         out.push_str(&format!(
             "  {}. [P{} {} | {}] {} (claims: {})\n",
             step.index + 1,
             step.priority,
             step.mission_id,
-            lane,
+            step.lane,
             describe_step(&step.step),
             res.join(", ")
         ));
@@ -688,169 +580,9 @@ pub fn explain_stack(missions: &[StackedMission], routine_scopes: &[String]) -> 
     Ok(out)
 }
 
-/// Connects read-only to resolve every stacked mission against live space and the overlay in `options`, producing
-/// a SHA-256-hashed `StackedPlan` showing the exact merged order and conflict resolutions.
-pub async fn build_stack_plan(
-    client: &mut impl GhostClient,
-    missions: &[StackedMission],
-    options: &RunOptions,
-) -> Result<StackedPlan> {
-    let (summaries, mut merged, conflicts) = merge_mission_stack(missions)?;
-    let snap = look_before("stack plan", client, options).await?;
-
-    for sm in missions {
-        check_requirements(client, &sm.mission.requires)
-            .await
-            .with_context(|| format!("checking requirements for P{} \"{}\"", sm.priority, sm.id))?;
-    }
-
-    // Resolve live targets, modules, shade points, and certifier checks for every step.
-    for item in &mut merged {
-        let what = || format!("planning step {} of P{} \"{}\"", item.mission_step_index + 1, item.priority, item.mission_id);
-        let planned = resolve_step_for_plan(client, item.index, &item.step, &snap, options).await.with_context(what)?;
-        (item.step, item.destination, item.detail) = (planned.step, planned.destination, planned.detail);
-    }
-
-    let mut all_scopes = BTreeSet::new();
-    let mut all_actions = BTreeSet::new();
-    for sm in missions {
-        let (s, a) = derive_mission_permissions(&sm.mission.steps);
-        all_scopes.extend(s);
-        all_actions.extend(a);
-    }
-
-    let now_s = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
-    let mut plan = StackedPlan {
-        format: 1,
-        plan_sha256: String::new(),
-        missions: summaries,
-        allowed_scopes: all_scopes.into_iter().collect(),
-        allowed_actions: all_actions.into_iter().collect(),
-        conflicts,
-        planned_at_epoch_s: now_s,
-        solar_system_id: snap.solar_system_id,
-        ship_ball_id: snap.ship_ball_id,
-        ship_position: snap.position,
-        baseline_hull_damage: snap.hull_damage,
-        overlay_sha256: options.overlay.sha256()?,
-        steps: merged,
-    };
-    plan.plan_sha256 = plan.compute_hash()?;
-    Ok(plan)
-}
-
-/// Looks at the ship before a stack is planned or flown, and refuses where the ship is in danger or the pilot's overlay
-/// does not want it to fly.
-async fn look_before(what: &str, client: &mut impl GhostClient, options: &RunOptions) -> Result<SafetySnapshot> {
-    let snap = read_safety_snapshot(client, &options.limits).await?;
-    if let SafetyVerdict::Refuse(reasons) = evaluate_preflight(&snap, &options.limits) {
-        bail!("{what} refused by safety preflight: {}", reasons.join("; "));
-    }
-    let refusals = options.overlay.check_snapshot(&snap);
-    if !refusals.is_empty() {
-        bail!("{what} refused by local overlay: {}", refusals.join("; "));
-    }
-    Ok(snap)
-}
-
-/// Flies a `StackedPlan` once its hash and that of the local overlay are right, the ship is where it was, and its look
-/// before the flight is safe.
-///
-/// The caller claims the writer lease and keeps it until the last mission is over.
-pub async fn apply_stack_plan(
-    client: &mut impl GhostClient,
-    plan: &StackedPlan,
-    options: &RunOptions,
-) -> Result<StackRunReport> {
-    plan.verify_hash()?;
-    let steps: Vec<_> = plan.steps.iter().map(|planned| MissionStep::new(planned.step.clone())).collect();
-    PermissionBlock { scopes: plan.allowed_scopes.clone(), actions: plan.allowed_actions.clone() }.cover(&steps)?;
-    if options.overlay.sha256()? != plan.overlay_sha256 {
-        bail!("local overlay changed since stacked plan was created; re-run `gmind stack plan` before applying");
-    }
-
-    let snap = look_before("stack apply", client, options).await?;
-    if snap.solar_system_id != plan.solar_system_id {
-        bail!(
-            "ship changed solar system ({} -> {}) since stacked plan was created; re-run `gmind stack plan`",
-            plan.solar_system_id,
-            snap.solar_system_id
-        );
-    }
-    if snap.ship_ball_id != plan.ship_ball_id {
-        bail!("active ship changed since stacked plan was created; re-run `gmind stack plan`");
-    }
-    if let (Some(was), Some(now)) = (plan.ship_position, snap.position) {
-        let drift = norm(sub(now, was));
-        if drift > MAX_APPLY_DRIFT_M {
-            bail!(
-                "ship moved {drift:.0} m since stacked plan was created (limit {MAX_APPLY_DRIFT_M:.0} m); re-run `gmind stack plan`"
-            );
-        }
-    }
-    if snap.hull_damage > plan.baseline_hull_damage + 0.5 {
-        bail!("hull damage increased since stacked plan was created; re-run `gmind stack plan`");
-    }
-    for item in &plan.steps {
-        if let Some(dest) = item.destination
-            && let Some(reason) = options.overlay.check_destination(snap.solar_system_id, dest)
-        {
-            bail!("stack apply refused at merged step {}: {reason}", item.index);
-        }
-    }
-
-    let goals = plan.missions.iter().filter_map(|mission| {
-        let own = plan.steps.iter().filter(|item| item.mission_id == mission.id);
-        let steps: Vec<_> = own.map(|item| MissionStep::new(item.step.clone())).collect();
-        mission_to_active_goal(&mission.id, mission.priority, &mission.mission_sha256, &steps)
-    });
-    fly_stack(client, snap, plan.missions.clone(), goals.collect(), StackWatch::default(), options).await
-}
-
-/// Flies the missions that a `stack.toml` lists until none is left. A mission that joins the file meanwhile is flown too,
-/// if it passes the strict lint, and one that leaves it ends.
-///
-/// The caller claims the writer lease and keeps it until the last mission is over.
-pub async fn run_stack_watched(
-    client: &mut impl GhostClient,
-    stack_path: &Path,
-    options: &RunOptions,
-) -> Result<StackRunReport> {
-    let listed = load_stacked_missions_from_file(stack_path)?;
-    let (missions, _, _) = merge_mission_stack(&listed)?;
-    let snap = look_before("stack run", client, options).await?;
-    let mut goals = Vec::new();
-    for mission in &missions {
-        let Some(sm) = listed.iter().find(|sm| sm.id == mission.id) else { continue };
-        goals.extend(stacked_goal(sm, &mission.mission_sha256));
-    }
-    let mut stack = StackWatch::new(stack_path.to_owned());
-    stack.vet = Some(vet);
-    fly_stack(client, snap, missions, goals, stack, options).await
-}
-
-async fn fly_stack(
-    client: &mut impl GhostClient,
-    preflight: SafetySnapshot,
-    missions: Vec<StackedMissionSummary>,
-    goals: Vec<ActiveGoal>,
-    stack: StackWatch,
-    options: &RunOptions,
-) -> Result<StackRunReport> {
-    let flown = fly(client, goals, stack, options).await?;
-    let named = |(mission, done): (String, StepOutcome)| StepOutcome { step: format!("[{mission}] {}", done.step), ..done };
-    Ok(StackRunReport {
-        preflight,
-        missions,
-        steps: flown.steps.into_iter().map(named).collect(),
-        failed: flown.failed.into_iter().map(|(mission, why)| format!("[{mission}] {why}")).collect(),
-        escapes: flown.escapes,
-        hot_reloads: flown.reloads,
-    })
+/// The scopes and actions that the steps of these missions need.
+pub(crate) fn needs_of(missions: &[StackedMission]) -> PermissionBlock {
+    PermissionBlock::of(&missions.iter().flat_map(|sm| sm.mission.steps.clone()).collect::<Vec<_>>())
 }
 
 #[cfg(test)]
@@ -931,18 +663,19 @@ mod tests {
             conflicts.iter().map(|c| (&c.resource[..], &c.winner_mission[..], &c.deferred_mission[..])).collect();
         assert_eq!(told, [("machine:emergency printer", "a", "b"), ("material:recipe:68", "a", "b")]);
 
-        let error = |missions: &[StackedMission]| format!("{:#}", merge_mission_stack(missions).unwrap_err());
-        let repeats = r#"{"do": "wreck_round", "repeat": true}"#;
+        let error = |missions: &[StackedMission]| format!("{:#}", vet(missions, true, &RunOptions::default()).unwrap_err());
+        let repeats = r#"{"do": "wreck_round", "lookouts": [{"point": [9e9, 0, 0]}], "repeat": true}"#;
         assert!(error(&stack(&[("a", &[repeats])])).contains("only the daemon does"));
         let raw_call = r#"{"do": "call", "command": "stop"}"#;
-        assert!(error(&stack(&[("a", &[raw_call])])).contains("failed strict lint"));
-        assert!(error(&stack(&[("a", &[WAIT]), ("a", &[FLY])])).contains("two missions of the stack are named \"a\""));
+        assert!(error(&stack(&[("a", &[raw_call])])).contains("[step 0] raw_call"));
+        assert!(error(&stack(&[("a", &[WAIT]), ("b", &[raw_call])])).starts_with("mission \"b\": "));
+        assert!(error(&stack(&[("a", &[WAIT]), ("a", &[FLY])])).contains("two missions are named \"a\""));
         let mut for_safety = stack(&[("a", &[WAIT])]);
         for_safety[0].priority = 0;
         assert!(error(&for_safety).contains("reserved for safety"));
         let mut silent = stack(&[("a", &[WAIT])]);
         silent[0].mission.allow = None;
         assert!(error(&silent).contains("`allow actions wait`"));
-        assert!(error(&[]).contains("empty"));
+        assert!(error(&[]).contains("no mission"));
     }
 }

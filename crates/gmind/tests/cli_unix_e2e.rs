@@ -4,6 +4,7 @@
 #![cfg(unix)]
 
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -432,7 +433,7 @@ async fn end_to_end_cli_over_framed_unix_socket() {
     assert_eq!(dry_json["steps"][0]["detail"]["target_ball_id"], "ast-e2e");
     assert!(!fly_seen.load(Ordering::SeqCst));
 
-    // 7. Two-phase plan -> plan --diff -> apply using a parameterized plain-text .gmind mission.
+    // 7. plan -> plan --diff -> run of the saved plan, with a parameterized plain-text .gmind mission.
     let gmind_mission_path = home.join("shade.gmind");
     std::fs::write(
         &gmind_mission_path,
@@ -493,7 +494,7 @@ async fn end_to_end_cli_over_framed_unix_socket() {
         let p = plan_path.clone();
         move || {
             Command::new(gmind_bin())
-                .args(["apply", "--json"])
+                .args(["run", "--json"])
                 .arg(&p)
                 .env("HOME", &home)
                 .env("GMIND_TOKEN_DIR", &token_dir)
@@ -503,9 +504,9 @@ async fn end_to_end_cli_over_framed_unix_socket() {
     })
     .await
     .unwrap();
-    assert!(out.status.success(), "apply failed: {}", String::from_utf8_lossy(&out.stderr));
-    let apply_json: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(apply_json["dry_run"], false);
+    assert!(out.status.success(), "run of the plan failed: {}", String::from_utf8_lossy(&out.stderr));
+    let planned_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(planned_json["dry_run"], false);
     assert!(fly_seen.load(Ordering::SeqCst));
     assert!(lease_released.load(Ordering::SeqCst));
 
@@ -533,7 +534,7 @@ async fn end_to_end_cli_over_framed_unix_socket() {
     assert!(fly_seen.load(Ordering::SeqCst));
     assert!(lease_released.load(Ordering::SeqCst));
 
-    // 9. Stacked missions over the real Unix socket: stack add -> stack plan -> stack apply & stack run.
+    // 9. Several missions over the real Unix socket: stack add -> plan -> run of the plan, of the stack and of the files.
     let craft_mission_path = home.join("craft.gmind");
     std::fs::write(
         &craft_mission_path,
@@ -584,7 +585,7 @@ async fn end_to_end_cli_over_framed_unix_socket() {
         let sp = stack_plan.clone();
         move || {
             Command::new(gmind_bin())
-                .args(["stack", "plan", "--file"])
+                .arg("plan")
                 .arg(&s)
                 .args(["--out"])
                 .arg(&sp)
@@ -597,55 +598,28 @@ async fn end_to_end_cli_over_framed_unix_socket() {
     })
     .await
     .unwrap();
-    assert!(out.status.success(), "stack plan failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "plan of the stack failed: {}", String::from_utf8_lossy(&out.stderr));
     assert!(stack_plan.exists());
 
-    let out = tokio::task::spawn_blocking({
-        let home = home.clone();
-        let token_dir = token_dir.clone();
-        let sp = stack_plan.clone();
-        move || {
-            Command::new(gmind_bin())
-                .args(["stack", "apply", "--json"])
-                .arg(&sp)
-                .env("HOME", &home)
-                .env("GMIND_TOKEN_DIR", &token_dir)
-                .output()
-                .unwrap()
-        }
-    })
-    .await
-    .unwrap();
-    assert!(out.status.success(), "stack apply failed: {}", String::from_utf8_lossy(&out.stderr));
-    assert!(craft_started.load(Ordering::SeqCst));
-    assert!(craft_collected.load(Ordering::SeqCst));
-
-    // Also exercise `gmind stack run` (live watched runner) end-to-end over the Unix socket.
-    craft_started.store(false, Ordering::SeqCst);
-    craft_collected.store(false, Ordering::SeqCst);
-    let out = tokio::task::spawn_blocking({
-        let home = home.clone();
-        let token_dir = token_dir.clone();
-        let s = stack_toml.clone();
-        move || {
-            Command::new(gmind_bin())
-                .args(["stack", "run", "--json"])
-                .arg(&s)
-                .env("HOME", &home)
-                .env("GMIND_TOKEN_DIR", &token_dir)
-                .output()
-                .unwrap()
-        }
-    })
-    .await
-    .unwrap();
-    assert!(out.status.success(), "stack run failed: {}", String::from_utf8_lossy(&out.stderr));
-    let watch_json: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let mut steps: Vec<_> = watch_json["steps"].as_array().unwrap().iter().map(|done| done["step"].clone()).collect();
-    steps.sort_by_key(Value::to_string);
-    assert_eq!(steps, ["[P1 shade-fg] travel", "[P1 shade-fg] wait", "[P2 craft-bg] craft"]);
-    assert!(craft_started.load(Ordering::SeqCst));
-    assert!(craft_collected.load(Ordering::SeqCst));
+    let stack = ["shade-fg travel", "shade-fg wait", "craft-bg craft"];
+    let files = ["E2E Shade travel", "E2E Shade wait", "E2E Craft craft"];
+    for (given, flown) in [
+        (vec![stack_plan], stack),
+        (vec![stack_toml], stack),
+        (vec![gmind_mission_path, craft_mission_path], files),
+    ] {
+        craft_started.store(false, Ordering::SeqCst);
+        craft_collected.store(false, Ordering::SeqCst);
+        let mut run = Command::new(gmind_bin());
+        run.args(["run", "--json"]).args(&given).env("HOME", &home).env("GMIND_TOKEN_DIR", &token_dir);
+        let out = tokio::task::spawn_blocking(move || run.output().unwrap()).await.unwrap();
+        assert!(out.status.success(), "run of {given:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let name = |done: &Value| format!("{} {}", done["mission"].as_str().unwrap(), done["step"].as_str().unwrap());
+        let done: BTreeSet<String> = report["steps"].as_array().unwrap().iter().map(name).collect();
+        assert_eq!(done, flown.map(String::from).into(), "{given:?}");
+        assert!(craft_started.load(Ordering::SeqCst) && craft_collected.load(Ordering::SeqCst), "{given:?}");
+    }
 
     server.abort();
     let _ = std::fs::remove_file(&sock_path);
@@ -659,6 +633,7 @@ enum ControlLoss {
     LoopHangs,
     /// Another program holds the lease when the program next renews it.
     TakenOver,
+    Never,
 }
 
 #[derive(Default)]
@@ -899,6 +874,31 @@ async fn a_run_ends_when_another_program_takes_control() {
     let log = std::fs::read_to_string(&log).unwrap();
     let records: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert!(records.iter().any(|r| r["src"] == "gmind-run" && r["name"] == "fly_to"), "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_ends_when_the_last_mission_leaves_its_stack_file() {
+    let game = FakeGame::start(ControlLoss::Never, "follows");
+    let stack = game.home.join("stack.toml");
+    let mission = "[[missions]]\nid = \"flight\"\npriority = 1\npath = \"flight.json\"\n";
+    std::fs::write(&stack, format!("format = 1\n{mission}")).unwrap();
+    let mut run = game.gmind();
+    run.args(["run", "--json"]).arg(&stack).stdout(std::process::Stdio::piped());
+    let mut run = run.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while !game.control.lock().unwrap().flies && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    std::fs::write(&stack, "format = 1\n").unwrap();
+    while run.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = run.kill();
+    let ended = run.wait_with_output().unwrap();
+    assert!(ended.status.success(), "{:?}", ended.status);
+    let report: Value = serde_json::from_slice(&ended.stdout).unwrap();
+    let change = &report["hot_reloads"][0];
+    assert_eq!((&change["kind"], &change["mission_id"]), (&json!("removed"), &json!("flight")), "{report}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

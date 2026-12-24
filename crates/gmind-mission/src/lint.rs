@@ -6,7 +6,9 @@
 
 use crate::mission::{Mission, check_mission_permissions};
 use crate::step::{MissionStep, Step};
+use anyhow::{Result, ensure};
 use serde::Serialize;
+use std::fmt;
 
 /// Commands that gmind unconditionally forbids in raw `{"do": "call", ...}` steps even when
 /// `--allow-raw-call` is enabled (for example Sigils 0.8.3.0's `self_destruct`).
@@ -30,6 +32,13 @@ pub struct Diagnostic {
     pub step: Option<usize>,
     pub code: String,
     pub message: String,
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let place = self.step.map_or("mission".into(), |step| format!("step {step}"));
+        write!(f, "[{place}] {}: {}", self.code, self.message)
+    }
 }
 
 /// Linter configuration.
@@ -66,6 +75,14 @@ impl LintReport {
             .iter()
             .filter(|d| d.severity == Severity::Warning)
             .count()
+    }
+
+    /// Fails with all that the lint calls an error.
+    pub fn refuse_errors(&self) -> Result<()> {
+        let errors = self.diagnostics.iter().filter(|d| d.severity == Severity::Error);
+        let errors: Vec<_> = errors.map(ToString::to_string).collect();
+        ensure!(errors.is_empty(), "the lint finds {} error(s): {}", errors.len(), errors.join("; "));
+        Ok(())
     }
 }
 

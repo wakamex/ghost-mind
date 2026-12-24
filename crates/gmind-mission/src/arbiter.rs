@@ -24,7 +24,7 @@ use crate::guard::{
 };
 use crate::mission::{Requirements, mission_sha256};
 use crate::resolve::{SHADE_GAP_M, find_cargo_item};
-use crate::runner::{RunOptions, StepOutcome, execute_step};
+use crate::runner::{FailedMission, RunOptions, StepOutcome, execute_step};
 use crate::safety::{
     SafetyLimits, SafetySnapshot, company_in, ensure_certified, evaluate_backup_decision, stays_in_shade,
 };
@@ -515,12 +515,11 @@ impl GoalKind {
 /// What has come of missions that are flown without the daemon, which tells its log of it instead.
 #[derive(Default)]
 pub(crate) struct Outcome {
-    /// The steps that are done, in the order in which they ended, each with the mission it belongs to.
-    pub steps: Vec<(String, StepOutcome)>,
+    /// The steps that are done, in the order in which they ended.
+    pub steps: Vec<StepOutcome>,
     /// What the step that each goal is at has found so far.
     found: HashMap<String, Value>,
-    /// The missions that were given up, and at which step and why.
-    pub failed: Vec<(String, String)>,
+    pub failed: Vec<FailedMission>,
     /// What the stack file has changed.
     pub reloads: Vec<HotReloadEvent>,
     /// How often the ship had to get away from a danger.
@@ -535,8 +534,8 @@ impl Outcome {
         let now = if told == GoalTick::Done { goal.steps().len() } else { goal.steps_done() };
         for step in &goal.steps()[before..now] {
             let detail = self.found.remove(&goal.id).unwrap_or_default();
-            let done = StepOutcome { index: self.steps.len(), step: step.name().into(), status: "ok".into(), detail };
-            self.steps.push((mission_label(goal), done));
+            let (mission, step, status) = (goal.id.clone(), step.name().into(), "ok".into());
+            self.steps.push(StepOutcome { mission, index: self.steps.len(), step, status, detail });
         }
         told
     }
@@ -550,13 +549,9 @@ impl Outcome {
     pub fn give_up(&mut self, goal: &ActiveGoal, why: &str) {
         let (at, steps) = (goal.steps_done(), goal.steps());
         let step = steps.get(at).map_or("", GoalKind::name);
-        self.failed.push((mission_label(goal), format!("step {} of {} ({step}): {why}", at + 1, steps.len())));
+        let error = format!("step {} of {} ({step}): {why}", at + 1, steps.len());
+        self.failed.push(FailedMission { mission: goal.id.clone(), error });
     }
-}
-
-/// The name of a mission of a stack, with how urgent it is.
-fn mission_label(goal: &ActiveGoal) -> String {
-    format!("P{} {}", goal.priority, goal.id)
 }
 
 fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &ArbiterWorld) -> GoalTick {
@@ -1673,8 +1668,7 @@ async fn fly_step(
     mut options: RunOptions,
 ) -> Result<Value> {
     options.limits.indoors = step.is_indoors();
-    let flown = Box::pin(execute_step(client, 0, step, baseline_hull_damage, &options)).await?;
-    Ok(flown.detail)
+    Box::pin(execute_step(client, step, baseline_hull_damage, &options)).await
 }
 
 /// The goals that want the ship now, the most urgent one first.
@@ -1815,7 +1809,7 @@ pub(crate) fn leave_lookout(goals: &mut [ActiveGoal], goal_id: &str, why: &str, 
 pub(crate) struct StackWatch {
     pub path: Option<PathBuf>,
     /// What a mission has to pass to be flown. Without it, it only has to declare what its steps need.
-    pub vet: Option<fn(&StackedMission) -> Result<()>>,
+    pub vet: Option<fn(&StackedMission, &RunOptions) -> Result<()>>,
     taken_up: Option<String>,
     /// Whether a goal was left as it was then, because a step of it was under way.
     is_partial: bool,
@@ -1868,8 +1862,8 @@ impl StackWatch {
         };
         let listed: HashMap<String, String> =
             loaded.iter().filter_map(|sm| Some((sm.id.clone(), mission_sha256(&sm.mission).ok()?))).collect();
-        let vet = self.vet.unwrap_or(|sm| sm.mission.check_allow());
-        let refused = |sm: &StackedMission| Some((sm.id.clone(), format!("{:#}", vet(sm).err()?)));
+        let vet = self.vet.unwrap_or(|sm, _| sm.mission.check_allow());
+        let refused = |sm: &StackedMission| Some((sm.id.clone(), format!("{:#}", vet(sm, options).err()?)));
         let refused: HashMap<String, String> =
             loaded.iter().filter(|sm| flying != Some(&sm.id)).filter_map(refused).collect();
         let before = state.clone();

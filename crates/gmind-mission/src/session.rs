@@ -11,8 +11,8 @@
 //! An order that the game takes long to answer goes on beside the loop ([`UnderWay`]), which looks at the game all the
 //! while and can get the ship away.
 //!
-//! `gmind run`, `gmind stack run` and the `apply` of a plan fly in the same loop ([`fly`]), so that an escape, a second
-//! try and each step are the same in all. They have none of the daemon's files and duties, and end with their missions.
+//! `gmind run` flies in the same loop ([`fly`]), so that an escape, a second try and each step are the same in both. It has
+//! none of the daemon's files and duties, and ends with its missions.
 
 use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, EscapeMode, EscapeTick, FUEL_PRINTER, GoalFailure, GoalKind,

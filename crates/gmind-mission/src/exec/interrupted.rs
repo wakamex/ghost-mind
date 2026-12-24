@@ -30,7 +30,7 @@ async fn fly(game: &mut LeapGame, step: &Step, away: Vec3) -> usize {
     let signals = Some(Arc::clone(&game.signals));
     let options = RunOptions { auto_escape: false, signals, ..RunOptions::default() };
     let mut interrupted = 0;
-    let try_it = async |mut link: GameLink| Box::pin(execute_step(&mut link, 0, step, 0.0, &options)).await;
+    let try_it = async |mut link: GameLink| Box::pin(execute_step(&mut link, step, 0.0, &options)).await;
     while let Err(error) = game.share(try_it).await {
         assert!(error.is::<Interrupted>() && game.danger.take().is_some(), "{step:?}: {error:#}");
         interrupted += 1;

@@ -2130,16 +2130,7 @@ fn format_plain_target(t: &Target) -> Result<String> {
 pub fn explain_mission(mission: &Mission, routine_scopes: &[String]) -> Result<String> {
     let hash = mission_sha256(mission)?;
     let (used_scopes, used_actions) = derive_mission_permissions(&mission.steps);
-    let baseline: BTreeSet<&str> = if routine_scopes.is_empty() {
-        ["observe", "nav"].into_iter().collect()
-    } else {
-        routine_scopes.iter().map(String::as_str).collect()
-    };
-
-    let elevated: Vec<&String> = used_scopes
-        .iter()
-        .filter(|s| !baseline.contains(s.as_str()))
-        .collect();
+    let elevated = beyond_routine(&used_scopes, routine_scopes);
 
     let mut out = Vec::new();
     out.push(format!(
@@ -2161,11 +2152,7 @@ pub fn explain_mission(mission: &Mission, routine_scopes: &[String]) -> Result<S
     if !elevated.is_empty() {
         out.push(format!(
             "ATTENTION - elevated scopes above routine baseline: {}",
-            elevated
-                .iter()
-                .map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            elevated.join(", ")
         ));
     }
     if let Some(ref allow) = mission.allow {
@@ -2194,6 +2181,18 @@ pub fn explain_mission(mission: &Mission, routine_scopes: &[String]) -> Result<S
         out.push(format!("  {}. {}", idx + 1, describe_step(&ms.step)));
     }
     Ok(out.join("\n"))
+}
+
+/// The scopes that the pilot's overlay does not call routine. When it names none, `observe` and `nav` are.
+pub(crate) fn beyond_routine<'a>(
+    needed: impl IntoIterator<Item = &'a String>,
+    routine_scopes: &[String],
+) -> Vec<&'a str> {
+    let is_routine = |scope: &str| match routine_scopes {
+        [] => ["observe", "nav"].contains(&scope),
+        named => named.iter().any(|routine| routine == scope),
+    };
+    needed.into_iter().map(String::as_str).filter(|scope| !is_routine(scope)).collect()
 }
 
 pub(crate) fn describe_step(step: &Step) -> String {
@@ -2628,6 +2627,13 @@ uninstall "Leap Booster"
     fn rejects_raw_call_in_plain_text_missions() {
         let raw = "mission \"Bad\"\n---\ncall jettison\n";
         assert!(parse_mission_doc_str(raw).is_err());
+    }
+
+    #[test]
+    fn the_overlay_says_which_scopes_are_routine() {
+        let needed = ["observe", "nav", "cargo", "ship"].map(String::from);
+        assert_eq!(beyond_routine(&needed, &[]), ["cargo", "ship"]);
+        assert_eq!(beyond_routine(&needed, &["observe".into(), "cargo".into()]), ["nav", "ship"]);
     }
 
     #[test]

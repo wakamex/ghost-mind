@@ -3,8 +3,8 @@
 mod connections;
 
 use crate::connections::{Connections, DeadMan};
-use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Args, Parser, Subcommand};
 use gmind_client::{
     CatalogSchema, Client, DEFAULT_SCOPES, Endpoint, Instance, InstanceStatus, app_root,
     default_token_dir, instances, load_token, registry_dir, save_token, scan_registry,
@@ -15,22 +15,21 @@ use gmind_mission::{
     AvoidZone, DAEMON_CONTROLLER_ID, DEFAULT_CLIENT_EXIT_AFTER_S,
     DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S, DaemonConfig, EventSignals,
     ExecutionPlan, LintOptions, LogSink, LoggingClient, Mission,
-    OfficerKeypair, PeerEntry, PeerKind, PluginHook, ReconnectState, RunOptions, STEP_DOCS, SafetyLimits,
-    SafetyVerdict, SavedWork, Severity, ShadowConfig, StackFile, StackFileEntry, StackRunReport, StackedMission,
-    StackedPlan, StackedState, StepLane, StepOutcome, SwapOptions, TribeRoster, UpdateChannel, WaypointDetourHook,
-    apply_plan, apply_stack_plan,
-    build_officer_entry, build_plan, build_stack_plan, check_daemon_health, check_requirements, clear_control_file,
+    OfficerKeypair, PeerEntry, PeerKind, PluginHook, ReconnectState, RunOptions, RunReport, STEP_DOCS, SafetyLimits,
+    SafetyVerdict, SavedWork, Severity, ShadowConfig, StackFile, StackFileEntry, StackedMission, StackedState,
+    SwapOptions, TribeRoster, UpdateChannel, WaypointDetourHook, apply_plan,
+    build_officer_entry, build_plan, check_daemon_health, clear_control_file,
     default_atlas_path, default_daemon_dir, default_missions_dir, default_overlay_path,
     default_roster_path, diff_missions, diff_plans, evaluate_preflight, execute_daemon_swap,
     explain_mission, explain_stack, format_mission_diff, format_mission_text, format_plan_diff,
     ghost_world, import_pack, lint_mission, list_pack_missions, load_default_atlas,
     load_default_overlay, load_default_roster, load_overlay_from, load_roster_from,
     load_stack_file, load_stacked_missions_from_file, lock_stack_file, mission_json_schema, mission_sha256,
-    parse_cli_mission_spec, parse_mission_doc_file, parse_mission_doc_str, parse_officer_snippet, probe_live_wire_schema,
+    parse_mission_doc_file, parse_mission_doc_str, parse_officer_snippet, probe_live_wire_schema,
     read_daemon_status, read_safety_snapshot, replay_wire_logs, resolve_mission_path, run_arbiter_daemon_session,
-    run_mission, run_shadow_session, run_stack_watched, run_update, save_overlay_to,
+    run_missions, run_shadow_session, run_update, save_overlay_to,
     save_roster_to, save_stack_file, spawn_detached_command, split_signed_mission_text,
-    starter_overlay_toml, stop_requested, verify_signed_mission_text, WireReplayConfig,
+    starter_overlay_toml, stop_requested, verify_signed_mission_text, vet, WireReplayConfig,
     write_park_request, write_stop_request,
 };
 use serde_json::{Value, json};
@@ -61,6 +60,44 @@ struct Cli {
 
     #[command(subcommand)]
     command: Command,
+}
+
+/// The missions that a command is about.
+#[derive(Args)]
+struct MissionArgs {
+    /// Mission files (.gmind or .json), the most urgent first, or one stack.toml that lists them.
+    #[arg(required = true, value_name = "FILE")]
+    files: Vec<PathBuf>,
+    /// Parameter bindings of a single mission as KEY=VALUE (repeatable).
+    #[arg(long = "param", value_name = "KEY=VALUE")]
+    params: Vec<String>,
+}
+
+impl MissionArgs {
+    /// Reads the missions, and says which stack file they stand in, if they do.
+    fn load(&self) -> Result<(Vec<StackedMission>, Option<&Path>)> {
+        let is_stack = |file: &&PathBuf| file.extension().is_some_and(|ending| ending == "toml");
+        if let Some(stack) = self.files.iter().find(is_stack) {
+            ensure!(self.files.len() == 1, "{} lists its missions itself, so give no other file", stack.display());
+            ensure!(self.params.is_empty(), "{} has the parameters of its missions, so give no --param", stack.display());
+            return Ok((load_stacked_missions_from_file(stack)?, Some(stack)));
+        }
+        let is_one = self.files.len() == 1;
+        ensure!(is_one || self.params.is_empty(), "--param is for a single mission; a stack.toml has one for each");
+        let params = parse_cli_params(&self.params)?;
+        let load = |(file, priority): (&PathBuf, u32)| {
+            StackedMission::from_file(&resolve_cli_mission(file)?, &params, priority)
+        };
+        Ok((self.files.iter().zip(1..).map(load).collect::<Result<_>>()?, None))
+    }
+}
+
+/// What was typed after a command that v0.4.0 still had. One release says what does its work now, and the next can drop
+/// it.
+#[derive(Args)]
+struct Gone {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARGUMENTS")]
+    _typed: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -178,14 +215,8 @@ enum Command {
         params: Vec<String>,
     },
 
-    /// Print a plain-English explanation and permission summary of a mission offline.
-    Explain {
-        /// Path to the mission file (.gmind or .json).
-        mission: PathBuf,
-        /// Parameter bindings as KEY=VALUE (repeatable).
-        #[arg(long = "param", value_name = "KEY=VALUE")]
-        params: Vec<String>,
-    },
+    /// Tell in plain English what missions do and which permissions they need, without the game.
+    Explain(MissionArgs),
 
     /// Generate a post-quantum hybrid officer keypair (ML-DSA-44 + Ed25519) for mission signing.
     Keygen {
@@ -316,17 +347,15 @@ enum Command {
         json: bool,
     },
 
-    /// Resolve a mission read-only against live space and local overlay, saving a hashed plan.
+    /// Show what missions will do from where the ship is now, without moving it.
     Plan {
-        /// Path to the mission file (.gmind or .json).
-        mission: PathBuf,
-        /// Parameter bindings as KEY=VALUE (repeatable).
-        #[arg(long = "param", value_name = "KEY=VALUE")]
-        params: Vec<String>,
+        #[command(flatten)]
+        missions: MissionArgs,
         /// Compare the new plan against a previously saved plan JSON file.
         #[arg(long = "diff")]
         diff_against: Option<PathBuf>,
-        /// Write the concrete hashed plan JSON to this file for `gmind apply`.
+        /// Save the plan to this file. `gmind run` then flies exactly what it shows, or refuses when the ship or the
+        /// overlay has changed.
         #[arg(long)]
         out: Option<PathBuf>,
         /// Output the plan JSON to stdout.
@@ -445,48 +474,32 @@ enum Command {
         tell: Option<String>,
     },
 
-    /// Execute a saved plan file produced by `gmind plan` after checking hash and state drift.
-    Apply {
-        /// Path to the saved plan JSON file from `gmind plan --out`.
-        plan: PathBuf,
-        /// In danger, only stop the ship and end the mission, instead of getting the ship away.
-        #[arg(long)]
-        stop_only: bool,
-        /// End the mission after any escape, instead of going on with it once the ship is safe.
-        #[arg(long)]
-        no_auto_resume: bool,
-        /// Optional `watch.ndjson` telemetry log path (records polls and `psf_snapshot` decisions).
-        #[arg(long)]
-        log: Option<PathBuf>,
-        /// Output the run report as JSON.
-        #[arg(long)]
-        json: bool,
-    },
+    /// Replaced by `gmind run`, which flies a saved plan too.
+    #[command(hide = true)]
+    Apply(Gone),
 
-    /// Stack multiple prioritized missions (P1 beats P2; P0 safety always first) so background
-    /// crafts/recharges interleave with foreground travel and harvest steps.
+    /// The missions that `gmind daemon run` flies: add, list and remove them.
     Stack {
         #[command(subcommand)]
         action: StackCommand,
     },
 
-    /// Lint, preflight-check, and fly (or dry-run) a mission file (.gmind or .json).
+    /// Fly missions until all are done. The first that needs the ship has it, and prints go on beside it.
+    ///
+    /// FILE can also be a plan that `gmind plan --out` has saved.
     Run {
-        /// Path to the mission file (.gmind or .json).
-        mission: PathBuf,
-        /// Parameter bindings as KEY=VALUE (repeatable).
-        #[arg(long = "param", value_name = "KEY=VALUE")]
-        params: Vec<String>,
-        /// Resolve targets and run safety preflight without claiming a lease or moving the ship.
+        #[command(flatten)]
+        missions: MissionArgs,
+        /// Tell what each step would do, without moving the ship.
         #[arg(long)]
         dry_run: bool,
-        /// Allow untyped `{"do": "call", ...}` steps in the mission.
+        /// Allow untyped `{"do": "call", ...}` steps in the missions.
         #[arg(long)]
         allow_raw_call: bool,
-        /// In danger, only stop the ship and end the mission, instead of getting the ship away.
+        /// In danger, only stop the ship and end all missions, instead of getting the ship away.
         #[arg(long)]
         stop_only: bool,
-        /// End the mission after any escape, instead of going on with it once the ship is safe.
+        /// End the missions that fly after any escape, instead of going on with them once the ship is safe.
         #[arg(long)]
         no_auto_resume: bool,
         /// Optional `watch.ndjson` telemetry log path (records polls and `psf_snapshot` decisions).
@@ -500,67 +513,21 @@ enum Command {
 
 #[derive(Subcommand)]
 enum StackCommand {
-    /// Preview the merged priority schedule and resource conflicts offline.
-    Explain {
-        /// Optional TOML stack manifest file (stack.toml).
-        #[arg(long)]
-        file: Option<PathBuf>,
-        /// Repeatable inline mission specs as PRIORITY:PATH (for example 1:missions/nearest-asteroid-shade.gmind).
-        #[arg(long = "mission", value_name = "PRIORITY:PATH")]
-        missions: Vec<String>,
-    },
+    /// Replaced by `gmind explain`, which takes a stack.toml or several mission files.
+    #[command(hide = true)]
+    Explain(Gone),
 
-    /// Resolve a stacked schedule read-only against live space and local overlay, saving a hashed plan.
-    Plan {
-        /// Optional TOML stack manifest file (stack.toml).
-        #[arg(long)]
-        file: Option<PathBuf>,
-        /// Repeatable inline mission specs as PRIORITY:PATH.
-        #[arg(long = "mission", value_name = "PRIORITY:PATH")]
-        missions: Vec<String>,
-        /// Write the concrete hashed stacked plan JSON to this file for `gmind stack apply`.
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// Output the stacked plan JSON to stdout.
-        #[arg(long)]
-        json: bool,
-    },
+    /// Replaced by `gmind plan`, which takes a stack.toml or several mission files.
+    #[command(hide = true)]
+    Plan(Gone),
 
-    /// Execute a saved stacked plan file after checking hash, local overlay, and ship drift.
-    Apply {
-        /// Path to the saved stacked plan JSON file from `gmind stack plan --out`.
-        plan: PathBuf,
-        /// In danger, only stop the ship and end all missions, instead of getting the ship away.
-        #[arg(long)]
-        stop_only: bool,
-        /// End the missions that fly after any escape, instead of going on with them once the ship is safe.
-        #[arg(long)]
-        no_auto_resume: bool,
-        /// Optional `watch.ndjson` telemetry log path.
-        #[arg(long)]
-        log: Option<PathBuf>,
-        /// Output the run report as JSON.
-        #[arg(long)]
-        json: bool,
-    },
+    /// Replaced by `gmind run`, which flies a saved plan too.
+    #[command(hide = true)]
+    Apply(Gone),
 
-    /// Run a stack.toml manifest live while watching for hot-added or removed missions mid-run.
-    Run {
-        /// Path to the TOML stack manifest file (stack.toml).
-        file: PathBuf,
-        /// In danger, only stop the ship and end all missions, instead of getting the ship away.
-        #[arg(long)]
-        stop_only: bool,
-        /// End the missions that fly after any escape, instead of going on with them once the ship is safe.
-        #[arg(long)]
-        no_auto_resume: bool,
-        /// Optional `watch.ndjson` telemetry log path.
-        #[arg(long)]
-        log: Option<PathBuf>,
-        /// Output the run report as JSON.
-        #[arg(long)]
-        json: bool,
-    },
+    /// Replaced by `gmind run`, which takes a stack.toml too.
+    #[command(hide = true)]
+    Run(Gone),
 
     /// Put a mission on the stack that the daemon flies. One that flies takes the place of the one that flies now,
     /// and one that only works the printers and refineries joins the others and runs beside it.
@@ -1229,7 +1196,7 @@ fn run() -> Result<()> {
         } => cmd_lint(&mission, &params, strict, as_json),
         Command::Fmt { mission } => cmd_fmt(&mission),
         Command::Hash { mission, params } => cmd_hash(&mission, &params),
-        Command::Explain { mission, params } => cmd_explain(&mission, &params),
+        Command::Explain(missions) => cmd_explain(&missions),
         Command::Keygen { name, role, out } => cmd_keygen(&name, &role, &out),
         Command::Sign {
             mission,
@@ -1248,6 +1215,8 @@ fn run() -> Result<()> {
             params,
             json: as_json,
         } => cmd_diff(&old_mission, &new_mission, &params, as_json),
+        Command::Apply(_) => bail!("`gmind apply` is now `gmind run`, which flies a saved plan too"),
+        Command::Stack { action } => cmd_stack(action),
         Command::Roster { action } => cmd_roster(action),
         Command::Pack { action } => cmd_pack(action),
         Command::Overlay { action } => cmd_overlay(action),
@@ -1471,8 +1440,7 @@ async fn rt_dispatch(
             .await
         }
         Command::Plan {
-            mission,
-            params,
+            missions,
             diff_against,
             out,
             json: as_json,
@@ -1481,35 +1449,12 @@ async fn rt_dispatch(
                 &program,
                 character.as_deref(),
                 pid,
-                &mission,
-                &params,
+                &missions,
                 diff_against.as_deref(),
                 out.as_deref(),
                 as_json,
             )
             .await
-        }
-        Command::Apply {
-            plan,
-            stop_only,
-            no_auto_resume,
-            log,
-            json: as_json,
-        } => {
-            cmd_apply(
-                &program,
-                character.as_deref(),
-                pid,
-                &plan,
-                stop_only,
-                no_auto_resume,
-                log.as_deref(),
-                as_json,
-            )
-            .await
-        }
-        Command::Stack { action } => {
-            cmd_stack(&program, character.as_deref(), pid, action).await
         }
         Command::Daemon {
             action:
@@ -1584,8 +1529,7 @@ async fn rt_dispatch(
             .await
         }
         Command::Run {
-            mission,
-            params,
+            missions,
             dry_run,
             allow_raw_call,
             stop_only,
@@ -1593,20 +1537,14 @@ async fn rt_dispatch(
             log,
             json: as_json,
         } => {
-            cmd_run(
-                &program,
-                character.as_deref(),
-                pid,
-                &mission,
-                &params,
+            let options = RunOptions {
                 dry_run,
                 allow_raw_call,
-                stop_only,
-                no_auto_resume,
-                log.as_deref(),
-                as_json,
-            )
-            .await
+                auto_escape: !stop_only,
+                auto_resume: !no_auto_resume,
+                ..default_options()?
+            };
+            cmd_run(&program, character.as_deref(), pid, &missions, options, log.as_deref(), as_json).await
         }
         _ => unreachable!("offline commands are handled synchronously"),
     }
@@ -2057,16 +1995,16 @@ fn default_options() -> Result<RunOptions> {
     Ok(RunOptions { atlas: load_default_atlas().ok(), ..RunOptions::by(load_default_overlay()?) })
 }
 
-/// Has `flight` fly the ship on the connections that the daemon uses too, and gives the lease back afterwards. `log` is
-/// the file to log to and the name of the program in it.
-async fn fly<T>(
+/// Has `flight` fly the ship on the connections that the daemon uses too, and gives the lease back afterwards.
+async fn fly(
     connected: (Instance, Client),
-    log: Option<(&Path, &str)>,
     options: RunOptions,
-    flight: impl AsyncFnOnce(&mut LoggingClient<Client>, &RunOptions) -> Result<T>,
-) -> Result<T> {
-    let log = log.map(|(path, source)| LogSink::spawn(path, source)).transpose()?;
-    let mut flown = Connections::open(connected, "gmind-cli", true, log.clone(), DeadMan::default()).await?;
+    log_path: Option<&Path>,
+    flight: impl AsyncFnOnce(&mut LoggingClient<Client>, &RunOptions) -> Result<RunReport>,
+) -> Result<RunReport> {
+    let log = log_path.map(|path| LogSink::spawn(path, "gmind-run")).transpose()?;
+    let claims = !options.dry_run;
+    let mut flown = Connections::open(connected, "gmind-cli", claims, log.clone(), DeadMan::default()).await?;
     let (signals, heartbeat) = (Some(Arc::clone(&flown.signals)), Arc::clone(&flown.heartbeat));
     let mut options = RunOptions { log, signals, heartbeat, ..options };
     options.limits.self_character_id = flown.character_id;
@@ -2075,33 +2013,26 @@ async fn fly<T>(
     ended
 }
 
-/// Prints what has come of the missions of a stack, and fails when one of them was given up.
-fn tell_of_stack(what: &str, path: &Path, report: &StackRunReport, as_json: bool) -> Result<()> {
-    if as_json {
-        println!("{}", serde_json::to_string_pretty(report)?);
-    } else {
-        for change in &report.hot_reloads {
-            println!("Mission \"{}\" {}: {}", change.mission_id, change.kind, change.detail);
-        }
-        print_run(what, path, &report.steps, report.escapes);
+/// Prints what has come of a flight of the missions in `files`.
+fn print_run(files: &[PathBuf], report: &RunReport) {
+    let ended = match (report.dry_run, report.failed.is_empty()) {
+        (true, _) => "DRY RUN",
+        (false, true) => "COMPLETED",
+        (false, false) => "ENDED",
+    };
+    let files: Vec<_> = files.iter().map(|file| file.display().to_string()).collect();
+    println!("{ended}: {}", files.join(", "));
+    for change in &report.hot_reloads {
+        println!("  Mission \"{}\" {}: {}", change.mission_id, change.kind, change.detail);
     }
-    anyhow::ensure!(report.failed.is_empty(), "{}", report.failed.join("\n"));
-    Ok(())
-}
-
-/// Prints what has come of the steps of a flight.
-fn print_run(what: &str, path: &Path, steps: &[StepOutcome], escapes: u64) {
-    println!("{what}: {}", path.display());
-    print_steps(steps);
-    if escapes > 0 {
-        println!("The ship had to escape {escapes} time(s) on the way.");
+    let is_one = report.missions.len() == 1 && report.hot_reloads.is_empty();
+    for done in &report.steps {
+        let whose = if is_one { String::new() } else { format!("{}: ", done.mission) };
+        let detail = if done.detail.is_null() { String::new() } else { format!(" {}", done.detail) };
+        println!("  [{}] {whose}{} -> {}{detail}", done.index, done.step, done.status);
     }
-}
-
-fn print_steps(steps: &[StepOutcome]) {
-    for step in steps {
-        let detail = if step.detail.is_null() { String::new() } else { format!(" {}", step.detail) };
-        println!("  [{}] {} -> {}{detail}", step.index, step.step, step.status);
+    if report.escapes > 0 {
+        println!("The ship had to escape {} time(s) on the way.", report.escapes);
     }
 }
 
@@ -2444,11 +2375,7 @@ fn cmd_lint(path: &Path, params_raw: &[String], strict: bool, as_json: bool) -> 
                 Severity::Error => "ERROR",
                 Severity::Warning => "WARN",
             };
-            let loc = diag
-                .step
-                .map(|i| format!("step {i}"))
-                .unwrap_or_else(|| "mission".into());
-            println!("{sev} [{loc}] {}: {}", diag.code, diag.message);
+            println!("{sev} {diag}");
         }
         println!(
             "{}: {} step(s), {} error(s), {} warning(s)",
@@ -2480,23 +2407,27 @@ fn cmd_hash(path: &Path, params_raw: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn cmd_explain(path: &Path, params_raw: &[String]) -> Result<()> {
-    let path = resolve_cli_mission(path)?;
-    let params = parse_cli_params(params_raw)?;
-    let raw = std::fs::read_to_string(&path)
-        .with_context(|| format!("reading mission file {}", path.display()))?;
-    let mission = parse_mission_doc_file(&path, &params)?;
-    let overlay = load_default_overlay()?;
-    println!("{}", explain_mission(&mission, &overlay.routine_scopes)?);
-    if let Ok((_, Some(sig))) = split_signed_mission_text(&raw) {
-        let roster = load_default_roster().unwrap_or_default();
+fn cmd_explain(missions: &MissionArgs) -> Result<()> {
+    let (loaded, _) = missions.load()?;
+    let routine_scopes = load_default_overlay()?.routine_scopes;
+    if let [only] = &loaded[..] {
+        println!("{}", explain_mission(&only.mission, &routine_scopes)?);
+    } else {
+        print!("{}", explain_stack(&loaded, &routine_scopes)?);
+    }
+    let roster = load_default_roster().unwrap_or_default();
+    for sm in &loaded {
+        let file = sm.source.as_deref().context("the mission stands in no file")?;
+        let raw = std::fs::read_to_string(file).with_context(|| format!("reading mission file {file}"))?;
+        let Ok((_, Some(sig))) = split_signed_mission_text(&raw) else { continue };
+        let whose = if loaded.len() == 1 { String::new() } else { format!(" of \"{}\"", sm.id) };
         match verify_signed_mission_text(&raw, &roster) {
             Ok(v) => println!(
-                "Signature: VERIFIED ({}, officer \"{}\" [{}], kid {})",
+                "Signature{whose}: VERIFIED ({}, officer \"{}\" [{}], kid {})",
                 v.alg, v.officer_name, v.officer_role, v.kid
             ),
             Err(err) => println!(
-                "Signature: PRESENT BUT UNVERIFIED ({}, kid {}, reason: {err:#})",
+                "Signature{whose}: PRESENT BUT UNVERIFIED ({}, kid {}, reason: {err:#})",
                 sig.alg, sig.kid
             ),
         }
@@ -2536,17 +2467,7 @@ fn cmd_sign(
         .with_context(|| format!("reading mission file {}", mission_path.display()))?;
     let mission = parse_mission_doc_file(mission_path, &BTreeMap::new())?;
     let lint = lint_mission(&mission, LintOptions { strict: true });
-    if lint.has_errors() {
-        for d in &lint.diagnostics {
-            if d.severity == Severity::Error {
-                eprintln!("lint error ({}): {}", d.code, d.message);
-            }
-        }
-        bail!(
-            "refusing to sign mission that failed strict lint ({} error(s))",
-            lint.error_count()
-        );
-    }
+    lint.refuse_errors().context("refusing to sign a mission that fails the strict lint")?;
     let kp = OfficerKeypair::load_from_file(key_path)?;
     let signed = kp.sign_mission_text(&raw, signer)?;
     if let Some(dest) = out_path {
@@ -2613,43 +2534,28 @@ fn cmd_verify(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn cmd_plan(
     program: &str,
     character: Option<&str>,
     pid: Option<u64>,
-    path: &Path,
-    params_raw: &[String],
+    missions: &MissionArgs,
     diff_against: Option<&Path>,
     out_path: Option<&Path>,
     as_json: bool,
 ) -> Result<()> {
-    let path = resolve_cli_mission(path)?;
-    let params = parse_cli_params(params_raw)?;
-    let mission = parse_mission_doc_file(&path, &params)?;
-    let lint = lint_mission(&mission, LintOptions { strict: true });
-    if lint.has_errors() {
-        for d in &lint.diagnostics {
-            if d.severity == Severity::Error {
-                eprintln!("lint error ({}): {}", d.code, d.message);
-            }
-        }
-        bail!("mission failed strict lint with {} error(s)", lint.error_count());
-    }
     let mut options = default_options()?;
+    let (loaded, _) = missions.load()?;
+    // What is wrong with a mission is told even when the game does not run.
+    vet(&loaded, true, &options)?;
+    let baseline = |path: &Path| {
+        let saved = saved_plan(path)?;
+        saved.with_context(|| format!("{} holds no plan of `gmind plan --out`", path.display()))
+    };
+    let baseline = diff_against.map(baseline).transpose()?;
     let (inst, mut client) = connect_authenticated(program, character, pid).await?;
     options.limits.self_character_id = inst.character_id;
-    let plan = build_plan(&mut client, &mission, &options).await?;
-
-    let diff_opt = if let Some(old_path) = diff_against {
-        let raw_old = std::fs::read_to_string(old_path)
-            .with_context(|| format!("reading baseline plan {}", old_path.display()))?;
-        let old_plan: ExecutionPlan = serde_json::from_str(&raw_old)
-            .with_context(|| format!("parsing baseline plan {}", old_path.display()))?;
-        Some(diff_plans(&old_plan, &plan))
-    } else {
-        None
-    };
+    let plan = build_plan(&mut client, &loaded, &options).await?;
+    let diff = baseline.map(|old| diff_plans(&old, &plan));
 
     if let Some(dest) = out_path {
         std::fs::write(dest, serde_json::to_string_pretty(&plan)?)
@@ -2657,7 +2563,7 @@ async fn cmd_plan(
     }
 
     if as_json {
-        if let Some(diff) = diff_opt {
+        if let Some(diff) = diff {
             println!("{}", serde_json::to_string_pretty(&json!({"plan": plan, "diff": diff}))?);
         } else {
             println!("{}", serde_json::to_string_pretty(&plan)?);
@@ -2665,23 +2571,37 @@ async fn cmd_plan(
         return Ok(());
     }
 
-    println!(
-        "PLAN OK: {} (plan sha256 {})",
-        plan.mission_name.as_deref().unwrap_or("<unnamed>"),
-        &plan.plan_sha256[..12]
-    );
-    println!("  Allowed scopes: {}", plan.allowed_scopes.join(", "));
-    println!("  Allowed actions: {}", plan.allowed_actions.join(", "));
-    for step in &plan.steps {
-        println!("  [{}] {} -> {}", step.index, step.original_kind, step.detail);
+    let ids: Vec<_> = plan.missions.iter().map(|mission| &mission.id[..]).collect();
+    println!("PLAN OK: {} (plan sha256 {})", ids.join(", "), &plan.plan_sha256[..12]);
+    println!("  Needed scopes: {}", plan.allow.scopes.join(", "));
+    println!("  Needed actions: {}", plan.allow.actions.join(", "));
+    for conflict in &plan.conflicts {
+        println!("  {}", conflict.resolution);
     }
-    if let Some(diff) = diff_opt {
+    for step in &plan.steps {
+        let whose = match ids.len() {
+            1 => String::new(),
+            _ => format!("P{} {} ({}) ", step.priority, step.mission_id, step.lane),
+        };
+        println!("  [{}] {whose}{} -> {}", step.index, step.step.kind(), step.detail);
+    }
+    if let Some(diff) = diff {
         print!("{}", format_plan_diff(&diff));
     }
     if let Some(dest) = out_path {
-        println!("Saved plan to {}. Run `gmind apply {}` to execute.", dest.display(), dest.display());
+        println!("Saved plan to {}. `gmind run {}` flies it.", dest.display(), dest.display());
     }
     Ok(())
+}
+
+/// The plan that `gmind plan --out` has saved to `file`. None when it holds something else.
+fn saved_plan(file: &Path) -> Result<Option<ExecutionPlan>> {
+    // Text from a pipe can be had only once, and is for whoever reads the mission.
+    if !file.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    ExecutionPlan::parse(&text).with_context(|| format!("reading the plan in {}", file.display()))
 }
 
 fn cmd_diff(
@@ -3653,109 +3573,45 @@ fn cmd_replay(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn cmd_apply(
-    program: &str,
-    character: Option<&str>,
-    pid: Option<u64>,
-    plan_path: &Path,
-    stop_only: bool,
-    no_auto_resume: bool,
-    log_path: Option<&Path>,
-    as_json: bool,
-) -> Result<()> {
-    let raw = std::fs::read_to_string(plan_path)
-        .with_context(|| format!("reading plan file {}", plan_path.display()))?;
-    let plan: ExecutionPlan = serde_json::from_str(&raw)
-        .with_context(|| format!("parsing plan file {}", plan_path.display()))?;
-    let options = RunOptions { auto_escape: !stop_only, auto_resume: !no_auto_resume, ..default_options()? };
-    let log = log_path.map(|path| (path, "gmind-apply"));
-    let connected = connect_authenticated(program, character, pid).await?;
-    let report = fly(connected, log, options, async |client, options| apply_plan(client, &plan, options).await).await?;
-    if as_json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(());
-    }
-    print_run("APPLIED", plan_path, &report.steps, report.escapes);
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn cmd_run(
     program: &str,
     character: Option<&str>,
     pid: Option<u64>,
-    path: &Path,
-    params_raw: &[String],
-    dry_run: bool,
-    allow_raw_call: bool,
-    stop_only: bool,
-    no_auto_resume: bool,
+    missions: &MissionArgs,
+    options: RunOptions,
     log_path: Option<&Path>,
     as_json: bool,
 ) -> Result<()> {
-    let path = resolve_cli_mission(path)?;
-    let params = parse_cli_params(params_raw)?;
-    let mission = parse_mission_doc_file(&path, &params)?;
-    let lint = lint_mission(&mission, LintOptions { strict: false });
-    if lint.has_errors() {
-        for d in &lint.diagnostics {
-            if d.severity == Severity::Error {
-                eprintln!("lint error ({}): {}", d.code, d.message);
-            }
-        }
-        bail!("mission failed lint with {} error(s)", lint.error_count());
-    }
-    let mut options = RunOptions {
-        dry_run,
-        allow_raw_call,
-        auto_escape: !stop_only,
-        auto_resume: !no_auto_resume,
-        ..default_options()?
+    let connect = async || {
+        let token_dir = || default_token_dir().map_or("<unknown>".into(), |dir| dir.display().to_string());
+        let connected = connect_authenticated(program, character, pid).await;
+        connected.with_context(|| format!("connecting to game client (token dir: {})", token_dir()))
     };
-    let log = log_path.map(|path| (path, "gmind-run"));
-    let token_dir = || default_token_dir().map_or("<unknown>".into(), |dir| dir.display().to_string());
-    let connected = connect_authenticated(program, character, pid).await;
-    let connected = connected.with_context(|| format!("connecting to game client (token dir: {})", token_dir()))?;
-    let report = if dry_run {
-        let (instance, client) = connected;
-        options.limits.self_character_id = instance.character_id;
-        options.log = log.map(|(path, source)| LogSink::spawn(path, source)).transpose()?;
-        let mut client = LoggingClient::new(client, options.log.clone());
-        check_requirements(&mut client, &mission.requires).await?;
-        Box::pin(run_mission(&mut client, &lint.steps, &options)).await?
+    let plan = match &missions.files[..] {
+        [file] => saved_plan(file)?,
+        _ => None,
+    };
+    let report = if let Some(plan) = plan {
+        ensure!(missions.params.is_empty(), "a plan has its parameters already, so give no --param");
+        let flight = async |client: &mut _, options: &RunOptions| apply_plan(client, &plan, options).await;
+        fly(connect().await?, options, log_path, flight).await?
     } else {
+        let (loaded, stack_file) = missions.load()?;
+        // What is wrong with a mission is told even when the game does not run.
+        vet(&loaded, false, &options)?;
         let flight = async |client: &mut _, options: &RunOptions| {
-            check_requirements(client, &mission.requires).await?;
-            run_mission(client, &lint.steps, options).await
+            run_missions(client, &loaded, stack_file, options).await
         };
-        fly(connected, log, options, flight).await?
+        fly(connect().await?, options, log_path, flight).await?
     };
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(());
+    } else {
+        print_run(&missions.files, &report);
     }
-
-    print_run(if report.dry_run { "DRY RUN" } else { "COMPLETED" }, &path, &report.steps, report.escapes);
+    let failed: Vec<_> = report.failed.iter().map(ToString::to_string).collect();
+    ensure!(failed.is_empty(), "{}", failed.join("\n"));
     Ok(())
-}
-
-fn load_stack_inputs(
-    file: Option<&Path>,
-    inline_specs: &[String],
-) -> Result<Vec<StackedMission>> {
-    let mut missions = Vec::new();
-    if let Some(f) = file {
-        missions.extend(load_stacked_missions_from_file(f)?);
-    }
-    let empty = BTreeMap::new();
-    for spec in inline_specs {
-        missions.push(parse_cli_mission_spec(spec, &empty)?);
-    }
-    if missions.is_empty() {
-        bail!("provide at least one mission via --file stack.toml or --mission PRIORITY:PATH");
-    }
-    Ok(missions)
 }
 
 /// Writes the mission that flies these steps beside a stack file. Returns its full path, and the kind of its
@@ -3770,119 +3626,23 @@ fn write_steps_by_hand(stack_file: &Path, texts: &[String]) -> Result<(PathBuf, 
     let kind = steps.first().context("--step holds no step")?.step.kind();
     // Whoever types a step means what it does, so nobody has to declare it.
     let mission = Mission::declaring(steps);
-    let lint = lint_mission(&mission, LintOptions { strict: false });
-    if let Some(error) = lint.diagnostics.iter().find(|d| d.severity == Severity::Error) {
-        bail!("lint error ({}): {}", error.code, error.message);
-    }
+    lint_mission(&mission, LintOptions { strict: false }).refuse_errors()?;
     let path = std::path::absolute(stack_file)?.with_file_name("by-hand.json");
     std::fs::write(&path, serde_json::to_string_pretty(&mission)?)
         .with_context(|| format!("writing {}", path.display()))?;
     Ok((path, kind))
 }
 
-async fn cmd_stack(
-    program: &str,
-    character: Option<&str>,
-    pid: Option<u64>,
-    action: StackCommand,
-) -> Result<()> {
-    let connect = async || connect_authenticated(program, character, pid).await;
+fn cmd_stack(action: StackCommand) -> Result<()> {
     match action {
-        StackCommand::Explain { file, missions } => {
-            let loaded = load_stack_inputs(file.as_deref(), &missions)?;
-            let overlay = load_default_overlay()?;
-            print!("{}", explain_stack(&loaded, &overlay.routine_scopes)?);
-            Ok(())
+        StackCommand::Explain(_) => {
+            bail!("`gmind stack explain` is now `gmind explain`, which takes a stack.toml or several mission files")
         }
-        StackCommand::Plan {
-            file,
-            missions,
-            out,
-            json: as_json,
-        } => {
-            let loaded = load_stack_inputs(file.as_deref(), &missions)?;
-            let mut options = default_options()?;
-            let (inst, mut client) = connect().await?;
-            options.limits.self_character_id = inst.character_id;
-            let plan = build_stack_plan(&mut client, &loaded, &options).await?;
-
-            if let Some(ref dest) = out {
-                std::fs::write(dest, serde_json::to_string_pretty(&plan)?)
-                    .with_context(|| format!("writing stacked plan {}", dest.display()))?;
-            }
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&plan)?);
-                return Ok(());
-            }
-            println!(
-                "STACK PLAN OK: {} mission(s), {} merged op(s) (plan sha256 {})",
-                plan.missions.len(),
-                plan.steps.len(),
-                &plan.plan_sha256[..12]
-            );
-            for m in &plan.missions {
-                println!("  P{} \"{}\" ({} step(s))", m.priority, m.id, m.step_count);
-            }
-            if !plan.conflicts.is_empty() {
-                println!("Conflicts resolved by priority:");
-                for c in &plan.conflicts {
-                    println!("  - {}", c.resolution);
-                }
-            }
-            println!("Merged order:");
-            for step in &plan.steps {
-                let lane = match step.lane {
-                    StepLane::Foreground => "fg",
-                    StepLane::Background => "bg",
-                };
-                println!(
-                    "  [{}] P{} {} ({lane}) {} -> {}",
-                    step.index,
-                    step.priority,
-                    step.mission_id,
-                    step.step.kind(),
-                    step.detail
-                );
-            }
-            if let Some(dest) = out {
-                println!(
-                    "Saved stacked plan to {}. Run `gmind stack apply {}` to execute.",
-                    dest.display(),
-                    dest.display()
-                );
-            }
-            Ok(())
+        StackCommand::Plan(_) => {
+            bail!("`gmind stack plan` is now `gmind plan`, which takes a stack.toml or several mission files")
         }
-        StackCommand::Apply {
-            plan: plan_path,
-            stop_only,
-            no_auto_resume,
-            log,
-            json: as_json,
-        } => {
-            let raw = std::fs::read_to_string(&plan_path)
-                .with_context(|| format!("reading stacked plan {}", plan_path.display()))?;
-            let plan: StackedPlan = serde_json::from_str(&raw)
-                .with_context(|| format!("parsing stacked plan {}", plan_path.display()))?;
-            let options = RunOptions { auto_escape: !stop_only, auto_resume: !no_auto_resume, ..default_options()? };
-            let log = log.as_deref().map(|path| (path, "gmind-stack-apply"));
-            let flight = async |client: &mut _, options: &RunOptions| apply_stack_plan(client, &plan, options).await;
-            let report = fly(connect().await?, log, options, flight).await?;
-            tell_of_stack("STACK APPLIED", &plan_path, &report, as_json)
-        }
-        StackCommand::Run {
-            file,
-            stop_only,
-            no_auto_resume,
-            log,
-            json: as_json,
-        } => {
-            let options = RunOptions { auto_escape: !stop_only, auto_resume: !no_auto_resume, ..default_options()? };
-            let log = log.as_deref().map(|path| (path, "gmind-stack-run"));
-            let flight = async |client: &mut _, options: &RunOptions| run_stack_watched(client, &file, options).await;
-            let report = fly(connect().await?, log, options, flight).await?;
-            tell_of_stack("STACK RUN COMPLETE", &file, &report, as_json)
-        }
+        StackCommand::Apply(_) => bail!("`gmind stack apply` is now `gmind run`, which flies a saved plan too"),
+        StackCommand::Run(_) => bail!("`gmind stack run` is now `gmind run`, which takes a stack.toml too"),
         StackCommand::Add { file, priority, id, params, steps, status, json: as_json, mission } => {
             if priority == Some(0) {
                 bail!("priority 0 is reserved for safety; use 1 or higher");

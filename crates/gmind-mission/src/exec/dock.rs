@@ -1024,7 +1024,7 @@ mod tests {
             }
             assert_eq!(game.is_docked(), docked);
             let undock = crate::step::Step::Undock {};
-            Box::pin(crate::runner::execute_step(&mut game, 0, &undock, 0.0, &opts)).await.unwrap();
+            Box::pin(crate::runner::execute_step(&mut game, &undock, 0.0, &opts)).await.unwrap();
             assert!(!game.is_docked());
         }
     }

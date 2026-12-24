@@ -1,57 +1,44 @@
-//! Two-phase mission execution (`plan` then `apply`, modelled on Terraform saved plans).
+//! A flight in two steps, after the model of Terraform's saved plans: `gmind plan` shows what missions will do and saves it,
+//! and `gmind run` flies exactly that.
 //!
-//! `build_plan` resolves targets, checks ship requirements, applies the pilot's private local
-//! overlay, runs safety preflight, and freezes a SHA-256 hashed `ExecutionPlan`. `apply_plan`
-//! verifies the plan hash, re-checks overlay and ship state drift, and runs the exact previewed
-//! steps under continuous safety monitoring.
+//! [`build_plan`] checks the missions and the ship, finds the target of every step, and freezes the result under a SHA-256
+//! hash. [`apply_plan`] flies it, when nobody has changed the plan or the overlay and the ship is where it was.
 
-use crate::lint::Severity;
-use crate::mission::{
-    Mission, PermissionBlock, Requirements, check_mission_permissions, derive_mission_permissions, mission_sha256,
-};
+use crate::arbiter::StackWatch;
 use crate::exec::jump::{Gate, casts_to_gate};
 use crate::exec::shade;
+use crate::mission::{PermissionBlock, Requirements};
 use crate::overlay::LocalOverlay;
 use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, norm, resolve_mining_module, resolve_module,
     resolve_stargate, resolve_target, sub,
 };
-use crate::runner::{RunOptions, RunReport, run_mission};
-use crate::safety::{
-    SafetySnapshot, SafetyVerdict, ensure_certified, evaluate_preflight, read_safety_snapshot,
-};
+use crate::runner::{RunOptions, RunReport, check_steps, fly_or_preview, look_before};
+use crate::safety::{SafetySnapshot, ensure_certified};
+use crate::stack::{MergedStep, ResourceConflict, StackedMission, StackedMissionSummary, merge_mission_stack, needs_of, vet};
 use crate::step::{MissionStep, Step, Target};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Maximum distance (m) the ship may drift between `plan` and `apply` before requiring re-plan.
+/// How far (m) the ship may be from where a plan was made, for the plan to fly.
 pub const MAX_APPLY_DRIFT_M: f64 = 5_000.0;
 
-/// One resolved concrete step saved inside an `ExecutionPlan`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PlannedStep {
-    pub index: usize,
-    pub original_kind: String,
-    pub step: Step,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub destination: Option<[f64; 3]>,
-    pub detail: Value,
-}
+/// The format of a saved [`ExecutionPlan`].
+const PLAN_FORMAT: u32 = 2;
 
-/// Concrete, hashed execution plan written by `gmind plan` and consumed by `gmind apply`.
+/// Missions as `gmind plan` has shown them, each step with the target it has found.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExecutionPlan {
     pub format: u32,
     pub plan_sha256: String,
-    pub mission_sha256: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mission_name: Option<String>,
-    pub allowed_scopes: Vec<String>,
-    pub allowed_actions: Vec<String>,
+    pub missions: Vec<StackedMissionSummary>,
+    /// What the steps need.
+    pub allow: PermissionBlock,
+    pub conflicts: Vec<ResourceConflict>,
     pub planned_at_epoch_s: u64,
     pub solar_system_id: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,12 +47,22 @@ pub struct ExecutionPlan {
     pub ship_position: Option<[f64; 3]>,
     pub baseline_hull_damage: f64,
     pub overlay_sha256: String,
-    #[serde(default)]
     pub required_salves: u64,
-    pub steps: Vec<PlannedStep>,
+    /// In the order in which the missions come to them.
+    pub steps: Vec<MergedStep>,
 }
 
 impl ExecutionPlan {
+    /// Reads what `gmind plan --out` has saved. None when the text is something else, such as a mission.
+    pub fn parse(text: &str) -> Result<Option<Self>> {
+        let saved: Value = serde_json::from_str(text).unwrap_or_default();
+        if saved["plan_sha256"].is_null() {
+            return Ok(None);
+        }
+        ensure!(saved["format"] == PLAN_FORMAT, "another version of gmind has saved this plan; re-run `gmind plan`");
+        Ok(Some(serde_json::from_value(saved)?))
+    }
+
     /// Computes the expected SHA-256 of the plan body (excluding the `plan_sha256` field itself).
     pub fn compute_hash(&self) -> Result<String> {
         let mut copy = self.clone();
@@ -88,110 +85,54 @@ impl ExecutionPlan {
     }
 }
 
-/// Resolves `mission` read-only against live ship telemetry and the overlay in `options`, returning a hashed
-/// `ExecutionPlan` without claiming a writer lease or moving the ship.
+/// Finds out read-only what every step of `missions` will do from here, by what the game shows and the overlay in `options`
+/// allows, without claiming a writer lease or moving the ship.
 pub async fn build_plan(
     client: &mut impl GhostClient,
-    mission: &Mission,
+    missions: &[StackedMission],
     options: &RunOptions,
 ) -> Result<ExecutionPlan> {
-    if mission.steps.is_empty() {
-        bail!("cannot plan an empty mission");
+    vet(missions, true, options)?;
+    let allow = needs_of(missions);
+    let (missions, mut steps, conflicts) = merge_mission_stack(missions)?;
+    let snap = look(client, options).await?;
+    check_all_requirements(client, &missions).await?;
+    for planned in &mut steps {
+        let (mission, step) = (planned.mission_id.clone(), planned.mission_step_index + 1);
+        let which = || format!("planning step {step} of \"{mission}\"");
+        resolve_step(client, planned, &snap, options).await.with_context(which)?;
     }
 
-    // Enforce top-of-file allow permission block if present.
-    let perm_errors: Vec<String> = check_mission_permissions(mission)
-        .into_iter()
-        .filter(|d| d.severity == Severity::Error)
-        .map(|d| d.message)
-        .collect();
-    if !perm_errors.is_empty() {
-        bail!("mission permission check failed: {}", perm_errors.join("; "));
-    }
-
-    // Enforce stripped-verb shared-mission boundary.
-    for (idx, ms) in mission.steps.iter().enumerate() {
-        if ms.risk.has_any() {
-            bail!(
-                "step {idx} ({}) carries risk-override fields; refused in planned missions",
-                ms.step.kind()
-            );
-        }
-        if let Step::Call { command, .. } = &ms.step {
-            if crate::lint::is_forbidden_raw_command(command) {
-                bail!("step {idx} uses forbidden command `{command}`; unconditionally refused");
-            }
-            if !options.allow_raw_call {
-                bail!("step {idx} uses raw `call`; forbidden in shared missions");
-            }
-        }
-    }
-
-    let (overlay, limits) = (&options.overlay, &options.limits);
-    let snap = read_safety_snapshot(client, limits).await?;
-
-    let mut refusals = match evaluate_preflight(&snap, limits) {
-        SafetyVerdict::Safe => Vec::new(),
-        SafetyVerdict::Refuse(r) => r,
-    };
-    refusals.extend(overlay.check_snapshot(&snap));
-    if !refusals.is_empty() {
-        bail!("plan refused by safety preflight: {}", refusals.join("; "));
-    }
-
-    // Check ship/cargo requirements declared by the mission.
-    check_requirements(client, &mission.requires).await?;
-
-    let mut planned_steps = Vec::with_capacity(mission.steps.len());
-    for (idx, ms) in mission.steps.iter().enumerate() {
-        let planned = resolve_step_for_plan(client, idx, &ms.step, &snap, options).await?;
-        planned_steps.push(planned);
-    }
-
-    // Pre-apply safety and resource checks: reject missions ending sunlit with no cover,
-    // exceeding free hold capacity, or requiring more Thermal Salves than currently aboard.
-    let required_salves = check_pre_apply_safety(
-        client,
-        &planned_steps,
-        &snap,
-        limits,
-        mission.requires.min_salves.unwrap_or(0),
-    )
-    .await?;
-
-    let (used_scopes, used_actions) = derive_mission_permissions(&mission.steps);
-    let allowed_scopes = match &mission.allow {
-        Some(a) if !a.scopes.is_empty() => a.scopes.clone(),
-        _ => used_scopes.into_iter().collect(),
-    };
-    let allowed_actions = match &mission.allow {
-        Some(a) if !a.actions.is_empty() => a.actions.clone(),
-        _ => used_actions.into_iter().collect(),
-    };
-
-    let now_s = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    // Rejects missions that end sunlit with no cover, exceed the free hold capacity, or need more Thermal Salves than
+    // are aboard.
+    let declared_salves = missions.iter().filter_map(|mission| mission.requires.min_salves).max().unwrap_or(0);
+    let required_salves = check_pre_apply_safety(client, &steps, &snap, &options.limits, declared_salves).await?;
 
     let mut plan = ExecutionPlan {
-        format: 1,
+        format: PLAN_FORMAT,
         plan_sha256: String::new(),
-        mission_sha256: mission_sha256(mission)?,
-        mission_name: mission.name.clone(),
-        allowed_scopes,
-        allowed_actions,
-        planned_at_epoch_s: now_s,
+        missions,
+        allow,
+        conflicts,
+        planned_at_epoch_s: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs()),
         solar_system_id: snap.solar_system_id,
         ship_ball_id: snap.ship_ball_id,
         ship_position: snap.position,
         baseline_hull_damage: snap.hull_damage,
-        overlay_sha256: overlay.sha256()?,
+        overlay_sha256: options.overlay.sha256()?,
         required_salves,
-        steps: planned_steps,
+        steps,
     };
     plan.plan_sha256 = plan.compute_hash()?;
     Ok(plan)
+}
+
+/// Looks at the ship, and refuses a flight that would begin in danger or where the pilot's overlay wants none.
+async fn look(client: &mut impl GhostClient, options: &RunOptions) -> Result<SafetySnapshot> {
+    let snap = look_before(client, options).await?;
+    let refusals = options.overlay.check_snapshot(&snap);
+    ensure!(refusals.is_empty(), "flight refused by local overlay: {}", refusals.join("; "));
+    Ok(snap)
 }
 
 /// Checks that the ship can cast there now, and tells what the game quotes for the cast.
@@ -266,8 +207,8 @@ fn cargo_qty_and_unit_vol(cargo: &Value, item_name: &str) -> (f64, f64) {
 /// 3. Rejects missions requiring more Thermal Salves than currently aboard.
 pub(crate) async fn check_pre_apply_safety(
     client: &mut impl GhostClient,
-    steps: &[PlannedStep],
-    snap: &crate::safety::SafetySnapshot,
+    steps: &[MergedStep],
+    snap: &SafetySnapshot,
     limits: &crate::safety::SafetyLimits,
     declared_min_salves: u64,
 ) -> Result<u64> {
@@ -446,7 +387,7 @@ pub(crate) fn what_is_lacking(requires: &Requirements, modules: &Value, cargo: &
 }
 
 /// Fails with [`UNMET`] when the ship lacks something that a mission requires.
-pub async fn check_requirements(client: &mut impl GhostClient, requires: &Requirements) -> Result<()> {
+pub(crate) async fn check_requirements(client: &mut impl GhostClient, requires: &Requirements) -> Result<()> {
     let mut ask = async |command: &str, is_needed: bool| match is_needed {
         true => client.call(command, json!({})).await,
         false => Ok(Value::Null),
@@ -460,14 +401,28 @@ pub async fn check_requirements(client: &mut impl GhostClient, requires: &Requir
     }
 }
 
-pub(crate) async fn resolve_step_for_plan(
+/// Fails when the ship lacks something now that one of these missions requires.
+pub(crate) async fn check_all_requirements(
     client: &mut impl GhostClient,
-    idx: usize,
-    step: &Step,
-    snap: &crate::safety::SafetySnapshot,
+    missions: &[StackedMissionSummary],
+) -> Result<()> {
+    for mission in missions {
+        let whose = || format!("mission \"{}\"", mission.id);
+        check_requirements(client, &mission.requires).await.with_context(whose)?;
+    }
+    Ok(())
+}
+
+/// Puts into a step what it finds from here: the object that it goes to, the place where it ends, and what else there is to
+/// tell of it.
+async fn resolve_step(
+    client: &mut impl GhostClient,
+    planned: &mut MergedStep,
+    snap: &SafetySnapshot,
     options: &RunOptions,
-) -> Result<PlannedStep> {
+) -> Result<()> {
     let overlay = &options.overlay;
+    let step = &planned.step;
     let (concrete, dest, detail) = match step {
         Step::Travel {
             target: Some(target),
@@ -491,7 +446,7 @@ pub(crate) async fn resolve_step_for_plan(
                 .await?;
                 if let Some(reason) = overlay.check_destination(snap.solar_system_id, geom.shade_point)
                 {
-                    bail!("step {idx} destination blocked by local overlay: {reason}");
+                    bail!("destination blocked by local overlay: {reason}");
                 }
                 let detail = json!({
                     "action": "fly_to_shade",
@@ -518,7 +473,7 @@ pub(crate) async fn resolve_step_for_plan(
         }
         | Step::Route { point: p, gap } => {
             if let Some(reason) = overlay.check_destination(snap.solar_system_id, *p) {
-                bail!("step {idx} destination blocked by local overlay: {reason}");
+                bail!("destination blocked by local overlay: {reason}");
             }
             (
                 step.clone(),
@@ -545,7 +500,7 @@ pub(crate) async fn resolve_step_for_plan(
                 (json!({"target_id": tid}), None, format!("gate_to:{g}"))
             } else if let Some(p) = point {
                 if let Some(reason) = overlay.check_destination(snap.solar_system_id, *p) {
-                    bail!("step {idx} cast destination blocked by local overlay: {reason}");
+                    bail!("cast destination blocked by local overlay: {reason}");
                 }
                 let here = snap.position.unwrap_or([0.0; 3]);
                 let dist = norm(sub(*p, here));
@@ -557,7 +512,7 @@ pub(crate) async fn resolve_step_for_plan(
             } else if let Some(tid) = target_id {
                 (json!({"target_id": tid}), None, format!("target_id:{tid}"))
             } else {
-                bail!("cast step {idx} requires gate_to, point, or target_id");
+                bail!("cast requires gate_to, point, or target_id");
             };
             let mut detail = plan_cast(client, snap, overlay, quote_args, dest_pos, &label).await?;
             detail["refuel"] = json!(refuel);
@@ -630,7 +585,7 @@ pub(crate) async fn resolve_step_for_plan(
             let mtarget = match (module, module_id) {
                 (Some(m), _) => m.clone(),
                 (None, Some(id)) => crate::step::ModuleTarget::ById(*id),
-                (None, None) => bail!("craft step {idx} requires module or module_id"),
+                (None, None) => bail!("craft requires module or module_id"),
             };
             let resolved = resolve_module(client, &mtarget).await?;
             (
@@ -650,35 +605,27 @@ pub(crate) async fn resolve_step_for_plan(
         other => (other.clone(), None, json!({"action": other.kind()})),
     };
 
-    Ok(PlannedStep {
-        index: idx,
-        original_kind: step.kind().to_owned(),
-        step: concrete,
-        destination: dest,
-        detail,
-    })
+    (planned.step, planned.destination, planned.detail) = (concrete, dest, detail);
+    Ok(())
 }
 
-/// Executes a previously generated `ExecutionPlan` after verifying its SHA-256 hash, confirming
-/// the overlay in `options` and ship state have not materially drifted, and enforcing safety limits.
+/// Flies a plan exactly as it was shown, once its hash and the overlay in `options` are right and the ship is where it was.
+/// The caller claims the writer lease, as for [`run_missions`](crate::runner::run_missions).
 pub async fn apply_plan(
     client: &mut impl GhostClient,
     plan: &ExecutionPlan,
     options: &RunOptions,
 ) -> Result<RunReport> {
     plan.verify_hash()?;
-    let mission_steps: Vec<_> = plan.steps.iter().map(|planned| MissionStep::new(planned.step.clone())).collect();
-    PermissionBlock { scopes: plan.allowed_scopes.clone(), actions: plan.allowed_actions.clone() }
-        .cover(&mission_steps)?;
+    let steps: Vec<_> = plan.steps.iter().map(|planned| MissionStep::new(planned.step.clone())).collect();
+    plan.allow.cover(&steps)?;
+    check_steps(&steps, options)?;
 
-    let (overlay, limits) = (&options.overlay, &options.limits);
-    let current_overlay_hash = overlay.sha256()?;
-    if current_overlay_hash != plan.overlay_sha256 {
-        bail!("local overlay changed since plan was created; re-run `gmind plan` before applying");
+    let overlay = &options.overlay;
+    if overlay.sha256()? != plan.overlay_sha256 {
+        bail!("local overlay changed since plan was created; re-run `gmind plan` before flying it");
     }
-
-    let snap = read_safety_snapshot(client, limits).await?;
-
+    let snap = look(client, options).await?;
     if snap.solar_system_id != plan.solar_system_id {
         bail!(
             "ship changed solar system ({} -> {}) since plan was created; re-run `gmind plan`",
@@ -703,27 +650,19 @@ pub async fn apply_plan(
         bail!("hull damage increased since plan was created; re-run `gmind plan`");
     }
 
-    let overlay_refusals = overlay.check_snapshot(&snap);
-    if !overlay_refusals.is_empty() {
-        bail!(
-            "apply refused by local overlay: {}",
-            overlay_refusals.join("; ")
-        );
-    }
-
     // Re-check every planned destination against the local overlay before moving.
     for ps in &plan.steps {
         if let Some(dest) = ps.destination
             && let Some(reason) = overlay.check_destination(snap.solar_system_id, dest)
         {
-            bail!("apply refused at step {}: {reason}", ps.index);
+            bail!("flight refused at step {}: {reason}", ps.index);
         }
     }
 
     // Re-run pre-apply sunlit-end, hold-capacity, and Thermal Salve checks against live cargo/space.
-    let _ = check_pre_apply_safety(client, &plan.steps, &snap, limits, plan.required_salves).await?;
+    check_pre_apply_safety(client, &plan.steps, &snap, &options.limits, plan.required_salves).await?;
 
-    run_mission(client, &mission_steps, options).await
+    fly_or_preview(client, snap, plan.missions.clone(), &plan.steps, StackWatch::default(), options).await
 }
 
 /// Per-step difference between two concrete `ExecutionPlan`s.
@@ -752,10 +691,10 @@ pub struct PlanDiff {
 /// resolved destination or target deltas before applying.
 pub fn diff_plans(old: &ExecutionPlan, new: &ExecutionPlan) -> PlanDiff {
     use std::collections::BTreeSet;
-    let old_scopes: BTreeSet<&str> = old.allowed_scopes.iter().map(String::as_str).collect();
-    let new_scopes: BTreeSet<&str> = new.allowed_scopes.iter().map(String::as_str).collect();
-    let old_actions: BTreeSet<&str> = old.allowed_actions.iter().map(String::as_str).collect();
-    let new_actions: BTreeSet<&str> = new.allowed_actions.iter().map(String::as_str).collect();
+    let old_scopes: BTreeSet<&str> = old.allow.scopes.iter().map(String::as_str).collect();
+    let new_scopes: BTreeSet<&str> = new.allow.scopes.iter().map(String::as_str).collect();
+    let old_actions: BTreeSet<&str> = old.allow.actions.iter().map(String::as_str).collect();
+    let new_actions: BTreeSet<&str> = new.allow.actions.iter().map(String::as_str).collect();
 
     let scopes_added: Vec<String> = new_scopes
         .difference(&old_scopes)
@@ -786,13 +725,13 @@ pub fn diff_plans(old: &ExecutionPlan, new: &ExecutionPlan) -> PlanDiff {
                     }
                     _ => None,
                 };
-                if a.original_kind != b.original_kind || a.step != b.step || delta_m.is_some() {
+                if a.step != b.step || delta_m.is_some() {
                     let mut msg = format!(
                         "~ step {}: {} ({}) -> {} ({})",
                         i + 1,
-                        a.original_kind,
+                        a.step.kind(),
                         a.detail,
-                        b.original_kind,
+                        b.step.kind(),
                         b.detail
                     );
                     if let Some(d) = delta_m {
@@ -807,21 +746,25 @@ pub fn diff_plans(old: &ExecutionPlan, new: &ExecutionPlan) -> PlanDiff {
             }
             (None, Some(b)) => step_diffs.push(StepPlanDiff {
                 index: i,
-                change: format!("+ step {}: {} ({})", i + 1, b.original_kind, b.detail),
+                change: format!("+ step {}: {} ({})", i + 1, b.step.kind(), b.detail),
                 destination_delta_m: None,
             }),
             (Some(a), None) => step_diffs.push(StepPlanDiff {
                 index: i,
-                change: format!("- step {}: {} ({})", i + 1, a.original_kind, a.detail),
+                change: format!("- step {}: {} ({})", i + 1, a.step.kind(), a.detail),
                 destination_delta_m: None,
             }),
             (None, None) => {}
         }
     }
 
+    let missions = |plan: &ExecutionPlan| {
+        let missions = plan.missions.iter().map(|m| (m.id.clone(), m.priority, m.mission_sha256.clone()));
+        missions.collect::<Vec<_>>()
+    };
     PlanDiff {
         identical_plan: old.plan_sha256 == new.plan_sha256,
-        mission_changed: old.mission_sha256 != new.mission_sha256,
+        mission_changed: missions(old) != missions(new),
         overlay_changed: old.overlay_sha256 != new.overlay_sha256,
         scopes_added,
         scopes_removed,
@@ -883,8 +826,14 @@ mod tests {
     use crate::mission::parse_mission_doc_str;
     use crate::overlay::{AvoidZone, LocalOverlay};
     use crate::resolve::add;
+    use crate::safety::read_safety_snapshot;
     use gmind_client::MockClient;
     use std::time::Duration;
+
+    /// A mission that flies alone.
+    fn alone(mission: &str) -> [StackedMission; 1] {
+        [StackedMission { id: "only".into(), priority: 1, source: None, mission: parse_mission_doc_str(mission).unwrap() }]
+    }
 
     fn seed_space(client: &mut MockClient) {
         client.set_default(
@@ -952,16 +901,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_plan_checks_the_cast_that_a_jump_to_a_far_gate_takes() {
         let gate = [500_000.0, 0.0, 0.0];
-        let jump = Step::Jump { gate_to: Some("SYS-B".into()), target: None };
+        let (_, jump, _) = merge_mission_stack(&alone(r#"[{"do": "jump", "gate_to": "SYS-B"}]"#)).unwrap();
         for (away_m, reach_m, why) in [(400_000.0, 1.0e9, None), (2.0e9, 1.7e16, None), (2.0e9, 1.0e9, Some("arrival=0.82"))] {
             let mut game = LeapGame::new(add(gate, [0.0, 0.0, away_m]), gate, 0.0);
             (game.gate, game.reach_m) = (Some((gate, 18_200.0)), reach_m);
             let options = RunOptions::default();
             let snap = read_safety_snapshot(&mut game, &options.limits).await.unwrap();
-            let planned = resolve_step_for_plan(&mut game, 0, &jump, &snap, &options).await;
+            let mut jump = jump[0].clone();
+            let found = resolve_step(&mut game, &mut jump, &snap, &options).await.map_err(|error| format!("{error:#}"));
             match why {
-                None => assert_eq!(planned.unwrap().detail["cast"].is_null(), away_m < 500_000.0),
-                Some(why) => assert!(format!("{:#}", planned.unwrap_err()).contains(why)),
+                None => assert_eq!((found, jump.detail["cast"].is_null()), (Ok(()), away_m < 500_000.0)),
+                Some(why) => assert!(found.unwrap_err().contains(why)),
             }
         }
     }
@@ -983,11 +933,11 @@ mod tests {
             game.mock.set_default("list_cargo", json!({"items": [{"type_name": "Thermal Salve", "quantity": 9}]}));
             let options = RunOptions::default();
             let snap = read_safety_snapshot(&mut game, &options.limits).await.unwrap();
-            let mut planned = Vec::new();
-            for (idx, ms) in crate::step::parse_mission_str(&steps.to_string()).unwrap().iter().enumerate() {
-                planned.push(resolve_step_for_plan(&mut game, idx, &ms.step, &snap, &options).await.unwrap());
+            let (_, mut planned, _) = merge_mission_stack(&alone(&steps.to_string())).unwrap();
+            for step in &mut planned {
+                resolve_step(&mut game, step, &snap, &options).await.unwrap();
             }
-            planned.push(PlannedStep { step: Step::Shade { radius: None, clearance: None }, ..planned[0].clone() });
+            planned.push(MergedStep { step: Step::Shade { radius: None, clearance: None }, ..planned[0].clone() });
             let needed = check_pre_apply_safety(&mut game, &planned, &snap, &options.limits, 0).await.unwrap();
             assert_eq!(needed, salves, "{steps} at {landing_k} K");
         }
@@ -997,10 +947,9 @@ mod tests {
     async fn plan_blocks_destination_in_local_avoid_zone() {
         let mut client = MockClient::new();
         seed_space(&mut client);
-        let mission = parse_mission_doc_str(
+        let mission = alone(
             "mission \"Safe Shade\"\nallow scopes observe, nav, ship\n---\ntravel category:Asteroid shade\n",
-        )
-        .unwrap();
+        );
         let overlay = LocalOverlay {
             avoid_zones: vec![AvoidZone {
                 name: "Spy Trap".into(),
@@ -1018,16 +967,43 @@ mod tests {
         let careful = LocalOverlay { max_shell_injuries: Some(1.0), ..LocalOverlay::default() };
         let err = build_plan(&mut client, &mission, &RunOptions::by(careful)).await.unwrap_err();
         assert!(format!("{err:#}").contains("refused by safety preflight"), "{err:#}");
+        let elsewhere = LocalOverlay { avoid_systems: vec![30000001], ..LocalOverlay::default() };
+        let err = build_plan(&mut client, &mission, &RunOptions::by(elsewhere)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("flight refused by local overlay"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn a_plan_needs_what_every_mission_requires_and_finds() {
+        let mut client = MockClient::new();
+        seed_space(&mut client);
+        let salves = json!({"items": [{"type_name": "Thermal Salve", "quantity": 3.0}], "containers": [{"free": 500.0}]});
+        client.set_default("list_cargo", salves);
+        client.set_default("list_modules", json!({"modules": []}));
+        let mission = |id: &str, requires: &str, step: &str| {
+            let text = format!("mission \"{id}\"\nallow scopes observe, nav, ship\n{requires}\n---\n{step}\n");
+            let mission = parse_mission_doc_str(&text).unwrap();
+            StackedMission { id: id.into(), priority: 1, source: None, mission }
+        };
+        let shade = "travel category:Asteroid shade";
+        let options = RunOptions::default();
+        let both = [mission("one", "require salves >= 1", shade), mission("two", "require salves >= 3", shade)];
+        assert_eq!(build_plan(&mut client, &both, &options).await.unwrap().required_salves, 3);
+        for (other, refusal) in [
+            (mission("two", "require module \"Refinery\"", shade), "mission \"two\": mission requirement not met"),
+            (mission("two", "", &format!("{shade}\ntravel type:Stargate shade")), "planning step 2 of \"two\": "),
+        ] {
+            let error = build_plan(&mut client, &[mission("one", "", shade), other], &options).await.unwrap_err();
+            assert!(format!("{error:#}").starts_with(refusal), "{error:#}");
+        }
     }
 
     #[tokio::test]
     async fn plan_then_apply_executes_exact_resolved_point_and_detects_tampering_or_drift() {
         let mut client = MockClient::new();
         seed_space(&mut client);
-        let mission = parse_mission_doc_str(
+        let mission = alone(
             "mission \"Safe Shade\"\nallow scopes observe, nav, ship\n---\ntravel category:Asteroid shade\n",
-        )
-        .unwrap();
+        );
         let opts = RunOptions {
             poll_interval: Duration::ZERO,
             ..RunOptions::default()
@@ -1041,11 +1017,12 @@ mod tests {
         // Tampering with the saved plan fails hash verification.
         let mut tampered = plan.clone();
         tampered.steps[0].destination = Some([99_999.0, 0.0, 0.0]);
-        assert!(apply_plan(&mut client, &tampered, &opts).await.is_err());
+        let why = format!("{:#}", apply_plan(&mut client, &tampered, &opts).await.unwrap_err());
+        assert!(why.contains("integrity check failed"), "{why}");
 
         // Its steps may not need more than it allows, also when the hash is right.
         let mut narrow = plan.clone();
-        narrow.allowed_scopes = vec!["observe".into()];
+        narrow.allow.scopes = vec!["observe".into()];
         narrow.plan_sha256 = narrow.compute_hash().unwrap();
         let why = format!("{:#}", apply_plan(&mut client, &narrow, &opts).await.unwrap_err());
         assert!(why.contains("scope \"nav\""), "{why}");
@@ -1069,7 +1046,7 @@ mod tests {
         seed_space(&mut client);
         let steps = "travel point 20000 0 0\nroute 20000 0 0\nshade clearance=400\ntravel category:Asteroid shade";
         let mission = format!("mission \"Ways\"\nallow scopes observe, nav, ship\n---\n{steps}\n");
-        let mission = parse_mission_doc_str(&mission).unwrap();
+        let mission = alone(&mission);
         let opts = RunOptions::default();
         let plan = build_plan(&mut client, &mission, &opts).await.unwrap();
         let ways: Vec<_> = plan.steps.iter().map(|planned| match &planned.step {
@@ -1089,10 +1066,9 @@ mod tests {
         // 1. Sunlit end with no cover is rejected by build_plan.
         let mut client = MockClient::new();
         seed_space(&mut client);
-        let sunlit_mission = parse_mission_doc_str(
+        let sunlit_mission = alone(
             "mission \"Unsafe Sunlit\"\nallow scopes observe, nav, ship\n---\nroute 20000 0 0\n",
-        )
-        .unwrap();
+        );
         let err = build_plan(&mut client, &sunlit_mission, &RunOptions::default())
             .await
             .unwrap_err();
@@ -1116,10 +1092,9 @@ mod tests {
                 "containers": [{"free": 2.0}]
             }),
         );
-        let harvest_mission = parse_mission_doc_str(
-            "mission \"Overfull\"\nallow scopes observe, nav, cargo, ship, industry\n---\nharvest Silicate stock=500\nshade\n",
-        )
-        .unwrap();
+        let harvest_mission = alone(
+            "mission \"Overfull\"\nallow scopes observe, nav, cargo, ship, industry\n---\nharvest Silicate stock=500 yields=\"Silica:1\"\nshade\n",
+        );
         let err2 = build_plan(&mut client2, &harvest_mission, &RunOptions::default())
             .await
             .unwrap_err();
@@ -1135,10 +1110,9 @@ mod tests {
                 "containers": [{"free": 500.0}]
             }),
         );
-        let long_sun_mission = parse_mission_doc_str(
+        let long_sun_mission = alone(
             "mission \"Long Sunlit Leg\"\nrequire salves >= 3\nallow scopes observe, nav, ship\n---\ntravel category:Asteroid shade\n",
-        )
-        .unwrap();
+        );
         let err3 = build_plan(&mut client3, &long_sun_mission, &RunOptions::default())
             .await
             .unwrap_err();

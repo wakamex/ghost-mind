@@ -323,14 +323,7 @@ pub(crate) async fn execute_go_home(
             radius: None,
             clearance: None,
         };
-        let _ = Box::pin(execute_step(
-            client,
-            0,
-            &shade_step,
-            baseline_hull_damage,
-            &home_opts,
-        ))
-        .await?;
+        Box::pin(execute_step(client, &shade_step, baseline_hull_damage, &home_opts)).await?;
         snap = read_safety_snapshot(client, &home_opts.limits).await?;
     }
 
