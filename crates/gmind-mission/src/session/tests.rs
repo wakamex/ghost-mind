@@ -108,11 +108,6 @@ async fn the_wait_for_the_next_tick_ends_with_an_event_or_with_the_leap() {
     assert_eq!(started.elapsed(), tick);
 }
 
-/// For sessions that have one connection only.
-pub(crate) async fn no_connection() -> Result<MockClient> {
-    Err(anyhow::anyhow!("no other connection"))
-}
-
 #[tokio::test]
 async fn arbiter_daemon_runs_foreground_travel_and_background_craft_concurrently_and_preempts_on_pipe1_hit()
 {
@@ -222,7 +217,6 @@ async fn arbiter_daemon_runs_foreground_travel_and_background_craft_concurrently
     // Tick 2: simulate Pipe 1 `industry_job_ready` -> collects craft while continuing travel!
     let rep = run_arbiter_daemon_session(
         &mut client,
-        &no_connection,
         &cfg,
         &RunOptions {
             poll_interval: Duration::ZERO,
@@ -252,7 +246,6 @@ async fn arbiter_daemon_runs_foreground_travel_and_background_craft_concurrently
     let cfg2 = DaemonConfig { max_ticks: 1, ..cfg };
     let rep2 = run_arbiter_daemon_session(
         &mut client,
-        &no_connection,
         &cfg2,
         &RunOptions {
             poll_interval: Duration::ZERO,
@@ -337,7 +330,6 @@ async fn arbiter_swap_waits_for_safe_boundary_then_persists_state_and_exits() {
     };
     let rep = run_arbiter_daemon_session(
         &mut client,
-        &no_connection,
         &cfg,
         &RunOptions {
             poll_interval: Duration::ZERO,
@@ -450,7 +442,6 @@ async fn arbiter_emits_mode_transitions_craft_decisions_beam_overview_and_reload
     let signals = EventSignals::new();
     let _rep = run_arbiter_daemon_session(
         &mut logged,
-        &no_connection,
         &cfg,
         &RunOptions {
             poll_interval: Duration::ZERO,
@@ -569,7 +560,6 @@ async fn emergency_park_preempts_missions_flies_to_nearest_shade_and_holds() {
     };
     let _rep = run_arbiter_daemon_session(
         &mut client,
-        &no_connection,
         &cfg,
         &RunOptions {
             poll_interval: Duration::ZERO,
@@ -655,7 +645,6 @@ async fn idle_arbiter_refuels_from_cargo_restores_power_and_alarms_on_low_fuel_r
     };
     let _rep = run_arbiter_daemon_session(
         &mut logged,
-        &no_connection,
         &cfg,
         &RunOptions {
             poll_interval: Duration::ZERO,
@@ -762,7 +751,6 @@ async fn arbiter_drops_failing_goal_with_goal_failed_and_reconciles_stack_remova
     };
     let _ = run_arbiter_daemon_session(
         &mut logged,
-        &no_connection,
         &cfg,
         &RunOptions {
             poll_interval: Duration::ZERO,
@@ -805,7 +793,6 @@ async fn arbiter_drops_failing_goal_with_goal_failed_and_reconciles_stack_remova
     .unwrap();
     let _ = run_arbiter_daemon_session(
         &mut logged,
-        &no_connection,
         &cfg,
         &RunOptions {
             poll_interval: Duration::ZERO,
@@ -904,7 +891,6 @@ async fn arbiter_preemptively_prints_field_fuel_and_logs_fuel_headroom() {
     let signals = EventSignals::new();
     let _rep = run_arbiter_daemon_session(
         &mut logged,
-        &no_connection,
         &cfg,
         &RunOptions {
             poll_interval: Duration::ZERO,
@@ -1014,7 +1000,6 @@ async fn bingo_fuel_refuses_outbound_cast_and_auto_queues_configured_home_missio
     };
     let _rep = run_arbiter_daemon_session(
         &mut logged,
-        &no_connection,
         &cfg,
         &RunOptions {
             poll_interval: Duration::ZERO,
@@ -1128,7 +1113,6 @@ async fn escape_resolved_drop_foreground_emits_goal_failed_and_logs_sunlit_harve
     };
     let _rep = run_arbiter_daemon_session(
         &mut logged,
-        &no_connection,
         &cfg,
         &RunOptions {
             poll_interval: Duration::ZERO,
@@ -1236,7 +1220,6 @@ async fn bingo_fuel_with_home_mission_route_queues_go_home_automatically() {
     };
     let _rep = run_arbiter_daemon_session(
         &mut logged,
-        &no_connection,
         &cfg,
         &RunOptions {
             poll_interval: Duration::ZERO,
@@ -1313,7 +1296,6 @@ async fn a_session_claims_the_lease_to_act_and_ends_without_acting_once_it_is_lo
     client.set_holds_lease(false);
     run_arbiter_daemon_session(
         &mut client,
-        &no_connection,
         &cfg,
         &opts,
         0,
@@ -1330,7 +1312,6 @@ async fn a_session_claims_the_lease_to_act_and_ends_without_acting_once_it_is_lo
     heartbeat.mark_lost();
     let err = run_arbiter_daemon_session(
         &mut client,
-        &no_connection,
         &cfg,
         &opts,
         0,
@@ -1357,6 +1338,12 @@ struct PrinterGame {
 }
 
 impl GhostClient for PrinterGame {
+    type Beside = MockClient;
+
+    async fn beside(&self) -> Result<MockClient> {
+        self.mock.beside().await
+    }
+
     async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
         match command {
             "list_industry" => {
@@ -1469,7 +1456,6 @@ impl PrinterGame {
         };
         let session = run_arbiter_daemon_session(
             self,
-            &no_connection,
             &cfg,
             &options,
             0,
@@ -1726,13 +1712,11 @@ async fn watch_session_from(
         ..RunOptions::by(overlay)
     };
     let (looked_dead, ended) = game
-        .share(async |shared| {
-            let mut client = LoggingClient::new(shared.first_link(), sink.clone());
-            let connect = async || Ok(LoggingClient::new(shared.connect().await?, sink.clone()));
+        .share(async |link| {
+            let mut client = LoggingClient::new(link, sink.clone());
             // Boxed, because the futures of a debug build overflow a small stack.
             let session = Box::pin(run_arbiter_daemon_session(
                 &mut client,
-                &connect,
                 &cfg,
                 &options,
                 0,
@@ -2322,6 +2306,22 @@ async fn the_ship_gets_away_while_the_game_still_works_on_an_order() {
         }
         assert!(!refuels || game.fuel_kg > 900.0 && game.calls["refuel"] == 2, "{} kg", game.fuel_kg);
     }
+}
+
+/// A connection of its own knows the ships that the first one has seen.
+#[tokio::test(start_paused = true)]
+async fn a_refuelling_takes_no_raider_for_a_player_whose_details_the_game_has_stopped_to_tell() {
+    let dir = temp_dir("untold_raider");
+    // This ship keeps its distance from everybody else.
+    std::fs::write(dir.join("overlay.toml"), "min_player_clearance_m = 60000.0\n").unwrap();
+    put_on_stack(&dir, r#"[{"do": "wait", "seconds": 10}, {"do": "refuel", "to_kg": 900.0}]"#);
+    let (mut game, _) = game_at_rest();
+    (game.fuel_kg, game.hold_kg) = (500.0, 700.0);
+    game.npcs = vec![Npc::new("npc-1", "Frail Mycena", [501_505.0, 4_000.0, 0.0])];
+    game.later = vec![(8.0, |game| game.untold = Some("npc-1"))];
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, Some(dir.join("overlay.toml")))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!((named(&log, "goal_error"), named(&log, "mission_done").len()), (vec![], 1));
 }
 
 /// What a machine does now shows only in the answer to its last order, so that is waited for at the end of a session. A
@@ -4456,6 +4456,12 @@ struct CastingGame {
 }
 
 impl GhostClient for CastingGame {
+    type Beside = MockClient;
+
+    async fn beside(&self) -> Result<MockClient> {
+        self.mock.beside().await
+    }
+
     async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
         match command {
             "cast_plot" => {
@@ -4592,7 +4598,6 @@ async fn queued_bingo_home_casts_home_while_the_stack_file_lists_only_other_miss
         };
         run_arbiter_daemon_session(
             &mut game,
-            &no_connection,
             &cfg,
             &RunOptions {
                 poll_interval: Duration::ZERO,
@@ -4698,7 +4703,7 @@ async fn a_step_that_comes_farther_between_its_failures_is_not_given_up() {
 async fn run(game: &mut LeapGame, mission: &Value, options: RunOptions) -> Result<RunReport> {
     let options = RunOptions { signals: Some(Arc::clone(&game.signals)), ..options };
     let steps = parse_mission_str(&mission.to_string()).unwrap();
-    Box::pin(run_mission(game, &steps, &options)).await
+    game.share(async |mut link| Box::pin(run_mission(&mut link, &steps, &options)).await).await
 }
 
 /// Why it ends early.
@@ -4781,6 +4786,18 @@ async fn a_run_gets_the_ship_out_of_danger_and_goes_on_unless_someone_attacked_i
             (ended, _) => panic!("{tag}: {ended:?}"),
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_gets_away_while_the_game_still_works_on_its_order() {
+    let mut game = game_in_sunlight(777.0);
+    (game.hold_slow_s, game.holds_back, game.hits) = (10.0, false, vec![(3.0, 26.0)]);
+    game.printer.borrow_mut().job_s = Some(5.0);
+    let craft = json!([{"do": "craft", "module_id": PRINTER_ID, "recipe_id": 300, "runs": 5}]);
+    let report = run(&mut game, &craft, RunOptions::default()).await.unwrap();
+    let flown_s = game.flown_from[0].0;
+    assert!((3.0..4.2).contains(&flown_s), "hit at 3 s, away at {flown_s} s");
+    assert_eq!((report.escapes, game.printer.borrow().collected.len()), (1, 1), "{:?}", game.printer.borrow());
 }
 
 #[tokio::test(start_paused = true)]
@@ -5008,10 +5025,7 @@ async fn run_stack(game: &mut LeapGame, dir: &Path, options: RunOptions) -> (Res
     let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-stack-run").unwrap();
     let options = RunOptions { signals: Some(Arc::clone(&game.signals)), log: Some(sink.clone()), ..options };
     let stack = dir.join("stack.toml");
-    let flown = game.share(async |shared| {
-        let connect = async || shared.connect().await;
-        Box::pin(run_stack_watched(&mut shared.first_link(), &connect, &stack, &options)).await
-    });
+    let flown = game.share(async |mut link| Box::pin(run_stack_watched(&mut link, &stack, &options)).await);
     let report = flown.await;
     sink.flush();
     (report, decisions(&log_path))
@@ -5196,10 +5210,7 @@ async fn a_planned_stack_is_flown_as_planned_or_not_at_all() {
         let plan = Box::pin(build_stack_plan(&mut game, &missions, &options)).await.unwrap();
         assert!(game.flown_from.is_empty() && game.printer.borrow().started.is_empty(), "{tag}: it is only a plan");
         change(&mut game, &mut options);
-        let applied = game.share(async |shared| {
-            let connect = async || shared.connect().await;
-            Box::pin(apply_stack_plan(&mut shared.first_link(), &connect, &plan, &options)).await
-        });
+        let applied = game.share(async |mut link| Box::pin(apply_stack_plan(&mut link, &plan, &options)).await);
         let flown = applied.await;
         if let Some(refusal) = refusal {
             let error = format!("{:#}", flown.unwrap_err());

@@ -2,7 +2,7 @@
 
 use crate::catalog::time_limit;
 use crate::events::EventFeed;
-use crate::registry::{Instance, process_in_front};
+use crate::registry::{Endpoint, Instance, process_in_front};
 use crate::token_store::TokenRecord;
 use crate::traits::{GameError, GhostClient, Kept, MAX_BATCH_CALLS, rate_limit_wait, room_wait};
 use crate::transport::Transport;
@@ -39,6 +39,7 @@ pub const VALID_SCOPES: &[&str] = &[
 
 /// An open, handshaken connection to one running EVE Frontier client.
 pub struct Client {
+    endpoint: Endpoint,
     /// None once an answer has not come in time.
     transport: Option<Transport>,
     auth: Option<Value>,
@@ -54,20 +55,19 @@ pub struct Client {
 impl Client {
     /// Connects to a discovered game client instance and performs the version handshake.
     pub async fn connect(instance: &Instance) -> Result<Self> {
-        let transport = Transport::connect(&instance.endpoint).await?;
-        Ok(Self { game_pid: Some(instance.pid), ..Self::from_transport(transport).await? })
+        Ok(Self { game_pid: Some(instance.pid), ..Self::open(instance.endpoint.clone()).await? })
     }
 
     /// Connects directly to a Unix domain socket path and performs the version handshake.
     #[cfg(unix)]
     pub async fn connect_unix(path: &std::path::Path) -> Result<Self> {
-        let transport = Transport::connect_unix(path).await?;
-        Self::from_transport(transport).await
+        Self::open(Endpoint::UnixSocket(path.to_owned())).await
     }
 
-    async fn from_transport(transport: Transport) -> Result<Self> {
+    async fn open(endpoint: Endpoint) -> Result<Self> {
         let mut client = Self {
-            transport: Some(transport),
+            transport: Some(Transport::connect(&endpoint).await?),
+            endpoint,
             auth: None,
             control: Arc::default(),
             next_id: 1,
@@ -84,6 +84,20 @@ impl Client {
             bail!("unexpected protocol version in handshake reply: {reply}");
         }
         Ok(client)
+    }
+
+    /// Opens another connection to the same game, for the same character, that shares the lease and the events of this
+    /// one. Neither of them waits for what the game answers on the other.
+    pub async fn beside(&self) -> Result<Self> {
+        Ok(Self {
+            auth: self.auth.clone(),
+            control: Arc::clone(&self.control),
+            events: self.events.clone(),
+            events_seen: self.events_seen,
+            kept: self.kept.clone(),
+            game_pid: self.game_pid,
+            ..Self::open(self.endpoint.clone()).await?
+        })
     }
 
     /// Sends a keepalive `ping` request.
@@ -414,21 +428,6 @@ impl Client {
         self.held().clone()
     }
 
-    /// Shares the writer lease slot with another `Client` connection.
-    pub fn share_lease(&mut self, other: &Client) {
-        self.use_lease_slot(other.lease_slot());
-    }
-
-    /// The slot that holds the writer lease of this connection, for others to share.
-    pub fn lease_slot(&self) -> Arc<Mutex<Option<Value>>> {
-        Arc::clone(&self.control)
-    }
-
-    /// Acts under the lease in `slot` from now on.
-    pub fn use_lease_slot(&mut self, slot: Arc<Mutex<Option<Value>>>) {
-        self.control = slot;
-    }
-
     /// Adopts a lease object obtained on another connection.
     pub fn adopt_lease(&mut self, control: Value) {
         *self.held() = Some(control);
@@ -511,8 +510,14 @@ const KEEPALIVE: Duration = Duration::from_secs(10);
 const CLAIM_AGAIN: Duration = Duration::from_millis(100);
 
 impl GhostClient for Client {
+    type Beside = Self;
+
     async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
         Client::call(self, command, arguments).await
+    }
+
+    async fn beside(&self) -> Result<Self> {
+        Client::beside(self).await
     }
 
     fn holds_lease(&self) -> bool {
@@ -599,6 +604,7 @@ fn validate_pair_request(program: &str, character: &str, scopes: &[&str]) -> Res
 #[cfg(all(test, unix))]
 mod unix_tests {
     use super::*;
+    use crate::traits::KeptReply;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixListener;
 
@@ -621,20 +627,32 @@ mod unix_tests {
 
     /// A client of a game that answers each request after the handshake by its method.
     async fn client_of(mut answer: impl FnMut(&str) -> Value + Send + 'static) -> Client {
+        client_of_game(move |request| Some(answer(request["method"].as_str().unwrap()))).await
+    }
+
+    /// A client of a game that takes any number of connections, and gives no answer to a request for which there is none.
+    async fn client_of_game(answer: impl FnMut(&Value) -> Option<Value> + Send + 'static) -> Client {
         let dir = tempfile::tempdir().unwrap();
-        let listener = UnixListener::bind(dir.path().join("game.sock")).unwrap();
+        let path = dir.path().join("game.sock");
+        let (listener, answer) = (UnixListener::bind(&path).unwrap(), Arc::new(Mutex::new(answer)));
         tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            while let Some(request) = read_frame(&mut stream).await {
-                let mut reply = match request["method"].as_str().unwrap() {
-                    "handshake" => json!({"result": {"protocol": 1}}),
-                    method => answer(method),
-                };
-                reply["id"] = request["id"].clone();
-                write_frame(&mut stream, &reply).await;
+            let _stays_open = dir;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let answer = Arc::clone(&answer);
+                tokio::spawn(async move {
+                    while let Some(request) = read_frame(&mut stream).await {
+                        let told = match request["method"].as_str().unwrap() {
+                            "handshake" => Some(json!({"result": {"protocol": 1}})),
+                            _ => (answer.lock().unwrap())(&request),
+                        };
+                        let Some(mut reply) = told else { continue };
+                        reply["id"] = request["id"].clone();
+                        write_frame(&mut stream, &reply).await;
+                    }
+                });
             }
         });
-        Client::connect_unix(&dir.path().join("game.sock")).await.unwrap()
+        Client::connect_unix(&path).await.unwrap()
     }
 
     fn refusal(code: &str) -> Value {
@@ -766,12 +784,56 @@ mod unix_tests {
             })
             .await;
             client.adopt_lease(json!({"controller_id": "gmind-daemon", "lease": "first"}));
-            let mut other = client_of(|_| json!({"result": {}})).await;
-            other.share_lease(&client);
-            *acting.lock().unwrap() = Some(other);
+            *acting.lock().unwrap() = Some(client.beside().await.unwrap());
             assert!(!client.keep_alive("gmind-daemon", 30).await.unwrap());
             assert_eq!(client.lease(), next);
         }
+    }
+
+    #[tokio::test]
+    async fn a_connection_beside_another_acts_for_it_and_waits_for_no_answer_there() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let noted = Arc::clone(&asked);
+        let mut client = client_of_game(move |request| {
+            let params = &request["params"];
+            noted.lock().unwrap().push((params["command"].clone(), params["auth"].clone(), params["control"].clone()));
+            // The game never comes to an end with this one.
+            (params["command"] != "loot").then(|| json!({"result": {"lease": "first"}}))
+        })
+        .await;
+        client.login("Some Pilot", "secret");
+        client.game_pid = Some(7);
+        let feed = Arc::new(EventFeed::default());
+        client.follow(Arc::clone(&feed));
+        feed.push("locked_by", json!({"event": "locked_by"}), true);
+        assert!(client.wait_event(&[], Duration::ZERO).await.unwrap().is_some());
+        let place = KeptReply { at: Instant::now(), ship_item_id: Some(7), place: None, reply: Value::Null };
+        client.kept.temperature = Some(place);
+
+        let mut other = client.beside().await.unwrap();
+        assert_eq!((other.game_pid, other.kept.temperature.as_ref().unwrap().ship_item_id), (Some(7), Some(7)));
+        // It has heard what the first one has, and hears what comes from now on.
+        let short = Duration::from_millis(30);
+        assert_eq!(other.wait_event(&[], short).await.unwrap(), None);
+        feed.push("locked_by", json!({"event": "locked_by"}), true);
+        assert!(other.wait_event(&[], Duration::from_secs(5)).await.unwrap().is_some());
+
+        client.try_claim("gmind-daemon", 30).await.unwrap();
+        assert_eq!(other.lease(), client.lease());
+        let loot = client.call("loot", json!({}));
+        tokio::select! {
+            biased;
+            looted = loot => panic!("{looted:?}"),
+            state = other.call("stop", json!({})) => drop(state.unwrap()),
+        }
+        let auth = json!({"token": "secret", "character": "Some Pilot"});
+        let control = json!({"controller_id": "gmind-daemon", "lease": "first"});
+        let orders: Vec<_> = asked.lock().unwrap().iter().filter(|order| !order.0.is_null()).cloned().collect();
+        let given = |command: &str| (json!(command), auth.clone(), control.clone());
+        assert_eq!(orders, [given("loot"), given("stop")]);
+
+        other.release().await.unwrap();
+        assert!(!client.holds_lease());
     }
 
     #[tokio::test]

@@ -35,18 +35,18 @@ impl Order {
 }
 
 /// An order that has a connection of its own.
-pub(crate) struct UnderWay<'a> {
+pub(crate) struct UnderWay {
     pub order: Order,
     /// What the loop saw before it.
     pub world: Rc<ArbiterWorld>,
     since: Instant,
-    goes_on: Pin<Box<dyn Future<Output = Result<Value>> + 'a>>,
+    goes_on: Pin<Box<dyn Future<Output = Result<Value>>>>,
     answer: Option<Result<Value>>,
 }
 
-impl<'a> UnderWay<'a> {
+impl UnderWay {
     /// Gives `order` on `client`, which nothing else uses.
-    pub fn new(order: Order, world: &ArbiterWorld, base_hull: f64, mut client: impl GhostClient + 'a) -> Self {
+    pub fn new(order: Order, world: &ArbiterWorld, base_hull: f64, mut client: impl GhostClient + 'static) -> Self {
         let world = Rc::new(world.clone());
         let (command, options, seen) = (order.win.command.clone(), order.options.clone(), Rc::clone(&world));
         let goes_on = async move { execute_arbiter_command(&mut client, &seen, &command, base_hull, &options).await };
@@ -70,7 +70,7 @@ impl<'a> UnderWay<'a> {
 /// wait, so that the next order need not wait for the end of it.
 pub(crate) async fn drive<T>(
     this: impl Future<Output = T>,
-    under_way: &RefCell<Option<UnderWay<'_>>>,
+    under_way: &RefCell<Option<UnderWay>>,
     signals: &EventSignals,
     tick: Duration,
 ) -> T {

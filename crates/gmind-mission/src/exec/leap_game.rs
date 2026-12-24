@@ -1916,6 +1916,8 @@ impl Wire {
 trait Reach {
     fn on<T>(&mut self, act: impl FnOnce(&mut LeapGame, &mut Wire) -> T) -> T;
     fn see<T>(&self, look: impl FnOnce(&LeapGame) -> T) -> T;
+    /// Opens another connection, unless the game takes none.
+    fn open(&self) -> Result<GameLink>;
 }
 
 impl Reach for LeapGame {
@@ -1928,6 +1930,10 @@ impl Reach for LeapGame {
 
     fn see<T>(&self, look: impl FnOnce(&LeapGame) -> T) -> T {
         look(self)
+    }
+
+    fn open(&self) -> Result<GameLink> {
+        bail!("the test has the game to itself")
     }
 }
 
@@ -1945,20 +1951,18 @@ impl Reach for GameLink {
     fn see<T>(&self, look: impl FnOnce(&LeapGame) -> T) -> T {
         look(&self.game.borrow())
     }
+
+    fn open(&self) -> Result<GameLink> {
+        ensure!(!self.see(|game| game.printer.borrow().has_no_link), "no connection");
+        let mut link = Self::to(&self.game);
+        link.wire.kept = self.wire.kept.clone();
+        Ok(link)
+    }
 }
 
-/// A game that serves several connections at once.
-pub(crate) struct Shared(Rc<RefCell<LeapGame>>);
-
-impl Shared {
-    pub fn first_link(&self) -> GameLink {
-        GameLink { game: Rc::clone(&self.0), wire: Wire { at_s: self.0.borrow().time_s, ..Wire::default() } }
-    }
-
-    /// Opens another one, unless the game takes none.
-    pub async fn connect(&self) -> Result<GameLink> {
-        ensure!(!self.0.borrow().printer.borrow().has_no_link, "no connection");
-        Ok(self.first_link())
+impl GameLink {
+    fn to(game: &Rc<RefCell<LeapGame>>) -> Self {
+        Self { game: Rc::clone(game), wire: Wire { at_s: game.borrow().time_s, ..Wire::default() } }
     }
 }
 
@@ -2060,8 +2064,14 @@ async fn wait_event_on(link: &mut impl Reach, names: &[&str], timeout: Duration)
 macro_rules! serve {
     ($($link:ty),*) => {$(
         impl GhostClient for $link {
+            type Beside = GameLink;
+
             async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
                 call_on(self, command, arguments).await
+            }
+
+            async fn beside(&self) -> Result<GameLink> {
+                self.open()
             }
 
             async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
@@ -2115,12 +2125,12 @@ impl LeapGame {
         pass_on(self, seconds).await;
     }
 
-    /// Lets `flown` have the game over as many connections as it opens.
-    pub async fn share<T>(&mut self, flown: impl AsyncFnOnce(&Shared) -> T) -> T {
+    /// Lets `flown` have the game over one connection and as many as it opens beside that.
+    pub async fn share<T>(&mut self, flown: impl AsyncFnOnce(GameLink) -> T) -> T {
         let elsewhere = Self::new([1.0, 0.0, 0.0], [0.0; 3], 0.0);
-        let shared = Shared(Rc::new(RefCell::new(std::mem::replace(self, elsewhere))));
-        let told = flown(&shared).await;
-        *self = Rc::into_inner(shared.0).expect("all connections are closed").into_inner();
+        let shared = Rc::new(RefCell::new(std::mem::replace(self, elsewhere)));
+        let told = flown(GameLink::to(&shared)).await;
+        *self = Rc::into_inner(shared).expect("all connections are closed").into_inner();
         told
     }
 

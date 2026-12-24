@@ -16,7 +16,6 @@ use crate::overlay::LocalOverlay;
 use crate::runner::{RunOptions, run_mission, run_steps};
 use crate::safety::SafetyLimits;
 use crate::session::run_arbiter_daemon_session;
-use crate::session::tests::no_connection;
 use crate::step::parse_mission_str;
 use gmind_client::MockClient;
 use serde_json::json;
@@ -202,7 +201,6 @@ async fn live_wire_replay_frail_mycena_arbiter_casts_away_with_real_stillness_pa
 
     let rep = run_arbiter_daemon_session(
         &mut client,
-        &no_connection,
         &cfg,
         &opts,
         0,
@@ -251,7 +249,6 @@ async fn live_wire_replay_frail_mycena_without_cast_gear_activates_real_leap_mod
 
     let rep = run_arbiter_daemon_session(
         &mut client,
-        &no_connection,
         &cfg,
         &opts,
         0,
@@ -734,7 +731,6 @@ async fn sunlit_goal_failed_seeks_shade_automatically_never_parks_sunlit() {
 
     let _ = run_arbiter_daemon_session(
         &mut client,
-        &no_connection,
         &cfg,
         &RunOptions {
             poll_interval: Duration::ZERO,
@@ -1459,7 +1455,6 @@ async fn strain_is_escaped_only_once_its_grace_outgrows_that_of_a_change_of_syst
         client.set_default("get_cast_status", json!({"arrival": arrival, "phase": null, "plot": null}));
         let report = run_arbiter_daemon_session(
             &mut client,
-            &no_connection,
             &cfg,
             &opts,
             0,
@@ -1582,7 +1577,6 @@ async fn harvest_parked_ok_verifies_null_speed_ships_and_blocks_movers_or_excess
     };
     let rep = run_arbiter_daemon_session(
         &mut client,
-        &no_connection,
         &cfg,
         &opts,
         0,
@@ -1706,7 +1700,6 @@ async fn emptying_stack_clears_completed_mission_so_re_adding_same_id_reruns_it(
     // Session 1: runs `m-repeat` once and records it in `completed_missions`.
     let rep1 = run_arbiter_daemon_session(
         &mut client,
-        &no_connection,
         &cfg,
         &opts,
         0,
@@ -1720,7 +1713,6 @@ async fn emptying_stack_clears_completed_mission_so_re_adding_same_id_reruns_it(
     // Session 2: with `m-repeat` STILL in stack.toml, restarting does NOT re-run it.
     let rep2 = run_arbiter_daemon_session(
         &mut client,
-        &no_connection,
         &cfg,
         &opts,
         0,
@@ -1736,7 +1728,6 @@ async fn emptying_stack_clears_completed_mission_so_re_adding_same_id_reruns_it(
     cfg.max_ticks = 1;
     let _ = run_arbiter_daemon_session(
         &mut client,
-        &no_connection,
         &cfg,
         &opts,
         0,
@@ -1751,7 +1742,6 @@ async fn emptying_stack_clears_completed_mission_so_re_adding_same_id_reruns_it(
     cfg.max_ticks = 2;
     let rep4 = run_arbiter_daemon_session(
         &mut client,
-        &no_connection,
         &cfg,
         &opts,
         0,

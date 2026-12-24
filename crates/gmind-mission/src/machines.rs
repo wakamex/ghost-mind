@@ -12,7 +12,6 @@ use crate::arbiter::{
 use crate::daemon::{DaemonStatus, EventSignals, now_ms};
 use crate::runner::RunOptions;
 use crate::under_way::{Order, UnderWay};
-use anyhow::Result;
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -48,27 +47,23 @@ pub(crate) struct MachineWork<'a> {
 }
 
 /// How a step ended, and what the machines did meanwhile.
-pub(crate) struct Flown<'c, T> {
+pub(crate) struct Flown<T> {
     pub step: T,
     /// The goals that got nothing done, because the game refused their order or a connection for it.
     pub refused: HashSet<String>,
     /// What the hooks are to be told of the goals that were finished. A hook would hold up the step.
     pub done: Vec<Value>,
     /// The order that the game has not answered yet.
-    pub under_way: Option<UnderWay<'c>>,
+    pub under_way: Option<UnderWay>,
 }
 
 impl MachineWork<'_> {
-    /// Sees `step` through, and meanwhile gives the machines their orders, one at a time and each on a connection that
-    /// `connect` opens for it, because the step needs its own and the game closes one that is idle for 30 s. The game's
-    /// client holds an order to fly back until one to a machine is answered, which can take seconds, so none goes out
-    /// while a Leap or an escape is under way, or once something has attacked the ship. What the stack file gains or loses
-    /// meanwhile counts at once, but for the step's own goal.
-    pub async fn beside<'c, T, C: GhostClient + 'c>(
-        self,
-        step: impl Future<Output = T>,
-        connect: &impl AsyncFn() -> Result<C>,
-    ) -> Flown<'c, T> {
+    /// Sees `step` through, and meanwhile gives the machines their orders, one at a time and each on a connection that is
+    /// opened for it beside `other`, because the step needs its own and the game closes one that is idle for 30 s. The
+    /// game's client holds an order to fly back until one to a machine is answered, which can take seconds, so none goes
+    /// out while a Leap or an escape is under way, or once something has attacked the ship. What the stack file gains or
+    /// loses meanwhile counts at once, but for the step's own goal.
+    pub async fn beside<T>(self, step: impl Future<Output = T>, other: Option<&impl GhostClient>) -> Flown<T> {
         let Self { state, failures, slots, stack, status, mut outcome, flying, world, wants_fuel, options, signals } = self;
         let mut step = pin!(step);
         // The step looks out for other ships itself, and a job goes on wherever the ship goes.
@@ -136,7 +131,7 @@ impl MachineWork<'_> {
             let looked = tokio::select! {
                 biased;
                 ended = &mut step => break ended,
-                looked = look_at_machines(connect) => looked,
+                looked = look_at_machines(other) => looked,
             };
             look_at = Instant::now() + LOOK_AGAIN;
             let Some((client, now)) = looked else {
@@ -191,10 +186,8 @@ pub(crate) fn needs_only_a_machine(goal: &ActiveGoal) -> bool {
 }
 
 /// Looks at the machines on a connection of its own, which an order can then go out on.
-async fn look_at_machines<C: GhostClient>(
-    connect: &impl AsyncFn() -> Result<C>,
-) -> Option<(C, HashMap<String, IndustrySlot>)> {
-    let mut client = connect().await.ok()?;
+async fn look_at_machines<C: GhostClient>(other: Option<&C>) -> Option<(C::Beside, HashMap<String, IndustrySlot>)> {
+    let mut client = other?.beside().await.ok()?;
     let machines = client.call("list_industry", json!({})).await.ok()?;
     Some((client, parse_industry_slots(&machines)))
 }

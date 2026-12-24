@@ -756,12 +756,11 @@ async fn look_before(what: &str, client: &mut impl GhostClient, options: &RunOpt
 }
 
 /// Flies a `StackedPlan` once its hash and that of the local overlay are right, the ship is where it was, and its look
-/// before the flight is safe. `connect` opens a connection for each order that goes to a machine beside a step.
+/// before the flight is safe.
 ///
 /// The caller claims the writer lease and keeps it until the last mission is over.
-pub async fn apply_stack_plan<C: GhostClient>(
+pub async fn apply_stack_plan(
     client: &mut impl GhostClient,
-    connect: &impl AsyncFn() -> Result<C>,
     plan: &StackedPlan,
     options: &RunOptions,
 ) -> Result<StackRunReport> {
@@ -805,17 +804,15 @@ pub async fn apply_stack_plan<C: GhostClient>(
         let steps: Vec<_> = own.map(|item| MissionStep::new(item.step.clone())).collect();
         mission_to_active_goal(&mission.id, mission.priority, &mission.mission_sha256, &steps)
     });
-    fly_stack(client, connect, snap, plan.missions.clone(), goals.collect(), StackWatch::default(), options).await
+    fly_stack(client, snap, plan.missions.clone(), goals.collect(), StackWatch::default(), options).await
 }
 
 /// Flies the missions that a `stack.toml` lists until none is left. A mission that joins the file meanwhile is flown too,
-/// if it passes the strict lint, and one that leaves it ends. `connect` opens a connection for each order that goes to a
-/// machine beside a step.
+/// if it passes the strict lint, and one that leaves it ends.
 ///
 /// The caller claims the writer lease and keeps it until the last mission is over.
-pub async fn run_stack_watched<C: GhostClient>(
+pub async fn run_stack_watched(
     client: &mut impl GhostClient,
-    connect: &impl AsyncFn() -> Result<C>,
     stack_path: &Path,
     options: &RunOptions,
 ) -> Result<StackRunReport> {
@@ -829,19 +826,18 @@ pub async fn run_stack_watched<C: GhostClient>(
     }
     let mut stack = StackWatch::new(stack_path.to_owned());
     stack.vet = Some(vet);
-    fly_stack(client, connect, snap, missions, goals, stack, options).await
+    fly_stack(client, snap, missions, goals, stack, options).await
 }
 
-async fn fly_stack<C: GhostClient>(
+async fn fly_stack(
     client: &mut impl GhostClient,
-    connect: &impl AsyncFn() -> Result<C>,
     preflight: SafetySnapshot,
     missions: Vec<StackedMissionSummary>,
     goals: Vec<ActiveGoal>,
     stack: StackWatch,
     options: &RunOptions,
 ) -> Result<StackRunReport> {
-    let flown = fly(client, connect, goals, stack, options).await?;
+    let flown = fly(client, goals, stack, options).await?;
     let named = |(mission, done): (String, StepOutcome)| StepOutcome { step: format!("[{mission}] {}", done.step), ..done };
     Ok(StackRunReport {
         preflight,

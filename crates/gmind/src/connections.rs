@@ -36,20 +36,17 @@ pub(crate) struct Connections {
 }
 
 impl Connections {
-    /// Opens them for the writer `controller_id`. With `claims` it takes the lease at once, and fails when another
-    /// program has it.
+    /// Opens them beside `client` for the writer `controller_id`. With `claims` it takes the lease at once, and fails when
+    /// another program has it.
     pub async fn open(
-        connect: &impl AsyncFn() -> Result<(Instance, Client)>,
+        (instance, mut client): (Instance, Client),
         controller_id: &'static str,
         claims: bool,
         log: Option<LogSink>,
         dead_man: DeadMan,
     ) -> Result<Self> {
         let (signals, heartbeat) = (EventSignals::new(), LeaseHeartbeat::new());
-        let (_, listener) = connect().await?;
-        let (_, keeper) = connect().await?;
-        let (instance, mut client) = connect().await?;
-        client.share_lease(&keeper);
+        let (listener, keeper) = (client.beside().await?, client.beside().await?);
         client.follow(Arc::clone(&signals.feed));
         if claims {
             client.claim(controller_id, DAEMON_LEASE_TTL_S).await.context("claiming Ghost Protocol writer lease")?;
@@ -81,20 +78,6 @@ impl Connections {
         }
         let _ = self.ends.send(());
         let _ = self.keeper.await;
-    }
-}
-
-/// Opens one more under the lease of `client` for each order that goes out beside a step.
-pub(crate) fn beside<'a, F: AsyncFn() -> Result<(Instance, Client)>>(
-    connect: &'a F,
-    client: &LoggingClient<Client>,
-    log: Option<LogSink>,
-) -> impl AsyncFn() -> Result<LoggingClient<Client>> + use<'a, F> {
-    let lease = client.inner().lease_slot();
-    async move || {
-        let (_, mut client) = connect().await?;
-        client.use_lease_slot(Arc::clone(&lease));
-        Ok(LoggingClient::new(client, log.clone()))
     }
 }
 

@@ -14,7 +14,7 @@
 //! what is farther away than 3 km, and a marker goes out 7 s after the ship has come to it. Nothing may draw
 //! more than the generator gives, and a capacitor that charges takes all that the modules leave.
 
-use crate::exec::leap_game::LeapGame;
+use crate::exec::leap_game::{GameLink, LeapGame};
 use anyhow::{Result, anyhow};
 use ghost_world::shapes::{Vec3, norm, sub};
 use gmind_client::{GameError, GhostClient, Kept};
@@ -560,6 +560,12 @@ impl CrecheGame {
 }
 
 impl GhostClient for CrecheGame {
+    type Beside = GameLink;
+
+    async fn beside(&self) -> Result<GameLink> {
+        self.ship.beside().await
+    }
+
     async fn call(&mut self, command: &str, mut arguments: Value) -> Result<Value> {
         self.settle();
         if command == "fly_to" {

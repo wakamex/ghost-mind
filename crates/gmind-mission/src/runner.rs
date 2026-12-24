@@ -244,9 +244,7 @@ pub async fn run_mission(
         return Ok(RunReport { dry_run: true, preflight, steps, escapes: 0 });
     }
     let goal = mission_to_active_goal("run", 1, "", steps).into_iter().collect();
-    // Nothing of one mission goes on beside its own steps.
-    let connect = async || -> Result<gmind_client::Client> { bail!("a mission has one connection") };
-    let flown = fly(client, &connect, goal, StackWatch::default(), options).await?;
+    let flown = fly(client, goal, StackWatch::default(), options).await?;
     if let Some((_, why)) = flown.failed.into_iter().next() {
         bail!("{why}");
     }

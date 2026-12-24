@@ -309,6 +309,13 @@ async fn answer_to<R>(calls: &[&str], log: &LogSink, answer: impl Future<Output 
 }
 
 impl<T: GhostClient> GhostClient for LoggingClient<T> {
+    type Beside = LoggingClient<T::Beside>;
+
+    async fn beside(&self) -> Result<Self::Beside> {
+        let inner = self.inner.beside().await?;
+        Ok(LoggingClient { inner, log: self.log.clone(), last_keys: self.last_keys.clone() })
+    }
+
     async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
         let Some(log) = &self.log else { return self.inner.call(command, arguments).await };
         let answer = self.inner.call(command, arguments.clone());
@@ -393,6 +400,27 @@ mod tests {
             read_safety_snapshot(&mut client, &SafetyLimits::default()).await.unwrap();
         }
         assert_eq!(client.into_inner().calls["get_temperature"], 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_beside_a_logged_one_goes_on_with_its_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("watch.ndjson");
+        let sink = LogSink::spawn(&path, "gmind-test").unwrap();
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        let used = game.share(async |link| {
+            let mut client = LoggingClient::new(link, sink.clone());
+            client.log_change("outside", "cold", json!({}));
+            let mut other = client.beside().await.unwrap();
+            other.log_change("outside", "cold", json!({}));
+            other.call("get_vitals", json!({})).await.unwrap();
+        });
+        used.await;
+        sink.flush();
+        let log = std::fs::read_to_string(&path).unwrap();
+        let names = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()["name"].clone());
+        // The first is what every log begins with.
+        assert_eq!(names.skip(1).collect::<Vec<_>>(), ["outside", "get_vitals"]);
     }
 
     /// The decisions of this name that two minutes of looks around `game` leave in the log.

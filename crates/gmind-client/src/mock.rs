@@ -328,8 +328,15 @@ pub fn validate_command_arguments(
 }
 
 impl GhostClient for MockClient {
+    type Beside = Self;
+
     async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
         self.answer(command, arguments)
+    }
+
+    /// Its replies are for one connection.
+    async fn beside(&self) -> Result<Self> {
+        Err(anyhow!("a scripted client has one connection"))
     }
 
     fn kept(&mut self) -> Option<&mut Kept> {

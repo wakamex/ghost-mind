@@ -91,11 +91,10 @@ const SAME_FLIGHT_M: f64 = 5.0;
 
 /// Runs the daemon on `client` until it is asked to stop or to hand over, or loses the connection or the lease.
 ///
-/// Orders that change the hold go out on connections that `connect` opens. Where it fails they go out on `client`, and
-/// the daemon sees nothing until they are answered, or, while a step has `client`, wait for the end of that.
-pub async fn run_arbiter_daemon_session<C: GhostClient>(
+/// Orders that change the hold go out on connections beside `client`. Where the game takes no more of them they go out on
+/// `client`, and the daemon sees nothing until they are answered, or, while a step has `client`, wait for the end of that.
+pub async fn run_arbiter_daemon_session(
     client: &mut impl GhostClient,
-    connect: &impl AsyncFn() -> Result<C>,
     config: &DaemonConfig,
     options: &RunOptions,
     reconnects: u64,
@@ -106,16 +105,15 @@ pub async fn run_arbiter_daemon_session<C: GhostClient>(
     let owner = async {
         let stack = StackWatch::new(config.stack_file.clone());
         let mut session = Session::begin(client, Some(config), stack, options, reconnects, signals, heartbeat).await;
-        session.run(connect).await
+        session.run().await
     };
     beats.beat_while(owner).await
 }
 
 /// Flies missions without the daemon until none is left, and tells what has come of them. `stack` changes them as its
 /// file changes. The caller has claimed the writer lease, and keeps it until this is over.
-pub(crate) async fn fly<C: GhostClient>(
+pub(crate) async fn fly(
     client: &mut impl GhostClient,
-    connect: &impl AsyncFn() -> Result<C>,
     goals: Vec<ActiveGoal>,
     stack: StackWatch,
     options: &RunOptions,
@@ -124,7 +122,7 @@ pub(crate) async fn fly<C: GhostClient>(
     let (signals, heartbeat) = (options.signals.clone().unwrap_or_default(), Arc::clone(&options.heartbeat));
     let mut session = Session::begin(client, None, stack, options, 0, signals, heartbeat).await;
     session.state.goals = goals;
-    let ended = Box::pin(session.run(connect)).await;
+    let ended = Box::pin(session.run()).await;
     if session.state.goals.is_empty() && session.outcome.as_ref().is_some_and(|outcome| outcome.failed.is_empty()) {
         // The missions are done, but the ship may not be out of danger.
         ended.as_ref().map_err(|error| anyhow::anyhow!("{error:#}"))?;
@@ -168,7 +166,7 @@ struct Session<'a, G> {
     /// The goals that got nothing done beside the last step, because the game refused their order or a connection for it.
     refused_beside: HashSet<String>,
     /// The order that goes on beside the loop.
-    under_way: Rc<RefCell<Option<UnderWay<'a>>>>,
+    under_way: Rc<RefCell<Option<UnderWay>>>,
     /// Whether a step has waited for the answer to it since the last orders went out.
     step_waits: bool,
     /// Why the ship is to find shade.
@@ -385,10 +383,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Goes on tick after tick until it is asked to stop or to hand over, or its mission is over. A lost connection or
     /// lease is an error.
-    async fn run<C: GhostClient + 'a>(&mut self, connect: &impl AsyncFn() -> Result<C>) -> Result<DaemonReport> {
+    async fn run(&mut self) -> Result<DaemonReport> {
         let (under_way, signals, tick) = (Rc::clone(&self.under_way), Arc::clone(&self.signals), self.tick_interval);
         // Boxed, because the futures of a debug build overflow a small stack.
-        let ended = drive(Box::pin(self.go_on(connect)), &under_way, &signals, tick).await;
+        let ended = drive(Box::pin(self.go_on()), &under_way, &signals, tick).await;
         // Only the answer tells what a machine does now. After an error the next session looks after the ship first, and then
         // at the machine.
         let last = under_way.take().filter(|last| ended.is_ok() && is_for_machine(&last.order.win));
@@ -399,7 +397,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         ended
     }
 
-    async fn go_on<C: GhostClient + 'a>(&mut self, connect: &impl AsyncFn() -> Result<C>) -> Result<DaemonReport> {
+    async fn go_on(&mut self) -> Result<DaemonReport> {
         loop {
             let answered = self.under_way.borrow_mut().take_if(|out| out.is_answered());
             if let Some(mut out) = answered {
@@ -427,7 +425,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.hold_place(&mut tick).await;
             self.log_mode(&tick.world);
             let (speed_mps, stood_raiders) = (tick.world.snap.speed, tick.world.snap.stands_raiders);
-            self.act(tick, connect).await?;
+            self.act(tick).await?;
             // Raiders whom the ship has put up with for its mission may be a reason to leave once that is over.
             if !is_parking && !stood_raiders && self.is_mission_over(speed_mps) {
                 return Ok(self.end("done", None));
@@ -1535,7 +1533,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     // ---- The orders ----
 
     /// Carries out the order that wins each slot, one after the other.
-    async fn act<C: GhostClient + 'a>(&mut self, mut tick: Tick, connect: &impl AsyncFn() -> Result<C>) -> Result<()> {
+    async fn act(&mut self, mut tick: Tick) -> Result<()> {
         // Orders need the lease, and the lease task to keep it. Without one the daemon starts a new session.
         let is_lost = self.heartbeat.is_lost() || (self.daemon.is_none() && !self.client.holds_lease());
         anyhow::ensure!(!is_lost, "the writer lease is no longer held");
@@ -1557,7 +1555,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             (step_waits && takes_long(win), win.priority > 1 && !not_beside)
         });
         for win in winners {
-            self.execute(win, &mut tick, connect).await;
+            self.execute(win, &mut tick).await;
         }
 
         // While nothing is under way, other programs may act on the ship.
@@ -1593,12 +1591,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Gives one order. If the game takes long to answer it, it goes on beside the loop. Any other is seen through, and what
     /// comes of it is booked.
-    async fn execute<C: GhostClient + 'a>(
-        &mut self,
-        win: CommandProposal,
-        tick: &mut Tick,
-        connect: &impl AsyncFn() -> Result<C>,
-    ) {
+    async fn execute(&mut self, win: CommandProposal, tick: &mut Tick) {
         let (takes_long, is_step) = (takes_long(&win), matches!(win.command, ShipCommand::ExecuteStep { .. }));
         // One such order at a time, and none beside a step from here: the loop books the answer, and a step keeps it from that.
         if self.is_order_out() && (takes_long || is_step) {
@@ -1642,11 +1635,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let kept = progress_of(&mut self.state.goals, &win.goal_id).map(|kept| kept.clone()).unwrap_or_default();
         options.progress = Arc::new(Progress::from(kept));
         let order = Order::new(win, options);
-        if takes_long && let Ok(client) = connect().await {
+        if takes_long && let Ok(client) = self.client.beside().await {
             self.under_way.replace(Some(UnderWay::new(order, &tick.world, tick.base_hull, client)));
             return;
         }
-        let ended = self.carry_out(&order, tick, connect).await;
+        let ended = self.carry_out(&order, tick).await;
         tick.is_out_of_date |= takes_long || is_step;
         self.book(&order, &tick.world, ended).await;
     }
@@ -1702,15 +1695,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
     }
 
     /// Sees an order through. A step of a goal can keep this loop for minutes, and the machines go on meanwhile.
-    async fn carry_out<C: GhostClient + 'a>(
-        &mut self,
-        Order { win, options, .. }: &Order,
-        tick: &mut Tick,
-        connect: &impl AsyncFn() -> Result<C>,
-    ) -> Result<Value> {
+    async fn carry_out(&mut self, Order { win, options, .. }: &Order, tick: &mut Tick) -> Result<Value> {
+        let is_of_goal = matches!(win.command, ShipCommand::ExecuteStep { .. }) && options.active_goal_id.is_some();
+        // The step has this connection to itself until it ends.
+        let other = if is_of_goal { self.client.beside().await.ok() } else { None };
         let step = execute_arbiter_command(self.client, &tick.world, &win.command, tick.base_hull, options);
         let step = Box::pin(step);
-        if !matches!(win.command, ShipCommand::ExecuteStep { .. }) || options.active_goal_id.is_none() {
+        if !is_of_goal {
             return step.await;
         }
         let work = MachineWork {
@@ -1726,7 +1717,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             options: &self.options,
             signals: &self.signals,
         };
-        let flown = Box::pin(work.beside(step, connect)).await;
+        let flown = Box::pin(work.beside(step, other.as_ref())).await;
         self.refused_beside = flown.refused;
         self.under_way.replace(flown.under_way);
         for done in &flown.done {

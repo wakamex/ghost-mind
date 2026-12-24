@@ -59,7 +59,7 @@ pub struct KeptReply {
 }
 
 /// What a client keeps from earlier replies.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Kept {
     /// The last temperature reading, for callers that can do without a new one while it holds.
     pub temperature: Option<KeptReply>,
@@ -70,7 +70,13 @@ pub struct Kept {
 /// Minimal async client interface shared between live `Client` and offline test clients.
 #[allow(async_fn_in_trait)]
 pub trait GhostClient {
+    /// A further connection to the same game.
+    type Beside: GhostClient + 'static;
+
     async fn call(&mut self, command: &str, arguments: Value) -> Result<Value>;
+    /// Opens a further connection for the same character, under the same lease and with what this one knows. The game
+    /// answers there while it still works on an order that was given here, and the other way round.
+    async fn beside(&self) -> Result<Self::Beside>;
     fn holds_lease(&self) -> bool;
     /// Asks once for the character's writer lease, which keeps other programs from acting. Fails while one of them
     /// has it.

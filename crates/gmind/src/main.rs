@@ -2,7 +2,7 @@
 
 mod connections;
 
-use crate::connections::{Connections, DeadMan, beside};
+use crate::connections::{Connections, DeadMan};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use gmind_client::{
@@ -2060,13 +2060,13 @@ fn default_options() -> Result<RunOptions> {
 /// Has `flight` fly the ship on the connections that the daemon uses too, and gives the lease back afterwards. `log` is
 /// the file to log to and the name of the program in it.
 async fn fly<T>(
-    connect: &impl AsyncFn() -> Result<(Instance, Client)>,
+    connected: (Instance, Client),
     log: Option<(&Path, &str)>,
     options: RunOptions,
     flight: impl AsyncFnOnce(&mut LoggingClient<Client>, &RunOptions) -> Result<T>,
 ) -> Result<T> {
     let log = log.map(|(path, source)| LogSink::spawn(path, source)).transpose()?;
-    let mut flown = Connections::open(connect, "gmind-cli", true, log.clone(), DeadMan::default()).await?;
+    let mut flown = Connections::open(connected, "gmind-cli", true, log.clone(), DeadMan::default()).await?;
     let (signals, heartbeat) = (Some(Arc::clone(&flown.signals)), Arc::clone(&flown.heartbeat));
     let mut options = RunOptions { log, signals, heartbeat, ..options };
     options.limits.self_character_id = flown.character_id;
@@ -3668,10 +3668,10 @@ async fn cmd_apply(
         .with_context(|| format!("reading plan file {}", plan_path.display()))?;
     let plan: ExecutionPlan = serde_json::from_str(&raw)
         .with_context(|| format!("parsing plan file {}", plan_path.display()))?;
-    let connect = async || connect_authenticated(program, character, pid).await;
     let options = RunOptions { auto_escape: !stop_only, auto_resume: !no_auto_resume, ..default_options()? };
     let log = log_path.map(|path| (path, "gmind-apply"));
-    let report = fly(&connect, log, options, async |client, options| apply_plan(client, &plan, options).await).await?;
+    let connected = connect_authenticated(program, character, pid).await?;
+    let report = fly(connected, log, options, async |client, options| apply_plan(client, &plan, options).await).await?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
@@ -3706,11 +3706,6 @@ async fn cmd_run(
         }
         bail!("mission failed lint with {} error(s)", lint.error_count());
     }
-    let connect = async || {
-        let token_dir = || default_token_dir().map_or("<unknown>".into(), |dir| dir.display().to_string());
-        let connected = connect_authenticated(program, character, pid).await;
-        connected.with_context(|| format!("connecting to game client (token dir: {})", token_dir()))
-    };
     let mut options = RunOptions {
         dry_run,
         allow_raw_call,
@@ -3719,8 +3714,11 @@ async fn cmd_run(
         ..default_options()?
     };
     let log = log_path.map(|path| (path, "gmind-run"));
+    let token_dir = || default_token_dir().map_or("<unknown>".into(), |dir| dir.display().to_string());
+    let connected = connect_authenticated(program, character, pid).await;
+    let connected = connected.with_context(|| format!("connecting to game client (token dir: {})", token_dir()))?;
     let report = if dry_run {
-        let (instance, client) = connect().await?;
+        let (instance, client) = connected;
         options.limits.self_character_id = instance.character_id;
         options.log = log.map(|(path, source)| LogSink::spawn(path, source)).transpose()?;
         let mut client = LoggingClient::new(client, options.log.clone());
@@ -3731,7 +3729,7 @@ async fn cmd_run(
             check_requirements(client, &mission.requires).await?;
             run_mission(client, &lint.steps, options).await
         };
-        fly(&connect, log, options, flight).await?
+        fly(connected, log, options, flight).await?
     };
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -3866,11 +3864,8 @@ async fn cmd_stack(
                 .with_context(|| format!("parsing stacked plan {}", plan_path.display()))?;
             let options = RunOptions { auto_escape: !stop_only, auto_resume: !no_auto_resume, ..default_options()? };
             let log = log.as_deref().map(|path| (path, "gmind-stack-apply"));
-            let flight = async |client: &mut _, options: &RunOptions| {
-                let more = beside(&connect, client, options.log.clone());
-                apply_stack_plan(client, &more, &plan, options).await
-            };
-            let report = fly(&connect, log, options, flight).await?;
+            let flight = async |client: &mut _, options: &RunOptions| apply_stack_plan(client, &plan, options).await;
+            let report = fly(connect().await?, log, options, flight).await?;
             tell_of_stack("STACK APPLIED", &plan_path, &report, as_json)
         }
         StackCommand::Run {
@@ -3882,11 +3877,8 @@ async fn cmd_stack(
         } => {
             let options = RunOptions { auto_escape: !stop_only, auto_resume: !no_auto_resume, ..default_options()? };
             let log = log.as_deref().map(|path| (path, "gmind-stack-run"));
-            let flight = async |client: &mut _, options: &RunOptions| {
-                let more = beside(&connect, client, options.log.clone());
-                run_stack_watched(client, &more, &file, options).await
-            };
-            let report = fly(&connect, log, options, flight).await?;
+            let flight = async |client: &mut _, options: &RunOptions| run_stack_watched(client, &file, options).await;
+            let report = fly(connect().await?, log, options, flight).await?;
             tell_of_stack("STACK RUN COMPLETE", &file, &report, as_json)
         }
         StackCommand::Add { file, priority, id, params, steps, status, json: as_json, mission } => {
@@ -4547,7 +4539,10 @@ async fn cmd_daemon_run(
             fallback_cmd: fallback_cmd.map(str::to_owned),
         };
         // The session claims the lease only while something is under way.
-        let opened = Connections::open(&connect, DAEMON_CONTROLLER_ID, false, sink.clone(), dead_man).await;
+        let opened = match connect().await {
+            Ok(connected) => Connections::open(connected, DAEMON_CONTROLLER_ID, false, sink.clone(), dead_man).await,
+            Err(refused) => Err(refused),
+        };
         let is_connected = opened.is_ok();
         let ended = match opened {
             Ok(mut flown) => {
@@ -4560,11 +4555,9 @@ async fn cmd_daemon_run(
                     ..RunOptions::by(overlay.clone())
                 };
                 options.limits.self_character_id = flown.character_id;
-                let more = beside(&connect, &flown.client, sink.clone());
                 let (signals, heartbeat) = (Arc::clone(&flown.signals), Arc::clone(&flown.heartbeat));
                 let session = run_arbiter_daemon_session(
                     &mut flown.client,
-                    &more,
                     &cfg,
                     &options,
                     reconnect.reconnects,
