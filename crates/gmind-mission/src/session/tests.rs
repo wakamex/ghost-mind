@@ -2307,7 +2307,7 @@ async fn the_ship_gets_away_while_a_step_waits_for_an_order_on_the_hold() {
         ("jettison", json!({"do": "loot_nearby", "room": 60}), Some(fill), 3.0, 13.2),
         ("refuel", json!({"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": true}), Some(burn), 3.0, 13.2),
         ("refuel", json!({"do": "wreck_round"}), Some(burn), 3.0, 13.2),
-        ("stack_all", json!({"do": "wreck_round", "refuel": false}), Some(fill), 30.0, 36.9),
+        ("stack_all", json!({"do": "wreck_round", "refuel": false}), Some(fill), 33.0, 40.0),
     ];
     let both = cases.iter().flat_map(|case| [(case, false), (case, true)]);
     for ((order, step, prepare, hit_s, answered_s), holds_back) in both {

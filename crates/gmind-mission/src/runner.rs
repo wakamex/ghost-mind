@@ -9,7 +9,7 @@ use crate::exec::beam::Faces;
 use crate::exec::cast::execute_cast;
 use crate::exec::combat::FightTrack;
 use crate::exec::craft::is_no_active_job_error;
-use crate::exec::dock::{FuelWanted, docked, execute_refuel, is_full_hold_error, undock};
+use crate::exec::dock::{FuelWanted, docked, execute_refuel, is_full_hold_error, see_emptied, undock};
 use crate::exec::fit::{execute_install, execute_install_exterior, execute_set_module_online};
 use crate::exec::flight::fly_object_guarded;
 use crate::exec::harvest::RocksSeen;
@@ -525,6 +525,7 @@ pub(crate) async fn execute_step(
                     options.log_decision("looted", json!({"ball_id": ball_id, "type": kind, "group": group, "at": at}));
                 }
             }
+            on_heap(|| see_emptied(client, None, &mut ctx)).await?;
             json!({"type": object_type, "looted": looted, "left": left})
         }
         Step::Travel {

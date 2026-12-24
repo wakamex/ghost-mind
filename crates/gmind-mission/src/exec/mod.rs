@@ -86,6 +86,9 @@ pub struct ExecContext<'a> {
     pub track: Vec<(u64, Vec3)>,
     /// Container ball IDs already emptied or given up during this run.
     pub emptied_containers: HashSet<String>,
+    /// The wreck or container looted last and how many stacks it held, until the ship [has seen it
+    /// emptied](dock::see_emptied).
+    pub(crate) looted_last: Option<(String, usize)>,
     /// Consecutive position/distance samples for `speed: null` nearby ships (build 3871971+),
     /// used to verify `parked_ok` without re-sleeping on every poll.
     pub observed_ship_samples: HashMap<String, ObservedShipSample>,
@@ -101,6 +104,7 @@ impl<'a> ExecContext<'a> {
             limits: options.limits.clone(),
             track: Vec::new(),
             emptied_containers: HashSet::new(),
+            looted_last: None,
             observed_ship_samples: HashMap::new(),
             looked: Instant::now(),
         }

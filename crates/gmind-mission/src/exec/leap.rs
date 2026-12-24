@@ -117,7 +117,8 @@ pub(crate) struct LeapLeg {
     target: Vec3,
     gap_m: f64,
     stop_short_m: f64,
-    /// So near to `target` the leg is over once the Leap is let go, however fast the ship still coasts.
+    /// So near to `target` the leg is over once the Leap is let go, however fast the ship still coasts, provided that it
+    /// also comes to rest that near.
     done_within_m: f64,
     spare_s: f64,
     /// The leg only opens range.
@@ -359,7 +360,9 @@ impl LeapLeg {
                     coast_due(speed, COASTED_MPS, self.tau_s, COAST_LOOK)
                 };
                 // On its way a coasting ship loses that way over `tau_s` of its speed.
-                let left_m = norm(to_target) - self.done_within_m;
+                let velocity = parse_vec3(&ship["velocity"]).unwrap_or_default();
+                let runs_past = norm(sub(to_target, scale(velocity, self.tau_s))) > self.done_within_m;
+                let left_m = if runs_past { f64::INFINITY } else { norm(to_target) - self.done_within_m };
                 let then_mps = (speed - left_m / self.tau_s).max(1.0);
                 let wait = wait.min(coast_due(speed, then_mps, self.tau_s, COAST_LOOK));
                 Ok(if left_m <= 0.0 || speed < self.coasted_mps() || !self.patience.lasts(wait) {

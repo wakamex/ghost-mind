@@ -416,7 +416,7 @@ const PASS_FROM_M: f64 = 4_000.0;
 struct Pass {
     /// Where its line runs. The ship comes to rest where that is nearest to the body.
     beside_m: f64,
-    /// From where on the coasting ship has arrived at any speed.
+    /// From where on the coasting ship has arrived at any speed, provided that it also comes to rest that near.
     reach_m: f64,
     /// Whether the game has seen the way to be free, so that it takes no detour hook to know that.
     is_free: bool,
@@ -496,8 +496,8 @@ pub(crate) async fn fly_point(
 }
 
 /// Travel to within `gap_m` of something small in open space, such as a wreck, where the ship may still coast at some
-/// 400 m/s. A Leap comes to rest beside it when the detour hook knows the way to be clear, and otherwise ends short of
-/// it as usual.
+/// 400 m/s, but comes to rest within that distance. A Leap rests beside it when the detour hook knows the way to be clear,
+/// and otherwise ends short of it as usual.
 pub(crate) async fn travel_into_reach(
     client: &mut impl GhostClient,
     destination: Vec3,

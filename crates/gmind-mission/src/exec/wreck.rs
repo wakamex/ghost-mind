@@ -23,6 +23,9 @@
 //! out for one that is out of view, the round scans toward it once more. And some 20 of 340 wrecks never came into view
 //! without a scan, although the ship was beside them, so it scans there too.
 //!
+//! The game empties a wreck some 3 s after it has answered the loot, and not at all when the ship is out of reach by then.
+//! So the ship turns toward its next goal meanwhile, and leaves once that has happened.
+//!
 //! A lookout or wreck that no cast or flight reaches is left out. After any other error or an escape, a round goes on
 //! with the lookouts and the wrecks that it still had ahead. When the daemon would end it, after an attack or an error
 //! that does not go away, it only gives up the lookout where that was and the wrecks around it. At the last lookout a
@@ -32,7 +35,7 @@
 use crate::daemon::NeedsAnswers;
 use crate::exec::ExecContext;
 use crate::exec::cast::execute_cast;
-use crate::exec::dock::{FuelWanted, execute_refuel, loot_with_room};
+use crate::exec::dock::{FuelWanted, execute_refuel, loot_with_room, see_emptied};
 use crate::exec::escape::Interrupted;
 use crate::exec::harvest::start_scan;
 use crate::exec::nav::{NoWay, safe_unit_toward, travel_into_reach, travel_point_multihop};
@@ -248,7 +251,7 @@ impl NextRound {
     }
 }
 
-/// Casts to `short_m` short of `point` when it is farther than `over_m`.
+/// Casts to `short_m` short of `point` when it is farther than `over_m`. Returns whether it did.
 async fn cast_if_far(
     client: &mut impl GhostClient,
     point: Vec3,
@@ -257,15 +260,21 @@ async fn cast_if_far(
     refuel: bool,
     options: &RunOptions,
     ctx: &ExecContext<'_>,
-) -> Result<()> {
+) -> Result<bool> {
     let ship = client.call("get_ship_state", json!({})).await?;
     let here = parse_vec3(&ship["position"]).context("ship position unavailable")?;
-    if norm(sub(point, here)) > over_m {
+    let is_far = norm(sub(point, here)) > over_m;
+    if is_far {
         let landing = add(point, scale(safe_unit_toward(point, here), short_m));
         let baseline = ctx.baseline_hull_damage;
         Box::pin(execute_cast(client, None, Some(landing), None, refuel, baseline, options)).await?;
     }
-    Ok(())
+    Ok(is_far)
+}
+
+/// A flight that turns the ship toward `place`.
+fn toward([x, y, z]: Vec3) -> Option<Value> {
+    Some(json!({"ball_id": 0, "x": x, "y": y, "z": z}))
 }
 
 /// Merges the stacks in the hold, as the button of its window does, and returns how many are left. Whatever is looted
@@ -470,6 +479,22 @@ impl Round {
         Ok(is_gone)
     }
 
+    /// Goes from `here` to within `gap_m` of `place`, by a cast to `short_m` short of it when that is far.
+    async fn go(
+        &self,
+        client: &mut impl GhostClient,
+        [here, place]: [Vec3; 2],
+        short_m: f64,
+        gap_m: f64,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<()> {
+        let has_cast = cast_if_far(client, place, short_m, self.cast_over_m, self.refuel, ctx.options, ctx).await?;
+        if !has_cast && norm(sub(place, here)) > gap_m {
+            see_emptied(client, toward(place), ctx).await?;
+        }
+        travel_into_reach(client, place, gap_m, ctx).await.map(drop)
+    }
+
     /// Loots `wreck` beside the ship, and tries once again when the game refuses it. Some wrecks show only while a scan
     /// runs, even from here, and drop out of view a second or more later. So when the game does not list this one, the
     /// ship scans toward it first. Otherwise it tries again from rest, because it may have run out of reach, and no loot
@@ -561,18 +586,13 @@ impl Round {
         ctx: &mut ExecContext<'_>,
     ) -> Result<()> {
         let snap = ctx.look(client, "on a wreck round").await?;
-        let is_far = |here| norm(sub(lookout.point, here)) > self.cast_over_m;
-        let casts = usize::from(snap.position.is_some_and(is_far));
+        let here = snap.position.unwrap_or(lookout.point);
+        let casts = usize::from(norm(sub(lookout.point, here)) > self.cast_over_m);
         if let Some(why) = self.lacks_fuel(client, &snap, casts, ctx).await {
             self.low_fuel = Some((name.to_owned(), why));
             return Ok(());
         }
-        let options = ctx.options;
-        let mut there = cast_if_far(client, lookout.point, 0.0, self.cast_over_m, self.refuel, options, ctx).await;
-        if there.is_ok() {
-            there = travel_into_reach(client, lookout.point, 2_000.0, ctx).await.map(drop);
-        }
-        if let Err(err) = there {
+        if let Err(err) = self.go(client, [here, lookout.point], 0.0, 2_000.0, ctx).await {
             self.leave_out(name, err, ctx)?;
         } else {
             let ship = client.call("get_ship_state", json!({})).await.unwrap_or_default();
@@ -629,13 +649,7 @@ impl Round {
 
             // Near enough to loot from, and clear of the wreck.
             let beside_m = 0.7 * self.standoff_m;
-            let options = ctx.options;
-            let mut there =
-                cast_if_far(client, position, beside_m, self.cast_over_m, self.refuel, options, ctx).await;
-            if there.is_ok() {
-                there = travel_into_reach(client, position, self.standoff_m, ctx).await.map(drop);
-            }
-            if let Err(err) = there {
+            if let Err(err) = self.go(client, [here, position], beside_m, self.standoff_m, ctx).await {
                 self.leave_out(&wreck.kind, err, ctx)?;
                 continue;
             }
@@ -727,11 +741,14 @@ pub async fn execute_wreck_round(
     let mut returned = false;
     if let Some(home) = params.return_to {
         let options = RunOptions { exempt_from_bingo: true, ..ctx.options.clone() };
-        cast_if_far(client, home, 0.0, round.cast_over_m, round.refuel, &options, ctx).await?;
+        if !cast_if_far(client, home, 0.0, round.cast_over_m, round.refuel, &options, ctx).await? {
+            see_emptied(client, toward(home), ctx).await?;
+        }
         let mut ctx = ExecContext::new(ctx.baseline_hull_damage, &options);
         travel_point_multihop(client, home, 500.0, &mut ctx).await?;
         returned = true;
     }
+    see_emptied(client, None, ctx).await?;
     let stacks = if round.so_far.finds.total_looted > 0 { merge_stacks(client, ctx).await? } else { None };
 
     let Round { so_far: SoFar { mut finds, lookouts, .. }, low_fuel, .. } = round;
@@ -974,10 +991,12 @@ mod tests {
     async fn a_round_loots_while_the_ship_coasts_in_and_tries_again_when_the_game_refuses() {
         let home = [500_000.0, 0.0, 0.0];
         let wreck = |id, km: f64| (id, "Spawn Container", add(home, [0.0, 1_000.0 * km, 0.0]));
-        // The game takes loots at any speed, or only slow ones. Or it takes 0.9 s for an order, and the ship runs past the
-        // first wreck.
+        // The game takes loots at any speed, or only slow ones. Or it takes 0.9 s for an order, and the ship runs past both
+        // wrecks so fast that it would be out of reach again before the game had emptied them.
         let any = f64::INFINITY;
-        for (loot_mps, order_s, first_km, orders) in [(any, 0.11, 50.0, 2), (200.0, 0.11, 50.0, 4), (any, 0.9, 4.1, 3)] {
+        for (loot_mps, order_s, first_km, orders, is_fast) in
+            [(any, 0.11, 50.0, 2, true), (200.0, 0.11, 50.0, 4, false), (any, 0.9, 4.1, 2, false)]
+        {
             let clear = r#"echo {"kind":"clear"}"#;
             let detour_hook = Some(crate::exec::nav::WaypointDetourHook::parse_spec(clear).unwrap());
             let mut game = LeapGame::new(home, [0.0; 3], 0.0);
@@ -987,8 +1006,30 @@ mod tests {
             let out = round_with(&mut game, &[], home, options).await;
             let case = format!("up to {loot_mps} m/s, {order_s} s: looted at {:?} m/s", game.looted_mps);
             assert_eq!((&game.looted[..], game.calls["loot"]), (&["first", "second"][..], orders), "{case}: {out}");
-            assert!(game.looted_mps.iter().all(|mps| (*mps > 300.0) == loot_mps.is_infinite()), "{case}");
+            assert!(game.looted_mps.iter().all(|mps| (*mps > 300.0) == is_fast), "{case}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_leaves_a_wreck_only_when_the_game_has_emptied_it() {
+        let home = [500_000.0, 0.0, 0.0];
+        let wreck = |id, km: f64| (id, "Spawn Container", add(home, [0.0, 1_000.0 * km, 0.0]));
+        let mut whole_s = Vec::new();
+        // The game takes this long, or forever. Something in two of the wrecks may not fit into the hold.
+        let bulky = vec!["in reach too", "far"];
+        for (emptied_s, bulky) in [(0.0, vec![]), (3.0, vec![]), (3.0, bulky), (7.0, vec![]), (f64::INFINITY, vec![])] {
+            let mut game = LeapGame::new(home, [0.0; 3], 0.0);
+            game.wrecks = vec![wreck("beside", 1.0), wreck("in reach too", 2.0), wreck("far", 60.0)];
+            (game.emptied_s, game.bulky) = (emptied_s, bulky);
+            let out = round_with(&mut game, &[], home, RunOptions::default()).await;
+            let looted = if emptied_s.is_infinite() { &[][..] } else { &["beside", "in reach too", "far"] };
+            assert_eq!((&game.looted[..], &out["total_looted"]), (looted, &json!(3)), "{emptied_s} s: {out}");
+            whole_s.push(game.time_s);
+        }
+        let longer_s: Vec<f64> = whole_s.iter().map(|s| s - whole_s[0]).collect();
+        // It leaves the reach of one twice, turns meanwhile, and gives up after 30 s or when it is out of reach.
+        let most_s = [0.1, 3.0, 6.0, 12.0, 40.0];
+        assert!(longer_s.iter().zip(most_s).all(|(longer_s, most_s)| *longer_s < most_s), "{longer_s:?} s longer");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1201,7 +1242,8 @@ mod tests {
             let mut game = LeapGame::new([500_000.0, 0.0, 0.0], garden, 72.0);
             let wreck = |id, m: f64| (id, "Spawn Container", add(garden, [m, 0.0, 200_000.0]));
             game.wrecks = vec![wreck("listed", 0.0), wreck("veiled", beside_m)];
-            (game.veiled, game.room_m3) = (vec!["veiled"], room_m3);
+            // The goods are aboard with the answer, so that the hold is full when the next loot is due.
+            (game.veiled, game.room_m3, game.emptied_s) = (vec!["veiled"], room_m3, 0.0);
             // An order to a printer could hold the loot back until the wreck is out of view again.
             let signals = Arc::clone(&game.signals);
             game.on_loot = Some(Box::new(move || assert!(signals.needs_answers())));

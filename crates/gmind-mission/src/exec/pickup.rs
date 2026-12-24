@@ -5,11 +5,11 @@
 //! space then, but also when it has joined another one or somebody else has taken it. So only the hold tells.
 
 use crate::exec::ExecContext;
-use crate::exec::dock::is_full_hold_error;
+use crate::exec::dock::{is_full_hold_error, see_emptied};
 use crate::exec::harvest::approach_object_for_harvest;
 use crate::exec::nav::NoWay;
 use crate::exec::pace::{Patience, up_to};
-use crate::resolve::count_cargo_qty;
+use crate::resolve::{ball_id_json_value, count_cargo_qty};
 use anyhow::Result;
 use ghost_world::shapes::parse_id_string;
 use gmind_client::{GhostClient, MAX_BATCH_CALLS};
@@ -131,6 +131,7 @@ pub(crate) async fn come_into_reach(
     if distance_m <= REACH_M {
         return Ok(None);
     }
+    see_emptied(client, Some(json!({"ball_id": ball_id_json_value(ball_id)})), ctx).await?;
     match Box::pin(approach_object_for_harvest(client, ball_id, 1_800.0, REACH_M, ctx)).await {
         Err(err) if err.is::<NoWay>() => Ok(Some(err.to_string())),
         flown => flown.map(|()| None),
@@ -296,6 +297,19 @@ mod tests {
         let mut ctx = ExecContext::new(0.0, &options);
         let err = reel_in(&mut client, "piece-1", "Floe", &mut ctx).await.unwrap_err();
         assert!(err.to_string().contains("slow down"), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_loot_flies_on_and_ends_only_when_the_game_has_emptied_the_wreck() {
+        let mut game = LeapGame::new(HERE, [0.0; 3], 0.0);
+        let wreck = |id, m: f64| (id, "Wreck", add(HERE, [0.0, 0.0, m]));
+        game.wrecks = vec![wreck("near", 2_000.0), wreck("far", 40_000.0)];
+        game.emptied_s = 6.0;
+        let away = json!({"do": "travel", "point": add(HERE, [100_000.0, 0.0, 0.0])});
+        let steps = json!([{"do": "loot_nearby", "radius": 45_000}, away]).to_string();
+        let steps = crate::step::parse_mission_str(&steps).unwrap();
+        crate::runner::run_mission(&mut game, &steps, &RunOptions::default()).await.unwrap();
+        assert_eq!(game.looted, ["near", "far"]);
     }
 
     #[tokio::test(start_paused = true)]

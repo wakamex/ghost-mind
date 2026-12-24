@@ -101,6 +101,11 @@ const HIDDEN_SHOWN_M: f64 = 67_000.0;
 /// A plotted cast can be committed when the nose is this close to its line.
 const CIRCLE_RAD: f64 = 0.242;
 const LOOT_REACH_M: f64 = 2_500.0;
+/// Time from the answer to a loot until the wreck is emptied and its goods are aboard. Over 304 loots of the live ship it
+/// was 2 to 5 s for most, and over 15 s for one.
+const EMPTIED_S: f64 = 3.0;
+/// How much later that is for every time that something opens the wreck meanwhile. No log shows whether it is at all.
+const OPENED_S: f64 = 0.3;
 /// Time to loot, to load fuel, or to throw something out, which the game asks to confirm.
 const CARGO_S: f64 = 3.0;
 /// A stack of junk, of which every wreck holds one.
@@ -377,6 +382,12 @@ pub(crate) struct LeapGame {
     /// Ids looted, in order, and those that cannot be, which the game shows all the same.
     pub looted: Vec<&'static str>,
     pub sealed: Vec<&'static str>,
+    /// How long after its answer to a loot the game empties the wreck, which it does only when the ship is still in reach,
+    /// and when that is due for which wreck.
+    pub emptied_s: f64,
+    emptying: Vec<(f64, &'static str)>,
+    /// Ids of the wrecks that hold something too big for the hold, which stays in there when the rest is looted.
+    pub bulky: Vec<&'static str>,
     /// The highest speed at which the game lets the ship loot.
     pub loot_mps: f64,
     /// The speed of the ship at each loot.
@@ -690,6 +701,9 @@ impl LeapGame {
             scans: Vec::new(),
             looted: Vec::new(),
             sealed: Vec::new(),
+            emptied_s: EMPTIED_S,
+            emptying: Vec::new(),
+            bulky: Vec::new(),
             loot_mps: f64::INFINITY,
             looted_mps: Vec::new(),
             room_m3: None,
@@ -1038,7 +1052,15 @@ impl LeapGame {
         } else {
             distance_m <= SHOWN_M
         };
-        in_view && self.time_s >= self.landed_s + LISTED_S[1] && !self.looted.contains(&wreck.0)
+        let is_emptied = self.looted.contains(&wreck.0) && !self.bulky.contains(&wreck.0);
+        in_view && self.time_s >= self.landed_s + LISTED_S[1] && !is_emptied
+    }
+
+    /// What a wreck still holds.
+    fn held_by(&self, id: &str) -> Vec<Value> {
+        let goods = (!self.looted.contains(&id)).then_some("Feral Data");
+        let big = self.bulky.contains(&id).then_some("Emergency Container");
+        goods.into_iter().chain(big).map(|kind| json!({"type_name": kind, "quantity": 1})).collect()
     }
 
     pub fn shaded(&self) -> bool {
@@ -1209,6 +1231,14 @@ impl LeapGame {
         while let Some(due) = self.later.iter().position(|(at, _)| self.time_s >= *at) {
             let (_, change) = self.later.remove(due);
             change(self);
+        }
+        while let Some(due) = self.emptying.iter().position(|(at, _)| self.time_s >= *at) {
+            let (_, id) = self.emptying.remove(due);
+            let is_in_reach = |place| norm(sub(place, self.position)) <= LOOT_REACH_M;
+            if self.wrecks.iter().any(|&(other, _, place)| other == id && is_in_reach(place)) {
+                self.looted.push(id);
+                self.junk.push(self.looted.len() as u64);
+            }
         }
         let (now_s, events) = (self.time_s, &mut self.events);
         self.news.retain(|&(at, name)| {
@@ -1782,7 +1812,7 @@ impl LeapGame {
                 }));
                 json!({"objects": near.chain(gate).collect::<Vec<Value>>()})
             }
-            "loot" => {
+            "loot" | "list_container" => {
                 let id = args["ball_id"].as_str().unwrap();
                 assert!(self.cans.iter().all(|can| can.0 != id), "looted {id}, which we threw out");
                 let Some(&(id, _, position)) = self.wrecks.iter().find(|w| w.0 == id && self.shows(w)) else {
@@ -1792,6 +1822,10 @@ impl LeapGame {
                     let why = "Get within 2.5 km of it first (approach)";
                     return Some(Err(anyhow!(GameError::new(-32000, "too_far", why))));
                 }
+                if command == "list_container" {
+                    self.emptying.iter_mut().filter(|due| due.1 == id).for_each(|due| due.0 += OPENED_S);
+                    return Some(Ok(json!({"ball_id": id, "items": self.held_by(id)})));
+                }
                 let mps = norm(self.velocity);
                 if self.sealed.contains(&id) || mps > self.loot_mps {
                     let orders = self.calls.entry(id.into()).or_default();
@@ -1799,13 +1833,12 @@ impl LeapGame {
                     assert!(*orders <= 2, "went back to {id}");
                     return Some(Err(anyhow!(GameError::new(-32000, "refused", "The game refused it"))));
                 }
-                self.looted.push(id);
+                self.emptying.push((self.time_s + self.takes_s("loot") + self.emptied_s, id));
                 self.looted_mps.push(mps);
                 if let Some(on_loot) = &self.on_loot {
                     on_loot();
                 }
-                self.junk.push(self.looted.len() as u64);
-                json!({"contents": ["Feral Data"]})
+                json!({"contents": self.held_by(id), "pending": true})
             }
             "stack_all" if self.room_m3.is_some() => {
                 let stacks = self.junk.len();

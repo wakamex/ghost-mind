@@ -4,16 +4,24 @@
 use crate::exec::ExecContext;
 use crate::exec::flight::{Destination, fly_object_guarded, monitor_guided_flight, wait_for_flight_unsuppressed};
 use crate::exec::nav::order_flight;
-use crate::exec::pace::{Patience, SOON};
+use crate::exec::pace::{Patience, SOON, up_to};
 use crate::fuel::MIN_LOADABLE_FUEL_STACK_KG;
 use crate::resolve::{ball_id_json_value, resolve_target};
 use crate::runner::RunOptions;
 use crate::step::{ModuleTarget, Target};
 use anyhow::{Context, Result, bail};
+use ghost_world::shapes::parse_id_string;
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
+
+/// Looks, one every `SOON`, at a looted wreck that is still listed as lootable, before the ship asks what is left in it.
+/// That opens the wreck, which may be in the way of the goods, while the list is only what the game shows anyway.
+const LOOKS_PER_QUESTION: usize = 20;
+/// Questions until the ship leaves a wreck that nothing has left. The longest it has taken was between 15 and 25 s, with
+/// 770 stacks in the hold.
+const QUESTIONS: usize = 6;
 
 /// Strict allowlist of bulky, easily-replaced junk that may be jettisoned to free cargo room for
 /// valuable salvage (rare loot, lenses, salves, fuel, and modules are never on this list).
@@ -132,7 +140,44 @@ pub async fn loot_with_room(
     {
         looted = ctx.order(client, "loot", loot, "looting").await?;
     }
+    if let Ok(ref answer) = looted {
+        ctx.looted_last = answer["contents"].as_array().map(|held| (target.to_owned(), held.len()));
+    }
     Ok(looted)
+}
+
+/// Stays until the game has emptied what the ship looted last, and starts on the flight `next` meanwhile, which turns the
+/// ship. The goods come aboard some 3 s after the answer to a loot, about as long as a turn takes, or 7 to 10 s when the
+/// game is slow, and mostly not once the ship is out of reach. What does not fit into the hold stays behind.
+pub(crate) async fn see_emptied(
+    client: &mut impl GhostClient,
+    mut next: Option<Value>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    let Some((id, held)) = ctx.looted_last.take() else { return Ok(()) };
+    let look = up_to(SOON, ctx.options.poll_interval);
+    for question in 1..=QUESTIONS {
+        let mut patience = Patience::new(LOOKS_PER_QUESTION, look);
+        while patience.lasts(look) {
+            let left = client.call("list_overview", json!({"lootable_only": true, "limit": 100})).await;
+            let left = left.unwrap_or_default();
+            let mut left = left["objects"].as_array().into_iter().flatten();
+            if !left.any(|object| parse_id_string(&object["ball_id"]).is_some_and(|other| other == id)) {
+                return Ok(());
+            }
+            if let Some(flight) = next.take() {
+                order_flight(client, flight).await?;
+            }
+            ctx.watch(client, &[], look, "looting").await?;
+        }
+        let rest = client.call("list_container", json!({"ball_id": ball_id_json_value(&id)})).await.unwrap_or_default();
+        let stacks = rest["items"].as_array().map(Vec::len);
+        if stacks != Some(held) || question == QUESTIONS {
+            ctx.options.log_decision("not_emptied", json!({"ball_id": id, "stacks": stacks}));
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Default Ghost Protocol type ID for D-Fuel (primary fuel).
