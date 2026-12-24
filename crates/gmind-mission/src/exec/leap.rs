@@ -161,8 +161,10 @@ pub(crate) struct LeapLeg {
     pub(crate) is_held: bool,
     /// Set from when the ship lets go of its first Leap to brake with another.
     brake: Option<Brake>,
-    /// The way was seen to be free up to this far from `target`.
+    /// The way was seen to be free up to this far from `target`, or beyond it when this is negative.
     unseen_m: f64,
+    /// How far beyond `target` the next thing stands.
+    behind_m: f64,
     pub(crate) tau_s: f64,
     /// How many times the ship's inertia the stats gave.
     inertia_times: f64,
@@ -207,6 +209,7 @@ impl LeapLeg {
             is_held: false,
             brake: None,
             unseen_m: 0.0,
+            behind_m: f64::INFINITY,
             tau_s,
             inertia_times: 1.0,
             start: None,
@@ -390,7 +393,7 @@ impl LeapLeg {
                     let hold_s = leap_hold_left_s(way, velocity, forward, leap_mps, self.tau_s);
                     return Ok(self.leap_back(client, hold_s).await);
                 }
-                self.unseen_m = norm(to_target) - LONGEST_LOOK_M;
+                self.unseen_m = (norm(to_target) - LONGEST_LOOK_M).max(self.stop_short_m);
                 self.start = Some((Instant::now(), position, speed));
                 if let Err(err) = client
                     .call("activate_module", json!({"module_id": self.module_id}))
@@ -418,16 +421,23 @@ impl LeapLeg {
                     let hold_s = leap_hold_left_s(way, velocity, forward, leap_mps, leg.tau_s);
                     hold_s - RELEASE_DELAY_S - leg.spare_s - read_at.elapsed().as_secs_f64()
                 };
+                let brake_s = |leg: &Self| {
+                    let left_s = left_s(leg, leg.stop_short_m);
+                    leg.brake_s(position, speed, leap_mps, left_s).filter(|_| pushing)
+                };
+                // A ship that brakes would come to rest beyond its target if it could not Leap back.
+                let is_unseen = |leg: &Self| {
+                    leg.unseen_m > brake_s(leg).map_or(leg.stop_short_m, |brake_s| -leap_mps * brake_s)
+                };
                 // What stands beyond the last look around has to show while the ship can still stop before it.
-                if self.is_unseen() && left_s(self, self.unseen_m + SHORTEST_STOP_M) < RELEASE_HORIZON_S {
+                if is_unseen(self) && left_s(self, self.unseen_m + SHORTEST_STOP_M) < RELEASE_HORIZON_S {
                     self.look_ahead(client, norm(to_target)).await;
                 }
                 let seen_s = left_s(self, self.unseen_m + SHORTEST_STOP_M);
-                let left_s = left_s(self, self.stop_short_m);
-                let brake_s = self.brake_s(position, speed, leap_mps, left_s).filter(|_| pushing);
-                let left_s = left_s + brake_s.unwrap_or(0.0);
-                let is_unseen = self.is_unseen();
+                let is_unseen = is_unseen(self);
                 let near_s = if is_unseen { 2.0 * SOON.as_secs_f64() } else { RELEASE_HORIZON_S };
+                let brake_s = brake_s(self).filter(|_| !is_unseen || seen_s > near_s);
+                let left_s = left_s(self, self.stop_short_m) + brake_s.unwrap_or(0.0);
                 if pushing && left_s > near_s {
                     let due_s = if is_unseen { left_s.min(seen_s.max(near_s)) } else { left_s };
                     return Ok(LegState::Flying(Duration::from_secs_f64((due_s / 2.0).min(HOLD_LOOK_S))));
@@ -485,7 +495,8 @@ impl LeapLeg {
             brake_s = self.tau_s * ((turned_mps + leap_mps) / (slow_mps + leap_mps)).ln();
         }
         let coast_s = self.tau_s * (lets_go_mps(0.0) / slow_mps).ln();
-        (coast_s - TURN_BACK_S - 2.0 * brake_s > BRAKE_PAYS_S).then_some(brake_s)
+        let is_free = leap_mps * brake_s + SHORTEST_STOP_M < self.behind_m;
+        (is_free && coast_s - TURN_BACK_S - 2.0 * brake_s > BRAKE_PAYS_S).then_some(brake_s)
     }
 
     /// Where the nose has to point: at the target, or for a Leap back from its rest along the line to there.
@@ -529,21 +540,18 @@ impl LeapLeg {
         LegState::Coasting(SOON)
     }
 
-    /// Whether a part of the way that the leg flies has not been seen yet.
-    fn is_unseen(&self) -> bool {
-        self.unseen_m > self.stop_short_m
-    }
-
     /// Looks along the nose, `left_m` from the target, and has the leg end before what stands in its way.
     async fn look_ahead(&mut self, client: &mut impl GhostClient, left_m: f64) {
         let args = json!({"reach": LONGEST_LOOK_M, "width": LANE_M});
         let Ok(around) = client.call("look_around", args).await else { return };
         let mut looks = around["looks"].as_array().into_iter().flatten();
         let ahead = looks.find(|look| look["name"] == "ahead").unwrap_or(&Value::Null);
-        if let Some(after_m) = ahead["distance"].as_f64().filter(|m| *m < left_m - self.stop_short_m) {
+        let after_m = ahead["distance"].as_f64();
+        if let Some(after_m) = after_m.filter(|m| *m < left_m - self.stop_short_m) {
             self.stop_short_m = left_m - after_m + SHORTEST_STOP_M;
             self.ends_elsewhere("stops before what is in the way", self.stop_short_m, ahead);
         }
+        self.behind_m = after_m.map_or(f64::INFINITY, |after_m| after_m - left_m);
         self.unseen_m = left_m - LONGEST_LOOK_M;
     }
 
@@ -791,9 +799,9 @@ mod tests {
     async fn a_ship_brakes_with_a_leap_back_where_that_brings_it_into_reach_sooner() {
         let start = [500_000.0, 0.0, 0.0];
         // Without that, 20 km take 10.9 s, 45 km 17.2 s and 240 km 46.9 s. Something stands behind the start, where the
-        // ship sees it when it has turned round, or close behind the target.
+        // ship sees it when it has turned round, or behind where it would come to rest if it could not Leap back.
         for (way_m, most_s, leaps) in [(16e3, 9.5, 1), (20e3, 8.8, 2), (45e3, 13.5, 2), (240e3, 42.2, 2)] {
-            for (rock_m, drifts_mps) in [(-4_000.0, 0.0), (way_m + 4_000.0, 0.0), (way_m + 4_000.0, 100.0)] {
+            for (rock_m, drifts_mps) in [(-4_000.0, 0.0), (way_m + 15_000.0, 0.0), (way_m + 15_000.0, 100.0)] {
                 let target = add(start, [way_m, 0.0, 0.0]);
                 let mut game = LeapGame::new(start, target, 60.0);
                 (game.mass_kg, game.leap_mps, game.order_s) = (2.5e6, 6_996.0, 0.12);
@@ -833,6 +841,44 @@ mod tests {
             assert!(brakes || (4_000.0..9_000.0).contains(&past_m), "{case}");
             assert!(brakes || (norm(game.velocity) < COASTED_MPS && game.time_s < 40.0), "{case}, {:.1} s", game.time_s);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_brakes_only_when_the_way_behind_its_target_is_seen_to_be_free() {
+        let start = [500_000.0, 0.0, 0.0];
+        // How far behind the target something stands, and how long the way takes without the second Leap.
+        for (way_m, behind_m, leaps, coasts_s) in [
+            (20e3, 4e3, 1, 11.2),
+            (20e3, 8e3, 2, 11.2),
+            (38e3, 8e3, 1, 16.2),
+            (38e3, 11e3, 2, 16.2),
+            (60e3, 8e3, 1, 20.5),
+            (60e3, 11e3, 2, 20.5),
+            (240e3, 11e3, 1, 47.3),
+            (240e3, 12.5e3, 2, 47.3),
+        ] {
+            // The game takes the second Leap or refuses it.
+            for most_leaps in [2, 1] {
+                let target = add(start, [way_m, 0.0, 0.0]);
+                let mut game = LeapGame::new(start, target, 60.0);
+                (game.mass_kg, game.leap_mps, game.order_s) = (2.5e6, 6_996.0, 0.12);
+                (game.most_leaps, game.sunny_k) = (most_leaps, 200.0);
+                game.rock = Some((add(target, [behind_m + 3_000.0, 0.0, 0.0]), 3_000.0));
+                let leg = fly_to_pass(&mut game, target).await;
+                let took_s = game.time_s - game.engaged[0].0;
+                let case = format!("{way_m} m, a rock {behind_m} m behind that, at most {most_leaps} Leaps");
+                assert_eq!((game.engaged.len(), leg.passes()), (leaps.min(most_leaps), leaps <= most_leaps), "{case}");
+                assert!(took_s < coasts_s || leaps > most_leaps, "{case}: {took_s:.1} s");
+                // The game does not let it run into the rock.
+                game.pass(60.0).await;
+            }
+        }
+        // This ship coasts 51 km from full speed, farther than it sees.
+        let target = add(start, [240e3, 0.0, 0.0]);
+        let mut game = LeapGame::new(start, target, 60.0);
+        (game.mass_kg, game.leap_mps, game.sunny_k) = (3.5e6, 6_996.0, 200.0);
+        let leg = fly_to_pass(&mut game, target).await;
+        assert_eq!((game.engaged.len(), leg.passes()), (1, true));
     }
 
     #[tokio::test(start_paused = true)]
