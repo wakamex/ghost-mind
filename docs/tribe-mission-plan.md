@@ -57,7 +57,7 @@ Every plain-text (and `format: 1` JSON) mission begins with a short, machine-enf
 Any mission loaded in shared or untrusted mode (the default for pasted or imported missions) is restricted at parse and lint time:
 
 - Forbidden verbs: raw `call` (eliminating arbitrary RPCs such as jettison, ship boarding, self-destruct, wallet, or trade actions).
-- Forbidden overrides: all risk-widening fields (`accept_risk`, `hull_floor`, `max_shell`, `min_salves`, `parked_ok`, `strain_ok`, `evade_m`).
+- Forbidden overrides: all risk-widening fields (`accept_risk`, `parked_ok`).
 - Forbidden literals: hardcoded `ball_id`, `module_id`, `target_id`, and raw 3D coordinates (unless explicitly unlocked under a higher local/officer tier and still checked against local intel).
 - Mandatory safe ending check: warn or refuse missions that leave the ship outside shade or undocked.
 

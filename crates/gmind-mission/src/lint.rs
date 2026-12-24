@@ -96,26 +96,6 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
     }
 
     for (idx, ms) in steps.iter().enumerate() {
-        if ms.risk.hull_floor.is_some()
-            && ms
-                .risk
-                .hull_floor_reason
-                .as_deref()
-                .is_none_or(|r| r.trim().is_empty())
-            && ms
-                .risk
-                .reason
-                .as_deref()
-                .is_none_or(|r| r.trim().is_empty())
-        {
-            diagnostics.push(Diagnostic {
-                severity: Severity::Error,
-                step: Some(idx),
-                code: "hull_floor_unexplained".into(),
-                message: "hull_floor requires a non-empty hull_floor_reason or reason".into(),
-            });
-        }
-
         if ms.risk.has_any() {
             diagnostics.push(Diagnostic {
                 severity: strict_sev,

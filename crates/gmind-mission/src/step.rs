@@ -127,28 +127,13 @@ pub struct WreckLookout {
     pub beacons: Vec<[f64; 3]>,
 }
 
-/// Optional per-step risk-envelope overrides parsed for compatibility with downstream pilots.
-///
-/// `gmind run` refuses risk-widening overrides; `gmind lint --strict` reports them as errors.
+/// What a step says about its risk. `gmind run` and the strict lint refuse `parked_ok` and `accept_risk`. The daemon goes
+/// by `parked_ok`, and the others are notes for the checks of a pilot's own tools.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RiskOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hull_floor: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hull_floor_reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_shell: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_salves: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_ok: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub strain_ok: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evade_m: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accept_risk: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -161,14 +146,7 @@ pub struct RiskOverrides {
 
 impl RiskOverrides {
     pub fn has_any(&self) -> bool {
-        self.hull_floor.is_some()
-            || self.hull_floor_reason.is_some()
-            || self.max_shell.is_some()
-            || self.min_salves.is_some()
-            || self.parked_ok.is_some()
-            || self.strain_ok.is_some()
-            || self.evade_m.is_some()
-            || self.accept_risk == Some(true)
+        self.parked_ok.is_some() || self.accept_risk == Some(true)
     }
 }
 
@@ -561,20 +539,8 @@ impl MissionStep {
     }
 }
 
-const RISK_KEYS: &[&str] = &[
-    "hull_floor",
-    "hull_floor_reason",
-    "reason",
-    "max_shell",
-    "min_salves",
-    "parked_ok",
-    "strain_ok",
-    "evade_m",
-    "accept_risk",
-    "expected_external_k",
-    "star_distance_m",
-    "star_distance_km",
-];
+const RISK_KEYS: &[&str] =
+    &["parked_ok", "accept_risk", "expected_external_k", "star_distance_m", "star_distance_km"];
 
 impl<'de> Deserialize<'de> for MissionStep {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
@@ -913,6 +879,10 @@ pub(crate) fn refuse_old_field(kind: &str, field: &str) -> Result<()> {
             "it goes to the one place that `gate_to`, `point` or `target_id` names, and to a `point` it finds a way round \
              a blocked line by itself"
         }
+        (_, "hull_floor" | "max_shell" | "min_salves" | "strain_ok" | "evade_m") => {
+            "no step ever went by it. The ship gets away from damage, heat, injuries and other players by itself, and your \
+             own limits for all missions stand in `overlay.toml`"
+        }
         (_, "no_craft") => {
             "the daemon works the printers beside every step, and pauses them by itself during a Leap and once something \
              has attacked the ship"
@@ -1044,6 +1014,11 @@ mod tests {
             (r#""travel", "point": [1, 2, 3]"#, "fallback", "[3, 2, 1]", "`target`"),
             (r#""cast", "gate_to": "SYS-B""#, "exit_candidates", "[]", "`gate_to`"),
             (r#""cast", "gate_to": "SYS-B""#, "no_craft", "true", "printers"),
+            (r#""undock""#, "hull_floor", "1500", "`overlay.toml`"),
+            (r#""undock""#, "max_shell", "20", "`overlay.toml`"),
+            (r#""undock""#, "min_salves", "2", "`overlay.toml`"),
+            (r#""undock""#, "strain_ok", "10", "`overlay.toml`"),
+            (r#""undock""#, "evade_m", "50000", "`overlay.toml`"),
         ] {
             let err = format!("{:#}", read(&format!(r#"[{{"do": {step}, "{field}": {value}}}]"#)).unwrap_err());
             assert!(err.contains(&format!("no longer takes `{field}`")) && err.contains(now), "{err}");

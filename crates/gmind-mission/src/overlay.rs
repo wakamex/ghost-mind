@@ -1,8 +1,8 @@
 //! Local private pilot overlay (never shared or touched by mission import).
 //!
-//! Holds personal tighter safety bounds, private avoid/kill zones, hostile pilot names,
-//! forbidden solar systems, and local coordinate bookmarks. The overlay can only tighten
-//! compiled safety limits; it can never loosen them.
+//! Holds personal tighter safety bounds, private avoid/kill zones, hostile pilot names, and
+//! forbidden solar systems. The overlay can only tighten compiled safety limits; it can never
+//! loosen them.
 
 use crate::fuel::FuelPolicy;
 use crate::group_fire::Arms;
@@ -168,8 +168,6 @@ pub struct LocalOverlay {
     pub avoid_systems: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routine_scopes: Vec<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub bookmarks: BTreeMap<String, [f64; 3]>,
     /// Ways through the creches, by the type name of their structure (`[creches."Old Creche"]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub creches: BTreeMap<String, CrechePlan>,
