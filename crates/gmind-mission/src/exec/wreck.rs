@@ -39,6 +39,7 @@ use crate::exec::cast::cast_near;
 use crate::exec::dock::{FuelWanted, execute_refuel, loot_with_room, see_emptied};
 use crate::exec::escape::Interrupted;
 use crate::exec::harvest::start_scan;
+use crate::exec::leap::LONGEST_LOOK_M;
 use crate::exec::nav::{NoWay, order_flight, safe_unit_toward, travel_into_reach, travel_point_multihop};
 use crate::exec::route::come_to_rest;
 use crate::fuel::{BINGO_FUEL, compute_fuel_headroom};
@@ -270,8 +271,11 @@ async fn cast_if_far(
     let here = parse_vec3(&ship["position"]).context("ship position unavailable")?;
     let is_far = norm(sub(point, here)) > over_m;
     if is_far {
-        // An order to load fuel can hold up the goods of a loot until the game refuses it, which takes 10 s.
-        see_emptied(client, None, ctx).await?;
+        // An order to load fuel can hold up the goods of a loot until the game refuses it, which takes 10 s. The ship
+        // turns for the cast meanwhile. That flight ends before the plot, because the game aims a cast from there.
+        let ahead = add(here, scale(safe_unit_toward(here, point), LONGEST_LOOK_M));
+        see_emptied(client, Some(toward(ahead)), ctx).await?;
+        let _ = client.call("stop", json!({})).await;
         let landing = add(point, scale(safe_unit_toward(point, here), short_m));
         let baseline = ctx.baseline_hull_damage;
         Box::pin(cast_near(client, None, Some(landing), None, refuel, baseline, options)).await?;
@@ -1093,6 +1097,24 @@ mod tests {
             let leaped_s = game.engaged[0].0;
             assert!(leaped_s < most_s, "goods after {emptied_s} s, answers {gap_s} s apart: on after {leaped_s:.2} s");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_ship_has_turned_for_a_cast_when_the_goods_are_aboard() {
+        let (here, field) = ([500_000.0, 0.0, 0.0], [128.0e9, 0.0, 0.0]);
+        let home = add(field, [0.0, 0.0, 100_000.0]);
+        let mut game = LeapGame::new(here, field, 72.0);
+        game.wrecks = vec![("beside", "Spawn Container", add(here, [0.0, 1_000.0, 0.0]))];
+        let out = round_with(&mut game, &[field], home, RunOptions::default()).await;
+        assert_eq!((&game.looted[..], &game.casts[..]), (&["beside"][..], &[field][..]), "{out}");
+        // The game answers the loot after 3.8 s and empties the wreck 3 s later. The turn takes 3 s.
+        let set_out_s = game.landed_s - CAST_S;
+        assert!(set_out_s < 8.0, "set out after {set_out_s:.2} s");
+        let (_, landed) = game.flown_from.iter().find(|(at_s, _)| *at_s > game.landed_s).unwrap();
+        let off_m = norm(sub(*landed, field));
+        assert!(off_m < 100.0, "landed {off_m:.0} m off");
+        let far_m = game.longest_flight_m;
+        assert!(far_m < 200_000.0, "a flight to a point {far_m:.0} m away, which the game may not take");
     }
 
     #[tokio::test(start_paused = true)]

@@ -567,7 +567,7 @@ pub(crate) struct LeapGame {
     plotted: Option<Plot>,
     /// Where the ship was as it plotted the cast to a point that is under way.
     cast_from: Option<Vec3>,
-    /// The way of the last plotted cast, and when the nose will be on it.
+    /// The way that the last plotted cast or guided flight has turned the nose to, and when it will be on it.
     cast_way: Vec3,
     lined_up_s: f64,
     /// When and where the cast under way lands.
@@ -1262,6 +1262,9 @@ impl LeapGame {
                 if !self.held {
                     self.steered_to = line;
                     self.steer(line);
+                }
+                if dot(self.nose, line) > 0.99 {
+                    self.cast_way = line;
                 }
                 let closing = dot(self.velocity, line);
                 if norm(to) <= gap.max(NEAREST_STOP_M) + closing.max(0.0) * tau / 2.0 {
