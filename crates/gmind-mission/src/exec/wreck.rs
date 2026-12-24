@@ -58,6 +58,9 @@ use tokio::time::Instant;
 
 /// Default fuel reserve floor (kg) maintained before launching out to a lookout.
 pub const DEFAULT_FUEL_FLOOR_KG: f64 = 350.0;
+/// Default room for a loot. Of some 500 loots the biggest brought 15 m3, apart from an Emergency Container, which takes
+/// 100. A hold full of goods to keep has little to throw out, so asking for more than a loot needs costs a throw at each.
+const DEFAULT_ROOM_M3: f64 = 20.0;
 /// Default nearby pre-loot sweep radius (m).
 pub const DEFAULT_NEARBY_WRECK_SWEEP_M: f64 = 160_000.0;
 /// Distance threshold (m) above which a cast leg beats multi-hop Leap.
@@ -701,7 +704,7 @@ pub async fn execute_wreck_round(
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     let mut round = Round {
-        room_m3: params.room.unwrap_or(60.0),
+        room_m3: params.room.unwrap_or(DEFAULT_ROOM_M3),
         standoff_m: params.standoff_m.unwrap_or(DEFAULT_LOOT_STANDOFF_M),
         refuel: params.refuel != Some(false),
         fuel_floor_kg: params.fuel_floor_kg.unwrap_or(DEFAULT_FUEL_FLOOR_KG),
@@ -1321,7 +1324,7 @@ mod tests {
         // Two scans at the lookout, one before the ship sets out for it, and one beside it when it is out of view again.
         for (what, beside_m, room_m3, scans, loots, cans) in [
             ("beside one that is always in view", 120.0, None, 3, 2, 0),
-            ("beside one whose loot has filled the hold", 120.0, Some(70.0), 4, 3, 1),
+            ("beside one whose loot has filled the hold", 120.0, Some(40.0), 4, 3, 1),
             ("far from any other", -150_000.0, None, 4, 3, 0),
         ] {
             let mut game = LeapGame::new([500_000.0, 0.0, 0.0], garden, 72.0);
@@ -1376,8 +1379,8 @@ mod tests {
     async fn wreck_round_visits_each_wreck_once_and_none_of_the_cans_it_threw_out() {
         let here = [500_000.0, 0.0, 0.0];
         let beside = |km: f64| add(here, [0.0, 1_000.0 * km, 0.0]);
-        // Each one looted takes up the room that the next one needs, unless there was enough to throw out for two.
-        for (room_m3, junk, cans) in [(70.0, 0, 3), (142.0, 3, 2)] {
+        // Each one looted takes up 24 m3. The hold has room for one of them, for two, or for three, but is full of junk.
+        for (room_m3, junk, cans) in [(40.0, 0, 3), (66.0, 0, 1), (82.0, 3, 2)] {
             let mut game = LeapGame::new(here, [0.0; 3], 0.0);
             game.wrecks = vec![
                 ("first", "Spawn Container", beside(0.3)),

@@ -24,7 +24,7 @@ const LOOKS_PER_QUESTION: usize = 20;
 const QUESTIONS: usize = 6;
 /// How much room a ship makes when a loot needs some, as a multiple of what that loot needs. The loots after it then find
 /// room as well: a throw takes 3 s, and the game allows five in 5 minutes.
-const SPARE_ROOM: f64 = 1.5;
+const SPARE_ROOM: f64 = 3.0;
 
 /// Strict allowlist of bulky, easily-replaced junk that may be jettisoned to free cargo room for
 /// valuable salvage (rare loot, lenses, salves, fuel, and modules are never on this list).
@@ -997,6 +997,21 @@ mod tests {
         assert_eq!(orders, ["loot", "jettison", "loot"]);
         let thrown = client.history().iter().find(|call| call.command == "jettison").unwrap();
         assert_eq!(thrown.arguments["item_ids"], json!([9]), "80 m3 are enough for one that does not fit");
+    }
+
+    #[tokio::test]
+    async fn a_loot_that_lacks_room_gets_three_times_what_it_needs() {
+        let mut client = MockClient::new();
+        seed_clean(&mut client);
+        let hold = json!({"container_id": 1, "capacity": 500.0, "free": 10.0, "dedicated": false});
+        let junk = [1, 2, 3, 4].map(|id| json!({"item_id": id, "type_name": "Debris", "quantity": 1.0, "volume": 20.0}));
+        client.set_default("list_cargo", json!({"containers": [hold], "items": junk}));
+        client.set_default("jettison", json!({"issued": true}));
+        client.set_default("loot", json!({"taken": 1}));
+        let opts = fast_opts();
+        loot_with_room(&mut client, "wreck", 20.0, &mut ExecContext::new(0.0, &opts)).await.unwrap().unwrap();
+        let thrown = client.history().iter().find(|call| call.command == "jettison").unwrap();
+        assert_eq!(thrown.arguments["item_ids"], json!([1, 2, 3]));
     }
 
     #[tokio::test]
