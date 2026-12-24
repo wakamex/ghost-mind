@@ -37,7 +37,7 @@ use crate::exec::laid_cast::LEFT_BEHIND;
 use crate::exec::leap::{LEAPING_MPS, LeapLeg, LegState};
 use crate::exec::nav::{DetourQuery, DetourReply, flight_end};
 use crate::exec::pace::SOON;
-use crate::exec::repair::{has_repair_unit, idle_repair_unit, wants_repair};
+use crate::exec::repair::{has_repair_unit, idle_repair_unit, is_damaged, running_repair_unit, wants_repair};
 use crate::fuel::{
     BINGO_FUEL, FUEL_HEADROOM_LOG_INTERVAL, FuelHeadroom, RECIPE_FIELD_FUEL_ID, RECIPE_OXIDISER_ID,
     compute_fuel_headroom,
@@ -89,6 +89,8 @@ const CALLED_OFF: &str = "called off";
 /// How far the place of a flight may move until it is another flight. Where a body stands is read better the
 /// slower the ship gets, and each new order starts the flight anew.
 const SAME_FLIGHT_M: f64 = 5.0;
+/// How often the loop looks for a repair unit that was left on. One that is told to stop still ends its run of up to 13 s.
+const STOP_REPAIR_TICKS: u64 = 16;
 
 /// Runs the daemon on `client` until it is asked to stop or to hand over, or loses the connection or the lease.
 ///
@@ -830,6 +832,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 "dt_s": at.elapsed().as_secs_f64(),
             });
             options.log_decision("repair", what);
+            // The unit may have ended its last run with that.
+            self.polls.forget_abilities();
         }
         if !self.escape.active
             && self.signals.take_scan_finished()
@@ -1363,16 +1367,27 @@ impl<'a, G: GhostClient> Session<'a, G> {
     }
 
     /// Has the hull repaired at rest, between two steps and during an escape. During a step its own looks see to that.
+    /// Stops a unit that was left on, since every run takes fuel, also with a whole hull.
     fn watch_hull(&mut self, tick: &mut Tick) {
         // A Leap has to be let go of on time.
-        let is_free = !self.signals.needs_answers() && !tick.world.ws.docked;
-        let can_run = self.polls.cached_abilities().is_some_and(|abilities| idle_repair_unit(abilities).is_some());
-        if is_free && can_run && wants_repair(&tick.world.snap) {
-            let why = format!("repair {:.0} points of hull damage", tick.world.snap.hull_damage);
-            tick.orders.push(own_order("P1:repair", ResourceSlot::RepairUnit, ShipCommand::RepairHull, why));
-            // The next look has to tell whether the unit runs now.
-            self.polls.forget_abilities();
+        if self.signals.needs_answers() || tick.world.ws.docked {
+            return;
         }
+        let Some(abilities) = self.polls.cached_abilities() else { return };
+        let snap = &tick.world.snap;
+        let (command, why) = if wants_repair(snap) && idle_repair_unit(abilities).is_some() {
+            (ShipCommand::RepairHull, format!("repair {:.0} points of hull damage", snap.hull_damage))
+        } else if !is_damaged(snap)
+            && self.ticks.is_multiple_of(STOP_REPAIR_TICKS)
+            && let Some(unit) = running_repair_unit(abilities)
+        {
+            (ShipCommand::StopRepair { module_id: unit.clone() }, "the repair unit runs with a whole hull".to_string())
+        } else {
+            return;
+        };
+        tick.orders.push(own_order("P1:repair", ResourceSlot::RepairUnit, command, why));
+        // The next look has to tell whether the unit runs now.
+        self.polls.forget_abilities();
     }
 
     /// Logs the fuel every few minutes and when it falls below what the way home takes. Of that, or of less than the next
@@ -1638,7 +1653,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let (takes_long, is_step) = (takes_long(&win), matches!(win.command, ShipCommand::ExecuteStep { .. }));
         // One such order at a time, and none beside a step from here: the loop books the answer, and a step keeps it from that.
         // The game's client would hold one to repair the hull back until then, and the loop with it.
-        let is_repair = matches!(win.command, ShipCommand::RepairHull);
+        let is_repair = win.resource == ResourceSlot::RepairUnit;
         if self.is_order_out() && (takes_long || is_step || is_repair) {
             self.step_waits |= is_step && !takes_long;
             return;

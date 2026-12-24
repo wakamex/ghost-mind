@@ -4252,6 +4252,27 @@ async fn a_ship_at_rest_repairs_its_hull_and_gives_the_lease_back_after_each_run
     assert_eq!((repairs(&game).len(), game.hull_damage()), (2, 0.0));
 }
 
+/// Every run takes charge and fuel, also with a whole hull.
+#[tokio::test(start_paused = true)]
+async fn a_repair_unit_that_was_left_on_is_stopped_once_the_hull_is_whole() {
+    for (tag, hull_damage, most_runs) in [("left_on", 0.0, 2), ("left_on_worn", 800.0, 4)] {
+        let (mut game, _) = game_at_rest();
+        (game.repair_unit, game.ship.hull_damage) = (Some(RepairUnit::left_on()), hull_damage);
+        watch_game(&mut game, tag, 90, None).await;
+        assert!(repairs(&game).len() <= most_runs && game.hull_damage() == 0.0, "{tag}: {:?}", repairs(&game));
+        assert_eq!(game.calls["deactivate_module"], 1, "{tag}");
+    }
+    // A unit that has just ended its last run is none of these, whenever that is. The ship has the charge for it after so long.
+    for charged_s in 1..=16 {
+        let (mut game, _) = game_at_rest();
+        (game.repair_unit, game.ship.hull_damage) = (Some(RepairUnit::default()), 100.0);
+        game.capacitor_mj = 225.0 - 2.0 * f64::from(charged_s);
+        let (_, log) = watch_game(&mut game, &format!("charged_after_{charged_s}"), 40, None).await;
+        let orders = named(&log, "arbiter").iter().filter(|order| order["goal_id"] == "P1:repair").count();
+        assert_eq!((orders, game.hull_damage()), (1, 0.0), "charged after {charged_s} s: {:?}", repairs(&game));
+    }
+}
+
 /// The client would hold the order back until that one is answered, and the daemon would not look meanwhile.
 #[tokio::test(start_paused = true)]
 async fn a_repair_waits_for_the_answer_of_a_machine_and_of_a_refuelling() {
@@ -4271,6 +4292,13 @@ async fn a_repair_waits_for_the_answer_of_a_machine_and_of_a_refuelling() {
         assert!(repairs(&game).len() == 1 && repairs(&game)[0] > from_s, "{tag}: {:?}", repairs(&game));
         assert!(game.time_s < 21.0, "{tag}: 20 ticks took {:.1} s", game.time_s);
     }
+
+    // So does the order to stop a unit that was left on, which is due after 16 s.
+    let (mut game, _) = game_at_rest();
+    (game.repair_unit, game.hold_slow_s) = (Some(RepairUnit::left_on()), 18.0);
+    printer(&mut game);
+    watch_game(&mut game, "left_on_prints", 20, Some(&print)).await;
+    assert!(game.time_s < 21.0, "20 ticks took {:.1} s", game.time_s);
 }
 
 #[tokio::test(start_paused = true)]

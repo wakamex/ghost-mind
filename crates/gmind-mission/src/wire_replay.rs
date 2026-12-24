@@ -435,6 +435,7 @@ fn ship_command_to_wire_calls(
         ShipCommand::RepairHull => {
             ["activate_module", "deactivate_module"].map(|order| (order, json!({"module_id": 1}))).to_vec()
         }
+        ShipCommand::StopRepair { module_id } => vec![("deactivate_module", json!({"module_id": module_id}))],
         ShipCommand::EngageTarget {
             target_ball_id,
             weapon_module_id,
@@ -468,6 +469,7 @@ fn command_label(cmd: &ShipCommand) -> &'static str {
         ShipCommand::CollectCraft { .. } => "CollectCraft",
         ShipCommand::StopMining => "StopMining",
         ShipCommand::RepairHull => "RepairHull",
+        ShipCommand::StopRepair { .. } => "StopRepair",
         ShipCommand::EngageTarget { .. } => "EngageTarget",
         ShipCommand::ExecuteStep { .. } => "ExecuteStep",
     }

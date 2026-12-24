@@ -4,6 +4,7 @@
 //! A run lasts 12 to 13 s. It takes 30 MJ as it begins and gives back up to 300 hull points as it ends. It goes on
 //! through flights and Leaps, and while a cast charges and forms, but the transit of a cast cuts it off.
 
+use crate::exec::pace::{Patience, SOON, up_to};
 use crate::runner::RunOptions;
 use crate::safety::SafetySnapshot;
 use gmind_client::GhostClient;
@@ -12,6 +13,9 @@ use serde_json::{Value, json};
 /// How full the capacitor is when a run may begin. A ship with a single Capacitor then keeps 85 MJ, twice what a Leap
 /// starts with, and one with two keeps 200 MJ. So an escape finds its charge, and so do a cast and most flights.
 const CHARGED: f64 = 0.9;
+/// How often a unit is told to stop. The game refuses that until it shows the unit running, which it does within 0.8 s of
+/// the start.
+const STOP_TRIES: usize = 8;
 
 /// The units that repair the hull of the ship itself, by the answer to `list_modules` or `list_abilities`. An "External
 /// Section Repair Unit" repairs others.
@@ -28,31 +32,48 @@ pub(crate) fn has_repair_unit(modules: &Value) -> bool {
 
 /// The id of a unit that can begin a run now, by the answer to `list_abilities`.
 pub(crate) fn idle_repair_unit(abilities: &Value) -> Option<&Value> {
-    let can_run = |unit: &&Value| {
+    unit_with(abilities, "activate_effect")
+}
+
+/// The id of a unit that runs, also when it has been told to stop at the end of the run.
+pub(crate) fn running_repair_unit(abilities: &Value) -> Option<&Value> {
+    unit_with(abilities, "deactivate_effect")
+}
+
+fn unit_with<'a>(abilities: &'a Value, usable: &str) -> Option<&'a Value> {
+    let has_it = |unit: &&Value| {
         let mut abilities = unit["abilities"].as_array().into_iter().flatten();
-        abilities.any(|ability| ability["ability"] == "activate_effect" && ability["usable"] == true)
+        abilities.any(|ability| ability["ability"] == usable && ability["usable"] == true)
     };
-    repair_units(abilities).find(can_run).map(|unit| &unit["module_id"])
+    repair_units(abilities).find(has_it).map(|unit| &unit["module_id"])
+}
+
+pub(crate) fn is_damaged(snap: &SafetySnapshot) -> bool {
+    snap.hull_damage > 0.5
 }
 
 /// Whether the hull is damaged and the capacitor full enough for a run.
 pub(crate) fn wants_repair(snap: &SafetySnapshot) -> bool {
     let is_charged = snap.capacitor_capacity > 0.0 && snap.capacitor >= CHARGED * snap.capacitor_capacity;
-    snap.hull_damage > 0.5 && is_charged
+    is_damaged(snap) && is_charged
 }
 
-/// Has the unit do one run if the hull [wants it](wants_repair). The orders take some 0.4 s, so this is not for a look at
-/// a Leap, which has to be let go of on time. A run that the game refuses is tried again at the next look.
+/// Has the unit do one run if the hull [wants it](wants_repair). The orders take about a second, so this is not for a look
+/// at a Leap, which has to be let go of on time. A run that the game refuses is tried again at the next look.
 pub(crate) async fn repair_hull(client: &mut impl GhostClient, snap: &SafetySnapshot, options: &RunOptions) {
     if !options.has_repair_unit || !wants_repair(snap) {
         return;
     }
     let Ok(abilities) = client.call("list_abilities", json!({})).await else { return };
     let Some(unit) = idle_repair_unit(&abilities).map(|id| json!({"module_id": id})) else { return };
-    if client.call("activate_module", unit.clone()).await.is_ok() {
-        // Switched off at once, it still ends this run. Left on, it would do one after the other, also with a whole hull.
-        let _ = client.call("deactivate_module", unit).await;
+    let started = client.call("activate_module", unit.clone()).await;
+    if !started.is_ok_and(|told| told["active"] == true) {
+        return;
     }
+    // Left on, it would do one run after the other, also with a whole hull. Told to stop, it still ends this one.
+    let pause = up_to(SOON, options.poll_interval);
+    let mut patience = Patience::new(STOP_TRIES, pause);
+    while patience.wait(client, &[], pause).await && client.call("deactivate_module", unit.clone()).await.is_err() {}
 }
 
 #[cfg(test)]
@@ -123,6 +144,15 @@ mod tests {
             let (runs, _) = wait(&mut game, 60, &RunOptions { has_repair_unit, ..options }).await;
             assert_eq!((runs.len(), game.calls.get("list_abilities")), (0, None), "{hull_damage} of damage");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_that_comes_to_nothing_is_followed_by_no_order_to_stop() {
+        let (mut game, options) = worn(100.0);
+        game.landed_s = 0.0;
+        let (runs, _) = wait(&mut game, 5, &options).await;
+        assert!(runs.is_empty() && game.calls["activate_module"] > 1, "{runs:?}, {:?}", game.calls);
+        assert_eq!(game.calls.get("deactivate_module"), None);
     }
 
     #[test]

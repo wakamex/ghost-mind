@@ -151,6 +151,8 @@ const REPAIR_ID: u64 = 112;
 const RUN_S: f64 = 12.5;
 const RUN_MJ: f64 = 30.0;
 pub(crate) const RUN_HP: f64 = 300.0;
+/// How long after its start the game shows the unit running, and only then it takes the order to switch it off.
+const RUNS_SHOWN_S: f64 = 0.8;
 const SWING_S: f64 = 0.2;
 const HOLE_M: f64 = 12.0;
 const PIECE_S: f64 = 8.0;
@@ -302,7 +304,15 @@ pub(crate) struct RepairUnit {
     pub runs: Vec<f64>,
     ends_s: Option<f64>,
     is_on: bool,
+    on_since_s: f64,
     repaired: f64,
+}
+
+impl RepairUnit {
+    /// One that somebody has switched on before.
+    pub fn left_on() -> Self {
+        Self { is_on: true, on_since_s: -RUNS_SHOWN_S, ..Self::default() }
+    }
 }
 
 /// What the casts from laid Torches go by.
@@ -933,25 +943,31 @@ impl LeapGame {
     }
 
     fn repair_reply(&mut self, command: &str, args: &Value) -> Option<Result<Value>> {
-        let runs = self.repair_unit.as_ref()?.ends_s.is_some();
+        let unit = self.repair_unit.as_ref()?;
+        let shows_run = unit.ends_s.is_some() && self.time_s >= unit.on_since_s + RUNS_SHOWN_S;
         match command {
             "list_abilities" | "list_modules" => {
                 let mut told = self.mock.answer(command, args.clone()).unwrap();
                 let name = "Section Repair Unit (SRU)";
                 told["modules"].as_array_mut().unwrap().push(json!({
                     "module_id": REPAIR_ID, "name": name, "type_name": name, "online": true, "slot_online": true,
-                    "abilities": [{"ability": "activate_effect", "commands": ["activate_module"], "usable": !runs}]
+                    "abilities": [
+                        {"ability": "activate_effect", "commands": ["activate_module"], "usable": !shows_run},
+                        {"ability": "deactivate_effect", "commands": ["deactivate_module"], "usable": shows_run},
+                    ]
                 }));
                 Some(Ok(told))
             }
             "activate_module" | "deactivate_module" if args["module_id"] == REPAIR_ID => {
                 assert!(!self.leaping(), "{command} of the repair unit in the middle of a Leap at {:.1} s", self.time_s);
                 let is_on = command == "activate_module";
-                if !is_on && !runs {
-                    return Some(Err(anyhow!(GameError::new(-32000, "game_error", "not_active"))));
+                if !is_on && !shows_run {
+                    return Some(Err(anyhow!(GameError::new(-32000, "game_error", "The module is not active"))));
                 }
                 // The game takes the order also while it holds the ship after a landing, but then nothing comes of it.
-                self.repair_unit.as_mut()?.is_on = is_on && !self.taken();
+                let (is_on, now) = (is_on && !self.taken(), self.time_s);
+                let unit = self.repair_unit.as_mut()?;
+                (unit.is_on, unit.on_since_s) = (is_on, if is_on { now } else { unit.on_since_s });
                 self.run_repair_unit();
                 let runs = self.repair_unit.as_ref()?.ends_s.is_some();
                 Some(Ok(json!({"active": runs, "issued": true, "pending": false})))

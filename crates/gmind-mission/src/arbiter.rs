@@ -150,6 +150,10 @@ pub enum ShipCommand {
     StopMining,
     /// One run of the unit that repairs the hull.
     RepairHull,
+    /// Has that unit stop at the end of its run.
+    StopRepair {
+        module_id: Value,
+    },
     /// Policy-gated defensive engagement (`lock_target` + `select_target` + `activate_module`), or with a weapon
     /// that the pilot aims, one shot along a lead when the weapon can fire (`fire_weapon`).
     /// Only emitted when `fight_back` is explicitly enabled and `DuelAssessment::gate_pass` holds.
@@ -1648,6 +1652,9 @@ pub(crate) async fn execute_arbiter_command(
         ShipCommand::RepairHull => {
             repair_hull(client, &world.snap, options).await;
             Ok(Value::Null)
+        }
+        ShipCommand::StopRepair { module_id } => {
+            client.call("deactivate_module", json!({"module_id": module_id})).await
         }
         ShipCommand::EngageTarget {
             target_ball_id,
