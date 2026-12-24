@@ -17,8 +17,11 @@
 //! The lookouts can lie in any number of wreck fields. A cast takes about the same fuel at any distance, so the ship
 //! goes from field to field and comes home after the last one that the fuel covers. A wreck that takes a cast waits
 //! while a lookout ahead is nearer to it, because it may be within Leap reach from there, and until the fuel covers the
-//! lookouts ahead as well. That can be 10 minutes after the round saw it, and the game may have put out other wrecks
-//! since. So the round scans toward it once more before it casts there.
+//! lookouts ahead as well.
+//!
+//! About once an hour the game exchanges all wrecks of a system, also in the middle of a round. So before the ship sets
+//! out for one that is out of view, the round scans toward it once more. And some 20 of 340 wrecks never came into view
+//! without a scan, although the ship was beside them, so it scans there too.
 //!
 //! A lookout or wreck that no cast or flight reaches is left out. After any other error or an escape, a round goes on
 //! with the lookouts and the wrecks that it still had ahead. When the daemon would end it, after an attack or an error
@@ -287,7 +290,7 @@ async fn merge_stacks(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) 
 }
 
 /// A wreck still to visit.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Wreck {
     kind: String,
     position: Vec3,
@@ -309,6 +312,8 @@ struct Round {
     cast_over_m: f64,
     nearby_m: f64,
     scanner: Option<Value>,
+    /// The ids of all that was in view at the last look that the game answered.
+    in_view: HashSet<String>,
     so_far: SoFar,
     /// What the fuel does not cover, and why.
     low_fuel: Option<(String, String)>,
@@ -353,14 +358,9 @@ impl Round {
             .then(|| format!("the fuel does not cover it: {aboard_kg:.0} kg aboard, {needed_kg:.0} kg needed"))
     }
 
-    /// Adds what can be looted within `range_m` to the wrecks to visit. The game leaves emptied
-    /// wrecks out of this list. Returns the ids of all that is in view, if the game tells.
-    async fn look_around(
-        &mut self,
-        client: &mut impl GhostClient,
-        range_m: f64,
-        ctx: &ExecContext<'_>,
-    ) -> Option<HashSet<String>> {
+    /// Sees what is in view, and adds what can be looted within `range_m` to the wrecks to visit. The game leaves
+    /// emptied wrecks out of this list.
+    async fn look_around(&mut self, client: &mut impl GhostClient, range_m: f64, ctx: &ExecContext<'_>) -> Option<()> {
         let ship = client.call("get_ship_state", json!({})).await.ok()?;
         let here = parse_vec3(&ship["position"])?;
         let overview = client.call("list_overview", json!({"lootable_only": true, "limit": 100})).await.ok()?;
@@ -413,7 +413,8 @@ impl Round {
                 self.so_far.to_visit.insert(id, wreck);
             }
         }
-        Some(objects.iter().filter_map(|obj| parse_id_string(&obj["ball_id"])).collect())
+        self.in_view = objects.iter().filter_map(|obj| parse_id_string(&obj["ball_id"])).collect();
+        Some(())
     }
 
     /// Scans from `here` toward `place` and looks whenever something comes into view, until the wreck `wanted` does.
@@ -435,8 +436,8 @@ impl Round {
         loop {
             let news = ["scan_finished", "object_added"];
             let event = ctx.watch(client, &news, ends - Instant::now(), "scanning").await?.unwrap_or_default();
-            let in_view = self.look_around(client, f64::INFINITY, ctx).await.unwrap_or_default();
-            if wanted.is_some_and(|id| in_view.contains(id)) {
+            self.look_around(client, f64::INFINITY, ctx).await;
+            if wanted.is_some_and(|id| self.in_view.contains(id)) {
                 return Ok(false);
             }
             if event["event"] != "object_added" {
@@ -445,21 +446,54 @@ impl Round {
         }
     }
 
-    /// Whether a wreck seen before is no longer there. That it is out of view says nothing, because all that a scan
-    /// shows drops out of view some seconds later. But a scan toward it shows it again, unless it is farther than
-    /// its kind shows: small wrecks do not show from as far as others.
+    /// Whether a wreck seen before is no longer there, which leaves it out. That it is out of view says nothing, because
+    /// all that a scan shows drops out of view some seconds later. But a scan toward it shows it again, unless it is
+    /// farther than its kind shows: small wrecks do not show from as far as others.
     async fn has_gone(
         &mut self,
         client: &mut impl GhostClient,
         here: Vec3,
         id: &str,
+        wreck: &Wreck,
         ctx: &mut ExecContext<'_>,
     ) -> Result<bool> {
-        let Wreck { ref kind, position, .. } = self.so_far.to_visit[id];
-        let shows_from_here = self.so_far.shown_m.get(kind).is_some_and(|far_m| norm(sub(position, here)) <= *far_m);
-        Ok(self.scanner.is_some()
-            && shows_from_here
-            && self.scan_toward(client, here, position, Some(id), ctx).await?)
+        let far_m = self.so_far.shown_m.get(&wreck.kind).copied().unwrap_or_default();
+        let is_gone = self.scanner.is_some()
+            && norm(sub(wreck.position, here)) <= far_m
+            && self.scan_toward(client, here, wreck.position, Some(id), ctx).await?;
+        if is_gone {
+            let why = format!("a scan no longer shows the {}", wreck.kind);
+            self.note(ctx, |so_far| {
+                so_far.to_visit.remove(id);
+                so_far.finds.left_out.push(why);
+            });
+        }
+        Ok(is_gone)
+    }
+
+    /// Loots `wreck` beside the ship. Some show only while a scan runs, even from here, and drop out of view a second or
+    /// more later. So when the game does not list it, the ship scans toward it and tries once again.
+    async fn loot(
+        &mut self,
+        client: &mut impl GhostClient,
+        id: &str,
+        wreck: &Wreck,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<()> {
+        // An order to a printer could hold the loot back until the wreck is out of view again.
+        let _looks = NeedsAnswers::new(ctx.options.signals.as_ref());
+        let mut looted = loot_with_room(client, id, self.room_m3, ctx).await?;
+        if looted.as_ref().is_err_and(|error| error.to_string().contains("No object")) {
+            let here = ctx.look(client, "looting wrecks").await?.position.unwrap_or(wreck.position);
+            if self.has_gone(client, here, id, wreck, ctx).await? {
+                return Ok(());
+            }
+            looted = loot_with_room(client, id, self.room_m3, ctx).await?;
+        }
+        if looted.is_ok() {
+            self.note(ctx, |so_far| so_far.finds.total_looted += 1);
+        }
+        Ok(())
     }
 
     /// Puts a wreck off, because raiders could kill the ship there. One that was put off before is given up.
@@ -575,16 +609,14 @@ impl Round {
                 }
                 break;
             }
-            let is_gone = by_cast && self.has_gone(client, here, &id, ctx).await?;
-            let wreck = self.so_far.to_visit.remove(&id).expect("chosen from there");
-            if is_gone {
-                let why = format!("a scan no longer shows the {}", wreck.kind);
-                self.note(ctx, |so_far| so_far.finds.left_out.push(why));
+            let wreck = self.so_far.to_visit[&id].clone();
+            if !self.in_view.contains(&id) && self.has_gone(client, here, &id, &wreck, ctx).await? {
                 continue;
             }
             // Never found again, because a wreck that cannot be looted stays in view.
             ctx.emptied_containers.insert(id.clone());
             self.note(ctx, |so_far| {
+                so_far.to_visit.remove(&id);
                 so_far.finds.new_wrecks += usize::from(wreck.spawned);
                 so_far.finds.visited.push(id.clone());
             });
@@ -609,12 +641,8 @@ impl Round {
                 self.put_off(id, &raid, ctx);
                 continue;
             }
-            if loot_with_room(client, &id, self.room_m3, ctx).await? {
-                self.note(ctx, |so_far| so_far.finds.total_looted += 1);
-            }
-            if self.nearby_m > 0.0 {
-                self.look_around(client, self.nearby_m, ctx).await;
-            }
+            self.loot(client, &id, &wreck, ctx).await?;
+            self.look_around(client, self.nearby_m, ctx).await;
         }
         Ok(())
     }
@@ -635,6 +663,7 @@ pub async fn execute_wreck_round(
         cast_over_m: params.cast_over_m.unwrap_or(DEFAULT_CAST_OVER_M),
         nearby_m: params.nearby_m.unwrap_or(DEFAULT_NEARBY_WRECK_SWEEP_M),
         scanner: None,
+        in_view: HashSet::new(),
         so_far: ctx.options.progress.get(),
         low_fuel: None,
     };
@@ -1120,6 +1149,62 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_wreck_that_only_a_scan_shows_is_looted_while_it_does() {
+        let garden = [128.0e9, 0.0, 0.0];
+        // Two scans at the lookout, one before the ship sets out for it, and one beside it when it is out of view again.
+        for (what, beside_m, room_m3, scans, loots, cans) in [
+            ("beside one that is always in view", 120.0, None, 3, 2, 0),
+            ("beside one whose loot has filled the hold", 120.0, Some(70.0), 4, 3, 1),
+            ("far from any other", -150_000.0, None, 4, 3, 0),
+        ] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], garden, 72.0);
+            let wreck = |id, m: f64| (id, "Spawn Container", add(garden, [m, 0.0, 200_000.0]));
+            game.wrecks = vec![wreck("listed", 0.0), wreck("veiled", beside_m)];
+            (game.veiled, game.room_m3) = (vec!["veiled"], room_m3);
+            // An order to a printer could hold the loot back until the wreck is out of view again.
+            let signals = Arc::clone(&game.signals);
+            game.on_loot = Some(Box::new(move || assert!(signals.needs_answers())));
+            let options = RunOptions { signals: Some(Arc::clone(&game.signals)), ..RunOptions::default() };
+            let out = round_with(&mut game, &[garden], garden, options).await;
+            assert_eq!((&game.looted[..], &out["left_out"]), (&["listed", "veiled"][..], &json!([])), "{what}: {out}");
+            assert_eq!((game.scans.len(), game.calls["loot"], game.cans.len()), (scans, loots, cans), "{what}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_sets_out_for_no_wreck_that_has_been_exchanged() {
+        let garden = [128.0e9, 0.0, 0.0];
+        let wreck = |id, km: f64| (id, "Spawn Container", add(garden, [0.0, 0.0, 1_000.0 * km]));
+        for (what, was_in_view, exchanged_s, visited) in [
+            ("on the way to the first", false, 60.0, &["first"][..]),
+            ("on the way to the first, while the second was in view", true, 60.0, &["first"]),
+            ("on the way to the second", false, 135.0, &["first", "second"]),
+        ] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], garden, 72.0);
+            game.wrecks = vec![wreck("first", 100.0), wreck("second", 250.0)];
+            game.exchanges = vec![(exchanged_s, vec![wreck("first", 100.0)])];
+            game.hidden = vec!["second"];
+            game.fleeting = if was_in_view { vec![] } else { vec!["second"] };
+            let out = round(&mut game, &[garden], garden).await;
+            assert_eq!((&game.looted[..], &out["visited"]), (&["first"][..], &json!(visited)), "{what}: {out}");
+            assert_eq!(out["left_out"], json!(["a scan no longer shows the Miner Wreck"]), "{what}");
+            // Two scans at the lookout, one before the ship sets out for the second, and one where that has been.
+            assert_eq!((game.scans.len(), game.calls["loot"]), (2 + visited.len(), visited.len()), "{what}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_also_loots_what_comes_into_view_only_beside_another_wreck() {
+        let garden = [128.0e9, 0.0, 0.0];
+        let wreck = |id, km: f64| (id, "Spawn Container", add(garden, [0.0, 0.0, 1_000.0 * km]));
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], garden, 72.0);
+        game.wrecks = vec![wreck("first", 200.0), wreck("too far for a scan", 250.0)];
+        (game.hidden, game.scan_reach_m) = (vec!["too far for a scan"], 220_000.0);
+        let out = round(&mut game, &[garden], garden).await;
+        assert_eq!(game.looted, ["first", "too far for a scan"], "{out}");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn wreck_round_visits_each_wreck_once_and_none_of_the_cans_it_threw_out() {
         let here = [500_000.0, 0.0, 0.0];
         let beside = |km: f64| add(here, [0.0, 1_000.0 * km, 0.0]);
@@ -1357,6 +1442,7 @@ mod tests {
             cast_over_m: DEFAULT_CAST_OVER_M,
             nearby_m: DEFAULT_NEARBY_WRECK_SWEEP_M,
             scanner: None,
+            in_view: HashSet::new(),
             so_far: SoFar { to_visit, ..SoFar::default() },
             low_fuel: None,
         };

@@ -517,7 +517,7 @@ pub(crate) async fn execute_step(
                     left = Some(why);
                     continue;
                 }
-                if on_heap(|| crate::exec::dock::loot_with_room(client, &ball_id, min_room_m3, &mut ctx)).await? {
+                if on_heap(|| crate::exec::dock::loot_with_room(client, &ball_id, min_room_m3, &mut ctx)).await?.is_ok() {
                     looted += 1;
                     // Where it lay tells what left it, such as a raider that a drill destroyed there.
                     let at = place_of(client, &ball_id).await.ok().flatten();

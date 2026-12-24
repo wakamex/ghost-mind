@@ -234,8 +234,9 @@ async fn an_interrupted_wreck_round_goes_on_where_it_was() {
                 ("beyond", "Spawn Container", place(0.0, 500_000.0)),
                 ("aside", "Spawn Container", place(-90_000.0, 400_000.0)),
             ];
-            // Only a scan shows these from afar.
+            // Only a scan shows these from afar, and one also from close by.
             game.hidden = vec!["south", "beyond"];
+            game.veiled = vec!["aside"];
             game
         },
         away: AWAY,
@@ -245,7 +246,7 @@ async fn an_interrupted_wreck_round_goes_on_where_it_was() {
             looted.dedup();
             // It leaves out the one that it was at or on its way to, and scans again where it was interrupted.
             let is_all = looted.len() == game.looted.len() && looted.len() >= 3;
-            json!([is_all, game.scans.len() <= 6, is_at(game, HERE, 1_000.0)])
+            json!([is_all, game.scans.len() <= 8, is_at(game, HERE, 1_000.0)])
         },
     })
     .await;

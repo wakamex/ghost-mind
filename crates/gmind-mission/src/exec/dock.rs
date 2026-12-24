@@ -117,13 +117,13 @@ pub async fn make_loot_room(
 }
 
 /// Loots `target`, and makes room for `min_room_m3` before that. When the loot does not fit, it makes more room and tries
-/// once again. Returns whether the game has done it.
+/// once again. Returns the game's answer.
 pub async fn loot_with_room(
     client: &mut impl GhostClient,
     target: &str,
     min_room_m3: f64,
     ctx: &mut ExecContext<'_>,
-) -> Result<bool> {
+) -> Result<Result<Value>> {
     make_loot_room(client, min_room_m3, ctx).await?;
     let loot = json!({"ball_id": target});
     let mut looted = ctx.order(client, "loot", loot.clone(), "looting").await?;
@@ -132,7 +132,7 @@ pub async fn loot_with_room(
     {
         looted = ctx.order(client, "loot", loot, "looting").await?;
     }
-    Ok(looted.is_ok())
+    Ok(looted)
 }
 
 /// Default Ghost Protocol type ID for D-Fuel (primary fuel).
@@ -938,7 +938,7 @@ mod tests {
         client.set_default("jettison", json!({"issued": true}));
         let opts = fast_opts();
         let mut ctx = ExecContext::new(0.0, &opts);
-        assert!(loot_with_room(&mut client, "wreck", 60.0, &mut ctx).await.unwrap());
+        loot_with_room(&mut client, "wreck", 60.0, &mut ctx).await.unwrap().unwrap();
         let orders: Vec<_> = client.history().iter().map(|call| &call.command[..]).collect();
         let orders: Vec<_> = orders.into_iter().filter(|name| ["loot", "jettison"].contains(name)).collect();
         assert_eq!(orders, ["loot", "jettison", "loot"]);

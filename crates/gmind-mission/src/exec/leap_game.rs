@@ -93,6 +93,8 @@ pub const SCAN_S: f64 = 7.2;
 const FOUND_S: f64 = 1.1;
 /// Time after which some of that is gone again.
 const FLEETING_S: f64 = 3.3;
+/// And for how long one that nothing else shows, at the least.
+const VEILED_S: f64 = 1.1;
 const SHOWN_M: f64 = 300_000.0;
 /// How close the ship has to come to what only a scan shows from afar.
 const HIDDEN_SHOWN_M: f64 = 67_000.0;
@@ -357,14 +359,18 @@ pub(crate) struct LeapGame {
     /// The wrecks to find and loot, and those that take their place at a time, the next ones first.
     pub wrecks: Wrecks,
     pub exchanges: Vec<(f64, Wrecks)>,
-    /// Ids of the wrecks that only a scan shows from afar, and of those it shows for `FLEETING_S`.
+    /// Ids of the wrecks that only a scan shows from afar, of those it shows for `FLEETING_S`, and of those that nothing
+    /// else shows from close by either.
     pub hidden: Vec<&'static str>,
     pub fleeting: Vec<&'static str>,
+    pub veiled: Vec<&'static str>,
     /// How far a scan shows the hidden ones, and from when on scans fail, as they do without energy.
     pub scan_reach_m: f64,
     pub scans_fail_from_s: f64,
     /// When each scan started, and where it was aimed, which is 0 for along the nose.
     pub scans: Vec<(f64, Vec3)>,
+    /// What happens at every loot.
+    pub on_loot: Option<Box<dyn Fn()>>,
     /// Ids looted, in order, and those that cannot be, which the game shows all the same.
     pub looted: Vec<&'static str>,
     pub sealed: Vec<&'static str>,
@@ -668,6 +674,8 @@ impl LeapGame {
             wrecks: Vec::new(),
             exchanges: Vec::new(),
             hidden: Vec::new(),
+            veiled: Vec::new(),
+            on_loot: None,
             fleeting: Vec::new(),
             scan_reach_m: f64::INFINITY,
             scans_fail_from_s: f64::INFINITY,
@@ -1010,11 +1018,13 @@ impl LeapGame {
 
     fn shows(&self, wreck: &(&'static str, &'static str, Vec3)) -> bool {
         let distance_m = norm(sub(wreck.2, self.position));
-        let in_view = if self.hidden.contains(&wreck.0) {
+        let is_veiled = self.veiled.contains(&wreck.0);
+        let in_view = if is_veiled || self.hidden.contains(&wreck.0) {
             let shown_s = self.time_s - self.scan_since_s - FOUND_S;
-            let fleeting = self.fleeting.contains(&wreck.0);
-            distance_m <= HIDDEN_SHOWN_M
-                || (distance_m <= self.scan_reach_m && shown_s >= 0.0 && (!fleeting || shown_s < FLEETING_S))
+            let fleeting = self.fleeting.contains(&wreck.0).then_some(FLEETING_S);
+            let shows_for_s = if is_veiled { VEILED_S } else { fleeting.unwrap_or(f64::INFINITY) };
+            (!is_veiled && distance_m <= HIDDEN_SHOWN_M)
+                || (distance_m <= self.scan_reach_m && (0.0..shows_for_s).contains(&shown_s))
         } else {
             distance_m <= SHOWN_M
         };
@@ -1263,7 +1273,7 @@ impl LeapGame {
         self.burn();
         let scanned_s = self.time_s - self.scan_since_s;
         if (scanned_s - FOUND_S).abs() < STEP_S / 2.0 {
-            self.events.extend(self.hidden.iter().map(|_| "object_added"));
+            self.events.extend(self.hidden.iter().chain(&self.veiled).map(|_| "object_added"));
         }
         let reeling_s = self.reel.as_ref().map(|(_, since_s)| self.time_s - since_s);
         let is_casting = matches!(self.cast_phase(), Some(("charge" | "formation", _)));
@@ -1765,7 +1775,9 @@ impl LeapGame {
             "loot" => {
                 let id = args["ball_id"].as_str().unwrap();
                 assert!(self.cans.iter().all(|can| can.0 != id), "looted {id}, which we threw out");
-                let &(id, _, position) = self.wrecks.iter().find(|w| w.0 == id).unwrap();
+                let Some(&(id, _, position)) = self.wrecks.iter().find(|w| w.0 == id && self.shows(w)) else {
+                    return Some(Err(no_object(id)));
+                };
                 if norm(sub(position, self.position)) > LOOT_REACH_M {
                     return Some(Err(anyhow!(GameError::new(-32000, "too_far", "too far to loot"))));
                 }
@@ -1774,6 +1786,9 @@ impl LeapGame {
                     return Some(Err(anyhow!(GameError::new(-32000, "refused", "The game refused it"))));
                 }
                 self.looted.push(id);
+                if let Some(on_loot) = &self.on_loot {
+                    on_loot();
+                }
                 self.junk.push(self.looted.len() as u64);
                 json!({"contents": ["Feral Data"]})
             }
@@ -2023,8 +2038,9 @@ async fn call_on(link: &mut impl Reach, command: &str, arguments: Value) -> Resu
     take_requests(link, 1).await;
     let held_s = link.on(|game, _| game.holds_back_s(command));
     pass_on(link, held_s).await;
-    // A Leap engages at once, and the game answers when the ship shows it. A printer is as quick.
-    let is_at_once = matches!(command, "activate_module" | "start_job" | "collect_output");
+    // A Leap engages at once, and the game answers when the ship shows it. A printer is as quick, and only a wreck that is
+    // in view when the order comes can be looted.
+    let is_at_once = matches!(command, "activate_module" | "start_job" | "collect_output" | "loot");
     pass_on(link, if is_at_once { 0.0 } else { takes_s }).await;
     hear(link).await?;
     let reply = link.on(|game, wire| {
