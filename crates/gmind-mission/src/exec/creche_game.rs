@@ -93,6 +93,8 @@ pub(crate) struct Outfit {
     pub sides_tried: Vec<String>,
     /// Places of the boxes of the hull.
     pub hull: Vec<Vec3>,
+    /// The words in which the game refuses to merge the ship with an Assembly.
+    pub refusal: Option<&'static str>,
     /// What the generator gives at a time, in MW. Nothing means that the ship's power is off.
     pub generator: fn(f64) -> f64,
     modules: Vec<Module>,
@@ -113,6 +115,7 @@ impl Outfit {
             looted: Vec::new(),
             sides_tried: Vec::new(),
             hull: Vec::new(),
+            refusal: None,
             generator: |_| 1.85,
             modules: Vec::new(),
             hold: Vec::new(),
@@ -237,13 +240,18 @@ impl Outfit {
                 }
                 let looted = self.bring(find, now_s + 2.0);
                 self.looted.push(looted.id);
-                json!({"contents": looted.cargo.len(), "pending": true})
+                let contents = looted.cargo.iter().map(|(kind, count)| json!({"type_name": kind, "quantity": count}));
+                json!({"contents": contents.collect::<Vec<_>>(), "taken": [], "cargo_full": false, "pending": true})
             }
             "get_merge_preview" => match find(&json!(dock)) {
-                Some(found) if self.finds[found].owner != "Keeper" => {
-                    json!({"mergeable": false, "refusal_text": "It belongs to somebody else"})
+                Some(found) => {
+                    let modules = self.modules.len() + self.finds[found].outside.len() + 1;
+                    json!({
+                        "mergeable": self.refusal.is_none(), "refusal_text": self.refusal,
+                        "section_count": 3, "module_count": modules
+                    })
                 }
-                found => json!({"mergeable": found.is_some()}),
+                None => return Some(Err(refused("not_docked"))),
             },
             "merge_section" => {
                 let merged = self.bring(find(&json!(dock)).expect("docked with it"), now_s + MERGED_S);
@@ -254,7 +262,7 @@ impl Outfit {
                 // One that stays off for good, and the game gives no reason.
                 self.fit("Spare Gun", "up", now_s + MERGED_S, f64::INFINITY);
                 *docked = None;
-                json!({"merged": merged.id, "modules": self.modules.len(), "sections": 2})
+                json!({"merged": merged.id, "modules": self.modules.len(), "sections": 3})
             }
             "list_fit_spots" => {
                 json!({"spots": [{"section_id": 7, "level": 2, "rotation": 90, "x": 0, "y": -2}]})
@@ -341,8 +349,9 @@ pub(crate) struct CrecheGame {
     pub taken: Vec<&'static str>,
     /// How many of the next flights end 300 m early.
     pub short_flights: usize,
-    /// Whether the large structure stands around the ship.
+    /// Whether the large structure stands around the ship, and its type.
     pub inside: bool,
+    pub hull_type: &'static str,
     pub outfit: Option<Outfit>,
     /// When the game last gave geometry.
     geometry_s: f64,
@@ -374,6 +383,7 @@ impl CrecheGame {
             taken: Vec::new(),
             short_flights: 0,
             inside: true,
+            hull_type: "Old Hull",
             outfit: None,
             geometry_s: f64::NEG_INFINITY,
             way_in: None,
@@ -529,7 +539,7 @@ impl CrecheGame {
                 let mut objects = vec![
                     object("rocks", "Dungeon Decor", 0, 2_128), object("box", "Locker", 1, 0),
                 ];
-                objects.extend(self.inside.then(|| object("hull", "Old Hull", 15, 7_000)));
+                objects.extend(self.inside.then(|| object("hull", self.hull_type, 15, 7_000)));
                 self.geometry(json!({"count": objects.len(), "objects": objects}))
             }
             "get_collision_shapes" => {
@@ -539,7 +549,7 @@ impl CrecheGame {
                 let hull = self.outfit.iter().flat_map(|outfit| &outfit.hull);
                 let boxes: Vec<Value> =
                     hull.map(|at| json!([place(at), axes[0], axes[1], axes[2]])).collect();
-                let hull = json!({"ball_id": "hull", "type_name": "Old Hull", "boxes": boxes});
+                let hull = json!({"ball_id": "hull", "type_name": self.hull_type, "boxes": boxes});
                 self.geometry(json!({"objects": [hull], "truncated": true}))
             }
             "look_around" => {

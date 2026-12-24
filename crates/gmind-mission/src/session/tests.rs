@@ -6,7 +6,7 @@ use crate::daemon::{
     DAEMON_LEASE_RENEW_S, DEFAULT_DEADMAN_TIMEOUT_S, PluginHook, write_park_request, write_stop_request,
 };
 use crate::exec::gun_game::{Gun, Npc};
-use crate::exec::leap_game::{Change, Changes, LeapGame, PRINTER_ID};
+use crate::exec::leap_game::{Change, Changes, LeapGame, PRINTER_ID, heard, listen};
 use crate::mission::{Mission, declared};
 use crate::overlay::LocalOverlay;
 use crate::plan::{ExecutionPlan, apply_plan, build_plan};
@@ -4808,6 +4808,37 @@ async fn a_run_gets_the_ship_out_of_danger_and_goes_on_unless_someone_attacked_i
             (ended, _) => panic!("{tag}: {ended:?}"),
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_says_what_happens_as_it_happens() {
+    heard();
+    let options = || RunOptions { tell: Some(listen), ..RunOptions::default() };
+    let mut game = game_in_sunlight(777.0);
+    game.later = vec![(20.0, |game| game.sunny_k = 470.0), (60.0, |game| game.sunny_k = 300.0)];
+    let mission = json!([
+        {"do": "wait", "seconds": 5}, {"do": "travel", "point": [501_505.0, 0.0, -60_000.0], "shade": false}
+    ]);
+    run(&mut game, &mission, options()).await.unwrap();
+    assert_eq!(
+        heard(),
+        [
+            "run: wait is done.",
+            "run: this did not work and is tried again: aborted during multi-hop travel: internal temperature 470.0 K \
+             reached warning margin (50.0 K below overheat 500.0 K) in sunlight",
+            "The ship is in danger, so getting away goes first: it is 470 K hot inside, in the sun.",
+            "The ship is out of danger.",
+            "run: travel is done.",
+        ]
+    );
+
+    let mut game = game_in_sunlight(777.0);
+    game.hits = vec![(20.0, 26.0)];
+    run(&mut game, &mission, options()).await.unwrap_err();
+    assert_eq!(
+        heard()[2..],
+        ["The ship is in danger, so getting away goes first: it has taken damage.", "The ship is out of danger."]
+    );
 }
 
 #[tokio::test(start_paused = true)]

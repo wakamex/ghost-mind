@@ -1542,6 +1542,7 @@ async fn rt_dispatch(
                 allow_raw_call,
                 auto_escape: !stop_only,
                 auto_resume: !no_auto_resume,
+                tell: (!as_json).then_some(|line| eprintln!("{line}")),
                 ..default_options()?
             };
             cmd_run(&program, character.as_deref(), pid, &missions, options, log.as_deref(), as_json).await

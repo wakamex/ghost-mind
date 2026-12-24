@@ -105,7 +105,9 @@ gmind events --limit 10
 
 ## Fly a first mission
 
-This mission flies into the shadow of the nearest asteroid, which has to be within 300 km of your ship, and waits there. Check it offline, preview it against your own ship, then fly exactly what you previewed:
+A new ship that still stands in the Creche where it woke up needs `missions/creche-exit.gmind` first, which [gets it out](docs/missions.md#out-of-the-creche).
+
+The mission `nearest-asteroid-shade` flies into the shadow of the nearest asteroid, which has to be within 300 km of your ship, and waits there. Check it offline, preview it against your own ship, then fly exactly what you previewed:
 
 ```bash
 gmind explain missions/nearest-asteroid-shade.gmind

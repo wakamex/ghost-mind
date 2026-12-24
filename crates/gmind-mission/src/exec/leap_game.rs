@@ -124,6 +124,20 @@ const HULL_M: f64 = 28.3;
 pub(crate) const LEAP_ID: u64 = 102;
 pub(crate) const LASER_ID: u64 = 106;
 pub(crate) const PRINTER_ID: u64 = 109;
+
+thread_local! {
+    static HEARD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Listens to what a run says, for [`heard`].
+pub(crate) fn listen(line: &str) {
+    HEARD.with_borrow_mut(|heard| heard.push(line.into()));
+}
+
+/// What the runs of this test have said since it was last asked.
+pub(crate) fn heard() -> Vec<String> {
+    HEARD.take()
+}
 pub(crate) const RAILGUN_ID: u64 = 111;
 const SWING_S: f64 = 0.2;
 const HOLE_M: f64 = 12.0;

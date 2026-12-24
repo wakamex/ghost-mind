@@ -803,7 +803,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
         kind: "creche_exit",
         executable: true,
         fields: "(none)",
-        summary: "Merge with a Keeper's Assembly, fit a Leap and boosters, refuel, and fly out of the creche by the overlay's [creches] points",
+        summary: "Merge with the Keeper's Assemblies for a Thruster, a Leap and boosters, fit them, refuel, and fly out of the creche",
     },
     StepDoc {
         kind: "harvest",

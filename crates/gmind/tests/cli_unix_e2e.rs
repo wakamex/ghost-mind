@@ -517,7 +517,7 @@ async fn end_to_end_cli_over_framed_unix_socket() {
         let m = mission_path.clone();
         move || {
             Command::new(gmind_bin())
-                .args(["run", "--json"])
+                .arg("run")
                 .arg(&m)
                 .env("HOME", &home)
                 .env("GMIND_TOKEN_DIR", &token_dir)
@@ -527,10 +527,10 @@ async fn end_to_end_cli_over_framed_unix_socket() {
     })
     .await
     .unwrap();
-    assert!(out.status.success(), "live run failed: {}", String::from_utf8_lossy(&out.stderr));
-    let live_json: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(live_json["dry_run"], false);
-    assert_eq!(live_json["steps"][0]["detail"]["shaded"], true);
+    let [told, report] = [&out.stderr, &out.stdout].map(|text| String::from_utf8_lossy(text));
+    assert!(out.status.success(), "live run failed: {told}");
+    assert!(told.contains("travel is done."), "{told}");
+    assert!(report.starts_with("COMPLETED: ") && report.contains(r#""shaded":true"#), "{report}");
     assert!(fly_seen.load(Ordering::SeqCst));
     assert!(lease_released.load(Ordering::SeqCst));
 
@@ -614,6 +614,7 @@ async fn end_to_end_cli_over_framed_unix_socket() {
         run.args(["run", "--json"]).args(&given).env("HOME", &home).env("GMIND_TOKEN_DIR", &token_dir);
         let out = tokio::task::spawn_blocking(move || run.output().unwrap()).await.unwrap();
         assert!(out.status.success(), "run of {given:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("is done."), "a program reads the report");
         let report: Value = serde_json::from_slice(&out.stdout).unwrap();
         let name = |done: &Value| format!("{} {}", done["mission"].as_str().unwrap(), done["step"].as_str().unwrap());
         let done: BTreeSet<String> = report["steps"].as_array().unwrap().iter().map(name).collect();

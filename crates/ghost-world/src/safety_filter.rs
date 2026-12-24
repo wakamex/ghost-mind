@@ -3282,13 +3282,13 @@ pub fn chain(
             cal,
         ));
         let reason = if world.threats.hull_damage_rose {
-            "hull_damage rose since previous poll".to_owned()
+            "it has taken damage".to_owned()
         } else if world.threats.attacking_me {
-            "hostile ship attacking_me".to_owned()
+            "a ship attacks it".to_owned()
         } else if world.threats.targeting_me {
-            "hostile ship targeting_me".to_owned()
+            "a ship has locked on to it".to_owned()
         } else {
-            "incoming combat hit or active fire".to_owned()
+            "it is under fire".to_owned()
         };
         return ChainState::Open {
             contact: SafetyContact::Hit,

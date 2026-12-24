@@ -52,6 +52,7 @@ jobs:
           cargo run --locked --bin gmind -- lint --strict missions/mine-and-shade.gmind
           cargo run --locked --bin gmind -- lint --strict missions/craft-salves.gmind
           cargo run --locked --bin gmind -- lint --strict missions/print-fuel.gmind
+          cargo run --locked --bin gmind -- lint --strict missions/creche-exit.gmind
           cargo run --locked --bin gmind -- lint --strict missions/seek-shade.json
           cargo run --locked --bin gmind -- lint --strict missions/recharge-in-shade.json
       - name: Package edge Unix archive

@@ -136,6 +136,22 @@ One mission at a time has the ship: the one with the smallest number, until the 
 
 `gmind run stack.toml` flies the same list without the daemon, in the same way, until no mission is left. A change of the file counts within a second here too, a mission that joins has to pass the same checks as those that were there at the start, and the report also names the missions that came and went meanwhile. `gmind explain stack.toml` and `gmind plan stack.toml` show beforehand what it will do.
 
+## Out of the Creche
+
+A new ship wakes up inside a Creche, with one Section and no Leap. `missions/creche-exit.gmind` gets it out with one `creche_exit` step:
+
+```bash
+gmind run missions/creche-exit.gmind
+```
+
+The step turns on the ship's power and merges the ship with one of the Keeper's Assemblies after another, three at most, until it has a Thruster, a Leap and a Leap Booster. Once the ship has a Thruster, it also empties the Cargo Containers in sight. Then it fits the Leap, tries the boosters on one side of the ship after another until they work, refuels at a Fueling Dock when the tank is less than half full, and flies out into open space.
+
+The terminal says each stage as it happens: where the ship flies, that it has docked, how many Sections and modules it has after a merge, or why the game refused. When a part is missing in the end, the step says which one. Get that part by hand and run the mission again, which goes on with what the ship has by then.
+
+The way through Creche 01 comes with ghost-mind. The ship flies it straight from point to point, and checks first that three parts of the Creche's hull lie where they should. In any other creche the step goes by what the tutorial marks, unless your overlay has [the way through it](daemon.md#local-configuration-and-hooks), which also goes before the one that comes with ghost-mind.
+
+So far `creche_exit` has flown only in a simulated game, not in the live one, so watch the ship while it runs. The mission ends in open space, where nobody looks after the ship any more: check the temperature with `gmind status`, and fly into shade if the sun heats it.
+
 ## Harvest
 
 To fill in a `harvest` step, look up which asteroids carry the ore you want, and what it refines into, on the [chemistry page](https://ghost.waka.mx/chemistry/) or in [chemistry.json](https://ghost.waka.mx/chemistry.json), which holds the same data for scripts and agents. Name the asteroid type in the step, and let `yields` say how much one unit of each ore counts toward `stock`: `yields="Lampblack:863,Inkstone:49"` counts the kg of Carbon they refine into. A cut lasts `cut_s` seconds on rock: when the beam has bored through, it moves across the asteroid until it hits rock again, and later cuts start at that point. After each cut the ship takes the loose pieces of the ores that `yields` names aboard one after the other, the biggest first, because the game reels in one at a time, and counts only what the hold has gained. It leaves every other ore, so list a by-product you want as well, with worth 0 if it should not count toward `stock`. The step leaves an asteroid only when no aim at it hits, when a whole cut brought nothing you asked for, when the ship finds no way to it, or when other players are too close to it. The game lists only what the ship has a clear line to, so when the asteroids it wants are no longer listed, the ship flies back to where it last saw them; one that is not listed from there either is gone. It ends early when no hold has room for another unit, and gives the reason as `hold_full`.

@@ -1102,6 +1102,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     async fn begin_escape(&mut self, contact: &str, reason: &str) {
         self.status.guard_escapes += u64::from(self.options.auto_escape);
         self.status.last_event = Some(format!("escape: {contact}"));
+        self.options.say(&format!("The ship is in danger, so getting away goes first: {reason}."));
         self.tell_hooks("contact_open", &json!({"contact": contact, "reason": reason}));
         // A harvest that has not begun leaves no entry of its own about the site, so a look at it goes into the log now.
         if self.options.log.is_some()
@@ -1154,6 +1155,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             "escape_resolved_{}",
             if drop_foreground { "dropped_foreground" } else { "resuming" }
         ));
+        self.options.say("The ship is out of danger.");
         if drop_foreground {
             let why = format!("displaced by escape {contact}");
             // The attackers are where a wreck round was, and its next lookout is far from there.
@@ -1481,7 +1483,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
             // because another one would leave the ship in another place.
             tick.world.ship_is_busy = goal.needs_ship() && first.as_ref() != Some(&goal.id);
             let told = match &mut self.outcome {
-                Some(outcome) => outcome.tick(goal, &tick.world),
+                Some(outcome) => {
+                    let before = outcome.steps.len();
+                    let told = outcome.tick(goal, &tick.world);
+                    outcome.steps[before..].iter().for_each(|done| {
+                        self.options.say(&format!("{}: {} is done.", done.mission, done.step));
+                    });
+                    told
+                }
                 None => goal.tick(&tick.world),
             };
             match told {
@@ -1837,7 +1846,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 LEFT_BEHIND,
             ]);
         if !is_fatal && !repeats && attempts < MAX_GOAL_CONSECUTIVE_FAILURES {
-            return;
+            return self.options.say(&format!("{goal_id}: this did not work and is tried again: {error}"));
         }
         if leave_lookout(&mut self.state.goals, goal_id, error, &self.options) {
             self.failures.remove(goal_id);

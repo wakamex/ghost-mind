@@ -81,6 +81,8 @@ pub struct RunOptions {
     pub max_flight_polls: usize,
     /// Optional `watch.ndjson` telemetry sink for recording `psf_snapshot` certifier decisions.
     pub log: Option<LogSink>,
+    /// Takes a line for a person who watches, about what happens now.
+    pub tell: Option<fn(&str)>,
     /// Optional local persistent spatial atlas (remembered verified shades, stars, kill/hazard zones).
     pub atlas: Option<ghost_world::Atlas>,
     /// Optional daemon control file checked between steps and inside poll loops so `--stop` halts
@@ -130,6 +132,7 @@ impl Default for RunOptions {
             poll_interval: Duration::from_secs(2),
             max_flight_polls: 180,
             log: None,
+            tell: None,
             atlas: None,
             control_file: None,
             signals: None,
@@ -166,6 +169,13 @@ impl RunOptions {
     pub(crate) fn log_decision(&self, what: &str, payload: Value) {
         if let Some(sink) = &self.log {
             sink.write("decision", what, payload);
+        }
+    }
+
+    /// Says to a person who watches what happens now.
+    pub(crate) fn say(&self, line: &str) {
+        if let Some(tell) = self.tell {
+            tell(line);
         }
     }
 
@@ -239,7 +249,7 @@ pub async fn run_missions(
 ) -> Result<RunReport> {
     vet(missions, false, options)?;
     let (missions, steps, _) = merge_mission_stack(missions)?;
-    let preflight = look_before(client, options).await?;
+    let preflight = look_before(client, &steps, options).await?;
     let mut stack = stack_file.map_or_else(StackWatch::default, |path| StackWatch::new(path.to_owned()));
     stack.vet = Some(|joins, options| vet(slice::from_ref(joins), false, options));
     fly_or_preview(client, preflight, missions, &steps, stack, options).await
@@ -286,10 +296,16 @@ pub(crate) fn check_steps(steps: &[MissionStep], options: &RunOptions) -> Result
     Ok(())
 }
 
-/// Looks at the ship before a flight, and refuses one that would begin in danger.
-pub(crate) async fn look_before(client: &mut impl GhostClient, options: &RunOptions) -> Result<SafetySnapshot> {
-    let preflight = read_safety_snapshot(client, &options.limits).await?;
-    match evaluate_preflight(&preflight, &options.limits) {
+/// Looks at the ship before it flies these `steps`, and refuses a flight that would begin in danger.
+pub(crate) async fn look_before(
+    client: &mut impl GhostClient,
+    steps: &[MergedStep],
+    options: &RunOptions,
+) -> Result<SafetySnapshot> {
+    let indoors = steps.first().is_some_and(|first| first.step.is_indoors());
+    let limits = SafetyLimits { indoors, ..options.limits.clone() };
+    let preflight = read_safety_snapshot(client, &limits).await?;
+    match evaluate_preflight(&preflight, &limits) {
         SafetyVerdict::Safe => Ok(preflight),
         SafetyVerdict::Refuse(reasons) => bail!("flight refused by safety preflight: {}", reasons.join("; ")),
     }

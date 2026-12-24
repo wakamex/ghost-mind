@@ -4,7 +4,7 @@
 
 use crate::lint::{Diagnostic, Severity};
 use crate::step::{
-    AssemblyTarget, CategoryTarget, MissionStep, ModuleTarget, ShipItemIdTarget, Step, Target,
+    AssemblyTarget, CategoryTarget, MissionStep, ModuleTarget, STEP_DOCS, ShipItemIdTarget, Step, Target,
     TypeTarget, deserialize_steps, parse_mission_values, refuse_old_field,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -2369,7 +2369,7 @@ pub(crate) fn describe_step(step: &Step) -> String {
             format!("Route home to {dest}{pt} (refuel={refuel}, shade={shade})")
         }
         Step::Call { command, .. } => format!("RAW CALL \"{command}\" (untyped)"),
-        other => format!("Step `{}` (downstream executor)", other.kind()),
+        other => STEP_DOCS.iter().find(|doc| doc.kind == other.kind()).map_or("", |doc| doc.summary).into(),
     }
 }
 
@@ -2696,6 +2696,8 @@ shade
         let formatted = format_mission_text(&m).unwrap();
         let reparsed = parse_mission_doc_str(&formatted).unwrap();
         assert_eq!(mission_sha256(&m).unwrap(), mission_sha256(&reparsed).unwrap());
+        let explanation = explain_mission(&m, &[]).unwrap();
+        assert!(explanation.contains("  1. Merge with the Keeper's Assemblies for a Thruster"), "{explanation}");
     }
 
     #[test]

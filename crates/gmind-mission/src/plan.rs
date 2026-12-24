@@ -95,7 +95,7 @@ pub async fn build_plan(
     vet(missions, true, options)?;
     let allow = needs_of(missions);
     let (missions, mut steps, conflicts) = merge_mission_stack(missions)?;
-    let snap = look(client, options).await?;
+    let snap = look(client, &steps, options).await?;
     check_all_requirements(client, &missions).await?;
     for planned in &mut steps {
         let (mission, step) = (planned.mission_id.clone(), planned.mission_step_index + 1);
@@ -128,8 +128,8 @@ pub async fn build_plan(
 }
 
 /// Looks at the ship, and refuses a flight that would begin in danger or where the pilot's overlay wants none.
-async fn look(client: &mut impl GhostClient, options: &RunOptions) -> Result<SafetySnapshot> {
-    let snap = look_before(client, options).await?;
+async fn look(client: &mut impl GhostClient, steps: &[MergedStep], options: &RunOptions) -> Result<SafetySnapshot> {
+    let snap = look_before(client, steps, options).await?;
     let refusals = options.overlay.check_snapshot(&snap);
     ensure!(refusals.is_empty(), "flight refused by local overlay: {}", refusals.join("; "));
     Ok(snap)
@@ -625,7 +625,7 @@ pub async fn apply_plan(
     if overlay.sha256()? != plan.overlay_sha256 {
         bail!("local overlay changed since plan was created; re-run `gmind plan` before flying it");
     }
-    let snap = look(client, options).await?;
+    let snap = look(client, &plan.steps, options).await?;
     if snap.solar_system_id != plan.solar_system_id {
         bail!(
             "ship changed solar system ({} -> {}) since plan was created; re-run `gmind plan`",

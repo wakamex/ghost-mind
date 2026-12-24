@@ -892,7 +892,10 @@ impl EscapeMode {
                 ),
                 ChainState::Closed { best_backup, .. } if is_needed => (
                     "Inflight".into(),
-                    "in-flight safety limit triggered".into(),
+                    match is_attacked {
+                        true => "it has been attacked".into(),
+                        false => format!("it is {:.0} K hot inside, in the sun", world.snap.internal_k),
+                    },
                     Some(best_backup.clone()),
                     is_attacked,
                 ),
@@ -2608,16 +2611,34 @@ pub(crate) mod tests {
         assert!(matches!(flies_on, EscapeTick::Resolved { .. }), "{flies_on:?}");
     }
 
-    #[test]
-    fn an_escape_uses_no_salve_while_the_ship_is_still_immune_to_heat() {
-        let mut world = world_of(crate::safety::snapshot_from_values(
+    /// A ship at 470 K in the sun.
+    fn hot_world() -> ArbiterWorld {
+        world_of(crate::safety::snapshot_from_values(
             &json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
             &json!({"external": 620.0, "internal": 470.0, "overheat_at": 500.0}),
             &json!({"shell_points": 5.0, "shell_points_cap": 100.0}),
             &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
             &json!({"ships": []}),
             &SafetyLimits::default(),
-        ));
+        ))
+    }
+
+    #[test]
+    fn an_escape_says_what_the_ship_gets_away_from() {
+        let mut world = hot_world();
+        let best_backup = evaluate_backup_decision(&world.ws).1.unwrap();
+        world.chain_state = ChainState::Closed { best_backup, reason: String::new() };
+        for (hull_damage, why) in [(0.0, "it is 470 K hot inside, in the sun"), (26.0, "it has been attacked")] {
+            world.snap.hull_damage = hull_damage;
+            let tick = EscapeMode::default().tick(&world, 0.0, &RunOptions::default());
+            let EscapeTick::Active { reason, .. } = tick else { panic!("{tick:?}") };
+            assert_eq!(reason, why);
+        }
+    }
+
+    #[test]
+    fn an_escape_uses_no_salve_while_the_ship_is_still_immune_to_heat() {
+        let mut world = hot_world();
         let mut plan = evaluate_backup_decision(&world.ws).1.unwrap();
         (plan.use_thermal_salve, world.ws.thermal_salves, world.now_ms) = (true, 4, now_ms());
         world.chain_state = ChainState::Open { contact: SafetyContact::Heat, plan: Some(plan), reason: String::new() };

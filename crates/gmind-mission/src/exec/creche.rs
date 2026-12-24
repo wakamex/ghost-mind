@@ -10,7 +10,7 @@ use crate::exec::fit::{fit_inside, fit_outside, modules};
 use crate::exec::nav::ensure_arrived;
 use crate::exec::pace::Patience;
 use crate::exec::route::{MISSED_M, fly_by, fly_near, fly_on, place_of, surroundings};
-use crate::overlay::CrechePlan;
+use crate::overlay::{CrechePlan, HullBox};
 use crate::resolve::{find_cargo_item, parse_vec3};
 use anyhow::{Context, Result, bail};
 use ghost_world::safety_filter::point_to_segment_distance;
@@ -37,6 +37,37 @@ const SAME_HULL_M: f64 = 5.0;
 /// No event tells of a module, of cargo or of a marker.
 const LOOK: Duration = Duration::from_secs(1);
 
+/// What to do about something that the ship did not find.
+const BY_HAND: &str = "Get it by hand, from a merge with another Assembly or out of a Cargo Container, and fly this step \
+    again: it goes on from there";
+
+/// The ways through the creches that ships have flown. One in the overlay goes before it.
+fn known_way(creche: &str) -> Option<CrechePlan> {
+    let (hull, way_in, way_out): (_, &[Vec3], &[Vec3]) = match creche {
+        "Creche 01" => (
+            [
+                (58, [732.636, 469.672, 1_136.161]),
+                (120, [-513.364, -1_319.328, 198.161]),
+                (356, [-62.364, 370.672, -1_302.839]),
+            ],
+            // Out of the pocket where a new ship stands, and along the corridor to the bay with the Assemblies.
+            &[[-497.0, -534.0, 89.0], [-1_503.0, -252.0, 144.0], [-2_553.0, -20.0, 234.0], [-5_547.0, -46.0, 319.0]],
+            // Down from the bay, through the exit shaft, and straight out into the open.
+            &[
+                [-5_300.0, 80.0, 248.0],
+                [-6_020.0, -2_257.0, 241.0],
+                [-6_380.0, -2_330.0, 438.0],
+                [-7_540.0, -2_271.0, 637.0],
+                [-8_950.0, -2_300.0, 990.0],
+                [-18_285.0, -2_161.0, 3_072.0],
+            ],
+        ),
+        _ => return None,
+    };
+    let hull = hull.map(|(number, centre)| HullBox { number, centre });
+    Some(CrechePlan { hull, way_in: way_in.to_vec(), way_out: way_out.to_vec() })
+}
+
 /// Executes `Step::CrecheExit`.
 pub async fn execute_creche_exit(
     client: &mut impl GhostClient,
@@ -47,23 +78,29 @@ pub async fn execute_creche_exit(
         undock(client, ctx.options).await?;
     }
     let ways = find_ways(client, ctx).await?;
-    note(ctx, "start", json!({"way_in": ways.into, "way_out": ways.out, "unknown": ways.unknown}));
+    let known = match &ways.unknown {
+        Some(why) => format!("The ship goes by what the tutorial marks, because {why}."),
+        None if ways.out.is_empty() => "No creche stands around the ship, so it goes by what is in sight.".into(),
+        None => "The way through this creche is known.".into(),
+    };
+    note(ctx, "start", json!({"way_in": ways.into, "way_out": ways.out, "unknown": ways.unknown}), &known);
     outfit(client, &ways, ctx).await?;
     fit_leap(client, ctx).await?;
     let boosters = fit_boosters(client, ctx).await?;
-    note(ctx, "fitted", json!({"boosters": boosters}));
+    note(ctx, "fitted", json!({"boosters": boosters}), &format!("The Leap and {boosters} of its boosters are fitted."));
     let fuel = refuel(client, &ways, ctx).await?;
-    note(ctx, "fuel", fuel.clone());
+    let [held_kg, room_kg] = ["fuel", "fuel_capacity"].map(|part| fuel[part].as_f64().unwrap_or_default());
+    note(ctx, "fuel", fuel.clone(), &format!("The tank holds {held_kg:.0} of {room_kg:.0} kg."));
     leave(client, &ways, ctx).await?;
-    note(ctx, "out", Value::Null);
+    note(ctx, "out", Value::Null, "The ship is out of the creche.");
     Ok(json!({"boosters": boosters, "fuel": fuel}))
 }
 
-/// The arbiter keeps no result of a step, so the log has to tell how far it came.
-fn note(ctx: &ExecContext<'_>, stage: &str, detail: Value) {
-    if let Some(sink) = &ctx.options.log {
-        sink.write("decision", "creche_exit", json!({"stage": stage, "detail": detail}));
-    }
+/// Tells how far the step has come: the log in full, because the loop keeps no result of a step that fails, and whoever
+/// watches in a `line`.
+fn note(ctx: &ExecContext<'_>, stage: &str, detail: Value, line: &str) {
+    ctx.options.log_decision("creche_exit", json!({"stage": stage, "detail": detail}));
+    ctx.options.say(line);
 }
 
 /// The points of a [`CrechePlan`] in the creche around the ship.
@@ -84,14 +121,14 @@ async fn find_ways(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> 
     for hull in around.samples.iter().filter_map(|sample| sample["objects"].get(0)) {
         let name = hull["type_name"].as_str().unwrap_or_default();
         names.push(name);
-        let Some(plan) = ctx.options.overlay.creches.get(name) else { continue };
+        let Some(plan) = ctx.options.overlay.creches.get(name).cloned().or_else(|| known_way(name)) else { continue };
         let centre = |number: usize| parse_vec3(&hull["boxes"][number][0]).map(|c| add(here, c));
-        return match place(plan, centre) {
+        return match place(&plan, centre) {
             Some(ways) => Ok(ways),
-            None => unknown_ways(client, format!("the hull of {name} is not the one in the overlay")).await,
+            None => unknown_ways(client, format!("the hull of {name} is not the one that the known way is for")).await,
         };
     }
-    let why = format!("the overlay has no way through {}", names.join(", "));
+    let why = format!("no way through {} is known", names.join(", "));
     unknown_ways(client, why).await
 }
 
@@ -241,18 +278,25 @@ async fn outfit(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContex
         };
         let assembly = match tried.len() {
             ASSEMBLIES => None,
-            _ => next_assembly(client, &mut way_in, &tried, ctx).await?,
+            _ => {
+                ctx.options.say(&format!("The ship has no {lacking} yet, so it looks for one of the Keeper's Assemblies."));
+                next_assembly(client, &mut way_in, &tried, ctx).await?
+            }
         };
         let Some(assembly) = assembly else {
             let unknown = ways.unknown.iter().map(|why| format!("; {why}"));
             bail!(
-                "no {lacking} for the way out: tried {} of the Keeper's Assemblies{refused}{}",
+                "no {lacking} for the way out: tried {} of the Keeper's Assemblies{refused}{}. {BY_HAND}",
                 tried.len(),
                 unknown.collect::<String>()
             );
         };
         let merged = merge(client, &assembly, ctx).await?;
-        note(ctx, "merge", json!({"assembly": assembly, "refused": merged.as_ref().err()}));
+        let line = match &merged {
+            Ok(()) => "The new modules are online.".into(),
+            Err(why) => format!("The ship did not merge with it: {why}."),
+        };
+        note(ctx, "merge", json!({"assembly": assembly, "refused": merged.as_ref().err()}), &line);
         if let Err(why) = merged {
             refused = format!("; {why}");
         }
@@ -286,16 +330,23 @@ async fn merge(
     assembly: &str,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Docking> {
+    ctx.options.say("Flying to one of them.");
     fly_near(client, assembly, BESIDE_M, ctx).await?;
+    ctx.options.say("Docking with it.");
     if let Err(why) = dock_at(client, assembly, ctx).await? {
         return Ok(Err(why));
     }
+    ctx.options.say("Docked with it.");
     let preview = client.call("get_merge_preview", json!({})).await?;
     if preview["mergeable"] != true {
         undock(client, ctx.options).await?;
         return Ok(Err(preview["refusal_text"].as_str().unwrap_or("the game does not merge them").into()));
     }
     let merged = client.call("merge_section", json!({})).await?;
+    let [sections, modules] = ["section_count", "module_count"].map(|count| &preview[count]);
+    ctx.options.say(&format!(
+        "Merged: the ship has {sections} Sections and {modules} modules now. They need a minute or so to come online."
+    ));
     // They came online within 72 s, but one that is off for good stays off.
     let count = merged["modules"].as_u64().unwrap_or(0) as usize;
     let work = |all: &[Value]| {
@@ -315,7 +366,15 @@ async fn empty_containers(client: &mut impl GhostClient, ctx: &mut ExecContext<'
             fly_near(client, &id, 1_000.0, ctx).await?;
         }
         let looted = ctx.order(client, "loot", json!({"ball_id": id}), "emptying a container").await?;
-        note(ctx, "loot", looted.unwrap_or_else(|err| json!(err.to_string())));
+        let line = match &looted {
+            Ok(looted) => {
+                let found = looted["contents"].as_array().into_iter().flatten();
+                let found: Vec<_> = found.map(|item| item["type_name"].as_str().unwrap_or("something")).collect();
+                format!("Looted a Cargo Container: {}.", if found.is_empty() { "empty".into() } else { found.join(", ") })
+            }
+            Err(why) => format!("Could not loot a Cargo Container: {why}."),
+        };
+        note(ctx, "loot", looted.unwrap_or_else(|err| json!(err.to_string())), &line);
     }
     Ok(())
 }
@@ -390,7 +449,8 @@ async fn fit_booster(
     if works.is_some_and(|all| all.iter().find(is_it).is_some_and(|module| module["online"] == true)) {
         return Ok(true);
     }
-    note(ctx, "booster_off", json!({"side": side}));
+    let line = format!("A Leap Booster does not work on side {side} of the ship, so it comes off again.");
+    note(ctx, "booster_off", json!({"side": side}), &line);
     take_off(client, &id, ctx).await?;
     Ok(false)
 }
@@ -441,34 +501,41 @@ async fn refuel(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContex
     if docks.is_empty() {
         docks.extend(nearby(client, "Fueling Dock", SIGHT_M).await?.iter().filter_map(ball_id));
     }
-    let mut refused = json!("no Fueling Dock in sight");
+    let mut refused = String::from("no Fueling Dock in sight");
+    if docks.is_empty() {
+        ctx.options.say("No Fueling Dock is in sight.");
+    }
     for dock in docks {
+        ctx.options.say("Flying to a Fueling Dock.");
         let order = place_of(client, &dock).await?.map(|place| nearest_first(&ways.out, place));
         if let Some(&beside) = order.unwrap_or_default().first() {
             let mut way = Way::new(&ways.out[..=beside], ways);
             while way.go_on(client, ctx).await? {}
         }
         fly_near(client, &dock, BESIDE_M, ctx).await?;
-        if let Err(why) = dock_at(client, &dock, ctx).await? {
-            refused = json!(why);
-            continue;
-        }
-        // This waits up to 25 s for the ship to settle in the berth.
-        let mut filled = client.call("refuel_at_dock", json!({})).await;
-        if filled.as_ref().is_err_and(|why| why.to_string().contains("not_settled")) {
-            filled = client.call("refuel_at_dock", json!({})).await;
-        }
-        undock(client, ctx.options).await?;
-        match filled {
-            Ok(fuel) => return Ok(fuel),
-            Err(why) => refused = json!(why.to_string()),
-        }
+        refused = match dock_at(client, &dock, ctx).await? {
+            Ok(()) => {
+                // This waits up to 25 s for the ship to settle in the berth.
+                let mut filled = client.call("refuel_at_dock", json!({})).await;
+                if filled.as_ref().is_err_and(|why| why.to_string().contains("not_settled")) {
+                    filled = client.call("refuel_at_dock", json!({})).await;
+                }
+                undock(client, ctx.options).await?;
+                match filled {
+                    Ok(fuel) => return Ok(fuel),
+                    Err(why) => why.to_string(),
+                }
+            }
+            Err(why) => why,
+        };
+        ctx.options.say(&format!("The ship got no fuel there: {refused}."));
     }
     Ok(json!({"fuel": fuel, "fuel_capacity": room, "refused": refused}))
 }
 
 /// Flies out by the points of the plan, or by the beacons that the tutorial marks one after another.
 async fn leave(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContext<'_>) -> Result<()> {
+    ctx.options.say("Flying out.");
     let mut way = Way::new(&ways.out, ways);
     while way.go_on(client, ctx).await? {}
     let Some(why) = &ways.unknown else {
@@ -492,7 +559,7 @@ async fn leave(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContext
         }
     }
     if reached.is_empty() {
-        bail!("no way out is known: {why}, and no beacon is marked");
+        bail!("no way out is known: {why}, and no beacon is marked. Fly out by hand");
     }
     Ok(())
 }
@@ -524,10 +591,11 @@ async fn marked(client: &mut impl GhostClient, type_name: &str) -> Result<Vec<St
 mod tests {
     use super::*;
     use crate::exec::creche_game::{CrecheGame, Dock, Find, Outfit};
-    use crate::exec::leap_game::LeapGame;
-    use crate::overlay::{HullBox, LocalOverlay};
+    use crate::exec::leap_game::{LeapGame, heard, listen};
+    use crate::overlay::LocalOverlay;
     use crate::runner::{RunOptions, run_mission};
     use crate::step::parse_mission_str;
+    use crate::telemetry::LogSink;
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
@@ -680,7 +748,7 @@ mod tests {
         }
         let mut game = wakes_up(vec![assembly("first", "Keeper", BAY, vec![])]);
         let err = exit(&mut game, &options()).await.unwrap_err().to_string();
-        assert_eq!(err, "no Leap for the way out: tried 1 of the Keeper's Assemblies");
+        assert_eq!(err, format!("no Leap for the way out: tried 1 of the Keeper's Assemblies. {BY_HAND}"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -702,8 +770,9 @@ mod tests {
         let creches = &mut Arc::make_mut(&mut other_hull.overlay).creches;
         creches.get_mut("Old Hull").unwrap().hull[1].centre[0] += 20.0;
         let blocked = "the flight ended short: blocked: something is in the way";
-        let unknown = |why| format!("no way out is known: {why}, and no beacon is marked");
-        let (no_way, other) = ("the overlay has no way through Old Hull", "the hull of Old Hull is not the one in the overlay");
+        let unknown = |why| format!("no way out is known: {why}, and no beacon is marked. Fly out by hand");
+        let no_way = "no way through Old Hull is known";
+        let other = "the hull of Old Hull is not the one that the known way is for";
         for (options, marked, fails) in [
             (RunOptions::default(), &WAY_OUT[..], None),
             (RunOptions::default(), &WAY_OUT[2..], Some(blocked.into())),
@@ -724,11 +793,119 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn other_ships_in_the_creche_do_not_hold_up_a_ship_that_has_its_leap() {
-        let mut game = wakes_up(vec![assembly("keeper", "Keeper", BAY, vec![(BOOSTER, 2), (LEAP, 1)])]);
-        game.ship.players = vec![("Newcomer", there([3_000.0, -700.0, 800.0]), [0.0; 3])];
+    async fn the_way_through_a_creche_that_ships_have_flown_needs_no_overlay() {
+        let plan = known_way("Creche 01").unwrap();
+        let (bay, open) = (*plan.way_in.last().unwrap(), *plan.way_out.last().unwrap());
+        for (creches, assembly_at, end) in [
+            (BTreeMap::new(), add(bay, [-400.0, 0.0, 0.0]), open),
+            // The pilot's own way goes before it.
+            (BTreeMap::from([("Creche 01".into(), Arc::unwrap_or_clone(options().overlay).creches.remove("Old Hull").unwrap())]), BAY, WAY_OUT[2]),
+        ] {
+            let mut game = wakes_up(vec![assembly("keeper", "Keeper", assembly_at, vec![(BOOSTER, 2), (LEAP, 1)])]);
+            game.hull_type = "Creche 01";
+            game.ship.fuel_kg = 982.0;
+            let is_known = creches.is_empty();
+            if is_known {
+                game.ship.wall = |_, _| false;
+                game.outfit.as_mut().unwrap().hull = vec![there([0.0; 3]); 360];
+                for HullBox { number, centre } in &plan.hull {
+                    game.outfit.as_mut().unwrap().hull[*number] = there(*centre);
+                }
+            }
+            exit(&mut game, &RunOptions::by(LocalOverlay { creches, ..LocalOverlay::default() })).await.unwrap();
+            let off_m = |point: Vec3, at: Vec3| norm(sub(at, there(point)));
+            assert!(off_m(end, game.ship.position) <= 125.0, "ended {:?}", game.ship.position);
+            let flown: Vec<Vec3> = game.ship.flown_from.iter().map(|leg| leg.1).collect();
+            for point in plan.way_in.iter().chain(&plan.way_out[1..5]).filter(|_| is_known) {
+                let nearest_m = flown.iter().map(|at| off_m(*point, *at)).fold(f64::MAX, f64::min);
+                assert!(nearest_m <= 18.0, "turned {nearest_m} m from {point:?}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn whoever_watches_hears_how_far_the_ship_has_come() {
+        heard();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("watch.ndjson");
+        let log = LogSink::spawn(&path, "gmind-test").unwrap();
+        let options = RunOptions { tell: Some(listen), log: Some(log.clone()), ..options() };
         let steps = parse_mission_str(r#"[{"do": "creche_exit"}]"#).unwrap();
-        Box::pin(run_mission(&mut game, &steps, &options())).await.unwrap();
-        assert!(is_out(&game));
+        let finds = |cargo| vec![
+            assembly("keeper", "Keeper", BAY, vec![]),
+            Find { id: "box", owner: "Unknown", place: there([3_000.0, 200.0, 800.0]), cargo, outside: vec![] },
+        ];
+        let mut game = wakes_up(finds(vec![(LEAP, 1), (BOOSTER, 2)]));
+        Box::pin(run_mission(&mut game, &steps, &options)).await.unwrap();
+        assert_eq!(
+            heard(),
+            [
+                "The way through this creche is known.",
+                "The ship has no Thruster yet, so it looks for one of the Keeper's Assemblies.",
+                "Flying to one of them.",
+                "Docking with it.",
+                "Docked with it.",
+                "Merged: the ship has 3 Sections and 5 modules now. They need a minute or so to come online.",
+                "The new modules are online.",
+                "Looted a Cargo Container: Leap, Leap Booster.",
+                "The Leap and 2 of its boosters are fitted.",
+                "Flying to a Fueling Dock.",
+                "The ship got no fuel there: the way in to the port ended: blocked.",
+                "Flying to a Fueling Dock.",
+                "The tank holds 982 of 1498 kg.",
+                "Flying out.",
+                "The ship is out of the creche.",
+                "run: creche_exit is done.",
+            ]
+        );
+        let logged = || {
+            log.flush();
+            let lines = std::fs::read_to_string(&path).unwrap();
+            let lines = lines.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+            let of_step = lines.filter(|record| record["name"] == "creche_exit");
+            of_step.map(|record| record["payload"].clone()).collect::<Vec<_>>()
+        };
+        let stages: Vec<_> = logged().iter().map(|record| record["stage"].clone()).collect();
+        assert_eq!(stages, ["start", "merge", "loot", "fitted", "fuel", "out"]);
+
+        let mut game = wakes_up(vec![assembly("keeper", "Keeper", BAY, vec![(BOOSTER, 2), (LEAP, 1)])]);
+        game.outfit.as_mut().unwrap().fuel_docks.clear();
+        Box::pin(run_mission(&mut game, &steps, &options)).await.unwrap();
+        assert!(heard().ends_with(&[
+            "No Fueling Dock is in sight.",
+            "The tank holds 491 of 1498 kg.",
+            "Flying out.",
+            "The ship is out of the creche.",
+            "run: creche_exit is done.",
+        ].map(String::from)));
+        let fuel = logged().into_iter().rfind(|record| record["stage"] == "fuel").unwrap();
+        assert_eq!(fuel["detail"], json!({"fuel": 491.0, "fuel_capacity": 1_498.0, "refused": "no Fueling Dock in sight"}));
+
+        let mut game = wakes_up(finds(vec![]));
+        game.outfit.as_mut().unwrap().refusal = Some("These ports do not fit");
+        let refused = Box::pin(run_mission(&mut game, &steps, &options)).await.unwrap_err();
+        let why = "no Thruster for the way out: tried 1 of the Keeper's Assemblies; These ports do not fit";
+        assert!(refused.to_string().ends_with(&format!("{why}. {BY_HAND}")), "{refused}");
+        let heard = heard();
+        assert!(heard.contains(&"The ship did not merge with it: These ports do not fit.".into()), "{heard:#?}");
+        let again = format!("run: this did not work and is tried again: {why}. {BY_HAND}");
+        assert!(heard.contains(&again), "{heard:#?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_ships_in_the_creche_do_not_hold_up_a_ship_that_has_its_leap() {
+        for is_fitted in [false, true] {
+            let mut game = wakes_up(vec![assembly("keeper", "Keeper", BAY, vec![(BOOSTER, 2), (LEAP, 1)])]);
+            for (kind, side) in [("Thruster", "y-"), (LEAP, ""), (BOOSTER, "y-"), (BOOSTER, "y-")] {
+                if is_fitted {
+                    game.outfit.as_mut().unwrap().fit(kind, side, 0.0, 0.0);
+                }
+            }
+            let near = if is_fitted { [500.0, 0.0, 0.0] } else { [3_000.0, -700.0, 800.0] };
+            game.ship.players = vec![("Newcomer", there(near), [0.0; 3])];
+            let steps = parse_mission_str(r#"[{"do": "creche_exit"}]"#).unwrap();
+            Box::pin(run_mission(&mut game, &steps, &options())).await.unwrap();
+            assert!(is_out(&game), "{is_fitted}");
+        }
     }
 }

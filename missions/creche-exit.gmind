@@ -1,0 +1,9 @@
+# So far flown only in a simulated game, so watch the ship while it runs.
+mission "Creche Exit"
+description "Merge with the Keeper's Assemblies, fit a Leap, refuel, and fly out of the Creche"
+format 1
+allow scopes observe, nav, cargo, ship
+allow actions creche_exit
+---
+# Run it again after it has ended early: it goes on with what the ship has by then.
+creche_exit
