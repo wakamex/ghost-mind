@@ -1656,10 +1656,12 @@ impl LeapGame {
                         // The game leaves out what is nearer than the look is wide.
                         (half > 0.0).then(|| level - half.sqrt()).filter(|m| *m > 0.0 && *m < reach_m)
                     });
+                    let hit_m = hits.min_by(f64::total_cmp);
                     json!({
                         "name": (0..3).filter_map(name).collect::<Vec<_>>().join("-"),
                         "direction": direction,
-                        "distance": hits.min_by(f64::total_cmp),
+                        "distance": hit_m,
+                        "type_name": hit_m.map(|_| "Rock"),
                     })
                 });
                 json!({"looks": looks.collect::<Vec<_>>()})

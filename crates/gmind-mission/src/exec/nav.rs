@@ -632,9 +632,9 @@ pub(crate) async fn fly_aside(
     let here = from.position.context("ship position unavailable")?;
     let came = left.last().and_then(|before| normalize(sub(here, *before)));
     left.push(here);
-    let Around { free, mut blocked } = look_around(client, LONGEST_LOOK_M).await?;
-    blocked.extend(line.into_iter().chain(came));
-    let along_one = |way: Vec3| blocked.iter().map(|other| dot(way, *other).abs()).fold(0.0, f64::max);
+    let Around { free, blocked } = look_around(client, LONGEST_LOOK_M).await?;
+    let shut = || blocked.iter().map(|(way, _)| *way).chain(line).chain(came);
+    let along_one = |way: Vec3| shut().map(|other| dot(way, other).abs()).fold(0.0, f64::max);
     let places = free.into_iter().map(|way| (along_one(way), add(here, scale(way, LONGEST_LOOK_M))));
     let open = places.filter(|(_, place)| ctx.options.check_destination(from.solar_system_id, *place).is_ok());
     let aside = open.min_by(|a, b| a.0.total_cmp(&b.0));
@@ -671,7 +671,7 @@ async fn travel(
     let mut leaps_used = 0usize;
     let max_hops = 8usize;
     // A Leap beside the body that ended out of reach of it may do so again, so the rest of the way takes none. One that
-    // had to go aside has not been there yet.
+    // had to end elsewhere has not been there yet.
     let mut passed = false;
     let mut leg_from_m = 0.0;
     let mut leg_since = tokio::time::Instant::now();
@@ -1780,18 +1780,43 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
-    async fn after_a_leap_around_a_rock_the_next_one_ends_in_reach_of_the_wreck() {
-        // The hook does not know of the rock.
-        for (distance_m, rock_m, radius_m, most_s) in [(80e3, 30e3, 3e3, 55.0), (14_500.0, 2_700.0, 500.0, 30.0)] {
+    async fn after_a_leap_that_ended_elsewhere_the_next_one_ends_in_reach_of_the_wreck() {
+        // The hook does not know of the rock, and the ship sees the last one only in flight.
+        for (distance_m, rock_m, radius_m, leaps, most_s) in [
+            (80e3, 30e3, 3e3, 2, 55.0),
+            (14_500.0, 2_700.0, 500.0, 2, 30.0),
+            (56_600.0, 52_800.0, 1_200.0, 3, 50.0),
+        ] {
             let set = |game: &mut LeapGame| {
                 game.rock = Some((add(game.position, scale([0.6, 0.0, -0.8], rock_m)), radius_m));
                 game.sunny_k = 200.0;
             };
             let game = go_to_a_wreck(r#"{"kind":"clear"}"#, distance_m, set).await;
             let from_m = game.flown_from.iter().map(|(_, from)| norm(sub(game.wrecks[0].2, *from))).collect::<Vec<_>>();
-            // One flight turns the ship to the wreck, one aside, and the last one to the wreck again.
-            assert_eq!((game.engaged.len(), from_m.len()), (2, 3), "{distance_m} m: flights from {from_m:.0?} m");
+            assert_eq!(game.engaged.len(), leaps, "{distance_m} m: flights from {from_m:.0?} m");
             assert!(game.time_s < most_s, "{distance_m} m: {:.1} s", game.time_s);
+            // It stops well before what it sees in flight.
+            assert!(leaps == 2 || from_m[1] > distance_m - rock_m + radius_m + 2_500.0, "from {from_m:.0?} m");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_flight_aside_leads_neither_on_nor_back() {
+        let line = [0.0, 0.0, 1.0];
+        let options = RunOptions::default();
+        for off_deg in [0.0, 20.0, 45.0, 70.0, 90.0] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], off_deg);
+            game.sunny_k = 200.0;
+            let mut ctx = ExecContext::new(0.0, &options);
+            let mut left = Vec::new();
+            for _ in 0..FLIGHTS_ASIDE {
+                let from = ctx.read(&mut game).await.unwrap();
+                fly_aside(&mut game, &from, Some(line), &mut left, &mut ctx).await.unwrap();
+                game.pass(60.0).await;
+            }
+            let ways = [sub(left[1], left[0]), sub(game.position, left[1])].map(|way| normalize(way).unwrap());
+            let along = [dot(ways[0], line), dot(ways[1], line), dot(ways[0], ways[1])].map(f64::abs);
+            assert!(along.iter().all(|share| *share < 0.6), "nose {off_deg} degrees off: {along:.2?}");
         }
     }
 

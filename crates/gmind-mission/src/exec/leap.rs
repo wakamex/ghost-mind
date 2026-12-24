@@ -10,6 +10,7 @@ use crate::exec::nav::order_flight;
 use crate::exec::pace::{Patience, SOON, Trend, coast_due, due_in, wait_out};
 use crate::resolve::parse_vec3;
 use crate::runner::RunOptions;
+use crate::telemetry::LogSink;
 use anyhow::{Context, Result, anyhow};
 use ghost_world::leap::{LeapShipParams, leap_hold_left_s};
 use ghost_world::shapes::{Vec3, add, dot, norm, normalize, scale, sub};
@@ -79,10 +80,10 @@ pub(crate) async fn coast_tau_s(client: &mut impl GhostClient) -> f64 {
         .map_or(FALLBACK_TAU_S, |ship| ship.tau_s())
 }
 
-/// Which of the 26 directions around the ship are free, and which are not.
+/// Which of the 26 directions around the ship are free, and what the game shows in the others.
 pub(crate) struct Around {
     pub free: Vec<Vec3>,
-    pub blocked: Vec<Vec3>,
+    pub blocked: Vec<(Vec3, Value)>,
 }
 
 /// Looks for what stands within this distance of the ship.
@@ -91,9 +92,9 @@ pub(crate) async fn look_around(client: &mut impl GhostClient, distance_m: f64) 
     let args = json!({"directions": "all", "reach": reach, "width": LANE_M});
     let around = client.call("look_around", args).await?;
     let looks = around["looks"].as_array().into_iter().flatten();
-    let (free, blocked): (Vec<&Value>, Vec<&Value>) = looks.partition(|look| look["distance"].is_null());
-    let ways = |looks: &[&Value]| looks.iter().filter_map(|look| parse_vec3(&look["direction"])).collect();
-    Ok(Around { free: ways(&free), blocked: ways(&blocked) })
+    let looks = looks.filter_map(|look| Some((parse_vec3(&look["direction"])?, look.clone())));
+    let (free, blocked): (Vec<_>, Vec<_>) = looks.partition(|(_, look)| look["distance"].is_null());
+    Ok(Around { free: free.into_iter().map(|(way, _)| way).collect(), blocked })
 }
 
 /// Where a leg stands after a look.
@@ -146,6 +147,7 @@ pub(crate) struct LeapLeg {
     _under_way: Option<NeedsAnswers>,
     speed_mps: f64,
     position: Vec3,
+    log: Option<LogSink>,
 }
 
 impl LeapLeg {
@@ -182,6 +184,7 @@ impl LeapLeg {
             _under_way: NeedsAnswers::new(options.signals.as_ref()),
             speed_mps: 0.0,
             position: [0.0; 3],
+            log: options.log.clone(),
         }
     }
 
@@ -222,9 +225,20 @@ impl LeapLeg {
         self.engaged
     }
 
-    /// Whether the leg goes to where it was meant to pass, and has not had to go aside.
+    /// Whether the leg goes to where it was meant to pass.
     pub(crate) fn passes(&self) -> bool {
         self.done_within_m > 0.0
+    }
+
+    /// The leg ends `left_m` from where it was meant to, because of what it `met` or because the game ended it. From there
+    /// the next one goes on, so the ship need not come to rest first.
+    fn ends_elsewhere(&mut self, reason: &str, left_m: f64, met: &Value) {
+        (self.done_within_m, self.spare_s) = (0.0, RELEASE_SPARE_S);
+        if let Some(ref sink) = self.log {
+            let (what, after_m) = (&met["type_name"], met["distance"].as_f64().map(f64::round));
+            let why = json!({"reason": reason, "left_m": left_m.round(), "met": what, "met_after_m": after_m});
+            sink.write("decision", "leap_ends_elsewhere", why);
+        }
     }
 
     /// Where the ship coasts, once it is slow enough for passing a place to count as arriving there.
@@ -281,7 +295,7 @@ impl LeapLeg {
                 // Whoever only opens range does not even turn to a line with something near it.
                 if (is_ready || (self.swings_in && last_look.is_none()))
                     && let Ok(around) = look_around(client, norm(to_target) - self.stop_short_m).await
-                    && around.blocked.iter().any(|look| off_line(*look) <= near_rad)
+                    && let Some((_, met)) = around.blocked.iter().find(|(way, _)| off_line(*way) <= near_rad)
                 {
                     let gain_m = |way: &Vec3| dot(to_target, *way);
                     let aside = around.free.into_iter().max_by(|a, b| gain_m(a).total_cmp(&gain_m(b)));
@@ -289,9 +303,9 @@ impl LeapLeg {
                         self.order_turn(client, true).await?;
                         return Ok(LegState::Refused(anyhow!("something is in the way of the Leap")));
                     };
-                    // From there the next leg goes on, so the ship need not come to rest first.
                     self.target = add(position, scale(aside, norm(to_target)));
-                    (self.done_within_m, self.spare_s) = (0.0, RELEASE_SPARE_S);
+                    let left_m = norm(sub(to_target, scale(aside, norm(to_target))));
+                    self.ends_elsewhere("flies aside of what is in the way", left_m, met);
                     self.swings_in = false;
                     self.patience = Patience::new(TURN_LOOKS, TURN_LOOK);
                     self.order_turn(client, false).await?;
@@ -336,17 +350,17 @@ impl LeapLeg {
                 let pushing = leap_mps >= LEAPING_MPS && (speed >= LEAPING_MPS || starting);
                 let velocity = parse_vec3(&ship["velocity"]).unwrap_or(scale(forward, speed));
                 self.check_tau(position, speed, leap_mps);
-                let (tau_s, spare_s) = (self.tau_s, self.spare_s);
-                let left_s = |stop_short_m: f64| {
+                let left_s = |leg: &Self, stop_short_m: f64| {
                     let way = sub(to_target, scale(forward, stop_short_m));
-                    let hold_s = leap_hold_left_s(way, velocity, forward, leap_mps, tau_s);
-                    hold_s - RELEASE_DELAY_S - spare_s - read_at.elapsed().as_secs_f64()
+                    let hold_s = leap_hold_left_s(way, velocity, forward, leap_mps, leg.tau_s);
+                    hold_s - RELEASE_DELAY_S - leg.spare_s - read_at.elapsed().as_secs_f64()
                 };
                 // What stands beyond the last look around has to show while the ship can still stop before it.
-                if self.is_unseen() && left_s(self.unseen_m + SHORTEST_STOP_M) < RELEASE_HORIZON_S {
+                if self.is_unseen() && left_s(self, self.unseen_m + SHORTEST_STOP_M) < RELEASE_HORIZON_S {
                     self.look_ahead(client, norm(to_target)).await;
                 }
-                let (seen_s, left_s) = (left_s(self.unseen_m + SHORTEST_STOP_M), left_s(self.stop_short_m));
+                let seen_s = left_s(self, self.unseen_m + SHORTEST_STOP_M);
+                let left_s = left_s(self, self.stop_short_m);
                 let is_unseen = self.is_unseen();
                 let near_s = if is_unseen { 2.0 * SOON.as_secs_f64() } else { RELEASE_HORIZON_S };
                 if pushing && left_s > near_s {
@@ -355,6 +369,10 @@ impl LeapLeg {
                 }
                 if pushing && left_s > 0.0 {
                     wait_out(client, Duration::from_secs_f64(left_s)).await;
+                }
+                if !pushing {
+                    let left = sub(to_target, scale(velocity, self.tau_s));
+                    self.ends_elsewhere("the Leap gives no thrust", norm(left), &Value::Null);
                 }
                 self.release(client).await;
                 Ok(LegState::Coasting(coast_due(speed, COASTED_MPS, self.tau_s, COAST_LOOK)))
@@ -390,10 +408,11 @@ impl LeapLeg {
     async fn look_ahead(&mut self, client: &mut impl GhostClient, left_m: f64) {
         let args = json!({"reach": LONGEST_LOOK_M, "width": LANE_M});
         let Ok(around) = client.call("look_around", args).await else { return };
-        let looks = around["looks"].as_array().into_iter().flatten();
-        let ahead_m = looks.filter(|look| look["name"] == "ahead").find_map(|look| look["distance"].as_f64());
-        if let Some(blocked_m) = ahead_m.filter(|m| *m < left_m - self.stop_short_m) {
-            self.stop_short_m = left_m - blocked_m + SHORTEST_STOP_M;
+        let mut looks = around["looks"].as_array().into_iter().flatten();
+        let ahead = looks.find(|look| look["name"] == "ahead").unwrap_or(&Value::Null);
+        if let Some(after_m) = ahead["distance"].as_f64().filter(|m| *m < left_m - self.stop_short_m) {
+            self.stop_short_m = left_m - after_m + SHORTEST_STOP_M;
+            self.ends_elsewhere("stops before what is in the way", self.stop_short_m, ahead);
         }
         self.unseen_m = left_m - LONGEST_LOOK_M;
     }
@@ -530,6 +549,49 @@ mod tests {
                 let case = format!("rock after {rock_m} of {way_m} m, {mass_kg} kg, {late_s} s late, away: {away}");
                 assert!(leaped && (2_500.0..4_000.0).contains(&left_m), "{case}: {left_m:.0} m left");
             }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_log_tells_why_a_leap_ends_elsewhere() {
+        let (start, target) = ([500_000.0, 0.0, 0.0], [570_000.0, 0.0, 0.0]);
+        for (rock_m, capacitor_mj, reason, met_after_m) in [
+            (None, 250.0, None, None),
+            (Some(5_000.0), 250.0, Some("flies aside of what is in the way"), Some(4_440.0)),
+            // The ship sees this one in flight.
+            (Some(60_000.0), 250.0, Some("stops before what is in the way"), Some(46_000.0)),
+            (None, 10.0, Some("the Leap gives no thrust"), None),
+        ] {
+            let mut game = LeapGame::new(start, target, 40.0);
+            game.capacitor_mj = capacitor_mj;
+            game.rock = rock_m.map(|m| (add(start, [m, 0.0, 0.0]), 500.0));
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("watch.ndjson");
+            let log = LogSink::spawn(&path, "gmind-test").unwrap();
+            let options = RunOptions { log: Some(log.clone()), ..RunOptions::default() };
+            let [x, y, z] = target;
+            let flight = json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": 50.0, "go_around": false});
+            order_flight(&mut game, flight).await.unwrap();
+            let mut leg = LeapLeg::resting(&mut game, json!(LEAP_ID), target, 2_400.0, &options).await;
+            assert!(leg.fly(&mut game, false).await);
+            assert_eq!(leg.passes(), reason.is_none(), "{reason:?}");
+            log.flush();
+            let lines = std::fs::read_to_string(&path).unwrap();
+            let lines = lines.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+            let told: Vec<Value> = lines.filter(|line| line["name"] == "leap_ends_elsewhere").collect();
+            let Some(reason) = reason else {
+                assert!(told.is_empty(), "{told:?}");
+                continue;
+            };
+            assert_eq!(told.len(), 1, "{told:?}");
+            let why = &told[0]["payload"];
+            game.pass(60.0).await;
+            let left_m = norm(sub(target, game.position));
+            assert_eq!(why["reason"], reason);
+            assert!((why["left_m"].as_f64().unwrap() - left_m).abs() < 2_000.0, "{why}, rests {left_m:.0} m away");
+            assert_eq!(why["met"], met_after_m.map_or(Value::Null, |_| json!("Rock")));
+            let after_m = met_after_m.map(|m| (m, why["met_after_m"].as_f64().unwrap()));
+            assert!(after_m.is_none_or(|(expected, m)| (expected - m).abs() < 1_500.0), "{why}");
         }
     }
 
