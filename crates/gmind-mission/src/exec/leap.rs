@@ -17,7 +17,7 @@ use crate::runner::RunOptions;
 use crate::telemetry::LogSink;
 use anyhow::{Context, Result, anyhow};
 use ghost_world::leap::{LeapShipParams, leap_hold_left_s};
-use ghost_world::shapes::{Sphere, Vec3, add, dot, norm, normalize, scale, sub};
+use ghost_world::shapes::{Sphere, Vec3, add, cross, dot, norm, normalize, scale, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -64,6 +64,11 @@ const RELEASE_SPARE_S: f64 = 0.19;
 const TURN_BACK_S: f64 = 4.5;
 /// The ship brakes only when that saves this much, because some turns take 1 s longer.
 const BRAKE_PAYS_S: f64 = 2.0;
+/// How many other lines past its target a leg tries when something stands in its way.
+const OTHER_LINES: u32 = 3;
+/// How far beside the last one such a line has to pass what stands there. The pieces of a rock field are some 300 m wide
+/// to each side.
+const LINES_APART_M: f64 = 300.0;
 /// A ship whose speed or speed limit is lower than this after `STALLED_LOOKS` is not leaping.
 pub(crate) const LEAPING_MPS: f64 = 500.0;
 const STALLED_LOOKS: u32 = 10;
@@ -141,6 +146,16 @@ pub(crate) enum LegState {
     Refused(anyhow::Error),
 }
 
+/// Where to aim from `here` for the next line past `center` after the one to `aim`: first past the opposite side,
+/// then past one between the two, and then opposite to that. `None` when `tried` others have been all of them.
+fn next_line(here: Vec3, center: Vec3, aim: Vec3, tried: u32) -> Option<Vec3> {
+    let line = normalize(sub(center, here))?;
+    let level = scale(line, dot(sub(aim, center), line));
+    let beside = sub(sub(aim, center), level);
+    let other = if tried == 1 { cross(line, beside) } else { scale(beside, -1.0) };
+    (tried < OTHER_LINES).then(|| add(center, add(level, other)))
+}
+
 /// A Leap toward a point the caller has just sent the ship to with `fly_to`, advanced one look at a
 /// time so that the caller's own checks run in between.
 #[derive(Debug)]
@@ -159,6 +174,8 @@ pub(crate) struct LeapLeg {
     swings_in: bool,
     /// It does not engage before the caller takes this back, but turns onto its line until then.
     pub(crate) is_held: bool,
+    /// How many other lines past its target it has turned to.
+    lines_tried: u32,
     /// Set from when the ship lets go of its first Leap to brake with another.
     brake: Option<Brake>,
     /// The way was seen to be free up to this far from `target`, or beyond it when this is negative.
@@ -207,6 +224,7 @@ impl LeapLeg {
             is_away: false,
             swings_in: false,
             is_held: false,
+            lines_tried: 0,
             brake: None,
             unseen_m: 0.0,
             behind_m: f64::INFINITY,
@@ -341,23 +359,29 @@ impl LeapLeg {
                     && let Some((_, met)) = around.blocked.iter().find(|(way, _)| off_line(*way) <= near_rad)
                 {
                     let gain_m = |way: &Vec3| dot(to_target, *way);
-                    let aside = around.free.into_iter().max_by(|a, b| gain_m(a).total_cmp(&gain_m(b)));
-                    let Some(aside) = aside.filter(|way| self.is_away || gain_m(way) > self.stop_short_m) else {
-                        self.order_turn(client, true).await?;
-                        return Ok(LegState::Refused(anyhow!("something is in the way of the Leap")));
-                    };
                     let goal_m = norm(to_target);
-                    let aside_m = if self.is_away {
-                        goal_m
+                    let met_m = met["distance"].as_f64().unwrap_or(goal_m);
+                    if let Some(target) = self.other_line(position, met_m) {
+                        self.target = target;
+                        self.lines_tried += 1;
                     } else {
-                        // Until what it met stands square to its way, and at least as far as a Leap pays.
-                        let abeam_m = met["distance"].as_f64().unwrap_or(goal_m) * goal_m / gain_m(&aside);
-                        (abeam_m.max(MULTIHOP_LEAP_MIN_M) + self.stop_short_m).min(goal_m)
-                    };
-                    self.target = add(position, scale(aside, aside_m));
-                    let left_m = norm(sub(to_target, scale(aside, aside_m)));
-                    self.ends_elsewhere("flies aside of what is in the way", left_m, met);
-                    self.swings_in = false;
+                        let aside = around.free.into_iter().max_by(|a, b| gain_m(a).total_cmp(&gain_m(b)));
+                        let Some(aside) = aside.filter(|way| self.is_away || gain_m(way) > self.stop_short_m) else {
+                            self.order_turn(client, true).await?;
+                            return Ok(LegState::Refused(anyhow!("something is in the way of the Leap")));
+                        };
+                        let aside_m = if self.is_away {
+                            goal_m
+                        } else {
+                            // Until what it met stands square to its way, and at least as far as a Leap pays.
+                            let abeam_m = met_m * goal_m / gain_m(&aside);
+                            (abeam_m.max(MULTIHOP_LEAP_MIN_M) + self.stop_short_m).min(goal_m)
+                        };
+                        self.target = add(position, scale(aside, aside_m));
+                        let left_m = norm(sub(to_target, scale(aside, aside_m)));
+                        self.ends_elsewhere("flies aside of what is in the way", left_m, met);
+                        self.swings_in = false;
+                    }
                     self.patience = Patience::new(TURN_LOOKS, TURN_LOOK);
                     self.order_turn(client, false).await?;
                     return Ok(if self.patience.lasts(SOON) { LegState::Flying(SOON) } else { LegState::Over });
@@ -497,6 +521,14 @@ impl LeapLeg {
         let coast_s = self.tau_s * (lets_go_mps(0.0) / slow_mps).ln();
         let is_free = leap_mps * brake_s + SHORTEST_STOP_M < self.behind_m;
         (is_free && coast_s - TURN_BACK_S - 2.0 * brake_s > BRAKE_PAYS_S).then_some(brake_s)
+    }
+
+    /// Where to aim when something stands `met_m` along this line past the place that the ship is to reach. `None`
+    /// when all other lines have been tried, and where the next one would pass close by the same thing.
+    fn other_line(&self, position: Vec3, met_m: f64) -> Option<Vec3> {
+        let other = next_line(position, self.reach.as_ref()?.center, self.target, self.lines_tried)?;
+        let apart_m = norm(sub(other, self.target)) * met_m / norm(sub(self.target, position));
+        (apart_m > LINES_APART_M).then_some(other)
     }
 
     /// Where the nose has to point: at the target, or for a Leap back from its rest along the line to there.
@@ -916,6 +948,39 @@ mod tests {
         let (game, leaped) = leap_past([600_100.0, 0.0, 0.0], 100_000.0, target, 0.0, false).await;
         assert!(!leaped && game.engaged.is_empty(), "{:?}", game.engaged);
         assert_eq!((game.flown_from.len(), game.goes_around), (2, true));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_leg_past_a_place_tries_the_lines_past_its_other_sides_before_it_flies_aside() {
+        let (start, place) = ([500_000.0, 0.0, 0.0], [530_000.0, 0.0, 0.0]);
+        let aim = add(place, [700.0, 1_000.0, 0.0]);
+        // The rock stands after 25 km, where the four lines run 0.8 km to each side: on the first one, on three, or on
+        // all. Near the start all of them run close by it.
+        for (rock, radius, turns, passes, most_s) in [
+            ([25_000.0, 800.0, 0.0], 300.0, 2, true, 5.0),
+            ([25_000.0, 0.0, -700.0], 1_100.0, 4, true, 8.0),
+            ([25_000.0, 0.0, 0.0], 1_000.0, 5, false, 11.0),
+            ([2_500.0, 80.0, 0.0], 300.0, 2, false, 6.0),
+        ] {
+            let mut game = LeapGame::new(start, aim, 60.0);
+            (game.mass_kg, game.leap_mps, game.order_s) = (2.5e6, 6_996.0, 0.12);
+            game.rock = Some((add(start, rock), radius));
+            let [x, y, z] = aim;
+            let flight = json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": 50.0, "go_around": false});
+            order_flight(&mut game, flight).await.unwrap();
+            let reach = around(place, 2_400.0);
+            let mut leg = LeapLeg::resting(&mut game, json!(LEAP_ID), aim, reach, &RunOptions::default()).await;
+            assert!(leg.fly(&mut game, false).await);
+            let (left_m, engaged_s) = (norm(sub(place, game.position)), game.engaged[0].0);
+            let case = format!("rock of {radius} m at {rock:?}, engaged after {engaged_s:.1} s");
+            let turned = game.flown_from.iter().filter(|(at_s, _)| *at_s < engaged_s).count();
+            assert_eq!((turned, leg.passes()), (turns, passes), "{case}, {left_m:.0} m left");
+            assert!(engaged_s < most_s && (!passes || left_m <= 2_400.0), "{case}, {left_m:.0} m left");
+            game.pass(60.0).await;
+            // Past any side the ship comes to rest as far along the line as it was to.
+            let on_m = game.position[0] - place[0];
+            assert!(!passes || (on_m - 700.0).abs() < 300.0, "{case}: rests {on_m:.0} m along the line");
+        }
     }
 
     #[tokio::test(start_paused = true)]
