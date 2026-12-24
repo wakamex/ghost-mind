@@ -520,8 +520,8 @@ impl Round {
 
     /// Loots `wreck` beside the ship, and tries once again when the game refuses it. Some wrecks show only while a scan
     /// runs, even from here, and drop out of view a second or more later. So when the game does not list this one, the
-    /// ship scans toward it first. Otherwise it tries again from rest, because it may have run out of reach, and no loot
-    /// has been seen to work at more than 200 m/s.
+    /// ship scans toward it first. Otherwise it tries again from rest, because it may have run out of reach, and the
+    /// fastest loot seen to work was one at 524 m/s.
     async fn loot(
         &mut self,
         client: &mut impl GhostClient,

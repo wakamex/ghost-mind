@@ -481,9 +481,9 @@ mod tests {
     async fn a_leap_ends_short_of_a_gate_when_the_ship_cannot_go_or_stay_beside_it() {
         let gate = [500_000.0, 0.0, 0.0];
         let dir = tempfile::tempdir().unwrap();
-        // The way beside the gate leads to a place some 20 km aside, the straight one does not.
+        // The way beside the gate leads to a place some 20 km aside, x 520,000, the straight one does not.
         let hook = dir.path().join("hook.sh");
-        let script = r#"case "$(cat)" in *'"to":[51'*) echo '{"kind":"shut"}';; *) echo '{"kind":"clear"}';; esac"#;
+        let script = r#"case "$(cat)" in *'"to":[52'*) echo '{"kind":"shut"}';; *) echo '{"kind":"clear"}';; esac"#;
         std::fs::write(&hook, script).unwrap();
         let only_straight = format!("sh {}", hook.display());
         let beside = add(gate, [20_200.0, 0.0, 4_000.0]);

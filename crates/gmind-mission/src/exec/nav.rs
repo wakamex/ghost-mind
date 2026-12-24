@@ -416,29 +416,35 @@ const PASS_FROM_M: f64 = 4_000.0;
 /// How a Leap goes beside the body it is meant for, all distances from the body's surface.
 #[derive(Debug, Clone, Copy)]
 struct Pass {
-    /// Where its line runs. The ship comes to rest where that is nearest to the body.
+    /// Where its line runs.
     beside_m: f64,
     /// From where on the coasting ship has arrived at any speed, provided that it also comes to rest that near.
     reach_m: f64,
-    /// Whether the game has seen the way to be free, so that it takes no detour hook to know that.
+    /// Whether the game has seen the way to be free up to there, so that it takes no detour hook to know that.
     is_free: bool,
 }
 
 /// A Leap that passes beside a body.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct Beside {
-    /// The point of its line that is nearest to the body.
+    /// Where the ship comes to rest.
     aim: Vec3,
-    /// How far from that point the ship has arrived at any speed.
-    done_within_m: f64,
+    /// Where it has arrived at any speed, provided that it also comes to rest in there.
+    reach: Sphere,
 }
 
-/// Where to aim a Leap that passes `body`. `None` when the ship is too close to it for such a line.
+/// Where to aim a Leap that passes `body`: halfway from the point of its line that is nearest to the body to where the
+/// line leaves the reach. The ship then comes into reach faster, and so some 2 s sooner, than if it were to rest at the
+/// nearest point, and one that lets go of the Leap 0.1 s late still comes to rest in reach. `None` when the ship is too
+/// close to the body for such a line.
 fn aim_beside(here: Vec3, body: &Sphere, pass: Pass) -> Option<Beside> {
     let near_m = body.radius + pass.beside_m;
-    let aim = past(here, sub(body.center, here), body.center, near_m)?;
-    let done_within_m = ((body.radius + pass.reach_m).powi(2) - near_m.powi(2)).max(0.0).sqrt();
-    Some(Beside { aim, done_within_m })
+    let nearest = past(here, sub(body.center, here), body.center, near_m)?;
+    let reach = Sphere { center: body.center, radius: body.radius + pass.reach_m };
+    let leaves_after_m = (reach.radius.powi(2) - near_m.powi(2)).max(0.0).sqrt();
+    let on_m = if pass.is_free { 0.0 } else { leaves_after_m / 2.0 };
+    let line = normalize(sub(nearest, here))?;
+    Some(Beside { aim: add(nearest, scale(line, on_m)), reach })
 }
 
 /// A direction at a right angle to `line`.
@@ -498,7 +504,7 @@ pub(crate) async fn fly_point(
 }
 
 /// Travel to within `gap_m` of something small in open space, such as a wreck, where the ship may still coast at some
-/// 400 m/s, but comes to rest within that distance. A Leap rests beside it when the detour hook knows the way to be clear,
+/// 600 m/s, but comes to rest within that distance. A Leap goes beside it when the detour hook knows the way to be clear,
 /// and otherwise ends short of it as usual.
 pub(crate) async fn travel_into_reach(
     client: &mut impl GhostClient,
@@ -803,8 +809,8 @@ async fn travel(
         order_flight(client, flight).await.context("fly_to multi-hop leg failed")?;
 
         let leap = match (leap_id, beside) {
-            (Some(id), Some(Beside { aim, done_within_m })) => {
-                Some(LeapLeg::resting(client, id, aim, done_within_m, ctx.options).await)
+            (Some(id), Some(Beside { aim, reach })) => {
+                Some(LeapLeg::resting(client, id, aim, reach, ctx.options).await)
             }
             (Some(id), None) => Some(LeapLeg::toward(client, id, leg_target, gap_m, ctx.options).await),
             (None, _) => None,
@@ -1757,13 +1763,14 @@ mod tests {
         const CLEAR: &str = r#"{"kind":"clear"}"#;
         for distance_m in [4_100.0, 5_000.0, 7_000.0, 10_000.0, 14_000.0, 80_000.0, 360_000.0] {
             for mass_kg in [900_000.0, 1_750_000.0, 2_600_000.0] {
-                for order_s in [0.05, 0.11, 0.2, 0.3] {
+                for order_s in [0.05, 0.11, 0.2, 0.25] {
                     let set = |game: &mut LeapGame| (game.mass_kg, game.order_s) = (mass_kg, order_s);
                     let mut game = go_to_a_wreck(CLEAR, distance_m, set).await;
                     let case = format!("{distance_m} m, {mass_kg} kg, released in {order_s} s");
-                    let mps = norm(game.velocity);
-                    assert!(mps > 200.0, "{case}: in reach only when it did {mps:.0} m/s");
+                    let from = game.position;
                     game.pass(40.0).await;
+                    let coasted_m = norm(sub(game.position, from));
+                    assert!(coasted_m > 2_200.0, "{case}: in reach only when it had {coasted_m:.0} m left to coast");
                     let rest_m = norm(sub(game.wrecks[0].2, game.position));
                     assert!(rest_m <= 2_450.0, "{case}: came to rest {rest_m:.0} m away");
                     assert_eq!(game.engaged.len(), 1, "{case}");
@@ -1771,7 +1778,7 @@ mod tests {
                     assert!(game.closest_m > 900.0, "{case}: came within {:.0} m", game.closest_m);
                 }
                 // The release takes long, or the game shows only after a while that the Leap is on.
-                for (order_s, limit_shown_s) in [(0.9, 0.35), (0.11, 1.5)] {
+                for (order_s, limit_shown_s) in [(0.3, 0.35), (0.9, 0.35), (0.11, 1.5)] {
                     let set = |game: &mut LeapGame| {
                         (game.mass_kg, game.order_s, game.limit_shown_s) = (mass_kg, order_s, limit_shown_s);
                     };
@@ -1821,6 +1828,8 @@ mod tests {
                 let from = ctx.read(&mut game).await.unwrap();
                 fly_aside(&mut game, &from, Some(line), &mut left, &mut ctx).await.unwrap();
                 game.pass(60.0).await;
+                let flown_m = norm(sub(game.position, left[left.len() - 1]));
+                assert!(flown_m < 51_000.0, "flew {flown_m:.0} m, farther than it had looked");
             }
             let ways = [sub(left[1], left[0]), sub(game.position, left[1])].map(|way| normalize(way).unwrap());
             let along = [dot(ways[0], line), dot(ways[1], line), dot(ways[0], ways[1])].map(f64::abs);

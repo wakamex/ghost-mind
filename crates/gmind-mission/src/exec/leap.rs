@@ -13,7 +13,7 @@ use crate::runner::RunOptions;
 use crate::telemetry::LogSink;
 use anyhow::{Context, Result, anyhow};
 use ghost_world::leap::{LeapShipParams, leap_hold_left_s};
-use ghost_world::shapes::{Vec3, add, dot, norm, normalize, scale, sub};
+use ghost_world::shapes::{Sphere, Vec3, add, dot, norm, normalize, scale, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -97,6 +97,18 @@ pub(crate) async fn look_around(client: &mut impl GhostClient, distance_m: f64) 
     Ok(Around { free: free.into_iter().map(|(way, _)| way).collect(), blocked })
 }
 
+/// How far along its `way` a ship at `from` comes into `reach`, when that way also ends in there. It is infinite when the
+/// way ends outside, and not above zero when the ship is there already.
+fn way_into(reach: &Sphere, from: Vec3, way: Vec3) -> f64 {
+    let there = sub(reach.center, from);
+    if norm(sub(there, way)) > reach.radius {
+        return f64::INFINITY;
+    }
+    let level_m = normalize(way).map_or(0.0, |line| dot(there, line));
+    let aside_2 = dot(there, there) - level_m.powi(2);
+    level_m - (reach.radius.powi(2) - aside_2).max(0.0).sqrt()
+}
+
 /// Where a leg stands after a look.
 #[derive(Debug)]
 pub(crate) enum LegState {
@@ -118,9 +130,9 @@ pub(crate) struct LeapLeg {
     target: Vec3,
     gap_m: f64,
     stop_short_m: f64,
-    /// So near to `target` the leg is over once the Leap is let go, however fast the ship still coasts, provided that it
-    /// also comes to rest that near.
-    done_within_m: f64,
+    /// In here the leg is over once the Leap is let go, however fast the ship still coasts, provided that it also comes
+    /// to rest in here.
+    reach: Option<Sphere>,
     spare_s: f64,
     /// The leg only opens range.
     is_away: bool,
@@ -165,7 +177,7 @@ impl LeapLeg {
             target,
             gap_m,
             stop_short_m: (gap_m + 1_500.0).max(SHORTEST_STOP_M),
-            done_within_m: 0.0,
+            reach: None,
             spare_s: RELEASE_SPARE_S,
             is_away: false,
             swings_in: false,
@@ -190,17 +202,17 @@ impl LeapLeg {
 
     /// A leg that comes to rest at `target`, as exactly as releases take effect. A late one runs on along the
     /// line, so the line has to pass beside whatever is there. The leg is over before that when the coasting ship
-    /// comes within `done_within_m` of `target`.
+    /// comes into `reach`.
     pub(crate) async fn resting(
         client: &mut impl GhostClient,
         module_id: Value,
         target: Vec3,
-        done_within_m: f64,
+        reach: Sphere,
         options: &RunOptions,
     ) -> Self {
         Self {
             stop_short_m: 0.0,
-            done_within_m,
+            reach: Some(reach),
             spare_s: 0.0,
             ..Self::toward(client, module_id, target, 0.0, options).await
         }
@@ -227,13 +239,13 @@ impl LeapLeg {
 
     /// Whether the leg goes to where it was meant to pass.
     pub(crate) fn passes(&self) -> bool {
-        self.done_within_m > 0.0
+        self.reach.is_some()
     }
 
     /// The leg ends `left_m` from where it was meant to, because of what it `met` or because the game ended it. From there
     /// the next one goes on, so the ship need not come to rest first.
     fn ends_elsewhere(&mut self, reason: &str, left_m: f64, met: &Value) {
-        (self.done_within_m, self.spare_s) = (0.0, RELEASE_SPARE_S);
+        (self.reach, self.spare_s) = (None, RELEASE_SPARE_S);
         if let Some(ref sink) = self.log {
             let (what, after_m) = (&met["type_name"], met["distance"].as_f64().map(f64::round));
             let why = json!({"reason": reason, "left_m": left_m.round(), "met": what, "met_after_m": after_m});
@@ -393,9 +405,8 @@ impl LeapLeg {
                     coast_due(speed, COASTED_MPS, self.tau_s, COAST_LOOK)
                 };
                 // On its way a coasting ship loses that way over `tau_s` of its speed.
-                let velocity = parse_vec3(&ship["velocity"]).unwrap_or_default();
-                let runs_past = norm(sub(to_target, scale(velocity, self.tau_s))) > self.done_within_m;
-                let left_m = if runs_past { f64::INFINITY } else { norm(to_target) - self.done_within_m };
+                let way = scale(parse_vec3(&ship["velocity"]).unwrap_or_default(), self.tau_s);
+                let left_m = self.reach.as_ref().map_or(f64::INFINITY, |reach| way_into(reach, position, way));
                 let then_mps = (speed - left_m / self.tau_s).max(1.0);
                 let wait = wait.min(coast_due(speed, then_mps, self.tau_s, COAST_LOOK));
                 Ok(if left_m <= 0.0 || speed < self.coasted_mps() || !self.patience.lasts(wait) {
@@ -504,6 +515,10 @@ mod tests {
         (game, leaped)
     }
 
+    fn around(center: Vec3, radius: f64) -> Sphere {
+        Sphere { center, radius }
+    }
+
     async fn fly_leg(game: &mut LeapGame, target: Vec3, away: bool) -> bool {
         let [x, y, z] = target;
         let flight = json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": 50.0, "go_around": false});
@@ -580,7 +595,7 @@ mod tests {
             let [x, y, z] = target;
             let flight = json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": 50.0, "go_around": false});
             order_flight(&mut game, flight).await.unwrap();
-            let mut leg = LeapLeg::resting(&mut game, json!(LEAP_ID), target, 2_400.0, &options).await;
+            let mut leg = LeapLeg::resting(&mut game, json!(LEAP_ID), target, around(target, 2_400.0), &options).await;
             assert!(leg.fly(&mut game, false).await);
             assert_eq!(leg.passes(), reason.is_none(), "{reason:?}");
             log.flush();
@@ -643,7 +658,7 @@ mod tests {
             let flight = json!({"ball_id": 0, "x": target[0], "y": 0.0, "z": 0.0, "distance": 50.0, "go_around": false});
             order_flight(&mut game, flight).await.unwrap();
             let options = RunOptions::default();
-            let mut leg = LeapLeg::resting(&mut game, json!(LEAP_ID), target, 4_000.0, &options).await;
+            let mut leg = LeapLeg::resting(&mut game, json!(LEAP_ID), target, around(target, 4_000.0), &options).await;
             assert!(leg.fly(&mut game, false).await);
             let left_m = norm(sub(target, game.position));
             assert!((3_600.0..=4_000.0).contains(&left_m), "{away_m} m: over {left_m:.0} m before the target");
