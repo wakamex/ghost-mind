@@ -4,10 +4,11 @@ use crate::daemon::{LIGHT_SECOND_M, LIGHT_YEAR_M};
 use crate::exec::ExecContext;
 use crate::exec::dock::{FuelWanted, execute_refuel};
 use crate::exec::escape::{Interrupted, break_off, check_stop_or_combat_signal};
-use crate::exec::leap::LONGEST_LOOK_M;
+use crate::exec::leap::{COASTED_MPS, LONGEST_LOOK_M};
 use crate::exec::nav::{FLIGHTS_ASIDE, MULTIHOP_LEAP_MIN_M, NoWay, fly_aside, square_to, travel_point_multihop};
 use crate::exec::pace::{FIRST_OBJECT, Patience, Trend, up_to, wait_for};
 use crate::exec::repair::repair_hull;
+use crate::exec::route::coast_down;
 use crate::exec::wreck::own_objects;
 use crate::fuel::{check_bingo_fuel_for_cast, compute_fuel_headroom};
 use crate::group_fire::chance_to_die_by;
@@ -229,18 +230,12 @@ async fn execute_cast_depth(
 ) -> Result<Value> {
     let snap = read_safety_snapshot(client, &options.limits).await?;
     let here = snap.position.unwrap_or([0.0; 3]);
-    let (plot_args, quote_args, dest_pos, hop_dist, label) = if let Some(g) = gate_to {
+    let (args, dest_pos, hop_dist, label) = if let Some(g) = gate_to {
         let gate = resolve_stargate(client, g).await?;
         let tid = gate
             .target_id
             .with_context(|| format!("Stargate to \"{g}\" has no cast target_id"))?;
-        (
-            json!({"target_id": tid, "align": true}),
-            json!({"target_id": tid}),
-            None,
-            0.0,
-            format!("gate_to:{g}"),
-        )
+        (json!({"target_id": tid}), None, 0.0, format!("gate_to:{g}"))
     } else if let Some(p) = point {
         let dist = norm(sub(p, here));
         if let Some(there) = already_there("point", dist, options) {
@@ -250,28 +245,27 @@ async fn execute_cast_depth(
         if dist < MULTIHOP_LEAP_MIN_M {
             return on_heap(|| fly_instead_of_cast(client, p, dist, baseline_hull_damage, options)).await;
         }
-        (
-            json!({"target_id": 0, "x": p[0], "y": p[1], "z": p[2], "distance": dist, "align": true}),
-            json!({"target_id": 0, "x": p[0], "y": p[1], "z": p[2], "distance": dist}),
-            Some(p),
-            dist,
-            "point".to_owned(),
-        )
+        let args = json!({"target_id": 0, "x": p[0], "y": p[1], "z": p[2], "distance": dist});
+        (args, Some(p), dist, "point".to_owned())
     } else if let Some(tid) = target_id {
-        (
-            json!({"target_id": tid, "align": true}),
-            json!({"target_id": tid}),
-            None,
-            0.0,
-            format!("target_id:{tid}"),
-        )
+        (json!({"target_id": tid}), None, 0.0, format!("target_id:{tid}"))
     } else {
         bail!("cast requires gate_to, point, or target_id");
     };
 
+    let mut ctx = ExecContext::new(baseline_hull_damage, options);
     if do_refuel {
-        let mut ctx = ExecContext::new(baseline_hull_damage, options);
         on_heap(|| execute_refuel(client, FuelWanted::default(), options, Some(&mut ctx))).await?;
+    }
+    if snap.speed > COASTED_MPS {
+        // The game quotes and aims a cast from where the ship is as it plots it, so both wait until it has slowed down. Until
+        // then this plot turns the ship. It is dropped again, because it would keep a Leap from starting.
+        let _ = client.call("cast_plot", args).await;
+        on_heap(|| coast_down(client, COASTED_MPS, &mut ctx)).await?;
+        let _ = client.call("cast_abort", json!({})).await;
+        let hull_damage = ctx.baseline_hull_damage;
+        let slower = on_heap(|| execute_cast_depth(client, gate_to, point, target_id, false, hull_damage, options, split_depth));
+        return slower.await;
     }
 
     let mut quote = Value::Null;
@@ -279,7 +273,7 @@ async fn execute_cast_depth(
     let mut parsed_fuel_kg: Option<f64> = None;
     let mut quote_ready = false;
     for attempt in 0..12 {
-        quote = client.call("get_cast_quote", quote_args.clone()).await?;
+        quote = client.call("get_cast_quote", args.clone()).await?;
         let parsed = parse_cast_quote(&quote).context("malformed get_cast_quote reply")?;
         let quoted_m = quote["distance"].as_f64();
         if let Some(there) = quoted_m.and_then(|left_m| already_there(&label, left_m, options)) {
@@ -462,7 +456,7 @@ async fn execute_cast_depth(
 
     let prior_arrival = match align_cast_plot(
         client,
-        &plot_args,
+        &args,
         &label,
         true,
         baseline_hull_damage,
@@ -492,9 +486,9 @@ async fn execute_cast_depth(
     let planned_distance_m = if hop_dist > 0.0 {
         Some(hop_dist)
     } else {
-        plot_args["distance"].as_f64().filter(|&d| d > 0.0)
+        args["distance"].as_f64().filter(|&d| d > 0.0)
     };
-    let cast_target_id = plot_args["target_id"]
+    let cast_target_id = args["target_id"]
         .as_u64()
         .filter(|&id| id > 0)
         .or(target_id);
@@ -670,13 +664,13 @@ fn awaited(status: &CastStatus) -> String {
 /// enforcing a hard alignment timeout so a cast never hangs.
 async fn align_cast_plot(
     client: &mut impl GhostClient,
-    plot_args: &Value,
+    args: &Value,
     label: &str,
     check_inflight: bool,
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<CastAlignOutcome> {
-    let plot_res = match client.call("cast_plot", plot_args.clone()).await {
+    let plot_res = match client.call("cast_plot", args.clone()).await {
         Ok(v) => v,
         Err(err) => {
             let text = format!("{err:#}");
@@ -735,8 +729,9 @@ async fn align_cast_plot(
         match next_cast_action(&parsed, false, None) {
             CastProgress::Stopped => bail!("cast aborted while aligning for {label}"),
             CastProgress::ReadyToCommit => {
-                // The status quotes the cast afresh from where the ship is now.
-                if parse_cast_quote(&st["plot"]["quote"]).is_some_and(|quote| quote.may_break()) {
+                // The quote in the status is the one from where the ship was as it plotted the cast.
+                let quote = client.call("get_cast_quote", args.clone()).await.unwrap_or_default();
+                if parse_cast_quote(&quote).is_some_and(|quote| quote.may_break()) {
                     let _ = client.call("cast_abort", json!({})).await;
                     return Ok(CastAlignOutcome::Blocked);
                 }
@@ -746,7 +741,7 @@ async fn align_cast_plot(
             CastProgress::NeedPlot => {
                 if !replotted {
                     replotted = true;
-                    let _ = client.call("cast_plot", plot_args.clone()).await;
+                    let _ = client.call("cast_plot", args.clone()).await;
                 } else {
                     break;
                 }
@@ -768,7 +763,7 @@ async fn align_cast_plot(
                     {
                         replotted = true;
                         last_turn_progress = Instant::now();
-                        let _ = client.call("cast_plot", plot_args.clone()).await;
+                        let _ = client.call("cast_plot", args.clone()).await;
                     }
                 }
                 // Build 3871971: `aligning` is false both when nothing turns (stalled) and when
@@ -779,7 +774,7 @@ async fn align_cast_plot(
                     if !replotted {
                         replotted = true;
                         last_turn_progress = Instant::now();
-                        let _ = client.call("cast_plot", plot_args.clone()).await;
+                        let _ = client.call("cast_plot", args.clone()).await;
                     } else if hopeless {
                         let _ = client.call("cast_abort", json!({})).await;
                         bail!(
@@ -1073,13 +1068,13 @@ pub(crate) async fn emit_cast_completed_decision(
 /// by `guard::execute_escape_cast` and the `exec/harvest` rift-extract escape.
 pub(crate) async fn execute_cast_escape_sequence(
     client: &mut impl GhostClient,
-    plot_args: Value,
+    args: Value,
     label: &str,
     options: &RunOptions,
 ) -> Result<()> {
-    let planned_distance_m = plot_args["distance"].as_f64().filter(|&d| d > 0.0);
-    let target_id = plot_args["target_id"].as_u64().filter(|&id| id > 0);
-    match align_cast_plot(client, &plot_args, label, false, 0.0, options).await? {
+    let planned_distance_m = args["distance"].as_f64().filter(|&d| d > 0.0);
+    let target_id = args["target_id"].as_u64().filter(|&id| id > 0);
+    match align_cast_plot(client, &args, label, false, 0.0, options).await? {
         CastAlignOutcome::Aligned { prior_arrival } => {
             commit_and_land_cast(
                 client,
@@ -1298,7 +1293,8 @@ mod tests {
         let cast = parse_mission_str(CAST_HOME).unwrap();
         // Something 5 km ahead hides the ship, or will once the ship has drifted 60 m further.
         // Near its edge a cast may still come through.
-        for (drift_mps, edge_m, plots) in [(0.0, -2_000.0, 1), (88.0, 60.0, 2)] {
+        // The first plot after a flight aside only turns the ship.
+        for (drift_mps, edge_m, plots, by_s) in [(0.0, -2_000.0, 2, 47.0), (88.0, 60.0, 3, 50.0)] {
             for cover_breaks in [1.0, 0.88, 0.06] {
                 let mut game = LeapGame::new(here, home, 40.0);
                 game.ship.internal_k = 40.0;
@@ -1309,7 +1305,9 @@ mod tests {
                 let what = format!("edge at {edge_m} m, {cover_breaks}");
                 assert_eq!((game.casts, game.plots.len()), (vec![home], plots), "{what}");
                 assert_eq!(report.steps[0].detail["legs"], 1);
-                assert!(game.time_s < 45.0, "{what}: landed at {:.1} s", game.time_s);
+                assert!(game.time_s < by_s, "{what}: landed at {:.1} s", game.time_s);
+                let beside_m = norm(sub(game.position, home));
+                assert!(beside_m < 1_100.0, "{what}: landed {beside_m:.0} m beside its goal");
                 let [(_, [x, y, z])] = game.released[..] else {
                     panic!("{what}: leapt {:?}", game.released);
                 };
@@ -1789,8 +1787,8 @@ mod tests {
                 .iter()
                 .filter(|c| c.command == "get_cast_quote")
                 .count(),
-            2,
-            "must re-quote after cooldown_s > 0"
+            3,
+            "must re-quote after cooldown_s > 0 and before the commit"
         );
         assert_eq!(
             client

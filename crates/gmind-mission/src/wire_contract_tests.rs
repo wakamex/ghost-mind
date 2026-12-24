@@ -985,6 +985,7 @@ async fn sigils_cold_space_escape_steps_inward_when_outer_rings_cross_system_edg
     let quotes = client
         .history()
         .iter()
+        .take_while(|c| c.command != "cast_plot")
         .filter(|c| c.command == "get_cast_quote")
         .count();
     assert_eq!(

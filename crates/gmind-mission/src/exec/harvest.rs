@@ -1443,7 +1443,7 @@ pub async fn execute_extract(
         if let Some(tid) = cast_target_id {
             crate::exec::cast::execute_cast_escape_sequence(
                 client,
-                json!({"target_id": tid, "align": true}),
+                json!({"target_id": tid}),
                 &format!("rift_extract:target_id:{tid}"),
                 ctx.options,
             )
@@ -1458,7 +1458,7 @@ pub async fn execute_extract(
             let dist = ghost_world::shapes::norm(ghost_world::shapes::sub(pt, here));
             crate::exec::cast::execute_cast_escape_sequence(
                 client,
-                json!({"target_id": 0, "x": pt[0], "y": pt[1], "z": pt[2], "distance": dist, "align": true}),
+                json!({"target_id": 0, "x": pt[0], "y": pt[1], "z": pt[2], "distance": dist}),
                 "rift_extract:point",
                 ctx.options,
             )

@@ -1553,7 +1553,7 @@ mod tests {
             took_s.push(game.time_s);
         }
         let longer_s: Vec<f64> = took_s.iter().map(|s| s - took_s[0]).collect();
-        assert!(longer_s[1] < 2.0 && longer_s[2] < 25.0, "{longer_s:?} s longer");
+        assert!(longer_s[1] < 2.0 && longer_s[2] < 29.0, "{longer_s:?} s longer");
 
         // Before the first scan it looks who is where it has landed.
         let mut game = LeapGame::new(home, garden, 72.0);

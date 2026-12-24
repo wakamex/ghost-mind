@@ -58,8 +58,8 @@ const RELEASE_SPARE_S: f64 = 0.19;
 /// A ship whose speed or speed limit is lower than this after `STALLED_LOOKS` is not leaping.
 pub(crate) const LEAPING_MPS: f64 = 500.0;
 const STALLED_LOOKS: u32 = 10;
-/// Slow enough for guided flight to take over. At 7 km/s the coast down takes about 13 s.
-const COASTED_MPS: f64 = 200.0;
+/// Slow enough for guided flight to take over, or for a cast to be plotted. At 7 km/s the coast down takes about 13 s.
+pub(crate) const COASTED_MPS: f64 = 200.0;
 const AT_REST_MPS: f64 = 20.0;
 const COAST_LOOKS: usize = 40;
 /// Coasting time constant used when the ship's mass cannot be read. High is early, which is safe.

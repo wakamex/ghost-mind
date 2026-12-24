@@ -284,6 +284,16 @@ pub(crate) struct OwnShip {
     pub says: Vec<(&'static str, Value)>,
 }
 
+/// A plotted cast. The game aims and quotes it from where the ship was then, so one to a point flies parallel to that line
+/// when the ship has moved on.
+#[derive(Debug)]
+struct Plot {
+    to: Vec3,
+    /// Where the ship was, for a cast to a point.
+    from: Option<Vec3>,
+    quote: Value,
+}
+
 /// A unit that repairs the hull. It does one run after the other until it is switched off or lacks charge, and ends the one
 /// under way in any case, unless the ship is cast elsewhere meanwhile.
 #[derive(Default)]
@@ -539,8 +549,11 @@ pub(crate) struct LeapGame {
     /// Times after `jumped_s` of the steps of a jump, as in `JUMP_S`.
     pub jump_times: [f64; 4],
     gear: Vec<(u64, &'static str)>,
-    plotted: Option<Vec3>,
-    /// When the nose will be on the line of the plotted cast.
+    plotted: Option<Plot>,
+    /// Where the ship was as it plotted the cast to a point that is under way.
+    cast_from: Option<Vec3>,
+    /// The way of the last plotted cast, and when the nose will be on it.
+    cast_way: Vec3,
     lined_up_s: f64,
     /// When and where the cast under way lands.
     landing: Option<(f64, Vec3)>,
@@ -812,6 +825,8 @@ impl LeapGame {
             jump_times: JUMP_S,
             gear: Vec::new(),
             plotted: None,
+            cast_from: None,
+            cast_way: [0.0; 3],
             lined_up_s: 0.0,
             landing: None,
             outcome: None,
@@ -1344,6 +1359,10 @@ impl LeapGame {
             self.phase = self.cast_phase().map(|(name, _)| name);
         }
         if let Some((_, mut point)) = self.landing.take_if(|(at, _)| self.time_s >= *at) {
+            if let Some(from) = self.cast_from.take() {
+                point = add(point, sub(self.position, from));
+                assert!(!self.is_shut(Some(point)), "the cast broke on its way from where the ship had come to");
+            }
             let near = |(locus, _): &(Vec3, bool)| norm(sub(*locus, point)) < LOCUS_REACH_M;
             let caught = self.locus.filter(near);
             if let Some((locus, _)) = caught {
@@ -1504,6 +1523,7 @@ impl LeapGame {
                     None => ([at("x"), at("y"), at("z")], 0.0),
                 };
                 self.flown_from.push((self.time_s, self.position));
+                self.cast_way = [0.0; 3];
                 self.longest_flight_m = self.longest_flight_m.max(norm(sub(point, self.position)));
                 let gap = args["distance"].as_f64().filter(|d| *d > 0.0).unwrap_or(500.0);
                 (self.guided, self.throttle) = (Some((point, radius + gap)), 0.0);
@@ -1765,16 +1785,23 @@ impl LeapGame {
                 json!({"issued": true})
             }
             "cast_plot" => {
-                self.plotted = Some(self.cast_to(args));
-                self.plots.extend(self.plotted);
-                self.lined_up_s = self.time_s + 3.0;
+                let to = self.cast_to(args);
+                let from = (args["target_id"] == 0).then_some(self.position);
+                self.plotted = Some(Plot { to, from, quote: self.quote(to) });
+                self.plots.push(to);
+                let way = normalize(sub(to, self.position)).unwrap();
+                if dot(way, self.cast_way) < CIRCLE_RAD.cos() {
+                    self.lined_up_s = self.time_s + 3.0;
+                }
+                self.cast_way = way;
                 json!({"aligning": true})
             }
             "cast_commit" if self.dud => json!({"committed": true}),
             "cast_commit" => {
                 assert!(self.off_line_rad() <= CIRCLE_RAD, "committed before the cast was lined up");
-                let point = self.plotted.take().expect("a cast is plotted before it is committed");
+                let Plot { to: point, from, .. } = self.plotted.take().expect("a cast is plotted before it is committed");
                 assert_eq!(self.quote(point)["arrival"], 1.0, "committed a cast that will break");
+                self.cast_from = from;
                 let lined_up_s = self.lined_up_s - CIRCLE_RAD / TURN_RAD_S;
                 self.commit_delays_s.push(self.time_s - lined_up_s);
                 self.set_off(self.system_id(), self.jump_times);
@@ -1789,7 +1816,7 @@ impl LeapGame {
             }
             "cast_abort" => {
                 self.aborts += 1;
-                (self.plotted, self.landing) = (None, None);
+                (self.plotted, self.cast_from, self.landing) = (None, None, None);
                 if self.jump_stage() == 0 {
                     self.jumped_s = None;
                 }
@@ -1806,8 +1833,8 @@ impl LeapGame {
                     "name": name, "left_s": left_s, "within_system": self.goes_to == self.ship.solar_system_id
                 })),
                 "plotted": self.plotted.is_some(),
-                "plot": self.plotted.map(|point| json!({
-                    "quote": self.quote(point),
+                "plot": self.plotted.as_ref().map(|plot| json!({
+                    "quote": plot.quote,
                     "aligned": self.off_line_rad() <= CIRCLE_RAD,
                     "off_rad": self.off_line_rad(),
                     "circle_rad": CIRCLE_RAD

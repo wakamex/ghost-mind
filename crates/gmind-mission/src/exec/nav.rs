@@ -617,8 +617,8 @@ pub async fn travel_point_multihop(
 /// Two flights of 50 km clear a ball 36 km wide, the size of a Stargate, wherever the ship is beside it, and after
 /// a jump one nearly always does.
 pub(crate) const FLIGHTS_ASIDE: usize = 2;
-/// How near it comes to the place it flies to. There it still coasts at some 2 km/s, but it is out of the way, and a
-/// cast can start at such a speed.
+/// How near it comes to the place it flies to. There it still coasts at some 2 km/s, but it is out of the way, and it
+/// can turn for its cast meanwhile.
 const ASIDE_GAP_M: f64 = 10_000.0;
 
 /// Flies as far as the game looks, out of the `line` of a cast. Takes the free way that is most square to that line,

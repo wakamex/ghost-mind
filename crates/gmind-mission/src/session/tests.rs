@@ -3615,8 +3615,10 @@ async fn a_cast_that_a_group_interrupts_half_way_goes_on_from_beside_them() {
     let (_, log) = watch_game(&mut game, "half_way", 200, Some(cast)).await;
     let ends = ["goal_error", "goal_failed", "mission_done"].map(|name| named(&log, name));
     assert_eq!(ends.each_ref().map(Vec::len), [1, 0, 1], "{ends:#?}");
-    let landed: Vec<f64> = game.casts.iter().map(|to| (norm(sub(*to, half_way)) / 1e9).round()).collect();
-    assert_eq!(landed, [0.0, 45.0], "Gm from half way");
+    // The second leg is broken off while it charges, and goes out once more from beside them.
+    let mut legs: Vec<f64> = game.casts.iter().map(|to| (norm(sub(*to, half_way)) / 1e9).round()).collect();
+    legs.dedup();
+    assert_eq!(legs, [0.0, 45.0], "Gm from half way");
 }
 
 #[tokio::test(start_paused = true)]

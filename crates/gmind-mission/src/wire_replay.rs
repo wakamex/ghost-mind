@@ -422,7 +422,6 @@ fn ship_command_to_wire_calls(
                 "y": 0.0,
                 "z": 100_000.0,
                 "distance": 200_000_000_000.0,
-                "align": true,
             }),
         )],
         ShipCommand::StartCraft {

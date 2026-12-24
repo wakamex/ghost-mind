@@ -162,28 +162,35 @@ async fn plan(
     }
 }
 
-pub(crate) async fn come_to_rest(
+/// Stops the ship and waits until it rests.
+pub(crate) async fn come_to_rest(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<SafetySnapshot> {
+    let snap = ctx.look(client, "coming to rest").await?;
+    if snap.speed <= AT_REST_MPS {
+        return Ok(snap);
+    }
+    let _ = client.call("stop", json!({})).await;
+    coast_down(client, AT_REST_MPS, ctx).await
+}
+
+/// Waits until a ship that coasts has slowed down to `to_mps`.
+pub(crate) async fn coast_down(
     client: &mut impl GhostClient,
+    to_mps: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<SafetySnapshot> {
     let poll = ctx.options.poll_interval;
     let tau_s = coast_tau_s(client).await;
     let mut patience = None;
-    let mut stopped = false;
     loop {
-        let snap = ctx.look(client, "coming to rest").await?;
-        let speed_mps = snap.speed;
-        if speed_mps <= AT_REST_MPS {
+        let snap = ctx.look(client, "slowing down").await?;
+        if snap.speed <= to_mps {
             return Ok(snap);
         }
-        if !std::mem::replace(&mut stopped, true) {
-            let _ = client.call("stop", json!({})).await;
-        }
-        let slowing = coast_due(speed_mps, AT_REST_MPS, tau_s, Duration::MAX);
+        let slowing = coast_due(snap.speed, to_mps, tau_s, Duration::MAX);
         // A ship that comes out of a Leap needs longer than one that was under way at sublight speed.
         let patience = patience.get_or_insert_with(|| Patience::new(15, up_to(slowing / 10, poll).max(poll)));
         if !patience.wait(client, &["came_to_rest"], slowing.min(poll)).await {
-            bail!("the ship did not come to rest: {speed_mps:.0} m/s");
+            bail!("the ship does not slow down: {:.0} m/s", snap.speed);
         }
     }
 }
@@ -410,6 +417,18 @@ mod tests {
         let mut game = ship_in_the_hull();
         fly_by(&mut game, END, 50.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
         assert!(norm(sub(game.ship.position, END)) <= 60.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_under_way_is_stopped_so_that_it_comes_to_rest() {
+        let mut game = LeapGame::new(START, HALL, 0.0);
+        let far = json!({"ball_id": 0, "x": START[0], "y": 0.0, "z": 9_000.0, "distance": 50.0, "go_around": true});
+        game.call("fly_to", far).await.unwrap();
+        game.pass(20.0).await;
+        assert!(norm(game.velocity) > 50.0, "{:?}", game.velocity);
+        let options = RunOptions::default();
+        come_to_rest(&mut game, &mut ExecContext::new(0.0, &options)).await.unwrap();
+        assert!(norm(game.velocity) <= AT_REST_MPS, "{:?}", game.velocity);
     }
 
     #[tokio::test(start_paused = true)]

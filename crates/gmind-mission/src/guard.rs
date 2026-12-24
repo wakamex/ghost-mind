@@ -485,12 +485,12 @@ pub async fn evaluate_guard_chain(
 /// Executes a Cast hop to a concrete 3D point or `target_id` during emergency escape.
 async fn execute_escape_cast(
     client: &mut impl GhostClient,
-    plot_args: Value,
+    args: Value,
     options: &RunOptions,
 ) -> Result<()> {
     Box::pin(crate::exec::cast::execute_cast_escape_sequence(
         client,
-        plot_args,
+        args,
         "escape_cast",
         options,
     ))
@@ -600,19 +600,11 @@ pub async fn cast_to_cold_space(
             {
                 refueled = true;
                 let _ = execute_refuel(client, FuelWanted::default(), options, None).await;
-                quote = client.call("get_cast_quote", req).await.unwrap_or_default();
+                quote = client.call("get_cast_quote", req.clone()).await.unwrap_or_default();
             }
         }
         if quote_is_clean(&quote, true) {
-            let plot = json!({
-                "target_id": 0,
-                "x": pt[0],
-                "y": pt[1],
-                "z": pt[2],
-                "distance": distance,
-                "align": true,
-            });
-            match execute_escape_cast(client, plot, options).await {
+            match execute_escape_cast(client, req, options).await {
                 Err(err) if err.to_string().contains(CAST_WAY_BLOCKED) => continue,
                 cast => cast?,
             }
@@ -708,11 +700,10 @@ pub async fn cast_away(
         if quote["fuel_short"] == true && !refueled {
             refueled = true;
             let _ = execute_refuel(client, FuelWanted::default(), options, None).await;
-            quote = client.call("get_cast_quote", req).await.unwrap_or_default();
+            quote = client.call("get_cast_quote", req.clone()).await.unwrap_or_default();
         }
         if quote_is_clean(&quote, true) {
-            let plot = json!({"target_id": 0, "x": pt[0], "y": pt[1], "z": pt[2], "distance": distance, "align": true});
-            execute_escape_cast(client, plot, options).await?;
+            execute_escape_cast(client, req, options).await?;
             record_recent_escape_point(pt);
             return Ok(format!("CastToShade [{:.0}, {:.0}, {:.0}]", pt[0], pt[1], pt[2]));
         }
@@ -759,7 +750,7 @@ pub async fn cast_away(
         if quote["fuel_short"] == true && !refueled {
             refueled = true;
             let _ = execute_refuel(client, FuelWanted::default(), options, None).await;
-            quote = client.call("get_cast_quote", req).await.unwrap_or_default();
+            quote = client.call("get_cast_quote", req.clone()).await.unwrap_or_default();
         }
         if quote_is_clean(&quote, false) {
             let dest_temp = quote["external_k"]
@@ -772,12 +763,12 @@ pub async fn cast_away(
                 }
                 continue;
             }
-            execute_escape_cast(client, json!({"target_id": id, "align": true}), options).await?;
+            execute_escape_cast(client, req, options).await?;
             return Ok(format!("CastAway to \"{name}\" (target_id {id})"));
         }
     }
     if let Some((id, name)) = sunlit_fallback {
-        execute_escape_cast(client, json!({"target_id": id, "align": true}), options).await?;
+        execute_escape_cast(client, json!({"target_id": id}), options).await?;
         return Ok(format!("CastAway to \"{name}\" (target_id {id})"));
     }
     bail!("no safe destination available for cast_away")
@@ -1032,18 +1023,18 @@ mod tests {
     #[tokio::test]
     async fn an_escape_cast_that_would_break_gives_way_to_the_next_candidate() {
         let mut client = MockClient::new();
-        client.set_default(
-            "get_cast_quote",
-            json!({"castable": true, "arrival": 1.0, "landing_spread": 5000.0, "fuel_short": false}),
-        );
+        // The first one would break from where the ship is once it has turned.
+        let quote = |arrival: f64| json!({"castable": true, "arrival": arrival, "landing_spread": 5000.0, "fuel_short": false});
+        client.push_reply("get_cast_quote", quote(1.0));
+        client.push_reply("get_cast_quote", quote(0.0));
+        client.set_default("get_cast_quote", quote(1.0));
         for command in ["cast_plot", "cast_abort", "cast_commit"] {
             client.set_default(command, json!({"ok": true}));
         }
-        for (arrival, break_chance) in [(0.0, 1.0), (1.0, 0.0)] {
-            let quote = json!({"castable": true, "arrival": arrival, "break_chance": break_chance});
+        for _ in 0..2 {
             client.push_reply(
                 "get_cast_status",
-                json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 0.0001, "quote": quote}}),
+                json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 0.0001}}),
             );
         }
         client.push_reply(
