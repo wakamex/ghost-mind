@@ -29,7 +29,7 @@ const QUESTIONS: usize = 6;
 /// below `floor_qty`.
 pub fn loot_junk_rule(type_name: &str) -> Option<(u8, f64)> {
     match type_name {
-        "Emergency Container" => Some((0, 0.0)),
+        "Emergency Container" | "Debris" => Some((0, 0.0)),
         "Iron sulfide" => Some((1, 0.0)),
         "Serpentine" => Some((2, 0.0)),
         "Olivine" => Some((3, 60_000.0)),
@@ -1158,6 +1158,7 @@ mod tests {
                 "items": [
                     {"item_id": "rare-1", "container_id": 1, "type_name": "Feral Data", "quantity": 5.0, "volume": 50.0},
                     {"item_id": "junk-1", "container_id": 1, "type_name": "Iron sulfide", "quantity": 500.0, "volume": 60.0},
+                    {"item_id": "junk-0", "container_id": 1, "type_name": "Debris", "quantity": 360.0, "volume": 54.0},
                     {"item_id": "floor-1", "container_id": 1, "type_name": "Carbon", "quantity": 5000.0, "volume": 50.0}
                 ]
             }),
@@ -1165,14 +1166,12 @@ mod tests {
         client.set_default("jettison", json!({"ok": true}));
 
         let opts = fast_opts();
-        let mut ctx = ExecContext::new(0.0, &opts);
-        assert!(make_loot_room(&mut client, 50.0, &mut ctx).await.unwrap());
-        let call = client
-            .history()
-            .iter()
-            .find(|c| c.command == "jettison")
-            .unwrap();
-        assert_eq!(call.arguments["item_ids"], json!(["junk-1"]));
+        for (room_m3, thrown) in [(50.0, json!(["junk-0"])), (200.0, json!(["junk-0", "junk-1"]))] {
+            let mut ctx = ExecContext::new(0.0, &opts);
+            assert!(make_loot_room(&mut client, room_m3, &mut ctx).await.unwrap());
+            let call = client.history().iter().rfind(|c| c.command == "jettison").unwrap();
+            assert_eq!(call.arguments["item_ids"], thrown, "for {room_m3} m3");
+        }
     }
 
     #[tokio::test]
