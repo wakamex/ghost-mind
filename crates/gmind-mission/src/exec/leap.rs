@@ -441,15 +441,18 @@ impl LeapLeg {
                         self.lines_tried += 1;
                     } else {
                         let aside = around.free.into_iter().max_by(|a, b| gain_m(a).total_cmp(&gain_m(b)));
-                        let Some(aside) = aside.filter(|way| self.is_away || gain_m(way) > self.stop_short_m) else {
+                        let Some(aside) = aside else {
                             self.order_turn(client, true).await?;
                             return Ok(LegState::Refused(anyhow!("something is in the way of the Leap")));
                         };
                         let aside_m = if self.is_away {
                             goal_m
                         } else {
-                            // Until what it met stands square to its way, and at least as far as a Leap pays.
-                            let abeam_m = met_m * goal_m / gain_m(&aside);
+                            // Until what it met stands square to its way, and at least as far as a Leap pays. When no
+                            // free way leads nearer, it goes that far along the one that loses least, to come out from
+                            // beside what shuts the others.
+                            let gain_m = gain_m(&aside);
+                            let abeam_m = if gain_m > self.stop_short_m { met_m * goal_m / gain_m } else { 0.0 };
                             (abeam_m.max(MULTIHOP_LEAP_MIN_M) + self.stop_short_m).min(goal_m)
                         };
                         self.target = add(from, scale(aside, aside_m));
@@ -1261,10 +1264,10 @@ mod tests {
             assert!(leaped && (2_000.0..5_000.0).contains(&left), "{way_m} m: {left:.0} m left");
             assert_eq!(game.flown_from.len(), 1);
         }
-        // Close to a wall every way on is blocked, and the game has to fly the ship around it.
+        // Close to a wall every way on is blocked, and the ship leaps back from it.
         let (game, leaped) = leap_past([600_100.0, 0.0, 0.0], 100_000.0, target, 0.0, false).await;
-        assert!(!leaped && game.engaged.is_empty(), "{:?}", game.engaged);
-        assert_eq!((game.flown_from.len(), game.goes_around), (2, true));
+        let flown = norm(sub(game.position, start));
+        assert!(leaped && (flown - 12_000.0).abs() < 1_200.0, "{flown:.0} m flown");
     }
 
     #[tokio::test(start_paused = true)]

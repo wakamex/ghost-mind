@@ -1763,6 +1763,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_ship_right_before_a_rock_leaps_out_from_beside_it() {
+        let start = [500_000.0, 0.0, 0.0];
+        // The way without a Leap takes more than 200 and 400 s.
+        for (radius, way_m, most_s) in [(1_000.0, 17_000.0, 85.0), (10_000.0, 35_000.0, 125.0)] {
+            for off_deg in [0.0, 40.0, 90.0, 180.0] {
+                let wreck = add(start, [way_m, 0.0, 0.0]);
+                let mut game = LeapGame::new(start, wreck, off_deg);
+                (game.mass_kg, game.leap_mps, game.order_s) = (2.5e6, 6_996.0, 0.12);
+                (game.rock, game.sunny_k) = (Some((add(start, [radius + 70.0, 0.0, 0.0]), radius)), 200.0);
+                game.wrecks = vec![("wreck-1", "Spawn Container", wreck)];
+                let options = RunOptions::default();
+                let mut ctx = ExecContext::new(0.0, &options);
+                let went = travel_into_reach(&mut game, wreck, Some("wreck-1"), 2_400.0, &mut ctx).await;
+                let case = format!("{radius} m, nose {off_deg} degrees off: {:.1} s, {went:?}", game.time_s);
+                assert!(went.is_ok() && game.time_s < most_s, "{case}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_hit_during_a_leap_is_noticed_at_once() {
         let (start, far) = ([500_000.0, 0.0, 0.0], [500_000.0, 0.0, 200_000.0]);
         // (without news the ship looks at its company every 2 s)
