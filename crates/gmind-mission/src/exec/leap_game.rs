@@ -377,6 +377,10 @@ pub(crate) struct LeapGame {
     /// Ids looted, in order, and those that cannot be, which the game shows all the same.
     pub looted: Vec<&'static str>,
     pub sealed: Vec<&'static str>,
+    /// The highest speed at which the game lets the ship loot.
+    pub loot_mps: f64,
+    /// The speed of the ship at each loot.
+    pub looted_mps: Vec<f64>,
     /// Room in the hold with no junk aboard, for a ship that has to throw some out.
     pub room_m3: Option<f64>,
     /// Ids of the stacks of junk aboard.
@@ -686,6 +690,8 @@ impl LeapGame {
             scans: Vec::new(),
             looted: Vec::new(),
             sealed: Vec::new(),
+            loot_mps: f64::INFINITY,
+            looted_mps: Vec::new(),
             room_m3: None,
             junk: Vec::new(),
             merges: Vec::new(),
@@ -1783,13 +1789,18 @@ impl LeapGame {
                     return Some(Err(no_object(id)));
                 };
                 if norm(sub(position, self.position)) > LOOT_REACH_M {
-                    return Some(Err(anyhow!(GameError::new(-32000, "too_far", "too far to loot"))));
+                    let why = "Get within 2.5 km of it first (approach)";
+                    return Some(Err(anyhow!(GameError::new(-32000, "too_far", why))));
                 }
-                if self.sealed.contains(&id) {
-                    assert_eq!(self.calls.insert(id.into(), 1), None, "went back to {id}");
+                let mps = norm(self.velocity);
+                if self.sealed.contains(&id) || mps > self.loot_mps {
+                    let orders = self.calls.entry(id.into()).or_default();
+                    *orders += 1;
+                    assert!(*orders <= 2, "went back to {id}");
                     return Some(Err(anyhow!(GameError::new(-32000, "refused", "The game refused it"))));
                 }
                 self.looted.push(id);
+                self.looted_mps.push(mps);
                 if let Some(on_loot) = &self.on_loot {
                     on_loot();
                 }

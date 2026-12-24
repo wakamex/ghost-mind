@@ -184,19 +184,18 @@ impl LeapLeg {
         }
     }
 
-    /// A leg that comes to rest `stop_short_m` short of `target`, as exactly as releases take effect.
-    /// A late one runs on along the line, so the line has to pass beside whatever is there. The leg is over
-    /// before that when the coasting ship comes within `done_within_m` of `target`.
+    /// A leg that comes to rest at `target`, as exactly as releases take effect. A late one runs on along the
+    /// line, so the line has to pass beside whatever is there. The leg is over before that when the coasting ship
+    /// comes within `done_within_m` of `target`.
     pub(crate) async fn resting(
         client: &mut impl GhostClient,
         module_id: Value,
         target: Vec3,
-        stop_short_m: f64,
         done_within_m: f64,
         options: &RunOptions,
     ) -> Self {
         Self {
-            stop_short_m,
+            stop_short_m: 0.0,
             done_within_m,
             spare_s: 0.0,
             ..Self::toward(client, module_id, target, 0.0, options).await
@@ -564,7 +563,7 @@ mod tests {
             let flight = json!({"ball_id": 0, "x": target[0], "y": 0.0, "z": 0.0, "distance": 50.0, "go_around": false});
             order_flight(&mut game, flight).await.unwrap();
             let options = RunOptions::default();
-            let mut leg = LeapLeg::resting(&mut game, json!(LEAP_ID), target, 0.0, 4_000.0, &options).await;
+            let mut leg = LeapLeg::resting(&mut game, json!(LEAP_ID), target, 4_000.0, &options).await;
             assert!(leg.fly(&mut game, false).await);
             let left_m = norm(sub(target, game.position));
             assert!((3_600.0..=4_000.0).contains(&left_m), "{away_m} m: over {left_m:.0} m before the target");

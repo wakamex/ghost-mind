@@ -35,9 +35,8 @@ use crate::exec::cast::execute_cast;
 use crate::exec::dock::{FuelWanted, execute_refuel, loot_with_room};
 use crate::exec::escape::Interrupted;
 use crate::exec::harvest::start_scan;
-use crate::exec::nav::{
-    NoWay, rest_in_reach_m, safe_unit_toward, travel_into_reach, travel_point_multihop,
-};
+use crate::exec::nav::{NoWay, safe_unit_toward, travel_into_reach, travel_point_multihop};
+use crate::exec::route::come_to_rest;
 use crate::fuel::{BINGO_FUEL, compute_fuel_headroom};
 use crate::group_fire::Raid;
 use crate::resolve::parse_vec3;
@@ -471,8 +470,10 @@ impl Round {
         Ok(is_gone)
     }
 
-    /// Loots `wreck` beside the ship. Some show only while a scan runs, even from here, and drop out of view a second or
-    /// more later. So when the game does not list it, the ship scans toward it and tries once again.
+    /// Loots `wreck` beside the ship, and tries once again when the game refuses it. Some wrecks show only while a scan
+    /// runs, even from here, and drop out of view a second or more later. So when the game does not list this one, the
+    /// ship scans toward it first. Otherwise it tries again from rest, because it may have run out of reach, and no loot
+    /// has been seen to work at more than 200 m/s.
     async fn loot(
         &mut self,
         client: &mut impl GhostClient,
@@ -483,10 +484,15 @@ impl Round {
         // An order to a printer could hold the loot back until the wreck is out of view again.
         let _looks = NeedsAnswers::new(ctx.options.signals.as_ref());
         let mut looted = loot_with_room(client, id, self.room_m3, ctx).await?;
-        if looted.as_ref().is_err_and(|error| error.to_string().contains("No object")) {
-            let here = ctx.look(client, "looting wrecks").await?.position.unwrap_or(wreck.position);
-            if self.has_gone(client, here, id, wreck, ctx).await? {
-                return Ok(());
+        if let Err(ref refusal) = looted {
+            if refusal.to_string().contains("No object") {
+                let here = ctx.look(client, "looting wrecks").await?.position.unwrap_or(wreck.position);
+                if self.has_gone(client, here, id, wreck, ctx).await? {
+                    return Ok(());
+                }
+            } else {
+                come_to_rest(client, ctx).await?;
+                travel_into_reach(client, wreck.position, self.standoff_m, ctx).await?;
             }
             looted = loot_with_room(client, id, self.room_m3, ctx).await?;
         }
@@ -621,7 +627,8 @@ impl Round {
                 so_far.finds.visited.push(id.clone());
             });
 
-            let beside_m = rest_in_reach_m(self.standoff_m);
+            // Near enough to loot from, and clear of the wreck.
+            let beside_m = 0.7 * self.standoff_m;
             let options = ctx.options;
             let mut there =
                 cast_if_far(client, position, beside_m, self.cast_over_m, self.refuel, options, ctx).await;
@@ -960,6 +967,28 @@ mod tests {
         let options = RunOptions { detour_hook, ..RunOptions::default() };
         let out = round_with(&mut game, &[first, add(first, [0.0, 0.0, 300_000.0])], home, options).await;
         assert_eq!((game.scans.len(), game.flown_from.len()), (4, 1), "flew the rest at sublight speed: {out}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_round_loots_while_the_ship_coasts_in_and_tries_again_when_the_game_refuses() {
+        let home = [500_000.0, 0.0, 0.0];
+        let wreck = |id, km: f64| (id, "Spawn Container", add(home, [0.0, 1_000.0 * km, 0.0]));
+        // The game takes loots at any speed, or only slow ones. Or it takes 0.9 s for an order, and the ship runs past the
+        // first wreck.
+        let any = f64::INFINITY;
+        for (loot_mps, order_s, first_km, orders) in [(any, 0.11, 50.0, 2), (200.0, 0.11, 50.0, 4), (any, 0.9, 4.1, 3)] {
+            let clear = r#"echo {"kind":"clear"}"#;
+            let detour_hook = Some(crate::exec::nav::WaypointDetourHook::parse_spec(clear).unwrap());
+            let mut game = LeapGame::new(home, [0.0; 3], 0.0);
+            game.wrecks = vec![wreck("first", first_km), wreck("second", 60.0)];
+            (game.loot_mps, game.order_s) = (loot_mps, order_s);
+            let options = RunOptions { detour_hook, ..RunOptions::default() };
+            let out = round_with(&mut game, &[], home, options).await;
+            let case = format!("up to {loot_mps} m/s, {order_s} s: looted at {:?} m/s", game.looted_mps);
+            assert_eq!((&game.looted[..], game.calls["loot"]), (&["first", "second"][..], orders), "{case}: {out}");
+            assert!(game.looted_mps.iter().all(|mps| (*mps > 300.0) == loot_mps.is_infinite()), "{case}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

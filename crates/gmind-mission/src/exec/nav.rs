@@ -411,21 +411,13 @@ const PASS_GATE_M: f64 = 2_000.0;
 /// From how far on the ship takes such a Leap. From nearer, even the shortest one can run past the body.
 const PASS_FROM_M: f64 = 4_000.0;
 
-/// Where in a reach of `gap_m` to come to rest. A Leap released 0.12 s early or 0.5 s late still ends
-/// within reach from here.
-pub(crate) fn rest_in_reach_m(gap_m: f64) -> f64 {
-    0.7 * gap_m
-}
-
 /// How a Leap goes beside the body it is meant for, all distances from the body's surface.
 #[derive(Debug, Clone, Copy)]
 struct Pass {
-    /// Where its line runs.
+    /// Where its line runs. The ship comes to rest where that is nearest to the body.
     beside_m: f64,
-    /// Where the ship comes to rest.
-    rest_m: f64,
     /// From where on the coasting ship has arrived at any speed.
-    reach_m: Option<f64>,
+    reach_m: f64,
     /// Whether the game has seen the way to be free, so that it takes no detour hook to know that.
     is_free: bool,
 }
@@ -435,21 +427,16 @@ struct Pass {
 struct Beside {
     /// The point of its line that is nearest to the body.
     aim: Vec3,
-    /// How far before that point the ship comes to rest.
-    short_m: f64,
     /// How far from that point the ship has arrived at any speed.
     done_within_m: f64,
 }
 
-/// Where to aim a Leap that passes `body`. `None` when the ship is too close to it for such a line, or when the
-/// ship cannot come to rest so near to it.
+/// Where to aim a Leap that passes `body`. `None` when the ship is too close to it for such a line.
 fn aim_beside(here: Vec3, body: &Sphere, pass: Pass) -> Option<Beside> {
     let near_m = body.radius + pass.beside_m;
-    let along_m = |out_m: f64| (body.radius + out_m).powi(2) - near_m.powi(2);
-    let short_m = along_m(pass.rest_m);
     let aim = past(here, sub(body.center, here), body.center, near_m)?;
-    let done_within_m = pass.reach_m.map_or(0.0, |reach_m| along_m(reach_m).max(0.0).sqrt());
-    (short_m >= 0.0).then(|| Beside { aim, short_m: short_m.sqrt(), done_within_m })
+    let done_within_m = ((body.radius + pass.reach_m).powi(2) - near_m.powi(2)).max(0.0).sqrt();
+    Some(Beside { aim, done_within_m })
 }
 
 /// A direction at a right angle to `line`.
@@ -508,15 +495,16 @@ pub(crate) async fn fly_point(
     Ok(json!({"point": point, "external_k": arrival.external_k, "shaded": shaded}))
 }
 
-/// Travel to something small in open space, such as a wreck. A Leap comes to rest within `gap_m` of
-/// it when the detour hook knows the way to be clear, and otherwise ends short as usual.
+/// Travel to within `gap_m` of something small in open space, such as a wreck, where the ship may still coast at some
+/// 400 m/s. A Leap comes to rest beside it when the detour hook knows the way to be clear, and otherwise ends short of
+/// it as usual.
 pub(crate) async fn travel_into_reach(
     client: &mut impl GhostClient,
     destination: Vec3,
     gap_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    let pass = Pass { beside_m: PASS_BESIDE_M, rest_m: rest_in_reach_m(gap_m), reach_m: None, is_free: false };
+    let pass = Pass { beside_m: PASS_BESIDE_M, reach_m: gap_m, is_free: false };
     travel(client, &spot(destination), gap_m, Some(pass), None, ctx).await
 }
 
@@ -528,7 +516,7 @@ pub(crate) async fn travel_to_gate(
     gap_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    let pass = Pass { beside_m: PASS_GATE_M, rest_m: PASS_GATE_M, reach_m: Some(gap_m), is_free: false };
+    let pass = Pass { beside_m: PASS_GATE_M, reach_m: gap_m, is_free: false };
     travel(client, ball, gap_m, Some(pass), None, ctx).await
 }
 
@@ -654,7 +642,7 @@ pub(crate) async fn fly_aside(
     if let Some(ref sink) = ctx.options.log {
         sink.write("decision", "cast_way_blocked", json!({"via": place, "by": "flight"}));
     }
-    let pass = Pass { beside_m: 0.0, rest_m: 0.0, reach_m: Some(ASIDE_GAP_M), is_free: true };
+    let pass = Pass { beside_m: 0.0, reach_m: ASIDE_GAP_M, is_free: true };
     travel(client, &spot(place), ASIDE_GAP_M, Some(pass), None, ctx).await?;
     Ok(())
 }
@@ -812,9 +800,9 @@ async fn travel(
         order_flight(client, flight).await.context("fly_to multi-hop leg failed")?;
 
         let leap = match (leap_id, beside) {
-            (Some(id), Some(Beside { aim, short_m, done_within_m })) => {
+            (Some(id), Some(Beside { aim, done_within_m })) => {
                 passed = true;
-                Some(LeapLeg::resting(client, id, aim, short_m, done_within_m, ctx.options).await)
+                Some(LeapLeg::resting(client, id, aim, done_within_m, ctx.options).await)
             }
             (Some(id), None) => Some(LeapLeg::toward(client, id, leg_target, gap_m, ctx.options).await),
             (None, _) => None,
@@ -1737,8 +1725,7 @@ mod tests {
         let opts = RunOptions { detour_hook, ..RunOptions::default() };
         let mut ctx = ExecContext::new(0.0, &opts);
         let done = travel_into_reach(&mut game, wreck, 2_400.0, &mut ctx).await.unwrap();
-        let (left, mps) = (norm(sub(wreck, game.position)), norm(game.velocity));
-        assert!(left <= 2_450.0 && mps < 200.0, "{distance_m} m: ended {left:.0} m away at {mps:.0} m/s, {done}");
+        assert!(done["remaining_m"].as_f64().unwrap() <= 2_450.0, "{distance_m} m: {done}");
         game
     }
 
@@ -1765,8 +1752,13 @@ mod tests {
             for mass_kg in [900_000.0, 1_750_000.0, 2_600_000.0] {
                 for order_s in [0.05, 0.11, 0.2, 0.3] {
                     let set = |game: &mut LeapGame| (game.mass_kg, game.order_s) = (mass_kg, order_s);
-                    let game = go_to_a_wreck(CLEAR, distance_m, set).await;
+                    let mut game = go_to_a_wreck(CLEAR, distance_m, set).await;
                     let case = format!("{distance_m} m, {mass_kg} kg, released in {order_s} s");
+                    let mps = norm(game.velocity);
+                    assert!(mps > 200.0, "{case}: in reach only when it did {mps:.0} m/s");
+                    game.pass(40.0).await;
+                    let rest_m = norm(sub(game.wrecks[0].2, game.position));
+                    assert!(rest_m <= 2_450.0, "{case}: came to rest {rest_m:.0} m away");
                     assert_eq!(game.engaged.len(), 1, "{case}");
                     assert_eq!(game.flown_from.len(), 1, "{case}: flew the rest at sublight speed");
                     assert!(game.closest_m > 900.0, "{case}: came within {:.0} m", game.closest_m);
