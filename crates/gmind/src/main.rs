@@ -2121,6 +2121,10 @@ async fn cmd_status(
         limits.player_clearance_m / 1000.0,
         snap.aggressors.len()
     );
+    if !snap.friends.is_empty() {
+        let friends = snap.friends.iter().map(|ship| format!("{} at {:.1} km", ship.name, ship.distance_m / 1000.0));
+        println!("Friends: {}", friends.collect::<Vec<_>>().join(", "));
+    }
     if let Some(danger) = &snap.danger
         && !danger.attackers.is_empty()
     {

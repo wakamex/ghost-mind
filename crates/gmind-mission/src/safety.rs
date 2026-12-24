@@ -5,6 +5,7 @@
 //! with `ghost_world::safety_filter`, and selects `BackupPlan` escape trajectories when preempted.
 
 use crate::daemon::is_incoming_combat_hit;
+use crate::friends::{know_tribe, set_friends_apart};
 use crate::group_fire::{self, Arms, Company, Exposure, Raid};
 use crate::overlay::{AvoidZone, LocalOverlay, PilotProfile, PilotThreatAction};
 use crate::resolve::{add, norm, parse_vec3, place_told, scale, shades_behind, sub};
@@ -114,6 +115,10 @@ pub struct ObservedShipSample {
 pub struct NearbyShipSummary {
     pub ball_id: String,
     pub name: String,
+    /// The character who flies the ship. `None` for a raider and an empty ship, and until the game has told the
+    /// pilot's name.
+    #[serde(skip)]
+    pub pilot_id: Option<u64>,
     pub type_name: String,
     pub npc: bool,
     pub distance_m: f64,
@@ -132,14 +137,12 @@ impl NearbyShipSummary {
     /// One entry of a reply to `list_ships`.
     fn read(entry: &Value) -> Self {
         let raw_speed = entry["speed"].as_f64().filter(|v| v.is_finite());
-        let name = entry["pilot_name"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| entry["name"].as_str().filter(|s| !s.trim().is_empty()))
-            .unwrap_or("");
+        let told = |detail: &str| entry[detail].as_str().filter(|text| !text.trim().is_empty());
+        let pilot = told("pilot_name");
         Self {
             ball_id: parse_id_string(&entry["ball_id"]).unwrap_or_default(),
-            name: name.to_owned(),
+            name: pilot.or_else(|| told("name")).unwrap_or_default().to_owned(),
+            pilot_id: pilot.and_then(|_| character_id(&entry["pilot_id"])),
             type_name: entry["type_name"].as_str().unwrap_or("").to_owned(),
             npc: entry["npc"].as_bool().unwrap_or(false),
             distance_m: entry["distance"].as_f64().unwrap_or(f64::INFINITY),
@@ -150,6 +153,11 @@ impl NearbyShipSummary {
             position: None,
         }
     }
+}
+
+/// The id of a character, which the game tells as a number or as text.
+pub(crate) fn character_id(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
 
 /// The raiders in a reply to `list_ships`.
@@ -615,6 +623,8 @@ pub struct SafetySnapshot {
     /// All non-NPC players seen in `list_ships` at any range (sorted by distance).
     #[serde(default)]
     pub all_players: Vec<NearbyShipSummary>,
+    /// Friends within the clearance, whom neither of these lists holds. Only the mining beam goes by them.
+    pub friends: Vec<NearbyShipSummary>,
     /// What the raiders around the ship could do to it, where `SafetyLimits::flee_raiders` asks for it, and during an
     /// attack also where `SafetyLimits::stands_raiders` does.
     pub raid: Option<Raid>,
@@ -863,6 +873,9 @@ async fn certify_beam_live(
 ) -> SafetyDecision {
     let cal = SafetyCalibration::default();
     let mut snapshot = snapshot.clone();
+    let friends = std::mem::take(&mut snapshot.friends);
+    snapshot.all_players.extend(friends.iter().cloned());
+    snapshot.nearby_players.extend(friends);
     if let Some(here) = snapshot.position
         && !snapshot.nearby_players.is_empty()
     {
@@ -1552,12 +1565,19 @@ fn see_who_attacks(client: &mut impl GhostClient, snap: &mut SafetySnapshot, shi
     }
 }
 
+/// What the game told of each hit on the ship in the present fight. `None` for a client that hears of no events.
+pub(crate) fn hits_told(client: &impl GhostClient) -> Option<Vec<String>> {
+    // Whoever hit the ship before its last cast is not where it is now.
+    let fight = client.since_landing().map_or(FIGHT_OVER, |since| since.min(FIGHT_OVER));
+    let messages = client.recent_events("game_message", fight)?;
+    let hits = messages.iter().map(|message| &message["payload"]).filter(|message| is_incoming_combat_hit(message));
+    Some(hits.filter_map(|hit| hit["text"].as_str()).map(str::to_owned).collect())
+}
+
 /// Whether a hit of the present fight is not known to be a raider's. The message of a raider's hit names its kind alone, as
 /// in "41 from Frail Mycena - Penetrates", and that of a player's hit names the weapon too.
 fn was_hit_by_another(client: &mut impl GhostClient, ships: &Value) -> bool {
-    // Whoever hit the ship before its last cast is not where it is now.
-    let fight = client.since_landing().map_or(FIGHT_OVER, |since| since.min(FIGHT_OVER));
-    let Some(messages) = client.recent_events("game_message", fight) else { return true };
+    let Some(hits) = hits_told(client) else { return true };
     let kept = client.kept().into_iter().flat_map(|kept| kept.ships.values());
     let raiders = ships["ships"].as_array().into_iter().flatten().chain(kept).filter(|ship| ship["npc"] == true);
     let raiders: HashSet<&str> = raiders.filter_map(|ship| ship["type_name"].as_str()).collect();
@@ -1565,8 +1585,7 @@ fn was_hit_by_another(client: &mut impl GhostClient, ships: &Value) -> bool {
         let by = text.split_once(" from ").and_then(|(_, by)| by.split_once(" - "));
         by.is_some_and(|(who, how)| raiders.contains(who) && !how.contains(" - "))
     };
-    let hits = messages.iter().map(|message| &message["payload"]).filter(|message| is_incoming_combat_hit(message));
-    hits.filter_map(|hit| hit["text"].as_str()).any(|text| !is_raiders(text))
+    hits.iter().any(|text| !is_raiders(text))
 }
 
 /// Whether a cast is plotted, which keeps the Leap from engaging.
@@ -1596,6 +1615,8 @@ pub async fn read_live_tick_batch(
     let temp = read_temperature(client, &ship, &ships, limits).await?;
     let mut snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
     see_who_attacks(client, &mut snap, &ships);
+    know_tribe(client, &snap).await;
+    set_friends_apart(client, &mut snap, limits);
     if let (Some(abilities), Some(dock)) = (&cache.cached_abilities, &cache.cached_dock_status) {
         judge_company(&mut snap, limits, abilities, dock, client.since_landing());
     }
@@ -1720,6 +1741,8 @@ pub async fn read_safety_snapshot(
     let temp = read_temperature(client, &ship, &ships, limits).await?;
     let mut snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
     see_who_attacks(client, &mut snap, &ships);
+    know_tribe(client, &snap).await;
+    set_friends_apart(client, &mut snap, limits);
     if !snap.all_players.is_empty() {
         let asked = [("list_abilities", json!({})), ("get_dock_status", json!({}))];
         let mut replies = client.call_batch(&asked).await.unwrap_or_default().into_iter();
@@ -1808,7 +1831,7 @@ pub(crate) fn company_in(
     Some(Company::new(snap.position?, players, limits.arms.clone(), snap.danger.as_ref()?))
 }
 
-/// Tells the log when the verdict on the players around the ship changes, or who could hit it.
+/// Tells the log when the verdict on the players around the ship changes, or who could hit it, or which friends are near.
 fn report_group_fire(client: &mut impl GhostClient, snapshot: &SafetySnapshot) {
     let (verdict, numbers) = match &snapshot.danger {
         Some(danger) if danger.must_leave() => ("leave", json!(danger)),
@@ -1824,11 +1847,13 @@ fn report_group_fire(client: &mut impl GhostClient, snapshot: &SafetySnapshot) {
         .filter_map(|p| p["name"].as_str())
         .collect();
     who.sort_unstable();
-    let key = match (verdict, who.is_empty()) {
+    let mut friends: Vec<&str> = snapshot.friends.iter().map(|ship| ship.name.as_str()).collect();
+    friends.sort_unstable();
+    let key = match (verdict, who.is_empty() && friends.is_empty()) {
         ("stay", true) => String::new(),
-        _ => format!("{verdict} {}", who.join(", ")),
+        _ => format!("{verdict} {} beside {}", who.join(", "), friends.join(", ")),
     };
-    let mut record = json!({"verdict": verdict});
+    let mut record = json!({"verdict": verdict, "friends": friends});
     if let (Some(record), Value::Object(numbers)) = (record.as_object_mut(), numbers) {
         record.extend(numbers);
     }
@@ -1889,13 +1914,9 @@ pub fn snapshot_from_values(
         .as_str()
         .map(str::to_owned)
         .or_else(|| ship["ball_id"].as_u64().map(|n| n.to_string()));
-    let self_char_id = limits.self_character_id.or_else(|| {
-        ship["character_id"]
-            .as_u64()
-            .or_else(|| ship["character_id"].as_str().and_then(|s| s.parse().ok()))
-            .or_else(|| ship["owner_id"].as_u64())
-            .or_else(|| ship["owner_id"].as_str().and_then(|s| s.parse().ok()))
-    });
+    let self_char_id = limits.self_character_id;
+    let self_char_id =
+        self_char_id.or_else(|| character_id(&ship["character_id"]).or_else(|| character_id(&ship["owner_id"])));
 
     let mut nearby_players = Vec::new();
     let mut all_players = Vec::new();
@@ -1912,12 +1933,7 @@ pub fn snapshot_from_values(
         // targeting or attacking us. A ship of which the game does not tell what it is may be a player's: of those
         // within 100 km in five days of logs 47 were, 46 were raiders, which all attacked, and none was an empty hull.
         let unpiloted = is_told(entry) && entry.get("pilot_id").is_some_and(Value::is_null);
-        let entry_pilot_id = entry["pilot_id"]
-            .as_u64()
-            .or_else(|| entry["pilot_id"].as_str().and_then(|s| s.parse().ok()));
-        let entry_owner_id = entry["owner_id"]
-            .as_u64()
-            .or_else(|| entry["owner_id"].as_str().and_then(|s| s.parse().ok()));
+        let (entry_pilot_id, entry_owner_id) = (character_id(&entry["pilot_id"]), character_id(&entry["owner_id"]));
         let is_own_hull = self_char_id.is_some_and(|me| {
             entry_pilot_id == Some(me)
                 || (entry_owner_id == Some(me) && (unpiloted || entry_pilot_id.is_none()))
@@ -2035,6 +2051,7 @@ pub fn snapshot_from_values(
         stranded: false,
         nearby_players,
         all_players,
+        friends: Vec::new(),
         raid,
         stands_raiders,
         hit_by_another: false,
@@ -2488,6 +2505,7 @@ mod tests {
         snap.hull_hp = 2_100.0;
         snap.all_players = (km.iter().enumerate())
             .map(|(i, km)| NearbyShipSummary {
+                pilot_id: None,
                 ball_id: format!("p-{i}"),
                 name: format!("Stranger {i}"),
                 type_name: "Reflex".into(),
@@ -2711,6 +2729,7 @@ mod tests {
         let mut shaded = safe_snapshot();
         shaded.external_k = 2.7;
         let neutral = |dist: f64, speed: f64| NearbyShipSummary {
+            pilot_id: None,
             ball_id: "p-1".into(),
             name: "Neutral".into(),
             type_name: "Reflex".into(),

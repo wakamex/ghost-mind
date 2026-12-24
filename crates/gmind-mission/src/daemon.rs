@@ -3269,6 +3269,7 @@ mod tests {
 
         let make_snap = |name: &str, ball_id: &str, dist: f64, speed: f64| {
             let ship = crate::safety::NearbyShipSummary {
+                pilot_id: None,
                 ball_id: ball_id.into(),
                 name: name.into(),
                 type_name: "Hull".into(),
@@ -3281,6 +3282,7 @@ mod tests {
                 targeting_me: false,
             };
             SafetySnapshot {
+                friends: vec![],
                 in_space: true,
                 ship_ball_id: Some("self-1".into()),
                 ship_name: "Self".into(),

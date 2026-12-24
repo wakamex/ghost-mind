@@ -17,7 +17,7 @@ use crate::exec::pickup::pick_up;
 use crate::resolve::{
     compute_anti_sun_shade_point, parse_vec3, resolve_mining_module, resolve_target,
 };
-use crate::runner::POINT_GAP_M;
+use crate::runner::{POINT_GAP_M, on_heap};
 use crate::safety::{
     SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safety_snapshot,
     verify_unknown_player_speeds,
@@ -970,7 +970,7 @@ pub async fn execute_harvest(
             if let Some(ref sink) = ctx.options.log {
                 sink.write("decision", "rock_out_of_sight", json!({"ball_id": ball_id, "seen_from": from}));
             }
-            if let Err(err) = travel_point_multihop(client, from, POINT_GAP_M, ctx).await {
+            if let Err(err) = on_heap(|| travel_point_multihop(client, from, POINT_GAP_M, ctx)).await {
                 left_out.push(err.downcast::<NoWay>()?.to_string());
             }
             continue;
@@ -1097,7 +1097,7 @@ pub async fn execute_harvest(
             );
         }
 
-        if let Err(err) = get_into_reach(client, &target_obj, &ball_id, ctx).await {
+        if let Err(err) = on_heap(|| get_into_reach(client, &target_obj, &ball_id, ctx)).await {
             let Some(why) = err.downcast_ref::<NoWay>().map(NoWay::to_string) else {
                 return Err(err);
             };
@@ -1135,7 +1135,7 @@ pub async fn execute_harvest(
         };
         let length = Duration::from_secs(cut_duration);
         ctx.limits.flee_raiders = ctx.options.limits.flee_raiders;
-        let cut = cut(client, &laser.module_id, &ball_id, rock, length, &snap, ctx).await?;
+        let cut = on_heap(|| cut(client, &laser.module_id, &ball_id, rock, length, &snap, ctx)).await?;
         if cut.used_up {
             rocks_seen.forget(&ball_id);
             used_up.extend(rock);

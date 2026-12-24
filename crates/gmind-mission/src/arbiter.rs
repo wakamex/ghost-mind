@@ -3024,6 +3024,7 @@ pub(crate) mod tests {
             },
         };
         let snap = SafetySnapshot {
+            friends: vec![],
             in_space: true,
             ship_ball_id: Some("self-1".into()),
             ship_name: "Scout".into(),
@@ -3147,6 +3148,7 @@ pub(crate) mod tests {
         ws.threats.nearest_player_m = Some(5_000.0);
 
         let snap = SafetySnapshot {
+            friends: vec![],
             in_space: true,
             ship_ball_id: Some("self-1".into()),
             ship_name: "Scout".into(),

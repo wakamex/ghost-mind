@@ -12,6 +12,7 @@ pub mod daemon;
 mod dry_run;
 pub mod duel;
 pub mod exec;
+mod friends;
 pub mod fuel;
 pub mod group_fire;
 pub mod guard;

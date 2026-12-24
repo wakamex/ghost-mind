@@ -77,7 +77,7 @@ Each pilot keeps a separate local overlay file (for example `~/.config/gmind/ove
 - Private intel and avoid zones (hostile pilots, kill-zone coordinates, forbidden systems or sites) fed in from personal or private tribe intel tools.
 - Local bookmark aliases (for example mapping a private alias like `home_shade` locally without ever putting private coordinates in a shared mission).
 
-The overlay can only tighten the compiled certifier; it can never loosen survival bounds.
+The overlay can only tighten the compiled certifier; it can never loosen survival bounds, except that the pilots it calls friends are no danger until they attack.
 
 ## Two-phase execution: plan, then run the plan
 

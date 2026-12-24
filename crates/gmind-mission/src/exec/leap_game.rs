@@ -76,7 +76,7 @@ const REQUESTS_PER_S: f64 = 20.0;
 const REQUESTS_AT_ONCE: f64 = 40.0;
 /// How long requests may wait for room in a whole test. The start of a step with players around asks for more at once
 /// than there is room for.
-const NO_ROOM_S: f64 = 2.5;
+const NO_ROOM_S: f64 = 2.6;
 const CAST_FUEL_KG: f64 = 165.0;
 /// Time from the commit of a cast to its landing.
 pub const CAST_S: f64 = 20.0;
@@ -529,6 +529,8 @@ pub(crate) struct LeapGame {
     /// Name of each player ship around, where it is at the start, and its velocity, which the game does
     /// not give.
     pub players: Vec<(&'static str, Vec3, Vec3)>,
+    /// The members of the ship's tribe. `None` for one of the game's own, which has no list of them.
+    pub tribe: Option<Vec<&'static str>>,
     /// The kind of each raider around, like `players`.
     pub raiders: Vec<(&'static str, Vec3, Vec3)>,
     /// Names of those who shoot at the ship.
@@ -814,6 +816,7 @@ impl LeapGame {
             gate_landing_m: 60_000.0,
             landing_k: None,
             players: Vec::new(),
+            tribe: None,
             raiders: Vec::new(),
             attackers: Vec::new(),
             untold: None,
@@ -1646,8 +1649,8 @@ impl LeapGame {
             "list_ships" if !(self.players.is_empty() && self.raiders.is_empty() && self.laid.hulls.is_empty() && self.npcs.is_empty()) => {
                 let players = self.players_now().map(|(name, place)| {
                     let distance = norm(sub(place, self.position));
-                    json!({"ball_id": name, "pilot_name": name, "npc": false, "distance": distance,
-                        "speed": null, "attacking_me": self.attackers.contains(&name)})
+                    json!({"ball_id": name, "pilot_name": name, "pilot_id": pilot_id(name), "npc": false,
+                        "distance": distance, "speed": null, "attacking_me": self.attackers.contains(&name)})
                 });
                 let hulls = self.laid.hulls.iter().map(|(name, distance)| {
                     json!({"ball_id": name, "name": name, "pilot_name": null, "npc": false,
@@ -1667,6 +1670,14 @@ impl LeapGame {
                 let far = |ship: &Value| ship["distance"].as_f64().unwrap();
                 ships.sort_by(|a, b| far(a).total_cmp(&far(b)));
                 json!({"ships": ships})
+            }
+            "list_tribe_members" => {
+                let Some(names) = &self.tribe else {
+                    let why = "An NPC tribe shows no member list";
+                    return Some(Err(anyhow!(GameError::new(-32000, "npc_tribe", why))));
+                };
+                let member = |name: &&str| json!({"character_id": pilot_id(name), "name": name});
+                json!({"members": names.iter().map(member).collect::<Vec<_>>()})
             }
             "get_map_info" | "list_known_systems" if self.laid.unread == command => {
                 let why = "Its detail has not loaded yet: try again";
@@ -2118,6 +2129,10 @@ impl LeapGame {
             _ => return None,
         }))
     }
+}
+
+fn pilot_id(name: &str) -> u64 {
+    1_000_000 + name.bytes().map(u64::from).sum::<u64>()
 }
 
 /// How large a loose piece of so many units is.

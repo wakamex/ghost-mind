@@ -3826,6 +3826,37 @@ async fn the_daemon_leaves_a_neighbour_once_the_weapons_file_shows_linked_lasers
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_mission_goes_on_beside_friends_until_one_of_them_hits_the_ship() {
+    let hits: Change = |game| {
+        game.ship.hull_damage += 41.0;
+        game.tell_of_hit("41 from Mate [TAG] - Cutting Laser - Hits");
+    };
+    for (tag, tribe, later, leaves_s) in [
+        ("friends", Some(vec!["Mate"]), None, None),
+        ("strangers", None, None, Some(10.0..20.0)),
+        ("a_mate_who_shoots", Some(vec!["Mate"]), Some((40.0, hits)), Some(40.0..50.0)),
+    ] {
+        let beside = temp_dir("friends_overlay");
+        let overlay = beside.join("overlay.toml");
+        std::fs::write(&overlay, "[[pilot_profiles]]\nname = \"Pal\"\ntier = \"friend\"\n").unwrap();
+        let (mut game, _) = game_at_rest();
+        game.tribe = tribe;
+        let come: Change = |game| {
+            let place = |name, y| (name, [501_505.0, y, 0.0], [0.0; 3]);
+            game.players = vec![place("Mate", 2_000.0), place("Pal", -3_000.0), place("Drifter", 9_000.0)];
+        };
+        game.later = std::iter::once((10.0, come)).chain(later).collect();
+        let mission = Some(r#"[{"do": "wait", "seconds": 60}]"#);
+        let (_, log) = watch_game_with(&mut game, tag, 90, mission, Some(overlay)).await;
+        let _ = std::fs::remove_dir_all(&beside);
+        let left_s = game.engaged.first().map(|(at_s, _)| *at_s);
+        let is_right = leaves_s.as_ref().map_or(left_s.is_none(), |due| left_s.is_some_and(|at_s| due.contains(&at_s)));
+        assert!(is_right, "{tag}: left after {left_s:?} s, not {leaves_s:?}");
+        assert_eq!(named(&log, "mission_done").len(), 1, "{tag}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_mission_keeps_out_of_an_avoid_zone_the_overlay_names_while_the_daemon_runs() {
     const DEN: &str = "[[avoid_zones]]\nname = \"Den\"\nposition = [900000.0, 0.0, 0.0]\nradius_m = 5000.0\n";
     let here = [500_000.0, 0.0, 0.0];

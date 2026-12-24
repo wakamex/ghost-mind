@@ -2,7 +2,7 @@
 
 use anyhow::{Result, anyhow};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -67,6 +67,8 @@ pub struct Kept {
     pub ships: HashMap<String, Value>,
     /// The ball id of the ship that last leapt, and how fast its Leap was in m/s.
     pub leap: Option<(String, f64)>,
+    /// The character ids of the members of the ship's tribe, and when the game told them.
+    pub tribe: Option<(Instant, HashSet<u64>)>,
 }
 
 /// Minimal async client interface shared between live `Client` and offline test clients.

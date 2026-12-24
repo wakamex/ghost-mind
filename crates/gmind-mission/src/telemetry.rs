@@ -452,6 +452,16 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn looks_log_which_friends_come_near_and_when_they_are_gone() {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.tribe = Some(vec!["Mate"]);
+        game.players = vec![("Mate", [500_000.0, 5_000.0, 0.0], [0.0, 400.0, 0.0])];
+        let told = decisions(game, &SafetyLimits::default(), "group_fire").await;
+        let told: Vec<_> = told.iter().map(|told| (told["verdict"].clone(), told["friends"].clone())).collect();
+        assert_eq!(told, [(json!("stay"), json!(["Mate"])), (json!("stay"), json!([]))]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn looks_log_a_verdict_on_the_raiders_around_where_they_count() {
         for flee_raiders in [true, false] {
             let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);

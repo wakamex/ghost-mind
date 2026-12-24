@@ -2,7 +2,7 @@
 //!
 //! Holds personal tighter safety bounds, private avoid/kill zones, hostile pilot names, and
 //! forbidden solar systems. The overlay can only tighten compiled safety limits; it can never
-//! loosen them.
+//! loosen them, except that the pilots it calls friends are no danger until they attack.
 
 use crate::fuel::FuelPolicy;
 use crate::group_fire::Arms;
@@ -48,6 +48,8 @@ pub enum PilotThreatTier {
     ArmedUnknown,
     /// Explicitly marked neutral (no extra evasion beyond standard clearance).
     Neutral,
+    /// No danger until they lock or hit the ship.
+    Friend,
 }
 
 impl PilotThreatTier {
@@ -57,6 +59,7 @@ impl PilotThreatTier {
             PilotThreatTier::Opportunist => "opportunist",
             PilotThreatTier::ArmedUnknown => "armed_unknown",
             PilotThreatTier::Neutral => "neutral",
+            PilotThreatTier::Friend => "friend",
         }
     }
 }
@@ -200,7 +203,8 @@ pub(crate) fn avoided(zones: &[AvoidZone], solar_system_id: u64, point: [f64; 3]
 }
 
 impl LocalOverlay {
-    /// Applies the overlay to `base` limits. Can only tighten limits, never loosen them.
+    /// Applies the overlay to `base` limits. Can only tighten limits, never loosen them, but for the pilots it calls
+    /// friends.
     pub fn tighten_limits(&self, mut base: SafetyLimits) -> SafetyLimits {
         if let Some(clearance) = self.min_player_clearance_m
             && clearance.is_finite()
@@ -267,14 +271,14 @@ impl LocalOverlay {
             .find(|p| p.name.eq_ignore_ascii_case(name))
     }
 
-    /// Returns true if `name` is listed in `avoid_pilots` or has a non-neutral `pilot_profiles`
-    /// entry (used to decide whether a player beyond 25 km still needs 3D position resolution).
+    /// Returns true if `name` is listed in `avoid_pilots` or has a `pilot_profiles` entry that is neither
+    /// neutral nor a friend (used to decide whether a player beyond 25 km still needs 3D position resolution).
     pub fn is_tracked_pilot(&self, name: &str) -> bool {
         if name.trim().is_empty() {
             return false;
         }
         if let Some(p) = self.find_pilot_profile(name) {
-            return p.tier != PilotThreatTier::Neutral;
+            return !matches!(p.tier, PilotThreatTier::Neutral | PilotThreatTier::Friend);
         }
         self.avoid_pilots
             .iter()
@@ -383,7 +387,7 @@ impl LocalOverlay {
                         }
                     }
                 }
-                PilotThreatTier::Neutral => PilotThreatAction::Ignore,
+                PilotThreatTier::Neutral | PilotThreatTier::Friend => PilotThreatAction::Ignore,
             };
         }
 
@@ -513,7 +517,8 @@ pub fn save_overlay_to(path: &Path, overlay: &LocalOverlay) -> Result<()> {
 /// Returns a commented starter `overlay.toml` template that pilots can customize locally.
 pub fn starter_overlay_toml() -> &'static str {
     "# Local private gmind overlay (never shared or touched by mission import).\n\
-     # This file can only tighten compiled safety limits, never loosen them.\n\
+     # This file can only tighten compiled safety limits, never loosen them, except that the pilots\n\
+     # it calls friends are no danger until they attack.\n\
      \n\
      # A larger distance than this also counts while the Leap could get the ship away.\n\
      # min_player_clearance_m = 25000.0\n\
@@ -525,6 +530,10 @@ pub fn starter_overlay_toml() -> &'static str {
      \n\
      # avoid_pilots = []\n\
      # avoid_systems = []\n\
+     \n\
+     # [[pilot_profiles]]\n\
+     # name = \"Example Pilot\"\n\
+     # tier = \"friend\"\n\
      \n\
      # [[avoid_zones]]\n\
      # name = \"Example Hazard\"\n\
@@ -620,6 +629,7 @@ cast_ability = "casts"
 "#;
         let overlay: LocalOverlay = toml::from_str(toml_text).unwrap();
         let make_ship = |name: &str, dist: f64, speed: f64| NearbyShipSummary {
+            pilot_id: None,
             ball_id: "p".into(),
             name: name.into(),
             type_name: "Reflex".into(),
