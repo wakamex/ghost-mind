@@ -634,7 +634,7 @@ mod tests {
             let [(laid_s, speed_mps, _)] = game.laid.laid[..] else {
                 panic!("laid {:?}", game.laid.laid);
             };
-            assert!(laid_s < settled_s.max(80.0) + 1.5, "laid at {laid_s:.1} s");
+            assert!(laid_s < settled_s.max(45.0) + 1.5, "laid at {laid_s:.1} s");
             assert!(speed_mps < 2.0, "laid at {speed_mps:.1} m/s");
             let [(_, [x, ..])] = game.released[..] else {
                 panic!("leapt {:?}", game.released);

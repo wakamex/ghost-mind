@@ -564,7 +564,7 @@ impl Round {
         let options = ctx.options;
         let mut there = cast_if_far(client, lookout.point, 0.0, self.cast_over_m, self.refuel, options, ctx).await;
         if there.is_ok() {
-            there = travel_point_multihop(client, lookout.point, 2_000.0, ctx).await.map(drop);
+            there = travel_into_reach(client, lookout.point, 2_000.0, ctx).await.map(drop);
         }
         if let Err(err) = there {
             self.leave_out(name, err, ctx)?;
@@ -948,6 +948,18 @@ mod tests {
         let out = try_round(&mut game, &[first, add(first, [0.0, 0.0, 300_000.0])], home, &RunOptions::default()).await;
         let out = out.unwrap();
         assert_eq!((&out["left_out"], game.scans.len(), game.casts.len()), (&json!([]), 4, 2), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_leap_to_a_lookout_ends_there() {
+        let (home, first) = ([500_000.0, 0.0, 0.0], [128.0e9, 0.0, 0.0]);
+        let clear = r#"echo {"kind":"clear"}"#;
+        let detour_hook = Some(crate::exec::nav::WaypointDetourHook::parse_spec(clear).unwrap());
+        let mut game = LeapGame::new(home, first, 72.0);
+        let options = RunOptions { detour_hook, ..RunOptions::default() };
+        let out = round_with(&mut game, &[first, add(first, [0.0, 0.0, 300_000.0])], home, options).await;
+        assert_eq!((game.scans.len(), game.flown_from.len()), (4, 1), "flew the rest at sublight speed: {out}");
     }
 
     #[tokio::test(start_paused = true)]

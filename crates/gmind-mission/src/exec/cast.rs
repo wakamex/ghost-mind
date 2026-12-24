@@ -1291,6 +1291,7 @@ mod tests {
                 let what = format!("edge at {edge_m} m, {cover_breaks}");
                 assert_eq!((game.casts, game.plots.len()), (vec![home], plots), "{what}");
                 assert_eq!(report.steps[0].detail["legs"], 1);
+                assert!(game.time_s < 45.0, "{what}: landed at {:.1} s", game.time_s);
                 let [(_, [x, y, z])] = game.released[..] else {
                     panic!("{what}: leapt {:?}", game.released);
                 };

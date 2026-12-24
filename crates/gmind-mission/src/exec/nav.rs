@@ -424,6 +424,8 @@ struct Pass {
     rest_m: f64,
     /// From where on the coasting ship has arrived at any speed.
     reach_m: Option<f64>,
+    /// Whether the game has seen the way to be free, so that it takes no detour hook to know that.
+    is_free: bool,
 }
 
 /// A Leap that passes beside a body.
@@ -512,7 +514,7 @@ pub(crate) async fn travel_into_reach(
     gap_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    let pass = Pass { beside_m: PASS_BESIDE_M, rest_m: rest_in_reach_m(gap_m), reach_m: None };
+    let pass = Pass { beside_m: PASS_BESIDE_M, rest_m: rest_in_reach_m(gap_m), reach_m: None, is_free: false };
     travel(client, &spot(destination), gap_m, Some(pass), None, ctx).await
 }
 
@@ -524,7 +526,7 @@ pub(crate) async fn travel_to_gate(
     gap_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    let pass = Pass { beside_m: PASS_GATE_M, rest_m: PASS_GATE_M, reach_m: Some(gap_m) };
+    let pass = Pass { beside_m: PASS_GATE_M, rest_m: PASS_GATE_M, reach_m: Some(gap_m), is_free: false };
     travel(client, ball, gap_m, Some(pass), None, ctx).await
 }
 
@@ -623,8 +625,9 @@ pub async fn travel_point_multihop(
 /// Two flights of 50 km clear a ball 36 km wide, the size of a Stargate, wherever the ship is beside it, and after
 /// a jump one nearly always does.
 pub(crate) const FLIGHTS_ASIDE: usize = 2;
-/// How near it comes to the place it flies to.
-const ASIDE_GAP_M: f64 = 2_000.0;
+/// How near it comes to the place it flies to. There it still coasts at some 2 km/s, but it is out of the way, and a
+/// cast can start at such a speed.
+const ASIDE_GAP_M: f64 = 10_000.0;
 
 /// Flies as far as the game looks, out of the `line` of a cast. Takes the free way that is most square to that line,
 /// to all that stands around the ship, and to the way it came from the last of the places it `left`. Fails with
@@ -649,12 +652,13 @@ pub(crate) async fn fly_aside(
     if let Some(ref sink) = ctx.options.log {
         sink.write("decision", "cast_way_blocked", json!({"via": place, "by": "flight"}));
     }
-    travel_point_multihop(client, place, ASIDE_GAP_M, ctx).await?;
+    let pass = Pass { beside_m: 0.0, rest_m: 0.0, reach_m: Some(ASIDE_GAP_M), is_free: true };
+    travel(client, &spot(place), ASIDE_GAP_M, Some(pass), None, ctx).await?;
     Ok(())
 }
 
 /// Goes to within `gap_m` of the surface of `to` as [`travel_point_multihop`] says, past the body that it is
-/// `around`. With a `pass`, a Leap goes beside `to` where the detour hook knows the way to be clear.
+/// `around`. With a `pass`, a Leap goes beside `to` where the way is known to be clear.
 async fn travel(
     client: &mut impl GhostClient,
     to: &Sphere,
@@ -731,7 +735,7 @@ async fn travel(
         let beside = beside.filter(|Beside { aim, .. }| {
             ctx.options.check_destination(snap.solar_system_id, *aim).is_ok()
                 && danger_at(*aim).is_none()
-                && matches!(ask_hook(*aim), Some(DetourReply::Clear))
+                && ask_hook(*aim).map_or(pass.is_some_and(|pass| pass.is_free), |reply| reply == DetourReply::Clear)
         });
         // A guided flight goes around what is in the way. A Leap has to be aimed past it.
         let mut leg_target = destination;

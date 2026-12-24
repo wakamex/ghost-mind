@@ -9,7 +9,7 @@ use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
     DetourQuery, DetourReply, Surroundings, WaypointDetourHook, ensure_arrived, fly_point, order_flight,
 };
-use crate::exec::pace::{Patience, SOON, arrival_due, coast_due};
+use crate::exec::pace::{Patience, SOON, arrival_due, coast_due, up_to};
 use crate::resolve::{parse_vec3, place_told};
 use crate::safety::SafetySnapshot;
 use anyhow::{Context, Result, bail};
@@ -168,7 +168,7 @@ pub(crate) async fn come_to_rest(
 ) -> Result<SafetySnapshot> {
     let poll = ctx.options.poll_interval;
     let tau_s = coast_tau_s(client).await;
-    let mut patience = Patience::new(15, poll);
+    let mut patience = None;
     let mut stopped = false;
     loop {
         let snap = ctx.look(client, "coming to rest").await?;
@@ -179,8 +179,10 @@ pub(crate) async fn come_to_rest(
         if !std::mem::replace(&mut stopped, true) {
             let _ = client.call("stop", json!({})).await;
         }
-        let slowing = coast_due(speed_mps, AT_REST_MPS, tau_s, poll);
-        if !patience.wait(client, &["came_to_rest"], slowing).await {
+        let slowing = coast_due(speed_mps, AT_REST_MPS, tau_s, Duration::MAX);
+        // A ship that comes out of a Leap needs longer than one that was under way at sublight speed.
+        let patience = patience.get_or_insert_with(|| Patience::new(15, up_to(slowing / 10, poll).max(poll)));
+        if !patience.wait(client, &["came_to_rest"], slowing.min(poll)).await {
             bail!("the ship did not come to rest: {speed_mps:.0} m/s");
         }
     }
