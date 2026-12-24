@@ -897,3 +897,20 @@ async fn a_run_ends_when_another_program_takes_control() {
     let records: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert!(records.iter().any(|r| r["src"] == "gmind-run" && r["name"] == "fly_to"), "{log}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_does_not_begin_without_what_its_mission_requires() {
+    let game = FakeGame::start(ControlLoss::TakenOver, "requires");
+    let mission = json!({
+        "format": 1,
+        "requires": {"modules": ["Refinery"]},
+        "steps": [{"do": "travel", "point": [12_000.0, 0.0, 0.0]}],
+    });
+    let path = game.home.join("needs.json");
+    std::fs::write(&path, mission.to_string()).unwrap();
+    for how in [&["run"][..], &["run", "--dry-run"]] {
+        let out = game.gmind().args(how).arg(&path).output().unwrap();
+        let why = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && why.contains("missing module \"Refinery\""), "{how:?}: {why}");
+    }
+}

@@ -4960,16 +4960,88 @@ async fn a_planned_stack_is_flown_as_planned_or_not_at_all() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_stack_run_begins_nothing_when_one_of_its_missions_cannot_go_or_the_ship_is_in_danger() {
-    let text = |allowed: &str, needs: &str, steps: &str| {
+async fn a_mission_needs_what_it_requires_when_its_turn_comes() {
+    let mission = |requires: Value, step: Value| json!({"format": 1, "requires": requires, "steps": [step]}).to_string();
+    let fuel = || json!({"min_fuel": 800.0});
+    let flies = &mission(fuel(), json!({"do": "travel", "point": [503_005.0, 0.0, 0.0]}));
+    let casts = &mission(fuel(), json!({"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}));
+    let refuels = &mission(json!({}), json!({"do": "refuel", "to_kg": 900.0}));
+    let prints = &mission(json!({"modules": ["Printer"]}), print_step());
+    let prints_for_fuel = &mission(fuel(), print_step());
+    let flies_anyway = &mission(json!({}), json!({"do": "travel", "point": [503_005.0, 0.0, 0.0]}));
+    let refines = &mission(json!({"modules": ["Refinery"]}), json!({"do": "craft", "module": "Refinery", "recipe_id": 300}));
+    let lacks_fuel = "step 1 of 1 (travel): mission requirement not met: fuel";
+    let lacks_module = "step 1 of 1 (craft): mission requirement not met: missing module \"Refinery\"";
+    let print_lacks_fuel = "step 1 of 1 (craft): mission requirement not met: fuel";
+    for (tag, fuel_kg, missions, done, failed) in [
+        ("has_it", 900.0, [("flies", flies), ("prints", prints)], vec!["craft", "travel"], None),
+        // These two go on beside each other, but the second waits for the fuel that the first loads.
+        ("gets_it", 300.0, [("refuels", refuels), ("flies", flies)], vec!["refuel", "travel"], None),
+        ("never_gets_it", 300.0, [("flies", flies), ("prints", prints)], vec!["craft"], Some(lacks_fuel)),
+        // The cast of the first leaves too little for the second.
+        ("has_it_no_more", 900.0, [("casts", casts), ("flies", flies)], vec!["cast"], Some(lacks_fuel)),
+        ("misses_a_module", 900.0, [("refines", refines), ("flies", flies)], vec!["travel"], Some(lacks_module)),
+        ("waits_in_vain", 900.0, [("prints", prints), ("refines", refines)], vec!["craft"], Some(lacks_module)),
+        // It could go on beside the first one, if it did not lack the fuel.
+        ("beside", 300.0, [("flies", flies_anyway), ("prints", prints_for_fuel)], vec!["travel"], Some(print_lacks_fuel)),
+    ] {
+        let dir = temp_dir(tag);
+        put_all_on_stack(&dir, &missions);
+        let (mut game, _) = game_at_rest();
+        (game.fuel_kg, game.hold_kg) = (fuel_kg, 700.0);
+        game.fit_cast_gear();
+        let printer = json!({"module_id": PRINTER_ID, "type_name": "Printer", "online": true});
+        let modules: Vec<Value> = game.fitted().into_iter().chain([printer]).collect();
+        game.mock.set_default("list_modules", json!({"modules": modules}));
+        game.printer.borrow_mut().job_s = Some(30.0);
+        let (report, _) = run_stack(&mut game, &dir, RunOptions::default()).await;
+        let report = report.unwrap();
+        let mut steps: Vec<&str> = report.steps.iter().filter_map(|done| done.step.split("] ").nth(1)).collect();
+        steps.sort();
+        assert_eq!((steps, report.failed.len()), (done, usize::from(failed.is_some())), "{tag}: {:?}", report.failed);
+        assert!(report.failed.iter().all(|why| why.contains(failed.unwrap())), "{tag}: {:?}", report.failed);
+        // A mission that waits asks for nothing that the loop does not ask for anyway.
+        assert!(game.calls["list_modules"] <= 3, "{tag}: {:?}", game.calls);
+        // One that lacks nothing does not wait for the flight of another.
+        assert!(tag != "has_it" || game.printer.borrow().started[0] < 5.0, "{:?}", game.printer.borrow());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The loop looks at the modules once a minute. A mission that joins goes by what the ship has then.
+#[tokio::test(start_paused = true)]
+async fn a_mission_waits_for_a_module_that_has_just_gone() {
+    fn show(game: &mut LeapGame, with_printer: bool) {
+        let printer = json!({"module_id": PRINTER_ID, "type_name": "Printer", "online": true});
+        let modules: Vec<Value> = game.fitted().into_iter().chain(with_printer.then_some(printer)).collect();
+        game.mock.set_default("list_modules", json!({"modules": modules}));
+    }
+    let dir = temp_dir("module_gone");
+    let waits = json!([{"do": "wait", "seconds": 40}]).to_string();
+    let prints = json!({"format": 1, "requires": {"modules": ["Printer"]}, "steps": [print_step()]}).to_string();
+    let (path, missions) = (dir.clone(), [("waits", waits), ("prints", prints)]);
+    put_all_on_stack(&dir, &missions[..1]);
+    let (mut game, _) = game_at_rest();
+    show(&mut game, true);
+    game.printer.borrow_mut().job_s = Some(5.0);
+    game.later = vec![(3.0, |game| show(game, false)), (20.0, |game| show(game, true))];
+    game.then = Some((5.0, Box::new(move || put_all_on_stack(&path, &missions))));
+    let (report, _) = run_stack(&mut game, &dir, RunOptions::default()).await;
+    let report = report.unwrap();
+    let started_s = game.printer.borrow().started.clone();
+    assert!(report.failed.is_empty() && matches!(started_s[..], [20.0..25.0]), "{started_s:?}, {:?}", report.failed);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stack_run_begins_nothing_when_a_mission_may_not_fly_or_the_ship_is_in_danger() {
+    let text = |allowed: &str, steps: &str| {
         format!("mission \"Example\"\nformat 1\nallow scopes observe, nav, ship, cargo, industry\n\
-            allow actions {allowed}\n{needs}---\n{steps}\n")
+            allow actions {allowed}\n---\n{steps}\n")
     };
-    let fly = text("travel", "", "travel point 503005 0 0");
-    let refine = text("craft", "require module \"Refinery\"\n", "craft \"Refinery\" recipe=300");
-    let rounds = text("wreck_round", "", "wreck_round repeat");
+    let fly = text("travel", "travel point 503005 0 0");
+    let rounds = text("wreck_round", "wreck_round repeat");
     for (tag, second, attacked, why) in [
-        ("misses_a_module", &refine, false, "P2 \"second\": mission requirement not met: missing module \"Refinery\""),
         ("repeats", &rounds, false, "only the daemon does"),
         ("in_danger", &fly, true, "stack run refused by safety preflight"),
     ] {

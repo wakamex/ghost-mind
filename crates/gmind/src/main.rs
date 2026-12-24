@@ -19,7 +19,7 @@ use gmind_mission::{
     SafetyVerdict, SavedWork, Severity, ShadowConfig, StackFile, StackFileEntry, StackRunReport, StackedMission,
     StackedPlan, StackedState, StepLane, StepOutcome, SwapOptions, TribeRoster, UpdateChannel, WaypointDetourHook,
     apply_plan, apply_stack_plan,
-    build_officer_entry, build_plan, build_stack_plan, check_daemon_health, clear_control_file,
+    build_officer_entry, build_plan, build_stack_plan, check_daemon_health, check_requirements, clear_control_file,
     default_atlas_path, default_daemon_dir, default_missions_dir, default_overlay_path,
     default_roster_path, diff_missions, diff_plans, evaluate_preflight, execute_daemon_swap,
     explain_mission, explain_stack, format_mission_diff, format_mission_text, format_plan_diff,
@@ -3724,9 +3724,14 @@ async fn cmd_run(
         options.limits.self_character_id = instance.character_id;
         options.log = log.map(|(path, source)| LogSink::spawn(path, source)).transpose()?;
         let mut client = LoggingClient::new(client, options.log.clone());
+        check_requirements(&mut client, &mission.requires).await?;
         Box::pin(run_mission(&mut client, &lint.steps, &options)).await?
     } else {
-        fly(&connect, log, options, async |client, options| run_mission(client, &lint.steps, options).await).await?
+        let flight = async |client: &mut _, options: &RunOptions| {
+            check_requirements(client, &mission.requires).await?;
+            run_mission(client, &lint.steps, options).await
+        };
+        fly(&connect, log, options, flight).await?
     };
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);

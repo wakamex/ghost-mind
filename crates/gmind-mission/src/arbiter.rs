@@ -22,7 +22,7 @@ use crate::guard::{
     LASER_KILL_RANGE_M, cast_away, close_armed_attacker_needs_leap_first, next_escape_seed, open_range_escape_point,
     place_aside, recent_escape_points, record_recent_escape_point, should_cast_for_escape, vary_away_escape_point,
 };
-use crate::mission::mission_sha256;
+use crate::mission::{Requirements, mission_sha256};
 use crate::resolve::{SHADE_GAP_M, find_cargo_item};
 use crate::runner::{RunOptions, StepOutcome, execute_step};
 use crate::safety::{
@@ -425,12 +425,18 @@ pub struct ActiveGoal {
     /// True for background craft goals that survive non-attack foreground drops.
     #[serde(default)]
     pub background: bool,
+    /// What the ship has to have before the mission begins, until it is known to have that.
+    #[serde(default, skip_serializing_if = "Requirements::is_empty")]
+    pub requires: Requirements,
     pub goal: GoalKind,
 }
 
 impl ActiveGoal {
     /// Non-blocking per-tick evaluation of this goal against live `ArbiterWorld`.
     pub fn tick(&mut self, world: &ArbiterWorld) -> GoalTick {
+        if !self.requires.is_empty() {
+            return GoalTick::Blocked("what it requires of the ship is not checked yet".into());
+        }
         let arbiter_prio = self.priority.saturating_add(1).max(2);
         tick_goal_kind(&self.id, arbiter_prio, &mut self.goal, world)
     }
@@ -1517,8 +1523,15 @@ pub fn mission_to_active_goal(
         priority: goal_priority(priority),
         mission_sha256: Some(mission_sha.to_owned()),
         background: steps.iter().all(|ms| ms.step.is_background() && ms.risk.parked_ok.is_none()),
+        requires: Requirements::default(),
         goal,
     })
+}
+
+/// The goal of a mission that a stack lists.
+pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str) -> Option<ActiveGoal> {
+    let goal = mission_to_active_goal(&sm.id, sm.priority, sha, &sm.mission.steps)?;
+    Some(ActiveGoal { requires: sm.mission.requires.clone(), ..goal })
 }
 
 /// The loop itself waits and works the machines, and the runner's version of the step does everything else.
@@ -1921,7 +1934,7 @@ impl StackWatch {
             } else if let Some(Err(why)) = self.vet.map(|vet| vet(&sm)) {
                 note("rejected", &sm.id, Some(sm.priority), format!("{why:#}"));
             } else {
-                state.goals.extend(mission_to_active_goal(&sm.id, sm.priority, sha, &sm.mission.steps));
+                state.goals.extend(stacked_goal(&sm, sha));
                 note("added", &sm.id, Some(sm.priority), format!("{} step(s)", sm.mission.steps.len()));
             }
         }
@@ -2227,6 +2240,7 @@ pub(crate) mod tests {
             priority: 2,
             mission_sha256: Some("abc123".into()),
             background: true,
+            requires: Requirements::default(),
             goal: GoalKind::CraftOrder {
                 machine_key: "type:emergency printer".into(),
                 recipe_id: 77,

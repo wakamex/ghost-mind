@@ -102,7 +102,7 @@ pub use pack::{
 };
 pub use plan::{
     ExecutionPlan, MAX_APPLY_DRIFT_M, PlanDiff, PlannedStep, StepPlanDiff, apply_plan, build_plan,
-    diff_plans, format_plan_diff,
+    check_requirements, diff_plans, format_plan_diff,
 };
 pub use resolve::{
     ResolvedAbility, ResolvedAssembly, ResolvedGate, ResolvedModule, ResolvedTarget, ShadeGeometry,

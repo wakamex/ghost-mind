@@ -18,6 +18,8 @@ travel category:Asteroid shade
 wait $wait_s
 ```
 
+Lines such as `require module "Cutting Laser"`, `require salves >= 5` and `require fuel >= 300` above the `---` name what the ship has to have before the mission begins (in JSON, `"requires": {"modules": ["Cutting Laser"], "min_salves": 5, "min_fuel": 300}`). `gmind plan` and `gmind run` refuse a mission when the ship lacks it. On a stack such a mission waits for the ones before it, which may load or make what it lacks, and is given up once it is the first.
+
 Check, explain, hash, or format a mission offline before connecting to the game, list every supported step kind, or export a JSON Schema for editor validation:
 
 ```bash

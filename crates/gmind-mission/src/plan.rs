@@ -6,9 +6,7 @@
 //! steps under continuous safety monitoring.
 
 use crate::lint::Severity;
-use crate::mission::{
-    Mission, check_mission_permissions, derive_mission_permissions, mission_sha256,
-};
+use crate::mission::{Mission, Requirements, check_mission_permissions, derive_mission_permissions, mission_sha256};
 use crate::exec::jump::{Gate, casts_to_gate};
 use crate::exec::shade;
 use crate::overlay::LocalOverlay;
@@ -140,7 +138,7 @@ pub async fn build_plan(
     }
 
     // Check ship/cargo requirements declared by the mission.
-    check_requirements(client, mission, &snap).await?;
+    check_requirements(client, &mission.requires).await?;
 
     let mut planned_steps = Vec::with_capacity(mission.steps.len());
     for (idx, ms) in mission.steps.iter().enumerate() {
@@ -424,44 +422,40 @@ pub(crate) async fn check_pre_apply_safety(
     Ok(required_salves)
 }
 
-pub(crate) async fn check_requirements(
-    client: &mut impl GhostClient,
-    mission: &Mission,
-    snap: &crate::safety::SafetySnapshot,
-) -> Result<()> {
-    if !mission.requires.modules.is_empty() {
-        for req_mod in &mission.requires.modules {
-            resolve_module(client, &crate::step::ModuleTarget::ByName(req_mod.clone()))
-                .await
-                .with_context(|| format!("mission requirement not met: missing module \"{req_mod}\""))?;
-        }
+/// How an error begins that tells of something the ship lacks.
+pub(crate) const UNMET: &str = "mission requirement not met";
+
+/// What the ship lacks of what a mission requires, by what the game tells of its modules, its hold and its fuel.
+pub(crate) fn what_is_lacking(requires: &Requirements, modules: &Value, cargo: &Value, fuel_kg: f64) -> Option<String> {
+    let is_fitted = |want: &String| {
+        let names = |module: &Value| ["type_name", "group_name", "name"].map(|key| module[key].clone());
+        let mut fitted = modules["modules"].as_array().into_iter().flatten().flat_map(names);
+        fitted.any(|name| name.as_str().is_some_and(|name| name.eq_ignore_ascii_case(want)))
+    };
+    let (min_fuel, min_salves) = (requires.min_fuel.unwrap_or(0.0), requires.min_salves.unwrap_or(0));
+    let salves = count_salves_from_value(cargo);
+    if let Some(module) = requires.modules.iter().find(|want| !is_fitted(want)) {
+        Some(format!("missing module \"{module}\""))
+    } else if fuel_kg < min_fuel {
+        Some(format!("fuel {fuel_kg:.1} is below required {min_fuel:.1}"))
+    } else {
+        (salves < min_salves).then(|| format!("{salves} Thermal Salve(s) in cargo, mission requires >= {min_salves}"))
     }
-    let fuel = snap.fuel.unwrap_or(0.0);
-    if let Some(min_fuel) = mission.requires.min_fuel
-        && fuel < min_fuel
-    {
-        bail!("mission requirement not met: fuel {fuel:.1} is below required {min_fuel:.1}");
+}
+
+/// Fails with [`UNMET`] when the ship lacks something that a mission requires.
+pub async fn check_requirements(client: &mut impl GhostClient, requires: &Requirements) -> Result<()> {
+    let mut ask = async |command: &str, is_needed: bool| match is_needed {
+        true => client.call(command, json!({})).await,
+        false => Ok(Value::Null),
+    };
+    let modules = ask("list_modules", !requires.modules.is_empty()).await?;
+    let cargo = ask("list_cargo", requires.min_salves.is_some()).await?;
+    let vitals = ask("get_vitals", requires.min_fuel.is_some()).await?;
+    match what_is_lacking(requires, &modules, &cargo, vitals["fuel"].as_f64().unwrap_or(0.0)) {
+        Some(what) => bail!("{UNMET}: {what}"),
+        None => Ok(()),
     }
-    if let Some(min_salves) = mission.requires.min_salves {
-        let cargo = client.call("list_cargo", json!({})).await?;
-        let count: u64 = cargo["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|i| {
-                i["type_name"]
-                    .as_str()
-                    .is_some_and(|n| n.eq_ignore_ascii_case("Thermal Salve"))
-            })
-            .map(|i| i["quantity"].as_f64().unwrap_or(0.0).max(0.0) as u64)
-            .sum();
-        if count < min_salves {
-            bail!(
-                "mission requirement not met: {count} Thermal Salve(s) in cargo, mission requires >= {min_salves}"
-            );
-        }
-    }
-    Ok(())
 }
 
 pub(crate) async fn resolve_step_for_plan(
@@ -933,6 +927,26 @@ mod tests {
         client.set_default("fly_to", json!({"ok": true}));
         client.set_default("stop", json!({"ok": true}));
         client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    }
+
+    #[tokio::test]
+    async fn a_mission_requires_what_the_ship_has_fitted_and_aboard() {
+        let mut client = MockClient::new();
+        let printer = json!({"module_id": 7, "type_name": "Field Printer", "group_name": "Printers", "name": "Printer 1"});
+        client.set_default("list_modules", json!({"modules": [printer]}));
+        let salves = |count: f64| json!({"type_name": "Thermal Salve", "quantity": count});
+        client.set_default("list_cargo", json!({"items": [salves(4.0), salves(1.0)]}));
+        client.set_default("get_vitals", json!({"fuel": 300.0}));
+        for (requires, lacks) in [
+            (json!({"modules": ["field printer", "PRINTERS", "Printer 1"], "min_salves": 5, "min_fuel": 300}), None),
+            (json!({"modules": ["Field Printer", "Leap"]}), Some("missing module \"Leap\"")),
+            (json!({"min_salves": 6}), Some("5 Thermal Salve(s) in cargo, mission requires >= 6")),
+            (json!({"min_fuel": 300.5}), Some("fuel 300.0 is below required 300.5")),
+        ] {
+            let requires: Requirements = serde_json::from_value(requires).unwrap();
+            let told = check_requirements(&mut client, &requires).await.map_err(|error| error.to_string());
+            assert_eq!(told, lacks.map_or(Ok(()), |what| Err(format!("{UNMET}: {what}"))));
+        }
     }
 
     #[tokio::test(start_paused = true)]

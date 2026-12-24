@@ -4,7 +4,7 @@
 //! the ship. The prints of the others, and missions that never need the ship, go on beside it. [`merge_mission_stack`]
 //! tells beforehand in which order the missions come to their steps, for [`explain_stack`] and [`build_stack_plan`].
 
-use crate::arbiter::{ActiveGoal, ArbiterState, StackWatch, mission_to_active_goal};
+use crate::arbiter::{ActiveGoal, ArbiterState, StackWatch, mission_to_active_goal, stacked_goal};
 use crate::daemon::read_daemon_status;
 use crate::lint::{LintOptions, Severity, lint_mission};
 use crate::mission::{Mission, derive_mission_permissions, describe_step, mission_sha256, parse_mission_doc_file};
@@ -697,7 +697,7 @@ pub async fn build_stack_plan(
     let snap = look_before("stack plan", client, options).await?;
 
     for sm in missions {
-        check_requirements(client, &sm.mission, &snap)
+        check_requirements(client, &sm.mission.requires)
             .await
             .with_context(|| format!("checking requirements for P{} \"{}\"", sm.priority, sm.id))?;
     }
@@ -825,10 +825,7 @@ pub async fn run_stack_watched<C: GhostClient>(
     let mut goals = Vec::new();
     for mission in &missions {
         let Some(sm) = listed.iter().find(|sm| sm.id == mission.id) else { continue };
-        check_requirements(client, &sm.mission, &snap)
-            .await
-            .with_context(|| format!("checking requirements for P{} \"{}\"", sm.priority, sm.id))?;
-        goals.extend(mission_to_active_goal(&sm.id, sm.priority, &mission.mission_sha256, &sm.mission.steps));
+        goals.extend(stacked_goal(sm, &mission.mission_sha256));
     }
     let mut stack = StackWatch::new(stack_path.to_owned());
     stack.vet = Some(vet);

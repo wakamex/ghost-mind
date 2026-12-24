@@ -42,8 +42,9 @@ use crate::guard::{
     close_armed_attacker_needs_leap_first, recent_escape_points, seed_recent_escape_points, should_cast_out_of_heat,
 };
 use crate::machines::{MachineWork, needs_only_a_machine};
-use crate::mission::{mission_sha256, parse_mission_doc_file};
+use crate::mission::{Requirements, mission_sha256, parse_mission_doc_file};
 use crate::overlay::{load_overlay_from, overlay_written};
+use crate::plan::{UNMET, check_requirements, what_is_lacking};
 use crate::resolve::SHADE_GAP_M;
 use crate::runner::RunOptions;
 use crate::safety::{
@@ -389,6 +390,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.watch_fuel(&mut tick);
             self.hold_if_stuck(&mut tick);
             if !is_parking {
+                self.check_requirements(&tick.world).await;
                 self.ask_goals(&mut tick);
             }
             self.hold_place(&mut tick).await;
@@ -1403,6 +1405,33 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     // ---- P2 and on: the goals ----
 
+    /// Checks what the missions require whose turn it is. One that lacks something waits for the missions before it, which
+    /// may make or fit it, and is given up after them.
+    async fn check_requirements(&mut self, world: &ArbiterWorld) {
+        let system = world.snap.solar_system_id;
+        let first = want_ship(&self.state.goals, system).next().map(|goal| goal.id.clone());
+        let (mut is_first, mut failed) = (true, None);
+        for goal in &mut self.state.goals {
+            // While it waits, the readings at hand tell when it is worth asking.
+            let seems_met = || {
+                let (modules, cargo) = self.polls.cached_modules().zip(self.polls.cached_cargo())?;
+                Some(what_is_lacking(&goal.requires, modules, cargo, world.snap.fuel?).is_none())
+            };
+            let is_its_turn = !goal.needs_ship() || first.as_ref() == Some(&goal.id);
+            if !goal.requires.is_empty() && is_its_turn && (is_first || seems_met() == Some(true)) {
+                match check_requirements(self.client, &goal.requires).await {
+                    Ok(()) => goal.requires = Requirements::default(),
+                    Err(error) if is_first => failed = Some((goal.id.clone(), format!("{error:#}"))),
+                    Err(_) => {}
+                }
+            }
+            is_first &= goal.rests_until(Some(system)).is_some();
+        }
+        if let Some((goal_id, why)) = failed {
+            self.fail_goal(&goal_id, &why, world.now_ms, world);
+        }
+    }
+
     /// Asks every goal for its orders, takes those that are done off the list, and books what one cannot do.
     fn ask_goals(&mut self, tick: &mut Tick) {
         let system = tick.world.snap.solar_system_id;
@@ -1753,6 +1782,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 "cast split refused",
                 "cast quote refused",
                 "no harvestable",
+                UNMET,
                 NO_TARGET,
                 CAUGHT_BY_OTHERS,
                 LEFT_BEHIND,
