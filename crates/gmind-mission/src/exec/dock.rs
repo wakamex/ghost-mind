@@ -23,8 +23,8 @@ const LOOKS_PER_QUESTION: usize = 20;
 /// Questions until the ship leaves a wreck that nothing has left. The longest it has taken was between 15 and 25 s, with
 /// 770 stacks in the hold.
 const QUESTIONS: usize = 6;
-/// How much room a ship makes when a loot needs some, as a multiple of what that loot needs. The loots after it then find
-/// room as well: a throw takes 3 s.
+/// How much room a ship makes at least when a loot needs some, as a multiple of what that loot needs. The loots after it
+/// then find room as well: a throw takes 3 s.
 const SPARE_ROOM: f64 = 3.0;
 /// The game allows this many throws in such a time. It refuses one more, but only after 11 s.
 const THROWS: usize = 5;
@@ -32,8 +32,8 @@ const THROWS_PER: Duration = Duration::from_secs(300);
 
 /// Strict allowlist of bulky, easily-replaced junk that may be jettisoned to free cargo room for
 /// valuable salvage (rare loot, lenses, salves, fuel, and modules are never on this list).
-/// Returns `(tier, floor_qty)`: lower tier drops first, and total quantity aboard never drops
-/// below `floor_qty`.
+/// Returns `(tier, floor_qty)`: lower tier drops first, each material as a whole, and total quantity
+/// aboard never drops below `floor_qty`.
 pub fn loot_junk_rule(type_name: &str) -> Option<(u8, f64)> {
     match type_name {
         "Emergency Container" | "Debris" => Some((0, 0.0)),
@@ -43,6 +43,8 @@ pub fn loot_junk_rule(type_name: &str) -> Option<(u8, f64)> {
         "Carbon" | "Pyroxene" => Some((4, 10_000.0)),
         "Feldspar" | "Silica" => Some((4, 1_000.0)),
         "Nickel-iron" => Some((5, 80_000.0)),
+        "Organics" => Some((6, 20_000.0)),
+        "Water" => Some((6, 15_000.0)),
         _ => None,
     }
 }
@@ -54,9 +56,10 @@ pub fn is_full_hold_error(reason: &str) -> bool {
         || reason.contains("not enough cargo")
 }
 
-/// Frees `to_free_m3` in the largest non-dedicated cargo hold when less than `min_free_m3` are free in it, by
-/// jettisoning only whole stacks on `loot_junk_rule` that remain above their per-material floor. Whether it threw out
-/// any: while the game would refuse a throw, it throws out nothing, or it `waits` until the game takes one again.
+/// Frees at least `to_free_m3` in the largest non-dedicated cargo hold when less than `min_free_m3` are free in it, by
+/// jettisoning only whole stacks on `loot_junk_rule` that remain above their per-material floor. Of a material it throws
+/// out all that may go, so that the next throw is long in coming. Whether it threw out any: while the game would refuse
+/// a throw, it throws out nothing, or it `waits` until the game takes one again.
 pub async fn make_loot_room(
     client: &mut impl GhostClient,
     min_free_m3: f64,
@@ -111,14 +114,16 @@ pub async fn make_loot_room(
             Some((tier, floor, vol, id, name.to_owned(), qty))
         })
         .collect();
-    cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.2.total_cmp(&a.2)));
+    cands.sort_by(|a, b| (a.0, &a.4).cmp(&(b.0, &b.4)).then_with(|| b.2.total_cmp(&a.2)));
 
     let mut freed = 0.0;
     let mut ids = Vec::new();
+    let mut last = String::new();
     for (_, floor, vol, id, name, qty) in cands {
-        if freed >= need {
+        if freed >= need && name != last {
             break;
         }
+        last.clone_from(&name);
         let rem = totals.get_mut(&name).expect("counted above");
         if *rem - qty + 1e-6 < floor {
             continue;
@@ -1038,7 +1043,8 @@ mod tests {
         let mut client = MockClient::new();
         seed_clean(&mut client);
         let hold = json!({"container_id": 1, "capacity": 500.0, "free": 10.0, "dedicated": false});
-        let junk = [1, 2, 3, 4].map(|id| json!({"item_id": id, "type_name": "Debris", "quantity": 1.0, "volume": 20.0}));
+        let goods = [(1, "Debris"), (2, "Emergency Container"), (3, "Iron sulfide"), (4, "Serpentine")];
+        let junk = goods.map(|(id, name)| json!({"item_id": id, "type_name": name, "quantity": 1.0, "volume": 20.0}));
         client.set_default("list_cargo", json!({"containers": [hold], "items": junk}));
         client.set_default("jettison", json!({"issued": true}));
         client.set_default("loot", json!({"taken": 1}));
@@ -1232,6 +1238,37 @@ mod tests {
             assert!(make_loot_room(&mut client, needs_m3, frees_m3, false, &mut ctx).await.unwrap());
             let call = client.history().iter().rfind(|c| c.command == "jettison").unwrap();
             assert_eq!(&call.arguments["item_ids"], thrown, "{frees_m3} m3 for one that needs {needs_m3}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_throw_takes_all_of_a_good_but_what_the_ship_keeps() {
+        let stack = |id: &str, name: &str, kg: f64, m3: f64| {
+            json!({"item_id": id, "container_id": 1, "type_name": name, "quantity": kg, "volume": m3})
+        };
+        let items = [
+            stack("water-20", "Water", 20_000.0, 20.0),
+            stack("water-12", "Water", 12_000.0, 12.0),
+            stack("water-4", "Water", 4_000.0, 4.0),
+            stack("organics-30", "Organics", 30_000.0, 27.0),
+            stack("organics-15", "Organics", 15_000.0, 13.5),
+            stack("organics-1", "Organics", 1_000.0, 0.9),
+            stack("iron-70", "Nickel-iron", 70_000.0, 9.0),
+            stack("iron-30", "Nickel-iron", 30_000.0, 4.0),
+            stack("iron-10", "Nickel-iron", 10_000.0, 1.3),
+        ];
+        let mut client = MockClient::new();
+        let holds = json!([{"container_id": 1, "capacity": 500.0, "free": 0.0, "dedicated": false}]);
+        client.set_default("list_cargo", json!({"containers": holds, "items": items}));
+        client.set_default("jettison", json!({"ok": true}));
+        let opts = fast_opts();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        // Of each good that it throws out goes all that may, though one stack would do.
+        for (m3, last) in [(5.0, 3), (400.0, 4)] {
+            assert!(make_loot_room(&mut client, m3, m3, false, &mut ctx).await.unwrap());
+            let thrown = client.history().iter().rfind(|c| c.command == "jettison").unwrap();
+            let goes = ["iron-30", "organics-15", "organics-1", "water-20"];
+            assert_eq!(thrown.arguments["item_ids"], json!(goes[..last]), "{m3} m3");
         }
     }
 
