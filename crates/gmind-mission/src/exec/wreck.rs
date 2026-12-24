@@ -1,6 +1,6 @@
 //! Multi-lookout guarded `WreckRound` salvage executor.
 //!
-//! Loots the wrecks in view within `nearby_m`, then goes from lookout to lookout: at each it scans
+//! Loots the wrecks in view within `nearby_m`, then goes from lookout to lookout: at each it scans toward
 //! every beacon and loots what it has found, nearest first, before moving on. One list holds the
 //! wrecks of the whole round, and each is visited once, whatever comes of it. Dead raiders are looted when they lie
 //! close by, cheap junk makes room via `make_loot_room` and stays where it was thrown out, and the round ends at
@@ -47,7 +47,7 @@ use crate::runner::RunOptions;
 use crate::safety::{NearbyShipSummary, SafetySnapshot, list_ships, place_ships, raiders_in};
 use crate::step::WreckLookout;
 use anyhow::{Context, Result};
-use ghost_world::shapes::{Vec3, add, norm, parse_id_string, scale, sub};
+use ghost_world::shapes::{Vec3, add, dot, norm, normalize, parse_id_string, scale, sub};
 use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -65,6 +65,9 @@ pub const DEFAULT_LOOT_STANDOFF_M: f64 = 2_400.0;
 /// Farthest a dead raider may lie to be looted, and how much nearer than a wreck of a known type it
 /// has to be to go first.
 const DEAD_RAIDER_DETOUR_M: f64 = 40_000.0;
+/// How far from the aim of a scan another beacon may lie to share it: 30 degrees, as a cosine. A scan shows every wreck
+/// within 45 degrees of its aim, and as seen from the lookouts 9 of 10 lie within 21 degrees of their beacon.
+const SHARES_SCAN_COS: f64 = 0.866;
 /// Farther than anything the game lists around the ship.
 const EVERYWHERE_M: f64 = 1.0e9;
 /// The shortest time from one exchange of a system's wrecks to the next. The game puts out new ones everywhere in the
@@ -278,6 +281,19 @@ fn toward([x, y, z]: Vec3) -> Option<Value> {
     Some(json!({"ball_id": 0, "x": x, "y": y, "z": z}))
 }
 
+/// Where to aim from `here` to scan toward all `beacons`. Those near each other share a scan, aimed between them.
+fn scan_aims(here: Vec3, beacons: &[Vec3]) -> Vec<Vec3> {
+    let mut sums: Vec<Vec3> = Vec::new();
+    for &beacon in beacons {
+        let way = safe_unit_toward(here, beacon);
+        match sums.iter_mut().find(|sum| dot(**sum, way) >= SHARES_SCAN_COS * norm(**sum)) {
+            Some(sum) => *sum = add(*sum, way),
+            None => sums.push(way),
+        }
+    }
+    sums.into_iter().filter_map(normalize).collect()
+}
+
 /// Merges the stacks in the hold, as the button of its window does, and returns how many are left. Whatever is looted
 /// comes as stacks of its own, and the more there are, the longer the game takes for an order on the hold. It answers
 /// when it has merged only the first of them, so this looks until none goes any more.
@@ -426,20 +442,18 @@ impl Round {
         Some(())
     }
 
-    /// Scans from `here` toward `place` and looks whenever something comes into view, until the wreck `wanted` does.
-    /// Returns whether the scan ran to its end without it.
-    async fn scan_toward(
+    /// Scans in a direction and looks whenever something comes into view, until the wreck `wanted` does. Returns whether
+    /// the scan ran to its end without it.
+    async fn scan(
         &mut self,
         client: &mut impl GhostClient,
-        here: Vec3,
-        place: Vec3,
+        [x, y, z]: Vec3,
         wanted: Option<&str>,
         ctx: &mut ExecContext<'_>,
     ) -> Result<bool> {
         // What a scan shows may drop out of view a second later, and a look that is answered after that misses it.
         let _looks = NeedsAnswers::new(ctx.options.signals.as_ref());
-        let aim = safe_unit_toward(here, place);
-        let cone = json!({"module_id": self.scanner, "angle": 45.0, "x": aim[0], "y": aim[1], "z": aim[2]});
+        let cone = json!({"module_id": self.scanner, "angle": 45.0, "x": x, "y": y, "z": z});
         let longest = start_scan(client, cone, ctx).await.unwrap_or_default();
         let ends = Instant::now() + longest;
         loop {
@@ -469,7 +483,7 @@ impl Round {
         let far_m = self.so_far.shown_m.get(&wreck.kind).copied().unwrap_or_default();
         let is_gone = self.scanner.is_some()
             && norm(sub(wreck.position, here)) <= far_m
-            && self.scan_toward(client, here, wreck.position, Some(id), ctx).await?;
+            && self.scan(client, safe_unit_toward(here, wreck.position), Some(id), ctx).await?;
         if is_gone {
             let why = format!("a scan no longer shows the {}", wreck.kind);
             self.note(ctx, |so_far| {
@@ -602,8 +616,8 @@ impl Round {
             self.leave_out(name, err, ctx)?;
         } else {
             let here = ctx.look(client, "on a wreck round").await?.position.unwrap_or(lookout.point);
-            for &beacon in &lookout.beacons {
-                self.scan_toward(client, here, beacon, None, ctx).await?;
+            for aim in scan_aims(here, &lookout.beacons) {
+                self.scan(client, aim, None, ctx).await?;
             }
         }
         if self.low_fuel.is_none() {
@@ -895,7 +909,8 @@ mod tests {
     ) -> Result<Value> {
         let hull_damage = game.hits.iter().filter(|(at_s, _)| *at_s < game.time_s).map(|hit| hit.1).sum();
         let mut ctx = ExecContext::new(hull_damage, opts);
-        let beacons = |point| [90_000.0, -90_000.0].map(|y| add(point, [0.0, y, 0.0])).to_vec();
+        // The last one shares the scan toward the first.
+        let beacons = |point| [[0.0, 9e4, 0.0], [0.0, -9e4, 0.0], [2e4, 9e4, 0.0]].map(|to| add(point, to)).to_vec();
         let lookouts: Vec<_> =
             lookouts.iter().map(|&point| WreckLookout { name: None, point, beacons: beacons(point) }).collect();
         let params = WreckRoundParams {
@@ -964,6 +979,29 @@ mod tests {
             // Home only after the last field.
             let casts = if flown > 0 { flown + 1 } else { 0 };
             assert_eq!(game.casts.len(), casts, "{fuel_kg} kg: {:?}", game.casts);
+        }
+    }
+
+    #[test]
+    fn beacons_near_each_other_share_a_scan_that_is_aimed_between_them() {
+        const HERE: Vec3 = [5.0e11, 0.0, 0.0];
+        for (beacons, aims) in [
+            (vec![], vec![]),
+            (vec![10], vec![10.0]),
+            (vec![0, 180], vec![0.0, 180.0]),
+            (vec![0, 29], vec![14.5]),
+            (vec![0, 31], vec![0.0, 31.0]),
+            (vec![0, 47, 45, 4, 61], vec![2.0, 51.0]),
+        ] {
+            let at = |deg: &i32| {
+                let (sin, cos) = f64::from(*deg).to_radians().sin_cos();
+                add(HERE, scale([cos, sin, 0.0], 2.0e5))
+            };
+            let aimed = scan_aims(HERE, &beacons.iter().map(at).collect::<Vec<_>>());
+            assert!(aimed.iter().all(|aim| (norm(*aim) - 1.0).abs() < 1e-9), "{aimed:?}");
+            let aimed: Vec<f64> = aimed.iter().map(|aim| aim[1].atan2(aim[0]).to_degrees()).collect();
+            let is_right = aimed.len() == aims.len() && aimed.iter().zip(&aims).all(|(a, b)| (a - b).abs() < 0.2);
+            assert!(is_right, "toward {beacons:?}: {aimed:?}");
         }
     }
 
