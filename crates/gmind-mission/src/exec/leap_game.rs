@@ -356,6 +356,9 @@ pub(crate) struct LeapGame {
     pub pitch: f64,
     /// Time an order takes to reach the ship.
     pub order_s: f64,
+    /// How long a Leap is on until the ship's state shows its speed limit. The live ship showed it at the first look, mostly
+    /// 0.2 s after the order was answered, in 395 Leaps of 395. One of 290 earlier ones did not after 0.36 s.
+    pub limit_shown_s: f64,
     /// The wrecks to find and loot, and those that take their place at a time, the next ones first.
     pub wrecks: Wrecks,
     pub exchanges: Vec<(f64, Wrecks)>,
@@ -671,6 +674,7 @@ impl LeapGame {
             hold_kg: 0.0,
             pitch: 0.0,
             order_s: 0.25,
+            limit_shown_s: 0.35,
             wrecks: Vec::new(),
             exchanges: Vec::new(),
             hidden: Vec::new(),
@@ -1582,7 +1586,7 @@ impl LeapGame {
                 "speed_fraction": if self.landing.is_some() { Value::Null } else { json!(self.commanded_throttle()) },
                 "velocity": self.velocity,
                 "speed": ship_speed,
-                "max_speed": if self.leaping() && self.time_s > self.engaged[self.engaged.len() - 1].0 + 1.0 {
+                "max_speed": if self.leaping() && self.time_s > self.engaged[self.engaged.len() - 1].0 + self.limit_shown_s {
                     self.leap_mps
                 } else {
                     self.cruise_mps

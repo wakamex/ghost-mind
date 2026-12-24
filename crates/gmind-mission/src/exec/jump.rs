@@ -446,7 +446,7 @@ mod tests {
         set(&mut game, &mut options);
         let jump = parse_mission_str(r#"[{"do": "jump", "gate_to": "SYS-B"}]"#).unwrap();
         run_mission(&mut game, &jump, &options).await.unwrap();
-        assert_eq!((game.engaged.len(), game.jump_stage()), (1, 3), "{away_m} m from a ball of {radius_m} m");
+        assert_eq!(game.jump_stage(), 3, "{away_m} m from a ball of {radius_m} m");
         game
     }
 
@@ -457,7 +457,7 @@ mod tests {
             for away_m in [14_000.0, 76_000.0, 330_000.0] {
                 let game = jump_with(CLEAR, radius_m, away_m, |_, _| ()).await;
                 let case = format!("{away_m} m from a ball of {radius_m} m");
-                assert_eq!(game.flown_from.len(), 1, "{case}: only the flight that turns the ship");
+                assert_eq!((game.flown_from.len(), game.engaged.len()), (1, 1), "{case}: turned for one Leap");
                 let after_s = game.jumped_s.unwrap() - game.released[0].0;
                 assert!(after_s < 12.0, "{case}: jumped {after_s:.1} s after the Leap");
                 assert!((1_900.0..2_450.0).contains(&game.closest_m), "{case}: passed at {:.0} m", game.closest_m);
@@ -472,6 +472,7 @@ mod tests {
         for (order_s, nearest_m) in [(0.5, 1_900.0), (1.2, 1_900.0), (2.5, 1_490.0)] {
             let game = jump_with(CLEAR, 18_200.0, 76_000.0, |game, _| game.order_s = order_s).await;
             assert!(game.closest_m > nearest_m, "let go after {order_s} s: passed at {:.0} m", game.closest_m);
+            assert_eq!(game.engaged.len(), 1, "let go after {order_s} s: a second Leap would run past it as well");
         }
     }
 
@@ -489,11 +490,11 @@ mod tests {
         let zone = AvoidZone { name: "Den".into(), solar_system_id: None, position: beside, radius_m: 9_000.0 };
         let still = |name, out_m| (name, add(beside, [out_m, 0.0, 0.0]), [0.0; 3]);
         let players = vec![still("First", 4_500.0), still("Second", 5_000.0)];
-        for (case, hook, zones, players) in [
-            ("the way is not clear", only_straight.as_str(), vec![], vec![]),
-            ("the hook does not answer", "false", vec![], vec![]),
-            ("the place is one to avoid", CLEAR, vec![zone], vec![]),
-            ("players are beside the place", CLEAR, vec![], players),
+        for (case, hook, zones, players, most_s) in [
+            ("the way is not clear", only_straight.as_str(), vec![], vec![], 9.0),
+            ("the hook does not answer", "false", vec![], vec![], 32.0),
+            ("the place is one to avoid", CLEAR, vec![zone], vec![], 9.0),
+            ("players are beside the place", CLEAR, vec![], players, 9.0),
         ] {
             let game = jump_with(hook, 18_200.0, 76_000.0, |game, options| {
                 (game.players, options.overlay) = (players, RunOptions::out_of(zones).overlay);
@@ -503,8 +504,9 @@ mod tests {
             let (rest_at, from) = game.flown_from[1];
             let short_m = norm(sub(from, gate)) - 18_200.0;
             assert!((3_000.0..6_000.0).contains(&short_m), "{case}: the Leap ended {short_m:.0} m from the gate");
+            // From there a short Leap to another place beside the gate does, where the hook knows the way.
             let rest_s = game.jumped_s.unwrap() - rest_at;
-            assert!(rest_s < 32.0, "{case}: {rest_s:.0} s for the rest of the way");
+            assert!(rest_s < most_s, "{case}: {rest_s:.0} s for the rest of the way");
         }
     }
 

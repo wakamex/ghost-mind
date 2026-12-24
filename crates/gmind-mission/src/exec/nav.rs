@@ -408,6 +408,8 @@ const PASS_BESIDE_M: f64 = 1_000.0;
 /// The same for the ball of a Stargate, beside which the ship also comes to rest. A jump works from 2.5 km, so a
 /// ship that is up to 4 km too far or not far enough along the line can still jump from there.
 const PASS_GATE_M: f64 = 2_000.0;
+/// From how far on the ship takes such a Leap. From nearer, even the shortest one can run past the body.
+const PASS_FROM_M: f64 = 4_000.0;
 
 /// Where in a reach of `gap_m` to come to rest. A Leap released 0.12 s early or 0.5 s late still ends
 /// within reach from here.
@@ -680,6 +682,8 @@ async fn travel(
     let mut hops = 0usize;
     let mut leaps_used = 0usize;
     let max_hops = 8usize;
+    // A Leap beside the body that ended out of reach of it may do so again, so the rest of the way takes none.
+    let mut passed = false;
     let mut leg_from_m = 0.0;
     let mut leg_since = tokio::time::Instant::now();
 
@@ -731,7 +735,8 @@ async fn travel(
             let way = DetourQuery { solar_system_id, from: here, to, ship_radius_m: 30.0, surroundings: None };
             ctx.options.detour_hook.as_ref()?.query(&way).ok()
         };
-        let beside = pass.filter(|_| dist >= MULTIHOP_LEAP_MIN_M).and_then(|pass| aim_beside(here, to, pass));
+        let pass_from_m = if passed { MULTIHOP_LEAP_MIN_M } else { PASS_FROM_M };
+        let beside = pass.filter(|_| dist >= pass_from_m).and_then(|pass| aim_beside(here, to, pass));
         let beside = beside.filter(|Beside { aim, .. }| {
             ctx.options.check_destination(snap.solar_system_id, *aim).is_ok()
                 && danger_at(*aim).is_none()
@@ -768,7 +773,7 @@ async fn travel(
         // A long leg goes by Leap when the ship has one online and the capacitor covers the distance.
         let mut leap_id: Option<Value> = None;
         let mut recharging_for_mps: Option<f64> = None;
-        if leap_m >= MULTIHOP_LEAP_MIN_M {
+        if beside.is_some() || leap_m >= MULTIHOP_LEAP_MIN_M {
             let (ws, chain_state) =
                 evaluate_guard_chain(client, &snap, ctx.baseline_hull_damage, None, ctx.options)
                     .await;
@@ -808,6 +813,7 @@ async fn travel(
 
         let leap = match (leap_id, beside) {
             (Some(id), Some(Beside { aim, short_m, done_within_m })) => {
+                passed = true;
                 Some(LeapLeg::resting(client, id, aim, short_m, done_within_m, ctx.options).await)
             }
             (Some(id), None) => Some(LeapLeg::toward(client, id, leg_target, gap_m, ctx.options).await),
@@ -1721,11 +1727,11 @@ mod tests {
 
     /// Travels to a wreck with a detour hook that answers `reply`.
     #[cfg(unix)]
-    async fn leap_to_a_wreck(reply: &str, distance_m: f64, mass_kg: f64, order_s: f64) -> LeapGame {
+    async fn go_to_a_wreck(reply: &str, distance_m: f64, set: impl FnOnce(&mut LeapGame)) -> LeapGame {
         let start = [500_000.0, 0.0, 0.0];
         let wreck = add(start, scale([0.6, 0.0, -0.8], distance_m));
         let mut game = LeapGame::new(start, wreck, 72.0);
-        (game.mass_kg, game.order_s) = (mass_kg, order_s);
+        set(&mut game);
         game.wrecks = vec![("wreck-1", "Spawn Container", wreck)];
         let detour_hook = Some(WaypointDetourHook::parse_spec(&format!("echo {reply}")).unwrap());
         let opts = RunOptions { detour_hook, ..RunOptions::default() };
@@ -1733,7 +1739,6 @@ mod tests {
         let done = travel_into_reach(&mut game, wreck, 2_400.0, &mut ctx).await.unwrap();
         let (left, mps) = (norm(sub(wreck, game.position)), norm(game.velocity));
         assert!(left <= 2_450.0 && mps < 200.0, "{distance_m} m: ended {left:.0} m away at {mps:.0} m/s, {done}");
-        assert_eq!(done["leaps_used"], json!(1), "{distance_m} m: {done}");
         game
     }
 
@@ -1756,24 +1761,58 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_leap_to_a_wreck_rests_in_reach_of_it_and_a_late_release_passes_beside() {
         const CLEAR: &str = r#"{"kind":"clear"}"#;
-        for distance_m in [14_000.0, 80_000.0, 360_000.0] {
+        for distance_m in [4_100.0, 5_000.0, 7_000.0, 10_000.0, 14_000.0, 80_000.0, 360_000.0] {
             for mass_kg in [900_000.0, 1_750_000.0, 2_600_000.0] {
                 for order_s in [0.05, 0.11, 0.2, 0.3] {
-                    let game = leap_to_a_wreck(CLEAR, distance_m, mass_kg, order_s).await;
+                    let set = |game: &mut LeapGame| (game.mass_kg, game.order_s) = (mass_kg, order_s);
+                    let game = go_to_a_wreck(CLEAR, distance_m, set).await;
                     let case = format!("{distance_m} m, {mass_kg} kg, released in {order_s} s");
+                    assert_eq!(game.engaged.len(), 1, "{case}");
                     assert_eq!(game.flown_from.len(), 1, "{case}: flew the rest at sublight speed");
                     assert!(game.closest_m > 900.0, "{case}: came within {:.0} m", game.closest_m);
                 }
-                let late = leap_to_a_wreck(CLEAR, distance_m, mass_kg, 0.9).await;
-                assert!(late.closest_m > 900.0, "came within {:.0} m", late.closest_m);
+                // The release takes long, or the game shows only after a while that the Leap is on.
+                for (order_s, limit_shown_s) in [(0.9, 0.35), (0.11, 1.5)] {
+                    let set = |game: &mut LeapGame| {
+                        (game.mass_kg, game.order_s, game.limit_shown_s) = (mass_kg, order_s, limit_shown_s);
+                    };
+                    let late = go_to_a_wreck(CLEAR, distance_m, set).await;
+                    let case = format!("{distance_m} m, {mass_kg} kg, {order_s} s, {limit_shown_s} s");
+                    assert_eq!(late.engaged.len(), 1, "{case}: a second Leap would run past it as well");
+                    assert!(late.closest_m > 900.0, "{case}: came within {:.0} m", late.closest_m);
+                }
             }
         }
     }
 
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
+    async fn after_a_leap_around_a_rock_the_next_one_ends_in_reach_of_the_wreck() {
+        // The hook does not know of the rock.
+        let set = |game: &mut LeapGame| {
+            game.rock = Some((add(game.position, [18_000.0, 0.0, -24_000.0]), 3_000.0));
+            game.sunny_k = 200.0;
+        };
+        let game = go_to_a_wreck(r#"{"kind":"clear"}"#, 80_000.0, set).await;
+        let last_m = norm(sub(game.wrecks[0].2, game.flown_from.last().unwrap().1));
+        assert!(game.engaged.len() > 1, "{} Leap", game.engaged.len());
+        assert!(last_m >= MULTIHOP_LEAP_MIN_M, "flew the last {last_m:.0} m at sublight speed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn no_leap_runs_past_a_wreck_that_is_near() {
+        for distance_m in [2_600.0, 3_000.0, 3_500.0, 3_900.0] {
+            let set = |game: &mut LeapGame| (game.mass_kg, game.order_s) = (900_000.0, 0.3);
+            let game = go_to_a_wreck(r#"{"kind":"clear"}"#, distance_m, set).await;
+            assert!(game.time_s < 26.0, "{distance_m} m took {:.1} s", game.time_s);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
     async fn a_leap_to_a_wreck_ends_short_unless_the_way_is_known_to_be_clear() {
-        let game = leap_to_a_wreck("no-answer", 80_000.0, 1_750_000.0, 0.11).await;
+        let game = go_to_a_wreck("no-answer", 80_000.0, |game| game.order_s = 0.11).await;
         let from_m: Vec<_> =
             game.flown_from.iter().map(|(_, from)| norm(sub(game.wrecks[0].2, *from))).collect();
         assert!(from_m.len() == 2 && from_m[1] > 3_900.0, "flights began at {from_m:?} m");
