@@ -114,6 +114,9 @@ const CARGO_S: f64 = 3.0;
 /// How long the game takes to refuse an order to load fuel while the goods of a loot are on their way. The real one
 /// refuses about one in ten of them.
 const FUEL_LOCKED_S: f64 = 10.0;
+/// How often a pilot may throw something out in 5 minutes, and how long the game takes to refuse one time more.
+const THROWS: usize = 5;
+const THROW_REFUSED_S: f64 = 11.0;
 /// A stack of junk, of which every wreck holds one.
 const JUNK_M3: f64 = 24.0;
 const GATE_REACH_M: f64 = 2_500.0;
@@ -444,6 +447,8 @@ pub(crate) struct LeapGame {
     pub room_m3: Option<f64>,
     /// Ids of the stacks of junk aboard.
     pub junk: Vec<u64>,
+    /// When some of them were thrown out.
+    thrown_s: Vec<f64>,
     /// When and where they began to merge into one, and how many there were.
     pub merges: Vec<(f64, Vec3, usize)>,
     /// What was thrown out, and where.
@@ -763,6 +768,7 @@ impl LeapGame {
             looted_mps: Vec::new(),
             room_m3: None,
             junk: Vec::new(),
+            thrown_s: Vec::new(),
             merges: Vec::new(),
             cans: Vec::new(),
             closest_m: f64::INFINITY,
@@ -1960,6 +1966,11 @@ impl LeapGame {
                 }));
                 json!({"objects": near.chain(gate).collect::<Vec<Value>>()})
             }
+            // Every wreck brings a stack of junk. Of that not even a part fits when there is no room for all of it.
+            "loot" if self.room_m3.is_some_and(|room| room < JUNK_M3 * (self.junk.len() + 1) as f64) => {
+                let why = "Your cargo has 2.0 m3 free; the smallest unit here needs 24.0 m3";
+                return Some(Err(anyhow!(GameError::new(-32000, "cargo_full", why))));
+            }
             "loot" | "list_container" => {
                 let id = args["ball_id"].as_str().unwrap();
                 assert!(self.cans.iter().all(|can| can.0 != id), "looted {id}, which we threw out");
@@ -2006,7 +2017,12 @@ impl LeapGame {
                     "items": self.junk.iter().map(stack).collect::<Vec<_>>()
                 })
             }
+            "jettison" if !self.may_throw() => {
+                let why = "Still in your cargo: 1 (the game allows 5 jettisons in 5 minutes; try again in about 47 s)";
+                return Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
+            }
             "jettison" => {
+                self.thrown_s.push(self.time_s);
                 let out = args["item_ids"].as_array().unwrap();
                 self.junk.retain(|id| !out.contains(&json!(id)));
                 self.cans.push((format!("can-{}", self.cans.len()), self.position));
@@ -2383,10 +2399,15 @@ impl LeapGame {
         }
     }
 
+    fn may_throw(&self) -> bool {
+        self.thrown_s.iter().filter(|at| self.time_s - **at < 300.0).count() < THROWS
+    }
+
     /// How long the game takes for a command.
     fn takes_s(&self, command: &str) -> f64 {
         match command {
             "refuel" if !self.emptying.is_empty() => FUEL_LOCKED_S,
+            "jettison" if !self.may_throw() => THROW_REFUSED_S,
             "loot" | "refuel" | "jettison" => CARGO_S + self.hold_slow_s,
             "start_job" => START_JOB_S + self.hold_slow_s,
             "collect_output" => COLLECT_S + self.hold_slow_s,

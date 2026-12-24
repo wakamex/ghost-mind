@@ -1417,6 +1417,21 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_round_waits_to_throw_something_out_until_the_game_takes_it() {
+        let here = [500_000.0, 0.0, 0.0];
+        let ids = ["1", "2", "3", "4", "5", "6", "7", "8"];
+        let beside = |(n, id): (u8, &'static str)| (id, "Spawn Container", add(here, [0.0, 300.0 * f64::from(n), 0.0]));
+        let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+        game.wrecks = (1..).zip(ids).map(beside).collect();
+        // There is room for the junk of one, so the ship has to throw it out again and again.
+        game.room_m3 = Some(40.0);
+        let out = round(&mut game, &[], here).await;
+        assert_eq!((&game.looted[..], game.cans.len()), (&ids[..], 6), "{out}");
+        assert_eq!(game.calls["jettison"], 6, "the game refused some");
+        assert!((300.0..350.0).contains(&game.time_s), "it takes five in 5 minutes: {:.0} s", game.time_s);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_round_that_brings_loot_ends_when_the_stacks_in_the_hold_have_merged() {
         let (home, field) = ([500_000.0, 0.0, 0.0], [500_000.0, 0.0, 30_000.0]);
         for (looted, aboard) in [(0, 300), (1, 0), (1, 300), (2, 300)] {

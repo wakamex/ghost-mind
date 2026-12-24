@@ -15,6 +15,7 @@ use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
+use tokio::time::Instant;
 
 /// Looks, one every `SOON`, at a looted wreck that is still listed as lootable, before the ship asks what is left in it.
 /// That opens the wreck, which may be in the way of the goods, while the list is only what the game shows anyway.
@@ -23,8 +24,11 @@ const LOOKS_PER_QUESTION: usize = 20;
 /// 770 stacks in the hold.
 const QUESTIONS: usize = 6;
 /// How much room a ship makes when a loot needs some, as a multiple of what that loot needs. The loots after it then find
-/// room as well: a throw takes 3 s, and the game allows five in 5 minutes.
+/// room as well: a throw takes 3 s.
 const SPARE_ROOM: f64 = 3.0;
+/// The game allows this many throws in such a time. It refuses one more, but only after 11 s.
+const THROWS: usize = 5;
+const THROWS_PER: Duration = Duration::from_secs(300);
 
 /// Strict allowlist of bulky, easily-replaced junk that may be jettisoned to free cargo room for
 /// valuable salvage (rare loot, lenses, salves, fuel, and modules are never on this list).
@@ -51,11 +55,13 @@ pub fn is_full_hold_error(reason: &str) -> bool {
 }
 
 /// Frees `to_free_m3` in the largest non-dedicated cargo hold when less than `min_free_m3` are free in it, by
-/// jettisoning only whole stacks on `loot_junk_rule` that remain above their per-material floor. Whether it threw out any.
+/// jettisoning only whole stacks on `loot_junk_rule` that remain above their per-material floor. Whether it threw out
+/// any: while the game would refuse a throw, it throws out nothing, or it `waits` until the game takes one again.
 pub async fn make_loot_room(
     client: &mut impl GhostClient,
     min_free_m3: f64,
     to_free_m3: f64,
+    waits: bool,
     ctx: &mut ExecContext<'_>,
 ) -> Result<bool> {
     if min_free_m3 <= 0.0 {
@@ -124,7 +130,15 @@ pub async fn make_loot_room(
     if ids.is_empty() {
         return Ok(false);
     }
+    if let Some(fifth_last) = ctx.thrown.len().checked_sub(THROWS) {
+        let again_in = (ctx.thrown[fifth_last] + THROWS_PER).saturating_duration_since(Instant::now());
+        if !again_in.is_zero() && !waits {
+            return Ok(false);
+        }
+        ctx.watch(client, &[], again_in, "waiting to make room in the hold").await?;
+    }
     let thrown = ctx.order(client, "jettison", json!({"item_ids": ids}), "making room in the hold").await?;
+    ctx.thrown.push(Instant::now());
     Ok(thrown.is_ok())
 }
 
@@ -136,12 +150,12 @@ pub async fn loot_with_room(
     min_room_m3: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Result<Value>> {
-    make_loot_room(client, min_room_m3, SPARE_ROOM * min_room_m3, ctx).await?;
+    make_loot_room(client, min_room_m3, SPARE_ROOM * min_room_m3, false, ctx).await?;
     let loot = json!({"ball_id": target});
     let mut looted = ctx.order(client, "loot", loot.clone(), "looting").await?;
     let more_m3 = min_room_m3.max(80.0);
     if looted.as_ref().is_err_and(|err| is_full_hold_error(&err.to_string()))
-        && make_loot_room(client, more_m3, more_m3, ctx).await?
+        && make_loot_room(client, more_m3, more_m3, true, ctx).await?
     {
         looted = ctx.order(client, "loot", loot, "looting").await?;
     }
@@ -999,6 +1013,26 @@ mod tests {
         assert_eq!(thrown.arguments["item_ids"], json!([9]), "80 m3 are enough for one that does not fit");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_loot_that_may_fit_does_not_wait_for_a_throw_that_the_game_would_refuse() {
+        let opts = fast_opts();
+        for (throws, orders) in [(4, vec!["jettison", "loot"]), (5, vec!["loot"])] {
+            let mut client = MockClient::new();
+            seed_clean(&mut client);
+            let hold = json!({"container_id": 1, "capacity": 500.0, "free": 10.0, "dedicated": false});
+            let junk = json!({"item_id": 9, "container_id": 1, "type_name": "Debris", "quantity": 1.0, "volume": 60.0});
+            client.set_default("list_cargo", json!({"containers": [hold], "items": [junk]}));
+            client.set_default("jettison", json!({"issued": true}));
+            client.set_default("loot", json!({"taken": 1}));
+            let mut ctx = ExecContext::new(0.0, &opts);
+            ctx.thrown = vec![Instant::now(); throws];
+            loot_with_room(&mut client, "wreck", 20.0, &mut ctx).await.unwrap().unwrap();
+            let given = client.history().iter().map(|call| &call.command[..]);
+            let given: Vec<_> = given.filter(|name| ["loot", "jettison"].contains(name)).collect();
+            assert_eq!(given, orders, "after {throws} throws");
+        }
+    }
+
     #[tokio::test]
     async fn a_loot_that_lacks_room_gets_three_times_what_it_needs() {
         let mut client = MockClient::new();
@@ -1192,10 +1226,10 @@ mod tests {
 
         let opts = fast_opts();
         let mut ctx = ExecContext::new(0.0, &opts);
-        assert!(!make_loot_room(&mut client, 10.0, 200.0, &mut ctx).await.unwrap(), "10 m3 are free");
+        assert!(!make_loot_room(&mut client, 10.0, 200.0, false, &mut ctx).await.unwrap(), "10 m3 are free");
         let (one, both) = (json!(["junk-0"]), json!(["junk-0", "junk-1"]));
         for (needs_m3, frees_m3, thrown) in [(50.0, 50.0, &one), (50.0, 75.0, &both), (200.0, 200.0, &both)] {
-            assert!(make_loot_room(&mut client, needs_m3, frees_m3, &mut ctx).await.unwrap());
+            assert!(make_loot_room(&mut client, needs_m3, frees_m3, false, &mut ctx).await.unwrap());
             let call = client.history().iter().rfind(|c| c.command == "jettison").unwrap();
             assert_eq!(&call.arguments["item_ids"], thrown, "{frees_m3} m3 for one that needs {needs_m3}");
         }

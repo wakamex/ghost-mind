@@ -92,6 +92,8 @@ pub struct ExecContext<'a> {
     /// The wreck or container looted last and how many stacks it held, until the ship [has seen it
     /// emptied](dock::see_emptied).
     pub(crate) looted_last: Option<(String, usize)>,
+    /// When the step gave an order to throw something out of the hold, the first time first.
+    pub(crate) thrown: Vec<Instant>,
     /// Consecutive position/distance samples for `speed: null` nearby ships (build 3871971+),
     /// used to verify `parked_ok` without re-sleeping on every poll.
     pub observed_ship_samples: HashMap<String, ObservedShipSample>,
@@ -108,6 +110,7 @@ impl<'a> ExecContext<'a> {
             track: Vec::new(),
             emptied_containers: HashSet::new(),
             looted_last: None,
+            thrown: Vec::new(),
             observed_ship_samples: HashMap::new(),
             looked: Instant::now(),
         }
