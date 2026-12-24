@@ -6,7 +6,7 @@ use crate::exec::dock::{FuelWanted, execute_refuel};
 use crate::exec::escape::{Interrupted, break_off, check_stop_or_combat_signal};
 use crate::exec::leap::{COASTED_MPS, LONGEST_LOOK_M};
 use crate::exec::nav::{FLIGHTS_ASIDE, MULTIHOP_LEAP_MIN_M, NoWay, fly_aside, square_to, travel_point_multihop};
-use crate::exec::pace::{FIRST_OBJECT, Patience, Trend, up_to, wait_for};
+use crate::exec::pace::{FIRST_OBJECT, Patience, Trend, due_in, up_to, wait_for};
 use crate::exec::repair::repair_hull;
 use crate::exec::route::coast_down;
 use crate::exec::wreck::own_objects;
@@ -46,6 +46,9 @@ const CAST_CHARGE_START_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Hard timeout after `cast_commit` for landing to complete.
 const CAST_LAND_TIMEOUT: Duration = Duration::from_secs(240);
+/// How long before the end of its charge the way of a cast is checked for the last time. The game stops none whose charge
+/// is over.
+const LAST_CHECK_S: f64 = 1.0;
 
 /// Seconds in which a cast forms after its charge, before the ship is gone: 18.3 to 19.4 in 64 casts.
 pub(crate) const FORMS_S: f64 = 18.6;
@@ -493,24 +496,7 @@ async fn execute_cast_depth(
         pre_commit.certify_cast(dest_pos, spread, dest_k, salves, &options.overlay.avoid_zones),
     )?;
 
-    let planned_distance_m = if hop_dist > 0.0 {
-        Some(hop_dist)
-    } else {
-        args["distance"].as_f64().filter(|&d| d > 0.0)
-    };
-    let cast_target_id = args["target_id"]
-        .as_u64()
-        .filter(|&id| id > 0)
-        .or(target_id);
-    commit_and_land_cast(
-        client,
-        &label,
-        prior_arrival.as_ref(),
-        planned_distance_m,
-        cast_target_id,
-        options,
-    )
-    .await?;
+    commit_and_land_cast(client, &args, &label, prior_arrival.as_ref(), options).await?;
     if do_refuel {
         // The game holds the ship for some 5 s after a landing, but it takes fuel meanwhile, and a load takes some 3 s.
         let one_load = FuelWanted { amount: Some(0), ..FuelWanted::default() };
@@ -609,7 +595,12 @@ async fn would_break(client: &mut impl GhostClient, here: Vec3, place: Vec3) -> 
     let args = json!({
         "target_id": 0, "x": place[0], "y": place[1], "z": place[2], "distance": norm(sub(place, here)),
     });
-    let quote = client.call("get_cast_quote", args).await.unwrap_or_default();
+    would_break_now(client, &args).await
+}
+
+/// Whether the cast that `args` order would probably break from where the ship is now, when the game quotes it.
+async fn would_break_now(client: &mut impl GhostClient, args: &Value) -> Option<bool> {
+    let quote = client.call("get_cast_quote", args.clone()).await.unwrap_or_default();
     parse_cast_quote(&quote).map(|quote| quote.may_break())
 }
 
@@ -750,8 +741,7 @@ async fn align_cast_plot(
             CastProgress::Stopped => bail!("cast aborted while aligning for {label}"),
             CastProgress::ReadyToCommit => {
                 // The quote in the status is the one from where the ship was as it plotted the cast.
-                let quote = client.call("get_cast_quote", args.clone()).await.unwrap_or_default();
-                if parse_cast_quote(&quote).is_some_and(|quote| quote.may_break()) {
+                if would_break_now(client, args).await == Some(true) {
                     let _ = client.call("cast_abort", json!({})).await;
                     return Ok(CastAlignOutcome::Blocked);
                 }
@@ -900,18 +890,19 @@ fn why_leap_first(snap: &SafetySnapshot, cast: &CastStatus, forms_s: f64, limits
     })
 }
 
-/// Commits an aligned cast once (honoring `pending: true` without double-committing) and waits
-/// for landing while beating `LeaseHeartbeat` on every poll, failing when the cast broke or someone
-/// else's Locus caught it, enforcing charge-start and landing timeouts, and recording
+/// Commits the aligned cast that `args` order once (honoring `pending: true` without double-committing) and waits
+/// for landing while beating `LeaseHeartbeat` on every poll, failing when something is in its way in the end, when it
+/// broke or someone else's Locus caught it, enforcing charge-start and landing timeouts, and recording
 /// `decision/cast_completed` with distance in metres, light-seconds, and light-years.
 async fn commit_and_land_cast(
     client: &mut impl GhostClient,
+    args: &Value,
     label: &str,
     prior_arrival: Option<&Value>,
-    planned_distance_m: Option<f64>,
-    target_id: Option<u64>,
     options: &RunOptions,
 ) -> Result<()> {
+    let planned_distance_m = args["distance"].as_f64().filter(|&d| d > 0.0);
+    let target_id = args["target_id"].as_u64().filter(|&id| id > 0);
     let (origin_pos, origin_sys) = if options.log.is_some() {
         match client.call("get_ship_state", json!({})).await {
             Ok(st) => (parse_vec3(&st["position"]), st["solar_system_id"].as_u64()),
@@ -928,9 +919,9 @@ async fn commit_and_land_cast(
     let mut patience = Patience::new(options.max_flight_polls.clamp(1, 150), poll_wait);
     let mut saw_active_charge = false;
     let mut cleared_without_arrival_polls = 0u32;
+    let mut wait = poll_wait;
 
-    while patience.wait(client, &["cast_arrived"], poll_wait).await {
-
+    while patience.wait(client, &["cast_arrived"], std::mem::replace(&mut wait, poll_wait)).await {
         let st = client.call("get_cast_status", json!({})).await?;
         let Some(parsed) = parse_cast_status(&st) else {
             continue;
@@ -947,6 +938,18 @@ async fn commit_and_land_cast(
             CastProgress::WaitTransit if parsed.under_way() => {
                 saw_active_charge = true;
                 cleared_without_arrival_polls = 0;
+                if parsed.phase_name.as_deref() == Some("charge") {
+                    // The cast leaves from where the ship will have come to rest, up to some 300 m from where it was when
+                    // the cast was committed, and by now it is nearly there.
+                    let left_s = parsed.phase_left_s.unwrap_or(0.0) - LAST_CHECK_S;
+                    if left_s > 0.0 {
+                        wait = due_in(left_s, poll_wait);
+                    } else if would_break_now(client, args).await == Some(true)
+                        && client.call("cast_abort", json!({})).await.is_ok()
+                    {
+                        bail!(NoWay(format!("{CAST_WAY_BLOCKED} for {label}")));
+                    }
+                }
                 watch_cast(client, &format!("the cast to {label}"), &parsed, FORMS_S, options).await?;
                 continue;
             }
@@ -1092,19 +1095,9 @@ pub(crate) async fn execute_cast_escape_sequence(
     label: &str,
     options: &RunOptions,
 ) -> Result<()> {
-    let planned_distance_m = args["distance"].as_f64().filter(|&d| d > 0.0);
-    let target_id = args["target_id"].as_u64().filter(|&id| id > 0);
     match align_cast_plot(client, &args, label, false, 0.0, options).await? {
         CastAlignOutcome::Aligned { prior_arrival } => {
-            commit_and_land_cast(
-                client,
-                label,
-                prior_arrival.as_ref(),
-                planned_distance_m,
-                target_id,
-                options,
-            )
-            .await
+            commit_and_land_cast(client, &args, label, prior_arrival.as_ref(), options).await
         }
         CastAlignOutcome::Blocked => bail!("{CAST_WAY_BLOCKED} for {label}"),
         CastAlignOutcome::Stopped(reason) => bail!("escape cast stopped: {reason}"),
@@ -1378,6 +1371,27 @@ mod tests {
                     panic!("{what}: leapt {:?}", game.released);
                 };
                 assert!((x - here[0]).abs() < 1_000.0 && y.hypot(z) > 20_000.0, "{what}: let go at {x}, {y}, {z}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cast_is_checked_once_more_when_the_ship_has_all_but_come_to_rest() {
+        let (here, home) = ([172.0e9, 0.0, 0.0], [82.0e9, 0.0, 0.0]);
+        let cast = parse_mission_str(CAST_HOME).unwrap();
+        // The ship drifts 323 m across its line, about half of that after it has committed the cast.
+        let cases = [("in the way in the end", 280.0, 900.0, 2), ("passed by then", 230.0, 290.0, 1)];
+        for (what, from_m, to_m, commits) in cases {
+            for poll_s in [2.0, 1.5] {
+                let mut game = LeapGame::new(here, home, 40.0);
+                game.ship.internal_k = 40.0;
+                game.velocity = [0.0, 88.0, 0.0];
+                game.cover = Some((add(here, [-5_000.0, (from_m + to_m) / 2.0, 0.0]), (to_m - from_m) / 2.0));
+                let options = RunOptions { poll_interval: Duration::from_secs_f64(poll_s), ..RunOptions::default() };
+                run_mission(&mut game, &cast, &options).await.unwrap();
+                assert_eq!((game.casts, game.engaged.len()), (vec![home; commits], commits - 1), "{what}, {poll_s} s");
+                let beside_m = norm(sub(game.position, home));
+                assert!(beside_m < 1_100.0, "{what}, {poll_s} s: landed {beside_m:.0} m beside its goal");
             }
         }
     }
