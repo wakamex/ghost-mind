@@ -29,6 +29,7 @@ pub mod signature;
 pub mod stack;
 pub mod step;
 pub mod telemetry;
+mod under_way;
 pub mod update;
 pub mod when;
 pub mod wire_replay;
@@ -37,7 +38,7 @@ mod wire_contract_tests;
 
 pub use arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, EscapeMode, EscapeTick, GoalKind,
-    GoalTick, IndustryJobState, IndustrySlot, PendingIntent, ResourceSlot, ShipCommand, arbitrate,
+    GoalTick, IndustryJobState, IndustrySlot, ResourceSlot, ShipCommand, arbitrate,
     mission_to_active_goal,
 };
 pub use daemon::{

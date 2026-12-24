@@ -92,6 +92,42 @@ impl MockClient {
     pub fn wait_calls(&self) -> &[Duration] {
         &self.wait_calls
     }
+
+    /// What it answers to a call, at once.
+    pub fn answer(&mut self, command: &str, arguments: Value) -> Result<Value> {
+        self.history.push(MockCallRecord {
+            command: command.to_owned(),
+            arguments: arguments.clone(),
+        });
+        if self.strict_lease_check && !self.holds_lease && !is_read_command(command) {
+            return Err(anyhow!(GameError::new(
+                -32004,
+                "control_required",
+                format!("mutating command {command} requires a writer lease"),
+            )));
+        }
+        if let Some(ref catalog) = self.catalog
+            && let Err(msg) = catalog.validate_call(command, &arguments)
+        {
+            return Err(anyhow!(GameError::new(-32602, "invalid_params", msg)));
+        }
+        if let Err(err) = validate_command_arguments(command, &arguments) {
+            return Err(anyhow!(err));
+        }
+        if let Some(queue) = self.queued.get_mut(command)
+            && let Some(item) = queue.pop_front()
+        {
+            return item.map_err(|e| anyhow!(e));
+        }
+        if let Some(default) = self.defaults.get(command) {
+            return Ok(default.clone());
+        }
+        Err(anyhow!(GameError::new(
+            -32601,
+            "no_mock_reply",
+            format!("MockClient has no reply configured for {command}"),
+        )))
+    }
 }
 
 fn is_read_command(command: &str) -> bool {
@@ -293,38 +329,7 @@ pub fn validate_command_arguments(
 
 impl GhostClient for MockClient {
     async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
-        self.history.push(MockCallRecord {
-            command: command.to_owned(),
-            arguments: arguments.clone(),
-        });
-        if self.strict_lease_check && !self.holds_lease && !is_read_command(command) {
-            return Err(anyhow!(GameError::new(
-                -32004,
-                "control_required",
-                format!("mutating command {command} requires a writer lease"),
-            )));
-        }
-        if let Some(ref catalog) = self.catalog
-            && let Err(msg) = catalog.validate_call(command, &arguments)
-        {
-            return Err(anyhow!(GameError::new(-32602, "invalid_params", msg)));
-        }
-        if let Err(err) = validate_command_arguments(command, &arguments) {
-            return Err(anyhow!(err));
-        }
-        if let Some(queue) = self.queued.get_mut(command)
-            && let Some(item) = queue.pop_front()
-        {
-            return item.map_err(|e| anyhow!(e));
-        }
-        if let Some(default) = self.defaults.get(command) {
-            return Ok(default.clone());
-        }
-        Err(anyhow!(GameError::new(
-            -32601,
-            "no_mock_reply",
-            format!("MockClient has no reply configured for {command}"),
-        )))
+        self.answer(command, arguments)
     }
 
     fn kept(&mut self) -> Option<&mut Kept> {

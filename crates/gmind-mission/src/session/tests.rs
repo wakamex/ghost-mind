@@ -137,13 +137,13 @@ async fn arbiter_daemon_runs_foreground_travel_and_background_craft_concurrently
             missions: vec![
                 crate::stack::StackFileEntry {
                     id: "fg-travel".into(),
-                    priority: 1,
+                    priority: 2,
                     path: travel_path.display().to_string(),
                     params: BTreeMap::new(),
                 },
                 crate::stack::StackFileEntry {
                     id: "bg-craft".into(),
-                    priority: 2,
+                    priority: 1,
                     path: craft_path.display().to_string(),
                     params: BTreeMap::new(),
                 },
@@ -218,7 +218,7 @@ async fn arbiter_daemon_runs_foreground_travel_and_background_craft_concurrently
     };
     let signals = EventSignals::new();
     let heartbeat = LeaseHeartbeat::new();
-    // Tick 1: both fg-travel (`fly_to`) AND bg-craft (`start_job`) fire on the SAME tick!
+    // Tick 1: both bg-craft (`start_job`) AND fg-travel (`fly_to`) fire on the SAME tick!
     // Tick 2: simulate Pipe 1 `industry_job_ready` -> collects craft while continuing travel!
     let rep = run_arbiter_daemon_session(
         &mut client,
@@ -1598,7 +1598,7 @@ async fn a_job_that_is_gone_from_its_machine_is_not_made_again() {
     let flight = r#"[{"do": "wait", "seconds": 90, "parked_ok": 12}]"#;
     let (alone, beside_a_flight) = (vec![("prints", craft.as_str())], vec![("flight", flight), ("prints", &craft)]);
     let by_hand = |game: &mut LeapGame| _ = game.reply("collect_output", &json!({"module_id": PRINTER_ID})).unwrap();
-    // The game takes five runs in a job, so there are three. With an answer that is lost, the daemon's session ends too.
+    // The game takes five runs in a job, so there are three. An answer that is lost takes only its own connection along.
     let cases: [Case; 6] = [
         ("the_first", alone.clone(), 80, |before| before == 0, |_| ()),
         ("the_last", alone.clone(), 80, |before| before == 2, |_| ()),
@@ -1621,7 +1621,6 @@ async fn a_job_that_is_gone_from_its_machine_is_not_made_again() {
             if let Ok((state, _)) = Box::pin(watch_session(&mut game, &dir, ticks, None)).await {
                 goals_left = state.goals.len();
             }
-            game.mute_s = f64::INFINITY;
             game.pass(job_s).await;
             meanwhile(&mut game);
         }
@@ -1713,10 +1712,6 @@ async fn watch_session_from(
     let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
     let signals = Arc::clone(&game.signals);
     game.mock.set_holds_lease(false);
-    let link = game.printer_link();
-    let connect = async || Ok(link.clone());
-    let elsewhere = LeapGame::new([1.0, 0.0, 0.0], [0.0; 3], 0.0);
-    let mut client = LoggingClient::new(std::mem::replace(game, elsewhere), sink.clone());
     let heartbeat = LeaseHeartbeat::new();
     let watched = Arc::clone(&heartbeat);
     // Like the task that renews the lease, and gives it up for a silent owner loop.
@@ -1730,21 +1725,26 @@ async fn watch_session_from(
         log: Some(sink.clone()),
         ..RunOptions::by(overlay)
     };
-    // Boxed, because the futures of a debug build overflow a small stack.
-    let session = Box::pin(run_arbiter_daemon_session(
-        &mut client,
-        &connect,
-        &cfg,
-        &options,
-        0,
-        signals,
-        heartbeat,
-    ));
-    let (looked_dead, ended) = tokio::select! {
-        ended = session => (false, ended.map(|_| ())),
-        _ = silence => (true, Ok(())),
-    };
-    *game = client.into_inner();
+    let (looked_dead, ended) = game
+        .share(async |shared| {
+            let mut client = LoggingClient::new(shared.first_link(), sink.clone());
+            let connect = async || Ok(LoggingClient::new(shared.connect().await?, sink.clone()));
+            // Boxed, because the futures of a debug build overflow a small stack.
+            let session = Box::pin(run_arbiter_daemon_session(
+                &mut client,
+                &connect,
+                &cfg,
+                &options,
+                0,
+                signals,
+                heartbeat,
+            ));
+            tokio::select! {
+                ended = session => (false, ended.map(|_| ())),
+                _ = silence => (true, Ok(())),
+            }
+        })
+        .await;
     assert!(!looked_dead, "the owner loop looked dead");
     sink.flush();
     ended.map(|()| {
@@ -1873,6 +1873,38 @@ async fn the_printer_goes_on_while_a_step_has_the_ship() {
     }
 }
 
+/// A refuelling never goes on beside a step, and nothing does where the game takes no second connection.
+#[tokio::test(start_paused = true)]
+async fn what_cannot_go_on_beside_a_step_goes_before_the_next_one() {
+    let flight = json!([40.0, 7.0, 40.0].map(flight_for)).to_string();
+    let refuel = r#"[{"do": "refuel", "to_kg": 900.0}]"#;
+    for (tag, other, has_no_link) in [("refuel_first", refuel, false), ("print_between", &prints(1), true)] {
+        let (mut game, _) = game_at_rest();
+        (game.fuel_kg, game.hold_kg) = (500.0, 700.0);
+        (game.printer.borrow_mut().job_s, game.printer.borrow_mut().has_no_link) = (Some(5.0), has_no_link);
+        let (state, log) = watch_flight_and_prints(&mut game, tag, 150, [&flight, other]).await;
+        let done: Vec<String> = told(&log, "mission_done").into_iter().map(|(goal, _)| goal).collect();
+        assert_eq!((state.goals.len(), &done[..]), (0, &["prints".to_owned(), "flight".to_owned()][..]), "{tag}");
+    }
+}
+
+/// The client would hold back the order that ends the Leap until the game has refuelled the ship.
+#[tokio::test(start_paused = true)]
+async fn the_daemon_does_not_refuel_during_a_leap_of_its_own() {
+    let (mut game, _) = game_with_far_shade();
+    (game.sunny_k, game.ship.internal_k, game.hold_kg) = (350.0, 300.0, 300.0);
+    // The fuel gets short while the ship leaps into shade.
+    game.later = vec![(5.0, |game| game.fuel_kg = 100.0)];
+    let dir = temp_dir("refuel_later");
+    write_park_request(&dir.join("daemon.control.json"), "test").unwrap();
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 40, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let refuelled_s = told(&log, "arbiter").into_iter().find(|(goal, _)| goal == "P1:fuel_guard").unwrap().1;
+    let [(engaged_s, _)] = game.engaged[..] else { panic!("{:?}", game.engaged) };
+    let released_s = game.released[0].0;
+    assert!(engaged_s < 5.0 && 5.0 < released_s && released_s < refuelled_s, "{released_s} s, {refuelled_s} s");
+}
+
 /// One session of the daemon in which the stack changes from `before` to `after` at `at_s`.
 async fn watch_change(
     game: &mut LeapGame,
@@ -1885,7 +1917,7 @@ async fn watch_change(
     put_all_on_stack(&dir, &before);
     let same_dir = dir.clone();
     game.then = Some((at_s, Box::new(move || put_all_on_stack(&same_dir, &after))));
-    let watched = Box::pin(watch_session(game, &dir, 100, None)).await.unwrap();
+    let watched = Box::pin(watch_session(game, &dir, 250, None)).await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     watched
 }
@@ -2058,7 +2090,7 @@ async fn no_order_to_a_printer_goes_out_during_a_leap_of_a_step_or_once_the_ship
     let jump = r#"[{"do": "jump", "gate_to": "SYS-B"}]"#;
     let cast = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
     for (tag, flight, hits, orders) in
-        [("jump", jump, vec![], 14), ("cast", cast, vec![], 10), ("hit", cast, vec![(6.0, 5.0)], 3)]
+        [("jump", jump, vec![], 15), ("cast", cast, vec![], 11), ("hit", cast, vec![(6.0, 5.0)], 3)]
     {
         let mut game = LeapGame::new(far, gate, 0.0);
         game.gate = Some((gate, 18_200.0));
@@ -2249,6 +2281,141 @@ async fn an_escape_waits_for_no_printer_and_no_refuelling_unless_the_ship_cannot
     }
 }
 
+/// With many stacks in the hold the game takes long to answer an order that changes it. When the ship is hit meanwhile, it
+/// flies as soon as the client lets it.
+#[tokio::test(start_paused = true)]
+async fn the_ship_gets_away_while_the_game_still_works_on_an_order() {
+    let (flight, prints) = (json!([flight_for(300.0)]).to_string(), prints(2));
+    let refuel = r#"[{"do": "refuel", "to_kg": 900.0}]"#.to_owned();
+    // When the ship is hit, how soon it flies if the client lets it, and when the order is answered.
+    let cases = [
+        ("starts", vec![("prints", prints.clone())], 3.0, 1.2, 11.2),
+        ("collects", vec![("prints", prints.clone())], 15.0, 1.2, 23.8),
+        ("refuels", vec![("fuel", refuel)], 3.0, 1.2, 13.2),
+        ("starts_beside_a_flight", vec![("flight", flight), ("prints", prints)], 3.0, 2.5, 11.2),
+    ];
+    let both = cases.iter().flat_map(|case| [(case, false), (case, true)]);
+    for ((tag, missions, hit_s, soon_s, answered_s), holds_back) in both {
+        let (tag, hit_s) = (format!("{tag}_{holds_back}"), *hit_s);
+        let mut game = game_in_sunlight(777.0);
+        (game.hold_slow_s, game.fuel_kg, game.hold_kg) = (10.0, 500.0, 700.0);
+        (game.holds_back, game.printer.borrow_mut().job_s) = (holds_back, Some(5.0));
+        game.raiders = vec![("Frail Mycena", [501_505.0, 9_000.0, 0.0], [0.0, 1_000.0, 0.0])];
+        game.hits = vec![(hit_s, 26.0), (hit_s + 3.0, 26.0)];
+        let dir = temp_dir(&tag);
+        put_all_on_stack(&dir, missions);
+        let (state, log) = Box::pin(watch_session(&mut game, &dir, 400, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let flown_s = game.flown_from.iter().map(|flight| flight.0).find(|at_s| *at_s > hit_s).unwrap();
+        let flies_s = if holds_back { *answered_s..answered_s + 0.5 } else { hit_s..hit_s + soon_s };
+        assert!(flies_s.contains(&flown_s), "{tag}: hit at {hit_s} s, away at {flown_s} s");
+        // The answer counts when it comes, and the escape costs no attempt.
+        let printer = game.printer.borrow();
+        let refuels = tag.starts_with("refuels");
+        let jobs = if refuels { 0 } else { 2 };
+        assert_eq!((printer.started.len(), printer.collected.len()), (jobs, jobs), "{tag}: {printer:?}");
+        assert_eq!(state.goals.len(), 0, "{tag}: {log:#?}");
+        // An escape gives up a flight.
+        for name in ["goal_error", "goal_failed"] {
+            let goals: Vec<String> = told(&log, name).into_iter().map(|(goal, _)| goal).collect();
+            assert_eq!(goals, vec!["flight"; missions.len() - 1], "{tag}: {name}");
+        }
+        assert!(!refuels || game.fuel_kg > 900.0 && game.calls["refuel"] == 2, "{} kg", game.fuel_kg);
+    }
+}
+
+/// What a machine does now shows only in the answer to its last order, so that is waited for at the end of a session. A
+/// refuelling is not, and nothing keeps a session that has lost the game from the next one.
+#[tokio::test(start_paused = true)]
+async fn a_session_waits_for_the_answer_of_a_machine_when_it_ends() {
+    type Ask = fn(&Path, &str) -> Result<()>;
+    let (stop, swap): (Ask, Ask) = (write_stop_request, crate::daemon::write_swap_request);
+    let refuel = r#"[{"do": "refuel", "to_kg": 900.0}]"#;
+    // What ends the session, and how many seconds after its begin. The answer comes after 61 to 63 s, and a client that hears
+    // nothing gives up after 45 s.
+    let cases: [(&str, &str, Option<Ask>, std::ops::Range<f64>); 5] = [
+        ("stop", &prints(1), Some(stop), 61.0..62.5),
+        ("swap", &prints(1), Some(swap), 61.0..62.5),
+        ("stop_refuelling", refuel, Some(stop), 10.0..11.5),
+        ("swap_refuelling", refuel, Some(swap), 62.0..65.0),
+        ("lost", &prints(1), None, 55.0..57.0),
+    ];
+    for (tag, mission, ask, ends_s) in cases {
+        let (mut game, _) = game_at_rest();
+        (game.hold_slow_s, game.fuel_kg, game.hold_kg) = (60.0, 500.0, 700.0);
+        // (a client that holds back all other orders would also hold back the stop at the end)
+        game.holds_back = false;
+        let made = game.printer.clone();
+        made.borrow_mut().job_s = Some(0.0);
+        let dir = temp_dir(&format!("last_order_{tag}"));
+        put_on_stack(&dir, mission);
+        match ask {
+            Some(ask) => {
+                let control = dir.join("daemon.control.json");
+                game.then = Some((10.0, Box::new(move || ask(&control, "test").unwrap())));
+            }
+            None => game.mute_s = 10.0,
+        }
+        let began = Instant::now();
+        let ended = Box::pin(watch_session(&mut game, &dir, 200, None)).await;
+        assert_eq!(ended.is_ok(), ask.is_some(), "{tag}");
+        let took_s = began.elapsed().as_secs_f64();
+        assert!(ends_s.contains(&took_s), "{tag}: ended after {took_s} s");
+        let let_go_s = game.leases.iter().find(|(_, held)| !held).map_or(took_s, |(at_s, _)| *at_s);
+        assert!(let_go_s >= ends_s.start, "{tag}: gave the lease back at {let_go_s} s");
+        // The next session goes on from there, and starts a job again only if it was not told of it.
+        (game.mute_s, game.hold_slow_s) = (f64::INFINITY, 0.0);
+        let (state, log) = Box::pin(watch_session(&mut game, &dir, 30, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let jobs = match tag {
+            "stop" | "swap" => 1,
+            "lost" => 2,
+            _ => 0,
+        };
+        assert_eq!((state.goals.len(), made.borrow().started.len()), (0, jobs), "{tag}: {log:#?}");
+        assert_eq!(made.borrow().collected.len(), jobs, "{tag}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_answer_to_an_order_of_a_mission_that_is_gone_changes_nothing() {
+    for lacks in [None, Some((|_| true) as fn(usize) -> bool)] {
+        let (mut game, _) = game_at_rest();
+        game.hold_slow_s = 10.0;
+        (game.printer.borrow_mut().job_s, game.printer.borrow_mut().lacks) = (Some(5.0), lacks);
+        let (state, log) = watch_change(&mut game, "gone_meanwhile", 5.0, vec![("prints", prints(2))], vec![]).await;
+        assert_eq!((state.goals.len(), told(&log, "goal_error").len() + told(&log, "mission_done").len()), (0, 0));
+        assert!(game.printer.borrow().started.len() <= 1, "{:?}", game.printer.borrow());
+        // Nobody else may give the ship an order before the answer, which comes after 11 s.
+        let [(_, true), (let_go_s, false)] = game.leases[..] else { panic!("{:?}", game.leases) };
+        assert!((11.0..13.0).contains(&let_go_s), "gave the lease back at {let_go_s} s");
+    }
+}
+
+/// An order that is refused at once gets its next try with the next tick, and one that takes longer than a tick is followed
+/// by the next order at once.
+#[tokio::test(start_paused = true)]
+async fn the_next_order_follows_an_answer_that_took_long_at_once() {
+    let (mut game, _) = game_at_rest();
+    game.hold_slow_s = -0.9;
+    let always: fn(usize) -> bool = |_| true;
+    (game.printer.borrow_mut().job_s, game.printer.borrow_mut().lacks) = (Some(5.0), Some(always));
+    let (_, log) = watch_game(&mut game, "refused_at_once", 10, Some(&prints(1))).await;
+    let [(_, first_s), (_, second_s)] = told(&log, "goal_error")[..] else { panic!("{log:#?}") };
+    assert!((0.9..1.2).contains(&(second_s - first_s)), "tried at {first_s} and {second_s} s");
+
+    let (mut game, _) = game_at_rest();
+    game.printer.borrow_mut().job_s = Some(2.0);
+    let (_, log) = watch_game(&mut game, "at_once", 60, Some(&prints(4))).await;
+    let orders: Vec<f64> = told(&log, "arbiter").into_iter().map(|(_, at_s)| at_s).collect();
+    assert_eq!(orders.len(), 8);
+    // Each second one collects a job, which takes 2.5 s.
+    for order in orders[1..7].chunks(2) {
+        let [collect_s, start_s] = order else { panic!("{orders:?}") };
+        assert!((2.5..2.8).contains(&(start_s - collect_s)), "collects at {collect_s} s, and starts the next at {start_s} s");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_printer_goes_on_while_the_ship_cools_down_in_shade() {
     let (mut game, _) = game_with_far_shade();
@@ -2270,7 +2437,7 @@ async fn the_ship_is_looked_at_between_two_orders_to_machines() {
     game.mock.set_default("collect_output", json!({}));
     let made_by = |id: u64| json!([{"do": "craft", "module_id": id, "recipe_id": 300}]).to_string();
     put_all_on_stack(&dir, &[("one", &made_by(1)), ("two", &made_by(2))]);
-    Box::pin(watch_session(&mut game, &dir, 4, None)).await.unwrap();
+    Box::pin(watch_session(&mut game, &dir, 8, None)).await.unwrap();
     let log = std::fs::read_to_string(dir.join("watch.ndjson")).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     let told: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
@@ -4840,9 +5007,12 @@ async fn run_stack(game: &mut LeapGame, dir: &Path, options: RunOptions) -> (Res
     let log_path = dir.join("watch.ndjson");
     let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-stack-run").unwrap();
     let options = RunOptions { signals: Some(Arc::clone(&game.signals)), log: Some(sink.clone()), ..options };
-    let link = game.printer_link();
-    let connect = async || Ok(link.clone());
-    let report = Box::pin(run_stack_watched(game, &connect, &dir.join("stack.toml"), &options)).await;
+    let stack = dir.join("stack.toml");
+    let flown = game.share(async |shared| {
+        let connect = async || shared.connect().await;
+        Box::pin(run_stack_watched(&mut shared.first_link(), &connect, &stack, &options)).await
+    });
+    let report = flown.await;
     sink.flush();
     (report, decisions(&log_path))
 }
@@ -5026,9 +5196,11 @@ async fn a_planned_stack_is_flown_as_planned_or_not_at_all() {
         let plan = Box::pin(build_stack_plan(&mut game, &missions, &options)).await.unwrap();
         assert!(game.flown_from.is_empty() && game.printer.borrow().started.is_empty(), "{tag}: it is only a plan");
         change(&mut game, &mut options);
-        let link = game.printer_link();
-        let connect = async || Ok(link.clone());
-        let flown = Box::pin(apply_stack_plan(&mut game, &connect, &plan, &options)).await;
+        let applied = game.share(async |shared| {
+            let connect = async || shared.connect().await;
+            Box::pin(apply_stack_plan(&mut shared.first_link(), &connect, &plan, &options)).await
+        });
+        let flown = applied.await;
         if let Some(refusal) = refusal {
             let error = format!("{:#}", flown.unwrap_err());
             assert!(error.contains(refusal) && game.flown_from.is_empty(), "{tag}: {error}");

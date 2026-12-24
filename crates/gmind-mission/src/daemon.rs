@@ -330,6 +330,11 @@ impl EventSignals {
         !timeout.is_zero() && tokio::time::timeout(timeout, self.wake.notified()).await.is_ok()
     }
 
+    /// Ends the wait of the owner loop, or its next one.
+    pub(crate) fn end_wait(&self) {
+        self.wake.notify_one();
+    }
+
     /// Consumes the one-shot `industry_job_ready` wakeup flag.
     pub fn take_industry_job_ready(&self) -> bool {
         self.industry_job_ready.swap(false, Ordering::AcqRel)

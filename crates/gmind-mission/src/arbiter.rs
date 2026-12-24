@@ -5,7 +5,7 @@
 //! - [`arbitrate`] accepts at most one order for each [`ResourceSlot`], so that a flight and a print go on side by side
 //!   and the more urgent of two flights wins.
 //! - [`ArbiterState`] keeps in `daemon_state.json` only what cannot be seen in the game: the goals, the missions that are
-//!   done, batch counts, the jobs in the machines, and a [`PendingIntent`] around orders that must not go out twice.
+//!   done, batch counts, and the jobs in the machines.
 
 use crate::daemon::{DaemonStatus, now_ms};
 use crate::duel::{
@@ -169,9 +169,6 @@ pub struct CommandProposal {
     pub resource: ResourceSlot,
     pub command: ShipCommand,
     pub reason: String,
-    /// When `Some`, records a durable `PendingIntent` in `daemon_state.json` around non-idempotent
-    /// commands (`start_job`, `deposit`, `transfer`) before sending the RPC.
-    pub non_idempotent_op: Option<String>,
 }
 
 /// Result of evaluating one non-blocking goal against live `ArbiterWorld`.
@@ -632,7 +629,6 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                             fit,
                         },
                         reason: format!("collect ready recipe {recipe_id} on {machine_key}"),
-                        non_idempotent_op: Some(format!("collect_output:{machine_key}:{recipe_id}")),
                     }])
                 }
                 IndustryJobState::Running => {
@@ -656,7 +652,6 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                             "start craft recipe {recipe_id} x{runs} on {machine_key} ({}/{target_batches})",
                             *completed_batches + 1
                         ),
-                        non_idempotent_op: Some(format!("start_job:{machine_key}:{recipe_id}")),
                     }])
                 }
             }
@@ -677,7 +672,6 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                         fit: false,
                     },
                     reason: format!("finish_orders collect ready output on {}", slot.type_name),
-                    non_idempotent_op: Some(format!("collect_output:{key}")),
                 }]);
             }
             if world
@@ -724,18 +718,6 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                 Step::Cast { .. } | Step::LaidCast { .. } | Step::StaticCast { .. } => ResourceSlot::CastSlot,
                 _ => ResourceSlot::HullMotion,
             };
-            let op = match step.as_ref() {
-                Step::Refuel { .. }
-                | Step::Use { .. }
-                | Step::Jump { .. }
-                | Step::Install { .. }
-                | Step::InstallExterior { .. }
-                | Step::Uninstall { .. }
-                | Step::LootNearby { .. }
-                | Step::TakeNearby { .. }
-                | Step::Call { .. } => Some(format!("step:{}", step.kind())),
-                _ => None,
-            };
             let ended_early = next.as_ref().is_some_and(|next| next.ended_early.is_some());
             let (step, reason) = match step.way_home().filter(|_| ended_early) {
                 Some(home) => (Box::new(home), "bring the ship home from a round that ended early".into()),
@@ -750,7 +732,6 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                     known_wrecks: next.as_ref().map(|next| next.known.clone()).unwrap_or_default(),
                 },
                 reason,
-                non_idempotent_op: op,
             }])
         }
         GoalKind::Sequence { steps, cursor } => {
@@ -946,8 +927,8 @@ impl EscapeMode {
             blocked.insert(ResourceSlot::MinerOrWeapon);
             blocked.insert(ResourceSlot::CastSlot);
             blocked.insert(ResourceSlot::CargoTransfer);
-            // The game answers nothing else for seconds while it refuels the ship or serves a machine, and the escape would
-            // wait that long, too. A ship that cannot move has nothing better to do.
+            // A flight order waits until the game has answered one to refuel the ship or to serve a machine, which can take
+            // seconds. A ship that cannot move has nothing better to do.
             if !world.is_held_still() {
                 blocked.insert(ResourceSlot::ShipSystem);
                 blocked.extend(world.industry.values().map(IndustrySlot::resource));
@@ -961,7 +942,6 @@ impl EscapeMode {
                         resource: ResourceSlot::HullMotion,
                         command: ShipCommand::Stop,
                         reason: format!("stop-only safety abort: {reason}"),
-                        non_idempotent_op: None,
                     }],
                     blocked_slots: blocked,
                     contact_label,
@@ -978,7 +958,6 @@ impl EscapeMode {
                     resource: ResourceSlot::ShipSystem,
                     command: ShipCommand::SetShipPower { powered: true },
                     reason: "restore ship power before escape".into(),
-                    non_idempotent_op: None,
                 });
             }
 
@@ -1029,7 +1008,6 @@ impl EscapeMode {
                     resource: ResourceSlot::HullMotion,
                     command: ShipCommand::CancelDocking,
                     reason: "cancel docking during safety escape".into(),
-                    non_idempotent_op: None,
                 });
             }
             if world.ws.cast_plotted && !want_cast {
@@ -1039,7 +1017,6 @@ impl EscapeMode {
                     resource: ResourceSlot::CastSlot,
                     command: ShipCommand::CastAbort,
                     reason: "abort conflicting cast plot".into(),
-                    non_idempotent_op: None,
                 });
             }
 
@@ -1059,7 +1036,6 @@ impl EscapeMode {
                             type_name: "Thermal Salve".into(),
                         },
                         reason: "wrap Thermal Salve for safety escape".into(),
-                        non_idempotent_op: None,
                     });
                 } else if b.use_psyche_inoc
                     && world.ws.psyche_inoculations > 0
@@ -1074,7 +1050,6 @@ impl EscapeMode {
                             type_name: "Psyche Inoculation".into(),
                         },
                         reason: "wrap Psyche Inoculation for strain/corruption".into(),
-                        non_idempotent_op: None,
                     });
                 }
             }
@@ -1110,7 +1085,6 @@ impl EscapeMode {
                             "duel open_range past {:.0} m against {} (range={:.0} m, win_p10={:.2}, dist={:.0} m)",
                             fight_min_m, duel.attacker_name, duel.range_m, duel.posterior_win_p10, dist
                         ),
-                        non_idempotent_op: None,
                     });
                 } else if in_weapon_range {
                     self.last_escape_fly = None;
@@ -1124,7 +1098,6 @@ impl EscapeMode {
                                 "deactivate Leap at {:.0} m to hold fire on {}",
                                 duel.range_m, duel.attacker_name
                             ),
-                            non_idempotent_op: None,
                         });
                     }
                     proposals.push(CommandProposal {
@@ -1143,7 +1116,6 @@ impl EscapeMode {
                             duel.posterior_lose_p90,
                             duel.lens_update.best_lens.label()
                         ),
-                        non_idempotent_op: None,
                     });
                 } else {
                     self.last_escape_fly = None;
@@ -1156,7 +1128,6 @@ impl EscapeMode {
                             "duel hold outside weapon range ({:.0} m > {:.0} m)",
                             duel.range_m, world.fitted_weapon_range_m
                         ),
-                        non_idempotent_op: None,
                     });
                 }
             } else if want_cast {
@@ -1169,7 +1140,6 @@ impl EscapeMode {
                         command: ShipCommand::DeactivateLeap,
                         reason: "deactivate Leap after clearing weapon range before escape cast"
                             .into(),
-                        non_idempotent_op: None,
                     });
                 }
                 proposals.push(CommandProposal {
@@ -1178,7 +1148,6 @@ impl EscapeMode {
                     resource: ResourceSlot::CastSlot,
                     command: ShipCommand::EscapeCast,
                     reason: format!("escape cast away ({contact_label})"),
-                    non_idempotent_op: None,
                 });
             } else if self.rests_here || stays_in_shade(&world.chain_state, &world.snap, &options.limits) {
                 // Nothing to do until the fight counts as over, or the ship has cooled down.
@@ -1296,7 +1265,6 @@ impl EscapeMode {
                                 "escape toward shade ({:.0} m, leap={emergency_leap}, {contact_label})",
                                 dist
                             ),
-                            non_idempotent_op: None,
                         });
                     }
                 } else {
@@ -1307,7 +1275,6 @@ impl EscapeMode {
                         resource: ResourceSlot::HullMotion,
                         command: ShipCommand::Stop,
                         reason: format!("hold safe stop ({contact_label})"),
-                        non_idempotent_op: None,
                     });
                 }
             }
@@ -1360,7 +1327,6 @@ impl EscapeMode {
                         "cooling in shade ({:.0} K / {:.0} K)",
                         world.snap.internal_k, world.snap.overheat_at_k
                     ),
-                    non_idempotent_op: None,
                 }],
                 blocked_slots: blocked,
                 contact_label: "Cooldown".into(),
@@ -1394,18 +1360,9 @@ pub fn arbitrate(
     winners
 }
 
-/// Durable intent record written around non-idempotent RPCs (`start_job`, `deposit`, `transfer`)
-/// so a crash or restart never blindly submits a duplicate side effect.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingIntent {
-    pub goal_id: String,
-    pub op: String,
-    pub started_ms: u64,
-}
-
 /// Level-triggered durable daemon state (`daemon_state.json`).
-/// Persists ONLY what cannot be observed from live space: active goals, completed mission keys,
-/// active printer bindings, and any in-flight non-idempotent intent.
+/// Persists ONLY what cannot be observed from live space: active goals, completed mission keys, and active printer
+/// bindings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArbiterState {
     pub version: u32,
@@ -1414,8 +1371,6 @@ pub struct ArbiterState {
     pub completed_missions: BTreeSet<String>,
     #[serde(default)]
     pub active_jobs: BTreeMap<String, u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_intent: Option<PendingIntent>,
     /// Most recently used escape coordinates (persisted across restarts/swaps so cold-space and
     /// `AwayThenShade` escapes do not repeat predictable destinations).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1437,7 +1392,6 @@ impl Default for ArbiterState {
             goals: Vec::new(),
             completed_missions: BTreeSet::new(),
             active_jobs: BTreeMap::new(),
-            pending_intent: None,
             recent_escape_points: Vec::new(),
             next_rounds: BTreeMap::new(),
             updated_ms: now_ms(),
@@ -2122,7 +2076,6 @@ pub(crate) mod tests {
             resource,
             command: ShipCommand::Stop,
             reason: String::new(),
-            non_idempotent_op: None,
         };
         let winners = |orders: Vec<(u8, &str, ResourceSlot)>| -> Vec<String> {
             let won = arbitrate(orders.into_iter().map(order).collect(), &HashSet::new());
@@ -2157,7 +2110,6 @@ pub(crate) mod tests {
                     keep: Vec::new(),
                 },
                 reason: "lower priority craft".into(),
-                non_idempotent_op: None,
             },
             // P1 foreground travel on HullMotion
             CommandProposal {
@@ -2172,7 +2124,6 @@ pub(crate) mod tests {
                     into_shade: false,
                 },
                 reason: "foreground travel".into(),
-                non_idempotent_op: None,
             },
             // P1 higher-priority craft competing for the SAME Printer A
             CommandProposal {
@@ -2188,7 +2139,6 @@ pub(crate) mod tests {
                     keep: Vec::new(),
                 },
                 reason: "higher priority craft".into(),
-                non_idempotent_op: None,
             },
         ];
 
@@ -2219,7 +2169,6 @@ pub(crate) mod tests {
                     into_shade: false,
                 },
                 reason: "mission travel".into(),
-                non_idempotent_op: None,
             },
             CommandProposal {
                 priority: 0,
@@ -2233,7 +2182,6 @@ pub(crate) mod tests {
                     into_shade: true,
                 },
                 reason: "escape to shade".into(),
-                non_idempotent_op: None,
             },
         ];
         let winners = arbitrate(proposals, &blocked);
@@ -2242,7 +2190,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn arbiter_state_round_trips_level_triggered_goals_and_pending_intent() {
+    fn arbiter_state_round_trips_level_triggered_goals() {
         let dir = temp_dir("state");
         let path = dir.join("daemon_state.json");
         let mut st = ArbiterState::default();
@@ -2266,18 +2214,12 @@ pub(crate) mod tests {
             },
         });
         st.completed_missions.insert("done".into());
-        st.pending_intent = Some(PendingIntent {
-            goal_id: "salves".into(),
-            op: "start_job:type:emergency printer:77".into(),
-            started_ms: 9999,
-        });
         st.file = Some(path.clone());
         st.save().unwrap();
 
         let loaded = ArbiterState::load(&path).unwrap();
         assert_eq!(loaded.goals.len(), 1);
         assert_eq!(loaded.completed_missions, st.completed_missions);
-        assert_eq!(loaded.pending_intent, st.pending_intent);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3249,7 +3191,6 @@ pub(crate) mod tests {
                 resource: ResourceSlot::HullMotion,
                 command,
                 reason: String::new(),
-                non_idempotent_op: None,
             };
             book_craft(&mut state, &mut slots, &order, &json!({}), &RunOptions::default());
             let batches = |goal: &mut ActiveGoal| match craft_order(goal) {

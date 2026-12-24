@@ -34,6 +34,8 @@
 //! A printer does what it is told at once, but the game answers 1 s after an order to start a job, and 2.5 s after
 //! one to collect what a job has made. It tells of a finished job 0.3 s late.
 //!
+//! The game is itself a client, for a test that has one connection. [`LeapGame::share`] serves any number of them.
+//!
 //! The mining beam takes 0.2 s to swing to another aim. It is on the rock when its line passes the centre
 //! within the radius and does not go through where the rock is gone. Every 8 s on rock break off a piece,
 //! and after `bore_s` on one aim the rock is gone within 12 m of it. The laser then cools for 2.3 s.
@@ -152,11 +154,10 @@ pub(crate) struct Printer {
     pub lacks: Option<fn(usize) -> bool>,
     /// How many runs it takes in one job, if not any number.
     pub most_runs: Option<u64>,
-    /// Whether the answer to an order that takes out a job is lost, by how many came before it. The connection is then
-    /// of no more use.
+    /// Whether the answer to an order that takes out a job is lost, by how many came before it.
     pub loses: Option<fn(usize) -> bool>,
     orders: usize,
-    /// Whether it answers on the ship's own connection only.
+    /// Whether the game takes no connection beside the first.
     pub has_no_link: bool,
     pub is_for_emergencies: bool,
     /// The recipe of the job in it, and when it is done.
@@ -217,71 +218,10 @@ impl Printer {
     }
 }
 
-/// A connection of its own to the printer of a ship.
-#[derive(Clone)]
-pub(crate) struct PrinterLink {
-    printer: Rc<RefCell<Printer>>,
-    is_cut: bool,
-    /// The clock at the ship's `time_s` 0.
-    zero: Instant,
-}
-
-impl GhostClient for PrinterLink {
-    async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
-        ensure!(!self.is_cut && !self.printer.borrow().has_no_link, "no connection");
-        // What the game has got it does, whether or not someone still waits for the answer.
-        let reply = self.printer.borrow_mut().reply(command, &arguments, self.zero.elapsed().as_secs_f64());
-        tokio::time::sleep(Duration::from_secs_f64(printer_takes_s(command).unwrap_or(READ_S))).await;
-        let reply = reply.unwrap_or_else(|| panic!("{command} on a connection for a printer"));
-        self.is_cut = is_lost(&reply);
-        reply
-    }
-
-    async fn wait_event(&mut self, _names: &[&str], _timeout: Duration) -> Result<Option<Value>> {
-        unreachable!()
-    }
-
-    fn holds_lease(&self) -> bool {
-        true
-    }
-
-    async fn try_claim(&mut self, _controller_id: &str, _ttl_seconds: u32) -> Result<Value> {
-        unreachable!()
-    }
-
-    async fn release(&mut self) -> Result<()> {
-        unreachable!()
-    }
-
-    fn kept(&mut self) -> Option<&mut Kept> {
-        None
-    }
-
-    fn since_landing(&self) -> Option<Duration> {
-        None
-    }
-
-    fn recent_events(&self, _name: &str, _within: Duration) -> Option<Vec<Value>> {
-        None
-    }
-
-    fn is_in_front(&self) -> Option<bool> {
-        None
-    }
-}
-
 const NO_ANSWER: &str = "the game gave no answer";
 
 fn is_lost(reply: &Result<Value>) -> bool {
     reply.as_ref().is_err_and(|error| error.to_string() == NO_ANSWER)
-}
-
-fn printer_takes_s(command: &str) -> Option<f64> {
-    match command {
-        "start_job" => Some(START_JOB_S),
-        "collect_output" => Some(COLLECT_S),
-        _ => None,
-    }
 }
 
 /// Id, group and place of some wrecks.
@@ -524,7 +464,13 @@ pub(crate) struct LeapGame {
     pub npcs: Vec<Npc>,
     /// Time from which on the game answers nothing, and how long the client waits for the first answer.
     pub mute_s: f64,
-    gives_up_after: Duration,
+    gives_up_after: Option<Duration>,
+    /// How much longer it takes for an order on the hold.
+    pub hold_slow_s: f64,
+    /// Whether the client holds back all other orders until that one is answered, as the game's does.
+    pub holds_back: bool,
+    /// When it has answered the last order on the hold.
+    hold_free_s: f64,
     /// When the client loses the server.
     pub lost_s: f64,
     /// The phase shown while no cast is under way.
@@ -563,10 +509,6 @@ pub(crate) struct LeapGame {
     fast: bool,
     /// Events since the last wait.
     events: Vec<&'static str>,
-    /// Requests the game would take right now.
-    requests_left: f64,
-    /// How long requests have waited for room so far.
-    no_room_s: f64,
     guided: Option<(Vec3, f64)>,
     /// From when to when another program holds the writer lease.
     pub other_writer_s: (f64, f64),
@@ -593,7 +535,7 @@ pub(crate) struct LeapGame {
     /// Whether the last flight goes around what is in its way.
     pub goes_around: bool,
     last_end: Value,
-    kept: Kept,
+    wire: Wire,
     /// The clock at `time_s`.
     clock: Instant,
 }
@@ -778,7 +720,10 @@ impl LeapGame {
             gun: None,
             npcs: Vec::new(),
             mute_s: f64::INFINITY,
-            gives_up_after: Duration::from_secs(45),
+            gives_up_after: Some(Duration::from_secs(45)),
+            hold_slow_s: 0.0,
+            holds_back: true,
+            hold_free_s: 0.0,
             lost_s: f64::INFINITY,
             phase: None,
             dud: false,
@@ -817,8 +762,6 @@ impl LeapGame {
             scan_outcome: "",
             fast: false,
             events: Vec::new(),
-            requests_left: REQUESTS_AT_ONCE,
-            no_room_s: 0.0,
             guided: None,
             other_writer_s: (f64::INFINITY, f64::INFINITY),
             leases: Vec::new(),
@@ -833,7 +776,7 @@ impl LeapGame {
             hides: |_, _| false,
             goes_around: false,
             last_end: Value::Null,
-            kept: Kept::default(),
+            wire: Wire::default(),
             clock: Instant::now(),
         }
     }
@@ -1140,8 +1083,6 @@ impl LeapGame {
         let tau = self.mass_kg * 2.1e-6;
         for _ in 0..(seconds / STEP_S).round() as usize {
             self.time_s += STEP_S;
-            let more = REQUESTS_PER_S * STEP_S;
-            self.requests_left = (self.requests_left + more).min(REQUESTS_AT_ONCE);
             let mut push = [0.0; 3];
             if self.leaping() {
                 self.steer(self.steered_to);
@@ -1942,16 +1883,245 @@ fn no_object(id: &str) -> anyhow::Error {
     anyhow!(GameError::new(-32000, "game_error", text))
 }
 
-impl LeapGame {
-    pub async fn pass(&mut self, seconds: f64) {
-        tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
-        self.catch_up();
+/// What each connection to the game has for itself.
+struct Wire {
+    /// Requests that the game would take here at `at_s`.
+    room: f64,
+    at_s: f64,
+    /// How long requests have waited for room so far.
+    waited_s: f64,
+    /// Whether an answer was lost here. It is of no more use then.
+    is_cut: bool,
+    kept: Kept,
+}
+
+impl Default for Wire {
+    fn default() -> Self {
+        Self { room: REQUESTS_AT_ONCE, at_s: 0.0, waited_s: 0.0, is_cut: false, kept: Kept::default() }
+    }
+}
+
+impl Wire {
+    /// Takes `count` requests from what the game allows. Returns how long they have to wait for that.
+    fn take(&mut self, count: usize, now_s: f64) -> f64 {
+        self.room = (self.room + (now_s - self.at_s) * REQUESTS_PER_S).min(REQUESTS_AT_ONCE) - count as f64;
+        self.at_s = now_s;
+        let wait_s = (-self.room).max(0.0) / REQUESTS_PER_S;
+        self.waited_s += wait_s;
+        wait_s
+    }
+}
+
+/// Who has the game in hand: a test, or for a moment one of several connections.
+trait Reach {
+    fn on<T>(&mut self, act: impl FnOnce(&mut LeapGame, &mut Wire) -> T) -> T;
+    fn see<T>(&self, look: impl FnOnce(&LeapGame) -> T) -> T;
+}
+
+impl Reach for LeapGame {
+    fn on<T>(&mut self, act: impl FnOnce(&mut LeapGame, &mut Wire) -> T) -> T {
+        let mut wire = std::mem::take(&mut self.wire);
+        let told = act(self, &mut wire);
+        self.wire = wire;
+        told
     }
 
-    /// A connection beside this one, to the ship's printer only.
-    pub fn printer_link(&self) -> PrinterLink {
-        let zero = self.clock - Duration::from_secs_f64(self.time_s);
-        PrinterLink { printer: Rc::clone(&self.printer), is_cut: false, zero }
+    fn see<T>(&self, look: impl FnOnce(&LeapGame) -> T) -> T {
+        look(self)
+    }
+}
+
+/// One of the connections to a game that serves several.
+pub(crate) struct GameLink {
+    game: Rc<RefCell<LeapGame>>,
+    wire: Wire,
+}
+
+impl Reach for GameLink {
+    fn on<T>(&mut self, act: impl FnOnce(&mut LeapGame, &mut Wire) -> T) -> T {
+        act(&mut self.game.borrow_mut(), &mut self.wire)
+    }
+
+    fn see<T>(&self, look: impl FnOnce(&LeapGame) -> T) -> T {
+        look(&self.game.borrow())
+    }
+}
+
+/// A game that serves several connections at once.
+pub(crate) struct Shared(Rc<RefCell<LeapGame>>);
+
+impl Shared {
+    pub fn first_link(&self) -> GameLink {
+        GameLink { game: Rc::clone(&self.0), wire: Wire { at_s: self.0.borrow().time_s, ..Wire::default() } }
+    }
+
+    /// Opens another one, unless the game takes none.
+    pub async fn connect(&self) -> Result<GameLink> {
+        ensure!(!self.0.borrow().printer.borrow().has_no_link, "no connection");
+        Ok(self.first_link())
+    }
+}
+
+/// Lets time pass for everyone who has a connection.
+async fn pass_on(link: &mut impl Reach, seconds: f64) {
+    tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
+    link.on(|game, _| game.catch_up());
+}
+
+/// Takes `count` requests from what the game allows on a connection, after a wait for room as in the client.
+async fn take_requests(link: &mut impl Reach, count: usize) {
+    let wait_s = link.on(|game, wire| {
+        game.catch_up();
+        let (now_s, wait_s) = (game.time_s, wire.take(count, game.time_s));
+        assert!(wait_s == 0.0 || !game.leaping(), "a Leap has to wait {wait_s:.2} s for room at {now_s:.1} s");
+        assert!(wire.waited_s < NO_ROOM_S, "more requests than the game takes at {now_s:.1} s");
+        wait_s
+    });
+    pass_on(link, wait_s).await;
+}
+
+/// Whether the game still answers. The client waits some time for that, but only once.
+async fn hear(link: &mut impl Reach) -> Result<()> {
+    ensure!(!link.on(|_, wire| wire.is_cut), "no connection");
+    let is_mute = |game: &mut LeapGame, _: &mut Wire| (game.time_s >= game.mute_s).then(|| game.gives_up_after.take());
+    if let Some(waits) = link.on(is_mute) {
+        tokio::time::sleep(waits.unwrap_or_default()).await;
+        bail!(NO_ANSWER);
+    }
+    Ok(())
+}
+
+async fn call_on(link: &mut impl Reach, command: &str, arguments: Value) -> Result<Value> {
+    let (takes_s, order_s) = link.on(|game, _| {
+        game.count(command);
+        (game.takes_s(command), game.order_s)
+    });
+    take_requests(link, 1).await;
+    let held_s = link.on(|game, _| game.holds_back_s(command));
+    pass_on(link, held_s).await;
+    // A Leap engages at once, and the game answers when the ship shows it. A printer is as quick.
+    let is_at_once = matches!(command, "activate_module" | "start_job" | "collect_output");
+    pass_on(link, if is_at_once { 0.0 } else { takes_s }).await;
+    hear(link).await?;
+    let reply = link.on(|game, wire| {
+        if takes_s != READ_S && !game.holds_lease() {
+            game.busy()?;
+        }
+        if ["fly_to", "activate_module"].contains(&command) {
+            game.leased_flight = game.holds_lease();
+        }
+        let reply = game.answer(command, arguments);
+        wire.is_cut = is_lost(&reply);
+        anyhow::Ok(reply)
+    })?;
+    pass_on(link, if is_at_once { takes_s } else { 0.0 }).await;
+    if takes_s == order_s {
+        let late_s = link.on(|game, _| game.late_reply_s);
+        pass_on(link, late_s).await;
+    }
+    reply
+}
+
+async fn call_batch_on(link: &mut impl Reach, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
+    // A batch counts as one request more than it has calls.
+    take_requests(link, calls.len() + 1).await;
+    hear(link).await?;
+    // The replies tell how it was when the game got the question.
+    let mut replies = Vec::new();
+    for (command, arguments) in calls {
+        let gap_s = link.on(|game, _| game.reply_gap_s);
+        if gap_s > 0.0 && !replies.is_empty() {
+            pass_on(link, gap_s).await;
+        }
+        replies.push(link.on(|game, _| {
+            game.count(command);
+            game.answer(command, arguments.clone())
+        }));
+    }
+    pass_on(link, READ_S).await;
+    Ok(replies)
+}
+
+async fn wait_event_on(link: &mut impl Reach, names: &[&str], timeout: Duration) -> Option<Value> {
+    let until_s = timeout.as_secs_f64()
+        + link.on(|game, _| {
+            game.catch_up();
+            game.time_s
+        });
+    loop {
+        let (told, now_s) = link.on(|game, _| (game.next_event(names), game.time_s));
+        if told.is_some() || now_s + STEP_S / 2.0 >= until_s {
+            return told;
+        }
+        pass_on(link, STEP_S).await;
+    }
+}
+
+macro_rules! serve {
+    ($($link:ty),*) => {$(
+        impl GhostClient for $link {
+            async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+                call_on(self, command, arguments).await
+            }
+
+            async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
+                call_batch_on(self, calls).await
+            }
+
+            async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+                Ok(wait_event_on(self, names, timeout).await)
+            }
+
+            async fn try_claim(&mut self, _controller_id: &str, _ttl_seconds: u32) -> Result<Value> {
+                take_requests(self, 1).await;
+                pass_on(self, READ_S).await;
+                self.on(|game, _| game.lease_out())
+            }
+
+            async fn release(&mut self) -> Result<()> {
+                take_requests(self, 1).await;
+                pass_on(self, READ_S).await;
+                self.on(|game, _| game.take_lease_back());
+                Ok(())
+            }
+
+            fn holds_lease(&self) -> bool {
+                self.see(|game| game.mock.holds_lease())
+            }
+
+            fn kept(&mut self) -> Option<&mut Kept> {
+                Some(&mut self.wire.kept)
+            }
+
+            fn since_landing(&self) -> Option<Duration> {
+                self.see(|game| Duration::try_from_secs_f64(game.time_s - game.landed_s).ok())
+            }
+
+            fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+                self.see(|game| Some(game.signals.feed.recent(name, within)))
+            }
+
+            fn is_in_front(&self) -> Option<bool> {
+                self.see(|game| game.in_front)
+            }
+        }
+    )*};
+}
+
+serve!(LeapGame, GameLink);
+
+impl LeapGame {
+    pub async fn pass(&mut self, seconds: f64) {
+        pass_on(self, seconds).await;
+    }
+
+    /// Lets `flown` have the game over as many connections as it opens.
+    pub async fn share<T>(&mut self, flown: impl AsyncFnOnce(&Shared) -> T) -> T {
+        let elsewhere = Self::new([1.0, 0.0, 0.0], [0.0; 3], 0.0);
+        let shared = Shared(Rc::new(RefCell::new(std::mem::replace(self, elsewhere))));
+        let told = flown(&shared).await;
+        *self = Rc::into_inner(shared.0).expect("all connections are closed").into_inner();
+        told
     }
 
     /// Brings the ship up to the clock.
@@ -1970,151 +2140,74 @@ impl LeapGame {
         }
     }
 
-    /// Whether the game still answers. The client waits some time for that, but only once.
-    async fn answers(&mut self) -> Result<()> {
-        if self.time_s >= self.mute_s {
-            tokio::time::sleep(std::mem::take(&mut self.gives_up_after)).await;
-            bail!(NO_ANSWER);
-        }
-        Ok(())
-    }
-
-    /// Takes `count` requests from what the game allows, after a wait for room as in the client.
-    async fn take_requests(&mut self, count: usize) {
-        self.catch_up();
-        let wait_s = (count as f64 - self.requests_left).max(0.0) / REQUESTS_PER_S;
-        self.no_room_s += wait_s;
-        assert!(wait_s == 0.0 || !self.leaping(), "a Leap has to wait {wait_s:.2} s for room at {:.1} s", self.time_s);
-        assert!(self.no_room_s < NO_ROOM_S, "more requests than the game takes at {:.1} s", self.time_s);
-        self.pass(wait_s).await;
-        self.requests_left -= count as f64;
-    }
-}
-
-impl GhostClient for LeapGame {
-    async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
-        let takes_s = match command {
-            "loot" | "refuel" | "jettison" => CARGO_S,
+    /// How long the game takes for a command.
+    fn takes_s(&self, command: &str) -> f64 {
+        match command {
+            "loot" | "refuel" | "jettison" => CARGO_S + self.hold_slow_s,
+            "start_job" => START_JOB_S + self.hold_slow_s,
+            "collect_output" => COLLECT_S + self.hold_slow_s,
             "look_around" => READ_S,
             "jump" => self.gate_loads_s.front().copied().unwrap_or(self.order_s),
-            "start_job" | "collect_output" => printer_takes_s(command).unwrap(),
             _ if command.starts_with("get_") || command.starts_with("list_") => READ_S,
             _ => self.order_s,
-        };
-        self.count(command);
-        self.take_requests(1).await;
-        // A Leap engages at once, and the game answers when the ship shows it. A printer is as quick.
-        let is_at_once = command == "activate_module" || printer_takes_s(command).is_some();
-        self.pass(if is_at_once { 0.0 } else { takes_s }).await;
-        self.answers().await?;
-        if takes_s != READ_S && !self.holds_lease() {
-            self.busy()?;
         }
-        if ["fly_to", "activate_module"].contains(&command) {
-            self.leased_flight = self.holds_lease();
+    }
+
+    /// How long the client holds back a command.
+    fn holds_back_s(&mut self, command: &str) -> f64 {
+        let takes_s = self.takes_s(command);
+        if matches!(command, "loot" | "refuel" | "jettison" | "start_job" | "collect_output") {
+            self.hold_free_s = self.time_s + takes_s;
+        } else if self.holds_back && takes_s != READ_S {
+            return (self.hold_free_s - self.time_s).max(0.0);
         }
-        let reply = match self.reply(command, &arguments) {
+        0.0
+    }
+
+    fn answer(&mut self, command: &str, arguments: Value) -> Result<Value> {
+        match self.reply(command, &arguments) {
             Some(reply) => reply,
-            None => self.mock.call(command, arguments).await,
-        };
-        if is_lost(&reply) {
-            self.mute_s = self.time_s;
+            None => self.mock.answer(command, arguments),
         }
-        self.pass(if is_at_once { takes_s } else { 0.0 }).await;
-        if takes_s == self.order_s {
-            self.pass(self.late_reply_s).await;
-        }
-        reply
     }
 
-    async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
-        // A batch counts as one request more than it has calls.
-        self.take_requests(calls.len() + 1).await;
-        self.answers().await?;
-        // The replies tell how it was when the game got the question.
-        let mut replies = Vec::new();
-        for (command, arguments) in calls {
-            if self.reply_gap_s > 0.0 && !replies.is_empty() {
-                self.pass(self.reply_gap_s).await;
-            }
-            self.count(command);
-            replies.push(match self.reply(command, arguments) {
-                Some(reply) => reply,
-                None => self.mock.call(command, arguments.clone()).await,
-            });
-        }
-        self.pass(READ_S).await;
-        Ok(replies)
-    }
-
-    fn kept(&mut self) -> Option<&mut Kept> {
-        Some(&mut self.kept)
-    }
-
-    fn since_landing(&self) -> Option<Duration> {
-        Duration::try_from_secs_f64(self.time_s - self.landed_s).ok()
-    }
-
-    fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
-        Some(self.signals.feed.recent(name, within))
-    }
-
-    fn is_in_front(&self) -> Option<bool> {
-        self.in_front
-    }
-
-    fn holds_lease(&self) -> bool {
-        self.mock.holds_lease()
-    }
-
-    async fn try_claim(&mut self, controller_id: &str, ttl_seconds: u32) -> Result<Value> {
-        self.take_requests(1).await;
-        self.pass(READ_S).await;
+    fn lease_out(&mut self) -> Result<Value> {
         self.busy()?;
         self.leases.push((self.time_s, true));
-        self.mock.try_claim(controller_id, ttl_seconds).await
+        self.mock.set_holds_lease(true);
+        Ok(json!({"ok": true}))
     }
 
-    async fn release(&mut self) -> Result<()> {
-        self.take_requests(1).await;
-        self.pass(READ_S).await;
+    fn take_lease_back(&mut self) {
         self.leases.push((self.time_s, false));
         if std::mem::take(&mut self.leased_flight) {
             self.end_leap();
             self.end_flight("stopped");
         }
-        self.mock.release().await
+        self.mock.set_holds_lease(false);
     }
 
-    async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
-        self.catch_up();
-        let until_s = self.time_s + timeout.as_secs_f64();
-        loop {
-            if let Some(gun) = self.gun.as_mut()
-                && gun.empty_s.is_some_and(|at_s| self.time_s >= at_s)
-            {
-                gun.empty_s = None;
-                self.events.push("module_empty");
-            }
-            let news = std::mem::take(&mut self.events);
-            // A combat event ends every wait.
-            if let Some(name) = ["locked_by"].iter().chain(names).find(|name| news.contains(name)) {
-                let box_of_full_hold = json!({
-                    "options": "ok", "prompt_id": FULL_BOX, "title": "Not Enough Cargo Space",
-                    "text": "21.00 cargo units would be required to complete this operation."
-                });
-                let payload = match *name {
-                    "prompt_opened" => box_of_full_hold,
-                    "scan_finished" => json!({"outcome": self.scan_outcome}),
-                    "module_empty" => json!({"module_id": RAILGUN_ID, "charge_type_id": 98687}),
-                    _ => json!({}),
-                };
-                return Ok(Some(json!({"event": name, "payload": payload})));
-            }
-            if self.time_s + STEP_S / 2.0 >= until_s {
-                return Ok(None);
-            }
-            self.pass(STEP_S).await;
+    /// The first of the named events that has come since the last wait. The others are over then.
+    fn next_event(&mut self, names: &[&str]) -> Option<Value> {
+        if let Some(gun) = self.gun.as_mut()
+            && gun.empty_s.is_some_and(|at_s| self.time_s >= at_s)
+        {
+            gun.empty_s = None;
+            self.events.push("module_empty");
         }
+        let news = std::mem::take(&mut self.events);
+        // A combat event ends every wait.
+        let name = *["locked_by"].iter().chain(names).find(|name| news.contains(name))?;
+        let box_of_full_hold = json!({
+            "options": "ok", "prompt_id": FULL_BOX, "title": "Not Enough Cargo Space",
+            "text": "21.00 cargo units would be required to complete this operation."
+        });
+        let payload = match name {
+            "prompt_opened" => box_of_full_hold,
+            "scan_finished" => json!({"outcome": self.scan_outcome}),
+            "module_empty" => json!({"module_id": RAILGUN_ID, "charge_type_id": 98687}),
+            _ => json!({}),
+        };
+        Some(json!({"event": name, "payload": payload}))
     }
 }
