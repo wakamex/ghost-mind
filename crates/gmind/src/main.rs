@@ -794,6 +794,22 @@ enum CommsCommand {
         json: bool,
     },
 
+    /// Show who is in the room of `gmind comms send --tribe`, and when each of them last wrote to several people.
+    ///
+    /// The room is everybody on your roster and yourself. Its code is the same for all who have the same people in
+    /// theirs, so compare it to find out whose roster is behind. A phone app opens another room for other people.
+    Room {
+        /// Path to comms.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Path to roster.toml.
+        #[arg(long)]
+        roster: Option<PathBuf>,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// List the missions that people on your roster have sent you and that wait for your answer, each with what it does
     /// and needs and what the strict lint finds. They wait for a day, and only the last 5 of a sender count.
     Missions {
@@ -3010,6 +3026,20 @@ fn explain_offer(offer: &gmind_comms::Offer, overlay: &LocalOverlay, officers: &
     Ok(lines.join("\n"))
 }
 
+/// How a message to several people did not go to our room, for the end of a line about it.
+#[cfg(feature = "comms")]
+fn other_room(missing: &[String], strangers: &[String]) -> String {
+    let missing = (!missing.is_empty()).then(|| format!("not to {}", missing.join(", ")));
+    let strangers = (!strangers.is_empty()).then(|| format!("also to {}, not on your roster", strangers.join(", ")));
+    let parts: Vec<String> = missing.into_iter().chain(strangers).collect();
+    if parts.is_empty() { String::new() } else { printable(&format!(" [{}]", parts.join("; "))) }
+}
+
+#[cfg(feature = "comms")]
+fn span(s: u64) -> String {
+    format!("{} h {} min", s / 3_600, s % 3_600 / 60)
+}
+
 #[cfg(feature = "comms")]
 async fn cmd_comms(action: CommsCommand) -> Result<()> {
     match action {
@@ -3183,14 +3213,35 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
                     .map(|s| format!(" [subject: {}]", printable(s)))
                     .unwrap_or_default();
                 println!(
-                    "[{dir}] {} ({}) rumor={}{subj}:",
+                    "[{dir}] {} ({}) rumor={}{subj}{}:",
                     rec.alias,
                     rec.sender_kind.as_str(),
-                    &rec.rumor_id[..rec.rumor_id.len().min(12)]
+                    &rec.rumor_id[..rec.rumor_id.len().min(12)],
+                    other_room(&rec.missing, &rec.strangers)
                 );
                 for line in rec.untrusted_body.lines() {
                     println!("    {}", printable(line));
                 }
+            }
+            Ok(())
+        }
+        CommsCommand::Room { config, roster, json: as_json } => {
+            let (cfg_path, roster_path) = comms_files(config, roster)?;
+            let room = gmind_comms::our_room(&cfg_path, &roster_path)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&room)?);
+                return Ok(());
+            }
+            let (count, now_s) = (room.members.len(), gmind_comms::now_unix_secs());
+            println!("Room {}: {count} people. Whoever has the same people in theirs has the same code.", room.code);
+            for member in &room.members {
+                let who = member.kind.map_or("you", |kind| kind.as_str());
+                let wrote = match member.wrote_at {
+                    Some(at) => format!("last wrote to several {} ago", span(now_s.saturating_sub(at))),
+                    None => "has written nothing to several".into(),
+                };
+                let other = other_room(&member.missing, &member.strangers);
+                println!("  {} ({who}) {wrote}{other}", printable(&member.alias));
             }
             Ok(())
         }
@@ -3217,7 +3268,6 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
             tell_not_synced(&not_synced);
             println!("{} mission(s) wait for your answer.", offers.len());
             let now_s = gmind_comms::now_unix_secs();
-            let span = |s: u64| format!("{} h {} min", s / 3_600, s % 3_600 / 60);
             for offer in &offers {
                 let (age, left) = (now_s.saturating_sub(offer.written_at), offer.lapses_at.saturating_sub(now_s));
                 println!("\n{}", offer.id);

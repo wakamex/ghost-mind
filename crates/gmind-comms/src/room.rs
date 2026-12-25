@@ -1,0 +1,210 @@
+//! The room of `gmind comms send --tribe`: everybody on our roster, and we. A phone app opens a room of its own for each
+//! set of people that a message names, so what goes to others than ours stands somewhere else there, with its answers.
+
+use crate::config::CommsConfig;
+use crate::envelope::{InboxRecord, read_inbox_records};
+use crate::{load_nostr_keys, load_roster, parse_nostr_pubkey};
+use anyhow::Result;
+use gmind_mission::{PeerKind, TribeRoster};
+use nostr::prelude::{PublicKey, ToBech32};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+/// Our room as our roster has it now.
+#[derive(Debug, Clone, Serialize)]
+pub struct Room {
+    /// Whoever has the same people in their room has the same code.
+    pub code: String,
+    /// We are the first.
+    pub members: Vec<Member>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Member {
+    pub alias: String,
+    pub npub: String,
+    /// `None` for ourselves.
+    pub kind: Option<PeerKind>,
+    /// When they wrote their last message to several people that we know of, in Unix time.
+    pub wrote_at: Option<u64>,
+    /// Who of the room did not get it, by name.
+    pub missing: Vec<String>,
+    /// Who got it that is not in the room, by npub.
+    pub strangers: Vec<String>,
+}
+
+/// Our room, and what we know of who has written to it.
+pub fn our_room(config: &Path, roster: &Path) -> Result<Room> {
+    let (cfg, roster) = (CommsConfig::load(config)?, load_roster(roster)?);
+    let us = load_nostr_keys(&cfg.key_path)?.public_key();
+    let people = everybody(&roster, cfg.name.as_deref().unwrap_or("self"), &us);
+    let (messages, _) = read_inbox_records(&cfg.inbox_path)?;
+    let mut last: BTreeMap<&str, &InboxRecord> = BTreeMap::new();
+    for message in messages.iter().filter(|message| is_to_several(message) || is_to_all(message, &people)) {
+        let known = last.entry(&message.npub).or_insert(message);
+        if message.created_at >= known.created_at {
+            *known = message;
+        }
+    }
+    let member = |(alias, npub, kind): &Person| {
+        let message = last.get(npub.as_str());
+        let (missing, strangers) = message.map(|message| apart(message, &people)).unwrap_or_default();
+        let wrote_at = message.map(|message| message.created_at);
+        Member { alias: alias.clone(), npub: npub.clone(), kind: *kind, wrote_at, missing, strangers }
+    };
+    let code = code_of(people.iter().map(|(_, npub, _)| npub.as_str()));
+    Ok(Room { code, members: people.iter().map(member).collect() })
+}
+
+/// Notes in a message to several who of our room did not get it, and who else did.
+pub(crate) fn compare(message: &mut InboxRecord, roster: &TribeRoster, our_alias: &str, us: &PublicKey) {
+    if is_to_several(message) {
+        (message.missing, message.strangers) = apart(message, &everybody(roster, our_alias, us));
+    }
+}
+
+/// The name of somebody in the room, their npub, and what they are, which we do not say of ourselves.
+type Person = (String, String, Option<PeerKind>);
+
+fn everybody(roster: &TribeRoster, our_alias: &str, us: &PublicKey) -> Vec<Person> {
+    let mut people: Vec<Person> = us.to_bech32().map(|npub| (our_alias.to_owned(), npub, None)).into_iter().collect();
+    for peer in roster.active_peers() {
+        // The roster may have a key in another form.
+        let Some(npub) = parse_nostr_pubkey(&peer.npub).ok().and_then(|key| key.to_bech32().ok()) else { continue };
+        if people.iter().all(|(_, known, _)| *known != npub) {
+            people.push((peer.alias.clone(), npub, Some(peer.kind)));
+        }
+    }
+    people
+}
+
+/// The npubs of those whom a message names, and of its sender, whom older versions do not name.
+fn named(message: &InboxRecord) -> BTreeSet<&str> {
+    message.participants.iter().chain([&message.npub]).map(String::as_str).collect()
+}
+
+fn is_to_several(message: &InboxRecord) -> bool {
+    named(message).len() > 2
+}
+
+fn is_to_all(message: &InboxRecord, people: &[Person]) -> bool {
+    named(message) == people.iter().map(|(_, npub, _)| npub.as_str()).collect()
+}
+
+/// Who of these people did not get the message, by name, and who else did, by npub.
+fn apart(message: &InboxRecord, people: &[Person]) -> (Vec<String>, Vec<String>) {
+    let mut others = named(message);
+    let missing = people.iter().filter(|(_, npub, _)| !others.remove(npub.as_str())).map(|(alias, ..)| alias.clone());
+    let missing = missing.collect();
+    (missing, others.into_iter().map(str::to_owned).collect())
+}
+
+/// Five signs that cannot be taken for one another. Of 33 million other sets of people one has the same.
+fn code_of<'a>(npubs: impl Iterator<Item = &'a str>) -> String {
+    const SIGNS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let sorted: Vec<&str> = npubs.collect::<BTreeSet<_>>().into_iter().collect();
+    let hash = Sha256::digest(sorted.join("\n"));
+    hash[..5].iter().map(|byte| char::from(SIGNS[usize::from(byte % 32)])).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::now_unix_secs;
+    use crate::tests::Member as Person;
+    use crate::{build_private_message_rumor, record};
+    use nostr::prelude::Timestamp;
+
+    /// Whoever has the same people in the room has the same code, by whatever names and in whatever order.
+    #[tokio::test]
+    async fn the_code_of_a_room_goes_by_its_people() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut people = Vec::new();
+        for name in ["alice", "bob", "carol", "dave"] {
+            people.push(Person::new(dir.path(), name, &["ws://127.0.0.1:1"]).await);
+        }
+        let [alice, bob, carol, dave] = &people[..] else { unreachable!() };
+        let code = |person: &Person| our_room(&person.config, &person.roster).unwrap().code;
+        let alone = code(alice);
+        alice.knows(&[("bob", bob), ("carol", carol)]);
+        bob.knows(&[("carol", carol), ("the boss", alice)]);
+        carol.knows(&[("bob", bob), ("alice", alice), ("dave", dave)]);
+        assert_eq!(code(alice), code(bob));
+        assert!(code(alice).len() == 5 && code(alice) != alone && code(alice) != code(carol));
+        // Nobody counts twice, and somebody who is revoked does not count.
+        let mut roster = load_roster(&carol.roster).unwrap();
+        roster.revoke_peer("dave");
+        roster.peers.push(gmind_mission::PeerEntry {
+            alias: "myself".into(),
+            npub: carol.keys().public_key().to_hex(),
+            kind: PeerKind::Agent,
+            revoked: false,
+        });
+        gmind_mission::save_roster_to(&carol.roster, &roster).unwrap();
+        assert_eq!(code(alice), code(carol));
+        assert_eq!(our_room(&carol.config, &carol.roster).unwrap().members.len(), 3);
+        assert_eq!(code_of(["b", "a"].into_iter()), "YRQQH");
+    }
+
+    /// A message to several that went to others than those in our room says who is missing, and who else got it.
+    #[tokio::test]
+    async fn a_message_tells_who_of_the_room_did_not_get_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut people = Vec::new();
+        for name in ["alice", "bob", "carol", "dave"] {
+            people.push(Person::new(dir.path(), name, &["ws://127.0.0.1:1"]).await);
+        }
+        let [alice, bob, carol, dave] = &people[..] else { unreachable!() };
+        alice.knows(&[("bob", bob), ("carol", carol)]);
+        let (cfg, roster) = (CommsConfig::load(&alice.config).unwrap(), load_roster(&alice.roster).unwrap());
+        let us = alice.keys().public_key();
+        let gets = |from: &Person, to: &[&Person], ago_s: u64| {
+            let to: Vec<PublicKey> = to.iter().map(|member| member.keys().public_key()).collect();
+            let mut rumor = build_private_message_rumor(from.keys().public_key(), &to, "hello", None, None).unwrap();
+            rumor.created_at = Timestamp::from(now_unix_secs() - ago_s);
+            rumor.id = None;
+            rumor.ensure_id();
+            let mut new = record(&cfg, &cfg.inbox_path, &roster, &us, vec![rumor], vec![]).unwrap();
+            let message = new.remove(0);
+            (message.missing, message.strangers)
+        };
+        let nobody = || (Vec::<String>::new(), Vec::<String>::new());
+        assert_eq!(gets(bob, &[alice, carol], 500), nobody());
+        assert_eq!(gets(bob, &[alice], 100), nobody(), "a private message");
+        assert_eq!(gets(carol, &[alice, dave], 300), (vec!["bob".into()], vec![dave.npub.clone()]));
+        assert_eq!(gets(alice, &[bob, carol, dave], 200), (vec![], vec![dave.npub.clone()]));
+
+        let told = || {
+            let room = our_room(&alice.config, &alice.roster).unwrap();
+            let now = now_unix_secs();
+            let told = |member: Member| {
+                let ago = member.wrote_at.map(|at| (now - at) / 100);
+                (member.alias, member.kind, ago, member.missing.join(" "), member.strangers.len())
+            };
+            room.members.into_iter().map(told).collect::<Vec<_>>()
+        };
+        let agent = Some(PeerKind::Agent);
+        let is = |name: &str, kind, ago, missing: &str, strangers| {
+            (name.to_owned(), kind, ago, missing.to_owned(), strangers)
+        };
+        assert_eq!(told(), [
+            is("alice", None, Some(2), "", 1),
+            is("bob", agent, Some(5), "", 0),
+            is("carol", agent, Some(3), "bob", 1),
+        ]);
+        // An older message that comes later changes nothing, and once Dave is in the room, others are missing.
+        gets(carol, &[alice, bob], 900);
+        alice.knows(&[("bob", bob), ("carol", carol), ("dave", dave)]);
+        assert_eq!(told(), [
+            is("alice", None, Some(2), "", 0),
+            is("bob", agent, Some(5), "dave", 0),
+            is("carol", agent, Some(3), "bob", 0),
+            is("dave", agent, None, "", 0),
+        ]);
+        // Between two people every message goes to all.
+        alice.knows(&[("bob", bob)]);
+        assert_eq!(told()[1], is("bob", agent, Some(1), "", 0));
+    }
+}

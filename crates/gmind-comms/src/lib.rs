@@ -15,6 +15,7 @@ pub mod config;
 pub mod copilot;
 pub mod envelope;
 pub mod offers;
+pub mod room;
 pub mod ship;
 
 pub use config::{
@@ -29,6 +30,7 @@ pub use envelope::{
     dispatch_comms_hook, read_inbox_records, split_command_no_shell,
 };
 pub use offers::{Offer, accept_offer, decline_offer, waiting_offers};
+pub use room::{Member, Room, our_room};
 pub use ship::{REPORT_EVERY, Viewer, share_ship, ship_viewers, show_ship, unshare_ship};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -637,6 +639,8 @@ pub fn ingest_unwrapped_rumor(
             thread,
             subject,
             participants,
+            missing: Vec::new(),
+            strangers: Vec::new(),
             untrusted_body: rumor.content.clone(),
         };
         return Ok(IngestOutcome::SelfCopy(rec));
@@ -660,6 +664,8 @@ pub fn ingest_unwrapped_rumor(
         thread,
         subject,
         participants,
+        missing: Vec::new(),
+        strangers: Vec::new(),
         untrusted_body: rumor.content.clone(),
     };
     Ok(IngestOutcome::VerifiedIncoming(rec))
@@ -682,7 +688,8 @@ fn record(
         let mut added = Vec::new();
         for rumor in &rumors {
             match ingest_unwrapped_rumor(our_pubkey, our_alias, rumor, roster, seen, now_s)? {
-                IngestOutcome::VerifiedIncoming(rec) | IngestOutcome::SelfCopy(rec) => {
+                IngestOutcome::VerifiedIncoming(mut rec) | IngestOutcome::SelfCopy(mut rec) => {
+                    room::compare(&mut rec, roster, our_alias, our_pubkey);
                     append_inbox_record(inbox_path, &rec)?;
                     added.push(rec);
                 }

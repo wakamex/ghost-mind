@@ -44,6 +44,12 @@ pub struct InboxRecord {
     pub subject: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub participants: Vec<String>,
+    /// Who of our [room](crate::room) did not get this message to several people, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+    /// Who got it that was not in our room, by npub.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strangers: Vec<String>,
     pub untrusted_body: String,
 }
 
@@ -383,6 +389,8 @@ pub async fn dispatch_comms_hook(
         .env("GMIND_COMMS_ALIAS", &record.alias)
         .env("GMIND_COMMS_SENDER_KIND", record.sender_kind.as_str())
         .env("GMIND_COMMS_RUMOR_ID", &record.rumor_id)
+        .env("GMIND_COMMS_MISSING", record.missing.join(","))
+        .env("GMIND_COMMS_STRANGERS", record.strangers.join(","))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -529,6 +537,8 @@ mod tests {
             thread: None,
             subject: Some("ops".into()),
             participants: vec!["npub1example".into()],
+            missing: Vec::new(),
+            strangers: Vec::new(),
             untrusted_body: "check gate before jumping; $(rm -rf /)".into(),
         };
         append_inbox_record(&inbox, &rec).unwrap();
@@ -555,7 +565,7 @@ mod tests {
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\ncat > \"{}\"\n",
+                "#!/bin/sh\ncat > \"{0}\"\necho \"$GMIND_COMMS_MISSING $GMIND_COMMS_STRANGERS\" > \"{0}.room\"\n",
                 out_file.display()
             ),
         )
@@ -576,6 +586,8 @@ mod tests {
             thread: None,
             subject: None,
             participants: Vec::new(),
+            missing: vec!["bob".into(), "carol".into()],
+            strangers: vec!["npub1stranger".into()],
             untrusted_body: "hello $(touch /tmp/should-never-run) `id`".into(),
         };
         dispatch_comms_hook(&script.to_string_lossy(), &rec, Duration::from_secs(5))
@@ -583,7 +595,8 @@ mod tests {
             .unwrap();
         let captured: InboxRecord =
             serde_json::from_str(&std::fs::read_to_string(&out_file).unwrap()).unwrap();
-        assert_eq!(captured.untrusted_body, rec.untrusted_body);
-        assert_eq!(captured.alias, "alice");
+        assert_eq!(captured, rec);
+        let told = std::fs::read_to_string(dir.path().join("captured.json.room")).unwrap();
+        assert_eq!(told, "bob,carol npub1stranger\n");
     }
 }

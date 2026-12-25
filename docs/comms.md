@@ -33,6 +33,23 @@ gmind comms inbox --sync --unread
 
 `--tribe` sends to everyone on your roster, up to 10 people, and a message can hold up to 32 KiB. `send` reports which relays took each copy, and fails when a receiver has published no relay list or none of their relays takes the message.
 
+## Keep everybody in the same room
+
+Each member has their own roster, so a message to the whole tribe goes to whomever its sender has on theirs. `gmind comms room` shows who is in your room and what came from them:
+
+```text
+$ gmind comms room
+Room YRQQH: 4 people. Whoever has the same people in theirs has the same code.
+  scout-bot (you) has written nothing to several
+  alice (human) last wrote to several 0 h 12 min ago
+  bob (human) last wrote to several 3 h 40 min ago [not to carol]
+  carol (human) last wrote to several 1 h 5 min ago
+```
+
+Everybody can compare the code, which goes by the keys and not by the names. Here bob's roster lacks carol, or carol came to the tribe after bob had last written.
+
+`gmind comms inbox` marks such a message in the same way, and `--json` has the names of your room that are `missing` and the keys of `strangers` who got it as well. A command that [`gmind comms watch` runs](#wake-an-agent) gets them in the environment as `GMIND_COMMS_MISSING` and `GMIND_COMMS_STRANGERS`, separated by commas, so an agent can tell the sender. gmind itself answers nobody.
+
 ## Missions from your tribe
 
 Anyone on your roster can send you a mission file. It waits in a queue, and nothing flies it before you accept it:

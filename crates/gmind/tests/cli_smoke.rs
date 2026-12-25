@@ -1164,6 +1164,45 @@ fn a_ship_is_shown_to_nobody_but_those_whom_its_owner_names() {
 
 #[cfg(feature = "comms")]
 #[test]
+fn the_room_tells_who_is_in_it_and_whose_message_went_to_others() {
+    let (tmp, us, gmind) = member("room");
+    let [alice, bob, eve] = ["room-alice", "room-bob", "room-eve"].map(|tag| {
+        let (folder, npub, _) = member(tag);
+        let _ = std::fs::remove_dir_all(&folder);
+        npub
+    });
+    for (name, npub) in [("alice", &alice), ("bob", &bob)] {
+        assert!(gmind(&["roster", "peer-add", "--alias", name, "--npub", npub]).0);
+    }
+    let written_at = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() - 2 * 3_600 - 330;
+    let message = serde_json::json!({
+        "schema": 1, "sender_verified": true, "alias": "alice", "npub": alice, "sender_kind": "human", "direction": "in",
+        "rumor_id": "1a", "created_at": written_at, "received_at": written_at, "participants": [us, eve],
+        "missing": ["bob"], "strangers": [eve], "untrusted_body": "hello"
+    });
+    std::fs::write(tmp.join("comms").join("inbox.ndjson"), format!("{message}\n")).unwrap();
+
+    let other = format!("[not to bob; also to {eve}, not on your roster]");
+    let (_, inbox) = gmind(&["comms", "inbox"]);
+    assert!(inbox.contains(&format!("[IN ] alice (human) rumor=1a {other}:\n    hello\n")), "{inbox}");
+    let (_, room) = gmind(&["comms", "room"]);
+    let (code, members) = room.strip_prefix("Room ").unwrap().split_once(": 3 people. ").unwrap();
+    let (_, members) = members.split_once('\n').unwrap();
+    assert_eq!(
+        members,
+        format!(
+            "  self (you) has written nothing to several\n  alice (human) last wrote to several 2 h 5 min ago {other}\n  \
+             bob (human) has written nothing to several\n"
+        )
+    );
+    let (_, room) = gmind(&["comms", "room", "--json"]);
+    let room: serde_json::Value = serde_json::from_str(&room).unwrap();
+    assert_eq!((room["code"].as_str(), &room["members"][1]["wrote_at"]), (Some(code), &written_at.into()));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(feature = "comms")]
+#[test]
 fn a_mission_that_a_member_sends_waits_for_an_answer() {
     let (tmp, npub, gmind) = member("offers");
     assert!(gmind(&["roster", "peer-add", "--alias", "alice", "--npub", &npub]).0);

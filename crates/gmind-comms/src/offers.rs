@@ -164,6 +164,8 @@ mod tests {
             thread: None,
             subject: None,
             participants: Vec::new(),
+            missing: Vec::new(),
+            strangers: Vec::new(),
             untrusted_body: text.into(),
         }
     }
