@@ -625,7 +625,13 @@ async fn would_break(client: &mut impl GhostClient, here: Vec3, place: Vec3) -> 
     Some(breaks(&plot["plot"]["quote"]))
 }
 
-/// Why the cast that `args` order must not go from where the ship is now, when its plot has this `status`.
+/// Why a cast to `label` cannot go, when the game says with this `quote` that something is in its way.
+fn blocked(quote: &Value, label: &str) -> Option<anyhow::Error> {
+    breaks(quote).then(|| NoWay(format!("{CAST_WAY_BLOCKED} for {label}")).into())
+}
+
+/// Why the cast that `args` order must not go from where the ship is now, when its plot has this `status`. A ship in
+/// danger asks nothing more before it commits the cast, but looks once more while that charges.
 async fn why_not_now(
     client: &mut impl GhostClient,
     args: &Value,
@@ -633,9 +639,14 @@ async fn why_not_now(
     label: &str,
     options: &RunOptions,
 ) -> Option<anyhow::Error> {
+    let as_plotted = blocked(&status["plot"]["quote"], label);
+    if as_plotted.is_some() || options.is_fleeing && status["charging"] != true {
+        return as_plotted;
+    }
     let quote = client.call("get_cast_quote", args.clone()).await.unwrap_or_default();
-    if breaks(&quote) || breaks(&status["plot"]["quote"]) {
-        return Some(NoWay(format!("{CAST_WAY_BLOCKED} for {label}")).into());
+    let from_here = blocked(&quote, label);
+    if from_here.is_some() {
+        return from_here;
     }
     let who = passenger(client, &quote, options).await?;
     (!options.is_fleeing).then(|| anyhow!("{WOULD_CARRY} {who}"))
@@ -776,6 +787,11 @@ async fn align_cast_plot(
     };
     if plot_res["shielded"] == true {
         bail!("cast_plot refused for {label}: held_still (active Mass Displacement Shield)");
+    }
+    // The answer already tells of something in the way, before the ship turns.
+    if let Some(why) = blocked(&plot_res["plot"]["quote"], label) {
+        let _ = client.call("cast_abort", json!({})).await;
+        return Ok(CastAlignOutcome::Refused(why));
     }
 
     let poll_wait = options.poll_interval.min(Duration::from_secs(2));
@@ -979,6 +995,7 @@ async fn commit_and_land_cast(
 ) -> Result<()> {
     let planned_distance_m = args["distance"].as_f64().filter(|&d| d > 0.0);
     let target_id = args["target_id"].as_u64().filter(|&id| id > 0);
+    let commit_res = client.call("cast_commit", json!({})).await?;
     let (origin_pos, origin_sys) = if options.log.is_some() {
         match client.call("get_ship_state", json!({})).await {
             Ok(st) => (parse_vec3(&st["position"]), st["solar_system_id"].as_u64()),
@@ -988,7 +1005,6 @@ async fn commit_and_land_cast(
         (None, None)
     };
 
-    let commit_res = client.call("cast_commit", json!({})).await?;
     let commit_pending = commit_res["pending"] == true;
     let poll_wait = options.poll_interval.min(Duration::from_secs(2));
     let commit_started = Instant::now();
@@ -1184,11 +1200,12 @@ pub(crate) async fn execute_cast_escape_sequence(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::leap_game::{LeapGame, TRANSIT_S};
+    use crate::exec::leap_game::{LeapGame, READ_S, TRANSIT_S};
     use crate::overlay::AvoidZone;
     use crate::runner::{run_mission, run_steps};
     use crate::runner::tests::seed_safe_space;
     use crate::step::parse_mission_str;
+    use crate::telemetry::LogSink;
     use gmind_client::MockClient;
     use std::sync::Arc;
 
@@ -1290,6 +1307,38 @@ mod tests {
             assert!(error.is::<Interrupted>() && game.aborts == 1, "{case}: {error:#}");
             assert!((7.0..9.5).contains(&game.time_s), "{case}: after {:.1} s", game.time_s);
             assert!(error.to_string().contains("staying 28 s more"), "{case}: {error:#}");
+        }
+    }
+
+    /// A ship in danger stands still for no question that can wait or that has its answer already.
+    #[tokio::test(start_paused = true)]
+    async fn an_escape_cast_begins_to_charge_as_soon_as_the_ship_is_lined_up() {
+        const ROCK: Option<(Vec3, f64)> = Some(([500_000.0, 0.0, 9_000.0], 3_000.0));
+        let args = json!({"target_id": 0, "x": 500_000.0, "y": 0.0, "z": 3.0e11, "distance": 3.0e11});
+        let dir = tempfile::tempdir().unwrap();
+        let log = LogSink::spawn(dir.path().join("watch.ndjson"), "gmind-test").unwrap();
+        let options = RunOptions { is_fleeing: true, log: Some(log), ..RunOptions::default() };
+        let cast = async |prepare: fn(&mut LeapGame)| {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [600_000.0, 0.0, 0.0], 0.0);
+            prepare(&mut game);
+            let ended = Box::pin(execute_cast_escape_sequence(&mut game, args.clone(), "far away", &options)).await;
+            (game, ended)
+        };
+        let (game, ended) = cast(|_| ()).await;
+        ended.unwrap();
+        // After the plot and the turn of 3 s it looks at the plot once and gives the order.
+        let soon_s = game.order_s + 2.0 * READ_S;
+        assert!(game.set_out_s < 4.0 && game.commit_delays_s[0] < soon_s, "{:?} s", game.commit_delays_s);
+        // The last look, while it charges.
+        assert_eq!(game.calls["get_cast_quote"], 1);
+        // A rock is in the way from the start, or comes into it while the ship turns.
+        for (prepare, soon_s) in [
+            ((|game| game.snag = ROCK) as fn(&mut LeapGame), 1.0),
+            (|game| game.later = vec![(1.5, |game| game.snag = ROCK)], 4.0),
+        ] {
+            let (game, ended) = cast(prepare).await;
+            assert!(ended.unwrap_err().is::<NoWay>() && game.casts.is_empty());
+            assert!(game.aborts == 1 && game.time_s < soon_s, "{:.2} s until it tries another way", game.time_s);
         }
     }
 
