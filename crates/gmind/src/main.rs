@@ -736,7 +736,8 @@ enum CommsCommand {
     /// Send a plain UTF-8 NIP-17/44/59 message to one roster peer or to all of them (`--tribe`).
     ///
     /// It goes to your relays and to those on each recipient's published relay list, where they look for messages.
-    /// It is an error when your relays have no such list of a recipient, or none of the relays on it takes the message.
+    /// It is an error when your relays have never told of such a list of a recipient, or none of the relays on it takes
+    /// the message. `--again` then sends it to those who have missed it.
     Send {
         /// Path to comms.toml.
         #[arg(long)]
@@ -750,6 +751,9 @@ enum CommsCommand {
         /// Send to all active `[[peers]]` in roster.toml, 100 people at most.
         #[arg(long)]
         tribe: bool,
+        /// Send your messages of the last day again to those who have missed them, and to nobody twice.
+        #[arg(long, conflicts_with_all = ["to", "tribe", "thread", "subject", "file", "message"])]
+        again: bool,
         /// Optional parent rumor ID for reply threading (`e` tag).
         #[arg(long)]
         thread: Option<String>,
@@ -3123,6 +3127,7 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
             roster,
             to,
             tribe,
+            again,
             thread,
             subject,
             file,
@@ -3130,6 +3135,21 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
             json: as_json,
         } => {
             let (cfg_path, roster_path) = comms_files(config, roster)?;
+            let print = |sent: &gmind_comms::SendReport| {
+                println!("Sent rumor {}", sent.rumor_id);
+                sent.deliveries.iter().for_each(|delivery| println!("  {delivery}"));
+            };
+            if again {
+                let sent = gmind_comms::send_again(&cfg_path, &roster_path).await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&sent)?);
+                } else if sent.is_empty() {
+                    println!("Nobody has missed a message of yours in the last day.");
+                } else {
+                    sent.iter().for_each(print);
+                }
+                return Ok(());
+            }
             let body = if let Some(src_path) = file {
                 if src_path == Path::new("-") {
                     let mut buf = String::new();
@@ -3160,10 +3180,7 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
                 return Ok(());
             }
-            println!("Sent rumor {}", rep.rumor_id);
-            for delivery in &rep.deliveries {
-                println!("  {delivery}");
-            }
+            print(&rep);
             Ok(())
         }
         CommsCommand::Inbox {

@@ -6,6 +6,7 @@ use crate::config::{DEFAULT_MAX_SEEN_RUMORS, NIP59_LOOKBACK_SECS, now_unix_secs}
 use anyhow::{Context, Result, bail};
 use gmind_mission::PeerKind;
 use nostr::prelude::RelayUrl;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::File;
@@ -51,6 +52,32 @@ pub struct InboxRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub strangers: Vec<String>,
     pub untrusted_body: String,
+}
+
+/// Holds other programs back from the file at `path` that ask for it in this way too, until the answer is dropped.
+fn locked(path: &Path) -> Result<File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let lock = path.with_extension("lock");
+    let locked = File::create(&lock).and_then(|file| file.lock().map(|()| file));
+    locked.with_context(|| format!("locking {}", lock.display()))
+}
+
+/// Changes what this JSON file holds, while other programs that do the same wait. One that is not there yet, or that
+/// cannot be read, counts as empty.
+pub(crate) fn change_json<T, R>(path: &Path, change: impl FnOnce(&mut T) -> R) -> Result<R>
+where
+    T: Default + Serialize + DeserializeOwned,
+{
+    let _locked = locked(path)?;
+    let mut held: T = std::fs::read(path).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
+    let changed = change(&mut held);
+    let part = path.with_extension("json.tmp");
+    std::fs::write(&part, serde_json::to_vec(&held)?)
+        .and_then(|()| std::fs::rename(&part, path))
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(changed)
 }
 
 /// Appends one `InboxRecord` as a single JSON line to `path`, creating parent directories.
@@ -135,12 +162,7 @@ impl SeenRumors {
     /// Loads the store, changes it and saves it, while other programs that do the same wait: a `send` and a `watch` get
     /// hold of the same message at the same moment.
     pub fn update<T>(path: &Path, cap: usize, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| format!("creating dedup dir {}", parent.display()))?;
-        }
-        let lock = path.with_extension("lock");
-        let locked = File::create(&lock).and_then(|file| file.lock().map(|()| file));
-        let _locked = locked.with_context(|| format!("locking {}", lock.display()))?;
+        let _locked = locked(path)?;
         let mut store = Self::load(path, cap)?;
         let changed = change(&mut store)?;
         store.save(path)?;

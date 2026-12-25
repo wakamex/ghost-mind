@@ -5,6 +5,7 @@
 //! these into one log for each ship. A relay keeps only the newest report, and does not learn whose ship it tells of.
 
 use crate::config::{CommsConfig, Share, now_unix_secs};
+use crate::missed::relay_lists;
 use crate::{
     RELAY_ANSWERS_WITHIN, Relays, connect_client, find_active_peer_for_pubkey, listed_relays, load_nostr_keys,
     load_roster, parse_nostr_pubkey, parse_relays, pubkey_to_npub, with_reasons,
@@ -311,7 +312,7 @@ impl Post {
         // A relay that wants to know who calls gets a key that says nothing.
         let nobody = Keys::generate();
         let reached = Relays::reach(&nobody, &ours).await?;
-        let (lists, _) = reached.lists_of(&receivers).await;
+        let (lists, _) = relay_lists(cfg, &reached, &receivers).await?;
         reached.client.shutdown().await;
         let listed = lists.iter().map(|list| list.as_ref().map(|list| listed_relays(list, &ours)).unwrap_or_default());
         let relays: HashMap<PublicKey, Vec<RelayUrl>> = receivers.into_iter().zip(listed).collect();
@@ -512,6 +513,22 @@ mod tests {
     /// More than a second, because a relay may keep either of two reports from the same second.
     const EVERY: Duration = Duration::from_millis(1_200);
     const DAY_S: u64 = 86_400;
+
+    #[tokio::test]
+    async fn a_report_finds_its_way_also_while_no_relay_tells_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (told, told_url) = relay(LocalRelayBuilder::default).await;
+        let (_other, other_url) = relay(LocalRelayBuilder::default).await;
+        let (_own, own_url) = relay(LocalRelayBuilder::default).await;
+        let alice = Member::new(dir.path(), "alice", &[&told_url, &other_url]).await;
+        let bob = Member::new(dir.path(), "bob", &[&told_url, &own_url]).await;
+        bob.publishes(&[], &[]).await;
+        let (cfg, key) = (CommsConfig::load(&alice.config).unwrap(), bob.keys().public_key());
+        let known = async || Post::open(&cfg, vec![key]).await.unwrap().relays[&key].len();
+        assert_eq!(known().await, 2);
+        told.shutdown();
+        assert_eq!(known().await, 2);
+    }
 
     /// Notes the topic of each report that a relay gets.
     #[derive(Debug, Clone, Default)]

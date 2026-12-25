@@ -1203,6 +1203,25 @@ fn the_room_tells_who_is_in_it_and_whose_message_went_to_others() {
 
 #[cfg(feature = "comms")]
 #[test]
+fn a_message_that_does_not_get_there_can_be_sent_again() {
+    let (tmp, npub, gmind) = member("again");
+    assert!(gmind(&["roster", "peer-add", "--alias", "bob", "--npub", &npub]).0);
+    let again = || gmind(&["comms", "send", "--again"]);
+    assert_eq!(again(), (true, "Nobody has missed a message of yours in the last day.\n".to_owned()));
+    assert!(!gmind(&["comms", "send", "--again", "hello"]).0);
+
+    let (folder, other, _) = member("again-other");
+    let _ = std::fs::remove_dir_all(&folder);
+    assert!(gmind(&["roster", "peer-add", "--alias", "bob", "--npub", &other]).0);
+    let (sent, why) = gmind(&["comms", "send", "--to", "bob", "hello"]);
+    assert!(!sent && why.contains("no relay can be reached") && why.contains("`gmind comms send --again`"), "{why}");
+    let (sent, why) = again();
+    assert!(!sent && why.contains("no relay can be reached"), "{why}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(feature = "comms")]
+#[test]
 fn a_mission_that_a_member_sends_waits_for_an_answer() {
     let (tmp, npub, gmind) = member("offers");
     assert!(gmind(&["roster", "peer-add", "--alias", "alice", "--npub", &npub]).0);

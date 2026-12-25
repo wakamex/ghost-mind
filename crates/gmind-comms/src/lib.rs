@@ -14,6 +14,7 @@
 pub mod config;
 pub mod copilot;
 pub mod envelope;
+mod missed;
 pub mod offers;
 pub mod room;
 pub mod ship;
@@ -38,6 +39,7 @@ use futures_util::future::join_all;
 use futures_util::stream::{self, TryStreamExt};
 use gmind_client::secret_file::{read_sealed_secret, write_sealed_secret};
 use gmind_mission::{PeerEntry, PeerKind, TribeRoster, load_roster_from};
+use missed::Missed;
 pub use nostr::prelude::PublicKey;
 use nostr::nips::nip59::{GiftWrapBuilder, UnwrappedGift};
 use nostr::prelude::{
@@ -818,8 +820,8 @@ const COPIES_AT_ONCE: usize = 8;
 /// the 32 KiB plaintext limit and local per-recipient send rate limits.
 ///
 /// Each copy goes to our relays and to those on the recipient's newest published list (NIP-17 kind 10050), because
-/// they look for messages only there. Fails when a recipient has no list on our relays, or when none of the
-/// relays on it took their copy, and names those whose copy is on its way.
+/// they look for messages only there. Fails when we have never seen such a list of a recipient, or when none of the
+/// relays on it took their copy, and names those whose copy is on its way. [`send_again`] then sends it to the others.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_message(
     config_path: &Path,
@@ -830,88 +832,141 @@ pub async fn send_message(
     thread_rumor_id: Option<&str>,
     subject: Option<&str>,
 ) -> Result<SendReport> {
-    let cfg = CommsConfig::load(config_path)?;
-    if cfg.relays.is_empty() {
-        bail!("no relays configured in {}", config_path.display());
-    }
-    let keys = load_nostr_keys(&cfg.key_path)?;
-    let our_pk = keys.public_key();
-    let roster = load_roster(roster_path)?;
+    let writer = Writer::load(config_path, roster_path)?;
+    let us = writer.keys.public_key();
+    let targets = resolve_recipients(&writer.roster, &us, to, tribe)?;
+    let receivers: Vec<PublicKey> = targets.iter().map(|(_, pk)| *pk).collect();
+    let rumor = build_private_message_rumor(us, &receivers, body, thread_rumor_id, subject)?;
+    writer.send(rumor, targets).await
+}
 
-    let targets = resolve_recipients(&roster, &our_pk, to, tribe)?;
-    let recipient_pks: Vec<PublicKey> = targets.iter().map(|(_, pk)| *pk).collect();
-    let rumor = build_private_message_rumor(our_pk, &recipient_pks, body, thread_rumor_id, subject)?;
-    let rumor_id = rumor
-        .id
-        .map(|id| id.to_hex())
-        .context("rumor id missing after ensure_id")?;
-
-    // Enforce local per-recipient send rate limits before hitting relays.
-    let now_s = now_unix_secs();
-    let mut rl = PerKeyRateLimiter::load(&cfg.rate_limit_path)?;
-    for (alias, pk) in &targets {
-        rl.check_and_record(&pk.to_hex(), cfg.max_sends_per_min_per_recipient, now_s)
-            .with_context(|| format!("send rate limit reached for \"{alias}\""))?;
-    }
-
-    let ours = parse_relays(&cfg.relays)?;
-    let mut relays = Relays::reach(&keys, &ours).await?;
-    let (lists, silent) = relays.lists_of(&recipient_pks).await;
-    let inboxes: Vec<Vec<RelayUrl>> =
-        lists.iter().map(|list| list.as_ref().map(|list| listed_relays(list, &ours)).unwrap_or_default()).collect();
-    let silent = match silent.is_empty() {
-        true => String::new(),
-        false => format!("; {} did not tell", with_reasons(&silent)),
-    };
-    relays.add(inboxes.iter().flatten()).await?;
-
-    let (listed, unlisted): (Vec<_>, Vec<_>) = targets.iter().zip(&inboxes).partition(|(_, theirs)| !theirs.is_empty());
-    let mut lost: Vec<String> = unlisted.into_iter().map(|((alias, _), _)| format!(
-        "{alias}: no relay of yours has a relay list of theirs, which says where they look for messages{silent}. They \
-         publish it with `gmind comms relays --publish`, on a relay that you use too"
-    )).collect();
-    let (began, pace) = (tokio::time::Instant::now(), Duration::from_millis(cfg.fanout_pace_ms));
-    let copies = listed.iter().zip(0..).map(async |(((alias, pk), theirs), before)| {
-        tokio::time::sleep_until(began + pace * before).await;
-        let wrap = wrap_rumor_for_recipient(&keys, pk, rumor.clone()).await?;
-        relays.publish(alias, &wrap, ours.iter().chain(*theirs)).await
-    });
-    let deliveries: Vec<Delivery> = stream::iter(copies).buffered(COPIES_AT_ONCE).try_collect().await?;
-    let mut reached = Vec::new();
-    for (((alias, _), theirs), delivery) in listed.iter().zip(&deliveries) {
-        match theirs.iter().any(|relay| delivery.taken_by.contains(relay)) {
-            true => reached.push(alias.as_str()),
-            false => lost.push(delivery.to_string()),
+/// Sends the messages of the last day again to those who have missed them and are still on the roster, and to nobody
+/// else. Fails when somebody misses one all the same.
+pub async fn send_again(config_path: &Path, roster_path: &Path) -> Result<Vec<SendReport>> {
+    let writer = Writer::load(config_path, roster_path)?;
+    let (mut sent, mut lost) = (Vec::new(), Vec::new());
+    for Missed { rumor, by } in missed::missed(&writer.cfg)? {
+        let alias = |pk| find_active_peer_for_pubkey(&writer.roster, pk).map(|peer| peer.alias.clone());
+        let targets: Vec<_> = by.iter().filter_map(|pk| Some((alias(pk)?, *pk))).collect();
+        if targets.is_empty() {
+            continue;
+        }
+        match writer.send(rumor, targets).await {
+            Ok(report) => sent.push(report),
+            Err(why) => lost.push(format!("{why:#}")),
         }
     }
-    if reached.is_empty() {
-        relays.client.disconnect().await;
-        bail!("the message does not reach {}", lost.join("; nor "));
-    }
-
-    // Publish NIP-17 self-copy so our own Nostr clients display sent history; also record rumor ID
-    // in SeenRumors so our watcher never triggers --hook on our own outbound copy.
-    let self_wrap = wrap_rumor_for_recipient(&keys, &our_pk, rumor.clone()).await?;
-    let our_alias = cfg.name.as_deref().unwrap_or("self");
-    let self_copy_published = !relays.publish(our_alias, &self_wrap, ours.iter()).await?.taken_by.is_empty();
-    let wraps_published = reached.len() + usize::from(self_copy_published);
-    relays.client.disconnect().await;
-
-    rl.save(&cfg.rate_limit_path)?;
-
-    let recorded_outbox = !record(&cfg, &cfg.inbox_path, &roster, &our_pk, vec![rumor], vec![])?.is_empty();
-
     if !lost.is_empty() {
-        bail!("the message does not reach {}. It is on its way to {}", lost.join("; nor "), reached.join(", "));
+        bail!("{}", lost.join("\n"));
     }
-    Ok(SendReport {
-        rumor_id,
-        recipients: targets.into_iter().map(|(a, _)| a).collect(),
-        deliveries,
-        wraps_published,
-        self_copy_published,
-        recorded_outbox,
-    })
+    Ok(sent)
+}
+
+/// We, as those who write to people on our roster.
+struct Writer {
+    cfg: CommsConfig,
+    keys: Keys,
+    roster: TribeRoster,
+}
+
+impl Writer {
+    fn load(config_path: &Path, roster_path: &Path) -> Result<Self> {
+        let cfg = CommsConfig::load(config_path)?;
+        if cfg.relays.is_empty() {
+            bail!("no relays configured in {}", config_path.display());
+        }
+        Ok(Self { keys: load_nostr_keys(&cfg.key_path)?, roster: load_roster(roster_path)?, cfg })
+    }
+
+    /// Sends a message to these people. Whoever does not get it counts as having missed it, also when the command is cut
+    /// off on the way.
+    async fn send(&self, rumor: UnsignedEvent, targets: Vec<(String, PublicKey)>) -> Result<SendReport> {
+        // Enforce local per-recipient send rate limits before hitting relays.
+        let now_s = now_unix_secs();
+        let mut rl = PerKeyRateLimiter::load(&self.cfg.rate_limit_path)?;
+        for (alias, pk) in &targets {
+            rl.check_and_record(&pk.to_hex(), self.cfg.max_sends_per_min_per_recipient, now_s)
+                .with_context(|| format!("send rate limit reached for \"{alias}\""))?;
+        }
+        missed::note(&self.cfg, &rumor, &[], targets.iter().map(|(_, pk)| *pk).collect())?;
+        self.hand_over(rumor, targets, rl).await.map_err(|why| {
+            anyhow!("{why:#}. `gmind comms send --again` sends it again to those who have missed it, and to nobody else")
+        })
+    }
+
+    async fn hand_over(
+        &self,
+        rumor: UnsignedEvent,
+        targets: Vec<(String, PublicKey)>,
+        rl: PerKeyRateLimiter,
+    ) -> Result<SendReport> {
+        let Self { cfg, keys, roster } = self;
+        let receivers: Vec<PublicKey> = targets.iter().map(|(_, pk)| *pk).collect();
+        let ours = parse_relays(&cfg.relays)?;
+        let mut relays = Relays::reach(keys, &ours).await?;
+        let (lists, silent) = missed::relay_lists(cfg, &relays, &receivers).await?;
+        let inboxes: Vec<Vec<RelayUrl>> =
+            lists.iter().map(|list| list.as_ref().map(|list| listed_relays(list, &ours)).unwrap_or_default()).collect();
+        let silent = match silent.is_empty() {
+            true => String::new(),
+            false => format!("; {} did not tell", with_reasons(&silent)),
+        };
+        relays.add(inboxes.iter().flatten()).await?;
+
+        let (listed, unlisted): (Vec<_>, Vec<_>) =
+            targets.iter().zip(&inboxes).partition(|(_, theirs)| !theirs.is_empty());
+        let mut lost: Vec<String> = unlisted.into_iter().map(|((alias, _), _)| format!(
+            "{alias}: no relay of yours has a relay list of theirs, which says where they look for messages{silent}. \
+             They publish it with `gmind comms relays --publish`, on a relay that you use too"
+        )).collect();
+        let (began, pace) = (tokio::time::Instant::now(), Duration::from_millis(cfg.fanout_pace_ms));
+        let copies = listed.iter().zip(0..).map(async |(((alias, pk), theirs), before)| {
+            tokio::time::sleep_until(began + pace * before).await;
+            let wrap = wrap_rumor_for_recipient(keys, pk, rumor.clone()).await?;
+            relays.publish(alias, &wrap, ours.iter().chain(*theirs)).await
+        });
+        let deliveries: Vec<Delivery> = stream::iter(copies).buffered(COPIES_AT_ONCE).try_collect().await?;
+        let (mut reached, mut got) = (Vec::new(), Vec::new());
+        for (((alias, pk), theirs), delivery) in listed.iter().zip(&deliveries) {
+            if theirs.iter().any(|relay| delivery.taken_by.contains(relay)) {
+                reached.push(alias.as_str());
+                got.push(*pk);
+            } else {
+                lost.push(delivery.to_string());
+            }
+        }
+        missed::note(cfg, &rumor, &got, Vec::new())?;
+        if reached.is_empty() {
+            relays.client.disconnect().await;
+            bail!("the message does not reach {}", lost.join("; nor "));
+        }
+
+        // Publish NIP-17 self-copy so our own Nostr clients display sent history; also record rumor ID
+        // in SeenRumors so our watcher never triggers --hook on our own outbound copy.
+        let us = keys.public_key();
+        let self_wrap = wrap_rumor_for_recipient(keys, &us, rumor.clone()).await?;
+        let our_alias = cfg.name.as_deref().unwrap_or("self");
+        let self_copy_published = !relays.publish(our_alias, &self_wrap, ours.iter()).await?.taken_by.is_empty();
+        let wraps_published = reached.len() + usize::from(self_copy_published);
+        relays.client.disconnect().await;
+
+        rl.save(&cfg.rate_limit_path)?;
+
+        let rumor_id = rumor.id.map(|id| id.to_hex()).context("rumor id missing after ensure_id")?;
+        let recorded_outbox = !record(cfg, &cfg.inbox_path, roster, &us, vec![rumor], vec![])?.is_empty();
+
+        if !lost.is_empty() {
+            bail!("the message does not reach {}. It is on its way to {}", lost.join("; nor "), reached.join(", "));
+        }
+        Ok(SendReport {
+            rumor_id,
+            recipients: targets.into_iter().map(|(a, _)| a).collect(),
+            deliveries,
+            wraps_published,
+            self_copy_published,
+            recorded_outbox,
+        })
+    }
 }
 
 /// Performs a one-shot relay sync fetching the kind 1059 gift wraps addressed to our npub that each relay
@@ -1563,7 +1618,7 @@ pub(crate) mod tests {
         bob.publishes(&[&strict], &[&up]).await;
         let err = half.send(None, "fleet up").await.unwrap_err().to_string();
         assert!(err.starts_with(&format!("the message does not reach bob: taken by {up}; not taken by ")), "{err}");
-        assert!(err.contains("not on this relay") && err.ends_with("It is on its way to carol"), "{err}");
+        assert!(err.contains("not on this relay") && err.contains("It is on its way to carol. `gmind comms"), "{err}");
         assert_eq!(half.inbox().await, ["gate clear", "fleet up"]);
         assert_eq!((bob.syncs().await, carol.syncs().await), (0, 0), "they do not know alice");
         carol.knows(&[("alice", &half)]);
@@ -1872,12 +1927,81 @@ pub(crate) mod tests {
         assert!(err.contains("`gmind comms relays --publish`"), "{err}");
         assert!(alice.inbox().await.is_empty(), "it counts as sent");
         let err = alice.send(None, "all in").await.unwrap_err().to_string();
-        assert!(err.contains("does not reach bob: ") && err.ends_with(". It is on its way to carol"), "{err}");
+        assert!(err.contains("does not reach bob: ") && err.contains(". It is on its way to carol. "), "{err}");
         assert_eq!(bob.syncs().await, 0, "nothing was sent to bob");
 
         bob.publishes(&[], &[]).await;
         assert_eq!(alice.send(None, "all in").await.unwrap().wraps_published, 3);
         assert_eq!((bob.syncs().await, bob.inbox().await), (1, vec!["all in".to_owned()]));
+    }
+
+    #[tokio::test]
+    async fn a_message_goes_again_to_those_who_have_missed_it_and_to_nobody_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_relay, up) = relay(LocalRelayBuilder::default).await;
+        let mut members = Vec::new();
+        for name in ["alice", "bob", "carol", "dave"] {
+            members.push(Member::new(dir.path(), name, &[&up]).await);
+        }
+        let [alice, bob, carol, dave] = &members[..] else { unreachable!() };
+        alice.knows(&[("bob", bob), ("carol", carol), ("dave", dave)]);
+        for other in [bob, carol] {
+            other.knows(&[("alice", alice)]);
+        }
+        carol.publishes(&[], &[]).await;
+        let again = async || send_again(&alice.config, &alice.roster).await;
+        assert!(again().await.unwrap().is_empty());
+
+        let err = alice.send(None, "fleet up").await.unwrap_err().to_string();
+        assert!(err.contains("It is on its way to carol. `gmind comms send --again` sends it again"), "{err}");
+        assert!(alice.send(Some("dave"), "only for you").await.is_err());
+        let err = again().await.unwrap_err().to_string();
+        let lines: Vec<&str> = err.lines().collect();
+        assert!(lines[0].starts_with("the message does not reach bob: ") && lines[0].contains("; nor dave: "), "{err}");
+        assert!(lines.len() == 2 && lines[1].starts_with("the message does not reach dave: "), "{err}");
+        assert_eq!(carol.syncs().await, 1);
+
+        // Dave is no longer one of them.
+        bob.publishes(&[], &[]).await;
+        dave.publishes(&[], &[]).await;
+        alice.knows(&[("bob", bob), ("carol", carol)]);
+        let sent = again().await.unwrap();
+        assert_eq!(sent.iter().map(|sent| &sent.recipients[..]).collect::<Vec<_>>(), [["bob"]]);
+        assert_eq!((bob.syncs().await, carol.syncs().await, dave.syncs().await), (1, 0, 0));
+        assert_eq!((bob.inbox().await, alice.inbox().await), (vec!["fleet up".to_owned()], vec!["fleet up".to_owned()]));
+        let got = read_inbox(&bob.config, &bob.roster, &InboxQueryOptions::default()).await.unwrap().records.remove(0);
+        assert_eq!((got.rumor_id, got.participants.len()), (sent[0].rumor_id.clone(), 4), "another message");
+        assert!(again().await.unwrap().is_empty());
+
+        // Without any relay it waits as well.
+        let lost = Member::new(dir.path(), "lost", &[&nowhere()]).await;
+        lost.knows(&[("bob", bob)]);
+        let err = lost.send(Some("bob"), "anyone there?").await.unwrap_err().to_string();
+        assert!(err.starts_with("no relay can be reached: ") && err.contains("`gmind comms send --again`"), "{err}");
+        update_relays(&lost.config, std::slice::from_ref(&up), &[], false).await.unwrap();
+        assert_eq!(send_again(&lost.config, &lost.roster).await.unwrap()[0].recipients, ["bob"]);
+    }
+
+    #[tokio::test]
+    async fn a_member_gets_messages_also_while_no_relay_tells_where_they_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let (told, told_url) = relay(LocalRelayBuilder::default).await;
+        let (lags, lags_url) = relay(LocalRelayBuilder::default).await;
+        let (_own, own_url) = relay(LocalRelayBuilder::default).await;
+        let alice = Member::new(dir.path(), "alice", &[&told_url, &lags_url]).await;
+        let bob = Member::new(dir.path(), "bob", &[&told_url, &own_url]).await;
+        bob.publishes(&[], &[]).await;
+        // One relay has only a list that he has long replaced.
+        let former = EventBuilder::new(Kind::InboxRelays, "").tag(Tag::parse(["relay", &nowhere()]).unwrap());
+        lags.add_event(former.custom_created_at(Timestamp::from(5)).finalize(&bob.keys()).unwrap()).await.unwrap();
+        alice.knows(&[("bob", &bob)]);
+        bob.knows(&[("alice", &alice)]);
+
+        alice.send(Some("bob"), "one").await.unwrap();
+        assert_eq!(bob.syncs().await, 1);
+        told.shutdown();
+        alice.send(Some("bob"), "two").await.unwrap();
+        assert_eq!((bob.syncs().await, bob.inbox().await), (1, vec!["one".to_owned(), "two".to_owned()]));
     }
 
     #[test]
