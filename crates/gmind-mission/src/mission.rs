@@ -907,6 +907,12 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 online,
             })
         }
+        "rename_ship" => {
+            let [_, name] = tokens.as_slice() else {
+                bail!("rename_ship requires one name (for example `rename_ship \"Example\"`)");
+            };
+            Ok(Step::RenameShip { name: name.clone() })
+        }
         "take_nearby" => {
             if tokens.len() < 2 {
                 bail!("take_nearby requires an object type");
@@ -953,6 +959,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             let mut gate_to = None;
             let mut point = None;
             let mut refuel = None;
+            let mut along = Vec::new();
             let mut i = 1;
             while i < tokens.len() {
                 let tok = tokens[i].as_str();
@@ -961,6 +968,9 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     .or_else(|| tok.strip_prefix("gate_to="))
                 {
                     gate_to = Some(g.to_owned());
+                    i += 1;
+                } else if let Some(name) = tok.strip_prefix("along=").or_else(|| tok.strip_prefix("along:")) {
+                    along.push(name.to_owned());
                     i += 1;
                 } else if tok == "refuel" {
                     refuel = Some(true);
@@ -977,6 +987,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 point,
                 gate_to,
                 refuel,
+                along,
             })
         }
         "laid_cast" => {
@@ -1508,6 +1519,7 @@ pub fn step_required_scopes(step: &Step) -> Vec<&'static str> {
         | Step::SetModuleOnline { .. }
         | Step::SetAssemblyPower { .. }
         | Step::SetAssemblyModuleOnline { .. }
+        | Step::RenameShip { .. }
         | Step::ScoutSystem { refuel: Some(true), .. } => &["observe", "ship"],
         Step::Wait { .. } | Step::Recharge { .. } | Step::ScoutSystem { .. } => &["observe"],
         Step::Harvest { .. } | Step::Extract { .. } | Step::Craft { fit: true, .. } => {
@@ -1773,6 +1785,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             };
             Ok(format!("{verb} \"{name}\""))
         }
+        Step::RenameShip { name } => Ok(format!("rename_ship \"{name}\"")),
         Step::TakeNearby {
             object_type,
             count,
@@ -1809,7 +1822,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             point,
             refuel,
             target_id,
-            ..
+            along,
         } => {
             if let Some(id) = target_id {
                 bail!("cannot format hardcoded cast target_id {id} into portable plain text");
@@ -1822,6 +1835,9 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if *refuel == Some(true) {
                 s.push_str(" refuel");
+            }
+            for name in along {
+                s.push_str(&format!(" along=\"{name}\""));
             }
             Ok(s)
         }
@@ -2280,6 +2296,7 @@ pub(crate) fn beyond_routine<'a>(
 }
 
 pub(crate) fn describe_step(step: &Step) -> String {
+    let with = |along: &[String]| if along.is_empty() { String::new() } else { format!(" with {}", along.join(" and ")) };
     match step {
         Step::Travel {
             target: Some(t),
@@ -2358,6 +2375,7 @@ pub(crate) fn describe_step(step: &Step) -> String {
             module.describe(),
             if *online { "online" } else { "offline" }
         ),
+        Step::RenameShip { name } => format!("Name the ship \"{name}\", which others see beside it"),
         Step::TakeNearby {
             object_type, count, ..
         } => format!(
@@ -2371,9 +2389,11 @@ pub(crate) fn describe_step(step: &Step) -> String {
         Step::Cast {
             gate_to: Some(g),
             refuel,
+            along,
             ..
         } => format!(
-            "Certify and cast to Stargate for \"{g}\"{}",
+            "Certify and cast to Stargate for \"{g}\"{}{}",
+            with(along),
             if *refuel == Some(true) {
                 " (refueling first)"
             } else {
@@ -2381,23 +2401,23 @@ pub(crate) fn describe_step(step: &Step) -> String {
             }
         ),
         Step::Cast {
-            point: Some(p), ..
+            point: Some(p), along, ..
         } => format!(
-            "Certify and cast to coordinates [{:.0}, {:.0}, {:.0}]",
-            p[0], p[1], p[2]
+            "Certify and cast to coordinates [{:.0}, {:.0}, {:.0}]{}",
+            p[0], p[1], p[2], with(along)
         ),
         Step::Cast {
             target_id: Some(id),
+            along,
             ..
-        } => format!("Certify and cast to target_id {id}"),
+        } => format!("Certify and cast to target_id {id}{}", with(along)),
         Step::LaidCast { system, point, along, .. } => {
             let to = match (system, point) {
                 (Some(name), _) => format!("system \"{name}\""),
                 (None, Some(p)) => format!("coordinates [{:.0}, {:.0}, {:.0}]", p[0], p[1], p[2]),
                 (None, None) => "nowhere".into(),
             };
-            let with = if along.is_empty() { String::new() } else { format!(" with {}", along.join(" and ")) };
-            format!("Lay 3 Cast Torches and cast to {to}{with}")
+            format!("Lay 3 Cast Torches and cast to {to}{}", with(along))
         }
         Step::Jump {
             gate_to: Some(g), ..
@@ -2827,7 +2847,7 @@ shade
 mission "Full Plain Text Coverage"
 format 1
 allow scopes observe, nav, ship, cargo, industry, combat
-allow actions set_module_online, static_cast, extract, wreck_round, kite_drill, shade
+allow actions set_module_online, static_cast, extract, wreck_round, kite_drill, shade, rename_ship, cast
 ---
 set_module_online "Cutting Laser" on
 set_module_online "Leap" online=false
@@ -2835,15 +2855,23 @@ static_cast assembly:"Field Caster"
 extract want=250 seconds=90 cast_away=true
 wreck_round room=120 standoff_m=3000 refuel=true fuel_floor_kg=250 min_fd_per_min=2.5 cast_over_m=500000 nearby_m=30000 repeat=true
 kite_drill weapon="Railgun" types="Frail Mycena" frail_only=true kills_wanted="Frail Mycena:2,Ostler:1" loot_kills=true room=40 slug_speed_mps=8000 hop_trigger_m=15000 leap_backoff=false abort_other_m=32000 break_on_lock=true offline_after=true move_up_m=250000 watch_s=420
+rename_ship "READY TO GO"
+cast point 1 2 3 along="First Pilot" refuel along:Second
 shade
 "#;
         let m = parse_mission_doc_str(src).unwrap();
-        assert_eq!(m.steps.len(), 7);
+        assert_eq!(m.steps.len(), 9);
         assert!(check_mission_permissions(&m).is_empty());
 
         let formatted = format_mission_text(&m).unwrap();
         let reparsed = parse_mission_doc_str(&formatted).unwrap();
         assert_eq!(mission_sha256(&m).unwrap(), mission_sha256(&reparsed).unwrap());
+        assert_eq!(step_required_scopes(&m.steps[6].step), ["observe", "ship"]);
+        assert!(matches!(&m.steps[7].step, Step::Cast { along, .. } if *along == ["First Pilot", "Second"]));
+        let told = explain_mission(&m, &LocalOverlay::default()).unwrap();
+        for line in ["Name the ship \"READY TO GO\"", "cast to coordinates [1, 2, 3] with First Pilot and Second"] {
+            assert!(told.contains(line), "{told}");
+        }
     }
 
     #[test]

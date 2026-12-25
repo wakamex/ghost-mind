@@ -555,6 +555,10 @@ pub(crate) struct LeapGame {
     pub gate_loads_s: VecDeque<f64>,
     /// The ship the pilot sits in, and another of theirs beside it.
     pub ship: OwnShip,
+    /// Every name that the ship was given, and when.
+    pub names: Vec<(f64, String)>,
+    /// What some of the `players` call their ships.
+    pub called: Vec<(&'static str, &'static str)>,
     pub other_ship: Option<OwnShip>,
     /// When the pilot changes ships by hand.
     pub boards_s: Vec<f64>,
@@ -849,6 +853,8 @@ impl LeapGame {
             aims: Vec::new(),
             fired_hot: 0,
             ship,
+            names: Vec::new(),
+            called: Vec::new(),
             other_ship: None,
             boards_s: Vec::new(),
             fuel_unknown_s: f64::NEG_INFINITY,
@@ -1757,7 +1763,8 @@ impl LeapGame {
             "list_ships" if !(self.players.is_empty() && self.raiders.is_empty() && self.laid.hulls.is_empty() && self.npcs.is_empty()) => {
                 let players = self.players_now().map(|(name, place)| {
                     let distance = norm(sub(place, self.position));
-                    json!({"ball_id": name, "pilot_name": name, "pilot_id": pilot_id(name), "npc": false,
+                    let ship = self.called.iter().find(|(pilot, _)| *pilot == name).map(|(_, ship)| ship);
+                    json!({"ball_id": name, "name": ship, "pilot_name": name, "pilot_id": pilot_id(name), "npc": false,
                         "distance": distance, "speed": null, "attacking_me": self.attackers.contains(&name)})
                 });
                 let hulls = self.laid.hulls.iter().map(|(name, distance)| {
@@ -1874,6 +1881,7 @@ impl LeapGame {
                 "in_space": true,
                 "ball_id": self.ball_id(),
                 "ship_item_id": self.ship.item_id,
+                "ship_name": self.names.last().map(|(_, name)| name),
                 "solar_system_id": match self.system_id() {
                     BEYOND => (self.laid.out_there)(command, args).unwrap_or_default(),
                     id => json!(id),
@@ -1943,6 +1951,10 @@ impl LeapGame {
                 {"label": "Inertia Modifier", "value": 2.1 * self.inertia_times}
             ]}]}),
             "get_cast_quote" => self.quote(self.cast_to(args)),
+            "rename_ship" => {
+                self.names.push((self.time_s, args["name"].as_str().unwrap().to_owned()));
+                json!({"issued": true, "name": args["name"], "pending": false})
+            }
             "directional_scan" if self.scanning => {
                 return Some(Err(anyhow!(GameError::new(-32000, "busy", "module busy"))));
             }

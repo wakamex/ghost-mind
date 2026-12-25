@@ -14,7 +14,7 @@ use crate::exec::cast::{
 };
 use crate::exec::leap::LONGEST_LOOK_M;
 use crate::exec::nav::{FLIGHTS_ASIDE, MULTIHOP_LEAP_MIN_M, fly_aside};
-use crate::exec::pace::{Patience, due_in};
+use crate::exec::pace::{FIRST_OBJECT, Patience, due_in, up_to};
 use crate::exec::route::come_to_rest;
 use crate::resolve::{count_cargo_qty, parse_vec3};
 use crate::runner::RunOptions;
@@ -72,8 +72,8 @@ impl Goal {
 /// Casts to another system or to a point from Torches in the hold, and ends when the ship is there. The point
 /// may be beyond the edge of the system. Flies aside first when something is in the line of the cast. Refuses
 /// before it lays the Torches when the cast would scatter too far, when there is no way back, or when a ship
-/// beside this one is not named in `along`. The star map knows the size of the systems the pilot has been to; for
-/// the others `size_ls` has to give it. Fails when a ship that is named did not come along.
+/// beside this one is not named in `along`, by its name or its pilot's. The star map knows the size of the systems the
+/// pilot has been to; for the others `size_ls` has to give it. Fails when a ship that is named did not come along.
 pub(crate) async fn execute_laid_cast(
     client: &mut impl GhostClient,
     system: Option<&str>,
@@ -142,10 +142,7 @@ pub(crate) async fn execute_laid_cast(
     if let Some(reason) = failure {
         bail!("cast landing failed for {}: {reason}", goal.label);
     }
-    let around = ships(client).await?;
-    if let Some(missing) = along.iter().find(|name| !around.iter().any(|ship| ship.0 == **name)) {
-        bail!("{missing} {LEFT_BEHIND} to {}", goal.label);
-    }
+    has_come_along(client, along, &goal.label, options).await?;
     let torches_left = count_cargo_qty(client, TORCH).await?;
     Ok(json!({"destination": goal.label, "along": along, "torches_left": torches_left, "legs": 1}))
 }
@@ -385,27 +382,67 @@ async fn check_way_back(
     ensure_fuel_for_return(client, label, 0.0, per_cast_kg, casts, from.fuel, options).await
 }
 
-/// Name and distance of every ship around.
-async fn ships(client: &mut impl GhostClient) -> Result<Vec<(String, f64)>> {
+/// The ships beside this one that a cast might take along, the nearest first.
+pub(crate) async fn ships_beside(client: &mut impl GhostClient) -> Result<Vec<Value>> {
     let listed = list_ships(client).await?;
-    let ships = listed["ships"].as_array().into_iter().flatten().map(|ship| {
-        let name = ship["name"].as_str().or_else(|| ship["type_name"].as_str()).unwrap_or("a ship");
-        (name.to_owned(), ship["distance"].as_f64().unwrap_or(0.0))
-    });
-    Ok(ships.collect())
+    let mut ships = listed["ships"].as_array().cloned().unwrap_or_default();
+    ships.retain(|ship| distance_m(ship) < BESIDE_M);
+    ships.sort_by(|a, b| distance_m(a).total_cmp(&distance_m(b)));
+    Ok(ships)
+}
+
+pub(crate) fn distance_m(ship: &Value) -> f64 {
+    ship["distance"].as_f64().unwrap_or(0.0)
+}
+
+/// Whether `name` is that of the ship or of its pilot.
+fn is_called(ship: &Value, name: &str) -> bool {
+    ["name", "pilot_name"].iter().any(|key| ship[key].as_str().is_some_and(|told| told.eq_ignore_ascii_case(name)))
+}
+
+/// The first of these ships that is not named in `along`.
+pub(crate) fn unnamed<'a>(ships: &'a [Value], along: &[String]) -> Option<&'a Value> {
+    ships.iter().find(|ship| !along.iter().any(|name| is_called(ship, name)))
+}
+
+/// The first in `along` who is not among these ships.
+pub(crate) fn missing<'a>(ships: &[Value], along: &'a [String]) -> Option<&'a str> {
+    along.iter().map(String::as_str).find(|name| !ships.iter().any(|ship| is_called(ship, name)))
+}
+
+/// Fails when somebody in `along` is not beside the ship after its cast. The game may list a ship a moment later than the
+/// first of what is there.
+pub(crate) async fn has_come_along(
+    client: &mut impl GhostClient,
+    along: &[String],
+    label: &str,
+    options: &RunOptions,
+) -> Result<()> {
+    if along.is_empty() {
+        return Ok(());
+    }
+    let wait = up_to(FIRST_OBJECT, options.poll_interval);
+    let mut patience = Patience::new(3, wait);
+    while let Some(name) = missing(&ships_beside(client).await?, along) {
+        if !patience.wait(client, &["object_added"], wait).await {
+            bail!("{name} {LEFT_BEHIND} to {label}");
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a cast when not exactly the ships in `along` are beside this one.
 async fn check_company(client: &mut impl GhostClient, label: &str, along: &[String]) -> Result<()> {
-    let mut beside = ships(client).await?;
-    beside.retain(|ship| ship.1 < BESIDE_M);
-    if let Some((name, distance_m)) = beside.iter().find(|ship| !along.contains(&ship.0)) {
+    let beside = ships_beside(client).await?;
+    if let Some(ship) = unnamed(&beside, along) {
+        let name = ship["name"].as_str().or_else(|| ship["type_name"].as_str()).unwrap_or("a ship");
         bail!(
-            "laid cast to {label} refused: {name} is {distance_m:.0} m away and might come along. Name it in \
-             `along`, or cast from more than {BESIDE_M:.0} m away"
+            "laid cast to {label} refused: {name} is {:.0} m away and might come along. Name it in \
+             `along`, or cast from more than {BESIDE_M:.0} m away",
+            distance_m(ship)
         );
     }
-    if let Some(name) = along.iter().find(|name| !beside.iter().any(|ship| ship.0 == **name)) {
+    if let Some(name) = missing(&beside, along) {
         bail!("laid cast to {label} refused: {name} is not within {BESIDE_M:.0} m");
     }
     Ok(())

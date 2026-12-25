@@ -99,6 +99,15 @@ pub(crate) async fn execute_set_module_online(
     Ok(json!({"module": resolved.type_name, "online": online, "result": result}))
 }
 
+/// Executes `Step::RenameShip`. A ship that has the name already is left alone.
+pub(crate) async fn execute_rename_ship(client: &mut impl GhostClient, name: &str) -> Result<Value> {
+    let ship = client.call("get_ship_state", json!({})).await?;
+    if ship["ship_name"].as_str() != Some(name) {
+        client.call("rename_ship", json!({"name": name})).await?;
+    }
+    Ok(json!({"name": name}))
+}
+
 /// Executes `Step::Install`.
 pub(crate) async fn execute_install(
     client: &mut impl GhostClient,

@@ -11,6 +11,9 @@ use gmind_client::WALLET_COMMANDS;
 use serde::Serialize;
 use std::fmt;
 
+/// The longest name that the game takes for a ship.
+const MAX_SHIP_NAME: usize = 20;
+
 /// Commands that gmind unconditionally forbids in raw `{"do": "call", ...}` steps even when
 /// `--allow-raw-call` is enabled: Sigils 0.8.3.0's `self_destruct`, and what signs or pays with the player's wallet.
 pub fn is_forbidden_raw_command(command: &str) -> bool {
@@ -247,6 +250,17 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     });
                 }
             }
+            Step::RenameShip { name } => {
+                let is_too_long = name.chars().count() > MAX_SHIP_NAME;
+                if name.trim().is_empty() || is_too_long || name.chars().any(char::is_control) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "ship_name".into(),
+                        message: format!("rename_ship takes 1 to {MAX_SHIP_NAME} visible characters, not {name:?}"),
+                    });
+                }
+            }
             Step::Craft {
                 module, module_id, ..
             } => {
@@ -287,7 +301,7 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 target_id,
                 point,
                 gate_to,
-                refuel: _,
+                ..
             } => {
                 if target_id.is_none() && point.is_none() && gate_to.is_none() {
                     diagnostics.push(Diagnostic {
@@ -492,6 +506,7 @@ fn ends_in_safe_cover(steps: &[MissionStep]) -> bool {
             | Step::Use { .. }
             | Step::Refuel { .. }
             | Step::SetModuleOnline { .. }
+            | Step::RenameShip { .. }
             | Step::SetAssemblyPower { .. }
             | Step::SetAssemblyModuleOnline { .. } => {}
             _ => shaded = false,
@@ -540,6 +555,18 @@ mod tests {
 
     fn lint_str(input: &str, options: LintOptions) -> LintReport {
         lint_steps(parse_mission_str(input).unwrap(), options)
+    }
+
+    #[test]
+    fn a_ship_gets_only_a_name_that_the_game_takes() {
+        for (name, errors) in
+            [("A", 0), ("AAAA BBBB CCCC DDDDE", 0), ("AAAA BBBB CCCC DDDDEF", 1), ("", 1), ("  ", 1), ("A\tB", 1)]
+        {
+            let step = serde_json::json!([{"do": "rename_ship", "name": name}]).to_string();
+            let report = lint_str(&step, LintOptions::default());
+            let found = report.diagnostics.iter().filter(|found| found.code == "ship_name").count();
+            assert_eq!((found, report.has_errors()), (errors, errors > 0), "{name:?}");
+        }
     }
 
     #[test]
@@ -610,5 +637,8 @@ mod tests {
         let report = lint_str(raw, LintOptions { strict: false });
         assert_eq!(report.error_count(), 0);
         assert!(report.diagnostics.iter().any(|d| d.code == "unshaded_end"));
+        // Another name leaves the ship where it is.
+        let raw = r#"[{"do": "shade"}, {"do": "rename_ship", "name": "Example"}]"#;
+        assert!(lint_str(raw, LintOptions { strict: false }).diagnostics.is_empty());
     }
 }

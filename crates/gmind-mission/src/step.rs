@@ -239,6 +239,10 @@ pub enum Step {
         #[serde(default = "default_true")]
         online: bool,
     },
+    RenameShip {
+        #[schemars(length(min = 1, max = 20))]
+        name: String,
+    },
     Craft {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         module: Option<ModuleTarget>,
@@ -265,6 +269,8 @@ pub enum Step {
         gate_to: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refuel: Option<bool>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        along: Vec<String>,
     },
     LaidCast {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -522,6 +528,7 @@ impl Step {
             Step::InstallExterior { .. } => "install_exterior",
             Step::Uninstall { .. } => "uninstall",
             Step::SetModuleOnline { .. } => "set_module_online",
+            Step::RenameShip { .. } => "rename_ship",
             Step::Craft { .. } => "craft",
             Step::FinishOrders { .. } => "finish_orders",
             Step::Cast { .. } => "cast",
@@ -777,6 +784,12 @@ pub const STEP_DOCS: &[StepDoc] = &[
         summary: "Bring a fitted module online or offline by type name",
     },
     StepDoc {
+        kind: "rename_ship",
+        executable: true,
+        fields: "name",
+        summary: "Give the ship another name, of at most 20 characters, which everybody near sees beside it",
+    },
+    StepDoc {
         kind: "call",
         executable: true,
         fields: "command, arguments?, shield_drop_ok?",
@@ -797,7 +810,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "cast",
         executable: true,
-        fields: "gate_to | point | target_id, refuel?",
+        fields: "gate_to | point | target_id, refuel?, along?",
         summary: "Quote, certify with ghost-world safety_filter, plot, commit, and land a cast",
     },
     StepDoc {

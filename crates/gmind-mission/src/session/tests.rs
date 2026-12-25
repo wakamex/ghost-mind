@@ -71,8 +71,10 @@ async fn the_ship_gets_the_name_that_the_overlay_wants() {
     for (wanted, renames) in [(None, 0), (Some(" "), 0), (Some("Example"), 1)] {
         let mut game = LeapGame::new([172.0e9, 0.0, 0.0], [0.0; 3], 0.0);
         let overlay = LocalOverlay { preferred_ship_name: wanted.map(str::to_owned), ..LocalOverlay::default() };
-        begin(&mut game, &config, &overlay).await;
-        assert_eq!(game.calls.get("rename_ship").copied().unwrap_or(0), renames, "{wanted:?}");
+        for _ in 0..2 {
+            begin(&mut game, &config, &overlay).await;
+            assert_eq!(game.names.len(), renames, "{wanted:?}");
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3955,6 +3957,32 @@ async fn a_mission_goes_on_beside_friends_until_one_of_them_hits_the_ship() {
         assert!(is_right, "{tag}: left after {left_s:?} s, not {leaves_s:?}");
         assert_eq!(named(&log, "mission_done").len(), 1, "{tag}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_passenger_stays_beside_the_ship_that_takes_it_along_and_its_name_tells_when_it_is_there() {
+    const SIGNAL: &str = "READY TO GO";
+    let mission = format!(
+        r#"[{{"do": "travel", "target": {{"assembly": "Barge"}}, "gap": 30}}, {{"do": "rename_ship", "name": "{SIGNAL}"}},
+            {{"do": "wait", "seconds": 60}}, {{"do": "rename_ship", "name": "Old Name"}}]"#
+    );
+    let (mut game, _) = game_at_rest();
+    (game.tribe, game.called) = (Some(vec!["Mate"]), vec![("Mate", "Barge")]);
+    game.players = vec![("Mate", add(game.position, [2_000.0, 0.0, 0.0]), [0.0; 3])];
+    // The other one's cast takes both away into weak sunlight while this one waits.
+    game.later = vec![(80.0, |game| {
+        assert_eq!(game.names.last().map(|(_, name)| name.as_str()), Some(SIGNAL));
+        (game.position[2], game.players[0].1[2]) = (5.0e10, 5.0e10);
+        (game.landed_s, game.sun_k, game.sunny_k) = (game.time_s, 100.0, 120.0);
+    })];
+    let (_, log) = watch_game(&mut game, "passenger", 150, Some(&mission)).await;
+    assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_error"));
+    let gap_m = norm(sub(game.position, game.players[0].1));
+    assert!((20.0..60.0).contains(&gap_m), "{gap_m:.0} m away");
+    let [(there_s, signal), (over_s, old)] = game.names.as_slice() else { panic!("{:?}", game.names) };
+    assert_eq!((signal.as_str(), old.as_str()), (SIGNAL, "Old Name"));
+    assert!((60.0..64.0).contains(&(over_s - there_s)), "from {there_s:.0} to {over_s:.0} s");
+    assert_eq!((game.flown_from.len(), game.engaged.len(), game.casts.len()), (1, 0, 0));
 }
 
 #[tokio::test(start_paused = true)]

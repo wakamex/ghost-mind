@@ -10,7 +10,9 @@ use crate::exec::cast::execute_cast;
 use crate::exec::combat::FightTrack;
 use crate::exec::craft::is_no_active_job_error;
 use crate::exec::dock::{FuelWanted, docked, execute_refuel, is_full_hold_error, see_emptied, undock};
-use crate::exec::fit::{execute_install, execute_install_exterior, execute_set_module_online};
+use crate::exec::fit::{
+    execute_install, execute_install_exterior, execute_rename_ship, execute_set_module_online,
+};
 use crate::exec::flight::fly_object_guarded;
 use crate::exec::gun_power::GunPower;
 use crate::exec::harvest::RocksSeen;
@@ -105,6 +107,8 @@ pub struct RunOptions {
     pub exempt_from_bingo: bool,
     /// Lets casts go although they take somebody along, because the ship is in danger where it is.
     pub is_fleeing: bool,
+    /// The ships that the cast of this step has to take along, by their names or those of their pilots.
+    pub along: Vec<String>,
     /// Optional local `ghost.duel_policy.v1` uncertainty-band duel policy, by which `when_attacked = "defend"` in the
     /// overlay fights back.
     pub duel_policy: Option<Arc<DuelPolicy>>,
@@ -146,6 +150,7 @@ impl Default for RunOptions {
             active_goal_id: None,
             exempt_from_bingo: false,
             is_fleeing: false,
+            along: Vec::new(),
             duel_policy: None,
             faces: Arc::default(),
             rocks_seen: Arc::default(),
@@ -576,6 +581,7 @@ pub(crate) async fn execute_step(
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
             on_heap(|| execute_set_module_online(client, module, *online, &mut ctx)).await?
         }
+        Step::RenameShip { name } => execute_rename_ship(client, name).await?,
         Step::Dock { target, take, stay } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             on_heap(|| crate::exec::dock::execute_dock(client, target, *take, *stay, &mut ctx)).await?
@@ -628,7 +634,9 @@ pub(crate) async fn execute_step(
             point,
             target_id,
             refuel,
+            along,
         } => {
+            let options = &RunOptions { along: along.clone(), ..options.clone() };
             on_heap(|| execute_cast(
                 client,
                 gate_to.as_deref(),

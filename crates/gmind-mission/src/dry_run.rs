@@ -215,6 +215,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "online": online,
             })
         }
+        Step::RenameShip { name } => json!({"action": "rename_ship", "name": name}),
         Step::Install { module_type } => json!({"action": "install_module", "type": module_type}),
         Step::InstallExterior {
             module_type,
@@ -228,7 +229,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             point,
             target_id,
             refuel,
-            ..
+            along,
         } => {
             let dest = if let Some(g) = gate_to {
                 let gate = resolve_stargate(client, g).await?;
@@ -238,7 +239,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             } else {
                 json!({"target_id": target_id})
             };
-            json!({"action": "cast", "destination": dest, "refuel": refuel})
+            json!({"action": "cast", "destination": dest, "refuel": refuel, "along": along})
         }
         Step::LaidCast { system, point, size_ls, along } => {
             json!({"action": "laid_cast", "system": system, "point": point, "size_ls": size_ls, "along": along})
@@ -454,15 +455,20 @@ mod tests {
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
         let harvest = json!({"do": "harvest", "kind": "Silicate", "yields": {"Silicate": 1}, "stock": 9});
         let options = RunOptions { dry_run: true, ..RunOptions::default() };
+        let to_point = json!({"do": "cast", "point": [9.0e9, 0.0, 0.0], "along": ["Friend"]});
         for (steps, unseen) in [
-            (json!([{"do": "cast", "point": [9.0e9, 0.0, 0.0]}, harvest, {"do": "wait", "seconds": 5}]), Some([false, true, false])),
+            (json!([to_point, harvest, {"do": "wait", "seconds": 5}]), Some([false, true, false])),
             // Here is no such rock.
             (json!([harvest]), None),
         ] {
             let steps = parse_mission_str(&steps.to_string()).unwrap();
             let told = run_mission(&mut game, &steps, &options).await;
             match unseen {
-                Some(unseen) => assert_eq!(told.unwrap().steps.iter().map(|step| step.detail["unseen"] == true).collect::<Vec<_>>(), unseen),
+                Some(unseen) => {
+                    let told: Vec<_> = told.unwrap().steps.into_iter().map(|step| step.detail).collect();
+                    assert_eq!(told.iter().map(|step| step["unseen"] == true).collect::<Vec<_>>(), unseen);
+                    assert_eq!(told[0]["along"], json!(["Friend"]));
+                }
                 None => assert!(told.is_err()),
             }
         }

@@ -714,6 +714,7 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                 | Step::InstallExterior { .. }
                 | Step::Uninstall { .. }
                 | Step::SetModuleOnline { .. }
+                | Step::RenameShip { .. }
                 | Step::SetAssemblyPower { .. }
                 | Step::SetAssemblyModuleOnline { .. } => ResourceSlot::ShipSystem,
                 Step::Cast { .. } | Step::LaidCast { .. } | Step::StaticCast { .. } => ResourceSlot::CastSlot,

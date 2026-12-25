@@ -32,6 +32,7 @@ use crate::duel::{DuelAssessment, DuelPolicy, InFightLensTracker, WhenAttacked};
 use crate::exec::Progress;
 use crate::exec::cast::CAUGHT_BY_OTHERS;
 use crate::exec::combat::NO_TARGET;
+use crate::exec::fit::execute_rename_ship;
 use crate::exec::gun_power::gun_switch;
 use crate::exec::harvest::summarize_harvest_site_snapshot;
 use crate::exec::laid_cast::LEFT_BEHIND;
@@ -517,11 +518,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Gives the ship the name that the overlay wants for it.
     async fn rename_ship(&mut self) {
-        if let Some(name) = self.options.overlay.preferred_ship_name.as_deref().filter(|name| !name.trim().is_empty())
-            && let Ok(ship) = self.client.call("get_ship_state", json!({})).await
-            && ship["ship_name"].as_str() != Some(name)
-        {
-            let _ = self.client.call("rename_ship", json!({"name": name})).await;
+        if let Some(name) = self.options.overlay.preferred_ship_name.as_deref().filter(|name| !name.trim().is_empty()) {
+            let _ = execute_rename_ship(self.client, name).await;
         }
     }
 
