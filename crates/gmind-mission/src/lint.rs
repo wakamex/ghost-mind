@@ -7,13 +7,15 @@
 use crate::mission::{Mission, check_mission_permissions};
 use crate::step::{MissionStep, Step};
 use anyhow::{Result, ensure};
+use gmind_client::WALLET_COMMANDS;
 use serde::Serialize;
 use std::fmt;
 
 /// Commands that gmind unconditionally forbids in raw `{"do": "call", ...}` steps even when
-/// `--allow-raw-call` is enabled (for example Sigils 0.8.3.0's `self_destruct`).
+/// `--allow-raw-call` is enabled: Sigils 0.8.3.0's `self_destruct`, and what signs or pays with the player's wallet.
 pub fn is_forbidden_raw_command(command: &str) -> bool {
-    command.trim().eq_ignore_ascii_case("self_destruct")
+    let mut forbidden = ["self_destruct"].iter().chain(&WALLET_COMMANDS);
+    forbidden.any(|forbidden| command.trim().eq_ignore_ascii_case(forbidden))
 }
 
 /// Diagnostic severity emitted by the mission linter.

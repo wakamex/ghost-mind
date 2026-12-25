@@ -6,7 +6,7 @@
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -663,6 +663,8 @@ struct FakeControl {
     free_at: Option<Instant>,
     /// Whether the ship is on a flight. It gets nowhere, and ends only with the control.
     flies: bool,
+    /// The messages that the wallet has signed.
+    signed: Vec<String>,
 }
 
 /// The fake game's answer to one framed message.
@@ -685,6 +687,16 @@ fn answer(msg: Value, loss: ControlLoss, control: &Mutex<FakeControl>) -> Value 
             .collect();
     }
 
+    if msg["params"]["command"] == "sign_dapp_message" {
+        let mut c = control.lock().unwrap();
+        let (is_free, lease) = (c.claims == 0 || c.free_at.is_some(), format!("lease-{}", c.claims));
+        if is_free || msg["params"]["control"] == json!({"controller_id": "gmind-daemon", "lease": lease}) {
+            c.signed.push(msg["params"]["arguments"]["message"].as_str().unwrap().to_owned());
+            return json!({"jsonrpc": "2.0", "id": msg["id"], "result": {"signature": "by the wallet"}});
+        }
+        let refusal = json!({"code": -32001, "message": "Another writer has it.", "data": {"code": "control_busy"}});
+        return json!({"jsonrpc": "2.0", "id": msg["id"], "error": refusal});
+    }
     let is_order = matches!(msg["params"]["command"].as_str(), Some("fly_to" | "stop"));
     if msg["method"] == "call" && !(is_order && msg["params"]["control"].is_null()) {
         return json!({"jsonrpc": "2.0", "id": msg["id"], "result": read(&msg["params"])});
@@ -822,6 +834,16 @@ impl Drop for FakeGame {
     }
 }
 
+/// A program that ends with its test, also when that fails.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Runs the daemon until it loses control, and checks that it starts a fresh session and claims control again once
 /// the other program lets go.
 async fn daemon_regains_control_after(loss: ControlLoss, name: &str) {
@@ -835,7 +857,7 @@ async fn daemon_regains_control_after(loss: ControlLoss, name: &str) {
     }
     let stack = "format = 1\n[[missions]]\nid = \"flight\"\npriority = 2\npath = \"flight.json\"\n";
     std::fs::write(home.join("stack"), stack).unwrap();
-    let mut daemon = daemon.spawn().unwrap();
+    let daemon = Running(daemon.spawn().unwrap());
 
     let sessions = || {
         let text = std::fs::read_to_string(&log).unwrap_or_default();
@@ -860,8 +882,7 @@ async fn daemon_regains_control_after(loss: ControlLoss, name: &str) {
     while Instant::now() < deadline && (sessions() < 2 || game.claims() < 2) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let _ = daemon.kill();
-    let _ = daemon.wait();
+    drop(daemon);
     assert_eq!((sessions(), game.claims()), (2, 2), "sessions started and leases granted");
 }
 
@@ -873,6 +894,41 @@ async fn daemon_regains_control_after_its_watchdog_gave_it_up() {
 #[tokio::test(flavor = "multi_thread")]
 async fn daemon_regains_control_after_another_program_took_it() {
     daemon_regains_control_after(ControlLoss::TakenOver, "taken").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wallet_signs_for_the_command_line_while_the_daemon_flies() {
+    let game = FakeGame::start(ControlLoss::Never, "wallet");
+    let call = |command: &str, arguments: Value| {
+        let out = game.gmind().args(["call", command, &arguments.to_string()]).output().unwrap();
+        (out.status.success(), String::from_utf8([out.stdout, out.stderr].concat()).unwrap())
+    };
+    let signs = |message: &str| {
+        let (went, said) = call("sign_dapp_message", json!({"message": message}));
+        assert!(went && said.contains("by the wallet"), "{said}");
+    };
+    signs("at rest");
+
+    let mut daemon = game.gmind();
+    daemon.args(["daemon", "run"]);
+    for file in ["stack", "control", "status", "atlas", "overlay"] {
+        daemon.arg(format!("--{file}")).arg(game.home.join(file));
+    }
+    let stack = "format = 1\n[[missions]]\nid = \"flight\"\npriority = 2\npath = \"flight.json\"\n";
+    std::fs::write(game.home.join("stack"), stack).unwrap();
+    let daemon = Running(daemon.spawn().unwrap());
+    let flies = || game.control.lock().unwrap().flies;
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline && !flies() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    signs("in flight");
+    signs("again");
+    let (went, said) = call("stop", json!({}));
+    assert!(!went && said.contains("control_required"), "only the wallet's commands borrow the lease: {said}");
+    assert!(flies() && game.claims() == 1, "the flight goes on");
+    drop(daemon);
+    assert_eq!(game.control.lock().unwrap().signed, ["at rest", "in flight", "again"]);
 }
 
 #[cfg(feature = "comms")]
@@ -896,7 +952,7 @@ async fn the_daemon_shows_the_ship_to_those_whom_its_owner_names() {
     for file in ["control", "status", "atlas", "overlay"] {
         daemon.arg(format!("--{file}")).arg(game.home.join(file));
     }
-    let mut daemon = daemon.spawn().unwrap();
+    let daemon = Running(daemon.spawn().unwrap());
     let shown = || {
         let text = std::fs::read_to_string(&log).unwrap_or_default();
         let mut records = text.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok());
@@ -906,8 +962,7 @@ async fn the_daemon_shows_the_ship_to_those_whom_its_owner_names() {
     while Instant::now() < deadline && shown().is_none() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let _ = daemon.kill();
-    let _ = daemon.wait();
+    drop(daemon);
     let shown = shown().expect("the daemon tells to whom it shows the ship")["payload"].take();
     // His relay cannot be reached.
     assert_eq!(shown["to"], "bob");

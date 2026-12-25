@@ -3,12 +3,14 @@
 use crate::catalog::time_limit;
 use crate::events::EventFeed;
 use crate::registry::{Endpoint, Instance, process_in_front};
+use crate::secret_file::{read_sealed_secret, write_sealed_secret};
 use crate::token_store::TokenRecord;
 use crate::traits::{GameError, GhostClient, Kept, MAX_BATCH_CALLS, rate_limit_wait, room_wait};
 use crate::transport::Transport;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -44,6 +46,8 @@ pub struct Client {
     transport: Option<Transport>,
     auth: Option<Value>,
     control: Arc<Mutex<Option<Value>>>,
+    /// Where it lends its lease, and borrows that of another program.
+    lease_file: Option<PathBuf>,
     next_id: u64,
     events: Option<Arc<EventFeed>>,
     events_seen: u64,
@@ -70,6 +74,7 @@ impl Client {
             endpoint,
             auth: None,
             control: Arc::default(),
+            lease_file: None,
             next_id: 1,
             events: None,
             events_seen: 0,
@@ -92,6 +97,7 @@ impl Client {
         Ok(Self {
             auth: self.auth.clone(),
             control: Arc::clone(&self.control),
+            lease_file: self.lease_file.clone(),
             events: self.events.clone(),
             events_seen: self.events_seen,
             kept: self.kept.clone(),
@@ -219,10 +225,7 @@ impl Client {
     /// Runs one catalog command, attaching the held writer lease when present and retrying
     /// transient rate limits.
     pub async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
-        let mut params = json!({"command": command, "arguments": arguments});
-        if let Some(control) = self.lease() {
-            params["control"] = control;
-        }
+        let params = self.under_lease(command, arguments);
         let mut attempts = 0u8;
         loop {
             match self.request("call", params.clone()).await {
@@ -237,6 +240,14 @@ impl Client {
                 other => return other,
             }
         }
+    }
+
+    fn under_lease(&self, command: &str, arguments: Value) -> Value {
+        let mut params = json!({"command": command, "arguments": arguments});
+        if let Some(control) = self.lease() {
+            params["control"] = control;
+        }
+        params
     }
 
     /// Runs 1 to 16 read-only catalog calls as one JSON-RPC batch array frame and returns each
@@ -383,12 +394,11 @@ impl Client {
         let Err(error) = answer else {
             return Ok(false);
         };
-        let refusal = error.downcast_ref::<GameError>().map(|refusal| refusal.reason.contains("control"));
-        let Some(ran_out) = refusal else {
+        if !error.is::<GameError>() {
             return Err(error);
-        };
+        }
         // The client that acts may have given the lease back meanwhile, and may have claimed the next one.
-        if !ran_out || lease.is_none() || self.lease() != lease {
+        if !is_about_lease(&error) || lease.is_none() || self.lease() != lease {
             return Ok(false);
         }
         let claimed = self.claim(controller_id, ttl_seconds).await;
@@ -410,7 +420,8 @@ impl Client {
 
     /// Releases the writer lease if held.
     pub async fn release(&mut self) -> Result<()> {
-        let held = self.held().take();
+        let held = self.lease();
+        self.forget_lease();
         if let Some(control) = held {
             self.request("control_release", json!({"control": control}))
                 .await?;
@@ -420,7 +431,11 @@ impl Client {
 
     /// Drops the local lease record without notifying the game client.
     pub fn forget_lease(&mut self) {
-        *self.held() = None;
+        if self.held().take().is_some()
+            && let Some(file) = &self.lease_file
+        {
+            let _ = std::fs::remove_file(file);
+        }
     }
 
     /// Returns the currently held lease object, if any.
@@ -430,7 +445,41 @@ impl Client {
 
     /// Adopts a lease object obtained on another connection.
     pub fn adopt_lease(&mut self, control: Value) {
+        if let Some(file) = &self.lease_file {
+            let _ = write_sealed_secret(file, LEASE_ENTROPY, control.to_string().as_bytes());
+        }
         *self.held() = Some(control);
+    }
+
+    /// Lends the lease through this file while it has one, to other commands of the same user, and borrows it there.
+    pub fn lend_through(&mut self, lease_file: PathBuf) {
+        self.lease_file = Some(lease_file);
+    }
+
+    /// Runs one of the [`WALLET_COMMANDS`](crate::WALLET_COMMANDS), also while another program with the same pairing flies
+    /// the ship: under the lease that it lends, and on this connection, so that it need not wait for the answer. The
+    /// command goes out again only when the game has refused it because of the lease, and so has not carried it out.
+    pub async fn call_beside_flight(&mut self, command: &str, arguments: Value) -> Result<Value> {
+        for _ in 0..CHANGES_OF_LEASE {
+            let refused = match self.request("call", self.under_lease(command, arguments.clone())).await {
+                Err(error) if is_about_lease(&error) => error,
+                Err(error) if !error.is::<GameError>() => {
+                    return Err(error.context(format!(
+                        "whether the game has carried out {command} is not known: look before you send it again"
+                    )));
+                }
+                outcome => return outcome,
+            };
+            // The one that flies may just have given the lease back, or may have the next one.
+            let had = self.lease();
+            let lent = self.lease_file.as_ref().and_then(|file| read_sealed_secret(file, LEASE_ENTROPY).ok());
+            let lent = lent.and_then(|lease| serde_json::from_slice(&lease).ok());
+            if had == lent {
+                return Err(refused);
+            }
+            *self.held() = lent;
+        }
+        bail!("control of the ship changed hands each time, so {command} did not go out")
     }
 
     /// Lets `wait_event` end when an event arrives on `feed`, which another connection fills.
@@ -503,6 +552,15 @@ const NO_CONNECTION: &str = "the connection was closed, because the game had not
 /// Times `call_batch` resends rate-limited reads. A refusal that tells neither a wait nor a rate costs about
 /// 2 s, so three keep a daemon tick well inside its 10 s lease heartbeat.
 const BATCH_RATE_LIMIT_RETRIES: usize = 3;
+
+/// How often a command goes out anew because the lease has changed since.
+const CHANGES_OF_LEASE: usize = 5;
+const LEASE_ENTROPY: &[u8] = b"gmind writer lease v1";
+
+/// Whether the game refused a call because of the writer lease, and so did nothing.
+fn is_about_lease(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<GameError>().is_some_and(|refusal| refusal.reason.contains("control"))
+}
 
 /// The game closes a connection that has been idle for 30 s.
 const KEEPALIVE: Duration = Duration::from_secs(10);
@@ -1249,5 +1307,116 @@ mod unix_tests {
         assert!(recv_err.to_string().contains("exceeding the 1048576 byte limit"));
 
         server.await.unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use tokio::net::UnixListener;
+
+    fn lease(name: &str) -> Value {
+        json!({"controller_id": "gmind-daemon", "lease": name})
+    }
+
+    /// Plays a game that greets a program and then takes one message after the other. `answer` checks what each of them
+    /// says and tells what the game makes of it, or an error by its code. Without an answer the connection ends.
+    async fn play<T>(game: &Path, turns: &[T], answer: impl Fn(&T, &Value) -> Option<Result<Value, String>>) {
+        let game = UnixListener::bind(game).unwrap();
+        let mut program = Transport::of(game.accept().await.unwrap().0);
+        let hello = program.read_json().await.unwrap();
+        program.write_json(&json!({"id": hello["id"], "result": {"protocol": 1}})).await.unwrap();
+        for turn in turns {
+            let message = program.read_json().await.unwrap();
+            let reply = match answer(turn, &message["params"]) {
+                Some(Ok(result)) => json!({"id": message["id"], "result": result}),
+                Some(Err(code)) => json!({"id": message["id"], "error": {"code": -1, "data": {"code": code}}}),
+                None => return,
+            };
+            program.write_json(&reply).await.unwrap();
+        }
+        assert!(program.read_json().await.is_err(), "the program has said more than expected");
+    }
+
+    #[tokio::test]
+    async fn a_wallet_command_goes_out_again_only_when_the_game_refused_the_lease() {
+        // What is lent at first; under which lease the command comes each time, and what the game makes of it; what the
+        // one who sent it hears.
+        type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+        let cases: [Case; 9] = [
+            ("", &[("", "signed")], "signed"),
+            ("now", &[("", "wallet_refused")], "wallet_refused"),
+            ("now", &[("", "control_busy"), ("now", "signed")], "signed"),
+            // The pilot gets another lease meanwhile.
+            ("old", &[("", "control_busy"), ("old", "control_busy, now"), ("now", "signed")], "signed"),
+            // The pilot is a program that lends nothing.
+            ("", &[("", "control_busy")], "control_busy"),
+            ("old", &[("", "control_busy"), ("old", "control_busy")], "control_busy"),
+            ("now", &[("", "control_busy"), ("now", "wallet_refused")], "wallet_refused"),
+            ("now", &[("", "control_busy"), ("now", "rate_limited")], "rate_limited"),
+            ("now", &[("", "control_busy"), ("now", "silence")], "whether the game has carried out sign_dapp_message"),
+        ];
+        let hello = json!({"message": "hello"});
+        for (at_first, turns, heard) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (socket, file) = (dir.path().join("game"), dir.path().join("pilot.lease"));
+            let lend = |name| write_sealed_secret(&file, LEASE_ENTROPY, lease(name).to_string().as_bytes()).unwrap();
+            if !at_first.is_empty() {
+                lend(at_first);
+            }
+            let game = play(&socket, turns, |(under, makes_of_it), params| {
+                let control = if under.is_empty() { Value::Null } else { lease(under) };
+                assert_eq!((&params["arguments"], &params["control"]), (&hello, &control));
+                match makes_of_it.split_once(", ") {
+                    Some((refuses, next)) => {
+                        lend(next);
+                        Some(Err(refuses.to_owned()))
+                    }
+                    None if *makes_of_it == "silence" => None,
+                    None if *makes_of_it == "signed" => Some(Ok(json!("signed"))),
+                    None => Some(Err((*makes_of_it).to_owned())),
+                }
+            });
+            let signs = async {
+                tokio::task::yield_now().await;
+                let mut program = Client::connect_unix(&socket).await.unwrap();
+                program.lend_through(file.clone());
+                program.call_beside_flight("sign_dapp_message", hello.clone()).await
+            };
+            let ((), outcome) = tokio::join!(game, signs);
+            let told = outcome.map_or_else(|error| format!("{error:#}"), |signed| signed.as_str().unwrap().to_owned());
+            assert!(told.starts_with(heard), "\"{told}\", and not \"{heard}\"");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lease_is_lent_for_as_long_as_it_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, file) = (dir.path().join("game"), dir.path().join("pilot.lease"));
+        let lent = || serde_json::from_slice::<Value>(&read_sealed_secret(&file, LEASE_ENTROPY).unwrap()).unwrap();
+        let claim = json!({"controller_id": "gmind-daemon", "ttl_seconds": 30});
+        let turns = [
+            (claim.clone(), Ok(json!({"lease": "first"}))),
+            (json!({"control": lease("first"), "ttl_seconds": 30}), Err("control_required".to_owned())),
+            (claim, Ok(json!({"lease": "second"}))),
+            (json!({"control": lease("second")}), Ok(json!({}))),
+        ];
+        let game = play(&socket, &turns, |(says, answer), params| {
+            assert_eq!(params, says);
+            Some(answer.clone())
+        });
+        let pilot = async {
+            tokio::task::yield_now().await;
+            let mut pilot = Client::connect_unix(&socket).await.unwrap();
+            pilot.lend_through(file.clone());
+            pilot.claim("gmind-daemon", 30).await.unwrap();
+            assert_eq!(lent(), lease("first"));
+            assert!(pilot.keep_alive("gmind-daemon", 30).await.unwrap(), "it had run out");
+            assert_eq!(lent(), lease("second"));
+            pilot.release().await.unwrap();
+            assert!(!file.exists());
+        };
+        tokio::join!(game, pilot);
     }
 }

@@ -40,6 +40,10 @@ pub(crate) fn time_limit(asked: &str) -> Duration {
     Duration::from_secs(seconds + 5)
 }
 
+/// Commands that need the player's wallet and nothing of the ship, so they may go out beside a flight. They sign or pay
+/// without asking the player, so no mission may use them.
+pub const WALLET_COMMANDS: [&str; 3] = ["exchange_currency", "sign_dapp_message", "sign_dapp_transaction"];
+
 /// The commands of the game by the scope that a pairing needs for them, as its `available_commands` names it.
 const COMMANDS_OF: [(&str, &str); 13] = [
     (

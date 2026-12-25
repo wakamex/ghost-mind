@@ -1164,40 +1164,26 @@ async fn sigils_refuel_prefers_higher_impulse_d_fuel_and_falls_back_to_array_sta
 }
 
 #[tokio::test]
-async fn sigils_self_destruct_raw_call_is_unconditionally_refused_in_lint_and_runner() {
+async fn no_mission_destroys_the_ship_or_uses_the_wallet_through_a_raw_call() {
     use crate::lint::{LintOptions, lint_steps};
 
-    let steps = parse_mission_str(r#"[{"do": "call", "command": "self_destruct", "arguments": {}}]"#)
-        .unwrap();
-    let report = lint_steps(steps.clone(), LintOptions { strict: false });
-    assert!(
-        report.has_errors()
-            && report
-                .diagnostics
-                .iter()
-                .any(|d| d.code == "forbidden_command"),
-        "lint must emit a hard error for self_destruct even without --strict"
-    );
+    for command in ["self_destruct", "sign_dapp_message", "sign_dapp_transaction", "exchange_currency"] {
+        let steps = json!([{"do": "call", "command": command, "arguments": {}}]).to_string();
+        let steps = parse_mission_str(&steps).unwrap();
+        let report = lint_steps(steps.clone(), LintOptions { strict: false });
+        assert!(
+            report.has_errors() && report.diagnostics.iter().any(|d| d.code == "forbidden_command"),
+            "lint must emit a hard error for {command} even without --strict"
+        );
 
-    let mut client = MockClient::new();
-    seed_real_stillness_combat_env(&mut client, true);
-    client.set_default("list_ships", json!({"count": 0, "ships": []}));
-    let err = run_mission(
-        &mut client,
-        &steps,
-        &RunOptions {
-            allow_raw_call: true,
-            poll_interval: Duration::ZERO,
-            ..RunOptions::default()
-        },
-    )
-    .await
-    .expect_err("runner must refuse self_destruct even with allow_raw_call=true");
-    assert!(format!("{err:#}").contains("unconditionally forbidden"), "{err:#}");
-    assert!(
-        !client.history().iter().any(|c| c.command == "self_destruct"),
-        "self_destruct must never reach GhostClient::call"
-    );
+        let mut client = MockClient::new();
+        seed_real_stillness_combat_env(&mut client, true);
+        client.set_default("list_ships", json!({"count": 0, "ships": []}));
+        let options = RunOptions { allow_raw_call: true, poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let err = run_mission(&mut client, &steps, &options).await.unwrap_err();
+        assert!(format!("{err:#}").contains("unconditionally forbidden"), "{err:#}");
+        assert!(!client.history().iter().any(|c| c.command == command), "{command} must never reach the game");
+    }
 }
 
 #[tokio::test]

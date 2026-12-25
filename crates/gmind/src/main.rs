@@ -6,8 +6,8 @@ use crate::connections::{Connections, DeadMan};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use gmind_client::{
-    CatalogSchema, Client, DEFAULT_SCOPES, Endpoint, Instance, InstanceStatus, app_root,
-    default_token_dir, instances, load_token, registry_dir, save_token, scan_registry,
+    CatalogSchema, Client, DEFAULT_SCOPES, Endpoint, Instance, InstanceStatus, WALLET_COMMANDS, app_root,
+    default_token_dir, instances, lease_file, load_token, registry_dir, save_token, scan_registry,
     select_instance,
 };
 use gmind_mission::when::{Condition, When, follow_log};
@@ -2051,6 +2051,7 @@ async fn connect_authenticated(
     let record = load_token(program, want_char)?;
     let mut client = Client::connect(&inst).await?;
     client.login_record(&record);
+    client.lend_through(lease_file(&record)?);
     Ok((inst, client))
 }
 
@@ -2292,7 +2293,11 @@ async fn cmd_call(
     if claim {
         client.claim("gmind-cli", 60).await?;
     }
-    let outcome = client.call(command, arguments).await;
+    let outcome = if WALLET_COMMANDS.contains(&command) {
+        client.call_beside_flight(command, arguments).await
+    } else {
+        client.call(command, arguments).await
+    };
     if claim {
         let _ = client.release().await;
     }

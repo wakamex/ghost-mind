@@ -63,6 +63,12 @@ impl Transport {
         Ok(Self { stream })
     }
 
+    /// The game's end of a connection, for a game that a test plays.
+    #[cfg(all(test, unix))]
+    pub(crate) fn of(stream: tokio::net::UnixStream) -> Self {
+        Self { stream }
+    }
+
     #[cfg(windows)]
     pub async fn connect_pipe(pipe_name: &str) -> Result<Self> {
         use tokio::net::windows::named_pipe::{ClientOptions, PipeMode};

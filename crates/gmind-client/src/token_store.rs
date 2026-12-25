@@ -122,15 +122,20 @@ pub fn load_token(program: &str, character: Option<&str>) -> Result<TokenRecord>
     }
 }
 
+/// The file through which the program that has the writer lease lends it to other commands with the same pairing.
+pub fn lease_file(record: &TokenRecord) -> Result<PathBuf> {
+    Ok(default_token_dir()?.join(format!("{}.lease", file_stem(record))))
+}
+
+fn file_stem(record: &TokenRecord) -> String {
+    format!("{}--{}", sanitize_filename(&record.program), sanitize_filename(&record.character))
+}
+
 /// Saves `record` inside `dir` with private permissions (mode 0700 dir, mode 0600 file on Unix;
 /// DPAPI-encrypted `.token` on Windows).
 pub fn save_token_in(dir: &Path, record: &TokenRecord) -> Result<PathBuf> {
     ensure_private_dir(dir)?;
-    let stem = format!(
-        "{}--{}",
-        sanitize_filename(&record.program),
-        sanitize_filename(&record.character)
-    );
+    let stem = file_stem(record);
     let json_bytes = serde_json::to_vec_pretty(record)?;
 
     #[cfg(unix)]

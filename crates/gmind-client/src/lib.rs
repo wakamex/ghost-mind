@@ -14,7 +14,7 @@ pub mod token_store;
 pub mod traits;
 pub mod transport;
 
-pub use catalog::{CatalogCommand, CatalogSchema};
+pub use catalog::{CatalogCommand, CatalogSchema, WALLET_COMMANDS};
 pub use client::{CTL_VERSION, Client, DEFAULT_SCOPES, VALID_SCOPES};
 pub use events::EventFeed;
 pub use mock::{MockCallRecord, MockClient, validate_command_arguments};
@@ -22,6 +22,6 @@ pub use registry::{
     Endpoint, Instance, InstanceStatus, RegistryEntry, STALE_HEARTBEAT_SECS, app_root, instances,
     instances_in, process_alive, registry_dir, scan_registry, scan_registry_in, select_instance,
 };
-pub use token_store::{TokenRecord, default_token_dir, load_token, save_token};
+pub use token_store::{TokenRecord, default_token_dir, lease_file, load_token, save_token};
 pub use traits::{GameError, GhostClient, Kept, KeptReply, MAX_BATCH_CALLS, rate_limit_wait};
 pub use transport::{MAX_REPLY_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES};
