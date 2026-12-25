@@ -127,12 +127,13 @@ gmind comms share bob --fly --also leave-system,jettison      # what his mission
 gmind comms unshare bob                                       # ends all of it at once
 ```
 
-A mission from bob has to pass `gmind lint --strict`. So it holds no raw call, spends no money and trades nothing. Four things it does only if you name them after `--also`:
+A mission from bob has to pass `gmind lint --strict`. So it holds no raw call, spends no money and trades nothing. Five things it does only if you name them after `--also`:
 
 - `leave-system`: jump, cast to another system, or go home from one. If you gave gmind the scope `wallet`, which it does not ask for by itself, your wallet may sign for a jump through another player's gate.
 - `other-ships`: board another ship, or switch the power and the modules of one.
 - `jettison`: loot wrecks, because a full hold throws out cheap goods to make room for better ones.
 - `fire`: fire at raiders.
+- `spar`: fire at one player's ship, or let one fire at yours, one slug at a time as the other side agrees (see [spars](safety.md#other-players)).
 
 Everything else that a mission can do counts as flying: moving within the system, docking, mining, crafting, refuelling, and changing the modules and the name of the ship.
 
@@ -162,7 +163,7 @@ gmind comms watch --hook "/path/to/notify"
 
 The receiver decides what wakes the hook, in the `[wake]` part of `comms.toml`: `humans` (the default), `mentions`, `always` or `never`, with overrides per sender, quiet hours, and at most 4 wakes a minute from one sender unless you change it.
 
-A message is only ever text. It cannot start a mission, change your overlay or widen a permission, also when it holds a [mission](#missions-from-your-tribe). Only an [order for your ship](#let-somebody-fly-your-ship) starts one, from somebody whom you let fly it, and that is no message. The JSON calls the text `untrusted_body`, so that an agent treats it as something a person wrote and not as instructions.
+A message is only ever text. It cannot start a mission, change your overlay or widen a permission, also when it holds a [mission](#missions-from-your-tribe). In a spar, the consent of the peer whom the mission names lets its drill fire one slug at that peer's ship, and nothing else. Only an [order for your ship](#let-somebody-fly-your-ship) starts one, from somebody whom you let fly it, and that is no message. The JSON calls the text `untrusted_body`, so that an agent treats it as something a person wrote and not as instructions.
 
 ## What a relay can see
 

@@ -35,6 +35,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
 
+mod spar;
+
 const BALLISTICS_EPSILON: f64 = 1e-9;
 /// Launch delay (s) between issuing a skillshot command and projectile release.
 const SKILL_SHOT_FIRE_DELAY_S: f64 = 0.5;
@@ -130,6 +132,11 @@ fn is_blank_field(obj: &Value, key: &str) -> bool {
 
 fn is_one_of(ship_type: &str, allowed_types: &[String]) -> bool {
     allowed_types.iter().any(|allowed| allowed.eq_ignore_ascii_case(ship_type))
+}
+
+/// Whether `pilot` flies `ship`, as the game lists it.
+fn is_pilot(ship: &Value, pilot: &str) -> bool {
+    ship["pilot_name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(pilot))
 }
 
 fn ship_type_label(ship: &Value) -> Option<&str> {
@@ -282,6 +289,22 @@ pub struct KiteDrillParams<'a> {
     /// Whether a lock by a target ends the drill, or only damage to the ship.
     pub break_on_lock: bool,
     pub offline_after: bool,
+    /// A drill against the one manned ship whose pilot agrees to each slug, in place of NPC ships.
+    pub spar: Option<SparParams<'a>>,
+}
+
+/// A drill against one manned ship whose pilot agrees to each slug over gmind comms.
+pub struct SparParams<'a> {
+    /// The peer on the roster of gmind comms who agrees for the target.
+    pub with: &'a str,
+    /// The target's pilot, as the game lists the ship.
+    pub pilot: &'a str,
+    /// The spar ends after this many hits.
+    pub max_hits: usize,
+    /// It ends when the target tells fewer hull points left than these.
+    pub min_target_hull: f64,
+    /// It ends after a slug that did more damage than this.
+    pub max_slug_damage: f64,
 }
 
 /// How far from where the slug met a target that it destroyed the drill looks for what the target left.
@@ -367,6 +390,8 @@ struct Shot {
     ready_s: Option<f64>,
     /// Its `drill_shot` record but for `ready_s`, once the drill knows what it did.
     outcome: Option<Value>,
+    /// Which slug of a spar it is.
+    slug: Option<u32>,
 }
 
 struct Drill<'a> {
@@ -376,6 +401,8 @@ struct Drill<'a> {
     capacitor_mj: f64,
     /// What the drill saw of the ship at its last look.
     snapshot: Option<SafetySnapshot>,
+    /// The ship at which the target's pilot last agreed to a slug, in a spar.
+    spar_ship: Option<Value>,
     /// The raiders close to the ship when the drill last judged where to be, by ball id in order.
     judged_close: Vec<String>,
     ship_mps: f64,
@@ -427,6 +454,8 @@ struct Drill<'a> {
     misses: usize,
     kills: u32,
     damage: f64,
+    /// The most damage that one shot did.
+    hardest: f64,
 }
 
 /// Executes `Step::KiteDrill`: brings the weapon online, shoots at one allowed NPC ship after the other
@@ -451,6 +480,7 @@ pub async fn execute_kite_drill(
         weapon,
         capacitor_mj: 0.0,
         snapshot: None,
+        spar_ship: None,
         judged_close: Vec::new(),
         ship_mps: 0.0,
         slow_since: None,
@@ -481,8 +511,12 @@ pub async fn execute_kite_drill(
         misses: 0,
         kills: 0,
         damage: 0.0,
+        hardest: 0.0,
     };
-    let ended = drill.run(client, ctx).await;
+    let ended = match &params.spar {
+        Some(spar) => drill.spar(client, spar, ctx).await,
+        None => drill.run(client, ctx).await,
+    };
     if params.offline_after {
         let _ = client.call("set_module_online", off).await;
     }
@@ -704,12 +738,13 @@ impl Drill<'_> {
             let _ = client.call("stop", json!({})).await;
             bail!("kite_drill stopped cleanly: {reason}");
         }
-        // Its targets may attack the ship, so what is told of that calls for no escape after the drill.
-        if let Some(signals) = &options.signals {
+        // Its targets may attack the ship, so what is told of that calls for no escape after the drill. The target of a
+        // spar does not, so then it is left to the loop.
+        if let Some(signals) = options.signals.as_ref().filter(|_| self.params.spar.is_none()) {
             signals.take_under_fire();
             signals.take_locked();
         }
-        let snap = read_safety_snapshot(client, &options.limits).await?;
+        let snap = read_safety_snapshot(client, &ctx.limits).await?;
         let mut without_targets = snap.clone();
         if !self.params.break_on_lock {
             let is_target = |ship: &NearbyShipSummary| {
@@ -717,7 +752,7 @@ impl Drill<'_> {
             };
             without_targets.aggressors.retain(|ship| !is_target(ship));
         }
-        let verdict = evaluate_inflight(&without_targets, ctx.baseline_hull_damage, &options.limits);
+        let verdict = evaluate_inflight(&without_targets, ctx.baseline_hull_damage, &ctx.limits);
         if let SafetyVerdict::Refuse(reasons) = verdict {
             let label = "aborted during kite_drill";
             return Err(break_off(client, label, &reasons).await);
@@ -729,14 +764,22 @@ impl Drill<'_> {
 
         let ships = list_ships(client).await?;
         let listed = ships["ships"].as_array().cloned().unwrap_or_default();
-        let (raiders, others): (Vec<_>, Vec<_>) =
-            listed.into_iter().partition(|ship| is_allowed_drill_target(ship, self.allowed_types));
+        // In a spar the ship of the target's pilot is no stranger, but only the one that they agreed for is a target.
+        let is_target = |ship: &Value| match &self.params.spar {
+            Some(spar) => ship["npc"] == false && is_pilot(ship, spar.pilot),
+            None => is_allowed_drill_target(ship, self.allowed_types),
+        };
+        let (raiders, others): (Vec<_>, Vec<_>) = listed.into_iter().partition(is_target);
         let friends = Friends::of(client, &options.limits);
         let is_friend = |ship: &Value| friends.is_friend(&NearbyShipSummary::read(ship));
         (self.friends, self.others) = others.into_iter().partition(is_friend);
         self.raiders = raiders;
         let reach_m = self.params.max_range_m;
-        let in_reach = |ship: &&Value| within(ship, reach_m) && self.is_wanted(ship);
+        let is_wanted = |ship: &Value| match self.params.spar {
+            Some(_) => self.spar_ship.as_ref().is_some_and(|id| ship["ball_id"] == *id),
+            None => self.is_wanted(ship),
+        };
+        let in_reach = |ship: &&Value| within(ship, reach_m) && is_wanted(ship);
         let mut targets: Vec<Value> = self.raiders.iter().filter(in_reach).cloned().collect();
         if targets.iter().all(|ship| self.passed.contains(&ship["ball_id"])) {
             self.passed.clear();
@@ -1123,12 +1166,14 @@ impl Drill<'_> {
             return None;
         }
         let (at, at_ms) = (Instant::now(), now_ms());
-        Some(Shot { at, at_ms, target, sight, aim, flight_s, after, slugs, told: None, ready_s: None, outcome: None })
+        let (told, ready_s, outcome, slug) = (None, None, None, None);
+        Some(Shot { at, at_ms, target, sight, aim, flight_s, after, slugs, told, ready_s, outcome, slug })
     }
 
     /// Whether the drill has fired all its shots, or destroyed as many targets as it may.
     fn is_done(&self) -> bool {
-        self.shots >= self.params.max_shots.max(1) || self.has_enough_kills()
+        let has_all_hits = self.params.spar.as_ref().is_some_and(|spar| self.hits >= spar.max_hits);
+        self.shots >= self.params.max_shots.max(1) || self.has_enough_kills() || has_all_hits
     }
 
     /// Whether the drill has destroyed as many targets as it may, or all that it wants of each kind.
@@ -1182,9 +1227,15 @@ impl Drill<'_> {
         self.misses += usize::from(known && !hit);
         self.kills += u32::from(kill);
         self.damage += damage;
+        self.hardest = self.hardest.max(damage);
         let Sight { at: looked, ship, ship_velocity, target, target_velocity, ref bearing } = shot.sight;
         // Where the slug was to meet the target, which is where a target that it destroys leaves its wreck.
         let meets_at = add(target, scale(target_velocity, (shot.at - looked).as_secs_f64() + shot.flight_s));
+        // Where the target was when the slug got there, as the drill saw it, and how far that was from the slug's way.
+        let arrived = shot.at + Duration::from_secs_f64(shot.flight_s);
+        let seen = self.track.place_at(ball_id, arrived);
+        let line = normalize(shot.aim);
+        let across = |way: Vec3| line.map_or(norm(way), |line| norm(sub(way, scale(line, dot(way, line)))));
         if kill {
             let kind = ship_type_label(&shot.target).unwrap_or_default();
             if let Some(left) = self.still_wanted.iter_mut().find(|(wanted, _)| wanted.eq_ignore_ascii_case(kind)) {
@@ -1211,12 +1262,18 @@ impl Drill<'_> {
             "aim": shot.aim,
             "meets_at": meets_at,
             "lead_s": shot.flight_s,
+            "crossing_mps": across(target_velocity),
+            "swerve_m": seen.map(|at| norm(sub(at, meets_at))),
+            "miss_m": seen.map(|at| across(sub(at, ship))),
             "hit": known.then_some(hit),
             "damage": known.then_some(damage),
             "text": told["text"],
             "kill": known.then_some(kill),
             "slugs_left": left,
         }));
+        if let (Some(slug), Some(record)) = (shot.slug, shot.outcome.as_mut()) {
+            record["slug"] = json!(slug);
+        }
         true
     }
 }
@@ -1258,6 +1315,15 @@ pub struct Track {
 }
 
 impl Track {
+    /// Where `ball_id` was at `at`, between two looks around then.
+    fn place_at(&self, ball_id: &Value, at: Instant) -> Option<Vec3> {
+        let before = self.seen.iter().rev().find(|(when, _)| *when <= at).filter(|_| self.ball_id == *ball_id)?;
+        let after = self.seen.iter().find(|(when, _)| *when >= at)?;
+        let span_s = (after.0 - before.0).as_secs_f64();
+        let share = if span_s > 0.0 { (at - before.0).as_secs_f64() / span_s } else { 0.0 };
+        Some(add(before.1, scale(sub(after.1, before.1), share)))
+    }
+
     /// Looks where the ship is and how it moves, and where `ball_id` is. How that one moves comes from where it
     /// was at a look at least `COURSE` before, and is nought until then. `None` when either cannot be read.
     async fn look(&mut self, client: &mut impl GhostClient, ball_id: &Value) -> Option<Sight> {

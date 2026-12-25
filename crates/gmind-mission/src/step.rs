@@ -118,6 +118,27 @@ pub struct ModuleTypeTarget {
     pub type_name: String,
 }
 
+/// The other ship of a spar, a drill against one manned ship whose pilot agrees to each slug in messages signed by the keys
+/// of gmind comms.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Spar {
+    /// The peer on the roster of gmind comms who speaks for the other ship.
+    pub with: String,
+    /// The other ship's pilot, as the game lists the ship.
+    pub pilot: String,
+    /// The spar ends for good when the target tells of fewer hull points left than these.
+    #[schemars(extend("exclusiveMinimum" = 0))]
+    pub min_hull: f64,
+    /// The spar ends for good after a slug that did more damage than this, by the game's message of the hit, or on the
+    /// target by the hull points that it took.
+    #[schemars(extend("exclusiveMinimum" = 0))]
+    pub max_slug_damage: f64,
+    /// The spar ends for good after this many hits, by default 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_hits: Option<u32>,
+}
+
 /// One lookout vantage point and optional beacon directions for a `wreck_round` step.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -450,9 +471,41 @@ pub enum Step {
         move_up_m: Option<f64>,
         /// How long the drill watches for a target while none is in reach, from when it last had one, began or moved
         /// up. By default it waits only until the game has listed the ships around, some 9 s after the ship slowed
-        /// down, but NPC ships may come minutes after a landing.
+        /// down, but NPC ships may come minutes after a landing. In a spar, how long it waits for the first consent,
+        /// by default 60 s.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         watch_s: Option<f64>,
+        /// A spar in place of NPC ships: the drill asks `spar.with` for one and fires at the ship of `spar.pilot` alone,
+        /// each slug only on that peer's consent to it, which names this ship, the slug and their own ship, and holds
+        /// until a time of their choosing. It ends for good after `max_shots` or `spar.max_hits`, when what they told
+        /// last runs out, when they tell of fewer hull points left than `spar.min_hull` or of a new injury, or stop the
+        /// spar, when a player ship that is not a friend's comes into view, or when the ship is in sunlight. It holds
+        /// fire for every other player as it does without a spar. The `weave` step is the target's side.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spar: Option<Spar>,
+    },
+    /// The target's side of a spar (see `spar` of `kite_drill`): agrees to one slug at a time from the ship of
+    /// `spar.pilot` when `spar.with` asks, flies across that ship's line of sight on legs that change sides at moments
+    /// that the shooter cannot foresee, and after each slug tells its hull points left and its injuries, and agrees to
+    /// the next only while all is well: the spar ends for good after `spar.max_hits`, under `spar.min_hull`, at a new
+    /// injury, when another player ship that is not a friend's comes into view, when the ship is in sunlight, or when
+    /// anyone else hits it, or that shooter hits it without a consent.
+    Weave {
+        spar: Spar,
+        /// How long each consent holds, by default 60 s. The shooter trusts what it tells no longer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("exclusiveMinimum" = 0))]
+        consent_s: Option<f64>,
+        /// How long the step waits for the shooter to ask, by default 600 s.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        watch_s: Option<f64>,
+        /// How far each leg turns from the way that the ship runs, in degrees, by default 30. With 0 the ship flies
+        /// straight across, for a comparison.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 0, max = 80))]
+        weave_deg: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slug_speed_mps: Option<f64>,
     },
     /// Route-aware return home from any solar system to configured `[fuel]` home (`home_system_id`
     /// / `home_point`) or explicit overrides: plans gate hops dynamically via `list_known_systems`,
@@ -527,8 +580,11 @@ impl Step {
                 &[Right::OtherShips]
             }
             Step::LootNearby { .. } | Step::WreckRound { .. } => &[Right::Jettison],
+            Step::KiteDrill { spar: Some(_), loot_kills: Some(true), .. } => &[Right::Jettison, Right::Fire, Right::Spar],
+            Step::KiteDrill { spar: Some(_), .. } => &[Right::Fire, Right::Spar],
             Step::KiteDrill { loot_kills: Some(true), .. } => &[Right::Jettison, Right::Fire],
             Step::KiteDrill { .. } => &[Right::Fire],
+            Step::Weave { .. } => &[Right::Spar],
             Step::Travel { .. } | Step::Route { .. } | Step::Shade { .. } | Step::Wait { .. } | Step::Cast { .. } => &[],
             Step::Dock { .. } | Step::Undock {} | Step::CrecheExit {} | Step::Backtrack { .. } => &[],
             Step::ScoutSystem { .. } | Step::TakeNearby { .. } | Step::Harvest { .. } | Step::Extract { .. } => &[],
@@ -574,6 +630,7 @@ impl Step {
             Step::Extract { .. } => "extract",
             Step::WreckRound { .. } => "wreck_round",
             Step::KiteDrill { .. } => "kite_drill",
+            Step::Weave { .. } => "weave",
             Step::GoHome { .. } => "go_home",
             Step::Call { .. } => "call",
         }
@@ -592,10 +649,12 @@ pub enum Right {
     Jettison,
     /// To fire at ships.
     Fire,
+    /// To fire at one player's ship, or to let one fire at this ship, one slug at a time as the other side agrees.
+    Spar,
 }
 
 impl Right {
-    pub const ALL: [Self; 4] = [Self::LeaveSystem, Self::OtherShips, Self::Jettison, Self::Fire];
+    pub const ALL: [Self; 5] = [Self::LeaveSystem, Self::OtherShips, Self::Jettison, Self::Fire, Self::Spar];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -603,6 +662,7 @@ impl Right {
             Self::OtherShips => "other-ships",
             Self::Jettison => "jettison",
             Self::Fire => "fire",
+            Self::Spar => "spar",
         }
     }
 
@@ -946,8 +1006,14 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "kite_drill",
         executable: true,
-        fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, offline_after?",
-        summary: "ROE-gated NPC kiting drill with Leap pulses, a move up to a listed target out of reach, lead ballistics, and player-free line checks",
+        fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, offline_after?, spar?",
+        summary: "ROE-gated NPC kiting drill with Leap pulses, a move up to a listed target out of reach, lead ballistics, and player-free line checks, or a spar against one player's ship, slug by slug as its pilot agrees over gmind comms",
+    },
+    StepDoc {
+        kind: "weave",
+        executable: true,
+        fields: "spar, consent_s?, watch_s?, weave_deg?, slug_speed_mps?",
+        summary: "The target's side of a spar: agree to one slug at a time from the ship of the pilot who asks over gmind comms, fly across their line of sight on legs that change sides by chance, and tell the hull and injuries after each slug",
     },
     StepDoc {
         kind: "go_home",
@@ -1183,6 +1249,7 @@ mod tests {
     #[test]
     fn a_step_needs_the_rights_to_what_it_does_beyond_flying() {
         let hull = json!({"assembly": "Barge"});
+        let spar = json!({"with": "mate", "pilot": "Mate", "min_hull": 1_000, "max_slug_damage": 600});
         let mut listed = Vec::new();
         for (needed, steps) in [
             (&[][..], json!([
@@ -1207,6 +1274,9 @@ mod tests {
             (&[Right::Jettison], json!([{"do": "loot_nearby"}, {"do": "wreck_round"}])),
             (&[Right::Fire], json!([{"do": "kite_drill"}])),
             (&[Right::Jettison, Right::Fire], json!([{"do": "kite_drill", "loot_kills": true}])),
+            (&[Right::Fire, Right::Spar], json!([{"do": "kite_drill", "spar": spar}])),
+            (&[Right::Jettison, Right::Fire, Right::Spar], json!([{"do": "kite_drill", "spar": spar, "loot_kills": true}])),
+            (&[Right::Spar], json!([{"do": "weave", "spar": spar}])),
         ] {
             for step in parse_mission_values(steps.as_array().unwrap()).unwrap() {
                 assert_eq!(Right::needed_by(std::slice::from_ref(&step)), needed, "{}", step.step.kind());

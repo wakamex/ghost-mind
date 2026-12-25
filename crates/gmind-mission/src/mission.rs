@@ -1319,6 +1319,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 max_range_m,
                 move_up_m,
                 watch_s,
+                spar: None,
             })
         }
         "extract" => {
@@ -1528,6 +1529,7 @@ pub fn step_required_scopes(step: &Step) -> Vec<&'static str> {
         Step::Craft { .. } | Step::FinishOrders { .. } => &["observe", "nav", "cargo", "industry"],
         Step::KiteDrill { loot_kills: Some(true), .. } => &["observe", "nav", "cargo", "ship", "combat"],
         Step::KiteDrill { .. } => &["observe", "nav", "ship", "combat"],
+        Step::Weave { .. } => &["observe", "nav", "ship"],
         Step::Call { command, .. } => match scope_of(command) {
             Some("observe") => &["observe"],
             scope => return vec!["observe", scope.unwrap_or(UNKNOWN_SCOPE)],
@@ -2002,9 +2004,13 @@ fn format_plain_step(step: &Step) -> Result<String> {
             max_range_m,
             move_up_m,
             watch_s,
+            spar,
         } => {
             if target_ball_id.is_some() {
                 bail!("cannot format hardcoded kite_drill ball_id into portable plain text");
+            }
+            if spar.is_some() {
+                bail!("cannot format a kite_drill spar into portable plain text");
             }
             let mut s = "kite_drill".to_owned();
             if let Some(w) = weapon {
@@ -2270,7 +2276,12 @@ fn effects(steps: &[MissionStep], per_cast_kg: f64) -> String {
             "switches the power or modules of another ship".into(),
         ),
         (has(|step| step.rights().contains(&Right::Jettison)), "throws cheap goods out of a full hold".into()),
-        (has(|step| step.rights().contains(&Right::Fire)), "fires at raiders".into()),
+        (has(|step| step.rights().contains(&Right::Fire) && !step.rights().contains(&Right::Spar)), "fires at raiders".into()),
+        (
+            has(|step| matches!(step, Step::KiteDrill { spar: Some(_), .. })),
+            "fires at one player's ship, slug by slug as its pilot agrees".into(),
+        ),
+        (has(|step| matches!(step, Step::Weave { .. })), "lets one player's ship fire at it, slug by slug as it agrees".into()),
         (calls, "raw calls can spend money, trade and hand over goods as far as their scopes allow".into()),
         (!calls, "spends no money, trades nothing and hands over nothing".into()),
     ];

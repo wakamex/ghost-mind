@@ -99,6 +99,8 @@ pub struct RunOptions {
     pub control_file: Option<PathBuf>,
     /// Optional Pipe 1 `EventSignals` feed for immediate combat-event preemption and wakeup.
     pub signals: Option<Arc<EventSignals>>,
+    /// Messages with the peers on the roster of gmind comms, for a step that agrees on something with another ship.
+    pub messenger: Option<Arc<dyn crate::spar::Messenger>>,
     /// What the task that keeps the writer lease tells of it: that it was claimed anew, or is lost.
     pub heartbeat: Arc<LeaseHeartbeat>,
     /// Optional external timed collision/octree detour hook (`--detour-hook CMD`).
@@ -152,6 +154,7 @@ impl Default for RunOptions {
             wreck_clock: None,
             control_file: None,
             signals: None,
+            messenger: None,
             heartbeat: Arc::default(),
             detour_hook: None,
             stack_file: None,
@@ -816,6 +819,7 @@ pub(crate) async fn execute_step(
             max_range_m,
             move_up_m,
             watch_s,
+            spar,
         } => {
             use crate::exec::combat;
             let max_range_m = max_range_m.unwrap_or(combat::DRILL_MAX_RANGE_M);
@@ -838,15 +842,42 @@ pub(crate) async fn execute_step(
                     min_range_m: hop_trigger_m.or(*min_range_m).filter(|_| *leap_backoff != Some(false)),
                     max_range_m,
                     move_up_m: move_up_m.unwrap_or(2.0 * max_range_m),
-                    watch: watch_s.and_then(|s| Duration::try_from_secs_f64(s).ok()).unwrap_or_default(),
+                    watch: watch_s.and_then(|s| Duration::try_from_secs_f64(s).ok()).unwrap_or(match spar {
+                        Some(_) => Duration::from_secs(60),
+                        None => Duration::ZERO,
+                    }),
                     slug_speed_mps: slug_speed_mps.unwrap_or(combat::DEFAULT_SLUG_SPEED_MPS),
                     abort_other_m: *abort_other_m,
                     break_on_lock: *break_on_lock == Some(true),
                     offline_after: *offline_after,
+                    spar: spar.as_ref().map(|spar| combat::SparParams {
+                        with: &spar.with,
+                        pilot: &spar.pilot,
+                        max_hits: spar.max_hits.unwrap_or(3) as usize,
+                        min_target_hull: spar.min_hull,
+                        max_slug_damage: spar.max_slug_damage,
+                    }),
                 },
                 &mut ctx,
             )
             .await?
+        }
+        Step::Weave { spar, consent_s, watch_s, weave_deg, slug_speed_mps } => {
+            use crate::exec::weave;
+            let seconds = |s: Option<f64>, default: f64| Duration::try_from_secs_f64(s.unwrap_or(default)).unwrap_or_default();
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            let params = weave::WeaveParams {
+                with: &spar.with,
+                pilot: &spar.pilot,
+                min_hull: spar.min_hull,
+                max_hits: spar.max_hits.unwrap_or(3) as usize,
+                max_slug_damage: spar.max_slug_damage,
+                consent: seconds(*consent_s, 60.0),
+                watch: seconds(*watch_s, 600.0),
+                weave_deg: weave_deg.unwrap_or(30.0),
+                slug_speed_mps: slug_speed_mps.unwrap_or(crate::exec::combat::DEFAULT_SLUG_SPEED_MPS),
+            };
+            weave::execute_weave(client, &params, &mut ctx).await?
         }
         Step::Call {
             command, arguments, ..

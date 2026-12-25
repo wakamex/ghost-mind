@@ -378,6 +378,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             types,
             max_shots,
             offline_after,
+            spar,
             ..
         } => {
             json!({
@@ -386,7 +387,11 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "types": types,
                 "max_shots": max_shots.unwrap_or(5),
                 "offline_after": offline_after,
+                "spar_with": spar.as_ref().map(|spar| &spar.with),
             })
+        }
+        Step::Weave { spar, weave_deg, .. } => {
+            json!({"action": "weave", "spar_with": spar.with, "weave_deg": weave_deg.unwrap_or(30.0)})
         }
         Step::Travel {
             target: None,

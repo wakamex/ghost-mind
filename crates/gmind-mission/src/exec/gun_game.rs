@@ -23,7 +23,7 @@ const STARTS_S: f64 = 0.2;
 /// The time that the gun took to load in the game.
 const LOAD_S: f64 = 10.7;
 const MAGAZINE: u32 = 4;
-const NPC_RADIUS_M: f64 = 25.0;
+pub(crate) const NPC_RADIUS_M: f64 = 25.0;
 const NPCS_SHOWN_M: f64 = 35_000.0;
 pub(crate) const NPCS_LISTED_S: f64 = 4.8;
 /// Unix time at the start.
@@ -42,12 +42,15 @@ pub(crate) struct Npc {
     pub locks_s: f64,
     /// When it first came within the distance at which the game lists it.
     pub seen_s: Option<f64>,
+    /// The pilot of a ship that the game lists as a player's.
+    pub pilot: Option<&'static str>,
 }
 
 impl Npc {
     pub fn new(id: &'static str, kind: &'static str, from: Vec3) -> Self {
         let still = [0.0; 3];
-        Self { id, kind, from, velocity: still, swing: still, hull: 1_000.0, locks_s: f64::INFINITY, seen_s: None }
+        let (hull, locks_s) = (1_000.0, f64::INFINITY);
+        Self { id, kind, from, velocity: still, swing: still, hull, locks_s, seen_s: None, pilot: None }
     }
 
     fn at(&self, time_s: f64) -> Vec3 {
@@ -143,11 +146,12 @@ impl LeapGame {
         let listed = move |npc: &&Npc| npc.seen_s.is_some_and(|seen_s| now_s >= seen_s.max(landed_s) + NPCS_LISTED_S);
         self.npcs.iter().filter(move |npc| npc.hull > 0.0 && listed(npc)).map(|npc| {
             let locks = self.time_s >= npc.locks_s;
+            let (npc_flag, name, owner_id) = (npc.pilot.is_none(), npc.pilot.unwrap_or(""), npc.pilot.map_or(500_021, |_| 7));
             json!({
-                "ball_id": npc.id, "type_name": npc.kind, "name": "", "npc": true,
+                "ball_id": npc.id, "type_name": npc.kind, "name": name, "npc": npc_flag,
                 "distance": norm(sub(npc.at(self.time_s), self.position)) - NPC_RADIUS_M,
-                "owner_id": 500_021, "owner_name": "Unknown", "pilot_id": null, "pilot_name": null,
-                "resolved": true, "speed": null, "targeting_me": locks, "attacking_me": locks
+                "owner_id": owner_id, "owner_name": npc.pilot.unwrap_or("Unknown"), "pilot_id": npc.pilot.map(|_| 7),
+                "pilot_name": npc.pilot, "resolved": true, "speed": null, "targeting_me": locks, "attacking_me": locks
             })
         })
     }

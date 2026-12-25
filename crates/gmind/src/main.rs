@@ -917,8 +917,8 @@ enum CommsCommand {
         #[arg(long, requires = "name")]
         fly: bool,
         /// What those missions may do besides that, separated by commas: `leave-system`, `other-ships` (board another
-        /// ship, or switch its power and modules), `jettison` (looting throws cheap goods out of a full hold) and `fire`
-        /// (at raiders).
+        /// ship, or switch its power and modules), `jettison` (looting throws cheap goods out of a full hold), `fire` (at
+        /// raiders) and `spar` (fire at one player's ship, or let one fire at yours, slug by slug as the other agrees).
         #[arg(long, requires = "fly", value_delimiter = ',')]
         also: Vec<gmind_mission::Right>,
         /// Path to comms.toml.
@@ -2152,10 +2152,66 @@ async fn connect_authenticated(
     Ok((inst, client))
 }
 
-/// What a command that plans or flies missions goes by: the pilot's overlay, and what is known of the map.
+/// What a command that plans or flies missions goes by: the pilot's overlay, what is known of the map, and gmind comms.
 fn default_options() -> Result<RunOptions> {
     let wreck_table = default_atlas_path().ok().map(|atlas| wreck_table_beside(&atlas));
-    Ok(RunOptions { atlas: load_default_atlas().ok(), wreck_table, ..RunOptions::by(load_default_overlay()?) })
+    let (atlas, messenger) = (load_default_atlas().ok(), messenger());
+    Ok(RunOptions { atlas, wreck_table, messenger, ..RunOptions::by(load_default_overlay()?) })
+}
+
+/// gmind comms for the steps that agree on something with another ship, where this machine has a key for it.
+#[cfg(feature = "comms")]
+fn messenger() -> Option<Arc<dyn gmind_mission::spar::Messenger>> {
+    let (config, roster) = comms_files(None, None).ok()?;
+    config.exists().then(|| Arc::new(Comms { config, roster }) as Arc<dyn gmind_mission::spar::Messenger>)
+}
+
+#[cfg(not(feature = "comms"))]
+fn messenger() -> Option<Arc<dyn gmind_mission::spar::Messenger>> {
+    None
+}
+
+/// The messages of gmind comms with the peers on the roster: what they signed with their keys.
+#[cfg(feature = "comms")]
+struct Comms {
+    config: PathBuf,
+    roster: PathBuf,
+}
+
+#[cfg(feature = "comms")]
+impl gmind_mission::spar::Messenger for Comms {
+    fn send<'a>(&'a self, to: &'a str, body: &'a str) -> gmind_mission::spar::Answer<'a, ()> {
+        Box::pin(async move {
+            gmind_comms::send_message(&self.config, &self.roster, Some(to), false, body, None, None).await?;
+            Ok(())
+        })
+    }
+
+    fn received<'a>(&'a self, from: &'a str, since_s: u64) -> gmind_mission::spar::Answer<'a, Vec<gmind_mission::spar::Received>> {
+        Box::pin(async move {
+            let now_s = self.now_s() as u64;
+            let opts = gmind_comms::InboxQueryOptions {
+                sync_first: true,
+                unread_only: false,
+                since_secs: Some(now_s.saturating_sub(since_s)),
+                from_alias: Some(from.to_owned()),
+                limit: None,
+            };
+            let inbox = gmind_comms::read_inbox(&self.config, &self.roster, &opts).await?;
+            let signed = inbox.records.into_iter().filter(|record| {
+                record.sender_verified
+                    && record.direction == gmind_comms::MessageDirection::In
+                    && record.alias.eq_ignore_ascii_case(from)
+                    && record.created_at >= since_s
+            });
+            let received = signed.map(|record| gmind_mission::spar::Received { sent_s: record.created_at, body: record.untrusted_body });
+            Ok(received.collect())
+        })
+    }
+
+    fn now_s(&self) -> f64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64())
+    }
 }
 
 /// Has `flight` fly the ship on the connections that the daemon uses too, and gives the lease back afterwards.
@@ -4772,6 +4828,7 @@ async fn cmd_daemon_run(
                     auto_resume: !no_auto_resume,
                     log: sink.clone(),
                     detour_hook: cfg.detour_hook.clone(),
+                    messenger: messenger(),
                     ..RunOptions::by(overlay.clone())
                 };
                 options.limits.self_character_id = flown.character_id;

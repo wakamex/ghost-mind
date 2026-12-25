@@ -2377,6 +2377,12 @@ impl GameLink {
     fn to(game: &Rc<RefCell<LeapGame>>) -> Self {
         Self { game: Rc::clone(game), wire: Wire { at_s: game.borrow().time_s, ..Wire::default() } }
     }
+
+    /// The game itself, for a test that plays a part in it, such as that of another ship's game. Each hold of it ends
+    /// before the connection closes.
+    pub(crate) fn game(&self) -> Rc<RefCell<LeapGame>> {
+        Rc::clone(&self.game)
+    }
 }
 
 /// Lets time pass for everyone who has a connection.
@@ -2550,7 +2556,7 @@ impl LeapGame {
     }
 
     /// Brings the ship up to the clock.
-    fn catch_up(&mut self) {
+    pub(crate) fn catch_up(&mut self) {
         let steps = (self.clock.elapsed().as_secs_f64() / STEP_S + 1e-3).floor();
         self.clock += Duration::from_secs_f64(steps * STEP_S);
         self.advance(steps * STEP_S);
