@@ -1208,6 +1208,16 @@ impl LeapGame {
         quote
     }
 
+    fn told_of(&self, plot: &Plot) -> Value {
+        json!({
+            "quote": self.quote_plotted(plot),
+            "direction": normalize(sub(self.goal_of(plot), self.position)),
+            "aligned": self.off_line_rad() <= CIRCLE_RAD,
+            "off_rad": self.off_line_rad(),
+            "circle_rad": CIRCLE_RAD
+        })
+    }
+
     /// Those of the `ships` that a cast takes along.
     fn in_field(&self, ships: &[(&'static str, Vec3, Vec3)]) -> Vec<&'static str> {
         let near = self.now_at(ships).filter(|(_, place)| norm(sub(*place, self.position)) < FIELD_M);
@@ -1997,9 +2007,7 @@ impl LeapGame {
             "cast_plot" => {
                 let to = self.cast_to(args);
                 let from = (args["target_id"] == 0).then_some(self.position);
-                let plot = Plot { to, from };
-                let quote = self.quote_plotted(&plot);
-                self.plotted = Some(plot);
+                self.plotted = Some(Plot { to, from });
                 self.plots.push(to);
                 self.weighs_s = self.time_s + self.weighs_after_s;
                 let way = normalize(sub(to, self.position)).unwrap();
@@ -2007,7 +2015,7 @@ impl LeapGame {
                     self.lined_up_s = self.time_s + 3.0;
                 }
                 self.cast_way = way;
-                json!({"aligning": true, "plotted": true, "plot": {"quote": quote, "circle_rad": CIRCLE_RAD}})
+                json!({"aligning": true, "plotted": true, "plot": self.plotted.as_ref().map(|plot| self.told_of(plot))})
             }
             "cast_commit" if self.dud => json!({"committed": true}),
             "cast_commit" => {
@@ -2050,12 +2058,7 @@ impl LeapGame {
                     "name": name, "left_s": left_s, "within_system": self.goes_to == self.ship.solar_system_id
                 })),
                 "plotted": self.plotted.is_some(),
-                "plot": self.plotted.as_ref().map(|plot| json!({
-                    "quote": self.quote_plotted(plot),
-                    "aligned": self.off_line_rad() <= CIRCLE_RAD,
-                    "off_rad": self.off_line_rad(),
-                    "circle_rad": CIRCLE_RAD
-                }))
+                "plot": self.plotted.as_ref().map(|plot| self.told_of(plot))
             }),
             "board_ship" => {
                 assert_eq!(args["ball_id"], self.other_ship.as_ref().unwrap().item_id);

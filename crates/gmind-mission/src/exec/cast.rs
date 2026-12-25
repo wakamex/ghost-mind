@@ -5,7 +5,7 @@ use crate::exec::ExecContext;
 use crate::exec::dock::{FuelWanted, execute_refuel};
 use crate::exec::escape::{Interrupted, break_off, check_stop_or_combat_signal};
 use crate::exec::laid_cast::{BESIDE_M, has_come_along, missing, ships_beside, unnamed};
-use crate::exec::leap::{COASTED_MPS, LONGEST_LOOK_M};
+use crate::exec::leap::{COASTED_MPS, LONGEST_LOOK_M, tau_s};
 use crate::exec::nav::{FLIGHTS_ASIDE, MULTIHOP_LEAP_MIN_M, NoWay, fly_aside, square_to, travel_point_multihop};
 use crate::exec::pace::{FIRST_OBJECT, Patience, Trend, due_in, up_to, wait_for};
 use crate::exec::repair::repair_hull;
@@ -49,8 +49,15 @@ const CAST_CHARGE_START_TIMEOUT: Duration = Duration::from_secs(30);
 /// Hard timeout after `cast_commit` for landing to complete.
 const CAST_LAND_TIMEOUT: Duration = Duration::from_secs(240);
 /// How long before the end of its charge a cast is checked for the last time: its way, and who would come along. The game
-/// stops none whose charge is over.
-const LAST_CHECK_S: f64 = 1.0;
+/// stops none whose charge is over, and the check takes up to 0.7 s.
+const LAST_CHECK_S: f64 = 1.5;
+
+/// From how near to how far ahead a cast looks for something in its way from where the ship will have come to rest.
+const LOOKS_AHEAD_M: [f64; 2] = [3_000.0, 300_000.0];
+/// In how many looks, all of them in one batch.
+const LOOKS_AHEAD: usize = 15;
+/// How far beside its line a cast may leave without them, about the radius of a ship.
+const LEAVES_BESIDE_M: f64 = 30.0;
 
 /// Seconds in which a cast forms after its charge, before the ship is gone: 18.3 to 19.4 in 64 casts.
 pub(crate) const FORMS_S: f64 = 18.6;
@@ -639,26 +646,76 @@ fn blocked(quote: &Value, label: &str) -> Option<anyhow::Error> {
     breaks(quote).then(|| NoWay(format!("{CAST_WAY_BLOCKED} for {label}")).into())
 }
 
-/// Why the cast that `args` order must not go from where the ship is now, when its plot has this `status`. A ship in
+/// Why the cast that `args` order, plotted in this direction, must not go, when its plot has this `status`. A ship in
 /// danger asks nothing more before it commits the cast, but looks once more while that charges.
 async fn why_not_now(
     client: &mut impl GhostClient,
     args: &Value,
     status: &Value,
+    way: Option<Vec3>,
     label: &str,
     options: &RunOptions,
 ) -> Option<anyhow::Error> {
+    let is_charging = status["charging"] == true;
     let as_plotted = blocked(&status["plot"]["quote"], label);
-    if as_plotted.is_some() || options.is_fleeing && status["charging"] != true {
+    if as_plotted.is_some() || options.is_fleeing && !is_charging {
         return as_plotted;
     }
-    let quote = client.call("get_cast_quote", args.clone()).await.unwrap_or_default();
+    let mut asked = vec![("get_cast_quote", args.clone())];
+    if is_charging {
+        // They tell where the ship will come to rest. Before the commit that would hold it up, now it costs no time.
+        asked.extend(["get_ship_state", "get_ship_stats"].map(|read| (read, json!({}))));
+    }
+    let mut replies = client.call_batch(&asked).await.unwrap_or_default().into_iter().map(Result::unwrap_or_default);
+    let mut reply = || replies.next().unwrap_or_default();
+    let (quote, ship, stats) = (reply(), reply(), reply());
     let from_here = blocked(&quote, label);
     if from_here.is_some() {
         return from_here;
     }
-    let company = wrong_company(client, &quote, status["charging"] == true, options).await?;
+    if let Some(way) = way
+        && is_blocked_from_rest(client, way, &quote, &ship, tau_s(&stats), options).await
+    {
+        return Some(NoWay(format!("{CAST_WAY_BLOCKED} for {label}")).into());
+    }
+    let company = wrong_company(client, &quote, is_charging, options).await?;
     (!options.is_fleeing).then(|| anyhow!(company))
+}
+
+/// Whether something is in the way of the cast of this `quote` from where the ship, in this state, will come to rest. The
+/// cast leaves from there, in the direction in which it was plotted, but the game tells only what is in the way from where
+/// the ship is now. So this asks for the ways from here to places along the other line, each up to where the next takes
+/// over. An escape's cast that left 280 m beside its line ran into a rock 55 km ahead.
+async fn is_blocked_from_rest(
+    client: &mut impl GhostClient,
+    way: Vec3,
+    quote: &Value,
+    ship: &Value,
+    tau_s: f64,
+    options: &RunOptions,
+) -> bool {
+    let drift = scale(parse_vec3(&ship["velocity"]).unwrap_or_default(), tau_s);
+    let beside_m = norm(cross(drift, way));
+    if beside_m < LEAVES_BESIDE_M {
+        return false;
+    }
+    let [from_m, to_m] = LOOKS_AHEAD_M;
+    let apart = (to_m / from_m).powf(1.0 / (LOOKS_AHEAD - 1) as f64);
+    let ahead_m = (0..LOOKS_AHEAD).map(|look| from_m * apart.powi(look as i32));
+    let ends_m = quote["distance"].as_f64().unwrap_or(f64::INFINITY);
+    let ahead_m: Vec<f64> = ahead_m.filter(|ahead_m| *ahead_m < ends_m).collect();
+    let here = parse_vec3(&ship["position"]).unwrap_or_default();
+    let looks = ahead_m.iter().map(|ahead_m| {
+        let line = scale(add(drift, scale(way, *ahead_m)), apart.sqrt());
+        let to = add(here, line);
+        ("get_cast_quote", json!({"target_id": 0, "x": to[0], "y": to[1], "z": to[2], "distance": norm(line)}))
+    });
+    let quotes = client.call_batch(&looks.collect::<Vec<_>>()).await.unwrap_or_default();
+    let met = quotes.iter().zip(&ahead_m).find(|(quote, _)| quote.as_ref().is_ok_and(breaks));
+    if let Some((_, ahead_m)) = met {
+        options.log_decision("cast_drifts_behind", json!({"beside_m": beside_m.round(), "ahead_m": ahead_m.round()}));
+    }
+    met.is_some()
 }
 
 /// What is wrong with the ships beside this one for the cast of this `quote`: one that is not named in `along` would come
@@ -768,6 +825,8 @@ struct LinedUp {
     /// How the last cast before it went.
     prior_arrival: Option<Value>,
     distance_m: Option<f64>,
+    /// Which way it goes, from wherever the ship is by then.
+    way: Option<Vec3>,
 }
 
 enum CastAlignOutcome {
@@ -865,13 +924,14 @@ async fn align_cast_plot(
         match next_cast_action(&parsed, false, None) {
             CastProgress::Stopped => bail!("cast aborted while aligning for {label}"),
             CastProgress::ReadyToCommit => {
-                if let Some(why) = why_not_now(client, args, &st, label, options).await {
+                let way = parse_vec3(&st["plot"]["direction"]);
+                if let Some(why) = why_not_now(client, args, &st, way, label, options).await {
                     let _ = client.call("cast_abort", json!({})).await;
                     return Ok(CastAlignOutcome::Refused(why));
                 }
                 let prior_arrival = st.get("arrival").filter(|a| !a.is_null()).cloned();
                 let distance_m = st["plot"]["quote"]["distance"].as_f64();
-                return Ok(CastAlignOutcome::Aligned(LinedUp { prior_arrival, distance_m }));
+                return Ok(CastAlignOutcome::Aligned(LinedUp { prior_arrival, distance_m, way }));
             }
             CastProgress::NeedPlot => {
                 if !replotted {
@@ -1084,12 +1144,11 @@ async fn commit_and_land_cast(
                 saw_active_charge = true;
                 cleared_without_arrival_polls = 0;
                 if parsed.phase_name.as_deref() == Some("charge") {
-                    // The cast leaves from where the ship will have come to rest, up to some 300 m from where it was when
-                    // the cast was committed, and by now it is nearly there.
+                    // The later it is, the better is known where the ship will come to rest, from where the cast leaves.
                     let left_s = parsed.phase_left_s.unwrap_or(0.0) - LAST_CHECK_S;
                     if left_s > 0.0 {
                         wait = due_in(left_s, poll_wait);
-                    } else if let Some(why) = why_not_now(client, args, &st, label, options).await
+                    } else if let Some(why) = why_not_now(client, args, &st, plot.way, label, options).await
                         && client.call("cast_abort", json!({})).await.is_ok()
                     {
                         return Err(why);
@@ -1369,6 +1428,33 @@ mod tests {
             let (game, ended) = cast(prepare).await;
             assert!(ended.unwrap_err().is::<NoWay>() && game.casts.is_empty());
             assert!(game.aborts == 1 && game.time_s < soon_s, "{:.2} s until it tries another way", game.time_s);
+        }
+    }
+
+    /// The ship coasts to rest 577 m beside the line that it had at first, and is still 195 m from there when the cast is
+    /// checked for the last time. A cast leaves from where it has come to rest.
+    #[tokio::test(start_paused = true)]
+    async fn a_cast_is_broken_off_when_the_ship_will_leave_from_behind_something() {
+        const HERE: Vec3 = [500_000.0, 0.0, 0.0];
+        let options = RunOptions { is_fleeing: true, ..RunOptions::default() };
+        // How far the cast goes, how far ahead and how far beside the first line a rock with a radius of 150 m stands.
+        for (goes_km, ahead_km, beside_m, looks, is_blocked) in [
+            (2_500.0, 60.0, 707.0, 15, true),
+            (2_500.0, 9.0, 577.0, 15, true),
+            (2_500.0, 250.0, 577.0, 15, true),
+            (2_500.0, 60.0, 780.0, 15, false),
+            (40.0, 60.0, 577.0, 8, false),
+        ] {
+            let mut game = LeapGame::new(HERE, [600_000.0, 0.0, 0.0], 0.0);
+            (game.mass_kg, game.velocity) = (2.5e6, [0.0, 110.0, 950.0]);
+            game.cover = Some((add(HERE, [0.0, beside_m, ahead_km * 1_000.0]), 150.0));
+            let distance = goes_km * 1_000.0;
+            let args = json!({"target_id": 0, "x": HERE[0], "y": 0.0, "z": distance, "distance": distance});
+            let ended = Box::pin(execute_cast_escape_sequence(&mut game, args, "far away", &options)).await;
+            let what = format!("{ahead_km} km ahead of {goes_km}, {beside_m} m beside");
+            assert_eq!(ended.as_ref().is_err_and(|err| err.is::<NoWay>()), is_blocked, "{what}: {ended:?}");
+            assert_eq!((game.casts.len(), game.aborts), (1, usize::from(is_blocked)), "{what}");
+            assert_eq!(game.calls["get_cast_quote"], 1 + looks, "{what}");
         }
     }
 

@@ -115,10 +115,12 @@ enum Phase {
 
 /// How slowly the ship loses speed when it coasts, in seconds.
 pub(crate) async fn coast_tau_s(client: &mut impl GhostClient) -> f64 {
-    let stats = client.call("get_ship_stats", json!({})).await.ok();
-    stats
-        .and_then(|stats| LeapShipParams::from_ship_stats_json(&stats, 0.0, true, 1))
-        .map_or(FALLBACK_TAU_S, |ship| ship.tau_s())
+    tau_s(&client.call("get_ship_stats", json!({})).await.unwrap_or_default())
+}
+
+/// The same from an answer to `get_ship_stats`.
+pub(crate) fn tau_s(stats: &Value) -> f64 {
+    LeapShipParams::from_ship_stats_json(stats, 0.0, true, 1).map_or(FALLBACK_TAU_S, |ship| ship.tau_s())
 }
 
 /// Which of the 26 directions around the ship are free, and what the game shows in the others.
