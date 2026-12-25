@@ -19,7 +19,7 @@ pub mod room;
 pub mod ship;
 
 pub use config::{
-    COMMS_NSEC_DPAPI_ENTROPY, CommsConfig, DEFAULT_FANOUT_PACE_MS, DEFAULT_MAX_SEEN_RUMORS,
+    COMMS_NSEC_DPAPI_ENTROPY, CommsConfig, DEFAULT_MAX_SEEN_RUMORS,
     DEFAULT_SEND_RATE_LIMIT_PER_MIN, DEFAULT_STARTER_RELAYS, DEFAULT_WAKE_RATE_LIMIT_PER_MIN,
     MAX_PLAINTEXT_BYTES, MAX_ROOM_PEERS, NIP59_LOOKBACK_SECS, Share, WakeDecision, WakeMode, WakePolicy,
     default_comms_config_path, default_gmind_config_dir, now_unix_secs,
@@ -34,6 +34,8 @@ pub use room::{Member, Room, our_room};
 pub use ship::{REPORT_EVERY, Viewer, share_ship, ship_viewers, show_ship, unshare_ship};
 
 use anyhow::{Context, Result, anyhow, bail};
+use futures_util::future::join_all;
+use futures_util::stream::{self, TryStreamExt};
 use gmind_client::secret_file::{read_sealed_secret, write_sealed_secret};
 use gmind_mission::{PeerEntry, PeerKind, TribeRoster, load_roster_from};
 pub use nostr::prelude::PublicKey;
@@ -377,8 +379,9 @@ impl Relays {
     async fn lists_of(&self, members: &[PublicKey]) -> (Vec<Option<Event>>, BTreeMap<RelayUrl, String>) {
         let wanted = Filter::new().kind(Kind::InboxRelays).authors(members.iter().copied());
         let (mut found, mut silent) = (Vec::new(), self.down.clone());
-        for (url, relay) in self.client.relays().await {
-            let (lists, end) = stored(&relay, wanted.clone()).await;
+        let relays = self.client.relays().await;
+        let told = join_all(relays.values().map(|relay| stored(relay, wanted.clone()))).await;
+        for (url, (lists, end)) in relays.into_keys().zip(told) {
             found.extend(lists);
             if let Err(why) = end {
                 silent.insert(url, format!("{why:#}"));
@@ -479,9 +482,9 @@ struct Told {
 async fn ask_for_untold(keys: &Keys, relays: &[RelayUrl], seen: &SeenRumors) -> Result<Told> {
     let relays = Relays::reach(keys, relays).await?;
     let mut told = Told { rumors: Vec::new(), synced: Vec::new(), not_synced: relays.down.clone() };
-    for (url, relay) in relays.client.relays().await {
-        let now_s = now_unix_secs();
-        let (rumors, end) = stored_rumors(&relay, keys, seen.untold_since(&url, now_s)).await;
+    let (reached, now_s) = (relays.client.relays().await, now_unix_secs());
+    let answers = reached.iter().map(|(url, relay)| stored_rumors(relay, keys, seen.untold_since(url, now_s)));
+    for (url, (rumors, end)) in reached.keys().cloned().zip(join_all(answers).await) {
         told.rumors.extend(rumors);
         match end {
             Ok(()) => told.synced.push((url, now_s)),
@@ -533,10 +536,7 @@ pub fn build_private_message_rumor(
         bail!("at least one recipient is required");
     }
     if recipients.len() > MAX_ROOM_PEERS {
-        bail!(
-            "v1 room send is capped at {MAX_ROOM_PEERS} recipients (got {})",
-            recipients.len()
-        );
+        bail!("a message can go to {MAX_ROOM_PEERS} people at most, and this one is for {}", recipients.len());
     }
 
     let mut tags = Vec::with_capacity(recipients.len() + 2);
@@ -783,10 +783,7 @@ pub fn resolve_recipients(
             bail!("no active [[peers]] found in roster.toml (excluding self)");
         }
         if resolved.len() > MAX_ROOM_PEERS {
-            bail!(
-                "roster has {} active peers, exceeding v1 --tribe room cap of {MAX_ROOM_PEERS}",
-                resolved.len()
-            );
+            bail!("a message can go to {MAX_ROOM_PEERS} people at most, and your roster has {}", resolved.len());
         }
         return Ok(resolved);
     }
@@ -814,8 +811,11 @@ pub fn resolve_recipients(
     bail!("unknown peer \"{target}\" (not found in active [[peers]] of roster.toml and not a valid npub)")
 }
 
-/// Sends a NIP-17/44/59 plain UTF-8 message to one peer or a 2-10 peer `--tribe` room, enforcing
-/// the 32 KiB plaintext limit, local per-recipient send rate limits, and inter-wrap fan-out pacing.
+/// How many copies of a message are under way at a time. The next one goes when a relay has answered to one of them.
+const COPIES_AT_ONCE: usize = 8;
+
+/// Sends a NIP-17/44/59 plain UTF-8 message to one peer or to everybody on the roster (`--tribe`), enforcing
+/// the 32 KiB plaintext limit and local per-recipient send rate limits.
 ///
 /// Each copy goes to our relays and to those on the recipient's newest published list (NIP-17 kind 10050), because
 /// they look for messages only there. Fails when a recipient has no list on our relays, or when none of the
@@ -865,27 +865,24 @@ pub async fn send_message(
     };
     relays.add(inboxes.iter().flatten()).await?;
 
-    let mut deliveries = Vec::with_capacity(targets.len());
-    let (mut reached, mut lost) = (Vec::new(), Vec::new());
-    let pace = Duration::from_millis(cfg.fanout_pace_ms);
-    for ((alias, pk), theirs) in targets.iter().zip(&inboxes) {
-        if theirs.is_empty() {
-            lost.push(format!(
-                "{alias}: no relay of yours has a relay list of theirs, which says where they look for messages{silent}. \
-                 They publish it with `gmind comms relays --publish`, on a relay that you use too"
-            ));
-            continue;
-        }
-        if !deliveries.is_empty() && !pace.is_zero() {
-            tokio::time::sleep(pace).await;
-        }
+    let (listed, unlisted): (Vec<_>, Vec<_>) = targets.iter().zip(&inboxes).partition(|(_, theirs)| !theirs.is_empty());
+    let mut lost: Vec<String> = unlisted.into_iter().map(|((alias, _), _)| format!(
+        "{alias}: no relay of yours has a relay list of theirs, which says where they look for messages{silent}. They \
+         publish it with `gmind comms relays --publish`, on a relay that you use too"
+    )).collect();
+    let (began, pace) = (tokio::time::Instant::now(), Duration::from_millis(cfg.fanout_pace_ms));
+    let copies = listed.iter().zip(0..).map(async |(((alias, pk), theirs), before)| {
+        tokio::time::sleep_until(began + pace * before).await;
         let wrap = wrap_rumor_for_recipient(&keys, pk, rumor.clone()).await?;
-        let delivery = relays.publish(alias, &wrap, ours.iter().chain(theirs)).await?;
+        relays.publish(alias, &wrap, ours.iter().chain(*theirs)).await
+    });
+    let deliveries: Vec<Delivery> = stream::iter(copies).buffered(COPIES_AT_ONCE).try_collect().await?;
+    let mut reached = Vec::new();
+    for (((alias, _), theirs), delivery) in listed.iter().zip(&deliveries) {
         match theirs.iter().any(|relay| delivery.taken_by.contains(relay)) {
             true => reached.push(alias.as_str()),
             false => lost.push(delivery.to_string()),
         }
-        deliveries.push(delivery);
     }
     if reached.is_empty() {
         relays.client.disconnect().await;
@@ -894,9 +891,6 @@ pub async fn send_message(
 
     // Publish NIP-17 self-copy so our own Nostr clients display sent history; also record rumor ID
     // in SeenRumors so our watcher never triggers --hook on our own outbound copy.
-    if !pace.is_zero() && !targets.is_empty() {
-        tokio::time::sleep(pace).await;
-    }
     let self_wrap = wrap_rumor_for_recipient(&keys, &our_pk, rumor.clone()).await?;
     let our_alias = cfg.name.as_deref().unwrap_or("self");
     let self_copy_published = !relays.publish(our_alias, &self_wrap, ours.iter()).await?.taken_by.is_empty();
@@ -1364,6 +1358,17 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn the_longest_message_to_the_most_people_fits_what_relays_take() {
+        let sender = Keys::generate();
+        let everybody: Vec<PublicKey> = (0..MAX_ROOM_PEERS).map(|_| Keys::generate().public_key()).collect();
+        let mission = "{\"do\": \"travel\", \"point\": [1000, 2000, 3000]}\n".repeat(1_000);
+        let text = &mission[..MAX_PLAINTEXT_BYTES];
+        let rumor = build_private_message_rumor(sender.public_key(), &everybody, text, None, None).unwrap();
+        let copy = wrap_rumor_for_recipient(&sender, &everybody[0], rumor).await.unwrap();
+        assert!(copy.as_json().len() < 128 * 1024 - 100, "{} bytes", copy.as_json().len());
+    }
+
+    #[tokio::test]
     async fn init_and_sealed_nsec_round_trip_offline() {
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("comms.toml");
@@ -1401,6 +1406,24 @@ pub(crate) mod tests {
                     true => WritePolicyResult::reject(MachineReadablePrefix::Blocked, "not on this relay"),
                     false => WritePolicyResult::Accept,
                 }
+            })
+        }
+    }
+
+    /// Takes its time over every message.
+    #[derive(Debug)]
+    struct Slow(Duration);
+
+    impl WritePolicy for Slow {
+        fn admit_event<'a>(
+            &'a self,
+            event: &'a Event,
+            _: &'a SocketAddr,
+        ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
+            let takes = if event.kind == Kind::GiftWrap { self.0 } else { Duration::ZERO };
+            Box::pin(async move {
+                tokio::time::sleep(takes).await;
+                WritePolicyResult::Accept
             })
         }
     }
@@ -1545,6 +1568,39 @@ pub(crate) mod tests {
         assert_eq!((bob.syncs().await, carol.syncs().await), (0, 0), "they do not know alice");
         carol.knows(&[("alice", &half)]);
         assert_eq!((carol.syncs().await, carol.inbox().await), (1, vec!["fleet up".to_owned()]));
+    }
+
+    #[tokio::test]
+    async fn a_message_to_many_is_on_its_way_to_several_of_them_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_relay, up) = relay(LocalRelayBuilder::default).await;
+        let takes = Duration::from_millis(400);
+        let (mut slow, mut members) = (Vec::new(), Vec::new());
+        for name in ["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9"] {
+            let (relay, own) = relay(|| LocalRelayBuilder::default().write_policy(Slow(takes))).await;
+            let member = Member::new(dir.path(), name, &[&up, &own]).await;
+            member.publishes(&[], &[]).await;
+            slow.push((relay, own));
+            members.push((name, member));
+        }
+        let boss = Member::new(dir.path(), "boss", &[&up]).await;
+        boss.knows(&members.iter().map(|(name, member)| (*name, member)).collect::<Vec<_>>());
+        let sends = async || {
+            let began = std::time::Instant::now();
+            let sent = boss.send(None, "fleet up").await.unwrap();
+            let taken_by = sent.deliveries.iter().map(|copy| (&*copy.recipient, copy.taken_by.len(), copy.failed.len()));
+            assert_eq!(taken_by.collect::<Vec<_>>(), members.iter().map(|(name, _)| (*name, 2, 0)).collect::<Vec<_>>());
+            began.elapsed()
+        };
+        let took = sends().await;
+        assert!(took < takes * 10, "one after the other: {took:?}");
+
+        // Relays may want them slower.
+        let mut config = CommsConfig::load(&boss.config).unwrap();
+        config.fanout_pace_ms = 200;
+        config.save(&boss.config).unwrap();
+        let took = sends().await;
+        assert!(took >= Duration::from_millis(200) * 9 + takes, "{took:?}");
     }
 
     /// A message that was written and stamped so many hours ago.

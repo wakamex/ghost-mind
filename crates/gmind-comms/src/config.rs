@@ -17,8 +17,8 @@ pub const COMMS_NSEC_DPAPI_ENTROPY: &[u8] = b"gmind-comms nsec v1";
 /// hard 65,535-byte ceiling while comfortably fitting large signed `.gmind` missions.
 pub const MAX_PLAINTEXT_BYTES: usize = 32 * 1024;
 
-/// Maximum number of active peers allowed in a v1 multi-recipient `--tribe` room send.
-pub const MAX_ROOM_PEERS: usize = 10;
+/// How many people one message can go to. Each of them gets a copy of their own, which names all of them.
+pub const MAX_ROOM_PEERS: usize = 100;
 
 /// How far back a relay is asked for messages from before the time up to which it has told everything: senders stamp a
 /// kind 1059 gift wrap up to 48 hours into the past (NIP-59), and an hour more covers clocks that disagree.
@@ -29,9 +29,6 @@ pub const DEFAULT_SEND_RATE_LIMIT_PER_MIN: u32 = 6;
 
 /// Uncalibrated initial default: maximum hook wakes per minute triggered by a single sender.
 pub const DEFAULT_WAKE_RATE_LIMIT_PER_MIN: u32 = 4;
-
-/// Uncalibrated initial default: inter-wrap pacing delay (ms) when fanning out to a `--tribe` room.
-pub const DEFAULT_FANOUT_PACE_MS: u64 = 150;
 
 /// Uncalibrated initial default: maximum inner rumor IDs persisted in the local dedup store.
 pub const DEFAULT_MAX_SEEN_RUMORS: usize = 10_000;
@@ -203,8 +200,9 @@ pub struct CommsConfig {
     /// Local send rate limit per recipient per minute (0 disables).
     #[serde(default = "default_send_rate_limit")]
     pub max_sends_per_min_per_recipient: u32,
-    /// Delay in milliseconds between consecutive gift-wrap publishes during `--tribe` fan-out.
-    #[serde(default = "default_fanout_pace_ms")]
+    /// The least time in milliseconds between the copies of a message to several people, for relays that refuse them
+    /// when they come faster.
+    #[serde(default)]
     pub fanout_pace_ms: u64,
     /// Local receiver-side wake policy for `gmind comms watch --hook`.
     #[serde(default)]
@@ -231,10 +229,6 @@ fn default_send_rate_limit() -> u32 {
     DEFAULT_SEND_RATE_LIMIT_PER_MIN
 }
 
-fn default_fanout_pace_ms() -> u64 {
-    DEFAULT_FANOUT_PACE_MS
-}
-
 impl CommsConfig {
     /// Builds a default `CommsConfig` rooted under `base_dir` with explicit `relays`.
     pub fn default_in(base_dir: &Path, name: Option<String>, relays: Vec<String>) -> Self {
@@ -256,7 +250,7 @@ impl CommsConfig {
             cursor_path: comms_dir.join("inbox_cursor.json"),
             rate_limit_path: comms_dir.join("send_rate_limit.json"),
             max_sends_per_min_per_recipient: DEFAULT_SEND_RATE_LIMIT_PER_MIN,
-            fanout_pace_ms: DEFAULT_FANOUT_PACE_MS,
+            fanout_pace_ms: 0,
             wake: WakePolicy::default(),
             shares: Vec::new(),
         }

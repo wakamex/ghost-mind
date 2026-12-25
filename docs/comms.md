@@ -31,7 +31,7 @@ gmind comms send --to bob --file shade.signed.gmind
 gmind comms inbox --sync --unread
 ```
 
-`--tribe` sends to everyone on your roster, up to 10 people, and a message can hold up to 32 KiB. `send` reports which relays took each copy, and fails when a receiver has published no relay list or none of their relays takes the message.
+`--tribe` sends to everyone on your roster, up to 100 people, and a message can hold up to 32 KiB. Everyone gets a copy of their own, and several copies go out at a time. If a relay refuses some of them because they come too fast, set `fanout_pace_ms` in `comms.toml` to the least time in milliseconds between two copies. `send` reports which relays took each copy, and fails when a receiver has published no relay list or none of their relays takes the message.
 
 ## Keep everybody in the same room
 

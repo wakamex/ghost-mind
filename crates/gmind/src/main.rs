@@ -733,7 +733,7 @@ enum CommsCommand {
         json: bool,
     },
 
-    /// Send a plain UTF-8 NIP-17/44/59 message to one roster peer or a 2-10 peer `--tribe` room.
+    /// Send a plain UTF-8 NIP-17/44/59 message to one roster peer or to all of them (`--tribe`).
     ///
     /// It goes to your relays and to those on each recipient's published relay list, where they look for messages.
     /// It is an error when your relays have no such list of a recipient, or none of the relays on it takes the message.
@@ -747,7 +747,7 @@ enum CommsCommand {
         /// Target peer alias or npub (mutually exclusive with --tribe).
         #[arg(long)]
         to: Option<String>,
-        /// Send to all active `[[peers]]` in roster.toml (capped at 10 peers in v1).
+        /// Send to all active `[[peers]]` in roster.toml, 100 people at most.
         #[arg(long)]
         tribe: bool,
         /// Optional parent rumor ID for reply threading (`e` tag).

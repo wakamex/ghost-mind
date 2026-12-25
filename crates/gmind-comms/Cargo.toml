@@ -9,6 +9,7 @@ description = "Zero-signup NIP-17/44/59 Nostr inter-agent and player comms bridg
 [dependencies]
 anyhow.workspace = true
 flate2.workspace = true
+futures-util.workspace = true
 gmind-client = { path = "../gmind-client" }
 gmind-mission = { path = "../gmind-mission" }
 nostr.workspace = true
