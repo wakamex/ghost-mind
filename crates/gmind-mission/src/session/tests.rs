@@ -4279,7 +4279,9 @@ async fn the_daemon_fights_by_a_duel_policy_until_its_end_with_a_gun_it_activate
 #[tokio::test(start_paused = true)]
 async fn fight_back_leads_its_shots_at_a_moving_attacker_and_loads_the_gun() {
     let mut game = attacked("fire_weapon", [70.0, -40.0, 20.0]);
-    game.gun.as_mut().unwrap().loaded = 2;
+    // The game answers an order as fast as it does an order to fire, so that the slug leaves as soon after the aim as
+    // in the game.
+    (game.gun.as_mut().unwrap().loaded, game.order_s) = (2, 0.02);
     let log = watch_fight(&mut game, "moving_attacker", 3_600, 40).await;
     let gun = game.gun.as_ref().unwrap();
     assert!(gun.shots.len() >= 4 && gun.loads >= 1, "{} shots, {} loads", gun.shots.len(), gun.loads);

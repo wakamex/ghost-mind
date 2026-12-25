@@ -2,10 +2,11 @@
 //!
 //! The gun is said to draw 2.61 MW, and is online 2.6 s after it is switched on, and offline 0.2 s after it is switched
 //! off. It fires every 4 s
-//! and has to be loaded after 4 slugs, which takes 5 s. A slug leaves 0.5 s after the order at 8 km/s on top of
-//! the ship's own velocity, along the last aim that the gun took by then, flies 45 km and hits a ship whose centre it
-//! passes within the radius. The gun reads active from the start of its cycle until the slug leaves, and takes a new
-//! aim (`aim_weapon`) until its cycle is over. The game tells
+//! and has to be loaded after 4 slugs, which takes 5 s. A slug leaves 0.05 s after the order, as in the game, or as
+//! long after it as `Gun::launch_s` says, at 8 km/s on top of the ship's velocity at the order, along the last aim that
+//! the gun took by then, flies 45 km and hits a ship whose centre it passes within the radius. The gun reads active from
+//! the start of its cycle until the slug leaves, where that comes later, and takes a new aim (`aim_weapon`) until its
+//! cycle is over. The game tells
 //! of a hit 0.2 s later, and of a miss nothing. It lists an NPC ship from 4.8 s after the ship comes within 35 km
 //! of it, or lands near it, and then at any distance. It gives NPC ships an owner, which is one of its factions,
 //! but no speed.
@@ -22,6 +23,8 @@ const OFFLINE_S: f64 = 0.2;
 const CYCLE_S: f64 = 4.0;
 /// The game starts the cycle of an order to fire within some 0.35 s, and the weapon looks ready until then.
 const STARTS_S: f64 = 0.2;
+/// How long after an order to fire a slug leaves, as in the game.
+const SLUG_LEAVES_S: f64 = 0.05;
 /// The time that the gun took to load in the game.
 const LOAD_S: f64 = 10.7;
 const MAGAZINE: u32 = 4;
@@ -74,6 +77,8 @@ pub(crate) struct Gun {
     pub starts_s: f64,
     /// When the slug of the last order to fire leaves.
     pub leaves_s: f64,
+    /// How long after an order to fire its slug leaves.
+    pub launch_s: f64,
     /// Where that slug leaves from and the ship's velocity at the order, until it has left.
     pub leaving: Option<(Vec3, Vec3)>,
     /// Time and direction of each new aim that the gun took after an order to fire.
@@ -110,6 +115,7 @@ impl Default for Gun {
             ready_s: 0.0,
             starts_s: 0.0,
             leaves_s: 0.0,
+            launch_s: SLUG_LEAVES_S,
             leaving: None,
             aims: Vec::new(),
             refuses_aims: false,
@@ -372,8 +378,8 @@ impl LeapGame {
                 gun.loaded -= 1;
                 gun.empty_s = (gun.loaded == 0).then_some(gun.starts_s);
                 gun.shots.push((now_s, aim, self.position));
-                gun.leaves_s = now_s + 0.5;
-                gun.leaving = Some((add(self.position, scale(self.velocity, 0.5)), self.velocity));
+                gun.leaves_s = now_s + gun.launch_s;
+                gun.leaving = Some((add(self.position, scale(self.velocity, gun.launch_s)), self.velocity));
                 json!({"issued": true})
             }
             "aim_weapon" if gun.refuses_aims => return refused("The game refused it"),

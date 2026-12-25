@@ -452,8 +452,9 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         break_on_lock: Option<bool>,
         /// Whether the aim follows the target's lead after each order to fire, from a new look every 0.1 s until the gun
-        /// shows that the slug has left, as far as each new aim keeps the slug's way as clear of player ships as the
-        /// shot's own has to. Off unless set. The `drill_shot` record of each slug tells in `follows` when the game took
+        /// shows its cooldown, as far as each new aim keeps the slug's way as clear of player ships as the shot's own
+        /// has to. The slug takes the last new aim before `launch_s`, which for the Railgun comes too early for any.
+        /// Off unless set. The `drill_shot` record of each slug tells in `follows` when the game took
         /// each new aim after the order (`aims_s`), how many it refused and why, by how many degrees the aim turned, and
         /// why the turning ended.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -463,6 +464,17 @@ pub enum Step {
         /// aim it had. Off unless set.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         alternate_follow_lead: Option<bool>,
+        /// How long after each order to fire the drill takes it that the slug leaves the gun, in seconds, which it aims
+        /// by: by default 0.05, as the Railgun's slug does. Each `drill_shot` says in `launch_s` what it aimed by.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("minimum" = 0))]
+        launch_s: Option<f64>,
+        /// Another time to aim by, for the third and fourth of every four volleys, so that one drill tries both, each
+        /// with the ship leaping across the line to either side where it does. A volley fires only where its slug's way
+        /// is clear of player ships by either time. Unset, every volley aims by `launch_s`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("minimum" = 0))]
+        alternate_launch_s: Option<f64>,
         /// Whether the drill fires no slug and leaves the gun as it is, online or not, loaded or not. It goes through
         /// each shot as it would armed, in a spar with every message, and counts it a miss when the slug would have come.
         /// Its records say `unarmed`. Off unless set.
@@ -1038,7 +1050,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "kite_drill",
         executable: true,
-        fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, follow_lead?, alternate_follow_lead?, unarmed?, max_ship_mps?, cross_mps?, offline_after?, spar?",
+        fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, follow_lead?, alternate_follow_lead?, launch_s?, alternate_launch_s?, unarmed?, max_ship_mps?, cross_mps?, offline_after?, spar?",
         summary: "ROE-gated NPC kiting drill with Leap pulses, a move up to a listed target out of reach, lead ballistics, and player-free line checks, or a spar against one player's ship, slug by slug as its pilot agrees over gmind comms",
     },
     StepDoc {

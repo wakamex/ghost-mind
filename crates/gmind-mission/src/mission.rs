@@ -1235,6 +1235,8 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             let mut break_on_lock = None;
             let mut follow_lead = None;
             let mut alternate_follow_lead = None;
+            let mut launch_s = None;
+            let mut alternate_launch_s = None;
             let mut unarmed = None;
             let mut max_ship_mps = None;
             let mut cross_mps = None;
@@ -1298,6 +1300,10 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     alternate_follow_lead = Some(true);
                 } else if let Some(v) = tok.strip_prefix("alternate_follow_lead=") {
                     alternate_follow_lead = Some(v.parse().context("invalid alternate_follow_lead boolean")?);
+                } else if let Some(v) = tok.strip_prefix("launch_s=") {
+                    launch_s = Some(v.parse().context("invalid launch_s")?);
+                } else if let Some(v) = tok.strip_prefix("alternate_launch_s=") {
+                    alternate_launch_s = Some(v.parse().context("invalid alternate_launch_s")?);
                 } else if tok == "unarmed" {
                     unarmed = Some(true);
                 } else if let Some(v) = tok.strip_prefix("unarmed=") {
@@ -1337,6 +1343,8 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 break_on_lock,
                 follow_lead,
                 alternate_follow_lead,
+                launch_s,
+                alternate_launch_s,
                 unarmed,
                 max_ship_mps,
                 cross_mps,
@@ -2027,6 +2035,8 @@ fn format_plain_step(step: &Step) -> Result<String> {
             break_on_lock,
             follow_lead,
             alternate_follow_lead,
+            launch_s,
+            alternate_launch_s,
             unarmed,
             max_ship_mps,
             cross_mps,
@@ -2092,6 +2102,12 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if let Some(v) = alternate_follow_lead {
                 s.push_str(&format!(" alternate_follow_lead={v}"));
+            }
+            if let Some(v) = launch_s {
+                s.push_str(&format!(" launch_s={v}"));
+            }
+            if let Some(v) = alternate_launch_s {
+                s.push_str(&format!(" alternate_launch_s={v}"));
             }
             if let Some(v) = unarmed {
                 s.push_str(&format!(" unarmed={v}"));
@@ -2929,7 +2945,7 @@ set_module_online "Leap" online=false
 static_cast assembly:"Field Caster"
 extract want=250 seconds=90 cast_away=true
 wreck_round room=120 standoff_m=3000 refuel=true fuel_floor_kg=250 min_fd_per_min=2.5 cast_over_m=500000 nearby_m=30000 repeat=true
-kite_drill weapon="Railgun" types="Frail Mycena" frail_only=true kills_wanted="Frail Mycena:2,Ostler:1" loot_kills=true room=40 slug_speed_mps=8000 hop_trigger_m=15000 leap_backoff=false abort_other_m=32000 break_on_lock=true follow_lead=true alternate_follow_lead=true unarmed=true max_ship_mps=1500 cross_mps=1250 offline_after=true move_up_m=250000 watch_s=420
+kite_drill weapon="Railgun" types="Frail Mycena" frail_only=true kills_wanted="Frail Mycena:2,Ostler:1" loot_kills=true room=40 slug_speed_mps=8000 hop_trigger_m=15000 leap_backoff=false abort_other_m=32000 break_on_lock=true follow_lead=true alternate_follow_lead=true launch_s=0.05 alternate_launch_s=0.5 unarmed=true max_ship_mps=1500 cross_mps=1250 offline_after=true move_up_m=250000 watch_s=420
 rename_ship "READY TO GO"
 cast point 1 2 3 along="First Pilot" refuel along:Second
 shade
@@ -2943,6 +2959,11 @@ shade
         assert_eq!(mission_sha256(&m).unwrap(), mission_sha256(&reparsed).unwrap());
         assert_eq!(step_required_scopes(&m.steps[6].step), ["observe", "ship"]);
         assert!(matches!(&m.steps[7].step, Step::Cast { along, .. } if *along == ["First Pilot", "Second"]));
+        let launch = |step: &Step| match step {
+            Step::KiteDrill { launch_s, alternate_launch_s, .. } => Some((*launch_s, *alternate_launch_s)),
+            _ => None,
+        };
+        assert_eq!(launch(&m.steps[5].step), Some((Some(0.05), Some(0.5))));
         let told = explain_mission(&m, &LocalOverlay::default()).unwrap();
         for line in ["Name the ship \"READY TO GO\"", "cast to coordinates [1, 2, 3] with First Pilot and Second"] {
             assert!(told.contains(line), "{told}");

@@ -474,10 +474,13 @@ mod tests {
             b.players[0] = (GUNNER, sub(a.position, scale(a.velocity, b.time_s)), a.velocity);
             let ship_velocity = a.velocity;
             let gun = a.gun.as_mut().unwrap();
-            // As in the gun's own game, a slug leaves half a second after the order, along the last aim by then.
-            let left = gun.shots[self.fired..].iter().take_while(|(at_s, ..)| at_s + 0.5 <= now_s).count();
+            // As in the gun's own game, a slug leaves as long after the order as the gun's `launch_s` says, along the
+            // last aim by then.
+            let launch_s = gun.launch_s;
+            let left = gun.shots[self.fired..].iter().take_while(|(at_s, ..)| at_s + launch_s <= now_s).count();
             for &(at_s, aim, from) in &gun.shots[self.fired..self.fired + left] {
-                self.flying.push((at_s + 0.5, add(from, scale(ship_velocity, 0.5)), add(scale(aim, 8_000.0), ship_velocity)));
+                let muzzle = add(from, scale(ship_velocity, launch_s));
+                self.flying.push((at_s + launch_s, muzzle, add(scale(aim, 8_000.0), ship_velocity)));
             }
             self.fired += left;
             gun.hits.retain(|(_, id)| *id != PARTNER_SHIP);
