@@ -455,6 +455,11 @@ pub enum Step {
         /// why the turning ended.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         follow_lead: Option<bool>,
+        /// Whether the drill fires no slug and leaves the gun as it is, online or not, loaded or not. It goes through
+        /// each shot as it would armed, in a spar with every message, and counts it a miss when the slug would have come.
+        /// Its records say `unarmed`. Off unless set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unarmed: Option<bool>,
         /// The fastest that the ship may fly for the drill to fire, by default 80 m/s, so that the drill waits after a
         /// Leap until the ship has slowed down. A faster ship's aim takes it to coast, slowing down as after a Leap.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1018,7 +1023,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "kite_drill",
         executable: true,
-        fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, follow_lead?, max_ship_mps?, offline_after?, spar?",
+        fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, follow_lead?, unarmed?, max_ship_mps?, offline_after?, spar?",
         summary: "ROE-gated NPC kiting drill with Leap pulses, a move up to a listed target out of reach, lead ballistics, and player-free line checks, or a spar against one player's ship, slug by slug as its pilot agrees over gmind comms",
     },
     StepDoc {

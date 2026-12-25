@@ -815,6 +815,7 @@ pub(crate) async fn execute_step(
             abort_other_m,
             break_on_lock,
             follow_lead,
+            unarmed,
             max_ship_mps,
             hop_trigger_m,
             min_range_m,
@@ -850,6 +851,7 @@ pub(crate) async fn execute_step(
                 abort_other_m: *abort_other_m,
                 break_on_lock: *break_on_lock == Some(true),
                 follow_lead: *follow_lead == Some(true),
+                unarmed: *unarmed == Some(true),
                 max_ship_mps: max_ship_mps.unwrap_or(combat::CRUISE_MPS),
                 offline_after: *offline_after,
                 spar: spar.as_ref().map(|spar| combat::SparParams {

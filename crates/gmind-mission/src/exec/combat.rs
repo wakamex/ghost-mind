@@ -297,6 +297,8 @@ pub struct KiteDrillParams<'a> {
     pub break_on_lock: bool,
     /// Whether the aim follows the target's lead after each order to fire, until the slug has left.
     pub follow_lead: bool,
+    /// Whether the drill fires no slug and leaves the gun as it is.
+    pub unarmed: bool,
     /// The fastest that the ship may fly for the drill to fire.
     pub max_ship_mps: f64,
     pub offline_after: bool,
@@ -545,6 +547,9 @@ pub async fn execute_kite_drill(
         "held_for_friends": drill.held_for_friends,
         "ended": match &ended { Ok(why) => why.clone(), Err(err) => format!("{err:#}") },
     });
+    if params.unarmed {
+        summary["unarmed"] = json!(true);
+    }
     if !params.kills_wanted.is_empty() {
         summary["kills_wanted"] = json!(drill.still_wanted);
     }
@@ -1047,7 +1052,12 @@ impl Drill<'_> {
         Some(sight)
     }
 
+    /// Why the weapon cannot fire now. An unarmed drill's weapon counts as ready as it is, so that the drill neither
+    /// loads it nor switches it on.
     async fn held_up(&self, client: &mut impl GhostClient) -> Option<String> {
+        if self.params.unarmed {
+            return None;
+        }
         held_up(client, &self.weapon.module_id).await
     }
 
@@ -1174,13 +1184,15 @@ impl Drill<'_> {
         let Aim { to: aim, lead_s: flight_s, .. } = aim_at(&sight, self.params.slug_speed_mps)?;
         let [x, y, z] = aim;
         let order = json!({"module_id": self.weapon.module_id, "x": x, "y": y, "z": z});
-        if let Err(err) = client.call("fire_weapon", order).await {
+        if !self.params.unarmed
+            && let Err(err) = client.call("fire_weapon", order).await
+        {
             self.misfires.push(err.to_string());
             return None;
         }
         let (at, at_ms) = (Instant::now(), now_ms());
         let (mut aim, mut flight_s, mut follows) = (aim, flight_s, None);
-        if self.params.follow_lead {
+        if self.params.follow_lead && !self.params.unarmed {
             let clear_of: Vec<Value> = self.others.iter().chain(&self.friends).cloned().collect();
             let fired = Fired { module_id: &self.weapon.module_id, at, aim, slug_speed_mps: self.params.slug_speed_mps };
             // On the heap, so that the drill's other ways to fire leave room on the stack for the loop around it.
@@ -1232,7 +1244,7 @@ impl Drill<'_> {
         // The slugs that the weapon loads may show nowhere until they are in. A count from then would make the
         // next shot look as if no slug left.
         self.slugs = left.filter(|_| !self.loading);
-        if told.is_none() && shot.slugs.zip(left).is_some_and(|(before, left)| left >= before) {
+        if !self.params.unarmed && told.is_none() && shot.slugs.zip(left).is_some_and(|(before, left)| left >= before) {
             self.misfires.push("no slug left it".into());
             return false;
         }
@@ -1292,6 +1304,7 @@ impl Drill<'_> {
             "kill": known.then_some(kill),
             "slugs_left": left,
             "follows": shot.follows,
+            "unarmed": self.params.unarmed.then_some(true),
         }));
         if let (Some(slug), Some(record)) = (shot.slug, shot.outcome.as_mut()) {
             record["slug"] = json!(slug);

@@ -1234,6 +1234,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             let mut abort_other_m = None;
             let mut break_on_lock = None;
             let mut follow_lead = None;
+            let mut unarmed = None;
             let mut max_ship_mps = None;
             let mut hop_trigger_m = None;
             let mut min_range_m = None;
@@ -1291,6 +1292,10 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     follow_lead = Some(true);
                 } else if let Some(v) = tok.strip_prefix("follow_lead=") {
                     follow_lead = Some(v.parse().context("invalid follow_lead boolean")?);
+                } else if tok == "unarmed" {
+                    unarmed = Some(true);
+                } else if let Some(v) = tok.strip_prefix("unarmed=") {
+                    unarmed = Some(v.parse().context("invalid unarmed boolean")?);
                 } else if let Some(v) = tok.strip_prefix("max_ship_mps=") {
                     max_ship_mps = Some(v.parse().context("invalid max_ship_mps")?);
                 } else if let Some(v) = tok.strip_prefix("hop_trigger_m=") {
@@ -1323,6 +1328,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 abort_other_m,
                 break_on_lock,
                 follow_lead,
+                unarmed,
                 max_ship_mps,
                 hop_trigger_m,
                 min_range_m,
@@ -2010,6 +2016,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             abort_other_m,
             break_on_lock,
             follow_lead,
+            unarmed,
             max_ship_mps,
             hop_trigger_m,
             min_range_m,
@@ -2067,6 +2074,9 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if let Some(v) = follow_lead {
                 s.push_str(&format!(" follow_lead={v}"));
+            }
+            if let Some(v) = unarmed {
+                s.push_str(&format!(" unarmed={v}"));
             }
             if let Some(v) = max_ship_mps {
                 s.push_str(&format!(" max_ship_mps={v}"));
@@ -2898,7 +2908,7 @@ set_module_online "Leap" online=false
 static_cast assembly:"Field Caster"
 extract want=250 seconds=90 cast_away=true
 wreck_round room=120 standoff_m=3000 refuel=true fuel_floor_kg=250 min_fd_per_min=2.5 cast_over_m=500000 nearby_m=30000 repeat=true
-kite_drill weapon="Railgun" types="Frail Mycena" frail_only=true kills_wanted="Frail Mycena:2,Ostler:1" loot_kills=true room=40 slug_speed_mps=8000 hop_trigger_m=15000 leap_backoff=false abort_other_m=32000 break_on_lock=true follow_lead=true max_ship_mps=1500 offline_after=true move_up_m=250000 watch_s=420
+kite_drill weapon="Railgun" types="Frail Mycena" frail_only=true kills_wanted="Frail Mycena:2,Ostler:1" loot_kills=true room=40 slug_speed_mps=8000 hop_trigger_m=15000 leap_backoff=false abort_other_m=32000 break_on_lock=true follow_lead=true unarmed=true max_ship_mps=1500 offline_after=true move_up_m=250000 watch_s=420
 rename_ship "READY TO GO"
 cast point 1 2 3 along="First Pilot" refuel along:Second
 shade

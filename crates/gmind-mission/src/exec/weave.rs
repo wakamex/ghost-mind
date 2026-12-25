@@ -516,6 +516,8 @@ mod tests {
         logged: Vec<Value>,
         sent: Vec<(f64, Message)>,
         progress: Value,
+        /// How often the side's game was called with each command.
+        calls: std::collections::HashMap<String, usize>,
     }
 
     impl Side {
@@ -595,15 +597,15 @@ mod tests {
                     .await
             })
             .await;
-        let side = |out, sink: &LogSink, path: &std::path::Path, post: &Arc<Mutex<Post>>, options: &RunOptions| {
+        let side = |out, game: &LeapGame, sink: &LogSink, path: &std::path::Path, post: &Arc<Mutex<Post>>, options: &RunOptions| {
             sink.flush();
             let log = std::fs::read_to_string(path).unwrap();
             let logged = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
             let sent = post.lock().unwrap().sent.iter().map(|(at_s, body)| (*at_s, Message::read(body).unwrap())).collect();
-            Side { out, logged, sent, progress: options.progress.value() }
+            Side { out, logged, sent, progress: options.progress.value(), calls: game.calls.clone() }
         };
-        let shooter = side(outs.0, &sinks.0, &paths.0, &posts.0, &options.0);
-        (shooter, side(outs.1, &sinks.1, &paths.1, &posts.1, &options.1))
+        let shooter = side(outs.0, &shooter, &sinks.0, &paths.0, &posts.0, &options.0);
+        (shooter, side(outs.1, &partner, &sinks.1, &paths.1, &posts.1, &options.1))
     }
 
     /// The slugs that a side's messages agree to or tell of, in order, with when.
@@ -837,6 +839,28 @@ mod tests {
             assert_eq!(target.ended(), format!("gunner ended the spar: {ended}"));
             assert!(!slugs(&target, true).is_empty(), "the hit came before the first consent");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unarmed_spar_goes_through_each_slug_with_every_message_and_leaves_its_gun_off_and_empty() {
+        let (mut shooter, partner) = games(20_000.0);
+        // The test's gun is offline until a drill switches it on.
+        shooter.gun.as_mut().unwrap().loaded = 0;
+        let drill = json!({"max_shots": 4, "unarmed": true});
+        let (shooter, target) = spar_in((shooter, partner), drill, json!({"weave_deg": 0}), |_, _| ()).await;
+        let ends = ("all shots fired".to_owned(), "gunner ended the spar: all shots fired".to_owned());
+        assert_eq!((shooter.ended(), target.ended()), ends);
+        for command in ["fire_weapon", "set_module_online", "load_charge"] {
+            assert_eq!(shooter.calls.get(command), None, "{command}");
+        }
+        // Each slug as it would go armed: agreed to, told of, waited for and reported, and none hit.
+        let (agreed, told) = (slugs(&target, true), slugs(&shooter, false));
+        assert_eq!(told.iter().map(|(_, slug)| *slug).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        assert!(told.iter().all(|(at_s, slug)| agreed.iter().any(|consent| consent.1 == *slug && consent.0 < *at_s)));
+        assert_eq!(hits(&shooter, &target), (vec![(1, false), (2, false), (3, false), (4, false)], vec![(1, false), (2, false), (3, false), (4, false)]));
+        assert!(shooter.named("drill_shot").iter().all(|shot| shot["unarmed"] == true));
+        assert_eq!(shooter.named("drill_summary")[0]["unarmed"], true);
+        assert!(target.named("weave_slug").iter().all(|slug| slug["damage"] == 0.0 && slug["hull_left"] == 2_100.0));
     }
 
     #[tokio::test(start_paused = true)]

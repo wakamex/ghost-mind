@@ -379,6 +379,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             max_shots,
             offline_after,
             follow_lead,
+            unarmed,
             max_ship_mps,
             spar,
             ..
@@ -390,6 +391,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "max_shots": max_shots.unwrap_or(5),
                 "offline_after": offline_after,
                 "follow_lead": *follow_lead == Some(true),
+                "unarmed": *unarmed == Some(true),
                 "max_ship_mps": max_ship_mps.unwrap_or(crate::exec::combat::CRUISE_MPS),
                 "spar_with": spar.as_ref().map(|spar| &spar.with),
             })
