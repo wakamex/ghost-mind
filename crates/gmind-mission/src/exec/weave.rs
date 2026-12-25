@@ -841,7 +841,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_spar_ends_with_the_third_hit_also_where_the_shooter_is_near_enough_to_be_a_danger() {
         let (shooter, target) = spar(10_000.0, json!({"max_shots": 6}), json!({"weave_deg": 0}), (None, None)).await;
-        assert_eq!((shooter.ended(), target.ended()), ("3 hits".into(), "gunner ended the spar: 3 hits".into()));
+        assert_eq!(shooter.ended(), "3 hits");
+        // The target counts the hits as well, and whether it does so before the shooter's word to stop comes depends on
+        // when its legs end, which they do at random.
+        let ended = target.ended();
+        assert!(["3 hits", "gunner ended the spar: 3 hits"].contains(&ended.as_str()), "{ended}");
     }
 
     #[tokio::test(start_paused = true)]
