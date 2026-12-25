@@ -7,8 +7,9 @@ use crate::exec::escape::Interrupted;
 use crate::exec::nav::NoWay;
 use crate::exec::pace::{Patience, up_to};
 use crate::group_fire::{Company, all_round};
+use crate::resolve::parse_vec3;
 use crate::runner::RunOptions;
-use crate::safety::{SafetySnapshot, build_live_world_state, mark_group_fire};
+use crate::safety::{SafetySnapshot, build_live_world_state, is_mild_sunlight, mark_group_fire};
 use anyhow::{Result, bail};
 pub use ghost_world::cast::{
     ESCAPE_LEAP_MIN_CAP_MJ, FCU_LEAP_CLEAR_RANGE_M, LASER_KILL_RANGE_M, MAX_UNPROVEN_HEAT_SHADE_M,
@@ -44,6 +45,10 @@ const COLD_SPACE_RING_DISTANCES_M: [f64; 5] = [
     50_000_000_000.0,
     15_000_000_000.0,
 ];
+/// How far a cast takes the ship away from raiders where the sun hardly heats it. It charges for 3.7 s then, and for
+/// 14.4 s to a place 300 million km away. That is farther than a Leap gets before the ship could be gone again, and than
+/// a step flies back by Leap.
+pub(crate) const HOP_M: f64 = 2_500_000.0;
 /// Hard ceiling (m) on any single escape Leap target to reject stale cross-system coordinates.
 pub const MAX_ESCAPE_LEAP_M: f64 = 2_000_000.0;
 /// Minimum separation (m) from recent cold-space/atlas escape points so repeated escapes do not
@@ -370,6 +375,17 @@ fn cold_space_cast_candidates_varied_ringed(
     fresh_out
 }
 
+/// Places [`HOP_M`] away: straight ahead first, because the ship does not have to turn for that, and then to its sides
+/// and behind it.
+fn places_close_by(state: &WorldState, ahead: Vec3) -> impl Iterator<Item = Vec3> {
+    let aside = normalize(cross(ahead, [0.0, 1.0, 0.0])).unwrap_or([1.0, 0.0, 0.0]);
+    let up = cross(aside, ahead);
+    let ways = [ahead, aside, scale(aside, -1.0), up, scale(up, -1.0), scale(ahead, -1.0)];
+    ways.into_iter().map(|way| add(state.pos, scale(way, HOP_M))).filter(|place| {
+        !point_in_kill_zone(*place, &state.kill_zones) && !point_in_hazard_zone(*place, &state.hazard_zones)
+    })
+}
+
 /// Varies an `AwayThenShade` escape point's bearing (14 to 34 deg off the baseline vector, keeping
 /// `dot >= 0.82` so motion remains strictly away from threats) and distance (90% to 120% within
 /// Leap reach) while avoiding kill zones, hazard zones, close threat re-entry, and recent escape
@@ -514,7 +530,7 @@ fn quote_is_clean(quote: &Value, is_point_hop: bool) -> bool {
 
 /// Casts 300 Gm (falling back through 200 / 100 / 50 / 15 Gm rings when a smaller system's edge
 /// or fit accuracy would otherwise risk the Caustics) outward into cold open space away from every
-/// star.
+/// star. From raiders, who do not follow it, the ship casts only [`HOP_M`] away where the sun hardly heats it.
 ///
 /// If a cold open-space quote reports `castable == false` solely because post-cast cooldown or
 /// settle is still running (`cooldown_s > 0` / `settle_left_s > 0`), waits out up to 25 s of
@@ -530,14 +546,21 @@ pub async fn cast_to_cold_space(
     let mut tried_per_ring: std::collections::HashMap<usize, usize> =
         std::collections::HashMap::new();
     let mut skipped_rings: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    let mut total_tried = 0usize;
     let recent = recent_escape_points();
     let seed = next_escape_seed();
+    let mut ahead = None;
+    if options.is_fleeing
+        && state.threats.npc_fire_only
+        && is_mild_sunlight(state.sunlit_external_k, options.limits.sunlit_k)
+        && let Ok(input) = client.call("get_flight_input", json!({})).await
+    {
+        ahead = parse_vec3(&input["forward"]);
+    }
+    let close_by = ahead.into_iter().flat_map(|ahead| places_close_by(state, ahead));
+    // Each of these counts as a ring of its own, because what is in the way of one may not be in the way of the next.
+    let close_by = (COLD_SPACE_RING_DISTANCES_M.len()..).zip(close_by);
 
-    for (ring_idx, pt) in cold_space_cast_candidates_varied_ringed(state, &recent, seed) {
-        if total_tried >= 10 {
-            break;
-        }
+    for (ring_idx, pt) in close_by.chain(cold_space_cast_candidates_varied_ringed(state, &recent, seed)) {
         let distance = norm(sub(pt, state.pos));
         if skipped_rings.contains(&ring_idx) {
             continue;
@@ -547,7 +570,6 @@ pub async fn cast_to_cold_space(
             continue;
         }
         *count += 1;
-        total_tried += 1;
 
         let req = json!({
             "target_id": 0,
@@ -861,16 +883,40 @@ mod tests {
 
     #[tokio::test]
     async fn a_cast_away_tries_other_directions_where_something_is_in_its_way() {
-        for (reach_m, quotes) in [(400.0e9, 10), (10.0e9, 5)] {
+        // First to every side close by, where a ship may go that flees raiders in weak sunlight.
+        for (reach_m, raiders, quotes) in
+            [(400.0e9, false, 10), (10.0e9, false, 5), (400.0e9, true, 16), (10.0e9, true, 11)]
+        {
             let mut client = gmind_client::MockClient::new();
             client.set_default("get_cast_quote", json!({
                 "castable": true, "within_system": true, "arrival": 0.12, "break_chance": 0.88,
                 "break_warning": true, "reaches": {"charge": reach_m},
             }));
-            let ship = WorldState { pos: [500.0e9, 0.0, 0.0], ..Default::default() };
-            cast_to_cold_space(&mut client, &ship, &RunOptions::default()).await.unwrap_err();
+            client.set_default("get_flight_input", json!({"forward": [0.0, 0.0, 1.0]}));
+            let mut ship = WorldState { pos: [500.0e9, 0.0, 0.0], sunlit_external_k: 100.0, ..Default::default() };
+            ship.threats.npc_fire_only = raiders;
+            let options = RunOptions { is_fleeing: true, ..Default::default() };
+            cast_to_cold_space(&mut client, &ship, &options).await.unwrap_err();
             let asked = client.history().iter().filter(|call| call.command == "get_cast_quote").count();
             assert_eq!(asked, quotes, "with a reach of {reach_m:.0} m");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_ship_that_flees_raiders_in_weak_sunlight_casts_a_short_way() {
+        for (is_fleeing, npc_fire_only, sunlit_external_k, goes_far) in [
+            (true, true, 100.0, false),
+            (false, true, 100.0, true),
+            (true, false, 100.0, true),
+            (true, true, 480.0, true),
+        ] {
+            let mut game = LeapGame::new([600_000.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
+            let mut state = WorldState { pos: game.position, sunlit_external_k, ..Default::default() };
+            state.threats.npc_fire_only = npc_fire_only;
+            let options = RunOptions { is_fleeing, ..Default::default() };
+            let place = cast_to_cold_space(&mut game, &state, &options).await.unwrap();
+            let far_m = norm(sub(place, state.pos));
+            assert_eq!(far_m > 1.0e10, goes_far, "{:.0} km", far_m / 1_000.0);
         }
     }
 

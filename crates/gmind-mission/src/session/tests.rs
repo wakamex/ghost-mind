@@ -2899,6 +2899,49 @@ async fn a_ship_leaps_away_from_raiders_before_it_casts_when_it_would_hardly_liv
     }
 }
 
+/// Raiders do not follow a ship. Where the sun hardly heats it, a cast that charges for a few seconds is enough, but
+/// right after a landing the game does not tell yet how strong the sun is.
+#[tokio::test(start_paused = true)]
+async fn a_ship_casts_only_a_short_way_from_raiders_where_it_may_stay_in_the_light() {
+    const HERE: Vec3 = [600_000.0, 0.0, 0.0];
+    let raider = |game: &mut LeapGame| game.raiders = vec![("Shambler", add(HERE, [0.0, 2_000.0, 0.0]), [0.0; 3])];
+    let player = |game: &mut LeapGame| {
+        game.players = vec![("Stranger", add(HERE, [0.0, 18_000.0, 0.0]), [0.0; 3])];
+        game.later = vec![(5.0, |game| game.tell_of_hit("9 from Stranger [TAG] - Cutting Laser - Hits"))];
+    };
+    // Who hits it, the light outside, whether something is ahead of it, and how straight ahead it casts if not far away.
+    type Case<'a> = (&'a str, &'a dyn Fn(&mut LeapGame), f64, bool, Option<f64>);
+    let cases: [Case; 5] = [
+        ("raider", &raider, 100.0, false, Some(1.0)),
+        ("raider_behind_a_rock", &raider, 100.0, true, Some(0.0)),
+        ("raider_in_a_hot_sun", &raider, 480.0, false, None),
+        ("raider_after_a_landing", &raider, 295.0, false, None),
+        ("player", &player, 100.0, false, None),
+    ];
+    for (tag, comes, sun_k, is_blocked, straight) in cases {
+        let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
+        game.fit_cast_gear();
+        // The only rock is too far away for its shade.
+        game.rock = Some((add(HERE, [0.0, 0.0, 1.0e9]), 500.0));
+        (game.sun_k, game.sunny_k) = (sun_k, sun_k.min(120.0));
+        game.hits = vec![(5.0, 41.0)];
+        comes(&mut game);
+        let nose = game.nose;
+        game.snag = is_blocked.then(|| (add(HERE, scale(nose, 3_000.0)), 1_000.0));
+        let (_, log) = watch_game(&mut game, tag, 90, Some(r#"[{"do": "wait", "seconds": 60}]"#)).await;
+        assert_eq!((game.casts.len(), game.engaged.len()), (1, 0), "{tag}: {:?}", named(&log, "arbiter"));
+        let way = sub(game.casts[0], HERE);
+        let Some(straight) = straight else {
+            assert!(norm(way) > 1.0e10, "{tag}: {:.0} km", norm(way) / 1_000.0);
+            continue;
+        };
+        assert!((norm(way) - 2_500_000.0).abs() < 1.0, "{tag}: {:.0} km", norm(way) / 1_000.0);
+        assert!((dot(way, nose) / norm(way) - straight).abs() < 1e-6, "{tag}: {way:?} for {nose:?}");
+        // It stays there.
+        assert!(norm(sub(game.position, game.casts[0])) < 1.0, "{tag}: {:?}", game.flown_from);
+    }
+}
+
 /// A ship in a wide shadow with a gun, not fully charged, and a raider 14 km away that attacks it from 5 s on and hits it
 /// three times.
 fn game_beside_a_raider() -> LeapGame {
@@ -3661,8 +3704,8 @@ async fn in_danger_a_step_only_stops_and_the_loop_gets_the_ship_away() {
     fn mine(from: Vec3, velocity: Vec3, casts: bool) -> LeapGame {
         let mut game = LeapGame::new([440_000.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 60.0);
         (game.rock, game.sunny_k, game.sun_k) = (Some(([500_000.0, 0.0, 0.0], 500.0)), 200.0, 22.7);
-        // They could kill a ship with 2,100 hull points from some 23 km, and it gets away best by a cast at once.
-        game.raiders = vec![("Wright", from, velocity); 5];
+        // They could kill a ship with 2,100 hull points from some 35 km, and it gets away best by a cast at once.
+        game.raiders = vec![("Wright", from, velocity); 7];
         if casts {
             game.fit_cast_gear();
         }

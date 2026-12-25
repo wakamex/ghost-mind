@@ -677,6 +677,7 @@ impl SafetySnapshot {
             repaired_in_s: limits.has_repair_unit.then(|| repaired_in_s(self)),
             leap_out_mps: self.leap_out_mps,
             since_landing_s: self.since_landing_s,
+            in_mild_sun: self.is_in_mild_sun(limits.sunlit_k),
         }
     }
 
@@ -706,8 +707,7 @@ impl SafetySnapshot {
 
     /// Whether the sun shines on the ship and is too weak to heat it much, so that nothing around needs shade.
     pub(crate) fn is_in_mild_sun(&self, sunlit_k: f64) -> bool {
-        // The game says 295 K inside a station and for up to 30 s after a landing.
-        self.is_shaded(sunlit_k) && ![ghost_world::SHADOW_TEMP_K, 295.0].contains(&self.external_k)
+        is_mild_sunlight(self.external_k, sunlit_k)
     }
 
     /// Projects this live telemetry snapshot (plus optional local overlay avoid zones) into the
@@ -1960,6 +1960,12 @@ pub(crate) fn mark_group_fire(client: &mut impl GhostClient, world: &mut WorldSt
     mark_raid(client, world, snapshot);
 }
 
+/// Whether it is as warm outside as in a sun that is too weak to heat a ship much. Not when nobody knows how warm it is.
+pub(crate) fn is_mild_sunlight(external_k: f64, sunlit_k: f64) -> bool {
+    // The game says 295 K inside a station and for up to 30 s after a landing.
+    is_sunlight(external_k) && external_k < sunlit_k && external_k != 295.0
+}
+
 /// Opens the safety chain when the ship has to leave raiders behind, and no player. Unless a player attacks, the escape
 /// goes by what these raiders could do, whether they attack already or not.
 pub(crate) fn mark_raid(client: &mut impl GhostClient, world: &mut WorldState, snapshot: &SafetySnapshot) {
@@ -2390,7 +2396,7 @@ mod tests {
     #[test]
     fn only_a_reading_from_the_weak_sun_itself_says_that_the_sun_is_mild() {
         // In a shadow, in weak sunlight, inside a station or just after a landing, and in a hot sun.
-        for (external_k, mild) in [(2.7, false), (22.7, true), (295.0, false), (560.0, false)] {
+        for (external_k, mild) in [(0.0, false), (2.7, false), (22.7, true), (295.0, false), (560.0, false)] {
             let snap = SafetySnapshot { external_k, ..safe_snapshot() };
             assert_eq!(snap.is_in_mild_sun(300.0), mild, "{external_k} K");
         }

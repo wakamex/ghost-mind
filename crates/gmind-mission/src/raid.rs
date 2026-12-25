@@ -25,6 +25,8 @@ use serde::Serialize;
 /// charge for a place 300 million km away in empty space, and the time in which it forms. In 87 s of transits and
 /// landings raiders fired 3 shots, where 29 were due.
 const CAST_AWAY_S: f64 = 6.0 + 14.4 + FORMS_S;
+/// The same for a cast that only goes [`HOP_M`](crate::guard::HOP_M), which charges for 3.7 s.
+const HOP_AWAY_S: f64 = 6.0 + 3.7 + FORMS_S;
 /// From a landing until the game takes the next cast: 19.9 to 21.6 s in 94 readings.
 const NEXT_CAST_S: f64 = 20.5;
 /// How much less likely the ship has to die by a Leap first, because that takes it half a minute longer.
@@ -93,6 +95,15 @@ pub struct Target {
     pub leap_out_mps: Option<f64>,
     /// How long ago it has landed from a cast. The game holds it for a while then.
     pub since_landing_s: Option<f64>,
+    /// Whether the sun shines on it and hardly heats it, so that its cast away need not go far.
+    pub in_mild_sun: bool,
+}
+
+impl Target {
+    /// In how many seconds a cast takes it away once the game takes one.
+    fn cast_s(&self) -> f64 {
+        if self.in_mild_sun { HOP_AWAY_S } else { CAST_AWAY_S }
+    }
 }
 
 /// How the ship gets away.
@@ -106,14 +117,14 @@ struct Way {
 
 impl Way {
     fn by_cast(target: &Target) -> Self {
-        Self { leap: None, gone_s: next_cast_s(target) + CAST_AWAY_S }
+        Self { leap: None, gone_s: next_cast_s(target) + target.cast_s() }
     }
 
     /// By a Leap of `mps` that starts `starts_s` after its order, and a cast from where it ends. By then the game takes
     /// a cast again, even when the ship has only just landed.
     fn by_leap(target: &Target, mps: f64, starts_s: f64) -> Self {
         let off_s = hold_left_s(target.since_landing_s) + REACT_S + starts_s;
-        Self { leap: Some((off_s, mps)), gone_s: off_s + DEFAULT_ESCAPE_LEAP_DISTANCE_M / mps + CAST_AWAY_S }
+        Self { leap: Some((off_s, mps)), gone_s: off_s + DEFAULT_ESCAPE_LEAP_DISTANCE_M / mps + target.cast_s() }
     }
 
     /// How far away a raider is then who is `from_m` away now. Nobody knows on which side of the Leap, so it counts as
@@ -388,6 +399,37 @@ mod tests {
             let raids = [raid(kinds, hull), raid_before_a_leap(kinds, hull)];
             let found = raids.map(|raid| (raid.leap_first, (100.0 * raid.death_chance).round()));
             assert_eq!(found, [(false, by_cast), (leap_first, chance)], "{kinds:?} on {hull} points");
+        }
+    }
+
+    #[test]
+    fn a_ship_in_mild_sunlight_is_gone_sooner() {
+        let leaves = |target: Target, kind, number| {
+            Raid::new(raiders(&vec![(kind, 0.0); number]).into_iter(), target).must_leave()
+        };
+        let by_cast = Target { in_mild_sun: true, ..ship(2_100.0) };
+        let by_leap = Target { leap_out_mps: Some(4_000.0), ..by_cast };
+        for (target, kind, most) in
+            [(by_cast, "Frail Mycena", 17), (by_cast, "Shambler", 5), (by_leap, "Shambler", 8)]
+        {
+            assert_eq!([most, most + 1].map(|number| leaves(target, kind, number)), [false, true], "{kind} {target:?}");
+        }
+        // A Leap first is worth it for fewer raiders then, except while the game takes no cast yet.
+        for (since_landing_s, expected) in [(None, [(false, 2.0); 2]), (Some(10.0), [(false, 12.0), (true, 5.0)])] {
+            let found = [by_cast, by_leap].map(|target| {
+                let target = Target { hull_left: 1_000.0, since_landing_s, ..target };
+                let raid = Raid::new(raiders(&AT_THE_DRILL).into_iter(), target);
+                (raid.leap_first, (100.0 * raid.death_chance).round())
+            });
+            assert_eq!(found, expected, "{since_landing_s:?} s after a landing");
+        }
+        // The ship reads the light itself.
+        for (external_k, must_leave) in [(2.7, true), (100.0, false), (480.0, true)] {
+            let (none, limits) = (json!({}), SafetyLimits::default());
+            let vitals = json!({"hull_hp": 2_100.0, "hull_damage": 0.0});
+            let snap = snapshot_from_values(&none, &json!({"external": external_k}), &none, &vitals, &none, &limits);
+            let raid = snap.raid_by(raiders(&[("Shambler", 0.0); 5]).into_iter(), &limits);
+            assert_eq!(raid.must_leave(), must_leave, "{external_k} K outside");
         }
     }
 
