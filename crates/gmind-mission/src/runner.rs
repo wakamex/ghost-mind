@@ -798,6 +798,7 @@ pub(crate) async fn execute_step(
             hop_trigger_m,
             min_range_m,
             max_range_m,
+            watch_s,
         } => {
             use crate::exec::combat;
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
@@ -813,6 +814,7 @@ pub(crate) async fn execute_step(
                     max_kills: *max_kills,
                     min_range_m: hop_trigger_m.or(*min_range_m).filter(|_| *leap_backoff != Some(false)),
                     max_range_m: max_range_m.unwrap_or(combat::DRILL_MAX_RANGE_M),
+                    watch: watch_s.and_then(|s| Duration::try_from_secs_f64(s).ok()).unwrap_or_default(),
                     slug_speed_mps: slug_speed_mps.unwrap_or(combat::DEFAULT_SLUG_SPEED_MPS),
                     abort_other_m: *abort_other_m,
                     break_on_lock: *break_on_lock == Some(true),

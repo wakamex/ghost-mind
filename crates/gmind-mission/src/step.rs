@@ -411,6 +411,11 @@ pub enum Step {
         /// friend's is within this distance or `abort_other_m`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_range_m: Option<f64>,
+        /// How long the drill watches for a target while none is in reach, from when it last had one, began or moved
+        /// up. By default it waits only until the game has listed the ships around, some 9 s after the ship slowed
+        /// down, but NPC ships may come minutes after a landing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        watch_s: Option<f64>,
     },
     /// Route-aware return home from any solar system to configured `[fuel]` home (`home_system_id`
     /// / `home_point`) or explicit overrides: plans gate hops dynamically via `list_known_systems`,
@@ -827,7 +832,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "kite_drill",
         executable: true,
-        fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, min_range_m?, max_range_m?, hop_trigger_m?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, offline_after?",
+        fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, min_range_m?, max_range_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, offline_after?",
         summary: "ROE-gated NPC kiting drill with Leap pulses, a move up to a listed target out of reach, lead ballistics, and player-free line checks",
     },
     StepDoc {

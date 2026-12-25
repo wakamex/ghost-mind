@@ -1222,6 +1222,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             let mut hop_trigger_m = None;
             let mut min_range_m = None;
             let mut max_range_m = None;
+            let mut watch_s = None;
             for tok in &tokens[1..] {
                 if let Some(v) = tok.strip_prefix("weapon=") {
                     weapon = Some(v.to_owned());
@@ -1262,6 +1263,8 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     min_range_m = Some(v.parse().context("invalid min_range_m")?);
                 } else if let Some(v) = tok.strip_prefix("max_range_m=") {
                     max_range_m = Some(v.parse().context("invalid max_range_m")?);
+                } else if let Some(v) = tok.strip_prefix("watch_s=") {
+                    watch_s = Some(v.parse().context("invalid watch_s")?);
                 } else {
                     return Err(refused_token("kite_drill", tok));
                 }
@@ -1281,6 +1284,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 hop_trigger_m,
                 min_range_m,
                 max_range_m,
+                watch_s,
             })
         }
         "extract" => {
@@ -1953,6 +1957,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             hop_trigger_m,
             min_range_m,
             max_range_m,
+            watch_s,
         } => {
             if target_ball_id.is_some() {
                 bail!("cannot format hardcoded kite_drill ball_id into portable plain text");
@@ -1996,6 +2001,9 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if let Some(v) = max_range_m {
                 s.push_str(&format!(" max_range_m={v}"));
+            }
+            if let Some(v) = watch_s {
+                s.push_str(&format!(" watch_s={v}"));
             }
             Ok(s)
         }
@@ -2786,7 +2794,7 @@ set_module_online "Leap" online=false
 static_cast assembly:"Field Caster"
 extract want=250 seconds=90 cast_away=true
 wreck_round room=120 standoff_m=3000 refuel=true fuel_floor_kg=250 min_fd_per_min=2.5 cast_over_m=500000 nearby_m=30000 repeat=true
-kite_drill weapon="Railgun" types="Frail Mycena" frail_only=true slug_speed_mps=8000 hop_trigger_m=15000 leap_backoff=false abort_other_m=32000 break_on_lock=true offline_after=true
+kite_drill weapon="Railgun" types="Frail Mycena" frail_only=true slug_speed_mps=8000 hop_trigger_m=15000 leap_backoff=false abort_other_m=32000 break_on_lock=true offline_after=true watch_s=420
 shade
 "#;
         let m = parse_mission_doc_str(src).unwrap();

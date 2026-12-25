@@ -261,6 +261,8 @@ pub struct KiteDrillParams<'a> {
     /// The ship leaps away from a target closer than this. Without it, the ship stays where it is.
     pub min_range_m: Option<f64>,
     pub max_range_m: f64,
+    /// How long the drill watches for a target while none is in reach.
+    pub watch: Duration,
     pub slug_speed_mps: f64,
     /// The drill ends when any other ship but a friend's is this close.
     pub abort_other_m: Option<f64>,
@@ -321,10 +323,15 @@ struct Drill<'a> {
     passed: Vec<Value>,
     /// How often a friend near the line of fire held a shot.
     held_for_friends: usize,
-    /// The nearest target that the game lists out of reach, but within twice the reach.
+    /// The nearest target that the game lists out of reach, but within twice the reach, and to which the drill has
+    /// not tried to move up.
     beyond: Option<Value>,
+    /// Ball ids of the targets to which the drill tried to move up.
+    tried_moving_up: Vec<Value>,
     /// How far away the target was that the ship moved up to, which it does once.
     moved_up_from_m: Option<f64>,
+    /// When the drill last had a target in reach, began or moved up, from which it watches for another.
+    watch_from: Instant,
     /// Whether the ship can still back off.
     leaps: bool,
     leap_pulses: usize,
@@ -372,7 +379,9 @@ pub async fn execute_kite_drill(
         passed: Vec::new(),
         held_for_friends: 0,
         beyond: None,
+        tried_moving_up: Vec::new(),
         moved_up_from_m: None,
+        watch_from: Instant::now(),
         leaps: true,
         leap_pulses: 0,
         misfires: Vec::new(),
@@ -448,9 +457,14 @@ impl Drill<'_> {
             }
             if self.target.is_none() {
                 let far = self.beyond.take().filter(|_| self.moved_up_from_m.is_none());
-                if let Some(far) = far
-                    && self.move_up(client, &far, ctx).await?
-                {
+                if let Some(far) = far {
+                    self.tried_moving_up.push(far["ball_id"].clone());
+                    if self.move_up(client, &far, ctx).await? {
+                        continue;
+                    }
+                }
+                if self.watch_from.elapsed() < self.params.watch {
+                    wait_out(client, LOOK).await;
                     continue;
                 }
                 let (types, reach_km) = (self.allowed_types, self.params.max_range_m / 1000.0);
@@ -613,7 +627,8 @@ impl Drill<'_> {
         targets.retain(|ship| wanted.is_none() || ship["ball_id"].as_str() == wanted);
         // A drill moves up no farther than to a target twice its reach away, so that it stays near where the
         // mission brought the ship.
-        self.beyond = targets.iter().find(|ship| !within(ship, reach_m) && within(ship, 2.0 * reach_m)).cloned();
+        let untried = |ship: &&Value| !self.tried_moving_up.contains(&ship["ball_id"]);
+        self.beyond = targets.iter().filter(untried).find(|ship| !within(ship, reach_m) && within(ship, 2.0 * reach_m)).cloned();
         targets.retain(|ship| within(ship, reach_m));
         if targets.iter().all(|ship| self.passed.contains(&ship["ball_id"])) {
             self.passed.clear();
@@ -626,6 +641,9 @@ impl Drill<'_> {
         }
         // The game lists the nearest first.
         self.target = same.or(targets.first()).cloned();
+        if self.target.is_some() {
+            self.watch_from = Instant::now();
+        }
         self.sight(client).await;
         Ok(())
     }
@@ -667,6 +685,7 @@ impl Drill<'_> {
         }
         fly_point(client, point, MOVE_UP_GAP_M, ctx).await?;
         self.moved_up_from_m = Some(norm(sub(there, here)));
+        self.watch_from = Instant::now();
         Ok(true)
     }
 
@@ -1594,6 +1613,56 @@ mod tests {
         let (out, _) = drill(&mut game, json!({}), RunOptions::default()).await;
         assert!(format!("{:#}", out.unwrap_err()).contains("no ROE-allowed NPC"));
         assert!((9.0..11.0).contains(&game.time_s), "gave up after {} s", game.time_s);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_watches_for_a_target_as_long_as_the_mission_says() {
+        // A Mycena comes 300 s after the landing.
+        let comes: Change = |game| game.npcs.push(Npc::new("npc-9", "Frail Mycena", add(SHIP, [0.0, 20_000.0, 0.0])));
+        for (fields, shoots, ends_s) in [
+            (json!({"max_shots": 1}), false, 9.0..11.0),
+            (json!({"max_shots": 1, "watch_s": 200.0}), false, 200.0..203.0),
+            (json!({"max_shots": 1, "watch_s": 400.0}), true, 300.0..330.0),
+        ] {
+            let mut game = range(&[]);
+            (game.landed_s, game.later) = (0.0, vec![(300.0, comes)]);
+            let (out, shots) = drill(&mut game, fields.clone(), RunOptions::default()).await;
+            assert_eq!(shots.len(), usize::from(shoots), "{fields}: {out:?}");
+            assert!(ends_s.contains(&game.time_s), "{fields}: ended after {:.1} s", game.time_s);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_that_watches_moves_up_to_the_next_target_when_another_ship_is_near_the_first() {
+        // Another ship stands 6 km from where the drill would shoot at the nearer target out of reach from.
+        let mut game = range(&[[49_000.0, 0.0, 0.0], [30_000.0, 5_000.0, 0.0], [0.0, 52_000.0, 0.0]]);
+        game.npcs[1].kind = "Heavy Watcher";
+        for npc in &mut game.npcs {
+            npc.seen_s = Some(-10.0);
+        }
+        let fields = json!({"max_shots": 1, "max_range_m": 35_000.0, "hop_trigger_m": 9_000.0, "watch_s": 60.0});
+        let (out, shots) = drill(&mut game, fields, RunOptions::default()).await;
+        let out = out.unwrap();
+        assert_eq!((shots.len(), &shots[0]["target_ball_id"]), (1, &json!("npc-3")), "{out}");
+        let from_m = out["moved_up_from_m"].as_f64().unwrap();
+        assert!((from_m - 52_000.0).abs() < 100.0, "moved up from {from_m:.0} m");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_watches_anew_once_its_last_target_has_left() {
+        // A Mycena flies out of reach after some 97 s, and another comes at 190 s, which one hit destroys.
+        let comes: Change = |game| {
+            let mut npc = Npc::new("npc-9", "Frail Mycena", add(SHIP, [0.0, -20_000.0, 0.0]));
+            npc.hull = 100.0;
+            game.npcs.push(npc);
+        };
+        let mut game = range(&[[0.0, 14_000.0, 0.0]]);
+        (game.npcs[0].velocity, game.npcs[0].hull, game.later) = ([0.0, 300.0, 0.0], 1e9, vec![(190.0, comes)]);
+        let fields = json!({"max_shots": 100, "max_kills": 1, "watch_s": 150.0});
+        let (out, shots) = drill(&mut game, fields, RunOptions::default()).await;
+        let out = out.unwrap();
+        assert_eq!((&out["kills"], &shots.last().unwrap()["target_ball_id"]), (&json!(1), &json!("npc-9")), "{out}");
+        assert!(shots.iter().any(|shot| shot["target_ball_id"] == "npc-1"), "{shots:?}");
     }
 
     #[tokio::test(start_paused = true)]
