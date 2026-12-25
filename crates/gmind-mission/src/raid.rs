@@ -168,6 +168,11 @@ fn usual_damage(raider: &NearbyShipSummary, ways: &[Way]) -> f64 {
     shots.map(|shot| shot.hits * shot.hit_hp).sum::<f64>() / ways.len() as f64
 }
 
+/// Whether `raider` is near enough to do a point of damage or more on average to a ship that casts at once.
+pub(crate) fn could_harm(raider: &NearbyShipSummary, target: &Target) -> bool {
+    usual_damage(raider, &[Way::by_cast(target); CASES.len()]) >= 1.0
+}
+
 /// The chance that `raiders` leave the ship no hull points before it is gone, in one of the [`CASES`].
 fn death_chance(raiders: &[NearbyShipSummary], target: &Target, way: Way, case: f64) -> f64 {
     let steps = |points: f64| (points / STEP_HP).ceil().max(0.0) as usize;
@@ -248,7 +253,7 @@ pub struct Raid {
 impl Raid {
     pub fn new(raiders: impl Iterator<Item = NearbyShipSummary>, target: Target) -> Self {
         let by_cast = [Way::by_cast(&target); CASES.len()];
-        let counts = |raider: &NearbyShipSummary| !is_peaceful(raider) && usual_damage(raider, &by_cast) >= 1.0;
+        let counts = |raider: &NearbyShipSummary| !is_peaceful(raider) && could_harm(raider, &target);
         let mut raiders: Vec<_> = raiders.filter(counts).collect();
         raiders.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
         let casts = Self::by(raiders, &target, &by_cast);

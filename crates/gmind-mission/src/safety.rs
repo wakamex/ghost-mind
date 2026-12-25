@@ -663,7 +663,7 @@ pub struct SafetySnapshot {
     /// Whether somebody hit the ship who is not known to be a raider, for a ship that would stand raiders, while other
     /// players are in view, or not to be its partner, for one that spars.
     pub hit_by_another: bool,
-    /// Those who attack or lock the ship, unless it stands that.
+    /// Those who attack or lock the ship, unless it stands that or they do so [in vain](Self::attacks_in_vain).
     pub aggressors: Vec<NearbyShipSummary>,
 }
 
@@ -698,9 +698,18 @@ impl SafetySnapshot {
         Raid::new(raiders, self.as_target(limits))
     }
 
+    /// Whether `who` is a raider too far away to do the ship any harm. From 2,500 km they locked it and went on shooting,
+    /// and hit nothing.
+    pub(crate) fn attacks_in_vain(&self, who: &NearbyShipSummary, limits: &SafetyLimits) -> bool {
+        who.npc && who.distance_m.is_finite() && !raid::could_harm(who, &self.as_target(limits))
+    }
+
     /// Works out what the raiders around the ship could do to it, and whether it stands them. Returns whether it matters
     /// if a Leap could get it away from them.
     pub(crate) fn judge_raiders(&mut self, limits: &SafetyLimits) -> bool {
+        let mut aggressors = std::mem::take(&mut self.aggressors);
+        aggressors.retain(|who| !self.attacks_in_vain(who, limits));
+        self.aggressors = aggressors;
         let is_told = limits.flee_raiders || !self.aggressors.is_empty();
         if !is_told && !limits.stands_raiders {
             return false;
@@ -1653,11 +1662,14 @@ fn see_who_attacks(client: &mut impl GhostClient, snap: &mut SafetySnapshot, lim
     }
 }
 
+/// For how long the present fight can have gone on. Whoever attacked the ship before its last cast was left behind.
+pub(crate) fn fight_so_far(since_landing: Option<Duration>) -> Duration {
+    since_landing.map_or(FIGHT_OVER, |since| since.min(FIGHT_OVER))
+}
+
 /// What the game told of each hit on the ship in the present fight. `None` for a client that hears of no events.
 pub(crate) fn hits_told(client: &impl GhostClient) -> Option<Vec<String>> {
-    // Whoever hit the ship before its last cast is not where it is now.
-    let fight = client.since_landing().map_or(FIGHT_OVER, |since| since.min(FIGHT_OVER));
-    let messages = client.recent_events("game_message", fight)?;
+    let messages = client.recent_events("game_message", fight_so_far(client.since_landing()))?;
     let hits = messages.iter().map(|message| &message["payload"]).filter(|message| is_incoming_combat_hit(message));
     Some(hits.filter_map(|hit| hit["text"].as_str()).map(str::to_owned).collect())
 }
@@ -2468,6 +2480,33 @@ mod tests {
             assert_eq!((snap.stands_raiders, snap.hit_by_another), (stands, !stands), "{case}");
             let verdict = evaluate_inflight(&snap, 0.0, &limits);
             assert_eq!(verdict == SafetyVerdict::Safe, stands, "{case}: {verdict:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_raider_too_far_away_to_harm_the_ship_attacks_in_vain() {
+        let look = |ship: Value| {
+            let state = json!({"in_space": true, "ball_id": "self-1", "position": [0.0, 0.0, 0.0]});
+            let vitals = json!({"hull_hp": 2_100.0, "hull_damage": 0.0});
+            let ships = json!({"ships": [ship]});
+            let temperature = json!({"external": 2.7, "internal": 100.0});
+            snapshot_from_values(&state, &temperature, &json!({}), &vitals, &ships, &SafetyLimits::default())
+        };
+        for (who, npc, km, counts) in [
+            ("Shambler", true, Some(2_567.0), false),
+            ("Shambler", true, Some(70.0), true),
+            ("Frail Mycena", true, Some(30.0), false),
+            ("Frail Mycena", true, Some(15.0), true),
+            ("never seen", true, Some(200.0), true),
+            ("told without a distance", true, None, true),
+            ("Assembly", false, Some(2_567.0), true),
+        ] {
+            let ship = json!({"ball_id": "p-1", "type_name": who, "npc": npc, "attacking_me": true,
+                "distance": km.map(|km| km * 1_000.0)});
+            let snap = look(ship);
+            assert_eq!(snap.aggressors.len(), usize::from(counts), "{who} at {km:?} km");
+            let verdict = evaluate_inflight(&snap, 0.0, &SafetyLimits::default());
+            assert_eq!(verdict != SafetyVerdict::Safe, counts, "{who} at {km:?} km: {verdict:?}");
         }
     }
 

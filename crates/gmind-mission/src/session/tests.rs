@@ -2945,6 +2945,34 @@ async fn a_ship_casts_only_a_short_way_from_raiders_where_it_may_stay_in_the_lig
     }
 }
 
+/// Raiders lock a ship again some seconds after its landing and shoot from thousands of kilometers away. Neither the list
+/// of ships nor the events tell that they hit nothing from there.
+#[tokio::test(start_paused = true)]
+async fn raiders_who_shoot_from_where_they_hit_nothing_neither_end_a_mission_nor_start_an_escape() {
+    const HERE: Vec3 = [600_000.0, 0.0, 0.0];
+    // The list of ships names an attacker only after its first shot.
+    let first_shot: Change = |game| {
+        for event in ["locked_by", "attacked_by"] {
+            game.signals.ingest(&json!({"event": event, "payload": {"ball_id": "Shambler"}}), None);
+        }
+    };
+    let listed: Change = |game| game.attackers = vec!["Shambler"];
+    for (tag, km, shots, casts) in [
+        ("far_shots", 2_567.0, vec![(5.0, listed), (5.0, first_shot), (25.0, first_shot)], 0),
+        ("near_shots", 30.0, vec![(5.0, listed), (5.0, first_shot)], 1),
+        ("near_first_shot", 30.0, vec![(5.0, first_shot)], 1),
+    ] {
+        let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
+        game.fit_cast_gear();
+        game.raiders = vec![("Shambler", add(HERE, [0.0, km * 1_000.0, 0.0]), [0.0; 3])];
+        game.later = shots;
+        let flight = json!([{"do": "travel", "point": add(HERE, [3_000.0, 0.0, 0.0]), "gap": 100}]).to_string();
+        let (_, log) = watch_game(&mut game, tag, 90, Some(&flight)).await;
+        assert_eq!((game.casts.len(), game.engaged.len()), (casts, 0), "{tag}: {:?}", named(&log, "arbiter"));
+        assert_eq!(named(&log, "mission_done").len(), 1 - casts, "{tag}: {:?}", named(&log, "goal_failed"));
+    }
+}
+
 /// A ship in a wide shadow with a gun, not fully charged, and a raider 14 km away that attacks it from 5 s on and hits it
 /// three times.
 fn game_beside_a_raider() -> LeapGame {
@@ -3045,7 +3073,7 @@ async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_th
     ] {
         let mut game = game_beside_a_raider();
         beside(&mut game);
-        let mission = json!([first, fly(800_000.0), fly(700_000.0)]).to_string();
+        let mission = json!([first, fly(600_000.0), fly(503_000.0)]).to_string();
         let ticks = if leaves.is_some() { 30 } else { 160 };
         let (_, log) = watch_game(&mut game, tag, ticks, Some(&mission)).await;
         // The raider still attacks the ship when the mission is over, and then it leaves.

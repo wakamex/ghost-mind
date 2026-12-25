@@ -9,7 +9,7 @@ use crate::overlay::{
     LocalOverlay, PilotThreatAction, default_atlas_path, load_overlay_from, overlay_written,
 };
 use crate::safety::{
-    SafetyLimits, SafetySnapshot, StaggeredPollCache, build_live_world_state_from_tick, hull_base,
+    SafetyLimits, SafetySnapshot, StaggeredPollCache, build_live_world_state_from_tick, fight_so_far, hull_base,
     read_live_tick_batch,
 };
 use crate::telemetry::LogSink;
@@ -403,6 +403,16 @@ impl EventSignals {
         let atk = self.attacked_by.swap(false, Ordering::AcqRel);
         let low = self.hull_low.swap(false, Ordering::AcqRel);
         hit || atk || low
+    }
+
+    /// Drops the attacks and locks by those whom `is_meant` picks by ball id, as if the game had not told of them.
+    pub(crate) fn forget_attackers(&self, is_meant: impl Fn(&str) -> bool) {
+        for (name, told) in [("attacked_by", &self.attacked_by), ("locked_by", &self.locked_by)] {
+            let any = self.feed.forget(name, |event| event["payload"]["ball_id"].as_str().is_some_and(&is_meant));
+            if any && self.feed.recent(name, fight_so_far(self.feed.since_landing())).is_empty() {
+                told.store(false, Ordering::Release);
+            }
+        }
     }
 
     pub(crate) fn tells_of_hit(&self) -> bool {
@@ -2730,6 +2740,39 @@ mod tests {
             let record = passive_cast((Some(1), Some([0.0; 3])), landed_in, now);
             assert_eq!((&record["dest_system_id"], &record["distance_m"]), (&json!(to), &distance_m));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attacks_are_forgotten_only_when_nobody_else_has_attacked_since_the_last_cast() {
+        let far = |who: &str| who.starts_with("far");
+        type Told = &'static [(&'static str, &'static str)];
+        let cases: [(Told, [bool; 2]); 7] = [
+            (&[("attacked_by", "far-1"), ("attacked_by", "far-2"), ("locked_by", "far-1")], [false, false]),
+            (&[("attacked_by", "far-1"), ("attacked_by", "near")], [true, false]),
+            (&[("attacked_by", "far-1"), ("locked_by", "near"), ("locked_by", "far-1")], [false, true]),
+            (&[("attacked_by", "near"), ("cast_arrived", "arrived"), ("attacked_by", "far-1")], [false, false]),
+            (&[("attacked_by", "near"), ("cast_arrived", "broke"), ("attacked_by", "far-1")], [false, false]),
+            (&[("attacked_by", "near"), ("cast_arrived", "broke")], [true, false]),
+            (&[("attacked_by", "")], [true, false]),
+        ];
+        for (events, counts) in cases {
+            let signals = EventSignals::new();
+            for (event, who) in events {
+                let payload = match *event {
+                    "cast_arrived" => json!({"outcome": who}),
+                    _ => json!({"ball_id": (!who.is_empty()).then_some(who)}),
+                };
+                signals.ingest(&json!({"event": event, "payload": payload}), None);
+                tokio::time::advance(Duration::from_secs(1)).await;
+            }
+            signals.forget_attackers(far);
+            assert_eq!([signals.take_under_fire(), signals.take_locked()], counts, "{events:?}");
+        }
+        let signals = EventSignals::new();
+        signals.ingest(&json!({"event": "attacked_by", "payload": {"ball_id": "far-1"}}), None);
+        signals.ingest(&json!({"event": "hull_low", "payload": {}}), None);
+        signals.forget_attackers(far);
+        assert!(signals.take_under_fire(), "the hull tells of a hit");
     }
 
     #[test]

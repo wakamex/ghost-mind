@@ -66,13 +66,15 @@ impl EventFeed {
         recent.map(|event| event.body.clone()).collect()
     }
 
-    /// Drops the events called `name` whose body `is_meant` picks, as if they had not come.
-    pub fn forget(&self, name: &str, is_meant: impl Fn(&Value) -> bool) {
+    /// Drops the events called `name` whose body `is_meant` picks, as if they had not come. Returns whether it met any.
+    pub fn forget(&self, name: &str, is_meant: impl Fn(&Value) -> bool) -> bool {
         let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut any = false;
         for event in log.latest.iter_mut().filter(|event| event.name == name && is_meant(&event.body)) {
             // They keep their places, because each wait goes by how many events have come since its last one.
-            (event.name, event.urgent) = (String::new(), false);
+            (event.name, event.urgent, any) = (String::new(), false, true);
         }
+        any
     }
 
     /// Waits for an event that is urgent or has one of `names`, counting those that came since
