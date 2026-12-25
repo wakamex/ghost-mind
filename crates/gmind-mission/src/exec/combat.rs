@@ -9,10 +9,11 @@ use crate::daemon::{now_ms, parse_combat_game_message};
 use crate::exec::{ExecContext, Lookout};
 use crate::exec::dock::{loot_with_room, see_emptied};
 use crate::exec::escape::{break_off, check_stop_or_combat_signal};
-use crate::exec::leap::LeapLeg;
+use crate::exec::leap::{LeapLeg, coast_tau_s};
 use crate::exec::nav::{fly_point, order_flight};
 use crate::exec::pace::{Patience, SOON, wait_for, wait_out};
 use crate::exec::pickup::{come_into_reach, lootable_within, matching_loot_targets};
+use crate::exec::weave::perpendicular;
 use crate::friends::Friends;
 use crate::resolve::{ResolvedModule, parse_vec3, place_told, resolve_ability, resolve_modules};
 use crate::runner::{RunOptions, on_heap};
@@ -26,6 +27,7 @@ use anyhow::{Context, Result, bail};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use ghost_world::safety_filter::{NearbyPlayer, check_beam_corridor};
 use ghost_world::shapes::{Vec3, add, dot, norm, normalize, scale, sub};
+use ghost_world::wire::parse_fitted_modules;
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -300,10 +302,14 @@ pub struct KiteDrillParams<'a> {
     pub break_on_lock: bool,
     /// Whether the aim follows the target's lead after each order to fire, until the slug has left.
     pub follow_lead: bool,
+    /// Whether every second volley fires with the other aim than `follow_lead` gives.
+    pub alternate_follow_lead: bool,
     /// Whether the drill fires no slug and leaves the gun as it is.
     pub unarmed: bool,
     /// The fastest that the ship may fly for the drill to fire.
     pub max_ship_mps: f64,
+    /// The speed to which the drill leaps across the line to its target before each volley.
+    pub cross_mps: Option<f64>,
     pub offline_after: bool,
     /// A drill against the one manned ship whose pilot agrees to each slug, in place of NPC ships.
     pub spar: Option<SparParams<'a>>,
@@ -408,7 +414,8 @@ struct Shot {
     outcome: Option<Value>,
     /// Which slug of a spar it is.
     slug: Option<u32>,
-    /// How the aim followed the target's lead until the slug left, where the drill turns it.
+    /// Whether the aim was to follow the target's lead until the slug left, and how it did where the drill turned it.
+    follow_lead: bool,
     follows: Option<Value>,
     /// Which of the drill's guns fired it, and after how many of the drill's Leaps.
     gun: usize,
@@ -502,6 +509,12 @@ struct Drill<'a> {
     /// Whether the ship can still back off.
     leaps: bool,
     leap_pulses: usize,
+    /// Which way the last Leap across the line to the target went and from where, and how much longer than by the model
+    /// the next one has to be for the speed across that the mission names.
+    crossed: Option<(Vec3, Vec3)>,
+    cross_gain: f64,
+    /// How many volleys the guns have fired.
+    volleys: usize,
     /// Why the last attempts to fire failed, since a shot.
     misfires: Vec<String>,
     /// How soon after a shot a gun could fire again, at the soonest that the drill has seen.
@@ -566,6 +579,9 @@ pub async fn execute_kite_drill(
         watch_from: Instant::now(),
         leaps: true,
         leap_pulses: 0,
+        crossed: None,
+        cross_gain: 1.0,
+        volleys: 0,
         misfires: Vec::new(),
         ready_after_s: None,
         claimed: 0,
@@ -687,6 +703,14 @@ impl Drill<'_> {
             if self.back_off(client, &sight, ctx).await {
                 continue;
             }
+            let sight = match self.params.cross_mps {
+                Some(cross_mps) => match self.cross(client, &sight, cross_mps, ctx).await {
+                    Ok(Some(sight)) => sight,
+                    Ok(None) => continue,
+                    Err(why) => return Ok(why),
+                },
+                None => sight,
+            };
             let Some(aim) = aim_at(&sight, self.params.slug_speed_mps) else {
                 return Ok("the target is too fast to hit".into());
             };
@@ -1239,6 +1263,61 @@ impl Drill<'_> {
         self.leaps
     }
 
+    /// Leaps across the line to the target before a volley, to the other side than the last time, so that the ship stays
+    /// where it is: square to the line from halfway between here and where the last Leap across began, so that the two
+    /// go opposite ways. A ship let go after `t` s comes to rest `leap_mps * t` beyond where it would have without the
+    /// Leap, and the Leap goes as far beyond that as the model has the ship let go at `cross_mps`, times what the speed
+    /// across at the look after the last one called for. That look is the one by which the guns fire, and is `None`
+    /// where there was none. `Err` says why the drill ends, when the ship cannot leap across.
+    async fn cross(
+        &mut self,
+        client: &mut impl GhostClient,
+        sight: &Sight,
+        cross_mps: f64,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<Option<Sight>, String> {
+        let from = self.crossed.map_or(sight.ship, |(_, began)| scale(add(sight.ship, began), 0.5));
+        let line = normalize(sub(sight.target, from)).unwrap_or([1.0, 0.0, 0.0]);
+        let square = |way: Vec3| normalize(sub(way, scale(line, dot(way, line))));
+        let way = self.crossed.and_then(|(way, _)| square(scale(way, -1.0))).or_else(|| perpendicular(line));
+        let module = resolve_ability(client, "Leap").await.ok().and_then(|leap| leap.module_id);
+        let (Some(way), Some(module)) = (way, module) else {
+            return Err("the ship has no Leap to cross the line with".into());
+        };
+        let ship = self.snapshot.as_ref().and_then(|snap| snap.ship_ball_id.clone());
+        let measured = client.kept().and_then(|kept| kept.leap.clone()).filter(|(id, _)| Some(id) == ship.as_ref());
+        let leap_mps = match measured {
+            Some((_, leap_mps)) => leap_mps,
+            None => parse_fitted_modules(&client.call("list_modules", json!({})).await.unwrap_or_default())
+                .estimated_leap_speed_mps,
+        };
+        if leap_mps <= cross_mps {
+            return Err(format!("the ship leaps at {leap_mps:.0} m/s, too slow to cross the line at {cross_mps:.0} m/s"));
+        }
+        let tau_s = coast_tau_s(client).await;
+        let beyond_m = self.cross_gain * leap_mps * tau_s * (leap_mps / (leap_mps - cross_mps)).ln();
+        let rests = add(sight.ship, scale(sight.ship_velocity, tau_s));
+        let system = self.snapshot.as_ref().map_or(0, |snap| snap.solar_system_id);
+        let to = |way: Vec3| (way, add(rests, scale(way, beyond_m)));
+        let allowed = [to(way), to(scale(way, -1.0))].into_iter().find(|(_, point)| ctx.options.check_destination(system, *point).is_ok());
+        let Some((way, point)) = allowed else {
+            return Err("no place across the line to the target is allowed".into());
+        };
+        let [x, y, z] = point;
+        let _ = order_flight(client, json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": 500.0, "go_around": false})).await;
+        let mut leg = LeapLeg::into(client, module, point, leap_mps, ctx.options).await;
+        if !leg.fly(client, true).await {
+            return Err("the Leap across the line to the target did not engage".into());
+        }
+        (self.leap_pulses, self.crossed) = (self.leap_pulses + 1, Some((way, sight.ship)));
+        let after = self.sight(client).await;
+        let across_mps = after.as_ref().map_or(0.0, |after| dot(after.ship_velocity, way));
+        if across_mps > 0.0 {
+            self.cross_gain = (self.cross_gain * cross_mps / across_mps).clamp(0.5, 2.0);
+        }
+        Ok(after)
+    }
+
     /// Fires every gun that can, as many as there are shots left, one right after the other by `sight`, each with the
     /// lead of its own moment, while the capacitor holds its slug and the Leap away. Where a gun turns its aim until its
     /// slug has left, the next fires some 0.5 s later, by a new look and only while its slug would pass near no player
@@ -1263,7 +1342,7 @@ impl Drill<'_> {
         let after = messages(client).await.map(|told| told.last().and_then(|m| m["time"].as_f64()).unwrap_or(0.0));
         self.claimed = 0;
         for gun in ready {
-            if self.params.follow_lead && !volley.is_empty() {
+            if self.follows_lead() && !volley.is_empty() {
                 match self.sight(client).await {
                     Some(new) if self.is_clear(client, &new, &clear_of).await => sight = new,
                     _ => break,
@@ -1274,7 +1353,14 @@ impl Drill<'_> {
             }
             volley.extend(self.fire_gun(client, gun, &target, sight.clone(), after, &clear_of).await);
         }
+        self.volleys += usize::from(!volley.is_empty());
         volley
+    }
+
+    /// Whether the guns of the next volley turn their aim along the target's lead until their slugs have left: as the
+    /// mission says, or the other way for every second volley where it alternates.
+    fn follows_lead(&self) -> bool {
+        self.params.follow_lead != (self.params.alternate_follow_lead && self.volleys % 2 == 1)
     }
 
     /// Whether a slug fired now by `sight` would pass near none of the player ships `clear_of`.
@@ -1308,16 +1394,19 @@ impl Drill<'_> {
             }
             self.capacitor_mj -= SLUG_MJ;
         }
-        let (at, at_ms) = (Instant::now(), now_ms());
+        let (at, at_ms, turns) = (Instant::now(), now_ms(), self.follows_lead());
         let (mut aim, mut flight_s, mut follows) = (aim, flight_s, None);
-        if self.params.follow_lead && !self.params.unarmed {
+        if turns && !self.params.unarmed {
             let fired = Fired { module_id: &module_id, at, aim, slug_speed_mps: self.params.slug_speed_mps };
             // On the heap, so that the drill's other ways to fire leave room on the stack for the loop around it.
             let followed = on_heap(|| follow_lead(client, &fired, &mut self.track, &target["ball_id"], clear_of)).await;
             (aim, flight_s, follows) = (followed.aim, followed.lead_s.unwrap_or(flight_s), Some(followed.record));
         }
         let (target, told, ready_s, outcome, slug, leaps) = (target.clone(), None, None, None, None, self.leap_pulses);
-        Some(Shot { at, at_ms, target, sight, aim, flight_s, after, slugs, told, ready_s, outcome, slug, follows, gun, leaps })
+        Some(Shot {
+            at, at_ms, target, sight, aim, flight_s, after, slugs, told, ready_s, outcome, slug, follow_lead: turns, follows, gun,
+            leaps,
+        })
     }
 
     /// Whether the drill has fired all its shots, or destroyed as many targets as it may.
@@ -1393,7 +1482,8 @@ impl Drill<'_> {
         // Where the target was when the slug got there, as the drill saw it, and how far that was from the slug's way.
         let arrived = shot.at + Duration::from_secs_f64(shot.flight_s);
         let seen = self.track.place_at(ball_id, arrived);
-        let line = normalize(shot.aim);
+        let (muzzle, slug_velocity) = shot.slug_way(self.params.slug_speed_mps);
+        let line = normalize(slug_velocity);
         let across = |way: Vec3| line.map_or(norm(way), |line| norm(sub(way, scale(line, dot(way, line)))));
         if kill {
             let kind = ship_type_label(&shot.target).unwrap_or_default();
@@ -1424,12 +1514,13 @@ impl Drill<'_> {
             "lead_s": shot.flight_s,
             "crossing_mps": across(target_velocity),
             "swerve_m": seen.map(|at| norm(sub(at, meets_at))),
-            "miss_m": seen.map(|at| across(sub(at, ship))),
+            "miss_m": seen.map(|at| across(sub(at, muzzle))),
             "hit": known.then_some(hit),
             "damage": known.then_some(damage),
             "text": told["text"],
             "kill": known.then_some(kill),
             "slugs_left": left,
+            "follow_lead": shot.follow_lead,
             "follows": shot.follows,
             "unarmed": self.params.unarmed.then_some(true),
         }));
@@ -1453,6 +1544,17 @@ impl Shot {
             self.told = told_after(client, self.after, claimed).await;
         }
         self.told.is_some() || self.is_due()
+    }
+
+    /// Where its slug left the gun, by the drill's lead for a ship that coasts from its look on, and the slug's velocity,
+    /// with the ship's on top of its own. A ship that crosses the line at speed carries a slug kilometres beside the
+    /// line of its aim.
+    fn slug_way(&self, slug_speed_mps: f64) -> (Vec3, Vec3) {
+        let Sight { at, ship, ship_velocity, target, target_velocity, .. } = self.sight;
+        let leaves_s = (self.at - at).as_secs_f64() + SKILL_SHOT_FIRE_DELAY_S;
+        let (muzzle, velocity, _) =
+            predict_coasting_launch(ship, ship_velocity, target, target_velocity, COAST_TAU_S, leaves_s);
+        (muzzle, add(scale(self.aim, slug_speed_mps), velocity))
     }
 
     /// Whether the game would have told by now what the slug did.
@@ -2896,6 +2998,85 @@ mod tests {
         assert!(err.contains("stopped cleanly"), "{err}");
         assert_eq!((shots.len(), game.stops), (2, 1));
         assert!(game.time_s < 13.5, "stopped at {} s", game.time_s);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_leaps_across_the_line_before_each_volley_to_the_speed_that_it_names_and_back_the_other_way() {
+        let mut game = range(&[[20_000.0, 0.0, 0.0]]);
+        let fields = json!({"max_shots": 6, "cross_mps": 1_250.0, "max_ship_mps": 1_500.0, "alternate_follow_lead": true});
+        let (out, shots) = held(drill(&mut game, fields, RunOptions::default())).await;
+        assert_eq!(out.as_ref().unwrap()["shots_fired"], 6, "{out:?}");
+        assert_eq!((game.engaged.len(), game.released.len()), (6, 6), "{out:?}");
+        // Each Leap goes square to the line to the target, which stands still, to the other side than the one before, and
+        // the gun fires right after it.
+        let (target, mut side) = (add(SHIP, [20_000.0, 0.0, 0.0]), 0.0);
+        for ((engaged, released), fired_s) in game.engaged.iter().zip(&game.released).zip(fired_s(&game.gun)) {
+            let (pushed, line) = (sub(released.1, engaged.1), normalize(sub(target, engaged.1)).unwrap());
+            assert!(dot(pushed, line).abs() < 0.2 * norm(pushed) && pushed[1] * side <= 0.0, "{pushed:?} after {side}");
+            side = pushed[1];
+            assert!(fired_s > released.0 && fired_s - released.0 < 1.0, "fired at {fired_s} s, let go at {} s", released.0);
+        }
+        // The ship stays where it is, and so does the range.
+        assert!(game.released.iter().all(|(_, at)| norm(sub(*at, SHIP)) < 10_000.0), "{:?}", game.released);
+        let ranges: Vec<f64> = shots.iter().map(|shot| shot["range_m"].as_f64().unwrap()).collect();
+        assert!(ranges.iter().all(|range_m| (range_m - ranges[0]).abs() < 1_200.0), "{ranges:?}");
+        // At each look by which the gun fires, the ship is as fast as the mission names, from the second Leap on, which
+        // goes by what the first gave.
+        let mps: Vec<f64> = shots.iter().map(|shot| shot["ship_mps"].as_f64().unwrap()).collect();
+        assert!(mps[1..].iter().all(|mps| (mps - 1_250.0).abs() < 125.0), "{mps:?}");
+        let turns: Vec<_> = shots.iter().map(|shot| shot["follow_lead"].as_bool().unwrap()).collect();
+        assert_eq!(turns, [false, true, false, true, false, true]);
+        // How far the target was from each slug, along the slug's own way, which the ship's speed takes 3 km beside the
+        // line of its aim.
+        assert!(shots.iter().all(|shot| shot["miss_m"].as_f64().unwrap() < 150.0), "{shots:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_that_cannot_leap_across_the_line_ends_without_a_shot() {
+        let mut game = range(&[[20_000.0, 0.0, 0.0]]);
+        game.most_leaps = 0;
+        let fields = json!({"max_shots": 2, "cross_mps": 1_250.0, "max_ship_mps": 1_500.0});
+        let (out, shots) = held(drill(&mut game, fields, RunOptions::default())).await;
+        let why = format!("{:#}", out.unwrap_err());
+        assert!(why.contains("the Leap across the line to the target did not engage"), "{why}");
+        assert!(shots.is_empty() && game.gun.unwrap().shots.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_leaps_across_the_line_only_to_a_place_that_the_overlay_allows() {
+        let mut game = range(&[[20_000.0, 0.0, 0.0]]);
+        // Where the first Leap would take the ship otherwise.
+        let zone = AvoidZone { name: "Ambush".into(), solar_system_id: None, position: add(SHIP, [0.0, -5_500.0, 0.0]), radius_m: 3_000.0 };
+        let overlay = Arc::new(LocalOverlay { avoid_zones: vec![zone], ..LocalOverlay::default() });
+        let fields = json!({"max_shots": 2, "cross_mps": 1_250.0, "max_ship_mps": 1_500.0});
+        let (out, _) = held(drill(&mut game, fields, RunOptions { overlay, ..RunOptions::default() })).await;
+        assert_eq!(out.as_ref().unwrap()["shots_fired"], 2, "{out:?}");
+        let pushed: Vec<f64> = game.engaged.iter().zip(&game.released).map(|(from, to)| to.1[1] - from.1[1]).collect();
+        assert!(pushed.len() == 2 && pushed[0] > 0.0 && pushed[1] < 0.0, "{pushed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_that_alternates_its_aim_turns_it_for_every_second_volley_and_says_which_in_each_shot() {
+        for follow_lead in [false, true] {
+            let mut game = range(&[[14_000.0, 3_000.0, 0.0]]);
+            let fields = json!({"max_shots": 4, "follow_lead": follow_lead, "alternate_follow_lead": true});
+            let (out, shots) = drill(&mut game, fields, RunOptions::default()).await;
+            let gun = game.gun.unwrap();
+            let turned = |at_s: f64| gun.aims.iter().any(|(aimed_s, _)| *aimed_s > at_s && *aimed_s < at_s + 0.5);
+            let told: Vec<_> = shots.iter().map(|shot| (shot["follow_lead"].clone(), shot["follows"].is_object())).collect();
+            let did: Vec<_> = gun.shots.iter().map(|(at_s, ..)| turned(*at_s)).collect();
+            let wanted: Vec<bool> = (0..4).map(|volley| (volley % 2 == 1) != follow_lead).collect();
+            assert_eq!(told, wanted.iter().map(|turns| (json!(turns), *turns)).collect::<Vec<_>>(), "{out:?}");
+            assert_eq!(did, wanted, "{:?}", gun.aims);
+        }
+        // Of two guns, the second fires by the look of the first in a volley whose aim stays, and by a new one after
+        // the first has turned its aim in the next, which sees the target farther on.
+        let mut game = two_guns(&[[14_000.0, 3_000.0, 0.0]]);
+        game.npcs[0].velocity = [-20.0, 38.0, 0.0];
+        let (out, shots) = drill(&mut game, json!({"max_shots": 4, "alternate_follow_lead": true}), RunOptions::default()).await;
+        let seen: Vec<_> = shots.iter().map(|shot| (shot["follow_lead"].clone(), shot["range_m"].as_f64())).collect();
+        assert_eq!(seen.iter().map(|seen| &seen.0).collect::<Vec<_>>(), [false, false, true, true].map(|turns| json!(turns)).each_ref());
+        assert!(seen[0].1 == seen[1].1 && seen[2].1 != seen[3].1, "{out:?}");
     }
 
     /// One slug of a drill at a Mycena 4 km away, from a ship that flies across the line to it at 1 km/s under thrust

@@ -95,7 +95,7 @@ impl Weave {
 }
 
 /// A direction square to `way`.
-fn perpendicular(way: Vec3) -> Option<Vec3> {
+pub(crate) fn perpendicular(way: Vec3) -> Option<Vec3> {
     normalize(cross(way, [0.0, 0.0, 1.0])).or_else(|| normalize(cross(way, [0.0, 1.0, 0.0])))
 }
 

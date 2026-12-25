@@ -458,6 +458,11 @@ pub enum Step {
         /// why the turning ended.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         follow_lead: Option<bool>,
+        /// Whether every second volley fires with the other aim than `follow_lead` gives, from the first after it, so
+        /// that both kinds of shot see the same target, range and speed. Each `drill_shot` says in `follow_lead` which
+        /// aim it had. Off unless set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alternate_follow_lead: Option<bool>,
         /// Whether the drill fires no slug and leaves the gun as it is, online or not, loaded or not. It goes through
         /// each shot as it would armed, in a spar with every message, and counts it a miss when the slug would have come.
         /// Its records say `unarmed`. Off unless set.
@@ -468,6 +473,13 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(extend("exclusiveMinimum" = 0))]
         max_ship_mps: Option<f64>,
+        /// The speed in m/s to which the drill leaps across the line to its target before each volley, square to that
+        /// line and each time to the other side, so that the ship stays where it is. It fires as soon as it has let go,
+        /// and makes each Leap as long as the speed across that the one before had at the look to fire by calls for.
+        /// It needs a `max_ship_mps` at least as fast, and a spar flies none. Unset, the drill fires from where it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("exclusiveMinimum" = 0))]
+        cross_mps: Option<f64>,
         /// Distance under which the drill leaps back from its target, in place of `min_range_m`. When another ship of
         /// the game that could hit the ship comes this close, the drill leaps up to its reach away to where those in
         /// view could do the least, and shoots on. When that Leap does not engage, the drill breaks off, so that the
@@ -1026,7 +1038,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "kite_drill",
         executable: true,
-        fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, follow_lead?, unarmed?, max_ship_mps?, offline_after?, spar?",
+        fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, follow_lead?, alternate_follow_lead?, unarmed?, max_ship_mps?, cross_mps?, offline_after?, spar?",
         summary: "ROE-gated NPC kiting drill with Leap pulses, a move up to a listed target out of reach, lead ballistics, and player-free line checks, or a spar against one player's ship, slug by slug as its pilot agrees over gmind comms",
     },
     StepDoc {

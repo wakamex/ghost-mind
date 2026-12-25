@@ -427,7 +427,7 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     });
                 }
             }
-            Step::KiteDrill { target_ball_id, .. } => {
+            Step::KiteDrill { target_ball_id, cross_mps, max_ship_mps, spar, .. } => {
                 if target_ball_id.is_some() {
                     diagnostics.push(Diagnostic {
                         severity: strict_sev,
@@ -435,6 +435,18 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                         code: "non_portable_id".into(),
                         message: "kite_drill uses a hardcoded target_ball_id".into(),
                     });
+                }
+                let fires_mps = max_ship_mps.unwrap_or(crate::exec::combat::CRUISE_MPS);
+                let why = match cross_mps {
+                    Some(_) if spar.is_some() => Some("a spar leaps across no line, so cross_mps is only for NPC targets".into()),
+                    Some(cross_mps) if *cross_mps > fires_mps => Some(format!(
+                        "cross_mps {cross_mps} is faster than the {fires_mps} m/s of max_ship_mps, so the drill would hold \
+                         its fire after each Leap across until the ship had slowed down"
+                    )),
+                    _ => None,
+                };
+                if let Some(message) = why {
+                    diagnostics.push(Diagnostic { severity: Severity::Error, step: Some(idx), code: "kite_drill_cross".into(), message });
                 }
             }
             Step::Call {
@@ -618,6 +630,23 @@ mod tests {
         ] {
             let raw = format!(r#"[{{"do": "laid_cast", {fields}}}]"#);
             assert_eq!(lint_str(&raw, LintOptions { strict: true }).error_count(), errors, "{fields}");
+        }
+    }
+
+    #[test]
+    fn a_drill_crosses_the_line_only_where_it_may_fire_that_fast_and_not_in_a_spar() {
+        let spar = r#", "spar": {"with": "peer", "pilot": "Pilot", "min_hull": 0.5, "max_slug_damage": 400}"#;
+        for (fields, errors) in [
+            (r#""cross_mps": 1250, "max_ship_mps": 1500"#.to_owned(), 0),
+            (r#""cross_mps": 1250, "max_ship_mps": 1250"#.to_owned(), 0),
+            (r#""cross_mps": 1250"#.to_owned(), 1),
+            (r#""cross_mps": 1250, "max_ship_mps": 1000"#.to_owned(), 1),
+            (format!(r#""cross_mps": 1250, "max_ship_mps": 1500{spar}"#), 1),
+            (format!(r#""max_ship_mps": 1500{spar}"#), 0),
+        ] {
+            let report = lint_str(&format!(r#"[{{"do": "kite_drill", {fields}}}]"#), LintOptions { strict: true });
+            let found = report.diagnostics.iter().filter(|found| found.code == "kite_drill_cross").count();
+            assert_eq!((found, report.error_count()), (errors, errors), "{fields}");
         }
     }
 
