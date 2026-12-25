@@ -1603,7 +1603,7 @@ async fn read_temperature(
 }
 
 /// Looks who is behind an attack on a ship that stands raiders. It stands no player who attacks or locks it. The game lists
-/// hardly any of them as attackers, so while one is in view, every hit has to be a raider's.
+/// hardly any of them as attackers, so while one is in view who is no friend, every hit has to be a raider's.
 fn see_who_attacks(client: &mut impl GhostClient, snap: &mut SafetySnapshot, ships: &Value) {
     if !snap.stands_raiders {
         return;
@@ -1638,6 +1638,21 @@ fn was_hit_by_another(client: &mut impl GhostClient, ships: &Value) -> bool {
     hits.iter().any(|text| !is_raiders(text))
 }
 
+/// What these replies tell of the ship and of who is around it.
+async fn see_surroundings(
+    client: &mut impl GhostClient,
+    [ship, shell, vitals, mut ships]: [Value; 4],
+    limits: &SafetyLimits,
+) -> Result<SafetySnapshot> {
+    recall(client, &mut ships);
+    let temp = read_temperature(client, &ship, &ships, limits).await?;
+    let mut snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
+    know_tribe(client, &snap).await;
+    set_friends_apart(client, &mut snap, limits);
+    see_who_attacks(client, &mut snap, &ships);
+    Ok(snap)
+}
+
 /// Whether a cast is plotted, which keeps the Leap from engaging.
 pub(crate) async fn is_cast_plotted(client: &mut impl GhostClient) -> bool {
     let status = client.call("get_cast_status", json!({})).await.unwrap_or_default();
@@ -1659,14 +1674,7 @@ pub async fn read_live_tick_batch(
     if new_ship {
         read = read_batch(client, cache).await?;
     }
-    let [ship, shell, vitals, mut ships] = read;
-    recall(client, &mut ships);
-
-    let temp = read_temperature(client, &ship, &ships, limits).await?;
-    let mut snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
-    see_who_attacks(client, &mut snap, &ships);
-    know_tribe(client, &snap).await;
-    set_friends_apart(client, &mut snap, limits);
+    let mut snap = see_surroundings(client, read, limits).await?;
     if let (Some(abilities), Some(dock)) = (&cache.cached_abilities, &cache.cached_dock_status) {
         judge_company(&mut snap, limits, abilities, dock, client.since_landing());
     }
@@ -1782,17 +1790,12 @@ pub async fn read_safety_snapshot(
         .next()
         .context("missing get_vitals reply")?
         .context("get_vitals failed")?;
-    let mut ships = iter
+    let ships = iter
         .next()
         .context("missing list_ships reply")?
         .context("list_ships failed")?;
-    recall(client, &mut ships);
 
-    let temp = read_temperature(client, &ship, &ships, limits).await?;
-    let mut snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
-    see_who_attacks(client, &mut snap, &ships);
-    know_tribe(client, &snap).await;
-    set_friends_apart(client, &mut snap, limits);
+    let mut snap = see_surroundings(client, [ship, shell, vitals, ships], limits).await?;
     if !snap.all_players.is_empty() {
         let asked = [("list_abilities", json!({})), ("get_dock_status", json!({}))];
         let mut replies = client.call_batch(&asked).await.unwrap_or_default().into_iter();
@@ -2373,33 +2376,37 @@ mod tests {
         const LASER: &str = "9 from Stranger [TAG] - Cutting Laser - Hits";
         const UNNAMED: &str = "9 from Some object - Grazes";
         const NAMESAKE: &str = "9 from Frail Mycena - Cutting Laser - Hits";
-        type Case = (&'static str, bool, &'static [&'static str], f64, fn(&mut LeapGame), bool);
+        const STRANGER: Option<&str> = Some("Stranger");
+        const FRIEND: Option<&str> = Some("Mate");
+        type Case = (&'static str, Option<&'static str>, &'static [&'static str], f64, fn(&mut LeapGame), bool);
         let as_it_is: fn(&mut LeapGame) = |_| ();
         let has_cast: fn(&mut LeapGame) = |game| game.landed_s = game.time_s - 1.0;
         let add_hull: fn(&mut LeapGame) = |game| game.laid.hulls.push(("hull", 9_000.0));
-        let cases: [Case; 12] = [
-            ("nobody hits it", true, &[], 2.0, as_it_is, true),
-            ("a raider's hit", true, &[RAIDERS], 2.0, as_it_is, true),
-            ("the ship's own hit", true, &["120 to Caird - Railgun - Hits"], 2.0, as_it_is, true),
-            ("a player's hit too", true, &[RAIDERS, LASER], 59.0, as_it_is, false),
-            ("a player's hit long ago", true, &[LASER], 61.0, as_it_is, true),
-            ("a player's hit before the last cast", true, &[LASER], 2.0, has_cast, true),
-            ("a player who is called like a raider", true, &[NAMESAKE], 2.0, as_it_is, false),
-            ("a raider that is gone", true, &[RAIDERS], 2.0, |game| game.raiders.clear(), true),
-            ("a kind that was never seen", true, &["41 from Caird - Hits"], 2.0, as_it_is, false),
-            ("a ship that is no raider", true, &["9 from Assembly - Hits"], 2.0, add_hull, false),
-            ("an unnamed hit", true, &[UNNAMED], 2.0, as_it_is, false),
-            ("an unnamed hit with no player in view", false, &[UNNAMED], 2.0, as_it_is, true),
+        let cases: [Case; 14] = [
+            ("nobody hits it", STRANGER, &[], 2.0, as_it_is, true),
+            ("a raider's hit", STRANGER, &[RAIDERS], 2.0, as_it_is, true),
+            ("the ship's own hit", STRANGER, &["120 to Caird - Railgun - Hits"], 2.0, as_it_is, true),
+            ("a player's hit too", STRANGER, &[RAIDERS, LASER], 59.0, as_it_is, false),
+            ("a player's hit long ago", STRANGER, &[LASER], 61.0, as_it_is, true),
+            ("a player's hit before the last cast", STRANGER, &[LASER], 2.0, has_cast, true),
+            ("a player who is called like a raider", STRANGER, &[NAMESAKE], 2.0, as_it_is, false),
+            ("a raider that is gone", STRANGER, &[RAIDERS], 2.0, |game| game.raiders.clear(), true),
+            ("a kind that was never seen", STRANGER, &["41 from Caird - Hits"], 2.0, as_it_is, false),
+            ("a ship that is no raider", STRANGER, &["9 from Assembly - Hits"], 2.0, add_hull, false),
+            ("an unnamed hit", STRANGER, &[UNNAMED], 2.0, as_it_is, false),
+            ("an unnamed hit with no player in view", None, &[UNNAMED], 2.0, as_it_is, true),
+            ("an unnamed hit beside a friend", FRIEND, &[UNNAMED], 2.0, as_it_is, true),
+            ("a friend's hit", FRIEND, &["9 from Mate [TAG] - Cutting Laser - Hits"], 2.0, as_it_is, false),
         ];
         let limits = SafetyLimits { stands_raiders: true, ..SafetyLimits::default() };
-        for (case, has_player, hits, later_s, then, stands) in cases {
+        for (case, player, hits, later_s, then, stands) in cases {
             let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
             (game.rock, game.landed_s) = (Some(([499_000.0, 0.0, 0.0], 500.0)), -1_000.0);
             game.raiders = vec![("Frail Mycena", [520_000.0, 0.0, 0.0], [0.0; 3])];
-            game.attackers = vec!["Frail Mycena"];
-            game.players = vec![("Stranger", [700_000.0, 0.0, 0.0], [0.0; 3])];
-            game.players.truncate(usize::from(has_player));
+            game.players = player.map(|name| (name, [700_000.0, 0.0, 0.0], [0.0; 3])).into_iter().collect();
+            game.tribe = FRIEND.map(|name| vec![name]);
             read_safety_snapshot(&mut game, &limits).await.unwrap();
+            game.attackers = vec!["Frail Mycena"];
             hits.iter().for_each(|text| game.tell_of_hit(text));
             game.pass(later_s).await;
             then(&mut game);
