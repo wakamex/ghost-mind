@@ -676,7 +676,8 @@ mod tests {
         bob.publishes(&[&line.url], &[&url]).await;
         let daemon = Daemon::of(&alice).await;
         daemon.logs(&[record(1, "poll", "get_ship_state", "here"), record(2, "poll", "list_cargo", "ore")]);
-        until("the first report", || notes.count("list_cargo") == 1).await;
+        // Both are out then, and the relay has answered.
+        until("the first report", || daemon.told() == ["bob: sees it"]).await;
         line.cut();
         for n in 3..6 {
             daemon.logs(&[record(n, "poll", "get_ship_state", "here")]);
