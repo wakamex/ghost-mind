@@ -262,11 +262,19 @@ pub async fn resolve_target(client: &mut impl GhostClient, target: &Target) -> R
 }
 
 /// Resolves a fitted module by type name (such as `"Emergency Printer"` or `"Leap Booster"`) or
-/// numeric `module_id` from `list_modules`.
+/// numeric `module_id` from `list_modules`, an online one where several are fitted.
 pub async fn resolve_module(
     client: &mut impl GhostClient,
     target: &ModuleTarget,
 ) -> Result<ResolvedModule> {
+    Ok(resolve_modules(client, target).await?.remove(0))
+}
+
+/// Resolves every fitted module that `target` matches, the online ones first, each in the order of `list_modules`.
+pub async fn resolve_modules(
+    client: &mut impl GhostClient,
+    target: &ModuleTarget,
+) -> Result<Vec<ResolvedModule>> {
     let response = client.call("list_modules", json!({})).await?;
     let modules = response["modules"]
         .as_array()
@@ -314,9 +322,8 @@ pub async fn resolve_module(
     if matches.is_empty() {
         bail!("no fitted module matching {}", target.describe());
     }
-    // Prefer online modules when multiple identical modules are fitted.
     matches.sort_by_key(|m| !m.online);
-    Ok(matches.remove(0))
+    Ok(matches)
 }
 
 /// Resolves a ship ability by name (such as `"Leap"`), checking `list_abilities` and falling back

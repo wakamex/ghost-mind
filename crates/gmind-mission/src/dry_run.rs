@@ -386,7 +386,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
         } => {
             json!({
                 "action": "kite_drill",
-                "weapon": weapon.as_deref().unwrap_or("Railgun"),
+                "weapon": weapon.as_ref().map_or_else(|| json!("Railgun"), |weapon| json!(weapon)),
                 "types": types,
                 "max_shots": max_shots.unwrap_or(5),
                 "offline_after": offline_after,

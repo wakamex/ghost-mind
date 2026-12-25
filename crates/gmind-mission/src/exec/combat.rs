@@ -14,7 +14,7 @@ use crate::exec::nav::{fly_point, order_flight};
 use crate::exec::pace::{Patience, SOON, wait_for, wait_out};
 use crate::exec::pickup::{come_into_reach, lootable_within, matching_loot_targets};
 use crate::friends::Friends;
-use crate::resolve::{ResolvedModule, parse_vec3, place_told, resolve_ability, resolve_module};
+use crate::resolve::{ResolvedModule, parse_vec3, place_told, resolve_ability, resolve_modules};
 use crate::runner::{RunOptions, on_heap};
 use crate::raid::Raid;
 use crate::safety::{
@@ -58,8 +58,10 @@ const SLUG_REACH_M: f64 = 45_000.0;
 pub(crate) const DRILL_MAX_RANGE_M: f64 = SLUG_REACH_M - 2_000.0;
 /// How a drill tells that it found nothing to shoot at, which another try at once does not change.
 pub(crate) const NO_TARGET: &str = "no ROE-allowed NPC";
-/// A shot takes 30 MJ, which has to leave enough for the Leap that would get the ship away.
-pub(crate) const SHOT_MIN_CAP_MJ: f64 = 30.0 + ESCAPE_LEAP_MIN_CAP_MJ;
+/// What a shot takes from the capacitor.
+const SLUG_MJ: f64 = 30.0;
+/// A shot has to leave enough for the Leap that would get the ship away.
+pub(crate) const SHOT_MIN_CAP_MJ: f64 = SLUG_MJ + ESCAPE_LEAP_MIN_CAP_MJ;
 /// Looks, one every `SOON`, to give a weapon until it can fire: it comes online in 3 s, loads for some 11 s and
 /// is locked for 14 s when it is too hot.
 const READY_LOOKS: usize = 80;
@@ -271,7 +273,8 @@ pub fn compute_railgun_lead(
 
 /// Parameters for `execute_kite_drill`.
 pub struct KiteDrillParams<'a> {
-    pub weapon: &'a str,
+    /// The guns to fire, as `weapon` of the step names them.
+    pub weapon: ModuleTarget,
     /// Types of the NPC ships to shoot at. Frail Mycenas when empty.
     pub allowed_types: &'a [String],
     pub target_ball_id: Option<&'a str>,
@@ -407,12 +410,55 @@ struct Shot {
     slug: Option<u32>,
     /// How the aim followed the target's lead until the slug left, where the drill turns it.
     follows: Option<Value>,
+    /// Which of the drill's guns fired it, and after how many of the drill's Leaps.
+    gun: usize,
+    leaps: usize,
+}
+
+/// A gun that the drill fires.
+struct Weapon {
+    module: ResolvedModule,
+    /// Charges aboard for it, in it and in the hold, as the drill counted them after its last shot.
+    slugs: Option<f64>,
+    /// Whether it loads on an order of the drill, which it does until it can fire.
+    loading: bool,
+    /// Whether it is empty and nothing in the hold fits it.
+    spent: bool,
+}
+
+/// The shots at one target between two Leaps of the drill, against which a target that heals has the least time.
+struct Burst {
+    ball_id: Value,
+    kind: Option<String>,
+    leaps: usize,
+    /// When the first and the last shot were fired.
+    from_ms: u64,
+    to_ms: u64,
+    shots: usize,
+    /// The damage of each hit, in order.
+    damage: Vec<f64>,
+}
+
+impl Burst {
+    fn record(&self) -> Value {
+        json!({
+            "target_ball_id": self.ball_id,
+            "target_type": self.kind,
+            "fired_ms": self.from_ms,
+            "span_s": self.to_ms.saturating_sub(self.from_ms) as f64 / 1_000.0,
+            "shots": self.shots,
+            "hits": self.damage.len(),
+            "damage": self.damage,
+        })
+    }
 }
 
 struct Drill<'a> {
     params: &'a KiteDrillParams<'a>,
     allowed_types: &'a [String],
-    weapon: ResolvedModule,
+    /// The guns to fire, which fire together, and the name of the first.
+    weapons: Vec<Weapon>,
+    weapon: String,
     capacitor_mj: f64,
     /// What the drill saw of the ship at its last look.
     snapshot: Option<SafetySnapshot>,
@@ -458,12 +504,12 @@ struct Drill<'a> {
     leap_pulses: usize,
     /// Why the last attempts to fire failed, since a shot.
     misfires: Vec<String>,
-    /// Charges aboard, as the drill counted them after the last shot.
-    slugs: Option<f64>,
-    /// Whether the weapon loads on an order of the drill, which it does until it can fire.
-    loading: bool,
-    /// How soon after a shot the weapon could fire again, at the soonest that the drill has seen.
+    /// How soon after a shot a gun could fire again, at the soonest that the drill has seen.
     ready_after_s: Option<f64>,
+    /// How many of the game's messages of hits since the guns last fired the drill has put down to their shots, which
+    /// take them in the order that they were fired.
+    claimed: usize,
+    bursts: Vec<Burst>,
     shots: usize,
     hits: usize,
     misses: usize,
@@ -485,14 +531,17 @@ pub async fn execute_kite_drill(
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     let frail = ["Frail Mycena".to_owned()];
-    let weapon = resolve_module(client, &ModuleTarget::ByName(params.weapon.to_owned()))
-        .await
-        .with_context(|| format!("kite_drill weapon \"{}\" not fitted", params.weapon))?;
-    let off = json!({"module_id": weapon.module_id, "online": false});
+    let fitted = resolve_modules(client, &params.weapon).await.context("kite_drill weapon not fitted")?;
+    // Every gun of the name that is online, or else the first, which the drill switches on. A spar fires one.
+    let online = fitted.iter().filter(|module| module.online).count().max(1);
+    let guns = if params.spar.is_some() { 1 } else { online };
+    let weapons: Vec<Weapon> =
+        fitted.into_iter().take(guns).map(|module| Weapon { module, slugs: None, loading: false, spent: false }).collect();
     let mut drill = Drill {
         params,
         allowed_types: if params.allowed_types.is_empty() { &frail } else { params.allowed_types },
-        weapon,
+        weapon: weapons[0].module.type_name.clone(),
+        weapons,
         capacitor_mj: 0.0,
         snapshot: None,
         spar_ship: None,
@@ -518,9 +567,9 @@ pub async fn execute_kite_drill(
         leaps: true,
         leap_pulses: 0,
         misfires: Vec::new(),
-        slugs: None,
-        loading: false,
         ready_after_s: None,
+        claimed: 0,
+        bursts: Vec::new(),
         shots: 0,
         hits: 0,
         misses: 0,
@@ -533,10 +582,13 @@ pub async fn execute_kite_drill(
         None => drill.run(client, ctx).await,
     };
     if params.offline_after {
-        let _ = client.call("set_module_online", off).await;
+        for weapon in &drill.weapons {
+            let _ = client.call("set_module_online", json!({"module_id": weapon.module.module_id, "online": false})).await;
+        }
     }
     let mut summary = json!({
-        "weapon": drill.weapon.type_name,
+        "weapon": drill.weapon,
+        "guns": drill.weapons.len(),
         "shots_fired": drill.shots,
         "hits": drill.hits,
         "misses": drill.misses,
@@ -545,6 +597,7 @@ pub async fn execute_kite_drill(
         "leap_pulses": drill.leap_pulses,
         "moved_up_from_m": drill.moved_up_from_m,
         "held_for_friends": drill.held_for_friends,
+        "bursts": drill.bursts.iter().map(Burst::record).collect::<Vec<_>>(),
         "ended": match &ended { Ok(why) => why.clone(), Err(err) => format!("{err:#}") },
     });
     if params.unarmed {
@@ -579,15 +632,11 @@ impl Drill<'_> {
     ) -> Result<String> {
         let vitals = client.call("get_vitals", json!({})).await?;
         ctx.baseline_hull_damage = vitals["hull_damage"].as_f64().unwrap_or(0.0);
-        let weapon = self.weapon.type_name.clone();
-        let mut shot = None;
+        let weapon = self.weapon.clone();
+        let mut volley = Vec::new();
         loop {
-            let settled = self.settle(client, &mut shot, ctx).await;
-            if let Some(mut fired) = shot.take()
-                && (fired.outcome.is_some() || self.judge(client, &mut fired, settled.is_ok()).await)
-            {
-                fired.log(ctx.options.log.as_ref());
-            }
+            let settled = self.settle(client, &mut volley, ctx).await;
+            self.log_rest(client, &mut volley, settled.is_ok(), ctx).await;
             if let Some(why) = settled? {
                 return Ok(format!("the {weapon} stays \"{why}\""));
             }
@@ -648,49 +697,66 @@ impl Drill<'_> {
                 self.pass_over(client).await;
                 continue;
             }
-            shot = self.fire(client, sight).await;
-            if shot.is_none() {
+            volley = self.fire(client, sight).await;
+            if volley.is_empty() {
                 wait_for(client, &[], SOON.min(ctx.options.poll_interval)).await;
             }
         }
     }
 
-    /// Waits until the weapon can fire and the course of the target is known, and until it is known what
-    /// `shot` did. The shot counts as soon as that is known, and is logged once the weapon could fire again, or
-    /// at once when it ends the drill, which then waits for nothing more. Returns what is still missing when the
-    /// time for that is over.
+    /// Counts and logs the shots of `volley` that are left once the drill has stopped waiting for its guns, with what is
+    /// known of them by then.
+    async fn log_rest(
+        &mut self,
+        client: &mut impl GhostClient,
+        volley: &mut Vec<Shot>,
+        stayed: bool,
+        ctx: &ExecContext<'_>,
+    ) {
+        for mut fired in std::mem::take(volley) {
+            if fired.outcome.is_some() || self.judge(client, &mut fired, stayed).await {
+                fired.log(ctx.options.log.as_ref());
+            }
+        }
+    }
+
+    /// Waits until a gun can fire and the course of the target is known, and until it is known what each shot of
+    /// `volley` did. A shot counts as soon as that is known, and is logged once its gun could fire again, or at once
+    /// when it ends the drill, which then waits for nothing more. A gun that can fire waits for the others while they
+    /// cool down, so that they fire together. Returns what is still missing when the time for that is over.
     async fn settle(
         &mut self,
         client: &mut impl GhostClient,
-        shot: &mut Option<Shot>,
+        volley: &mut Vec<Shot>,
         ctx: &mut ExecContext<'_>,
     ) -> Result<Option<String>> {
         let pause = SOON.min(ctx.options.poll_interval);
         let mut patience = Patience::new(READY_LOOKS, pause);
         let mut looked: Option<Instant> = None;
-        let mut switching = false;
+        let mut switching = vec![false; self.weapons.len()];
         loop {
             if looked.is_none_or(|at| at.elapsed() >= LOOK) {
                 self.look(client, ctx).await?;
                 looked = Some(Instant::now());
             }
             let held_up = self.held_up(client).await;
-            self.loading &= held_up.is_some();
-            let known = match shot {
-                Some(shot) => shot.follow(client, held_up.is_none()).await,
-                None => true,
-            };
-            let misfired = match shot.as_mut() {
-                Some(fired) if known && fired.outcome.is_none() => !self.judge(client, fired, true).await,
-                _ => false,
-            };
-            if misfired {
-                *shot = None;
+            for (weapon, why) in self.weapons.iter_mut().zip(&held_up) {
+                weapon.loading &= why.is_some();
+            }
+            let (mut known, mut index) = (true, 0);
+            while let Some(fired) = volley.get_mut(index) {
+                let is_known = fired.follow(client, held_up[fired.gun].is_none(), &mut self.claimed).await;
+                if is_known && fired.outcome.is_none() && !self.judge(client, fired, true).await {
+                    volley.remove(index);
+                    continue;
+                }
+                known &= is_known;
+                index += 1;
             }
             let done = self.is_done();
-            if let Some(fired) = shot.take_if(|fired| fired.outcome.is_some() && (held_up.is_none() || done)) {
-                // The weapon may still look ready just after an order to fire, before it starts its cycle, but
-                // not as late as the game tells what the shot did.
+            for fired in volley.extract_if(.., |fired| fired.outcome.is_some() && (held_up[fired.gun].is_none() || done)) {
+                // A gun may still look ready just after an order to fire, before it starts its cycle, but not as late
+                // as the game tells what the shot did.
                 if let Some(ready_s) = fired.ready_s {
                     self.ready_after_s = Some(self.ready_after_s.map_or(ready_s, |soonest| soonest.min(ready_s)));
                 }
@@ -699,48 +765,55 @@ impl Drill<'_> {
             if done {
                 return Ok(None);
             }
-            // A weapon that cools down may soon be ready, as it was that long after an earlier shot. The drill may
-            // have seen that a pause late, and the next pause may end past it.
-            let since_s = shot.as_ref().map(|fired| fired.at.elapsed().as_secs_f64());
-            let due = since_s.zip(self.ready_after_s).is_some_and(|(since_s, soonest)| {
-                held_up.as_deref() == Some("cooldown") && since_s + 2.0 * pause.as_secs_f64() >= soonest
+            // A gun that cools down may soon be ready, as it was that long after an earlier shot. The drill may have
+            // seen that a pause late, and the next pause may end past it.
+            let due = volley.iter().any(|fired| {
+                let since_s = fired.at.elapsed().as_secs_f64();
+                let soon = self.ready_after_s.is_some_and(|soonest| since_s + 2.0 * pause.as_secs_f64() >= soonest);
+                held_up[fired.gun].as_deref() == Some("cooldown") && soon
             });
             let wait = if due { QUICK } else { pause };
-            if held_up.as_deref() == Some("empty") && !self.loading {
-                self.loading = true;
-                if self.load(client).await.is_none() {
-                    return Ok(Some("out of charges".into()));
+            for ((weapon, why), switching) in self.weapons.iter_mut().zip(&held_up).zip(&mut switching) {
+                if why.as_deref() == Some("empty") && !weapon.loading && !weapon.spent {
+                    weapon.loading = true;
+                    weapon.spent = load(client, &weapon.module.module_id).await.is_none();
+                }
+                // The gun goes offline some time after a drill before this one switched it off.
+                if why.as_deref() == Some("offline") && !*switching {
+                    let on = json!({"module_id": weapon.module.module_id, "online": true});
+                    *switching = client.call("set_module_online", on).await.is_ok();
                 }
             }
-            // The gun goes offline some time after a drill before this one switched it off.
-            if held_up.as_deref() == Some("offline") && !switching {
-                let on = json!({"module_id": self.weapon.module_id, "online": true});
-                switching = client.call("set_module_online", on).await.is_ok();
+            if self.weapons.iter().all(|weapon| weapon.spent) {
+                return Ok(Some("out of charges".into()));
             }
-            let missing = if held_up.is_some() {
-                held_up
+            let cooling = held_up.iter().any(|why| matches!(why.as_deref(), Some("active" | "cooldown")));
+            let missing = if held_up.iter().all(Option::is_some) {
+                let mut whys: Vec<&str> = held_up.iter().flatten().map(String::as_str).collect();
+                whys.sort_unstable();
+                whys.dedup();
+                Some(whys.join(", "))
             } else if self.capacitor_mj < SHOT_MIN_CAP_MJ {
                 Some("short of capacitor".into())
             } else {
                 let has_aim = known && self.has_looked_enough();
                 (!has_aim).then(|| "without an aim".into())
             };
-            if missing.is_none() || !patience.lasts(wait) {
+            if (missing.is_none() && !cooling) || !patience.lasts(wait) {
                 return Ok(missing);
             }
-            match client.wait_event(&["module_empty"], wait).await {
-                // The last slug has left the weapon, which may load while it cools down. It reads empty while it
-                // loads, and another order could start that over, so the drill orders the load again after the
-                // cooldown only when the game refuses this one.
-                Ok(Some(event))
-                    if !self.loading
-                        && event["event"] == "module_empty"
-                        && event["payload"]["module_id"] == self.weapon.module_id =>
-                {
-                    self.loading = self.load(client).await == Some(true);
+            // The last slug has left a gun, which may load while it cools down. It reads empty while it loads, and
+            // another order could start that over, so the drill orders the load again after the cooldown only when the
+            // game refuses this one.
+            if let Ok(Some(event)) = client.wait_event(&["module_empty"], wait).await {
+                let is_empty = event["event"] == "module_empty";
+                let emptied = self.weapons.iter_mut().find(|weapon| {
+                    is_empty && !weapon.loading && event["payload"]["module_id"] == weapon.module.module_id
+                });
+                match emptied {
+                    Some(weapon) => weapon.loading = load(client, &weapon.module.module_id).await == Some(true),
+                    None => looked = None,
                 }
-                Ok(Some(_)) => looked = None,
-                _ => {}
             }
         }
     }
@@ -1052,21 +1125,14 @@ impl Drill<'_> {
         Some(sight)
     }
 
-    /// Why the weapon cannot fire now. An unarmed drill's weapon counts as ready as it is, so that the drill neither
-    /// loads it nor switches it on.
-    async fn held_up(&self, client: &mut impl GhostClient) -> Option<String> {
+    /// Why each gun cannot fire now, by one look at what the ship can do. An unarmed drill's guns count as ready as
+    /// they are, so that the drill neither loads them nor switches them on.
+    async fn held_up(&self, client: &mut impl GhostClient) -> Vec<Option<String>> {
         if self.params.unarmed {
-            return None;
+            return vec![None; self.weapons.len()];
         }
-        held_up(client, &self.weapon.module_id).await
-    }
-
-    async fn charges(&self, client: &mut impl GhostClient) -> Option<Value> {
-        charges(client, &self.weapon.module_id).await
-    }
-
-    async fn load(&self, client: &mut impl GhostClient) -> Option<bool> {
-        load(client, &self.weapon.module_id).await
+        let abilities = client.call("list_abilities", json!({})).await.unwrap_or_default();
+        self.weapons.iter().map(|weapon| why_held_up(&abilities, &weapon.module.module_id)).collect()
     }
 
     /// Leaps away from a target that is closer than the mission wants. Whether the ship did.
@@ -1173,34 +1239,85 @@ impl Drill<'_> {
         self.leaps
     }
 
-    /// Fires. `None` when the game refuses that.
-    async fn fire(&mut self, client: &mut impl GhostClient, sight: Sight) -> Option<Shot> {
-        let target = self.target.clone()?;
-        let slugs = match self.slugs {
-            Some(slugs) => Some(slugs),
-            None => self.charges(client).await.map(|charges| count(&charges)),
+    /// Fires every gun that can, as many as there are shots left, one right after the other by `sight`, each with the
+    /// lead of its own moment, while the capacitor holds its slug and the Leap away. Where a gun turns its aim until its
+    /// slug has left, the next fires some 0.5 s later, by a new look and only while its slug would pass near no player
+    /// ship. Empty when none fired.
+    async fn fire(&mut self, client: &mut impl GhostClient, mut sight: Sight) -> Vec<Shot> {
+        let mut volley = Vec::new();
+        let Some(target) = self.target.clone() else {
+            return volley;
         };
+        let held_up = self.held_up(client).await;
+        let shots_left = self.params.max_shots.max(1).saturating_sub(self.shots);
+        let ready: Vec<usize> = (0..held_up.len()).filter(|gun| held_up[*gun].is_none()).take(shots_left).collect();
+        // Each gun's charges before its shot, counted before the first fires so that the guns fire together.
+        for &gun in &ready {
+            let weapon = &mut self.weapons[gun];
+            if weapon.slugs.is_none() {
+                weapon.slugs = charges(client, &weapon.module.module_id).await.map(|charges| count(&charges));
+            }
+        }
+        let clear_of: Vec<Value> = self.others.iter().chain(&self.friends).cloned().collect();
+        // What the game tells from here on is of the slugs of this volley.
         let after = messages(client).await.map(|told| told.last().and_then(|m| m["time"].as_f64()).unwrap_or(0.0));
+        self.claimed = 0;
+        for gun in ready {
+            if self.params.follow_lead && !volley.is_empty() {
+                match self.sight(client).await {
+                    Some(new) if self.is_clear(client, &new, &clear_of).await => sight = new,
+                    _ => break,
+                }
+            }
+            if self.capacitor_mj < SHOT_MIN_CAP_MJ {
+                break;
+            }
+            volley.extend(self.fire_gun(client, gun, &target, sight.clone(), after, &clear_of).await);
+        }
+        volley
+    }
+
+    /// Whether a slug fired now by `sight` would pass near none of the player ships `clear_of`.
+    async fn is_clear(&self, client: &mut impl GhostClient, sight: &Sight, clear_of: &[Value]) -> bool {
+        let aim = aim_at(sight, self.params.slug_speed_mps);
+        match aim {
+            Some(aim) => line_is_clear(client, sight.ship, aim.way, clear_of).await,
+            None => false,
+        }
+    }
+
+    /// Fires the gun `gun` at `target` by `sight`, and turns its aim where the mission says so. `None` when the game
+    /// refuses that.
+    async fn fire_gun(
+        &mut self,
+        client: &mut impl GhostClient,
+        gun: usize,
+        target: &Value,
+        sight: Sight,
+        after: Option<f64>,
+        clear_of: &[Value],
+    ) -> Option<Shot> {
+        let (module_id, slugs) = (self.weapons[gun].module.module_id.clone(), self.weapons[gun].slugs);
         let Aim { to: aim, lead_s: flight_s, .. } = aim_at(&sight, self.params.slug_speed_mps)?;
         let [x, y, z] = aim;
-        let order = json!({"module_id": self.weapon.module_id, "x": x, "y": y, "z": z});
-        if !self.params.unarmed
-            && let Err(err) = client.call("fire_weapon", order).await
-        {
-            self.misfires.push(err.to_string());
-            return None;
+        let order = json!({"module_id": module_id, "x": x, "y": y, "z": z});
+        if !self.params.unarmed {
+            if let Err(err) = client.call("fire_weapon", order).await {
+                self.misfires.push(err.to_string());
+                return None;
+            }
+            self.capacitor_mj -= SLUG_MJ;
         }
         let (at, at_ms) = (Instant::now(), now_ms());
         let (mut aim, mut flight_s, mut follows) = (aim, flight_s, None);
         if self.params.follow_lead && !self.params.unarmed {
-            let clear_of: Vec<Value> = self.others.iter().chain(&self.friends).cloned().collect();
-            let fired = Fired { module_id: &self.weapon.module_id, at, aim, slug_speed_mps: self.params.slug_speed_mps };
+            let fired = Fired { module_id: &module_id, at, aim, slug_speed_mps: self.params.slug_speed_mps };
             // On the heap, so that the drill's other ways to fire leave room on the stack for the loop around it.
-            let followed = on_heap(|| follow_lead(client, &fired, &mut self.track, &target["ball_id"], &clear_of)).await;
+            let followed = on_heap(|| follow_lead(client, &fired, &mut self.track, &target["ball_id"], clear_of)).await;
             (aim, flight_s, follows) = (followed.aim, followed.lead_s.unwrap_or(flight_s), Some(followed.record));
         }
-        let (told, ready_s, outcome, slug) = (None, None, None, None);
-        Some(Shot { at, at_ms, target, sight, aim, flight_s, after, slugs, told, ready_s, outcome, slug, follows })
+        let (target, told, ready_s, outcome, slug, leaps) = (target.clone(), None, None, None, None, self.leap_pulses);
+        Some(Shot { at, at_ms, target, sight, aim, flight_s, after, slugs, told, ready_s, outcome, slug, follows, gun, leaps })
     }
 
     /// Whether the drill has fired all its shots, or destroyed as many targets as it may.
@@ -1236,14 +1353,15 @@ impl Drill<'_> {
     async fn judge(&mut self, client: &mut impl GhostClient, shot: &mut Shot, stayed: bool) -> bool {
         let told = match &shot.told {
             Some(told) => Some(told.clone()),
-            None => told_after(client, shot.after).await,
+            None => told_after(client, shot.after, &mut self.claimed).await,
         };
         // A drill can end while its slug is on its way, and then what the slug did is not known.
         let known = told.is_some() || shot.is_due();
-        let left = self.charges(client).await.map(|charges| count(&charges));
-        // The slugs that the weapon loads may show nowhere until they are in. A count from then would make the
-        // next shot look as if no slug left.
-        self.slugs = left.filter(|_| !self.loading);
+        let weapon = &mut self.weapons[shot.gun];
+        let left = charges(client, &weapon.module.module_id).await.map(|charges| count(&charges));
+        // The slugs that a gun loads may show nowhere until they are in. A count from then would make its next shot
+        // look as if no slug left.
+        weapon.slugs = left.filter(|_| !weapon.loading);
         if !self.params.unarmed && told.is_none() && shot.slugs.zip(left).is_some_and(|(before, left)| left >= before) {
             self.misfires.push("no slug left it".into());
             return false;
@@ -1261,6 +1379,14 @@ impl Drill<'_> {
         self.kills += u32::from(kill);
         self.damage += damage;
         self.hardest = self.hardest.max(damage);
+        if self.bursts.last().is_none_or(|burst| burst.ball_id != *ball_id || burst.leaps != shot.leaps) {
+            let (ball_id, kind, from_ms) = (ball_id.clone(), ship_type_label(&shot.target).map(str::to_owned), shot.at_ms);
+            self.bursts.push(Burst { ball_id, kind, leaps: shot.leaps, from_ms, to_ms: from_ms, shots: 0, damage: Vec::new() });
+        }
+        if let Some(burst) = self.bursts.last_mut() {
+            (burst.shots, burst.to_ms) = (burst.shots + 1, burst.to_ms.max(shot.at_ms));
+            burst.damage.extend(hit.then_some(damage));
+        }
         let Sight { at: looked, ship, ship_velocity, target, target_velocity, ref bearing } = shot.sight;
         // Where the slug was to meet the target, which is where a target that it destroys leaves its wreck.
         let meets_at = add(target, scale(target_velocity, (shot.at - looked).as_secs_f64() + shot.flight_s));
@@ -1285,7 +1411,8 @@ impl Drill<'_> {
         shot.outcome = Some(json!({
             "shot": self.shots,
             "fired_ms": shot.at_ms,
-            "weapon": self.weapon.type_name,
+            "weapon": self.weapons[shot.gun].module.type_name,
+            "module_id": self.weapons[shot.gun].module.module_id,
             "target_ball_id": ball_id,
             "target_type": ship_type_label(&shot.target),
             "range_m": norm(sub(target, ship)),
@@ -1314,15 +1441,16 @@ impl Drill<'_> {
 }
 
 impl Shot {
-    /// Looks at what the shot did and whether the weapon is `ready` again. Whether the first is known.
-    async fn follow(&mut self, client: &mut impl GhostClient, ready: bool) -> bool {
+    /// Looks at what the shot did and whether its gun is `ready` again. Whether the first is known. A message of a hit
+    /// that it takes counts among those `claimed`.
+    async fn follow(&mut self, client: &mut impl GhostClient, ready: bool, claimed: &mut usize) -> bool {
         let since_s = self.at.elapsed().as_secs_f64();
         self.ready_s = ready.then(|| self.ready_s.unwrap_or(since_s));
         if self.outcome.is_some() {
             return true;
         }
         if self.told.is_none() && since_s >= self.flight_s {
-            self.told = told_after(client, self.after).await;
+            self.told = told_after(client, self.after, claimed).await;
         }
         self.told.is_some() || self.is_due()
     }
@@ -1409,6 +1537,11 @@ impl Track {
 /// Why the weapon `module_id` cannot fire now, in the words of `list_abilities`. `None` when it can.
 async fn held_up(client: &mut impl GhostClient, module_id: &Value) -> Option<String> {
     let abilities = client.call("list_abilities", json!({})).await.unwrap_or_default();
+    why_held_up(&abilities, module_id)
+}
+
+/// Why the weapon `module_id` cannot fire, by what `list_abilities` told.
+fn why_held_up(abilities: &Value, module_id: &Value) -> Option<String> {
     let mut modules = abilities["modules"].as_array().into_iter().flatten();
     let weapon = modules.find(|module| module["module_id"] == *module_id);
     let abilities = weapon.and_then(|weapon| weapon["abilities"].as_array());
@@ -1669,12 +1802,16 @@ async fn messages(client: &mut impl GhostClient) -> Option<Vec<Value>> {
     told["messages"].as_array().cloned()
 }
 
-/// What the game has told of the ship's own fire since `after`.
-async fn told_after(client: &mut impl GhostClient, after: Option<f64>) -> Option<Value> {
+/// What the game has told of the ship's own fire since `after`: the first message of a hit past the `claimed` ones that
+/// shots fired before took, which then counts this one too. The game tells of a hit and of no miss, so a slug that
+/// missed may take the message of a later slug's hit, which leaves the totals right.
+async fn told_after(client: &mut impl GhostClient, after: Option<f64>, claimed: &mut usize) -> Option<Value> {
     let after = after?;
     let told = messages(client).await?;
     let new = told.iter().filter(|message| message["time"].as_f64().is_some_and(|at| at > after));
-    new.filter_map(parse_combat_game_message).find(|told| told["direction"] == "dealt")
+    let dealt = new.filter_map(parse_combat_game_message).filter(|told| told["direction"] == "dealt").nth(*claimed)?;
+    *claimed += 1;
+    Some(dealt)
 }
 
 #[cfg(test)]
@@ -1682,7 +1819,7 @@ mod tests {
     use super::*;
     use crate::daemon::write_stop_request;
     use crate::exec::gun_game::{Gun, NPCS_LISTED_S, Npc};
-    use crate::exec::leap_game::{Change, LeapGame};
+    use crate::exec::leap_game::{Change, LeapGame, RAILGUN_ID, SECOND_RAILGUN_ID};
     use crate::overlay::{AvoidZone, LocalOverlay};
     use crate::raid::Target;
     use crate::runner::{RunOptions, execute_step};
@@ -1774,11 +1911,15 @@ mod tests {
         let ends: Vec<_> = named("drill_summary").collect();
         assert_eq!(ends.len(), 1);
         let shots: Vec<_> = named("drill_shot").map(|line| line["payload"].clone()).collect();
-        let gun = game.gun.as_ref().unwrap();
         assert_eq!(ends[0]["payload"]["shots_fired"], shots.len());
         let missed = shots.iter().filter(|shot| shot["hit"] == false).count();
         assert_eq!(ends[0]["payload"]["misses"], missed);
-        assert_eq!((gun.shots.len(), gun.offline_s.is_finite()), (shots.len(), true), "{out:?}");
+        let guns = [&game.gun, &game.second_gun].map(|gun| gun.as_ref().map_or(0, |gun| gun.shots.len()));
+        assert_eq!(guns.iter().sum::<usize>(), shots.len(), "{out:?}");
+        // A test with two guns sees for itself which the drill switched off.
+        if game.second_gun.is_none() {
+            assert!(game.gun.as_ref().unwrap().offline_s.is_finite(), "{out:?}");
+        }
         (out, shots, lines)
     }
 
@@ -1860,11 +2001,14 @@ mod tests {
         game.npcs[0].swing = [400.0, 0.0, 0.0];
         let (out, shots) = drill(&mut game, json!({"max_shots": 8}), RunOptions::default()).await;
         let told = game.gun.unwrap().told.len();
-        assert_eq!(out.unwrap()["hits"], told);
+        let out = out.unwrap();
+        assert_eq!(out["hits"], told);
         assert_eq!(shots.iter().filter(|shot| shot["hit"] == true).count(), told);
         let misses = shots.iter().filter(|shot| shot["hit"] == false && shot["damage"] == 0.0);
         assert_eq!(misses.count(), 8 - told);
         assert!(told < 6, "{told} hits on a target that swings");
+        // Its burst lists the damage of the hits alone.
+        assert_eq!((&out["bursts"][0]["shots"], &out["bursts"][0]["damage"]), (&json!(8), &json!(vec![142.0; told])));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1879,7 +2023,106 @@ mod tests {
             assert_eq!((&out["kills"], &out["shots_fired"]), (&json!(kills), &json!(shots_fired)), "{out}");
             let killed: Vec<_> = shots.iter().map(|shot| shot["kill"] == true).collect();
             assert_eq!(killed, [false, true, false, true][..shots_fired]);
+            // The shots at each target are a burst of their own.
+            let bursts = out["bursts"].as_array().unwrap().iter().map(|burst| (&burst["target_ball_id"], &burst["shots"]));
+            let each = [(json!("npc-1"), json!(2)), (json!("npc-2"), json!(2))];
+            assert!(bursts.eq(each[..kills].iter().map(|(ball_id, shots)| (ball_id, shots))), "{out}");
         }
+    }
+
+    /// A range with a second Railgun of the same kind, which hits harder, and both guns online.
+    fn two_guns(places: &[Vec3]) -> LeapGame {
+        let mut game = range(places);
+        game.gun = Some(Gun { online_s: 0.0, ..Gun::default() });
+        game.second_gun = Some(Gun { id: SECOND_RAILGUN_ID, online_s: 0.0, damage: 200.0, ..Gun::default() });
+        game
+    }
+
+    /// When the slugs of `gun` left.
+    fn fired_s(gun: &Option<Gun>) -> Vec<f64> {
+        gun.as_ref().unwrap().shots.iter().map(|shot| shot.0).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_fires_every_online_gun_of_its_name_together_and_counts_all_their_shots_and_hits() {
+        let mut game = two_guns(&[[14_000.0, 3_000.0, 0.0]]);
+        game.npcs[0].velocity = [-20.0, 38.0, 0.0];
+        // The second gun cools down after an earlier shot, and the first waits for it.
+        game.second_gun.as_mut().unwrap().ready_s = 2.0;
+        let (out, shots) = drill(&mut game, json!({"max_shots": 5}), RunOptions::default()).await;
+        let out = out.unwrap();
+        assert_eq!((&out["guns"], &out["shots_fired"], &out["hits"]), (&json!(2), &json!(5), &json!(5)), "{out}");
+        assert_eq!(out["damage"], 3.0 * 142.0 + 2.0 * 200.0);
+        // Each shot has the hit of its own gun.
+        let by_gun = shots.iter().map(|shot| (shot["module_id"].as_u64().unwrap(), shot["damage"].as_f64().unwrap()));
+        let (first, second) = ((RAILGUN_ID, 142.0), (SECOND_RAILGUN_ID, 200.0));
+        assert_eq!(by_gun.collect::<Vec<_>>(), [first, second, first, second, first]);
+        // The second order follows the first as soon as the game has taken that.
+        let (first, second) = (fired_s(&game.gun), fired_s(&game.second_gun));
+        let together = |(a, b): (&f64, &f64)| (0.0..=game.order_s + 0.05).contains(&(b - a));
+        assert!(first[0] >= 2.0 && first.iter().zip(&second).all(together), "{first:?} {second:?}");
+        assert_eq!(out["bursts"].as_array().unwrap().len(), 1);
+        assert_eq!((&out["bursts"][0]["shots"], &out["bursts"][0]["damage"]), (&json!(5), &json!([142.0, 200.0, 142.0, 200.0, 142.0])));
+        for gun in [&game.gun, &game.second_gun] {
+            assert!(gun.as_ref().unwrap().offline_s.is_finite());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_fires_no_gun_of_its_name_that_is_offline_and_only_the_one_that_it_names_by_module_id() {
+        for (weapon, fired) in [(json!("Railgun"), (5, 0)), (json!(SECOND_RAILGUN_ID), (0, 5))] {
+            let mut game = two_guns(&[[14_000.0, 3_000.0, 0.0]]);
+            if weapon == "Railgun" {
+                game.second_gun.as_mut().unwrap().online_s = f64::INFINITY;
+            }
+            let other = |game: &LeapGame| {
+                let gun = if fired.0 == 0 { &game.gun } else { &game.second_gun };
+                gun.as_ref().map(|gun| (gun.online_s, gun.offline_s))
+            };
+            let was = other(&game);
+            let (out, _) = drill(&mut game, json!({"weapon": weapon, "max_shots": 5}), RunOptions::default()).await;
+            assert_eq!(out.unwrap()["guns"], 1, "{weapon}");
+            assert_eq!((fired_s(&game.gun).len(), fired_s(&game.second_gun).len()), fired, "{weapon}");
+            // The other gun stays as it was.
+            assert_eq!(other(&game), was, "{weapon}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_fires_on_with_the_guns_that_still_hold_charges_once_one_has_none_left() {
+        let mut game = two_guns(&[[14_000.0, 3_000.0, 0.0]]);
+        (game.second_gun.as_mut().unwrap().loaded, game.second_gun.as_mut().unwrap().spare) = (1, 0);
+        let (out, _) = drill(&mut game, json!({"max_shots": 5}), RunOptions::default()).await;
+        assert_eq!(out.unwrap()["ended"], "all shots fired");
+        assert_eq!((fired_s(&game.gun).len(), fired_s(&game.second_gun).len()), (4, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_loads_the_gun_that_the_game_tells_is_empty() {
+        let mut game = two_guns(&[[14_000.0, 3_000.0, 0.0]]);
+        game.second_gun.as_mut().unwrap().loaded = 1;
+        let (out, _) = drill(&mut game, json!({"max_shots": 4}), RunOptions::default()).await;
+        assert_eq!(out.unwrap()["shots_fired"], 4);
+        assert_eq!([&game.gun, &game.second_gun].map(|gun| gun.as_ref().unwrap().loads), [0, 1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_counts_the_hits_between_two_of_its_leaps_as_one_burst() {
+        // The target comes on, and the drill leaps back from it between its shots.
+        let mut game = range(&[[0.0, 20_000.0, 0.0]]);
+        (game.npcs[0].velocity, game.npcs[0].hull) = ([0.0, -300.0, 0.0], 100_000.0);
+        let (out, _) = drill(&mut game, json!({"max_shots": 6, "min_range_m": 15_000.0}), RunOptions::default()).await;
+        let out = out.unwrap();
+        let shots = fired_s(&game.gun);
+        let between = game.engaged.iter().filter(|(at_s, _)| (shots[0]..shots[5]).contains(at_s)).count();
+        let bursts = out["bursts"].as_array().unwrap();
+        assert!(between > 0 && bursts.len() == between + 1, "{between} Leaps between shots: {out}");
+        // Each burst ends where the next Leap begins.
+        let fired_ms = |burst: &Value| burst["fired_ms"].as_u64().unwrap();
+        let ends_ms = bursts.iter().map(|burst| fired_ms(burst) + (burst["span_s"].as_f64().unwrap() * 1e3) as u64);
+        assert!(ends_ms.zip(&bursts[1..]).all(|(end, next)| end < fired_ms(next)), "{out}");
+        let total = bursts.iter().map(|burst| (burst["shots"].as_u64().unwrap(), burst["damage"].as_array().unwrap().len()));
+        assert_eq!(total.fold((0, 0), |sum, (shots, hits)| (sum.0 + shots, sum.1 + hits as u64)), (6, 6));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2536,6 +2779,14 @@ mod tests {
         let charged_s = (SHOT_MIN_CAP_MJ - 50.0) / 2.0;
         let first_s = low.gun.as_ref().unwrap().shots[0].0;
         assert!(first_s >= charged_s, "first shot at {first_s:.1} s, before {charged_s:.1} s");
+        // With two guns, each slug waits until the capacitor holds it and the Leap, also the second of a volley.
+        let mut two = two_guns(&[[0.0, 14_000.0, 0.0]]);
+        two.capacitor_mj = 50.0;
+        let (out, _) = drill(&mut two, json!({}), RunOptions::default()).await;
+        assert_eq!(out.unwrap()["shots_fired"], 5);
+        let mut fired = [fired_s(&two.gun), fired_s(&two.second_gun)].concat();
+        fired.sort_by(f64::total_cmp);
+        assert!(fired.windows(2).all(|two| two[1] - two[0] >= SLUG_MJ / 2.0 - 1.0), "{fired:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -2711,6 +2962,26 @@ mod tests {
         let gun = game.gun.unwrap();
         assert!(gun.aims.is_empty(), "{:?}", gun.aims);
         assert_eq!(shot["aim"], json!(gun.shots[0].1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_that_follows_the_lead_fires_its_next_gun_only_where_that_slug_would_pass_near_no_player() {
+        // For 10 s from the first slug on, a friend's ship stands 5 km past the target, on the way of every slug after
+        // it, and then far away.
+        let behind: Change = |game| {
+            let Some(&(first_s, ..)) = game.gun.as_ref().unwrap().shots.first() else { return };
+            let target = game.npc_ball("npc-1").unwrap().0;
+            let past = add(target, scale(normalize(sub(target, game.position)).unwrap(), 5_000.0));
+            game.players[0].1 = if game.time_s < first_s + 10.0 { past } else { add(SHIP, [0.0, -40_000.0, 0.0]) };
+        };
+        let mut game = two_guns(&[[0.0, 14_000.0, 0.0]]);
+        (game.players, game.tribe) = (vec![("Mate", add(SHIP, [0.0, -40_000.0, 0.0]), [0.0; 3])], Some(vec!["Mate"]));
+        game.later = (0..5_000).map(|n| (f64::from(n) * 0.02, behind)).collect();
+        let (out, _) = held(drill(&mut game, json!({"follow_lead": true, "max_shots": 2}), RunOptions::default())).await;
+        // The second slug waits for the friend to leave, and comes from the first gun, which is ready again by then.
+        let first = fired_s(&game.gun);
+        assert_eq!((first.len(), fired_s(&game.second_gun).len()), (2, 0), "{out:?}");
+        assert!(first[1] - first[0] >= 10.0, "{first:?}");
     }
 
     #[tokio::test(start_paused = true)]

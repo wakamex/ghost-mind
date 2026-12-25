@@ -1,4 +1,4 @@
-//! The shooting part of the test double `LeapGame`: a Railgun on its ship, and NPC ships to shoot at.
+//! The shooting part of the test double `LeapGame`: one or two Railguns on its ship, and NPC ships to shoot at.
 //!
 //! The gun is said to draw 2.61 MW, and is online 2.6 s after it is switched on, and offline 0.2 s after it is switched
 //! off. It fires every 4 s
@@ -61,6 +61,7 @@ impl Npc {
 }
 
 pub(crate) struct Gun {
+    pub id: u64,
     /// When it is online.
     pub online_s: f64,
     /// When it goes offline.
@@ -101,6 +102,7 @@ pub(crate) struct Gun {
 impl Default for Gun {
     fn default() -> Self {
         Self {
+            id: RAILGUN_ID,
             online_s: f64::INFINITY,
             offline_s: f64::INFINITY,
             loaded: MAGAZINE,
@@ -233,20 +235,81 @@ impl LeapGame {
 
     /// The answer of the game to what a drill asks, when the ship has a gun.
     pub(crate) fn gun_reply(&mut self, command: &str, args: &Value) -> Option<Result<Value>> {
-        let mut gun = self.gun.take()?;
-        self.launch(&mut gun);
-        self.hit_npcs(&mut gun);
-        let reply = self.shoot(&mut gun, command, args);
-        self.gun = Some(gun);
+        let mut guns = vec![self.gun.take()?];
+        guns.extend(self.second_gun.take());
+        for gun in &mut guns {
+            self.launch(gun);
+            self.hit_npcs(gun);
+        }
+        let reply = self.shoot(&mut guns, command, args);
+        let mut guns = guns.into_iter();
+        (self.gun, self.second_gun) = (guns.next(), guns.next());
         reply
     }
 
-    fn shoot(&mut self, gun: &mut Gun, command: &str, args: &Value) -> Option<Result<Value>> {
+    fn shoot(&mut self, guns: &mut [Gun], command: &str, args: &Value) -> Option<Result<Value>> {
+        let now_s = self.time_s;
+        Some(Ok(match command {
+            "list_modules" => {
+                let mut modules = self.fitted();
+                for gun in guns.iter() {
+                    // As in the game, it tells what it draws online also while it is off.
+                    let is_loaded = gun.loaded > 0 && now_s >= gun.loaded_s;
+                    let charge = is_loaded.then(|| json!({"quantity": gun.loaded, "type_id": 98687, "type_name": "Railgun Slug"}));
+                    modules.push(json!({
+                        "module_id": gun.id, "type_name": "Railgun", "group_name": "Weapon",
+                        "online": gun.is_online(now_s), "power_draw": 2.61, "charge": charge
+                    }));
+                }
+                json!({"modules": modules})
+            }
+            "list_abilities" => {
+                let leaps = [
+                    json!({"module_id": 102, "name": "Leap", "online": true, "abilities": [
+                        {"ability": "activate_effect", "commands": ["activate_module"], "usable": true}
+                    ]}),
+                    json!({"module_id": 103, "name": "Leap Twin Booster", "online": true, "abilities": []}),
+                    json!({"module_id": 104, "name": "Leap Twin Booster", "online": true, "abilities": []}),
+                ];
+                let guns = guns.iter().map(|gun| {
+                    let held_up = self.held_up(gun);
+                    let mut fire = json!({
+                        "ability": "activate_effect", "commands": ["fire_weapon"], "usable": held_up.is_none()
+                    });
+                    if let Some(why) = held_up {
+                        fire["reason"] = json!(why);
+                    }
+                    json!({"module_id": gun.id, "name": "Railgun", "online": gun.is_online(now_s),
+                        "cooldown": held_up == Some("cooldown"), "abilities": [
+                            {"ability": "online", "commands": ["set_module_online"], "usable": true},
+                            fire
+                        ]})
+                });
+                json!({"ship_powered": true, "modules": leaps.into_iter().chain(guns).collect::<Vec<_>>()})
+            }
+            "list_game_messages" => {
+                let mut told: Vec<&(f64, String)> = guns.iter().flat_map(|gun| &gun.told).collect();
+                told.retain(|(at, _)| *at <= now_s);
+                told.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let messages = told.iter().map(|(at, text)| {
+                    json!({"time": EPOCH_S + at, "kind": "combat", "text": text})
+                });
+                json!({"messages": messages.collect::<Vec<_>>()})
+            }
+            _ => {
+                let gun = match args["module_id"].as_u64() {
+                    Some(id) => guns.iter_mut().find(|gun| gun.id == id)?,
+                    None => guns.first_mut()?,
+                };
+                return self.order(gun, command, args);
+            }
+        }))
+    }
+
+    /// The answer to an order for the gun `gun`.
+    fn order(&mut self, gun: &mut Gun, command: &str, args: &Value) -> Option<Result<Value>> {
         let refused = |why: &str| Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
         let now_s = self.time_s;
-        if args["module_id"].is_u64() && args["module_id"] != RAILGUN_ID {
-            return None;
-        }
         Some(Ok(match command {
             "set_module_online" => {
                 let on = args["online"] == true;
@@ -258,42 +321,10 @@ impl LeapGame {
                 }
                 json!({"issued": true, "online": was, "pending": true, "requested": on})
             }
-            "list_modules" => {
-                let mut modules = self.fitted();
-                // As in the game, it tells what it draws online also while it is off.
-                let is_loaded = gun.loaded > 0 && now_s >= gun.loaded_s;
-                let charge = is_loaded.then(|| json!({"quantity": gun.loaded, "type_id": 98687, "type_name": "Railgun Slug"}));
-                modules.push(json!({
-                    "module_id": RAILGUN_ID, "type_name": "Railgun", "group_name": "Weapon",
-                    "online": gun.is_online(now_s), "power_draw": 2.61, "charge": charge
-                }));
-                json!({"modules": modules})
-            }
-            "list_abilities" => {
-                let held_up = self.held_up(gun);
-                let mut fire = json!({
-                    "ability": "activate_effect", "commands": ["fire_weapon"], "usable": held_up.is_none()
-                });
-                if let Some(why) = held_up {
-                    fire["reason"] = json!(why);
-                }
-                json!({"ship_powered": true, "modules": [
-                    {"module_id": 102, "name": "Leap", "online": true, "abilities": [
-                        {"ability": "activate_effect", "commands": ["activate_module"], "usable": true}
-                    ]},
-                    {"module_id": 103, "name": "Leap Twin Booster", "online": true, "abilities": []},
-                    {"module_id": 104, "name": "Leap Twin Booster", "online": true, "abilities": []},
-                    {"module_id": RAILGUN_ID, "name": "Railgun", "online": gun.is_online(now_s),
-                        "cooldown": held_up == Some("cooldown"), "abilities": [
-                            {"ability": "online", "commands": ["set_module_online"], "usable": true},
-                            fire
-                        ]}
-                ]})
-            }
             "list_charges" => {
                 let slugs = |quantity: u32| json!({"quantity": quantity, "type_id": 98687, "type_name": "Railgun Slug"});
                 json!({
-                    "module_id": RAILGUN_ID,
+                    "module_id": gun.id,
                     // The slugs that it loads show once they are in.
                     "loaded": (gun.loaded > 0 && now_s >= gun.loaded_s).then(|| slugs(gun.loaded)),
                     "available": (gun.spare > 0).then(|| slugs(gun.spare)).into_iter().collect::<Vec<_>>()
@@ -357,15 +388,6 @@ impl LeapGame {
                     gun.shots.last_mut().unwrap().1 = aim;
                 }
                 json!({"issued": true})
-            }
-            "list_game_messages" => {
-                let mut told = gun.told.clone();
-                told.retain(|(at, _)| *at <= now_s);
-                told.sort_by(|a, b| a.0.total_cmp(&b.0));
-                let messages = told.iter().map(|(at, text)| {
-                    json!({"time": EPOCH_S + at, "kind": "combat", "text": text})
-                });
-                json!({"messages": messages.collect::<Vec<_>>()})
             }
             _ => return None,
         }))

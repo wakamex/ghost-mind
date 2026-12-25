@@ -422,7 +422,7 @@ fn is_from(text: &str, pilot: &str) -> bool {
 mod tests {
     use super::*;
     use crate::exec::gun_game::{Gun, NPC_RADIUS_M, Npc};
-    use crate::exec::leap_game::LeapGame;
+    use crate::exec::leap_game::{LeapGame, RAILGUN_ID, SECOND_RAILGUN_ID};
     use crate::runner::{RunOptions, execute_step};
     use crate::spar::mailbox::{self, Post};
     use crate::telemetry::LogSink;
@@ -861,6 +861,18 @@ mod tests {
         assert!(shooter.named("drill_shot").iter().all(|shot| shot["unarmed"] == true));
         assert_eq!(shooter.named("drill_summary")[0]["unarmed"], true);
         assert!(target.named("weave_slug").iter().all(|slug| slug["damage"] == 0.0 && slug["hull_left"] == 2_100.0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_spar_fires_one_gun_also_where_two_of_its_name_are_online() {
+        let (mut shooter, partner) = games(20_000.0);
+        let online = |id| Some(Gun { id, online_s: 0.0, ..Gun::default() });
+        (shooter.gun, shooter.second_gun) = (online(RAILGUN_ID), online(SECOND_RAILGUN_ID));
+        let (shooter, _) = spar_in((shooter, partner), json!({"max_shots": 4}), json!({"weave_deg": 0}), |_, _| ()).await;
+        let shots = shooter.named("drill_shot");
+        assert!(shots.len() >= 3, "{}", shooter.ended());
+        assert!(shots.iter().all(|shot| shot["module_id"] == RAILGUN_ID), "{shots:?}");
+        assert_eq!(shooter.named("drill_summary")[0]["guns"], 1);
     }
 
     #[tokio::test(start_paused = true)]

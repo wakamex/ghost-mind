@@ -169,6 +169,7 @@ pub(crate) fn heard() -> Vec<String> {
 }
 pub(crate) const RAILGUN_ID: u64 = 111;
 const REPAIR_ID: u64 = 112;
+pub(crate) const SECOND_RAILGUN_ID: u64 = 113;
 /// How long a run of the unit that repairs the hull lasts, what it takes as it begins, and what it gives back as it ends.
 const RUN_S: f64 = 12.5;
 const RUN_MJ: f64 = 30.0;
@@ -595,8 +596,9 @@ pub(crate) struct LeapGame {
     pub hits: Vec<(f64, f64)>,
     pub signals: Arc<EventSignals>,
     pub repair_unit: Option<RepairUnit>,
-    /// A gun on the ship, with NPC ships around.
+    /// A gun on the ship, with NPC ships around, and a second one of the same kind.
     pub gun: Option<Gun>,
+    pub second_gun: Option<Gun>,
     pub npcs: Vec<Npc>,
     /// Time from which on the game answers nothing, and how long the client waits for the first answer.
     pub mute_s: f64,
@@ -894,6 +896,7 @@ impl LeapGame {
             signals: EventSignals::new(),
             repair_unit: None,
             gun: None,
+            second_gun: None,
             npcs: Vec::new(),
             mute_s: f64::INFINITY,
             gives_up_after: Some(Duration::from_secs(45)),
@@ -2633,11 +2636,12 @@ impl LeapGame {
 
     /// The first of the named events that has come since the last wait. The others are over then.
     fn next_event(&mut self, names: &[&str]) -> Option<Value> {
-        if let Some(gun) = self.gun.as_mut()
-            && gun.empty_s.is_some_and(|at_s| self.time_s >= at_s)
-        {
-            gun.empty_s = None;
-            self.events.push("module_empty");
+        let (now_s, mut emptied) = (self.time_s, RAILGUN_ID);
+        for gun in self.gun.iter_mut().chain(self.second_gun.iter_mut()) {
+            if gun.empty_s.is_some_and(|at_s| now_s >= at_s) {
+                (gun.empty_s, emptied) = (None, gun.id);
+                self.events.push("module_empty");
+            }
         }
         let news = std::mem::take(&mut self.events);
         // A combat event ends every wait.
@@ -2649,7 +2653,7 @@ impl LeapGame {
         let payload = match name {
             "prompt_opened" => box_of_full_hold,
             "scan_finished" => json!({"outcome": self.scan_outcome.0, "reason": self.scan_outcome.1}),
-            "module_empty" => json!({"module_id": RAILGUN_ID, "charge_type_id": 98687}),
+            "module_empty" => json!({"module_id": emptied, "charge_type_id": 98687}),
             _ => json!({}),
         };
         Some(json!({"event": name, "payload": payload}))

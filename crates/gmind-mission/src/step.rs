@@ -407,8 +407,11 @@ pub enum Step {
         repeat: Option<bool>,
     },
     KiteDrill {
+        /// The guns to fire: by name every online module of that name, or the first of them when none is online, which
+        /// the drill switches on; or by `module_id` that one module, of this ship only. They fire together, each with
+        /// the lead of its own moment, and a spar fires one. A Railgun when unset.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        weapon: Option<String>,
+        weapon: Option<ModuleTarget>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         types: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

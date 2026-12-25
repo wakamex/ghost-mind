@@ -42,7 +42,7 @@ use crate::safety::{
 };
 use crate::session::fly;
 use crate::stack::{HotReloadEvent, MergedStep, StackedMission, StackedMissionSummary, merge_mission_stack, vet};
-use crate::step::{MissionStep, Step, refuse_repeating};
+use crate::step::{MissionStep, ModuleTarget, Step, refuse_repeating};
 use crate::telemetry::LogSink;
 use anyhow::{Context, Result, bail};
 use ghost_world::safety_filter::{WorldState, is_weak_raider};
@@ -832,7 +832,7 @@ pub(crate) async fn execute_step(
             let types = if types.is_empty() { kills_wanted.keys().cloned().collect() } else { types.clone() };
             let types = types.iter().filter(|kind| !frail_only || is_weak_raider(kind));
             let params = combat::KiteDrillParams {
-                weapon: weapon.as_deref().unwrap_or("Railgun"),
+                weapon: weapon.clone().unwrap_or_else(|| ModuleTarget::ByName("Railgun".into())),
                 allowed_types: &types.cloned().collect::<Vec<_>>(),
                 target_ball_id: target_ball_id.as_deref(),
                 max_shots: max_shots.unwrap_or(5) as usize,

@@ -1243,7 +1243,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             let mut watch_s = None;
             for tok in &tokens[1..] {
                 if let Some(v) = tok.strip_prefix("weapon=") {
-                    weapon = Some(v.to_owned());
+                    weapon = Some(ModuleTarget::ByName(v.to_owned()));
                 } else if let Some(v) = tok.strip_prefix("types=") {
                     types = v
                         .split(',')
@@ -2032,8 +2032,11 @@ fn format_plain_step(step: &Step) -> Result<String> {
                 bail!("cannot format a kite_drill spar into portable plain text");
             }
             let mut s = "kite_drill".to_owned();
-            if let Some(w) = weapon {
-                s.push_str(&format!(" weapon=\"{w}\""));
+            match weapon {
+                Some(ModuleTarget::ByName(name)) => s.push_str(&format!(" weapon=\"{name}\"")),
+                Some(ModuleTarget::ByType(spec)) => s.push_str(&format!(" weapon=\"{}\"", spec.type_name)),
+                Some(ModuleTarget::ById(id)) => bail!("cannot format numeric module_id {id} into portable plain text"),
+                None => {}
             }
             if !types.is_empty() {
                 s.push_str(&format!(" types=\"{}\"", types.join(",")));

@@ -43,21 +43,17 @@ impl Drill<'_> {
     ) -> Result<String> {
         let vitals = client.call("get_vitals", json!({})).await?;
         ctx.baseline_hull_damage = vitals["hull_damage"].as_f64().unwrap_or(0.0);
-        let weapon = self.weapon.type_name.clone();
+        let weapon = self.weapon.clone();
         let max_shots = u32::try_from(self.params.max_shots.max(1)).unwrap_or(u32::MAX);
         // The consent for the next slug, and the injuries that the target told of first.
         let (mut consent, mut injured) = (None, None);
         let mut fired = 0;
         // Until when what the target told last can be trusted. Before the first consent, as long as the drill watches.
         let mut trusted_until_s = talk.now_s() + self.params.watch.as_secs_f64();
-        let mut shot = None;
+        let mut volley = Vec::new();
         loop {
-            let settled = self.settle(client, &mut shot, ctx).await;
-            if let Some(mut last) = shot.take()
-                && (last.outcome.is_some() || self.judge(client, &mut last, settled.is_ok()).await)
-            {
-                last.log(ctx.options.log.as_ref());
-            }
+            let settled = self.settle(client, &mut volley, ctx).await;
+            self.log_rest(client, &mut volley, settled.is_ok(), ctx).await;
             if let Some(why) = settled? {
                 return Ok(format!("the {weapon} stays \"{why}\""));
             }
@@ -150,8 +146,9 @@ impl Drill<'_> {
             if let Some(why) = refuses(given, session, fired + 1, shooter, talk.now_s()) {
                 return Ok(format!("no slug on {why}"));
             }
-            shot = self.fire(client, sight).await;
-            let Some(last) = shot.as_mut() else {
+            // A spar has one gun.
+            volley = self.fire(client, sight).await;
+            let Some(last) = volley.first_mut() else {
                 wait_for(client, &[], SOON.min(ctx.options.poll_interval)).await;
                 continue;
             };
