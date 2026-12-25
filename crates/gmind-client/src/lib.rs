@@ -14,7 +14,7 @@ pub mod token_store;
 pub mod traits;
 pub mod transport;
 
-pub use catalog::{CatalogCommand, CatalogSchema, WALLET_COMMANDS};
+pub use catalog::{CatalogCommand, CatalogSchema, WALLET_COMMANDS, goes_beside_flight};
 pub use client::{CTL_VERSION, Client, DEFAULT_SCOPES, VALID_SCOPES};
 pub use events::EventFeed;
 pub use mock::{MockCallRecord, MockClient, validate_command_arguments};

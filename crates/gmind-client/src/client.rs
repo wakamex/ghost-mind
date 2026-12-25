@@ -456,9 +456,10 @@ impl Client {
         self.lease_file = Some(lease_file);
     }
 
-    /// Runs one of the [`WALLET_COMMANDS`](crate::WALLET_COMMANDS), also while another program with the same pairing flies
-    /// the ship: under the lease that it lends, and on this connection, so that it need not wait for the answer. The
-    /// command goes out again only when the game has refused it because of the lease, and so has not carried it out.
+    /// Runs a command that [needs nothing of the ship](crate::goes_beside_flight), also while another program with the
+    /// same pairing flies the ship: under the lease that it lends, and on this connection, so that it need not wait for
+    /// the answer. The command goes out again only when the game has refused it because of the lease, and so has not
+    /// carried it out.
     pub async fn call_beside_flight(&mut self, command: &str, arguments: Value) -> Result<Value> {
         for _ in 0..CHANGES_OF_LEASE {
             let refused = match self.request("call", self.under_lease(command, arguments.clone())).await {

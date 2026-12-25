@@ -667,6 +667,9 @@ struct FakeControl {
     signed: Vec<String>,
     /// The programs that were paired, each with its scopes.
     paired: Vec<(String, Value)>,
+    /// Whether the game has stopped drawing its world, and how often somebody has switched that.
+    render_off: bool,
+    switches: u32,
 }
 
 /// The fake game's answer to one framed message.
@@ -679,6 +682,7 @@ fn answer(msg: Value, loss: ControlLoss, control: &Mutex<FakeControl>) -> Value 
         match command {
             "get_flight_input" if c.flies => json!({"guided": {"flight": {"distance": 100.0}}}),
             "get_flight_input" => json!({"guided": {"flight": null, "last_end": "control was lost"}}),
+            "get_render_off" => json!({"render_off": c.render_off}),
             _ => handle_catalog_call(command, &idle, &idle, &idle),
         }
     };
@@ -689,10 +693,14 @@ fn answer(msg: Value, loss: ControlLoss, control: &Mutex<FakeControl>) -> Value 
             .collect();
     }
 
-    if msg["params"]["command"] == "sign_dapp_message" {
+    if matches!(msg["params"]["command"].as_str(), Some("sign_dapp_message" | "set_render_off")) {
         let mut c = control.lock().unwrap();
         let (is_free, lease) = (c.claims == 0 || c.free_at.is_some(), format!("lease-{}", c.claims));
         if is_free || msg["params"]["control"] == json!({"controller_id": "gmind-daemon", "lease": lease}) {
+            if let Some(on) = msg["params"]["arguments"]["on"].as_bool() {
+                (c.render_off, c.switches) = (on, c.switches + 1);
+                return json!({"jsonrpc": "2.0", "id": msg["id"], "result": {"render_off": on}});
+            }
             c.signed.push(msg["params"]["arguments"]["message"].as_str().unwrap().to_owned());
             let signature = json!({"bytes": "of the message", "signature": "by the wallet"});
             return json!({"jsonrpc": "2.0", "id": msg["id"], "result": signature});
@@ -830,6 +838,28 @@ impl FakeGame {
     fn claims(&self) -> u32 {
         self.control.lock().unwrap().claims
     }
+
+    /// The daemon, once it flies.
+    async fn flying_daemon(&self) -> Running {
+        let mut daemon = self.gmind();
+        daemon.args(["daemon", "run"]);
+        for file in ["stack", "control", "status", "atlas", "overlay"] {
+            daemon.arg(format!("--{file}")).arg(self.home.join(file));
+        }
+        let stack = "format = 1\n[[missions]]\nid = \"flight\"\npriority = 2\npath = \"flight.json\"\n";
+        std::fs::write(self.home.join("stack"), stack).unwrap();
+        let daemon = Running(daemon.spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while Instant::now() < deadline && !self.flies_under_one_lease() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        daemon
+    }
+
+    fn flies_under_one_lease(&self) -> bool {
+        let control = self.control.lock().unwrap();
+        control.flies && control.claims == 1
+    }
 }
 
 impl Drop for FakeGame {
@@ -915,26 +945,63 @@ async fn the_wallet_signs_for_the_command_line_while_the_daemon_flies() {
     };
     signs("at rest");
 
-    let mut daemon = game.gmind();
-    daemon.args(["daemon", "run"]);
-    for file in ["stack", "control", "status", "atlas", "overlay"] {
-        daemon.arg(format!("--{file}")).arg(game.home.join(file));
-    }
-    let stack = "format = 1\n[[missions]]\nid = \"flight\"\npriority = 2\npath = \"flight.json\"\n";
-    std::fs::write(game.home.join("stack"), stack).unwrap();
-    let daemon = Running(daemon.spawn().unwrap());
-    let flies = || game.control.lock().unwrap().flies;
-    let deadline = Instant::now() + Duration::from_secs(25);
-    while Instant::now() < deadline && !flies() {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let daemon = game.flying_daemon().await;
     signs("in flight");
     signs("again");
     let (went, said) = call("stop", json!({}));
-    assert!(!went && said.contains("control_required"), "only the wallet's commands borrow the lease: {said}");
-    assert!(flies() && game.claims() == 1, "the flight goes on");
+    assert!(!went && said.contains("control_required"), "what needs the ship borrows no lease: {said}");
+    assert!(game.flies_under_one_lease());
     drop(daemon);
     assert_eq!(game.control.lock().unwrap().signed, ["at rest", "in flight", "again"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_game_draws_its_world_for_a_while_and_then_stops_again_also_beside_a_flight() {
+    let game = FakeGame::start(ControlLoss::Never, "render");
+    let drawing = || {
+        let control = game.control.lock().unwrap();
+        (!control.render_off, control.switches)
+    };
+    let render = |args: &[&str]| {
+        let out = game.gmind().arg("render").args(args).output().unwrap();
+        (out.status.success(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    let look = ["--", "sh", "-c", r#""$0" call get_render_off"#, gmind_bin()];
+    let (went, looked, said) = render(&look);
+    assert!(went && looked.contains(r#""render_off": false"#) && said.contains("already"), "{looked}{said}");
+    assert!(render(&[]).0, "there is nothing to wait for");
+    assert_eq!(drawing(), (true, 0), "it draws on, as before");
+
+    game.control.lock().unwrap().render_off = true;
+    assert_eq!((render(&look).0, drawing()), (true, (false, 2)), "at rest");
+    let daemon = game.flying_daemon().await;
+    let mut switches = 2;
+    for (args, goes_well, says) in [
+        (&look[..], true, ""),
+        (&["--", "sh", "-c", "exit 3"], false, "sh ended with exit status: 3"),
+        (&["--", "/no/such/program"], false, "starting /no/such/program"),
+        (&["--max-s", "1"], true, ""),
+        (&["--max-s", "1", "--", "sleep", "60"], false, "sleep 60 did not end within 1 s"),
+    ] {
+        let (went, looked, said) = render(args);
+        switches += 2;
+        assert_eq!((went, drawing()), (goes_well, (false, switches)), "{args:?}: {said}");
+        assert!(said.contains(says) && looked.contains(r#""render_off": false"#) == (args == look), "{looked}{said}");
+    }
+    for signal in ["-INT", "-TERM"] {
+        let mut waits = Running(game.gmind().arg("render").spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !drawing().0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(Command::new("kill").args([signal, &waits.0.id().to_string()]).status().unwrap().success());
+        switches += 2;
+        assert_eq!((waits.0.wait().unwrap().success(), drawing()), (true, (false, switches)), "{signal}");
+    }
+    let draws = game.gmind().args(["call", "set_render_off", r#"{"on": false}"#]).status().unwrap();
+    assert_eq!((draws.success(), drawing()), (true, (true, switches + 1)));
+    assert!(game.flies_under_one_lease());
+    drop(daemon);
 }
 
 #[cfg(feature = "comms")]

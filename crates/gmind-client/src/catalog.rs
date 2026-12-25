@@ -44,6 +44,11 @@ pub(crate) fn time_limit(asked: &str) -> Duration {
 /// without asking the player, so no mission may use them.
 pub const WALLET_COMMANDS: [&str; 3] = ["exchange_currency", "sign_dapp_message", "sign_dapp_transaction"];
 
+/// Whether a command needs nothing of the ship and so may go out [beside a flight](crate::Client::call_beside_flight).
+pub fn goes_beside_flight(command: &str) -> bool {
+    WALLET_COMMANDS.contains(&command) || command == "set_render_off"
+}
+
 /// The commands of the game by the scope that a pairing needs for them, as its `available_commands` names it.
 const COMMANDS_OF: [(&str, &str); 13] = [
     (

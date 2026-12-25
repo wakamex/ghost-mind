@@ -1,13 +1,14 @@
 //! CLI toolkit for playing EVE Frontier through Ghost Protocol.
 
 mod connections;
+mod render;
 
 use crate::connections::{Connections, DeadMan};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use gmind_client::{
-    CatalogSchema, Client, DEFAULT_SCOPES, Endpoint, Instance, InstanceStatus, WALLET_COMMANDS, app_root,
-    default_token_dir, instances, lease_file, load_token, registry_dir, save_token, scan_registry,
+    CatalogSchema, Client, DEFAULT_SCOPES, Endpoint, Instance, InstanceStatus, app_root,
+    default_token_dir, goes_beside_flight, instances, lease_file, load_token, registry_dir, save_token, scan_registry,
     select_instance,
 };
 use gmind_mission::when::{Condition, When, follow_log};
@@ -37,7 +38,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Parser)]
 #[command(
@@ -183,6 +184,16 @@ enum Command {
         /// nobody holds it, a call that acts works without it too, and a flight ordered under it ends with it.
         #[arg(long)]
         claim: bool,
+    },
+
+    /// Have a game that has stopped drawing its world draw it for a while, as for a picture, also while the daemon flies.
+    Render {
+        /// Stop drawing again after so many seconds at the latest.
+        #[arg(long, value_name = "SECONDS", default_value_t = 300)]
+        max_s: u64,
+        /// A program to run meanwhile, such as one that takes the picture. The game stops drawing as soon as it ends.
+        #[arg(last = true)]
+        command: Vec<String>,
     },
 
     /// Parse and lint a mission file (.gmind plain text or .json) offline.
@@ -1586,6 +1597,10 @@ async fn rt_dispatch(
         } => {
             cmd_catalog(&program, character.as_deref(), pid, filter.as_deref(), as_json).await
         }
+        Command::Render { max_s, command } => {
+            let longest = Duration::from_secs(max_s);
+            render::draw_for_a_while(&program, character.as_deref(), pid, longest, &command).await
+        }
         Command::Call {
             command,
             arguments,
@@ -2447,7 +2462,7 @@ async fn cmd_call(
     if claim {
         client.claim("gmind-cli", 60).await?;
     }
-    let outcome = if WALLET_COMMANDS.contains(&command) {
+    let outcome = if goes_beside_flight(command) {
         client.call_beside_flight(command, arguments).await
     } else {
         client.call(command, arguments).await
