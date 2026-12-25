@@ -178,8 +178,8 @@ pub(crate) async fn lootable_within(client: &mut impl GhostClient, radius_m: f64
     Ok(objects)
 }
 
-/// The objects among `objects` that a loot opens, with their ids: containers, caches, lockers, tanks and what dead
-/// raiders leave, of `object_type` when it is given.
+/// The objects among `objects` that a loot opens, with their ids, the nearest first: containers, caches, lockers, tanks
+/// and what dead raiders leave, of `object_type` when it is given. The game marks those that somebody has emptied.
 pub(crate) fn matching_loot_targets<'a>(objects: &'a [Value], object_type: Option<&str>) -> Vec<(String, &'a Value)> {
     let opens = |object: &Value| {
         matches!(object["group_name"].as_str(), Some("Spawn Container" | "Wreck"))
@@ -191,8 +191,11 @@ pub(crate) fn matching_loot_targets<'a>(objects: &'a [Value], object_type: Optio
         let kind = object["type_name"].as_str();
         object_type.is_none_or(|want| kind.is_some_and(|kind| kind.eq_ignore_ascii_case(want)))
     };
-    let found = objects.iter().filter(|object| wanted(object) && opens(object));
-    found.filter_map(|object| Some((parse_id_string(&object["ball_id"])?, object))).collect()
+    let mut found: Vec<&Value> =
+        objects.iter().filter(|object| wanted(object) && opens(object) && object["emptied"] != true).collect();
+    let far_m = |object: &Value| object["distance"].as_f64().unwrap_or(f64::INFINITY);
+    found.sort_by(|a, b| far_m(a).total_cmp(&far_m(b)));
+    found.into_iter().filter_map(|object| Some((parse_id_string(&object["ball_id"])?, object))).collect()
 }
 
 #[cfg(test)]
@@ -297,6 +300,29 @@ mod tests {
         let mut ctx = ExecContext::new(0.0, &options);
         let err = reel_in(&mut client, "piece-1", "Floe", &mut ctx).await.unwrap_err();
         assert!(err.to_string().contains("slow down"), "{err}");
+    }
+
+    /// What dead raiders left comes from another list of the game, behind everything else.
+    #[test]
+    fn a_loot_begins_with_the_nearest_and_leaves_out_what_is_emptied() {
+        let object = |id: &str, group: &str, kind: &str, km: f64, emptied: Value| {
+            json!({"ball_id": id, "group_name": group, "type_name": kind, "distance": km * 1_000.0, "emptied": emptied})
+        };
+        let objects = [
+            object("rock", "Asteroid", "Silicate", 2.0, Value::Null),
+            object("emptied", "Spawn Container", "Damaged Drifting Cache", 9.0, json!(true)),
+            object("full", "Spawn Container", "Miner Wrecks", 29.0, json!(false)),
+            object("kill-2", "Wreck", "Spilled Cargo", 28.0, Value::Null),
+            object("kill-1", "Wreck", "Spilled Cargo", 25.0, Value::Null),
+        ];
+        for (kind, picked) in [
+            (None, &["kill-1", "kill-2", "full"][..]),
+            (Some("spilled cargo"), &["kill-1", "kill-2"]),
+            (Some("Damaged Drifting Cache"), &[]),
+        ] {
+            let ids: Vec<String> = matching_loot_targets(&objects, kind).into_iter().map(|(id, _)| id).collect();
+            assert_eq!(ids, picked, "{kind:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

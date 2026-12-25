@@ -863,7 +863,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
         kind: "loot_nearby",
         executable: true,
         fields: "type?, radius?, room?",
-        summary: "Fly within reach of the containers and wrecks within `radius`, 30 km by default, and of what dead raiders left there, and loot them",
+        summary: "Fly within reach of the containers and wrecks within `radius`, 30 km by default, and of what dead raiders left there, the nearest first, and loot them",
     },
     StepDoc {
         kind: "dock",
