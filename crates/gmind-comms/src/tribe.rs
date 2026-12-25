@@ -674,7 +674,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_newer_claim_takes_the_place_of_the_older_and_namesakes_get_their_numbers() {
-        let tribe = Tribe::of(&["Alice", "Bob", "BOB"], &["ws://127.0.0.1:9"]).await;
+        // On some systems the folders "Bob" and "BOB" are the same one, so the third gets its name only on the chain.
+        let tribe = Tribe::of(&["Alice", "Bob", "Other"], &["ws://127.0.0.1:9"]).await;
+        tribe.node.has(3, "BOB", TRIBE);
         let [alice, bob, other] = &tribe.people[..] else { unreachable!() };
         joins(alice, 1, &[]).await;
         let stolen = key(Keys::generate().public_key(), PeerKind::Agent, "stolen");
