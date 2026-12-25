@@ -407,8 +407,9 @@ pub enum Step {
         min_range_m: Option<f64>,
         /// Distance of the farthest target, by default 43 km, short of the 45 km that a slug flies. A drill that
         /// leaps back from a close target moves up once to one that the game lists out of reach, within twice
-        /// this distance: to halfway between this and `hop_trigger_m` or `min_range_m`, where no other ship but a
-        /// friend's is within this distance or `abort_other_m`.
+        /// this distance: to some 4 km inside this distance, or halfway to `hop_trigger_m` or `min_range_m` when that
+        /// is farther, where no other ship but a friend's is within this distance or `abort_other_m`. It stops short
+        /// where the game lists a ship that it did not when the ship set out.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_range_m: Option<f64>,
         /// How long the drill watches for a target while none is in reach, from when it last had one, began or moved

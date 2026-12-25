@@ -99,6 +99,9 @@ pub struct ExecContext<'a> {
     /// Consecutive position/distance samples for `speed: null` nearby ships (build 3871971+),
     /// used to verify `parked_ok` without re-sleeping on every poll.
     pub observed_ship_samples: HashMap<String, ObservedShipSample>,
+    /// Ball ids of the ships that the game listed when the step set out on a flight, which ends where the game lists
+    /// another.
+    pub(crate) listed_before: Option<HashSet<String>>,
     /// When the step last [read](Self::read) how the ship is.
     looked: Instant,
 }
@@ -114,8 +117,15 @@ impl<'a> ExecContext<'a> {
             looted_last: None,
             thrown: Vec::new(),
             observed_ship_samples: HashMap::new(),
+            listed_before: None,
             looked: Instant::now(),
         }
+    }
+
+    /// Whether the game lists a ship in `snap` that it did not when the step set out on its flight.
+    pub(crate) fn sees_others(&self, snap: &SafetySnapshot) -> bool {
+        let Some(before) = &self.listed_before else { return false };
+        snap.npcs.iter().chain(&snap.all_players).any(|ship| !before.contains(&ship.ball_id))
     }
 
     /// Looks after the ship while a step waits. Ends the step with an error when a stop was asked for,

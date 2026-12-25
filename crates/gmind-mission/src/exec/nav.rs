@@ -617,6 +617,8 @@ pub(crate) async fn fly_into_shade(
 /// - For distances `>= MULTIHOP_LEAP_MIN_M` when an online Leap module is available and the
 ///   capacitor covers the leg, flies one Leap leg that ends a few km short (`LeapLeg`).
 /// - Re-reads the remaining distance after each leg and finishes the final approach sublight.
+/// - Stops where the game lists a ship that it did not when the step set out, if the step asks for that with
+///   `ExecContext::listed_before`.
 /// - Refuses a destination beyond `TRAVEL_MAX_M` before moving, and fails when a leg is blocked or the
 ///   last one ends short.
 pub async fn travel_point_multihop(
@@ -702,8 +704,12 @@ async fn travel(
         }
         let here = snap.position.unwrap_or(to.center);
         let dist = norm(sub(to.center, here)) - to.radius;
-        if dist <= gap_m + 50.0 {
+        let stops_short = ctx.sees_others(&snap);
+        if dist <= gap_m + 50.0 || stops_short {
             let _ = client.call("stop", json!({})).await;
+            if let (true, Some(sink)) = (stops_short, &ctx.options.log) {
+                sink.write("decision", "travel_stopped_short", json!({"left_m": dist.round(), "hops": hops}));
+            }
             return Ok(report(&snap, hops, leaps_used, dist));
         }
         ensure_within_travel(dist)?;
@@ -908,6 +914,12 @@ impl TravelLeg {
                         leap.release(client).await;
                     }
                     return Err(break_off(client, "aborted during multi-hop travel", &reasons).await);
+                }
+                if ctx.sees_others(&snap) {
+                    if let Some(ref mut leap) = self.leap {
+                        leap.release(client).await;
+                    }
+                    return Ok(());
                 }
                 // A flight that waits for the charge of its next Leap has none to spare.
                 if self.leap.is_none() && self.recharging_for_mps.is_none() {

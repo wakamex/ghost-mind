@@ -658,9 +658,10 @@ impl Drill<'_> {
         wait_out(client, LOOK).await;
     }
 
-    /// Flies toward `far`, a target out of reach, to the middle of the distances from which the drill shoots.
-    /// Whether the ship went, which it does only when it may leap back from a close target, and when no other
-    /// ship but a friend's will be within the drill's reach there, nor within `abort_other_m`.
+    /// Flies toward `far`, a target out of reach, to some 4 km inside the drill's reach of it, or halfway to where the
+    /// ship would leap back from it when that is farther. The ship stops short where the game lists a ship that it did
+    /// not when the ship set out. Whether the ship went, which it does only when it may leap back from a close target,
+    /// and when no other ship but a friend's will be within the drill's reach there, nor within `abort_other_m`.
     async fn move_up(
         &mut self,
         client: &mut impl GhostClient,
@@ -678,12 +679,19 @@ impl Drill<'_> {
         let Some(back) = normalize(sub(here, there)) else {
             return Ok(false);
         };
-        let point = add(there, scale(back, (min_m + self.params.max_range_m) / 2.0));
+        // The ship comes to rest within `MOVE_UP_GAP_M` of the point.
+        let max_m = self.params.max_range_m;
+        let point = add(there, scale(back, (max_m - 2.0 * MOVE_UP_GAP_M).max((min_m + max_m) / 2.0)));
         let system = ship["solar_system_id"].as_u64().unwrap_or(0);
         if ctx.options.check_destination(system, point).is_err() || !self.leaves_out_others(client, here, point).await {
             return Ok(false);
         }
-        fly_point(client, point, MOVE_UP_GAP_M, ctx).await?;
+        let listed = list_ships(client).await?;
+        let listed = listed["ships"].as_array().into_iter().flatten();
+        ctx.listed_before = Some(listed.map(|ship| NearbyShipSummary::read(ship).ball_id).collect());
+        let flown = fly_point(client, point, MOVE_UP_GAP_M, ctx).await;
+        ctx.listed_before = None;
+        flown?;
         self.moved_up_from_m = Some(norm(sub(there, here)));
         self.watch_from = Instant::now();
         Ok(true)
@@ -1484,7 +1492,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_drill_moves_up_to_a_target_that_the_game_lists_out_of_reach() {
-        // Another ship 40 km away stays 48 km from where the drill shoots from.
+        // Another ship 40 km away stays 44 km from where the drill shoots from.
         let mut game = range(&[[49_000.0, 0.0, 0.0], [0.0, 0.0, 40_000.0]]);
         game.npcs[1].kind = "Heavy Watcher";
         // The game listed them when they were nearer, before the drill.
@@ -1497,8 +1505,24 @@ mod tests {
         assert_eq!((shots.len(), &shots[0]["hit"]), (1, &json!(true)), "{out}");
         let from_m = out["moved_up_from_m"].as_f64().unwrap();
         assert!((from_m - 49_000.0).abs() < 100.0, "moved up from {from_m:.0} m");
+        // It shoots from the far edge of its reach of 35 km.
         let range_m = shots[0]["range_m"].as_f64().unwrap();
-        assert!((15_000.0..29_000.0).contains(&range_m), "shot from {range_m:.0} m");
+        assert!((29_000.0..35_000.0).contains(&range_m), "shot from {range_m:.0} m");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_stops_short_of_where_it_moves_up_to_when_the_game_lists_another_ship_on_the_way() {
+        // The drill sets out for a target 80 km away some 9 s after it began, and leaps from 14 s on. Another Mycena
+        // comes into view at 9.5 s, which the game lists 4.8 s later.
+        let comes: Change = |game| game.npcs.push(Npc::new("npc-8", "Frail Mycena", add(SHIP, [15_000.0, 25_000.0, 0.0])));
+        let mut game = range(&[[80_000.0, 0.0, 0.0]]);
+        (game.npcs[0].seen_s, game.later) = (Some(-10.0), vec![(9.5, comes)]);
+        let (out, shots) = drill(&mut game, json!({"max_shots": 1, "hop_trigger_m": 9_000.0}), RunOptions::default()).await;
+        let out = out.unwrap();
+        assert_eq!((&shots[0]["target_ball_id"], &out["moved_up_from_m"]), (&json!("npc-8"), &json!(80_000.0)), "{out}");
+        // Without the other one, it comes to rest 41 km from the target.
+        let from_m = norm(sub(add(SHIP, [80_000.0, 0.0, 0.0]), game.position));
+        assert!(from_m > 45_000.0, "came to rest {from_m:.0} m from the target it moved up to");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1635,7 +1659,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_drill_that_watches_moves_up_to_the_next_target_when_another_ship_is_near_the_first() {
         // Another ship stands 6 km from where the drill would shoot at the nearer target out of reach from.
-        let mut game = range(&[[49_000.0, 0.0, 0.0], [30_000.0, 5_000.0, 0.0], [0.0, 52_000.0, 0.0]]);
+        let mut game = range(&[[49_000.0, 0.0, 0.0], [30_000.0, 5_000.0, 0.0], [0.0, -52_000.0, 0.0]]);
         game.npcs[1].kind = "Heavy Watcher";
         for npc in &mut game.npcs {
             npc.seen_s = Some(-10.0);
