@@ -406,12 +406,16 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_range_m: Option<f64>,
         /// Distance of the farthest target, by default 43 km, short of the 45 km that a slug flies. A drill that
-        /// leaps back from a close target moves up once to one that the game lists out of reach, within twice
-        /// this distance: to some 4 km inside this distance, or halfway to `hop_trigger_m` or `min_range_m` when that
-        /// is farther, where no other ship but a friend's is within this distance or `abort_other_m`. It stops short
-        /// where the game lists a ship that it did not when the ship set out.
+        /// leaps back from a close target moves up once to one that the game lists out of reach, within
+        /// `move_up_m`: to the one that stands farthest from the other ships, up to this distance, and there to some
+        /// 4 km inside this distance, or halfway to `hop_trigger_m` or `min_range_m` when that is farther, where no
+        /// other ship but a friend's is within this distance or `abort_other_m`. It stops short where the game lists a
+        /// ship that it did not when the ship set out.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_range_m: Option<f64>,
+        /// How far away a target may be that the drill moves up to, by default twice `max_range_m`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        move_up_m: Option<f64>,
         /// How long the drill watches for a target while none is in reach, from when it last had one, began or moved
         /// up. By default it waits only until the game has listed the ships around, some 9 s after the ship slowed
         /// down, but NPC ships may come minutes after a landing.
@@ -833,7 +837,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "kite_drill",
         executable: true,
-        fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, min_range_m?, max_range_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, offline_after?",
+        fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, offline_after?",
         summary: "ROE-gated NPC kiting drill with Leap pulses, a move up to a listed target out of reach, lead ballistics, and player-free line checks",
     },
     StepDoc {
