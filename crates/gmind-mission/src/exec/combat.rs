@@ -700,7 +700,7 @@ impl Drill<'_> {
         ctx: &mut ExecContext<'_>,
     ) -> Result<()> {
         let options = ctx.options;
-        if let Some((true, reason)) = check_stop_or_combat_signal(options) {
+        if let Some((true, reason)) = check_stop_or_combat_signal(options, &ctx.limits) {
             let _ = client.call("stop", json!({})).await;
             bail!("kite_drill stopped cleanly: {reason}");
         }
@@ -1798,7 +1798,7 @@ mod tests {
         let locks: Change = |game| game.attackers = vec!["Mate"];
         for (who, then, ends) in [
             ("Mate", None, None),
-            ("Pal", None, Some("another ship within 60 km")),
+            ("Pal", None, Some("Assembly within 60 km")),
             // One who locks the ship is no friend, and the ship gets away from them.
             ("Mate", Some(locks), Some("aborted during kite_drill: Mate (20.0 km) is attacking your ship")),
         ] {

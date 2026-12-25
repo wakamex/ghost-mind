@@ -66,6 +66,15 @@ impl EventFeed {
         recent.map(|event| event.body.clone()).collect()
     }
 
+    /// Drops the events called `name` whose body `is_meant` picks, as if they had not come.
+    pub fn forget(&self, name: &str, is_meant: impl Fn(&Value) -> bool) {
+        let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+        for event in log.latest.iter_mut().filter(|event| event.name == name && is_meant(&event.body)) {
+            // They keep their places, because each wait goes by how many events have come since its last one.
+            (event.name, event.urgent) = (String::new(), false);
+        }
+    }
+
     /// Waits for an event that is urgent or has one of `names`, counting those that came since
     /// `seen`, and moves `seen` up to now. A burst of events therefore ends one wait, not many, and the
     /// one named first in `names` counts.
@@ -170,6 +179,24 @@ mod tests {
         tokio::time::advance(Duration::from_secs(4)).await;
         let within = |seconds| feed.recent("game_message", Duration::from_secs(seconds));
         assert_eq!([3, 4, 11, 12].map(within), [vec![], vec![json!(3)], vec![json!(3)], vec![json!(1), json!(3)]]);
+    }
+
+    #[tokio::test]
+    async fn an_event_that_is_dropped_neither_counts_nor_ends_a_wait_and_the_others_do() {
+        let feed = EventFeed::default();
+        let mut seen = 0;
+        for (name, body) in [("game_message", 1), ("game_message", 2), ("jumped", 1)] {
+            feed.push(name, json!(body), name == "game_message");
+        }
+        feed.forget("game_message", |body| *body == 1);
+        let told = |name| feed.recent(name, Duration::from_secs(60));
+        assert_eq!((told("game_message"), told("jumped")), (vec![json!(2)], vec![json!(1)]));
+        assert_eq!(next(&feed, &mut seen, &["jumped"]).await, Some(json!(2)));
+        feed.push("game_message", json!(1), true);
+        feed.forget("game_message", |body| *body == 1);
+        assert_eq!(next(&feed, &mut seen, &["game_message", "jumped"]).await, None, "seen or dropped");
+        feed.push("jumped", json!(3), false);
+        assert_eq!(next(&feed, &mut seen, &["jumped"]).await, Some(json!(3)));
     }
 
     #[tokio::test]

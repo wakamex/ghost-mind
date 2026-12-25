@@ -19,8 +19,8 @@ use crate::arbiter::{
     GoalTick, IndustryJobState, IndustrySlot, Outcome, ResourceSlot, ShipCommand, StackWatch,
     active_step_parked_ok, arbitrate, assess_live_duel, book_craft, book_jobs_gone, book_round, current_step, escape_needed,
     execute_arbiter_command, flees_raiders, flies_on, goal_contains_craft, is_indoors, is_safe_but_hurt, leave_lookout,
-    log_order, mark_one_shot_goal_completed, mission_to_active_goal, parse_industry_slots, progress_of, retire,
-    should_use_leap, stands_raiders, want_ship,
+    log_order, mark_one_shot_goal_completed, mission_to_active_goal, parse_industry_slots, partner, progress_of, retire,
+    should_use_leap, spars_with, stands_raiders, want_ship,
 };
 use crate::daemon::{
     CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, ContactTracker, DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S,
@@ -43,6 +43,7 @@ use crate::exec::repair::{has_repair_unit, idle_repair_unit, is_damaged, running
 use crate::exec::wreck::visits_by_then;
 use crate::exec::wreck_clock::chance_of_exchange;
 use crate::exec::wreck_fields::wreck_table_beside;
+use crate::friends::Partner;
 use crate::fuel::{
     BINGO_FUEL, FUEL_HEADROOM_LOG_INTERVAL, FuelHeadroom, RECIPE_FIELD_FUEL_ID, RECIPE_OXIDISER_ID,
     compute_fuel_headroom,
@@ -193,6 +194,8 @@ struct Session<'a, G> {
     stops_drawing: bool,
 
     ship: Aboard,
+    /// The ship, by ball id, that the last step spars with, or has until the last look.
+    spars_with: Option<String>,
     was_powered: bool,
     /// Where the last guided flight goes, and whether it goes around things.
     ordered_flight: Option<(Vec3, bool)>,
@@ -353,6 +356,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             overview_tick: 0,
             stops_drawing: daemon.is_some_and(|daemon| daemon.render_off),
             ship: Aboard::default(),
+            spars_with: None,
             was_powered: true,
             ordered_flight: None,
             flown: false,
@@ -668,6 +672,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // Once the ship gets away from raiders, each who attacks it counts.
         limits.stands_raiders = !self.escape.active
             && want_ship(&self.state.goals, system).next().is_some_and(|goal| stands_raiders(&goal.goal));
+        // The first look after a spar still goes by it. What the partner has done until then counts no more.
+        let partner = partner(&self.state.goals, system);
+        limits.spars_with = partner.clone().or_else(|| self.spars_with.clone());
         let (mut snap, extras) = match read_live_tick_batch(self.client, &limits, &mut self.polls).await {
             Err(err) if is_system_loading(&err) => {
                 self.wait_for_system().await;
@@ -675,6 +682,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
             look => look?,
         };
+        self.spars_with = partner;
         if extras.new_ship {
             self.ship = Aboard::default();
             self.options.gun_power.forget();
@@ -698,7 +706,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.look_for_the_log(&snap).await;
 
         let mut ws = self.world_state(&snap, &extras).await;
-        let (is_attacked, base_hull) = self.note_attacks(&snap, &mut ws);
+        let (is_attacked, base_hull) = self.note_attacks(&snap, &mut ws, &limits);
 
         // Before the ContactTracker runs, so that `parked_ok` of a new mission's step counts from its first tick on.
         let changes = self.stack.follow(&mut self.state, &mut self.failures, &mut self.status, None, &self.options);
@@ -916,15 +924,23 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Takes up what the events tell of hits and locks. Returns whether there were any since the last tick that count, and
     /// the hull damage that is no new hit.
-    fn note_attacks(&mut self, snap: &SafetySnapshot, ws: &mut WorldState) -> (bool, f64) {
+    fn note_attacks(&mut self, snap: &SafetySnapshot, ws: &mut WorldState, limits: &SafetyLimits) -> (bool, f64) {
         let nearest = snap
             .all_players
             .iter()
             .filter(|player| player.distance_m <= 25_000.0)
             .min_by(|a, b| a.distance_m.total_cmp(&b.distance_m))
             .map(|player| player.name.clone());
+        // The ship neither leaves its partner in a spar nor fires back, also not after it.
+        let partner = Partner::of(self.client, snap, limits);
+        let is_partners = |hit: &Value| {
+            partner.as_ref().zip(hit["text"].as_str()).is_some_and(|(partner, text)| partner.has_hit(text))
+        };
+        self.signals.feed.forget("game_message", |event| is_partners(&event["payload"]));
         for (at_ms, payload) in self.signals.drain_combat_messages() {
-            let _ = self.lens_tracker.record_combat_message(at_ms, &payload, nearest.as_deref());
+            if !is_partners(&payload) {
+                let _ = self.lens_tracker.record_combat_message(at_ms, &payload, nearest.as_deref());
+            }
         }
         self.lens_tracker.prune_stale(now_ms());
 
@@ -1766,6 +1782,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let goal = self.state.goals.iter().find(|goal| goal.id == win.goal_id);
         options.limits.stands_raiders = goal.is_some_and(|goal| stands_raiders(&goal.goal));
+        options.limits.spars_with = self.spars_with.clone();
         let parked_ok = active_step_parked_ok(&self.state.goals, tick.world.snap.solar_system_id);
         options.limits.parked_ok |= parked_ok.is_some();
         options.limits.parked_ok_limit = parked_ok;
@@ -1794,6 +1811,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.failures.remove(&win.goal_id);
         }
         self.record_wrecks(&visits_by_then(&so_far), world.snap.solar_system_id);
+        self.spars_with = spars_with(&so_far).or(self.spars_with.take());
         if let Some(kept) = progress_of(&mut self.state.goals, &win.goal_id) {
             *kept = so_far;
         }

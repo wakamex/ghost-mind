@@ -3960,6 +3960,95 @@ async fn a_mission_goes_on_beside_friends_until_one_of_them_hits_the_ship() {
     }
 }
 
+/// A hit by Partner, whose lock the game lists.
+const PARTNER_HITS: Change = |game| {
+    game.attackers = vec!["Partner"];
+    game.ship.hull_damage += 90.0;
+    game.tell_of_hit("90 from Partner [TAG] - Railgun - Hits");
+};
+
+#[tokio::test(start_paused = true)]
+async fn a_step_that_spars_goes_on_under_the_fire_of_its_partner_and_of_nobody_else() {
+    let stranger_hits: Change = |game| {
+        game.players.push(("Stranger", add(game.position, [0.0, 0.0, 9_000.0]), [0.0; 3]));
+        game.ship.hull_damage += 90.0;
+        game.tell_of_hit("90 from Stranger - Railgun - Hits");
+    };
+    for (tag, partner, other, leaves_s) in [
+        ("spars", Some("Partner"), None, None),
+        ("spars_with_nobody", None, None, Some(0.0..6.0)),
+        ("another_joins", Some("Partner"), Some((60.0, stranger_hits)), Some(60.0..66.0)),
+    ] {
+        let (dir, config) = in_folder(tag);
+        put_on_stack(&dir, &json!([flight_for(90.0)]).to_string());
+        let (mut game, _) = game_at_rest();
+        game.players = vec![("Partner", add(game.position, [0.0, 0.0, 9_000.0]), [0.0; 3])];
+        // The daemon begins in the middle of a step that has written its partner down, and under that one's fire.
+        let mut session = begin(&mut game, &config, &LocalOverlay::default()).await;
+        session.observe().await.unwrap();
+        let goal_id = session.state.goals[0].id.clone();
+        *progress_of(&mut session.state.goals, &goal_id).unwrap() = json!({"spars_with": partner});
+        session.save();
+        PARTNER_HITS(&mut game);
+        let lets_go: Change = |game| game.attackers.clear();
+        let begun_s = game.time_s;
+        let changes = [(40.0, PARTNER_HITS), (80.0, lets_go)].into_iter().chain(other);
+        game.later = changes.map(|(at_s, change)| (begun_s + at_s, change)).collect();
+
+        let (state, log) = Box::pin(watch_session(&mut game, &dir, 200, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let left_s = game.engaged.first().map(|(at_s, _)| at_s - begun_s);
+        let is_right = leaves_s.as_ref().map_or(left_s.is_none(), |due| left_s.is_some_and(|at_s| due.contains(&at_s)));
+        assert!(is_right, "{tag}: left after {left_s:?} s, not {leaves_s:?}");
+        if leaves_s.is_none() {
+            assert_eq!(named(&log, "mission_done").len(), 1, "{tag}: {:?}", state.goals);
+            assert!(named(&log, "goal_error").is_empty(), "{tag}: {:?}", named(&log, "goal_error"));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_a_partner_did_until_the_first_look_after_the_spar_is_no_attack_and_what_comes_then_is() {
+    // Whether the ship is attacked, whom the game lists as attackers, and whether a defence would fight Partner.
+    let look = async |session: &mut Session<'_, LeapGame>| {
+        let Tick { world, is_attacked, .. } = session.observe().await.unwrap().unwrap();
+        let is_struck = world.ws.threats.under_active_fire || world.ws.threats.hull_damage_rose;
+        (is_attacked || is_struck, world.snap.aggressors.len(), session.lens_tracker.was_hit_by("Partner"))
+    };
+    const CALM: (bool, usize, bool) = (false, 0, false);
+    // A round goes on under the fire of raiders, unless somebody else has hit the ship in the last minute.
+    for (tag, next) in [("after_a_spar", "[]"), ("round_after_a_spar", ROUNDS)] {
+        let (dir, config) = in_folder(tag);
+        put_on_stack(&dir, next);
+        let (mut game, _) = game_at_rest();
+        game.players = vec![("Partner", add(game.position, [0.0, 0.0, 9_000.0]), [0.0; 3])];
+        let mut session = begin(&mut game, &config, &LocalOverlay::default()).await;
+        assert_eq!(look(&mut session).await, CALM, "{tag}");
+
+        // The step ends in its first run, so that no goal tells whom it was with.
+        let win = CommandProposal {
+            priority: 2,
+            goal_id: "spar".into(),
+            resource: ResourceSlot::HullMotion,
+            command: ShipCommand::Stop,
+            reason: String::new(),
+        };
+        let order = Order::new(win, RunOptions::default());
+        let world = session.observe().await.unwrap().unwrap().world;
+        PARTNER_HITS(session.client);
+        order.options.progress.set(&json!({"spars_with": "Partner"}));
+        session.book(&order, &world, Ok(Value::Null)).await;
+        assert_eq!(look(&mut session).await, CALM, "{tag}: the first look after the spar");
+        session.client.attackers.clear();
+        for _ in 0..2 {
+            assert_eq!(look(&mut session).await, CALM, "{tag}: what the partner did before");
+        }
+        PARTNER_HITS(session.client);
+        assert_eq!(look(&mut session).await, (true, 1, true), "{tag}: an attack after the spar");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_passenger_stays_beside_the_ship_that_takes_it_along_and_its_name_tells_when_it_is_there() {
     const SIGNAL: &str = "READY TO GO";

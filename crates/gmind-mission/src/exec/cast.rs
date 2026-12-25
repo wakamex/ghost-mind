@@ -347,7 +347,7 @@ async fn execute_cast_depth(
                         .clamp(Duration::from_millis(1), Duration::from_secs(2));
                 let mut waited = Duration::ZERO;
                 while waited < wait_total {
-                    if let Some((is_stop, reason)) = check_stop_or_combat_signal(options) {
+                    if let Some((is_stop, reason)) = check_stop_or_combat_signal(options, &options.limits) {
                         if is_stop {
                             bail!("cast cooldown wait stopped cleanly: {reason}");
                         }
@@ -838,7 +838,7 @@ async fn align_cast_plot(
 
     loop {
         let mut wait = poll_wait;
-        if check_inflight && let Some((is_stop, reason)) = check_stop_or_combat_signal(options) {
+        if check_inflight && let Some((is_stop, reason)) = check_stop_or_combat_signal(options, &options.limits) {
             if is_stop {
                 return Ok(CastAlignOutcome::Stopped(reason));
             }

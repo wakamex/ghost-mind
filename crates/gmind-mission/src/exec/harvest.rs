@@ -532,7 +532,7 @@ async fn scan_harvest_belt_signatures(
         };
         summary.scanner_used = true;
 
-        if let Some((is_stop, reason)) = check_stop_or_combat_signal(ctx.options) {
+        if let Some((is_stop, reason)) = check_stop_or_combat_signal(ctx.options, &ctx.limits) {
             if is_stop {
                 bail!("harvest belt scan stopped cleanly: {reason}");
             }
@@ -757,7 +757,7 @@ pub(crate) async fn approach_object_for_harvest(
     let mut patience = Patience::new(ctx.options.max_flight_polls.max(1), poll);
     let mut wait = SOON.min(poll);
     loop {
-        if let Some((is_stop, reason)) = check_stop_or_combat_signal(ctx.options) {
+        if let Some((is_stop, reason)) = check_stop_or_combat_signal(ctx.options, &ctx.limits) {
             let _ = client.call("stop", json!({})).await;
             if is_stop {
                 bail!("harvest approach stopped cleanly: {reason}");
@@ -1046,7 +1046,7 @@ pub async fn execute_harvest(
                 let wait = if landing { up_to(FIRST_OBJECT, poll) } else { Duration::ZERO };
                 let news = client.wait_event(&["object_added"], wait).await.ok().flatten();
                 if let Some((is_stop, reason)) =
-                    check_stop_or_combat_signal(ctx.options)
+                    check_stop_or_combat_signal(ctx.options, &ctx.limits)
                 {
                     if is_stop {
                         bail!("harvest stopped cleanly: {reason}");

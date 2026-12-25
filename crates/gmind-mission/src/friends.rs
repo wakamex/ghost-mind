@@ -1,6 +1,8 @@
 //! Who around the ship is no danger to it: the members of its own tribe, and pilots whom the overlay calls friends.
-//! One of them who locks the ship, or has hit it in the present fight, counts like any other player.
+//! One of them who locks the ship, or has hit it in the present fight, counts like any other player. The pilot whom the
+//! ship spars with may do both.
 
+use crate::duel::{is_unknown_attacker_label, normalize_attacker_name};
 use crate::overlay::PilotThreatTier;
 use crate::runner::on_heap;
 use crate::safety::{CRAFT_PARKED_SPEED_MPS, NearbyShipSummary, SafetyLimits, SafetySnapshot, character_id, hits_told};
@@ -32,7 +34,7 @@ pub(crate) async fn know_tribe(client: &mut impl GhostClient, snap: &SafetySnaps
 }
 
 /// Takes the friends out of the players around the ship, all of whom count as ready to attack it. Those who lock or hit
-/// it stay among them, marked as [friends](NearbyShipSummary::friend).
+/// it stay among them, marked as [friends](NearbyShipSummary::friend), unless the ship spars with them.
 pub(crate) fn set_friends_apart(client: &mut impl GhostClient, snap: &mut SafetySnapshot, limits: &SafetyLimits) {
     if snap.all_players.is_empty() {
         return;
@@ -63,9 +65,12 @@ impl<'a> Friends<'a> {
         Self { limits, members, hits }
     }
 
-    /// Whether the pilot of `ship` is a friend: one whom the overlay calls so, or a member of the ship's tribe whom
-    /// it does not avoid.
+    /// Whether the pilot of `ship` is a friend: one whom the overlay calls so, a member of the ship's tribe whom it does
+    /// not avoid, or the partner in a spar.
     pub(crate) fn is_known(&self, ship: &NearbyShipSummary) -> bool {
+        if self.limits.is_partner(ship) {
+            return true;
+        }
         let is_named = |name: &String| name.eq_ignore_ascii_case(&ship.name);
         let profile = self.limits.pilot_profiles.iter().find(|profile| is_named(&profile.name));
         ship.pilot_id.is_some_and(|id| match profile {
@@ -77,10 +82,41 @@ impl<'a> Friends<'a> {
         })
     }
 
-    /// Whether `ship` is a friend's, who neither locks the ship nor has hit it in the present fight.
+    /// Whether `ship` is a friend's, who neither locks the ship nor has hit it in the present fight unless they spar.
     pub(crate) fn is_friend(&self, ship: &NearbyShipSummary) -> bool {
         let hits = || self.hits.iter().any(|text| text.contains(&ship.name));
-        self.is_known(ship) && !(ship.targeting_me || ship.attacking_me || hits())
+        let attacks = || ship.targeting_me || ship.attacking_me || hits();
+        self.is_known(ship) && (self.limits.is_partner(ship) || !attacks())
+    }
+}
+
+/// The pilot whom the ship [spars with](SafetyLimits::spars_with).
+pub(crate) struct Partner {
+    /// The name, when the game has told it.
+    name: Option<String>,
+    /// Whether nobody else in view could have hit the ship.
+    pub is_alone: bool,
+}
+
+impl Partner {
+    /// `None` for a ship that does not spar. The friends have to be [set apart](set_friends_apart) in `snap`.
+    pub(crate) fn of(client: &mut impl GhostClient, snap: &SafetySnapshot, limits: &SafetyLimits) -> Option<Self> {
+        let ball_id = limits.spars_with.as_ref()?;
+        let ship = client.kept().and_then(|kept| kept.ships.get(ball_id));
+        let name = ship.and_then(|ship| ship["pilot_name"].as_str()).map(str::to_owned);
+        let is_alone = snap.all_players.is_empty() && (snap.npcs.is_empty() || snap.stands_raiders);
+        Some(Self { name, is_alone })
+    }
+
+    /// Whether the pilot made the hit of which the game told this. One for which it names nobody can only be theirs while
+    /// they are alone with the ship.
+    pub(crate) fn has_hit(&self, text: &str) -> bool {
+        let by = text.split_once(" from ").map_or("", |(_, by)| by);
+        let who = normalize_attacker_name(by.split(" - ").next().unwrap_or(by));
+        if is_unknown_attacker_label(&who) {
+            return self.is_alone;
+        }
+        self.name.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(&who))
     }
 }
 

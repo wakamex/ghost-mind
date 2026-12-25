@@ -338,7 +338,7 @@ impl Beam<'_> {
                 let err = refused.unwrap_or_else(|| anyhow!("the laser stays on cooldown"));
                 return Err(err).context("start_mining failed");
             }
-            if let Some(signal) = check_stop_or_combat_signal(ctx.options) {
+            if let Some(signal) = check_stop_or_combat_signal(ctx.options, &ctx.limits) {
                 self.look(client, Some(signal), ctx).await?;
             }
         }
@@ -359,7 +359,7 @@ impl Beam<'_> {
         ctx: &mut ExecContext<'_>,
     ) -> Result<Value> {
         let laser = json!({"module_id": self.laser});
-        let signal = signal.or_else(|| check_stop_or_combat_signal(ctx.options));
+        let signal = signal.or_else(|| check_stop_or_combat_signal(ctx.options, &ctx.limits));
         if let Some((true, reason)) = signal {
             let _ = client.call("stop_mining", laser).await;
             bail!("harvest stopped cleanly: {reason}");

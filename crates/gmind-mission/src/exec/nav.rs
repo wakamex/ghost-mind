@@ -258,7 +258,7 @@ pub async fn fly_rock_waypoints(
         let mut wait = SOON.min(poll);
         loop {
             if let Some((is_stop, reason)) =
-                check_stop_or_combat_signal(ctx.options)
+                check_stop_or_combat_signal(ctx.options, &ctx.limits)
             {
                 let _ = client.call("stop", json!({})).await;
                 if is_stop {
@@ -883,7 +883,7 @@ impl TravelLeg {
         let mut recharge = Trend::default();
         let mut wait = SOON.min(poll);
         loop {
-            if let Some((is_stop, reason)) = check_stop_or_combat_signal(options) {
+            if let Some((is_stop, reason)) = check_stop_or_combat_signal(options, &ctx.limits) {
                 let stopped = match self.leap {
                     Some(ref mut leap) => leap.release(client).await,
                     None => false,
@@ -1207,7 +1207,7 @@ pub async fn execute_backtrack(
         let mut wait = SOON.min(poll);
         loop {
             if let Some((is_stop, reason)) =
-                check_stop_or_combat_signal(ctx.options)
+                check_stop_or_combat_signal(ctx.options, &ctx.limits)
             {
                 let _ = client.call("stop", json!({})).await;
                 if is_stop {

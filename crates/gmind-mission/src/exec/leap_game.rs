@@ -1780,7 +1780,8 @@ impl LeapGame {
                     let distance = norm(sub(place, self.position));
                     let ship = self.called.iter().find(|(pilot, _)| *pilot == name).map(|(_, ship)| ship);
                     json!({"ball_id": name, "name": ship, "pilot_name": name, "pilot_id": pilot_id(name), "npc": false,
-                        "distance": distance, "speed": null, "attacking_me": self.attackers.contains(&name)})
+                        "distance": distance, "speed": null, "attacking_me": self.attackers.contains(&name),
+                        "type_name": "Assembly"})
                 });
                 let hulls = self.laid.hulls.iter().map(|(name, distance)| {
                     json!({"ball_id": name, "name": name, "pilot_name": null, "npc": false,

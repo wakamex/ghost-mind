@@ -6,7 +6,7 @@
 
 use crate::daemon::is_incoming_combat_hit;
 use crate::exec::repair::repaired_in_s;
-use crate::friends::{know_tribe, set_friends_apart};
+use crate::friends::{Partner, know_tribe, set_friends_apart};
 use crate::group_fire::{self, Arms, Company, Exposure};
 use crate::overlay::{AvoidZone, LocalOverlay, PilotProfile, PilotThreatAction};
 use crate::raid::{self, Raid, Target};
@@ -82,6 +82,17 @@ pub struct SafetyLimits {
     pub indoors: bool,
     /// Whether the ship has a unit that repairs its own hull.
     pub has_repair_unit: bool,
+    /// The ship, by ball id, whose pilot has agreed with ours on a spar. It counts as a friend's, and its locks, its hits
+    /// and what these do to the hull are no attack. Only for a step that spars, which also keeps this in its
+    /// [progress](crate::arbiter::spars_with).
+    pub spars_with: Option<String>,
+}
+
+impl SafetyLimits {
+    /// Whether `ship` is the one that ours spars with.
+    pub(crate) fn is_partner(&self, ship: &NearbyShipSummary) -> bool {
+        self.spars_with.as_ref() == Some(&ship.ball_id)
+    }
 }
 
 impl Default for SafetyLimits {
@@ -102,6 +113,7 @@ impl Default for SafetyLimits {
             pilot_profiles: Vec::new(),
             indoors: false,
             has_repair_unit: false,
+            spars_with: None,
         }
     }
 }
@@ -646,10 +658,10 @@ pub struct SafetySnapshot {
     /// it.
     pub raid: Option<Raid>,
     /// Whether an attack is no reason to leave where `SafetyLimits::stands_raiders` says so: the raiders in view could not
-    /// kill the ship, and nobody else can be behind it.
+    /// kill the ship, and nobody else can be behind it. Or where the ship spars, and nobody but its partner can be.
     pub stands_raiders: bool,
     /// Whether somebody hit the ship who is not known to be a raider, for a ship that would stand raiders, while other
-    /// players are in view.
+    /// players are in view, or not to be its partner, for one that spars.
     pub hit_by_another: bool,
     /// Those who attack or lock the ship, unless it stands that.
     pub aggressors: Vec<NearbyShipSummary>,
@@ -1627,13 +1639,15 @@ async fn read_temperature(
 }
 
 /// Looks who is behind an attack on a ship that stands raiders. It stands no player who attacks or locks it. The game lists
-/// hardly any of them as attackers, so while one is in view who is no friend, every hit has to be a raider's.
-fn see_who_attacks(client: &mut impl GhostClient, snap: &mut SafetySnapshot) {
-    if !snap.stands_raiders {
+/// hardly any of them as attackers, so while one is in view who is no friend, every hit has to be a raider's. A ship that
+/// spars stands its partner, too.
+fn see_who_attacks(client: &mut impl GhostClient, snap: &mut SafetySnapshot, limits: &SafetyLimits) {
+    let (partner, stands_raiders) = (Partner::of(client, snap, limits), snap.stands_raiders);
+    if !stands_raiders && partner.is_none() {
         return;
     }
-    snap.hit_by_another = was_hit_by_another(client, snap);
-    snap.stands_raiders = !snap.hit_by_another && snap.aggressors.iter().all(|who| who.npc);
+    snap.hit_by_another = was_hit_by_another(client, snap, partner.as_ref());
+    snap.stands_raiders = !snap.hit_by_another && snap.aggressors.iter().all(|who| stands_raiders && who.npc);
     if snap.stands_raiders {
         snap.aggressors.clear();
     }
@@ -1650,12 +1664,13 @@ pub(crate) fn hits_told(client: &impl GhostClient) -> Option<Vec<String>> {
 
 /// Whether a player is in view who is no friend, and a hit of the present fight is not known to be a raider's. The
 /// message of a raider's hit names its kind alone, as in "41 from Frail Mycena - Penetrates", and that of a player's hit
-/// names the weapon too.
-fn was_hit_by_another(client: &mut impl GhostClient, snap: &SafetySnapshot) -> bool {
-    if snap.all_players.is_empty() {
+/// names the weapon too. For a ship that spars it is whether a hit is not its `partner`'s, nor one of raiders whom the
+/// ship stands.
+fn was_hit_by_another(client: &mut impl GhostClient, snap: &SafetySnapshot, partner: Option<&Partner>) -> bool {
+    if snap.all_players.is_empty() && partner.is_none() {
         return false;
     }
-    let Some(hits) = hits_told(client) else { return true };
+    let Some(hits) = hits_told(client) else { return partner.is_none_or(|partner| !partner.is_alone) };
     let kept = client.kept().into_iter().flat_map(|kept| kept.ships.values()).filter(|ship| ship["npc"] == true);
     let kept = kept.filter_map(|ship| ship["type_name"].as_str());
     let raiders: HashSet<&str> = snap.npcs.iter().map(|npc| npc.type_name.as_str()).chain(kept).collect();
@@ -1663,7 +1678,10 @@ fn was_hit_by_another(client: &mut impl GhostClient, snap: &SafetySnapshot) -> b
         let by = text.split_once(" from ").and_then(|(_, by)| by.split_once(" - "));
         by.is_some_and(|(who, how)| raiders.contains(who) && !how.contains(" - "))
     };
-    hits.iter().any(|text| !is_raiders(text))
+    hits.iter().any(|text| match partner {
+        Some(partner) => !(partner.has_hit(text) || snap.stands_raiders && is_raiders(text)),
+        None => !is_raiders(text),
+    })
 }
 
 /// What these replies tell of the ship and of who is around it. Its abilities and its dock tell whether a Leap could get
@@ -1690,7 +1708,7 @@ async fn see_surroundings(
             judge_company(&mut snap, limits, &abilities, &dock);
         }
     }
-    see_who_attacks(client, &mut snap);
+    see_who_attacks(client, &mut snap, limits);
     report_group_fire(client, &snap);
     Ok(snap)
 }
@@ -1973,7 +1991,8 @@ pub(crate) fn mark_raid(client: &mut impl GhostClient, world: &mut WorldState, s
     let raid = snapshot.raid.as_ref().filter(|raid| !(threats.known_hostile_evade || raid.raiders.is_empty()));
     let Some(raid) = raid else { return };
     threats.known_hostile_evade = raid.must_leave();
-    threats.npc_fire_only = snapshot.aggressors.iter().all(|who| who.npc) && !was_hit_by_another(client, snapshot);
+    threats.npc_fire_only =
+        snapshot.aggressors.iter().all(|who| who.npc) && !was_hit_by_another(client, snapshot, None);
     if threats.npc_fire_only {
         (threats.leap_first, threats.known_hostile_pos) = (raid.leap_first, raid.middle());
     }
@@ -2026,7 +2045,7 @@ pub fn snapshot_from_values(
                 || (entry_owner_id == Some(me) && (unpiloted || entry_pilot_id.is_none()))
         });
         let is_aggressive = summary.attacking_me || summary.targeting_me;
-        if is_aggressive {
+        if is_aggressive && !limits.is_partner(&summary) {
             aggressors.push(summary.clone());
         }
         // Treat unknown `npc` (null/absent) conservatively as a potential player ship,
@@ -2353,7 +2372,10 @@ pub fn evaluate_inflight(
         ));
     }
     if snapshot.hit_by_another {
-        reasons.push("hit by someone who may be no raider, with other players in view".into());
+        reasons.push(match limits.spars_with {
+            Some(_) => "hit by someone other than the ship it spars with".into(),
+            None => "hit by someone who may be no raider, with other players in view".into(),
+        });
     }
     let heat_limit = (snapshot.overheat_at_k - limits.overheat_margin_k).max(0.0);
     if !snapshot.is_shaded(limits.sunlit_k) && snapshot.internal_k >= heat_limit {
@@ -2446,6 +2468,85 @@ mod tests {
             assert_eq!((snap.stands_raiders, snap.hit_by_another), (stands, !stands), "{case}");
             let verdict = evaluate_inflight(&snap, 0.0, &limits);
             assert_eq!(verdict == SafetyVerdict::Safe, stands, "{case}: {verdict:?}");
+        }
+    }
+
+    /// The simulated game's ball id of a player is their name.
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_that_spars_stands_its_partner_and_nobody_else() {
+        const PARTNERS: &str = "90 from Partner [TAG] - Railgun - Hits";
+        const UNNAMED: &str = "90 from Some object - Hits";
+        const RAIDERS: &str = "90 from Frail Mycena - Penetrates";
+        const STRANGERS: &str = "90 from Stranger - Railgun - Hits";
+        type Case = (&'static str, &'static [&'static str], &'static [&'static str], fn(&mut LeapGame), bool);
+        fn joins(game: &mut LeapGame, name: &'static str) {
+            game.players.push((name, [700_000.0, 0.0, 0.0], [0.0; 3]));
+        }
+        fn raider(game: &mut LeapGame) {
+            game.raiders.push(("Frail Mycena", [520_000.0, 0.0, 0.0], [0.0; 3]));
+        }
+        let goes: fn(&mut LeapGame) = |game| game.players.clear();
+        let cases: [Case; 14] = [
+            ("nobody hits it", &[], &[], |_| (), true),
+            ("the partner locks it", &["Partner"], &[], |_| (), true),
+            ("the partner hits it", &["Partner"], &[PARTNERS], |_| (), true),
+            ("the partner's hit before it left", &[], &[PARTNERS], goes, true),
+            ("the partner's hit beside others", &[], &[PARTNERS], |game| { joins(game, "Stranger"); raider(game) }, true),
+            ("an unnamed hit", &[], &[UNNAMED], |_| (), true),
+            ("an unnamed hit beside a friend", &[], &[UNNAMED], |game| joins(game, "Mate"), true),
+            ("an unnamed hit beside a stranger", &[], &[UNNAMED], |game| joins(game, "Stranger"), false),
+            ("an unnamed hit beside a raider", &[], &[UNNAMED], raider, false),
+            ("a stranger's hit", &[], &[PARTNERS, STRANGERS], |game| joins(game, "Stranger"), false),
+            ("a stranger's lock", &["Stranger"], &[], |game| joins(game, "Stranger"), false),
+            ("a raider's hit", &[], &[RAIDERS], raider, false),
+            ("a raider's lock", &["Frail Mycena"], &[], raider, false),
+            ("a friend's hit", &[], &["90 from Mate - Railgun - Hits"], |game| joins(game, "Mate"), false),
+        ];
+        let spars_with = |name: &str| SafetyLimits { spars_with: Some(name.into()), ..SafetyLimits::default() };
+        for (case, attackers, hits, then, stands) in cases {
+            for (limits, is_partner) in [(spars_with("Partner"), true), (spars_with("Mate"), false)] {
+                let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+                (game.rock, game.landed_s) = (Some(([499_000.0, 0.0, 0.0], 500.0)), -1_000.0);
+                (game.players, game.tribe) = (vec![("Partner", [500_000.0, 9_000.0, 0.0], [0.0; 3])], Some(vec!["Mate"]));
+                read_safety_snapshot(&mut game, &limits).await.unwrap();
+                game.attackers = attackers.to_vec();
+                for text in hits {
+                    game.ship.hull_damage += 90.0;
+                    game.tell_of_hit(text);
+                }
+                then(&mut game);
+                let snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
+                let verdict = evaluate_inflight(&snap, 0.0, &limits);
+                let is_calm = attackers.is_empty() && hits.is_empty();
+                if is_partner {
+                    assert_eq!(verdict == SafetyVerdict::Safe, stands, "{case}: {verdict:?}");
+                    assert_eq!(snap.stands_raiders, stands, "{case}");
+                } else if !case.contains("friend") {
+                    assert_eq!(verdict == SafetyVerdict::Safe, is_calm, "{case}, from another partner: {verdict:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_hears_of_no_events_stands_a_partner_only_while_nobody_else_is_near() {
+        for (others, stands) in [(vec![], true), (vec![json!({"ball_id": "p-2", "pilot_name": "Stranger"})], false)] {
+            let mut client = MockClient::new();
+            let mut ships = vec![json!({"ball_id": "p-1", "pilot_name": "Partner", "targeting_me": true})];
+            ships.extend(others);
+            ships.iter_mut().for_each(|ship| (ship["npc"], ship["distance"]) = (json!(false), json!(2.0e5)));
+            for (command, reply) in [
+                ("get_ship_state", json!({"in_space": true, "ball_id": "self-1", "position": [0.0, 0.0, 0.0]})),
+                ("get_shell_status", json!({})),
+                ("get_vitals", json!({"hull_hp": 2_100.0, "hull_damage": 90.0})),
+                ("get_temperature", json!({"external": 2.7, "internal": 100.0})),
+                ("list_ships", json!({"ships": ships})),
+            ] {
+                client.set_default(command, reply);
+            }
+            let limits = SafetyLimits { spars_with: Some("p-1".into()), ..SafetyLimits::default() };
+            let snap = read_safety_snapshot(&mut client, &limits).await.unwrap();
+            assert_eq!((snap.stands_raiders, snap.hit_by_another), (stands, !stands));
         }
     }
 

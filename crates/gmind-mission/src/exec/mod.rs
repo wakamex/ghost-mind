@@ -93,7 +93,7 @@ pub(crate) struct Lookout {
 pub struct ExecContext<'a> {
     pub baseline_hull_damage: f64,
     pub options: &'a RunOptions,
-    /// The limits of `options`, which a step can tighten for a while.
+    /// The limits of `options`, which a step can change for a while.
     pub limits: SafetyLimits,
     /// Chronological `(solar_system_id, position)` breadcrumbs recorded during this run for `Backtrack`.
     pub track: Vec<(u64, Vec3)>,
@@ -148,7 +148,7 @@ impl<'a> ExecContext<'a> {
         doing: &str,
     ) -> Result<SafetySnapshot> {
         let options = self.options;
-        let signal = check_stop_or_combat_signal(options);
+        let signal = check_stop_or_combat_signal(options, &self.limits);
         if let Some((true, reason)) = signal {
             let _ = client.call("stop", json!({})).await;
             bail!("{doing} stopped cleanly: {reason}");

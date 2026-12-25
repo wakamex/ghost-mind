@@ -1755,6 +1755,20 @@ fn current_step_mut(goal: &mut GoalKind) -> Option<&mut GoalKind> {
     }
 }
 
+/// The ship that a step spars with, by ball id. The step keeps it under this name in its `progress`, so that the loop
+/// goes by it as well, between two tries of the step and in its first look after it.
+pub(crate) fn spars_with(progress: &Value) -> Option<String> {
+    progress["spars_with"].as_str().map(str::to_owned)
+}
+
+/// The ship that the first goal that wants ours spars with, by ball id.
+pub(crate) fn partner(goals: &[ActiveGoal], solar_system_id: u64) -> Option<String> {
+    match current_step(&want_ship(goals, solar_system_id).next()?.goal)? {
+        GoalKind::DelegatedStep { progress, .. } => spars_with(progress),
+        _ => None,
+    }
+}
+
 /// The step of the first goal that wants the ship, unless the loop flies it itself.
 fn first_step(goals: &[ActiveGoal], solar_system_id: u64) -> Option<&Step> {
     match current_step(&want_ship(goals, solar_system_id).next()?.goal)? {

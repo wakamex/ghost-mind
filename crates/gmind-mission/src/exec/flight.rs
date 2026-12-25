@@ -121,7 +121,7 @@ pub(crate) async fn monitor_guided_flight(
     let tau_s = coast_tau_s(client).await;
     let mut wait = SOON.min(poll);
     loop {
-        if let Some((is_stop, reason)) = check_stop_or_combat_signal(options) {
+        if let Some((is_stop, reason)) = check_stop_or_combat_signal(options, &options.limits) {
             let _ = client.call("stop", json!({})).await;
             if is_stop {
                 bail!("guided flight stopped cleanly: {reason}");
