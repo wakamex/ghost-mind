@@ -448,6 +448,18 @@ pub enum Step {
         abort_other_m: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         break_on_lock: Option<bool>,
+        /// Whether the aim follows the target's lead after each order to fire, from a new look every 0.1 s until the gun
+        /// shows that the slug has left, as far as each new aim keeps the slug's way as clear of player ships as the
+        /// shot's own has to. Off unless set. The `drill_shot` record of each slug tells in `follows` when the game took
+        /// each new aim after the order (`aims_s`), how many it refused and why, by how many degrees the aim turned, and
+        /// why the turning ended.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        follow_lead: Option<bool>,
+        /// The fastest that the ship may fly for the drill to fire, by default 80 m/s, so that the drill waits after a
+        /// Leap until the ship has slowed down. A faster ship's aim takes it to coast, slowing down as after a Leap.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("exclusiveMinimum" = 0))]
+        max_ship_mps: Option<f64>,
         /// Distance under which the drill leaps back from its target, in place of `min_range_m`. When another ship of
         /// the game that could hit the ship comes this close, the drill leaps up to its reach away to where those in
         /// view could do the least, and shoots on. When that Leap does not engage, the drill breaks off, so that the
@@ -1006,7 +1018,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "kite_drill",
         executable: true,
-        fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, offline_after?, spar?",
+        fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, follow_lead?, max_ship_mps?, offline_after?, spar?",
         summary: "ROE-gated NPC kiting drill with Leap pulses, a move up to a listed target out of reach, lead ballistics, and player-free line checks, or a spar against one player's ship, slug by slug as its pilot agrees over gmind comms",
     },
     StepDoc {

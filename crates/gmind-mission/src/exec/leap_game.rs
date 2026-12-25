@@ -2588,6 +2588,8 @@ impl LeapGame {
             "collect_output" => COLLECT_S + self.hold_slow_s,
             "stack_all" => self.order_s + self.hold_slow_s,
             "look_around" => READ_S,
+            // The gun takes a new aim as soon as the game hears of it.
+            "aim_weapon" => READ_S,
             "activate_module" => self.engaged_s,
             "jump" => self.gate_loads_s.front().copied().unwrap_or(self.order_s),
             _ if command.starts_with("get_") || command.starts_with("list_") => READ_S,

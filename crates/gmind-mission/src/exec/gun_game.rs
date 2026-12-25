@@ -3,7 +3,9 @@
 //! The gun is said to draw 2.61 MW, and is online 2.6 s after it is switched on, and offline 0.2 s after it is switched
 //! off. It fires every 4 s
 //! and has to be loaded after 4 slugs, which takes 5 s. A slug leaves 0.5 s after the order at 8 km/s on top of
-//! the ship's own velocity, flies 45 km and hits a ship whose centre it passes within the radius. The game tells
+//! the ship's own velocity, along the last aim that the gun took by then, flies 45 km and hits a ship whose centre it
+//! passes within the radius. The gun reads active from the start of its cycle until the slug leaves, and takes a new
+//! aim (`aim_weapon`) until its cycle is over. The game tells
 //! of a hit 0.2 s later, and of a miss nothing. It lists an NPC ship from 4.8 s after the ship comes within 35 km
 //! of it, or lands near it, and then at any distance. It gives NPC ships an owner, which is one of its factions,
 //! but no speed.
@@ -69,6 +71,14 @@ pub(crate) struct Gun {
     pub ready_s: f64,
     /// When it starts the cycle of the last order to fire.
     pub starts_s: f64,
+    /// When the slug of the last order to fire leaves.
+    pub leaves_s: f64,
+    /// Where that slug leaves from and the ship's velocity at the order, until it has left.
+    pub leaving: Option<(Vec3, Vec3)>,
+    /// Time and direction of each new aim that the gun took after an order to fire.
+    pub aims: Vec<(f64, Vec3)>,
+    /// Whether the game refuses every new aim.
+    pub refuses_aims: bool,
     /// When the slugs that it loads are in.
     pub loaded_s: f64,
     /// When it tells that its last slug has left, which is as the cycle of that order starts.
@@ -97,6 +107,10 @@ impl Default for Gun {
             spare: 46,
             ready_s: 0.0,
             starts_s: 0.0,
+            leaves_s: 0.0,
+            leaving: None,
+            aims: Vec::new(),
+            refuses_aims: false,
             loaded_s: 0.0,
             empty_s: None,
             no_loads_cooling: false,
@@ -156,6 +170,28 @@ impl LeapGame {
         })
     }
 
+    /// Lets the slug of the last order to fire leave once it is due, along the last aim that the gun took.
+    fn launch(&mut self, gun: &mut Gun) {
+        if self.time_s < gun.leaves_s {
+            return;
+        }
+        let Some((muzzle, velocity)) = gun.leaving.take() else { return };
+        let (leaves_s, aim) = (gun.leaves_s, gun.shots.last().unwrap().1);
+        let slug = add(scale(aim, 8_000.0), velocity);
+        let npcs = self.npcs.iter().filter(|npc| npc.hull > 0.0).map(|npc| npc.id);
+        let ships: Vec<&'static str> = npcs.chain(self.players.iter().map(|ship| ship.0)).collect();
+        for id in ships {
+            let at = |time_s| self.ship_at(id, time_s).unwrap();
+            let meets_s = norm(sub(at(leaves_s), muzzle)) / norm(slug);
+            let passes_m = |after_s: f64| norm(sub(at(leaves_s + after_s), add(muzzle, scale(slug, after_s))));
+            let mut moments = (-1_000..1_000).map(|step| meets_s + f64::from(step) * 1e-3);
+            let hit = moments.find(|at| *at > 0.0 && passes_m(*at) <= NPC_RADIUS_M);
+            if let Some(after_s) = hit.filter(|after_s| after_s * 8_000.0 <= 45_000.0) {
+                gun.hits.push((leaves_s + after_s, id));
+            }
+        }
+    }
+
     /// Lets the slugs arrive. A ship that one destroys leaves a wreck where it was, named after it.
     fn hit_npcs(&mut self, gun: &mut Gun) {
         let now_s = self.time_s;
@@ -184,6 +220,9 @@ impl LeapGame {
         } else if self.time_s < gun.starts_s {
             // An order to fire is under way.
             None
+        } else if self.time_s < gun.leaves_s {
+            // Its slug has yet to leave.
+            Some("active")
         } else if self.time_s < gun.ready_s {
             Some("cooldown")
         } else {
@@ -195,6 +234,7 @@ impl LeapGame {
     /// The answer of the game to what a drill asks, when the ship has a gun.
     pub(crate) fn gun_reply(&mut self, command: &str, args: &Value) -> Option<Result<Value>> {
         let mut gun = self.gun.take()?;
+        self.launch(&mut gun);
         self.hit_npcs(&mut gun);
         let reply = self.shoot(&mut gun, command, args);
         self.gun = Some(gun);
@@ -301,20 +341,20 @@ impl LeapGame {
                 gun.loaded -= 1;
                 gun.empty_s = (gun.loaded == 0).then_some(gun.starts_s);
                 gun.shots.push((now_s, aim, self.position));
-                let leaves_s = now_s + 0.5;
-                let muzzle = add(self.position, scale(self.velocity, 0.5));
-                let slug = add(scale(aim, 8_000.0), self.velocity);
-                let npcs = self.npcs.iter().filter(|npc| npc.hull > 0.0).map(|npc| npc.id);
-                let ships: Vec<&'static str> = npcs.chain(self.players.iter().map(|ship| ship.0)).collect();
-                for id in ships {
-                    let at = |time_s| self.ship_at(id, time_s).unwrap();
-                    let meets_s = norm(sub(at(leaves_s), muzzle)) / norm(slug);
-                    let passes_m = |after_s: f64| norm(sub(at(leaves_s + after_s), add(muzzle, scale(slug, after_s))));
-                    let mut moments = (-1_000..1_000).map(|step| meets_s + f64::from(step) * 1e-3);
-                    let hit = moments.find(|at| *at > 0.0 && passes_m(*at) <= NPC_RADIUS_M);
-                    if let Some(after_s) = hit.filter(|after_s| after_s * 8_000.0 <= 45_000.0) {
-                        gun.hits.push((leaves_s + after_s, id));
-                    }
+                gun.leaves_s = now_s + 0.5;
+                gun.leaving = Some((add(self.position, scale(self.velocity, 0.5)), self.velocity));
+                json!({"issued": true})
+            }
+            "aim_weapon" if gun.refuses_aims => return refused("The game refused it"),
+            "aim_weapon" => {
+                if now_s >= gun.ready_s {
+                    return refused("The weapon is not firing");
+                }
+                let aim = ["x", "y", "z"].map(|axis| args[axis].as_f64().unwrap());
+                assert!((norm(aim) - 1.0).abs() < 1e-6, "{aim:?}");
+                gun.aims.push((now_s, aim));
+                if gun.leaving.is_some() {
+                    gun.shots.last_mut().unwrap().1 = aim;
                 }
                 json!({"issued": true})
             }

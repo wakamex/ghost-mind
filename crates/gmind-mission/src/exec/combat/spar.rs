@@ -137,13 +137,13 @@ impl Drill<'_> {
             if self.back_off(client, &sight, ctx).await {
                 continue;
             }
-            let Some((aim, _)) = aim_at(&sight, self.params.slug_speed_mps) else {
+            let Some(aim) = aim_at(&sight, self.params.slug_speed_mps) else {
                 return Ok("the target is too fast to hit".into());
             };
-            if !line_is_clear(client, sight.ship, aim, &self.others).await {
+            if !line_is_clear(client, sight.ship, aim.way, &self.others).await {
                 return Ok("a player ship is near the line of fire".into());
             }
-            if !line_is_clear(client, sight.ship, aim, &self.friends).await {
+            if !line_is_clear(client, sight.ship, aim.way, &self.friends).await {
                 self.pass_over(client).await;
                 continue;
             }
