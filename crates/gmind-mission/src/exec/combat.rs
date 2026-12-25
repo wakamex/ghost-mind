@@ -527,6 +527,8 @@ struct Drill<'a> {
     hits: usize,
     misses: usize,
     kills: u32,
+    /// The targets that it destroyed, by ball id.
+    killed: Vec<Value>,
     damage: f64,
     /// The most damage that one shot did.
     hardest: f64,
@@ -590,6 +592,7 @@ pub async fn execute_kite_drill(
         hits: 0,
         misses: 0,
         kills: 0,
+        killed: Vec::new(),
         damage: 0.0,
         hardest: 0.0,
     };
@@ -1461,7 +1464,9 @@ impl Drill<'_> {
         let ball_id = &shot.target["ball_id"];
         let ships = client.call("list_ships", json!({})).await.unwrap_or_default();
         let gone = ships["ships"].as_array().is_some_and(|s| s.iter().all(|s| s["ball_id"] != *ball_id));
-        let kill = told["kill"] == true || (stayed && hit && gone);
+        // Two slugs of a volley that both hit a target that the second destroys are both judged once it is gone, and the
+        // first takes the kill.
+        let kill = !self.killed.contains(ball_id) && (told["kill"] == true || (stayed && hit && gone));
         self.shots += 1;
         self.hits += usize::from(hit);
         self.misses += usize::from(known && !hit);
@@ -1490,9 +1495,12 @@ impl Drill<'_> {
             if let Some(left) = self.still_wanted.iter_mut().find(|(wanted, _)| wanted.eq_ignore_ascii_case(kind)) {
                 *left.1 = left.1.saturating_sub(1);
             }
-            // The drill goes on to the next target, wherever that is.
+            // The drill goes on to the next target, wherever that is. Its last look may still list this one, which the
+            // game no longer knows, and that would keep the drill from its own wreck.
             self.tried_moving_up.clear();
             self.guards.retain(|guard| guard != ball_id);
+            self.raiders.retain(|ship| ship["ball_id"] != *ball_id);
+            self.killed.push(ball_id.clone());
             if self.params.loot_kills {
                 let (ball_id, type_name) = (ball_id.clone(), shot.target["type_name"].clone());
                 self.unlooted.push(Kill { ball_id, type_name, at: meets_at });
@@ -2596,6 +2604,22 @@ mod tests {
         let feral = json!([{"type_name": "Feral Data", "quantity": 1}]);
         let kills = [(json!("npc-1"), json!("Frail Mycena"), feral.clone()), (json!("npc-2"), json!("Frail Mycena"), feral)];
         assert_eq!(looted.iter().map(what).collect::<Vec<_>>(), kills);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_loots_the_kill_of_its_last_volley_which_its_last_look_still_listed_as_a_target() {
+        // One gun fires two volleys of a slug, two guns one volley of two, and the last slug destroys the target.
+        for game in [range(&[[0.0, 14_000.0, 0.0]]), two_guns(&[[0.0, 14_000.0, 0.0]])] {
+            let mut game = game;
+            game.npcs[0].hull = 250.0;
+            let fields = json!({"max_shots": 2, "loot_kills": true, "hop_trigger_m": 9_000.0});
+            let (out, shots, log) = drill_and_log(&mut game, fields, RunOptions::default()).await;
+            let out = out.unwrap();
+            let left = decisions(&log, "kill_not_looted");
+            assert_eq!((&out["kills"], &out["looted"]), (&json!(1), &json!(1)), "{out} {left:?}");
+            assert_eq!(game.looted, ["wreck-of-npc-1"]);
+            assert_eq!(shots.iter().filter(|shot| shot["kill"] == true).count(), 1, "{shots:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
