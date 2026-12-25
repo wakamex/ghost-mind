@@ -3664,6 +3664,7 @@ fn cmd_overlay(action: OverlayCommand) -> Result<()> {
                         "effective_limits": {
                             "player_clearance_m": effective.player_clearance_m,
                             "keep_distance": effective.keep_distance,
+                            "cast_clearance_m": effective.cast_clearance_m,
                             "max_shell_injuries": effective.max_shell_injuries,
                             "overheat_margin_k": effective.overheat_margin_k,
                         },
@@ -3679,9 +3680,11 @@ fn cmd_overlay(action: OverlayCommand) -> Result<()> {
                 &sha[..12]
             );
             println!(
-                "Effective tightened limits: player_clearance={:.0} m ({}), max_shell={:.1}, overheat_margin={:.1} K",
+                "Effective tightened limits: player_clearance={:.0} m ({}), cast_clearance={:.0} m, max_shell={:.1}, \
+                 overheat_margin={:.1} K",
                 effective.player_clearance_m,
                 if effective.keep_distance { "at all times" } else { "while the Leap is not ready" },
+                effective.cast_clearance_m,
                 effective.max_shell_injuries,
                 effective.overheat_margin_k
             );

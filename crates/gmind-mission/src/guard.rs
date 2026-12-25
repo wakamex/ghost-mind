@@ -1058,6 +1058,7 @@ mod tests {
             json!({"castable": true, "arrival": 1.0, "landing_spread": 5000.0, "fuel_short": false}),
         );
         client.set_default("cast_plot", json!({"ok": true}));
+        client.set_default("list_ships", json!({"ships": []}));
         for _ in 0..3 {
             client.push_reply(
                 "get_cast_status",
@@ -1098,6 +1099,7 @@ mod tests {
         for command in ["cast_plot", "cast_abort", "cast_commit"] {
             client.set_default(command, json!({"ok": true}));
         }
+        client.set_default("list_ships", json!({"ships": []}));
         for _ in 0..2 {
             client.push_reply(
                 "get_cast_status",

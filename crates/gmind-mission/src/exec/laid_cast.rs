@@ -9,7 +9,7 @@
 use crate::daemon::LIGHT_SECOND_M;
 use crate::exec::ExecContext;
 use crate::exec::cast::{
-    emit_cast_completed_decision, ensure_fuel_for_return, fly_instead_of_cast, landing_failure,
+    emit_cast_completed_decision, ensure_fuel_for_return, fly_instead_of_cast, landing_failure, leave_behind,
     surroundings_listed, watch_cast,
 };
 use crate::exec::leap::LONGEST_LOOK_M;
@@ -18,7 +18,7 @@ use crate::exec::pace::{FIRST_OBJECT, Patience, due_in, up_to};
 use crate::exec::route::come_to_rest;
 use crate::resolve::{count_cargo_qty, parse_vec3};
 use crate::runner::RunOptions;
-use crate::safety::{SafetySnapshot, list_ships};
+use crate::safety::{NearbyShipSummary, SafetyLimits, SafetySnapshot, is_flown_by_another, list_ships};
 use anyhow::{Context, Result, bail};
 use ghost_world::cast::{
     CastQuoteVerdict, HOP_MIN_M, LAID_CAST_SURE, evaluate_cast_quote, evaluate_hop_quote, laid_cast_chance,
@@ -34,6 +34,9 @@ const TORCHES: usize = 3;
 /// A ship nearer than this might lie in the ring: ten times as far as the Torches lay. A fitted cast took one 38 m away
 /// along, and none from 346 m on.
 pub(crate) const BESIDE_M: f64 = 500.0;
+/// Error of a cast that would start nearer than [its clearance](SafetyLimits::cast_clearance_m) to somebody whom it does
+/// not take along.
+pub(crate) const TOO_NEAR: &str = "is too near for a cast";
 /// Seconds in which a laid cast forms after its charge, before the ship is gone: 7.1 to 7.9 in 17 casts.
 pub(crate) const FORMS_S: f64 = 7.2;
 /// Looks while the Emitters settle, and while the cast is under way.
@@ -206,7 +209,8 @@ async fn by_gates(client: &mut impl GhostClient, query: Value) -> Result<Vec<u64
 }
 
 /// Lays the Torches round the ship at rest, once all is known that has to be before they are gone. Flies aside
-/// first when something is in the line of the cast. Returns the state of the ship at the place where it laid them.
+/// first when somebody is too near or something is in the line of the cast. Returns the state of the ship at the place
+/// where it laid them.
 async fn lay(
     client: &mut impl GhostClient,
     goal: &Goal,
@@ -217,7 +221,17 @@ async fn lay(
     let label = &goal.label;
     let mut left: Vec<Vec3> = Vec::new();
     let order = loop {
-        let (order, is_clear) = ready_to_lay(client, goal, &from, along, ctx).await?;
+        let ready = ready_to_lay(client, goal, &from, along, ctx).await;
+        if along.is_empty()
+            && left.len() < FLIGHTS_ASIDE
+            && let Err(refused) = &ready
+            && refused.to_string().contains(TOO_NEAR)
+        {
+            leave_behind(client, &mut left, ctx).await.with_context(|| refused.to_string())?;
+            from = come_to_rest(client, ctx).await?;
+            continue;
+        }
+        let (order, is_clear) = ready?;
         if is_clear {
             break order;
         }
@@ -292,7 +306,7 @@ async fn ready_to_lay(
     if !stays {
         check_way_back(client, goal, from, quoted_m, left, ctx.options).await?;
     }
-    check_company(client, label, along).await?;
+    check_company(client, label, along, &ctx.limits).await?;
     if is_clear && let Some(ref sink) = ctx.options.log {
         let plan = json!({"destination": label, "landing_spread_m": quoted_m, "room_m": room_m,
             "chance": chance, "torches_left": left, "along": along});
@@ -382,13 +396,33 @@ async fn check_way_back(
     ensure_fuel_for_return(client, label, 0.0, per_cast_kg, casts, from.fuel, options).await
 }
 
-/// The ships beside this one that a cast might take along, the nearest first.
-pub(crate) async fn ships_beside(client: &mut impl GhostClient) -> Result<Vec<Value>> {
+/// The ships nearer than `within_m`, the nearest first.
+pub(crate) async fn ships_near(client: &mut impl GhostClient, within_m: f64) -> Result<Vec<Value>> {
     let listed = list_ships(client).await?;
     let mut ships = listed["ships"].as_array().cloned().unwrap_or_default();
-    ships.retain(|ship| distance_m(ship) < BESIDE_M);
+    ships.retain(|ship| distance_m(ship) < within_m);
     ships.sort_by(|a, b| distance_m(a).total_cmp(&distance_m(b)));
     Ok(ships)
+}
+
+/// The first of the ships within [its clearance](SafetyLimits::cast_clearance_m) that is [too near](TOO_NEAR) for a cast
+/// which takes those in `along`. Neither the payload that the game quotes counts, because it can be late, nor their
+/// shield, which holds them in place, because it can drop while the cast charges.
+pub(crate) fn too_near<'a>(ships: &'a [Value], along: &[String], limits: &SafetyLimits) -> Option<&'a Value> {
+    unnamed(ships.iter().filter(|ship| is_flown_by_another(ship, limits.self_character_id)), along)
+}
+
+/// Why no cast starts beside a ship that is [too near](too_near).
+pub(crate) fn keeps_away(ship: &Value, limits: &SafetyLimits) -> String {
+    let (name, away_m, clear_m) = (name_of(ship), distance_m(ship), limits.cast_clearance_m);
+    let rule = format!("a cast keeps {clear_m:.0} m from everybody it does not take along");
+    format!("{name} {TOO_NEAR}: {away_m:.0} m away, and {rule}")
+}
+
+/// What to call a ship: by its pilot, or by its own name when nobody flies it.
+pub(crate) fn name_of(ship: &Value) -> String {
+    let name = NearbyShipSummary::read(ship).name;
+    if name.is_empty() { "a ship".to_owned() } else { name }
 }
 
 pub(crate) fn distance_m(ship: &Value) -> f64 {
@@ -401,8 +435,8 @@ fn is_called(ship: &Value, name: &str) -> bool {
 }
 
 /// The first of these ships that is not named in `along`.
-pub(crate) fn unnamed<'a>(ships: &'a [Value], along: &[String]) -> Option<&'a Value> {
-    ships.iter().find(|ship| !along.iter().any(|name| is_called(ship, name)))
+pub(crate) fn unnamed<'a>(ships: impl IntoIterator<Item = &'a Value>, along: &[String]) -> Option<&'a Value> {
+    ships.into_iter().find(|ship| !along.iter().any(|name| is_called(ship, name)))
 }
 
 /// The first in `along` who is not among these ships.
@@ -423,7 +457,7 @@ pub(crate) async fn has_come_along(
     }
     let wait = up_to(FIRST_OBJECT, options.poll_interval);
     let mut patience = Patience::new(3, wait);
-    while let Some(name) = missing(&ships_beside(client).await?, along) {
+    while let Some(name) = missing(&ships_near(client, BESIDE_M).await?, along) {
         if !patience.wait(client, &["object_added"], wait).await {
             bail!("{name} {LEFT_BEHIND} to {label}");
         }
@@ -431,9 +465,18 @@ pub(crate) async fn has_come_along(
     Ok(())
 }
 
-/// Refuses a cast when not exactly the ships in `along` are beside this one.
-async fn check_company(client: &mut impl GhostClient, label: &str, along: &[String]) -> Result<()> {
-    let beside = ships_beside(client).await?;
+/// Refuses a cast when not exactly the ships in `along` are beside this one, or somebody else is [too near](too_near).
+async fn check_company(
+    client: &mut impl GhostClient,
+    label: &str,
+    along: &[String],
+    limits: &SafetyLimits,
+) -> Result<()> {
+    let mut beside = ships_near(client, limits.cast_clearance_m).await?;
+    if let Some(ship) = too_near(&beside, along, limits) {
+        bail!("laid cast to {label} refused: {}", keeps_away(ship, limits));
+    }
+    beside.retain(|ship| distance_m(ship) < BESIDE_M);
     if let Some(ship) = unnamed(&beside, along) {
         let name = ship["name"].as_str().or_else(|| ship["type_name"].as_str()).unwrap_or("a ship");
         bail!(
@@ -739,6 +782,31 @@ mod tests {
                 None => assert_eq!(done.unwrap()["along"], json!(["Barge"])),
                 Some(why) => assert!(done.unwrap_err().to_string().contains(why)),
             }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn torches_are_laid_far_from_everybody_whom_the_cast_does_not_take_along() {
+        fn stay_beside(game: &mut LeapGame) {
+            game.players = vec![("Stranger", add(game.position, [0.0, 1_000.0, 0.0]), [0.0; 3])];
+        }
+        let mut game = ship();
+        stay_beside(&mut game);
+        cast(&mut game, NEXT, &[], &options()).await.unwrap();
+        assert_eq!((game.laid.laid.len(), game.engaged.len()), (1, 1));
+        assert!(game.beside_m[0] > 11_000.0, "laid {:.0} m from the other one", game.beside_m[0]);
+
+        // Nobody is left behind who is to come along, and nobody can be left behind who follows.
+        for (along, follows, flights) in [(["Barge"].as_slice(), false, 0), (&[], true, FLIGHTS_ASIDE)] {
+            let mut game = ship();
+            stay_beside(&mut game);
+            game.laid.hulls = along.iter().map(|name| (*name, 15.0)).collect();
+            if follows {
+                game.later = (0..800).map(|n| (0.5 * f64::from(n), stay_beside as fn(&mut LeapGame))).collect();
+            }
+            let err = format!("{:#}", cast(&mut game, NEXT, along, &options()).await.unwrap_err());
+            assert!(err.contains("Stranger is too near for a cast: 1000 m away"), "{err}");
+            assert_eq!((game.laid.torches, game.flown_from.len()), (6, flights), "{err}");
         }
     }
 

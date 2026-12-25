@@ -941,6 +941,7 @@ async fn sigils_cold_space_escape_steps_inward_when_outer_rings_cross_system_edg
     use ghost_world::safety_filter::WorldState;
 
     let mut client = MockClient::new();
+    client.set_default("list_ships", json!({"ships": []}));
     // 300 Gm crosses system edge, 200 Gm has Caustics miss risk, 100 Gm quotes clean.
     client.push_reply(
         "get_cast_quote",

@@ -500,6 +500,8 @@ pub(crate) struct LeapGame {
     pub snag: Option<(Vec3, f64)>,
     /// The players whose ships casts took along.
     pub carried: Vec<&'static str>,
+    /// How near the nearest ship was that a player flew when each cast was committed or laid.
+    pub beside_m: Vec<f64>,
     /// How long after a plot the game weighs the ship and what would come along, when it does next, and what it found.
     pub weighs_after_s: f64,
     weighs_s: f64,
@@ -563,6 +565,8 @@ pub(crate) struct LeapGame {
     pub names: Vec<(f64, String)>,
     /// What some of the `players` call their ships.
     pub called: Vec<(&'static str, &'static str)>,
+    /// Those of the `players` whose ships nobody flies.
+    pub adrift: Vec<&'static str>,
     pub other_ship: Option<OwnShip>,
     /// When the pilot changes ships by hand.
     pub boards_s: Vec<f64>,
@@ -842,6 +846,7 @@ impl LeapGame {
             cover_breaks: 1.0,
             snag: None,
             carried: Vec::new(),
+            beside_m: Vec::new(),
             weighs_after_s: 3.0,
             weighs_s: f64::INFINITY,
             weighed_kg: None,
@@ -865,6 +870,7 @@ impl LeapGame {
             ship,
             names: Vec::new(),
             called: Vec::new(),
+            adrift: Vec::new(),
             other_ship: None,
             boards_s: Vec::new(),
             fuel_unknown_s: f64::NEG_INFINITY,
@@ -1219,6 +1225,12 @@ impl LeapGame {
             "off_rad": self.off_line_rad(),
             "circle_rad": CIRCLE_RAD
         })
+    }
+
+    /// How near the nearest ship is that a player flies.
+    fn nearest_m(&self) -> f64 {
+        let flown = self.players_now().filter(|(name, _)| !self.adrift.contains(name));
+        flown.map(|(_, place)| norm(sub(place, self.position))).fold(f64::INFINITY, f64::min)
     }
 
     /// Those of the `ships` that a cast takes along.
@@ -1791,13 +1803,15 @@ impl LeapGame {
             "list_ships" if !(self.players.is_empty() && self.raiders.is_empty() && self.laid.hulls.is_empty() && self.npcs.is_empty()) => {
                 let players = self.players_now().map(|(name, place)| {
                     let distance = norm(sub(place, self.position));
-                    let ship = self.called.iter().find(|(pilot, _)| *pilot == name).map(|(_, ship)| ship);
-                    json!({"ball_id": name, "name": ship, "pilot_name": name, "pilot_id": pilot_id(name), "npc": false,
-                        "distance": distance, "speed": null, "attacking_me": self.attackers.contains(&name),
-                        "type_name": "Assembly"})
+                    let ship = self.called.iter().find(|(pilot, _)| *pilot == name).map(|(_, ship)| *ship);
+                    let is_flown = !self.adrift.contains(&name);
+                    let (ship, pilot) = if is_flown { (ship, Some(name)) } else { (Some(name), None) };
+                    json!({"ball_id": name, "name": ship, "pilot_name": pilot, "pilot_id": pilot.map(pilot_id),
+                        "npc": false, "distance": distance, "speed": null,
+                        "attacking_me": self.attackers.contains(&name), "type_name": "Assembly"})
                 });
                 let hulls = self.laid.hulls.iter().map(|(name, distance)| {
-                    json!({"ball_id": name, "name": name, "pilot_name": null, "npc": false,
+                    json!({"ball_id": name, "name": name, "pilot_name": null, "pilot_id": null, "npc": false,
                         "distance": distance, "speed": 0.0, "attacking_me": false, "type_name": "Assembly"})
                 });
                 let raiders = self.now_at(&self.raiders).map(|(kind, place)| {
@@ -1885,6 +1899,7 @@ impl LeapGame {
                     self.jumped_s = None;
                 }
                 self.laid.laid.push((self.time_s, ship_speed, point));
+                self.beside_m.push(self.nearest_m());
                 self.laid.torches -= self.laid.lays;
                 // A ship that leaves the system stays where it is until its jump, unless its cast breaks right away.
                 let short = add(self.position, [0.0, 0.0, if self.laid.fails == Some("broke") { 1.0e4 } else { 0.0 }]);
@@ -2036,6 +2051,7 @@ impl LeapGame {
                 self.landing = Some((self.time_s + charge_s + FORMS_S + TRANSIT_S, point));
                 self.fuel_kg -= CAST_FUEL_KG;
                 self.casts.push(point);
+                self.beside_m.push(self.nearest_m());
                 json!({"committed": true, "charge_s": charge_s})
             }
             "cast_abort" if matches!(self.cast_phase(), Some((past, left_s)) if past != "charge" && left_s > 0.0) => {

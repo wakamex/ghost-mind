@@ -6,6 +6,7 @@ use crate::exec::cast::{FORMS_S, surroundings_listed, watch_cast};
 use crate::exec::dock::{FuelWanted, execute_refuel, see_emptied};
 use crate::exec::escape::{break_off, check_stop_or_combat_signal};
 use crate::exec::flight::{fly_object_guarded, fly_point_guarded, wait_for_flight_unsuppressed};
+use crate::exec::laid_cast::{keeps_away, ships_near, too_near};
 use crate::exec::leap::{Around, LONGEST_LOOK_M, LeapLeg, LegState, coast_tau_s, look_around};
 use crate::exec::pace::{Patience, SOON, Trend, arrival_due, coast_due};
 use crate::exec::repair::repair_hull;
@@ -636,7 +637,7 @@ pub async fn travel_point_multihop(
 pub(crate) const FLIGHTS_ASIDE: usize = 2;
 /// How near it comes to the place it flies to. There it still coasts at some 2 km/s, but it is out of the way, and it
 /// can turn for its cast meanwhile.
-const ASIDE_GAP_M: f64 = 10_000.0;
+pub(crate) const ASIDE_GAP_M: f64 = 10_000.0;
 
 /// Flies as far as the game looks, out of the `line` of a cast. Takes the free way that is most square to that line,
 /// to all that stands around the ship, and to the way it came from the last of the places it `left`. Fails with
@@ -654,13 +655,45 @@ pub(crate) async fn fly_aside(
     let Around { free, blocked } = look_around(client, LONGEST_LOOK_M).await?;
     let shut = || blocked.iter().map(|(way, _)| *way).chain(line).chain(came);
     let along_one = |way: Vec3| shut().map(|other| dot(way, other).abs()).fold(0.0, f64::max);
-    let places = free.into_iter().map(|way| (along_one(way), add(here, scale(way, LONGEST_LOOK_M))));
-    let open = places.filter(|(_, place)| ctx.options.check_destination(from.solar_system_id, *place).is_ok());
-    let aside = open.min_by(|a, b| a.0.total_cmp(&b.0));
-    let (_, place) = aside.ok_or_else(|| NoWay("no way around the ship is free".into()))?;
-    if let Some(ref sink) = ctx.options.log {
-        sink.write("decision", "cast_way_blocked", json!({"via": place, "by": "flight"}));
-    }
+    let place = end_of_best(from, here, free, LONGEST_LOOK_M, along_one, ctx.options)?;
+    ctx.options.log_decision("cast_way_blocked", json!({"via": place, "by": "flight"}));
+    leap_near(client, place, ctx).await
+}
+
+/// Flies `far_m` away from somebody in the direction `toward`, on the free way that leads away from them the most. So
+/// two ships that both leave the other behind part. Fails with [`NoWay`] when no such way is free.
+pub(crate) async fn fly_away(
+    client: &mut impl GhostClient,
+    from: &SafetySnapshot,
+    toward: Vec3,
+    far_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    let here = from.position.context("ship position unavailable")?;
+    // A Leap can end some km farther on.
+    let mut free = look_around(client, 2.0 * far_m).await?.free;
+    free.retain(|way| dot(*way, toward) < 0.0);
+    let place = end_of_best(from, here, free, far_m, |way| dot(way, toward), ctx.options)?;
+    leap_near(client, place, ctx).await
+}
+
+/// Where the one of these `free` ways from `here` leads after `far_m` that `costs` least.
+fn end_of_best(
+    from: &SafetySnapshot,
+    here: Vec3,
+    free: Vec<Vec3>,
+    far_m: f64,
+    costs: impl Fn(Vec3) -> f64,
+    options: &RunOptions,
+) -> Result<Vec3> {
+    let places = free.into_iter().map(|way| (costs(way), add(here, scale(way, far_m))));
+    let open = places.filter(|(_, place)| options.check_destination(from.solar_system_id, *place).is_ok());
+    let best = open.min_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(best.ok_or_else(|| NoWay("no way around the ship is free".into()))?.1)
+}
+
+/// Flies to near `place`, to which the way is free.
+async fn leap_near(client: &mut impl GhostClient, place: Vec3, ctx: &mut ExecContext<'_>) -> Result<()> {
     let pass = Pass { ball_id: None, beside_m: 0.0, reach_m: ASIDE_GAP_M, is_free: true };
     travel(client, &spot(place), ASIDE_GAP_M, Some(pass), None, ctx).await?;
     Ok(())
@@ -1448,6 +1481,11 @@ pub async fn execute_static_cast(
         let _ = client.call("cast_abort", json!({})).await;
         bail!("static_cast did not report inside && ready before timeout");
     }
+    let near = ships_near(client, ctx.limits.cast_clearance_m).await?;
+    if let Some(ship) = too_near(&near, &[], &ctx.limits) {
+        let _ = client.call("cast_abort", json!({})).await;
+        bail!("static_cast refused: {}", keeps_away(ship, &ctx.limits));
+    }
 
     let commit = client.call("cast_commit", json!({})).await?;
     let mut arrival = Value::Null;
@@ -1504,6 +1542,7 @@ pub fn safe_unit_toward(from: Vec3, to: Vec3) -> Vec3 {
 mod tests {
     use super::*;
     use crate::exec::leap_game::LeapGame;
+    use crate::overlay::LocalOverlay;
     use crate::safety::list_ships;
     use gmind_client::MockClient;
     use std::time::Duration;
@@ -1689,6 +1728,49 @@ mod tests {
         let mut calls = client.history().iter().map(|call| call.command.as_str());
         assert!(calls.any(|command| command == "cast_commit"));
         assert_eq!(calls.filter(|command| *command == "get_vitals").count(), 2, "looks while it charges and forms");
+
+        // It has to start right there, so nobody else may be near, friend or not.
+        let pal = json!({"ball_id": "77", "type_name": "Assembly", "npc": false, "pilot_id": 9_001,
+            "pilot_name": "Pal", "distance": 900.0});
+        let overlay = "[[pilot_profiles]]\nname = \"Pal\"\ntier = \"friend\"";
+        ctx.limits = toml::from_str::<LocalOverlay>(overlay).unwrap().tighten_limits(ctx.limits.clone());
+        client.set_default("list_ships", json!({"ships": [pal]}));
+        client.set_default("get_cast_status", json!({"static": {"inside": true, "ready": true, "refused": null}}));
+        client.set_default("cast_abort", json!({"ok": true}));
+        let refused = execute_static_cast(&mut client, &target, &mut ctx).await.unwrap_err();
+        assert!(refused.to_string().contains("Pal is too near for a cast: 900 m away"), "{refused}");
+        let count = |name: &str| client.history().iter().filter(|call| call.command == name).count();
+        assert_eq!((count("cast_commit"), count("cast_abort")), (1, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_ships_that_leave_each_other_part() {
+        let here = [500_000.0, 0.0, 0.0];
+        let opts = RunOptions::default();
+        let behind = |toward: Vec3, far_m: f64, radius_m: f64| (add(here, scale(toward, -far_m)), radius_m);
+        // How far behind each ship, as seen from the other one, a rock with a radius of 3 km stands.
+        for rock_m in [None, Some(10_000.0), Some(17_000.0)] {
+            let mut ends = Vec::new();
+            for toward in [[0.0, 1.0, 0.0], [0.0, -1.0, 0.0]] {
+                let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+                (game.rock, game.sunny_k) = (rock_m.map(|far_m| behind(toward, far_m, 3_000.0)), 200.0);
+                let snap = read_safety_snapshot(&mut game, &opts.limits).await.unwrap();
+                fly_away(&mut game, &snap, toward, 12_600.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+                game.pass(15.0).await;
+                let (flown, far_m) = (sub(game.position, here), norm(sub(game.position, here)));
+                assert_eq!(dot(flown, toward) < -0.99 * far_m, rock_m.is_none(), "{flown:?} with {rock_m:?}");
+                ends.push(game.position);
+            }
+            let apart_m = norm(sub(ends[0], ends[1]));
+            assert!(apart_m > 12_000.0, "{apart_m:.0} m apart with {rock_m:?}");
+        }
+        // Beside a rock so big that nothing leads away from the other one, they might both take the same way.
+        let toward = [0.0, 1.0, 0.0];
+        let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+        (game.rock, game.sunny_k) = (Some(behind(toward, 10_000.0, 9_800.0)), 200.0);
+        let snap = read_safety_snapshot(&mut game, &opts.limits).await.unwrap();
+        let refused = fly_away(&mut game, &snap, toward, 12_600.0, &mut ExecContext::new(0.0, &opts)).await;
+        assert!(refused.unwrap_err().is::<NoWay>() && game.flown_from.is_empty());
     }
 
     #[test]

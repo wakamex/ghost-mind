@@ -45,6 +45,9 @@ pub struct SafetyLimits {
     /// Whether distances decide even while the Leap could get the ship away, because the pilot's overlay
     /// asks for more distance than the default.
     pub keep_distance: bool,
+    /// How far in metres from every ship that somebody else flies a cast starts that is not to take them along. A cast
+    /// takes along whoever is right beside the ship, and nobody can take it back once its charge is over.
+    pub cast_clearance_m: f64,
     /// Whether raiders who could kill the ship before a cast gets it away are a reason to leave even before they
     /// attack. Only for a harvest that has not cut anything yet, and for steps that extract, take or loot.
     pub flee_raiders: bool,
@@ -100,6 +103,7 @@ impl Default for SafetyLimits {
         Self {
             player_clearance_m: 25_000.0,
             keep_distance: false,
+            cast_clearance_m: 2_500.0,
             flee_raiders: false,
             stands_raiders: false,
             max_shell_injuries: 30.0,
@@ -195,6 +199,17 @@ const SHIP_DETAILS: [&str; 7] = ["name", "npc", "owner_id", "owner_name", "pilot
 /// there. The entry then has no type, and `npc: false` and a missing pilot mean nothing.
 pub(crate) fn is_told(entry: &Value) -> bool {
     entry["type_name"].as_str().is_some_and(|kind| !kind.trim().is_empty())
+}
+
+/// Whether somebody else than the character `me` flies the ship of this entry of `list_ships`, for all that is known. An
+/// empty hull has no pilot, and our own other hulls may still name us as theirs. A ship of which the game does not tell
+/// what it is may be a player's: of those within 100 km in five days of logs 47 were, 46 were raiders, which all
+/// attacked, and none was an empty hull.
+pub(crate) fn is_flown_by_another(entry: &Value, me: Option<u64>) -> bool {
+    let is_empty = is_told(entry) && entry.get("pilot_id").is_some_and(Value::is_null);
+    let (pilot_id, owner_id) = (character_id(&entry["pilot_id"]), character_id(&entry["owner_id"]));
+    let is_ours = me.is_some() && (pilot_id == me || owner_id == me && pilot_id.is_none());
+    entry["npc"] != true && !is_empty && !is_ours
 }
 
 /// Fills in what a reply to `list_ships` leaves out of the ships in `known`, and adds those it tells of.
@@ -2045,25 +2060,11 @@ pub fn snapshot_from_values(
         if !summary.ball_id.is_empty() && Some(&summary.ball_id) == ship_ball_id.as_ref() {
             continue;
         }
-        // Ignore unpiloted empty hulls (e.g. parked depot hulls with explicit `"pilot_id": null`)
-        // and our own second owned hulls (e.g. a parked crowned-Shell hull reporting
-        // `pilot_id == self_character_id` or `owner_id == self_character_id`), unless actively
-        // targeting or attacking us. A ship of which the game does not tell what it is may be a player's: of those
-        // within 100 km in five days of logs 47 were, 46 were raiders, which all attacked, and none was an empty hull.
-        let unpiloted = is_told(entry) && entry.get("pilot_id").is_some_and(Value::is_null);
-        let (entry_pilot_id, entry_owner_id) = (character_id(&entry["pilot_id"]), character_id(&entry["owner_id"]));
-        let is_own_hull = self_char_id.is_some_and(|me| {
-            entry_pilot_id == Some(me)
-                || (entry_owner_id == Some(me) && (unpiloted || entry_pilot_id.is_none()))
-        });
         let is_aggressive = summary.attacking_me || summary.targeting_me;
         if is_aggressive && !limits.is_partner(&summary) {
             aggressors.push(summary.clone());
         }
-        // Treat unknown `npc` (null/absent) conservatively as a potential player ship,
-        // but skip unpiloted empty hulls (`pilot_id: null`) and our own character's other hulls
-        // when not aggressive.
-        if !summary.npc && ((!unpiloted && !is_own_hull) || is_aggressive) {
+        if is_flown_by_another(entry, self_char_id) || is_aggressive && !summary.npc {
             all_players.push(summary.clone());
             if summary.distance_m <= limits.player_clearance_m {
                 nearby_players.push(summary);
@@ -3436,6 +3437,23 @@ tier = "hunter"
             let attacker = &snap.aggressors[0];
             assert_eq!((attacker.npc, attacker.label(), attacker.distance_m), (true, "Husk", 8_600.0), "{of_daemon}");
             assert_eq!(snap.raid.unwrap().raiders, snap.aggressors, "{of_daemon}");
+        }
+    }
+
+    #[test]
+    fn a_ship_counts_as_flown_by_somebody_else_until_the_game_tells_otherwise() {
+        const ME: u64 = 777_001;
+        for (what, entry, is_flown) in [
+            ("a player", json!({"type_name": "Assembly", "npc": false, "pilot_id": 9_001, "owner_id": 9_001}), true),
+            ("somebody in one of our hulls", json!({"type_name": "Assembly", "pilot_id": 9_001, "owner_id": ME}), true),
+            ("an empty hull", json!({"type_name": "Assembly", "npc": false, "pilot_id": null, "owner_id": 9_001}), false),
+            ("another hull of ours", json!({"type_name": "Assembly", "npc": false, "pilot_id": ME}), false),
+            ("one of ours that the game says little of", json!({"npc": false, "owner_id": ME}), false),
+            ("a raider", json!({"type_name": "Husk", "npc": true, "pilot_id": null}), false),
+            ("a ship without details", json!({"type_name": "", "npc": false, "pilot_id": null, "owner_id": 0}), true),
+            ("one of which nothing is known", json!({"type_name": null, "npc": null, "pilot_id": null}), true),
+        ] {
+            assert_eq!(is_flown_by_another(&entry, Some(ME)), is_flown, "{what}");
         }
     }
 

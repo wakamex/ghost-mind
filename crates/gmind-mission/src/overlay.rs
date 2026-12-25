@@ -140,6 +140,9 @@ pub struct HullBox {
 pub struct LocalOverlay {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_player_clearance_m: Option<f64>,
+    /// A larger distance than the default at which a cast starts from ships that it does not take along.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_cast_clearance_m: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_shell_injuries: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -216,6 +219,11 @@ impl LocalOverlay {
         {
             base.keep_distance |= clearance > base.player_clearance_m;
             base.player_clearance_m = base.player_clearance_m.max(clearance);
+        }
+        if let Some(clearance) = self.min_cast_clearance_m
+            && clearance.is_finite()
+        {
+            base.cast_clearance_m = base.cast_clearance_m.max(clearance);
         }
         if let Some(shell) = self.max_shell_injuries
             && shell.is_finite()
@@ -527,6 +535,7 @@ pub fn starter_overlay_toml() -> &'static str {
      \n\
      # A larger distance than this also counts while the Leap could get the ship away.\n\
      # min_player_clearance_m = 25000.0\n\
+     # min_cast_clearance_m = 2500.0\n\
      # max_shell_injuries = 30.0\n\
      # min_overheat_margin_k = 50.0\n\
      \n\
@@ -588,6 +597,11 @@ radius_m = 25000.0
         assert_eq!(tightened.max_shell_injuries, 15.0);
         // 10 K is looser than default 50 K margin, so default 50 K must be preserved.
         assert_eq!(tightened.overheat_margin_k, 50.0);
+        assert_eq!(tightened.cast_clearance_m, 2_500.0);
+        for (asked, clearance_m) in [("4000.0", 4_000.0), ("1000.0", 2_500.0), ("inf", 2_500.0), ("nan", 2_500.0)] {
+            let overlay: LocalOverlay = toml::from_str(&format!("min_cast_clearance_m = {asked}")).unwrap();
+            assert_eq!(overlay.tighten_limits(SafetyLimits::default()).cast_clearance_m, clearance_m, "{asked}");
+        }
 
         let hit = overlay.check_destination(30000001, [12_200.0, 0.0, 0.0]);
         assert!(hit.unwrap().contains("Known Camp"));
