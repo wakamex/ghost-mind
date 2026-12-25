@@ -1,7 +1,8 @@
 //! Zero-signup NIP-17 / NIP-44 / NIP-59 intra-tribe communication bridge for `gmind`.
 //!
 //! Security boundary:
-//! - Incoming messages are decrypted and verified against `[[peers]]` in local `roster.toml`.
+//! - Incoming messages are decrypted and verified against `[[peers]]` in local `roster.toml` and, for
+//!   whoever goes by the chain, against the [`tribe`] that the chain tells.
 //! - Unknown or revoked senders are silently dropped before reaching `inbox.ndjson` or hooks.
 //! - Messages are strictly data-only (`untrusted_body`): they never execute missions, modify
 //!   `overlay.toml`, or widen permissions. A mission in one waits in [`offers`] until we accept it.
@@ -11,14 +12,19 @@
 //!   sender or shared roster.
 //! - Self-authored NIP-17 copies (`rumor.pubkey == our_pubkey`) never invoke hooks.
 
+mod chain;
+pub mod claim;
 pub mod config;
 pub mod copilot;
 pub mod envelope;
+mod hello;
 mod missed;
 pub mod offers;
 pub mod room;
 pub mod ship;
+pub mod tribe;
 
+pub use claim::{Claim, ClaimedKey, Proof};
 pub use config::{
     COMMS_NSEC_DPAPI_ENTROPY, CommsConfig, DEFAULT_MAX_SEEN_RUMORS,
     DEFAULT_SEND_RATE_LIMIT_PER_MIN, DEFAULT_STARTER_RELAYS, DEFAULT_WAKE_RATE_LIMIT_PER_MIN,
@@ -33,6 +39,7 @@ pub use envelope::{
 pub use offers::{Offer, accept_offer, decline_offer, waiting_offers};
 pub use room::{Member, Room, our_room};
 pub use ship::{REPORT_EVERY, Viewer, share_ship, ship_viewers, show_ship, unshare_ship};
+pub use tribe::{Joined, join, joined, keep_proof, leave, new_claim, shut_out};
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::future::join_all;
@@ -40,6 +47,7 @@ use futures_util::stream::{self, TryStreamExt};
 use gmind_client::secret_file::{read_sealed_secret, write_sealed_secret};
 use gmind_mission::{PeerEntry, PeerKind, TribeRoster, load_roster_from};
 use missed::Missed;
+use tribe::People;
 pub use nostr::prelude::PublicKey;
 use nostr::nips::nip59::{GiftWrapBuilder, UnwrappedGift};
 use nostr::prelude::{
@@ -54,7 +62,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::time::Duration;
+use tokio::sync::{Notify, mpsc};
 use zeroize::Zeroizing;
 
 /// Output returned by `init_comms`.
@@ -111,6 +121,9 @@ pub struct SyncReport {
     pub added: usize,
     /// The relays that did not tell everything, and why. The next sync asks them for the rest.
     pub not_synced: BTreeMap<RelayUrl, String>,
+    /// Why this could not tell who is in our tribe now. Until the next sync it goes by what it knew before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tribe_not_told: Option<String>,
 }
 
 /// Output returned by `read_inbox`.
@@ -119,6 +132,9 @@ pub struct InboxQueryReport {
     pub synced_new: usize,
     /// The relays that did not tell everything, and why. The next sync asks them for the rest.
     pub not_synced: BTreeMap<RelayUrl, String>,
+    /// Why this could not tell who is in our tribe now. Until the next sync it goes by what it knew before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tribe_not_told: Option<String>,
     pub total_lines: u64,
     pub returned: usize,
     pub unread_cursor: Option<u64>,
@@ -154,7 +170,8 @@ pub struct WatchOptions {
 /// Outcome of processing one decrypted NIP-17 inner rumor against `roster` and `seen`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IngestOutcome {
-    /// Sender is not an unrevoked `[[peers]]` entry in `roster.toml` (silently dropped).
+    /// We do not know the sender: neither by an unrevoked `[[peers]]` entry in `roster.toml` nor by the chain
+    /// (silently dropped).
     DroppedUntrusted,
     /// Inner rumor ID was already recorded in `SeenRumors`.
     Duplicate,
@@ -392,6 +409,21 @@ impl Relays {
         (members.iter().map(|member| newest_list(&found, member).cloned()).collect(), silent)
     }
 
+    /// Asks them for the messages to us that they got since they last told everything.
+    async fn untold(&self, keys: &Keys, seen: &SeenRumors) -> Told {
+        let mut told = Told { rumors: Vec::new(), synced: Vec::new(), not_synced: self.down.clone() };
+        let (reached, now_s) = (self.client.relays().await, now_unix_secs());
+        let answers = reached.iter().map(|(url, relay)| stored_rumors(relay, keys, seen.untold_since(url, now_s)));
+        for (url, (rumors, end)) in reached.keys().cloned().zip(join_all(answers).await) {
+            told.rumors.extend(rumors);
+            match end {
+                Ok(()) => told.synced.push((url, now_s)),
+                Err(why) => _ = told.not_synced.insert(url, format!("{why:#}")),
+            }
+        }
+        told
+    }
+
     /// Hands an event to these relays, and tells which of them took it.
     async fn publish(
         &self,
@@ -408,6 +440,27 @@ impl Relays {
             failed: down.chain(sent.failed).collect(),
         })
     }
+}
+
+/// The way to some people.
+struct Way {
+    /// Those of our relays and of theirs that can be reached.
+    relays: Relays,
+    ours: Vec<RelayUrl>,
+    /// Where each of them looks for messages. Empty when no relay has ever told us of that.
+    theirs: Vec<Vec<RelayUrl>>,
+    /// Which relays do not tell now, and why.
+    silent: BTreeMap<RelayUrl, String>,
+}
+
+async fn way_to(cfg: &CommsConfig, keys: &Keys, receivers: &[PublicKey]) -> Result<Way> {
+    let ours = parse_relays(&cfg.relays)?;
+    let mut relays = Relays::reach(keys, &ours).await?;
+    let (lists, silent) = missed::relay_lists(cfg, &relays, receivers).await?;
+    let listed = lists.iter().map(|list| list.as_ref().map(|list| listed_relays(list, &ours)).unwrap_or_default());
+    let theirs: Vec<Vec<RelayUrl>> = listed.collect();
+    relays.add(theirs.iter().flatten()).await?;
+    Ok(Way { relays, ours, theirs, silent })
 }
 
 /// What a relay has stored for this filter, and whether it said that this was all: the library itself does not tell an
@@ -483,16 +536,7 @@ struct Told {
 /// when it reaches none of them.
 async fn ask_for_untold(keys: &Keys, relays: &[RelayUrl], seen: &SeenRumors) -> Result<Told> {
     let relays = Relays::reach(keys, relays).await?;
-    let mut told = Told { rumors: Vec::new(), synced: Vec::new(), not_synced: relays.down.clone() };
-    let (reached, now_s) = (relays.client.relays().await, now_unix_secs());
-    let answers = reached.iter().map(|(url, relay)| stored_rumors(relay, keys, seen.untold_since(url, now_s)));
-    for (url, (rumors, end)) in reached.keys().cloned().zip(join_all(answers).await) {
-        told.rumors.extend(rumors);
-        match end {
-            Ok(()) => told.synced.push((url, now_s)),
-            Err(why) => _ = told.not_synced.insert(url, format!("{why:#}")),
-        }
-    }
+    let told = relays.untold(keys, seen).await;
     relays.client.disconnect().await;
     Ok(told)
 }
@@ -643,6 +687,7 @@ pub fn ingest_unwrapped_rumor(
             participants,
             missing: Vec::new(),
             strangers: Vec::new(),
+            by_chain: false,
             untrusted_body: rumor.content.clone(),
         };
         return Ok(IngestOutcome::SelfCopy(rec));
@@ -668,6 +713,7 @@ pub fn ingest_unwrapped_rumor(
         participants,
         missing: Vec::new(),
         strangers: Vec::new(),
+        by_chain: false,
         untrusted_body: rumor.content.clone(),
     };
     Ok(IngestOutcome::VerifiedIncoming(rec))
@@ -679,7 +725,7 @@ pub fn ingest_unwrapped_rumor(
 fn record(
     cfg: &CommsConfig,
     inbox_path: &Path,
-    roster: &TribeRoster,
+    people: &People,
     our_pubkey: &PublicKey,
     mut rumors: Vec<UnsignedEvent>,
     synced: Vec<(RelayUrl, u64)>,
@@ -689,9 +735,10 @@ fn record(
     SeenRumors::update(&cfg.dedup_path, DEFAULT_MAX_SEEN_RUMORS, |seen| {
         let mut added = Vec::new();
         for rumor in &rumors {
-            match ingest_unwrapped_rumor(our_pubkey, our_alias, rumor, roster, seen, now_s)? {
+            match ingest_unwrapped_rumor(our_pubkey, our_alias, rumor, &people.roster, seen, now_s)? {
                 IngestOutcome::VerifiedIncoming(mut rec) | IngestOutcome::SelfCopy(mut rec) => {
-                    room::compare(&mut rec, roster, our_alias, our_pubkey);
+                    room::compare(&mut rec, &people.roster, our_alias, our_pubkey);
+                    rec.by_chain = rec.direction == MessageDirection::In && people.knows_by_chain(&rec.npub);
                     append_inbox_record(inbox_path, &rec)?;
                     added.push(rec);
                 }
@@ -782,16 +829,17 @@ pub fn resolve_recipients(
             }
         }
         if resolved.is_empty() {
-            bail!("no active [[peers]] found in roster.toml (excluding self)");
+            bail!("there is nobody to write to: name somebody with `gmind roster peer-add`, or join your tribe with \
+                `gmind comms join`");
         }
         if resolved.len() > MAX_ROOM_PEERS {
-            bail!("a message can go to {MAX_ROOM_PEERS} people at most, and your roster has {}", resolved.len());
+            bail!("a message can go to {MAX_ROOM_PEERS} people at most, and you know {}", resolved.len());
         }
         return Ok(resolved);
     }
 
     let target = to.unwrap().trim();
-    if let Some(peer) = roster.find_active_peer_by_alias(target) {
+    if let Some(peer) = roster.find_active_peer_by_alias(target).or_else(|| tribe::called_by_chain(roster, target)) {
         let pk = parse_nostr_pubkey(&peer.npub)?;
         return Ok(vec![(peer.alias.clone(), pk)]);
     }
@@ -810,13 +858,13 @@ pub fn resolve_recipients(
     if let Ok(pk) = parse_nostr_pubkey(target) {
         return Ok(vec![(pk.to_bech32()?, pk)]);
     }
-    bail!("unknown peer \"{target}\" (not found in active [[peers]] of roster.toml and not a valid npub)")
+    bail!("you know nobody called \"{target}\", and it is no npub: `gmind comms room` lists whom you know")
 }
 
 /// How many copies of a message are under way at a time. The next one goes when a relay has answered to one of them.
 const COPIES_AT_ONCE: usize = 8;
 
-/// Sends a NIP-17/44/59 plain UTF-8 message to one peer or to everybody on the roster (`--tribe`), enforcing
+/// Sends a NIP-17/44/59 plain UTF-8 message to one person or to everybody we know (`--tribe`), enforcing
 /// the 32 KiB plaintext limit and local per-recipient send rate limits.
 ///
 /// Each copy goes to our relays and to those on the recipient's newest published list (NIP-17 kind 10050), because
@@ -832,21 +880,21 @@ pub async fn send_message(
     thread_rumor_id: Option<&str>,
     subject: Option<&str>,
 ) -> Result<SendReport> {
-    let writer = Writer::load(config_path, roster_path)?;
+    let writer = Writer::load(config_path, roster_path).await?;
     let us = writer.keys.public_key();
-    let targets = resolve_recipients(&writer.roster, &us, to, tribe)?;
+    let targets = resolve_recipients(&writer.people.roster, &us, to, tribe)?;
     let receivers: Vec<PublicKey> = targets.iter().map(|(_, pk)| *pk).collect();
     let rumor = build_private_message_rumor(us, &receivers, body, thread_rumor_id, subject)?;
     writer.send(rumor, targets).await
 }
 
-/// Sends the messages of the last day again to those who have missed them and are still on the roster, and to nobody
-/// else. Fails when somebody misses one all the same.
+/// Sends the messages of the last day again to those who have missed them and whom we still know, and to nobody else.
+/// Fails when somebody misses one all the same.
 pub async fn send_again(config_path: &Path, roster_path: &Path) -> Result<Vec<SendReport>> {
-    let writer = Writer::load(config_path, roster_path)?;
+    let writer = Writer::load(config_path, roster_path).await?;
     let (mut sent, mut lost) = (Vec::new(), Vec::new());
     for Missed { rumor, by } in missed::missed(&writer.cfg)? {
-        let alias = |pk| find_active_peer_for_pubkey(&writer.roster, pk).map(|peer| peer.alias.clone());
+        let alias = |pk| find_active_peer_for_pubkey(&writer.people.roster, pk).map(|peer| peer.alias.clone());
         let targets: Vec<_> = by.iter().filter_map(|pk| Some((alias(pk)?, *pk))).collect();
         if targets.is_empty() {
             continue;
@@ -862,20 +910,21 @@ pub async fn send_again(config_path: &Path, roster_path: &Path) -> Result<Vec<Se
     Ok(sent)
 }
 
-/// We, as those who write to people on our roster.
+/// We, as those who write to people we know.
 struct Writer {
     cfg: CommsConfig,
     keys: Keys,
-    roster: TribeRoster,
+    people: People,
 }
 
 impl Writer {
-    fn load(config_path: &Path, roster_path: &Path) -> Result<Self> {
+    async fn load(config_path: &Path, roster_path: &Path) -> Result<Self> {
         let cfg = CommsConfig::load(config_path)?;
         if cfg.relays.is_empty() {
             bail!("no relays configured in {}", config_path.display());
         }
-        Ok(Self { keys: load_nostr_keys(&cfg.key_path)?, roster: load_roster(roster_path)?, cfg })
+        tribe::look_before_sending(&cfg).await;
+        Ok(Self { keys: load_nostr_keys(&cfg.key_path)?, people: tribe::people(&cfg, roster_path)?, cfg })
     }
 
     /// Sends a message to these people. Whoever does not get it counts as having missed it, also when the command is cut
@@ -900,21 +949,16 @@ impl Writer {
         targets: Vec<(String, PublicKey)>,
         rl: PerKeyRateLimiter,
     ) -> Result<SendReport> {
-        let Self { cfg, keys, roster } = self;
+        let Self { cfg, keys, people } = self;
         let receivers: Vec<PublicKey> = targets.iter().map(|(_, pk)| *pk).collect();
-        let ours = parse_relays(&cfg.relays)?;
-        let mut relays = Relays::reach(keys, &ours).await?;
-        let (lists, silent) = missed::relay_lists(cfg, &relays, &receivers).await?;
-        let inboxes: Vec<Vec<RelayUrl>> =
-            lists.iter().map(|list| list.as_ref().map(|list| listed_relays(list, &ours)).unwrap_or_default()).collect();
+        let Way { relays, ours, theirs, silent } = way_to(cfg, keys, &receivers).await?;
         let silent = match silent.is_empty() {
             true => String::new(),
             false => format!("; {} did not tell", with_reasons(&silent)),
         };
-        relays.add(inboxes.iter().flatten()).await?;
 
         let (listed, unlisted): (Vec<_>, Vec<_>) =
-            targets.iter().zip(&inboxes).partition(|(_, theirs)| !theirs.is_empty());
+            targets.iter().zip(&theirs).partition(|(_, theirs)| !theirs.is_empty());
         let mut lost: Vec<String> = unlisted.into_iter().map(|((alias, _), _)| format!(
             "{alias}: no relay of yours has a relay list of theirs, which says where they look for messages{silent}. \
              They publish it with `gmind comms relays --publish`, on a relay that you use too"
@@ -953,7 +997,7 @@ impl Writer {
         rl.save(&cfg.rate_limit_path)?;
 
         let rumor_id = rumor.id.map(|id| id.to_hex()).context("rumor id missing after ensure_id")?;
-        let recorded_outbox = !record(cfg, &cfg.inbox_path, roster, &us, vec![rumor], vec![])?.is_empty();
+        let recorded_outbox = !record(cfg, &cfg.inbox_path, people, &us, vec![rumor], vec![])?.is_empty();
 
         if !lost.is_empty() {
             bail!("the message does not reach {}. It is on its way to {}", lost.join("; nor "), reached.join(", "));
@@ -978,12 +1022,16 @@ pub async fn sync_inbox(config_path: &Path, roster_path: &Path) -> Result<SyncRe
         bail!("no relays configured in {}", config_path.display());
     }
     let keys = load_nostr_keys(&cfg.key_path)?;
-    let our_pk = keys.public_key();
-    let roster = load_roster(roster_path)?;
+    let relays = Relays::reach(&keys, &parse_relays(&cfg.relays)?).await?;
+    // First who is in our tribe, because the messages of whoever is new count as well.
+    let tribe = hello::sync(&cfg, roster_path, &keys, &relays).await;
+    let people = tribe::people(&cfg, roster_path)?;
     let seen = SeenRumors::load(&cfg.dedup_path, DEFAULT_MAX_SEEN_RUMORS)?;
-    let told = ask_for_untold(&keys, &parse_relays(&cfg.relays)?, &seen).await?;
-    let added = record(&cfg, &cfg.inbox_path, &roster, &our_pk, told.rumors, told.synced)?.len();
-    Ok(SyncReport { added, not_synced: told.not_synced })
+    let told = relays.untold(&keys, &seen).await;
+    relays.client.disconnect().await;
+    let added = record(&cfg, &cfg.inbox_path, &people, &keys.public_key(), told.rumors, told.synced)?.len();
+    let tribe_not_told = tribe.err().map(|why| format!("{why:#}"));
+    Ok(SyncReport { added, not_synced: told.not_synced, tribe_not_told })
 }
 
 /// Reads local `inbox.ndjson` (optionally running a one-shot relay sync first), applies
@@ -996,7 +1044,7 @@ pub async fn read_inbox(
     let synced = if opts.sync_first {
         sync_inbox(config_path, roster_path).await?
     } else {
-        SyncReport { added: 0, not_synced: BTreeMap::new() }
+        SyncReport { added: 0, not_synced: BTreeMap::new(), tribe_not_told: None }
     };
     let cfg = CommsConfig::load(config_path)?;
     let (all_records, total_lines) = read_inbox_records(&cfg.inbox_path)?;
@@ -1050,6 +1098,7 @@ pub async fn read_inbox(
     Ok(InboxQueryReport {
         synced_new: synced.added,
         not_synced: synced.not_synced,
+        tribe_not_told: synced.tribe_not_told,
         total_lines,
         returned,
         unread_cursor,
@@ -1088,39 +1137,46 @@ pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
         .await
         .context("subscribing to kind 1059 gift wraps")?
         .value;
-    let reports = client.subscribe(ship::reports_for(our_pk)).await.context("subscribing to ship reports")?.value;
+    let reports = ship::reports_for(our_pk).identifiers(hello::TOPICS);
+    let reports = client.subscribe(reports).await.context("subscribing to reports")?.value;
     let mut ships = ship::ShipLogs::beside(&initial_cfg.inbox_path);
     // Read anew each time, so that a peer who is revoked is out without a restart.
-    let known = || match opts.roster_path.exists() {
-        true => load_roster_from(&opts.roster_path).unwrap_or_default(),
-        false => TribeRoster::default(),
-    };
+    let on_the_roster = || load_roster(&opts.roster_path).unwrap_or_default();
+    let (notes, incoming) = mpsc::unbounded_channel();
+    let somebody_new = Notify::new();
+    // It runs beside the messages, which do not wait for the chain.
+    let mut tribe = pin!(hello::keep(&opts.config_path, &opts.roster_path, &keys, incoming, &somebody_new));
 
-    let deadline = opts
-        .max_duration
-        .map(|d| tokio::time::Instant::now() + d);
+    let mut over = pin!(async {
+        match opts.max_duration {
+            Some(longest) => tokio::time::sleep(longest).await,
+            None => std::future::pending().await,
+        }
+    });
     // The relays that have told of everything from before the start.
     let mut caught_up: BTreeSet<RelayUrl> = BTreeSet::new();
 
     loop {
-        let next_notif = if let Some(end) = deadline {
-            match tokio::time::timeout_at(end, notifications.next()).await {
-                Ok(res) => res,
-                Err(_) => break,
+        let next = tokio::select! {
+            Some(next) = notifications.next() => Some(next),
+            () = somebody_new.notified() => None,
+            () = &mut tribe => break,
+            () = &mut over => break,
+            else => break,
+        };
+
+        let (relay_url, rumors, synced) = match next {
+            // What they wrote before we knew them was dropped, so the relays have to tell of it again.
+            None => {
+                let seen = SeenRumors::load(&initial_cfg.dedup_path, DEFAULT_MAX_SEEN_RUMORS)?;
+                let told = ask_for_untold(&keys, &parse_relays(&initial_cfg.relays)?, &seen).await;
+                let (rumors, synced) = told.map(|told| (told.rumors, told.synced)).unwrap_or_default();
+                (None, rumors, synced)
             }
-        } else {
-            notifications.next().await
-        };
-
-        let Some(notif) = next_notif else {
-            break;
-        };
-
-        let (relay_url, rumors, synced) = match notif {
             // From here on the relay sends every message as it comes in. What it got before, while we were away or the
             // connection was broken, it has to be asked for. A long answer on this connection would push other
             // messages out of `notifications`.
-            ClientNotification::Message { relay_url, message }
+            Some(ClientNotification::Message { relay_url, message })
                 if matches!(&*message, RelayMessage::EndOfStoredEvents(id) if **id == live) =>
             {
                 let seen = SeenRumors::load(&initial_cfg.dedup_path, DEFAULT_MAX_SEEN_RUMORS)?;
@@ -1134,34 +1190,37 @@ pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
                                after the next connection.");
                 }
                 let (rumors, synced) = told.map(|told| (told.rumors, told.synced)).unwrap_or_default();
-                (relay_url, rumors, synced)
+                (Some(relay_url), rumors, synced)
             }
-            ClientNotification::Event { relay_url, subscription_id, event } if subscription_id == live => {
+            Some(ClientNotification::Event { relay_url, subscription_id, event }) if subscription_id == live => {
                 match unwrap_gift_wrap_offline(&keys, &event) {
-                    Ok(rumor) => (relay_url, vec![rumor], Vec::new()),
+                    Ok(rumor) => (Some(relay_url), vec![rumor], Vec::new()),
                     Err(_) => continue,
                 }
             }
-            ClientNotification::Event { subscription_id, event, .. } if subscription_id == reports => {
-                if let Some((owner, report)) = ship::open(&keys, &known(), &event)
+            Some(ClientNotification::Event { subscription_id, event, .. }) if subscription_id == reports => {
+                if hello::is_note(&event) {
+                    let _ = notes.send(*event);
+                } else if let Some((owner, report)) = ship::open(&keys, &on_the_roster(), &event)
                     && let Err(err) = ships.take(&owner.alias, &report)
                 {
                     eprintln!("gmind comms watch: the report of {}'s ship was not written down: {err:#}", owner.alias);
                 }
                 continue;
             }
-            ClientNotification::Shutdown => break,
-            _ => continue,
+            Some(ClientNotification::Shutdown) => break,
+            Some(_) => continue,
         };
 
         // Live-reload roster and comms.toml so peer revocations and wake-policy edits take
         // effect immediately without restarting the watcher.
         let live_cfg = CommsConfig::load(&opts.config_path).unwrap_or_else(|_| initial_cfg.clone());
-        let live_roster = known();
+        let live_people = tribe::people(&live_cfg, &opts.roster_path).unwrap_or_default();
         let told_all = !synced.is_empty();
-        for rec in record(&live_cfg, &inbox_path, &live_roster, &our_pk, rumors, synced)? {
+        let is_live = relay_url.as_ref().is_some_and(|relay| caught_up.contains(relay));
+        for rec in record(&live_cfg, &inbox_path, &live_people, &our_pk, rumors, synced)? {
             let now_s = now_unix_secs();
-            let is_new = opts.wake_on_backfill || caught_up.contains(&relay_url) || rec.created_at >= started_s;
+            let is_new = opts.wake_on_backfill || is_live || rec.created_at >= started_s;
             // Self-copies NEVER invoke --hook.
             if rec.direction == MessageDirection::In
                 && is_new
@@ -1188,7 +1247,7 @@ pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
             }
         }
         if told_all {
-            caught_up.insert(relay_url);
+            caught_up.extend(relay_url);
         }
     }
 
@@ -1447,7 +1506,7 @@ pub(crate) mod tests {
 
     /// Refuses every event addressed to one member.
     #[derive(Debug)]
-    struct Refuses(PublicKey);
+    pub(crate) struct Refuses(pub PublicKey);
 
     impl WritePolicy for Refuses {
         fn admit_event<'a>(
@@ -1535,12 +1594,12 @@ pub(crate) mod tests {
         }
 
         /// Writes to one of them, or to all.
-        async fn send(&self, to: Option<&str>, body: &str) -> Result<SendReport> {
+        pub async fn send(&self, to: Option<&str>, body: &str) -> Result<SendReport> {
             send_message(&self.config, &self.roster, to, to.is_none(), body, None, None).await
         }
 
         /// Asks its relays for messages, and tells how many are new.
-        async fn syncs(&self) -> usize {
+        pub async fn syncs(&self) -> usize {
             sync_inbox(&self.config, &self.roster).await.unwrap().added
         }
 
@@ -1557,7 +1616,7 @@ pub(crate) mod tests {
 
         /// Waits until its inbox has so many messages.
         #[cfg(unix)]
-        async fn gets(&self, messages: usize) {
+        pub async fn gets(&self, messages: usize) {
             let enough = async {
                 while self.inbox().await.len() < messages {
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1568,7 +1627,7 @@ pub(crate) mod tests {
         }
 
         /// What it has written and received so far.
-        async fn inbox(&self) -> Vec<String> {
+        pub async fn inbox(&self) -> Vec<String> {
             let report = read_inbox(&self.config, &self.roster, &InboxQueryOptions::default()).await.unwrap();
             report.records.into_iter().map(|record| record.untrusted_body).collect()
         }
@@ -1867,7 +1926,7 @@ pub(crate) mod tests {
             for _ in 0..4 {
                 scope.spawn(|| {
                     for rumor in &rumors {
-                        record(&config, &config.inbox_path, &TribeRoster::default(), &us, vec![rumor.clone()], vec![]).unwrap();
+                        record(&config, &config.inbox_path, &People::default(), &us, vec![rumor.clone()], vec![]).unwrap();
                     }
                 });
             }

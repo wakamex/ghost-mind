@@ -18,9 +18,33 @@ gmind roster peer-add --alias scout-bot --npub npub1... --kind agent
 gmind roster peer-revoke bob
 ```
 
-Only messages from people on your roster reach your inbox, and anything else is dropped. Being on the roster for messages gives nobody the right to sign missions.
+Only messages from people on your roster reach your inbox, and anything else is dropped. Being on the roster for messages gives nobody the right to sign missions. When your whole tribe uses gmind, nobody has to edit a roster: [the chain says who is in it](#let-the-chain-say-who-is-in-your-tribe).
 
 The secret key stays on your machine, sealed with Windows' own data protection, or in a file that only your user can read on macOS and Linux. `comms.toml`, in the same folder as `overlay.toml`, holds the settings.
+
+## Let the chain say who is in your tribe
+
+The game keeps the tribe and the wallet of every character on the public [Sui](https://sui.io/) blockchain. Each member signs once which comms keys are theirs, and from then on every gmind of the tribe lets in whoever has signed and is in the tribe on the chain. It is off until you join. Do it on the machine with the game, with your character in session:
+
+```bash
+gmind comms join                      # the first one of the tribe
+gmind comms join --tell npub1...      # everybody else names one member who has joined
+```
+
+`join` shows you the text that names your character and your keys, and the game asks whether gmind may use your wallet. Click Allow within a minute. The wallet then signs this one text, which sends nothing and spends nothing, and gmind keeps no token for the wallet. The gminds of the tribe tell each other who has joined, so it is enough to name one member. With `gmind comms watch` running it takes a few seconds until everybody knows a newcomer, and without it until their next `gmind comms inbox --sync`.
+
+Whoever you know in this way stands in `gmind comms room` with the name of their character, as in `Bob (tribe)`. You can write to them with `--to bob`, `--tribe` goes to them as well, and they can write to you and send you [missions that wait for your answer](#missions-from-your-tribe). They get nothing else from it: only somebody on your roster can see or fly your ship.
+
+- Whoever leaves the tribe is out as soon as your gmind asks the chain again. It does so every 10 minutes while `gmind comms watch` runs, and before a message goes to the tribe.
+- Your roster is stronger than the chain. The name and the kind that you gave a key there stay, and `gmind roster peer-revoke bob` shuts Bob out, whatever his wallet signs. To let him in again, take his `[[shut_out]]` entry out of `roster.toml`.
+- Name the other keys that are yours with `--key`, such as the one of a [phone app](#phone-apps) or of another agent, up to eight in all: `gmind comms join --key npub1...:human:phone --key npub1...:agent:scout`. They stand in the room as `Bob/phone (tribe)`.
+- A gmind of yours on a machine without the game joins too. Name its key in this way on the machine with the game, copy the file that `join` tells you of, and run `gmind comms join --signed signed-claim.json --tell npub1...` there. If the machine with the game has no comms key, `gmind comms join --print CHARACTER_ID` prints the text on the other one, for any program that may call the game's `sign_dapp_message`.
+- A claim holds for 180 days, and gmind reminds you in the last week. It asks for another signature sooner when the game's login service gets new keys, because a newcomer could not check yours any more. Each one is `gmind comms join` again.
+- `gmind comms leave` ends it on your side. The others count you in until your claim ends.
+
+gmind checks the signatures by itself. It asks a public node of the chain, `https://graphql.testnet.sui.io/graphql`, for the name, tribe and wallet of each character, and for the public keys of the login service. While the node does not answer, nobody gets in and nobody is thrown out. A node that lies could let a stranger write to you or keep members out, and it sees your IP address and which characters you ask about. `chain_node` in `comms.toml` names another one.
+
+Your claim ties your wallet to your comms keys, so it goes to members of your tribe and to those whom you `--tell`, sealed for each of them. A member could claim a key that is not theirs, and then its messages would carry their name. The key counts as theirs only until the gmind that has it joins itself. A phone app cannot do that, so there you have to shut out whoever lies.
 
 ## Send and read
 
@@ -31,7 +55,7 @@ gmind comms send --to bob --file shade.signed.gmind
 gmind comms inbox --sync --unread
 ```
 
-`--tribe` sends to everyone on your roster, up to 100 people, and a message can hold up to 32 KiB. Everyone gets a copy of their own, and several copies go out at a time. If a relay refuses some of them because they come too fast, set `fanout_pace_ms` in `comms.toml` to the least time in milliseconds between two copies. `send` reports which relays took each copy, and fails when a receiver has published no relay list or none of their relays takes the message. gmind remembers the last list that it has seen of each person, so somebody you have written to before still gets your messages while a relay is too busy to answer.
+`--tribe` sends to everyone on your roster and everyone whom the chain lets in, up to 100 people, and a message can hold up to 32 KiB. Everyone gets a copy of their own, and several copies go out at a time. If a relay refuses some of them because they come too fast, set `fanout_pace_ms` in `comms.toml` to the least time in milliseconds between two copies. `send` reports which relays took each copy, and fails when a receiver has published no relay list or none of their relays takes the message. gmind remembers the last list that it has seen of each person, so somebody you have written to before still gets your messages while a relay is too busy to answer.
 
 When a message has not reached everybody, send it again to those who missed it:
 
@@ -43,7 +67,7 @@ This takes your messages of the last day, and whoever has got one does not get i
 
 ## Keep everybody in the same room
 
-Each member has their own roster, so a message to the whole tribe goes to whomever its sender has on theirs. `gmind comms room` shows who is in your room and what came from them:
+Each member has their own roster, so a message to the whole tribe goes to whomever its sender has on theirs. (If all of you [go by the chain](#let-the-chain-say-who-is-in-your-tribe), everybody has the same people without that.) `gmind comms room` shows who is in your room and what came from them:
 
 ```text
 $ gmind comms room
@@ -58,9 +82,11 @@ Everybody can compare the code, which goes by the keys and not by the names. Her
 
 `gmind comms inbox` marks such a message in the same way, and `--json` has the names of your room that are `missing` and the keys of `strangers` who got it as well. A command that [`gmind comms watch` runs](#wake-an-agent) gets them in the environment as `GMIND_COMMS_MISSING` and `GMIND_COMMS_STRANGERS`, separated by commas, so an agent can tell the sender. gmind itself answers nobody.
 
+A phone app opens a new chat whenever somebody joins or leaves, because it takes other people for another group.
+
 ## Missions from your tribe
 
-Anyone on your roster can send you a mission file. It waits in a queue, and nothing flies it before you accept it:
+Anyone in your room can send you a mission file. It waits in a queue, and nothing flies it before you accept it:
 
 ```bash
 gmind comms send --to bob --file gate.gmind    # whoever sends it
@@ -128,7 +154,7 @@ A member can use a phone app for Nostr's private messages instead of `gmind comm
 
 ## Wake an agent
 
-`gmind comms watch` keeps listening, and also fetches what arrived while it was off. With `--hook CMD` it runs your command for a new message, with the message as JSON on standard input.
+`gmind comms watch` keeps listening, and also fetches what arrived while it was off. With `--hook CMD` it runs your command for a new message, with the message as JSON on standard input. `by_chain` in it, and `GMIND_COMMS_BY_CHAIN=1` in the environment, tell that only [the chain](#let-the-chain-say-who-is-in-your-tribe) lets the sender in, and that the name is the one of their character.
 
 ```bash
 gmind comms watch --hook "/path/to/notify"
@@ -145,6 +171,7 @@ Messages use Nostr's standards for private messages: [NIP-17](https://github.com
 - A relay cannot read the text, the subject or the sender's name on a message.
 - It can see the receiver's public key, when the message arrives and how large it is.
 - It can see the IP address of whoever connects. If it asks for a login, it also learns the public key of whoever connects, which can link a sender to a message.
+- If you [go by the chain](#let-the-chain-say-who-is-in-your-tribe), it sees that the members' keys get sealed notes, one every few days for each of the others, but not from whom.
 - If you show your ship to somebody, it sees that they get a report every 20 seconds, how large each is and which IP address it comes from. The key that sends them belongs to nobody it knows, so apart from the address it does not learn whose ship they are about. It keeps only the newest report on each topic, for a day at most. An order for a ship looks the same to it, and it keeps that for ten minutes.
 - Your relay list is public, so anyone can see that your key uses these relays.
 - There is no forward secrecy: whoever steals a secret key can read all messages to it that they can still get. Make a new key with `gmind comms init --force-new-key --publish-relays`, and have your tribe revoke the old one and add the new one.

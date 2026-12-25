@@ -35,6 +35,8 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-threa
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 sha2 = "0.10"
+sui-crypto = { version = "0.5", default-features = false, features = ["ed25519", "zklogin"] }
+sui-sdk-types = { version = "0.5", default-features = false, features = ["hash", "serde"] }
 tempfile = "3"
 toml = "0.8"
 zeroize = "1.8"

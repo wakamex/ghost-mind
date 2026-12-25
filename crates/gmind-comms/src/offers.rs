@@ -1,9 +1,9 @@
-//! Missions that people on the roster have sent, until we accept or decline them. One that arrives changes nothing on
+//! Missions that people whom we know have sent, until we accept or decline them. One that arrives changes nothing on
 //! the ship, and one that is accepted becomes a mission file like any other.
 
 use crate::config::{CommsConfig, DEFAULT_MAX_SEEN_RUMORS, now_unix_secs};
 use crate::envelope::{InboxRecord, MessageDirection, SeenRumors, read_inbox_records};
-use crate::{find_active_peer_for_pubkey, load_roster, parse_nostr_pubkey};
+use crate::{find_active_peer_for_pubkey, parse_nostr_pubkey, tribe};
 use anyhow::{Context, Result, ensure};
 use gmind_mission::{
     LintOptions, Mission, PeerKind, TribeRoster, lint_mission, parse_mission_doc_str, sanitize_pack_name,
@@ -33,7 +33,7 @@ pub struct Offer {
 }
 
 impl Offer {
-    /// The mission in a message that somebody on the roster wrote and that holds nothing else. A text that does not
+    /// The mission in a message that somebody we know wrote and that holds nothing else. A text that does not
     /// declare what its steps may do is none, because nothing would fly it.
     fn of(message: InboxRecord, roster: &TribeRoster) -> Option<Self> {
         let peer = find_active_peer_for_pubkey(roster, &parse_nostr_pubkey(&message.npub).ok()?)?;
@@ -76,7 +76,7 @@ fn answers_path(cfg: &CommsConfig) -> PathBuf {
 
 fn waiting_in(cfg: &CommsConfig, roster_path: &Path, answered: &SeenRumors) -> Result<Vec<Offer>> {
     let (messages, _) = read_inbox_records(&cfg.inbox_path)?;
-    Ok(waiting(messages, &load_roster(roster_path)?, answered, now_unix_secs()))
+    Ok(waiting(messages, &tribe::people(cfg, roster_path)?.roster, answered, now_unix_secs()))
 }
 
 /// The missions in our inbox that wait for an answer, the oldest first.
@@ -132,6 +132,8 @@ fn answer<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::envelope::append_inbox_record;
+    use crate::tribe::tests::{Tribe, agent, cfg, joins, proof, takes_in};
     use gmind_mission::PeerEntry;
     use nostr::prelude::{Keys, ToBech32};
 
@@ -166,12 +168,28 @@ mod tests {
             participants: Vec::new(),
             missing: Vec::new(),
             strangers: Vec::new(),
+            by_chain: false,
             untrusted_body: text.into(),
         }
     }
 
     fn ids(offers: &[Offer]) -> Vec<&str> {
         offers.iter().map(|offer| offer.id.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_mission_waits_as_well_when_only_the_chain_lets_its_sender_in() {
+        let tribe = Tribe::of(&["Alice", "Bob"], &["ws://127.0.0.1:9"]).await;
+        let [alice, bob] = &tribe.people[..] else { unreachable!() };
+        let bobs = message("m", &roster(&["anybody"]), 0, MISSION, now_unix_secs());
+        let bobs = InboxRecord { npub: bob.npub.clone(), ..bobs };
+        append_inbox_record(&cfg(alice).inbox_path, &bobs).unwrap();
+        let waiting = || waiting_offers(&alice.config, &alice.roster).unwrap();
+        joins(alice, 1, &[]).await;
+        assert!(waiting().is_empty(), "nobody knows him");
+        assert_eq!(takes_in(alice, &[&proof(2, 50, vec![agent(bob)])]).await, 1);
+        let offers = waiting();
+        assert_eq!((ids(&offers), offers[0].from.as_str()), (vec!["m"], "Bob (tribe)"));
     }
 
     #[test]

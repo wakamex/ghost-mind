@@ -48,7 +48,7 @@ const LISTS_HOLD: Duration = Duration::from_secs(3_600);
 /// The most that a report may hold.
 const MAX_REPORT_BYTES: u64 = 4 << 20;
 /// A relay keeps the newest event of this kind for each author and topic.
-const REPORT: Kind = Kind::ApplicationSpecificData;
+pub(crate) const REPORT: Kind = Kind::ApplicationSpecificData;
 
 /// Lists are long, so each is a report of its own and goes out only when it has changed.
 const LISTS: [&str; 3] = ["list_cargo", "list_modules", "list_sections"];
@@ -253,7 +253,7 @@ impl Ship {
 
 /// The author of what goes to somebody: always the same one, so that a relay keeps only the newest, but one that nobody
 /// can tie to us.
-fn author(ours: &Keys, receiver: &PublicKey) -> Result<Keys> {
+pub(crate) fn author(ours: &Keys, receiver: &PublicKey) -> Result<Keys> {
     let secret = Sha256::new().chain_update("gmind ship report").chain_update(ours.secret_key().as_secret_bytes());
     let secret = secret.chain_update(receiver.as_bytes()).finalize();
     Ok(Keys::new(SecretKey::from_slice(&secret).context("making a key for ship reports")?))
@@ -261,18 +261,42 @@ fn author(ours: &Keys, receiver: &PublicKey) -> Result<Keys> {
 
 /// Only we and the receiver can seal and open it, so it needs no signature of ours. Whose it is stands in front, because
 /// a relay could hand our own report back.
-pub(crate) fn seal(ours: &Keys, receiver: &PublicKey, topic: &str, text: &str) -> Result<Event> {
+pub(crate) fn sealed_text(ours: &Keys, receiver: &PublicKey, text: &str) -> Result<String> {
     let mut packed = DeflateEncoder::new(ours.public_key().as_bytes().to_vec(), Compression::default());
     packed.write_all(text.as_bytes())?;
-    let content = nip44::encrypt(ours.secret_key(), receiver, packed.finish()?, nip44::Version::V2)?;
-    let now = Timestamp::now();
-    let kept_s = if topic == ORDER { ORDER_HOLDS_S } else { KEPT_S };
+    Ok(nip44::encrypt(ours.secret_key(), receiver, packed.finish()?, nip44::Version::V2)?)
+}
+
+/// The text in it, if the one with this key has sealed it for us.
+pub(crate) fn unsealed(ours: &Keys, sender: &PublicKey, sealed: &str) -> Option<String> {
+    let opened = nip44::decrypt_to_bytes(ours.secret_key(), sender, sealed).ok()?;
+    let packed = opened.strip_prefix(sender.as_bytes())?;
+    let mut text = String::new();
+    DeflateDecoder::new(packed).take(MAX_REPORT_BYTES).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+/// An event that a relay hands only to the receiver's gmind, and keeps for so long.
+pub(crate) fn addressed(
+    author: &Keys,
+    receiver: &PublicKey,
+    topic: &str,
+    content: String,
+    at_s: u64,
+    kept_s: u64,
+) -> Result<Event> {
     let tags = [
         Tag::identifier(topic),
         Tag::public_key(*receiver),
-        Tag::expiration(Timestamp::from(now.as_secs() + kept_s)),
+        Tag::expiration(Timestamp::from(at_s + kept_s)),
     ];
-    Ok(EventBuilder::new(REPORT, content).tags(tags).custom_created_at(now).finalize(&author(ours, receiver)?)?)
+    Ok(EventBuilder::new(REPORT, content).tags(tags).custom_created_at(Timestamp::from(at_s)).finalize(author)?)
+}
+
+pub(crate) fn seal(ours: &Keys, receiver: &PublicKey, topic: &str, text: &str) -> Result<Event> {
+    let kept_s = if topic == ORDER { ORDER_HOLDS_S } else { KEPT_S };
+    let content = sealed_text(ours, receiver, text)?;
+    addressed(&author(ours, receiver)?, receiver, topic, content, now_unix_secs(), kept_s)
 }
 
 /// What relays have for us on these topics.
@@ -288,12 +312,7 @@ pub(crate) fn reports_for(us: PublicKey) -> Filter {
 /// Who on the roster sealed this for us, and its text.
 pub(crate) fn open<'a>(ours: &Keys, roster: &'a TribeRoster, event: &Event) -> Option<(&'a PeerEntry, String)> {
     roster.active_peers().find_map(|peer| {
-        let owner = parse_nostr_pubkey(&peer.npub).ok()?;
-        let opened = nip44::decrypt_to_bytes(ours.secret_key(), &owner, &event.content).ok()?;
-        let packed = opened.strip_prefix(owner.as_bytes())?;
-        let mut text = String::new();
-        DeflateDecoder::new(packed).take(MAX_REPORT_BYTES).read_to_string(&mut text).ok()?;
-        Some((peer, text))
+        Some((peer, unsealed(ours, &parse_nostr_pubkey(&peer.npub).ok()?, &event.content)?))
     })
 }
 

@@ -1,9 +1,9 @@
-//! The room of `gmind comms send --tribe`: everybody on our roster, and we. A phone app opens a room of its own for each
+//! The room of `gmind comms send --tribe`: everybody whom we know, and we. A phone app opens a room of its own for each
 //! set of people that a message names, so what goes to others than ours stands somewhere else there, with its answers.
 
 use crate::config::CommsConfig;
 use crate::envelope::{InboxRecord, read_inbox_records};
-use crate::{load_nostr_keys, load_roster, parse_nostr_pubkey};
+use crate::{load_nostr_keys, parse_nostr_pubkey, tribe};
 use anyhow::Result;
 use gmind_mission::{PeerKind, TribeRoster};
 use nostr::prelude::{PublicKey, ToBech32};
@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// Our room as our roster has it now.
+/// Our room as it is now.
 #[derive(Debug, Clone, Serialize)]
 pub struct Room {
     /// Whoever has the same people in their room has the same code.
@@ -37,7 +37,8 @@ pub struct Member {
 
 /// Our room, and what we know of who has written to it.
 pub fn our_room(config: &Path, roster: &Path) -> Result<Room> {
-    let (cfg, roster) = (CommsConfig::load(config)?, load_roster(roster)?);
+    let cfg = CommsConfig::load(config)?;
+    let roster = tribe::people(&cfg, roster)?.roster;
     let us = load_nostr_keys(&cfg.key_path)?.public_key();
     let people = everybody(&roster, cfg.name.as_deref().unwrap_or("self"), &us);
     let (messages, _) = read_inbox_records(&cfg.inbox_path)?;
@@ -112,6 +113,7 @@ fn code_of<'a>(npubs: impl Iterator<Item = &'a str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::load_roster;
     use crate::config::now_unix_secs;
     use crate::tests::Member as Person;
     use crate::{build_private_message_rumor, record};
@@ -158,7 +160,8 @@ mod tests {
         }
         let [alice, bob, carol, dave] = &people[..] else { unreachable!() };
         alice.knows(&[("bob", bob), ("carol", carol)]);
-        let (cfg, roster) = (CommsConfig::load(&alice.config).unwrap(), load_roster(&alice.roster).unwrap());
+        let cfg = CommsConfig::load(&alice.config).unwrap();
+        let people = tribe::people(&cfg, &alice.roster).unwrap();
         let us = alice.keys().public_key();
         let gets = |from: &Person, to: &[&Person], ago_s: u64| {
             let to: Vec<PublicKey> = to.iter().map(|member| member.keys().public_key()).collect();
@@ -166,7 +169,7 @@ mod tests {
             rumor.created_at = Timestamp::from(now_unix_secs() - ago_s);
             rumor.id = None;
             rumor.ensure_id();
-            let mut new = record(&cfg, &cfg.inbox_path, &roster, &us, vec![rumor], vec![]).unwrap();
+            let mut new = record(&cfg, &cfg.inbox_path, &people, &us, vec![rumor], vec![]).unwrap();
             let message = new.remove(0);
             (message.missing, message.strangers)
         };

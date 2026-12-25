@@ -675,12 +675,13 @@ enum RosterCommand {
         kind: String,
     },
 
-    /// Mark a comms peer as revoked by alias or npub in roster.toml.
+    /// Mark a comms peer as revoked by alias or npub in roster.toml, or shut out a member of your tribe whom
+    /// `gmind comms join` lets in (`[[shut_out]]`).
     PeerRevoke {
         /// Path to roster.toml.
         #[arg(long)]
         roster: Option<PathBuf>,
-        /// Peer alias or npub to revoke.
+        /// Their alias or npub.
         target: String,
     },
 }
@@ -733,7 +734,7 @@ enum CommsCommand {
         json: bool,
     },
 
-    /// Send a plain UTF-8 NIP-17/44/59 message to one roster peer or to all of them (`--tribe`).
+    /// Send a plain UTF-8 NIP-17/44/59 message to somebody you know or to all of them (`--tribe`).
     ///
     /// It goes to your relays and to those on each recipient's published relay list, where they look for messages.
     /// It is an error when your relays have never told of such a list of a recipient, or none of the relays on it takes
@@ -745,10 +746,11 @@ enum CommsCommand {
         /// Path to roster.toml.
         #[arg(long)]
         roster: Option<PathBuf>,
-        /// Target peer alias or npub (mutually exclusive with --tribe).
+        /// Alias or npub of the receiver (mutually exclusive with --tribe).
         #[arg(long)]
         to: Option<String>,
-        /// Send to all active `[[peers]]` in roster.toml, 100 people at most.
+        /// Send to everybody in your room, 100 people at most: all active `[[peers]]` in roster.toml, and whoever
+        /// `gmind comms join` lets in.
         #[arg(long)]
         tribe: bool,
         /// Send your messages of the last day again to those who have missed them, and to nobody twice.
@@ -798,10 +800,54 @@ enum CommsCommand {
         json: bool,
     },
 
+    /// Go by the chain from now on: whoever is in the tribe of your character there, and has joined like you, can write
+    /// to you and gets your messages to the tribe, without a roster.
+    ///
+    /// Your wallet in the game signs a text that names your comms keys. That sends nothing and spends nothing, and the
+    /// game asks you first. The claim holds for half a year. Run the command again to sign the next one, or to tell
+    /// somebody else of it. The others get messages from it and nothing else.
+    Join {
+        /// Another comms key of yours, such as the one of your phone, and what has it: NPUB:human, NPUB:agent or
+        /// NPUB:agent:LABEL (repeatable). Without it, the keys of your last claim stay yours.
+        #[arg(long = "key", value_name = "NPUB:KIND[:LABEL]")]
+        keys: Vec<gmind_comms::ClaimedKey>,
+        /// Somebody who has joined, by npub or by their name on your roster (repeatable). One is enough, because their
+        /// gmind tells yours of the others.
+        #[arg(long, value_name = "NPUB")]
+        tell: Vec<String>,
+        /// The character that joins, when several are in the game or you have joined with another one.
+        #[arg(long)]
+        character: Option<String>,
+        /// The game client's process, when several run.
+        #[arg(long)]
+        pid: Option<u64>,
+        /// Only print the text for the character with this number, to have it signed elsewhere by `sign_dapp_message`.
+        #[arg(long, value_name = "CHARACTER_ID", conflicts_with_all = ["tell", "character", "pid", "signed"])]
+        print: Option<u64>,
+        /// Join with a text that is signed already: the file has the answer of `sign_dapp_message` (`-` for stdin). For
+        /// a gmind on a machine without the game.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["keys", "character", "pid"])]
+        signed: Option<PathBuf>,
+        /// Path to comms.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Path to roster.toml.
+        #[arg(long)]
+        roster: Option<PathBuf>,
+    },
+
+    /// Go by your roster alone again. The others of the tribe count you in until your claim ends.
+    Leave {
+        /// Path to comms.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+
     /// Show who is in the room of `gmind comms send --tribe`, and when each of them last wrote to several people.
     ///
-    /// The room is everybody on your roster and yourself. Its code is the same for all who have the same people in
-    /// theirs, so compare it to find out whose roster is behind. A phone app opens another room for other people.
+    /// The room is everybody on your roster, whoever `gmind comms join` lets in, and yourself. Its code is the same for
+    /// all who have the same people in theirs, so compare it to find out who lacks somebody. A phone app opens another
+    /// room for other people.
     Room {
         /// Path to comms.toml.
         #[arg(long)]
@@ -814,7 +860,7 @@ enum CommsCommand {
         json: bool,
     },
 
-    /// List the missions that people on your roster have sent you and that wait for your answer, each with what it does
+    /// List the missions that people in your room have sent you and that wait for your answer, each with what it does
     /// and needs and what the strict lint finds. They wait for a day, and only the last 5 of a sender count.
     Missions {
         /// Path to comms.toml.
@@ -2803,6 +2849,7 @@ fn cmd_roster(action: RosterCommand) -> Result<()> {
                         "path": path.display().to_string(),
                         "officers": roster.officers,
                         "peers": roster.peers,
+                        "shut_out": roster.shut_out,
                     }))?
                 );
                 return Ok(());
@@ -2828,6 +2875,9 @@ fn cmd_roster(action: RosterCommand) -> Result<()> {
                     p.kind.as_str(),
                     p.npub
                 );
+            }
+            for out in &roster.shut_out {
+                println!("  - [shut out] {} (character {})", out.name, out.character);
             }
             Ok(())
         }
@@ -2954,17 +3004,20 @@ fn cmd_roster(action: RosterCommand) -> Result<()> {
                 Some(p) => p,
                 None => default_roster_path()?,
             };
-            let mut roster = load_roster_from(&path)?;
+            let mut roster = if path.exists() { load_roster_from(&path)? } else { TribeRoster::default() };
             let matched = roster.revoke_peer(&target);
-            if matched == 0 {
-                bail!(
-                    "no active comms peer matching \"{target}\" found in {}",
-                    path.display()
-                );
+            if matched > 0 {
+                save_roster_to(&path, &roster)?;
+                println!("Revoked {matched} comms peer(s) matching \"{target}\"");
+                return Ok(());
             }
-            save_roster_to(&path, &roster)?;
-            println!("Revoked {matched} comms peer(s) matching \"{target}\"");
-            Ok(())
+            #[cfg(feature = "comms")]
+            if let Some(name) = gmind_comms::shut_out(&gmind_comms::default_comms_config_path()?, &path, &target)? {
+                println!("Shut out {name}, with every comms key that their wallet signs for. To let them in again, take \
+                          their [[shut_out]] entry out of {}.", path.display());
+                return Ok(());
+            }
+            bail!("no active comms peer matching \"{target}\" found in {}", path.display());
         }
     }
 }
@@ -3013,10 +3066,48 @@ fn comms_files(config: Option<PathBuf>, roster: Option<PathBuf>) -> Result<(Path
 }
 
 #[cfg(feature = "comms")]
-fn tell_not_synced(not_synced: &BTreeMap<impl std::fmt::Display, String>) {
+fn tell_not_synced(not_synced: &BTreeMap<impl std::fmt::Display, String>, tribe_not_told: Option<&str>) {
     for (relay, why) in not_synced {
         println!("{relay} did not tell all it has ({why}). The next sync asks it for the rest.");
     }
+    if let Some(why) = tribe_not_told {
+        println!("Whether somebody new is in the tribe is open ({why}). The next sync tries again.");
+    }
+}
+
+/// Says when we soon drop out of the tribe for the others, or have already.
+#[cfg(feature = "comms")]
+fn tell_to_sign_again(config: &Path, roster: &Path) -> Result<()> {
+    if let Some(why) = gmind_comms::joined(config, roster)?.and_then(|joined| joined.sign_again) {
+        eprintln!("Sign again with `gmind comms join` to stay in the tribe: {why}.");
+    }
+    Ok(())
+}
+
+/// Has the wallet of a character in the game sign that these comms keys are theirs. The game asks the player first.
+#[cfg(feature = "comms")]
+async fn sign_claim(
+    config: &Path,
+    keys: Vec<gmind_comms::ClaimedKey>,
+    character: Option<&str>,
+    pid: Option<u64>,
+) -> Result<gmind_comms::Proof> {
+    let list = instances()?;
+    let inst = select_instance(&list, character, pid)?;
+    let (Some(name), Some(number)) = (&inst.character_name, inst.character_id) else {
+        bail!("no character is in session in that game client; log into yours first");
+    };
+    let text = gmind_comms::new_claim(config, number, keys)?.to_string();
+    println!("The wallet of {name} signs this text:\n\n{text}\n");
+    println!("For this alone gmind asks for the scope \"wallet\", as the program \"gmind-join\", and it keeps no token.");
+    println!("Accept the pairing prompt inside EVE Frontier (it expires in 60 seconds).");
+    let mut client = Client::connect(inst).await?;
+    let record = client.pair("gmind-join", name, &["wallet"]).await.context("pairing failed")?;
+    client.login_record(&record);
+    let answer = client.call("sign_dapp_message", json!({"message": text})).await;
+    let answer = answer.context("the wallet has not signed. While a daemon flies the ship, the game takes this from no \
+                                 other program, so stop the daemon for a moment")?;
+    serde_json::from_value(answer).context("the game has answered without a signature")
 }
 
 /// All that there is to know about a mission that somebody has sent, for whoever answers it.
@@ -3135,6 +3226,7 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
             json: as_json,
         } => {
             let (cfg_path, roster_path) = comms_files(config, roster)?;
+            tell_to_sign_again(&cfg_path, &roster_path)?;
             let print = |sent: &gmind_comms::SendReport| {
                 println!("Sent rumor {}", sent.rumor_id);
                 sent.deliveries.iter().for_each(|delivery| println!("  {delivery}"));
@@ -3194,6 +3286,7 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
             json: as_json,
         } => {
             let (cfg_path, roster_path) = comms_files(config, roster)?;
+            tell_to_sign_again(&cfg_path, &roster_path)?;
             let since_secs = match since {
                 Some(ref raw) => Some(parse_duration_secs(raw)?),
                 None => None,
@@ -3218,7 +3311,7 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
                 "Inbox: {} message(s) (synced {}, total {})",
                 rep.returned, rep.synced_new, rep.total_lines
             );
-            tell_not_synced(&rep.not_synced);
+            tell_not_synced(&rep.not_synced, rep.tribe_not_told.as_deref());
             for rec in &rep.records {
                 let dir = match rec.direction {
                     gmind_comms::MessageDirection::In => "IN ",
@@ -3242,15 +3335,71 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
             }
             Ok(())
         }
+        CommsCommand::Join { keys, tell, character, pid, print, signed, config, roster } => {
+            let (cfg_path, roster_path) = comms_files(config, roster)?;
+            if let Some(number) = print {
+                println!("{}", gmind_comms::new_claim(&cfg_path, number, keys)?);
+                return Ok(());
+            }
+            let before = gmind_comms::joined(&cfg_path, &roster_path)?.filter(|before| {
+                let is_asked_for = |name: &String| name.eq_ignore_ascii_case(&before.name);
+                before.sign_again.is_none() && character.as_ref().is_none_or(is_asked_for)
+            });
+            let still_does = match &before {
+                Some(before) => before.claims_just(&gmind_comms::new_claim(&cfg_path, before.character, keys.clone())?),
+                None => false,
+            };
+            let proof = match signed {
+                Some(file) => {
+                    let raw = if file == Path::new("-") {
+                        std::io::read_to_string(std::io::stdin()).context("reading the signed claim from stdin")?
+                    } else {
+                        std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?
+                    };
+                    Some(serde_json::from_str(&raw).context("this is no answer of sign_dapp_message")?)
+                }
+                None if still_does => None,
+                None => {
+                    let proof = sign_claim(&cfg_path, keys, character.as_deref(), pid).await?;
+                    let kept = gmind_comms::keep_proof(&cfg_path, &proof)?;
+                    println!("Signed. {} holds the claim. A gmind on another machine whose key it names joins with this \
+                              file, by `gmind comms join --signed FILE`.\n", kept.display());
+                    Some(proof)
+                }
+            };
+            let joined = gmind_comms::join(&cfg_path, &roster_path, proof, &tell).await?;
+            println!(
+                "You are {} of tribe {} until {} (UTC), and know {} other(s) who have joined.",
+                printable(&joined.name), joined.tribe, joined.until, joined.others
+            );
+            if joined.others == 0 && tell.is_empty() {
+                println!("Whoever joins next has to name you, or you them, by `gmind comms join --tell NPUB`. You are:");
+                println!("{}", joined.npub);
+            }
+            Ok(())
+        }
+        CommsCommand::Leave { config } => {
+            let (cfg_path, _) = comms_files(config, None)?;
+            gmind_comms::leave(&cfg_path)?;
+            println!("Your messages go by your roster alone again. The others count you in until your claim ends.");
+            Ok(())
+        }
         CommsCommand::Room { config, roster, json: as_json } => {
             let (cfg_path, roster_path) = comms_files(config, roster)?;
+            tell_to_sign_again(&cfg_path, &roster_path)?;
             let room = gmind_comms::our_room(&cfg_path, &roster_path)?;
+            let joined = gmind_comms::joined(&cfg_path, &roster_path)?;
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&room)?);
+                let mut told = serde_json::to_value(&room)?;
+                told["joined"] = serde_json::to_value(&joined)?;
+                println!("{}", serde_json::to_string_pretty(&told)?);
                 return Ok(());
             }
             let (count, now_s) = (room.members.len(), gmind_comms::now_unix_secs());
             println!("Room {}: {count} people. Whoever has the same people in theirs has the same code.", room.code);
+            if let Some(gmind_comms::Joined { name, tribe, until, .. }) = &joined {
+                println!("You have joined as {} of tribe {tribe}, until {until} (UTC).", printable(name));
+            }
             for member in &room.members {
                 let who = member.kind.map_or("you", |kind| kind.as_str());
                 let wrote = match member.wrote_at {
@@ -3264,9 +3413,10 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
         }
         CommsCommand::Missions { config, roster, sync, json: as_json } => {
             let (cfg_path, roster_path) = comms_files(config, roster)?;
-            let mut not_synced = BTreeMap::new();
+            let (mut not_synced, mut tribe_not_told) = (BTreeMap::new(), None);
             if sync {
-                not_synced = gmind_comms::sync_inbox(&cfg_path, &roster_path).await?.not_synced;
+                let synced = gmind_comms::sync_inbox(&cfg_path, &roster_path).await?;
+                (not_synced, tribe_not_told) = (synced.not_synced, synced.tribe_not_told);
             }
             let offers = gmind_comms::waiting_offers(&cfg_path, &roster_path)?;
             let (overlay, officers) = (load_default_overlay()?, load_roster_from(&roster_path).unwrap_or_default());
@@ -3278,11 +3428,11 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
                     told["explanation"] = explain(offer)?.into();
                     waiting.push(told);
                 }
-                let told = json!({"waiting": waiting, "not_synced": not_synced});
+                let told = json!({"waiting": waiting, "not_synced": not_synced, "tribe_not_told": tribe_not_told});
                 println!("{}", serde_json::to_string_pretty(&told)?);
                 return Ok(());
             }
-            tell_not_synced(&not_synced);
+            tell_not_synced(&not_synced, tribe_not_told.as_deref());
             println!("{} mission(s) wait for your answer.", offers.len());
             let now_s = gmind_comms::now_unix_secs();
             for offer in &offers {

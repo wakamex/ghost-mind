@@ -691,6 +691,7 @@ mod tests {
         let kp = OfficerKeypair::generate(Some("FleetLead".into())).unwrap();
         let officers = parse_officer_snippet(&kp.to_roster_toml_snippet("fc")).unwrap();
         let roster = TribeRoster {
+            shut_out: Vec::new(),
             officers,
             peers: Vec::new(),
         };

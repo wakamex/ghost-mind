@@ -1203,6 +1203,73 @@ fn the_room_tells_who_is_in_it_and_whose_message_went_to_others() {
 
 #[cfg(feature = "comms")]
 #[test]
+fn a_member_whom_the_chain_lets_in_is_known_by_name_and_can_be_shut_out() {
+    let (tmp, us, gmind) = member("joined");
+    assert_eq!(gmind(&["comms", "leave"]), (false, "error: this gmind does not go by the chain\n".to_owned()));
+    let room = |args: &[&str]| -> serde_json::Value {
+        let (_, room) = gmind(&[&["comms", "room", "--json"], args].concat());
+        serde_json::from_str(&room[room.find('{').unwrap()..]).unwrap()
+    };
+    assert_eq!(room(&[])["joined"], serde_json::Value::Null);
+    let (bad, why) = gmind(&["comms", "join", "--print", "7", "--key", "npub1x:human"]);
+    assert!(!bad && why.contains("the comms key \"npub1x:human\""), "{why}");
+    let signed = tmp.join("signed.json");
+    let signed = signed.to_str().unwrap();
+    assert!(gmind(&["comms", "join", "--signed", signed]).1.contains(&format!("reading {signed}")));
+    std::fs::write(signed, r#"{"bytes": "bWluZQ=="}"#).unwrap();
+    assert!(gmind(&["comms", "join", "--signed", signed]).1.contains("this is no answer of sign_dapp_message"));
+
+    // What gmind has kept of two members of a tribe who have joined.
+    let (folder, bob, _) = member("joined-bob");
+    let _ = std::fs::remove_dir_all(&folder);
+    let now_s = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let keeps = |ends_in_days: u64| {
+        let member = |number: u64, name: &str, npub: &str| {
+            let key = gmind_comms::parse_nostr_pubkey(npub).unwrap().to_hex();
+            serde_json::json!({
+                "proof": {"bytes": name, "signature": "of the wallet"}, "signed_by": "0x1", "confirmed": [key],
+                "claim": {
+                    "character": number, "created": now_s - 100, "expires": now_s + ends_in_days * 86_400,
+                    "keys": [{"key": key, "kind": "agent", "label": null}]
+                },
+                "character": {"name": name, "wallet": "0x1", "tribe": 98_000_001},
+            })
+        };
+        let known = serde_json::json!({
+            "us": 1, "members": [member(1, "Alice", &us), member(2, "Bob", &bob)], "looked_at": now_s, "is_void": false,
+            "contacts": {}
+        });
+        std::fs::write(tmp.join("comms").join("members.json"), known.to_string()).unwrap();
+    };
+    keeps(30);
+    let (_, told) = gmind(&["comms", "room"]);
+    assert!(told.contains("\nYou have joined as Alice of tribe 98000001, until 20"), "{told}");
+    assert!(told.contains("\n  Bob (tribe) (agent) has written nothing to several\n"), "{told}");
+    assert_eq!(room(&[])["joined"]["others"], 1);
+    // Being in the tribe gives messages. To see a ship, or to fly it, somebody has to stand on the roster.
+    for name in ["Bob", "Bob (tribe)"] {
+        let (shared, why) = gmind(&["comms", "share", name, "--fly"]);
+        assert!(!shared && why.contains(&format!("nobody on your roster is called \"{name}\"")), "{why}");
+    }
+    keeps(6);
+    let (_, told) = gmind(&["comms", "room"]);
+    assert!(told.contains("Sign again with `gmind comms join` to stay in the tribe: your claim ends on 20"), "{told}");
+    keeps(30);
+    // There is nothing to sign, so it does not look for the game.
+    let (told_bob, why) = gmind(&["comms", "join", "--tell", &bob]);
+    assert!(!told_bob && why.contains("you are in, but nobody has heard of it yet"), "{why}");
+
+    let (out, told) = gmind(&["roster", "peer-revoke", "bob"]);
+    assert!(out && told.starts_with("Shut out Bob, with every comms key that their wallet signs for."), "{told}");
+    assert!(gmind(&["roster", "list"]).1.ends_with("  - [shut out] Bob (character 2)\n"));
+    assert_eq!(room(&[])["joined"]["others"], 0);
+    assert!(gmind(&["roster", "peer-revoke", "bob"]).1.contains("no active comms peer matching \"bob\""));
+    assert!(gmind(&["comms", "leave"]).0 && !gmind(&["comms", "leave"]).0);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(feature = "comms")]
+#[test]
 fn a_message_that_does_not_get_there_can_be_sent_again() {
     let (tmp, npub, gmind) = member("again");
     assert!(gmind(&["roster", "peer-add", "--alias", "bob", "--npub", &npub]).0);

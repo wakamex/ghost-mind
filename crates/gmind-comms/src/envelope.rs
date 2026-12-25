@@ -51,6 +51,9 @@ pub struct InboxRecord {
     /// Who got it that was not in our room, by npub.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub strangers: Vec<String>,
+    /// Whether we know the sender only because the [chain](crate::tribe) has them in our tribe.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_chain: bool,
     pub untrusted_body: String,
 }
 
@@ -64,19 +67,27 @@ fn locked(path: &Path) -> Result<File> {
     locked.with_context(|| format!("locking {}", lock.display()))
 }
 
-/// Changes what this JSON file holds, while other programs that do the same wait. One that is not there yet, or that
-/// cannot be read, counts as empty.
+/// What this JSON file holds. One that is not there yet, or that cannot be read, counts as empty.
+pub(crate) fn read_json<T: Default + DeserializeOwned>(path: &Path) -> T {
+    std::fs::read(path).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default()
+}
+
+/// Changes what this JSON file holds, while other programs that do the same wait.
 pub(crate) fn change_json<T, R>(path: &Path, change: impl FnOnce(&mut T) -> R) -> Result<R>
 where
     T: Default + Serialize + DeserializeOwned,
 {
     let _locked = locked(path)?;
-    let mut held: T = std::fs::read(path).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
+    let mut held: T = read_json(path);
+    let before = serde_json::to_vec(&held)?;
     let changed = change(&mut held);
-    let part = path.with_extension("json.tmp");
-    std::fs::write(&part, serde_json::to_vec(&held)?)
-        .and_then(|()| std::fs::rename(&part, path))
-        .with_context(|| format!("writing {}", path.display()))?;
+    let after = serde_json::to_vec(&held)?;
+    if after != before {
+        let part = path.with_extension("json.tmp");
+        std::fs::write(&part, after)
+            .and_then(|()| std::fs::rename(&part, path))
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
     Ok(changed)
 }
 
@@ -413,6 +424,7 @@ pub async fn dispatch_comms_hook(
         .env("GMIND_COMMS_RUMOR_ID", &record.rumor_id)
         .env("GMIND_COMMS_MISSING", record.missing.join(","))
         .env("GMIND_COMMS_STRANGERS", record.strangers.join(","))
+        .env("GMIND_COMMS_BY_CHAIN", if record.by_chain { "1" } else { "" })
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -561,6 +573,7 @@ mod tests {
             participants: vec!["npub1example".into()],
             missing: Vec::new(),
             strangers: Vec::new(),
+            by_chain: false,
             untrusted_body: "check gate before jumping; $(rm -rf /)".into(),
         };
         append_inbox_record(&inbox, &rec).unwrap();
@@ -610,6 +623,7 @@ mod tests {
             participants: Vec::new(),
             missing: vec!["bob".into(), "carol".into()],
             strangers: vec!["npub1stranger".into()],
+            by_chain: false,
             untrusted_body: "hello $(touch /tmp/should-never-run) `id`".into(),
         };
         dispatch_comms_hook(&script.to_string_lossy(), &rec, Duration::from_secs(5))

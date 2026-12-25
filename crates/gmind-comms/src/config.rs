@@ -210,6 +210,9 @@ pub struct CommsConfig {
     /// To whom the owner shows the ship, and who of them may fly it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shares: Vec<Share>,
+    /// Which node of the chain tells who is in our tribe, instead of the public one of the game's chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_node: Option<String>,
 }
 
 /// Somebody who may see the ship, as long as they are also on the roster.
@@ -253,6 +256,7 @@ impl CommsConfig {
             fanout_pace_ms: 0,
             wake: WakePolicy::default(),
             shares: Vec::new(),
+            chain_node: None,
         }
     }
 

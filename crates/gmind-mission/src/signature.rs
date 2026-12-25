@@ -124,6 +124,16 @@ pub struct TribeRoster {
     pub officers: Vec<OfficerEntry>,
     #[serde(default)]
     pub peers: Vec<PeerEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shut_out: Vec<ShutOut>,
+}
+
+/// A member of the tribe who is kept out all the same, whatever comms keys they claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShutOut {
+    /// The number of their character.
+    pub character: u64,
+    pub name: String,
 }
 
 impl TribeRoster {

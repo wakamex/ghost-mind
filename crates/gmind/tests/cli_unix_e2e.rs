@@ -665,6 +665,8 @@ struct FakeControl {
     flies: bool,
     /// The messages that the wallet has signed.
     signed: Vec<String>,
+    /// The programs that were paired, each with its scopes.
+    paired: Vec<(String, Value)>,
 }
 
 /// The fake game's answer to one framed message.
@@ -692,7 +694,8 @@ fn answer(msg: Value, loss: ControlLoss, control: &Mutex<FakeControl>) -> Value 
         let (is_free, lease) = (c.claims == 0 || c.free_at.is_some(), format!("lease-{}", c.claims));
         if is_free || msg["params"]["control"] == json!({"controller_id": "gmind-daemon", "lease": lease}) {
             c.signed.push(msg["params"]["arguments"]["message"].as_str().unwrap().to_owned());
-            return json!({"jsonrpc": "2.0", "id": msg["id"], "result": {"signature": "by the wallet"}});
+            let signature = json!({"bytes": "of the message", "signature": "by the wallet"});
+            return json!({"jsonrpc": "2.0", "id": msg["id"], "result": signature});
         }
         let refusal = json!({"code": -32001, "message": "Another writer has it.", "data": {"code": "control_busy"}});
         return json!({"jsonrpc": "2.0", "id": msg["id"], "error": refusal});
@@ -710,13 +713,16 @@ fn answer(msg: Value, loss: ControlLoss, control: &Mutex<FakeControl>) -> Value 
     let result = match msg["method"].as_str().unwrap() {
         "call" => Err("control_required"),
         "handshake" => Ok(json!({"protocol": 1})),
-        "pair" => Ok(json!({
-            "token": "e2e_token_43_chars_long_1234567890123456789",
-            "program": msg["params"]["program"],
-            "character": msg["params"]["character"],
-            "scopes": msg["params"]["scopes"],
-            "created": "2026-12-21T00:00:00Z"
-        })),
+        "pair" => {
+            c.paired.push((msg["params"]["program"].as_str().unwrap().to_owned(), msg["params"]["scopes"].clone()));
+            Ok(json!({
+                "token": "e2e_token_43_chars_long_1234567890123456789",
+                "program": msg["params"]["program"],
+                "character": msg["params"]["character"],
+                "scopes": msg["params"]["scopes"],
+                "created": "2026-12-21T00:00:00Z"
+            }))
+        }
         "subscribe" => Ok(json!({"events": ["temp"]})),
         "control_status" => Ok(json!({"writer": {"controller_id": "other-guard"}})),
         "control_claim" if taken => Err("control_busy"),
@@ -929,6 +935,45 @@ async fn the_wallet_signs_for_the_command_line_while_the_daemon_flies() {
     assert!(flies() && game.claims() == 1, "the flight goes on");
     drop(daemon);
     assert_eq!(game.control.lock().unwrap().signed, ["at rest", "in flight", "again"]);
+}
+
+#[cfg(feature = "comms")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wallet_signs_for_the_tribe_with_a_pairing_that_leaves_no_token() {
+    let game = FakeGame::start(ControlLoss::Never, "join");
+    let said = |args: &[&str]| {
+        let out = game.gmind().args(args).output().unwrap();
+        (out.status.success(), String::from_utf8([out.stdout, out.stderr].concat()).unwrap())
+    };
+    let (_, init) = said(&["comms", "init", "--relay", "ws://127.0.0.1:1", "--json"]);
+    let init: Value = serde_json::from_str(&init).unwrap();
+    let tokens = || std::fs::read_dir(game.home.join("tokens")).unwrap().count();
+    let before = tokens();
+    let other = game.home.join("phone").join("comms.toml");
+    let (_, phone) = said(&["comms", "init", "--config", other.to_str().unwrap(), "--relay", "ws://127.0.0.1:1", "--json"]);
+    let phone: Value = serde_json::from_str(&phone).unwrap();
+    let phone = phone["npub"].as_str().unwrap();
+    let (_, text) = said(&["comms", "join", "--print", "1001", "--key", &format!("{phone}:human:phone")]);
+    let (joined, told) = said(&["comms", "join", "--key", &format!("{phone}:human:phone")]);
+
+    let control = game.control.lock().unwrap();
+    let paired = ("gmind-join".to_owned(), json!(["wallet"]));
+    assert_eq!((control.paired.last(), tokens()), (Some(&paired), before));
+    let [signed] = &control.signed[..] else { panic!("{:?}", control.signed) };
+    let lines = |text: &str| -> Vec<String> {
+        let is_date = |line: &&str| line.starts_with("created ") || line.starts_with("expires ");
+        text.trim_end().lines().filter(|line| !is_date(line)).map(str::to_owned).collect()
+    };
+    assert_eq!(lines(signed), lines(&text));
+    assert!(signed.contains("\ncharacter 1001\n") && told.contains(signed.as_str()), "{told}");
+    let keys = format!("\nkey {} agent\nkey {phone} human phone\n", init["npub"].as_str().unwrap());
+    assert!(signed.contains(&keys), "{signed}");
+    // What it has signed is kept, whatever comes of it then.
+    let kept = game.home.join("comms").join("signed-claim.json");
+    assert!(told.contains(&format!("{} holds the claim", kept.display())), "{told}");
+    let kept: Value = serde_json::from_str(&std::fs::read_to_string(kept).unwrap()).unwrap();
+    assert_eq!(kept, json!({"bytes": "of the message", "signature": "by the wallet"}));
+    assert!(!joined && told.contains("this is no claim that gmind has written"), "{told}");
 }
 
 #[cfg(feature = "comms")]
