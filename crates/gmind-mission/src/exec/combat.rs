@@ -448,6 +448,12 @@ struct Weapon {
     spent: bool,
 }
 
+impl Weapon {
+    fn new(module: ResolvedModule) -> Self {
+        Self { module, slugs: None, loading: false, spent: false }
+    }
+}
+
 /// The shots at one target between two Leaps of the drill, against which a target that heals has the least time.
 struct Burst {
     ball_id: Value,
@@ -481,6 +487,8 @@ struct Drill<'a> {
     /// The guns to fire, which fire together, and the name of the first.
     weapons: Vec<Weapon>,
     weapon: String,
+    /// The other guns of the name, which join the drill once the game shows them online.
+    idle: Vec<ResolvedModule>,
     capacitor_mj: f64,
     /// What the drill saw of the ship at its last look.
     snapshot: Option<SafetySnapshot>,
@@ -570,16 +578,22 @@ pub async fn execute_kite_drill(
 ) -> Result<Value> {
     let frail = ["Frail Mycena".to_owned()];
     let fitted = resolve_modules(client, &params.weapon).await.context("kite_drill weapon not fitted")?;
-    // Every gun of the name that is online, or else the first, which the drill switches on. A spar fires one.
-    let online = fitted.iter().filter(|module| module.online).count().max(1);
-    let guns = if params.spar.is_some() { 1 } else { online };
-    let weapons: Vec<Weapon> =
-        fitted.into_iter().take(guns).map(|module| Weapon { module, slugs: None, loading: false, spent: false }).collect();
+    // Every gun of the name that is online, or else the first, which the drill switches on. The others join it once
+    // they come online, as one does that a mission switched on just before. A spar fires one.
+    let (mut online, mut idle): (Vec<_>, Vec<_>) = fitted.into_iter().partition(|module| module.online);
+    if online.is_empty() && !idle.is_empty() {
+        online.push(idle.remove(0));
+    }
+    if params.spar.is_some() {
+        (online, idle) = (online.into_iter().take(1).collect(), Vec::new());
+    }
+    let weapons: Vec<Weapon> = online.into_iter().map(Weapon::new).collect();
     let mut drill = Drill {
         params,
         allowed_types: if params.allowed_types.is_empty() { &frail } else { params.allowed_types },
         weapon: weapons[0].module.type_name.clone(),
         weapons,
+        idle,
         capacitor_mj: 0.0,
         snapshot: None,
         spar_ship: None,
@@ -812,6 +826,7 @@ impl Drill<'_> {
                 looked = Some(Instant::now());
             }
             let held_up = self.held_up(client).await;
+            switching.resize(self.weapons.len(), false);
             for (weapon, why) in self.weapons.iter_mut().zip(&held_up) {
                 weapon.loading &= why.is_some();
             }
@@ -1261,13 +1276,21 @@ impl Drill<'_> {
         Some(sight)
     }
 
-    /// Why each gun cannot fire now, by one look at what the ship can do. An unarmed drill's guns count as ready as
-    /// they are, so that the drill neither loads them nor switches them on.
-    async fn held_up(&self, client: &mut impl GhostClient) -> Vec<Option<String>> {
+    /// Why each gun cannot fire now, by one look at what the ship can do, once the guns that this look shows online
+    /// have joined the drill. An unarmed drill's guns count as ready as they are, so that the drill neither loads them
+    /// nor switches them on.
+    async fn held_up(&mut self, client: &mut impl GhostClient) -> Vec<Option<String>> {
         if self.params.unarmed {
             return vec![None; self.weapons.len()];
         }
         let abilities = client.call("list_abilities", json!({})).await.unwrap_or_default();
+        let is_online = |module: &ResolvedModule| {
+            let mut modules = abilities["modules"].as_array().into_iter().flatten();
+            modules.any(|listed| listed["module_id"] == module.module_id && listed["online"] == true)
+        };
+        let (joined, idle): (Vec<_>, Vec<_>) = std::mem::take(&mut self.idle).into_iter().partition(is_online);
+        self.idle = idle;
+        self.weapons.extend(joined.into_iter().map(Weapon::new));
         self.weapons.iter().map(|weapon| why_held_up(&abilities, &weapon.module.module_id)).collect()
     }
 
@@ -2362,6 +2385,28 @@ mod tests {
             // The other gun stays as it was.
             assert_eq!(other(&game), was, "{weapon}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_takes_in_a_gun_of_its_name_that_comes_online_after_it_started() {
+        // A mission switched the second gun on just before the drill, and the game shows it online 3 s later.
+        let mut game = two_guns(&[[14_000.0, 3_000.0, 0.0]]);
+        game.second_gun.as_mut().unwrap().online_s = 3.0;
+        let (out, _) = drill(&mut game, json!({"max_shots": 6}), RunOptions::default()).await;
+        assert_eq!(out.unwrap()["guns"], 2);
+        let (first, second) = (fired_s(&game.gun), fired_s(&game.second_gun));
+        assert!(!first.is_empty() && second.first() > Some(&3.0), "{first:?} {second:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_whose_second_gun_alone_is_online_fires_that_one_and_leaves_the_first_as_it_is() {
+        let mut game = two_guns(&[[14_000.0, 3_000.0, 0.0]]);
+        game.gun.as_mut().unwrap().online_s = f64::INFINITY;
+        let (out, _) = drill(&mut game, json!({"max_shots": 5}), RunOptions::default()).await;
+        assert_eq!(out.unwrap()["guns"], 1);
+        assert_eq!((fired_s(&game.gun).len(), fired_s(&game.second_gun).len()), (0, 5));
+        let first = game.gun.as_ref().unwrap();
+        assert_eq!((first.online_s, first.offline_s), (f64::INFINITY, f64::INFINITY));
     }
 
     #[tokio::test(start_paused = true)]
