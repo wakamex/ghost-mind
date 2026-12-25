@@ -717,7 +717,7 @@ mod tests {
         let err = Box::pin(crate::runner::run_mission(&mut game, &cuts, &opts)).await.unwrap_err();
         assert!(format!("{err:#}").contains("displaced by escape Hit"), "{err:#}");
         assert_eq!((game.casts.len(), game.cut_at.len()), (1, 0));
-        assert!(game.time_s < 35.0, "{:.1} s", game.time_s);
+        assert!(game.set_out_s < 12.0, "{:.1} s", game.set_out_s);
     }
 
     #[tokio::test(start_paused = true)]

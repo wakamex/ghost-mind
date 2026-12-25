@@ -7,7 +7,7 @@ use crate::daemon::{
 };
 use crate::exec::gun_game::{Gun, Npc};
 use crate::exec::leap::ACROSS_THE_NOSE;
-use crate::exec::leap_game::{CAST_S, Change, Changes, LeapGame, PRINTER_ID, RepairUnit, heard, listen};
+use crate::exec::leap_game::{Change, Changes, LeapGame, PRINTER_ID, RepairUnit, heard, listen};
 use crate::mission::{Mission, declared};
 use crate::overlay::LocalOverlay;
 use crate::plan::{ExecutionPlan, apply_plan, build_plan};
@@ -2090,7 +2090,7 @@ async fn no_order_to_a_printer_goes_out_during_a_leap_of_a_step_or_once_the_ship
     let jump = r#"[{"do": "jump", "gate_to": "SYS-B"}]"#;
     let cast = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
     for (tag, flight, hits, orders) in
-        [("jump", jump, vec![], 13), ("cast", cast, vec![], 11), ("hit", cast, vec![(6.0, 5.0)], 3)]
+        [("jump", jump, vec![], 13), ("cast", cast, vec![], 17), ("hit", cast, vec![(6.0, 5.0)], 3)]
     {
         let mut game = LeapGame::new(far, gate, 0.0);
         game.gate = Some((gate, 18_200.0));
@@ -2894,7 +2894,7 @@ async fn a_ship_leaps_away_from_raiders_before_it_casts_when_it_would_hardly_liv
         let (flown, from_them) = (sub(*at, HERE), sub(HERE, place));
         let ahead = dot(flown, from_them) / norm(flown) / norm(from_them);
         assert!(norm(flown) > 20_000.0 && ahead > 0.7, "{tag}: {:.0} m away, {ahead:.2} straight", norm(flown));
-        let cast_s = game.landed_s - CAST_S - released_s;
+        let cast_s = game.set_out_s - released_s;
         assert!((0.0..8.0).contains(&cast_s), "{tag}: cast {cast_s:.1} s after the release");
     }
 }
@@ -2912,7 +2912,7 @@ fn game_beside_a_raider() -> LeapGame {
 }
 
 /// A mission's cast is committed 3 s after the start, and one that gets the ship away from raiders 9 s after it. Both charge
-/// for 9 s and form for 8 s.
+/// for 14 s and form for 19 s.
 #[tokio::test(start_paused = true)]
 async fn a_player_who_attacks_during_any_cast_is_left_by_leap_while_the_game_still_stops_the_cast() {
     const HERE: Vec3 = [600_000.0, 0.0, 0.0];
@@ -2928,9 +2928,9 @@ async fn a_player_who_attacks_during_any_cast_is_left_by_leap_while_the_game_sti
     };
     for (tag, prepare, mission, hit_s, leaps) in [
         ("cast_charges", (|_| ()) as fn(&mut LeapGame), &flight, 9.0, true),
-        ("cast_forms", |_| (), &flight, 15.0, false),
+        ("cast_forms", |_| (), &flight, 20.0, false),
         ("escape_charges", flees, &json!([{"do": "wait", "seconds": 60}]), 14.0, true),
-        ("escape_forms", flees, &json!([{"do": "wait", "seconds": 60}]), 20.0, false),
+        ("escape_forms", flees, &json!([{"do": "wait", "seconds": 60}]), 28.0, false),
     ] {
         let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
         game.fit_cast_gear();
@@ -4972,7 +4972,7 @@ async fn a_mission_goes_on_after_the_client_loses_the_server_during_a_cast() {
         let dir = temp_dir(tag);
         put_on_stack(&dir, &json!(casts).to_string());
         let mut game = LeapGame::new(start, stops[0], 0.0);
-        game.lost_s = 15.0;
+        game.lost_s = 20.0;
         let lost = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap_err();
         assert!(format!("{lost:#}").contains("No character is in session"), "{lost:#}");
         game.pass(20.0).await;

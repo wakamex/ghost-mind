@@ -35,7 +35,7 @@ const TORCHES: usize = 3;
 /// along, and none from 346 m on.
 pub(crate) const BESIDE_M: f64 = 500.0;
 /// Seconds in which a laid cast forms after its charge, before the ship is gone: 7.1 to 7.9 in 17 casts.
-const FORMS_S: f64 = 7.2;
+pub(crate) const FORMS_S: f64 = 7.2;
 /// Looks while the Emitters settle, and while the cast is under way.
 const LOOKS: usize = 240;
 /// Looks for the jump that ends a cast to another system: it began 4 s after the arrival, and the ship was

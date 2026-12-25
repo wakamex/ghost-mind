@@ -41,7 +41,9 @@
 //! and after `bore_s` on one aim the rock is gone within 12 m of it. The laser then cools for 2.3 s.
 
 use crate::daemon::EventSignals;
+use crate::exec::cast::FORMS_S;
 use crate::exec::gun_game::{Gun, Npc};
+use crate::exec::laid_cast;
 use anyhow::{Result, anyhow, bail, ensure};
 use ghost_world::safety_filter::point_to_segment_distance;
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
@@ -82,10 +84,19 @@ const CAST_FUEL_KG: f64 = 165.0;
 /// How near a ship or a wreck is to come along with a cast, and what it weighs.
 const FIELD_M: f64 = 100.0;
 const OTHERS_KG: f64 = 2.6e6;
-/// Time from the commit of a cast to its landing.
-pub const CAST_S: f64 = 20.0;
-/// The phases of a cast, and how long before the landing each ends.
-const PHASES: [(&str, f64); 3] = [("charge", 11.0), ("formation", 3.0), ("transit", 0.0)];
+/// How long a cast charges by its distance (m), as the live game quotes it.
+const CHARGES_S: [(f64, f64); 8] = [
+    (3.0e5, 3.1),
+    (1.0e6, 3.3),
+    (5.0e6, 4.1),
+    (3.0e7, 6.0),
+    (3.0e8, 8.7),
+    (1.0e10, 12.1),
+    (3.0e11, 14.4),
+    (2.0e12, 15.2),
+];
+/// How long the transit of a cast takes.
+pub const TRANSIT_S: f64 = 3.0;
 /// How far from its target a Locus still catches a cast, and how far in front of it the ship then rests.
 const LOCUS_REACH_M: f64 = 1.0e6;
 const LOCUS_FRONT_M: f64 = 5_342.0;
@@ -495,7 +506,8 @@ pub(crate) struct LeapGame {
     pub commit_delays_s: Vec<f64>,
     /// Scans and flights ordered while the game had the ship.
     pub too_early: usize,
-    /// When the last cast landed, and for how long the game has the ship after that.
+    /// When the last cast was committed or laid, when it landed, and for how long the game has the ship after that.
+    pub set_out_s: f64,
     pub landed_s: f64,
     pub hold_s: f64,
     /// More rocks at the centre of `rock`, by id and radius. Together they are one asteroid.
@@ -673,6 +685,13 @@ fn fitted(more: &[(u64, &str)]) -> Vec<Value> {
     modules.iter().chain(more).copied().map(online).collect()
 }
 
+/// How long a cast over so many metres charges.
+fn charge_s(distance_m: f64) -> f64 {
+    let ends = CHARGES_S.windows(2).find(|ends| distance_m < ends[1].0).unwrap_or(&CHARGES_S[CHARGES_S.len() - 2..]);
+    let [(from_m, from_s), (to_m, to_s)] = [ends[0], ends[1]];
+    from_s + (to_s - from_s) * ((distance_m / from_m).ln() / (to_m / from_m).ln()).clamp(0.0, 1.0)
+}
+
 impl LeapGame {
     /// A worn ship that rests in shade with fuel in its hold, and a new one beside it that has nothing
     /// fitted and an empty hold.
@@ -815,6 +834,7 @@ impl LeapGame {
             reach_m: 1.7e16,
             commit_delays_s: Vec::new(),
             too_early: 0,
+            set_out_s: f64::NEG_INFINITY,
             landed_s: f64::NEG_INFINITY,
             hold_s: 6.1,
             parts: Vec::new(),
@@ -1122,8 +1142,10 @@ impl LeapGame {
             return self.phase.map(|last| (last, 0.0));
         };
         let left_s = lands_s - self.time_s;
-        let now = PHASES.iter().find(|(_, end_s)| left_s > *end_s);
-        now.map(|(name, end_s)| (*name, left_s - end_s))
+        let forms_s = if self.laid.laid.is_empty() { FORMS_S } else { laid_cast::FORMS_S };
+        // How long before the landing each ends.
+        let phases = [("charge", forms_s + TRANSIT_S), ("formation", TRANSIT_S), ("transit", 0.0)];
+        phases.into_iter().find(|(_, end_s)| left_s > *end_s).map(|(name, end_s)| (name, left_s - end_s))
     }
 
     fn off_line_rad(&self) -> f64 {
@@ -1149,7 +1171,7 @@ impl LeapGame {
             "break_chance": (breaks > 0.0).then_some(breaks),
             "break_warning": breaks > 0.1,
             "castable": true, "cooldown_s": 0.0, "landing_spread": 8.2, "external_k": self.landing_k,
-            "distance": distance_m,
+            "distance": distance_m, "charge_s": charge_s(distance_m),
             "fuel_kg": CAST_FUEL_KG, "fuel_held_kg": self.fuel_kg, "fuel_short": false,
             "payload_kg": self.weighed_kg.unwrap_or(self.mass_kg),
             "reaches": {"charge": 4.1e16, "fathom": self.reach_m}
@@ -1538,7 +1560,7 @@ impl LeapGame {
         }
         let reeling_s = self.reel.as_ref().map(|(_, since_s)| self.time_s - since_s);
         let is_casting = matches!(self.cast_phase(), Some(("charge" | "formation", _)));
-        let casting_s = self.landing.filter(|_| is_casting).map(|(lands_s, _)| self.time_s - (lands_s - CAST_S));
+        let casting_s = is_casting.then_some(self.time_s - self.set_out_s);
         for busy_s in self.scanning.then_some(scanned_s).into_iter().chain(reeling_s).chain(casting_s) {
             self.unread_s = self.unread_s.max(busy_s.min(self.time_s - self.ships_read_s));
         }
@@ -1831,7 +1853,7 @@ impl LeapGame {
                 // A ship that leaves the system stays where it is until its jump, unless its cast breaks right away.
                 let short = add(self.position, [0.0, 0.0, if self.laid.fails == Some("broke") { 1.0e4 } else { 0.0 }]);
                 let down = point.filter(|_| to == self.ship.solar_system_id).unwrap_or(short);
-                self.landing = Some((self.time_s + LAID_S, down));
+                (self.set_out_s, self.landing) = (self.time_s, Some((self.time_s + LAID_S, down)));
                 self.capacitor_mj = 3.0;
                 let ids: Vec<u64> = (0..self.laid.lays as u64).map(|i| 5_003 + i).collect();
                 json!({"laid": true, "lanterns": ids, "target": SYS_B, "target_id": args["target_id"]})
@@ -1962,10 +1984,12 @@ impl LeapGame {
                 let lined_up_s = self.lined_up_s - CIRCLE_RAD / TURN_RAD_S;
                 self.commit_delays_s.push(self.time_s - lined_up_s);
                 self.set_off(self.system_id(), self.jump_times);
-                self.landing = Some((self.time_s + CAST_S, point));
+                let charge_s = charge_s(norm(sub(point, self.position)));
+                self.set_out_s = self.time_s;
+                self.landing = Some((self.time_s + charge_s + FORMS_S + TRANSIT_S, point));
                 self.fuel_kg -= CAST_FUEL_KG;
                 self.casts.push(point);
-                json!({"committed": true, "charge_s": 13.9})
+                json!({"committed": true, "charge_s": charge_s})
             }
             "cast_abort" if matches!(self.cast_phase(), Some((past, left_s)) if past != "charge" && left_s > 0.0) => {
                 let why = "The cast is committed: past the charge the Aperture forms and the ship goes";

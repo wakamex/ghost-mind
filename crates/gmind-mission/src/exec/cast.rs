@@ -1184,7 +1184,7 @@ pub(crate) async fn execute_cast_escape_sequence(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::leap_game::LeapGame;
+    use crate::exec::leap_game::{LeapGame, TRANSIT_S};
     use crate::overlay::AvoidZone;
     use crate::runner::{run_mission, run_steps};
     use crate::runner::tests::seed_safe_space;
@@ -1211,7 +1211,7 @@ mod tests {
         assert!(took_s < 28.0, "at the point {took_s:.1} s after the landing");
     }
 
-    /// A cast that is charging 7 s after the start and forming 15 s after it.
+    /// A cast that is charging 7 s after the start and forming 18 s after it.
     async fn cast_beside(change: impl FnOnce(&mut LeapGame)) -> (LeapGame, Result<Value>) {
         const WEAK: &str = r#"{"pilots": {"Weak": {"Ray": 1}}, "weapons": {"Ray": {"range_m": 9000, "damage_by_s": [9]}}}"#;
         let to = [500_000.0, 0.0, 5.0e10];
@@ -1249,7 +1249,7 @@ mod tests {
             }, true),
             ("a player hits it once the charge is over", |game| {
                 put_beside(game, "Stranger", 8.0);
-                game.hits = vec![(15.0, 26.0)];
+                game.hits = vec![(18.0, 26.0)];
             }, false),
             ("a player hits it who cannot kill it", |game| {
                 put_beside(game, "Weak", 8.0);
@@ -1289,7 +1289,7 @@ mod tests {
             let error = ended.unwrap_err();
             assert!(error.is::<Interrupted>() && game.aborts == 1, "{case}: {error:#}");
             assert!((7.0..9.5).contains(&game.time_s), "{case}: after {:.1} s", game.time_s);
-            assert!(error.to_string().contains("staying 24 s more"), "{case}: {error:#}");
+            assert!(error.to_string().contains("staying 28 s more"), "{case}: {error:#}");
         }
     }
 
@@ -1341,7 +1341,7 @@ mod tests {
         let landed_s = cast_beside(|_| ()).await.0.landed_s;
         let (game, ended) = cast_beside(|game| {
             put_beside(game, "Stranger", 8.0);
-            game.hits = vec![(landed_s - 11.05, 26.0)];
+            game.hits = vec![(landed_s - TRANSIT_S - FORMS_S - 0.05, 26.0)];
         })
         .await;
         assert_eq!((game.calls.get("cast_abort"), game.aborts), (Some(&1), 0));
@@ -1472,7 +1472,7 @@ mod tests {
         // Something 5 km ahead hides the ship, or will once the ship has drifted 60 m further.
         // Near its edge a cast may still come through.
         // The first plot after a flight aside only turns the ship.
-        for (drift_mps, edge_m, plots, by_s) in [(0.0, -2_000.0, 2, 47.0), (88.0, 60.0, 3, 50.0)] {
+        for (drift_mps, edge_m, plots, by_s) in [(0.0, -2_000.0, 2, 28.0), (88.0, 60.0, 3, 31.0)] {
             for cover_breaks in [1.0, 0.88, 0.06] {
                 let mut game = LeapGame::new(here, home, 40.0);
                 game.ship.internal_k = 40.0;
@@ -1483,7 +1483,7 @@ mod tests {
                 let what = format!("edge at {edge_m} m, {cover_breaks}");
                 assert_eq!((game.casts, game.plots.len()), (vec![home], plots), "{what}");
                 assert_eq!(report.steps[0].detail["legs"], 1);
-                assert!(game.time_s < by_s, "{what}: landed at {:.1} s", game.time_s);
+                assert!(game.set_out_s < by_s, "{what}: set out at {:.1} s", game.set_out_s);
                 let beside_m = norm(sub(game.position, home));
                 assert!(beside_m < 1_100.0, "{what}: landed {beside_m:.0} m beside its goal");
                 let [(_, [x, y, z])] = game.released[..] else {

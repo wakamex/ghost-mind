@@ -811,7 +811,7 @@ pub async fn execute_wreck_round(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::leap_game::{CAST_S, Change, LeapGame, MERGES_PER_S, SCAN_S};
+    use crate::exec::leap_game::{Change, LeapGame, MERGES_PER_S, SCAN_S};
     use crate::exec::wreck_clock::WreckClock;
     use std::sync::Arc;
 
@@ -1136,8 +1136,7 @@ mod tests {
         let out = round_with(&mut game, &[field], home, RunOptions::default()).await;
         assert_eq!((&game.looted[..], &game.casts[..]), (&["beside"][..], &[field][..]), "{out}");
         // The game answers the loot after 3.8 s and empties the wreck 3 s later. The turn takes 3 s.
-        let set_out_s = game.landed_s - CAST_S;
-        assert!(set_out_s < 8.0, "set out after {set_out_s:.2} s");
+        assert!(game.set_out_s < 8.0, "set out after {:.2} s", game.set_out_s);
         let (_, landed) = game.flown_from.iter().find(|(at_s, _)| *at_s > game.landed_s).unwrap();
         let off_m = norm(sub(*landed, field));
         assert!(off_m < 100.0, "landed {off_m:.0} m off");
@@ -1300,8 +1299,8 @@ mod tests {
         let garden = [128.0e9, 0.0, 0.0];
         let wreck = |id, km: f64| (id, "Spawn Container", add(garden, [0.0, 0.0, 1_000.0 * km]));
         // When the round scans at the lookout, and when it is on its way to the near wreck.
-        const SCANNING_S: f64 = 34.0;
-        const LATER_S: f64 = 60.0;
+        const SCANNING_S: f64 = 49.0;
+        const LATER_S: f64 = 75.0;
         const NEVER_S: f64 = f64::INFINITY;
         for (what, near_km, exchanges, scans_fail_from_s, looks, looted, left_out) in [
             ("it is still there", 200.0, vec![], NEVER_S, 1, ["near", "far"], json!([])),
@@ -1336,7 +1335,7 @@ mod tests {
             assert_eq!((toward_it.len(), game.casts.len()), (looks, 2), "{what}: {:?}", game.scans);
             assert_eq!(game.calls["directional_scan"], game.scans.len(), "{what}: ordered while another scan ran");
             if let Some((since_s, _)) = toward_it.last() {
-                let set_out_s = game.landed_s - CAST_S - since_s;
+                let set_out_s = game.set_out_s - since_s;
                 assert!(set_out_s < SCAN_S, "{what}: set out {set_out_s:.1} s after the scan began");
             }
             assert!(!game.signals.needs_answers(), "{what}");

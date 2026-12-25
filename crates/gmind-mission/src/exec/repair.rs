@@ -189,9 +189,9 @@ mod tests {
     async fn a_cast_repairs_the_hull_while_it_charges_and_forms() {
         let (mut game, options) = worn(500.0);
         game.fit_cast_gear();
-        let to = Some([50.0e9, 0.0, 0.0]);
+        let to = Some([3.0e6, 0.0, 0.0]);
         execute_cast(&mut game, None, to, None, false, 500.0, &options).await.unwrap();
-        // The simulated cast charges for 9 s, forms for 8 s and flies for 3 s, which cuts the second run off.
+        // The simulated cast charges for 4 s, forms for 19 s and flies for 3 s, which cuts the second run off.
         let found = (game.casts.len(), runs(&game).len(), game.hull_damage());
         assert_eq!(found, (1, 2, 500.0 - leap_game::RUN_HP), "{:?}", runs(&game));
     }
