@@ -35,14 +35,16 @@
 
 use crate::daemon::NeedsAnswers;
 use crate::exec::ExecContext;
-use crate::exec::cast::cast_near;
+use crate::exec::cast::{LANDS_BESIDE_M, cast_near};
 use crate::exec::dock::{FuelWanted, execute_refuel, loot_with_room, see_emptied};
 use crate::exec::escape::Interrupted;
-use crate::exec::harvest::start_scan;
+use crate::exec::harvest::{check_scan, start_scan};
 use crate::exec::leap::LONGEST_LOOK_M;
 use crate::exec::nav::{NoWay, order_flight, safe_unit_toward, travel_into_reach, travel_point_multihop};
 use crate::exec::route::come_to_rest;
 use crate::fuel::{BINGO_FUEL, compute_fuel_headroom};
+use crate::mission::Requirements;
+use crate::plan::{UNMET, what_is_lacking};
 use crate::raid::{Raid, Target};
 use crate::resolve::parse_vec3;
 use crate::runner::{RunOptions, on_heap};
@@ -65,6 +67,8 @@ const DEFAULT_ROOM_M3: f64 = 20.0;
 pub const DEFAULT_NEARBY_WRECK_SWEEP_M: f64 = 160_000.0;
 /// Distance threshold (m) above which a cast leg beats multi-hop Leap.
 pub const DEFAULT_CAST_OVER_M: f64 = 370_000.0;
+/// What the ship scans with.
+const SCANNER: &str = "Directional Scanner";
 /// How close the ship goes to a wreck. `loot` reaches 2.5 km, measured between surfaces.
 pub const DEFAULT_LOOT_STANDOFF_M: f64 = 2_400.0;
 /// Farthest a dead raider may lie to be looted, and how much nearer than a wreck of a known type it
@@ -273,8 +277,8 @@ impl NextRound {
     }
 }
 
-/// Casts to `short_m` short of `point`, or [beside](cast_near) that, when it is farther than `over_m`. Returns whether
-/// it did.
+/// Casts to `short_m` short of `point`, or [near](cast_near) that, when it is farther than `over_m`. Returns how far
+/// short of its goal the cast broke, 0 when it did not break, or `None` when the ship did not cast.
 async fn cast_if_far(
     client: &mut impl GhostClient,
     point: Vec3,
@@ -283,21 +287,21 @@ async fn cast_if_far(
     refuel: bool,
     options: &RunOptions,
     ctx: &mut ExecContext<'_>,
-) -> Result<bool> {
+) -> Result<Option<f64>> {
     let ship = client.call("get_ship_state", json!({})).await?;
     let here = parse_vec3(&ship["position"]).context("ship position unavailable")?;
-    let is_far = norm(sub(point, here)) > over_m;
-    if is_far {
-        // An order to load fuel can hold up the goods of a loot until the game refuses it, which takes 10 s. The ship
-        // turns for the cast meanwhile. That flight ends before the plot, because the game aims a cast from there.
-        let ahead = add(here, scale(safe_unit_toward(here, point), LONGEST_LOOK_M));
-        see_emptied(client, Some(toward(ahead)), ctx).await?;
-        let _ = client.call("stop", json!({})).await;
-        let landing = add(point, scale(safe_unit_toward(point, here), short_m));
-        let baseline = ctx.baseline_hull_damage;
-        Box::pin(cast_near(client, None, Some(landing), None, refuel, baseline, options)).await?;
+    if norm(sub(point, here)) <= over_m {
+        return Ok(None);
     }
-    Ok(is_far)
+    // An order to load fuel can hold up the goods of a loot until the game refuses it, which takes 10 s. The ship
+    // turns for the cast meanwhile. That flight ends before the plot, because the game aims a cast from there.
+    let ahead = add(here, scale(safe_unit_toward(here, point), LONGEST_LOOK_M));
+    see_emptied(client, Some(toward(ahead)), ctx).await?;
+    let _ = client.call("stop", json!({})).await;
+    let landing = add(point, scale(safe_unit_toward(point, here), short_m));
+    let baseline = ctx.baseline_hull_damage;
+    let cast = Box::pin(cast_near(client, None, Some(landing), None, refuel, baseline, options)).await?;
+    Ok(Some(cast["short_m"].as_f64().unwrap_or(0.0)))
 }
 
 /// A flight that turns the ship toward `place`.
@@ -488,6 +492,7 @@ impl Round {
                 return Ok(false);
             }
             if event["event"] != "object_added" {
+                check_scan(client, &event)?;
                 return Ok(event["payload"]["outcome"] == "finished");
             }
         }
@@ -529,8 +534,8 @@ impl Round {
         // Near enough to loot from, and clear of the wreck.
         let (short_m, gap_m) =
             if wreck.is_some() { (0.7 * self.standoff_m, self.standoff_m) } else { (0.0, 2_000.0) };
-        let has_cast = cast_if_far(client, place, short_m, self.cast_over_m, self.refuel, ctx.options, ctx).await?;
-        if has_cast && wreck.is_none() {
+        let broke_m = cast_if_far(client, place, short_m, self.cast_over_m, self.refuel, ctx.options, ctx).await?;
+        if wreck.is_none() && broke_m.is_some_and(|broke_m| broke_m <= LANDS_BESIDE_M[1]) {
             // Scans reach hundreds of km, so they show as much from beside a lookout.
             return Ok(());
         }
@@ -734,28 +739,20 @@ pub async fn execute_wreck_round(
     ctx.emptied_containers.extend(round.so_far.finds.visited.iter().cloned());
     ctx.emptied_containers.extend(round.so_far.given_up.iter().cloned());
 
-    round.scanner = if let Some(id) = params.scanner_id {
-        Some(json!(id))
-    } else {
-        client
-            .call("list_modules", json!({}))
-            .await
-            .ok()
-            .and_then(|mods| {
-                mods["modules"]
-                    .as_array()?
-                    .iter()
-                    .find(|m| {
-                        m["type_name"]
-                            .as_str()
-                            .is_some_and(|n| n.eq_ignore_ascii_case("Directional Scanner"))
-                    })
-                    .and_then(|m| m.get("module_id").cloned())
-            })
-    };
-    if !params.lookouts.is_empty() && round.scanner.is_none() {
-        anyhow::bail!("wreck_round with lookouts requires an installed Directional Scanner");
+    let modules = client.call("list_modules", json!({})).await?;
+    // Without a sensor the game takes the order for a scan, and then the scan fails.
+    let scans_with = [SCANNER, "Gravity Sensor"].map(str::to_owned).to_vec();
+    let requires = Requirements { modules: scans_with, ..Requirements::default() };
+    if !params.lookouts.is_empty()
+        && let Some(what) = what_is_lacking(&requires, &modules, &Value::Null, 0.0)
+    {
+        anyhow::bail!("{UNMET}: {what}, without which a wreck_round finds nothing at its lookouts");
     }
+    round.scanner = params.scanner_id.map(Value::from).or_else(|| {
+        let mut modules = modules["modules"].as_array()?.iter();
+        let is_scanner = |module: &&Value| module["type_name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(SCANNER));
+        Some(modules.find(is_scanner)?["module_id"].clone())
+    });
 
     if round.refuel
         && let Err(err) = execute_refuel(client, FuelWanted::default(), ctx.options, Some(ctx)).await
@@ -783,7 +780,7 @@ pub async fn execute_wreck_round(
     let mut returned = false;
     if let Some(home) = params.return_to {
         let options = RunOptions { exempt_from_bingo: true, ..ctx.options.clone() };
-        if !cast_if_far(client, home, 0.0, round.cast_over_m, round.refuel, &options, ctx).await? {
+        if cast_if_far(client, home, 0.0, round.cast_over_m, round.refuel, &options, ctx).await?.is_none() {
             see_emptied(client, Some(toward(home)), ctx).await?;
         }
         let mut ctx = ExecContext::new(ctx.baseline_hull_damage, &options);
@@ -811,8 +808,10 @@ pub async fn execute_wreck_round(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::leap_game::{Change, LeapGame, MERGES_PER_S, SCAN_S};
+    use crate::exec::leap_game::{Change, LeapGame, MERGES_PER_S, SCANNER_ID, SCAN_S};
     use crate::exec::wreck_clock::WreckClock;
+    use crate::runner::run_mission;
+    use crate::step::parse_mission_str;
     use std::sync::Arc;
 
     async fn round(game: &mut LeapGame, lookouts: &[Vec3], home: Vec3) -> Value {
@@ -1292,6 +1291,70 @@ mod tests {
         // Both lookouts, the wreck far from both, and home.
         assert_eq!(game.casts.len(), 4, "{:?}", game.casts);
         assert_eq!((game.casts[0], game.casts[2], game.casts[3]), (first, second, home));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_goes_on_from_where_a_cast_broke_near_its_goal() {
+        let garden = [128.0e9, 0.0, 0.0];
+        // How far short of the lookout and of home the casts break, and how often the ship Leaps before its first scan.
+        for (breaks_short_m, leaps) in [([282_000.0, 0.0], 1), ([40_000.0, 0.0], 0), ([0.0, 282_000.0], 0)] {
+            let mut game = LeapGame::new(HERE, garden, 72.0);
+            (game.fuel_kg, game.breaks_short_m) = (5_000.0, breaks_short_m.into());
+            game.wrecks = vec![("only", "Spawn Container", add(garden, [0.0, 30_000.0, 0.0]))];
+            let out = round(&mut game, &[garden], HERE).await;
+            assert_eq!((&game.looted[..], &out["returned"]), (&["only"][..], &json!(true)), "{breaks_short_m:?}: {out}");
+            let (first_scan_s, _) = game.scans[0];
+            let before = game.engaged.iter().filter(|(at_s, _)| *at_s < first_scan_s).count();
+            assert_eq!((before, game.casts.len()), (leaps, 2), "{breaks_short_m:?}");
+            let home_m = norm(sub(game.position, HERE));
+            assert!(home_m < 700.0, "{breaks_short_m:?}: {home_m:.0} m from home");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_whose_ship_cannot_scan_says_why() {
+        const SHIELD: &str = "Not possible while the Mass Displacement Shield is active.";
+        let garden = [128.0e9, 0.0, 0.0];
+        for (lacks, refused, casts, why) in [
+            ("Directional Scanner", None, 0, "mission requirement not met: missing module \"Directional Scanner\", "),
+            ("Gravity Sensor", None, 0, "mission requirement not met: missing module \"Gravity Sensor\", "),
+            ("nothing", Some(SHIELD), 1, "the scan failed: REFUSED: Not possible while the Mass Displacement Shield"),
+        ] {
+            let mut game = LeapGame::new(HERE, garden, 72.0);
+            (game.fuel_kg, game.scans_refused) = (5_000.0, refused);
+            game.wrecks = vec![("near", "Spawn Container", add(HERE, [0.0, 300.0, 0.0]))];
+            let mut modules = game.fitted();
+            modules.retain(|module| module["type_name"] != lacks);
+            game.mock.set_default("list_modules", json!({"modules": modules}));
+            let told = try_round(&mut game, &[garden], HERE, &RunOptions::default()).await.unwrap_err();
+            assert!(told.to_string().starts_with(why), "{told:#}");
+            assert_eq!((game.casts.len(), game.looted.len()), (casts, casts), "{lacks}");
+            // What is in view takes no scan.
+            game.looted.clear();
+            let _ = round(&mut game, &[], HERE).await;
+            assert_eq!(game.looted.len(), 1 - casts, "{lacks}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_scans_with_the_scanner_that_its_mission_names() {
+        // Only a scan shows the wreck from the lookout.
+        let garden = [128.0e9, 0.0, 0.0];
+        let there = add(garden, [0.0, 90_000.0, 0.0]);
+        for (named, looted) in [(None, 0), (Some(SCANNER_ID), 1)] {
+            let mut game = LeapGame::new(HERE, garden, 72.0);
+            (game.fuel_kg, game.hidden) = (5_000.0, vec!["only"]);
+            game.wrecks = vec![("only", "Spawn Container", there)];
+            // The game refuses the first one.
+            let mut modules = game.fitted();
+            modules.insert(0, json!({"module_id": 7, "type_name": "Directional Scanner"}));
+            game.mock.set_default("list_modules", json!({"modules": modules}));
+            let lookout = json!({"point": garden, "beacons": [there]});
+            let steps = json!([{"do": "wreck_round", "lookouts": [lookout], "scanner_id": named}]);
+            let steps = parse_mission_str(&steps.to_string()).unwrap();
+            run_mission(&mut game, &steps, &RunOptions::default()).await.unwrap();
+            assert_eq!(game.looted.len(), looted, "{named:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -150,6 +150,7 @@ pub(crate) const BEYOND: u64 = 1_234_567;
 const RING_M: f64 = 49.4;
 const HULL_M: f64 = 28.3;
 pub(crate) const LEAP_ID: u64 = 102;
+pub(crate) const SCANNER_ID: u64 = 105;
 pub(crate) const LASER_ID: u64 = 106;
 pub(crate) const PRINTER_ID: u64 = 109;
 
@@ -447,9 +448,11 @@ pub(crate) struct LeapGame {
     pub hidden: Vec<&'static str>,
     pub fleeting: Vec<&'static str>,
     pub veiled: Vec<&'static str>,
-    /// How far a scan shows the hidden ones, and from when on scans fail, as they do without energy.
+    /// How far a scan shows the hidden ones, and from when on scans fail, as they do without energy. What the game says
+    /// when it refuses them for another reason.
     pub scan_reach_m: f64,
     pub scans_fail_from_s: f64,
+    pub scans_refused: Option<&'static str>,
     /// When each scan started, and where it was aimed, which is 0 for along the nose.
     pub scans: Vec<(f64, Vec3)>,
     /// What happens at every loot.
@@ -625,8 +628,11 @@ pub(crate) struct LeapGame {
     lined_up_s: f64,
     /// When and where the cast under way lands.
     landing: Option<(f64, Vec3)>,
-    /// How the last cast ended.
+    /// How the last cast ended, and which share of its way was left when it broke.
     pub outcome: Option<&'static str>,
+    short: f64,
+    /// How far short of its goal each of the next casts breaks, 0 for one that gets there.
+    pub breaks_short_m: VecDeque<f64>,
     /// The system the last cast came to, and the one that the cast or jump under way goes to.
     came_to: u64,
     goes_to: u64,
@@ -639,8 +645,8 @@ pub(crate) struct LeapGame {
     ships_read_s: f64,
     pub unread_s: f64,
     scanning: bool,
-    /// How the last scan ended.
-    scan_outcome: &'static str,
+    /// How the last scan ended, and why it failed.
+    scan_outcome: (&'static str, Option<&'static str>),
     /// Whether the ship has been fast since it last came to rest.
     fast: bool,
     /// Events since the last wait.
@@ -682,7 +688,8 @@ fn fitted(more: &[(u64, &str)]) -> Vec<Value> {
         (LEAP_ID, "Leap"),
         (103, "Leap Twin Booster"),
         (104, "Leap Twin Booster"),
-        (105, "Directional Scanner"),
+        (SCANNER_ID, "Directional Scanner"),
+        (110, "Gravity Sensor"),
         (LASER_ID, "Cutting Laser"),
     ];
     let online = |(id, name)| json!({"module_id": id, "type_name": name, "online": true, "slot_online": true});
@@ -808,6 +815,7 @@ impl LeapGame {
             fleeting: Vec::new(),
             scan_reach_m: f64::INFINITY,
             scans_fail_from_s: f64::INFINITY,
+            scans_refused: None,
             scans: Vec::new(),
             looted: Vec::new(),
             sealed: Vec::new(),
@@ -921,6 +929,8 @@ impl LeapGame {
             lined_up_s: 0.0,
             landing: None,
             outcome: None,
+            short: 0.0,
+            breaks_short_m: VecDeque::new(),
             came_to: SYS_A,
             goes_to: SYS_A,
             beam: None,
@@ -929,7 +939,7 @@ impl LeapGame {
             ships_read_s: 0.0,
             unread_s: 0.0,
             scanning: false,
-            scan_outcome: "",
+            scan_outcome: ("", None),
             fast: false,
             events: Vec::new(),
             guided: None,
@@ -1523,6 +1533,10 @@ impl LeapGame {
                 let front = normalize(sub(self.position, locus)).unwrap();
                 point = add(locus, scale(front, LOCUS_FRONT_M));
             }
+            let (way, short_m) = (sub(self.position, point), self.breaks_short_m.pop_front().unwrap_or(0.0));
+            // A cast to another system has no way in this one that it could break on.
+            self.short = if short_m > 0.0 { short_m / norm(way) } else { 0.0 };
+            point = add(point, scale(way, self.short));
             let carried = self.in_field(&self.players);
             for (_, start, _) in self.players.iter_mut().filter(|ship| carried.contains(&ship.0)) {
                 *start = add(*start, sub(point, self.position));
@@ -1534,7 +1548,8 @@ impl LeapGame {
             }
             self.laid.hulls.retain(|(_, distance_m)| distance_m + HULL_M < RING_M);
             if self.time_s < self.lost_s {
-                let outcome = if caught.is_some() { "locus" } else { self.laid.fails.unwrap_or("arrived") };
+                let ends = if short_m > 0.0 { "broke" } else { "arrived" };
+                let outcome = if caught.is_some() { "locus" } else { self.laid.fails.unwrap_or(ends) };
                 (self.outcome, self.landed_s, self.phase) = (Some(outcome), self.time_s, Some("landing"));
                 self.came_to = self.goes_to;
                 self.events.push("cast_arrived");
@@ -1571,7 +1586,7 @@ impl LeapGame {
             self.unread_s = self.unread_s.max(busy_s.min(self.time_s - self.ships_read_s));
         }
         if self.scanning && scanned_s >= SCAN_S {
-            (self.scanning, self.scan_outcome) = (false, "finished");
+            (self.scanning, self.scan_outcome) = (false, ("finished", None));
             self.events.push("scan_finished");
         }
     }
@@ -1955,6 +1970,9 @@ impl LeapGame {
                 self.names.push((self.time_s, args["name"].as_str().unwrap().to_owned()));
                 json!({"issued": true, "name": args["name"], "pending": false})
             }
+            "directional_scan" if args["module_id"] != json!(SCANNER_ID) => {
+                return Some(Err(anyhow!(GameError::new(-32000, "game_error", "That module does not scan"))));
+            }
             "directional_scan" if self.scanning => {
                 return Some(Err(anyhow!(GameError::new(-32000, "busy", "module busy"))));
             }
@@ -1962,8 +1980,13 @@ impl LeapGame {
                 let aim = ["x", "y", "z"].map(|axis| args[axis].as_f64().unwrap_or(0.0));
                 self.scans.push((self.time_s, aim));
                 self.too_early += usize::from(self.taken());
-                if self.taken() || self.time_s >= self.scans_fail_from_s {
-                    self.scan_outcome = "failed";
+                let refused = self.taken().then_some("Cannot activate this action right now.").or(self.scans_refused);
+                if let Some(text) = refused {
+                    self.signal("game_message", json!({"kind": "notify", "text": text}));
+                }
+                if refused.is_some() || self.time_s >= self.scans_fail_from_s {
+                    let why = if refused.is_some() { "REFUSED" } else { "NOT_ENOUGH_ENERGY" };
+                    self.scan_outcome = ("failed", Some(why));
                     self.events.push("scan_finished");
                 } else {
                     (self.scan_since_s, self.scanning) = (self.time_s, true);
@@ -2018,7 +2041,7 @@ impl LeapGame {
             "get_cast_status" => json!({
                 "arrival": self.outcome.map(|outcome| json!({
                     "outcome": outcome, "caught_by": (outcome == "locus").then_some("locus"),
-                    "where": "destination", "off_m": 0.0, "short": 0.0, "solar_system_id": self.came_to
+                    "where": "destination", "off_m": 0.0, "short": self.short, "solar_system_id": self.came_to
                 })),
                 "charging": self.landing.is_some()
                     && matches!(self.cast_phase(), Some(("charge" | "formation", _))),
@@ -2613,7 +2636,7 @@ impl LeapGame {
         });
         let payload = match name {
             "prompt_opened" => box_of_full_hold,
-            "scan_finished" => json!({"outcome": self.scan_outcome}),
+            "scan_finished" => json!({"outcome": self.scan_outcome.0, "reason": self.scan_outcome.1}),
             "module_empty" => json!({"module_id": RAILGUN_ID, "charge_type_id": 98687}),
             _ => json!({}),
         };

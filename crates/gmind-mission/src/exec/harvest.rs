@@ -682,8 +682,22 @@ async fn run_scan(client: &mut impl GhostClient, args: Value, ctx: &mut ExecCont
     let Some(longest) = start_scan(client, args, ctx).await else {
         return Ok(false);
     };
-    ctx.watch(client, &["scan_finished"], longest, "scanning").await?;
+    let ended = ctx.watch(client, &["scan_finished"], longest, "scanning").await?;
+    check_scan(client, &ended.unwrap_or_default())?;
     Ok(true)
+}
+
+/// Fails when a scan `ended` without having looked, with what the game says of it, such as that the ship's own shield is
+/// up. Not when only the charge was short, because the next scan may have enough.
+pub(crate) fn check_scan(client: &impl GhostClient, ended: &Value) -> Result<()> {
+    let (outcome, reason) = (&ended["payload"]["outcome"], &ended["payload"]["reason"]);
+    if outcome != "failed" || reason == "NOT_ENOUGH_ENERGY" {
+        return Ok(());
+    }
+    let told = client.recent_events("game_message", SCAN_LONGEST).unwrap_or_default();
+    let note = told.iter().rev().map(|message| &message["payload"]).find(|told| told["kind"] == "notify");
+    let texts = [Some(reason), note.map(|told| &told["text"])].into_iter().flatten().filter_map(Value::as_str);
+    bail!("the scan failed: {}", texts.collect::<Vec<_>>().join(": "))
 }
 
 /// Starts a directional scan as soon as the game lets the ship, and returns how long to wait for its end
@@ -1488,7 +1502,7 @@ pub async fn execute_extract(
 mod tests {
     use super::*;
     use crate::exec::Progress;
-    use crate::exec::leap_game::LeapGame;
+    use crate::exec::leap_game::{LeapGame, SCANNER_ID};
     use crate::runner::RunOptions;
     use crate::safety::SafetyLimits;
     use ghost_world::shapes::{Vec3, norm, sub};
@@ -1520,7 +1534,7 @@ mod tests {
                     .into();
             }
             let mut ctx = ExecContext::new(0.0, &options);
-            let scanned = run_scan(&mut game, json!({"module_id": 1, "angle": 45.0}), &mut ctx).await;
+            let scanned = run_scan(&mut game, json!({"module_id": SCANNER_ID, "angle": 45.0}), &mut ctx).await;
             if !company && !hit {
                 assert!(scanned.unwrap());
                 assert!((7.0..8.0).contains(&game.time_s), "scanned until {:.1} s", game.time_s);
@@ -1531,6 +1545,33 @@ mod tests {
             assert_eq!(left.contains("combat event"), hit, "{left}");
             assert!((4.0..6.0).contains(&game.time_s), "scanned until {:.1} s", game.time_s);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_scan_that_the_game_refuses_fails_with_what_it_says() {
+        const SAYS: &str = "Not possible while the Mass Displacement Shield is active.";
+        let options = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &options);
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        let scan = json!({"module_id": SCANNER_ID, "angle": 45.0});
+        // Without enough charge the search goes on, because the next scan may have it.
+        game.scans_fail_from_s = 0.0;
+        assert!(run_scan(&mut game, scan.clone(), &mut ctx).await.unwrap());
+        let tells = |game: &LeapGame, kind, text| {
+            let told = json!({"event": "game_message", "payload": {"kind": kind, "text": text}});
+            game.signals.ingest(&told, None);
+        };
+        tells(&game, "notify", "Your cargo is full.");
+        game.scans_refused = Some(SAYS);
+        let why = run_scan(&mut game, scan, &mut ctx).await.unwrap_err().to_string();
+        assert_eq!(why, format!("the scan failed: REFUSED: {SAYS}"));
+        // The game tells of shots by messages too, and an old one is not about this scan.
+        tells(&game, "combat", "Caird misses you completely");
+        let ended = |reason| json!({"event": "scan_finished", "payload": {"outcome": "failed", "reason": reason}});
+        assert_eq!(check_scan(&game, &ended("REFUSED")).unwrap_err().to_string(), why);
+        game.pass(11.0).await;
+        let why = check_scan(&game, &ended("NO_SENSOR_LINK")).unwrap_err().to_string();
+        assert_eq!(why, "the scan failed: NO_SENSOR_LINK");
     }
 
     fn seed_clean(client: &mut MockClient) {

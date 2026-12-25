@@ -4549,7 +4549,7 @@ async fn a_round_that_fails_brings_the_ship_home_and_flies_again_when_the_next_i
         // Again and again, also while it turns for its cast home.
         ("pursued", pursuit, false, &["first", "second"], &["displaced by escape"]),
         ("home_shut", attack(), true, &["first", "second"], &["displaced by escape", "unreachable"]),
-        ("no_scanner", vec![], false, &[], &["requires an installed Directional Scanner"]),
+        ("no_scanner", vec![], false, &[], &["missing module \"Directional Scanner\""]),
     ] {
         let mut game = LeapGame::new(home, garden, 72.0);
         (game.fuel_kg, game.hits, game.later) = (5_000.0, hits, strong_raiders_come(149.0));
@@ -4594,6 +4594,21 @@ async fn a_round_that_fails_brings_the_ship_home_and_flies_again_when_the_next_i
         assert_eq!((named(&log, "round_done").len(), game.looted.last()), (2, Some(&"third")), "{tag}");
         assert!(norm(sub(game.position, home)) < 700.0, "{tag}: at {:?}", game.position);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_for_which_the_ship_lacks_a_module_does_not_try_every_lookout() {
+    let here = [500_000.0, 0.0, 0.0];
+    let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+    let mut modules = game.fitted();
+    modules.retain(|module| module["type_name"] != "Gravity Sensor");
+    game.mock.set_default("list_modules", json!({"modules": modules}));
+    let lookouts = [128.0e9, 40.0e9].map(|x| json!({"point": [x, 0.0, 0.0]}));
+    let round = json!([{"do": "wreck_round", "return_to": here, "lookouts": lookouts}]).to_string();
+    let (state, log) = watch_game(&mut game, "no_sensor", 20, Some(&round)).await;
+    let failed = named(&log, "goal_failed");
+    assert!(failed.len() == 1 && failed[0].to_string().contains("missing module"), "{failed:?}");
+    assert_eq!((named(&log, "lookout_left").len(), state.goals.len(), game.casts.len()), (0, 0, 0));
 }
 
 #[tokio::test(start_paused = true)]

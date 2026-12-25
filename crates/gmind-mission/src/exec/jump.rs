@@ -402,15 +402,17 @@ mod tests {
         let by_name = json!({"do": "jump", "gate_to": "SYS-B"});
         // The game casts to a gate, not to a ball.
         let by_ball = json!({"do": "jump", "target": "gate-1"});
-        for (case, away_m, landing_m, jump, fuel_kg, casts, why) in [
-            ("near", NEAR_M, LANDS_M, &by_name, 900.0, 0, None),
-            ("far", FAR_M, LANDS_M, &by_name, 900.0, 1, None),
-            ("far, with the fuel in the hold", FAR_M, LANDS_M, &by_name, 100.0, 1, None),
-            ("far, and the cast ends far off", FAR_M, 700_000.0, &by_name, 900.0, 1, Some(CAST_UNREACHABLE)),
-            ("far, by its ball", FAR_M, LANDS_M, &by_ball, 900.0, 0, Some("cast closer first")),
+        for (case, away_m, landing_m, short_m, jump, fuel_kg, casts, why) in [
+            ("near", NEAR_M, LANDS_M, 0.0, &by_name, 900.0, 0, None),
+            ("far", FAR_M, LANDS_M, 0.0, &by_name, 900.0, 1, None),
+            ("far, and the cast breaks near its goal", FAR_M, LANDS_M, 282_000.0, &by_name, 900.0, 1, None),
+            ("far, with the fuel in the hold", FAR_M, LANDS_M, 0.0, &by_name, 100.0, 1, None),
+            ("far, and the cast ends far off", FAR_M, 700_000.0, 0.0, &by_name, 900.0, 1, Some(CAST_UNREACHABLE)),
+            ("far, by its ball", FAR_M, LANDS_M, 0.0, &by_ball, 900.0, 0, Some("cast closer first")),
         ] {
             let mut game = LeapGame::new(add(gate, [0.0, 0.0, away_m]), gate, 140.0);
             (game.gate, game.gate_landing_m) = (Some((gate, 18_200.0)), landing_m);
+            game.breaks_short_m = [short_m].into();
             (game.fuel_kg, game.tank_kg, game.hold_kg) = (fuel_kg, 999.0, 1_000.0 - fuel_kg);
             let jump = parse_mission_str(&json!([jump]).to_string()).unwrap();
             let done = run_mission(&mut game, &jump, &RunOptions::default()).await;
