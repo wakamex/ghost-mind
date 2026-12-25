@@ -923,7 +923,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
         kind: "rename_ship",
         executable: true,
         fields: "name",
-        summary: "Give the ship another name, of at most 20 characters, which everybody near sees beside it",
+        summary: "Give the ship another name, of at most 20 characters, which others find in `list_ships`",
     },
     StepDoc {
         kind: "call",

@@ -1902,6 +1902,8 @@ async fn resolve_assembly_by_name_and_ship_item_id_wires_dock_board_panel_steps_
         .unwrap();
     assert_eq!(by_id.ball_id, "9000000000000000802");
     assert_eq!(by_id.name, "Relay Hull");
+    let missed = resolve_assembly(&mut client, Some("Far Hull"), None, None).await.unwrap_err().to_string();
+    assert!(missed.starts_with("no assembly \"Far Hull\" in view.") && missed.contains("travel to a point"), "{missed}");
 
     // 2. Execute typed dock, set_assembly_power, set_assembly_module_online, and board_ship.
     let steps = parse_mission_str(

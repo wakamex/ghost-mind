@@ -190,7 +190,7 @@ pub async fn resolve_assembly(
             (None, Some(id)) => format!("ship_item_id {id}"),
             (None, None) => "assembly".into(),
         };
-        format!("no live Assembly matching {label} found in list_ships or list_nearby")
+        format!("no {label} in view. The game lists a ship only from near, so first travel to a point beside it")
     })
 }
 
