@@ -20,6 +20,7 @@ pub mod envelope;
 mod hello;
 mod missed;
 pub mod offers;
+pub mod public;
 pub mod room;
 pub mod ship;
 pub mod tribe;
@@ -45,13 +46,14 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures_util::future::join_all;
 use futures_util::stream::{self, TryStreamExt};
 use gmind_client::secret_file::{read_sealed_secret, write_sealed_secret};
+use gmind_mission::mission::printable;
 use gmind_mission::{PeerEntry, PeerKind, TribeRoster, load_roster_from};
 use missed::Missed;
 use tribe::People;
 pub use nostr::prelude::PublicKey;
 use nostr::nips::nip59::{GiftWrapBuilder, UnwrappedGift};
 use nostr::prelude::{
-    Event, EventBuilder, EventId, Filter, FinalizeEvent, FinalizeUnsignedEvent, Keys, Kind,
+    Event, EventBuilder, EventId, Filter, FinalizeEvent, FinalizeUnsignedEvent, Keys, Kind, MatchEventOptions,
     RelayMessage, RelayUrl, SecretKey, SubscriptionId, Tag, Timestamp, ToBech32, UnsignedEvent,
 };
 use nostr_sdk::prelude::{
@@ -394,18 +396,24 @@ impl Relays {
         Ok(())
     }
 
-    /// The newest relay list (kind 10050) of each of these members that the relays have, and which relays did not tell.
-    async fn lists_of(&self, members: &[PublicKey]) -> (Vec<Option<Event>>, BTreeMap<RelayUrl, String>) {
-        let wanted = Filter::new().kind(Kind::InboxRelays).authors(members.iter().copied());
-        let (mut found, mut silent) = (Vec::new(), self.down.clone());
+    /// What they have stored for this filter, up to so many pages each, and which of them did not tell all, and why.
+    async fn all(&self, wanted: Filter, pages: usize) -> (Vec<Event>, BTreeMap<RelayUrl, String>) {
+        let (mut found, mut silent) = (BTreeMap::new(), self.down.clone());
         let relays = self.client.relays().await;
-        let told = join_all(relays.values().map(|relay| stored(relay, wanted.clone()))).await;
-        for (url, (lists, end)) in relays.into_keys().zip(told) {
-            found.extend(lists);
+        let told = join_all(relays.values().map(|relay| stored_pages(relay, wanted.clone(), pages))).await;
+        for (url, (events, end)) in relays.into_keys().zip(told) {
+            found.extend(events);
             if let Err(why) = end {
                 silent.insert(url, format!("{why:#}"));
             }
         }
+        (found.into_values().collect(), silent)
+    }
+
+    /// The newest relay list (kind 10050) of each of these members that the relays have, and which relays did not tell.
+    async fn lists_of(&self, members: &[PublicKey]) -> (Vec<Option<Event>>, BTreeMap<RelayUrl, String>) {
+        let wanted = Filter::new().kind(Kind::InboxRelays).authors(members.iter().copied());
+        let (found, silent) = self.all(wanted, 1).await;
         (members.iter().map(|member| newest_list(&found, member).cloned()).collect(), silent)
     }
 
@@ -434,10 +442,11 @@ impl Relays {
         let (down, up): (Vec<&RelayUrl>, Vec<&RelayUrl>) = relays.partition(|relay| self.down.contains_key(*relay));
         let sent = self.client.send_event(event).to(up).await.with_context(|| format!("sending to {recipient}"))?;
         let down = down.into_iter().map(|relay| (relay.clone(), self.down[relay].clone()));
+        let refused = sent.failed.into_iter().map(|(relay, why)| (relay, printable(&why)));
         Ok(Delivery {
             recipient: recipient.to_owned(),
             taken_by: sent.success.into_keys().collect(),
-            failed: down.chain(sent.failed).collect(),
+            failed: down.chain(refused).collect(),
         })
     }
 }
@@ -468,7 +477,7 @@ async fn way_to(cfg: &CommsConfig, keys: &Keys, receivers: &[PublicKey]) -> Resu
 async fn stored(relay: &Relay, filter: Filter) -> (Vec<Event>, Result<()>) {
     let (mut events, id) = (Vec::new(), SubscriptionId::generate());
     let mut messages = relay.notifications();
-    if let Err(why) = relay.subscribe(filter).with_id(id.clone()).await {
+    if let Err(why) = relay.subscribe(filter.clone()).with_id(id.clone()).await {
         return (events, Err(why.into()));
     }
     let mut deadline = tokio::time::Instant::now() + RELAY_ANSWERS_WITHIN;
@@ -485,13 +494,18 @@ async fn stored(relay: &Relay, filter: Filter) -> (Vec<Event>, Result<()>) {
         };
         match message {
             RelayMessage::Event { subscription_id, event } if *subscription_id == id => {
-                events.push(event.into_owned());
+                // A relay can answer with anything that somebody has signed.
+                if filter.match_event(&event, MatchEventOptions::new()) {
+                    events.push(event.into_owned());
+                }
                 deadline = tokio::time::Instant::now() + RELAY_ANSWERS_WITHIN;
             }
             RelayMessage::EndOfStoredEvents(subscription_id) if *subscription_id == id => break Ok(()),
             // The library signs in then, and asks again.
             RelayMessage::Closed { message, .. } if message.starts_with("auth-required") => {}
-            RelayMessage::Closed { subscription_id, message } if *subscription_id == id => break Err(anyhow!("{message}")),
+            RelayMessage::Closed { subscription_id, message } if *subscription_id == id => {
+                break Err(anyhow!("{}", printable(&message)));
+            }
             _ => {}
         }
     };
@@ -499,27 +513,39 @@ async fn stored(relay: &Relay, filter: Filter) -> (Vec<Event>, Result<()>) {
     (events, end)
 }
 
-/// How many messages a relay is asked for at a time. Many send no more at once, and the library drops messages without a
+/// How many events a relay is asked for at a time. Many send no more at once, and the library drops messages without a
 /// word when more than 2,048 wait to be read.
 const PAGE: usize = 500;
 
+/// What a relay has stored for this filter, up to so many pages, and whether that is all.
+async fn stored_pages(relay: &Relay, wanted: Filter, pages: usize) -> (BTreeMap<EventId, Event>, Result<()>) {
+    let (mut wanted, mut events, mut page, mut has_more) = (wanted.limit(PAGE), BTreeMap::new(), 1, false);
+    loop {
+        let (told, end) = stored(relay, wanted.clone()).await;
+        let (known, is_full) = (events.len(), told.len() >= PAGE);
+        let oldest = told.iter().map(|event| event.created_at).min();
+        events.extend(told.into_iter().map(|event| (event.id, event)));
+        let (count, is_new) = (events.len(), events.len() > known);
+        has_more |= is_full && (page == pages || !is_new);
+        match oldest.filter(|_| end.is_ok() && page < pages) {
+            // A relay sends the newest first, so the next page goes back from the oldest of this one.
+            Some(oldest) if is_new => wanted = wanted.until(oldest),
+            // More events than a page holds came within this second, and the relay does not tell the rest of them.
+            Some(oldest) if is_full && oldest.as_secs() > 0 => wanted = wanted.until(oldest - 1),
+            _ if end.is_ok() && has_more => return (events, Err(anyhow!("it has more than {count}"))),
+            _ => return (events, end),
+        }
+        page += 1;
+    }
+}
+
 /// The messages to us with a stamp since `since` that a relay has stored, and whether those are all.
 async fn stored_rumors(relay: &Relay, keys: &Keys, since: Option<u64>) -> (Vec<UnsignedEvent>, Result<()>) {
-    let mut wanted = Filter::new().kind(Kind::GiftWrap).pubkey(keys.public_key()).limit(PAGE);
+    let mut wanted = Filter::new().kind(Kind::GiftWrap).pubkey(keys.public_key());
     if let Some(since) = since {
         wanted = wanted.since(Timestamp::from(since));
     }
-    let mut wraps: BTreeMap<EventId, Event> = BTreeMap::new();
-    // A relay sends the newest first, so the next page goes back from the oldest of this one.
-    let end = loop {
-        let (page, end) = stored(relay, wanted.clone()).await;
-        let (known, oldest) = (wraps.len(), page.iter().map(|wrap| wrap.created_at).min());
-        wraps.extend(page.into_iter().map(|wrap| (wrap.id, wrap)));
-        match oldest {
-            Some(oldest) if end.is_ok() && wraps.len() > known => wanted = wanted.until(oldest),
-            _ => break end,
-        }
-    };
+    let (wraps, end) = stored_pages(relay, wanted, usize::MAX).await;
     (wraps.values().filter_map(|wrap| unwrap_gift_wrap_offline(keys, wrap).ok()).collect(), end)
 }
 
@@ -1554,7 +1580,7 @@ pub(crate) mod tests {
     }
 
     /// The address of a relay that does not run.
-    fn nowhere() -> String {
+    pub(crate) fn nowhere() -> String {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         format!("ws://127.0.0.1:{port}")
     }
@@ -1809,6 +1835,27 @@ pub(crate) mod tests {
         let lost = Member::new(dir.path(), "lost", &[&down]).await;
         let err = sync_inbox(&lost.config, &lost.roster).await.unwrap_err().to_string();
         assert!(err.contains("no relay can be reached: "), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_relay_is_asked_for_so_many_pages_and_gmind_says_when_it_has_more() {
+        let keys = Keys::generate();
+        let ask = async |seconds: &[u64], pages| {
+            let (store, url) = relay(LocalRelayBuilder::default).await;
+            for (n, second) in seconds.iter().enumerate() {
+                let note = EventBuilder::new(Kind::TextNote, n.to_string()).custom_created_at(Timestamp::from(*second));
+                store.add_event(note.finalize(&keys).unwrap()).await.unwrap();
+            }
+            let relays = Relays::reach(&keys, &[RelayUrl::parse(&url).unwrap()]).await.unwrap();
+            let (told, silent) = relays.all(Filter::new().kind(Kind::TextNote), pages).await;
+            (told.len(), silent.into_values().collect::<Vec<_>>().concat())
+        };
+        let one_a_second: Vec<u64> = (0..=PAGE as u64).collect();
+        assert_eq!(ask(&one_a_second, 1).await, (PAGE, "it has more than 500".to_owned()));
+        assert_eq!(ask(&one_a_second, 2).await, (PAGE + 1, String::new()));
+        // Whoever fills a page within one second hides nothing that came before it.
+        assert_eq!(ask(&[vec![7; PAGE + 1], vec![1]].concat(), 9).await, (PAGE + 1, "it has more than 501".to_owned()));
+        assert_eq!(ask(&[0; PAGE + 1], 9).await, (PAGE, "it has more than 500".to_owned()));
     }
 
     /// The way to a relay, which can break.

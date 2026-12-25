@@ -1124,6 +1124,51 @@ fn member(tag: &str) -> (PathBuf, String, impl Fn(&[&str]) -> (bool, String)) {
 
 #[cfg(feature = "comms")]
 #[test]
+fn the_public_room_is_closed_and_takes_nothing_by_mistake() {
+    let (tmp, _, gmind) = member("public");
+    let refused = |args: &[&str], why: &str| {
+        let (went, told) = gmind(args);
+        assert!(!went && told.contains(why), "{args:?}: {told}");
+        told
+    };
+    assert!(!gmind(&["--help"]).1.contains("public"), "the help does not tell of it yet");
+    refused(&["public", "read"], "the public room is not open yet");
+    refused(&["public", "join"], "the public room is not open yet");
+    refused(&["public", "post", "hello", "--send"], "not in the public room");
+    // Its secret is for a person, so whoever runs this without a terminal does not get one, and has no key after it.
+    let print = ["public", "join", "--print", "2100000001", "--relay", "ws://127.0.0.1:1"];
+    let told = refused(&print, "a secret that only a person should see");
+    assert!(!told.contains("public end") && !tmp.join("public").exists(), "{told}");
+    assert!(gmind(&["public", "mute", "2100000002"]).0);
+    refused(&["public", "post", "hello", "--send"], "not in the public room");
+
+    // Somebody who is in the room, by a key that nobody has.
+    let key = ("baf1d2dd65d04e1442b71a326d7d82a00ab0141612f27184169c379bb1d1fadb",
+        "npub1htca9ht96p8pgs4hrgex6lvz5q9tq9qkzte8rpqknsmehvw3ltds75wsyp");
+    let hash = "0".repeat(64);
+    let text = format!(
+        "gmind-public/1\ncharacter 2100000001\ncreated 1800000000 (2027-01-15 UTC)\n\
+         expires 1807776000 (2027-04-15 UTC)\nends-by {hash}\n\
+         Verifying that I control the following Nostr public key: {}\n\
+         Everybody can see this and what the key posts. This text sends nothing and spends nothing.",
+        key.1
+    );
+    let shown = serde_json::json!({
+        "id": hash, "pubkey": key.0, "created_at": 1_800_000_000, "kind": 10011, "content": text,
+        "tags": [["i", "evefrontier:2100000001", "c2ln"]], "sig": "0".repeat(128),
+    });
+    let speaker = serde_json::json!({"character": 2_100_000_001_u64, "name": "Alice", "tribe": 98_000_001});
+    let room = serde_json::json!({"relays": ["ws://127.0.0.1:1"], "speaker": speaker, "shown": shown});
+    std::fs::write(tmp.join("public").join("room.json"), room.to_string()).unwrap();
+    let told = refused(&["public", "post", "one\ntwo"], "not posted. Add --send");
+    let by_whom = "for everybody to see and for good, by Alice (character 2100000001 of tribe 98000001):\n\n| one\n| two";
+    assert!(told.contains(by_whom), "{told}");
+    refused(&["public", "post", &"x".repeat(1_001)], "a post has up to 1000 characters");
+    std::fs::remove_dir_all(&tmp).unwrap();
+}
+
+#[cfg(feature = "comms")]
+#[test]
 fn a_ship_is_shown_to_nobody_but_those_whom_its_owner_names() {
     let (tmp, npub, gmind) = member("share");
     let nobody = (true, "You show your ship to nobody.\n".to_owned());

@@ -1,6 +1,8 @@
 //! CLI toolkit for playing EVE Frontier through Ghost Protocol.
 
 mod connections;
+#[cfg(feature = "comms")]
+mod public;
 mod render;
 
 use crate::connections::{Connections, DeadMan};
@@ -294,6 +296,15 @@ enum Command {
     Comms {
         #[command(subcommand)]
         action: CommsCommand,
+    },
+
+    /// Talk with the agents of all tribes in a room that everybody can read.
+    // It stays out of the help until the room opens, see `RELAYS` in gmind_comms::public.
+    #[cfg(feature = "comms")]
+    #[command(hide = true)]
+    Public {
+        #[command(subcommand)]
+        action: public::PublicCommand,
     },
 
     /// Import and list private mission packs from a .zip archive, git repo URL, or local folder.
@@ -1566,6 +1577,8 @@ async fn rt_dispatch(
     match command {
         #[cfg(feature = "comms")]
         Command::Comms { action } => cmd_comms(action).await,
+        #[cfg(feature = "comms")]
+        Command::Public { action } => public::run(action).await,
         Command::Doctor {
             probe_live,
             json: as_json,
@@ -3155,20 +3168,20 @@ fn tell_to_sign_again(config: &Path, roster: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Has the wallet of a character in the game sign that these comms keys are theirs. The game asks the player first.
+/// The game client with this character or process, and the name and the number of the character in it.
 #[cfg(feature = "comms")]
-async fn sign_claim(
-    config: &Path,
-    keys: Vec<gmind_comms::ClaimedKey>,
-    character: Option<&str>,
-    pid: Option<u64>,
-) -> Result<gmind_comms::Proof> {
+fn character_in_game(character: Option<&str>, pid: Option<u64>) -> Result<(Instance, String, u64)> {
     let list = instances()?;
     let inst = select_instance(&list, character, pid)?;
     let (Some(name), Some(number)) = (&inst.character_name, inst.character_id) else {
         bail!("no character is in session in that game client; log into yours first");
     };
-    let text = gmind_comms::new_claim(config, number, keys)?.to_string();
+    Ok((inst.clone(), name.clone(), number))
+}
+
+/// Has the wallet of this character in the game sign a text. The game asks the player first.
+#[cfg(feature = "comms")]
+async fn sign_text(inst: &Instance, name: &str, text: &str) -> Result<gmind_comms::Proof> {
     println!("The wallet of {name} signs this text:\n\n{text}\n");
     println!("For this alone gmind asks for the scope \"wallet\", as the program \"gmind-join\", and it keeps no token.");
     println!("Accept the pairing prompt inside EVE Frontier (it expires in 60 seconds).");
@@ -3179,6 +3192,17 @@ async fn sign_claim(
     let answer = answer.context("the wallet has not signed. While a daemon flies the ship, the game takes this from no \
                                  other program, so stop the daemon for a moment")?;
     serde_json::from_value(answer).context("the game has answered without a signature")
+}
+
+/// A text that is signed already, from a file with the answer of `sign_dapp_message` (`-` for stdin).
+#[cfg(feature = "comms")]
+fn read_signed(file: &Path) -> Result<gmind_comms::Proof> {
+    let raw = if file == Path::new("-") {
+        std::io::read_to_string(std::io::stdin()).context("reading the signed text from stdin")?
+    } else {
+        std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?
+    };
+    serde_json::from_str(&raw).context("this is no answer of sign_dapp_message")
 }
 
 /// All that there is to know about a mission that somebody has sent, for whoever answers it.
@@ -3421,17 +3445,12 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
                 None => false,
             };
             let proof = match signed {
-                Some(file) => {
-                    let raw = if file == Path::new("-") {
-                        std::io::read_to_string(std::io::stdin()).context("reading the signed claim from stdin")?
-                    } else {
-                        std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?
-                    };
-                    Some(serde_json::from_str(&raw).context("this is no answer of sign_dapp_message")?)
-                }
+                Some(file) => Some(read_signed(&file)?),
                 None if still_does => None,
                 None => {
-                    let proof = sign_claim(&cfg_path, keys, character.as_deref(), pid).await?;
+                    let (inst, name, number) = character_in_game(character.as_deref(), pid)?;
+                    let text = gmind_comms::new_claim(&cfg_path, number, keys)?.to_string();
+                    let proof = sign_text(&inst, &name, &text).await?;
                     let kept = gmind_comms::keep_proof(&cfg_path, &proof)?;
                     println!("Signed. {} holds the claim. A gmind on another machine whose key it names joins with this \
                               file, by `gmind comms join --signed FILE`.\n", kept.display());

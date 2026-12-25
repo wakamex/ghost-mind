@@ -1,6 +1,5 @@
 //! What the chain of the live game tells about its characters. Anybody can ask a public node for it, without a key.
 
-use crate::config::CommsConfig;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -40,8 +39,9 @@ pub(crate) struct Chain<'a> {
 }
 
 impl<'a> Chain<'a> {
-    pub(crate) fn of(cfg: &'a CommsConfig) -> Self {
-        Self { node: cfg.chain_node.as_deref().unwrap_or(NODE) }
+    /// As this node tells it, which `comms.toml` can name.
+    pub(crate) fn at(node: Option<&'a str>) -> Self {
+        Self { node: node.unwrap_or(NODE) }
     }
 
     /// Asks the node by the program `curl`, as `gmind update` asks GitHub.

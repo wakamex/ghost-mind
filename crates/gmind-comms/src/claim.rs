@@ -12,7 +12,7 @@ use nostr::prelude::PublicKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
-use std::str::FromStr;
+use std::str::{FromStr, Lines};
 use sui_crypto::SuiVerifier;
 use sui_crypto::zklogin::ZkloginVerifier;
 use sui_sdk_types::{PersonalMessage, UserSignature};
@@ -24,7 +24,7 @@ const MAX_KEYS: usize = 8;
 /// The longest that a claim may hold.
 const MAX_DAYS: u64 = 366;
 /// How far ahead of ours the clock of a member may be.
-const CLOCKS_DIFFER_S: u64 = 600;
+pub(crate) const CLOCKS_DIFFER_S: u64 = 600;
 /// How long a claim holds that gmind writes.
 const HOLDS_DAYS: u64 = 180;
 
@@ -92,12 +92,8 @@ impl Claim {
     fn parse(text: &str) -> Result<Self> {
         let mut lines = text.lines();
         ensure!(lines.next() == Some(FORMAT), "it does not begin with {FORMAT}");
-        let mut number = |name: &str| {
-            let rest = lines.next().and_then(|line| line.strip_prefix(name)).unwrap_or_default();
-            let number = rest.split_whitespace().next().and_then(|word| word.parse().ok());
-            number.with_context(|| format!("it has no {name}"))
-        };
-        let (character, created, expires) = (number("character ")?, number("created ")?, number("expires ")?);
+        let character = field(&mut lines, "character ")?;
+        let (created, expires) = (field(&mut lines, "created ")?, field(&mut lines, "expires ")?);
         let keys = lines.map_while(|line| line.strip_prefix("key ")).map(|key| {
             let mut words = key.split(' ');
             ClaimedKey::of(words.next(), words.next(), words.next())
@@ -107,6 +103,12 @@ impl Claim {
         ensure!(claim.to_string() == text, "it is not written the way that gmind writes it");
         Ok(claim)
     }
+}
+
+/// What stands behind this name on the next line, up to the next blank.
+pub(crate) fn field<T: FromStr>(lines: &mut Lines<'_>, name: &str) -> Result<T> {
+    let rest = lines.next().and_then(|line| line.strip_prefix(name)).unwrap_or_default();
+    rest.split_whitespace().next().and_then(|word| word.parse().ok()).with_context(|| format!("it has no {name}"))
 }
 
 /// The text to sign. The same claim always gives the same text, and [`Claim::parse`] takes no other one.
@@ -145,7 +147,7 @@ impl FromStr for ClaimedKey {
     }
 }
 
-/// A claim with the signature of the member's wallet, as the game answers to `sign_dapp_message`.
+/// A text with the signature of the player's wallet, as the game answers to `sign_dapp_message`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Proof {
     /// The text, in base64.
@@ -154,15 +156,24 @@ pub struct Proof {
 }
 
 impl Proof {
+    pub(crate) fn of(text: &str, signature: String) -> Self {
+        Self { bytes: STANDARD.encode(text), signature }
+    }
+
     /// By which gminds tell each other which proofs they know.
     pub(crate) fn id(&self) -> String {
         Sha256::digest(&self.bytes)[..8].iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
+    /// Its text, whoever has signed it.
+    pub(crate) fn text(&self) -> Result<String> {
+        let text = STANDARD.decode(&self.bytes).context("its text is not in base64")?;
+        String::from_utf8(text).context("its text is not plain")
+    }
+
     /// What it claims, whoever has signed it.
     pub fn claim(&self) -> Result<Claim> {
-        let text = STANDARD.decode(&self.bytes).context("its text is not in base64")?;
-        Claim::parse(std::str::from_utf8(&text).context("its text is not plain")?)
+        Claim::parse(&self.text()?)
     }
 
     /// The addresses of the wallet that has signed it, with the public keys of the logins that the chain knows. A login
@@ -239,16 +250,15 @@ pub(crate) mod tests {
     }
 
     /// This text with the signature of that wallet, as the game answers.
-    pub(crate) fn signed(text: &str) -> Proof {
+    pub(crate) fn signed(message: &str) -> Proof {
         let once = Ed25519PrivateKey::new([
             155, 244, 154, 106, 7, 85, 249, 83, 129, 31, 206, 18, 95, 38, 131, 213, 4, 41, 195, 187, 73, 224, 116, 20,
             126, 0, 137, 165, 46, 174, 21, 95,
         ]);
-        let text = PersonalMessage(text.as_bytes().into());
+        let text = PersonalMessage(message.as_bytes().into());
         let UserSignature::Simple(signature) = once.sign_personal_message(&text).unwrap() else { unreachable!() };
         let login = ZkLoginAuthenticator { inputs: login().2, max_epoch: 10, signature };
-        let signature = UserSignature::ZkLogin(Box::new(login)).to_base64();
-        Proof { bytes: STANDARD.encode(&text.0), signature }
+        Proof::of(message, UserSignature::ZkLogin(Box::new(login)).to_base64())
     }
 
     /// A key of this kind, with a label or without one.

@@ -314,7 +314,7 @@ async fn check_own(cfg: &CommsConfig, proof: Proof, us: &PublicKey) -> Result<Me
     let claim = proof.claim().context("this is no claim that gmind has written")?;
     ensure!(claim.names(us), "the claim does not name {}, which is the key of this gmind", pubkey_to_npub(us)?);
     ensure!(claim.holds_at(now_unix_secs()), "the claim does not hold now, and ends on {}", claim.until());
-    let chain = Chain::of(cfg);
+    let chain = Chain::at(cfg.chain_node.as_deref());
     let wallets = proof.signed_by(&chain.logins().await?)?;
     let character = chain.characters(&[claim.character]).await?.remove(&claim.character);
     let character = character.with_context(|| format!("the chain knows no character {}", claim.character))?;
@@ -365,7 +365,7 @@ pub(crate) async fn take_in(cfg: &CommsConfig, proofs: BTreeSet<Proof>) -> Resul
     if news.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let chain = Chain::of(cfg);
+    let chain = Chain::at(cfg.chain_node.as_deref());
     let logins = chain.logins().await?;
     let signed = news.into_iter().filter_map(|proof| Some((proof.claim().ok()?, proof.signed_by(&logins).ok()?, proof)));
     let signed: Vec<_> = signed.collect();
@@ -394,7 +394,7 @@ pub(crate) async fn look(cfg: &CommsConfig) -> Result<()> {
         return Ok(());
     }
     let numbers: Vec<u64> = known.members.iter().map(|member| member.claim.character).collect();
-    let mut told = Chain::of(cfg).characters(&numbers).await?;
+    let mut told = Chain::at(cfg.chain_node.as_deref()).characters(&numbers).await?;
     Known::change(cfg, |known| {
         for member in &mut known.members {
             if let Some(character) = told.remove(&member.claim.character) {

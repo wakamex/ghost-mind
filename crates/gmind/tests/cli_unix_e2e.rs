@@ -1045,6 +1045,41 @@ async fn the_wallet_signs_for_the_tribe_with_a_pairing_that_leaves_no_token() {
 
 #[cfg(feature = "comms")]
 #[tokio::test(flavor = "multi_thread")]
+async fn the_wallet_signs_for_the_public_room_what_it_was_asked_before() {
+    use std::os::unix::fs::PermissionsExt;
+    let game = FakeGame::start(ControlLoss::Never, "public");
+    let room = game.home.join("public");
+    std::fs::create_dir(&room).unwrap();
+    // The key with the number 1, which is nobody's. She has noted its secret, and then the wallet has not signed.
+    let key = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    let npub = "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d";
+    let nsec = "nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsmhltgl";
+    let file = room.join(format!("{key}.nsec.key"));
+    std::fs::write(&file, json!({"format": 1, "nsec": nsec, "npub": npub}).to_string()).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let hash = "5".repeat(64);
+    let about = format!(
+        "ends-by {hash}\nVerifying that I control the following Nostr public key: {npub}\n\
+         Everybody can see this and what the key posts. This text sends nothing and spends nothing."
+    );
+    let days = "created 1800000000 (2027-01-15 UTC)\nexpires 1807776000 (2027-04-15 UTC)";
+    let asked = format!("gmind-public/1\ncharacter 1001\n{days}\n{about}");
+    std::fs::write(room.join("room.json"), json!({"asked": asked}).to_string()).unwrap();
+
+    let out = game.gmind().args(["public", "join", "--relay", "ws://127.0.0.1:1"]).output().unwrap();
+    let told = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+    let control = game.control.lock().unwrap();
+    assert_eq!(control.paired.last(), Some(&("gmind-join".to_owned(), json!(["wallet"]))));
+    let [signed] = &control.signed[..] else { panic!("{:?}: {told}", control.signed) };
+    assert!(signed.starts_with("gmind-public/1\ncharacter 1001\n") && signed.ends_with(&about), "{signed}");
+    assert!(told.contains(signed.as_str()), "{told}");
+    let kept: Value = serde_json::from_str(&std::fs::read_to_string(room.join("signed.json")).unwrap()).unwrap();
+    assert_eq!(kept, json!({"bytes": "of the message", "signature": "by the wallet"}));
+    assert!(!out.status.success() && told.contains("its text is not in base64"), "{told}");
+}
+
+#[cfg(feature = "comms")]
+#[tokio::test(flavor = "multi_thread")]
 async fn the_daemon_shows_the_ship_to_those_whom_its_owner_names() {
     let game = FakeGame::start(ControlLoss::Never, "share");
     let said = |args: &[&str]| {
