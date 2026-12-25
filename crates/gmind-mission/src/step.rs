@@ -406,8 +406,11 @@ pub enum Step {
         kills_wanted: BTreeMap<String, u32>,
         /// Whether the drill loots what its kills left, once no target is in reach and before it ends after its
         /// shots or kills: what lies where no target stands within `hop_trigger_m` or `min_range_m` of it, nor any
-        /// other ship but a friend's within `max_range_m` or `abort_other_m`. It logs each loot as `looted`, with the
-        /// kill and what it held, and each kill that it leaves as `kill_not_looted`.
+        /// other ship but a friend's within `max_range_m` or `abort_other_m`. A target that stands so near a kill is
+        /// wanted until it is destroyed or gone, whatever `kills_wanted` says, within `max_kills` and `max_shots`, and
+        /// the drill tries the kill again then. It logs each loot as `looted`, with the kill and what it held, each
+        /// kill that it leaves as `kill_not_looted`, and in `drill_summary` lists as `left` the kills that it did not
+        /// loot in the end, with where and why.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         loot_kills: Option<bool>,
         /// Room in the hold, in m3, that has to be free for each loot, as for `loot_nearby`.
