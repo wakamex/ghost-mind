@@ -482,10 +482,9 @@ mod tests {
         for flee_raiders in [true, false] {
             let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
             game.ship.hull_damage = 100.0;
-            // At first nobody is near enough to fire before the ship is away.
-            let coming = |kind, y_m| (kind, [500_000.0, y_m, 0.0], [0.0, -2_500.0, 0.0]);
-            game.raiders = vec![coming("Shambler", 270_000.0)];
-            game.raiders.extend(["Ostler", "Caird", "Watcher"].map(|kind| coming(kind, 300_000.0)));
+            // At first nobody is near enough to do a point of damage.
+            let coming = |y_m| ("Shambler", [500_000.0, y_m, 0.0], [0.0, -2_800.0, 0.0]);
+            game.raiders = [vec![coming(300_000.0)], vec![coming(330_000.0); 5]].concat();
             let limits = SafetyLimits { flee_raiders, ..SafetyLimits::default() };
             let verdicts = decisions(game, &limits, "raid").await;
             assert!(verdicts.iter().all(|v| v["hull_left"] == 2_000.0), "{verdicts:?}");
@@ -493,7 +492,7 @@ mod tests {
                 .iter()
                 .map(|v| (v["verdict"].as_str().unwrap(), v["raiders"].as_array().unwrap().len()))
                 .collect();
-            assert_eq!(verdicts, if flee_raiders { vec![("stay", 1), ("stay", 4), ("leave", 4)] } else { vec![] });
+            assert_eq!(verdicts, if flee_raiders { vec![("stay", 1), ("stay", 6), ("leave", 6)] } else { vec![] });
         }
     }
 

@@ -2922,13 +2922,13 @@ async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_th
     let unnamed_hit_alone = |game: &mut LeapGame| {
         game.later = vec![(6.0, |game| game.tell_of_hit("9 from Some object - Grazes"))];
     };
-    // They could kill the ship from up to 41.6 km away, but do not attack it.
+    // They could kill the ship from up to 17 km away, but do not attack it.
     let add_strong_raiders = |game: &mut LeapGame| {
-        game.raiders = vec![("Shambler", [500_000.0, 35_000.0, 0.0], [0.0; 3]); 3];
+        game.raiders = vec![("Shambler", [500_000.0, 10_000.0, 0.0], [0.0; 3]); 8];
     };
     // These do, also once a Leap has brought it farther away.
     let add_strong_attackers = |game: &mut LeapGame| {
-        game.raiders = vec![("Shambler", [500_000.0, 35_000.0, 0.0], [0.0; 3]); 3];
+        game.raiders = vec![("Shambler", [500_000.0, 10_000.0, 0.0], [0.0; 3]); 8];
         (game.attackers, game.npcs, game.hits) = (vec!["Shambler"], vec![], vec![]);
     };
     // From the middle of the drill until the flight after it the game lists the raider without details.
@@ -3604,8 +3604,8 @@ async fn in_danger_a_step_only_stops_and_the_loop_gets_the_ship_away() {
     const INTO_SHADE: &str = r#"[{"do": "travel", "point": [501500.0, 0.0, 60000.0]}]"#;
     const DOWN_THE_SHADE: &str = r#"[{"do": "travel", "point": [503005.0, 0.0, 0.0]}]"#;
     const MINE: &str = r#"[{"do": "harvest", "kind": "Silicate", "stock": 1, "yields": {"Silicate Ore": 1.0}}]"#;
-    const BESIDE: Vec3 = [440_000.0, 34_000.0, 0.0];
-    const COMING: Vec3 = [470_000.0, 100_000.0, 0.0];
+    const BESIDE: Vec3 = [440_000.0, 10_000.0, 0.0];
+    const COMING: Vec3 = [465_000.0, 30_000.0, 0.0];
     fn shell(game: &mut LeapGame, injuries: f64, heat: f64) {
         let effects = json!([{"key": "heat", "grace": heat}]);
         let shell = json!({"shell_points": injuries, "shell_points_cap": 100.0, "effects": effects});
@@ -3614,8 +3614,8 @@ async fn in_danger_a_step_only_stops_and_the_loop_gets_the_ship_away() {
     fn mine(from: Vec3, velocity: Vec3, casts: bool) -> LeapGame {
         let mut game = LeapGame::new([440_000.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 60.0);
         (game.rock, game.sunny_k, game.sun_k) = (Some(([500_000.0, 0.0, 0.0], 500.0)), 200.0, 22.7);
-        // They could kill a ship with 2,100 hull points from some 65 km.
-        game.raiders = ["Shambler", "Ostler", "Caird", "Watcher"].map(|kind| (kind, from, velocity)).into();
+        // They could kill a ship with 2,100 hull points from some 17 km.
+        game.raiders = vec![("Shambler", from, velocity); 8];
         if casts {
             game.fit_cast_gear();
         }
@@ -4646,6 +4646,30 @@ async fn a_round_repairs_the_hull_under_fire_on_its_way() {
     let ends_s = told(&log, "mission_done")[0].1;
     let on_the_way = repairs(&game).iter().filter(|at| (2.0..ends_s).contains(*at)).count();
     assert!(game.looted.len() == 3 && on_the_way >= 2, "{:?} looted until {ends_s} s, {:?}", game.looted, repairs(&game));
+}
+
+/// With 1,500 hull points left, three Shamblers would destroy the ship with a chance of 73%, and hardly ever when runs of
+/// the unit give points back meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_ship_with_a_repair_unit_stays_beside_raiders_who_could_destroy_one_without() {
+    let here = [500_000.0, 0.0, 0.0];
+    for (step, casts_away) in [("loot_nearby", 1), ("wreck_round", 0)] {
+        for has_unit in [true, false] {
+            let tag = format!("{step}_{has_unit}");
+            // Out of reach, so that the ship has to fly there.
+            let wreck = add(here, [0.0, 0.0, 3_300.0]);
+            let mut game = LeapGame::new(here, wreck, 0.0);
+            (game.sunny_k, game.ship.hull_damage) = (200.0, 600.0);
+            game.repair_unit = has_unit.then(RepairUnit::default);
+            game.fit_cast_gear();
+            game.wrecks = vec![("wreck", "Wreck", wreck)];
+            game.raiders = vec![("Shambler", add(here, [0.0, 1_000.0, 0.0]), [0.0; 3]); 3];
+            let (_, log) = watch_game(&mut game, &tag, 60, Some(&json!([{"do": step}]).to_string())).await;
+            let found = (game.looted.len(), game.casts.len());
+            let expected = if has_unit { (1, 0) } else { (0, casts_away) };
+            assert_eq!(found, expected, "{tag}: {:?}", named(&log, "goal_failed"));
+        }
+    }
 }
 
 /// An escape keeps other orders to the ship back, but not this one, which is answered at once.

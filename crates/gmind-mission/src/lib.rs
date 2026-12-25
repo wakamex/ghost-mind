@@ -22,6 +22,7 @@ pub mod mission;
 pub mod overlay;
 pub mod pack;
 pub mod plan;
+pub mod raid;
 pub mod resolve;
 pub mod runner;
 pub mod safety;

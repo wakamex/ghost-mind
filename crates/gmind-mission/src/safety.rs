@@ -5,9 +5,11 @@
 //! with `ghost_world::safety_filter`, and selects `BackupPlan` escape trajectories when preempted.
 
 use crate::daemon::is_incoming_combat_hit;
+use crate::exec::repair::repaired_in_s;
 use crate::friends::{know_tribe, set_friends_apart};
-use crate::group_fire::{self, Arms, Company, Exposure, Raid};
+use crate::group_fire::{self, Arms, Company, Exposure};
 use crate::overlay::{AvoidZone, LocalOverlay, PilotProfile, PilotThreatAction};
+use crate::raid::{self, Hull, Raid};
 use crate::resolve::{add, norm, normalize, parse_vec3, place_told, scale, shades_behind, sub};
 use anyhow::{Context, Result};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
@@ -78,6 +80,8 @@ pub struct SafetyLimits {
     pub pilot_profiles: Vec<PilotProfile>,
     /// Whether the ship is inside a structure, through whose walls no Leap gets it away.
     pub indoors: bool,
+    /// Whether the ship has a unit that repairs its own hull.
+    pub has_repair_unit: bool,
 }
 
 impl Default for SafetyLimits {
@@ -97,6 +101,7 @@ impl Default for SafetyLimits {
             avoid_pilots: Vec::new(),
             pilot_profiles: Vec::new(),
             indoors: false,
+            has_repair_unit: false,
         }
     }
 }
@@ -657,7 +662,17 @@ impl SafetySnapshot {
 
     /// What the pilot has to know of the ships of the game around.
     pub fn warnings(&self) -> Vec<String> {
-        group_fire::warnings(&self.npcs, self.hull_hp - self.hull_damage)
+        raid::warnings(&self.npcs, self.hull(&SafetyLimits::default()))
+    }
+
+    fn hull(&self, limits: &SafetyLimits) -> Hull {
+        let repaired_in_s = limits.has_repair_unit.then(|| repaired_in_s(self));
+        Hull { points_left: self.hull_hp - self.hull_damage, points: self.hull_hp, repaired_in_s }
+    }
+
+    /// What these raiders could do to the ship before it got away from them.
+    pub fn raid_by(&self, raiders: impl Iterator<Item = NearbyShipSummary>, limits: &SafetyLimits) -> Raid {
+        Raid::new(raiders, self.hull(limits))
     }
 
     /// Whether the ship has no speed to fly at, as while its Displacement Shield is up, or without fuel.
@@ -1995,11 +2010,6 @@ pub fn snapshot_from_values(
     let hull_damage = vitals["hull_damage"].as_f64().unwrap_or(0.0);
     let mut npcs: Vec<_> = npcs_in(ships).collect();
     npcs.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
-    let raid = (limits.flee_raiders || limits.stands_raiders)
-        .then(|| Raid::new(npcs.iter().cloned(), hull_hp - hull_damage));
-    let could_kill = raid.as_ref().is_some_and(Raid::must_leave);
-    let stands_raiders = limits.stands_raiders && !could_kill;
-    let raid = raid.filter(|_| limits.flee_raiders || !aggressors.is_empty());
 
     let effect_entry = |needle: &str| -> Option<&Value> {
         shell["effects"].as_array()?.iter().find(|e| {
@@ -2016,7 +2026,7 @@ pub fn snapshot_from_values(
     // Live Stillness reports Corruption under key `"feralization"` (name `"Corruption"`).
     let corr_eff = effect_entry("feralization").or_else(|| effect_entry("corruption"));
 
-    SafetySnapshot {
+    let mut snap = SafetySnapshot {
         in_space: ship["in_space"].as_bool().unwrap_or(false),
         ship_ball_id,
         ship_name: ship["ship_name"].as_str().unwrap_or("").to_owned(),
@@ -2091,11 +2101,17 @@ pub fn snapshot_from_values(
         all_players,
         friends: Vec::new(),
         npcs,
-        raid,
-        stands_raiders,
+        raid: None,
+        stands_raiders: limits.stands_raiders,
         hit_by_another: false,
         aggressors,
+    };
+    if limits.flee_raiders || limits.stands_raiders {
+        let raid = snap.raid_by(snap.npcs.iter().cloned(), limits);
+        snap.stands_raiders &= !raid.must_leave();
+        snap.raid = (limits.flee_raiders || !snap.aggressors.is_empty()).then_some(raid);
     }
+    snap
 }
 
 impl NearbyShipSummary {
@@ -2678,7 +2694,7 @@ mod tests {
             (Some(group), vec![raider.clone()], [true, false, true]),
         ] {
             let mut snap = safe_snapshot();
-            snap.raid = Some(Raid::new(std::iter::once(raider.clone()), 1.0));
+            snap.raid = Some(Raid::new(std::iter::once(raider.clone()), Hull::default()));
             (snap.danger, snap.aggressors) = (danger, aggressors);
             let mut world = WorldState::default();
             mark_group_fire(&mut world, &snap);

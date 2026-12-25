@@ -20,13 +20,10 @@
 //!
 //! [`Company`] tells the same for other places than the ship's own, so that it can go on working beside
 //! players from a place where they are no danger.
-//!
-//! [`Raid`] tells what the raiders around the ship could do to it. Their guns still hit it after a Leap, so it
-//! gets away from them only by cast.
 
 use crate::duel::{CuttingLens, LensDistribution};
 use crate::guard::LASER_KILL_RANGE_M;
-use crate::safety::{LONGEST_BEAM_M, NearbyShipSummary};
+use crate::safety::NearbyShipSummary;
 use anyhow::{Context, Result};
 use ghost_world::shapes::{Sphere, Vec3, add, norm, normalize, scale, sub};
 use serde::{Deserialize, Serialize};
@@ -53,7 +50,7 @@ const ATTACKER_START_S: f64 = 0.5;
 /// None of 44 orders sent before that moved the ship.
 const LANDING_HOLD_S: f64 = 7.1;
 /// The ship leaves once its chance of dying, if they all attack, is above this.
-const MAX_DEATH_CHANCE: f64 = 0.10;
+pub(crate) const MAX_DEATH_CHANCE: f64 = 0.10;
 /// Step of the damage distribution in hull points. Damage is rounded up to it.
 const BIN_HP: f64 = 5.0;
 
@@ -464,88 +461,6 @@ impl Exposure {
     }
 }
 
-/// From a raider's first shot until a cast has taken the ship away: 43 to 48 s in four escapes.
-const CAST_AWAY_S: f64 = 48.0;
-/// How soon a raider farther away fires at the ship: the quickest one locked it 16.5 s after it was 87 km away.
-const RAIDER_MPS: f64 = 5_200.0;
-
-/// The strongest salvo that a ship of the game of this kind has hit a ship with, in hull points, and the seconds between
-/// two of its salvos.
-fn salvo(kind: &str) -> (f64, f64) {
-    match kind {
-        "Frail Mycena" => (41.0, 8.7),
-        "Caird" => (88.0, 7.3),
-        "Ostler" => (66.0, 6.0),
-        "Luthier" => (54.0, 6.6),
-        "Shambler" => (158.0, 10.0),
-        "Silphid Guard" => (382.0, 2.1),
-        // A Watcher, or a kind that has not hit a ship yet: the strongest salvo of a raider.
-        _ => (187.0, 12.0),
-    }
-}
-
-/// Whether a ship of the game leaves ours alone as long as no laser touches one of its kind. Silphids hovered beside
-/// ships for hours, and their Guard opened fire 30 s after a laser had hit one of them.
-fn is_peaceful(ship: &NearbyShipSummary) -> bool {
-    ship.type_name.starts_with("Silphid") && !ship.attacking_me && !ship.targeting_me
-}
-
-/// What a pilot has to know of the ships of the game around: which of them could destroy the ship, and which could be
-/// provoked by a laser.
-pub(crate) fn warnings(npcs: &[NearbyShipSummary], hull_left: f64) -> Vec<String> {
-    let raid = Raid::new(npcs.iter().cloned(), hull_left);
-    let silphids = listed(npcs.iter().filter(|ship| is_peaceful(ship) && ship.distance_m < LONGEST_BEAM_M));
-    let provoked = format!(
-        "{silphids} leave a ship alone until a laser touches one of them, but then a Silphid Guard took 2,100 hull \
-         points in 15 s. A `harvest` step keeps its beam off them, a raw `start_mining` call does not"
-    );
-    let raid = raid.must_leave().then(|| raid.reason());
-    raid.into_iter().chain((!silphids.is_empty()).then_some(provoked)).collect()
-}
-
-/// Ships and their distances, for a text.
-fn listed<'a>(ships: impl Iterator<Item = &'a NearbyShipSummary>) -> String {
-    let ships = ships.map(|ship| format!("\"{}\" {:.1} km", ship.label(), ship.distance_m / 1000.0));
-    ships.collect::<Vec<_>>().join("; ")
-}
-
-/// What the raiders around the ship could do to it before a cast got it away, if they all attacked now and every
-/// salvo hit as hard as the strongest of its kind. Silphids that leave it alone are none.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Raid {
-    /// Those who could fire at the ship before that, nearest first.
-    pub raiders: Vec<NearbyShipSummary>,
-    pub damage: f64,
-    pub hull_left: f64,
-}
-
-impl Raid {
-    pub fn new(raiders: impl Iterator<Item = NearbyShipSummary>, hull_left: f64) -> Self {
-        let damage_by = |raider: &NearbyShipSummary| {
-            let (hull_points, every_s) = salvo(&raider.type_name);
-            let fires_s = CAST_AWAY_S - raider.distance_m / RAIDER_MPS;
-            hull_points * (fires_s / every_s + 1.0).floor()
-        };
-        let mut raiders: Vec<_> = raiders.filter(|raider| !is_peaceful(raider) && damage_by(raider) > 0.0).collect();
-        raiders.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
-        Self { damage: raiders.iter().map(damage_by).sum(), raiders, hull_left }
-    }
-
-    pub fn must_leave(&self) -> bool {
-        !self.raiders.is_empty() && self.damage >= self.hull_left
-    }
-
-    /// The numbers in words, for a refusal.
-    pub fn reason(&self) -> String {
-        format!(
-            "if every raider attacked now ({}), the ship could take {:.0} damage on {:.0} hull points in the {CAST_AWAY_S:.0} s until a cast has taken it away",
-            listed(self.raiders.iter()),
-            self.damage,
-            self.hull_left,
-        )
-    }
-}
-
 /// How far apart the places are at which the danger on a way is worked out.
 const WAY_STEP_M: f64 = 2_000.0;
 
@@ -867,67 +782,6 @@ mod tests {
         // Far enough from them, but the way there leads past them.
         let danger = beside([20.0, 10.0, 0.0], &rock([40.0, 0.0, 0.0]), [42.5, 0.0, 0.0]).unwrap_err();
         assert!(danger.must_leave() && danger.attackers[0].distance_m < 17_000.0, "{danger:?}");
-    }
-
-    #[test]
-    fn raiders_count_by_their_kind_their_number_and_their_distance_against_the_hull_left() {
-        let raid = |raiders: &[(&str, f64)], hull_left: f64| {
-            let raider = |(kind, km): &(&str, f64)| NearbyShipSummary {
-                type_name: (*kind).to_owned(),
-                npc: true,
-                distance_m: km * 1_000.0,
-                ..NearbyShipSummary::default()
-            };
-            Raid::new(raiders.iter().map(raider), hull_left)
-        };
-        let damage = |kind, km| raid(&[(kind, km)], 2_100.0).damage;
-        // A salvo every 8.7 s from 7.2 s on: five of 41 points by the 48th second.
-        assert_eq!(damage("Frail Mycena", 37.2), 5.0 * 41.0);
-        assert_eq!([0.0, 100.0, 249.0, 250.0].map(|km| damage("Frail Mycena", km)), [246.0, 164.0, 41.0, 0.0]);
-        assert_eq!(["Caird", "Ostler", "Luthier", "Shambler"].map(|kind| damage(kind, 1.0)), [616.0, 528.0, 432.0, 790.0]);
-        // An unknown kind counts as the strongest.
-        assert_eq!((damage("Watcher", 1.0), damage("Mycena", 1.0)), (748.0, 748.0));
-
-        // As many as have shot down 1,818 of 2,100 hull points before.
-        let pack = [("Shambler", 7.0), ("Caird", 4.0), ("Luthier", 1.0), ("Caird", 5.0), ("Shambler", 2.0)];
-        assert_eq!(raid(&pack, 0.0).damage, 2.0 * 790.0 + 432.0 + 2.0 * 616.0);
-        assert!(raid(&pack, 2_100.0).must_leave() && !raid(&pack, 3_850.0).must_leave());
-        assert!(raid(&[("Frail Mycena", 3.0)], 246.0).must_leave());
-        assert!(!raid(&[("Frail Mycena", 3.0)], 247.0).must_leave());
-        // Silphids do nothing until one of them is provoked.
-        let guards = [("Silphid Guard", 0.1); 3];
-        for nobody in [raid(&[], 0.0), raid(&[("Shambler", 400.0)], 0.0), raid(&guards, 0.0)] {
-            assert!(!nobody.must_leave() && nobody.raiders.is_empty(), "{nobody:?}");
-        }
-        assert_eq!(
-            raid(&[("Mycena", 40.0), ("Frail Mycena", 3.0)], 900.0).reason(),
-            "if every raider attacked now (\"Frail Mycena\" 3.0 km; \"Mycena\" 40.0 km), the ship could take 994 damage on 900 hull points in the 48 s until a cast has taken it away"
-        );
-        for (attacking_me, targeting_me) in [(true, false), (false, true)] {
-            let type_name = "Silphid Guard".to_owned();
-            let guard = NearbyShipSummary { type_name, npc: true, attacking_me, targeting_me, ..Default::default() };
-            assert_eq!(Raid::new([guard].into_iter(), 2_100.0).damage, 23.0 * 382.0);
-        }
-    }
-
-    #[test]
-    fn a_pilot_is_warned_of_raiders_who_could_destroy_the_ship_and_of_silphids_that_a_laser_could_reach() {
-        let warned = |npcs: &[(&str, f64)]| {
-            let ship = |(kind, km): &(&str, f64)| {
-                NearbyShipSummary { type_name: (*kind).to_owned(), distance_m: km * 1_000.0, ..Default::default() }
-            };
-            warnings(&npcs.iter().map(ship).collect::<Vec<_>>(), 2_100.0)
-        };
-        assert!(warned(&[("Frail Mycena", 3.0), ("Silphid", 15.1)]).is_empty());
-        let silphids = [("Silphid Guard", 0.126), ("Silphid", 14.0)];
-        let raiders = [("Shambler", 15.0), ("Watcher", 15.5), ("Shambler", 16.0)];
-        assert_eq!((warned(&silphids).len(), warned(&raiders).len()), (1, 1));
-        let told = warned(&[&silphids[..], &raiders[..]].concat());
-        assert_eq!(told.len(), 2, "{told:?}");
-        let raiders = "if every raider attacked now (\"Shambler\" 15.0 km; \"Watcher\" 15.5 km; \"Shambler\" 16.0 km), ";
-        assert!(told[0].starts_with(raiders), "{told:?}");
-        let silphids = "\"Silphid Guard\" 0.1 km; \"Silphid\" 14.0 km leave a ship alone until a laser touches one ";
-        assert!(told[1].starts_with(silphids), "{told:?}");
     }
 
     #[test]

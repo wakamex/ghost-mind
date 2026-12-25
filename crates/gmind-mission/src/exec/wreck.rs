@@ -7,7 +7,7 @@
 //! `return_to`. A leg longer than `cast_over_m` goes by cast, and the ship flies only what is left after
 //! landing. Near a lookout it scans from where it lands, also when that is 20 or 50 km beside it.
 //!
-//! The ship loots beside raiders as long as they could not kill it, by what [`Raid`] adds up, even while they shoot. A
+//! The ship loots beside raiders as long as they could not kill it, by what [`Raid`] works out, even while they shoot. A
 //! wreck where they could is put off until the others within reach of the Leap are looted, and given up when they still
 //! can by then.
 //!
@@ -43,7 +43,7 @@ use crate::exec::leap::LONGEST_LOOK_M;
 use crate::exec::nav::{NoWay, order_flight, safe_unit_toward, travel_into_reach, travel_point_multihop};
 use crate::exec::route::come_to_rest;
 use crate::fuel::{BINGO_FUEL, compute_fuel_headroom};
-use crate::group_fire::Raid;
+use crate::raid::Raid;
 use crate::resolve::parse_vec3;
 use crate::runner::{RunOptions, on_heap};
 use crate::safety::{NearbyShipSummary, SafetySnapshot, list_ships, npcs_in, place_ships};
@@ -112,8 +112,14 @@ pub fn wreck_fd_per_min(type_name: &str, dist_m: f64, cast_over_m: f64) -> f64 {
     yield_fd / (travel_s / 60.0)
 }
 
-/// What the raiders around the ship, which is `here`, could do to it at `place`.
-async fn raid_at(client: &mut impl GhostClient, here: Vec3, place: Vec3, hull_left: f64) -> Raid {
+/// What the raiders around the ship of `snap`, which is `here`, could do to it at `place`.
+async fn raid_at(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    here: Vec3,
+    place: Vec3,
+    ctx: &ExecContext<'_>,
+) -> Raid {
     let ships = list_ships(client).await.unwrap_or_default();
     let mut raiders: Vec<_> = npcs_in(&ships).collect();
     let judge = |raiders: &[NearbyShipSummary]| {
@@ -122,7 +128,7 @@ async fn raid_at(client: &mut impl GhostClient, here: Vec3, place: Vec3, hull_le
             let distance_m = raider.position.map_or(least_m, |at| norm(sub(at, place)));
             NearbyShipSummary { distance_m, ..raider.clone() }
         });
-        Raid::new(seen, hull_left)
+        snap.raid_by(seen, &ctx.limits)
     };
     let at_worst = judge(&raiders);
     if !at_worst.must_leave() {
@@ -659,8 +665,7 @@ impl Round {
             let Some((id, position)) = self.next(here, ahead, ctx) else {
                 break;
             };
-            let hull_left = snap.hull_hp - snap.hull_damage;
-            let raid = raid_at(client, here, position, hull_left).await;
+            let raid = raid_at(client, &snap, here, position, ctx).await;
             if raid.must_leave() {
                 self.put_off(id, &raid, ctx);
                 continue;
@@ -690,7 +695,7 @@ impl Round {
                 continue;
             }
 
-            let raid = raid_at(client, position, position, hull_left).await;
+            let raid = raid_at(client, &snap, position, position, ctx).await;
             if raid.must_leave() {
                 self.so_far.finds.new_wrecks -= usize::from(wreck.spawned);
                 self.so_far.finds.visited.pop();
@@ -820,7 +825,10 @@ mod tests {
         for (kind, npc) in [("Frail Mycena", true), ("", false)] {
             let ship = json!({"ball_id": "1", "type_name": kind, "npc": npc, "pilot_id": null, "distance": 3_000.0});
             game.mock.set_default("list_ships", json!({"ships": [ship]}));
-            assert_eq!(raid_at(&mut game, here, here, 300.0).await.damage, 246.0, "{kind:?}");
+            let options = RunOptions::default();
+            let mut ctx = ExecContext::new(0.0, &options);
+            let snap = ctx.look(&mut game, "looking").await.unwrap();
+            assert_eq!(raid_at(&mut game, &snap, here, here, &ctx).await.raiders.len(), 1, "{kind:?}");
         }
     }
 
@@ -828,10 +836,10 @@ mod tests {
     async fn a_round_loots_beside_raiders_as_long_as_they_could_not_kill_the_ship() {
         let beside = |km: f64| add(HERE, [0.0, 1_000.0 * km, 0.0]);
         const ALL: [&str; 3] = ["guarded", "beside it", "free"];
-        // Beside a wreck two Shamblers could take 1,580 of the ship's 2,100 hull points, and three 2,370. By the free
-        // one three could take 1,896: it is as far from the ship as they are, but on the other side.
+        // Beside a wreck three Shamblers would take some 1,600 of the ship's 2,100 hull points, and four 2,100. By the
+        // free one they could do nothing: it is as far from the ship as they are, but on the other side.
         for (shamblers, hit, order, skipped) in
-            [(2, 0.0, &ALL[..], 0), (3, 0.0, &ALL[2..], 2), (2, 500.0, &ALL[..], 0), (2, 530.0, &ALL[2..], 2)]
+            [(3, 0.0, &ALL[..], 0), (4, 0.0, &ALL[2..], 2), (2, 500.0, &ALL[..], 0), (2, 1_000.0, &ALL[2..], 2)]
         {
             let mut game = LeapGame::new(HERE, [0.0; 3], 0.0);
             let places = ALL.into_iter().zip([30.0, 33.0, -31.0]);
@@ -878,7 +886,7 @@ mod tests {
     }
 
     const HERE: Vec3 = [500_000.0, 0.0, 0.0];
-    const PACK: [(&str, Vec3, Vec3); 3] = [("Shambler", [500_000.0, 30_000.0, 0.0], [0.0; 3]); 3];
+    const PACK: [(&str, Vec3, Vec3); 4] = [("Shambler", [500_000.0, 30_000.0, 0.0], [0.0; 3]); 4];
 
     #[tokio::test(start_paused = true)]
     async fn a_wreck_left_to_raiders_is_looted_once_they_have_moved_on() {

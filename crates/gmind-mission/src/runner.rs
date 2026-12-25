@@ -122,8 +122,6 @@ pub struct RunOptions {
     pub fight_track: Arc<FightTrack>,
     /// When the ship switched its gun on for a fight that may come, shared in the same way.
     pub gun_power: Arc<GunPower>,
-    /// Whether the ship has a unit fitted that repairs its hull.
-    pub has_repair_unit: bool,
 }
 
 impl Default for RunOptions {
@@ -156,7 +154,6 @@ impl Default for RunOptions {
             progress: Arc::default(),
             fight_track: Arc::default(),
             gun_power: Arc::default(),
-            has_repair_unit: false,
         }
     }
 }

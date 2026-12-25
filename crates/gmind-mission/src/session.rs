@@ -660,6 +660,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let mut limits = self.options.limits.clone();
         let system = self.ship.system.unwrap_or(0);
         limits.indoors = is_indoors(&self.state.goals, system);
+        limits.has_repair_unit = self.polls.cached_modules().is_some_and(has_repair_unit);
         limits.flee_raiders |= flees_raiders(&self.state.goals, system);
         // Once the ship gets away from raiders, each who attacks it counts.
         limits.stands_raiders = !self.escape.active
@@ -1718,7 +1719,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
         let mut options = self.options.clone();
         options.atlas = Some(self.atlas.clone());
-        options.has_repair_unit = self.polls.cached_modules().is_some_and(has_repair_unit);
+        options.limits.has_repair_unit = self.polls.cached_modules().is_some_and(has_repair_unit);
         // The stack file does not list the daemon's own orders and its way home, so not being in there must not
         // interrupt them.
         options.exempt_from_bingo |= win.goal_id == "bingo-home";

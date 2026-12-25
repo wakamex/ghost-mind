@@ -730,7 +730,7 @@ pub(crate) async fn approach_object_for_harvest(
     let near_side = |body: &Sphere, here: Vec3| {
         add(body.center, scale(safe_unit_toward(body.center, here), body.radius + fly_gap_m))
     };
-    if go_beside(client, ball_id, near_side, arrive_range_m, ctx).await? {
+    if on_heap(|| go_beside(client, ball_id, near_side, arrive_range_m, ctx)).await? {
         return Ok(());
     }
     travel_near(client, ball_id, fly_gap_m, ctx).await?;
@@ -835,7 +835,7 @@ async fn get_into_reach(
         left_m = way.ok().and_then(|way| way["distance"].as_f64()).unwrap_or(left_m);
     }
     if left_m > arrive_range_m {
-        approach_object_for_harvest(client, ball_id, fly_gap_m, arrive_range_m, ctx).await?;
+        on_heap(|| approach_object_for_harvest(client, ball_id, fly_gap_m, arrive_range_m, ctx)).await?;
     }
     Ok(())
 }
@@ -1561,7 +1561,7 @@ mod tests {
         client.set_default("list_nearby", json!({"objects": [fault]}));
         client.set_default("get_direction", json!({"direction": [1.0, 0.0, 0.0], "distance": 5_000.0}));
         let raider = json!({"ball_id": "raider-1", "type_name": "Shambler", "npc": true, "distance": 5_000.0});
-        client.set_default("list_ships", json!({"ships": [raider, raider, raider]}));
+        client.set_default("list_ships", json!({"ships": vec![raider; 5]}));
         client.set_default("start_mining", json!({"ok": true})).set_default("stop_mining", json!({"ok": true}));
         let opts = fast_opts();
         let mut ctx = ExecContext::new(0.0, &opts);
@@ -2021,16 +2021,16 @@ mod tests {
             game.raiders = kinds.iter().map(|kind| (*kind, place, velocity)).collect();
             game
         };
-        // They could kill a ship with 2,100 hull points from some 65 km.
-        let pack = ["Shambler", "Ostler", "Caird", "Watcher"];
+        // They could kill a ship with 2,100 hull points from some 17 km.
+        let pack = ["Shambler"; 8];
         // The second time they come that near while the ship is in the Leap to the rock.
         for (place, velocity, flights) in [
-            ([440_000.0, 34_000.0, 0.0], [0.0; 3], 0),
-            ([470_000.0, 100_000.0, 0.0], [0.0, -3_000.0, 0.0], 1),
+            ([440_000.0, 10_000.0, 0.0], [0.0; 3], 0),
+            ([465_000.0, 30_000.0, 0.0], [0.0, -3_000.0, 0.0], 1),
         ] {
             let err = cut_one(&mut beside(&pack, place, velocity)).await.unwrap_err().to_string();
             assert!(err.contains("if every raider attacked now (\""), "{err}");
-            assert!(err.ends_with(" until a cast has taken it away"), "{err}");
+            assert!(err.ends_with("% chance of dying)"), "{err}");
             let mut game = beside(&pack, place, velocity);
             let err = cut_until_danger(&mut game).await;
             assert_eq!(err, "step 1 of 1 (harvest): displaced by escape Company");
@@ -2041,7 +2041,7 @@ mod tests {
         // Nor does the ship stay beside one when there is nothing to cut, to cool down, or to hide in the
         // shade nearby.
         for (rock, sun_k, heat_grace) in [(None, 22.7, 0.0), (None, 22.7, 0.95), (Some((rock, 500.0)), 700.0, 0.0)] {
-            let mut game = beside(&pack, [440_000.0, 34_000.0, 0.0], [0.0; 3]);
+            let mut game = beside(&pack, [440_000.0, 10_000.0, 0.0], [0.0; 3]);
             (game.rock, game.sun_k) = (rock, sun_k);
             let heat = json!([{"key": "heat", "grace": heat_grace}]);
             let shell = json!({"shell_points": 2.0, "shell_points_cap": 100.0, "effects": heat});
@@ -2066,7 +2066,7 @@ mod tests {
         // Some that come near during the first of two cuts.
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [502_000.0, 0.0, 0.0], 0.0);
         game.fit_cast_gear();
-        game.raiders = pack.map(|kind| (kind, [495_000.0, 110_000.0, 0.0], [0.0, -1_000.0, 0.0])).to_vec();
+        game.raiders = pack.map(|kind| (kind, [495_000.0, 70_000.0, 0.0], [0.0, -1_000.0, 0.0])).to_vec();
         cut_for(&mut game, 6.0, 5).await.unwrap();
         assert!(game.time_s > 60.0, "it was not near before the harvest ended after {:.0} s", game.time_s);
         assert_eq!((game.casts.len(), game.cuts_s.len()), (0, 2));
