@@ -135,6 +135,13 @@ impl ClaimedKey {
         };
         Ok(Self { key, kind, label: label.map(str::to_owned) })
     }
+
+    /// Whether it belongs to a gmind that flies a ship, which is not in the room of the tribe. Its label says so: `ship`,
+    /// or one that begins with `ship-` or `ship_`. An older gmind reads the claim too, but has that key in its room.
+    pub(crate) fn is_ship(&self) -> bool {
+        let word = self.label.as_deref().and_then(|label| label.split(['-', '_']).next());
+        word.is_some_and(|word| word.eq_ignore_ascii_case("ship"))
+    }
 }
 
 /// `NPUB:human`, `NPUB:agent` or `NPUB:agent:LABEL`.
@@ -346,6 +353,9 @@ pub(crate) mod tests {
             let err = wrong.parse::<ClaimedKey>().unwrap_err();
             assert!(err.to_string().contains(&format!("the comms key \"{wrong}\"")), "{err}");
         }
+        let is_ship = |label: &str| key(us, PeerKind::Agent, label).is_ship();
+        assert!(["ship", "SHIP-2", "ship_b"].into_iter().all(is_ship));
+        assert!(!["", "shipyard", "my-ship"].into_iter().any(is_ship));
     }
 
     #[test]

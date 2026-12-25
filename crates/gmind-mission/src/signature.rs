@@ -115,6 +115,10 @@ pub struct PeerEntry {
     pub kind: PeerKind,
     #[serde(default)]
     pub revoked: bool,
+    /// Whether the key is known without being in the room of `gmind comms send --tribe`, like that of a gmind that only
+    /// flies a ship.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outside_room: bool,
 }
 
 /// Local tribe roster listing officer public keys (no online CA) and optional comms peers.
@@ -877,6 +881,16 @@ wait $wait_s
         revoked_roster.officers[0].revoked = true;
         let err = verify_signed_mission_text(&signed, &revoked_roster).unwrap_err();
         assert!(format!("{err:#}").contains("revoked"));
+    }
+
+    #[test]
+    fn a_peer_is_outside_the_room_only_when_the_roster_says_so() {
+        let older = "[[peers]]\nalias = \"barge\"\nnpub = \"npub1barge\"\nkind = \"agent\"\n";
+        let mut roster: TribeRoster = toml::from_str(older).unwrap();
+        assert!(!roster.peers[0].outside_room && !toml::to_string(&roster).unwrap().contains("outside"));
+        roster.peers[0].outside_room = true;
+        let written = toml::to_string(&roster).unwrap();
+        assert!(toml::from_str::<TribeRoster>(&written).unwrap().peers[0].outside_room, "{written}");
     }
 
     #[test]

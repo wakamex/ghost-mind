@@ -1227,7 +1227,7 @@ fn the_room_tells_who_is_in_it_and_whose_message_went_to_others() {
     });
     std::fs::write(tmp.join("comms").join("inbox.ndjson"), format!("{message}\n")).unwrap();
 
-    let other = format!("[not to bob; also to {eve}, not on your roster]");
+    let other = format!("[not to bob; also to {eve}, not in your room]");
     let (_, inbox) = gmind(&["comms", "inbox"]);
     assert!(inbox.contains(&format!("[IN ] alice (human) rumor=1a {other}:\n    hello\n")), "{inbox}");
     let (_, room) = gmind(&["comms", "room"]);
@@ -1243,6 +1243,25 @@ fn the_room_tells_who_is_in_it_and_whose_message_went_to_others() {
     let (_, room) = gmind(&["comms", "room", "--json"]);
     let room: serde_json::Value = serde_json::from_str(&room).unwrap();
     assert_eq!((room["code"].as_str(), &room["members"][1]["wrote_at"]), (Some(code), &written_at.into()));
+
+    // A key outside the room is known, and leaves the room as it is.
+    let (folder, barge, _) = member("room-barge");
+    let _ = std::fs::remove_dir_all(&folder);
+    let outside = |name: &str, npub: &str| {
+        gmind(&["roster", "peer-add", "--alias", name, "--npub", npub, "--kind", "agent", "--outside-room"])
+    };
+    let (_, added) = outside("barge", &barge);
+    assert!(added.starts_with(&format!("Added comms peer \"barge\" (agent, outside the room) npub={barge}")), "{added}");
+    let (_, list) = gmind(&["roster", "list"]);
+    assert!(list.contains(&format!("[peer:active] barge (agent, outside the room) npub={barge}")), "{list}");
+    let (_, told) = gmind(&["comms", "room"]);
+    assert!(told.starts_with(&format!("Room {code}: 3 people. ")), "{told}");
+    assert!(told.ends_with("several\nKnown, but not in the room: barge\n"), "{told}");
+    assert!(outside("myself", &us).0);
+    let (_, told) = gmind(&["comms", "room"]);
+    assert!(told.contains(": 2 people. ") && !told.contains("(you)"), "{told}");
+    let ends = "Say with --to who gets a message of yours.\nKnown, but not in the room: barge\n";
+    assert!(told.ends_with(&format!("\nYou are not in it yourself. {ends}")), "{told}");
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

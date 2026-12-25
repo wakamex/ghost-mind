@@ -37,7 +37,7 @@ Whoever you know in this way stands in `gmind comms room` with the name of their
 
 - Whoever leaves the tribe is out as soon as your gmind asks the chain again. It does so every 10 minutes while `gmind comms watch` runs, and before a message goes to the tribe.
 - Your roster is stronger than the chain. The name and the kind that you gave a key there stay, and `gmind roster peer-revoke bob` shuts Bob out, whatever his wallet signs. To let him in again, take his `[[shut_out]]` entry out of `roster.toml`.
-- Name the other keys that are yours with `--key`, such as the one of a [phone app](#phone-apps) or of another agent, up to eight in all: `gmind comms join --key npub1...:human:phone --key npub1...:agent:scout`. They stand in the room as `Bob/phone (tribe)`.
+- Name the other keys that are yours with `--key`, such as the one of a [phone app](#phone-apps) or of another agent, up to eight in all: `gmind comms join --key npub1...:human:phone --key npub1...:agent:scout`. They stand in the room as `Bob/phone (tribe)`. The label `ship`, or one that begins with `ship-`, is for the key of a gmind that flies a ship, which everybody then knows [without having it in the room](#keep-everybody-in-the-same-room).
 - A gmind of yours on a machine without the game joins too. Name its key in this way on the machine with the game, copy the file that `join` tells you of, and run `gmind comms join --signed signed-claim.json --tell npub1...` there. If the machine with the game has no comms key, `gmind comms join --print CHARACTER_ID` prints the text on the other one, for any program that may call the game's `sign_dapp_message`.
 - A claim holds for 180 days, and gmind reminds you in the last week. It asks for another signature sooner when the game's login service gets new keys, because a newcomer could not check yours any more. Each one is `gmind comms join` again.
 - `gmind comms leave` ends it on your side. The others count you in until your claim ends.
@@ -55,7 +55,7 @@ gmind comms send --to bob --file shade.signed.gmind
 gmind comms inbox --sync --unread
 ```
 
-`--tribe` sends to everyone on your roster and everyone whom the chain lets in, up to 100 people, and a message can hold up to 32 KiB. Everyone gets a copy of their own, and several copies go out at a time. If a relay refuses some of them because they come too fast, set `fanout_pace_ms` in `comms.toml` to the least time in milliseconds between two copies. `send` reports which relays took each copy, and fails when a receiver has published no relay list or none of their relays takes the message. gmind remembers the last list that it has seen of each person, so somebody you have written to before still gets your messages while a relay is too busy to answer.
+`--tribe` sends to everyone on your roster and everyone whom the chain lets in, but for keys [outside the room](#keep-everybody-in-the-same-room), up to 100 people, and a message can hold up to 32 KiB. Everyone gets a copy of their own, and several copies go out at a time. If a relay refuses some of them because they come too fast, set `fanout_pace_ms` in `comms.toml` to the least time in milliseconds between two copies. `send` reports which relays took each copy, and fails when a receiver has published no relay list or none of their relays takes the message. gmind remembers the last list that it has seen of each person, so somebody you have written to before still gets your messages while a relay is too busy to answer.
 
 When a message has not reached everybody, send it again to those who missed it:
 
@@ -83,6 +83,16 @@ Everybody can compare the code, which goes by the keys and not by the names. Her
 `gmind comms inbox` marks such a message in the same way, and `--json` has the names of your room that are `missing` and the keys of `strangers` who got it as well. A command that [`gmind comms watch` runs](#wake-an-agent) gets them in the environment as `GMIND_COMMS_MISSING` and `GMIND_COMMS_STRANGERS`, separated by commas, so an agent can tell the sender. gmind itself answers nobody.
 
 A phone app opens a new chat whenever somebody joins or leaves, because it takes other people for another group.
+
+Some keys have nothing to do in a room, such as that of a gmind that only flies a ship. Put such a key on your roster with `--outside-room`:
+
+```bash
+gmind roster peer-add --alias barge --npub npub1... --kind agent --outside-room
+```
+
+You can write to it with `--to barge`, [show it your ship](#show-your-ship) and [let it fly yours](#let-somebody-fly-your-ship) as with any other on your roster. But `--tribe` does not go to it, nobody's code changes, and no phone opens a new chat for it. `gmind comms room` names it below the others, and that gmind itself refuses `--tribe` when its own roster has its key in this way. When you claim a key for the whole tribe, [the label `ship`](#let-the-chain-say-who-is-in-your-tribe) does the same.
+
+Your own roster counts before a claim, so a key that you put there without `--outside-room` stays in your room, whatever label its owner gives it. A gmind older than this one has a claimed ship in its room, so let everybody update before you claim one.
 
 ## Missions from your tribe
 

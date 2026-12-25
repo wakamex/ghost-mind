@@ -695,6 +695,10 @@ enum RosterCommand {
         /// Peer classification (`human` or `agent`; used by receiver-side wake policy).
         #[arg(long, default_value = "human")]
         kind: String,
+        /// Know this key without having it in the room of `gmind comms send --tribe`, such as that of a gmind that only
+        /// flies a ship. `--to`, sharing a ship and flying one work as for any other.
+        #[arg(long)]
+        outside_room: bool,
     },
 
     /// Mark a comms peer as revoked by alias or npub in roster.toml, or shut out a member of your tribe whom
@@ -830,7 +834,8 @@ enum CommsCommand {
     /// somebody else of it. The others get messages from it and nothing else.
     Join {
         /// Another comms key of yours, such as the one of your phone, and what has it: NPUB:human, NPUB:agent or
-        /// NPUB:agent:LABEL (repeatable). Without it, the keys of your last claim stay yours.
+        /// NPUB:agent:LABEL (repeatable). Without it, the keys of your last claim stay yours. The label `ship`, or one
+        /// that begins with `ship-`, is for a gmind that flies a ship: everybody knows it, but it is not in the room.
         #[arg(long = "key", value_name = "NPUB:KIND[:LABEL]")]
         keys: Vec<gmind_comms::ClaimedKey>,
         /// Somebody who has joined, by npub or by their name on your roster (repeatable). One is enough, because their
@@ -2953,8 +2958,9 @@ fn cmd_roster(action: RosterCommand) -> Result<()> {
             }
             for p in &roster.peers {
                 let state = if p.revoked { "REVOKED" } else { "active" };
+                let room = if p.outside_room { ", outside the room" } else { "" };
                 println!(
-                    "  - [peer:{state}] {} ({}) npub={}",
+                    "  - [peer:{state}] {} ({}{room}) npub={}",
                     p.alias,
                     p.kind.as_str(),
                     p.npub
@@ -3045,6 +3051,7 @@ fn cmd_roster(action: RosterCommand) -> Result<()> {
             alias,
             npub,
             kind,
+            outside_room,
         } => {
             let path = match roster_path {
                 Some(p) => p,
@@ -3069,10 +3076,12 @@ fn cmd_roster(action: RosterCommand) -> Result<()> {
                 npub: normalized_npub.clone(),
                 kind: peer_kind,
                 revoked: false,
+                outside_room,
             });
             save_roster_to(&path, &roster)?;
+            let room = if outside_room { ", outside the room" } else { "" };
             println!(
-                "Added comms peer \"{}\" ({}) npub={} to {}",
+                "Added comms peer \"{}\" ({}{room}) npub={} to {}",
                 alias.trim(),
                 peer_kind.as_str(),
                 normalized_npub,
@@ -3220,7 +3229,7 @@ fn explain_offer(offer: &gmind_comms::Offer, overlay: &LocalOverlay, officers: &
 #[cfg(feature = "comms")]
 fn other_room(missing: &[String], strangers: &[String]) -> String {
     let missing = (!missing.is_empty()).then(|| format!("not to {}", missing.join(", ")));
-    let strangers = (!strangers.is_empty()).then(|| format!("also to {}, not on your roster", strangers.join(", ")));
+    let strangers = (!strangers.is_empty()).then(|| format!("also to {}, not in your room", strangers.join(", ")));
     let parts: Vec<String> = missing.into_iter().chain(strangers).collect();
     if parts.is_empty() { String::new() } else { printable(&format!(" [{}]", parts.join("; "))) }
 }
@@ -3498,6 +3507,14 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
                 };
                 let other = other_room(&member.missing, &member.strangers);
                 println!("  {} ({who}) {wrote}{other}", printable(&member.alias));
+            }
+            let (we, known): (Vec<_>, Vec<_>) = room.outside.iter().partition(|member| member.kind.is_none());
+            if !we.is_empty() {
+                println!("You are not in it yourself. Say with --to who gets a message of yours.");
+            }
+            if !known.is_empty() {
+                let names: Vec<String> = known.iter().map(|member| printable(&member.alias)).collect();
+                println!("Known, but not in the room: {}", names.join(", "));
             }
             Ok(())
         }

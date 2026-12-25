@@ -794,6 +794,11 @@ fn find_active_peer_for_pubkey<'a>(
     })
 }
 
+/// Whether this key is known, but not in the room of `--tribe`.
+fn is_outside_room(roster: &TribeRoster, key: &PublicKey) -> bool {
+    find_active_peer_for_pubkey(roster, key).is_some_and(|peer| peer.outside_room)
+}
+
 fn extract_rumor_metadata(rumor: &UnsignedEvent) -> (Option<String>, Option<String>, Vec<String>) {
     let mut thread = None;
     let mut subject = None;
@@ -830,7 +835,7 @@ fn extract_rumor_metadata(rumor: &UnsignedEvent) -> (Option<String>, Option<Stri
 }
 
 /// Resolves `--to ALIAS_OR_NPUB` or `--tribe` into unique `(alias, PublicKey)` pairs using
-/// `roster.toml`.
+/// `roster.toml`. `--tribe` leaves out whoever is known outside the room.
 pub fn resolve_recipients(
     roster: &TribeRoster,
     our_pubkey: &PublicKey,
@@ -844,7 +849,10 @@ pub fn resolve_recipients(
     let mut seen_pks = BTreeSet::new();
 
     if tribe {
-        for peer in roster.active_peers() {
+        if is_outside_room(roster, our_pubkey) {
+            bail!("the key of this gmind is not in the room of the tribe, so say with --to who gets the message");
+        }
+        for peer in roster.active_peers().filter(|peer| !peer.outside_room) {
             let pk = parse_nostr_pubkey(&peer.npub)
                 .with_context(|| format!("invalid npub for peer \"{}\"", peer.alias))?;
             if &pk == our_pubkey {
@@ -1328,6 +1336,7 @@ pub(crate) mod tests {
             npub: alice.public_key().to_bech32().unwrap(),
             kind: PeerKind::Human,
             revoked: false,
+            outside_room: false,
         });
 
         // 1. Alice sends Bob a NIP-17 kind 14 message with subject and thread.
@@ -1614,7 +1623,7 @@ pub(crate) mod tests {
             let mut roster = TribeRoster::default();
             for (alias, other) in others {
                 let (alias, npub) = (alias.to_string(), other.npub.clone());
-                roster.upsert_peer(PeerEntry { alias, npub, kind: PeerKind::Agent, revoked: false });
+                roster.upsert_peer(PeerEntry { alias, npub, kind: PeerKind::Agent, revoked: false, outside_room: false });
             }
             gmind_mission::save_roster_to(&self.roster, &roster).unwrap();
         }
@@ -2189,6 +2198,7 @@ pub(crate) mod tests {
             npub: bob.npub.clone(),
             kind: PeerKind::Agent,
             revoked: false,
+            outside_room: false,
         });
         gmind_mission::save_roster_to(&alice_roster_path, &alice_roster).unwrap();
 
@@ -2198,6 +2208,7 @@ pub(crate) mod tests {
             npub: alice.npub.clone(),
             kind: PeerKind::Human,
             revoked: false,
+            outside_room: false,
         });
         gmind_mission::save_roster_to(&bob_roster_path, &bob_roster).unwrap();
         gmind_mission::save_roster_to(&eve_roster_path, &TribeRoster::default()).unwrap();

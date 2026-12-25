@@ -1,9 +1,10 @@
 //! The room of `gmind comms send --tribe`: everybody whom we know, and we. A phone app opens a room of its own for each
 //! set of people that a message names, so what goes to others than ours stands somewhere else there, with its answers.
+//! That is why the key of a gmind that only flies a ship can be known without being in it.
 
 use crate::config::CommsConfig;
 use crate::envelope::{InboxRecord, read_inbox_records};
-use crate::{load_nostr_keys, parse_nostr_pubkey, tribe};
+use crate::{is_outside_room, load_nostr_keys, parse_nostr_pubkey, tribe};
 use anyhow::Result;
 use gmind_mission::{PeerKind, TribeRoster};
 use nostr::prelude::{PublicKey, ToBech32};
@@ -17,8 +18,10 @@ use std::path::Path;
 pub struct Room {
     /// Whoever has the same people in their room has the same code.
     pub code: String,
-    /// We are the first.
+    /// We are the first, unless we are outside.
     pub members: Vec<Member>,
+    /// Whom we know, but not in the room.
+    pub outside: Vec<Member>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -40,7 +43,7 @@ pub fn our_room(config: &Path, roster: &Path) -> Result<Room> {
     let cfg = CommsConfig::load(config)?;
     let roster = tribe::people(&cfg, roster)?.roster;
     let us = load_nostr_keys(&cfg.key_path)?.public_key();
-    let people = everybody(&roster, cfg.name.as_deref().unwrap_or("self"), &us);
+    let (people, outside) = everybody(&roster, cfg.name.as_deref().unwrap_or("self"), &us);
     let (messages, _) = read_inbox_records(&cfg.inbox_path)?;
     let mut last: BTreeMap<&str, &InboxRecord> = BTreeMap::new();
     for message in messages.iter().filter(|message| is_to_several(message) || is_to_all(message, &people)) {
@@ -56,29 +59,35 @@ pub fn our_room(config: &Path, roster: &Path) -> Result<Room> {
         Member { alias: alias.clone(), npub: npub.clone(), kind: *kind, wrote_at, missing, strangers }
     };
     let code = code_of(people.iter().map(|(_, npub, _)| npub.as_str()));
-    Ok(Room { code, members: people.iter().map(member).collect() })
+    Ok(Room { code, members: people.iter().map(member).collect(), outside: outside.iter().map(member).collect() })
 }
 
 /// Notes in a message to several who of our room did not get it, and who else did.
 pub(crate) fn compare(message: &mut InboxRecord, roster: &TribeRoster, our_alias: &str, us: &PublicKey) {
     if is_to_several(message) {
-        (message.missing, message.strangers) = apart(message, &everybody(roster, our_alias, us));
+        (message.missing, message.strangers) = apart(message, &everybody(roster, our_alias, us).0);
     }
 }
 
-/// The name of somebody in the room, their npub, and what they are, which we do not say of ourselves.
+/// The name of somebody whom we know, their npub, and what they are, which we do not say of ourselves.
 type Person = (String, String, Option<PeerKind>);
 
-fn everybody(roster: &TribeRoster, our_alias: &str, us: &PublicKey) -> Vec<Person> {
-    let mut people: Vec<Person> = us.to_bech32().map(|npub| (our_alias.to_owned(), npub, None)).into_iter().collect();
-    for peer in roster.active_peers() {
-        // The roster may have a key in another form.
-        let Some(npub) = parse_nostr_pubkey(&peer.npub).ok().and_then(|key| key.to_bech32().ok()) else { continue };
-        if people.iter().all(|(_, known, _)| *known != npub) {
-            people.push((peer.alias.clone(), npub, Some(peer.kind)));
+/// Who is in the room, and whom we know outside it. We come first.
+fn everybody(roster: &TribeRoster, our_alias: &str, us: &PublicKey) -> (Vec<Person>, Vec<Person>) {
+    let (mut room, mut outside): (Vec<Person>, Vec<Person>) = (Vec::new(), Vec::new());
+    let we = (our_alias, Some(*us), None, is_outside_room(roster, us));
+    // The roster may have a key in another form.
+    let others = roster.active_peers().map(|peer| {
+        (peer.alias.as_str(), parse_nostr_pubkey(&peer.npub).ok(), Some(peer.kind), peer.outside_room)
+    });
+    for (alias, key, kind, is_outside) in [we].into_iter().chain(others) {
+        let Some(npub) = key.and_then(|key| key.to_bech32().ok()) else { continue };
+        if room.iter().chain(&outside).all(|(_, known, _)| *known != npub) {
+            let side = if is_outside { &mut outside } else { &mut room };
+            side.push((alias.to_owned(), npub, kind));
         }
     }
-    people
+    (room, outside)
 }
 
 /// The npubs of those whom a message names, and of its sender, whom older versions do not name.
@@ -116,7 +125,7 @@ mod tests {
     use crate::load_roster;
     use crate::config::now_unix_secs;
     use crate::tests::Member as Person;
-    use crate::{build_private_message_rumor, record};
+    use crate::{build_private_message_rumor, record, resolve_recipients};
     use nostr::prelude::Timestamp;
 
     /// Whoever has the same people in the room has the same code, by whatever names and in whatever order.
@@ -143,11 +152,48 @@ mod tests {
             npub: carol.keys().public_key().to_hex(),
             kind: PeerKind::Agent,
             revoked: false,
+            outside_room: false,
         });
         gmind_mission::save_roster_to(&carol.roster, &roster).unwrap();
         assert_eq!(code(alice), code(carol));
         assert_eq!(our_room(&carol.config, &carol.roster).unwrap().members.len(), 3);
         assert_eq!(code_of(["b", "a"].into_iter()), "YRQQH");
+    }
+
+    #[tokio::test]
+    async fn a_key_outside_the_room_is_known_and_changes_nothing_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut people = Vec::new();
+        for name in ["alice", "bob", "barge"] {
+            people.push(Person::new(dir.path(), name, &["ws://127.0.0.1:1"]).await);
+        }
+        let [alice, bob, barge] = &people[..] else { unreachable!() };
+        let room = |person: &Person| {
+            let room = our_room(&person.config, &person.roster).unwrap();
+            let names = |members: &[Member]| members.iter().map(|member| &*member.alias).collect::<Vec<_>>().join(" ");
+            (room.code, names(&room.members), names(&room.outside))
+        };
+        // Whom a message goes to, by name.
+        let gets = |person: &Person, to: Option<&str>| {
+            let (roster, us) = (load_roster(&person.roster).unwrap(), person.keys().public_key());
+            let to = resolve_recipients(&roster, &us, to, to.is_none())?;
+            anyhow::Ok(to.into_iter().map(|(alias, _)| alias).collect::<Vec<_>>().join(" "))
+        };
+        alice.knows(&[("bob", bob)]);
+        let (code, ..) = room(alice);
+        for person in [alice, barge] {
+            person.knows(&[("barge", barge), ("bob", bob), ("alice", alice)]);
+            assert_ne!(room(person).0, code);
+            let mut roster = load_roster(&person.roster).unwrap();
+            roster.peers[0].outside_room = true;
+            gmind_mission::save_roster_to(&person.roster, &roster).unwrap();
+        }
+        assert_eq!(room(alice), (code.clone(), "alice bob".into(), "barge".into()));
+        assert_eq!((gets(alice, None).unwrap(), gets(alice, Some("barge")).unwrap()), ("bob".into(), "barge".into()));
+        // The gmind that has the key knows that it is not in the room itself.
+        assert_eq!(room(barge), (code, "bob alice".into(), "barge".into()));
+        assert_eq!(gets(barge, Some("bob")).unwrap(), "bob");
+        assert!(gets(barge, None).unwrap_err().to_string().contains("is not in the room of the tribe"));
     }
 
     /// A message to several that went to others than those in our room says who is missing, and who else got it.

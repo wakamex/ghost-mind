@@ -145,7 +145,8 @@ mod tests {
         let mut roster = TribeRoster::default();
         for name in names {
             let npub = Keys::generate().public_key().to_bech32().unwrap();
-            let peer = PeerEntry { alias: (*name).into(), npub, kind: PeerKind::Agent, revoked: false };
+            let alias = (*name).into();
+            let peer = PeerEntry { alias, npub, kind: PeerKind::Agent, revoked: false, outside_room: false };
             roster.upsert_peer(peer);
         }
         roster

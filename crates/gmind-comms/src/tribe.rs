@@ -207,10 +207,11 @@ pub(crate) fn people(cfg: &CommsConfig, roster_path: &Path) -> Result<People> {
     let (known, by_hand) = (Known::load(cfg), keys_of(roster.active_peers()));
     let (members, keys) = (known.members_in(&roster), known.keys_in(&roster));
     let mut people = People { by_chain: BTreeSet::new(), roster: roster.clone() };
-    for (member, ClaimedKey { key, kind, label }) in keys.into_iter().filter(|(_, key)| !by_hand.contains(&key.key)) {
-        let (alias, npub) = (member.name_of(label.as_deref(), &members), pubkey_to_npub(key)?);
+    for (member, claimed) in keys.into_iter().filter(|(_, claimed)| !by_hand.contains(&claimed.key)) {
+        let (alias, npub) = (member.name_of(claimed.label.as_deref(), &members), pubkey_to_npub(&claimed.key)?);
         people.by_chain.insert(npub.clone());
-        people.roster.peers.push(PeerEntry { alias, npub, kind: *kind, revoked: false });
+        let outside_room = claimed.is_ship();
+        people.roster.peers.push(PeerEntry { alias, npub, kind: claimed.kind, revoked: false, outside_room });
     }
     Ok(people)
 }
@@ -415,6 +416,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::chain::tests::{Asked, Node};
     use crate::claim::tests::{key, signed, wallet};
+    use crate::room::our_room;
     use crate::tests::{Member as Person, relay};
     use crate::{resolve_recipients, share_ship};
     use nostr::prelude::Keys;
@@ -649,6 +651,35 @@ pub(crate) mod tests {
         let kept = std::fs::read_to_string(&alice.roster).unwrap();
         assert!(kept.contains("[[shut_out]]\ncharacter = 2\nname = \"Bob\"\n"), "{kept}");
         assert!(knows(alice).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_ship_that_a_member_claims_is_known_without_being_in_the_room() {
+        let tribe = Tribe::of(&["Alice", "Bob"], &["ws://127.0.0.1:9"]).await;
+        let [alice, bob] = &tribe.people[..] else { unreachable!() };
+        let barge = tribe.gmind("barge", &["ws://127.0.0.1:9"]).await;
+        joins(alice, 1, &[]).await;
+        let us = alice.keys().public_key();
+        let gets = |to: Option<&str>| -> Vec<PublicKey> {
+            let roster = people(&cfg(alice), &alice.roster).unwrap().roster;
+            let to = resolve_recipients(&roster, &us, to, to.is_none()).unwrap();
+            to.into_iter().map(|(_, key)| key).collect()
+        };
+        let code = || our_room(&alice.config, &alice.roster).unwrap().code;
+        assert_eq!(takes_in(alice, &[&proof(2, 50, vec![agent(bob)])]).await, 1);
+        let before = code();
+        let ship = key(barge.keys().public_key(), PeerKind::Agent, "ship");
+        let with_ship = proof(2, 40, vec![agent(bob), ship]);
+        assert_eq!(takes_in(alice, &[&with_ship]).await, 1);
+        assert_eq!((code(), gets(None)), (before.clone(), vec![bob.keys().public_key()]));
+        assert_eq!(gets(Some("bob/ship")), [barge.keys().public_key()]);
+        // Without a relay nobody hears of it, but it has joined.
+        join(&barge.config, &barge.roster, Some(with_ship), &[]).await.unwrap_err();
+        let why = barge.send(None, "hello, all").await.unwrap_err().to_string();
+        assert!(why.contains("is not in the room of the tribe"), "{why}");
+        // Nobody gets a key that stands on our roster out of the room by calling it a ship.
+        alice.knows(&[("phone", &barge)]);
+        assert!(code() != before && gets(None).len() == 2);
     }
 
     #[tokio::test]
