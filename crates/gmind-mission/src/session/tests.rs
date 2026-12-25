@@ -199,7 +199,6 @@ async fn arbiter_daemon_runs_foreground_travel_and_background_craft_concurrently
         atlas_path: Some(dir.join("atlas.json")),
         overlay_path: None,
         duel_policy_path: None,
-        fight_back: false,
         hooks: Vec::new(),
         detour_hook: None,
         render_off: false,
@@ -316,7 +315,6 @@ async fn arbiter_swap_waits_for_safe_boundary_then_persists_state_and_exits() {
         atlas_path: Some(dir.join("atlas.json")),
         overlay_path: None,
         duel_policy_path: None,
-        fight_back: false,
         hooks: Vec::new(),
         detour_hook: None,
         render_off: false,
@@ -424,7 +422,6 @@ async fn arbiter_emits_mode_transitions_craft_decisions_beam_overview_and_reload
         atlas_path: Some(dir.join("atlas.json")),
         overlay_path: Some(overlay_path),
         duel_policy_path: None,
-        fight_back: false,
         hooks: Vec::new(),
         detour_hook: None,
         render_off: false,
@@ -543,7 +540,6 @@ async fn emergency_park_preempts_missions_flies_to_nearest_shade_and_holds() {
         atlas_path: Some(dir.join("atlas.json")),
         overlay_path: None,
         duel_policy_path: None,
-        fight_back: false,
         hooks: Vec::new(),
         detour_hook: None,
         render_off: false,
@@ -628,7 +624,6 @@ async fn idle_arbiter_refuels_from_cargo_restores_power_and_alarms_on_low_fuel_r
         atlas_path: Some(dir.join("atlas.json")),
         overlay_path: None,
         duel_policy_path: None,
-        fight_back: false,
         hooks: Vec::new(),
         detour_hook: None,
         render_off: false,
@@ -734,7 +729,6 @@ async fn arbiter_drops_failing_goal_with_goal_failed_and_reconciles_stack_remova
         atlas_path: Some(dir.join("atlas.json")),
         overlay_path: None,
         duel_policy_path: None,
-        fight_back: false,
         hooks: Vec::new(),
         detour_hook: None,
         render_off: false,
@@ -873,7 +867,6 @@ async fn arbiter_preemptively_prints_field_fuel_and_logs_fuel_headroom() {
         atlas_path: Some(dir.join("atlas.json")),
         overlay_path: None,
         duel_policy_path: None,
-        fight_back: false,
         hooks: Vec::new(),
         detour_hook: None,
         render_off: false,
@@ -983,7 +976,6 @@ async fn bingo_fuel_refuses_outbound_cast_and_auto_queues_configured_home_missio
         atlas_path: Some(dir.join("atlas.json")),
         overlay_path: None,
         duel_policy_path: None,
-        fight_back: false,
         hooks: Vec::new(),
         detour_hook: None,
         render_off: false,
@@ -1093,7 +1085,6 @@ async fn escape_resolved_drop_foreground_emits_goal_failed_and_logs_sunlit_harve
         atlas_path: Some(dir.join("atlas.json")),
         overlay_path: None,
         duel_policy_path: None,
-        fight_back: false,
         hooks: Vec::new(),
         detour_hook: None,
         render_off: false,
@@ -1200,7 +1191,6 @@ async fn bingo_fuel_with_home_mission_route_queues_go_home_automatically() {
         atlas_path: Some(dir.join("atlas.json")),
         overlay_path: None,
         duel_policy_path: None,
-        fight_back: false,
         hooks: Vec::new(),
         detour_hook: None,
         render_off: false,
@@ -1271,7 +1261,6 @@ async fn a_session_claims_the_lease_to_act_and_ends_without_acting_once_it_is_lo
         atlas_path: None,
         overlay_path: None,
         duel_policy_path: None,
-        fight_back: false,
         hooks: Vec::new(),
         detour_hook: None,
         render_off: false,
@@ -1431,8 +1420,7 @@ impl PrinterGame {
             atlas_path: None,
             overlay_path: None,
             duel_policy_path: None,
-            fight_back: false,
-            hooks: Vec::new(),
+                hooks: Vec::new(),
             detour_hook: None,
             render_off: false,
             tick_interval: Duration::ZERO,
@@ -1676,7 +1664,6 @@ async fn watch_session_from(
         atlas_path: Some(dir.join("atlas.json")),
         overlay_path,
         duel_policy_path: None,
-        fight_back: false,
         hooks: std::fs::read_to_string(dir.join("hook")).iter().map(|hook| PluginHook::parse_spec(hook).unwrap()).collect(),
         detour_hook: None,
         render_off: !game.drawing.is_empty(),
@@ -3972,23 +3959,43 @@ async fn the_daemon_comes_home_from_beyond_a_systems_edge_though_a_cast_misses()
     }
 }
 
-/// Watches the game for `ticks` with fight-back on, and a duel policy that says to fight Raider and holds for
-/// `holds_s` more.
+/// Watches the game for `ticks` with the ship defending itself by a duel policy that holds for `holds_s` more, by which
+/// fighting Raider is better than leaving it.
 async fn watch_fight(game: &mut LeapGame, tag: &str, holds_s: i64, ticks: u64) -> Vec<Value> {
+    watch_fight_by(game, tag, "defend", 0.05, holds_s, ticks, None).await
+}
+
+/// Watches the game for `ticks`, with a `mission` if any, and `when_attacked = rule`, by a [`fight_policy`].
+async fn watch_fight_by(
+    game: &mut LeapGame,
+    tag: &str,
+    rule: &str,
+    fight_lose: f64,
+    holds_s: i64,
+    ticks: u64,
+    mission: Option<&str>,
+) -> Vec<Value> {
     let beside = temp_dir(&format!("{tag}_policy"));
+    let path = beside.join("policy.json");
+    std::fs::write(&path, fight_policy(fight_lose, holds_s)).unwrap();
+    let overlay = beside.join("overlay.toml");
+    std::fs::write(&overlay, format!("when_attacked = {rule:?}\nduel_policy_path = {path:?}\n")).unwrap();
+    let (_, log) = watch_game_with(game, tag, ticks, mission, Some(overlay)).await;
+    let _ = std::fs::remove_dir_all(&beside);
+    log
+}
+
+/// A duel policy that holds for `holds_s` more, by which the bad case of fighting Raider from up to 50 km is
+/// `fight_lose`, and that of leaving 30%.
+fn fight_policy(fight_lose: f64, holds_s: i64) -> String {
     let until_s = (now_ms() / 1_000).saturating_add_signed(holds_s);
+    let range = json!({"max_range_m": 50_000.0, "action": "hold_fire", "lose_p90": fight_lose, "leave_lose_p90": 0.30});
     let policy = json!({
         "schema": "ghost.duel_policy.v1",
         "valid_until_utc": format!("unix:{until_s}"),
-        "pilots": {"Raider": {"verdict": "fight", "gate_pass": true, "win_p10": 1.0}}
+        "pilots": {"Raider": {"range_policy": [range]}}
     });
-    let path = beside.join("policy.json");
-    std::fs::write(&path, policy.to_string()).unwrap();
-    let overlay = beside.join("overlay.toml");
-    std::fs::write(&overlay, format!("fight_back = true\nduel_policy_path = {path:?}\n")).unwrap();
-    let (_, log) = watch_game_with(game, tag, ticks, None, Some(overlay)).await;
-    let _ = std::fs::remove_dir_all(&beside);
-    log
+    policy.to_string()
 }
 
 /// A ship with a Railgun that fires with `command`, and Raider 22 km away with this velocity, attacking it.
@@ -4073,6 +4080,141 @@ async fn fight_back_gets_away_when_the_aimed_gun_cannot_fire() {
         watch_fight(&mut game, tag, 3_600, 60).await;
         let left_m = norm(sub(game.position, game.players[0].1));
         assert!(game.gun.as_ref().unwrap().shots.is_empty() && left_m > 25_000.0, "{tag}: {left_m:.0} m");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_rule_answers_an_attack_as_the_overlay_says() {
+    // From 22 km fighting Raider is better than leaving with 5%, and worse with 40%. A policy of -1 s has ended.
+    for (rule, fight_lose, holds_s, fights) in [
+        ("leave", 0.05, 3_600, false),
+        ("defend", 0.40, 3_600, false),
+        ("fight", 0.40, -1, true),
+    ] {
+        let mut game = attacked("fire_weapon", [0.0; 3]);
+        let log = watch_fight_by(&mut game, rule, rule, fight_lose, holds_s, 40, None).await;
+        let shots = game.gun.as_ref().unwrap().shots.len();
+        let left_m = norm(sub(game.position, game.players[0].1));
+        assert_eq!((shots > 0, left_m > 25_000.0), (fights, !fights), "{rule}: {shots} shots, {left_m:.0} m away");
+        let gates = named(&log, "duel_gate");
+        // The ship that leaves weighs no fight, and one that defends itself tells why it leaves.
+        match rule {
+            "leave" => assert!(gates.is_empty(), "{gates:?}"),
+            "defend" => assert!(gates[0]["reason"].to_string().contains("that of leaving 30.0%"), "{gates:?}"),
+            _ => assert_eq!(gates[0]["gate_pass"], true, "{gates:?}"),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_daemon_takes_a_changed_duel_policy_at_once_and_keeps_the_last_for_one_it_cannot_read() {
+    // By the first policy fighting Raider is worse than leaving it. After 3 s another takes its place, and Raider
+    // attacks after 6 s.
+    for (tag, second, fights) in [("better", Some(0.05), true), ("unreadable", None, false)] {
+        let beside = temp_dir(&format!("{tag}_policy"));
+        let (path, overlay) = (beside.join("policy.json"), beside.join("overlay.toml"));
+        std::fs::write(&path, fight_policy(0.40, 3_600)).unwrap();
+        std::fs::write(&overlay, format!("when_attacked = \"defend\"\nduel_policy_path = {path:?}\n")).unwrap();
+        let mut game = attacked("fire_weapon", [0.0; 3]);
+        game.attackers = Vec::new();
+        let attacks: Change = |game| game.attackers = vec!["Raider"];
+        game.later = vec![(6.0, attacks)];
+        let written = second.map_or_else(|| "{".to_owned(), |fight_lose| fight_policy(fight_lose, 3_600));
+        let rewrite = move || {
+            // Whole, as a writer should: a new file that takes the old one's name.
+            let new = path.with_extension("new");
+            std::fs::write(&new, written).unwrap();
+            let file = std::fs::File::options().write(true).open(&new).unwrap();
+            file.set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
+            std::fs::rename(new, path).unwrap();
+        };
+        game.then = Some((3.0, Box::new(rewrite)));
+        let (_, log) = watch_game_with(&mut game, tag, 30, None, Some(overlay)).await;
+        let _ = std::fs::remove_dir_all(&beside);
+        let (taken, refused) = (named(&log, "duel_policy_reloaded").len(), named(&log, "duel_policy_refused").len());
+        assert_eq!((taken, refused), if fights { (1, 0) } else { (0, 1) }, "{tag}");
+        let shots = game.gun.as_ref().unwrap().shots.len();
+        assert_eq!(shots > 0, fights, "{tag}: {shots} shots");
+    }
+}
+
+/// A ship with a Railgun that is off, as a pilot keeps it for its power, and Raider 22 km away, who comes to attack it
+/// after `attacks_s`.
+fn gun_off(attacks_s: f64) -> LeapGame {
+    let mut game = attacked("fire_weapon", [0.0; 3]);
+    game.gun.as_mut().unwrap().online_s = f64::INFINITY;
+    game.attackers = Vec::new();
+    let attacks: Change = |game| game.attackers = vec!["Raider"];
+    game.later = vec![(attacks_s, attacks)];
+    game
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_defence_switches_the_gun_on_for_a_player_who_could_attack_and_fights_with_it() {
+    // Before the attack, and during the escape from one that comes at once.
+    for (tag, attacks_s) in [("gun_comes_on", 8.0), ("gun_comes_on_in_an_escape", 0.0)] {
+        let mut game = gun_off(attacks_s);
+        let log = watch_fight(&mut game, tag, 3_600, 40).await;
+        let gun = game.gun.as_ref().unwrap();
+        let switches = named(&log, "gun_power");
+        assert_eq!(switches.len(), 1, "{tag}: {switches:?}");
+        assert_eq!(switches[0]["online"], true);
+        let reason = switches[0]["reason"].as_str().unwrap();
+        assert!(reason.contains(r#""Raider" 22.0 km away could attack the ship"#), "{tag}: {reason}");
+        assert!(gun.online_s < attacks_s.max(4.0), "{tag}: online after {:.1} s", gun.online_s);
+        assert!(!gun.shots.is_empty() && gun.shots.iter().all(|shot| shot.0 > attacks_s), "{tag}: {:?}", gun.shots);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_defence_fights_nobody_who_has_not_locked_or_hit_the_ship() {
+    // An NPC ship attacks, and Raider only looks on.
+    let mut game = attacked("fire_weapon", [0.0; 3]);
+    game.attackers = vec!["Frail Mycena"];
+    game.raiders = vec![("Frail Mycena", [500_000.0, 9_000.0, 0.0], [0.0; 3])];
+    let hits: Change = |game| {
+        game.ship.hull_damage += 30.0;
+        game.tell_of_hit("30 from Frail Mycena - Cutting Laser - Hits");
+    };
+    game.later = vec![(2.0, hits)];
+    let log = watch_fight(&mut game, "onlooker", 3_600, 40).await;
+    assert_eq!(hits_on(&game, "Raider"), 0, "{:?}", game.gun.as_ref().unwrap().shots);
+    let gates = named(&log, "duel_gate");
+    assert!(!gates.is_empty() && gates.iter().all(|gate| gate["attacker_name"] != "Raider"), "{gates:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_gun_goes_off_again_a_while_after_no_player_could_attack() {
+    let mut game = gun_off(f64::INFINITY);
+    let gone: Change = |game| game.players.clear();
+    game.later = vec![(10.0, gone)];
+    let log = watch_fight(&mut game, "gun_goes_off", 3_600, 60).await;
+    let switches: Vec<_> = named(&log, "gun_power").iter().map(|switch| switch["online"].clone()).collect();
+    assert_eq!(switches, [json!(true), json!(false)]);
+    let gun = game.gun.as_ref().unwrap();
+    assert!((40.0..52.0).contains(&gun.offline_s), "offline after {:.1} s", gun.offline_s);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_gun_stays_off_unloaded_short_of_power_or_when_the_ship_leaves() {
+    for (tag, why) in [
+        ("unloaded", Some("it holds no charges")),
+        ("short_of_power", Some("it needs 2.61 MW, and 0.00 of the generator's 2.00 MW are in use")),
+        ("leave", None),
+    ] {
+        let mut game = gun_off(f64::INFINITY);
+        match tag {
+            "unloaded" => game.gun.as_mut().unwrap().loaded = 0,
+            "short_of_power" => game.generator_mw = 2.0,
+            _ => {}
+        }
+        let rule = if tag == "leave" { "leave" } else { "defend" };
+        let log = watch_fight_by(&mut game, tag, rule, 0.05, 3_600, 30, None).await;
+        assert!(named(&log, "gun_power").is_empty() && game.gun.as_ref().unwrap().online_s.is_infinite(), "{tag}");
+        let held = named(&log, "gun_stays_off");
+        let told = held.iter().map(|held| held["reason"].as_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(told.len(), usize::from(why.is_some()), "{tag}: {told:?}");
+        assert!(why.is_none_or(|why| told[0].ends_with(why)), "{tag}: {told:?}");
     }
 }
 
@@ -5003,8 +5145,7 @@ async fn queued_bingo_home_casts_home_while_the_stack_file_lists_only_other_miss
             atlas_path: Some(run_dir.join("atlas.json")),
             overlay_path: None,
             duel_policy_path: None,
-            fight_back: false,
-            hooks: Vec::new(),
+                hooks: Vec::new(),
             detour_hook: None,
             render_off: false,
             tick_interval: Duration::ZERO,

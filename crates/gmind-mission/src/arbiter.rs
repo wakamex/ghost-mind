@@ -9,7 +9,7 @@
 
 use crate::daemon::{DaemonStatus, now_ms};
 use crate::duel::{
-    DuelAction, DuelAssessment, DuelPolicy, InFightLensTracker, evaluate_duel_gate,
+    DuelAction, DuelAssessment, DuelPolicy, InFightLensTracker, WhenAttacked, evaluate_duel_gate,
     normalize_attacker_name,
 };
 use crate::exec::combat::{SHOT_MIN_CAP_MJ, shoot_back};
@@ -156,12 +156,18 @@ pub enum ShipCommand {
     StopRepair {
         module_id: Value,
     },
-    /// Policy-gated defensive engagement (`lock_target` + `select_target` + `activate_module`), or with a weapon
-    /// that the pilot aims, one shot along a lead when the weapon can fire (`fire_weapon`).
-    /// Only emitted when `fight_back` is explicitly enabled and `DuelAssessment::gate_pass` holds.
+    /// Defensive engagement (`lock_target` + `select_target` + `activate_module`), or with a weapon that the pilot
+    /// aims, one shot along a lead when the weapon can fire (`fire_weapon`). Only emitted against someone who has
+    /// locked or hit the ship, when `when_attacked` in the overlay says to fight back and the
+    /// [`DuelAssessment`] lets it.
     EngageTarget {
         target_ball_id: String,
         weapon_module_id: Value,
+    },
+    /// Switches the gun on for a fight that may come, or off again afterwards.
+    SwitchGun {
+        module_id: Value,
+        online: bool,
     },
     /// A step of a mission that takes the ship, see `runner::execute_step`.
     ExecuteStep {
@@ -245,11 +251,13 @@ pub struct ArbiterWorld {
     pub active_duel_assessment: Option<DuelAssessment>,
 }
 
-/// Evaluates the live uncertainty-band duel policy against the active combat attacker (if any),
+/// Evaluates by `rule` whether the ship fights back against the active combat attacker (if any),
 /// sharing one deterministic attacker-selection and Bayesian posterior update path between the
-/// live arbiter loop and offline `wire_replay`.
+/// live arbiter loop and offline `wire_replay`. The attacker is someone who locks or attacks the ship,
+/// or whom the game names in a hit, and nobody else.
 pub fn assess_live_duel(
-    policy: &DuelPolicy,
+    policy: Option<&DuelPolicy>,
+    rule: WhenAttacked,
     now_ms: u64,
     snap: &SafetySnapshot,
     ws: &WorldState,
@@ -274,16 +282,6 @@ pub fn assess_live_duel(
             snap.all_players.iter().find(|p| {
                 normalize_attacker_name(&p.name).eq_ignore_ascii_case(last)
             })
-        })
-        .or_else(|| {
-            if ws.threats.under_active_fire || ws.threats.hull_damage_rose {
-                snap.all_players
-                    .iter()
-                    .filter(|p| p.distance_m <= 50_000.0)
-                    .min_by(|a, b| a.distance_m.total_cmp(&b.distance_m))
-            } else {
-                None
-            }
         });
 
     let (attacker_name, attacker_ball_id, range_m) = if let Some(s) = ship_choice {
@@ -304,6 +302,7 @@ pub fn assess_live_duel(
     let hits = tracker.hits_for(attacker_name.as_deref());
     Some(evaluate_duel_gate(
         policy,
+        rule,
         now_ms,
         attacker_name.as_deref(),
         attacker_ball_id,
@@ -984,7 +983,8 @@ impl EscapeMode {
             );
             let thermal_safe_for_duel =
                 world.ws.internal_k < world.snap.overheat_at_k - 60.0 && !strain_contact;
-            let certified_duel = if options.fight_back && thermal_safe_for_duel {
+            let fights_back = options.overlay.when_attacked != WhenAttacked::Leave;
+            let certified_duel = if fights_back && thermal_safe_for_duel {
                 world.active_duel_assessment.as_ref().and_then(|duel| {
                     let weapon_id = world.fitted_weapon_id.as_ref()?;
                     let target_ball_id = duel.attacker_ball_id.as_ref()?;
@@ -1067,7 +1067,8 @@ impl EscapeMode {
                 }
             }
 
-            // 4. Emit the fight-back (opt-in, strictly gated) or escape actuator command.
+            // 4. Emit the fight-back (as the overlay's `when_attacked` says, against an attacker) or escape actuator
+            // command.
             let leap_first_open_range =
                 close_armed_attacker_needs_leap_first(&world.ws, !world.snap.aggressors.is_empty());
             if let Some((duel, target_ball_id, weapon_id)) = certified_duel {
@@ -1095,11 +1096,13 @@ impl EscapeMode {
                             into_shade: false,
                         },
                         reason: format!(
-                            "duel open_range past {:.0} m against {} (range={:.0} m, win_p10={:.2}, dist={:.0} m)",
-                            fight_min_m, duel.attacker_name, duel.range_m, duel.posterior_win_p10, dist
+                            "duel open_range past {:.0} m against {} (range={:.0} m, dist={:.0} m): {}",
+                            fight_min_m, duel.attacker_name, duel.range_m, dist, duel.reason
                         ),
                     });
-                } else if in_weapon_range {
+                } else if in_weapon_range && (world.ws.leaping || self.is_leaping) {
+                    // The gun fires once the Leap is over, which can have begun before the gun was online. A ship
+                    // that the Leap has just taken up is not fast yet, and one that coasts may be.
                     self.last_escape_fly = None;
                     if world.ws.leaping && world.fitted_leap_id.is_some() {
                         proposals.push(CommandProposal {
@@ -1113,6 +1116,8 @@ impl EscapeMode {
                             ),
                         });
                     }
+                } else if in_weapon_range {
+                    self.last_escape_fly = None;
                     proposals.push(CommandProposal {
                         priority: 0,
                         goal_id: "P0:safety".into(),
@@ -1122,12 +1127,8 @@ impl EscapeMode {
                             weapon_module_id: weapon_id,
                         },
                         reason: format!(
-                            "duel fight_back against {} (range={:.0} m, win_p10={:.2}, lose_p90={:.2}, lens={})",
-                            duel.attacker_name,
-                            duel.range_m,
-                            duel.posterior_win_p10,
-                            duel.posterior_lose_p90,
-                            duel.lens_update.best_lens.label()
+                            "duel fight_back against {} (range={:.0} m): {}",
+                            duel.attacker_name, duel.range_m, duel.reason
                         ),
                     });
                 } else {
@@ -1615,6 +1616,9 @@ pub(crate) async fn execute_arbiter_command(
     match cmd {
         ShipCommand::Stop => client.call("stop", json!({})).await,
         ShipCommand::SetShipPower { powered } => client.call("set_ship_power", json!({"on": powered})).await,
+        ShipCommand::SwitchGun { module_id, online } => {
+            client.call("set_module_online", json!({"module_id": module_id, "online": online})).await
+        }
         ShipCommand::CastAbort => client.call("cast_abort", json!({})).await,
         ShipCommand::CancelDocking => client.call("cancel_docking", json!({})).await,
         ShipCommand::UseConsumable { type_name } => {
@@ -2702,6 +2706,39 @@ pub(crate) mod tests {
         let mut stepped_aside = EscapeMode { stepped_aside: true, goal_flies_on: true, ..escape };
         let flies_on = stepped_aside.tick(&speed_after(5_900.0), 0.0, &options);
         assert!(matches!(flies_on, EscapeTick::Resolved { .. }), "{flies_on:?}");
+    }
+
+    #[test]
+    fn a_duel_holds_fire_until_the_leap_of_the_escape_is_over() {
+        let mut world = world_of(crate::safety::snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+            &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+            &json!({"ships": [{"ball_id": "raider-1", "pilot_name": "Raider", "pilot_id": 2_000_001, "npc": false,
+                "distance": 22_000.0, "attacking_me": true, "targeting_me": true}]}),
+            &SafetyLimits::default(),
+        ));
+        (world.fitted_leap_id, world.fitted_weapon_id) = (Some(json!(101)), Some(json!(104)));
+        (world.fitted_weapon_range_m, world.fitted_weapon_aimed) = (45_000.0, true);
+        let rule = WhenAttacked::Fight;
+        let duel = evaluate_duel_gate(None, rule, 0, Some("Raider"), Some("raider-1".into()), &[], 22_000.0, 1.0);
+        world.active_duel_assessment = Some(duel);
+        let overlay = std::sync::Arc::new(crate::overlay::LocalOverlay { when_attacked: rule, ..Default::default() });
+        let options = RunOptions { overlay, ..RunOptions::default() };
+        // Whether the escape fires, and whether it lets go of the Leap.
+        let orders = |escape: &mut EscapeMode, world: &ArbiterWorld| match escape.tick(world, 0.0, &options) {
+            EscapeTick::Active { proposals, .. } => {
+                let has = |wanted: fn(&ShipCommand) -> bool| proposals.iter().any(|order| wanted(&order.command));
+                (has(|command| matches!(command, ShipCommand::EngageTarget { .. })), has(|command| *command == ShipCommand::DeactivateLeap))
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(orders(&mut EscapeMode::default(), &world), (true, false));
+        // A Leap of its own that has just engaged does not show in the speed yet.
+        assert_eq!(orders(&mut EscapeMode { is_leaping: true, ..EscapeMode::default() }, &world), (false, false));
+        world.ws.leaping = true;
+        assert_eq!(orders(&mut EscapeMode::default(), &world), (false, true));
     }
 
     /// A ship at 470 K in the sun.

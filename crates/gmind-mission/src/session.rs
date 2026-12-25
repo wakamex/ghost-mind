@@ -28,10 +28,11 @@ use crate::daemon::{
     extract_system_security, now_ms, park_requested, passive_cast, stop_requested, summarize_scan_signatures,
     swap_requested, write_daemon_status,
 };
-use crate::duel::{DuelAssessment, DuelPolicy, InFightLensTracker};
+use crate::duel::{DuelAssessment, DuelPolicy, InFightLensTracker, WhenAttacked};
 use crate::exec::Progress;
 use crate::exec::cast::CAUGHT_BY_OTHERS;
 use crate::exec::combat::NO_TARGET;
+use crate::exec::gun_power::gun_switch;
 use crate::exec::harvest::summarize_harvest_site_snapshot;
 use crate::exec::laid_cast::LEFT_BEHIND;
 use crate::exec::leap::{LEAPING_MPS, LeapLeg, LegState};
@@ -90,6 +91,9 @@ const CALLED_OFF: &str = "called off";
 const SAME_FLIGHT_M: f64 = 5.0;
 /// How often the loop looks for a repair unit that was left on. One that is told to stop still ends its run of up to 13 s.
 const STOP_REPAIR_TICKS: u64 = 16;
+/// How long after it was switched on the loop looks for the gun at every tick until it is online. The game takes one to
+/// two seconds.
+const GUN_SHOWS: Duration = Duration::from_secs(10);
 
 /// Runs the daemon on `client` until it is asked to stop or to hand over, or loses the connection or the lease.
 ///
@@ -231,6 +235,8 @@ struct Aboard {
     /// The tick of the last look at the machines.
     machines_tick: u64,
     fuel: FuelWatch,
+    /// When the gun was switched on for a fight that may come, as of the last look for it.
+    gun_switched: Option<Instant>,
 }
 
 /// The modules that the daemon itself works with.
@@ -422,6 +428,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             let is_parking = self.park(&mut tick);
             self.watch_fuel(&mut tick);
             self.watch_hull(&mut tick);
+            self.watch_gun(&mut tick).await;
             self.hold_if_stuck(&mut tick);
             if !is_parking {
                 self.check_requirements(&tick.world).await;
@@ -589,6 +596,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         "pilot_profiles": overlay.pilot_profiles.len(),
                         "known_weapons": overlay.arms.known_pilots(),
                         "creches": overlay.creches.keys().collect::<Vec<_>>(),
+                        "when_attacked": overlay.when_attacked,
                     });
                     self.options.log_decision("overlay_reloaded", what);
                     self.options.overlay = Arc::new(overlay);
@@ -605,16 +613,18 @@ impl<'a, G: GhostClient> Session<'a, G> {
             && self.duel_policy_written != Some(written)
         {
             self.duel_policy_written = Some(written);
-            if let Ok(policy) = DuelPolicy::load(path) {
-                let what = json!({
-                    "schema": policy.schema,
-                    "valid_until_utc": policy.valid_until_utc,
-                    "pilots": policy.pilots.len(),
-                    "min_p10_win": policy.gate.min_p10_win,
-                    "max_p90_lose": policy.gate.max_p90_lose,
-                });
-                self.options.log_decision("duel_policy_reloaded", what);
-                self.options.duel_policy = Some(Arc::new(policy));
+            // One that cannot be read leaves the last one in place.
+            match DuelPolicy::load(path) {
+                Ok(policy) => {
+                    let what = json!({
+                        "schema": policy.schema,
+                        "valid_until_utc": policy.valid_until_utc,
+                        "pilots": policy.pilots.len(),
+                    });
+                    self.options.log_decision("duel_policy_reloaded", what);
+                    self.options.duel_policy = Some(Arc::new(policy));
+                }
+                Err(error) => self.options.log_decision("duel_policy_refused", json!({"error": format!("{error:#}")})),
             }
         }
     }
@@ -663,6 +673,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         };
         if extras.new_ship {
             self.ship = Aboard::default();
+            self.options.gun_power.forget();
         }
         self.status.ticks = self.ticks;
         self.status.updated_ms = now_ms();
@@ -1027,8 +1038,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
     }
 
     fn assess_duel(&mut self, snap: &SafetySnapshot, ws: &WorldState) -> Option<DuelAssessment> {
-        let policy = self.options.duel_policy.as_deref()?;
-        let duel = assess_live_duel(policy, now_ms(), snap, ws, &self.lens_tracker)?;
+        let rule = self.options.overlay.when_attacked;
+        if rule == WhenAttacked::Leave {
+            return None;
+        }
+        let policy = self.options.duel_policy.as_deref();
+        let duel = assess_live_duel(policy, rule, now_ms(), snap, ws, &self.lens_tracker)?;
         let key = format!(
             "{}:{}:{}:{}:{}",
             duel.attacker_name,
@@ -1061,9 +1076,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.options.log_decision("heat_guard", json!({"action": action, "reason": reason}));
             }
         }
-        let mut options = self.options.clone();
-        options.fight_back |= self.daemon.is_some_and(|daemon| daemon.fight_back);
-        options.fight_back |= self.options.overlay.fight_back.unwrap_or(false);
+        let options = self.options.clone();
 
         // An escape begins by calling off a plotted cast.
         if escape_needed(world, tick.base_hull, &options.limits) {
@@ -1389,6 +1402,29 @@ impl<'a, G: GhostClient> Session<'a, G> {
         tick.orders.push(own_order("P1:repair", ResourceSlot::RepairUnit, command, why));
         // The next look has to tell whether the unit runs now.
         self.polls.forget_abilities();
+    }
+
+    /// Switches the gun on while a player could attack the ship, so that it can fight back, and off again afterwards.
+    async fn watch_gun(&mut self, tick: &mut Tick) {
+        // The weapon to fight with shows only in a look at the modules from after the switch, which takes the game a
+        // moment. The switch may also have come during a step.
+        let on = self.options.gun_power.switched_on();
+        if on != self.ship.gun_switched {
+            self.ship.gun_switched = on;
+            self.forget_modules();
+        } else if on.is_some_and(|at| at.elapsed() < GUN_SHOWS) && self.ship.fitted.weapon_id.is_none() {
+            self.polls.invalidate_modules();
+        }
+        // A Leap has to be let go of on time, and a docked ship fights nobody.
+        if self.signals.needs_answers() || tick.world.ws.docked {
+            return;
+        }
+        let Some(switch) = gun_switch(self.client, &tick.world.snap, &self.options).await else { return };
+        let command = ShipCommand::SwitchGun { module_id: switch.module_id, online: switch.online };
+        // Of the safety, since an escape keeps every other order off the gun, and the ship has to be able to fight
+        // back where it would leave otherwise.
+        let goal_id = "P0:gun".into();
+        tick.orders.push(CommandProposal { priority: 0, goal_id, resource: ResourceSlot::MinerOrWeapon, command, reason: switch.why });
     }
 
     /// Logs the fuel every few minutes and when it falls below what the way home takes. Of that, or of less than the next
@@ -1827,6 +1863,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
             ShipCommand::SetShipPower { powered: true } => {
                 self.polls.invalidate_modules();
                 (self.ship.fitted.leap_id, self.ship.fitted.miner_id) = (None, None);
+            }
+            ShipCommand::SwitchGun { module_id, online } => {
+                self.options.gun_power.note(module_id, *online);
+                options.log_decision("gun_power", json!({"online": online, "reason": win.reason}));
             }
             ShipCommand::UseConsumable { type_name } if type_name.eq_ignore_ascii_case("Thermal Salve") => {
                 let what = json!({"goal_id": win.goal_id, "type": type_name, "reason": win.reason});

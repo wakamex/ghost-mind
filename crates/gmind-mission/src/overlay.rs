@@ -4,6 +4,7 @@
 //! forbidden solar systems. The overlay can only tighten compiled safety limits; it can never
 //! loosen them, except that the pilots it calls friends are no danger until they attack.
 
+use crate::duel::WhenAttacked;
 use crate::fuel::FuelPolicy;
 use crate::group_fire::Arms;
 use crate::resolve::{norm, sub};
@@ -152,12 +153,12 @@ pub struct LocalOverlay {
     pub parked_ok: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_ship_name: Option<String>,
-    /// Optional local path to a `ghost.duel_policy.v1` JSON file for uncertainty-band duel gating.
+    /// Optional local path to a `ghost.duel_policy.v1` JSON file, by whose odds `when_attacked = "defend"` fights.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duel_policy_path: Option<String>,
-    /// Opt-in toggle for policy-gated fight-back in `EscapeMode` (default `false`: always escape).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fight_back: Option<bool>,
+    /// What the ship does when a player locks or hits it: `"leave"` (the default), `"defend"` or `"fight"`.
+    #[serde(default, skip_serializing_if = "is_leave")]
+    pub when_attacked: WhenAttacked,
     /// Optional bingo-fuel, home-return, and pre-emptive D-Fuel/Oxidiser printing policy (`[fuel]`).
     #[serde(default, skip_serializing_if = "is_default_fuel_policy")]
     pub fuel: FuelPolicy,
@@ -180,6 +181,10 @@ pub struct LocalOverlay {
     /// When the two files were last written as of loading them, so that a later change is seen.
     #[serde(skip)]
     pub written: Option<(SystemTime, Option<SystemTime>)>,
+}
+
+fn is_leave(rule: &WhenAttacked) -> bool {
+    *rule == WhenAttacked::Leave
 }
 
 fn is_default_fuel_policy(p: &FuelPolicy) -> bool {

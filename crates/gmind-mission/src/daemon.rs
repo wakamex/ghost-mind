@@ -1914,8 +1914,6 @@ pub struct DaemonConfig {
     pub overlay_path: Option<PathBuf>,
     /// Optional local `ghost.duel_policy.v1` JSON policy path (hot-reloaded on mtime change).
     pub duel_policy_path: Option<PathBuf>,
-    /// Opt-in toggle for policy-gated fight-back in `EscapeMode` (default `false`: escape only).
-    pub fight_back: bool,
     pub hooks: Vec<PluginHook>,
     pub detour_hook: Option<WaypointDetourHook>,
     /// Stop the client from drawing the game world after each connection to it.
@@ -1935,7 +1933,6 @@ impl DaemonConfig {
             atlas_path: default_atlas_path().ok(),
             overlay_path: crate::overlay::default_overlay_path().ok(),
             duel_policy_path: None,
-            fight_back: false,
             hooks: Vec::new(),
             detour_hook: None,
             render_off: false,

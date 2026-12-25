@@ -18,6 +18,7 @@ pub(crate) mod fit;
 pub(crate) mod flight;
 #[cfg(test)]
 pub(crate) mod gun_game;
+pub mod gun_power;
 pub mod harvest;
 pub(crate) mod home;
 #[cfg(test)]
@@ -37,6 +38,7 @@ pub mod wreck;
 pub mod wreck_clock;
 
 use crate::exec::escape::{break_off, check_stop_or_combat_signal};
+use crate::exec::gun_power::power_gun;
 use crate::exec::repair::repair_hull;
 use crate::runner::RunOptions;
 use crate::safety::{
@@ -118,7 +120,8 @@ impl<'a> ExecContext<'a> {
 
     /// Looks after the ship while a step waits. Ends the step with an error when a stop was asked for,
     /// or when the ship is in danger, from which it gets away first. `doing` names the step in it.
-    /// Otherwise the ship [repairs its hull](repair_hull) on the way.
+    /// Otherwise the ship [repairs its hull](repair_hull) on the way, and [powers its gun](power_gun) for a fight
+    /// that may come.
     pub(crate) async fn look(
         &mut self,
         client: &mut impl GhostClient,
@@ -139,6 +142,7 @@ impl<'a> ExecContext<'a> {
         }
         if reasons.is_empty() {
             repair_hull(client, &snap, options).await;
+            power_gun(client, &snap, options).await;
             return Ok(snap);
         }
         let label = format!("aborted while {doing}");

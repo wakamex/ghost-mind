@@ -1,6 +1,7 @@
 //! The shooting part of the test double `LeapGame`: a Railgun on its ship, and NPC ships to shoot at.
 //!
-//! The gun is online 2.6 s after it is switched on, and offline 0.2 s after it is switched off. It fires every 4 s
+//! The gun is said to draw 2.61 MW, and is online 2.6 s after it is switched on, and offline 0.2 s after it is switched
+//! off. It fires every 4 s
 //! and has to be loaded after 4 slugs, which takes 5 s. A slug leaves 0.5 s after the order at 8 km/s on top of
 //! the ship's own velocity, flies 45 km and hits a ship whose centre it passes within the radius. The game tells
 //! of a hit 0.2 s later, and of a miss nothing. It lists an NPC ship from 4.8 s after the ship comes within 35 km
@@ -210,9 +211,12 @@ impl LeapGame {
             }
             "list_modules" => {
                 let mut modules = self.fitted();
+                // As in the game, it tells what it draws online also while it is off.
+                let is_loaded = gun.loaded > 0 && now_s >= gun.loaded_s;
+                let charge = is_loaded.then(|| json!({"quantity": gun.loaded, "type_id": 98687, "type_name": "Railgun Slug"}));
                 modules.push(json!({
                     "module_id": RAILGUN_ID, "type_name": "Railgun", "group_name": "Weapon",
-                    "online": gun.is_online(now_s)
+                    "online": gun.is_online(now_s), "power_draw": 2.61, "charge": charge
                 }));
                 json!({"modules": modules})
             }
@@ -272,7 +276,11 @@ impl LeapGame {
                     panic!("fired at {now_s:.2} s while {why}");
                 }
                 assert!(now_s >= gun.starts_s, "fired at {now_s:.2} s, before the last order started its cycle");
-                assert!(self.capacitor_mj >= SLUG_MJ && !self.leaping(), "fired without the means to");
+                let (capacitor_mj, is_leaping) = (self.capacitor_mj, self.leaping());
+                assert!(
+                    capacitor_mj >= SLUG_MJ && !is_leaping,
+                    "fired at {now_s:.2} s with {capacitor_mj:.0} MJ, leaping: {is_leaping}"
+                );
                 let aim = ["x", "y", "z"].map(|axis| args[axis].as_f64().unwrap());
                 assert!((norm(aim) - 1.0).abs() < 1e-6, "{aim:?}");
                 (gun.starts_s, gun.ready_s) = (now_s + STARTS_S, now_s + CYCLE_S);

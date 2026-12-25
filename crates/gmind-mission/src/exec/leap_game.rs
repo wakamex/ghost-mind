@@ -390,6 +390,8 @@ pub(crate) struct LeapGame {
     /// From when a Leap engages until the game answers the order for it. The live one took 0.08 to 0.31 s.
     pub engaged_s: f64,
     pub capacitor_mj: f64,
+    /// What the generator gives, in MW.
+    pub generator_mw: f64,
     /// The game holds the ship, as it does for a while after a cast lands: it does not turn.
     pub held: bool,
     /// Centre and radius of a rock that casts a shadow away from a sun at the origin.
@@ -754,6 +756,7 @@ impl LeapGame {
             late_reply_s: 0.0,
             engaged_s: 0.19,
             capacitor_mj: 250.0,
+            generator_mw: 16.6,
             held: false,
             rock: None,
             rock_hull: None,
@@ -2004,7 +2007,7 @@ impl LeapGame {
                 "fuel": (self.time_s >= self.fuel_unknown_s).then_some(self.fuel_kg),
                 "fuel_capacity": self.tank_kg,
                 "hull_damage": self.hull_damage(),
-                "capacitor": self.capacitor_mj, "capacitor_capacity": 250.0
+                "capacitor": self.capacitor_mj, "capacitor_capacity": 250.0, "power_output": self.generator_mw
             }),
             "get_temperature" if self.shaded() => {
                 json!({"external": 2.7, "internal": self.ship.internal_k, "overheat_at": 500.0})

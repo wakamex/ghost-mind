@@ -2,9 +2,10 @@
 //! Laser lens posterior updater.
 //!
 //! Public and pilot-agnostic: all pilot-specific policies live in a local JSON file passed via
-//! `--duel-policy PATH` (or `duel_policy_path` in local `overlay.toml`). Fight-back is strictly
-//! opt-in (`fight_back = false` by default) and fails closed to escape whenever the policy gate,
-//! live lens posterior, weapon availability, or hull safety threshold does not pass.
+//! `--duel-policy PATH` (or `duel_policy_path` in local `overlay.toml`). Fighting back is opt-in
+//! (`when_attacked = "leave"` by default). With `"defend"` it fails closed to leaving whenever the
+//! policy does not say that fighting is better than leaving at the attacker's distance, the lens that
+//! the attacker's hits tell of makes fighting worse, or the hull is too low.
 
 use crate::daemon::parse_combat_game_message;
 use crate::guard::LASER_KILL_RANGE_M;
@@ -176,30 +177,20 @@ impl LensDistribution {
     }
 }
 
-/// Uncertainty-band fight-back gate thresholds.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DuelGate {
-    #[serde(default = "default_min_p10_win")]
-    pub min_p10_win: f64,
-    #[serde(default = "default_max_p90_lose")]
-    pub max_p90_lose: f64,
-}
-
-fn default_min_p10_win() -> f64 {
-    0.90
-}
-
-fn default_max_p90_lose() -> f64 {
-    0.05
-}
-
-impl Default for DuelGate {
-    fn default() -> Self {
-        Self {
-            min_p10_win: default_min_p10_win(),
-            max_p90_lose: default_max_p90_lose(),
-        }
-    }
+/// What the ship does when a player locks or hits it, as `when_attacked` in `overlay.toml` says. Nobody else is
+/// ever fired at.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WhenAttacked {
+    /// It gets away.
+    #[default]
+    Leave,
+    /// It fights back while the duel policy says that, from the attacker's distance, the bad case of fighting is
+    /// better than that of leaving, and gets away otherwise.
+    Defend,
+    /// It fights back whatever the odds, until its gun cannot fire. Where leaving would be safer, that costs the
+    /// difference between the two.
+    Fight,
 }
 
 /// Likelihood parameters and population prior for Bayesian in-fight Cutting Laser lens updates.
@@ -271,22 +262,24 @@ pub struct LensGateOutcome {
     pub gate_pass: bool,
 }
 
-/// Range-band tactical recommendation in a pilot's duel policy.
+/// Range-band tactical recommendation in a pilot's duel policy, for distances up to `max_range_m`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RangePolicyEntry {
     pub max_range_m: f64,
     pub action: String,
     #[serde(default)]
     pub win_p10: f64,
+    /// The chance of dying in a fight from this distance, in the bad case (its 90th percentile).
     #[serde(default)]
-    pub lose_p90: f64,
+    pub lose_p90: Option<f64>,
+    /// The chance of dying while getting away from this distance instead, in the same bad case.
+    #[serde(default)]
+    pub leave_lose_p90: Option<f64>,
 }
 
 /// Precomputed uncertainty-band duel policy for one opponent (or `default_unknown`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PilotDuelPolicy {
-    pub verdict: String,
-    pub gate_pass: bool,
     #[serde(default)]
     pub win_p10: f64,
     #[serde(default)]
@@ -322,8 +315,6 @@ fn default_retreat_hp_frac() -> f64 {
 impl Default for PilotDuelPolicy {
     fn default() -> Self {
         Self {
-            verdict: "escape".to_owned(),
-            gate_pass: false,
             win_p10: 0.0,
             win_p50: 0.0,
             win_p90: 0.0,
@@ -363,7 +354,7 @@ pub struct DuelPolicy {
     pub schema: String,
     #[serde(default)]
     pub generated_utc: Option<String>,
-    /// Until when its verdicts hold, as `unix:SECONDS`. They stop holding once a pilot boards another ship.
+    /// Until when its odds hold, as `unix:SECONDS`. They stop holding once a pilot boards another ship.
     #[serde(default)]
     pub valid_until_utc: Option<String>,
     #[serde(default)]
@@ -374,8 +365,6 @@ pub struct DuelPolicy {
     pub us_weapon_range_m: f64,
     #[serde(default)]
     pub us_leap_speed_mps: f64,
-    #[serde(default)]
-    pub gate: DuelGate,
     #[serde(default)]
     pub lens_model: LensModelConfig,
     #[serde(default)]
@@ -670,11 +659,18 @@ pub struct DuelAssessment {
     pub matched_policy_pilot: Option<String>,
     pub range_m: f64,
     pub hull_frac: f64,
+    /// What the overlay says to do when attacked.
+    pub rule: WhenAttacked,
     pub gate_pass: bool,
     pub verdict: String,
     pub action: DuelAction,
     pub posterior_win_p10: f64,
     pub posterior_lose_p90: f64,
+    /// The bad case of fighting from this distance: the range policy's, or the one by the lens that the attacker's hits
+    /// tell of where the policy gives that and it is worse. `None` where the policy does not say.
+    pub fight_lose_p90: Option<f64>,
+    /// The bad case of leaving from this distance, where the policy says.
+    pub leave_lose_p90: Option<f64>,
     pub recommended_fight_min_m: f64,
     pub recommended_fight_max_m: Option<f64>,
     pub retreat_hp_frac: f64,
@@ -682,16 +678,22 @@ pub struct DuelAssessment {
     pub reason: String,
 }
 
-/// Evaluates the posterior-weighted uncertainty-band duel gate for one live attacker.
+/// Evaluates for one live attacker whether the ship fights back by `rule`, and how.
 ///
-/// Fails closed (`gate_pass = false`, `action = Escape`/`CastEscape`) if:
-/// - the policy is past its `valid_until_utc` at `now_ms`, or names none,
-/// - the pilot policy's `verdict != "fight"` (including `default_unknown`),
-/// - `hull_frac <= retreat_hp_frac`,
-/// - posterior-weighted `win_p10 < gate.min_p10_win` or `lose_p90 > gate.max_p90_lose`, or
-/// - the range policy explicitly advises `escape` / `cast_escape` at `range_m`.
+/// With [`WhenAttacked::Defend`] it fights only while all of these hold, and fails closed to leaving
+/// (`gate_pass = false`, `action = Escape`/`CastEscape`) otherwise:
+/// - a policy holds at `now_ms`: none does past its `valid_until_utc`, or when it names no such time,
+/// - `hull_frac > retreat_hp_frac`,
+/// - the pilot's range policy has an entry for `range_m` that gives the bad cases of fighting and of leaving,
+///   and that of fighting is lower. Where the pilot's policy tells how each lens changes the fight, the lens that
+///   the attacker's hits tell of counts as well, if that makes the fight worse,
+/// - that entry does not say to leave.
+///
+/// [`WhenAttacked::Fight`] fights whatever these say, and [`WhenAttacked::Leave`] never does.
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_duel_gate(
-    policy: &DuelPolicy,
+    policy: Option<&DuelPolicy>,
+    rule: WhenAttacked,
     now_ms: u64,
     attacker_name: Option<&str>,
     attacker_ball_id: Option<String>,
@@ -699,9 +701,11 @@ pub fn evaluate_duel_gate(
     range_m: f64,
     hull_frac: f64,
 ) -> DuelAssessment {
-    let (pilot, matched) = policy.policy_for(attacker_name);
-    let prior = policy.lens_prior_for(pilot);
-    let lens_update = update_lens_from_hits(&policy.lens_model, prior, hits);
+    let unknown = PilotDuelPolicy::default();
+    let (pilot, matched) = policy.map_or((&unknown, None), |policy| policy.policy_for(attacker_name));
+    let model = policy.map_or_else(LensModelConfig::default, |policy| policy.lens_model.clone());
+    let prior = policy.map_or_else(|| model.population_prior(), |policy| policy.lens_prior_for(pilot));
+    let lens_update = update_lens_from_hits(&model, prior, hits);
 
     let (posterior_win_p10, posterior_lose_p90) = if !pilot.by_lens.is_empty() {
         let mut w_p10 = 0.0;
@@ -740,110 +744,63 @@ pub fn evaluate_duel_gate(
         .recommended_fight_min_m
         .unwrap_or(LASER_KILL_RANGE_M)
         .max(LASER_KILL_RANGE_M);
-    let fight_max_m = pilot
-        .recommended_fight_max_m
-        .or_else(|| (policy.us_weapon_range_m > 0.0).then_some(policy.us_weapon_range_m));
+    let us_range_m = policy.map_or(0.0, |policy| policy.us_weapon_range_m);
+    let fight_max_m = pilot.recommended_fight_max_m.or_else(|| (us_range_m > 0.0).then_some(us_range_m));
 
-    // Match range_policy entry (smallest max_range_m >= range_m, else last entry).
-    let range_entry = {
-        let mut sorted: Vec<&RangePolicyEntry> = pilot.range_policy.iter().collect();
-        sorted.sort_by(|a, b| a.max_range_m.total_cmp(&b.max_range_m));
-        sorted
-            .iter()
-            .copied()
-            .find(|e| range_m <= e.max_range_m)
-            .or_else(|| sorted.last().copied())
+    // The entry with the smallest max_range_m >= range_m. Beyond the last one, only what that says to do holds.
+    let mut entries: Vec<&RangePolicyEntry> = pilot.range_policy.iter().collect();
+    entries.sort_by(|a, b| a.max_range_m.total_cmp(&b.max_range_m));
+    let covering = entries.iter().copied().find(|entry| range_m <= entry.max_range_m);
+    let range_action = covering.or_else(|| entries.last().copied()).map(|entry| DuelAction::parse(&entry.action));
+    let lens_lose_p90 = (!pilot.by_lens.is_empty()).then_some(posterior_lose_p90);
+    let fight_lose_p90 = covering
+        .and_then(|entry| entry.lose_p90)
+        .map(|bad| lens_lose_p90.map_or(bad, |lens| bad.max(lens)));
+    let leave_lose_p90 = covering.and_then(|entry| entry.leave_lose_p90);
+    let km = range_m / 1_000.0;
+    let odds = |fight: f64, leave: f64| {
+        let (fight, leave, lens) = (fight * 100.0, leave * 100.0, lens_update.best_lens.label());
+        format!("from {km:.1} km the bad case of fighting is {fight:.1}% and that of leaving {leave:.1}% (lens {lens})")
     };
-    let range_action = range_entry.map(|e| DuelAction::parse(&e.action));
 
-    let refusal = policy.expired(now_ms).or_else(|| {
-        (!pilot.verdict.eq_ignore_ascii_case("fight")).then(|| {
-            format!(
-                "policy verdict={} (win_p10={:.2}, lose_p90={:.2})",
-                pilot.verdict, posterior_win_p10, posterior_lose_p90
-            )
-        })
-    });
-    let posterior_passes = posterior_win_p10 >= policy.gate.min_p10_win
-        && posterior_lose_p90 <= policy.gate.max_p90_lose;
-    let hull_ok = hull_frac > retreat_hp_frac;
-    let range_allows = range_action.is_none_or(|a| a.is_fight());
+    let refusal = match rule {
+        WhenAttacked::Leave => Some("the overlay says to leave when attacked".to_owned()),
+        WhenAttacked::Fight => None,
+        WhenAttacked::Defend => policy
+            .map_or_else(|| Some("there is no duel policy".to_owned()), |policy| policy.expired(now_ms))
+            .or_else(|| {
+                (hull_frac <= retreat_hp_frac).then(|| {
+                    format!("hull {:.0}% <= retreat threshold {:.0}%", hull_frac * 100.0, retreat_hp_frac * 100.0)
+                })
+            })
+            .or_else(|| match fight_lose_p90.zip(leave_lose_p90) {
+                Some((fight, leave)) if fight < leave => None,
+                Some((fight, leave)) => Some(odds(fight, leave)),
+                None => Some(format!("the duel policy gives no bad cases of fighting and leaving from {km:.1} km")),
+            })
+            .or_else(|| {
+                let leaves = range_action.filter(|action| !action.is_fight());
+                leaves.map(|action| format!("range policy at {range_m:.0} m requires {}", action.as_str()))
+            }),
+    };
 
     let (gate_pass, action, reason) = if let Some(refusal) = refusal {
-        (
-            false,
-            range_action
-                .filter(|a| !a.is_fight())
-                .unwrap_or(DuelAction::Escape),
-            refusal,
-        )
-    } else if !hull_ok {
-        (
-            false,
-            DuelAction::Escape,
-            format!("hull {:.0}% <= retreat threshold {:.0}%", hull_frac * 100.0, retreat_hp_frac * 100.0),
-        )
-    } else if !posterior_passes {
-        (
-            false,
-            DuelAction::Escape,
-            format!(
-                "posterior gate failed: win_p10={:.2} (<{:.2}) or lose_p90={:.2} (>{:.2}), best_lens={} ({:.0}%)",
-                posterior_win_p10,
-                policy.gate.min_p10_win,
-                posterior_lose_p90,
-                policy.gate.max_p90_lose,
-                lens_update.best_lens.label(),
-                lens_update.best_prob * 100.0
-            ),
-        )
-    } else if !range_allows {
-        let act = range_action.unwrap_or(DuelAction::Escape);
-        (
-            false,
-            act,
-            format!("range policy at {:.0} m requires {}", range_m, act.as_str()),
-        )
-    } else if range_m < fight_min_m {
-        (
-            true,
-            DuelAction::OpenRange,
-            format!(
-                "gate pass (win_p10={:.2}, lose_p90={:.2}); open range past {:.0} m first",
-                posterior_win_p10, posterior_lose_p90, fight_min_m
-            ),
-        )
-    } else if let Some(act) = range_action {
-        (
-            true,
-            act,
-            format!(
-                "gate pass (win_p10={:.2}, lose_p90={:.2}, best_lens={})",
-                posterior_win_p10,
-                posterior_lose_p90,
-                lens_update.best_lens.label()
-            ),
-        )
-    } else if fight_max_m.is_some_and(|mx| range_m > mx) {
-        (
-            true,
-            DuelAction::CloseFire,
-            format!(
-                "gate pass (win_p10={:.2}, lose_p90={:.2}); close into weapon range",
-                posterior_win_p10, posterior_lose_p90
-            ),
-        )
+        (false, range_action.filter(|action| !action.is_fight()).unwrap_or(DuelAction::Escape), refusal)
     } else {
-        (
-            true,
-            DuelAction::HoldFire,
-            format!(
-                "gate pass (win_p10={:.2}, lose_p90={:.2}, best_lens={})",
-                posterior_win_p10,
-                posterior_lose_p90,
-                lens_update.best_lens.label()
-            ),
-        )
+        let why = match fight_lose_p90.zip(leave_lose_p90) {
+            Some((fight, leave)) if rule == WhenAttacked::Defend => odds(fight, leave),
+            _ => "the overlay says to fight whatever the odds".to_owned(),
+        };
+        let action = if range_m < fight_min_m {
+            DuelAction::OpenRange
+        } else if let Some(action) = range_action.filter(|action| action.is_fight()) {
+            action
+        } else if fight_max_m.is_some_and(|max_m| range_m > max_m) {
+            DuelAction::CloseFire
+        } else {
+            DuelAction::HoldFire
+        };
+        (true, action, why)
     };
 
     let display_name = matched
@@ -857,6 +814,7 @@ pub fn evaluate_duel_gate(
         matched_policy_pilot: matched.map(str::to_owned),
         range_m,
         hull_frac,
+        rule,
         gate_pass,
         verdict: if gate_pass {
             "fight".to_owned()
@@ -866,6 +824,8 @@ pub fn evaluate_duel_gate(
         action,
         posterior_win_p10,
         posterior_lose_p90,
+        fight_lose_p90,
+        leave_lose_p90,
         recommended_fight_min_m: fight_min_m,
         recommended_fight_max_m: fight_max_m,
         retreat_hp_frac,
@@ -1053,7 +1013,6 @@ mod tests {
             "us_hull_hp": 2100.0,
             "us_weapon_range_m": 45000.0,
             "us_leap_speed_mps": 2078.0,
-            "gate": { "min_p10_win": 0.90, "max_p90_lose": 0.05 },
             "lens_model": {
                 "m_lens_reference_dps": 46.6,
                 "m_lens_reference_hit": 24.5,
@@ -1073,8 +1032,6 @@ mod tests {
                 }
             },
             "default_unknown": {
-                "verdict": "escape",
-                "gate_pass": false,
                 "win_p10": 0.10,
                 "win_p50": 0.25,
                 "win_p90": 0.45,
@@ -1091,8 +1048,6 @@ mod tests {
             },
             "pilots": {
                 "Raider Alpha": {
-                    "verdict": "fight",
-                    "gate_pass": true,
                     "win_p10": 0.94,
                     "win_p50": 0.98,
                     "win_p90": 1.00,
@@ -1118,8 +1073,8 @@ mod tests {
                     "recommended_fight_max_m": 42000.0,
                     "retreat_hp_frac": 0.40,
                     "range_policy": [
-                        { "max_range_m": 15000.0, "action": "open_range", "win_p10": 0.94, "lose_p90": 0.02 },
-                        { "max_range_m": 42000.0, "action": "hold_fire", "win_p10": 0.96, "lose_p90": 0.01 }
+                        { "max_range_m": 15000.0, "action": "open_range", "lose_p90": 0.02, "leave_lose_p90": 0.30 },
+                        { "max_range_m": 42000.0, "action": "hold_fire", "lose_p90": 0.01, "leave_lose_p90": 0.15 }
                     ]
                 }
             }
@@ -1143,46 +1098,37 @@ mod tests {
         assert!(err.to_string().contains("unsupported duel policy schema"));
     }
 
-    #[test]
-    fn eclipsite_first_hit_immediately_flips_fight_back_gate_to_escape() {
+    /// What [`sample_policy`] tells against Raider Alpha by `rule`, from `range_m` and with `hull_frac`, after `hits`.
+    fn judged(rule: WhenAttacked, hits: &[(f64, f64)], range_m: f64, hull_frac: f64) -> DuelAssessment {
         let policy = sample_policy();
-        // Prior (0 hits): Raider Alpha passes gate; inside 15 km recommends open_range, at 22 km recommends hold_fire.
-        let close = evaluate_duel_gate(&policy, NOW_MS, Some("Raider Alpha"), Some("b-1".into()), &[], 5_000.0, 1.0);
+        evaluate_duel_gate(Some(&policy), rule, NOW_MS, Some("Raider Alpha"), Some("b-1".into()), hits, range_m, hull_frac)
+    }
+
+    #[test]
+    fn eclipsite_first_hit_immediately_flips_defence_to_escape() {
+        // Prior (0 hits): fighting Raider Alpha beats leaving; inside 15 km open range first, at 22 km hold fire.
+        let close = judged(WhenAttacked::Defend, &[], 5_000.0, 1.0);
         assert!(close.gate_pass, "{close:?}");
         assert_eq!(close.action, DuelAction::OpenRange);
-
-        let mid = evaluate_duel_gate(&policy, NOW_MS, Some("Raider Alpha"), Some("b-1".into()), &[], 22_000.0, 1.0);
+        let mid = judged(WhenAttacked::Defend, &[], 22_000.0, 1.0);
         assert!(mid.gate_pass, "{mid:?}");
         assert_eq!(mid.action, DuelAction::HoldFire);
+        // The lens that the prior expects makes the fight worse than the range policy alone says.
+        assert!(mid.fight_lose_p90.unwrap() > 0.01 && mid.fight_lose_p90 == Some(mid.posterior_lose_p90), "{mid:?}");
 
-        // Two M-Lens hits (26 HP, 28 HP) keep gate passing.
-        let m_lens = evaluate_duel_gate(
-            &policy,
-            NOW_MS,
-            Some("Raider Alpha"),
-            Some("b-1".into()),
-            &[(0.0, 26.0), (0.6, 28.0)],
-            22_000.0,
-            0.97,
-        );
+        // Two M-Lens hits (26 HP, 28 HP) keep it fighting.
+        let m_lens = judged(WhenAttacked::Defend, &[(0.0, 26.0), (0.6, 28.0)], 22_000.0, 0.97);
         assert!(m_lens.gate_pass, "{m_lens:?}");
         assert_eq!(m_lens.lens_update.best_lens, CuttingLens::MLens);
         assert_eq!(m_lens.lens_update.mode, "marginal-early");
 
         // Surprise Eclipsite hit (80 HP on hit 1, impossible for un-ramped M-Lens) immediately flips to Escape!
-        let ecl = evaluate_duel_gate(
-            &policy,
-            NOW_MS,
-            Some("Raider Alpha"),
-            Some("b-1".into()),
-            &[(0.0, 80.0), (0.55, 86.0)],
-            22_000.0,
-            0.92,
-        );
-        assert!(!ecl.gate_pass, "upgraded Eclipsite hits must flip fight-back gate to Escape: {ecl:?}");
+        let ecl = judged(WhenAttacked::Defend, &[(0.0, 80.0), (0.55, 86.0)], 22_000.0, 0.92);
+        assert!(!ecl.gate_pass, "upgraded Eclipsite hits must flip the defence to Escape: {ecl:?}");
         assert_eq!(ecl.action, DuelAction::Escape);
         assert!(ecl.lens_update.posterior.p_upgraded() > 0.55, "{:?}", ecl.lens_update);
-        assert!(ecl.posterior_lose_p90 > policy.gate.max_p90_lose);
+        assert!(ecl.fight_lose_p90 > ecl.leave_lose_p90, "{ecl:?}");
+        assert!(ecl.reason.contains("the bad case of fighting is 22.7% and that of leaving 15.0%"), "{}", ecl.reason);
     }
 
     #[test]
@@ -1202,13 +1148,14 @@ mod tests {
         assert_eq!(upd.best_lens, CuttingLens::MLens);
 
         // Unknown pilot always escapes.
-        let unk = evaluate_duel_gate(&policy, NOW_MS, Some("Stranger"), Some("b-2".into()), &[], 25_000.0, 1.0);
+        let defend = WhenAttacked::Defend;
+        let unk = evaluate_duel_gate(Some(&policy), defend, NOW_MS, Some("Stranger"), Some("b-2".into()), &[], 25_000.0, 1.0);
         assert!(!unk.gate_pass);
         assert_eq!(unk.action, DuelAction::Escape);
 
         // Low hull (<= retreat_hp_frac) retreats even against a favorable pilot.
-        let low = evaluate_duel_gate(&policy, NOW_MS, Some("Raider Alpha"), Some("b-1".into()), &[], 25_000.0, 0.35);
-        assert!(!low.gate_pass);
+        let low = judged(defend, &[], 25_000.0, 0.40);
+        assert!(!low.gate_pass && low.reason.contains("retreat threshold 40%"), "{low:?}");
         assert_eq!(low.action, DuelAction::Escape);
     }
 
@@ -1216,7 +1163,7 @@ mod tests {
     fn nobody_is_fought_by_a_policy_that_is_past_its_end_or_names_none() {
         let judge = |until: Option<&str>, now_ms| {
             let policy = DuelPolicy { valid_until_utc: until.map(str::to_owned), ..sample_policy() };
-            evaluate_duel_gate(&policy, now_ms, Some("Raider Alpha"), None, &[], 22_000.0, 1.0)
+            evaluate_duel_gate(Some(&policy), WhenAttacked::Defend, now_ms, Some("Raider Alpha"), None, &[], 22_000.0, 1.0)
         };
         let last_moment = judge(Some("unix:2800"), 2_799_999);
         assert!(last_moment.gate_pass, "{last_moment:?}");
@@ -1230,6 +1177,65 @@ mod tests {
             assert!(!refused.gate_pass && refused.reason.contains(reason), "{refused:?}");
             assert_eq!((refused.verdict.as_str(), refused.action), ("escape", DuelAction::Escape));
         }
+        let none = evaluate_duel_gate(None, WhenAttacked::Defend, NOW_MS, Some("Raider Alpha"), None, &[], 22_000.0, 1.0);
+        assert!(!none.gate_pass && none.reason == "there is no duel policy", "{none:?}");
+    }
+
+    #[test]
+    fn a_defence_fights_only_from_where_fighting_is_better_than_leaving_in_the_bad_case() {
+        let entry = |max_range_m, lose_p90, leave_lose_p90| RangePolicyEntry {
+            max_range_m,
+            action: "hold_fire".into(),
+            win_p10: 0.0,
+            lose_p90,
+            leave_lose_p90,
+        };
+        let mut policy = sample_policy();
+        let pilot = policy.pilots.get_mut("Raider Alpha").unwrap();
+        pilot.by_lens.clear();
+        pilot.range_policy = vec![
+            entry(20_000.0, Some(0.40), Some(0.30)),
+            entry(30_000.0, Some(0.10), Some(0.30)),
+            entry(35_000.0, Some(0.30), Some(0.30)),
+            entry(40_000.0, None, Some(0.30)),
+            entry(45_000.0, Some(0.10), None),
+        ];
+        let judge = |range_m| {
+            evaluate_duel_gate(Some(&policy), WhenAttacked::Defend, NOW_MS, Some("Raider Alpha"), None, &[], range_m, 1.0)
+        };
+        for (range_m, fights, why) in [
+            (18_000.0, false, "fighting is 40.0% and that of leaving 30.0%"),
+            (25_000.0, true, "fighting is 10.0% and that of leaving 30.0%"),
+            (33_000.0, false, "fighting is 30.0% and that of leaving 30.0%"),
+            (38_000.0, false, "no bad cases of fighting and leaving from 38.0 km"),
+            (43_000.0, false, "no bad cases of fighting and leaving from 43.0 km"),
+            (50_000.0, false, "no bad cases of fighting and leaving from 50.0 km"),
+        ] {
+            let judged = judge(range_m);
+            assert_eq!(judged.gate_pass, fights, "{judged:?}");
+            assert!(judged.reason.contains(why), "{range_m} m: {}", judged.reason);
+        }
+    }
+
+    #[test]
+    fn a_fight_fights_whatever_the_odds_and_leaving_never() {
+        let policy = DuelPolicy { valid_until_utc: None, ..sample_policy() };
+        let fight = WhenAttacked::Fight;
+        for (pilot, range_m, action) in [
+            ("Stranger", 5_000.0, DuelAction::OpenRange),
+            ("Stranger", 30_000.0, DuelAction::HoldFire),
+            ("Stranger", 47_000.0, DuelAction::CloseFire),
+            ("Raider Alpha", 30_000.0, DuelAction::HoldFire),
+        ] {
+            let ecl = [(0.0, 80.0), (0.55, 86.0)];
+            let judged = evaluate_duel_gate(Some(&policy), fight, NOW_MS, Some(pilot), None, &ecl, range_m, 0.2);
+            assert!(judged.gate_pass && judged.action == action, "{pilot} at {range_m} m: {judged:?}");
+            assert_eq!(judged.reason, "the overlay says to fight whatever the odds");
+        }
+        let without = evaluate_duel_gate(None, fight, NOW_MS, Some("Raider Alpha"), None, &[], 30_000.0, 1.0);
+        assert!(without.gate_pass && without.action == DuelAction::HoldFire, "{without:?}");
+        let leaves = judged(WhenAttacked::Leave, &[], 22_000.0, 1.0);
+        assert!(!leaves.gate_pass && leaves.action == DuelAction::Escape, "{leaves:?}");
     }
 
     #[test]

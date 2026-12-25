@@ -9,7 +9,7 @@
 use crate::arbiter::{ArbiterWorld, EscapeMode, EscapeTick, ShipCommand, assess_live_duel};
 use crate::daemon::{ContactTracker, cast_got_away, is_incoming_combat_hit};
 use crate::duel::{
-    DuelPolicy, InFightLensTracker, LensModelConfig, evaluate_duel_gate, update_lens_from_hits,
+    DuelPolicy, InFightLensTracker, LensModelConfig, WhenAttacked, evaluate_duel_gate, update_lens_from_hits,
 };
 use crate::exec::harvest::CUT_REACH_M;
 use crate::exec::leap::LEAPING_MPS;
@@ -56,8 +56,8 @@ pub struct WireReplayConfig {
     pub max_records: Option<usize>,
     /// Optional local `ghost.duel_policy.v1` uncertainty-band duel policy to evaluate during replay.
     pub duel_policy: Option<Arc<DuelPolicy>>,
-    /// Opt-in fight-back toggle for duel-policy replay (default `false`: escape-only).
-    pub fight_back: bool,
+    /// What the ship does when a player attacks it, as `when_attacked` in the overlay says (default: it leaves).
+    pub when_attacked: WhenAttacked,
 }
 
 /// One checkpoint along the attacker's Bayesian Cutting Laser lens posterior progression during a fight.
@@ -388,6 +388,9 @@ fn ship_command_to_wire_calls(
         ShipCommand::SetShipPower { powered } => {
             vec![("set_ship_power", json!({"on": *powered}))]
         }
+        ShipCommand::SwitchGun { module_id, online } => {
+            vec![("set_module_online", json!({"module_id": module_id, "online": online}))]
+        }
         ShipCommand::CastAbort => vec![("cast_abort", json!({}))],
         ShipCommand::CancelDocking => vec![("cancel_docking", json!({}))],
         ShipCommand::UseConsumable { .. } => vec![("use_item", json!({"item_id": 1}))],
@@ -457,6 +460,7 @@ fn command_label(cmd: &ShipCommand) -> &'static str {
     match cmd {
         ShipCommand::Stop => "Stop",
         ShipCommand::SetShipPower { .. } => "SetShipPower",
+        ShipCommand::SwitchGun { .. } => "SwitchGun",
         ShipCommand::CastAbort => "CastAbort",
         ShipCommand::CancelDocking => "CancelDocking",
         ShipCommand::UseConsumable { .. } => "UseConsumable",
@@ -761,6 +765,13 @@ fn parse_hull_show_info(result: &Value) -> (Option<f64>, Option<f64>) {
     (hp, fuel_cap)
 }
 
+/// How far the player called `name` was in the last `list_ships` of the log.
+fn logged_distance_m(ships_val: Option<&Value>, name: &str) -> Option<f64> {
+    let ships = ships_val?.get("ships")?.as_array()?;
+    let is_named = |ship: &&Value| ship["pilot_name"].as_str().is_some_and(|pilot| pilot.eq_ignore_ascii_case(name));
+    ships.iter().find(is_named)?["distance"].as_f64()
+}
+
 fn nearest_logged_player_name(ships_val: Option<&Value>, self_char_id: Option<u64>) -> Option<String> {
     let arr = ships_val?.get("ships")?.as_array()?;
     let mut best: Option<(f64, String)> = None;
@@ -1002,7 +1013,7 @@ pub fn replay_wire_logs(
     let env = RiskEnvelope::default();
     let base_options = RunOptions {
         duel_policy: config.duel_policy.clone(),
-        fight_back: config.fight_back,
+        overlay: Arc::new(LocalOverlay { when_attacked: config.when_attacked, ..LocalOverlay::default() }),
         ..RunOptions::default()
     };
     let default_lens_model = LensModelConfig::default();
@@ -1192,15 +1203,17 @@ pub fn replay_wire_logs(
                                     let hull_frac = ((state.hull_max_hp - cur_dmg).max(0.0)
                                         / state.hull_max_hp.max(1.0))
                                     .clamp(0.0, 1.0);
+                                    let range_m = logged_distance_m(state.ships.as_ref(), &hit.attacker_display);
                                     let (upd, p_win, p_lose, g_pass, verdict) =
                                         if let Some(ref pol) = config.duel_policy {
                                             let assessment = evaluate_duel_gate(
-                                                pol,
+                                                Some(pol),
+                                                config.when_attacked,
                                                 ev_ts,
                                                 Some(&hit.attacker_display),
                                                 None,
                                                 hits_slice,
-                                                5_000.0,
+                                                range_m.unwrap_or(5_000.0),
                                                 hull_frac,
                                             );
                                             fight_val.final_gate_verdict =
@@ -1587,10 +1600,11 @@ pub fn replay_wire_logs(
                     }
 
                     lens_tracker.prune_stale(tick_now);
-                    let active_duel_assessment = config
-                        .duel_policy
-                        .as_deref()
-                        .and_then(|p| assess_live_duel(p, tick_now, &snap, &ws, &lens_tracker));
+                    let (policy, rule) = (config.duel_policy.as_deref(), config.when_attacked);
+                    let is_judged = policy.is_some() || rule == WhenAttacked::Fight;
+                    let active_duel_assessment = is_judged
+                        .then(|| assess_live_duel(policy, rule, tick_now, &snap, &ws, &lens_tracker))
+                        .flatten();
                     if let Some(ref duel) = active_duel_assessment {
                         fight_active = true;
                         fight_val.final_gate_verdict = Some(duel.verdict.clone());
@@ -1791,7 +1805,7 @@ pub fn replay_wire_logs(
                                 &world.ws,
                                 !world.snap.aggressors.is_empty(),
                             ) && proposed_leap_fly;
-                            let certified_duel_intended = base_options.fight_back
+                            let certified_duel_intended = config.when_attacked != WhenAttacked::Leave
                                 && world
                                     .active_duel_assessment
                                     .as_ref()
@@ -2682,7 +2696,6 @@ mod tests {
             "us_hull_hp": 2100.0,
             "us_weapon_range_m": 45000.0,
             "us_leap_speed_mps": 2078.0,
-            "gate": { "min_p10_win": 0.90, "max_p90_lose": 0.05 },
             "lens_model": {
                 "m_lens_reference_dps": 46.6,
                 "m_lens_reference_hit": 24.5,
@@ -2702,16 +2715,12 @@ mod tests {
                 }
             },
             "default_unknown": {
-                "verdict": "escape",
-                "gate_pass": false,
                 "win_p10": 0.15,
                 "lose_p90": 0.75,
                 "retreat_hp_frac": 0.40
             },
             "pilots": {
                 "Raider Alpha": {
-                    "verdict": "fight",
-                    "gate_pass": true,
                     "win_p10": 0.94,
                     "lose_p90": 0.02,
                     "lens_prior": {
@@ -2732,18 +2741,16 @@ mod tests {
                     "recommended_fight_max_m": 42000.0,
                     "retreat_hp_frac": 0.40,
                     "range_policy": [
-                        { "max_range_m": 15000.0, "action": "open_range", "win_p10": 0.94, "lose_p90": 0.02 },
-                        { "max_range_m": 42000.0, "action": "hold_fire", "win_p10": 0.96, "lose_p90": 0.01 }
+                        { "max_range_m": 15000.0, "action": "open_range", "lose_p90": 0.02, "leave_lose_p90": 0.30 },
+                        { "max_range_m": 42000.0, "action": "hold_fire", "lose_p90": 0.01, "leave_lose_p90": 0.05 }
                     ]
                 },
                 "Raider Heavy": {
-                    "verdict": "escape",
-                    "gate_pass": false,
                     "win_p10": 0.20,
                     "lose_p90": 0.65,
                     "retreat_hp_frac": 0.40,
                     "range_policy": [
-                        { "max_range_m": 15000.0, "action": "escape", "win_p10": 0.20, "lose_p90": 0.65 }
+                        { "max_range_m": 15000.0, "action": "escape", "lose_p90": 0.65, "leave_lose_p90": 0.30 }
                     ]
                 }
             }
@@ -2785,7 +2792,7 @@ mod tests {
             &[log_path],
             &WireReplayConfig {
                 duel_policy: Some(test_duel_policy()),
-                fight_back: true,
+                when_attacked: WhenAttacked::Defend,
                 ..WireReplayConfig::default()
             },
         )
@@ -2814,7 +2821,7 @@ mod tests {
     }
 
     #[test]
-    fn wire_replay_fight_back_opens_range_engages_and_flips_to_escape_on_eclipsite_hit() {
+    fn wire_replay_defence_opens_range_engages_and_flips_to_escape_on_eclipsite_hit() {
         let dir = std::env::temp_dir().join(format!(
             "gmind_duel_eclipsite_flip_{}",
             std::process::id()
@@ -2857,12 +2864,12 @@ mod tests {
         }
         drop(f);
 
-        // With fight_back = false (default): never emits EngageTarget, always escapes!
+        // When the ship leaves when attacked (the default): never emits EngageTarget, always escapes!
         let esc_only = replay_wire_logs(
             std::slice::from_ref(&log_path),
             &WireReplayConfig {
                 duel_policy: Some(test_duel_policy()),
-                fight_back: false,
+                when_attacked: WhenAttacked::Leave,
                 ..WireReplayConfig::default()
             },
         )
@@ -2870,7 +2877,7 @@ mod tests {
         assert!(!esc_only.escape_commands_proposed.contains_key("EngageTarget"));
         assert!(esc_only.behavioral_findings.is_empty(), "{:?}", esc_only.behavioral_findings);
 
-        // The same with fight_back = true once the policy's end has come: 4 s, between the first hit and
+        // The same when it defends itself, once the policy's end has come: 4 s, between the first hit and
         // the look from 22 km.
         let past = DuelPolicy {
             valid_until_utc: Some("unix:4".into()),
@@ -2880,7 +2887,7 @@ mod tests {
             std::slice::from_ref(&log_path),
             &WireReplayConfig {
                 duel_policy: Some(Arc::new(past)),
-                fight_back: true,
+                when_attacked: WhenAttacked::Defend,
                 ..WireReplayConfig::default()
             },
         )
@@ -2898,20 +2905,20 @@ mod tests {
             &[aimed_path],
             &WireReplayConfig {
                 duel_policy: Some(test_duel_policy()),
-                fight_back: true,
+                when_attacked: WhenAttacked::Defend,
                 ..WireReplayConfig::default()
             },
         )
         .unwrap();
         assert!(aimed.escape_commands_proposed.contains_key("EngageTarget"), "{:?}", aimed.escape_commands_proposed);
 
-        // With fight_back = true: opens range inside 15 km (FlyToPoint(leap)), engages at 22 km
+        // When it defends itself: opens range inside 15 km (FlyToPoint(leap)), engages at 22 km
         // (EngageTarget), then flips immediately to EscapeCast when Eclipsite hits arrive!
         let duel_rep = replay_wire_logs(
             &[log_path],
             &WireReplayConfig {
                 duel_policy: Some(test_duel_policy()),
-                fight_back: true,
+                when_attacked: WhenAttacked::Defend,
                 ..WireReplayConfig::default()
             },
         )

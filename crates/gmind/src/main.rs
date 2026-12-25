@@ -379,12 +379,10 @@ enum Command {
         /// Optional local `overlay.toml` to apply during `--wire` ContactTracker / safety replay.
         #[arg(long)]
         overlay: Option<PathBuf>,
-        /// Optional local `ghost.duel_policy.v1` JSON policy file for uncertainty-band duel gating (`--wire`).
+        /// Optional local `ghost.duel_policy.v1` JSON policy file for uncertainty-band duel gating (`--wire`). The
+        /// overlay's `when_attacked` tells whether the ship fights back by it.
         #[arg(long = "duel-policy")]
         duel_policy: Option<PathBuf>,
-        /// Opt-in fight-back evaluation during `--wire` duel replay (default false: escape-only).
-        #[arg(long = "fight-back")]
-        fight_back: bool,
         /// Optional self character ID override for `--wire` own-hull filtering.
         #[arg(long)]
         self_character_id: Option<u64>,
@@ -1072,13 +1070,11 @@ enum DaemonCommand {
         /// Optional local overlay.toml path (watched for mtime hot-reloads; defaults to GMIND_OVERLAY or user config overlay.toml).
         #[arg(long)]
         overlay: Option<PathBuf>,
-        /// Optional local `ghost.duel_policy.v1` JSON policy file (hot-reloaded on mtime change). gmind
-        /// fights nobody by one that is past its `valid_until_utc` or names none.
+        /// Optional local `ghost.duel_policy.v1` JSON policy file (hot-reloaded on mtime change), by which
+        /// `when_attacked = "defend"` in the overlay fights back. gmind defends itself by none that is past its
+        /// `valid_until_utc` or names none.
         #[arg(long = "duel-policy")]
         duel_policy: Option<PathBuf>,
-        /// Opt-in policy-gated fight-back in P0 EscapeMode (default false: always escape).
-        #[arg(long = "fight-back")]
-        fight_back: bool,
         /// External JSON plugin hook as EVENT=CMD (repeatable, e.g. contact_open=/path/to/alert.sh).
         #[arg(long = "hook", value_name = "EVENT=CMD")]
         hooks: Vec<String>,
@@ -1377,7 +1373,6 @@ fn run() -> Result<()> {
             catalog,
             overlay,
             duel_policy,
-            fight_back,
             self_character_id,
             src,
             limit,
@@ -1396,7 +1391,6 @@ fn run() -> Result<()> {
             catalog.as_deref(),
             overlay.as_deref(),
             duel_policy.as_deref(),
-            fight_back,
             self_character_id,
             src.as_deref(),
             limit,
@@ -1560,7 +1554,6 @@ async fn rt_dispatch(
                     atlas,
                     overlay,
                     duel_policy,
-                    fight_back,
                     hooks,
                     detour_hook,
                     detour_hook_timeout_ms,
@@ -1584,7 +1577,6 @@ async fn rt_dispatch(
                 atlas,
                 overlay,
                 duel_policy,
-                fight_back,
                 &hooks,
                 detour_hook.as_deref(),
                 detour_hook_timeout_ms,
@@ -3432,7 +3424,6 @@ fn cmd_replay(
     catalog: Option<&Path>,
     overlay: Option<&Path>,
     duel_policy: Option<&Path>,
-    fight_back: bool,
     self_character_id: Option<u64>,
     src: Option<&str>,
     limit: Option<usize>,
@@ -3466,7 +3457,7 @@ fn cmd_replay(
                 .transpose()?
                 .map(Arc::new),
         };
-        let effective_fight_back = fight_back || ov.fight_back.unwrap_or(false);
+        let when_attacked = ov.when_attacked;
         let cfg = WireReplayConfig {
             catalog: cat_schema,
             overlay: ov,
@@ -3474,7 +3465,7 @@ fn cmd_replay(
             src_filter: src.map(str::to_owned),
             max_records: limit,
             duel_policy: loaded_policy,
-            fight_back: effective_fight_back,
+            when_attacked,
         };
         let report = replay_wire_logs(logs, &cfg)?;
         let body = serde_json::to_string_pretty(&report)?;
@@ -4431,7 +4422,6 @@ async fn cmd_daemon_run(
     atlas: Option<PathBuf>,
     overlay_path: Option<PathBuf>,
     duel_policy_path: Option<PathBuf>,
-    fight_back: bool,
     hook_specs: &[String],
     detour_hook_spec: Option<&str>,
     detour_hook_timeout_ms: u64,
@@ -4460,7 +4450,6 @@ async fn cmd_daemon_run(
     if let Some(dp) = duel_policy_path {
         cfg.duel_policy_path = Some(dp);
     }
-    cfg.fight_back = fight_back;
     cfg.render_off = render_off;
     for spec in hook_specs {
         cfg.hooks.push(PluginHook::parse_spec(spec)?);

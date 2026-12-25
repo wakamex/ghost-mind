@@ -12,6 +12,7 @@ use crate::exec::craft::is_no_active_job_error;
 use crate::exec::dock::{FuelWanted, docked, execute_refuel, is_full_hold_error, see_emptied, undock};
 use crate::exec::fit::{execute_install, execute_install_exterior, execute_set_module_online};
 use crate::exec::flight::fly_object_guarded;
+use crate::exec::gun_power::GunPower;
 use crate::exec::harvest::RocksSeen;
 use crate::exec::home::execute_go_home;
 use crate::exec::jump::execute_jump;
@@ -104,10 +105,9 @@ pub struct RunOptions {
     pub exempt_from_bingo: bool,
     /// Lets casts go although they take somebody along, because the ship is in danger where it is.
     pub is_fleeing: bool,
-    /// Optional local `ghost.duel_policy.v1` uncertainty-band duel policy.
+    /// Optional local `ghost.duel_policy.v1` uncertainty-band duel policy, by which `when_attacked = "defend"` in the
+    /// overlay fights back.
     pub duel_policy: Option<Arc<DuelPolicy>>,
-    /// Strictly opt-in toggle for policy-gated fight-back in `EscapeMode` (default `false`).
-    pub fight_back: bool,
     /// Where the beam last hit each rock. Runs with clones of the same options share it.
     pub faces: Arc<Faces>,
     /// Where the ship last saw each rock from, shared in the same way.
@@ -120,6 +120,8 @@ pub struct RunOptions {
     pub progress: Arc<Progress>,
     /// Where fight-back has seen the ship it shoots at, shared in the same way.
     pub fight_track: Arc<FightTrack>,
+    /// When the ship switched its gun on for a fight that may come, shared in the same way.
+    pub gun_power: Arc<GunPower>,
     /// Whether the ship has a unit fitted that repairs its hull.
     pub has_repair_unit: bool,
 }
@@ -147,13 +149,13 @@ impl Default for RunOptions {
             exempt_from_bingo: false,
             is_fleeing: false,
             duel_policy: None,
-            fight_back: false,
             faces: Arc::default(),
             rocks_seen: Arc::default(),
             no_shade: Arc::default(),
             known_wrecks: Vec::new(),
             progress: Arc::default(),
             fight_track: Arc::default(),
+            gun_power: Arc::default(),
             has_repair_unit: false,
         }
     }

@@ -49,6 +49,16 @@ fn combat_weapon_range_m(name: &str) -> Option<f64> {
     }
 }
 
+/// The fitted weapon with the longest range in a `list_modules` response, online or not. Of two, the first.
+pub fn longest_weapon(modules_val: &Value) -> Option<&Value> {
+    let root = modules_val.get("result").unwrap_or(modules_val);
+    let weapons = root["modules"].as_array()?.iter().filter_map(|module| {
+        let name = module["type_name"].as_str().or_else(|| module["name"].as_str())?;
+        Some((module, combat_weapon_range_m(name)?))
+    });
+    weapons.min_by(|a, b| b.1.total_cmp(&a.1)).map(|(module, _)| module)
+}
+
 /// Parses a `list_modules` response into fitted Leap, booster, mining beam, and casting gear state.
 /// `list_abilities` names the same modules, so its response works too.
 pub fn parse_fitted_modules(modules_val: &Value) -> FittedModulesSummary {

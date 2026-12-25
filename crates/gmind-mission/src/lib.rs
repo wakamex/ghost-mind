@@ -56,9 +56,9 @@ pub use daemon::{
 };
 pub use duel::{
     CuttingLens, DEFAULT_LENS_RATIO_SPREAD, DEFAULT_RETREAT_HP_FRAC, DUEL_POLICY_SCHEMA,
-    DuelAction, DuelAssessment, DuelGate, DuelPolicy, IN_FIGHT_HIT_WINDOW_S, InFightLensTracker,
+    DuelAction, DuelAssessment, DuelPolicy, IN_FIGHT_HIT_WINDOW_S, InFightLensTracker,
     LensDistribution, LensGateOutcome, LensHitUpdate, LensModelConfig, PilotDuelPolicy,
-    RangePolicyEntry, RecordedCombatHit, evaluate_duel_gate, fit_laser_base_hit,
+    RangePolicyEntry, RecordedCombatHit, WhenAttacked, evaluate_duel_gate, fit_laser_base_hit,
     is_unknown_attacker_label, normalize_attacker_name, update_lens_from_hits,
 };
 pub use exec::ExecContext;
