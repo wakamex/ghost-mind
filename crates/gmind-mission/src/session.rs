@@ -1194,7 +1194,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.tell_hooks("goal_failed", &payload);
             }
             // A round that comes back is not given up, but one that this has interrupted does not go on.
-            let flies_out = |goal: &&ActiveGoal| goal.repeats() && !goal.comes_home();
+            let flies_out = |goal: &&ActiveGoal| goal.repeats() && goal.way_home().is_none();
             let rounds: Vec<_> = self.state.goals.iter().filter(flies_out).map(|goal| goal.id.clone()).collect();
             for id in rounds {
                 let Some(failure) = self.failures.remove(&id) else { continue };
@@ -1911,9 +1911,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return self.save();
         }
 
+        let way_home = |goals: &[ActiveGoal]| goals.iter().find(|goal| goal.id == goal_id)?.way_home();
+        let home = way_home(&self.state.goals);
         let system = world.snap.solar_system_id;
         let comes_back = book_round(&mut self.state, goal_id, Err(error), started_ms, system, &self.options);
-        let what = if comes_back { "round_ended_early" } else { "goal_failed" };
+        let what = match home {
+            Some(_) => "not_home",
+            None if comes_back => "round_ended_early",
+            None => "goal_failed",
+        };
         self.status.last_event = Some(format!("{what}: {goal_id}: {error}"));
         self.failures.remove(goal_id);
         if !comes_back && let Some(at) = self.state.goals.iter().position(|goal| goal.id == goal_id) {
@@ -1924,19 +1930,23 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.state.remember(dropped);
         }
         self.save();
-        if self.state.goals.iter().any(|goal| goal.id == goal_id && goal.comes_home()) {
+        if way_home(&self.state.goals).is_some() {
             return;
         }
-        let payload = json!({
+        let mut payload = json!({
             "goal_id": goal_id,
             "attempts": attempts,
             "fatal_invalid_params": is_fatal,
             "same_failure_again": repeats,
             "error": error,
         });
-        if !comes_back {
-            self.options.log_decision("goal_failed", payload.clone());
-            self.tell_hooks("goal_failed", &payload);
+        if let Some(home) = home {
+            payload["distance_m"] = json!(world.snap.position.map(|here| norm(sub(home, here)).round()));
+            self.options.say(&format!("{goal_id}: the ship did not get home: {error}"));
+        }
+        if home.is_some() || !comes_back {
+            self.options.log_decision(what, payload.clone());
+            self.tell_hooks(what, &payload);
         }
         if self.daemon.is_none() {
             return;

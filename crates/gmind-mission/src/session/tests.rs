@@ -4271,6 +4271,9 @@ async fn a_round_that_fails_brings_the_ship_home_and_flies_again_when_the_next_i
             game.strip();
         }
         let dir = temp_dir(&format!("rounds_{tag}"));
+        let hooked = dir.join("hooked");
+        #[cfg(unix)]
+        std::fs::write(dir.join("hook"), format!("not_home=tee -a {}", hooked.display())).unwrap();
         put_on_stack(&dir, &round.to_string());
         let start_ms = now_ms();
         let (state, log) = Box::pin(watch_session(&mut game, &dir, 150, None)).await.unwrap();
@@ -4283,6 +4286,13 @@ async fn a_round_that_fails_brings_the_ship_home_and_flies_again_when_the_next_i
         assert!(told.len() == errors.len() && are_told, "{tag}: {told:?}");
         assert_eq!(norm(sub(game.position, home)) < 700.0, !is_home_shut, "{tag}: at {:?}", game.position);
         assert_eq!((state.goals.len(), named(&log, "goal_failed").len()), (1, 0), "{tag}");
+        let status = crate::daemon::read_daemon_status(&dir.join("daemon.status.json")).unwrap().unwrap();
+        let not_home = named(&log, "not_home");
+        let far_off = |what: &Value| (what["distance_m"].as_f64().unwrap() - norm(sub(game.position, home))).abs();
+        assert_eq!(not_home.len(), usize::from(is_home_shut), "{tag}: {not_home:?}");
+        assert!(not_home.iter().all(|what| far_off(what) < 1_000.0), "{tag}: {not_home:?}");
+        assert_eq!(status.last_event.unwrap().starts_with("not_home: "), is_home_shut, "{tag}");
+        assert_eq!(hooked.exists(), is_home_shut && cfg!(unix), "{tag}");
         // The next comes at its time, or sooner after one that met no new wrecks.
         let pace_min = if visited.is_empty() { 40.0 } else { 63.0 };
         let due_s = (state.goals[0].next_round().unwrap().due_ms - start_ms) as f64 / 1_000.0;

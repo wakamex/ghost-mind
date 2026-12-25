@@ -1847,8 +1847,8 @@ impl DaemonStatus {
 /// Allows private repositories to attach custom alarm/intel scripts without forking `gmind`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginHook {
-    /// Event filter (`"*"` for all events, or `"contact_open"`, `"guard_escape"`, `"stack_complete"`,
-    /// `"reconnect"`, `"stop"`).
+    /// Event filter (`"*"` for all events, or `"contact_open"`, `"guard_escape"`, `"goal_failed"`, `"not_home"`,
+    /// `"stack_complete"`, `"reconnect"`, `"stop"`).
     pub event: String,
     /// Executable command (plus optional arguments) to spawn with event JSON on stdin.
     pub command: Vec<String>,

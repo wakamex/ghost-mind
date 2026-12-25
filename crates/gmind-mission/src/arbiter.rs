@@ -481,9 +481,11 @@ impl ActiveGoal {
         booked.is_some()
     }
 
-    /// Whether its last round had to end early and the ship has not come home from it yet.
-    pub(crate) fn comes_home(&self) -> bool {
-        self.next_round().is_some_and(|next| next.ended_early.is_some())
+    /// Where it brings the ship when its last round had to end early and the ship has not come home from it yet.
+    pub(crate) fn way_home(&self) -> Option<Vec3> {
+        let Some(GoalKind::DelegatedStep { step, next: Some(next), .. }) = current_step(&self.goal) else { return None };
+        let Step::WreckRound { return_to, .. } = &**step else { return None };
+        return_to.filter(|_| next.ended_early.is_some())
     }
 
     /// When its next round is due (Unix ms), if it waits for that and leaves the ship to the other goals until then.
@@ -3543,7 +3545,7 @@ pub(crate) mod tests {
         let start_ms = 1_800_000_000_000;
         assert!(book_round(&mut state, "rounds", Err("displaced by escape"), start_ms, 7, &options));
         let booked = state.goals[0].next_round().cloned().unwrap();
-        assert_eq!((booked.due_ms, state.goals[0].comes_home()), (start_ms + 40 * 60_000, true));
+        assert_eq!((booked.due_ms, state.goals[0].way_home()), (start_ms + 40 * 60_000, Some([500_000.0, 0.0, 0.0])));
         // The ship hid for half an hour first.
         assert!(book_round(&mut state, "rounds", Ok(&json!({})), start_ms + 30 * 60_000, 7, &options));
         assert_eq!(state.goals[0].next_round(), Some(&NextRound { ended_early: None, ..booked }));

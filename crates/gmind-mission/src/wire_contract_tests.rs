@@ -1750,7 +1750,7 @@ async fn emptying_stack_clears_completed_mission_so_re_adding_same_id_reruns_it(
 #[tokio::test]
 async fn cast_refuses_unreachable_arrival_zero_destination_and_enforces_split_fuel_budget() {
     // 1. Live m6i reproduction: point quotes arrival=0.0, break_chance=1.0 well inside ship reach
-    //    (e.g. Stargate exclusion zone). Must fail immediately with ZERO cast_plot/cast_commit calls!
+    //    (e.g. Stargate exclusion zone). Must fail at once, without any cast.
     let mut blocked_client = MockClient::new();
     seed_real_stillness_combat_env(&mut blocked_client, true);
     blocked_client.set_default("list_ships", json!({"count": 0, "ships": []}));
@@ -1799,10 +1799,8 @@ async fn cast_refuses_unreachable_arrival_zero_destination_and_enforces_split_fu
         err.to_string().contains("cast destination unreachable"),
         "unexpected error: {err:#}"
     );
-    assert!(
-        !blocked_client.history().iter().any(|c| c.command == "cast_plot"),
-        "unreachable destination must commit 0 split hops"
-    );
+    let casts = |client: &MockClient| client.history().iter().filter(|c| c.command == "cast_commit").count();
+    assert_eq!(casts(&blocked_client), 0, "unreachable destination must commit 0 split hops");
 
     // 2. Fuel budget cap: partial-risk cast where 2 split legs (2 * 165 = 330 kg) would leave
     //    only 170 kg (< 200 kg escape reserve) out of 500 kg held must refuse without committing!

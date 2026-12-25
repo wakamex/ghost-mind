@@ -1936,7 +1936,9 @@ impl LeapGame {
             "cast_plot" => {
                 let to = self.cast_to(args);
                 let from = (args["target_id"] == 0).then_some(self.position);
-                self.plotted = Some(Plot { to, from });
+                let plot = Plot { to, from };
+                let quote = self.quote_plotted(&plot);
+                self.plotted = Some(plot);
                 self.plots.push(to);
                 self.weighs_s = self.time_s + self.weighs_after_s;
                 let way = normalize(sub(to, self.position)).unwrap();
@@ -1944,7 +1946,7 @@ impl LeapGame {
                     self.lined_up_s = self.time_s + 3.0;
                 }
                 self.cast_way = way;
-                json!({"aligning": true})
+                json!({"aligning": true, "plotted": true, "plot": {"quote": quote, "circle_rad": CIRCLE_RAD}})
             }
             "cast_commit" if self.dud => json!({"committed": true}),
             "cast_commit" => {

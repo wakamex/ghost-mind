@@ -158,8 +158,10 @@ pub(crate) async fn cast_near(
         }
         let snap = read_safety_snapshot(client, &options.limits).await?;
         let (world, chain) = evaluate_guard_chain(client, &snap, baseline_hull_damage, None, options).await;
+        // From here the line to a place beside a far goal is the same one.
+        let is_far = |to: &Vec3| snap.position.is_some_and(|here| norm(sub(*to, here)) > NEARER_POINT_M);
         if world.ship_params.has_online_leap
-            && let Some(to) = point
+            && let Some(to) = point.filter(|to| !(is_blocked_here && is_far(to)))
             && let Some(place) = place_beside(client, &snap, to, options).await
         {
             options.log_decision("cast_way_blocked", json!({"via": place, "by": "landing"}));
@@ -310,9 +312,7 @@ async fn execute_cast_depth(
             parsed.may_break() && parsed.min_reach_m.is_none_or(|reach| distance_m < reach);
         if breaks_in_reach {
             // Something is on this line, and a stop half way would be on it as well.
-            let is_blocked_here = way_is_blocked(client, here, dest_pos).await;
-            let why = if is_blocked_here { CAST_WAY_BLOCKED } else { CAST_UNREACHABLE };
-            bail!(NoWay(format!("{why} for {label}: arrival {:.2}", parsed.arrival)));
+            return Err(no_way(client, here, dest_pos, &label).await);
         }
         let verdict = if dest_pos.is_some() {
             evaluate_hop_quote(&parsed, 0.95, false)
@@ -500,6 +500,9 @@ async fn execute_cast_depth(
             let _ = client.call("cast_abort", json!({})).await;
             return Err(break_off(client, &context, &reasons).await);
         }
+        CastAlignOutcome::Refused(why) if why.is::<NoWay>() => {
+            return Err(no_way(client, here, dest_pos, &label).await);
+        }
         CastAlignOutcome::Refused(why) => return Err(why),
     };
 
@@ -585,35 +588,44 @@ fn ensure_fuel_for_two_legs(label: &str, leg_kg: f64, held_kg: Option<f64>) -> R
     Ok(())
 }
 
-/// Whether something right beside the ship is in the way of a cast that would break, such as the rock it
-/// hides behind. Then a cast to a nearer point in the same direction would break as well, which it would
-/// not when the destination itself is forbidden. Sites and gates (no `to`) never are.
-async fn way_is_blocked(
-    client: &mut impl GhostClient,
-    here: [f64; 3],
-    to: Option<[f64; 3]>,
-) -> bool {
-    let Some(to) = to else {
-        return true;
+/// Why the ship cannot cast `to` a goal when that cast would break. Right beside the ship something may be in the way,
+/// such as the rock it hides behind. Then a cast to a nearer point in the same direction would break as well, which it
+/// would not when the destination itself is forbidden. Sites and gates (no `to`) never are.
+async fn no_way(client: &mut impl GhostClient, here: Vec3, to: Option<Vec3>, label: &str) -> anyhow::Error {
+    let is_blocked_here = match to {
+        None => true,
+        Some(to) => {
+            let way = sub(to, here);
+            let distance = norm(way);
+            let nearer_m = (distance * 0.5).min(NEARER_POINT_M);
+            would_break(client, here, add(here, scale(way, nearer_m / distance.max(1.0)))).await == Some(true)
+        }
     };
-    let way = sub(to, here);
-    let distance = norm(way);
-    let nearer_m = (distance * 0.5).min(NEARER_POINT_M);
-    let nearer = add(here, scale(way, nearer_m / distance.max(1.0)));
-    would_break(client, here, nearer).await == Some(true)
+    let why = if is_blocked_here { CAST_WAY_BLOCKED } else { CAST_UNREACHABLE };
+    NoWay(format!("{why} for {label}")).into()
 }
 
-/// Whether a cast from `here` to `place` would probably break, when the game quotes one.
+/// Whether the game says of a quoted cast that it will probably break.
+fn breaks(quote: &Value) -> bool {
+    parse_cast_quote(quote).is_some_and(|quote| quote.may_break())
+}
+
+/// Whether a cast from `here` to `place` would probably break, when the game quotes one. It quotes the way to any place,
+/// and with a plot the line on which the cast will fly. Either may be the only one to say that it breaks.
 async fn would_break(client: &mut impl GhostClient, here: Vec3, place: Vec3) -> Option<bool> {
     let args = json!({
         "target_id": 0, "x": place[0], "y": place[1], "z": place[2], "distance": norm(sub(place, here)),
     });
-    let quote = client.call("get_cast_quote", args).await.unwrap_or_default();
-    parse_cast_quote(&quote).map(|quote| quote.may_break())
+    let quote = client.call("get_cast_quote", args.clone()).await.unwrap_or_default();
+    if parse_cast_quote(&quote)?.may_break() {
+        return Some(true);
+    }
+    let plot = client.call("cast_plot", args).await.unwrap_or_default();
+    let _ = client.call("cast_abort", json!({})).await;
+    Some(breaks(&plot["plot"]["quote"]))
 }
 
-/// Why the cast that `args` order must not go from where the ship is now. The game quotes the way to the goal, and in the
-/// `status` of a plot the line on which the cast will fly. Either may be the only one to say that it breaks.
+/// Why the cast that `args` order must not go from where the ship is now, when its plot has this `status`.
 async fn why_not_now(
     client: &mut impl GhostClient,
     args: &Value,
@@ -622,7 +634,6 @@ async fn why_not_now(
     options: &RunOptions,
 ) -> Option<anyhow::Error> {
     let quote = client.call("get_cast_quote", args.clone()).await.unwrap_or_default();
-    let breaks = |quote: &Value| parse_cast_quote(quote).is_some_and(|quote| quote.may_break());
     if breaks(&quote) || breaks(&status["plot"]["quote"]) {
         return Some(NoWay(format!("{CAST_WAY_BLOCKED} for {label}")).into());
     }
@@ -1505,16 +1516,32 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_cast_of_which_only_its_plot_tells_that_it_will_break_is_not_committed() {
-        let (here, home) = ([172.0e9, 0.0, 0.0], [82.0e9, 0.0, 0.0]);
-        let mut game = LeapGame::new(here, home, 40.0);
-        game.ship.internal_k = 40.0;
-        game.snag = Some((add(home, [10_000.0, 0.0, 0.0]), 5_000.0));
-        run_mission(&mut game, &parse_mission_str(CAST_HOME).unwrap(), &RunOptions::default()).await.unwrap();
-        let [landed] = game.casts[..] else { panic!("cast to {:?}", game.casts) };
-        let (beside_m, left_m) = (norm(sub(landed, home)), norm(sub(game.position, home)));
-        assert!((beside_m - 20_000.0).abs() < 1.0 && left_m < 700.0, "landed at {landed:?}, {left_m:.0} m left");
-        assert_eq!((game.plots.len(), game.aborts), (2, 1));
+    async fn what_only_a_plot_sees_in_the_way_of_a_cast_is_got_round_too() {
+        let home = [82.0e9, 0.0, 0.0];
+        let ship_at = |distance_m: f64| add(home, [distance_m, 0.0, 0.0]);
+        let (far, near) = (ship_at(90.0e9), ship_at(500_000.0));
+        let ahead_of = |ship: Vec3| add(ship, [-5_000.0, 0.0, 0.0]);
+        // Where something with this radius stands, how far beside the goal the ship then lands, and after how many plots.
+        let cases = [
+            ("a rock beside the ship", far, ahead_of(far), 3_000.0, 0.0, 4),
+            ("a rock beside the ship, on the way to a near goal", near, ahead_of(near), 3_000.0, 0.0, 12),
+            ("a small one there", near, ahead_of(near), 100.0, 20_000.0, 4),
+            ("one near the goal", far, ship_at(10_000.0), 5_000.0, 20_000.0, 4),
+            ("a wide one near the goal", far, ship_at(100_000.0), 30_000.0, 50_000.0, 8),
+        ];
+        for (what, here, place, radius_m, beside_m, plots) in cases {
+            let mut game = LeapGame::new(here, home, 40.0);
+            game.ship.internal_k = 40.0;
+            game.snag = Some((place, radius_m));
+            let flown = run_mission(&mut game, &parse_mission_str(CAST_HOME).unwrap(), &RunOptions::default()).await;
+            flown.unwrap_or_else(|err| panic!("{what}: {err:#}, plotted {:?}", game.plots));
+            let [landed] = game.casts[..] else { panic!("{what}: cast to {:?}", game.casts) };
+            let (lands_m, left_m) = (norm(sub(landed, home)), norm(sub(game.position, home)));
+            assert!((lands_m - beside_m).abs() < 1.0, "{what}: landed {lands_m:.0} m beside the goal");
+            assert!(left_m < 1_100.0, "{what}: {left_m:.0} m left");
+            // The one Leap leads out of the way or from beside the goal to it. No plot is left behind.
+            assert_eq!((game.plots.len(), game.aborts, game.engaged.len()), (plots, plots - 1, 1), "{what}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1555,13 +1582,13 @@ mod tests {
         game.cover = Some((home, 80_000.0));
         let refused = run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap_err();
         assert!(format!("{refused:#}").contains(CAST_UNREACHABLE), "{refused:#}");
-        assert_eq!((game.plots.len(), game.position), (0, HERE));
+        assert_eq!((game.plots.len(), game.casts.len(), game.position), (1, 0, HERE));
         // Without a Leap the rest would take minutes.
         let mut game = LeapGame::new(HERE, home, 40.0);
         game.strip();
         game.cover = Some((add(home, [10_000.0, 0.0, 0.0]), 5_000.0));
         run_mission(&mut game, &cast, &RunOptions::default()).await.unwrap_err();
-        assert_eq!((game.plots.len(), game.position), (0, HERE));
+        assert_eq!((game.plots.len(), game.casts.len(), game.position), (1, 0, HERE));
     }
 
     #[tokio::test(start_paused = true)]
