@@ -24,7 +24,7 @@ const DAY_MS: u64 = 86_400_000;
 const QUEUE: usize = 4096;
 
 /// `YYYY-MM-DD` for a count of days since 1970-01-01 (proleptic Gregorian).
-fn civil_date(days: u64) -> String {
+pub fn civil_date(days: u64) -> String {
     let z = days as i64 + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -63,19 +63,17 @@ enum WriterMsg {
     Flush(std::sync::mpsc::SyncSender<()>),
 }
 
-struct Writer {
+/// A log that goes on in a new file each day (UTC).
+pub struct DayLog {
     file: std::fs::File,
     path: PathBuf,
     /// The day of the records in the file, if it has any.
     day: Option<u64>,
     start: Option<String>,
-    seq: u64,
-    src: String,
-    last_write_ms: Arc<AtomicU64>,
 }
 
-impl Writer {
-    fn open(path: PathBuf, src: String, last_write_ms: Arc<AtomicU64>) -> std::io::Result<Self> {
+impl DayLog {
+    pub fn open(path: PathBuf) -> std::io::Result<Self> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -85,15 +83,7 @@ impl Writer {
             .create(true)
             .append(true)
             .open(&path)?;
-        Ok(Self {
-            file,
-            day: day_of(&path),
-            path,
-            start: None,
-            seq: 0,
-            src,
-            last_write_ms,
-        })
+        Ok(Self { file, day: day_of(&path), path, start: None })
     }
 
     /// Puts the file aside under its day and goes on in a new one. When that fails, because another program has the
@@ -108,13 +98,35 @@ impl Writer {
         self.file.write_all(self.start.as_deref().unwrap_or_default().as_bytes())
     }
 
+    /// Writes a record from this time. A new file repeats the last `start`, so that one does not tell the day of a file.
+    pub fn write(&mut self, line: &str, ts_ms: u64, is_start: bool) -> std::io::Result<()> {
+        let today = ts_ms / DAY_MS;
+        if !is_start {
+            self.day.get_or_insert(today);
+        }
+        if self.day.is_some_and(|day| day < today) {
+            let _ = self.rotate(today);
+        }
+        let line = format!("{line}\n");
+        self.file.write_all(line.as_bytes())?;
+        if is_start {
+            self.start = Some(line);
+        }
+        Ok(())
+    }
+}
+
+struct Writer {
+    log: DayLog,
+    seq: u64,
+    src: String,
+    last_write_ms: Arc<AtomicU64>,
+}
+
+impl Writer {
     fn write(&mut self, entry: Entry) {
         self.seq += 1;
         let ts_ms = entry.ts_ms;
-        let today = ts_ms / DAY_MS;
-        if *self.day.get_or_insert(today) < today {
-            let _ = self.rotate(today);
-        }
         let mut record = json!({
             "v": 1,
             "seq": self.seq,
@@ -126,11 +138,8 @@ impl Writer {
         if let (Some(record), Some(fields)) = (record.as_object_mut(), entry.fields.as_object()) {
             record.extend(fields.clone());
         }
-        let line = record.to_string() + "\n";
-        if entry.kind == "meta" && entry.name == "start" {
-            self.start = Some(line.clone());
-        }
-        if self.file.write_all(line.as_bytes()).is_ok() {
+        let is_start = entry.kind == "meta" && entry.name == "start";
+        if self.log.write(&record.to_string(), ts_ms, is_start).is_ok() {
             self.last_write_ms.store(ts_ms, Ordering::Release);
         }
     }
@@ -154,16 +163,15 @@ impl LogSink {
     pub fn spawn(path: impl AsRef<Path>, src: impl Into<String>) -> Result<Self> {
         let path = path.as_ref().to_owned();
         let last_write_ms = Arc::new(AtomicU64::new(now_ms()));
-        let writer = Writer::open(path, src.into(), Arc::clone(&last_write_ms))
-            .context("opening watch.ndjson telemetry log")?;
+        let log = DayLog::open(path).context("opening watch.ndjson telemetry log")?;
+        let mut writer = Writer { log, seq: 0, src: src.into(), last_write_ms: Arc::clone(&last_write_ms) };
         let (tx, mut rx) = mpsc::channel::<WriterMsg>(QUEUE);
         std::thread::spawn(move || {
-            let mut writer = writer;
             while let Some(msg) = rx.blocking_recv() {
                 match msg {
                     WriterMsg::Entry(entry) => writer.write(entry),
                     WriterMsg::Flush(ack) => {
-                        let _ = writer.file.flush();
+                        let _ = writer.log.file.flush();
                         let _ = ack.send(());
                     }
                 }
@@ -492,7 +500,10 @@ mod tests {
     #[test]
     fn a_log_goes_aside_under_the_day_of_its_first_record_as_soon_as_it_can() {
         let dir = tempfile::tempdir().unwrap();
-        let open = || Writer::open(dir.path().join("watch.ndjson"), "gmind-test".into(), Arc::default()).unwrap();
+        let open = || {
+            let log = DayLog::open(dir.path().join("watch.ndjson")).unwrap();
+            Writer { log, seq: 0, src: "gmind-test".into(), last_write_ms: Arc::default() }
+        };
         let write = |writer: &mut Writer, days: f64, name: &str| {
             let ts_ms = (days * DAY_MS as f64) as u64;
             writer.write(Entry { ts_ms, kind: "meta".into(), name: name.into(), fields: json!({}) });

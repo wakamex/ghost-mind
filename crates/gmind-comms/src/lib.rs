@@ -12,11 +12,12 @@
 pub mod config;
 pub mod envelope;
 pub mod offers;
+pub mod ship;
 
 pub use config::{
     COMMS_NSEC_DPAPI_ENTROPY, CommsConfig, DEFAULT_FANOUT_PACE_MS, DEFAULT_MAX_SEEN_RUMORS,
     DEFAULT_SEND_RATE_LIMIT_PER_MIN, DEFAULT_STARTER_RELAYS, DEFAULT_WAKE_RATE_LIMIT_PER_MIN,
-    MAX_PLAINTEXT_BYTES, MAX_ROOM_PEERS, NIP59_LOOKBACK_SECS, WakeDecision, WakeMode, WakePolicy,
+    MAX_PLAINTEXT_BYTES, MAX_ROOM_PEERS, NIP59_LOOKBACK_SECS, Share, WakeDecision, WakeMode, WakePolicy,
     default_comms_config_path, default_gmind_config_dir, now_unix_secs,
 };
 pub use envelope::{
@@ -24,6 +25,7 @@ pub use envelope::{
     dispatch_comms_hook, read_inbox_records, split_command_no_shell,
 };
 pub use offers::{Offer, accept_offer, decline_offer, waiting_offers};
+pub use ship::{REPORT_EVERY, Viewer, share_ship, ship_viewers, show_ship, unshare_ship};
 
 use anyhow::{Context, Result, anyhow, bail};
 use gmind_client::secret_file::{read_sealed_secret, write_sealed_secret};
@@ -1026,6 +1028,14 @@ pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
         .await
         .context("subscribing to kind 1059 gift wraps")?
         .value;
+    let reports = Filter::new().kind(ship::REPORT).pubkey(our_pk);
+    let reports = client.subscribe(reports).await.context("subscribing to ship reports")?.value;
+    let mut ships = ship::ShipLogs::beside(&initial_cfg.inbox_path);
+    // Read anew each time, so that a peer who is revoked is out without a restart.
+    let known = || match opts.roster_path.exists() {
+        true => load_roster_from(&opts.roster_path).unwrap_or_default(),
+        false => TribeRoster::default(),
+    };
 
     let deadline = opts
         .max_duration
@@ -1073,6 +1083,14 @@ pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
                     Err(_) => continue,
                 }
             }
+            ClientNotification::Event { subscription_id, event, .. } if subscription_id == reports => {
+                if let Some((alias, report)) = ship::open(&keys, &known(), &event)
+                    && let Err(err) = ships.take(&alias, &report)
+                {
+                    eprintln!("gmind comms watch: the report of {alias}'s ship was not written down: {err:#}");
+                }
+                continue;
+            }
             ClientNotification::Shutdown => break,
             _ => continue,
         };
@@ -1080,11 +1098,7 @@ pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
         // Live-reload roster and comms.toml so peer revocations and wake-policy edits take
         // effect immediately without restarting the watcher.
         let live_cfg = CommsConfig::load(&opts.config_path).unwrap_or_else(|_| initial_cfg.clone());
-        let live_roster = if opts.roster_path.exists() {
-            load_roster_from(&opts.roster_path).unwrap_or_default()
-        } else {
-            TribeRoster::default()
-        };
+        let live_roster = known();
         let told_all = !synced.is_empty();
         for rec in record(&live_cfg, &inbox_path, &live_roster, &our_pk, rumors, synced)? {
             let now_s = now_unix_secs();
@@ -1143,7 +1157,7 @@ fn client_for(keys: &Keys) -> Client {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use nostr::message::MachineReadablePrefix;
     use nostr::nips::nip44;
@@ -1382,7 +1396,7 @@ mod tests {
     }
 
     /// A relay on this machine, with its address. Another program may get its port first, so it tries again.
-    async fn relay(build: impl Fn() -> LocalRelayBuilder) -> (LocalRelay, String) {
+    pub(crate) async fn relay(build: impl Fn() -> LocalRelayBuilder) -> (LocalRelay, String) {
         loop {
             let relay = build().build();
             if relay.run().await.is_ok() {
@@ -1399,14 +1413,14 @@ mod tests {
     }
 
     /// A member with these relays, who has not published them.
-    struct Member {
-        config: PathBuf,
-        roster: PathBuf,
-        npub: String,
+    pub(crate) struct Member {
+        pub config: PathBuf,
+        pub roster: PathBuf,
+        pub npub: String,
     }
 
     impl Member {
-        async fn new(dir: &Path, name: &str, relays: &[&str]) -> Self {
+        pub async fn new(dir: &Path, name: &str, relays: &[&str]) -> Self {
             let config = dir.join(name).join("comms.toml");
             let relays = relays.iter().map(ToString::to_string).collect();
             let report = init_comms(&config, Some(name.into()), relays, PeerKind::Agent, false, false).await.unwrap();
@@ -1414,16 +1428,16 @@ mod tests {
         }
 
         /// Publishes its relays after these changes.
-        async fn publishes(&self, add: &[&str], remove: &[&str]) {
+        pub async fn publishes(&self, add: &[&str], remove: &[&str]) {
             let [add, remove] = [add, remove].map(|relays| relays.iter().map(ToString::to_string).collect::<Vec<_>>());
             update_relays(&self.config, &add, &remove, true).await.unwrap();
         }
 
-        fn keys(&self) -> Keys {
+        pub fn keys(&self) -> Keys {
             load_nostr_keys(&CommsConfig::load(&self.config).unwrap().key_path).unwrap()
         }
 
-        fn knows(&self, others: &[(&str, &Member)]) {
+        pub fn knows(&self, others: &[(&str, &Member)]) {
             let mut roster = TribeRoster::default();
             for (alias, other) in others {
                 let (alias, npub) = (alias.to_string(), other.npub.clone());
@@ -1619,15 +1633,15 @@ mod tests {
 
     /// The way to a relay, which can break.
     #[cfg(unix)]
-    struct Line {
-        url: String,
+    pub(crate) struct Line {
+        pub url: String,
         open: Arc<AtomicBool>,
         calls: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
     }
 
     #[cfg(unix)]
     impl Line {
-        async fn to(relay: &str) -> Self {
+        pub async fn to(relay: &str) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("ws://{}", listener.local_addr().unwrap());
             let (open, calls) = (Arc::new(AtomicBool::new(true)), Arc::new(Mutex::new(Vec::new())));
@@ -1645,12 +1659,12 @@ mod tests {
             line
         }
 
-        fn cut(&self) {
+        pub fn cut(&self) {
             self.open.store(false, Ordering::Relaxed);
             self.calls.lock().unwrap().drain(..).for_each(|call| call.abort());
         }
 
-        fn mend(&self) {
+        pub fn mend(&self) {
             self.open.store(true, Ordering::Relaxed);
         }
     }

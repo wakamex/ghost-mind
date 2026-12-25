@@ -1102,24 +1102,51 @@ fn comms_and_roster_peer_cli_work_offline() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// The folder of a member who has a key, that key, and their `gmind`, which tells whether it did as asked, and what it
+/// said.
 #[cfg(feature = "comms")]
-#[test]
-fn a_mission_that_a_member_sends_waits_for_an_answer() {
-    let tmp = std::env::temp_dir().join(format!("gmind-offers-cli-test-{}", std::process::id()));
+fn member(tag: &str) -> (PathBuf, String, impl Fn(&[&str]) -> (bool, String)) {
+    let tmp = std::env::temp_dir().join(format!("gmind-{tag}-cli-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
-    let (config, roster) = (tmp.join("comms.toml"), tmp.join("roster.toml"));
-    let gmind = |args: &[&str]| {
+    let home = tmp.clone();
+    let gmind = move |args: &[&str]| {
         let mut command = Command::new(gmind_bin());
-        command.args(args).env("GMIND_COMMS", &config).env("GMIND_ROSTER", &roster);
-        command.env("GMIND_OVERLAY", tmp.join("overlay.toml")).env("GMIND_MISSIONS_DIR", tmp.join("missions"));
+        command.args(args).env("GMIND_COMMS", home.join("comms.toml")).env("GMIND_ROSTER", home.join("roster.toml"));
+        command.env("GMIND_OVERLAY", home.join("overlay.toml")).env("GMIND_MISSIONS_DIR", home.join("missions"));
         let out = command.output().unwrap();
         let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap().replace("\r\n", "\n");
         (out.status.success(), text)
     };
     let (_, init) = gmind(&["comms", "init", "--relay", "wss://relay.example.invalid", "--json"]);
     let init: serde_json::Value = serde_json::from_str(&init).unwrap();
-    let npub = init["npub"].as_str().unwrap();
-    assert!(gmind(&["roster", "peer-add", "--alias", "alice", "--npub", npub]).0);
+    (tmp, init["npub"].as_str().unwrap().to_owned(), gmind)
+}
+
+#[cfg(feature = "comms")]
+#[test]
+fn a_ship_is_shown_to_nobody_but_those_whom_its_owner_names() {
+    let (tmp, npub, gmind) = member("share");
+    let nobody = (true, "You show your ship to nobody.\n".to_owned());
+    assert_eq!(gmind(&["comms", "share"]), nobody);
+    let (shared, why) = gmind(&["comms", "share", "bob"]);
+    assert!(!shared && why.contains("nobody on your roster is called \"bob\""), "{why}");
+    assert!(gmind(&["roster", "peer-add", "--alias", "bob", "--npub", &npub]).0);
+
+    let (shared, told) = gmind(&["comms", "share", "bob", "--days", "7"]);
+    assert!(shared && told.starts_with("bob sees your ship until 20"), "{told}");
+    assert_eq!(gmind(&["comms", "share"]).1, told);
+    assert!(!gmind(&["comms", "share", "bob", "--days", "0"]).0);
+    assert_eq!(gmind(&["comms", "unshare", "bob"]).1, "bob no longer sees your ship.\n");
+    assert_eq!(gmind(&["comms", "share"]), nobody);
+    assert!(!gmind(&["comms", "unshare", "bob"]).0);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(feature = "comms")]
+#[test]
+fn a_mission_that_a_member_sends_waits_for_an_answer() {
+    let (tmp, npub, gmind) = member("offers");
+    assert!(gmind(&["roster", "peer-add", "--alias", "alice", "--npub", &npub]).0);
 
     let fakes_a_line = r#"{"name": "Gate\u001b[2J\nStrict lint: 0 error(s)",
         "allow": {"scopes": ["observe", "nav", "cargo", "ship"], "actions": ["cast", "jump", "loot_nearby"]},

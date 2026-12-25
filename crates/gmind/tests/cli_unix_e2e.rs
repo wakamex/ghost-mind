@@ -804,6 +804,7 @@ impl FakeGame {
     fn gmind(&self) -> Command {
         let mut cmd = Command::new(gmind_bin());
         cmd.env("HOME", &self.home).env("GMIND_TOKEN_DIR", self.home.join("tokens"));
+        cmd.env("GMIND_COMMS", self.home.join("comms.toml")).env("GMIND_ROSTER", self.home.join("roster.toml"));
         cmd
     }
 
@@ -872,6 +873,45 @@ async fn daemon_regains_control_after_its_watchdog_gave_it_up() {
 #[tokio::test(flavor = "multi_thread")]
 async fn daemon_regains_control_after_another_program_took_it() {
     daemon_regains_control_after(ControlLoss::TakenOver, "taken").await;
+}
+
+#[cfg(feature = "comms")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_daemon_shows_the_ship_to_those_whom_its_owner_names() {
+    let game = FakeGame::start(ControlLoss::Never, "share");
+    let said = |args: &[&str]| {
+        let out = game.gmind().args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let init: Value = serde_json::from_str(&said(&["comms", "init", "--relay", "ws://127.0.0.1:1", "--json"])).unwrap();
+    said(&["roster", "peer-add", "--alias", "bob", "--npub", init["npub"].as_str().unwrap()]);
+    assert!(!said(&["status"]).contains("Shown to"));
+    said(&["comms", "share", "bob"]);
+    assert!(said(&["status"]).contains("\nShown to: bob until 20"));
+
+    let log = game.home.join("watch.ndjson");
+    let mut daemon = game.gmind();
+    daemon.args(["daemon", "run", "--log"]).arg(&log);
+    for file in ["control", "status", "atlas", "overlay"] {
+        daemon.arg(format!("--{file}")).arg(game.home.join(file));
+    }
+    let mut daemon = daemon.spawn().unwrap();
+    let shown = || {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let mut records = text.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok());
+        records.find(|record| record["name"] == "ship_shown")
+    };
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline && shown().is_none() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    let shown = shown().expect("the daemon tells to whom it shows the ship")["payload"].take();
+    // His relay cannot be reached.
+    assert_eq!(shown["to"], "bob");
+    assert!(shown["error"].as_str().is_some_and(|why| why.contains("relay")), "{shown}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1457,8 +1457,12 @@ async fn build_live_world_state_inner(
     // 6. Fitted modules and the ship's mass (cached per system / refreshed every 60 ticks or on dock_changed).
     let (mut mods, mut stats) = (None, None);
     if cache.as_deref().is_none_or(StaggeredPollCache::need_modules) {
-        let both = [("list_modules", json!({})), ("get_ship_stats", json!({}))];
-        let mut replies = client.call_batch(&both).await.unwrap_or_default().into_iter().map(Result::ok);
+        let mut calls = vec![("list_modules", json!({})), ("get_ship_stats", json!({}))];
+        if cache.is_some() {
+            // Only for the log, and for those to whom its owner shows the ship.
+            calls.push(("list_sections", json!({})));
+        }
+        let mut replies = client.call_batch(&calls).await.unwrap_or_default().into_iter().map(Result::ok);
         (mods, stats) = (replies.next().flatten(), replies.next().flatten());
     }
     if let Some(c) = cache {

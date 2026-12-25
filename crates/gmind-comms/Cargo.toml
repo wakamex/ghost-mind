@@ -8,12 +8,14 @@ description = "Zero-signup NIP-17/44/59 Nostr inter-agent and player comms bridg
 
 [dependencies]
 anyhow.workspace = true
+flate2.workspace = true
 gmind-client = { path = "../gmind-client" }
 gmind-mission = { path = "../gmind-mission" }
 nostr.workspace = true
 nostr-sdk.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio = { workspace = true, features = ["process"] }
 toml.workspace = true
 zeroize.workspace = true
@@ -21,3 +23,4 @@ zeroize.workspace = true
 [dev-dependencies]
 nostr-sdk = { workspace = true, features = ["local-relay"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

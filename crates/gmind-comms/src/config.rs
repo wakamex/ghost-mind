@@ -209,6 +209,19 @@ pub struct CommsConfig {
     /// Local receiver-side wake policy for `gmind comms watch --hook`.
     #[serde(default)]
     pub wake: WakePolicy,
+    /// To whom the owner shows the ship.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shares: Vec<Share>,
+}
+
+/// Somebody who may see the ship, as long as they are also on the roster.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Share {
+    /// Their key, so that somebody else who gets their alias does not see the ship.
+    pub npub: String,
+    /// Until when, in seconds since 1970.
+    pub until_s: u64,
 }
 
 fn default_send_rate_limit() -> u32 {
@@ -242,6 +255,7 @@ impl CommsConfig {
             max_sends_per_min_per_recipient: DEFAULT_SEND_RATE_LIMIT_PER_MIN,
             fanout_pace_ms: DEFAULT_FANOUT_PACE_MS,
             wake: WakePolicy::default(),
+            shares: Vec::new(),
         }
     }
 

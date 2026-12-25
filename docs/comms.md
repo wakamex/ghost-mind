@@ -52,6 +52,20 @@ An answer holds for one message. A mission that is changed or sent again has ano
 
 A message counts as a mission only when it holds the mission file and nothing else, so write a comment about it in a message of its own. `gmind lint --strict FILE` tells you before you send it whether it can be accepted: a file that cannot be read stays an ordinary message.
 
+## Show your ship
+
+You can let somebody on your roster see your ship, such as a friend who plans missions for you, or an agent that draws the tribe's ships on a page. It is off until you name them:
+
+```bash
+gmind comms share bob --days 7     # bob sees your ship for the next 7 days
+gmind comms share                  # who sees it now, and until when
+gmind comms unshare bob            # ends it at once
+```
+
+While `gmind daemon run --log FILE` runs on your side, bob gets a report every 20 seconds. It tells where the ship is, how fast it is and where it heads, its temperatures, hull, shell, capacitor and fuel, which ships are near it, what happens to it and what the daemon decides. Its Sections, modules and cargo follow when they change, at most once a minute. Messages from the game's chat and anything about your wallet stay with you. Bob can only look: a share lets nobody fly your ship or change anything on it. Without `--days` it ends after 30 days, it ends as well when you revoke bob on your roster, and `gmind status` names everybody who sees the ship.
+
+Bob needs only `gmind comms watch`, and no game. It writes the reports about your ship to `ships/ALIAS.ndjson` beside his inbox, where `ALIAS` is what he calls you on his roster. The file has the format of your daemon's own log and begins anew each day (UTC), so what reads that log can also read this one. The times in it are those of your clock, and as each list comes in a report of its own, it can stand up to a minute after what was logged later.
+
 ## Phone apps
 
 A member can use a phone app for Nostr's private messages instead of `gmind comms`. Add the app's `npub1...` to your roster as for anyone else. [0xchat](https://0xchat.com/) is the one tested so far, and messages between two people work both ways. A message to the whole tribe (`--tribe`) shows there as a group with the name that you give it with `--subject`, and an answer in the group goes to everyone in it. Apple's App Store no longer has 0xchat. On an iPhone, [Nostur](https://nostur.com/) is free and its code knows such groups too, but nobody has tried it with ghost-mind yet.
@@ -75,6 +89,7 @@ Messages use Nostr's standards for private messages: [NIP-17](https://github.com
 - A relay cannot read the text, the subject or the sender's name on a message.
 - It can see the receiver's public key, when the message arrives and how large it is.
 - It can see the IP address of whoever connects. If it asks for a login, it also learns the public key of whoever connects, which can link a sender to a message.
+- If you show your ship to somebody, it sees that they get a report every 20 seconds, how large each is and which IP address it comes from. The key that sends them belongs to nobody it knows, so apart from the address it does not learn whose ship they are about. It keeps only the newest report on each topic, for a day at most.
 - Your relay list is public, so anyone can see that your key uses these relays.
 - There is no forward secrecy: whoever steals a secret key can read all messages to it that they can still get. Make a new key with `gmind comms init --force-new-key --publish-relays`, and have your tribe revoke the old one and add the new one.
 

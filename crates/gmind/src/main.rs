@@ -837,6 +837,36 @@ enum CommsCommand {
         roster: Option<PathBuf>,
     },
 
+    /// Show your ship to somebody on your roster, or list who sees it.
+    ///
+    /// While `gmind daemon run --log FILE` runs, their `gmind comms watch` gets where the ship is and how it is every
+    /// 20 seconds, what happens to it, and its Sections, modules and cargo when they change. They cannot fly it.
+    Share {
+        /// Alias or npub of somebody on your roster. Without it, the command lists who sees your ship.
+        name: Option<String>,
+        /// For how many days from now.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=3_650))]
+        days: u64,
+        /// Path to comms.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Path to roster.toml.
+        #[arg(long)]
+        roster: Option<PathBuf>,
+    },
+
+    /// Stop showing your ship to somebody, at once.
+    Unshare {
+        /// Alias or npub that `gmind comms share` lists.
+        name: String,
+        /// Path to comms.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Path to roster.toml.
+        #[arg(long)]
+        roster: Option<PathBuf>,
+    },
+
     /// Standalone watcher subscribing to kind 1059 gift wraps with local receiver-side wake policy.
     ///
     /// It also gets every message that your relays got while it was not running or the connection was broken.
@@ -2095,6 +2125,21 @@ async fn wait_for_client(longest: std::time::Duration) {
     }
 }
 
+/// To whom the owner shows the ship, and until when. Nobody sees it while the files that say so cannot be read.
+#[cfg(feature = "comms")]
+fn shown_to() -> Vec<String> {
+    let viewers = comms_files(None, None).and_then(|(config, roster)| gmind_comms::ship_viewers(&config, &roster));
+    match viewers {
+        Ok(viewers) => viewers.iter().map(|viewer| format!("{} until {}", viewer.alias, viewer.until())).collect(),
+        Err(err) => vec![format!("nobody ({err:#})")],
+    }
+}
+
+#[cfg(not(feature = "comms"))]
+fn shown_to() -> Vec<String> {
+    Vec::new()
+}
+
 async fn cmd_status(
     program: &str,
     character: Option<&str>,
@@ -2112,6 +2157,7 @@ async fn cmd_status(
         .await
         .unwrap_or_else(|_| json!({"modules": []}));
     let verdict = evaluate_preflight(&snap, &limits);
+    let shown_to = shown_to();
 
     if as_json {
         println!(
@@ -2123,6 +2169,7 @@ async fn cmd_status(
                 "preflight_reasons": verdict.reasons(),
                 "warnings": snap.warnings(),
                 "modules": modules["modules"],
+                "shown_to": shown_to,
             }))?
         );
         return Ok(());
@@ -2193,6 +2240,9 @@ async fn cmd_status(
         println!("Modules: {}", names.join(", "));
     }
 
+    if !shown_to.is_empty() {
+        println!("Shown to: {}", shown_to.join(", "));
+    }
     for warning in snap.warnings() {
         println!("Warning: {warning}.");
     }
@@ -3164,6 +3214,28 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
             let (cfg_path, roster_path) = comms_files(config, roster)?;
             gmind_comms::decline_offer(&cfg_path, &roster_path, &id)?;
             println!("Declined. Its sender is not told.");
+            Ok(())
+        }
+        CommsCommand::Share { name, days, config, roster } => {
+            let (cfg_path, roster_path) = comms_files(config, roster)?;
+            if let Some(name) = name {
+                gmind_comms::share_ship(&cfg_path, &roster_path, &name, days)?;
+            }
+            let viewers = gmind_comms::ship_viewers(&cfg_path, &roster_path)?;
+            if viewers.is_empty() {
+                println!("You show your ship to nobody.");
+                return Ok(());
+            }
+            for viewer in &viewers {
+                println!("{} sees your ship until {} (UTC).", viewer.alias, viewer.until());
+            }
+            println!("They do while `gmind daemon run --log FILE` runs. End it with `gmind comms unshare NAME`.");
+            Ok(())
+        }
+        CommsCommand::Unshare { name, config, roster } => {
+            let (cfg_path, roster_path) = comms_files(config, roster)?;
+            gmind_comms::unshare_ship(&cfg_path, &roster_path, &name)?;
+            println!("{name} no longer sees your ship.");
             Ok(())
         }
         CommsCommand::Watch {
@@ -4333,6 +4405,21 @@ async fn cmd_daemon_shadow(
     Ok(())
 }
 
+/// Hands what the daemon logs to those to whom the owner shows the ship, whoever that is at the time.
+#[cfg(feature = "comms")]
+fn show_ship(log: PathBuf, sink: LogSink) -> Result<()> {
+    let (config, roster) = comms_files(None, None)?;
+    let tell = move |who: &str, failed: Option<&str>| {
+        sink.write("decision", "ship_shown", json!({"to": who, "error": failed}));
+        match failed {
+            None => eprintln!("the daemon shows the ship to {who}"),
+            Some(why) => eprintln!("the daemon cannot show the ship to {who}: {why}"),
+        }
+    };
+    tokio::spawn(gmind_comms::show_ship(config, roster, log, gmind_comms::REPORT_EVERY, tell));
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_daemon_run(
     program: &str,
@@ -4393,6 +4480,10 @@ async fn cmd_daemon_run(
     let sink = log_path
         .map(|p| LogSink::spawn(p, "gmind-daemon"))
         .transpose()?;
+    #[cfg(feature = "comms")]
+    if let (Some(log), Some(sink)) = (log_path, &sink) {
+        show_ship(log.to_owned(), sink.clone())?;
+    }
 
     // Clear any stale one-shot binary-swap request left behind from a prior daemon instance so
     // a freshly started daemon never exits immediately on tick 1 (preserving `Park` holds).

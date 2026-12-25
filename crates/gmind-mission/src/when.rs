@@ -446,24 +446,20 @@ fn written_ms(line: &str) -> Option<u64> {
 }
 
 /// The whole lines of a log that grows, and that a new one replaces every day.
-struct LogLines<'a> {
+pub struct LogLines<'a> {
     path: &'a Path,
     read_to: u64,
     open: Option<BufReader<File>>,
 }
 
-impl LogLines<'_> {
-    /// The next line, or `None` when there is none for now.
-    fn next(&mut self) -> Option<String> {
-        let mut line = Vec::new();
-        let read = self.reader().and_then(|log| log.read_until(b'\n', &mut line));
-        // The rest of a line may still come, and a log that is just being replaced is missing for a moment.
-        if read.is_err() || !line.ends_with(b"\n") {
-            self.open = None;
-            return None;
-        }
-        self.read_to += line.len() as u64;
-        Some(String::from_utf8_lossy(&line).into_owned())
+impl<'a> LogLines<'a> {
+    pub fn new(path: &'a Path) -> Self {
+        Self { path, read_to: 0, open: None }
+    }
+
+    /// Only those that are written from now on.
+    pub fn from_now_on(path: &'a Path) -> Self {
+        Self { read_to: std::fs::metadata(path).map_or(0, |log| log.len()), ..Self::new(path) }
     }
 
     fn reader(&mut self) -> std::io::Result<&mut BufReader<File>> {
@@ -479,6 +475,23 @@ impl LogLines<'_> {
     }
 }
 
+impl Iterator for LogLines<'_> {
+    type Item = String;
+
+    /// The next line, or `None` when there is none for now.
+    fn next(&mut self) -> Option<String> {
+        let mut line = Vec::new();
+        let read = self.reader().and_then(|log| log.read_until(b'\n', &mut line));
+        // The rest of a line may still come, and a log that is just being replaced is missing for a moment.
+        if read.is_err() || !line.ends_with(b"\n") {
+            self.open = None;
+            return None;
+        }
+        self.read_to += line.len() as u64;
+        Some(String::from_utf8_lossy(&line).into_owned())
+    }
+}
+
 /// Follows a log until the watch ends, at the latest after `within`, and hands over what there is to tell. False when
 /// the watch ended before a condition came true.
 pub fn follow_log(
@@ -489,7 +502,7 @@ pub fn follow_log(
 ) -> Result<bool> {
     let (began, began_ms) = (Instant::now(), now_ms());
     File::open(path).with_context(|| format!("opening the log {}", path.display()))?;
-    let mut log = LogLines { path, read_to: 0, open: None };
+    let mut log = LogLines::new(path);
     let mut grew = Instant::now();
     let last = loop {
         if let Some(within) = within.filter(|within| began.elapsed() >= *within) {
