@@ -16,7 +16,10 @@ use crate::exec::pickup::{come_into_reach, lootable_within, matching_loot_target
 use crate::friends::Friends;
 use crate::resolve::{ResolvedModule, parse_vec3, place_told, resolve_ability, resolve_module};
 use crate::runner::RunOptions;
-use crate::safety::{NearbyShipSummary, SafetyVerdict, evaluate_inflight, list_ships, read_safety_snapshot};
+use crate::raid::Raid;
+use crate::safety::{
+    NearbyShipSummary, SafetySnapshot, SafetyVerdict, evaluate_inflight, list_ships, read_safety_snapshot,
+};
 use crate::step::ModuleTarget;
 use crate::telemetry::LogSink;
 use anyhow::{Context, Result, bail};
@@ -284,6 +287,40 @@ pub struct KiteDrillParams<'a> {
 /// How far from where the slug met a target that it destroyed the drill looks for what the target left.
 const LEFT_WITHIN_M: f64 = 1_000.0;
 
+/// How far a Leap away from close raiders may take the ship, as shares of the drill's reach.
+const LEAP_OUT_SHARES: [f64; 4] = [0.25, 0.5, 0.75, 1.0];
+
+/// What makes a place that a Leap could take the ship to worse than another, the most first.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+struct Worth {
+    /// The danger estimate would make the ship leave.
+    must_leave: bool,
+    /// A raider that could hit the ship stands closer than the drill leaps back from, so that it would leap again.
+    is_close: bool,
+    /// The target would be out of reach, or closer than the drill leaps back from.
+    loses_target: bool,
+    /// Hull points that the raiders would take on average.
+    damage: f64,
+}
+
+impl Worth {
+    /// How good `point` is to be at, with ships of the game at these places, the target at `target`, the distances
+    /// that the drill leaps back from and reaches, and `raid_by` the danger estimate.
+    fn at(
+        point: Vec3,
+        places: &[(NearbyShipSummary, Vec3)],
+        target: Option<Vec3>,
+        (min_m, max_m): (f64, f64),
+        raid_by: &impl Fn(Vec<NearbyShipSummary>) -> Raid,
+    ) -> Self {
+        let from_there = places.iter().map(|(ship, at)| NearbyShipSummary { distance_m: norm(sub(*at, point)), ..ship.clone() });
+        let raid = raid_by(from_there.collect());
+        let is_close = raid.raiders.iter().any(|raider| raider.distance_m <= min_m);
+        let loses_target = target.is_some_and(|at| !(min_m..=max_m).contains(&norm(sub(at, point))));
+        Self { must_leave: raid.must_leave(), is_close, loses_target, damage: raid.damage }
+    }
+}
+
 /// A target that the drill destroyed.
 struct Kill {
     ball_id: Value,
@@ -330,6 +367,10 @@ struct Drill<'a> {
     allowed_types: &'a [String],
     weapon: ResolvedModule,
     capacitor_mj: f64,
+    /// What the drill saw of the ship at its last look.
+    snapshot: Option<SafetySnapshot>,
+    /// The raiders close to the ship when the drill last judged where to be, by ball id in order.
+    judged_close: Vec<String>,
     ship_mps: f64,
     /// Since when the ship has flown no faster than it does without a Leap, as far as the drill has seen.
     slow_since: Option<Instant>,
@@ -399,6 +440,8 @@ pub async fn execute_kite_drill(
         allowed_types: if params.allowed_types.is_empty() { &frail } else { params.allowed_types },
         weapon,
         capacitor_mj: 0.0,
+        snapshot: None,
+        judged_close: Vec::new(),
         ship_mps: 0.0,
         slow_since: None,
         target: None,
@@ -498,6 +541,9 @@ impl Drill<'_> {
             if let Some(ship) = self.others.iter().find(|ship| within(ship, near)) {
                 let label = ship_type_label(ship).unwrap_or("another ship");
                 return Ok(format!("{label} within {:.0} km", near / 1000.0));
+            }
+            if self.leap_out(client, ctx).await? {
+                continue;
             }
             if self.target.is_none() {
                 if self.loot_next(client, ctx).await? {
@@ -660,6 +706,7 @@ impl Drill<'_> {
         ctx.baseline_hull_damage = ctx.baseline_hull_damage.min(snap.hull_damage);
         self.capacitor_mj = snap.capacitor;
         self.slow_since = (snap.speed <= CRUISE_MPS).then(|| self.slow_since.unwrap_or_else(Instant::now));
+        self.snapshot = Some(snap);
 
         let ships = list_ships(client).await?;
         let listed = ships["ships"].as_array().cloned().unwrap_or_default();
@@ -917,15 +964,89 @@ impl Drill<'_> {
         let Some(pulse) = pulse else {
             return false;
         };
+        self.leap_to(client, add(sight.ship, scale(pulse.heading, pulse.predicted_gain_m + 2_000.0)), ctx).await
+    }
+
+    /// Leaps away when NPC ships that could hit the ship, by the danger estimate, stand closer than the drill leaps
+    /// back from, other than the target, from which it backs off. It goes to the best place a Leap of up to the drill's
+    /// reach away in 26 directions, by [`Worth`], when that is better than staying. It judges this once for each set of
+    /// raiders that close, and again when one comes or goes. When the Leap does not engage, for heat or capacitor, the
+    /// drill breaks off, so that the ship casts away. Whether the ship leapt.
+    async fn leap_out(&mut self, client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<bool> {
+        let (Some(min_m), Some(snap)) = (self.params.min_range_m, self.snapshot.as_ref()) else {
+            return Ok(false);
+        };
+        let limits = &ctx.options.limits;
+        let npcs: Vec<&Value> = self.raiders.iter().chain(&self.others).filter(|ship| ship["npc"] == true).collect();
+        let target = self.target.as_ref().map(|target| target["ball_id"].clone());
+        let close = npcs.iter().filter(|ship| within(ship, min_m) && target.as_ref() != Some(&ship["ball_id"]));
+        let close = snap.raid_by(close.map(|ship| NearbyShipSummary::read(ship)), limits).raiders;
+        let mut ids: Vec<String> = close.iter().map(|raider| raider.ball_id.clone()).collect();
+        ids.sort();
+        if ids.is_empty() || ids == self.judged_close {
+            self.judged_close = ids;
+            return Ok(false);
+        }
+        let Ok(state) = client.call("get_ship_state", json!({})).await else {
+            return Ok(false);
+        };
+        let Some(here) = parse_vec3(&state["position"]) else {
+            return Ok(false);
+        };
+        let (system, max_m) = (state["solar_system_id"].as_u64().unwrap_or(0), self.params.max_range_m);
+        // Only these could hurt the ship where a Leap takes it, and the target has to stay in reach.
+        let could_hurt = |ship: &NearbyShipSummary| {
+            let nearest = NearbyShipSummary { distance_m: (ship.distance_m - max_m).max(0.0), ..ship.clone() };
+            target.as_ref().is_some_and(|id| ship.ball_id == *id) || !snap.raid_by([nearest].into_iter(), limits).raiders.is_empty()
+        };
+        let mut places = Vec::new();
+        for ship in npcs.iter().map(|ship| (*ship, NearbyShipSummary::read(ship))).filter(|(_, read)| could_hurt(read)) {
+            places.extend(place_in_view(client, ship.0, here).await.map(|at| (ship.1, at)));
+        }
+        let target = places.iter().find(|(ship, _)| target.as_ref().is_some_and(|id| ship.ball_id == *id));
+        let target = target.map(|(_, at)| *at);
+        let raid_by = |raiders: Vec<NearbyShipSummary>| snap.raid_by(raiders.into_iter(), limits);
+        let worth = |point| Worth::at(point, &places, target, (min_m, max_m), &raid_by);
+        let steps = [-1.0, 0.0, 1.0];
+        let ways = steps.into_iter().flat_map(|x| steps.into_iter().flat_map(move |y| steps.map(move |z| [x, y, z])));
+        let points = ways.filter_map(normalize).flat_map(|way| LEAP_OUT_SHARES.map(|share| add(here, scale(way, share * max_m))));
+        let points = points.filter(|point| ctx.options.check_destination(system, *point).is_ok());
+        let stay = worth(here);
+        let mut best = (here, stay);
+        for point in points {
+            let there = worth(point);
+            if there < best.1 {
+                best = (point, there);
+            }
+        }
+        self.judged_close = ids;
+        let near: Vec<_> = close.iter().map(|raider| json!({"type_name": raider.type_name, "distance_m": raider.distance_m.round()})).collect();
+        let damage = |of: f64| (of * 10.0).round() / 10.0;
+        if best.0 == here {
+            ctx.options.log_decision("drill_stays", json!({"close": near, "damage_here": damage(stay.damage)}));
+            return Ok(false);
+        }
+        let (leap_m, there_hp) = (norm(sub(best.0, here)).round(), damage(best.1.damage));
+        let why = json!({"close": near, "leap_m": leap_m, "damage_here": damage(stay.damage), "damage_there": there_hp});
+        ctx.options.log_decision("drill_leaps_out", why);
+        if self.leap_to(client, best.0, ctx).await {
+            return Ok(true);
+        }
+        let listed = close.iter().map(|raider| format!("{} {:.1} km", raider.label(), raider.distance_m / 1000.0));
+        let why = format!("{} within {:.0} km, and the Leap away did not engage", listed.collect::<Vec<_>>().join(", "), min_m / 1000.0);
+        Err(break_off(client, "aborted during kite_drill", &[why]).await)
+    }
+
+    /// Leaps to `point`. Whether the Leap engaged, which it has to for the drill to back off again.
+    async fn leap_to(&mut self, client: &mut impl GhostClient, point: Vec3, ctx: &mut ExecContext<'_>) -> bool {
         self.leaps = false;
         if let Ok(leap) = resolve_ability(client, "Leap").await
             && let Some(module) = leap.module_id
         {
-            let away = add(sight.ship, scale(pulse.heading, pulse.predicted_gain_m + 2_000.0));
-            let [x, y, z] = away;
+            let [x, y, z] = point;
             let flight = json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": 500.0, "go_around": false});
             let _ = order_flight(client, flight).await;
-            let mut leg = LeapLeg::toward(client, module, away, 500.0, ctx.options).await;
+            let mut leg = LeapLeg::toward(client, module, point, 500.0, ctx.options).await;
             self.leaps = leg.fly(client, true).await;
             self.leap_pulses += usize::from(self.leaps);
         }
@@ -1312,8 +1433,11 @@ mod tests {
     use crate::daemon::write_stop_request;
     use crate::exec::gun_game::{Gun, NPCS_LISTED_S, Npc};
     use crate::exec::leap_game::{Change, LeapGame};
+    use crate::overlay::{AvoidZone, LocalOverlay};
+    use crate::raid::Hull;
     use crate::runner::{RunOptions, execute_step};
     use crate::safety::SafetyLimits;
+    use std::sync::Arc;
 
     const SHIP: Vec3 = [500_000.0, 0.0, 0.0];
 
@@ -1880,6 +2004,143 @@ mod tests {
         let left: Vec<_> = decisions(&log, "kill_not_looted").iter().map(|left| left["why"].clone()).collect();
         assert_eq!(left, [json!("Ostler stands 6.0 km from it")]);
         assert!(game.looted.is_empty(), "{:?}", game.looted);
+    }
+
+    /// A ship that drills at a Frail Mycena 35 km away, and a Caird 12 km from it that the game lists only once the
+    /// drill has begun, as drones come after a landing.
+    fn caird_comes_close() -> LeapGame {
+        let mut game = range(&[[35_000.0, 0.0, 0.0], [0.0, 0.0, 12_000.0]]);
+        game.npcs[1].kind = "Caird";
+        (game.npcs[0].hull, game.npcs[0].seen_s, game.npcs[1].seen_s) = (250.0, Some(-10.0), Some(0.0));
+        game
+    }
+
+    const CAIRD_COMES_CLOSE: &str = r#"{"types": ["Frail Mycena", "Caird"], "max_kills": 1, "hop_trigger_m": 30000.0}"#;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_leaps_away_from_a_raider_that_comes_close_and_shoots_on() {
+        let mut game = caird_comes_close();
+        let fields = serde_json::from_str(CAIRD_COMES_CLOSE).unwrap();
+        let (out, _, log) = drill_and_log(&mut game, fields, RunOptions::default()).await;
+        assert_eq!(out.unwrap()["kills"], json!(1));
+        let leaps = decisions(&log, "drill_leaps_out");
+        assert_eq!(leaps.len(), 1, "{leaps:?}");
+        assert_eq!(leaps[0]["close"][0]["type_name"], json!("Caird"), "{leaps:?}");
+        // It leapt to where the Caird is beyond the distance that the drill leaps back from, and the target in reach.
+        let (left_s, there) = *game.released.last().unwrap();
+        let from = |npc: usize| norm(sub(game.npcs[npc].from, there));
+        assert!(from(1) > 30_000.0 && (30_000.0..=43_000.0).contains(&from(0)), "{:.0} {:.0}", from(0), from(1));
+        let gun = game.gun.as_ref().unwrap();
+        assert!(gun.shots.iter().any(|(at_s, ..)| *at_s > left_s), "no shot after the Leap: {:?}", gun.shots);
+        assert!(decisions(&log, "drill_moves_up").is_empty());
+        // Away from the Caird.
+        assert!(there[2] < 0.0, "{there:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_that_leaps_away_from_a_raider_keeps_away_from_one_that_hits_from_farther_too() {
+        // A Wright 80 km away on the far side of the ship from the Caird.
+        let mut game = caird_comes_close();
+        let mut wright = Npc::new("npc-3", "Wright", add(SHIP, [0.0, 0.0, -80_000.0]));
+        wright.seen_s = Some(-10.0);
+        game.npcs.push(wright);
+        let fields = serde_json::from_str(CAIRD_COMES_CLOSE).unwrap();
+        let (out, _, log) = drill_and_log(&mut game, fields, RunOptions::default()).await;
+        assert_eq!(out.unwrap()["kills"], json!(1));
+        assert_eq!(decisions(&log, "drill_leaps_out").len(), 1);
+        let (_, there) = *game.released.last().unwrap();
+        assert!(there[2] > 0.0 && norm(sub(game.npcs[1].from, there)) > 30_000.0, "{there:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_breaks_off_for_a_cast_when_it_cannot_leap_away_from_a_raider_that_comes_close() {
+        let mut game = caird_comes_close();
+        game.most_leaps = 0;
+        let fields = serde_json::from_str(CAIRD_COMES_CLOSE).unwrap();
+        let (out, _, _) = drill_and_log(&mut game, fields, RunOptions::default()).await;
+        let error = out.unwrap_err();
+        let why = format!("{error:#}");
+        assert!(error.is::<crate::exec::escape::Interrupted>(), "{why}");
+        assert!(why.contains("Caird 12.0 km within 30 km, and the Leap away did not engage"), "{why}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_leaps_away_from_no_ship_that_could_not_hurt_the_ship_or_stands_beyond_where_it_leaps_back() {
+        // A Silphid leaves the ship alone, and the Caird stands 31 km away.
+        let mut game = range(&[[35_000.0, 0.0, 0.0], [0.0, 0.0, 12_000.0], [0.0, 0.0, -31_000.0]]);
+        (game.npcs[1].kind, game.npcs[2].kind) = ("Silphid", "Caird");
+        for npc in &mut game.npcs {
+            npc.seen_s = Some(-10.0);
+        }
+        game.npcs[0].hull = 250.0;
+        let fields = json!({"max_kills": 1, "hop_trigger_m": 30_000.0});
+        let (out, _, log) = drill_and_log(&mut game, fields, RunOptions::default()).await;
+        assert_eq!(out.unwrap()["kills"], json!(1));
+        assert!(decisions(&log, "drill_leaps_out").is_empty());
+        assert!(game.released.is_empty(), "{:?}", game.released);
+    }
+
+    /// Watches for a minute with no target in reach, and with a local avoid zone that takes in all that a Leap could
+    /// reach, beside Cairds at these places. Returns how often it read where a ship stood, and how often it stayed.
+    async fn stays_beside(cairds: Vec<Npc>) -> (usize, usize) {
+        let mut game = range(&[]);
+        game.npcs = cairds;
+        let zone = AvoidZone { name: "Ambush".into(), solar_system_id: None, position: SHIP, radius_m: 50_000.0 };
+        let overlay = Arc::new(LocalOverlay { avoid_zones: vec![zone], ..LocalOverlay::default() });
+        let fields = json!({"hop_trigger_m": 30_000.0, "watch_s": 60.0});
+        let (out, _, log) = drill_and_log(&mut game, fields, RunOptions { overlay, ..RunOptions::default() }).await;
+        assert!(format!("{:#}", out.unwrap_err()).contains(NO_TARGET));
+        assert!(decisions(&log, "drill_leaps_out").is_empty());
+        (game.calls.get("get_direction").copied().unwrap_or(0), decisions(&log, "drill_stays").len())
+    }
+
+    fn caird(id: &'static str, place: Vec3, seen_s: f64) -> Npc {
+        Npc { seen_s: Some(seen_s), ..Npc::new(id, "Caird", add(SHIP, place)) }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_that_finds_no_better_place_than_where_it_is_judges_again_only_when_a_raider_comes_or_goes() {
+        let still = caird("npc-1", [0.0, 0.0, 12_000.0], -10.0);
+        assert_eq!(stays_beside(vec![still]).await, (1, 1));
+        // Another that the game lists later: both are read again.
+        let (still, later) = (caird("npc-1", [0.0, 0.0, 12_000.0], -10.0), caird("npc-2", [0.0, 12_000.0, 0.0], 20.0));
+        assert_eq!(stays_beside(vec![still, later]).await, (3, 2));
+        // One that swings in and out of the distance that the drill leaps back from, every 6.3 s.
+        let swings = Npc { swing: [0.0, 0.0, 1_500.0], ..caird("npc-1", [0.0, 0.0, 30_500.0], -10.0) };
+        let (read, stayed) = stays_beside(vec![swings]).await;
+        assert!(read == stayed && stayed > 3, "{read} {stayed}");
+    }
+
+    #[test]
+    fn a_place_to_leap_to_is_judged_by_whether_the_ship_would_leave_then_by_raiders_close_then_by_the_target() {
+        let hull = Hull { points_left: 2_100.0, points: 2_100.0, repaired_in_s: None };
+        let raid_by = |raiders: Vec<NearbyShipSummary>| Raid::new(raiders.into_iter(), hull);
+        let ship = |kind: &str, n: usize| NearbyShipSummary { ball_id: format!("{kind}-{n}"), type_name: kind.into(), npc: true, ..NearbyShipSummary::default() };
+        let at = |places: &[(NearbyShipSummary, Vec3)], target, x: f64| Worth::at([x, 0.0, 0.0], places, target, (30_000.0, 43_000.0), &raid_by);
+        // Four Shamblers beside a place, of which a ship with 2,100 hull points stays beside three.
+        let shamblers: Vec<_> = (0..4).map(|n| (ship("Shambler", n), [0.0; 3])).collect();
+        assert!(at(&shamblers, None, 0.0).must_leave && !at(&shamblers, None, 200_000.0).must_leave);
+        let caird = [(ship("Caird", 0), [0.0; 3])];
+        let [near, far] = [20_000.0, 31_000.0].map(|x| at(&caird, None, x));
+        assert!(near.is_close && !near.must_leave && !far.is_close && far.damage < near.damage, "{near:?} {far:?}");
+        // Neither a Silphid that leaves the ship alone, nor a target too close or out of reach.
+        assert!(!at(&[(ship("Silphid", 0), [0.0; 3])], None, 1_000.0).is_close);
+        let target = Some([0.0; 3]);
+        assert_eq!([29_000.0, 35_000.0, 44_000.0].map(|x| at(&[], target, x).loses_target), [true, false, true]);
+        let worth = |must_leave, is_close, loses_target, damage| Worth { must_leave, is_close, loses_target, damage };
+        assert!(worth(false, true, true, 900.0) < worth(true, false, false, 0.0));
+        assert!(worth(false, false, true, 900.0) < worth(false, true, false, 0.0));
+        assert!(worth(false, false, false, 900.0) < worth(false, false, true, 0.0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_backs_off_from_a_target_that_stands_close_by_itself_without_leaping_out() {
+        let mut game = range(&[]);
+        game.npcs = vec![caird("npc-1", [20_000.0, 0.0, 0.0], -10.0)];
+        let fields = json!({"types": ["Caird"], "max_shots": 3, "hop_trigger_m": 30_000.0});
+        let (out, _, log) = drill_and_log(&mut game, fields, RunOptions::default()).await;
+        assert!(out.unwrap()["leap_pulses"].as_u64() > Some(0));
+        assert!(decisions(&log, "drill_leaps_out").is_empty() && decisions(&log, "drill_stays").is_empty());
     }
 
     #[tokio::test(start_paused = true)]

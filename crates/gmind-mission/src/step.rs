@@ -414,7 +414,10 @@ pub enum Step {
         abort_other_m: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         break_on_lock: Option<bool>,
-        /// Distance under which the drill leaps back from its target, in place of `min_range_m`.
+        /// Distance under which the drill leaps back from its target, in place of `min_range_m`. When another ship of
+        /// the game that could hit the ship comes this close, the drill leaps up to its reach away to where those in
+        /// view could do the least, and shoots on. When that Leap does not engage, the drill breaks off, so that the
+        /// ship casts away.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hop_trigger_m: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
