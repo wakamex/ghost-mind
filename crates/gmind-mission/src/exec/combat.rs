@@ -6,7 +6,7 @@
 //! among the shots of others.
 
 use crate::daemon::{now_ms, parse_combat_game_message};
-use crate::exec::ExecContext;
+use crate::exec::{ExecContext, Lookout};
 use crate::exec::dock::{loot_with_room, see_emptied};
 use crate::exec::escape::{break_off, check_stop_or_combat_signal};
 use crate::exec::leap::LeapLeg;
@@ -387,13 +387,10 @@ struct Drill<'a> {
     held_for_friends: usize,
     /// The ships of the kinds to shoot at that the game lists, nearest first, also those of which no kill is wanted.
     raiders: Vec<Value>,
-    /// Ball ids of the targets to which the drill tried to move up.
+    /// Ball ids of the targets to which the drill tried to move up since it last destroyed one or stopped short.
     tried_moving_up: Vec<Value>,
     /// How far away the target was that the ship last moved up to.
     moved_up_from_m: Option<f64>,
-    /// Whether the drill may move up, which it does once, and once again after each kill when it goes by the kills
-    /// still wanted.
-    may_move_up: bool,
     /// The kills still wanted of each kind, when the mission counts them.
     still_wanted: BTreeMap<String, u32>,
     /// The kills whose leftovers the drill has not tried to loot, and how many it looted.
@@ -453,7 +450,6 @@ pub async fn execute_kite_drill(
         raiders: Vec::new(),
         tried_moving_up: Vec::new(),
         moved_up_from_m: None,
-        may_move_up: true,
         still_wanted: params.kills_wanted.clone(),
         unlooted: Vec::new(),
         looted: 0,
@@ -747,16 +743,16 @@ impl Drill<'_> {
         wait_out(client, LOOK).await;
     }
 
-    /// Chooses a target out of reach to move up to, of those to which the drill has not tried to, which it does once,
-    /// and once again after each kill when it goes by the kills still wanted, and only when it may leap back from a
-    /// close target. It takes the one that stands farthest from the other ships
-    /// that the game lists, friends' aside, up to the drill's reach, and the nearest of those that stand as far apart.
-    /// It shoots at it from some 4 km inside its reach, or halfway to where the ship would leap back when that is
-    /// farther, on the way from the target to the ship. The drill chooses to go there, so it keeps away from any
-    /// company that it might shoot near or be shot by: no other ship but a friend's may be within the drill's reach of
-    /// there, nor within `abort_other_m`. Returns how far away the target is, and the point.
+    /// Chooses a target out of reach to move up to, when it may leap back from a close target. It tries each target
+    /// once, and again after it destroyed one or stopped short on its way. It takes the one that stands farthest from
+    /// the other ships that the game lists, friends' aside, up to the drill's reach, and the nearest of those that
+    /// stand as far apart. It shoots at it from some 4 km inside its reach, or halfway to where the ship would leap
+    /// back when that is farther, on the way from the target to the ship. The drill chooses to go there, so it keeps
+    /// away from any company that it might shoot near or be shot by: no other ship but a friend's may be within the
+    /// drill's reach of there, nor within `abort_other_m`. Where it finds no such place, the log says why. Returns how
+    /// far away the target is, and the point.
     async fn plan_move_up(&mut self, client: &mut impl GhostClient, ctx: &ExecContext<'_>) -> Option<(f64, Vec3)> {
-        let min_m = self.params.min_range_m.filter(|_| self.leaps && self.may_move_up)?;
+        let min_m = self.params.min_range_m.filter(|_| self.leaps)?;
         // A drill moves up no farther than `move_up_m`, by default twice its reach, so that it stays near where the
         // mission brought the ship.
         let (max_m, move_up_m) = (self.params.max_range_m, self.params.move_up_m);
@@ -771,10 +767,16 @@ impl Drill<'_> {
         let ship = client.call("get_ship_state", json!({})).await.ok()?;
         let (here, system) = (parse_vec3(&ship["position"])?, ship["solar_system_id"].as_u64().unwrap_or(0));
         let near_m = max_m.max(self.params.abort_other_m.unwrap_or(0.0));
+        let label = |ship: &Value| ship_type_label(ship).unwrap_or("another ship").to_owned();
         // Only ships this close can be near a target or a point, and the places of all of them have to be known.
         let mut others = Vec::new();
         for other in self.others.iter().filter(|other| within(other, move_up_m + near_m)) {
-            others.push(place_in_view(client, other, here).await?);
+            let Some(at) = place_in_view(client, other, here).await else {
+                let why = format!("where {} stands is not known", label(other));
+                ctx.options.log_decision("drill_cannot_move_up", json!({"why": why}));
+                return None;
+            };
+            others.push((other, at));
         }
         let mut targets = Vec::new();
         for target in self.raiders.iter().filter(|target| within(target, move_up_m + max_m)) {
@@ -782,29 +784,39 @@ impl Drill<'_> {
         }
         let apart_m = |(target, at): &(&Value, Vec3)| {
             let all = targets.iter().filter(|(other, _)| other["ball_id"] != target["ball_id"]).map(|(_, place)| place);
-            all.chain(&others).map(|place| norm(sub(*place, *at))).fold(max_m, f64::min)
+            all.chain(others.iter().map(|(_, place)| place)).map(|place| norm(sub(*place, *at))).fold(max_m, f64::min)
         };
         let may_go = |(target, _): &&(&Value, Vec3)| chosen_from.iter().any(|ship| ship["ball_id"] == target["ball_id"]);
         let mut ranked: Vec<_> = targets.iter().filter(may_go).map(|target| (target, apart_m(target))).collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
         let back_m = (max_m - 2.0 * MOVE_UP_GAP_M).max((min_m + max_m) / 2.0);
-        let chosen = ranked.into_iter().find_map(|((target, there), apart_m)| {
-            let point = add(*there, scale(normalize(sub(here, *there))?, back_m));
-            let is_free = others.iter().all(|place| norm(sub(*place, point)) > near_m);
-            let from_m = norm(sub(*there, here));
-            (is_free && ctx.options.check_destination(system, point).is_ok()).then_some((*target, from_m, apart_m, point))
-        });
-        let (target, from_m, apart_m, point) = chosen?;
-        if let Some(ref sink) = ctx.options.log {
-            let (id, kind) = (&target["ball_id"], &target["type_name"]);
-            let why = json!({"target_ball_id": id, "type_name": kind, "from_m": from_m.round(), "apart_m": apart_m.round()});
-            sink.write("decision", "drill_moves_up", why);
+        let mut refused = Vec::new();
+        for ((target, there), apart_m) in ranked {
+            let (Some(way), from_m) = (normalize(sub(here, *there)), norm(sub(*there, here))) else {
+                continue;
+            };
+            let point = add(*there, scale(way, back_m));
+            let off_m = |(_, place): &&(&Value, Vec3)| norm(sub(*place, point));
+            let nearest = others.iter().filter(|other| off_m(other) <= near_m).min_by(|a, b| off_m(a).total_cmp(&off_m(b)));
+            let why = match (nearest, ctx.options.check_destination(system, point)) {
+                (Some(other), _) => format!("{} stands {:.1} km from where it would shoot from", label(other.0), off_m(&other) / 1000.0),
+                (None, Err(why)) => format!("{why:#}"),
+                (None, Ok(())) => {
+                    let (id, kind) = (&target["ball_id"], &target["type_name"]);
+                    let why = json!({"target_ball_id": id, "type_name": kind, "from_m": from_m.round(), "apart_m": apart_m.round()});
+                    ctx.options.log_decision("drill_moves_up", why);
+                    return Some((from_m, point));
+                }
+            };
+            refused.push(json!({"target_ball_id": target["ball_id"], "type_name": target["type_name"], "from_m": from_m.round(), "why": why}));
         }
-        Some((from_m, point))
+        ctx.options.log_decision("drill_cannot_move_up", json!({"targets": refused}));
+        None
     }
 
     /// Flies to `point`, from where the drill shoots at a target `from_m` away. The ship stops short where the game
-    /// lists a ship that it did not when the ship set out.
+    /// lists a ship that it did not when the ship set out, but one of the kinds that the drill shoots at, and then the
+    /// drill judges anew where to move up to.
     async fn move_up(
         &mut self,
         client: &mut impl GhostClient,
@@ -814,11 +826,14 @@ impl Drill<'_> {
     ) -> Result<()> {
         let listed = list_ships(client).await?;
         let listed = listed["ships"].as_array().into_iter().flatten();
-        ctx.listed_before = Some(listed.map(|ship| NearbyShipSummary::read(ship).ball_id).collect());
+        let listed = listed.map(|ship| NearbyShipSummary::read(ship).ball_id).collect();
+        ctx.lookout = Some(Lookout { listed, expected: self.allowed_types.to_vec() });
         let flown = fly_point(client, point, MOVE_UP_GAP_M, ctx).await;
-        ctx.listed_before = None;
-        flown?;
-        (self.moved_up_from_m, self.may_move_up) = (Some(from_m), false);
+        ctx.lookout = None;
+        if flown?["multihop"]["stopped_short"] == true {
+            self.tried_moving_up.clear();
+        }
+        self.moved_up_from_m = Some(from_m);
         self.watch_from = Instant::now();
         Ok(())
     }
@@ -1133,9 +1148,9 @@ impl Drill<'_> {
             let kind = ship_type_label(&shot.target).unwrap_or_default();
             if let Some(left) = self.still_wanted.iter_mut().find(|(wanted, _)| wanted.eq_ignore_ascii_case(kind)) {
                 *left.1 = left.1.saturating_sub(1);
-                // A drill that goes by the kills still wanted goes on to the next target, wherever that is.
-                (self.may_move_up, self.tried_moving_up) = (true, Vec::new());
             }
+            // The drill goes on to the next target, wherever that is.
+            self.tried_moving_up.clear();
             if self.params.loot_kills {
                 let (ball_id, type_name) = (ball_id.clone(), shot.target["type_name"].clone());
                 self.unlooted.push(Kill { ball_id, type_name, at: meets_at });
@@ -1840,19 +1855,51 @@ mod tests {
         assert!((29_000.0..35_000.0).contains(&range_m), "shot from {range_m:.0} m");
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_drill_stops_short_of_where_it_moves_up_to_when_the_game_lists_another_ship_on_the_way() {
-        // The drill sets out for a target 80 km away some 9 s after it began, and leaps from 14 s on. Another Mycena
-        // comes into view at 9.5 s, which the game lists 4.8 s later.
-        let comes: Change = |game| game.npcs.push(Npc::new("npc-8", "Frail Mycena", add(SHIP, [15_000.0, 25_000.0, 0.0])));
+    /// A drill that sets out for a target 80 km away some 9 s after it began, and leaps from 14 s on, while another ship
+    /// `comes` into view at 9.5 s, which the game lists 4.8 s later. Returns how it ended, its shots and log, and how
+    /// far from the target it came to rest.
+    async fn moves_up_as_one(comes: Change) -> (Value, Vec<Value>, Vec<Value>, f64) {
         let mut game = range(&[[80_000.0, 0.0, 0.0]]);
         (game.npcs[0].seen_s, game.later) = (Some(-10.0), vec![(9.5, comes)]);
-        let (out, shots) = drill(&mut game, json!({"max_shots": 1, "hop_trigger_m": 9_000.0}), RunOptions::default()).await;
-        let out = out.unwrap();
-        assert_eq!((&shots[0]["target_ball_id"], &out["moved_up_from_m"]), (&json!("npc-8"), &json!(80_000.0)), "{out}");
-        // Without the other one, it comes to rest 41 km from the target.
+        let fields = json!({"max_shots": 1, "hop_trigger_m": 9_000.0});
+        let (out, shots, log) = drill_and_log(&mut game, fields, RunOptions::default()).await;
         let from_m = norm(sub(add(SHIP, [80_000.0, 0.0, 0.0]), game.position));
-        assert!(from_m > 45_000.0, "came to rest {from_m:.0} m from the target it moved up to");
+        (out.unwrap(), shots, log, from_m)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_that_moves_up_goes_on_where_the_game_lists_another_ship_of_the_kinds_that_it_shoots_at() {
+        let comes: Change = |game| game.npcs.push(Npc::new("npc-8", "Frail Mycena", add(SHIP, [15_000.0, 25_000.0, 0.0])));
+        let (out, shots, log, from_m) = moves_up_as_one(comes).await;
+        assert!(decisions(&log, "travel_stopped_short").is_empty(), "{out}");
+        assert!(from_m < 45_000.0 && shots.len() == 1, "came to rest {from_m:.0} m from the target it moved up to");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_stops_short_where_the_game_lists_a_ship_of_another_kind_on_the_way_and_then_moves_up_anew() {
+        // 48 km from where the drill shoots from.
+        let comes: Change = |game| game.npcs.push(Npc::new("npc-8", "Heavy Watcher", add(SHIP, [0.0, -25_000.0, 0.0])));
+        let (out, shots, log, from_m) = moves_up_as_one(comes).await;
+        let (stops, moves) = (decisions(&log, "travel_stopped_short"), decisions(&log, "drill_moves_up"));
+        assert_eq!((stops.len(), moves.len()), (1, 2), "{out}");
+        assert_eq!(shots[0]["target_ball_id"], json!("npc-1"));
+        assert!(from_m < 45_000.0, "came to rest {from_m:.0} m from the target it moved up to");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_that_finds_no_place_to_move_up_to_says_why() {
+        // It wants a Frail Mycena 49 km away, and of the Ostler beside where it would shoot from no kill.
+        let mut game = range(&[[49_000.0, 0.0, 0.0], [30_000.0, 5_000.0, 0.0]]);
+        game.npcs[1].kind = "Ostler";
+        for npc in &mut game.npcs {
+            npc.seen_s = Some(-10.0);
+        }
+        let fields = json!({"kills_wanted": {"Frail Mycena": 1}, "max_range_m": 35_000.0, "hop_trigger_m": 9_000.0});
+        let (out, _, log) = drill_and_log(&mut game, fields, RunOptions::default()).await;
+        assert!(format!("{:#}", out.unwrap_err()).contains(NO_TARGET));
+        let why = json!("Ostler stands 13.0 km from where it would shoot from");
+        let refused = json!({"target_ball_id": "npc-1", "type_name": "Frail Mycena", "from_m": 49_000.0, "why": why});
+        assert_eq!(decisions(&log, "drill_cannot_move_up"), [&json!({"targets": [refused]})]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2159,10 +2206,11 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_drill_moves_up_again_after_a_kill_only_when_it_goes_by_the_kills_wanted() {
-        // Each target stands out of reach of where the ship is before the one before it is destroyed.
-        for (wanted, kills) in [(json!({"max_kills": 2}), 1), (json!({"kills_wanted": {"Frail Mycena": 2}}), 2)] {
-            let mut game = range(&[[60_000.0, 0.0, 0.0], [100_000.0, 0.0, 0.0]]);
+    async fn a_drill_moves_up_again_after_each_kill() {
+        // Both targets stand out of reach and within twice the reach, so that the drill tries to move up to each, and the
+        // second stands 63 km from where it shoots at the first.
+        for (wanted, kills) in [(json!({"max_kills": 2}), 2), (json!({"kills_wanted": {"Frail Mycena": 2}}), 2)] {
+            let mut game = range(&[[60_000.0, 0.0, 0.0], [60_000.0, 0.0, 50_000.0]]);
             for npc in &mut game.npcs {
                 (npc.hull, npc.seen_s) = (250.0, Some(-10.0));
             }

@@ -391,7 +391,8 @@ pub enum Step {
         max_kills: Option<u32>,
         /// The kinds to shoot at, each with the kills still wanted, as `{"Ostler": 3}`. The drill shoots only at
         /// kinds of which kills are still wanted, of those that `types` names when it names any, and ends once none
-        /// is. It moves up again after each kill.
+        /// is. Ships of kinds that `types` does not name, or without it `kills_wanted`, count as company, as players
+        /// do, so a mixed crowd calls for all its kinds in `types`.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         kills_wanted: BTreeMap<String, u32>,
         /// Whether the drill loots what its kills left, once no target is in reach and before it ends after its
@@ -423,11 +424,13 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_range_m: Option<f64>,
         /// Distance of the farthest target, by default 43 km, short of the 45 km that a slug flies. A drill that
-        /// leaps back from a close target moves up once to one that the game lists out of reach, within
-        /// `move_up_m`: to the one that stands farthest from the other ships, up to this distance, and there to some
-        /// 4 km inside this distance, or halfway to `hop_trigger_m` or `min_range_m` when that is farther, where no
-        /// other ship but a friend's is within this distance or `abort_other_m`. It stops short where the game lists a
-        /// ship that it did not when the ship set out.
+        /// leaps back from a close target moves up, while none that it wants is in reach, to one that the game lists
+        /// out of reach, within `move_up_m`: to the one that stands farthest from the other ships, up to this distance,
+        /// and there to some 4 km inside this distance, or halfway to `hop_trigger_m` or `min_range_m` when that is
+        /// farther, where no other ship but a friend's is within this distance or `abort_other_m`. It tries each
+        /// target once, and again after each kill. It stops short where the game lists a ship that it did not when the
+        /// ship set out, but one of the kinds that it shoots at, and then chooses anew. The log says why it finds no
+        /// place to move up to.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_range_m: Option<f64>,
         /// How far away a target may be that the drill moves up to, by default twice `max_range_m`.

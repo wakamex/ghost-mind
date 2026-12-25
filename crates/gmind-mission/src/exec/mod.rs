@@ -42,7 +42,7 @@ use crate::exec::gun_power::power_gun;
 use crate::exec::repair::repair_hull;
 use crate::runner::RunOptions;
 use crate::safety::{
-    ObservedShipSample, SafetyLimits, SafetySnapshot, SafetyVerdict,
+    NearbyShipSummary, ObservedShipSample, SafetyLimits, SafetySnapshot, SafetyVerdict,
     evaluate_inflight, read_safety_snapshot,
 };
 use anyhow::{Result, bail};
@@ -81,6 +81,13 @@ impl Progress {
     }
 }
 
+/// A flight that ends where the game lists a ship that it did not when the flight set out, by ball id, but an NPC ship
+/// of the `expected` kinds, such as those that a drill shoots at.
+pub(crate) struct Lookout {
+    pub listed: HashSet<String>,
+    pub expected: Vec<String>,
+}
+
 /// Per-run mutable state passed into modular step executors (replacing global statics).
 pub struct ExecContext<'a> {
     pub baseline_hull_damage: f64,
@@ -99,9 +106,8 @@ pub struct ExecContext<'a> {
     /// Consecutive position/distance samples for `speed: null` nearby ships (build 3871971+),
     /// used to verify `parked_ok` without re-sleeping on every poll.
     pub observed_ship_samples: HashMap<String, ObservedShipSample>,
-    /// Ball ids of the ships that the game listed when the step set out on a flight, which ends where the game lists
-    /// another.
-    pub(crate) listed_before: Option<HashSet<String>>,
+    /// What a flight that the step set out on looks out for, when the step asks for that.
+    pub(crate) lookout: Option<Lookout>,
     /// When the step last [read](Self::read) how the ship is.
     looked: Instant,
 }
@@ -117,15 +123,18 @@ impl<'a> ExecContext<'a> {
             looted_last: None,
             thrown: Vec::new(),
             observed_ship_samples: HashMap::new(),
-            listed_before: None,
+            lookout: None,
             looked: Instant::now(),
         }
     }
 
-    /// Whether the game lists a ship in `snap` that it did not when the step set out on its flight.
+    /// Whether the game lists a ship in `snap` that it did not when the step set out on its flight, but an NPC ship of
+    /// a kind that the step expects.
     pub(crate) fn sees_others(&self, snap: &SafetySnapshot) -> bool {
-        let Some(before) = &self.listed_before else { return false };
-        snap.npcs.iter().chain(&snap.all_players).any(|ship| !before.contains(&ship.ball_id))
+        let Some(Lookout { listed, expected }) = &self.lookout else { return false };
+        let is_expected = |ship: &&NearbyShipSummary| expected.iter().any(|kind| kind.eq_ignore_ascii_case(&ship.type_name));
+        let npcs = snap.npcs.iter().filter(|ship| !(ship.npc && is_expected(ship)));
+        npcs.chain(&snap.all_players).any(|ship| !listed.contains(&ship.ball_id))
     }
 
     /// Looks after the ship while a step waits. Ends the step with an error when a stop was asked for,

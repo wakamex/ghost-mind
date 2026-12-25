@@ -618,7 +618,7 @@ pub(crate) async fn fly_into_shade(
 ///   capacitor covers the leg, flies one Leap leg that ends a few km short (`LeapLeg`).
 /// - Re-reads the remaining distance after each leg and finishes the final approach sublight.
 /// - Stops where the game lists a ship that it did not when the step set out, if the step asks for that with
-///   `ExecContext::listed_before`.
+///   `ExecContext::lookout`, and says so with `stopped_short`.
 /// - Refuses a destination beyond `TRAVEL_MAX_M` before moving, and fails when a leg is blocked or the
 ///   last one ends short.
 pub async fn travel_point_multihop(
@@ -710,7 +710,9 @@ async fn travel(
             if let (true, Some(sink)) = (stops_short, &ctx.options.log) {
                 sink.write("decision", "travel_stopped_short", json!({"left_m": dist.round(), "hops": hops}));
             }
-            return Ok(report(&snap, hops, leaps_used, dist));
+            let mut done = report(&snap, hops, leaps_used, dist);
+            done["stopped_short"] = json!(stops_short);
+            return Ok(done);
         }
         ensure_within_travel(dist)?;
         let out = normalize(sub(here, to.center)).unwrap_or_default();
