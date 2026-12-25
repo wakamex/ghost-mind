@@ -43,7 +43,7 @@ use crate::exec::leap::LONGEST_LOOK_M;
 use crate::exec::nav::{NoWay, order_flight, safe_unit_toward, travel_into_reach, travel_point_multihop};
 use crate::exec::route::come_to_rest;
 use crate::fuel::{BINGO_FUEL, compute_fuel_headroom};
-use crate::raid::Raid;
+use crate::raid::{Raid, Target};
 use crate::resolve::parse_vec3;
 use crate::runner::{RunOptions, on_heap};
 use crate::safety::{NearbyShipSummary, SafetySnapshot, list_ships, npcs_in, place_ships};
@@ -112,7 +112,8 @@ pub fn wreck_fd_per_min(type_name: &str, dist_m: f64, cast_over_m: f64) -> f64 {
     yield_fd / (travel_s / 60.0)
 }
 
-/// What the raiders around the ship of `snap`, which is `here`, could do to it at `place`.
+/// What the raiders around the ship of `snap`, which is `here`, could do to it at `place` before a cast got it away. The
+/// way there and the loot take as long as a cast, so what a Leap first would save does not count.
 async fn raid_at(
     client: &mut impl GhostClient,
     snap: &SafetySnapshot,
@@ -128,7 +129,7 @@ async fn raid_at(
             let distance_m = raider.position.map_or(least_m, |at| norm(sub(at, place)));
             NearbyShipSummary { distance_m, ..raider.clone() }
         });
-        snap.raid_by(seen, &ctx.limits)
+        Raid::new(seen, Target { leap_out_mps: None, ..snap.as_target(&ctx.limits) })
     };
     let at_worst = judge(&raiders);
     if !at_worst.must_leave() {
@@ -836,10 +837,10 @@ mod tests {
     async fn a_round_loots_beside_raiders_as_long_as_they_could_not_kill_the_ship() {
         let beside = |km: f64| add(HERE, [0.0, 1_000.0 * km, 0.0]);
         const ALL: [&str; 3] = ["guarded", "beside it", "free"];
-        // Beside a wreck three Shamblers would take some 1,600 of the ship's 2,100 hull points, and four 2,100. By the
+        // Beside a wreck four Shamblers would take some 1,700 of the ship's 2,100 hull points, and five 2,100. By the
         // free one they could do nothing: it is as far from the ship as they are, but on the other side.
         for (shamblers, hit, order, skipped) in
-            [(3, 0.0, &ALL[..], 0), (4, 0.0, &ALL[2..], 2), (2, 500.0, &ALL[..], 0), (2, 1_000.0, &ALL[2..], 2)]
+            [(4, 0.0, &ALL[..], 0), (5, 0.0, &ALL[2..], 2), (2, 1_000.0, &ALL[..], 0), (2, 1_200.0, &ALL[2..], 2)]
         {
             let mut game = LeapGame::new(HERE, [0.0; 3], 0.0);
             let places = ALL.into_iter().zip([30.0, 33.0, -31.0]);
@@ -886,7 +887,7 @@ mod tests {
     }
 
     const HERE: Vec3 = [500_000.0, 0.0, 0.0];
-    const PACK: [(&str, Vec3, Vec3); 4] = [("Shambler", [500_000.0, 30_000.0, 0.0], [0.0; 3]); 4];
+    const PACK: [(&str, Vec3, Vec3); 5] = [("Shambler", [500_000.0, 30_000.0, 0.0], [0.0; 3]); 5];
 
     #[tokio::test(start_paused = true)]
     async fn a_wreck_left_to_raiders_is_looted_once_they_have_moved_on() {

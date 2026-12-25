@@ -2021,8 +2021,8 @@ mod tests {
             game.raiders = kinds.iter().map(|kind| (*kind, place, velocity)).collect();
             game
         };
-        // They could kill a ship with 2,100 hull points from some 17 km.
-        let pack = ["Shambler"; 8];
+        // They could kill a ship with 2,100 hull points from some 23 km, and it gets away best by a cast at once.
+        let pack = ["Wright"; 5];
         // The second time they come that near while the ship is in the Leap to the rock.
         for (place, velocity, flights) in [
             ([440_000.0, 10_000.0, 0.0], [0.0; 3], 0),

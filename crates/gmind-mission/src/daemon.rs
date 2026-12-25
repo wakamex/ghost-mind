@@ -3319,6 +3319,8 @@ mod tests {
                 raid: None,
                 stands_raiders: false,
                 hit_by_another: false,
+                leap_out_mps: None,
+                since_landing_s: None,
                 aggressors: Vec::new(),
             }
         };

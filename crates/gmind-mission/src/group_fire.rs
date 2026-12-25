@@ -31,15 +31,14 @@ use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 /// From the first hit until the ship acts: hits arrive as events, which end every wait.
-const REACT_S: f64 = 1.0;
+pub(crate) const REACT_S: f64 = 1.0;
 /// Until a look shows that someone is coming, when nobody has hit the ship yet.
 const SEE_APPROACH_S: f64 = 2.5;
 /// From the order until the ship is off at Leap speed, turning included: 21 Leaps from rest, all equally
 /// likely. The one in the middle is the usual one.
-const LEAP_STARTS_S: [f64; 21] = [
+pub(crate) const LEAP_STARTS_S: [f64; 21] = [
     3.6, 3.9, 5.0, 5.2, 5.4, 5.8, 5.8, 5.9, 6.0, 6.3, 6.5, 6.6, 6.6, 6.7, 7.0, 7.1, 7.3, 7.9, 8.0, 8.2,
     15.8,
 ];
@@ -76,9 +75,9 @@ fn leap_in_mps(top_mps: f64) -> f64 {
 /// Top speed of the Leap of a ship that is not listed, with two plain boosters, as most have.
 const UNKNOWN_LEAP_MPS: f64 = 2_078.0;
 
-/// How much longer the game holds a ship that landed `since_landing` ago.
-pub(crate) fn hold_left_s(since_landing: Option<Duration>) -> f64 {
-    since_landing.map_or(0.0, |since| (LANDING_HOLD_S - since.as_secs_f64()).max(0.0))
+/// How much longer the game holds a ship that landed so many seconds ago.
+pub(crate) fn hold_left_s(since_landing_s: Option<f64>) -> f64 {
+    since_landing_s.map_or(0.0, |since_s| (LANDING_HOLD_S - since_s).max(0.0))
 }
 
 /// Damage from one laser with the standard lens, hitting every `hit_s`, by `t` seconds after it opens
@@ -649,9 +648,8 @@ mod tests {
 
     #[test]
     fn a_landing_holds_the_ship_for_seven_seconds() {
-        let left = |seconds| hold_left_s(Some(Duration::from_secs(seconds)));
-        assert_eq!((hold_left_s(None), left(20)), (0.0, 0.0));
-        assert!((left(2) - 5.1).abs() < 1e-9);
+        assert_eq!([None, Some(20.0)].map(hold_left_s), [0.0, 0.0]);
+        assert!((hold_left_s(Some(2.0)) - 5.1).abs() < 1e-9);
     }
 
     #[test]

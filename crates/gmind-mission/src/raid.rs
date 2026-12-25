@@ -9,25 +9,34 @@
 //! number of hull points that it may have left. It does so for five equally likely cases, from guns weaker than they look
 //! to stronger ones. The less was seen of a kind, the farther apart these lie.
 //!
-//! Their guns still hit the ship after a Leap, so it gets away from them by cast.
+//! Their guns still reach the ship after a Leap, so it gets away from them by cast. They hit it far less often from
+//! there, though, and a cast takes a while. So the ship Leaps away first when it is likelier to live through both than
+//! through a cast from where it is.
 
+use crate::exec::cast::FORMS_S;
 use crate::exec::repair::{RUN_HP, RUN_S};
-use crate::group_fire::MAX_DEATH_CHANCE;
+use crate::group_fire::{LEAP_STARTS_S, MAX_DEATH_CHANCE, REACT_S, hold_left_s};
 use crate::safety::{LONGEST_BEAM_M, NearbyShipSummary};
+use ghost_world::leap::DEFAULT_ESCAPE_LEAP_DISTANCE_M;
+use ghost_world::shapes::{Vec3, add, scale};
 use serde::Serialize;
 
-/// From a raider's first shot until a cast has taken the ship away: 43 to 48 s in five escapes.
-const CAST_AWAY_S: f64 = 48.0;
-/// By when a run of the repair unit has to end. The transit of the cast cuts it off, and while the cast forms, the
-/// reactor hardly charges the capacitor for another one.
-const REPAIRS_UNTIL_S: f64 = 40.0;
+/// From the decision to cast away until nothing hits the ship any more: 5 to 7 s until the cast charges, 14.4 s of
+/// charge for a place 300 million km away in empty space, and the time in which it forms. In 87 s of transits and
+/// landings raiders fired 3 shots, where 29 were due.
+const CAST_AWAY_S: f64 = 6.0 + 14.4 + FORMS_S;
+/// From a landing until the game takes the next cast: 19.9 to 21.6 s in 94 readings.
+const NEXT_CAST_S: f64 = 20.5;
+/// How much less likely the ship has to die by a Leap first, because that takes it half a minute longer.
+const WORTH_A_LEAP: f64 = 0.01;
 /// How fast raiders who attack come nearer: 40 to 90 m/s.
 const APPROACH_MPS: f64 = 60.0;
 /// Step of the hull points that the ship may have left.
 const STEP_HP: f64 = 10.0;
-/// The middles of five equal shares of all cases, in standard deviations.
-const CASES: [f64; 5] = [-1.28, -0.52, 0.0, 0.52, 1.28];
-/// The same for the damage of a hit, as shares of the usual one.
+/// The middles of five equal shares of all cases, in standard deviations. Neighbours lie apart, because the starts of a
+/// Leap go through them in turn.
+const CASES: [f64; 5] = [0.0, 0.52, 1.28, -1.28, -0.52];
+/// The same shares for the damage of a hit, as shares of the usual one.
 const HITS: [f64; 5] = [0.6, 0.8, 1.0, 1.2, 1.4];
 
 /// The gun of a kind of raider, by what the game told of its shots.
@@ -72,14 +81,57 @@ fn doubt(seen: f64) -> f64 {
     (1.0 + seen).sqrt().recip().exp()
 }
 
-/// The hull that raiders would shoot at.
+/// The ship that raiders would shoot at, and what it has to get away with.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Hull {
-    pub points_left: f64,
+pub struct Target {
+    pub hull_left: f64,
     /// Hull points of the whole ship.
-    pub points: f64,
+    pub hull: f64,
     /// Seconds until a run of the ship's repair unit could have given it points back.
     pub repaired_in_s: Option<f64>,
+    /// How fast a Leap would carry it away on average, in m/s, when one can start now.
+    pub leap_out_mps: Option<f64>,
+    /// How long ago it has landed from a cast. The game holds it for a while then.
+    pub since_landing_s: Option<f64>,
+}
+
+/// How the ship gets away.
+#[derive(Clone, Copy)]
+struct Way {
+    /// In how many seconds a Leap carries it off before its cast, and how fast.
+    leap: Option<(f64, f64)>,
+    /// In how many seconds its cast has formed.
+    gone_s: f64,
+}
+
+impl Way {
+    fn by_cast(target: &Target) -> Self {
+        Self { leap: None, gone_s: next_cast_s(target) + CAST_AWAY_S }
+    }
+
+    /// By a Leap of `mps` that starts `starts_s` after its order, and a cast from where it ends. By then the game takes
+    /// a cast again, even when the ship has only just landed.
+    fn by_leap(target: &Target, mps: f64, starts_s: f64) -> Self {
+        let off_s = hold_left_s(target.since_landing_s) + REACT_S + starts_s;
+        Self { leap: Some((off_s, mps)), gone_s: off_s + DEFAULT_ESCAPE_LEAP_DISTANCE_M / mps + CAST_AWAY_S }
+    }
+
+    /// How far away a raider is then who is `from_m` away now. Nobody knows on which side of the Leap, so it counts as
+    /// abeam of it.
+    fn distance_m(self, from_m: f64, at_s: f64) -> f64 {
+        let flown_m = |(off_s, mps): (f64, f64)| (mps * (at_s - off_s)).clamp(0.0, DEFAULT_ESCAPE_LEAP_DISTANCE_M);
+        (from_m - APPROACH_MPS * at_s).max(0.0).hypot(self.leap.map_or(0.0, flown_m))
+    }
+}
+
+/// In how many seconds the game takes the ship's next cast.
+fn next_cast_s(target: &Target) -> f64 {
+    target.since_landing_s.map_or(0.0, |since_s| (NEXT_CAST_S - since_s).max(0.0))
+}
+
+/// The ways out, each as likely as the others, with a case for each.
+fn with_cases(ways: &[Way]) -> impl Iterator<Item = (Way, f64)> {
+    ways.iter().copied().zip(CASES.into_iter().cycle())
 }
 
 /// A shot of a raider: when, its chance to hit, and the damage of a usual hit.
@@ -90,29 +142,33 @@ struct Shot {
 }
 
 /// The shots that `raider` could fire until the ship is gone, in one of the [`CASES`].
-fn shots(raider: &NearbyShipSummary, case: f64) -> impl Iterator<Item = Shot> {
+fn shots(raider: &NearbyShipSummary, way: Way, case: f64) -> impl Iterator<Item = Shot> {
     let (gun, from_m) = (Gun::of(&raider.type_name), raider.distance_m);
-    (0..(CAST_AWAY_S / gun.every_s).ceil() as u32).map(move |shot| {
+    (0..(way.gone_s / gun.every_s).ceil() as u32).map(move |shot| {
         let at_s = f64::from(shot) * gun.every_s;
-        let (hits, hit_hp) = gun.at((from_m - APPROACH_MPS * at_s).max(0.0), case);
+        let (hits, hit_hp) = gun.at(way.distance_m(from_m, at_s), case);
         Shot { at_s, hits, hit_hp }
     })
 }
 
-/// Hull points that these shots take on average.
-fn expected(shots: impl Iterator<Item = Shot>) -> f64 {
-    shots.map(|shot| shot.hits * shot.hit_hp).sum()
+/// Hull points that `raider` takes on average from a ship that gets away in one of these ways.
+fn usual_damage(raider: &NearbyShipSummary, ways: &[Way]) -> f64 {
+    let shots = with_cases(ways).flat_map(|(way, case)| shots(raider, way, case));
+    shots.map(|shot| shot.hits * shot.hit_hp).sum::<f64>() / ways.len() as f64
 }
 
 /// The chance that `raiders` leave the ship no hull points before it is gone, in one of the [`CASES`].
-fn death_chance(raiders: &[NearbyShipSummary], hull: Hull, case: f64) -> f64 {
+fn death_chance(raiders: &[NearbyShipSummary], target: &Target, way: Way, case: f64) -> f64 {
     let steps = |points: f64| (points / STEP_HP).ceil().max(0.0) as usize;
     // The chance of each number of steps of hull points left. With none left the ship is gone.
-    let mut chances = vec![0.0; steps(hull.points.max(hull.points_left)) + 1];
-    chances[steps(hull.points_left)] = 1.0;
-    let repairs = hull.repaired_in_s.into_iter().flat_map(|first_s| [first_s, first_s + RUN_S]);
-    let repairs = repairs.filter(|ends_s| *ends_s < REPAIRS_UNTIL_S).map(|ends_s| (ends_s, vec![(1.0, -RUN_HP)]));
-    let shots = raiders.iter().flat_map(|raider| shots(raider, case)).map(|Shot { at_s, hits, hit_hp }| {
+    let mut chances = vec![0.0; steps(target.hull.max(target.hull_left)) + 1];
+    chances[steps(target.hull_left)] = 1.0;
+    // A Leap takes the charge that a run needs, and while a cast forms, the reactor hardly gives any.
+    let first_s = target.repaired_in_s.filter(|_| way.leap.is_none());
+    let ends_s = first_s.into_iter().flat_map(|first_s| [first_s, first_s + RUN_S]);
+    let ends_s = ends_s.filter(|ends_s| ends_s - RUN_S < way.gone_s - FORMS_S);
+    let repairs = ends_s.map(|ends_s| (ends_s, vec![(1.0, -RUN_HP)]));
+    let shots = raiders.iter().flat_map(|raider| shots(raider, way, case)).map(|Shot { at_s, hits, hit_hp }| {
         let hit = HITS.iter().map(|share| (hits / HITS.len() as f64, share * hit_hp));
         (at_s, hit.chain([(1.0 - hits, 0.0)]).collect())
     });
@@ -145,8 +201,8 @@ fn is_peaceful(ship: &NearbyShipSummary) -> bool {
 
 /// What a pilot has to know of the ships of the game around: which of them could destroy the ship, and which could be
 /// provoked by a laser.
-pub(crate) fn warnings(npcs: &[NearbyShipSummary], hull: Hull) -> Vec<String> {
-    let raid = Raid::new(npcs.iter().cloned(), hull);
+pub(crate) fn warnings(npcs: &[NearbyShipSummary], target: Target) -> Vec<String> {
+    let raid = Raid::new(npcs.iter().cloned(), target);
     let silphids = listed(npcs.iter().filter(|ship| is_peaceful(ship) && ship.distance_m < LONGEST_BEAM_M));
     let provoked = format!(
         "{silphids} leave a ship alone until a laser touches one of them, but then a Silphid Guard took 2,100 hull \
@@ -162,39 +218,82 @@ fn listed<'a>(ships: impl Iterator<Item = &'a NearbyShipSummary>) -> String {
     ships.collect::<Vec<_>>().join("; ")
 }
 
-/// What the raiders around the ship could do to it before a cast got it away, if they all attacked now. Silphids that
-/// leave it alone are none.
+/// What the raiders around the ship could do to it before it got away, if they all attacked now. Silphids that leave it
+/// alone are none.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Raid {
-    /// Those who would do a point of damage or more on average, nearest first.
+    /// Those who would do a point of damage or more on average to a ship that casts at once, nearest first.
     pub raiders: Vec<NearbyShipSummary>,
     /// Hull points that they would take together on average.
     pub damage: f64,
     pub hull_left: f64,
     pub death_chance: f64,
+    /// Whether the ship is better off when it Leaps away before it casts. The other numbers count for that then.
+    pub leap_first: bool,
+    /// In how many seconds the ship is usually gone.
+    pub gone_s: f64,
 }
 
 impl Raid {
-    pub fn new(raiders: impl Iterator<Item = NearbyShipSummary>, hull: Hull) -> Self {
-        let mean = |of: &dyn Fn(f64) -> f64| CASES.into_iter().map(of).sum::<f64>() / CASES.len() as f64;
-        let damage_by = |raider: &NearbyShipSummary| mean(&|case| expected(shots(raider, case)));
-        let mut raiders: Vec<_> = raiders.filter(|raider| !is_peaceful(raider) && damage_by(raider) >= 1.0).collect();
+    pub fn new(raiders: impl Iterator<Item = NearbyShipSummary>, target: Target) -> Self {
+        let by_cast = [Way::by_cast(&target); CASES.len()];
+        let counts = |raider: &NearbyShipSummary| !is_peaceful(raider) && usual_damage(raider, &by_cast) >= 1.0;
+        let mut raiders: Vec<_> = raiders.filter(counts).collect();
         raiders.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
-        let death_chance = if raiders.is_empty() { 0.0 } else { mean(&|case| death_chance(&raiders, hull, case)) };
-        Self { damage: raiders.iter().map(damage_by).sum(), death_chance, hull_left: hull.points_left, raiders }
+        let casts = Self::by(raiders, &target, &by_cast);
+        let mps = target.leap_out_mps.filter(|_| casts.is_worth_a_leap());
+        let leaps = mps.map(|mps| {
+            let by_leap = LEAP_STARTS_S.map(|starts_s| Way::by_leap(&target, mps, starts_s));
+            Self { leap_first: true, ..Self::by(casts.raiders.clone(), &target, &by_leap) }
+        });
+        leaps.filter(|leaps| leaps.death_chance + WORTH_A_LEAP < casts.death_chance).unwrap_or(casts)
+    }
+
+    /// The same for a ship that gets away in one of these ways.
+    fn by(raiders: Vec<NearbyShipSummary>, target: &Target, ways: &[Way]) -> Self {
+        let chance = |(way, case)| if raiders.is_empty() { 0.0 } else { death_chance(&raiders, target, way, case) };
+        Self {
+            damage: raiders.iter().map(|raider| usual_damage(raider, ways)).sum(),
+            hull_left: target.hull_left,
+            death_chance: with_cases(ways).map(chance).sum::<f64>() / ways.len() as f64,
+            leap_first: false,
+            gone_s: ways[ways.len() / 2].gone_s,
+            raiders,
+        }
     }
 
     pub fn must_leave(&self) -> bool {
         self.death_chance > MAX_DEATH_CHANCE
     }
 
+    /// Whether these raiders are dangerous enough for the ship to ask whether it can Leap.
+    pub(crate) fn is_worth_a_leap(&self) -> bool {
+        self.death_chance > WORTH_A_LEAP
+    }
+
+    /// The middle of the raiders whose places are known, by how hard each still hits a ship that has Leapt away.
+    /// Straight away from there the ship leaves them the farthest behind.
+    pub(crate) fn middle(&self) -> Option<Vec3> {
+        let by_cast = [Way::by_cast(&Target::default()); CASES.len()];
+        let strength = |raider: &NearbyShipSummary| {
+            let distance_m = DEFAULT_ESCAPE_LEAP_DISTANCE_M;
+            usual_damage(&NearbyShipSummary { distance_m, ..raider.clone() }, &by_cast)
+        };
+        let known = || self.raiders.iter().filter_map(|raider| Some((raider.position?, strength(raider))));
+        let all: f64 = known().map(|(_, strength)| strength).sum();
+        (all > 0.0).then(|| known().fold([0.0; 3], |sum, (at, strength)| add(sum, scale(at, strength / all))))
+    }
+
     /// The numbers in words, for a refusal.
     pub fn reason(&self) -> String {
         format!(
-            "if every raider attacked now ({}), the ship would take some {:.0} damage on {:.0} hull points in the {CAST_AWAY_S:.0} s until a cast has taken it away ({:.0}% chance of dying)",
+            "if every raider attacked now ({}), the ship would take some {:.0} damage on {:.0} hull points in the \
+             {:.0} s until {} it away ({:.0}% chance of dying)",
             listed(self.raiders.iter()),
             self.damage,
             self.hull_left,
+            self.gone_s,
+            if self.leap_first { "a Leap and then a cast have taken" } else { "a cast has taken" },
             100.0 * self.death_chance,
         )
     }
@@ -216,9 +315,19 @@ mod tests {
         raiders.iter().map(raider).collect()
     }
 
-    /// What these raiders could do to a whole ship with so many hull points and no repair unit.
-    fn raid(kinds: &[(&str, f64)], points: f64) -> Raid {
-        Raid::new(raiders(kinds).into_iter(), Hull { points_left: points, points, repaired_in_s: None })
+    /// A whole ship with so many hull points, no repair unit and no Leap.
+    fn ship(hull: f64) -> Target {
+        Target { hull_left: hull, hull, ..Target::default() }
+    }
+
+    /// What these raiders could do to such a ship.
+    fn raid(kinds: &[(&str, f64)], hull: f64) -> Raid {
+        Raid::new(raiders(kinds).into_iter(), ship(hull))
+    }
+
+    /// The same for a ship whose Leap can carry it off at 4 km/s.
+    fn raid_before_a_leap(kinds: &[(&str, f64)], hull: f64) -> Raid {
+        Raid::new(raiders(kinds).into_iter(), Target { leap_out_mps: Some(4_000.0), ..ship(hull) })
     }
 
     /// The fight that cost the most in eight days of logs: 1,535 hull points in 48 s.
@@ -237,9 +346,9 @@ mod tests {
 
     #[test]
     fn raiders_are_expected_to_do_what_they_did_in_the_logs() {
-        // Some shots of the second fight were still to come when the ship was gone.
-        for (kinds, took) in [(&WORST[..], 1_535.0), (&AT_THE_DRILL[..], 901.0)] {
-            let expected = raid(kinds, 3_850.0).damage;
+        for (kinds, within_s, took) in [(&WORST[..], 48.0, 1_535.0), (&AT_THE_DRILL[..], 46.0, 901.0)] {
+            let by_then = [Way { leap: None, gone_s: within_s }; CASES.len()];
+            let expected = Raid::by(raiders(kinds), &ship(3_850.0), &by_then).damage;
             assert!((0.85..1.15).contains(&(expected / took)), "{expected:.0} for {took}");
         }
     }
@@ -248,26 +357,75 @@ mod tests {
     fn a_ship_stays_beside_raiders_who_could_not_kill_it_and_leaves_when_its_hull_is_down() {
         let chance = |kinds: &[(&str, f64)], points| (100.0 * raid(kinds, points).death_chance).round();
         let chances = |kinds: &[(&str, f64)]| [3_850.0, 2_100.0, 1_000.0, 500.0].map(|points| chance(kinds, points));
-        assert_eq!([chances(&AT_THE_DRILL), chances(&WORST)], [[0.0, 0.0, 25.0, 77.0], [0.0, 1.0, 100.0, 100.0]]);
+        assert_eq!([chances(&AT_THE_DRILL), chances(&WORST)], [[0.0, 0.0, 12.0, 62.0], [0.0, 0.0, 93.0, 100.0]]);
         // Twice as many are more than twice as deadly.
         let twice: Vec<_> = AT_THE_DRILL.iter().chain(&AT_THE_DRILL).copied().collect();
-        assert_eq!(chance(&twice, 2_100.0), 21.0);
-        // The most beside whom a ship with 2,100 points stays, and how near four Shamblers may come.
+        assert_eq!(chance(&twice, 1_000.0), 64.0);
+        // The most beside whom a ship with 2,100 points stays, and how near five Shamblers may come.
         let leaves = |kind, km, number| raid(&vec![(kind, km); number], 2_100.0).must_leave();
         for (kind, km, most) in
-            [("Frail Mycena", 0.0, 11), ("Shambler", 0.0, 3), ("Shambler", 7.0, 3), ("Shambler", 8.0, 4)]
+            [("Frail Mycena", 0.0, 13), ("Shambler", 0.0, 4), ("Shambler", 6.0, 4), ("Shambler", 7.0, 5)]
         {
             assert_eq!([most, most + 1].map(|number| leaves(kind, km, number)), [false, true], "{kind} from {km} km");
         }
     }
 
     #[test]
+    fn a_ship_leaps_away_before_it_casts_where_it_is_likelier_to_live_through_that() {
+        let wrights = [("Wright", 5.0); 6];
+        for (kinds, hull, by_cast, leap_first, chance) in [
+            // Out of reach of those beside it.
+            (&WORST[..], 1_000.0, 93.0, true, 1.0),
+            (&[("Frail Mycena", 0.0); 16], 2_100.0, 99.0, true, 0.0),
+            (&AT_THE_DRILL, 1_000.0, 12.0, true, 9.0),
+            // Guns that reach just as far hit it for longer, which matters less the surer they are to kill it at once.
+            (&wrights[..5], 2_100.0, 19.0, false, 19.0),
+            (&wrights, 2_100.0, 79.0, true, 60.0),
+            // Where a Leap helps little or not at all, the ship saves the time.
+            (&AT_THE_DRILL, 1_300.0, 2.0, false, 2.0),
+            (&WORST, 3_850.0, 0.0, false, 0.0),
+        ] {
+            let raids = [raid(kinds, hull), raid_before_a_leap(kinds, hull)];
+            let found = raids.map(|raid| (raid.leap_first, (100.0 * raid.death_chance).round()));
+            assert_eq!(found, [(false, by_cast), (leap_first, chance)], "{kinds:?} on {hull} points");
+        }
+    }
+
+    #[test]
+    fn a_ship_that_has_just_landed_can_neither_cast_nor_leap_at_once() {
+        for (since_s, by_cast, by_leap) in
+            [(None, 12.0, 9.0), (Some(0.0), 42.0, 16.0), (Some(10.0), 26.0, 9.0), (Some(20.5), 12.0, 9.0)]
+        {
+            let chance = |leap_out_mps| {
+                let target = Target { leap_out_mps, since_landing_s: since_s, ..ship(1_000.0) };
+                (100.0 * Raid::new(raiders(&AT_THE_DRILL).into_iter(), target).death_chance).round()
+            };
+            assert_eq!([None, Some(4_000.0)].map(chance), [by_cast, by_leap], "{since_s:?} s after the landing");
+        }
+    }
+
+    #[test]
+    fn the_middle_of_raiders_is_nearer_to_those_whose_guns_reach_farther() {
+        let place = |raid: &Raid, places: &[Option<Vec3>]| {
+            let raiders = raid.raiders.iter().cloned().zip(places);
+            let raiders = raiders.map(|(raider, position)| NearbyShipSummary { position: *position, ..raider });
+            Raid { raiders: raiders.collect(), ..raid.clone() }.middle().map(|at| at.map(f64::round))
+        };
+        let (here, there) = (Some([0.0; 3]), Some([20_000.0, 0.0, 0.0]));
+        let alike = raid(&[("Caird", 1.0), ("Caird", 2.0), ("Caird", 3.0)], 2_100.0);
+        assert_eq!(place(&alike, &[here, there, None]), Some([10_000.0, 0.0, 0.0]));
+        assert_eq!(place(&alike, &[None; 3]), None);
+        let unlike = raid(&[("Caird", 1.0), ("Wright", 2.0)], 2_100.0);
+        assert_eq!(place(&unlike, &[here, there]), Some([19_351.0, 0.0, 0.0]));
+    }
+
+    #[test]
     fn a_shot_misses_more_often_from_farther_away_and_from_a_smaller_gun() {
         let damage = |kind, km| raid(&[(kind, km)], 2_100.0).damage.round();
         let from = [0.0, 5.0, 10.0, 20.0, 40.0, 80.0];
-        assert_eq!(from.map(|km| damage("Caird", km)), [210.0, 189.0, 131.0, 56.0, 17.0, 4.0]);
+        assert_eq!(from.map(|km| damage("Caird", km)), [180.0, 160.0, 111.0, 47.0, 14.0, 4.0]);
         let kinds = ["Frail Mycena", "Caird", "Wright", "Mycena"];
-        assert_eq!(kinds.map(|kind| damage(kind, 20.0)), [2.0, 56.0, 420.0, 254.0]);
+        assert_eq!(kinds.map(|kind| damage(kind, 20.0)), [1.0, 47.0, 335.0, 216.0]);
         // Who would not do a point of damage is no raider to count.
         assert!(raid(&[("Frail Mycena", 60.0), ("Shambler", 600.0)], 100.0).raiders.is_empty());
     }
@@ -279,29 +437,36 @@ mod tests {
         // Hardly less damage is expected of a pack that nobody knows, but it is far more likely to kill.
         let packs = [("Shambler", 4.0), ("Mycena", 0.0)].map(|raider| raid(&[raider; 3], 2_100.0));
         let found = packs.map(|raid| (raid.damage.round(), (100.0 * raid.death_chance).round()));
-        assert_eq!(found, [(1_467.0, 0.0), (1_412.0, 20.0)]);
+        assert_eq!(found, [(1_155.0, 0.0), (1_210.0, 20.0)]);
     }
 
     #[test]
     fn a_run_of_the_repair_unit_gives_points_back_when_it_ends_in_time() {
         let chance = |repaired_in_s| {
-            let hull = Hull { points_left: 800.0, points: 3_850.0, repaired_in_s };
-            (100.0 * Raid::new(raiders(&AT_THE_DRILL).into_iter(), hull).death_chance).round()
+            let target = Target { hull_left: 800.0, repaired_in_s, ..ship(3_850.0) };
+            (100.0 * Raid::new(raiders(&AT_THE_DRILL).into_iter(), target).death_chance).round()
         };
-        assert_eq!([None, Some(39.0), Some(30.0), Some(14.0)].map(chance), [44.0, 26.0, 22.0, 6.0]);
+        // No run begins once the cast forms, 20.4 s after the decision.
+        assert_eq!([None, Some(34.5), Some(34.3), Some(14.0)].map(chance), [26.0, 26.0, 20.0, 2.0]);
         // A whole hull takes no points, so there only the second run counts.
-        let chance = |points| {
-            let hull = Hull { points_left: 500.0, points, repaired_in_s: Some(-1.0) };
-            (100.0 * Raid::new(raiders(&AT_THE_DRILL).into_iter(), hull).death_chance).round()
+        let chance = |hull| {
+            let target = Target { hull_left: 500.0, repaired_in_s: Some(-1.0), ..ship(hull) };
+            (100.0 * Raid::new(raiders(&AT_THE_DRILL).into_iter(), target).death_chance).round()
         };
-        assert_eq!([3_850.0, 500.0].map(chance), [19.0, 54.0]);
+        assert_eq!([3_850.0, 500.0].map(chance), [7.0, 30.0]);
+        // A Leap takes the charge that a run needs.
+        let chance = |repaired_in_s| {
+            let target = Target { hull_left: 700.0, repaired_in_s, leap_out_mps: Some(4_000.0), ..ship(3_850.0) };
+            (100.0 * Raid::new(raiders(&WORST).into_iter(), target).death_chance).round()
+        };
+        assert_eq!([None, Some(14.0)].map(chance), [17.0; 2]);
     }
 
     #[test]
     fn a_run_of_the_repair_unit_waits_for_its_charge() {
         let none = json!({});
         for (charge_mj, has_repair_unit, chance) in
-            [(250.0, true, 6.0), (170.0, true, 22.0), (0.0, true, 44.0), (250.0, false, 44.0)]
+            [(250.0, true, 2.0), (170.0, true, 19.0), (0.0, true, 26.0), (250.0, false, 26.0)]
         {
             let mut vitals = json!({"hull_hp": 3_850.0, "hull_damage": 3_050.0, "capacitor_capacity": 250.0});
             vitals["capacitor"] = json!(charge_mj);
@@ -320,25 +485,27 @@ mod tests {
         }
         for (attacking_me, targeting_me) in [(true, false), (false, true)] {
             let guard = NearbyShipSummary { attacking_me, targeting_me, ..raiders(&guards)[0].clone() };
-            let hull = Hull { points_left: 3_850.0, points: 3_850.0, repaired_in_s: None };
             // It took 2,100 hull points in 15 s.
-            let raid = Raid::new([guard].into_iter(), hull);
-            assert!(raid.must_leave() && raid.damage > 5_000.0, "{raid:?}");
+            let raid = Raid::new([guard].into_iter(), ship(3_850.0));
+            assert!(raid.must_leave() && raid.damage > 4_500.0, "{raid:?}");
         }
     }
 
     #[test]
     fn the_reason_tells_who_how_much_and_how_likely() {
-        let reason = raid(&[("Shambler", 7.0), ("Frail Mycena", 0.8)], 600.0).reason();
-        let told = "if every raider attacked now (\"Frail Mycena\" 0.8 km; \"Shambler\" 7.0 km), the ship would take some 554 \
-                    damage on 600 hull points in the 48 s until a cast has taken it away (41% chance of dying)";
-        assert_eq!(reason, told);
+        let two = [("Shambler", 7.0), ("Frail Mycena", 0.8)];
+        let who = "if every raider attacked now (\"Frail Mycena\" 0.8 km; \"Shambler\" 7.0 km), the ship would take some";
+        let by_cast = "439 damage on 600 hull points in the 39 s until a cast has taken it away (13% chance of dying)";
+        assert_eq!(raid(&two, 600.0).reason(), format!("{who} {by_cast}"));
+        let by_leap = "165 damage on 600 hull points in the 62 s until a Leap and then a cast have taken it away \
+                       (0% chance of dying)";
+        assert_eq!(raid_before_a_leap(&two, 600.0).reason(), format!("{who} {by_leap}"));
     }
 
     #[test]
     fn a_pilot_is_warned_of_raiders_who_could_destroy_the_ship_and_of_silphids_that_a_laser_could_reach() {
-        let hull = Hull { points_left: 900.0, points: 2_100.0, repaired_in_s: None };
-        let warned = |npcs: &[(&str, f64)]| warnings(&raiders(npcs), hull);
+        let hurt = Target { hull_left: 900.0, ..ship(2_100.0) };
+        let warned = |npcs: &[(&str, f64)]| warnings(&raiders(npcs), hurt);
         assert!(warned(&[("Frail Mycena", 3.0), ("Silphid", 15.1)]).is_empty());
         let silphids = [("Silphid Guard", 0.126), ("Silphid", 14.0)];
         let raiders = [("Shambler", 1.0), ("Watcher", 1.5), ("Shambler", 2.0)];

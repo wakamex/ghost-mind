@@ -484,15 +484,15 @@ mod tests {
             game.ship.hull_damage = 100.0;
             // At first nobody is near enough to do a point of damage.
             let coming = |y_m| ("Shambler", [500_000.0, y_m, 0.0], [0.0, -2_800.0, 0.0]);
-            game.raiders = [vec![coming(300_000.0)], vec![coming(330_000.0); 5]].concat();
+            game.raiders = [vec![coming(300_000.0)], vec![coming(330_000.0); 11]].concat();
             let limits = SafetyLimits { flee_raiders, ..SafetyLimits::default() };
             let verdicts = decisions(game, &limits, "raid").await;
             assert!(verdicts.iter().all(|v| v["hull_left"] == 2_000.0), "{verdicts:?}");
-            let verdicts: Vec<_> = verdicts
-                .iter()
-                .map(|v| (v["verdict"].as_str().unwrap(), v["raiders"].as_array().unwrap().len()))
-                .collect();
-            assert_eq!(verdicts, if flee_raiders { vec![("stay", 1), ("stay", 6), ("leave", 6)] } else { vec![] });
+            let told = |v: &Value| (v["raiders"].as_array().unwrap().len(), v["leap_first"] == true, v["verdict"].clone());
+            let verdicts: Vec<_> = verdicts.iter().map(told).collect();
+            let expected = [(1, false, "stay"), (12, false, "stay"), (12, true, "stay"), (12, true, "leave")]
+                .map(|(raiders, leap_first, verdict)| (raiders, leap_first, json!(verdict)));
+            assert_eq!(verdicts, if flee_raiders { &expected[..] } else { &[] });
         }
     }
 

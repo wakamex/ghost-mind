@@ -789,6 +789,8 @@ pub struct EscapeMode {
     pub from_someone: bool,
     /// Whether the last Leap of the escape is not over yet. The ship may still coast.
     pub is_leaping: bool,
+    /// Whether it still turns the ship onto its line or drives it.
+    pub is_driven: bool,
     /// Whether a Leap has taken the ship away since it was last attacked.
     pub has_fled: bool,
     /// Whether it did, and to where the ship is safe but for the damage it has taken, with no shade to go to.
@@ -915,9 +917,10 @@ impl EscapeMode {
                 ),
             };
             // Players who do nothing only interrupt a goal.
-            let steps_aside = world.ws.threats.leap_first && !is_attacked;
+            let raiders_only = world.ws.threats.npc_fire_only;
+            let steps_aside = world.ws.threats.leap_first && !raiders_only && !is_attacked;
             self.stepped_aside |= steps_aside;
-            self.from_someone |= steps_aside || is_attacked;
+            self.from_someone |= steps_aside || is_attacked || (raiders_only && world.ws.threats.known_hostile_evade);
             let is_recov = options.auto_resume && (!drops_mission || steps_aside);
             if !self.active {
                 self.active = true;
@@ -998,7 +1001,9 @@ impl EscapeMode {
                 self.gun_out = true;
             }
             let certified_duel = certified_duel.filter(|_| !(aimed && self.gun_out));
+            // The estimate for raiders counts on the whole Leap. The cast can charge as soon as the ship only coasts.
             let want_cast = certified_duel.is_none()
+                && !(raiders_only && self.is_driven)
                 && world.now_ms >= self.cast_backoff_until_ms
                 && should_cast_for_escape(
                     &world.ws,
@@ -1304,6 +1309,7 @@ impl EscapeMode {
             blocked.insert(ResourceSlot::HullMotion);
             blocked.insert(ResourceSlot::MinerOrWeapon);
             blocked.insert(ResourceSlot::CastSlot);
+            blocked.insert(ResourceSlot::CargoTransfer);
             // Whether a way into shade leads past those it left shows only from where its Leap has brought it.
             if (world.ws.leaping || self.is_leaping) && !ends_anywhere {
                 return EscapeTick::Active {
@@ -2675,25 +2681,24 @@ pub(crate) mod tests {
         };
         let options = RunOptions::default();
         let escape = EscapeMode { active: true, recoverable: true, ..EscapeMode::default() };
-        let mut waits = escape.clone();
-        match waits.tick(&speed_after(5_900.0), 0.0, &options) {
-            EscapeTick::Active { proposals, .. } => assert!(proposals.is_empty(), "{proposals:?}"),
-            over => panic!("the ship still flies: {over:?}"),
-        }
-        // It may only be passing through a shade, on its way to one in which it stays.
-        for (flies_there, orders) in [(true, 0), (false, 1)] {
-            let last_escape_fly = flies_there.then_some(([10_000.0, 0.0, 0.0], 0));
-            let mut passes = EscapeMode { last_escape_fly, ..escape.clone() };
-            match passes.tick(&speed_after(60.0), 0.0, &options) {
-                EscapeTick::Active { proposals, .. } => assert_eq!(proposals.len(), orders, "{proposals:?}"),
-                over => panic!("the ship still coasts: {over:?}"),
+        // What the escape orders, while no goal may take the ship elsewhere.
+        let orders = |escape: &mut EscapeMode, speed_mps| match escape.tick(&speed_after(speed_mps), 0.0, &options) {
+            EscapeTick::Active { proposals, blocked_slots, .. } => {
+                let moving = [ResourceSlot::HullMotion, ResourceSlot::CastSlot, ResourceSlot::CargoTransfer];
+                assert!(moving.iter().all(|slot| slot.moves_ship() && blocked_slots.contains(slot)), "{blocked_slots:?}");
+                proposals.len()
             }
+            over => panic!("the ship still flies: {over:?}"),
+        };
+        let mut waits = escape.clone();
+        assert_eq!(orders(&mut waits, 5_900.0), 0);
+        // It may only be passing through a shade, on its way to one in which it stays.
+        for (flies_there, stops) in [(true, 0), (false, 1)] {
+            let last_escape_fly = flies_there.then_some(([10_000.0, 0.0, 0.0], 0));
+            assert_eq!(orders(&mut EscapeMode { last_escape_fly, ..escape.clone() }, 60.0), stops, "{flies_there}");
         }
-        let mut turns = EscapeMode { is_leaping: true, ..escape.clone() };
-        match turns.tick(&speed_after(15.0), 0.0, &options) {
-            EscapeTick::Active { proposals, .. } => assert!(proposals.is_empty(), "{proposals:?}"),
-            over => panic!("the ship still turns for its Leap: {over:?}"),
-        }
+        // It still turns for its Leap.
+        assert_eq!(orders(&mut EscapeMode { is_leaping: true, ..escape.clone() }, 15.0), 0);
         let at_rest = waits.tick(&speed_after(15.0), 0.0, &options);
         assert!(matches!(at_rest, EscapeTick::Resolved { .. }), "{at_rest:?}");
         // A goal that flies on takes the ship over at any speed.
@@ -2785,6 +2790,23 @@ pub(crate) mod tests {
             let tick = EscapeMode::default().tick(&world, 0.0, &RunOptions::default());
             let EscapeTick::Active { reason, .. } = tick else { panic!("{tick:?}") };
             assert_eq!(reason, why);
+        }
+    }
+
+    #[test]
+    fn an_escape_keeps_away_from_raiders_whom_it_has_to_leave() {
+        let mut world = hot_world();
+        let best_backup = evaluate_backup_decision(&world.ws).1.unwrap();
+        world.chain_state = ChainState::Closed { best_backup, reason: String::new() };
+        // From the heat alone, beside raiders who could not kill the ship, and from some who could.
+        for (raiders, could_kill) in [(false, false), (true, false), (true, true)] {
+            let threats = &mut world.ws.threats;
+            (threats.npc_fire_only, threats.known_hostile_evade, threats.leap_first) = (raiders, could_kill, could_kill);
+            let mut escape = EscapeMode::default();
+            escape.tick(&world, 0.0, &RunOptions::default());
+            assert!(escape.active && escape.from_someone == could_kill, "{raiders} {could_kill}");
+            // Only from players who do nothing does it step aside, which a goal outlives.
+            assert!(!escape.stepped_aside, "{raiders} {could_kill}");
         }
     }
 
@@ -3114,6 +3136,8 @@ pub(crate) mod tests {
             raid: None,
             stands_raiders: false,
             hit_by_another: false,
+            leap_out_mps: None,
+            since_landing_s: None,
             aggressors: Vec::new(),
         };
         let world1 = ArbiterWorld {
@@ -3239,6 +3263,8 @@ pub(crate) mod tests {
             raid: None,
             stands_raiders: false,
             hit_by_another: false,
+            leap_out_mps: None,
+            since_landing_s: None,
             aggressors: Vec::new(),
         };
 

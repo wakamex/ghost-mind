@@ -7,7 +7,7 @@ use crate::daemon::{
 };
 use crate::exec::gun_game::{Gun, Npc};
 use crate::exec::leap::ACROSS_THE_NOSE;
-use crate::exec::leap_game::{Change, Changes, LeapGame, PRINTER_ID, RepairUnit, heard, listen};
+use crate::exec::leap_game::{CAST_S, Change, Changes, LeapGame, PRINTER_ID, RepairUnit, heard, listen};
 use crate::mission::{Mission, declared};
 use crate::overlay::LocalOverlay;
 use crate::plan::{ExecutionPlan, apply_plan, build_plan};
@@ -15,7 +15,7 @@ use crate::runner::{RunReport, run_mission, run_missions};
 use crate::stack::{StackedMission, load_stacked_missions_from_file, merge_mission_stack};
 use crate::step::parse_mission_str;
 use crate::telemetry::LoggingClient;
-use ghost_world::shapes::{add, normalize, scale};
+use ghost_world::shapes::{add, dot, normalize, scale};
 use gmind_client::{GameError, MockClient};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -90,7 +90,7 @@ async fn the_wait_for_the_next_tick_ends_with_an_event_or_with_the_leap() {
 
     let started = Instant::now();
     let leg = LeapLeg::toward(&mut client, json!(1), [0.0; 3], 0.0, &RunOptions::default()).await;
-    let leap = LeapUnderWay { goal_id: "flight".into(), leg, due: started + tick / 2 };
+    let leap = LeapUnderWay { goal_id: "flight".into(), leg, coasts: false, due: started + tick / 2 };
     let leap = leap.look(&mut client, &options).await;
     assert_eq!(looks(&client), 0, "it looked before the look was due");
 
@@ -2327,7 +2327,7 @@ async fn the_ship_gets_away_while_the_game_still_works_on_an_order() {
 /// Raiders who could kill the ship are beside it from this time on, for 100 s.
 fn strong_raiders_come(at_s: f64) -> Vec<(f64, Change)> {
     vec![
-        (at_s, |game| game.raiders = vec![("Shambler", game.position, [0.0; 3]); 6]),
+        (at_s, |game| game.raiders = vec![("Shambler", game.position, [0.0; 3]); 12]),
         (at_s + 100.0, |game| game.raiders.clear()),
     ]
 }
@@ -2338,19 +2338,38 @@ async fn a_ship_that_takes_or_loots_gets_away_from_raiders_who_could_destroy_it(
         (json!({"do": "take_nearby", "type": "Silicate Ore", "count": 12}), "takes"),
         (json!({"do": "loot_nearby"}), "loots"),
     ] {
-        // Without an attack, before it begins and while it is at it.
-        for at_s in [0.0, 12.0] {
+        let steps = json!([step]).to_string();
+        let begin = || {
             let mut game = game_beside_a_rock();
             game.fit_cast_gear();
             let beside = |m: f64| add(game.position, [0.0, 0.0, m]);
             let wrecks = ["a", "b", "c", "d", "e", "f", "g"].into_iter().zip(2..);
             game.wrecks = wrecks.map(|(id, n)| (id, "Wreck", beside(800.0 * f64::from(n)))).collect();
             game.loose = (0..20).map(|n| (format!("piece-{n}"), 3.0, beside(800.0))).collect();
+            game
+        };
+        // From eight it would get away once they attack, so it goes on beside them and does not ask where they are.
+        let mut asked = vec![];
+        for raiders in [0, 8] {
+            let mut game = begin();
+            game.raiders = vec![("Shambler", game.position, [0.0; 3]); raiders];
+            let (_, log) = watch_game(&mut game, &format!("{does}_beside_{raiders}"), 60, Some(&steps)).await;
+            assert_eq!((escapes(&log).len(), named(&log, "mission_done").len()), (0, 1), "{does}: {log:#?}");
+            asked.push(game.calls["get_direction"]);
+        }
+        assert!(asked[1] < asked[0] + 8, "{does}: {asked:?}");
+        // Without an attack, before it begins and while it is at it.
+        for at_s in [0.0, 12.0] {
+            let mut game = begin();
             game.later = strong_raiders_come(at_s);
-            let (_, log) = watch_game(&mut game, &format!("{does}_{at_s}"), 60, Some(&json!([step]).to_string())).await;
+            let begins = game.position;
+            let (_, log) = watch_game(&mut game, &format!("{does}_{at_s}"), 60, Some(&steps)).await;
             let away = escapes(&log);
             assert!(away.first().is_some_and(|away| (at_s..at_s + 4.0).contains(&away.start)), "{does}: {away:?}");
-            assert_eq!(game.casts.len(), 1, "{does} from {at_s} s on");
+            // A Leap is enough, because they have not attacked and could not kill the ship from there. It does not pass
+            // near them again on its way into shade.
+            let far_m = norm(sub(game.position, begins));
+            assert!(game.casts.is_empty() && far_m > 30_000.0, "{does} from {at_s} s on: {far_m:.0} m away");
         }
     }
 }
@@ -2852,6 +2871,34 @@ async fn a_ship_with_nothing_to_get_away_with_goes_on_among_strangers() {
     }
 }
 
+/// Raiders who hit the ship less often from farther away are left by Leap before the cast, unless the ship would live
+/// through that as well. The cast begins as soon as the Leap is let go of. The list of ships does not tell of their first
+/// shot who fired it.
+#[tokio::test(start_paused = true)]
+async fn a_ship_leaps_away_from_raiders_before_it_casts_when_it_would_hardly_live_through_the_cast() {
+    const HERE: Vec3 = [600_000.0, 0.0, 0.0];
+    let place = add(HERE, [0.0, 2_000.0, 0.0]);
+    for (tag, raiders, hull_damage, leaps) in [
+        ("few", vec![("Shambler", place, [0.0; 3]); 2], 0.0, 0),
+        ("pack", vec![("Shambler", place, [0.0; 3]); 5], 0.0, 1),
+        // These would still be likely to destroy it from where the Leap is let go of, but by then it is fastest to cast.
+        ("far_guns", vec![("Ostler", place, [0.0; 3]); 6], 1_200.0, 1),
+    ] {
+        let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
+        game.fit_cast_gear();
+        (game.raiders, game.ship.hull_damage) = (raiders, hull_damage);
+        game.hits = vec![(5.0, 41.0)];
+        let (_, log) = watch_game(&mut game, tag, 90, Some(r#"[{"do": "wait", "seconds": 60}]"#)).await;
+        assert_eq!((game.engaged.len(), game.casts.len()), (leaps, 1), "{tag}: {:?}", named(&log, "arbiter"));
+        let Some((released_s, at)) = game.released.first() else { continue };
+        let (flown, from_them) = (sub(*at, HERE), sub(HERE, place));
+        let ahead = dot(flown, from_them) / norm(flown) / norm(from_them);
+        assert!(norm(flown) > 20_000.0 && ahead > 0.7, "{tag}: {:.0} m away, {ahead:.2} straight", norm(flown));
+        let cast_s = game.landed_s - CAST_S - released_s;
+        assert!((0.0..8.0).contains(&cast_s), "{tag}: cast {cast_s:.1} s after the release");
+    }
+}
+
 /// A ship in a wide shadow with a gun, not fully charged, and a raider 14 km away that attacks it from 5 s on and hits it
 /// three times.
 fn game_beside_a_raider() -> LeapGame {
@@ -2922,14 +2969,14 @@ async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_th
     let unnamed_hit_alone = |game: &mut LeapGame| {
         game.later = vec![(6.0, |game| game.tell_of_hit("9 from Some object - Grazes"))];
     };
-    // They could kill the ship from up to 17 km away, but do not attack it.
+    // They could kill the ship from up to 23 km away, but do not attack it.
     let add_strong_raiders = |game: &mut LeapGame| {
-        game.raiders = vec![("Shambler", [500_000.0, 10_000.0, 0.0], [0.0; 3]); 8];
+        game.raiders = vec![("Wright", [500_000.0, 10_000.0, 0.0], [0.0; 3]); 5];
     };
     // These do, also once a Leap has brought it farther away.
     let add_strong_attackers = |game: &mut LeapGame| {
-        game.raiders = vec![("Shambler", [500_000.0, 10_000.0, 0.0], [0.0; 3]); 8];
-        (game.attackers, game.npcs, game.hits) = (vec!["Shambler"], vec![], vec![]);
+        game.raiders = vec![("Wright", [500_000.0, 10_000.0, 0.0], [0.0; 3]); 5];
+        (game.attackers, game.npcs, game.hits) = (vec!["Wright"], vec![], vec![]);
     };
     // From the middle of the drill until the flight after it the game lists the raider without details.
     let lose_its_details = |game: &mut LeapGame| {
@@ -3614,8 +3661,8 @@ async fn in_danger_a_step_only_stops_and_the_loop_gets_the_ship_away() {
     fn mine(from: Vec3, velocity: Vec3, casts: bool) -> LeapGame {
         let mut game = LeapGame::new([440_000.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 60.0);
         (game.rock, game.sunny_k, game.sun_k) = (Some(([500_000.0, 0.0, 0.0], 500.0)), 200.0, 22.7);
-        // They could kill a ship with 2,100 hull points from some 17 km.
-        game.raiders = vec![("Shambler", from, velocity); 8];
+        // They could kill a ship with 2,100 hull points from some 23 km, and it gets away best by a cast at once.
+        game.raiders = vec![("Wright", from, velocity); 5];
         if casts {
             game.fit_cast_gear();
         }
@@ -4648,8 +4695,8 @@ async fn a_round_repairs_the_hull_under_fire_on_its_way() {
     assert!(game.looted.len() == 3 && on_the_way >= 2, "{:?} looted until {ends_s} s, {:?}", game.looted, repairs(&game));
 }
 
-/// With 1,500 hull points left, three Shamblers would destroy the ship with a chance of 73%, and hardly ever when runs of
-/// the unit give points back meanwhile.
+/// With 1,600 hull points left, four Wrights would destroy the ship with a chance of 39%, and hardly ever when a run of
+/// the unit gives points back meanwhile. A Leap would leave it longer in their reach.
 #[tokio::test(start_paused = true)]
 async fn a_ship_with_a_repair_unit_stays_beside_raiders_who_could_destroy_one_without() {
     let here = [500_000.0, 0.0, 0.0];
@@ -4659,11 +4706,11 @@ async fn a_ship_with_a_repair_unit_stays_beside_raiders_who_could_destroy_one_wi
             // Out of reach, so that the ship has to fly there.
             let wreck = add(here, [0.0, 0.0, 3_300.0]);
             let mut game = LeapGame::new(here, wreck, 0.0);
-            (game.sunny_k, game.ship.hull_damage) = (200.0, 600.0);
+            (game.sunny_k, game.ship.hull_damage) = (200.0, 500.0);
             game.repair_unit = has_unit.then(RepairUnit::default);
             game.fit_cast_gear();
             game.wrecks = vec![("wreck", "Wreck", wreck)];
-            game.raiders = vec![("Shambler", add(here, [0.0, 1_000.0, 0.0]), [0.0; 3]); 3];
+            game.raiders = vec![("Wright", add(here, [0.0, 1_000.0, 0.0]), [0.0; 3]); 4];
             let (_, log) = watch_game(&mut game, &tag, 60, Some(&json!([{"do": step}]).to_string())).await;
             let found = (game.looted.len(), game.casts.len());
             let expected = if has_unit { (1, 0) } else { (0, casts_away) };

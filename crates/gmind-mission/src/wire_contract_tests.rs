@@ -235,7 +235,7 @@ async fn live_wire_replay_frail_mycena_without_cast_gear_activates_real_leap_mod
     // The nose is already on the line the escape takes, which the ship looks at twice.
     client.set_default(
         "get_flight_input",
-        json!({"forward": [0.0, 0.0, 1.0], "guided": {"flight": "fly_to"}}),
+        json!({"forward": [0.0, 0.0, -1.0], "guided": {"flight": "fly_to"}}),
     );
 
     let cfg = DaemonConfig { tick_interval: Duration::from_secs(1), ..daemon_in(&dir, 2) };

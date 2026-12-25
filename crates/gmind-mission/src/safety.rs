@@ -9,7 +9,7 @@ use crate::exec::repair::repaired_in_s;
 use crate::friends::{know_tribe, set_friends_apart};
 use crate::group_fire::{self, Arms, Company, Exposure};
 use crate::overlay::{AvoidZone, LocalOverlay, PilotProfile, PilotThreatAction};
-use crate::raid::{self, Hull, Raid};
+use crate::raid::{self, Raid, Target};
 use crate::resolve::{add, norm, normalize, parse_vec3, place_told, scale, shades_behind, sub};
 use anyhow::{Context, Result};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
@@ -621,6 +621,11 @@ pub struct SafetySnapshot {
     /// Fuel in the bays, in kg. `None` for a moment after the pilot has boarded the ship, until the game
     /// tells it.
     pub fuel: Option<f64>,
+    /// How fast a Leap started now would carry the ship away from others, in m/s on average. `None` while none can start,
+    /// and where nobody around made it matter.
+    pub leap_out_mps: Option<f64>,
+    /// How long ago the ship has landed from a cast, when the client has seen that.
+    pub since_landing_s: Option<f64>,
     /// What the players around the ship could do to it before it got away, if they all opened fire at
     /// once. `None` where distances decide instead: while the Leap cannot start, when the pilot asked for
     /// more distance than the default, or when nobody is near enough for it to matter.
@@ -637,8 +642,8 @@ pub struct SafetySnapshot {
     pub friends: Vec<NearbyShipSummary>,
     /// The ships of the game in view, nearest first.
     pub npcs: Vec<NearbyShipSummary>,
-    /// What the raiders around the ship could do to it, where `SafetyLimits::flee_raiders` asks for it, and during an
-    /// attack also where `SafetyLimits::stands_raiders` does.
+    /// What the raiders around the ship could do to it, during an attack and where `SafetyLimits::flee_raiders` asks for
+    /// it.
     pub raid: Option<Raid>,
     /// Whether an attack is no reason to leave where `SafetyLimits::stands_raiders` says so: the raiders in view could not
     /// kill the ship, and nobody else can be behind it.
@@ -662,17 +667,36 @@ impl SafetySnapshot {
 
     /// What the pilot has to know of the ships of the game around.
     pub fn warnings(&self) -> Vec<String> {
-        raid::warnings(&self.npcs, self.hull(&SafetyLimits::default()))
+        raid::warnings(&self.npcs, self.as_target(&SafetyLimits::default()))
     }
 
-    fn hull(&self, limits: &SafetyLimits) -> Hull {
-        let repaired_in_s = limits.has_repair_unit.then(|| repaired_in_s(self));
-        Hull { points_left: self.hull_hp - self.hull_damage, points: self.hull_hp, repaired_in_s }
+    pub(crate) fn as_target(&self, limits: &SafetyLimits) -> Target {
+        Target {
+            hull_left: self.hull_hp - self.hull_damage,
+            hull: self.hull_hp,
+            repaired_in_s: limits.has_repair_unit.then(|| repaired_in_s(self)),
+            leap_out_mps: self.leap_out_mps,
+            since_landing_s: self.since_landing_s,
+        }
     }
 
     /// What these raiders could do to the ship before it got away from them.
     pub fn raid_by(&self, raiders: impl Iterator<Item = NearbyShipSummary>, limits: &SafetyLimits) -> Raid {
-        Raid::new(raiders, self.hull(limits))
+        Raid::new(raiders, self.as_target(limits))
+    }
+
+    /// Works out what the raiders around the ship could do to it, and whether it stands them. Returns whether it matters
+    /// if a Leap could get it away from them.
+    pub(crate) fn judge_raiders(&mut self, limits: &SafetyLimits) -> bool {
+        let is_told = limits.flee_raiders || !self.aggressors.is_empty();
+        if !is_told && !limits.stands_raiders {
+            return false;
+        }
+        let raid = self.raid_by(self.npcs.iter().cloned(), limits);
+        self.stands_raiders = limits.stands_raiders && !raid.must_leave();
+        let are_deadly = raid.is_worth_a_leap();
+        self.raid = is_told.then_some(raid);
+        are_deadly
     }
 
     /// Whether the ship has no speed to fly at, as while its Displacement Shield is up, or without fuel.
@@ -1604,11 +1628,11 @@ async fn read_temperature(
 
 /// Looks who is behind an attack on a ship that stands raiders. It stands no player who attacks or locks it. The game lists
 /// hardly any of them as attackers, so while one is in view who is no friend, every hit has to be a raider's.
-fn see_who_attacks(client: &mut impl GhostClient, snap: &mut SafetySnapshot, ships: &Value) {
+fn see_who_attacks(client: &mut impl GhostClient, snap: &mut SafetySnapshot) {
     if !snap.stands_raiders {
         return;
     }
-    snap.hit_by_another = !snap.all_players.is_empty() && was_hit_by_another(client, ships);
+    snap.hit_by_another = was_hit_by_another(client, snap);
     snap.stands_raiders = !snap.hit_by_another && snap.aggressors.iter().all(|who| who.npc);
     if snap.stands_raiders {
         snap.aggressors.clear();
@@ -1624,13 +1648,17 @@ pub(crate) fn hits_told(client: &impl GhostClient) -> Option<Vec<String>> {
     Some(hits.filter_map(|hit| hit["text"].as_str()).map(str::to_owned).collect())
 }
 
-/// Whether a hit of the present fight is not known to be a raider's. The message of a raider's hit names its kind alone, as
-/// in "41 from Frail Mycena - Penetrates", and that of a player's hit names the weapon too.
-fn was_hit_by_another(client: &mut impl GhostClient, ships: &Value) -> bool {
+/// Whether a player is in view who is no friend, and a hit of the present fight is not known to be a raider's. The
+/// message of a raider's hit names its kind alone, as in "41 from Frail Mycena - Penetrates", and that of a player's hit
+/// names the weapon too.
+fn was_hit_by_another(client: &mut impl GhostClient, snap: &SafetySnapshot) -> bool {
+    if snap.all_players.is_empty() {
+        return false;
+    }
     let Some(hits) = hits_told(client) else { return true };
-    let kept = client.kept().into_iter().flat_map(|kept| kept.ships.values());
-    let raiders = ships["ships"].as_array().into_iter().flatten().chain(kept).filter(|ship| ship["npc"] == true);
-    let raiders: HashSet<&str> = raiders.filter_map(|ship| ship["type_name"].as_str()).collect();
+    let kept = client.kept().into_iter().flat_map(|kept| kept.ships.values()).filter(|ship| ship["npc"] == true);
+    let kept = kept.filter_map(|ship| ship["type_name"].as_str());
+    let raiders: HashSet<&str> = snap.npcs.iter().map(|npc| npc.type_name.as_str()).chain(kept).collect();
     let is_raiders = |text: &str| {
         let by = text.split_once(" from ").and_then(|(_, by)| by.split_once(" - "));
         by.is_some_and(|(who, how)| raiders.contains(who) && !how.contains(" - "))
@@ -1638,18 +1666,32 @@ fn was_hit_by_another(client: &mut impl GhostClient, ships: &Value) -> bool {
     hits.iter().any(|text| !is_raiders(text))
 }
 
-/// What these replies tell of the ship and of who is around it.
+/// What these replies tell of the ship and of who is around it. Its abilities and its dock tell whether a Leap could get
+/// it away. Where they are not `known`, they are asked for when somebody around could be a danger to the ship.
 async fn see_surroundings(
     client: &mut impl GhostClient,
     [ship, shell, vitals, mut ships]: [Value; 4],
+    known: Option<(&Value, &Value)>,
     limits: &SafetyLimits,
 ) -> Result<SafetySnapshot> {
     recall(client, &mut ships);
     let temp = read_temperature(client, &ship, &ships, limits).await?;
     let mut snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
+    snap.since_landing_s = client.since_landing().map(|since| since.as_secs_f64());
+    let raiders_are_deadly = snap.judge_raiders(limits);
     know_tribe(client, &snap).await;
     set_friends_apart(client, &mut snap, limits);
-    see_who_attacks(client, &mut snap, &ships);
+    if let Some((abilities, dock)) = known {
+        judge_company(&mut snap, limits, abilities, dock);
+    } else if raiders_are_deadly || !snap.all_players.is_empty() {
+        let asked = [("list_abilities", json!({})), ("get_dock_status", json!({}))];
+        let mut replies = client.call_batch(&asked).await.unwrap_or_default().into_iter();
+        if let (Some(Ok(abilities)), Some(Ok(dock))) = (replies.next(), replies.next()) {
+            judge_company(&mut snap, limits, &abilities, &dock);
+        }
+    }
+    see_who_attacks(client, &mut snap);
+    report_group_fire(client, &snap);
     Ok(snap)
 }
 
@@ -1674,11 +1716,8 @@ pub async fn read_live_tick_batch(
     if new_ship {
         read = read_batch(client, cache).await?;
     }
-    let mut snap = see_surroundings(client, read, limits).await?;
-    if let (Some(abilities), Some(dock)) = (&cache.cached_abilities, &cache.cached_dock_status) {
-        judge_company(&mut snap, limits, abilities, dock, client.since_landing());
-    }
-    report_group_fire(client, &snap);
+    let known = cache.cached_abilities.as_ref().zip(cache.cached_dock_status.as_ref());
+    let snap = see_surroundings(client, read, known, limits).await?;
     cache.last_speed_mps = snap.speed;
 
     let extras = LiveTickExtras {
@@ -1762,7 +1801,7 @@ async fn read_batch(
 }
 
 /// Reads ship state, shell status, vitals, and nearby ships in one batch, the temperature when it can
-/// have changed, and whether the Leap can start when another player is around.
+/// have changed, and whether the Leap can start when somebody around could be a danger to the ship.
 pub async fn read_safety_snapshot(
     client: &mut impl GhostClient,
     limits: &SafetyLimits,
@@ -1795,16 +1834,7 @@ pub async fn read_safety_snapshot(
         .context("missing list_ships reply")?
         .context("list_ships failed")?;
 
-    let mut snap = see_surroundings(client, [ship, shell, vitals, ships], limits).await?;
-    if !snap.all_players.is_empty() {
-        let asked = [("list_abilities", json!({})), ("get_dock_status", json!({}))];
-        let mut replies = client.call_batch(&asked).await.unwrap_or_default().into_iter();
-        if let (Some(Ok(abilities)), Some(Ok(dock))) = (replies.next(), replies.next()) {
-            judge_company(&mut snap, limits, &abilities, &dock, client.since_landing());
-        }
-    }
-    report_group_fire(client, &snap);
-    Ok(snap)
+    see_surroundings(client, [ship, shell, vitals, ships], None, limits).await
 }
 
 /// How fast a Leap started now would carry the ship away from others, in m/s on average, for a ship with
@@ -1817,33 +1847,27 @@ fn leap_out_now(abilities: &Value, dock: &Value, capacitor_mj: f64) -> Option<f6
         .then(|| group_fire::leap_out_mps(top_mps))
 }
 
-/// Sets [`SafetySnapshot::danger`] and [`SafetySnapshot::stranded`] for a ship with these abilities and
-/// dock that landed `since_landing` ago.
+/// Judges those around a ship with these abilities and dock: sets [`SafetySnapshot::danger`], [`SafetySnapshot::raid`]
+/// and [`SafetySnapshot::stranded`].
 pub(crate) fn judge_company(
     snapshot: &mut SafetySnapshot,
     limits: &SafetyLimits,
     abilities: &Value,
     dock: &Value,
-    since_landing: Option<Duration>,
 ) {
-    snapshot.danger = group_fire(snapshot, limits, abilities, dock, since_landing);
+    snapshot.leap_out_mps = leap_out_now(abilities, dock, snapshot.capacitor);
+    snapshot.danger = group_fire(snapshot, limits);
+    snapshot.judge_raiders(limits);
     if limits.indoors || ghost_world::wire::parse_fitted_modules(abilities).stranded {
         snapshot.strand();
     }
 }
 
-fn group_fire(
-    snapshot: &SafetySnapshot,
-    limits: &SafetyLimits,
-    abilities: &Value,
-    dock: &Value,
-    since_landing: Option<Duration>,
-) -> Option<Exposure> {
-    let leap_out_mps =
-        leap_out_now(abilities, dock, snapshot.capacitor).filter(|_| !limits.keep_distance)?;
+fn group_fire(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> Option<Exposure> {
+    let leap_out_mps = snapshot.leap_out_mps.filter(|_| !limits.keep_distance)?;
     let hull_left = snapshot.hull_hp - snapshot.hull_damage;
     let danger = Exposure::new(&snapshot.all_players, &limits.arms, hull_left, leap_out_mps);
-    Some(Exposure { held_s: group_fire::hold_left_s(since_landing), ..danger })
+    Some(Exposure { held_s: group_fire::hold_left_s(snapshot.since_landing_s), ..danger })
 }
 
 /// Asks the game where the first of these ships are, as many as one batch takes, for our own at `here`.
@@ -1915,7 +1939,7 @@ fn report_group_fire(client: &mut impl GhostClient, snapshot: &SafetySnapshot) {
         let verdict = if raid.must_leave() { "leave" } else { "stay" };
         let key = match raid.raiders.len() {
             0 => String::new(),
-            raiders => format!("{verdict} {raiders}"),
+            raiders => format!("{verdict} {raiders} {}", raid.leap_first),
         };
         let mut record = json!(raid);
         record["verdict"] = json!(verdict);
@@ -1925,7 +1949,7 @@ fn report_group_fire(client: &mut impl GhostClient, snapshot: &SafetySnapshot) {
 
 /// Marks the nearest player to leave behind as hostile when the ship has to leave, which opens the safety
 /// chain and makes the escape Leap away from a laser before anything else, or else [marks the raiders](mark_raid).
-pub(crate) fn mark_group_fire(world: &mut WorldState, snapshot: &SafetySnapshot) {
+pub(crate) fn mark_group_fire(client: &mut impl GhostClient, world: &mut WorldState, snapshot: &SafetySnapshot) {
     if let Some(danger) = snapshot.danger.as_ref().filter(|danger| danger.must_leave()) {
         let nearest = danger.to_leave().next();
         let nearest = world.nearby_players.iter().find(|p| Some(&p.ball_id) == nearest.map(|n| &n.ball_id));
@@ -1933,15 +1957,19 @@ pub(crate) fn mark_group_fire(world: &mut WorldState, snapshot: &SafetySnapshot)
         world.threats.known_hostile_evade = true;
         world.threats.leap_first = true;
     }
-    mark_raid(world, snapshot);
+    mark_raid(client, world, snapshot);
 }
 
-/// Opens the safety chain when the ship has to leave raiders behind, and no player. The escape casts away at once then,
-/// unless a player attacks.
-pub(crate) fn mark_raid(world: &mut WorldState, snapshot: &SafetySnapshot) {
-    if !world.threats.known_hostile_evade && snapshot.raid.as_ref().is_some_and(Raid::must_leave) {
-        world.threats.known_hostile_evade = true;
-        world.threats.npc_fire_only = snapshot.aggressors.iter().all(|who| who.npc);
+/// Opens the safety chain when the ship has to leave raiders behind, and no player. Unless a player attacks, the escape
+/// goes by what these raiders could do, whether they attack already or not.
+pub(crate) fn mark_raid(client: &mut impl GhostClient, world: &mut WorldState, snapshot: &SafetySnapshot) {
+    let threats = &mut world.threats;
+    let raid = snapshot.raid.as_ref().filter(|raid| !(threats.known_hostile_evade || raid.raiders.is_empty()));
+    let Some(raid) = raid else { return };
+    threats.known_hostile_evade = raid.must_leave();
+    threats.npc_fire_only = snapshot.aggressors.iter().all(|who| who.npc) && !was_hit_by_another(client, snapshot);
+    if threats.npc_fire_only {
+        (threats.leap_first, threats.known_hostile_pos) = (raid.leap_first, raid.middle());
     }
 }
 
@@ -2098,6 +2126,8 @@ pub fn snapshot_from_values(
         capacitor: vitals["capacitor"].as_f64().unwrap_or(0.0),
         capacitor_capacity: vitals["capacitor_capacity"].as_f64().unwrap_or(0.0),
         fuel: vitals["fuel"].as_f64(),
+        leap_out_mps: None,
+        since_landing_s: None,
         danger: None,
         stranded: false,
         nearby_players,
@@ -2109,11 +2139,7 @@ pub fn snapshot_from_values(
         hit_by_another: false,
         aggressors,
     };
-    if limits.flee_raiders || limits.stands_raiders {
-        let raid = snap.raid_by(snap.npcs.iter().cloned(), limits);
-        snap.stands_raiders &= !raid.must_leave();
-        snap.raid = (limits.flee_raiders || !snap.aggressors.is_empty()).then_some(raid);
-    }
+    snap.judge_raiders(limits);
     snap
 }
 
@@ -2564,7 +2590,7 @@ mod tests {
     fn judge(snap: &mut SafetySnapshot, limits: &SafetyLimits, leap_usable: bool) {
         let undocked = json!({"docked": false, "docking_mode": false});
         let abilities = abilities(leap_usable, "Leap Twin Booster");
-        judge_company(snap, limits, &abilities, &undocked, None);
+        judge_company(snap, limits, &abilities, &undocked);
     }
 
     /// A ship with players at these distances, all of them drifting by.
@@ -2656,7 +2682,7 @@ mod tests {
         let limits = SafetyLimits::default();
         let mut snap = among(&[1.7, 3.0]);
         assert!(!evaluate_preflight(&snap, &limits).is_safe());
-        judge_company(&mut snap, &limits, &bare, &undocked, None);
+        judge_company(&mut snap, &limits, &bare, &undocked);
         assert!(evaluate_preflight(&snap, &limits).is_safe());
         snap.aggressors = snap.all_players[..1].to_vec();
         assert!(!evaluate_preflight(&snap, &limits).is_safe());
@@ -2678,7 +2704,7 @@ mod tests {
         let verdict = evaluate_preflight(&snap, &limits);
         assert!(verdict.reasons()[0].contains("\"Gunner\" 30.0 km with 2 x Long Gun"), "{verdict:?}");
         let mut world = build_live_world_state(&mut game, &snap, &[]).await;
-        mark_group_fire(&mut world, &snap);
+        mark_group_fire(&mut game, &mut world, &snap);
         assert!(world.threats.known_hostile_evade);
         assert!(norm(sub(world.threats.known_hostile_pos.unwrap(), gunner)) < 1.0);
     }
@@ -2693,25 +2719,33 @@ mod tests {
         };
         let group = ["First", "Second", "Third"].map(|name| ship(name, false));
         let group = Exposure::new(&group, &Arms::default(), 2_100.0, 4_000.0);
-        let (raider, player) = (ship("raider", true), ship("First", false));
-        for (danger, aggressors, evade_only_raiders_leap_first) in [
-            (None, vec![], [true, true, false]),
-            (None, vec![raider.clone()], [true, true, false]),
-            (None, vec![raider.clone(), player], [true, false, false]),
-            (Some(group), vec![raider.clone()], [true, false, true]),
+        let place = Some([500_000.0, 3_000.0, 0.0]);
+        let (raider, player) = (NearbyShipSummary { position: place, ..ship("raider", true) }, ship("First", false));
+        let raid = |hull| {
+            let target = Target { hull_left: hull, hull, ..Target::default() };
+            Some(Raid { leap_first: true, ..Raid::new(std::iter::once(raider.clone()), target) })
+        };
+        let attacks = || vec![raider.clone()];
+        for (raid, danger, aggressors, hit_by_another, evade_only_raiders_leap_first) in [
+            (raid(0.0), None, vec![], false, [true, true, true]),
+            (raid(0.0), None, attacks(), false, [true, true, true]),
+            // Raiders who could not kill the ship are no reason to leave by themselves.
+            (raid(3_850.0), None, attacks(), false, [false, true, true]),
+            (raid(0.0), None, vec![raider.clone(), player.clone()], false, [true, false, false]),
+            (raid(0.0), None, attacks(), true, [true, false, false]),
+            (raid(0.0), Some(group), attacks(), false, [true, false, true]),
+            (None, None, attacks(), false, [false; 3]),
         ] {
             let mut snap = safe_snapshot();
-            snap.raid = Some(Raid::new(std::iter::once(raider.clone()), Hull::default()));
-            (snap.danger, snap.aggressors) = (danger, aggressors);
+            (snap.raid, snap.danger, snap.aggressors) = (raid, danger, aggressors);
+            // This client hears of no events, so somebody else in view may have shot as well.
+            snap.all_players = hit_by_another.then(|| player.clone()).into_iter().collect();
             let mut world = WorldState::default();
-            mark_group_fire(&mut world, &snap);
+            mark_group_fire(&mut MockClient::new(), &mut world, &snap);
             let marks = &world.threats;
-            assert_eq!(
-                [marks.known_hostile_evade, marks.npc_fire_only, marks.leap_first],
-                evade_only_raiders_leap_first,
-                "{:?}",
-                snap.aggressors
-            );
+            let found = [marks.known_hostile_evade, marks.npc_fire_only, marks.leap_first];
+            assert_eq!(found, evade_only_raiders_leap_first, "{:?} {hit_by_another}", snap.aggressors);
+            assert_eq!(marks.known_hostile_pos, place.filter(|_| marks.npc_fire_only));
         }
     }
 
@@ -2769,15 +2803,46 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_look_asks_about_the_leap_only_with_a_player_around() {
-        for (km, asked) in [(None, 0), (Some(140.0), 1), (Some(22.9), 1)] {
+    async fn a_look_asks_about_the_leap_only_beside_a_player_or_dangerous_raiders() {
+        let default = SafetyLimits::default;
+        let (stands, flees) =
+            (SafetyLimits { stands_raiders: true, ..default() }, SafetyLimits { flee_raiders: true, ..default() });
+        for (player_km, raiders, attack, limits, asked) in [
+            (None, 0, false, default(), 0),
+            (Some(140.0), 0, false, default(), 1),
+            (Some(22.9), 0, false, default(), 1),
+            // Raiders matter to a mission that goes by what they could do, and to each that they attack.
+            (None, 8, false, default(), 0),
+            (None, 8, true, default(), 1),
+            (None, 8, false, stands.clone(), 1),
+            (None, 8, false, flees, 1),
+            (None, 1, true, stands, 0),
+        ] {
             let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
-            let beside = |km: f64| ("Drifter", [500_000.0, km * 1_000.0, 0.0], [0.0; 3]);
-            game.players = km.map(beside).into_iter().collect();
-            let snap = read_safety_snapshot(&mut game, &SafetyLimits::default()).await.unwrap();
+            let beside = |km: f64| [500_000.0, km * 1_000.0, 0.0];
+            game.players = player_km.map(|km| ("Drifter", beside(km), [0.0; 3])).into_iter().collect();
+            game.raiders = vec![("Shambler", beside(5.0), [0.0; 3]); raiders];
+            game.attackers = if attack { vec!["Shambler"] } else { vec![] };
+            let snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
             let calls = game.calls.get("list_abilities").copied().unwrap_or_default();
-            assert_eq!(calls, asked, "{km:?} km");
-            assert_eq!(snap.danger.is_some(), asked > 0, "{km:?} km");
+            assert_eq!(calls, asked, "{player_km:?} km, {raiders} raiders, {attack}, {limits:?}");
+            assert_eq!([snap.leap_out_mps.is_some(), snap.danger.is_some()], [asked > 0; 2]);
+            assert_eq!(snap.raid.is_some_and(|raid| raid.leap_first), raiders == 8 && (attack || limits.flee_raiders));
+        }
+    }
+
+    /// The first cast after a landing takes longer to come, and the ship has to live that long.
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_that_has_just_landed_stands_fewer_raiders() {
+        let limits = SafetyLimits { stands_raiders: true, ..SafetyLimits::default() };
+        for (since_s, stands) in [(None, true), (Some(1.0), false), (Some(21.0), true)] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            game.strip();
+            game.raiders = vec![("Shambler", [500_000.0, 5_000.0, 0.0], [0.0; 3]); 4];
+            game.pass(100.0).await;
+            game.landed_s = since_s.map_or(f64::NEG_INFINITY, |since_s| game.time_s - since_s);
+            let snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
+            assert_eq!(snap.stands_raiders, stands, "{since_s:?} s after a landing, {:?}", snap.since_landing_s);
         }
     }
 

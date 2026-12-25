@@ -55,7 +55,7 @@ use crate::runner::RunOptions;
 use crate::safety::{
     CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K, Fight, LiveTickExtras, SafetyLimits, SafetySnapshot,
     StaggeredPollCache, build_live_world_state_from_tick, craft_player_hold, evaluate_backup_decision, hull_base,
-    is_cast_plotted, is_system_loading, mark_raid, read_live_tick_batch,
+    is_cast_plotted, is_system_loading, mark_raid, place_ships, read_live_tick_batch,
 };
 use crate::step::{MissionStep, RiskOverrides, Step};
 use crate::under_way::{Order, UnderWay, danger_meanwhile, drive, is_for_machine, refuels, takes_long, usual_s};
@@ -661,7 +661,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let system = self.ship.system.unwrap_or(0);
         limits.indoors = is_indoors(&self.state.goals, system);
         limits.has_repair_unit = self.polls.cached_modules().is_some_and(has_repair_unit);
-        limits.flee_raiders |= flees_raiders(&self.state.goals, system);
+        // An escape goes on until the raiders in view could not kill the ship any more, and leads away from them.
+        limits.flee_raiders |= self.escape.active || flees_raiders(&self.state.goals, system);
         // Once the ship gets away from raiders, each who attacks it counts.
         limits.stands_raiders = !self.escape.active
             && want_ship(&self.state.goals, system).next().is_some_and(|goal| stands_raiders(&goal.goal));
@@ -710,7 +711,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         limits.parked_ok_limit = parked_ok;
         let log = self.options.log.as_ref();
         let _ = self.contacts.evaluate_tick(&snap, &limits, &self.options.overlay, &mut ws, log);
-        mark_raid(&mut ws, &snap);
+        self.see_raiders(&mut snap, &limits, is_attacked || ws.threats.hull_damage_rose).await;
+        mark_raid(self.client, &mut ws, &snap);
         self.remember_places(&mut ws);
         self.find_modules(&extras);
         self.record_shade(&snap, &ws);
@@ -937,6 +939,24 @@ impl<'a, G: GhostClient> Session<'a, G> {
         (hit || locked, base_hull)
     }
 
+    /// Works out what the raiders around could do to a ship that is attacked, because their first shots come before the
+    /// list of ships tells who attacks it, and asks where they are when it is about to Leap away from them. After such a
+    /// Leap it casts, however far that has taken it yet.
+    async fn see_raiders(&mut self, snap: &mut SafetySnapshot, limits: &SafetyLimits, is_attacked: bool) {
+        if is_attacked && snap.raid.is_none() {
+            snap.judge_raiders(&SafetyLimits { flee_raiders: true, stands_raiders: false, ..limits.clone() });
+        }
+        let is_attacked = is_attacked || !snap.aggressors.is_empty();
+        let Some(raid) = &mut snap.raid else { return };
+        raid.leap_first &= !self.ship.leap.as_ref().is_some_and(LeapUnderWay::flees);
+        if let Some(here) = snap.position
+            && raid.leap_first
+            && (self.escape.active || is_attacked || raid.must_leave())
+        {
+            place_ships(self.client, here, &mut raid.raiders).await;
+        }
+    }
+
     /// Keeps for a while where the ship has met others and in whose shade its escapes have ended, so that the next escape
     /// goes elsewhere.
     fn remember_places(&mut self, ws: &mut WorldState) {
@@ -1094,7 +1114,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         self.escape.rests_here = self.escape.has_fled
             && is_safe_but_hurt(&world.ws, &tick.envelope, &SafetyCalibration::default());
-        self.escape.is_leaping = self.ship.leap.as_ref().is_some_and(LeapUnderWay::flees);
+        let leap = self.ship.leap.as_ref().filter(|leap| leap.flees());
+        (self.escape.is_leaping, self.escape.is_driven) = (leap.is_some(), leap.is_some_and(|leap| !leap.coasts));
         match self.escape.tick(world, tick.base_hull, &options) {
             EscapeTick::Nominal => {}
             EscapeTick::Active { proposals, blocked_slots, contact_label, reason } => {
@@ -1856,7 +1877,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     } else {
                         LeapLeg::toward(self.client, id, *point, *distance, &self.options).await
                     };
-                    let leap = LeapUnderWay { goal_id: win.goal_id.clone(), leg, due: Instant::now() };
+                    let leap = LeapUnderWay { goal_id: win.goal_id.clone(), leg, coasts: false, due: Instant::now() };
                     self.ship.leap = leap.look(self.client, options).await;
                 }
             }
@@ -2075,6 +2096,8 @@ struct LeapUnderWay {
     /// The goal it belongs to.
     goal_id: String,
     leg: LeapLeg,
+    /// Whether the Leap has been let go of, and the ship only coasts.
+    coasts: bool,
     /// When the leg wants its next look.
     due: Instant,
 }
@@ -2090,7 +2113,9 @@ impl LeapUnderWay {
         if Instant::now() < self.due {
             return Some(self);
         }
-        match self.leg.look(client).await {
+        let state = self.leg.look(client).await;
+        self.coasts = matches!(state, Ok(LegState::Coasting(_)));
+        match state {
             Ok(LegState::Flying(wait) | LegState::Coasting(wait)) => {
                 self.due = Instant::now() + wait;
                 Some(self)

@@ -903,14 +903,13 @@ pub const ESCAPE_LEAP_MIN_CAP_MJ: f64 = 40.0;
 /// within `FCU_LEAP_CLEAR_RANGE_M` (15 km), or `leap_first` says that players farther away are as
 /// dangerous, AND the ship has online Leap + >= 40 MJ capacitor to open range first (~2-3 s) instead
 /// of sitting stationary through a ~12 s cast charge that FCU-linked Cutting Laser batteries kill in
-/// 1.7-4.6 s.
+/// 1.7-4.6 s. Where only raiders threaten the ship, `leap_first` alone decides.
 pub fn close_armed_attacker_needs_leap_first(ws: &WorldState, has_aggressors: bool) -> bool {
     if !ws.ship_params.has_online_leap || ws.cap_mj < ESCAPE_LEAP_MIN_CAP_MJ {
         return false;
     }
-    // Weak/NPC-only fire (e.g. Frail Mycena at 800 m) does not out-DPS a cast; keep direct cast.
     if ws.threats.npc_fire_only {
-        return false;
+        return ws.threats.leap_first;
     }
     let active_hostile = has_aggressors
         || ws.threats.under_active_fire
@@ -1379,9 +1378,13 @@ mod tests {
         ws.threats.nearest_player_m = None;
         assert!(!close_armed_attacker_needs_leap_first(&ws, true));
         assert!(should_cast_for_escape(&ws, None, true, true));
+        // Raiders who are likelier to kill the ship while it stands still for a cast.
+        ws.threats.leap_first = true;
+        assert!(close_armed_attacker_needs_leap_first(&ws, true));
+        assert!(!should_cast_for_escape(&ws, None, true, true));
 
         // Armed player at 6 km when Leap is offline: fall back to direct cast.
-        ws.threats.npc_fire_only = false;
+        (ws.threats.npc_fire_only, ws.threats.leap_first) = (false, false);
         ws.threats.attacker_pos = Some([6_000.0, 0.0, 0.0]);
         ws.threats.nearest_player_m = Some(6_000.0);
         ws.ship_params.has_online_leap = false;

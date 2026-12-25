@@ -472,7 +472,7 @@ pub async fn evaluate_guard_chain(
     if snap.hull_damage > baseline_hull_damage + 0.5 && !snap.stands_raiders {
         ws.threats.hull_damage_rose = true;
     }
-    mark_group_fire(&mut ws, snap);
+    mark_group_fire(client, &mut ws, snap);
     let env = RiskEnvelope::default();
     let cal = SafetyCalibration::default();
     let state = chain(&ws, &env, &cal);

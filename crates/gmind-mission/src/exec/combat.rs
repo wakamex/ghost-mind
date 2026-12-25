@@ -1449,7 +1449,7 @@ mod tests {
     use crate::exec::gun_game::{Gun, NPCS_LISTED_S, Npc};
     use crate::exec::leap_game::{Change, LeapGame};
     use crate::overlay::{AvoidZone, LocalOverlay};
-    use crate::raid::Hull;
+    use crate::raid::Target;
     use crate::runner::{RunOptions, execute_step};
     use crate::safety::SafetyLimits;
     use std::sync::Arc;
@@ -2160,12 +2160,12 @@ mod tests {
 
     #[test]
     fn a_place_to_leap_to_is_judged_by_whether_the_ship_would_leave_then_by_raiders_close_then_by_the_target() {
-        let hull = Hull { points_left: 2_100.0, points: 2_100.0, repaired_in_s: None };
-        let raid_by = |raiders: Vec<NearbyShipSummary>| Raid::new(raiders.into_iter(), hull);
+        let ship = Target { hull_left: 2_100.0, hull: 2_100.0, ..Target::default() };
+        let raid_by = |raiders: Vec<NearbyShipSummary>| Raid::new(raiders.into_iter(), ship);
         let ship = |kind: &str, n: usize| NearbyShipSummary { ball_id: format!("{kind}-{n}"), type_name: kind.into(), npc: true, ..NearbyShipSummary::default() };
         let at = |places: &[(NearbyShipSummary, Vec3)], target, x: f64| Worth::at([x, 0.0, 0.0], places, target, (30_000.0, 43_000.0), &raid_by);
-        // Four Shamblers beside a place, of which a ship with 2,100 hull points stays beside three.
-        let shamblers: Vec<_> = (0..4).map(|n| (ship("Shambler", n), [0.0; 3])).collect();
+        // Five Shamblers beside a place, of which a ship with 2,100 hull points stays beside four.
+        let shamblers: Vec<_> = (0..5).map(|n| (ship("Shambler", n), [0.0; 3])).collect();
         assert!(at(&shamblers, None, 0.0).must_leave && !at(&shamblers, None, 200_000.0).must_leave);
         let caird = [(ship("Caird", 0), [0.0; 3])];
         let [near, far] = [20_000.0, 31_000.0].map(|x| at(&caird, None, x));

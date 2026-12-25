@@ -1470,7 +1470,7 @@ pub fn replay_wire_logs(
                     let tick_now = ts_ms.unwrap_or(report.ticks_evaluated * 1_000);
                     let abilities = state.abilities.as_ref();
                     if let (Some(abilities), Some(dock)) = (abilities, &state.dock_status) {
-                        judge_company(&mut snap, &limits, abilities, dock, None);
+                        judge_company(&mut snap, &limits, abilities, dock);
                     }
 
                     // Verify own-character and unpiloted hull filtering on real live list_ships.
