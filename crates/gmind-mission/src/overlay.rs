@@ -645,6 +645,7 @@ cast_ability = "casts"
             targeting_me: false,
             attacking_me: false,
             position: None,
+            friend: false,
         };
 
         // Hunter evades on sight at 200 km.

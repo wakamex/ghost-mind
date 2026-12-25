@@ -3277,6 +3277,7 @@ mod tests {
                 npc: false,
                 attacking_me: false,
                 targeting_me: false,
+                friend: false,
             };
             SafetySnapshot {
                 friends: vec![],

@@ -3998,14 +3998,21 @@ fn fight_policy(fight_lose: f64, holds_s: i64) -> String {
     policy.to_string()
 }
 
-/// A ship with a Railgun that fires with `command`, and Raider 22 km away with this velocity, attacking it.
+/// A ship with a Railgun that fires with `command`, and Raider 22 km away with this velocity, who has just hit it.
 fn attacked(command: &str, velocity: Vec3) -> LeapGame {
     let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
     game.fit_railgun(command);
     game.players = vec![("Raider", [500_000.0, 0.0, 22_000.0], velocity)];
-    game.attackers = vec!["Raider"];
+    game.later = vec![(0.0, RAIDER_HITS)];
     game
 }
+
+/// Raider attacks the ship, and the game tells of the hit.
+const RAIDER_HITS: Change = |game| {
+    game.attackers = vec!["Raider"];
+    game.ship.hull_damage += 26.0;
+    game.tell_of_hit("26 from Raider [TAG] - Cutting Laser - Hits");
+};
 
 /// The hits of the game's Railgun on `ship`, those told and those still on their way.
 fn hits_on(game: &LeapGame, ship: &str) -> usize {
@@ -4061,7 +4068,7 @@ async fn fight_back_fires_past_an_npc_that_the_game_lists_for_a_while_without_de
     let mut game = attacked("fire_weapon", [0.0; 3]);
     // Behind the attacker, on the line of fire.
     game.npcs = vec![Npc::new("npc-1", "Frail Mycena", [500_000.0, 0.0, 30_000.0])];
-    game.later = vec![(6.0, |game| game.untold = Some("npc-1"))];
+    game.later.push((6.0, |game| game.untold = Some("npc-1")));
     watch_fight(&mut game, "npc_without_details", 3_600, 30).await;
     let shots = &game.gun.as_ref().unwrap().shots;
     assert!(shots.iter().any(|shot| shot.0 > 6.0), "{shots:?}");
@@ -4116,9 +4123,7 @@ async fn the_daemon_takes_a_changed_duel_policy_at_once_and_keeps_the_last_for_o
         std::fs::write(&path, fight_policy(0.40, 3_600)).unwrap();
         std::fs::write(&overlay, format!("when_attacked = \"defend\"\nduel_policy_path = {path:?}\n")).unwrap();
         let mut game = attacked("fire_weapon", [0.0; 3]);
-        game.attackers = Vec::new();
-        let attacks: Change = |game| game.attackers = vec!["Raider"];
-        game.later = vec![(6.0, attacks)];
+        game.later = vec![(6.0, RAIDER_HITS)];
         let written = second.map_or_else(|| "{".to_owned(), |fight_lose| fight_policy(fight_lose, 3_600));
         let rewrite = move || {
             // Whole, as a writer should: a new file that takes the old one's name.
@@ -4143,9 +4148,7 @@ async fn the_daemon_takes_a_changed_duel_policy_at_once_and_keeps_the_last_for_o
 fn gun_off(attacks_s: f64) -> LeapGame {
     let mut game = attacked("fire_weapon", [0.0; 3]);
     game.gun.as_mut().unwrap().online_s = f64::INFINITY;
-    game.attackers = Vec::new();
-    let attacks: Change = |game| game.attackers = vec!["Raider"];
-    game.later = vec![(attacks_s, attacks)];
+    game.later = vec![(attacks_s, RAIDER_HITS)];
     game
 }
 
@@ -4167,20 +4170,45 @@ async fn a_defence_switches_the_gun_on_for_a_player_who_could_attack_and_fights_
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_defence_fights_nobody_who_has_not_locked_or_hit_the_ship() {
-    // An NPC ship attacks, and Raider only looks on.
-    let mut game = attacked("fire_weapon", [0.0; 3]);
-    game.attackers = vec!["Frail Mycena"];
-    game.raiders = vec![("Frail Mycena", [500_000.0, 9_000.0, 0.0], [0.0; 3])];
-    let hits: Change = |game| {
+async fn a_defence_fights_nobody_whom_the_game_has_not_named_in_a_hit() {
+    // Raider looks on while an NPC ship hits the ship, or while something that the game does not name does, or Raider
+    // locks the ship without a hit.
+    let npc_hits: Change = |game| {
+        game.attackers = vec!["Frail Mycena"];
         game.ship.hull_damage += 30.0;
         game.tell_of_hit("30 from Frail Mycena - Cutting Laser - Hits");
     };
-    game.later = vec![(2.0, hits)];
-    let log = watch_fight(&mut game, "onlooker", 3_600, 40).await;
-    assert_eq!(hits_on(&game, "Raider"), 0, "{:?}", game.gun.as_ref().unwrap().shots);
-    let gates = named(&log, "duel_gate");
-    assert!(!gates.is_empty() && gates.iter().all(|gate| gate["attacker_name"] != "Raider"), "{gates:?}");
+    let nameless_hits: Change = |game| {
+        game.ship.hull_damage += 33.0;
+        game.tell_of_hit("33 from Some object - Cutting Laser - Hits");
+    };
+    let locks: Change = |game| game.attackers = vec!["Raider"];
+    for (tag, comes) in [("npc_hits", npc_hits), ("nameless_hits", nameless_hits), ("raider_locks", locks)] {
+        let mut game = attacked("fire_weapon", [0.0; 3]);
+        game.raiders = vec![("Frail Mycena", [500_000.0, 9_000.0, 0.0], [0.0; 3])];
+        game.later = vec![(2.0, comes)];
+        let log = watch_fight(&mut game, tag, 3_600, 40).await;
+        assert!(game.gun.as_ref().unwrap().shots.is_empty(), "{tag}: {:?}", game.gun.as_ref().unwrap().shots);
+        let gates = named(&log, "duel_gate");
+        assert!(gates.iter().all(|gate| gate["attacker_ball_id"].is_null()), "{tag}: {gates:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fight_takes_the_lock_of_a_stranger_for_an_attack_and_waits_for_a_hit_from_a_mate() {
+    let locks: Change = |game| game.attackers = vec!["Raider"];
+    for (tag, tribe, comes, fights) in [
+        ("stranger_locks", None, locks, true),
+        ("mate_locks", Some(vec!["Raider"]), locks, false),
+        ("mate_hits", Some(vec!["Raider"]), RAIDER_HITS, true),
+    ] {
+        let mut game = attacked("fire_weapon", [0.0; 3]);
+        game.tribe = tribe;
+        game.later = vec![(2.0, comes)];
+        watch_fight_by(&mut game, tag, "fight", 0.40, 3_600, 30, None).await;
+        let shots = &game.gun.as_ref().unwrap().shots;
+        assert_eq!(!shots.is_empty(), fights, "{tag}: {shots:?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

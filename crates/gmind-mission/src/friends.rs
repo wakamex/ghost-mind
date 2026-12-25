@@ -31,25 +31,32 @@ pub(crate) async fn know_tribe(client: &mut impl GhostClient, snap: &SafetySnaps
     }
 }
 
-/// Takes the friends out of the players around the ship, all of whom count as ready to attack it.
+/// Takes the friends out of the players around the ship, all of whom count as ready to attack it. Those who lock or hit
+/// it stay among them, marked as [friends](NearbyShipSummary::friend).
 pub(crate) fn set_friends_apart(client: &mut impl GhostClient, snap: &mut SafetySnapshot, limits: &SafetyLimits) {
     if snap.all_players.is_empty() {
         return;
     }
     let (hits, nobody) = (hits_told(client).unwrap_or_default(), HashSet::new());
     let members = client.kept().and_then(|kept| kept.tribe.as_ref()).map_or(&nobody, |(_, members)| members);
-    let is_friend = |ship: &NearbyShipSummary| {
+    let is_known = |ship: &NearbyShipSummary| {
         let is_named = |name: &String| name.eq_ignore_ascii_case(&ship.name);
         let profile = limits.pilot_profiles.iter().find(|profile| is_named(&profile.name));
-        let is_known = ship.pilot_id.is_some_and(|id| match profile {
+        ship.pilot_id.is_some_and(|id| match profile {
             Some(profile) => profile.tier == PilotThreatTier::Friend,
             None => members.contains(&id) && !limits.avoid_pilots.iter().any(is_named),
-        });
+        })
+    };
+    let is_friend = |ship: &NearbyShipSummary| {
         let attacks = ship.targeting_me || ship.attacking_me || hits.iter().any(|text| text.contains(&ship.name));
-        is_known && !attacks
+        is_known(ship) && !attacks
     };
     snap.all_players.retain(|ship| !is_friend(ship));
     (snap.friends, snap.nearby_players) = std::mem::take(&mut snap.nearby_players).into_iter().partition(is_friend);
+    let lists = [&mut snap.all_players, &mut snap.nearby_players, &mut snap.aggressors, &mut snap.friends];
+    for ship in lists.into_iter().flatten().filter(|ship| is_known(ship)) {
+        ship.friend = true;
+    }
 }
 
 #[cfg(test)]

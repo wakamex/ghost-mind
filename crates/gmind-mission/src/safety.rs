@@ -132,6 +132,9 @@ pub struct NearbyShipSummary {
     pub attacking_me: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<[f64; 3]>,
+    /// A friend or a member of the ship's tribe. The lists of players hold one only while they lock or hit the ship.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub friend: bool,
 }
 
 impl NearbyShipSummary {
@@ -152,6 +155,7 @@ impl NearbyShipSummary {
             targeting_me: entry["targeting_me"].as_bool().unwrap_or(false),
             attacking_me: entry["attacking_me"].as_bool().unwrap_or(false),
             position: None,
+            friend: false,
         }
     }
 }
@@ -2557,6 +2561,7 @@ mod tests {
                 targeting_me: false,
                 attacking_me: false,
                 position: None,
+                friend: false,
             })
             .collect();
         let near = snap.all_players.iter().filter(|p| p.distance_m <= 25_000.0);
@@ -2781,6 +2786,7 @@ mod tests {
             targeting_me: false,
             attacking_me: false,
             position: None,
+            friend: false,
         };
 
         // Parked neutral at 31.8 km in verified shade (< 50 K): allowed (> 25 km).

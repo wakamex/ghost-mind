@@ -177,8 +177,8 @@ impl LensDistribution {
     }
 }
 
-/// What the ship does when a player locks or hits it, as `when_attacked` in `overlay.toml` says. Nobody else is
-/// ever fired at.
+/// What the ship does when a player locks or hits it, as `when_attacked` in `overlay.toml` says. It fires only at a
+/// player whom the game has named in a hit on it, or with `Fight` also at a stranger who locks it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WhenAttacked {
@@ -874,6 +874,9 @@ pub struct InFightLensTracker {
     hits_by_attacker: HashMap<String, Vec<(f64, f64)>>,
     display_by_key: HashMap<String, String>,
     last_attacker_key: Option<String>,
+    /// When the game last named each attacker in a hit on the ship, with any weapon. A hit that names nobody is
+    /// nobody's here.
+    named_hits: HashMap<String, f64>,
 }
 
 impl InFightLensTracker {
@@ -882,6 +885,7 @@ impl InFightLensTracker {
         self.hits_by_attacker.clear();
         self.display_by_key.clear();
         self.last_attacker_key = None;
+        self.named_hits.clear();
     }
 
     /// Drops hit histories older than `IN_FIGHT_HIT_WINDOW_S` relative to `now_ms`.
@@ -891,6 +895,7 @@ impl InFightLensTracker {
             hits.retain(|(t, _)| now_s - *t <= IN_FIGHT_HIT_WINDOW_S);
             !hits.is_empty()
         });
+        self.named_hits.retain(|_, at_s| now_s - *at_s <= IN_FIGHT_HIT_WINDOW_S);
         if let Some(ref k) = self.last_attacker_key
             && !self.hits_by_attacker.contains_key(k)
         {
@@ -920,6 +925,9 @@ impl InFightLensTracker {
         let ts_s = (ts_ms as f64) / 1_000.0;
         self.prune_stale(ts_ms);
 
+        if !is_unknown_attacker_label(&normalized) {
+            self.named_hits.insert(normalized.to_ascii_lowercase(), ts_s);
+        }
         let attacker_display = if is_unknown_attacker_label(&normalized) {
             fallback_attacker
                 .map(normalize_attacker_name)
@@ -988,6 +996,11 @@ impl InFightLensTracker {
     }
 
     /// Returns the most recently hitting attacker's display name, if within the active window.
+    /// Whether the game has named the pilot `name` in a hit on the ship in the last [`IN_FIGHT_HIT_WINDOW_S`].
+    pub fn was_hit_by(&self, name: &str) -> bool {
+        self.named_hits.contains_key(&normalize_attacker_name(name).to_ascii_lowercase())
+    }
+
     pub fn last_attacker_display(&self) -> Option<&str> {
         self.last_attacker_key
             .as_deref()

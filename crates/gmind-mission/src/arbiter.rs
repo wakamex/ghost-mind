@@ -8,10 +8,7 @@
 //!   done, batch counts, and the jobs in the machines.
 
 use crate::daemon::{DaemonStatus, now_ms};
-use crate::duel::{
-    DuelAction, DuelAssessment, DuelPolicy, InFightLensTracker, WhenAttacked, evaluate_duel_gate,
-    normalize_attacker_name,
-};
+use crate::duel::{DuelAction, DuelAssessment, DuelPolicy, InFightLensTracker, WhenAttacked, evaluate_duel_gate};
 use crate::exec::combat::{SHOT_MIN_CAP_MJ, shoot_back};
 use crate::exec::craft::{is_no_active_job_error, start_job};
 use crate::exec::fit::fit_collected;
@@ -29,7 +26,8 @@ use crate::mission::{Requirements, mission_sha256};
 use crate::resolve::{SHADE_GAP_M, find_cargo_item};
 use crate::runner::{FailedMission, RunOptions, StepOutcome, execute_step};
 use crate::safety::{
-    SafetyLimits, SafetySnapshot, company_in, ensure_certified, evaluate_backup_decision, stays_in_shade,
+    NearbyShipSummary, SafetyLimits, SafetySnapshot, company_in, ensure_certified, evaluate_backup_decision,
+    stays_in_shade,
 };
 use crate::stack::{HotReloadEvent, StackedMission, load_stacked_missions_from_file};
 use crate::step::{MissionStep, ModuleTarget, Step};
@@ -157,8 +155,8 @@ pub enum ShipCommand {
         module_id: Value,
     },
     /// Defensive engagement (`lock_target` + `select_target` + `activate_module`), or with a weapon that the pilot
-    /// aims, one shot along a lead when the weapon can fire (`fire_weapon`). Only emitted against someone who has
-    /// locked or hit the ship, when `when_attacked` in the overlay says to fight back and the
+    /// aims, one shot along a lead when the weapon can fire (`fire_weapon`). Only emitted against an attacker that
+    /// [`assess_live_duel`] chooses, when `when_attacked` in the overlay says to fight back and the
     /// [`DuelAssessment`] lets it.
     EngageTarget {
         target_ball_id: String,
@@ -253,8 +251,9 @@ pub struct ArbiterWorld {
 
 /// Evaluates by `rule` whether the ship fights back against the active combat attacker (if any),
 /// sharing one deterministic attacker-selection and Bayesian posterior update path between the
-/// live arbiter loop and offline `wire_replay`. The attacker is someone who locks or attacks the ship,
-/// or whom the game names in a hit, and nobody else.
+/// live arbiter loop and offline `wire_replay`. The attacker is a player whom the game has named in a hit on the
+/// ship, and with [`WhenAttacked::Fight`] also a stranger who locks or attacks it. A lock is no attack yet: pilots
+/// lock to look, to loot or by mistake.
 pub fn assess_live_duel(
     policy: Option<&DuelPolicy>,
     rule: WhenAttacked,
@@ -272,17 +271,12 @@ pub fn assess_live_duel(
         return None;
     }
 
-    let ship_choice = snap
-        .aggressors
-        .iter()
-        .filter(|s| !s.npc)
-        .min_by(|a, b| a.distance_m.total_cmp(&b.distance_m))
-        .or_else(|| {
-            let last = tracker.last_attacker_display()?;
-            snap.all_players.iter().find(|p| {
-                normalize_attacker_name(&p.name).eq_ignore_ascii_case(last)
-            })
-        });
+    let has_attacked = |ship: &&NearbyShipSummary| {
+        let is_locked_by_stranger = rule == WhenAttacked::Fight && !ship.friend && (ship.targeting_me || ship.attacking_me);
+        !ship.npc && (tracker.was_hit_by(&ship.name) || is_locked_by_stranger)
+    };
+    let ship_choice =
+        snap.all_players.iter().filter(has_attacked).min_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
 
     let (attacker_name, attacker_ball_id, range_m) = if let Some(s) = ship_choice {
         let name = if !s.name.trim().is_empty() {
