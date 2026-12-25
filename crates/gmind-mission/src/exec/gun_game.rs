@@ -152,7 +152,7 @@ impl LeapGame {
         })
     }
 
-    /// Lets the slugs arrive.
+    /// Lets the slugs arrive. A ship that one destroys leaves a wreck where it was, named after it.
     fn hit_npcs(&mut self, gun: &mut Gun) {
         let now_s = self.time_s;
         gun.hits.retain(|&(at, id)| {
@@ -160,7 +160,12 @@ impl LeapGame {
             if !to_come {
                 let npc = self.npcs.iter_mut().find(|npc| npc.id == id);
                 let kind = npc.map_or(id, |npc| {
+                    let was_whole = npc.hull > 0.0;
                     npc.hull -= gun.damage;
+                    if was_whole && npc.hull <= 0.0 {
+                        let wreck: &'static str = Box::leak(format!("wreck-of-{}", npc.id).into_boxed_str());
+                        self.wrecks.push((wreck, "Wreck", npc.at(at)));
+                    }
                     npc.kind
                 });
                 gun.told.push((at + 0.2, format!("{} to {kind} - Railgun - Hits", gun.damage)));

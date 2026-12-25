@@ -389,6 +389,20 @@ pub enum Step {
         max_shots: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_kills: Option<u32>,
+        /// The kinds to shoot at, each with the kills still wanted, as `{"Ostler": 3}`. The drill shoots only at
+        /// kinds of which kills are still wanted, of those that `types` names when it names any, and ends once none
+        /// is. It moves up again after each kill.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        kills_wanted: BTreeMap<String, u32>,
+        /// Whether the drill loots what its kills left, once no target is in reach and before it ends after its
+        /// shots or kills: what lies where no target stands within `hop_trigger_m` or `min_range_m` of it, nor any
+        /// other ship but a friend's within `max_range_m` or `abort_other_m`. It logs each loot as `looted`, with the
+        /// kill and what it held, and each kill that it leaves as `kill_not_looted`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        loot_kills: Option<bool>,
+        /// Room in the hold, in m3, that has to be free for each loot, as for `loot_nearby`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         slug_speed_mps: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -837,7 +851,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "kite_drill",
         executable: true,
-        fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, offline_after?",
+        fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, offline_after?",
         summary: "ROE-gated NPC kiting drill with Leap pulses, a move up to a listed target out of reach, lead ballistics, and player-free line checks",
     },
     StepDoc {
@@ -915,10 +929,6 @@ pub(crate) fn refuse_old_field(kind: &str, field: &str) -> Result<()> {
         ("kite_drill", "cruise_backoff") => {
             "it backs off from a close target only with a Leap, as `hop_trigger_m` or `min_range_m` asks, unless \
              `leap_backoff` is false"
-        }
-        ("kite_drill", "loot_kills" | "room") => {
-            "it loots nothing, and a `loot_nearby` step after it, which takes `room`, loots what its kills leave when \
-             its `radius` reaches as far as the drill shoots"
         }
         ("wreck_round", "wreck_timeout_s" | "wreck_max_stall_legs" | "cast_check_s") => {
             "it gives up by itself on a wreck that no cast or flight reaches, and names it in `left_out`"
@@ -1051,8 +1061,6 @@ mod tests {
             ("scan_angle_deg", "15", "`list_ships`"),
             ("rescan_before_shot", "true", "`list_ships`"),
             ("cruise_backoff", "false", "Leap"),
-            ("loot_kills", "true", "`loot_nearby`"),
-            ("room", "40", "`loot_nearby`"),
         ];
         let round = r#"{"do": "wreck_round", "lookouts": [{"point": [1, 2, 3]}], "room": 40"#;
         let of_round = [

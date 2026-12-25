@@ -1214,6 +1214,9 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             let mut frail_only = None;
             let mut max_shots = None;
             let mut max_kills = None;
+            let mut kills_wanted = BTreeMap::new();
+            let mut loot_kills = None;
+            let mut room = None;
             let mut slug_speed_mps = None;
             let mut leap_backoff = None;
             let mut offline_after = false;
@@ -1242,6 +1245,19 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     max_shots = Some(v.parse().context("invalid max_shots")?);
                 } else if let Some(v) = tok.strip_prefix("max_kills=") {
                     max_kills = Some(v.parse().context("invalid max_kills")?);
+                } else if let Some(v) = tok.strip_prefix("kills_wanted=") {
+                    for pair in v.split(',').map(str::trim).filter(|pair| !pair.is_empty()) {
+                        let (kind, left) = pair.split_once(':').with_context(|| {
+                            format!("invalid kills_wanted entry \"{pair}\"; expected Kind:kills")
+                        })?;
+                        kills_wanted.insert(kind.trim().to_owned(), left.trim().parse().context("invalid kills_wanted count")?);
+                    }
+                } else if tok == "loot_kills" {
+                    loot_kills = Some(true);
+                } else if let Some(v) = tok.strip_prefix("loot_kills=") {
+                    loot_kills = Some(v.parse().context("invalid loot_kills boolean")?);
+                } else if let Some(v) = tok.strip_prefix("room=") {
+                    room = Some(v.parse().context("invalid room")?);
                 } else if let Some(v) = tok.strip_prefix("slug_speed_mps=") {
                     slug_speed_mps = Some(v.parse().context("invalid slug_speed_mps")?);
                 } else if tok == "leap_backoff" {
@@ -1279,6 +1295,9 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 target_ball_id: None,
                 max_shots,
                 max_kills,
+                kills_wanted,
+                loot_kills,
+                room,
                 slug_speed_mps,
                 leap_backoff,
                 offline_after,
@@ -1953,6 +1972,9 @@ fn format_plain_step(step: &Step) -> Result<String> {
             target_ball_id,
             max_shots,
             max_kills,
+            kills_wanted,
+            loot_kills,
+            room,
             slug_speed_mps,
             leap_backoff,
             offline_after,
@@ -1982,6 +2004,16 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if let Some(v) = max_kills {
                 s.push_str(&format!(" max_kills={v}"));
+            }
+            if !kills_wanted.is_empty() {
+                let wanted: Vec<String> = kills_wanted.iter().map(|(kind, left)| format!("{kind}:{left}")).collect();
+                s.push_str(&format!(" kills_wanted=\"{}\"", wanted.join(",")));
+            }
+            if let Some(v) = loot_kills {
+                s.push_str(&format!(" loot_kills={v}"));
+            }
+            if let Some(v) = room {
+                s.push_str(&format!(" room={v}"));
             }
             if let Some(v) = slug_speed_mps {
                 s.push_str(&format!(" slug_speed_mps={v}"));
@@ -2802,7 +2834,7 @@ set_module_online "Leap" online=false
 static_cast assembly:"Field Caster"
 extract want=250 seconds=90 cast_away=true
 wreck_round room=120 standoff_m=3000 refuel=true fuel_floor_kg=250 min_fd_per_min=2.5 cast_over_m=500000 nearby_m=30000 repeat=true
-kite_drill weapon="Railgun" types="Frail Mycena" frail_only=true slug_speed_mps=8000 hop_trigger_m=15000 leap_backoff=false abort_other_m=32000 break_on_lock=true offline_after=true move_up_m=250000 watch_s=420
+kite_drill weapon="Railgun" types="Frail Mycena" frail_only=true kills_wanted="Frail Mycena:2,Ostler:1" loot_kills=true room=40 slug_speed_mps=8000 hop_trigger_m=15000 leap_backoff=false abort_other_m=32000 break_on_lock=true offline_after=true move_up_m=250000 watch_s=420
 shade
 "#;
         let m = parse_mission_doc_str(src).unwrap();

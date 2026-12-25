@@ -790,6 +790,9 @@ pub(crate) async fn execute_step(
             target_ball_id,
             max_shots,
             max_kills,
+            kills_wanted,
+            loot_kills,
+            room,
             slug_speed_mps,
             leap_backoff,
             offline_after,
@@ -805,6 +808,8 @@ pub(crate) async fn execute_step(
             let max_range_m = max_range_m.unwrap_or(combat::DRILL_MAX_RANGE_M);
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             let frail_only = *frail_only == Some(true);
+            // A drill that counts the kills wanted of each kind shoots at those kinds when no others are named.
+            let types = if types.is_empty() { kills_wanted.keys().cloned().collect() } else { types.clone() };
             let types = types.iter().filter(|kind| !frail_only || is_weak_raider(kind));
             combat::execute_kite_drill(
                 client,
@@ -814,6 +819,9 @@ pub(crate) async fn execute_step(
                     target_ball_id: target_ball_id.as_deref(),
                     max_shots: max_shots.unwrap_or(5) as usize,
                     max_kills: *max_kills,
+                    kills_wanted,
+                    loot_kills: *loot_kills == Some(true),
+                    room_m3: room.unwrap_or(0.0),
                     min_range_m: hop_trigger_m.or(*min_range_m).filter(|_| *leap_backoff != Some(false)),
                     max_range_m,
                     move_up_m: move_up_m.unwrap_or(2.0 * max_range_m),
