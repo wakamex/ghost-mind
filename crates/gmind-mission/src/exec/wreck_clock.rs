@@ -105,11 +105,32 @@ impl WreckWatch {
         }
     }
 
-    /// The last exchange seen since the last call.
+    /// The last exchange seen since the last `take`.
+    pub(crate) fn last(&mut self, now_ms: u64) -> Option<Exchange> {
+        self.settle(now_ms);
+        self.seen
+    }
+
     pub(crate) fn take(&mut self, now_ms: u64) -> Option<Exchange> {
         self.settle(now_ms);
         self.seen.take()
     }
+}
+
+/// The chance that the game has exchanged the wrecks of a system between two times, by its `clock`. As long as that does
+/// not know the time from one exchange to the next, each that has been seen is as likely. Without a clock the last one
+/// may have been at any moment.
+pub(crate) fn chance_of_exchange(clock: Option<&WreckClock>, from_ms: u64, to_ms: u64) -> f64 {
+    let every_ms = clock.and_then(|clock| clock.every_ms).map_or(EVERY_MS, |every_ms| every_ms..=every_ms);
+    let chance = |every_ms: u64| match clock {
+        Some(clock) => {
+            let passed = |at_ms: u64| (at_ms as i64 - clock.last_ms as i64).div_euclid(every_ms as i64);
+            f64::from(passed(from_ms) < passed(to_ms))
+        }
+        None => (to_ms.saturating_sub(from_ms) as f64 / every_ms as f64).min(1.0),
+    };
+    let chances: Vec<f64> = every_ms.step_by(60_000).map(chance).collect();
+    chances.iter().sum::<f64>() / chances.len() as f64
 }
 
 /// When the wrecks of a system are exchanged, as far as the ship has seen it.
@@ -176,8 +197,9 @@ mod tests {
             watch.note(event, &what, ms(at_s));
         }
         watch.note("object_removed", &rock, ms(until_s));
+        let last = watch.last(ms(until_s));
         let seen = watch.take(ms(until_s))?;
-        assert_eq!(watch.take(ms(until_s)), None);
+        assert_eq!((last, watch.last(ms(until_s)), watch.take(ms(until_s))), (Some(seen), None, None));
         Some(((seen.at_ms - ms(0.0)) as f64 / 1_000.0, seen.server_run))
     }
 
@@ -214,6 +236,40 @@ mod tests {
         let elsewhere = [(50.0, "jumped", 0), (60.0, "comes", 11), (61.0, "comes", 12), (100.0, "goes", 11),
             (100.0, "goes", 12), (105.0, "comes", 15)];
         assert_eq!(seen(&[&three[..], &elsewhere].concat(), 121.0), Some((100.0, 0)));
+    }
+
+    #[test]
+    fn the_clock_tells_whether_the_wrecks_have_been_exchanged() {
+        const MIN: u64 = 60_000;
+        let clock = |every_min: Option<u64>| {
+            let every_ms = every_min.map(|min| min * MIN);
+            WreckClock { solar_system_id: 7, server_run: 5, last_ms: 1_000 * MIN, every_ms }
+        };
+        // How long it takes from one to the next, two times, and in how many of a hundred cases one came between them.
+        for (every_min, from_min, to_min, percent) in [
+            (Some(66), 999, 1_000, 100.0),
+            (Some(66), 1_000, 1_065, 0.0),
+            (Some(66), 1_000, 1_066, 100.0),
+            (Some(66), 1_265, 1_329, 0.0),
+            (Some(66), 1_265, 1_330, 100.0),
+            (Some(66), 870, 933, 0.0),
+            (Some(66), 870, 934, 100.0),
+            // The next comes 61 to 73 minutes after the one seen, and the second one twice as long after it.
+            (None, 990, 1_001, 100.0),
+            (None, 1_010, 1_060, 0.0),
+            (None, 1_010, 1_066, 46.0),
+            (None, 1_064, 1_066, 15.0),
+            (None, 1_010, 1_073, 100.0),
+            (None, 1_100, 1_130, 38.0),
+        ] {
+            let chance = chance_of_exchange(Some(&clock(every_min)), from_min * MIN, to_min * MIN);
+            assert_eq!((100.0 * chance).round(), percent, "{every_min:?} from {from_min} to {to_min}");
+        }
+        for (min, percent) in [(0, 0.0), (5, 7.0), (33, 49.0), (61, 91.0), (73, 100.0), (900, 100.0)] {
+            let chance = chance_of_exchange(None, 1_000 * MIN, (1_000 + min) * MIN);
+            assert_eq!((100.0 * chance).round(), percent, "after {min} minutes");
+        }
+        assert_eq!(chance_of_exchange(None, 1_000 * MIN, 900 * MIN), 0.0, "somebody is still on the way there");
     }
 
     #[test]

@@ -30,7 +30,7 @@ use gmind_mission::{
     run_missions, run_shadow_session, run_update, save_overlay_to,
     save_roster_to, save_stack_file, spawn_detached_command, split_signed_mission_text,
     starter_overlay_toml, stop_requested, verify_signed_mission_text, vet, WireReplayConfig,
-    write_park_request, write_stop_request,
+    wreck_table_beside, write_park_request, write_stop_request,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -2057,7 +2057,8 @@ async fn connect_authenticated(
 
 /// What a command that plans or flies missions goes by: the pilot's overlay, and what is known of the map.
 fn default_options() -> Result<RunOptions> {
-    Ok(RunOptions { atlas: load_default_atlas().ok(), ..RunOptions::by(load_default_overlay()?) })
+    let wreck_table = default_atlas_path().ok().map(|atlas| wreck_table_beside(&atlas));
+    Ok(RunOptions { atlas: load_default_atlas().ok(), wreck_table, ..RunOptions::by(load_default_overlay()?) })
 }
 
 /// Has `flight` fly the ship on the connections that the daemon uses too, and gives the lease back afterwards.
@@ -3962,14 +3963,16 @@ fn cmd_atlas(action: AtlasCommand) -> Result<()> {
                     continue;
                 }
                 println!(
-                    "  System {} \"{}\": {} star(s), {} shade(s) ({} safe), {} kill zone(s), {} hazard zone(s)",
+                    "  System {} \"{}\": {} star(s), {} shade(s) ({} safe), {} kill zone(s), {} hazard zone(s), \
+                     {} wreck field(s)",
                     sid,
                     sys.system_name,
                     sys.stars.len(),
                     sys.shades.len(),
                     sys.safe_shades().len(),
                     sys.kill_zones.len(),
-                    sys.hazard_zones.len()
+                    sys.hazard_zones.len(),
+                    sys.wreck_fields.len()
                 );
             }
             Ok(())

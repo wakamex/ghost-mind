@@ -23,6 +23,7 @@ use crate::exec::nav::{WaypointDetourHook, ensure_arrived, fly_into_shade, fly_p
 use crate::exec::pickup::{come_into_reach, lootable_within, matching_loot_targets, reel_in};
 use crate::exec::route::{fly_route, place_of};
 use crate::exec::shade::seek_shade;
+use crate::exec::wreck_clock::WreckClock;
 use crate::exec::{ExecContext, Progress};
 use crate::guard::NoShade;
 use crate::lint::is_forbidden_raw_command;
@@ -88,6 +89,11 @@ pub struct RunOptions {
     pub tell: Option<fn(&str)>,
     /// Optional local persistent spatial atlas (remembered verified shades, stars, kill/hazard zones).
     pub atlas: Option<ghost_world::Atlas>,
+    /// Where to look for a file with the wreck fields that [others know
+    /// of](crate::exec::wreck_fields::wreck_table_beside).
+    pub wreck_table: Option<PathBuf>,
+    /// When the wrecks of the system are exchanged, as far as the daemon has seen it.
+    pub wreck_clock: Option<WreckClock>,
     /// Optional daemon control file checked between steps and inside poll loops so `--stop` halts
     /// active missions and crafts immediately.
     pub control_file: Option<PathBuf>,
@@ -142,6 +148,8 @@ impl Default for RunOptions {
             log: None,
             tell: None,
             atlas: None,
+            wreck_table: None,
+            wreck_clock: None,
             control_file: None,
             signals: None,
             heartbeat: Arc::default(),
@@ -389,7 +397,7 @@ pub(crate) async fn execute_step(
 ) -> Result<Value> {
     let named: Vec<[f64; 3]> = match step {
         Step::Travel { point: Some(point), .. } | Step::Route { point, .. } => vec![*point],
-        Step::WreckRound { lookouts, .. } => lookouts.iter().map(|lookout| lookout.point).collect(),
+        Step::WreckRound { lookouts: Some(lookouts), .. } => lookouts.iter().map(|lookout| lookout.point).collect(),
         _ => Vec::new(),
     };
     if !named.is_empty() && !options.overlay.avoid_zones.is_empty() {
@@ -775,7 +783,7 @@ pub(crate) async fn execute_step(
         } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             let params = crate::exec::wreck::WreckRoundParams {
-                lookouts,
+                lookouts: lookouts.as_deref(),
                 return_to: *return_to,
                 room: *room,
                 standoff_m: *standoff_m,

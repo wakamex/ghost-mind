@@ -40,6 +40,9 @@ use crate::exec::leap::{LEAPING_MPS, LeapLeg, LegState};
 use crate::exec::nav::{DetourQuery, DetourReply, flight_end};
 use crate::exec::pace::SOON;
 use crate::exec::repair::{has_repair_unit, idle_repair_unit, is_damaged, running_repair_unit, wants_repair};
+use crate::exec::wreck::visits_by_then;
+use crate::exec::wreck_clock::chance_of_exchange;
+use crate::exec::wreck_fields::wreck_table_beside;
 use crate::fuel::{
     BINGO_FUEL, FUEL_HEADROOM_LOG_INTERVAL, FuelHeadroom, RECIPE_FIELD_FUEL_ID, RECIPE_OXIDISER_ID,
     compute_fuel_headroom,
@@ -61,7 +64,7 @@ use crate::safety::{
 use crate::step::{MissionStep, RiskOverrides, Step};
 use crate::under_way::{Order, UnderWay, danger_meanwhile, drive, is_for_machine, refuels, takes_long, usual_s};
 use anyhow::Result;
-use ghost_world::atlas::{Atlas, AtlasShade};
+use ghost_world::atlas::{Atlas, AtlasShade, WreckVisit};
 use ghost_world::safety_filter::{
     BackupPrimitive, ChainState, RECENT_ESCAPE_MEMORY_S, RiskEnvelope, SafetyCalibration, WorldState, chain,
 };
@@ -312,6 +315,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             seed_recent_escape_points(&state.recent_escape_points);
             options.control_file.get_or_insert_with(|| daemon.control_file.clone());
             atlas = daemon.atlas_path.as_deref().and_then(|path| Atlas::load(path).ok());
+            options.wreck_table = daemon.atlas_path.as_deref().map(wreck_table_beside);
         }
         let tick_interval = daemon.map_or(options.poll_interval.min(RUN_TICK), |daemon| daemon.tick_interval);
         let mut session = Self {
@@ -1014,6 +1018,20 @@ impl<'a, G: GhostClient> Session<'a, G> {
             });
             self.save_atlas();
         }
+    }
+
+    /// Records in the atlas what a round has seen of the wreck fields.
+    fn record_wrecks(&mut self, visits: &[WreckVisit], solar_system_id: u64) {
+        if visits.is_empty() {
+            return;
+        }
+        self.state.note_exchange(solar_system_id, &self.options);
+        let clock = self.state.wreck_clock.as_ref().filter(|clock| clock.solar_system_id == solar_system_id);
+        let system = self.atlas.system_mut(solar_system_id);
+        for visit in visits {
+            system.record_wrecks(visit, |emptied_ms| chance_of_exchange(clock, emptied_ms, visit.at_ms));
+        }
+        self.save_atlas();
     }
 
     /// The fuel aboard and what can be made of the hold, against what the way home takes.
@@ -1738,6 +1756,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
         let mut options = self.options.clone();
         options.atlas = Some(self.atlas.clone());
+        options.wreck_clock = self.state.wreck_clock.clone();
         options.limits.has_repair_unit = self.polls.cached_modules().is_some_and(has_repair_unit);
         // The stack file does not list the daemon's own orders and its way home, so not being in there must not
         // interrupt them.
@@ -1774,6 +1793,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if so_far != *before {
             self.failures.remove(&win.goal_id);
         }
+        self.record_wrecks(&visits_by_then(&so_far), world.snap.solar_system_id);
         if let Some(kept) = progress_of(&mut self.state.goals, &win.goal_id) {
             *kept = so_far;
         }

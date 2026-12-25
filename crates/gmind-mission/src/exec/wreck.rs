@@ -20,6 +20,11 @@
 //! while a lookout ahead is nearer to it, because it may be within Leap reach from there, and until the fuel covers the
 //! lookouts ahead as well.
 //!
+//! A mission that names no lookouts leaves it to the round to [choose the next field](fields_ahead) each time it is done
+//! with one, by what the atlas and the table beside it know. The atlas learns from every round. A field that has been
+//! emptied waits for the next exchange. There may be more fields than the ship gets to until then, so such a round is
+//! over after about as long as that takes.
+//!
 //! About once an hour the game exchanges all wrecks of a system, also in the middle of a round. So before the ship sets
 //! out for one that is out of view, the round scans toward it once more. And some 20 of 340 wrecks never came into view
 //! without a scan, although the ship was beside them, so it scans there too.
@@ -33,7 +38,7 @@
 //! round that repeats does end: the daemon keeps what it has found, brings the ship home and flies the next one when it is
 //! due.
 
-use crate::daemon::NeedsAnswers;
+use crate::daemon::{NeedsAnswers, now_ms};
 use crate::exec::ExecContext;
 use crate::exec::cast::{LANDS_BESIDE_M, cast_near};
 use crate::exec::dock::{FuelWanted, execute_refuel, loot_with_room, see_emptied};
@@ -42,6 +47,8 @@ use crate::exec::harvest::{check_scan, start_scan};
 use crate::exec::leap::LONGEST_LOOK_M;
 use crate::exec::nav::{NoWay, order_flight, safe_unit_toward, travel_into_reach, travel_point_multihop};
 use crate::exec::route::come_to_rest;
+use crate::exec::wreck_clock::{WreckClock, chance_of_exchange};
+use crate::exec::wreck_fields::{Ahead, fields_ahead, known_fields, wrecks_per_min};
 use crate::fuel::{BINGO_FUEL, compute_fuel_headroom};
 use crate::mission::Requirements;
 use crate::plan::{UNMET, what_is_lacking};
@@ -51,6 +58,7 @@ use crate::runner::{RunOptions, on_heap};
 use crate::safety::{NearbyShipSummary, SafetySnapshot, list_ships, npcs_in, place_ships};
 use crate::step::WreckLookout;
 use anyhow::{Context, Result};
+use ghost_world::atlas::{Atlas, FIELD_M, WreckVisit};
 use ghost_world::shapes::{Vec3, add, dot, norm, normalize, parse_id_string, scale, sub};
 use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
@@ -88,33 +96,10 @@ const EXCHANGE_MS: u64 = 63 * 60_000;
 /// ones after it between two exchanges, with time to wait for the ship before the next. No round comes any sooner.
 const SOONEST_MS: u64 = 40 * 60_000;
 
-/// Expected salvage score (Feral Data equivalents) by container type name.
-pub fn expected_wreck_yield(type_name: &str) -> f64 {
-    let low = type_name.to_ascii_lowercase();
-    if low == "spilled cargo" {
-        // What a dead raider leaves. Its worth is unknown, so it ranks below the rest.
-        0.5
-    } else if low.contains("military") || low.contains("expedition") {
-        4.0
-    } else if low.contains("miner") || low.contains("scout") || low.contains("industrial") {
-        2.5
-    } else if low.contains("freighter") || low.contains("cargo") {
-        1.5
-    } else {
-        2.0
-    }
-}
-
-/// Estimates expected salvage per minute for reaching a wreck at `dist_m` away.
-pub fn wreck_fd_per_min(type_name: &str, dist_m: f64, cast_over_m: f64) -> f64 {
-    let yield_fd = expected_wreck_yield(type_name);
-    let travel_s = if dist_m > cast_over_m {
-        115.0
-    } else {
-        (dist_m / 3_500.0).max(15.0) + 15.0
-    };
-    yield_fd / (travel_s / 60.0)
-}
+/// The Feral Data in a wreck, as the mean of 991. By kind, field and place they differed no more than by chance.
+const FD_PER_WRECK: f64 = 1.4;
+/// What a dead raider brings is unknown, so it ranks below the wrecks.
+const FD_PER_RAIDER: f64 = 0.5;
 
 /// What the raiders around the ship of `snap`, which is `here`, could do to it at `place` before a cast got it away. The
 /// way there and the loot take as long as a cast, so what a Leap first would save does not count.
@@ -152,7 +137,8 @@ pub(crate) async fn own_objects(client: &mut impl GhostClient) -> Option<HashSet
 
 /// Parameters for `execute_wreck_round`.
 pub struct WreckRoundParams<'a> {
-    pub lookouts: &'a [WreckLookout],
+    /// Without any, the round chooses where to go.
+    pub lookouts: Option<&'a [WreckLookout]>,
     pub return_to: Option<[f64; 3]>,
     pub room: Option<f64>,
     pub standoff_m: Option<f64>,
@@ -176,15 +162,32 @@ struct Finds {
     left_out: Vec<String>,
 }
 
+/// How far a round has come with a lookout.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Stage {
+    /// It is done with it, or has not set out for one yet.
+    #[default]
+    Left,
+    /// It is on its way there, or scanning.
+    SetOut,
+    /// It has scanned from this time on (Unix ms), and loots what it has found.
+    Scanned(u64),
+}
+
 /// How far a round has come. An escape or an error can end its step, and the next try goes on from here.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct SoFar {
     finds: Finds,
-    /// How many lookouts it has set out for.
-    lookouts: usize,
-    /// Whether it has scanned from the last of them.
-    scanned: bool,
+    /// When it began (Unix ms).
+    began_ms: u64,
+    /// The lookouts that it has set out for, and how far it is with the last of them.
+    set_out_for: Vec<WreckLookout>,
+    stage: Stage,
+    /// Where the wrecks stand that it has found since it left a lookout, but for those given up.
+    seen: Vec<Vec3>,
+    visits: Vec<WreckVisit>,
     /// The wrecks seen and not yet visited.
     to_visit: BTreeMap<String, Wreck>,
     /// The wrecks given up with a lookout or because of raiders.
@@ -194,13 +197,35 @@ struct SoFar {
 }
 
 impl SoFar {
-    /// Whether it is on its way to a lookout, or scanning there.
-    fn is_on_its_way(&self) -> bool {
-        self.lookouts > 0 && !self.scanned
+    fn set_out(&mut self, lookout: WreckLookout) {
+        self.set_out_for.push(lookout);
+        self.stage = Stage::SetOut;
     }
 
-    fn set_out(&mut self) {
-        (self.lookouts, self.scanned) = (self.lookouts + 1, false);
+    /// Is done with the lookout that it has set out for last, whether it has got there or not.
+    fn leave(&mut self) {
+        let stage = std::mem::take(&mut self.stage);
+        let Some(at) = self.set_out_for.last().map(|lookout| lookout.point) else { return };
+        let (at_ms, wrecks) = match stage {
+            Stage::Left => return,
+            Stage::SetOut => (now_ms(), None),
+            Stage::Scanned(at_ms) => {
+                // It may have looted some in another field before it set out.
+                let is_there = |&wreck: &Vec3| norm(sub(wreck, at)) <= FIELD_M;
+                let (there, elsewhere) = std::mem::take(&mut self.seen).into_iter().partition(is_there);
+                self.seen = elsewhere;
+                (at_ms, Some(there))
+            }
+        };
+        self.visits.push(WreckVisit { at, at_ms, wrecks });
+    }
+
+    /// Never goes to a wreck, and does not count it as one to loot there.
+    fn give_up(&mut self, id: String) {
+        if let Some(wreck) = self.to_visit.remove(&id) {
+            self.seen.retain(|&at| at != wreck.position);
+        }
+        self.given_up.push(id);
     }
 }
 
@@ -209,22 +234,35 @@ pub(crate) fn found_by_then(progress: Value) -> Value {
     json!(serde_json::from_value::<SoFar>(progress).unwrap_or_default().finds)
 }
 
-/// Gives up the lookout that a round has come to and the wrecks nearest to it, because of `why`, and lets it set out for
-/// the next one. Returns the name of the lookout, or `None` for a round that is at none yet or at its last.
-pub(crate) fn leave_lookout(progress: &mut Value, lookouts: &[WreckLookout], why: &str) -> Option<String> {
+/// The visits to wreck fields of a round that has come this far.
+pub(crate) fn visits_by_then(progress: &Value) -> Vec<WreckVisit> {
+    serde_json::from_value(progress["visits"].clone()).unwrap_or_default()
+}
+
+/// Gives up the lookout that a round has come to and the wrecks nearest to it, because of `why`. The round goes on with
+/// the next that its mission has `named`, or chooses one. Returns the name of the lookout, or `None` for a round that is
+/// at none or at its last.
+pub(crate) fn leave_lookout(progress: &mut Value, named: Option<&[WreckLookout]>, why: &str) -> Option<String> {
     let mut so_far: SoFar = serde_json::from_value(progress.clone()).unwrap_or_default();
-    let number = so_far.lookouts.checked_sub(1).filter(|_| so_far.lookouts < lookouts.len())?;
-    let name = name_of(lookouts, number);
+    let number = so_far.set_out_for.len().checked_sub(1)?;
+    let next = match named {
+        Some(named) => Some(named.get(number + 1)?.clone()),
+        None if so_far.stage == Stage::Left => return None,
+        None => None,
+    };
+    let name = name_of(&so_far.set_out_for, number);
     so_far.finds.left_out.push(format!("{name}: {why}"));
-    so_far.to_visit.retain(|id, wreck| {
+    let lookouts = named.unwrap_or(&so_far.set_out_for);
+    let is_nearest = |wreck: &Wreck| {
         let off_m = |lookout: &WreckLookout| norm(sub(lookout.point, wreck.position));
-        let stays = lookouts.iter().any(|other| off_m(other) < off_m(&lookouts[number]));
-        if !stays {
-            so_far.given_up.push(id.clone());
-        }
-        stays
-    });
-    so_far.set_out();
+        lookouts.iter().all(|other| off_m(other) >= off_m(&lookouts[number]))
+    };
+    let there: Vec<_> = so_far.to_visit.iter().filter(|(_, wreck)| is_nearest(wreck)).map(|(id, _)| id.clone()).collect();
+    there.into_iter().for_each(|id| so_far.give_up(id));
+    so_far.leave();
+    if let Some(next) = next {
+        so_far.set_out(next);
+    }
     *progress = json!(so_far);
     Some(name)
 }
@@ -310,7 +348,7 @@ fn toward([x, y, z]: Vec3) -> Value {
 }
 
 /// Where to aim from `here` to scan toward all `beacons`. Those near each other share a scan, aimed between them.
-fn scan_aims(here: Vec3, beacons: &[Vec3]) -> Vec<Vec3> {
+pub(crate) fn scan_aims(here: Vec3, beacons: &[Vec3]) -> Vec<Vec3> {
     let mut sums: Vec<Vec3> = Vec::new();
     for &beacon in beacons {
         let way = safe_unit_toward(here, beacon);
@@ -464,6 +502,7 @@ impl Round {
             if ctx.options.check_destination(system, position).is_ok() {
                 let wreck = Wreck { kind: kind.to_owned(), position, dead_raider, spawned, put_off: false };
                 self.so_far.to_visit.insert(id, wreck);
+                self.so_far.seen.extend(spawned.then_some(position));
             }
         }
         self.in_view = objects.iter().filter_map(|obj| parse_id_string(&obj["ball_id"])).collect();
@@ -589,36 +628,85 @@ impl Round {
         }
         ctx.emptied_containers.insert(id.clone());
         self.note(ctx, |so_far| {
-            so_far.to_visit.remove(&id);
-            so_far.given_up.push(id);
+            so_far.give_up(id);
             so_far.finds.raider_skipped += 1;
             so_far.finds.left_out.push(why);
         });
     }
 
+    /// The lookouts ahead: the rest of those that the mission has `named`, or else the fields that are full, the best
+    /// first, as many as the ship gets to in time.
+    async fn ahead(
+        &self,
+        client: &mut impl GhostClient,
+        named: Option<&[WreckLookout]>,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<Vec<Ahead>> {
+        if let Some(named) = named {
+            let rest = named.iter().skip(self.so_far.set_out_for.len()).cloned();
+            return Ok(rest.map(|lookout| Ahead { lookout, wrecks: 0.0, per_min: 0.0 }).collect());
+        }
+        let snap = ctx.look(client, "choosing the next wreck field").await?;
+        let here = snap.position.context("ship position unavailable")?;
+        let (system, options) = (snap.solar_system_id, ctx.options);
+        let mut clock = options.wreck_clock.clone().filter(|clock| clock.solar_system_id == system);
+        if let Some(exchange) = options.signals.as_ref().and_then(|signals| signals.last_exchange()) {
+            clock = Some(WreckClock::set(clock, system, exchange));
+        }
+        let own = options.atlas.as_ref().and_then(|atlas| atlas.system(system));
+        let own = own.map_or(&[][..], |system| &system.wreck_fields);
+        let table = options.wreck_table.as_deref().map(Atlas::load).transpose()?.unwrap_or_default();
+        let table = table.system(system).map_or(&[][..], |system| &system.wreck_fields);
+        let mut fields = known_fields(own, table, &self.so_far.visits, here);
+        // The one that the round is at is not ahead.
+        let is_at = self.so_far.set_out_for.last().filter(|_| self.so_far.stage != Stage::Left);
+        fields.retain(|field| is_at.is_none_or(|lookout| !field.is_at(lookout.point)));
+        let now = now_ms();
+        let renewed = |emptied_ms| {
+            let chance = chance_of_exchange(clock.as_ref(), emptied_ms, now);
+            // A small chance is not worth the cast, and the round goes to no field twice for a mere chance.
+            let is_worth_it = if emptied_ms < self.so_far.began_ms { chance >= 0.5 } else { chance == 1.0 };
+            if is_worth_it { chance } else { 0.0 }
+        };
+        let mut ahead = fields_ahead(&fields, here, renewed, self.cast_over_m);
+        ahead.retain(|field| {
+            field.per_min * FD_PER_WRECK >= self.min_fd_per_min
+                && options.check_destination(system, field.lookout.point).is_ok()
+        });
+        let mut left_min = (self.so_far.began_ms + EXCHANGE_MS).saturating_sub(now_ms()) as f64 / 60e3;
+        ahead.retain(|field| {
+            let is_in_time = left_min > 0.0;
+            left_min -= field.wrecks / field.per_min;
+            is_in_time
+        });
+        Ok(ahead)
+    }
+
     /// The wreck to visit next from `here`: the nearest, with dead raiders only from close by, and then those that were
-    /// put off. Those that take a cast come last, the best first, and wait while a lookout `ahead` is nearer to them.
+    /// put off. Those that take a cast come last, the one first from which the ship loots the most in the same time. They
+    /// wait while a lookout `ahead` is nearer to them or should bring more.
     fn next(
         &self,
         here: Vec3,
-        ahead: &[WreckLookout],
+        ahead: &[Ahead],
         ctx: &ExecContext<'_>,
     ) -> Option<(String, Vec3)> {
-        self.so_far
-            .to_visit
-            .iter()
-            .filter(|(id, _)| !ctx.emptied_containers.contains(*id))
+        let best_ahead = ahead.first().map_or(0.0, |best| best.per_min);
+        let left = || self.so_far.to_visit.iter().filter(|(id, _)| !ctx.emptied_containers.contains(*id));
+        let places: Vec<_> = left().filter(|(_, wreck)| !wreck.dead_raider).map(|(_, wreck)| wreck.position).collect();
+        left()
             .filter_map(|(id, wreck)| {
                 let dist = norm(sub(wreck.position, here));
-                let worth = wreck_fd_per_min(&wreck.kind, dist, self.cast_over_m);
+                let per_min = wrecks_per_min(wreck.position, dist, &places, self.cast_over_m);
+                let worth = per_min * if wreck.dead_raider { FD_PER_RAIDER } else { FD_PER_WRECK };
                 let behind = if wreck.dead_raider { DEAD_RAIDER_DETOUR_M } else { 0.0 };
                 let by_cast = dist > self.cast_over_m;
-                let nears = ahead.iter().any(|lookout| norm(sub(wreck.position, lookout.point)) < dist);
+                let nears = ahead.iter().any(|ahead| norm(sub(wreck.position, ahead.lookout.point)) < dist);
                 let wanted = worth >= self.min_fd_per_min
                     && (!wreck.dead_raider || dist <= DEAD_RAIDER_DETOUR_M)
-                    && !(by_cast && nears);
+                    && !(by_cast && (nears || per_min < best_ahead));
                 let value = match (by_cast, wreck.put_off) {
-                    (true, _) => expected_wreck_yield(&wreck.kind),
+                    (true, _) => per_min,
                     (false, true) => f64::MAX,
                     (false, false) => f64::INFINITY,
                 };
@@ -645,15 +733,17 @@ impl Round {
         }
         if let Err(err) = self.go(client, [here, lookout.point], None, ctx).await {
             self.leave_out(name, err, ctx)?;
-        } else {
-            let here = ctx.look(client, "on a wreck round").await?.position.unwrap_or(lookout.point);
-            for aim in scan_aims(here, &lookout.beacons) {
-                self.scan(client, aim, None, ctx).await?;
+            if self.low_fuel.is_none() {
+                self.note(ctx, SoFar::leave);
             }
+            return Ok(());
         }
-        if self.low_fuel.is_none() {
-            self.note(ctx, |so_far| so_far.scanned = true);
+        let here = ctx.look(client, "on a wreck round").await?.position.unwrap_or(lookout.point);
+        let at_ms = now_ms();
+        for aim in scan_aims(here, &lookout.beacons) {
+            self.scan(client, aim, None, ctx).await?;
         }
+        self.note(ctx, |so_far| so_far.stage = Stage::Scanned(at_ms));
         Ok(())
     }
 
@@ -662,7 +752,7 @@ impl Round {
     async fn loot_found(
         &mut self,
         client: &mut impl GhostClient,
-        ahead: &[WreckLookout],
+        ahead: &[Ahead],
         ctx: &mut ExecContext<'_>,
     ) -> Result<()> {
         while self.low_fuel.is_none() && !self.so_far.to_visit.is_empty() {
@@ -743,10 +833,13 @@ pub async fn execute_wreck_round(
     // Without a sensor the game takes the order for a scan, and then the scan fails.
     let scans_with = [SCANNER, "Gravity Sensor"].map(str::to_owned).to_vec();
     let requires = Requirements { modules: scans_with, ..Requirements::default() };
-    if !params.lookouts.is_empty()
+    if params.lookouts.is_none_or(|named| !named.is_empty())
         && let Some(what) = what_is_lacking(&requires, &modules, &Value::Null, 0.0)
     {
-        anyhow::bail!("{UNMET}: {what}, without which a wreck_round finds nothing at its lookouts");
+        anyhow::bail!("{UNMET}: {what}, without which a wreck_round finds no wrecks");
+    }
+    if round.so_far.began_ms == 0 {
+        round.so_far.began_ms = now_ms();
     }
     round.scanner = params.scanner_id.map(Value::from).or_else(|| {
         let mut modules = modules["modules"].as_array()?.iter();
@@ -761,20 +854,34 @@ pub async fn execute_wreck_round(
         return Err(err);
     }
 
-    if round.nearby_m > 0.0 && !round.so_far.is_on_its_way() {
+    if round.nearby_m > 0.0 && round.so_far.stage != Stage::SetOut {
         round.look_around(client, round.nearby_m, ctx).await;
     }
+    let mut ahead = round.ahead(client, params.lookouts, ctx).await?;
     loop {
-        let (behind, ahead) = params.lookouts.split_at(round.so_far.lookouts.min(params.lookouts.len()));
-        if let Some(lookout) = behind.last().filter(|_| round.so_far.is_on_its_way()) {
-            let name = name_of(params.lookouts, behind.len() - 1);
-            on_heap(|| round.scan_from(client, lookout, &name, ctx)).await?;
+        if round.so_far.stage == Stage::SetOut
+            && let Some(number) = round.so_far.set_out_for.len().checked_sub(1)
+        {
+            let (lookout, name) = (round.so_far.set_out_for[number].clone(), name_of(&round.so_far.set_out_for, number));
+            on_heap(|| round.scan_from(client, &lookout, &name, ctx)).await?;
         }
-        on_heap(|| round.loot_found(client, ahead, ctx)).await?;
-        if round.low_fuel.is_some() || ahead.is_empty() {
+        on_heap(|| round.loot_found(client, &ahead, ctx)).await?;
+        if round.low_fuel.is_some() {
             break;
         }
-        round.note(ctx, SoFar::set_out);
+        round.note(ctx, SoFar::leave);
+        ahead = round.ahead(client, params.lookouts, ctx).await?;
+        if ahead.is_empty() {
+            break;
+        }
+        let Ahead { lookout, wrecks, per_min } = ahead.remove(0);
+        if params.lookouts.is_none() {
+            let more = ahead.iter().map(|field| json!([field.lookout.name, field.per_min])).collect::<Vec<_>>();
+            ctx.options.log_decision("wreck_field", json!({
+                "name": lookout.name, "point": lookout.point, "wrecks": wrecks, "per_min": per_min, "others": more,
+            }));
+        }
+        round.note(ctx, |so_far| so_far.set_out(lookout));
     }
 
     let mut returned = false;
@@ -790,13 +897,14 @@ pub async fn execute_wreck_round(
     see_emptied(client, None, ctx).await?;
     let stacks = if round.so_far.finds.total_looted > 0 { merge_stacks(client, ctx).await? } else { None };
 
-    let Round { so_far: SoFar { mut finds, lookouts, .. }, low_fuel, .. } = round;
+    let Round { so_far: SoFar { mut finds, set_out_for, .. }, low_fuel, .. } = round;
+    let named = params.lookouts.unwrap_or(&set_out_for);
     if let Some((what, why)) = &low_fuel {
-        let ahead = (lookouts..params.lookouts.len()).map(|number| name_of(params.lookouts, number));
+        let ahead = (set_out_for.len()..named.len()).map(|number| name_of(named, number));
         finds.left_out.extend(std::iter::once(what.clone()).chain(ahead).map(|what| format!("{what}: {why}")));
     }
     let mut found = json!(finds);
-    found["lookouts"] = json!(params.lookouts.len());
+    found["lookouts"] = json!(named.len());
     found["low_fuel_abort"] = json!(low_fuel.is_some());
     found["returned"] = json!(returned);
     if let Some(stacks) = stacks {
@@ -808,10 +916,12 @@ pub async fn execute_wreck_round(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::leap_game::{Change, LeapGame, MERGES_PER_S, SCANNER_ID, SCAN_S};
+    use crate::exec::leap_game::{Change, LeapGame, MERGES_PER_S, SCANNER_ID, SCAN_S, SYS_A, SYS_B};
     use crate::exec::wreck_clock::WreckClock;
+    use crate::overlay::AvoidZone;
     use crate::runner::run_mission;
     use crate::step::parse_mission_str;
+    use ghost_world::atlas::WreckField;
     use std::sync::Arc;
 
     async fn round(game: &mut LeapGame, lookouts: &[Vec3], home: Vec3) -> Value {
@@ -935,14 +1045,24 @@ mod tests {
         opts: &RunOptions,
         refuel: Option<bool>,
     ) -> Result<Value> {
-        let hull_damage = game.hits.iter().filter(|(at_s, _)| *at_s < game.time_s).map(|hit| hit.1).sum();
-        let mut ctx = ExecContext::new(hull_damage, opts);
         // The last one shares the scan toward the first.
         let beacons = |point| [[0.0, 9e4, 0.0], [0.0, -9e4, 0.0], [2e4, 9e4, 0.0]].map(|to| add(point, to)).to_vec();
         let lookouts: Vec<_> =
             lookouts.iter().map(|&point| WreckLookout { name: None, point, beacons: beacons(point) }).collect();
+        fly_round(game, Some(&lookouts), home, opts, refuel).await
+    }
+
+    async fn fly_round(
+        game: &mut LeapGame,
+        lookouts: Option<&[WreckLookout]>,
+        home: Vec3,
+        opts: &RunOptions,
+        refuel: Option<bool>,
+    ) -> Result<Value> {
+        let hull_damage = game.hits.iter().filter(|(at_s, _)| *at_s < game.time_s).map(|hit| hit.1).sum();
+        let mut ctx = ExecContext::new(hull_damage, opts);
         let params = WreckRoundParams {
-            lookouts: &lookouts,
+            lookouts,
             return_to: Some(home),
             room: None,
             standoff_m: None,
@@ -1224,23 +1344,243 @@ mod tests {
             WreckLookout { name: name.map(str::to_owned), point: place(km), beacons: Vec::new() }
         };
         let lookouts = [lookout(Some("North"), 0.0), lookout(None, 800.0), lookout(Some("South"), 9e6)];
-        let mut so_far = SoFar { lookouts: 1, scanned: true, ..SoFar::default() };
+        let set_out_for = vec![lookouts[0].clone()];
+        let mut so_far = SoFar { set_out_for, stage: Stage::Scanned(7), ..SoFar::default() };
+        so_far.seen = vec![place(300.0), place(500.0), place(20.0)];
         so_far.finds.visited = vec!["first".into()];
         for (id, km) in [("west", -900.0), ("between", 300.0), ("east", 500.0)] {
             so_far.to_visit.insert(id.into(), new_wreck("Miner Wreck", place(km)));
         }
-        let mut progress = json!(so_far);
-        assert_eq!(leave_lookout(&mut progress, &lookouts, "attacked").as_deref(), Some("North"));
+        let (mut progress, mut chosen) = (json!(so_far), json!(so_far));
+        assert_eq!(leave_lookout(&mut progress, Some(&lookouts), "attacked").as_deref(), Some("North"));
         let after: SoFar = serde_json::from_value(progress.clone()).unwrap();
-        assert_eq!((after.lookouts, after.is_on_its_way(), &after.finds.visited[..]), (2, true, &["first".into()][..]));
+        assert_eq!((&after.set_out_for[..], after.stage), (&lookouts[..2], Stage::SetOut));
+        assert_eq!(after.finds.visited, ["first"]);
         assert_eq!(json!([after.given_up, after.to_visit.keys().collect::<Vec<_>>()]), json!([["between", "west"], ["east"]]));
-        assert_eq!(leave_lookout(&mut progress, &lookouts, "no way").as_deref(), Some("lookout 2"));
+        assert_eq!(leave_lookout(&mut progress, Some(&lookouts), "no way").as_deref(), Some("lookout 2"));
         // There is nothing after the last one, and nothing to leave before the first.
         let last = progress.clone();
-        assert_eq!(leave_lookout(&mut progress, &lookouts, "attacked"), None);
+        assert_eq!(leave_lookout(&mut progress, Some(&lookouts), "attacked"), None);
         assert_eq!(progress, last);
-        assert_eq!(found_by_then(progress)["left_out"], json!(["North: attacked", "lookout 2: no way"]));
-        assert_eq!(leave_lookout(&mut Value::Null, &lookouts, "attacked"), None);
+        assert_eq!(found_by_then(progress.clone())["left_out"], json!(["North: attacked", "lookout 2: no way"]));
+        assert_eq!(leave_lookout(&mut Value::Null, Some(&lookouts), "attacked"), None);
+        // The atlas learns where the wrecks stood at the first but for those given up, and has nothing from the second,
+        // where the ship has not looked.
+        let visits = visits_by_then(&progress);
+        assert_eq!(visits[0], WreckVisit { at: place(0.0), at_ms: 7, wrecks: Some(vec![place(500.0), place(20.0)]) });
+        assert_eq!((visits.len(), visits[1].at, &visits[1].wrecks), (2, place(800.0), &None));
+        assert!(visits[1].at_ms > 1_700_000_000_000 && visits_by_then(&Value::Null).is_empty());
+
+        // A round that chooses its lookouts leaves each once, and looks for the next when it goes on.
+        assert_eq!(leave_lookout(&mut chosen, None, "attacked").as_deref(), Some("North"));
+        let after: SoFar = serde_json::from_value(chosen.clone()).unwrap();
+        assert_eq!((after.set_out_for.len(), after.stage, after.to_visit.len()), (1, Stage::Left, 0));
+        assert_eq!(leave_lookout(&mut chosen, None, "attacked"), None);
+        assert_eq!(leave_lookout(&mut Value::Null, None, "attacked"), None);
+    }
+
+    /// A field that is `x_gm` from the star, with places 20 km from each other and a wreck at each of them. The names of
+    /// the wrecks begin with the letter of their field.
+    fn field(x_gm: f64, names: &[&'static str]) -> (WreckField, Vec<(&'static str, &'static str, Vec3)>) {
+        let place = |n: usize| [x_gm * 1e9, 0.0, 20_000.0 * n as f64];
+        let wrecks: Vec<_> = names.iter().enumerate().map(|(n, &name)| (name, "Spawn Container", place(n))).collect();
+        let places = wrecks.iter().map(|wreck| wreck.2).collect();
+        (WreckField { places, wrecks: names.len() as f64, exchanges: 1.0, ..WreckField::default() }, wrecks)
+    }
+
+    /// Lets a round choose from these fields of the atlas, and tells which wrecks of which field it has looted in turn,
+    /// and how often it has cast.
+    async fn round_through(
+        game: &mut LeapGame,
+        fields: &[WreckField],
+        mut options: RunOptions,
+    ) -> (String, usize, Value) {
+        let mut atlas = Atlas::default();
+        atlas.system_mut(SYS_A).wreck_fields = fields.to_vec();
+        options.atlas = Some(atlas);
+        (game.fuel_kg, game.sunny_k) = (9_000.0, 200.0);
+        let out = fly_round(game, None, HERE, &options, Some(false)).await.unwrap();
+        (game.looted.iter().map(|name| &name[..1]).collect(), game.casts.len(), out)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_without_lookouts_goes_through_the_known_fields_the_best_first() {
+        let (few, some) = field(128.0, &["f1", "f2"]);
+        let (many, others) = field(40.0, &["m1", "m2", "m3", "m4"]);
+        let begin = || {
+            let mut game = LeapGame::new(HERE, [128e9, 0.0, 0.0], 72.0);
+            game.wrecks = [&some[..], &others].concat();
+            game
+        };
+        let mut game = begin();
+        let (looted, casts, out) = round_through(&mut game, &[few.clone(), many.clone()], RunOptions::default()).await;
+        assert_eq!((&looted[..], casts, &out["returned"], &out["lookouts"]), ("mmmmff", 3, &json!(true), &json!(2)));
+        let landed_m = many.places.iter().map(|&place| norm(sub(game.casts[0], place))).fold(f64::MAX, f64::min);
+        assert!((landed_m - 1_680.0).abs() < 1.0, "{landed_m} m from the nearest wreck");
+
+        // One that a ship has emptied waits for new wrecks, which come within 73 minutes, or when the clock tells.
+        let ago = |min: u64| now_ms() - min * 60_000;
+        for (what, emptied_min, clock, expected) in [
+            ("the wrecks are probably the same", 25, None, "ff"),
+            ("half of them have others", 36, None, "ffmmmm"),
+            ("others have probably come", 60, None, "mmmmff"),
+            ("others have just come", 25, Some((SYS_A, 24, None)), "mmmmff"),
+            ("others came before", 25, Some((SYS_A, 26, None)), "ff"),
+            ("others must have come", 25, Some((SYS_A, 90, Some(66))), "mmmmff"),
+            ("others have come in another system", 25, Some((SYS_B, 24, None)), "ff"),
+        ] {
+            let emptied = WreckField { emptied_ms: ago(emptied_min), ..many.clone() };
+            let wreck_clock = clock.map(|(solar_system_id, last_min, every_min): (_, _, Option<u64>)| {
+                let every_ms = every_min.map(|min| min * 60_000);
+                WreckClock { solar_system_id, server_run: 5, last_ms: ago(last_min), every_ms }
+            });
+            let options = RunOptions { wreck_clock, ..RunOptions::default() };
+            let (looted, ..) = round_through(&mut begin(), &[few.clone(), emptied], options).await;
+            assert_eq!(looted, expected, "{what}");
+        }
+
+        // The events may tell of an exchange that the loop has not looked at yet.
+        let mut game = begin();
+        let mut number = 5_000_000_010_u64;
+        for (event, ids, then_s) in [
+            ("object_added", ["x1", "x2"], 1.0),
+            ("object_removed", ["x1", "x2"], 5.0),
+            ("object_added", ["y1", "y2"], 30.0),
+        ] {
+            for id in ids {
+                number += 1;
+                let what = json!({"ball_id": id, "item_id": number, "group_name": "Spawn Container"});
+                game.signals.ingest(&json!({"event": event, "payload": what}), None);
+            }
+            game.pass(then_s).await;
+        }
+        let emptied = WreckField { emptied_ms: ago(25), ..many };
+        let options = RunOptions { signals: Some(Arc::clone(&game.signals)), ..RunOptions::default() };
+        assert_eq!(round_through(&mut game, &[few, emptied], options).await.0, "mmmmff");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_without_lookouts_chooses_no_field_twice_and_ends_in_time() {
+        let (near, some) = field(40.0, &["n1", "n2"]);
+        let (far, others) = field(128.0, &["far"]);
+        let begin = || {
+            let mut game = LeapGame::new(HERE, [128e9, 0.0, 0.0], 72.0);
+            game.wrecks = [&some[..], &others].concat();
+            game
+        };
+        let fields = [near.clone(), far.clone()];
+        let after_min = |min: u64| {
+            let options = RunOptions::default();
+            options.progress.set(&SoFar { began_ms: now_ms() - min * 60_000, ..SoFar::default() });
+            options
+        };
+        // It sets out for the last one shortly before the hour is over.
+        for (min, expected) in [(0, "nnf"), (62, "nn"), (64, "")] {
+            let (looted, _, out) = round_through(&mut begin(), &fields, after_min(min)).await;
+            assert_eq!((&looted[..], &out["returned"]), (expected, &json!(true)), "after {min} minutes");
+        }
+        // Fields that nobody has seen a wreck at, that are to be avoided, or that bring too little.
+        let nothing = field(40.0, &[]).0;
+        assert_eq!(round_through(&mut begin(), &[nothing, far.clone()], RunOptions::default()).await.0, "f");
+        let mut options = RunOptions::default();
+        let (position, radius_m) = (near.places[0], 5e6);
+        let zone = AvoidZone { name: "camp".into(), solar_system_id: Some(SYS_A), position, radius_m };
+        Arc::make_mut(&mut options.overlay).avoid_zones.push(zone);
+        assert_eq!(round_through(&mut begin(), &fields, options).await.0, "f");
+
+        // When there is no way to a field, the round goes on to the next.
+        let mut game = begin();
+        game.reach_m = 100e9;
+        game.cover = Some(([90e9, 0.0, 0.0], 20e9));
+        let (looted, _, out) = round_through(&mut game, &fields, RunOptions::default()).await;
+        assert_eq!((&looted[..], out["left_out"].as_array().unwrap().len()), ("nn", 1), "{out}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_fields_ahead_are_those_worth_it_that_the_round_gets_to_in_time() {
+        let field = |name: &str, x_gm: f64, wrecks| {
+            let places = vec![add(HERE, [x_gm * 1e9, 0.0, 0.0])];
+            WreckField { name: name.into(), places, wrecks, exchanges: 1.0, emptied_ms: 0 }
+        };
+        let mut atlas = Atlas::default();
+        // Each takes a cast and six scans, 106 s in all, and 6 s for each wreck.
+        atlas.system_mut(SYS_A).wreck_fields =
+            vec![field("one", 1.0, 1.0), field("two", 2.0, 2.0), field("ten", 3.0, 10.0), field("camp", 4.0, 30.0)];
+        let mut options = RunOptions { atlas: Some(atlas), ..RunOptions::default() };
+        let (position, radius_m) = ([4e9, 0.0, 0.0], 5e6);
+        let camp = AvoidZone { name: "camp".into(), solar_system_id: Some(SYS_A), position, radius_m };
+        Arc::make_mut(&mut options.overlay).avoid_zones.push(camp);
+        let names = |ahead: &[Ahead]| {
+            let names: Vec<_> = ahead.iter().map(|ahead| ahead.lookout.name.as_deref().unwrap()).collect();
+            names.join(" ")
+        };
+        // Where the ship is, how long the round has been under way, the least Feral Data a minute, and the fields.
+        let far = [9e9, 0.0, 0.0];
+        for (place, stage, after_min, min_fd_per_min, expected) in [
+            (far, Stage::Left, 0.0, 0.0, "ten two one"),
+            // A minute brings 1.4 times 0.54, 1.02 and 3.6 wrecks.
+            (far, Stage::Left, 0.0, 1.2, "ten two"),
+            (far, Stage::Left, 0.0, 2.0, "ten"),
+            // The best takes 2.8 minutes, and the next 2.0.
+            (far, Stage::Left, 58.0, 0.0, "ten two one"),
+            (far, Stage::Left, 59.0, 0.0, "ten two"),
+            (far, Stage::Left, 62.0, 0.0, "ten"),
+            (far, Stage::Left, 63.0, 0.0, ""),
+            // The one that the round is at is not ahead of it, whether it has scanned there or not.
+            ([2e9, 0.0, 0.0], Stage::Left, 0.0, 0.0, "ten two one"),
+            ([2e9, 0.0, 0.0], Stage::SetOut, 0.0, 0.0, "ten one"),
+            ([2e9, 0.0, 0.0], Stage::Scanned(7), 0.0, 0.0, "ten one"),
+        ] {
+            let place = add(HERE, place);
+            let mut game = LeapGame::new(place, HERE, 72.0);
+            let set_out_for = vec![WreckLookout { name: None, point: place, beacons: Vec::new() }];
+            let began_ms = now_ms() - (after_min * 60e3) as u64;
+            let mut round = begun(SoFar { began_ms, set_out_for, stage, ..SoFar::default() });
+            round.min_fd_per_min = min_fd_per_min;
+            let mut ctx = ExecContext::new(0.0, &options);
+            let ahead = round.ahead(&mut game, None, &mut ctx).await.unwrap();
+            let what = format!("{stage:?} at {place:?} after {after_min} min, {min_fd_per_min} a minute");
+            assert_eq!(names(&ahead), expected, "{what}");
+        }
+
+        // What the round has emptied itself, 45 minutes ago, waits until others have come for sure.
+        let ago = |min: u64| now_ms() - min * 60_000;
+        for (exchange_min, expected) in [(None, "two one"), (Some(46), "two one"), (Some(40), "ten two one")] {
+            let mut game = LeapGame::new(HERE, [9e9, 0.0, 0.0], 72.0);
+            let visit = WreckVisit { at: add(HERE, [3e9, 0.0, 0.0]), at_ms: ago(45), wrecks: Some(Vec::new()) };
+            let round = begun(SoFar { began_ms: ago(50), visits: vec![visit], ..SoFar::default() });
+            options.wreck_clock = exchange_min.map(|min| {
+                WreckClock { solar_system_id: SYS_A, server_run: 5, last_ms: ago(min), every_ms: None }
+            });
+            let ahead = round.ahead(&mut game, None, &mut ExecContext::new(0.0, &options)).await.unwrap();
+            assert_eq!(names(&ahead), expected, "others came {exchange_min:?} min ago");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_that_knows_no_field_looks_around_where_it_is_and_learns_what_it_finds() {
+        let at = |km: f64| add(HERE, [0.0, 0.0, 1_000.0 * km]);
+        for (wrecks, looted) in [(vec![("a", 200.0), ("b", 230.0), ("c", 700.0)], "rabc"), (vec![], "r")] {
+            let mut game = LeapGame::new(HERE, at(1.0), 72.0);
+            game.wrecks = wrecks.iter().map(|&(id, km)| (id, "Spawn Container", at(km))).collect();
+            game.wrecks.push(("raider", "Wreck", at(30.0)));
+            game.hidden = vec!["a", "b", "c"];
+            let (options, start_ms) = (RunOptions::default(), now_ms());
+            let found = round_through(&mut game, &[], options.clone()).await;
+            let first_scan_ms = start_ms + (1_000.0 * game.scans[0].0) as u64;
+            let (told, scans) = (&found.2["lookouts"], game.scans.len().min(6));
+            assert_eq!((&found.0[..], scans, told), (looted, 6, &json!(1)), "{}", found.2);
+            let visits = visits_by_then(&options.progress.value());
+            // It looks around beside the dead raider. The scans take 44 s, and the wrecks may be exchanged meanwhile.
+            assert!(visits.len() == 1 && norm(sub(visits[0].at, at(30.0))) < 2_500.0, "{visits:?}");
+            assert!((0..500).contains(&(first_scan_ms - visits[0].at_ms)), "{visits:?}, first scan at {first_scan_ms}");
+            assert_eq!(visits[0].wrecks.as_ref().map(Vec::len), Some(wrecks.len()), "the dead raider is none of them");
+        }
+        // Without a scanner it finds nothing, and says so.
+        let mut game = LeapGame::new(HERE, at(1.0), 72.0);
+        game.strip();
+        let refused = fly_round(&mut game, None, HERE, &RunOptions::default(), None).await.unwrap_err();
+        assert!(refused.to_string().contains("Directional Scanner"), "{refused}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1642,7 +1982,9 @@ mod tests {
         game.wrecks = vec![wreck("given up", 200.0), wreck("where it was", 20.0), wreck("new", 420.0)];
         let options = RunOptions::default();
         let given_up = vec!["given up".to_owned()];
-        options.progress.set(&SoFar { lookouts: 2, given_up, ..SoFar::default() });
+        let lookout = |point| WreckLookout { name: None, point, beacons: vec![add(field, [0.0, 800_000.0, 0.0])] };
+        let set_out_for = [field, second].map(lookout).to_vec();
+        options.progress.set(&SoFar { set_out_for, stage: Stage::SetOut, given_up, ..SoFar::default() });
         let out = try_round(&mut game, &[field, second], second, &options).await.unwrap();
         assert_eq!(game.looted, ["new"], "{out}");
     }
@@ -1741,19 +2083,8 @@ mod tests {
         assert!(left_m < 600.0, "{left_m:.0} m from home");
     }
 
-    #[test]
-    fn a_wreck_that_takes_a_cast_waits_for_the_lookouts_nearer_to_it_and_then_the_best_goes_first() {
-        let wreck = |kind: &str, km: f64| new_wreck(kind, [km * 1_000.0, 0.0, 0.0]);
-        let options = RunOptions::default();
-        let ctx = ExecContext::new(0.0, &options);
-        let to_visit = BTreeMap::from([
-            ("freighter".into(), wreck("Freighter Wreck", 400.0)),
-            ("military".into(), wreck("Military Wreck", 1_100.0)),
-            ("farther military".into(), wreck("Military Wreck", 1_200.0)),
-            ("within reach".into(), wreck("Freighter Wreck", 339.0)),
-            ("put off".into(), Wreck { put_off: true, ..wreck("Freighter Wreck", 100.0) }),
-        ]);
-        let mut round = Round {
+    fn begun(so_far: SoFar) -> Round {
+        Round {
             room_m3: 60.0,
             standoff_m: DEFAULT_LOOT_STANDOFF_M,
             refuel: true,
@@ -1763,21 +2094,58 @@ mod tests {
             nearby_m: DEFAULT_NEARBY_WRECK_SWEEP_M,
             scanner: None,
             in_view: HashSet::new(),
-            so_far: SoFar { to_visit, ..SoFar::default() },
+            so_far,
             low_fuel: None,
+        }
+    }
+
+    #[test]
+    fn each_wreck_counts_once_and_in_its_own_field() {
+        let lookouts = [HERE, [9e9, 0.0, 0.0]];
+        let beside = |n: usize, km: f64| add(lookouts[n], [0.0, 1_000.0 * km, 0.0]);
+        let mut so_far = SoFar { seen: vec![beside(0, 5.0), beside(1, 900.0), beside(1, 7.0)], ..SoFar::default() };
+        for (field, at_ms) in [(1, 10), (0, 20), (1, 30)] {
+            so_far.set_out_for.push(WreckLookout { name: None, point: lookouts[field], beacons: Vec::new() });
+            so_far.stage = Stage::Scanned(at_ms);
+            so_far.leave();
+        }
+        let told = |visit: WreckVisit| (visit.at, visit.at_ms, visit.wrecks.unwrap());
+        assert_eq!(so_far.visits.into_iter().map(told).collect::<Vec<_>>(), [
+            (lookouts[1], 10, vec![beside(1, 900.0), beside(1, 7.0)]),
+            (lookouts[0], 20, vec![beside(0, 5.0)]),
+            (lookouts[1], 30, vec![]),
+        ]);
+    }
+
+    #[test]
+    fn a_wreck_that_takes_a_cast_waits_for_the_lookouts_nearer_to_it_and_for_a_better_field() {
+        let wreck = |km: f64| new_wreck("Miner Wreck", [km * 1_000.0, 0.0, 0.0]);
+        let options = RunOptions::default();
+        let ctx = ExecContext::new(0.0, &options);
+        let to_visit = BTreeMap::from([
+            ("alone".into(), wreck(400.0)),
+            ("one of two".into(), wreck(1_100.0)),
+            ("the other".into(), wreck(1_200.0)),
+            ("within reach".into(), wreck(339.0)),
+            ("put off".into(), Wreck { put_off: true, ..wreck(100.0) }),
+        ]);
+        let mut round = begun(SoFar { to_visit, ..SoFar::default() });
+        let lookout = |km: f64, per_min: f64| {
+            let lookout = WreckLookout { name: None, point: [km * 1_000.0, 0.0, 0.0], beacons: Vec::new() };
+            Ahead { lookout, wrecks: 0.0, per_min }
         };
-        let lookout = |km: f64| WreckLookout { name: None, point: [km * 1_000.0, 0.0, 0.0], beacons: Vec::new() };
         let mut order = Vec::new();
-        // From the first of these the farther ones are nearer, and from the second none is.
-        for ahead in [&[lookout(1_500.0), lookout(9_000_000.0)][..], &[lookout(9_000_000.0)], &[]] {
+        // The first of these lookouts is nearer to the two than the ship is, and the others are not. A cast to one wreck
+        // brings 0.88 a minute, and one to two of them 1.04.
+        let far = 9_000_000.0;
+        for ahead in [&[lookout(1_500.0, 0.0), lookout(far, 0.0), lookout(far, 0.0)][..],
+            &[lookout(far, 0.99), lookout(far, 0.0)], &[lookout(far, 0.9)], &[]] {
             while let Some((id, _)) = round.next([0.0; 3], ahead, &ctx) {
                 round.so_far.to_visit.remove(&id);
                 order.push((ahead.len(), id));
             }
         }
         let order: Vec<_> = order.iter().map(|(ahead, id)| (*ahead, id.as_str())).collect();
-        let expected =
-            [(2, "within reach"), (2, "put off"), (2, "freighter"), (1, "military"), (1, "farther military")];
-        assert_eq!(order, expected);
+        assert_eq!(order, [(3, "within reach"), (3, "put off"), (3, "alone"), (2, "one of two"), (0, "the other")]);
     }
 }

@@ -64,6 +64,7 @@ pub use duel::{
 };
 pub use exec::ExecContext;
 pub use exec::jump::most_casts;
+pub use exec::wreck_fields::wreck_table_beside;
 pub use exec::nav::{
     DEFAULT_DETOUR_HOOK_TIMEOUT, DetourQuery, DetourReply, WaypointDetourHook, leap_resume_cap_mj,
 };

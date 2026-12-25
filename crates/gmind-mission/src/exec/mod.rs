@@ -36,6 +36,7 @@ pub(crate) mod route;
 pub(crate) mod shade;
 pub mod wreck;
 pub mod wreck_clock;
+pub mod wreck_fields;
 
 use crate::exec::escape::{break_off, check_stop_or_combat_signal};
 use crate::exec::gun_power::power_gun;

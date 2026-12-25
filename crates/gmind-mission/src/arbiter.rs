@@ -1868,7 +1868,7 @@ pub(crate) fn leave_lookout(goals: &mut [ActiveGoal], goal_id: &str, why: &str, 
     let step = goal.and_then(|goal| current_step_mut(&mut goal.goal));
     let Some(GoalKind::DelegatedStep { step, progress, .. }) = step else { return false };
     let Step::WreckRound { lookouts, .. } = &**step else { return false };
-    let Some(name) = wreck::leave_lookout(progress, lookouts, why) else { return false };
+    let Some(name) = wreck::leave_lookout(progress, lookouts.as_deref(), why) else { return false };
     options.log_decision("lookout_left", json!({"goal_id": goal_id, "lookout": name, "reason": why}));
     true
 }

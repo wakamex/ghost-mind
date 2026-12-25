@@ -217,6 +217,37 @@ async fn an_interrupted_laid_cast_is_laid_once() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_interrupted_wreck_round_goes_on_in_the_field_it_chose() {
+    interrupt_everywhere(Scene {
+        step: json!({"do": "wreck_round", "return_to": HERE}),
+        begin: || {
+            let mut game = in_mild_sunlight([0.0; 3], 72.0);
+            game.fuel_kg = 9_000.0;
+            let place = |y: f64, z: f64| add(HERE, [0.0, 1_000.0 * y, 1_000.0 * z]);
+            let wreck = |id, at| (id, "Spawn Container", at);
+            game.wrecks = vec![
+                wreck("north", place(150.0, 0.0)),
+                wreck("east", place(0.0, 200.0)),
+                wreck("west", place(20.0, -90.0)),
+                wreck("far", place(0.0, 700.0)),
+            ];
+            game.hidden = vec!["north", "east", "west", "far"];
+            game
+        },
+        away: AWAY,
+        end: |game, _| {
+            let mut looted = game.looted.clone();
+            looted.sort_unstable();
+            looted.dedup();
+            // It leaves out the one that it was at or on its way to, and scans again on all sides if it has not yet.
+            let is_all = looted.len() == game.looted.len() && looted.len() >= 3;
+            json!([is_all, game.scans.len() <= 14, is_at(game, HERE, 1_000.0)])
+        },
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_interrupted_wreck_round_goes_on_where_it_was() {
     const FIRST: Vec3 = [128.0e9, 0.0, 0.0];
     let beacons = |point: Vec3| [90_000.0, -90_000.0].map(|y| add(point, [0.0, y, 0.0])).to_vec();

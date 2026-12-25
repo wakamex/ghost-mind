@@ -7,7 +7,7 @@ use crate::daemon::{
 };
 use crate::exec::gun_game::{Gun, Npc};
 use crate::exec::leap::ACROSS_THE_NOSE;
-use crate::exec::leap_game::{Change, Changes, LeapGame, PRINTER_ID, RepairUnit, heard, listen};
+use crate::exec::leap_game::{Change, Changes, LeapGame, PRINTER_ID, RepairUnit, SYS_A, SYS_B, heard, listen};
 use crate::mission::{Mission, declared};
 use crate::overlay::LocalOverlay;
 use crate::plan::{ExecutionPlan, apply_plan, build_plan};
@@ -15,6 +15,7 @@ use crate::runner::{RunReport, run_mission, run_missions};
 use crate::stack::{StackedMission, load_stacked_missions_from_file, merge_mission_stack};
 use crate::step::parse_mission_str;
 use crate::telemetry::LoggingClient;
+use ghost_world::atlas::WreckField;
 use ghost_world::shapes::{add, dot, normalize, scale};
 use gmind_client::{GameError, MockClient};
 use std::collections::BTreeMap;
@@ -2386,8 +2387,8 @@ async fn the_ship_gets_away_while_a_step_waits_for_an_order_on_the_hold() {
         ("loot", json!({"do": "loot_nearby"}), None, 3.0, 13.2),
         ("jettison", json!({"do": "loot_nearby", "room": 60}), Some(fill), 3.0, 13.2),
         ("refuel", json!({"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": true}), Some(burn), 3.0, 13.2),
-        ("refuel", json!({"do": "wreck_round"}), Some(burn), 3.0, 13.2),
-        ("stack_all", json!({"do": "wreck_round", "refuel": false}), Some(fill), 33.0, 40.0),
+        ("refuel", json!({"do": "wreck_round", "lookouts": []}), Some(burn), 3.0, 13.2),
+        ("stack_all", json!({"do": "wreck_round", "lookouts": [], "refuel": false}), Some(fill), 33.0, 40.0),
     ];
     let both = cases.iter().flat_map(|case| [(case, false), (case, true)]);
     for ((order, step, prepare, hit_s, answered_s), holds_back) in both {
@@ -4392,13 +4393,13 @@ async fn a_long_chain_of_loots_does_not_look_dead() {
     let beside = |(name, i)| (name, "Spawn Container", add(here, [0.0, 300.0 * i, 0.0]));
     game.wrecks = names.into_iter().zip([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).map(beside).collect();
     game.room_m3 = Some(70.0);
-    let round = r#"[{"do": "wreck_round", "refuel": false}]"#;
+    let round = r#"[{"do": "wreck_round", "lookouts": [], "refuel": false}]"#;
     let (_, log) = watch_game(&mut game, "chain_of_loots", 40, Some(round)).await;
     assert_eq!((named(&log, "mission_done").len(), &game.looted[..]), (1, &names[..]));
     assert_eq!(game.flown_from.len(), 0, "a chain without a flight in it");
 }
 
-const ROUNDS: &str = r#"[{"do": "wreck_round", "refuel": false, "repeat": true}]"#;
+const ROUNDS: &str = r#"[{"do": "wreck_round", "lookouts": [], "refuel": false, "repeat": true}]"#;
 
 #[tokio::test(start_paused = true)]
 async fn a_round_that_repeats_leaves_the_ship_to_others_until_new_wrecks_are_due() {
@@ -4492,6 +4493,98 @@ async fn rounds_that_repeat_go_when_the_wrecks_are_exchanged() {
     assert_eq!(json!([clock.last_ms, clock.solar_system_id]), json!([told[1]["at_ms"], told[1]["solar_system_id"]]));
     let next = state.goals[0].next_round().unwrap();
     assert_eq!(next.due_ms, clock.last_ms + 2 * clock.every_ms.unwrap());
+}
+
+/// The atlas remembers the wreck fields for all rounds, and which of them the ship has emptied.
+#[tokio::test(start_paused = true)]
+async fn a_round_without_lookouts_learns_where_the_wrecks_are_and_waits_for_new_ones() {
+    const MIN: f64 = 60.0;
+    let (here, north, south) = ([500_000.0, 0.0, 0.0], [40.0e9, 0.0, 0.0], [128.0e9, 0.0, 0.0]);
+    let mut game = LeapGame::new(here, north, 72.0);
+    (game.sunny_k, game.fuel_kg) = (200.0, 5_000.0);
+    let changes: [(f64, Change); 3] = [(0.0, new_wrecks_come), (60.0 * MIN, wrecks_go), (60.1 * MIN, new_wrecks_come)];
+    game.later = changes.to_vec();
+    game.exchanges = vec![(69.0 * MIN, vec![("north", "Spawn Container", north), ("south", "Spawn Container", south)])];
+    let dir = temp_dir("learned_fields");
+    // What others have seen: one field that is full, one that they have just emptied, and one that they emptied before
+    // the last exchange.
+    let start_ms = now_ms();
+    let field = |name: &str, place, emptied_min: u64| {
+        let emptied_ms = if emptied_min == 0 { 0 } else { start_ms + emptied_min * 60_000 };
+        WreckField { name: name.into(), places: vec![place], wrecks: 3.0, exchanges: 1.0, emptied_ms }
+    };
+    let table = |fields: &[WreckField]| {
+        let mut table = Atlas::default();
+        table.system_mut(SYS_A).wreck_fields = fields.to_vec();
+        table.save(&dir.join("wreck-fields.json")).unwrap();
+    };
+    // Another mission each time, so that its round goes at once, but for the first one, whose next round waits for the
+    // exchange. All wrecks here stand at one place: so many after so many exchanges.
+    for (room, until_min, looted, wrecks, exchanges, visits) in [
+        (20, 0.0, "a1 a2", 2.0, 1.0, 1),
+        (21, 10.0, "a1 a2", 2.0, 1.0, 1),
+        (20, 59.9, "a1 a2 b1 b2", 4.0, 2.0, 2),
+        (22, 70.0, "a1 a2 b1 b2 north", 4.0, 2.0, 3),
+        (23, 76.0, "a1 a2 b1 b2 north", 4.0, 2.0, 3),
+        (24, 80.0, "a1 a2 b1 b2 north south", 4.0, 2.0, 4),
+    ] {
+        match room {
+            22 => table(&[field("North", north, 0), field("South", south, 69)]),
+            24 => {
+                table(&[field("South", south, 55)]);
+                // The daemon has started again, and knows of that exchange only by what it has saved.
+                game.signals = Arc::default();
+            }
+            _ => {}
+        }
+        game.pass(until_min * MIN - game.time_s).await;
+        let round = json!([{"do": "wreck_round", "room": room, "refuel": false, "return_to": here, "repeat": true}]);
+        put_all_on_stack(&dir, &[(&format!("round_{room}"), round.to_string())]);
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 150, None)).await.unwrap();
+        assert_eq!(game.looted.join(" "), looted, "after {until_min} min: {:?}", named(&log, "goal_error"));
+        let atlas = Atlas::load(&dir.join("atlas.json")).unwrap();
+        let known = &atlas.system(SYS_A).unwrap().wreck_fields;
+        let (own, chosen) = (&known[0], named(&log, "wreck_field").len());
+        assert_eq!((own.places.len(), own.wrecks, own.exchanges), (1, wrecks, exchanges), "after {until_min} min");
+        assert_eq!((chosen, known.len()), (visits, visits.max(2) - 1), "after {until_min} min");
+        assert!(norm(sub(game.position, here)) < 700.0, "at {:?}", game.position);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a round has seen after an exchange that came on its way is new to the atlas.
+#[tokio::test(start_paused = true)]
+async fn the_atlas_counts_an_exchange_that_came_during_a_round() {
+    let (dir, mut config) = in_folder("exchange_on_the_way");
+    config.atlas_path = Some(dir.join("atlas.json"));
+    let here = [500_000.0, 0.0, 0.0];
+    let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+    let visit = |wrecks| WreckVisit { at: here, at_ms: now_ms(), wrecks: Some(wrecks) };
+    new_wrecks_come(&mut game);
+    game.pass(3_000.0).await;
+    let first = visit(vec![here]);
+    game.pass(595.0).await;
+    let nothing_new = visit(vec![]);
+    game.pass(1.0).await;
+    wrecks_go(&mut game);
+    game.pass(5.0).await;
+    new_wrecks_come(&mut game);
+    game.pass(60.0).await;
+    let mut session = begin(&mut game, &config, &LocalOverlay::default()).await;
+    session.record_wrecks(&[first, nothing_new, visit(vec![here])], SYS_A);
+    let known = || {
+        let atlas = Atlas::load(&dir.join("atlas.json")).unwrap();
+        let fields = &atlas.system(SYS_A).unwrap().wreck_fields;
+        fields.iter().map(|field| (field.wrecks, field.exchanges)).collect::<Vec<_>>()
+    };
+    assert_eq!(known(), [(2.0, 2.0)]);
+
+    // Where no clock is known, every third visit after 20 minutes finds others. That of another system tells nothing.
+    session.state.wreck_clock.as_mut().unwrap().solar_system_id = SYS_B;
+    session.record_wrecks(&[WreckVisit { at_ms: now_ms() + 20 * 60_000, ..visit(vec![here]) }], SYS_A);
+    let known = known();
+    assert!(known.len() == 1 && (known[0].1 - 2.3).abs() < 0.02, "{known:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The next round belongs to what the mission says, and not to its name on the stack.
@@ -4616,13 +4709,23 @@ async fn a_round_that_cannot_go_on_at_one_lookout_flies_to_the_next() {
     let home = [500_000.0, 0.0, 0.0];
     let (north, south) = ([128.0e9, 0.0, 0.0], [40.0e9, 0.0, 0.0]);
     let field = |name, at| json!({"name": name, "point": at, "beacons": [add(at, [0.0, 90_000.0, 0.0])]});
-    let attack = || vec![(150.0, 300.0)];
-    for (tag, repeats, hits, reach_m, looted, why) in [
-        // On its way to the second wreck.
-        ("attacked", true, attack(), 1.7e16, &["first", "next"][..], "displaced by escape"),
-        ("attacked_once", false, attack(), 1.7e16, &["first", "next"], "displaced by escape"),
+    let named_fields = json!([field("North", north), field("South", south)]);
+    // The fields for a round that chooses, the first with the most wrecks.
+    let known = |name: &str, places: Vec<Vec3>| {
+        WreckField { name: name.into(), wrecks: places.len() as f64, places, exchanges: 1.0, emptied_ms: 0 }
+    };
+    let mut atlas = Atlas::default();
+    let in_north = [100.0, 200.0, 300.0].map(|km: f64| add(north, [0.0, 0.0, 1_000.0 * km]));
+    atlas.system_mut(SYS_A).wreck_fields = vec![known("South", vec![south]), known("North", in_north.to_vec())];
+    let (attack, attacked, refused) = (|| vec![(150.0, 300.0)], "displaced by escape", "cast split refused");
+    for (tag, lookouts, repeats, hits, reach_m, looted, why) in [
+        // On its way to another wreck.
+        ("attacked", &named_fields, true, attack(), 1.7e16, &["first", "next"][..], attacked),
+        ("attacked_once", &named_fields, false, attack(), 1.7e16, &["first", "next"], attacked),
+        ("attacked_in_a_choice", &Value::Null, true, attack(), 1.7e16, &["third", "next"], attacked),
         // Half way to the first field is too far as well.
-        ("out_of_reach", true, vec![], 60.0e9, &["next"], "cast split refused"),
+        ("out_of_reach", &named_fields, true, vec![], 60.0e9, &["next"], refused),
+        ("choice_out_of_reach", &Value::Null, true, vec![], 60.0e9, &["next"], refused),
     ] {
         let begin = || {
             let mut game = LeapGame::new(home, north, 72.0);
@@ -4634,11 +4737,15 @@ async fn a_round_that_cannot_go_on_at_one_lookout_flies_to_the_next() {
             game
         };
         let mut game = begin();
-        let round = json!([{
-            "do": "wreck_round", "refuel": false, "repeat": repeats, "return_to": home,
-            "lookouts": [field("North", north), field("South", south)]
-        }]);
-        let (state, log) = watch_game(&mut game, tag, 400, Some(&round.to_string())).await;
+        let mut round = json!([{"do": "wreck_round", "refuel": false, "repeat": repeats, "return_to": home}]);
+        if !lookouts.is_null() {
+            round[0]["lookouts"] = lookouts.clone();
+        }
+        let dir = temp_dir(tag);
+        atlas.save(&dir.join("atlas.json")).unwrap();
+        put_on_stack(&dir, &round.to_string());
+        let (state, log) = Box::pin(watch_session(&mut game, &dir, 400, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(game.looted, looted, "{tag}: {:?}", named(&log, "goal_error"));
         let left = named(&log, "lookout_left");
         let is_told = left.len() == 1 && left[0]["reason"].as_str().unwrap().contains(why);
@@ -4669,7 +4776,7 @@ async fn a_round_loots_on_while_raiders_shoot_who_could_not_kill_the_ship() {
     let here = [500_000.0, 0.0, 0.0];
     let at = |km: f64| add(here, [0.0, 0.0, 1_000.0 * km]);
     let four_mycenas: Change = |game| game.raiders = vec![("Frail Mycena", game.position, [0.0; 3]); 4];
-    let round = r#"[{"do": "wreck_round", "refuel": false}]"#;
+    let round = r#"[{"do": "wreck_round", "lookouts": [], "refuel": false}]"#;
     for (tag, later, looted) in [
         ("weak_raiders", vec![(1.0, four_mycenas)], &["first", "beside", "farther"][..]),
         ("strong_raiders", strong_raiders_come(1.0), &["first"]),
@@ -4774,7 +4881,7 @@ async fn a_round_repairs_the_hull_under_fire_on_its_way() {
     game.wrecks = [("first", 1.0), ("beside", 2.2), ("farther", 34.0)].map(|(id, km)| (id, "Spawn Container", at(km))).into();
     game.later = vec![(1.0, |game| game.raiders = vec![("Frail Mycena", game.position, [0.0; 3]); 4])];
     game.hits = (1..15).map(|n| (3.0 * f64::from(n), 26.0)).collect();
-    let round = r#"[{"do": "wreck_round", "refuel": false}]"#;
+    let round = r#"[{"do": "wreck_round", "lookouts": [], "refuel": false}]"#;
     let (_, log) = watch_game(&mut game, "worn_round", 100, Some(round)).await;
     let ends_s = told(&log, "mission_done")[0].1;
     let on_the_way = repairs(&game).iter().filter(|at| (2.0..ends_s).contains(*at)).count();

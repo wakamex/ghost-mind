@@ -1382,7 +1382,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 }
             }
             Ok(Step::WreckRound {
-                lookouts: Vec::new(),
+                lookouts: None,
                 return_to: None,
                 room,
                 standoff_m,
@@ -2099,7 +2099,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             scanner_id,
             repeat,
         } => {
-            if !lookouts.is_empty() || return_to.is_some() || scanner_id.is_some() {
+            if lookouts.is_some() || return_to.is_some() || scanner_id.is_some() {
                 bail!("cannot format hardcoded wreck_round lookouts, coordinates, or scanner_id into portable plain text");
             }
             let mut s = "wreck_round".to_owned();
@@ -2258,7 +2258,10 @@ fn effects(steps: &[MissionStep], per_cast_kg: f64) -> String {
     let effects = [
         (casts > 0, format!("casts up to {casts} time(s), for about {:.0} kg of fuel", casts as f64 * per_cast_kg)),
         (has(|step| matches!(step, Step::GoHome { .. })), "casts to each gate on the way home, and then home".into()),
-        (has(|step| matches!(step, Step::WreckRound { .. })), "casts between its lookouts while the fuel lasts".into()),
+        (
+            has(|step| matches!(step, Step::WreckRound { .. })),
+            "casts from one wreck field to the next while the fuel lasts".into(),
+        ),
         (has(Step::leaves_system), "can leave the system".into()),
         (has(|step| matches!(step, Step::BoardShip { .. })), "changes to another ship and leaves this one there".into()),
         (
@@ -2761,7 +2764,7 @@ uninstall "Leap Booster"
             ),
             (
                 r#"{"do": "wreck_round", "lookouts": [{"point": [0, 0, 0], "beacons": [[9e5, 0, 0]]}]}"#.into(),
-                format!("casts between its lookouts while the fuel lasts; {THROWS}; {NOTHING}"),
+                format!("casts from one wreck field to the next while the fuel lasts; {THROWS}; {NOTHING}"),
             ),
             (r#"{"do": "loot_nearby"}"#.into(), format!("{THROWS}; {NOTHING}")),
             (

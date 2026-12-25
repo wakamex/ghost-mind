@@ -12,7 +12,7 @@ pub mod thermal;
 pub mod wire;
 
 pub use atlas::{
-    ATLAS_SCHEMA_VERSION, Atlas, AtlasLanding, AtlasShade, AtlasZone, SystemAtlas,
+    ATLAS_SCHEMA_VERSION, Atlas, AtlasLanding, AtlasShade, AtlasZone, SystemAtlas, WreckField, WreckVisit,
 };
 pub use cast::{
     CastProgress, CastQuote, CastQuoteVerdict, CastStatus, FCU_LEAP_CLEAR_RANGE_M, HOP_MIN_M,

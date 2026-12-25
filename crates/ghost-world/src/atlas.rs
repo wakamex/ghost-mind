@@ -67,6 +67,66 @@ pub struct AtlasGate {
     pub recorded_ms: u64,
 }
 
+/// Two wrecks this near to each other have stood at the same place.
+const SAME_PLACE_M: f64 = 1_000.0;
+/// What a ship can see of wrecks from one place is one field. The widest seen was 1,400 km long, and others are millions
+/// of km away.
+pub const FIELD_M: f64 = 2_000_000.0;
+
+/// A field of wrecks. About once an hour the game takes them all away and puts out new ones, at some of the same places.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WreckField {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// Every place where a wreck has been seen.
+    pub places: Vec<Vec3>,
+    /// How many wrecks were seen there in all, after so many `exchanges`. One that may have been counts for its chance.
+    pub wrecks: f64,
+    pub exchanges: f64,
+    /// When a ship last came to loot them all (Unix ms).
+    #[serde(default)]
+    pub emptied_ms: u64,
+}
+
+impl WreckField {
+    /// Whether `point` is in the field.
+    pub fn is_at(&self, point: Vec3) -> bool {
+        self.places.iter().any(|&place| norm(sub(place, point)) <= FIELD_M)
+    }
+
+    /// How many wrecks an exchange puts out here.
+    pub fn wrecks_per_exchange(&self) -> f64 {
+        self.wrecks / self.exchanges.max(1.0)
+    }
+
+    /// Adds what a ship has seen itself to what `self` tells, which counts no more than one visit.
+    pub fn count_with(&mut self, own: &Self) {
+        self.wrecks = self.wrecks_per_exchange() + own.wrecks;
+        self.exchanges = self.exchanges.min(1.0) + own.exchanges;
+        self.emptied_ms = self.emptied_ms.max(own.emptied_ms);
+        self.add_places(&own.places);
+    }
+
+    fn add_places(&mut self, places: &[Vec3]) {
+        for &place in places {
+            if self.places.iter().all(|&known| norm(sub(known, place)) > SAME_PLACE_M) {
+                self.places.push(place);
+            }
+        }
+    }
+}
+
+/// A visit of the ship to a field of wrecks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WreckVisit {
+    pub at: Vec3,
+    /// When it looked for them (Unix ms).
+    pub at_ms: u64,
+    /// Where those stood that it could loot, unless it has not looked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrecks: Option<Vec<Vec3>>,
+}
+
 /// How far apart two looks have to be that tell how strong the sunlight is.
 const LIT_LOOKS_APART_M: f64 = 1_000.0;
 
@@ -100,6 +160,8 @@ pub struct SystemAtlas {
     pub landings: Vec<AtlasLanding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gates: Vec<AtlasGate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wreck_fields: Vec<WreckField>,
     #[serde(default)]
     pub updated_ms: u64,
 }
@@ -228,6 +290,30 @@ impl SystemAtlas {
             return;
         }
         self.landings.push(landing);
+    }
+
+    /// Records a visit to a field of wrecks. `renewed` tells the chance that the game had put out new ones by then in a
+    /// field that was emptied at a time (Unix ms). Of two visits after the same exchange the second only tells of the
+    /// wrecks that the first has not seen. One that is recorded already changes nothing.
+    pub fn record_wrecks(&mut self, visit: &WreckVisit, renewed: impl Fn(u64) -> f64) {
+        let seen = visit.wrecks.as_deref().unwrap_or_default();
+        let is_there = |field: &WreckField| field.is_at(visit.at) || seen.iter().any(|&at| field.is_at(at));
+        let field = match self.wreck_fields.iter_mut().find(|field| is_there(field)) {
+            Some(field) if visit.at_ms <= field.emptied_ms => return,
+            Some(field) => field,
+            None if seen.is_empty() => return,
+            None => {
+                self.wreck_fields.push(WreckField::default());
+                self.wreck_fields.last_mut().expect("just added")
+            }
+        };
+        if visit.wrecks.is_some() {
+            field.exchanges += renewed(field.emptied_ms);
+        }
+        field.wrecks += seen.len() as f64;
+        field.add_places(seen);
+        field.emptied_ms = visit.at_ms;
+        self.updated_ms = self.updated_ms.max(visit.at_ms);
     }
 
     /// Records an observed outgoing Stargate neighbor, deduplicating by `to_system_id`.
@@ -460,6 +546,64 @@ impl Atlas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wreck_field_is_learned_from_visits() {
+        let at = |km: f64| [128e9 + 1_000.0 * km, 0.0, 0.0];
+        let visit = |at_ms, wrecks: &[f64]| {
+            WreckVisit { at: at(0.0), at_ms, wrecks: Some(wrecks.iter().map(|&km| at(km)).collect()) }
+        };
+        let mut system = SystemAtlas::default();
+        // What the atlas knows after each: the places, how many wrecks after how many exchanges, and the last visit.
+        let mut after = |visit: &WreckVisit, exchanged_ms| {
+            system.record_wrecks(visit, |emptied_ms| f64::from(emptied_ms < exchanged_ms));
+            let fields = system.wreck_fields.iter();
+            fields.map(|f| (f.places.len(), f.wrecks, f.exchanges, f.emptied_ms)).collect::<Vec<_>>()
+        };
+        assert_eq!(after(&visit(1_000, &[]), 900), [], "nothing is there");
+        // Two at one place.
+        let first = visit(1_100, &[50.0, 50.4, 1_400.0]);
+        assert_eq!(after(&first, 900), [(2, 3.0, 1.0, 1_100)]);
+        assert_eq!(after(&first, 900), [(2, 3.0, 1.0, 1_100)], "it is recorded only once");
+        // The next lookout in the same field shows one more.
+        assert_eq!(after(&WreckVisit { at: at(800.0), ..visit(1_200, &[900.0]) }, 900), [(3, 4.0, 1.0, 1_200)]);
+        assert_eq!(after(&visit(2_200, &[50.0, -90.0]), 2_000), [(4, 6.0, 2.0, 2_200)]);
+        assert_eq!(after(&visit(3_200, &[]), 3_000), [(4, 6.0, 3.0, 3_200)]);
+        // Of a visit that ended before the ship could look, only the time counts.
+        let unseen = WreckVisit { wrecks: None, ..visit(4_200, &[]) };
+        assert_eq!(after(&unseen, 4_000), [(4, 6.0, 3.0, 4_200)]);
+        let elsewhere = WreckVisit { at: at(5_000.0), ..visit(4_300, &[5_100.0]) };
+        assert_eq!(after(&elsewhere, 4_000), [(4, 6.0, 3.0, 4_200), (1, 1.0, 1.0, 4_300)]);
+        assert_eq!((system.wreck_fields[0].wrecks_per_exchange(), system.updated_ms), (2.0, 4_300));
+        system.record_wrecks(&visit(5_200, &[50.0]), |emptied_ms| if emptied_ms == 4_200 { 0.25 } else { 1.0 });
+        assert_eq!((system.wreck_fields[0].wrecks, system.wreck_fields[0].exchanges), (7.0, 3.25));
+
+        // Files from before know of no fields, and an atlas without any does not name them.
+        let old = r#"{"solar_system_id": 30000001}"#;
+        let known: SystemAtlas = serde_json::from_str(old).unwrap();
+        assert!(known.wreck_fields.is_empty() && !serde_json::to_string(&known).unwrap().contains("wreck_fields"));
+        let kept: SystemAtlas = serde_json::from_str(&serde_json::to_string(&system).unwrap()).unwrap();
+        assert_eq!(kept.wreck_fields, system.wreck_fields);
+    }
+
+    #[test]
+    fn what_others_tell_of_a_wreck_field_counts_as_one_visit() {
+        let place = |km: f64| [1_000.0 * km, 0.0, 0.0];
+        let told = WreckField {
+            name: "north".into(), places: vec![place(0.0), place(70.0)], wrecks: 90.0, exchanges: 10.0, emptied_ms: 500,
+        };
+        let places = vec![place(0.3), place(30.0)];
+        let mut own = WreckField { places, wrecks: 9.0, exchanges: 2.0, ..Default::default() };
+        for (own_ms, emptied_ms) in [(400, 500), (600, 600)] {
+            own.emptied_ms = own_ms;
+            let mut field = told.clone();
+            field.count_with(&own);
+            let places = vec![place(0.0), place(70.0), place(30.0)];
+            assert_eq!(field, WreckField { name: "north".into(), places, wrecks: 18.0, exchanges: 3.0, emptied_ms });
+        }
+        // Whoever writes the file by hand may not know how often.
+        assert_eq!(WreckField { wrecks: 4.0, ..Default::default() }.wrecks_per_exchange(), 4.0);
+    }
 
     #[test]
     fn in_shade_the_atlas_tells_how_hot_the_sun_is_outside() {

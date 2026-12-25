@@ -357,8 +357,9 @@ pub enum Step {
         cast_away: Option<bool>,
     },
     WreckRound {
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        lookouts: Vec<WreckLookout>,
+        /// Where to look for wrecks, in this order. Without them the round goes to the wreck fields that it knows of.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lookouts: Option<Vec<WreckLookout>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         return_to: Option<[f64; 3]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -496,8 +497,7 @@ impl Step {
     pub(crate) fn way_home(&self) -> Option<Step> {
         let mut home = self.clone();
         let Step::WreckRound { lookouts, return_to: Some(_), nearby_m, .. } = &mut home else { return None };
-        lookouts.clear();
-        *nearby_m = Some(0.0);
+        (*lookouts, *nearby_m) = (Some(Vec::new()), Some(0.0));
         Some(home)
     }
 
@@ -864,8 +864,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "wreck_round",
         executable: true,
-        fields: "lookouts, return_to?, room?, standoff_m?, refuel?, fuel_floor_kg?, min_fd_per_min?, cast_over_m?, nearby_m?, scanner_id?, repeat?",
-        summary: "Scan the lookouts of any number of wreck fields, rank wrecks by yield/min, loot them unless raiders there could kill the ship, and return, once or for as long as the daemon has it on its stack",
+        fields: "lookouts?, return_to?, room?, standoff_m?, refuel?, fuel_floor_kg?, min_fd_per_min?, cast_over_m?, nearby_m?, scanner_id?, repeat?",
+        summary: "Go through the lookouts, or without them to the known wreck fields with the most wrecks a minute, loot the wrecks there unless raiders could kill the ship, and return, once or for as long as the daemon has it on its stack",
     },
     StepDoc {
         kind: "kite_drill",
@@ -1005,7 +1005,7 @@ mod tests {
         };
         let lookouts = r#""lookouts": [{"point": [4, 5, 6], "beacons": [[7, 8, 9]]}]"#;
         let whole = round(&format!(r#""return_to": [1, 2, 3], {lookouts}"#));
-        assert_eq!(whole.way_home(), Some(round(r#""return_to": [1, 2, 3], "nearby_m": 0"#)));
+        assert_eq!(whole.way_home(), Some(round(r#""return_to": [1, 2, 3], "nearby_m": 0, "lookouts": []"#)));
         assert_eq!(round(lookouts).way_home(), None);
     }
 

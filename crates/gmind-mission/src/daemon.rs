@@ -369,6 +369,11 @@ impl EventSignals {
         self.cast_arrived.lock().ok().and_then(|mut arrived| arrived.take())
     }
 
+    /// The last exchange of the wrecks around the ship that [`Self::take_exchange`] has not told of yet.
+    pub(crate) fn last_exchange(&self) -> Option<Exchange> {
+        self.wrecks.lock().ok().and_then(|mut wrecks| wrecks.last(now_ms()))
+    }
+
     /// The last exchange of the wrecks around the ship since the last call.
     pub(crate) fn take_exchange(&self) -> Option<Exchange> {
         self.wrecks.lock().ok().and_then(|mut wrecks| wrecks.take(now_ms()))

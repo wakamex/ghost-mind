@@ -384,15 +384,15 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 scanner_id,
                 ..
             } => {
-                if lookouts.is_empty() {
+                if lookouts.as_ref().is_some_and(Vec::is_empty) {
                     diagnostics.push(Diagnostic {
                         severity: Severity::Error,
                         step: Some(idx),
                         code: "wreck_round_empty_lookouts".into(),
-                        message: "wreck_round requires at least one lookout point".into(),
+                        message: "wreck_round has an empty list of lookouts; leave it out to let the round choose".into(),
                     });
                 }
-                for (li, lk) in lookouts.iter().enumerate() {
+                for (li, lk) in lookouts.iter().flatten().enumerate() {
                     check_vec3(&lk.point, idx, &format!("lookouts[{li}].point"), &mut diagnostics);
                     for (bi, b) in lk.beacons.iter().enumerate() {
                         check_vec3(b, idx, &format!("lookouts[{li}].beacons[{bi}]"), &mut diagnostics);
@@ -607,6 +607,15 @@ mod tests {
         ] {
             let raw = format!(r#"[{{"do": "laid_cast", {fields}}}]"#);
             assert_eq!(lint_str(&raw, LintOptions { strict: true }).error_count(), errors, "{fields}");
+        }
+    }
+
+    #[test]
+    fn a_round_needs_no_lookouts_but_an_empty_list_is_a_mistake() {
+        let a_list = r#", "lookouts": [{"point": [1e9, 0, 0]}]"#;
+        for (lookouts, errors) in [("", 0), (r#", "lookouts": []"#, 1), (a_list, 0)] {
+            let report = lint_str(&format!(r#"[{{"do": "wreck_round"{lookouts}}}]"#), LintOptions { strict: true });
+            assert_eq!(report.error_count(), errors, "{lookouts}");
         }
     }
 

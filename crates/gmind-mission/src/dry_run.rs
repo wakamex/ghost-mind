@@ -367,7 +367,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
         } => {
             json!({
                 "action": "wreck_round",
-                "lookouts": lookouts.len(),
+                "lookouts": lookouts.as_ref().map(Vec::len),
                 "return_to": return_to,
                 "room": room,
                 "repeat": repeat,
