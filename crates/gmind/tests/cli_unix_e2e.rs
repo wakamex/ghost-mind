@@ -969,6 +969,55 @@ async fn the_daemon_shows_the_ship_to_those_whom_its_owner_names() {
     assert!(shown["error"].as_str().is_some_and(|why| why.contains("relay")), "{shown}");
 }
 
+#[cfg(feature = "comms")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_that_starts_flies_no_mission_of_a_co_pilot_whose_time_is_over() {
+    let game = FakeGame::start(ControlLoss::Never, "copilot");
+    let said = |args: &[&str]| {
+        let out = game.gmind().args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let init: Value = serde_json::from_str(&said(&["comms", "init", "--relay", "ws://127.0.0.1:1", "--json"])).unwrap();
+    let bob = init["npub"].as_str().unwrap();
+    said(&["roster", "peer-add", "--alias", "bob", "--npub", bob]);
+    let folder = game.home.join("missions").join("copilot").join(bob);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::copy(game.home.join("flight.json"), folder.join("bob-1.json")).unwrap();
+    let stack = game.home.join("stack");
+    let mission = |id: &str, path: &str| format!("[[missions]]\nid = \"{id}\"\npriority = 1\npath = \"{path}\"\n");
+    let both = mission("his", &format!("missions/copilot/{bob}/bob-1.json")) + &mission("hers", "flight.json");
+
+    // Without a log nobody sees the ship, and nobody flies one that they cannot see.
+    for (may_fly, has_log) in [(true, true), (true, false), (false, true)] {
+        said(&["comms", "share", "bob", if may_fly { "--fly" } else { "--days=3" }]);
+        assert_eq!(said(&["status"]).contains("(may fly it)"), may_fly);
+        let stays = may_fly && has_log;
+        std::fs::write(&stack, format!("format = 1\n{both}")).unwrap();
+        let mut daemon = game.gmind();
+        daemon.args(["daemon", "run"]).stderr(std::process::Stdio::piped());
+        for file in ["stack", "control", "status", "atlas", "overlay", "log"].into_iter().take(5 + usize::from(has_log)) {
+            daemon.arg(format!("--{file}")).arg(game.home.join(file));
+        }
+        game.control.lock().unwrap().flies = false;
+        let mut daemon = Running(daemon.spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while Instant::now() < deadline && !game.control.lock().unwrap().flies {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let mut told = daemon.0.stderr.take().unwrap();
+        drop(daemon);
+        assert!(game.control.lock().unwrap().flies, "one of them flies");
+        let left = std::fs::read_to_string(&stack).unwrap();
+        assert_eq!((left.contains("\"his\""), left.contains("\"hers\"")), (stays, true), "{left}");
+        let mut words = String::new();
+        std::io::Read::read_to_string(&mut told, &mut words).unwrap();
+        assert_eq!(words.contains("may no longer fly them: his"), !stays, "{words}");
+    }
+    let log = std::fs::read_to_string(game.home.join("log")).unwrap();
+    assert_eq!(log.matches("\"copilot_ended\"").count(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_ends_when_another_program_takes_control() {
     let game = FakeGame::start(ControlLoss::TakenOver, "run");

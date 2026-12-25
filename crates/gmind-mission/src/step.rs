@@ -12,6 +12,8 @@ use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
 
 /// A spatial target resolved at runtime by object type, category, Assembly name/ship_item_id,
 /// or explicit ball ID.
@@ -508,7 +510,31 @@ impl Step {
 
     /// Whether this step can end in another system.
     pub(crate) fn leaves_system(&self) -> bool {
-        matches!(self, Step::Jump { .. } | Step::LaidCast { .. } | Step::StaticCast { .. } | Step::GoHome { .. })
+        self.rights().contains(&Right::LeaveSystem)
+    }
+
+    /// What somebody who flies the ship for its owner needs for this step besides leave to fly.
+    pub(crate) fn rights(&self) -> &'static [Right] {
+        // It names them all, so that whoever adds a step has to decide.
+        match self {
+            Step::Jump { .. } | Step::LaidCast { .. } | Step::StaticCast { .. } | Step::GoHome { .. } => {
+                &[Right::LeaveSystem]
+            }
+            Step::BoardShip { .. } | Step::SetAssemblyPower { .. } | Step::SetAssemblyModuleOnline { .. } => {
+                &[Right::OtherShips]
+            }
+            Step::LootNearby { .. } | Step::WreckRound { .. } => &[Right::Jettison],
+            Step::KiteDrill { loot_kills: Some(true), .. } => &[Right::Jettison, Right::Fire],
+            Step::KiteDrill { .. } => &[Right::Fire],
+            Step::Travel { .. } | Step::Route { .. } | Step::Shade { .. } | Step::Wait { .. } | Step::Cast { .. } => &[],
+            Step::Dock { .. } | Step::Undock {} | Step::CrecheExit {} | Step::Backtrack { .. } => &[],
+            Step::ScoutSystem { .. } | Step::TakeNearby { .. } | Step::Harvest { .. } | Step::Extract { .. } => &[],
+            Step::Use { .. } | Step::Refuel { .. } | Step::Recharge { .. } | Step::SetModuleOnline { .. } => &[],
+            Step::Install { .. } | Step::InstallExterior { .. } | Step::Uninstall { .. } | Step::RenameShip { .. } => &[],
+            Step::Craft { .. } | Step::FinishOrders { .. } => &[],
+            // It can do anything, so the strict lint, which every such mission has to pass, refuses it altogether.
+            Step::Call { .. } => &[],
+        }
     }
 
     pub fn kind(&self) -> &'static str {
@@ -548,6 +574,53 @@ impl Step {
             Step::GoHome { .. } => "go_home",
             Step::Call { .. } => "call",
         }
+    }
+}
+
+/// What a mission does beyond flying the ship within its system and working its modules. Whoever lets somebody else fly
+/// the ship grants each of these by its name, or keeps it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Right {
+    LeaveSystem,
+    /// To board another ship, and to switch its power or its modules.
+    OtherShips,
+    /// To throw goods out of the hold.
+    Jettison,
+    /// To fire at ships.
+    Fire,
+}
+
+impl Right {
+    pub const ALL: [Self; 4] = [Self::LeaveSystem, Self::OtherShips, Self::Jettison, Self::Fire];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LeaveSystem => "leave-system",
+            Self::OtherShips => "other-ships",
+            Self::Jettison => "jettison",
+            Self::Fire => "fire",
+        }
+    }
+
+    /// All that a mission of these steps needs.
+    pub fn needed_by(steps: &[MissionStep]) -> Vec<Self> {
+        Self::ALL.into_iter().filter(|right| steps.iter().any(|step| step.step.rights().contains(right))).collect()
+    }
+}
+
+impl fmt::Display for Right {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Right {
+    type Err = anyhow::Error;
+
+    fn from_str(name: &str) -> Result<Self> {
+        let right = Self::ALL.into_iter().find(|right| right.as_str() == name);
+        right.with_context(|| format!("there is no \"{name}\", only {}", Self::ALL.map(Self::as_str).join(", ")))
     }
 }
 
@@ -1102,6 +1175,48 @@ mod tests {
             }
             read(&format!("[{step}}}]")).unwrap();
         }
+    }
+
+    #[test]
+    fn a_step_needs_the_rights_to_what_it_does_beyond_flying() {
+        let hull = json!({"assembly": "Barge"});
+        let mut listed = Vec::new();
+        for (needed, steps) in [
+            (&[][..], json!([
+                {"do": "travel", "point": [1, 2, 3]}, {"do": "route", "point": [1, 2, 3]}, {"do": "shade"},
+                {"do": "wait", "seconds": 5}, {"do": "recharge", "to": 0.9}, {"do": "use", "type": "Salve"},
+                {"do": "refuel"}, {"do": "take_nearby", "type": "Can"}, {"do": "dock", "target": hull}, {"do": "undock"},
+                {"do": "install", "type": "Thruster"}, {"do": "install_exterior", "type": "Shell"},
+                {"do": "uninstall", "type": "Thruster"}, {"do": "set_module_online", "module": "Thruster"},
+                {"do": "rename_ship", "name": "Wren"}, {"do": "craft", "module": "Printer", "recipe_id": 1},
+                {"do": "finish_orders"}, {"do": "cast", "point": [1, 2, 3], "along": ["Barge"]}, {"do": "scout_system"},
+                {"do": "backtrack"}, {"do": "creche_exit"}, {"do": "extract"}, {"do": "call", "command": "stop"},
+                {"do": "harvest", "kind": "Grist", "stock": 1, "yields": {"Floe": 1}},
+            ])),
+            (&[Right::LeaveSystem], json!([
+                {"do": "laid_cast", "system": "SYS-B"}, {"do": "static_cast", "target": {"type": "Torch"}},
+                {"do": "jump", "gate_to": "SYS-B"}, {"do": "go_home"},
+            ])),
+            (&[Right::OtherShips], json!([
+                {"do": "board_ship", "target": hull}, {"do": "set_assembly_power", "target": hull},
+                {"do": "set_assembly_module_online", "target": hull, "module": "Thruster"},
+            ])),
+            (&[Right::Jettison], json!([{"do": "loot_nearby"}, {"do": "wreck_round"}])),
+            (&[Right::Fire], json!([{"do": "kite_drill"}])),
+            (&[Right::Jettison, Right::Fire], json!([{"do": "kite_drill", "loot_kills": true}])),
+        ] {
+            for step in parse_mission_values(steps.as_array().unwrap()).unwrap() {
+                assert_eq!(Right::needed_by(std::slice::from_ref(&step)), needed, "{}", step.step.kind());
+                listed.push(step.step.kind());
+            }
+        }
+        assert!(STEP_DOCS.iter().all(|doc| listed.contains(&doc.kind)), "{listed:?}");
+        for right in Right::ALL {
+            assert_eq!(right.to_string().parse::<Right>().unwrap(), right);
+            assert_eq!(serde_json::to_value(right).unwrap(), right.as_str());
+        }
+        let unknown = "trade".parse::<Right>().unwrap_err().to_string();
+        assert!(unknown.contains("only leave-system, other-ships, jettison, fire"), "{unknown}");
     }
 
     #[test]

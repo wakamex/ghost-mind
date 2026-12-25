@@ -5,11 +5,14 @@
 //! - Unknown or revoked senders are silently dropped before reaching `inbox.ndjson` or hooks.
 //! - Messages are strictly data-only (`untrusted_body`): they never execute missions, modify
 //!   `overlay.toml`, or widen permissions. A mission in one waits in [`offers`] until we accept it.
+//! - What flies without being accepted is an order in [`copilot`], which is no message, and only from
+//!   somebody whom the owner of the ship has named for it.
 //! - Receiver-side hook waking is controlled solely by local `comms.toml` (`[wake]`), never by the
 //!   sender or shared roster.
 //! - Self-authored NIP-17 copies (`rumor.pubkey == our_pubkey`) never invoke hooks.
 
 pub mod config;
+pub mod copilot;
 pub mod envelope;
 pub mod offers;
 pub mod ship;
@@ -20,6 +23,7 @@ pub use config::{
     MAX_PLAINTEXT_BYTES, MAX_ROOM_PEERS, NIP59_LOOKBACK_SECS, Share, WakeDecision, WakeMode, WakePolicy,
     default_comms_config_path, default_gmind_config_dir, now_unix_secs,
 };
+pub use copilot::{Answer, Cockpit, Order, order_ship};
 pub use envelope::{
     InboxCursor, InboxRecord, MessageDirection, PerKeyRateLimiter, SeenRumors, append_inbox_record,
     dispatch_comms_hook, read_inbox_records, split_command_no_shell,
@@ -1028,8 +1032,7 @@ pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
         .await
         .context("subscribing to kind 1059 gift wraps")?
         .value;
-    let reports = Filter::new().kind(ship::REPORT).pubkey(our_pk);
-    let reports = client.subscribe(reports).await.context("subscribing to ship reports")?.value;
+    let reports = client.subscribe(ship::reports_for(our_pk)).await.context("subscribing to ship reports")?.value;
     let mut ships = ship::ShipLogs::beside(&initial_cfg.inbox_path);
     // Read anew each time, so that a peer who is revoked is out without a restart.
     let known = || match opts.roster_path.exists() {
@@ -1084,10 +1087,10 @@ pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
                 }
             }
             ClientNotification::Event { subscription_id, event, .. } if subscription_id == reports => {
-                if let Some((alias, report)) = ship::open(&keys, &known(), &event)
-                    && let Err(err) = ships.take(&alias, &report)
+                if let Some((owner, report)) = ship::open(&keys, &known(), &event)
+                    && let Err(err) = ships.take(&owner.alias, &report)
                 {
-                    eprintln!("gmind comms watch: the report of {alias}'s ship was not written down: {err:#}");
+                    eprintln!("gmind comms watch: the report of {}'s ship was not written down: {err:#}", owner.alias);
                 }
                 continue;
             }

@@ -4,7 +4,7 @@
 //! through `roster.toml` or mission packs. Senders cannot override a receiver's wake policy.
 
 use anyhow::{Context, Result, bail};
-use gmind_mission::PeerKind;
+use gmind_mission::{PeerKind, Right};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -209,7 +209,7 @@ pub struct CommsConfig {
     /// Local receiver-side wake policy for `gmind comms watch --hook`.
     #[serde(default)]
     pub wake: WakePolicy,
-    /// To whom the owner shows the ship.
+    /// To whom the owner shows the ship, and who of them may fly it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shares: Vec<Share>,
 }
@@ -222,6 +222,9 @@ pub struct Share {
     pub npub: String,
     /// Until when, in seconds since 1970.
     pub until_s: u64,
+    /// Whether they may fly it as well, and what their missions may do besides that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fly: Option<Vec<Right>>,
 }
 
 fn default_send_rate_limit() -> u32 {
@@ -339,10 +342,11 @@ pub fn default_comms_config_path() -> Result<PathBuf> {
 
 /// Current Unix timestamp in seconds.
 pub fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    now_unix_ms() / 1_000
+}
+
+pub(crate) fn now_unix_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
 }
 
 fn parse_hhmm(s: &str) -> Result<u32> {

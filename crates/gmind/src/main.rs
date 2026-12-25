@@ -14,10 +14,10 @@ use gmind_mission::when::{Condition, When, follow_log};
 use gmind_mission::{
     AvoidZone, DAEMON_CONTROLLER_ID, DEFAULT_CLIENT_EXIT_AFTER_S,
     DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S, DaemonConfig, EventSignals,
-    ExecutionPlan, LintOptions, LintReport, LocalOverlay, LogSink, LoggingClient, Mission,
+    ExecutionPlan, LintOptions, LintReport, LocalOverlay, LogSink, LoggingClient, Mission, NewMission,
     OfficerKeypair, PeerEntry, PeerKind, PluginHook, ReconnectState, RunOptions, RunReport, STEP_DOCS, SafetyLimits,
-    SafetyVerdict, SavedWork, Severity, ShadowConfig, StackFile, StackFileEntry, StackedMission, StackedState,
-    SwapOptions, TribeRoster, UpdateChannel, WaypointDetourHook, apply_plan,
+    SafetyVerdict, SavedWork, Severity, ShadowConfig, StackedMission, StackedState,
+    SwapOptions, TribeRoster, UpdateChannel, WaypointDetourHook, add_to_stack, apply_plan,
     build_officer_entry, build_plan, check_daemon_health, clear_control_file,
     default_atlas_path, default_daemon_dir, default_missions_dir, default_overlay_path,
     default_roster_path, diff_missions, diff_plans, evaluate_preflight, execute_daemon_swap,
@@ -28,8 +28,8 @@ use gmind_mission::{
     parse_mission_doc_file, parse_mission_doc_str, parse_officer_snippet, printable, probe_live_wire_schema,
     read_daemon_status, read_safety_snapshot, replay_wire_logs, resolve_mission_path, run_arbiter_daemon_session,
     run_missions, run_shadow_session, run_update, save_overlay_to,
-    save_roster_to, save_stack_file, spawn_detached_command, split_signed_mission_text,
-    starter_overlay_toml, stop_requested, verify_signed_mission_text, vet, WireReplayConfig,
+    save_roster_to, spawn_detached_command, split_signed_mission_text, starter_overlay_toml,
+    stop_requested, take_off_stack, verify_signed_mission_text, vet, WireReplayConfig,
     wreck_table_beside, write_park_request, write_stop_request,
 };
 use serde_json::{Value, json};
@@ -835,16 +835,26 @@ enum CommsCommand {
         roster: Option<PathBuf>,
     },
 
-    /// Show your ship to somebody on your roster, or list who sees it.
+    /// Show your ship to somebody on your roster, let them fly it, or list who may.
     ///
     /// While `gmind daemon run --log FILE` runs, their `gmind comms watch` gets where the ship is and how it is every
-    /// 20 seconds, what happens to it, and its Sections, modules and cargo when they change. They cannot fly it.
+    /// 20 seconds, what happens to it, and its Sections, modules and cargo when they change. They fly it only if you say
+    /// so with `--fly`. What you agree with somebody takes the place of what you agreed with them before.
     Share {
-        /// Alias or npub of somebody on your roster. Without it, the command lists who sees your ship.
+        /// Alias or npub of somebody on your roster. Without it, the command lists who sees your ship and who flies it.
         name: Option<String>,
         /// For how many days from now.
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=3_650))]
         days: u64,
+        /// Let them fly the ship as well: your daemon then flies the missions that they send with `gmind comms fly`,
+        /// without asking you.
+        #[arg(long, requires = "name")]
+        fly: bool,
+        /// What those missions may do besides that, separated by commas: `leave-system`, `other-ships` (board another
+        /// ship, or switch its power and modules), `jettison` (looting throws cheap goods out of a full hold) and `fire`
+        /// (at raiders).
+        #[arg(long, requires = "fly", value_delimiter = ',')]
+        also: Vec<gmind_mission::Right>,
         /// Path to comms.toml.
         #[arg(long)]
         config: Option<PathBuf>,
@@ -853,7 +863,28 @@ enum CommsCommand {
         roster: Option<PathBuf>,
     },
 
-    /// Stop showing your ship to somebody, at once.
+    /// Fly the ship of somebody who lets you, with a mission file, or take missions off its stack.
+    ///
+    /// The mission has to pass `gmind lint --strict`. It takes the place of the one that flies there now, and the daemon
+    /// there keeps its own eye on danger. The command waits for what comes of the order, for a minute at most.
+    Fly {
+        /// Alias or npub of the ship's owner on your roster.
+        name: String,
+        /// The mission file.
+        #[arg(required_unless_present = "stop")]
+        mission: Option<PathBuf>,
+        /// Take the mission with this id off the stack of their daemon, or every mission when you name none.
+        #[arg(long, value_name = "ID", conflicts_with = "mission")]
+        stop: Option<Option<String>>,
+        /// Path to comms.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Path to roster.toml.
+        #[arg(long)]
+        roster: Option<PathBuf>,
+    },
+
+    /// Stop showing your ship to somebody, and take their missions off its stack, at once.
     Unshare {
         /// Alias or npub that `gmind comms share` lists.
         name: String,
@@ -2124,7 +2155,7 @@ async fn wait_for_client(longest: std::time::Duration) {
 fn shown_to() -> Vec<String> {
     let viewers = comms_files(None, None).and_then(|(config, roster)| gmind_comms::ship_viewers(&config, &roster));
     match viewers {
-        Ok(viewers) => viewers.iter().map(|viewer| format!("{} until {}", viewer.alias, viewer.until())).collect(),
+        Ok(viewers) => viewers.iter().map(ToString::to_string).collect(),
         Err(err) => vec![format!("nobody ({err:#})")],
     }
 }
@@ -3214,10 +3245,10 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
             println!("Declined. Its sender is not told.");
             Ok(())
         }
-        CommsCommand::Share { name, days, config, roster } => {
+        CommsCommand::Share { name, days, fly, also, config, roster } => {
             let (cfg_path, roster_path) = comms_files(config, roster)?;
             if let Some(name) = name {
-                gmind_comms::share_ship(&cfg_path, &roster_path, &name, days)?;
+                gmind_comms::share_ship(&cfg_path, &roster_path, &name, days, fly.then_some(also))?;
             }
             let viewers = gmind_comms::ship_viewers(&cfg_path, &roster_path)?;
             if viewers.is_empty() {
@@ -3225,15 +3256,34 @@ async fn cmd_comms(action: CommsCommand) -> Result<()> {
                 return Ok(());
             }
             for viewer in &viewers {
-                println!("{} sees your ship until {} (UTC).", viewer.alias, viewer.until());
+                let flies = if viewer.fly.is_some() { " and flies" } else { "" };
+                let also: Vec<&str> = viewer.fly.iter().flatten().map(|right| right.as_str()).collect();
+                let also = if also.is_empty() { String::new() } else { format!(", and may also: {}", also.join(", ")) };
+                println!("{} sees{flies} your ship until {} (UTC){also}.", viewer.alias, viewer.until());
             }
             println!("They do while `gmind daemon run --log FILE` runs. End it with `gmind comms unshare NAME`.");
+            Ok(())
+        }
+        CommsCommand::Fly { name, mission, stop, config, roster } => {
+            let (cfg_path, roster_path) = comms_files(config, roster)?;
+            let order = match mission {
+                Some(path) => gmind_comms::Order::Fly(
+                    std::fs::read_to_string(&path).with_context(|| format!("reading mission file {}", path.display()))?,
+                ),
+                None => gmind_comms::Order::Stop(stop.flatten()),
+            };
+            eprintln!("The answer comes with the next report of the ship, within a minute.");
+            let answer = gmind_comms::order_ship(&cfg_path, &roster_path, &name, order).await?;
+            if answer.refused.is_some() {
+                bail!("{answer}");
+            }
+            println!("{name}'s ship: {answer}");
             Ok(())
         }
         CommsCommand::Unshare { name, config, roster } => {
             let (cfg_path, roster_path) = comms_files(config, roster)?;
             gmind_comms::unshare_ship(&cfg_path, &roster_path, &name)?;
-            println!("{name} no longer sees your ship.");
+            println!("{name} no longer sees your ship, and does not fly it.");
             Ok(())
         }
         CommsCommand::Watch {
@@ -3830,8 +3880,7 @@ fn cmd_stack(action: StackCommand) -> Result<()> {
                 bail!("priority 0 is reserved for safety; use 1 or higher");
             }
             let _locked = lock_stack_file(&file)?;
-            let is_named = id.is_some();
-            let (mission, id) = match mission {
+            let (path, id) = match mission {
                 Some(mission) => (resolve_cli_mission(&mission)?, id),
                 None => {
                     let (path, kind) = write_steps_by_hand(&file, &steps)?;
@@ -3840,40 +3889,14 @@ fn cmd_stack(action: StackCommand) -> Result<()> {
                 }
             };
             let params = parse_cli_params(&params)?;
-            let loaded = parse_mission_doc_file(&mission, &params)?;
-            loaded.check_allow().with_context(|| format!("not put on the stack: {}", mission.display()))?;
-            let stem = || mission.file_stem().and_then(|stem| stem.to_str()).map(str::to_owned);
-            let id = id.or(loaded.name).or_else(stem).context("the mission has no name: give it an --id")?;
-            // The daemon looks for it from the folder of the stack file.
-            let is_there = file.parent().is_some_and(|folder| folder.join(&mission).exists());
-            let path = if is_there { mission } else { std::path::absolute(&mission)? }.display().to_string();
-            let mut entry = StackFileEntry { id, priority: priority.unwrap_or(1), path, params };
             let saved = SavedWork::load(&daemon_status_file(status)?)?;
-            let progress = |entry: &StackFileEntry| saved.progress(&file, entry);
-            if progress(&entry)?.state == StackedState::Ended {
-                if is_named {
-                    bail!("the daemon is done with this mission under the id \"{}\": give it another --id", entry.id);
-                }
-                entry.id = format!("{}-{}", entry.id, now_unix_ms() / 1_000);
-            }
-
-            let mut stack = if file.exists() { load_stack_file(&file)? } else { StackFile::default() };
-            let before: Vec<String> = stack.missions.iter().map(|m| m.id.clone()).collect();
-            let id = entry.id.clone();
-            // The last steps by hand were in the same file, so these take their place.
-            for old in stack.missions.iter_mut().filter(|m| !steps.is_empty() && m.path == entry.path) {
-                old.id = id.clone();
-            }
-            if priority.is_some() {
-                stack.missions.retain(|m| m.id != id);
-                stack.missions.push(entry);
-                stack.missions.sort_by_key(|m| m.priority);
-            } else {
-                stack.share(entry, progress)?;
-            }
-            save_stack_file(&file, &stack)?;
+            // Steps by hand take the place of the last ones, which were in the same file.
+            let new = NewMission { path, id, priority, params, renews_file: !steps.is_empty() };
+            let (id, gone) = add_to_stack(&file, &saved, new)?;
+            let stack = load_stack_file(&file)?;
             if as_json {
-                let missions = stack.missions.iter().map(progress).collect::<Result<Vec<_>>>()?;
+                let missions = stack.missions.iter().map(|entry| saved.progress(&file, entry));
+                let missions = missions.collect::<Result<Vec<_>>>()?;
                 println!("{}", serde_json::to_string_pretty(&json!({"id": id, "missions": missions}))?);
                 return Ok(());
             }
@@ -3882,7 +3905,7 @@ fn cmd_stack(action: StackCommand) -> Result<()> {
                     println!("Added P{} \"{id}\" ({}) to {}", entry.priority, entry.path, file.display());
                 }
             }
-            for gone in before.iter().filter(|before| !stack.missions.iter().any(|m| m.id == **before)) {
+            for gone in gone {
                 println!("Took off \"{gone}\"");
             }
             Ok(())
@@ -3910,14 +3933,9 @@ fn cmd_stack(action: StackCommand) -> Result<()> {
             Ok(())
         }
         StackCommand::Remove { file, id } => {
-            let _locked = lock_stack_file(&file)?;
-            let mut stack = load_stack_file(&file)?;
-            let before = stack.missions.len();
-            stack.missions.retain(|m| m.id != id);
-            if stack.missions.len() == before {
+            if take_off_stack(&file, |entry| entry.id == id)?.is_empty() {
                 bail!("no mission with id \"{id}\" found in {}", file.display());
             }
-            save_stack_file(&file, &stack)?;
             println!("Removed \"{id}\" from {}", file.display());
             Ok(())
         }
@@ -4404,10 +4422,32 @@ async fn cmd_daemon_shadow(
     Ok(())
 }
 
-/// Hands what the daemon logs to those to whom the owner shows the ship, whoever that is at the time.
+/// Hands what the daemon logs to those to whom the owner shows the ship, and puts on its stack what those of them order
+/// who may fly it, whoever that is at the time.
 #[cfg(feature = "comms")]
-fn show_ship(log: PathBuf, sink: LogSink) -> Result<()> {
+async fn serve_shares(cfg: &DaemonConfig, log: Option<(&Path, &LogSink)>) -> Result<()> {
     let (config, roster) = comms_files(None, None)?;
+    let cockpit = gmind_comms::Cockpit {
+        config: config.clone(),
+        roster: roster.clone(),
+        stack: cfg.stack_file.clone(),
+        status: cfg.status_file.clone(),
+        missions: default_missions_dir()?,
+        is_seen: log.is_some(),
+    };
+    let sink = log.map(|(_, sink)| sink.clone());
+    let tell = move |name: &str, record: Value, words: &str| {
+        eprintln!("{words}");
+        if let Some(sink) = &sink {
+            sink.write("decision", name, record);
+        }
+    };
+    // Nothing that has lapsed while no daemon ran may fly now.
+    cockpit.take_off_lapsed(&tell).await?;
+    let Some((log, sink)) = log else { return Ok(()) };
+    tokio::spawn(cockpit.take_orders(tell));
+
+    let sink = sink.clone();
     let tell = move |who: &str, failed: Option<&str>| {
         sink.write("decision", "ship_shown", json!({"to": who, "error": failed}));
         match failed {
@@ -4415,7 +4455,7 @@ fn show_ship(log: PathBuf, sink: LogSink) -> Result<()> {
             Some(why) => eprintln!("the daemon cannot show the ship to {who}: {why}"),
         }
     };
-    tokio::spawn(gmind_comms::show_ship(config, roster, log, gmind_comms::REPORT_EVERY, tell));
+    tokio::spawn(gmind_comms::show_ship(config, roster, log.to_owned(), gmind_comms::REPORT_EVERY, tell));
     Ok(())
 }
 
@@ -4478,9 +4518,7 @@ async fn cmd_daemon_run(
         .map(|p| LogSink::spawn(p, "gmind-daemon"))
         .transpose()?;
     #[cfg(feature = "comms")]
-    if let (Some(log), Some(sink)) = (log_path, &sink) {
-        show_ship(log.to_owned(), sink.clone())?;
-    }
+    serve_shares(&cfg, log_path.zip(sink.as_ref())).await?;
 
     // Clear any stale one-shot binary-swap request left behind from a prior daemon instance so
     // a freshly started daemon never exits immediately on tick 1 (preserving `Park` holds).

@@ -5,7 +5,7 @@
 //! in which order the missions come to their steps.
 
 use crate::arbiter::{ActiveGoal, ArbiterState, mission_to_active_goal};
-use crate::daemon::read_daemon_status;
+use crate::daemon::{now_ms, read_daemon_status};
 use crate::lint::{LintOptions, lint_mission};
 use crate::mission::{
     Mission, PermissionBlock, Requirements, beyond_routine, describe_step, mission_sha256, parse_mission_doc_file,
@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// On-disk declarative stack manifest (`stack.toml`) listing active missions and priorities.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,10 +191,82 @@ pub fn lock_stack_file(path: &Path) -> Result<File> {
     locked.with_context(|| format!("locking {}", lock.display()))
 }
 
-/// The mission of an entry in the stack file at `stack`, which names it by its full path or from its own folder.
+/// A mission for the stack.
+#[derive(Debug, Clone, Default)]
+pub struct NewMission {
+    pub path: PathBuf,
+    /// Without one it gets the name that it gives itself, or that of its file.
+    pub id: Option<String>,
+    /// Without one [`StackFile::share`] finds its place.
+    pub priority: Option<u32>,
+    pub params: BTreeMap<String, String>,
+    /// Whether it takes the place of the mission that was in the same file before.
+    pub renews_file: bool,
+}
+
+/// Puts a mission on the stack in this file, for which the caller holds [`lock_stack_file`]. `saved` is what the daemon
+/// that flies the stack has saved. Returns the id that the mission has there, and the ids that are off the stack now.
+pub fn add_to_stack(file: &Path, saved: &SavedWork, new: NewMission) -> Result<(String, Vec<String>)> {
+    let NewMission { path, id, priority, params, renews_file } = new;
+    let is_named = id.is_some();
+    let loaded = parse_mission_doc_file(&path, &params)?;
+    loaded.check_allow().with_context(|| format!("not put on the stack: {}", path.display()))?;
+    let stem = || path.file_stem().and_then(|stem| stem.to_str()).map(str::to_owned);
+    let id = id.or(loaded.name).or_else(stem).context("the mission has no name: give it an --id")?;
+    // The daemon looks for it from the folder of the stack file.
+    let is_there = file.parent().is_some_and(|folder| folder.join(&path).exists());
+    let path = if is_there { path } else { std::path::absolute(&path)? }.display().to_string();
+    let mut entry = StackFileEntry { id, priority: priority.unwrap_or(1), path, params };
+    let progress = |entry: &StackFileEntry| saved.progress(file, entry);
+    if progress(&entry)?.state == StackedState::Ended {
+        if is_named {
+            bail!("the daemon is done with this mission under the id \"{}\": give it another --id", entry.id);
+        }
+        entry.id = format!("{}-{}", entry.id, now_ms() / 1_000);
+    }
+
+    let mut stack = if file.exists() { load_stack_file(file)? } else { StackFile::default() };
+    let before: Vec<String> = stack.missions.iter().map(|m| m.id.clone()).collect();
+    let id = entry.id.clone();
+    for old in stack.missions.iter_mut().filter(|m| renews_file && m.path == entry.path) {
+        old.id = id.clone();
+    }
+    if priority.is_some() {
+        stack.missions.retain(|m| m.id != id);
+        stack.missions.push(entry);
+        stack.missions.sort_by_key(|m| m.priority);
+    } else {
+        stack.share(entry, progress)?;
+    }
+    save_stack_file(file, &stack)?;
+    let is_gone = |before: &String| !stack.missions.iter().any(|m| m.id == *before);
+    Ok((id, before.into_iter().filter(is_gone).collect()))
+}
+
+/// Takes those entries off the stack in this file that `goes` picks, and returns their ids.
+pub fn take_off_stack(file: &Path, goes: impl Fn(&StackFileEntry) -> bool) -> Result<Vec<String>> {
+    // It is saved whole, so looking needs no lock.
+    if !file.exists() || !load_stack_file(file)?.missions.iter().any(&goes) {
+        return Ok(Vec::new());
+    }
+    let _locked = lock_stack_file(file)?;
+    let mut stack = load_stack_file(file)?;
+    let (gone, kept): (Vec<_>, Vec<_>) = stack.missions.into_iter().partition(goes);
+    stack.missions = kept;
+    save_stack_file(file, &stack)?;
+    Ok(gone.into_iter().map(|entry| entry.id).collect())
+}
+
+impl StackFileEntry {
+    /// The mission's file. The stack file at `stack` names it by its full path or from its own folder.
+    pub fn file(&self, stack: &Path) -> PathBuf {
+        stack.parent().unwrap_or_else(|| Path::new(".")).join(&self.path)
+    }
+}
+
+/// The mission of an entry in the stack file at `stack`.
 fn load_entry(stack: &Path, entry: &StackFileEntry) -> Result<StackedMission> {
-    let path = stack.parent().unwrap_or_else(|| Path::new(".")).join(&entry.path);
-    let loaded = StackedMission::from_file(&path, &entry.params, entry.priority);
+    let loaded = StackedMission::from_file(&entry.file(stack), &entry.params, entry.priority);
     let loaded = loaded.with_context(|| format!("loading stacked mission \"{}\"", entry.id))?;
     Ok(StackedMission { id: entry.id.clone(), ..loaded })
 }

@@ -7,7 +7,7 @@
 use crate::config::{CommsConfig, Share, now_unix_secs};
 use crate::{
     RELAY_ANSWERS_WITHIN, Relays, connect_client, find_active_peer_for_pubkey, listed_relays, load_nostr_keys,
-    load_roster, parse_nostr_pubkey, parse_relays, with_reasons,
+    load_roster, parse_nostr_pubkey, parse_relays, pubkey_to_npub, with_reasons,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::Compression;
@@ -15,16 +15,17 @@ use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use gmind_mission::telemetry::{DayLog, civil_date};
 use gmind_mission::when::LogLines;
-use gmind_mission::{TribeRoster, sanitize_pack_name};
+use gmind_mission::{PeerEntry, Right, TribeRoster, sanitize_pack_name};
 use nostr::nips::nip44;
 use nostr::prelude::{
-    Event, EventBuilder, FinalizeEvent, Keys, Kind, PublicKey, RelayUrl, SecretKey, Tag, Timestamp,
+    Event, EventBuilder, Filter, FinalizeEvent, Keys, Kind, PublicKey, RelayUrl, SecretKey, Tag, Timestamp,
 };
 use nostr_sdk::prelude::{Client, RelayStatus};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -39,22 +40,26 @@ const LIST_WAITS: u32 = 3;
 const REPEATS: usize = 40;
 /// How long a relay keeps a report.
 const KEPT_S: u64 = 86_400;
+/// How long a relay keeps an order, and how long it counts.
+pub(crate) const ORDER_HOLDS_S: u64 = 600;
 /// How long the relay lists of those who see the ship count as known.
 const LISTS_HOLD: Duration = Duration::from_secs(3_600);
 /// The most that a report may hold.
 const MAX_REPORT_BYTES: u64 = 4 << 20;
 /// A relay keeps the newest event of this kind for each author and topic.
-pub(crate) const REPORT: Kind = Kind::ApplicationSpecificData;
+const REPORT: Kind = Kind::ApplicationSpecificData;
 
 /// Lists are long, so each is a report of its own and goes out only when it has changed.
 const LISTS: [&str; 3] = ["list_cargo", "list_modules", "list_sections"];
 /// Everything else comes together in one report.
-const NOW: &str = "now";
+pub(crate) const NOW: &str = "now";
 const START: &str = "start";
+/// What somebody who may fly the ship wants it to do goes the other way.
+pub(crate) const ORDER: &str = "order";
 const STATE: [&str; 6] =
     ["get_flight_input", "get_shell_status", "get_ship_state", "get_temperature", "get_vitals", "list_ships"];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 42] = [
+const NEWS: [&str; 43] = [
     "arbiter",
     "attacked_by",
     "cast_arrived",
@@ -62,6 +67,7 @@ const NEWS: [&str; 42] = [
     "cast_way_blocked",
     "collision",
     "contact",
+    "copilot_order",
     "craft_refused",
     "crafted",
     "death_screen",
@@ -106,12 +112,28 @@ pub struct Viewer {
     pub key: PublicKey,
     /// Until when, in seconds since 1970.
     pub until_s: u64,
+    /// Whether they may fly it as well, and what their missions may do besides that.
+    pub fly: Option<Vec<Right>>,
 }
 
 impl Viewer {
     /// The day (UTC) on which that ends.
     pub fn until(&self) -> String {
         civil_date(self.until_s / 86_400)
+    }
+
+    /// Whether they may fly the ship, and with missions that do this.
+    pub(crate) fn has(&self, right: Right) -> bool {
+        self.fly.as_ref().is_some_and(|granted| granted.contains(&right))
+    }
+}
+
+impl fmt::Display for Viewer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} until {}", self.alias, self.until())?;
+        let Some(rights) = &self.fly else { return Ok(()) };
+        let rights: Vec<&str> = ["may fly it"].into_iter().chain(rights.iter().map(|right| right.as_str())).collect();
+        write!(f, " ({})", rights.join(", "))
     }
 }
 
@@ -122,7 +144,7 @@ fn viewers(cfg: &CommsConfig, roster: &TribeRoster) -> Vec<Viewer> {
     let known = shares.filter_map(|share| {
         let key = parse_nostr_pubkey(&share.npub).ok()?;
         let alias = find_active_peer_for_pubkey(roster, &key)?.alias.clone();
-        Some(Viewer { alias, key, until_s: share.until_s })
+        Some(Viewer { alias, key, until_s: share.until_s, fly: share.fly.clone() })
     });
     known.collect()
 }
@@ -135,29 +157,30 @@ pub fn ship_viewers(config: &Path, roster: &Path) -> Result<Vec<Viewer>> {
     Ok(viewers(&CommsConfig::load(config)?, &load_roster(roster)?))
 }
 
-/// Shows the ship to somebody on the roster for so many days from now, instead of what was agreed with them before.
-pub fn share_ship(config: &Path, roster: &Path, name: &str, days: u64) -> Result<Viewer> {
-    let roster = load_roster(roster)?;
+/// Whom we call so, by their alias or their npub.
+pub(crate) fn peer_called<'a>(roster: &'a TribeRoster, name: &str) -> Result<&'a PeerEntry> {
     let peer = roster.find_active_peer_by_alias(name).or_else(|| roster.find_active_peer_by_npub(name));
-    let Some(peer) = peer else {
-        bail!("nobody on your roster is called \"{name}\": add them with `gmind roster peer-add`");
-    };
+    peer.with_context(|| format!("nobody on your roster is called \"{name}\": add them with `gmind roster peer-add`"))
+}
+
+/// Shows the ship to somebody on the roster for so many days from now, and lets them fly it if `fly` says so, instead of
+/// what was agreed with them before.
+pub fn share_ship(config: &Path, roster: &Path, name: &str, days: u64, fly: Option<Vec<Right>>) -> Result<()> {
+    let key = parse_nostr_pubkey(&peer_called(&load_roster(roster)?, name)?.npub)?;
     let mut cfg = CommsConfig::load(config)?;
-    let share = Share { npub: peer.npub.clone(), until_s: now_unix_secs() + days * 86_400 };
-    cfg.shares.retain(|other| other.npub != share.npub);
-    cfg.shares.push(share.clone());
-    cfg.save(config)?;
-    Ok(Viewer { alias: peer.alias.clone(), key: parse_nostr_pubkey(&peer.npub)?, until_s: share.until_s })
+    cfg.shares.retain(|other| parse_nostr_pubkey(&other.npub).ok() != Some(key));
+    cfg.shares.push(Share { npub: pubkey_to_npub(&key)?, until_s: now_unix_secs() + days * 86_400, fly });
+    cfg.save(config)
 }
 
 /// Shows the ship to them no longer. It also finds those who have since been revoked on the roster.
 pub fn unshare_ship(config: &Path, roster: &Path, name: &str) -> Result<()> {
     let peers = load_roster(roster)?.peers;
-    let called: Vec<&str> =
-        peers.iter().filter(|peer| peer.alias.eq_ignore_ascii_case(name)).map(|peer| &*peer.npub).chain([name]).collect();
+    let called = peers.iter().filter(|peer| peer.alias.eq_ignore_ascii_case(name)).map(|peer| &*peer.npub).chain([name]);
+    let called: Vec<PublicKey> = called.filter_map(|npub| parse_nostr_pubkey(npub).ok()).collect();
     let mut cfg = CommsConfig::load(config)?;
     let before = cfg.shares.len();
-    cfg.shares.retain(|share| !called.contains(&&*share.npub));
+    cfg.shares.retain(|share| !parse_nostr_pubkey(&share.npub).is_ok_and(|key| called.contains(&key)));
     if cfg.shares.len() == before {
         bail!("you do not show your ship to anybody called \"{name}\"");
     }
@@ -227,43 +250,54 @@ impl Ship {
     }
 }
 
-/// The author of the reports to somebody: always the same one, so that a relay keeps only the newest, but one that
-/// nobody can tie to the owner.
-fn author(ours: &Keys, viewer: &PublicKey) -> Result<Keys> {
+/// The author of what goes to somebody: always the same one, so that a relay keeps only the newest, but one that nobody
+/// can tie to us.
+fn author(ours: &Keys, receiver: &PublicKey) -> Result<Keys> {
     let secret = Sha256::new().chain_update("gmind ship report").chain_update(ours.secret_key().as_secret_bytes());
-    let secret = secret.chain_update(viewer.as_bytes()).finalize();
+    let secret = secret.chain_update(receiver.as_bytes()).finalize();
     Ok(Keys::new(SecretKey::from_slice(&secret).context("making a key for ship reports")?))
 }
 
-/// Only the owner and the viewer can seal and open it, so it needs no signature of the owner. Whose it is stands in
-/// front, because a relay could hand the owner's own report back.
-fn seal(ours: &Keys, viewer: &PublicKey, topic: &str, text: &str) -> Result<Event> {
+/// Only we and the receiver can seal and open it, so it needs no signature of ours. Whose it is stands in front, because
+/// a relay could hand our own report back.
+pub(crate) fn seal(ours: &Keys, receiver: &PublicKey, topic: &str, text: &str) -> Result<Event> {
     let mut packed = DeflateEncoder::new(ours.public_key().as_bytes().to_vec(), Compression::default());
     packed.write_all(text.as_bytes())?;
-    let content = nip44::encrypt(ours.secret_key(), viewer, packed.finish()?, nip44::Version::V2)?;
+    let content = nip44::encrypt(ours.secret_key(), receiver, packed.finish()?, nip44::Version::V2)?;
     let now = Timestamp::now();
+    let kept_s = if topic == ORDER { ORDER_HOLDS_S } else { KEPT_S };
     let tags = [
         Tag::identifier(topic),
-        Tag::public_key(*viewer),
-        Tag::expiration(Timestamp::from(now.as_secs() + KEPT_S)),
+        Tag::public_key(*receiver),
+        Tag::expiration(Timestamp::from(now.as_secs() + kept_s)),
     ];
-    Ok(EventBuilder::new(REPORT, content).tags(tags).custom_created_at(now).finalize(&author(ours, viewer)?)?)
+    Ok(EventBuilder::new(REPORT, content).tags(tags).custom_created_at(now).finalize(&author(ours, receiver)?)?)
 }
 
-/// Who on the roster sent a report, and its text.
-pub(crate) fn open(ours: &Keys, roster: &TribeRoster, event: &Event) -> Option<(String, String)> {
+/// What relays have for us on these topics.
+pub(crate) fn sealed_for(us: PublicKey, topics: &[&str]) -> Filter {
+    Filter::new().kind(REPORT).pubkey(us).identifiers(topics.iter().copied())
+}
+
+/// The reports of ships that relays have for us.
+pub(crate) fn reports_for(us: PublicKey) -> Filter {
+    sealed_for(us, &[&[NOW], &LISTS[..]].concat())
+}
+
+/// Who on the roster sealed this for us, and its text.
+pub(crate) fn open<'a>(ours: &Keys, roster: &'a TribeRoster, event: &Event) -> Option<(&'a PeerEntry, String)> {
     roster.active_peers().find_map(|peer| {
         let owner = parse_nostr_pubkey(&peer.npub).ok()?;
         let opened = nip44::decrypt_to_bytes(ours.secret_key(), &owner, &event.content).ok()?;
         let packed = opened.strip_prefix(owner.as_bytes())?;
         let mut text = String::new();
         DeflateDecoder::new(packed).take(MAX_REPORT_BYTES).read_to_string(&mut text).ok()?;
-        Some((peer.alias.clone(), text))
+        Some((peer, text))
     })
 }
 
-/// The way to those who see the ship.
-struct Post {
+/// The way to some of those on the roster.
+pub(crate) struct Post {
     keys: Keys,
     client: Client,
     relays: HashMap<PublicKey, Vec<RelayUrl>>,
@@ -272,16 +306,15 @@ struct Post {
 
 impl Post {
     /// Asks our relays where each of them gets messages, and connects to those relays.
-    async fn open(cfg: &CommsConfig, viewers: &[Viewer]) -> Result<Self> {
+    pub(crate) async fn open(cfg: &CommsConfig, receivers: Vec<PublicKey>) -> Result<Self> {
         let (keys, ours) = (load_nostr_keys(&cfg.key_path)?, parse_relays(&cfg.relays)?);
         // A relay that wants to know who calls gets a key that says nothing.
         let nobody = Keys::generate();
         let reached = Relays::reach(&nobody, &ours).await?;
-        let theirs: Vec<PublicKey> = viewers.iter().map(|viewer| viewer.key).collect();
-        let (lists, _) = reached.lists_of(&theirs).await;
+        let (lists, _) = reached.lists_of(&receivers).await;
         reached.client.shutdown().await;
         let listed = lists.iter().map(|list| list.as_ref().map(|list| listed_relays(list, &ours)).unwrap_or_default());
-        let relays: HashMap<PublicKey, Vec<RelayUrl>> = theirs.into_iter().zip(listed).collect();
+        let relays: HashMap<PublicKey, Vec<RelayUrl>> = receivers.into_iter().zip(listed).collect();
         let all: BTreeSet<String> = relays.values().flatten().map(ToString::to_string).collect();
         let client = connect_client(&nobody, &Vec::from_iter(all)).await?;
         client.connect().and_wait(RELAY_ANSWERS_WITHIN).await;
@@ -295,23 +328,27 @@ impl Post {
             && viewers.iter().all(|viewer| self.relays.contains_key(&viewer.key))
     }
 
-    async fn send(&self, viewer: &Viewer, topic: &str, text: &str) -> Result<()> {
-        let theirs = &self.relays[&viewer.key];
+    pub(crate) async fn send(&self, alias: &str, key: &PublicKey, topic: &str, text: &str) -> Result<()> {
+        let theirs = &self.relays[key];
         if theirs.is_empty() {
-            bail!("your relays have no relay list of {}", viewer.alias);
+            bail!("your relays have no relay list of {alias}");
         }
         let known = self.client.relays().await;
         let is_up = |url: &&RelayUrl| known.get(url).is_some_and(|relay| relay.status() == RelayStatus::Connected);
         let up: Vec<&RelayUrl> = theirs.iter().filter(is_up).collect();
         if up.is_empty() {
-            bail!("none of the relays of {} can be reached", viewer.alias);
+            bail!("none of the relays of {alias} can be reached");
         }
-        let report = seal(&self.keys, &viewer.key, topic, text)?;
-        let sent = self.client.send_event(&report).to(up).save_into_database(false).await?;
+        let sealed = seal(&self.keys, key, topic, text)?;
+        let sent = self.client.send_event(&sealed).to(up).save_into_database(false).await?;
         if sent.success.is_empty() {
-            bail!("no relay took the report: {}", with_reasons(&sent.failed.into_iter().collect()));
+            bail!("no relay took it: {}", with_reasons(&sent.failed.into_iter().collect()));
         }
         Ok(())
+    }
+
+    pub(crate) async fn close(self) {
+        self.client.shutdown().await;
     }
 }
 
@@ -336,7 +373,7 @@ impl Sender {
         self.sent.retain(|(key, _), _| viewers.iter().any(|viewer| viewer.key == *key));
         if viewers.is_empty() || !self.post.as_ref().is_some_and(|post| post.leads_to(viewers)) {
             if let Some(old) = self.post.take() {
-                old.client.shutdown().await;
+                old.close().await;
             }
             if viewers.is_empty() {
                 return Vec::new();
@@ -344,7 +381,7 @@ impl Sender {
         }
         let post = match self.post.take() {
             Some(post) => Ok(post),
-            None => Post::open(cfg, viewers).await,
+            None => Post::open(cfg, viewers.iter().map(|viewer| viewer.key).collect()).await,
         };
         let post = match post {
             Ok(post) => self.post.insert(post),
@@ -360,7 +397,7 @@ impl Sender {
                 if last.is_some_and(|(told, when)| *told == Some(content) || when.elapsed() < waits) {
                     continue;
                 }
-                let went = post.send(viewer, topic, &text).await;
+                let went = post.send(&viewer.alias, &viewer.key, topic, &text).await;
                 self.sent.insert((viewer.key, topic), (went.is_ok().then_some(content), Instant::now()));
                 all = all.and(went);
             }
@@ -591,7 +628,7 @@ mod tests {
         tokio::time::sleep(2 * EVERY).await;
         assert_eq!((notes.count("now"), daemon.told()), (0, vec![]), "nobody has been named");
 
-        share_ship(&alice.config, &alice.roster, "bob", 1).unwrap();
+        share_ship(&alice.config, &alice.roster, "bob", 1, None).unwrap();
         let ore = record(7, "poll", "list_cargo", "ore");
         let mut expected = vec![start, record(3, "poll", "get_ship_state", "here"), hit, ore];
         until("the first report", || has(&expected)).await;
@@ -650,7 +687,7 @@ mod tests {
         daemon.logs(&[record(1, "poll", "get_ship_state", "here")]);
         let mut told = Vec::new();
         for name in ["bob", "eve"] {
-            share_ship(&alice.config, &alice.roster, name, 1).unwrap();
+            share_ship(&alice.config, &alice.roster, name, 1, None).unwrap();
             told.push(format!("{name}: sees it"));
             until(name, || daemon.told() == told).await;
         }
@@ -666,7 +703,7 @@ mod tests {
         let alice = Member::new(dir.path(), "alice", &[&line.url]).await;
         let bob = Member::new(dir.path(), "bob", &[&url]).await;
         alice.knows(&[("bob", &bob)]);
-        share_ship(&alice.config, &alice.roster, "bob", 1).unwrap();
+        share_ship(&alice.config, &alice.roster, "bob", 1, None).unwrap();
         let daemon = Daemon::of(&alice).await;
         daemon.logs(&[record(1, "poll", "get_ship_state", "here")]);
         until("a word of it", || daemon.told().len() == 1).await;
@@ -698,7 +735,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_relay_lists_are_read_again_and_sooner_when_somebody_had_none() {
         let [alice, bob, eve] = [(); 3].map(|()| Keys::generate());
-        let viewer = |keys: &Keys| Viewer { alias: String::new(), key: keys.public_key(), until_s: 0 };
+        let viewer = |keys: &Keys| Viewer { alias: String::new(), key: keys.public_key(), until_s: 0, fly: None };
         let listed = [RelayUrl::parse("ws://127.0.0.1:1").unwrap()];
         for (relays, minutes, holds) in [(&listed[..], 59, true), (&listed, 61, false), (&[], 4, true), (&[], 6, false)] {
             let relays = HashMap::from([(bob.public_key(), relays.to_vec())]);
@@ -717,13 +754,14 @@ mod tests {
         let (config, roster) = (&*alice.config, &*alice.roster);
         let see = || ship_viewers(config, roster).unwrap().into_iter().map(|viewer| viewer.alias).collect::<Vec<_>>();
         alice.knows(&[]);
-        assert!(share_ship(config, roster, "bob", 1).unwrap_err().to_string().contains("nobody on your roster"));
+        assert!(share_ship(config, roster, "bob", 1, None).unwrap_err().to_string().contains("nobody on your roster"));
         alice.knows(&[("bob", &bob)]);
         assert!(unshare_ship(config, roster, "bob").is_err() && see().is_empty());
 
         // The days count from now on, and what was agreed before no longer does.
         for days in [30, 2] {
-            let left_s = share_ship(config, roster, "BOB", days).unwrap().until_s - now_unix_secs();
+            share_ship(config, roster, "BOB", days, None).unwrap();
+            let left_s = CommsConfig::load(config).unwrap().shares[0].until_s - now_unix_secs();
             assert!((days * DAY_S - 5..=days * DAY_S).contains(&left_s), "{left_s} s left");
         }
         assert_eq!((see(), CommsConfig::load(config).unwrap().shares.len()), (vec!["bob".to_owned()], 1));
@@ -734,7 +772,7 @@ mod tests {
         assert!(see().is_empty(), "the time is over");
 
         // Somebody else who is called bob now does not see it, and neither does the one who has been revoked.
-        share_ship(config, roster, &bob.npub, 1).unwrap();
+        share_ship(config, roster, &bob.npub, 1, None).unwrap();
         let other = Member::new(dir.path(), "other", &["ws://127.0.0.1:1"]).await;
         alice.knows(&[("bob", &other)]);
         assert!(see().is_empty());
@@ -758,7 +796,8 @@ mod tests {
             member.knows(&all);
         }
         let opens = |member: &Member, event: &Event| {
-            open(&member.keys(), &load_roster_from(&member.roster).unwrap(), event)
+            let roster = load_roster_from(&member.roster).unwrap();
+            open(&member.keys(), &roster, event).map(|(owner, report)| (owner.alias.clone(), report))
         };
         let text = record(1, "poll", "get_ship_state", "here");
         let seals = |viewer: &Member, topic: &str| {

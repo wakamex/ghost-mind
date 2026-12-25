@@ -141,11 +141,11 @@ pub use signature::{
     split_signed_mission_text, validate_officer_entry, verify_signed_mission_text,
 };
 pub use stack::{
-    HotReloadEvent, MergedStep, ResourceClaim, ResourceConflict, SavedWork, StackFile, StackFileEntry, StackProgress,
-    StackedMission, StackedMissionSummary, StackedState, StepLane, explain_stack, load_stack_file,
-    load_stacked_missions_from_file, lock_stack_file, save_stack_file, vet,
+    HotReloadEvent, MergedStep, NewMission, ResourceClaim, ResourceConflict, SavedWork, StackFile, StackFileEntry,
+    StackProgress, StackedMission, StackedMissionSummary, StackedState, StepLane, add_to_stack, explain_stack,
+    load_stack_file, load_stacked_missions_from_file, lock_stack_file, save_stack_file, take_off_stack, vet,
 };
 pub use step::{
-    AssemblyTarget, MissionStep, ModuleTarget, RiskOverrides, STEP_DOCS, ShipItemIdTarget, Step,
+    AssemblyTarget, MissionStep, ModuleTarget, Right, RiskOverrides, STEP_DOCS, ShipItemIdTarget, Step,
     StepDoc, Target, WreckLookout, mission_json_schema, parse_mission_str, parse_mission_values,
 };

@@ -1136,7 +1136,27 @@ fn a_ship_is_shown_to_nobody_but_those_whom_its_owner_names() {
     assert!(shared && told.starts_with("bob sees your ship until 20"), "{told}");
     assert_eq!(gmind(&["comms", "share"]).1, told);
     assert!(!gmind(&["comms", "share", "bob", "--days", "0"]).0);
-    assert_eq!(gmind(&["comms", "unshare", "bob"]).1, "bob no longer sees your ship.\n");
+
+    // He flies it only with these words, and what he agrees to now takes the place of that.
+    let (shared, told) = gmind(&["comms", "share", "bob", "--fly", "--also", "leave-system,jettison"]);
+    assert!(shared && told.starts_with("bob sees and flies your ship until 20"), "{told}");
+    assert!(told.contains(" (UTC), and may also: leave-system, jettison.\n"), "{told}");
+    assert_eq!(gmind(&["comms", "share"]).1, told);
+    for (args, why) in [
+        (&["--also", "fire"][..], "--fly"),
+        (&["--fly", "--also", "trade"], "there is no \"trade\", only leave-system, other-ships, jettison, fire"),
+    ] {
+        let (shared, said) = gmind(&[&["comms", "share", "bob"], args].concat());
+        assert!(!shared && said.contains(why), "{said}");
+    }
+    let raw = tmp.join("raw.json");
+    let text = r#"{"allow":{"scopes":["observe","nav"],"actions":["call"]},"steps":[{"do":"call","command":"stop"}]}"#;
+    std::fs::write(&raw, text).unwrap();
+    let (ordered, why) = gmind(&["comms", "fly", "bob", raw.to_str().unwrap()]);
+    assert!(!ordered && why.contains("raw_call"), "{why}");
+    assert!(!gmind(&["comms", "fly", "bob"]).0, "it says neither what to fly nor what to stop");
+
+    assert_eq!(gmind(&["comms", "unshare", "bob"]).1, "bob no longer sees your ship, and does not fly it.\n");
     assert_eq!(gmind(&["comms", "share"]), nobody);
     assert!(!gmind(&["comms", "unshare", "bob"]).0);
     let _ = std::fs::remove_dir_all(&tmp);

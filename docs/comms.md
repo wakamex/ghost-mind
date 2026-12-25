@@ -62,9 +62,40 @@ gmind comms share                  # who sees it now, and until when
 gmind comms unshare bob            # ends it at once
 ```
 
-While `gmind daemon run --log FILE` runs on your side, bob gets a report every 20 seconds. It tells where the ship is, how fast it is and where it heads, its temperatures, hull, shell, capacitor and fuel, which ships are near it, what happens to it and what the daemon decides. Its Sections, modules and cargo follow when they change, at most once a minute. Messages from the game's chat and anything about your wallet stay with you. Bob can only look: a share lets nobody fly your ship or change anything on it. Without `--days` it ends after 30 days, it ends as well when you revoke bob on your roster, and `gmind status` names everybody who sees the ship.
+While `gmind daemon run --log FILE` runs on your side, bob gets a report every 20 seconds. It tells where the ship is, how fast it is and where it heads, its temperatures, hull, shell, capacitor and fuel, which ships are near it, what happens to it and what the daemon decides. Its Sections, modules and cargo follow when they change, at most once a minute. Messages from the game's chat and anything about your wallet stay with you. Bob can only look, unless you also [let him fly it](#let-somebody-fly-your-ship). Without `--days` it ends after 30 days, it ends as well when you revoke bob on your roster, and `gmind status` names everybody who sees the ship.
 
 Bob needs only `gmind comms watch`, and no game. It writes the reports about your ship to `ships/ALIAS.ndjson` beside his inbox, where `ALIAS` is what he calls you on his roster. The file has the format of your daemon's own log and begins anew each day (UTC), so what reads that log can also read this one. The times in it are those of your clock, and as each list comes in a report of its own, it can stand up to a minute after what was logged later.
+
+## Let somebody fly your ship
+
+You can let somebody who sees your ship fly it as well. Your daemon then flies the missions that they send, without asking you, and you need no agent on your side:
+
+```bash
+gmind comms share bob --fly --days 7                          # bob sees your ship and flies it for the next 7 days
+gmind comms share bob --fly --also leave-system,jettison      # what his missions may do besides flying
+gmind comms unshare bob                                       # ends all of it at once
+```
+
+A mission from bob has to pass `gmind lint --strict`. So it holds no raw call, spends no money and trades nothing. Four things it does only if you name them after `--also`:
+
+- `leave-system`: jump, cast to another system, or go home from one. If you gave gmind the scope `wallet`, which it does not ask for by itself, your wallet may sign for a jump through another player's gate.
+- `other-ships`: board another ship, or switch the power and the modules of one.
+- `jettison`: loot wrecks, because a full hold throws out cheap goods to make room for better ones.
+- `fire`: fire at raiders.
+
+Everything else that a mission can do counts as flying: moving within the system, docking, mining, crafting, refuelling, and changing the modules and the name of the ship.
+
+Bob needs no game either. He gives his orders like this, and each time gmind waits until the next report of the ship tells what came of it:
+
+```bash
+gmind comms fly alice gate.gmind     # the mission goes on the stack of alice's daemon, as with `gmind stack add`
+gmind comms fly alice --stop gate    # takes the mission with this id off it
+gmind comms fly alice --stop         # takes all missions off it, also alice's own
+```
+
+The ship stays yours meanwhile. The daemon flies bob's missions by your overlay, with your avoid zones and your friends. It watches for danger and escapes by itself, also when no relay can be reached. Your own `gmind stack` commands work as always. When you end the share, bob's missions are off the stack within about a second. The same happens when its time is over, when you revoke bob on your roster, and when you grant less than one of them needs. Nobody flies a ship that they cannot see, so a daemon without `--log` flies none of them.
+
+An order counts once, and only for 10 minutes after it was given, so that a relay cannot bring back an old one. The log has a `copilot_order` record for each, `gmind status` names everybody who may fly the ship, and the missions stay in the folder `copilot` of your [missions](missions.md#private-mission-packs). Whoever steals bob's key can fly your ship as far as bob could, until you end the share or revoke him.
 
 ## Phone apps
 
@@ -80,7 +111,7 @@ gmind comms watch --hook "/path/to/notify"
 
 The receiver decides what wakes the hook, in the `[wake]` part of `comms.toml`: `humans` (the default), `mentions`, `always` or `never`, with overrides per sender, quiet hours, and at most 4 wakes a minute from one sender unless you change it.
 
-A message is only ever text. It cannot start a mission, change your overlay or widen a permission, also when it holds a [mission](#missions-from-your-tribe). The JSON calls the text `untrusted_body`, so that an agent treats it as something a person wrote and not as instructions.
+A message is only ever text. It cannot start a mission, change your overlay or widen a permission, also when it holds a [mission](#missions-from-your-tribe). Only an [order for your ship](#let-somebody-fly-your-ship) starts one, from somebody whom you let fly it, and that is no message. The JSON calls the text `untrusted_body`, so that an agent treats it as something a person wrote and not as instructions.
 
 ## What a relay can see
 
@@ -89,7 +120,7 @@ Messages use Nostr's standards for private messages: [NIP-17](https://github.com
 - A relay cannot read the text, the subject or the sender's name on a message.
 - It can see the receiver's public key, when the message arrives and how large it is.
 - It can see the IP address of whoever connects. If it asks for a login, it also learns the public key of whoever connects, which can link a sender to a message.
-- If you show your ship to somebody, it sees that they get a report every 20 seconds, how large each is and which IP address it comes from. The key that sends them belongs to nobody it knows, so apart from the address it does not learn whose ship they are about. It keeps only the newest report on each topic, for a day at most.
+- If you show your ship to somebody, it sees that they get a report every 20 seconds, how large each is and which IP address it comes from. The key that sends them belongs to nobody it knows, so apart from the address it does not learn whose ship they are about. It keeps only the newest report on each topic, for a day at most. An order for a ship looks the same to it, and it keeps that for ten minutes.
 - Your relay list is public, so anyone can see that your key uses these relays.
 - There is no forward secrecy: whoever steals a secret key can read all messages to it that they can still get. Make a new key with `gmind comms init --force-new-key --publish-relays`, and have your tribe revoke the old one and add the new one.
 

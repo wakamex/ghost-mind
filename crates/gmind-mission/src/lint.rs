@@ -344,6 +344,15 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
             Step::Recharge { to } => {
                 check_positive(*to, idx, "to", &mut diagnostics);
             }
+            Step::Backtrack { log_path: Some(_), .. } => {
+                diagnostics.push(Diagnostic {
+                    severity: strict_sev,
+                    step: Some(idx),
+                    code: "non_portable_path".into(),
+                    message: "backtrack names a log file of this machine; without log_path it goes by its own flight"
+                        .into(),
+                });
+            }
             Step::Harvest {
                 target,
                 stock,
@@ -581,17 +590,19 @@ mod tests {
     }
 
     #[test]
-    fn strict_mode_rejects_hardcoded_ids_and_raw_calls() {
-        let raw = r#"[
-            {"do": "travel", "target": "9000000000000000001", "shade": true},
-            {"do": "call", "command": "get_temperature", "arguments": {}}
-        ]"#;
-        let relaxed = lint_str(raw, LintOptions { strict: false });
-        assert_eq!(relaxed.error_count(), 0);
-        assert!(relaxed.warning_count() >= 2);
-
-        let strict = lint_str(raw, LintOptions { strict: true });
-        assert!(strict.has_errors());
+    fn strict_mode_rejects_raw_calls_and_what_holds_only_here() {
+        for (step, code) in [
+            (r#"{"do": "travel", "target": "9000000000000000001", "shade": true}"#, "non_portable_id"),
+            (r#"{"do": "backtrack", "log_path": "watch.ndjson"}"#, "non_portable_path"),
+            (r#"{"do": "call", "command": "get_temperature", "arguments": {}}"#, "raw_call"),
+        ] {
+            for (strict, severity) in [(false, Severity::Warning), (true, Severity::Error)] {
+                let report = lint_str(&format!("[{step}]"), LintOptions { strict });
+                let found = report.diagnostics.iter().find(|found| found.code == code);
+                assert_eq!(found.map(|found| found.severity), Some(severity), "{step}");
+                assert_eq!(report.has_errors(), strict, "{step}");
+            }
+        }
     }
 
     #[test]

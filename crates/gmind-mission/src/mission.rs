@@ -6,7 +6,7 @@ use crate::exec::jump::most_casts;
 use crate::lint::{Diagnostic, Severity};
 use crate::overlay::LocalOverlay;
 use crate::step::{
-    AssemblyTarget, CategoryTarget, MissionStep, ModuleTarget, STEP_DOCS, ShipItemIdTarget, Step, Target,
+    AssemblyTarget, CategoryTarget, MissionStep, ModuleTarget, Right, STEP_DOCS, ShipItemIdTarget, Step, Target,
     TypeTarget, deserialize_steps, parse_mission_values, refuse_old_field,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -1526,6 +1526,7 @@ pub fn step_required_scopes(step: &Step) -> Vec<&'static str> {
             &["observe", "nav", "cargo", "industry", "ship"]
         }
         Step::Craft { .. } | Step::FinishOrders { .. } => &["observe", "nav", "cargo", "industry"],
+        Step::KiteDrill { loot_kills: Some(true), .. } => &["observe", "nav", "cargo", "ship", "combat"],
         Step::KiteDrill { .. } => &["observe", "nav", "ship", "combat"],
         Step::Call { command, .. } => match scope_of(command) {
             Some("observe") => &["observe"],
@@ -2265,10 +2266,11 @@ fn effects(steps: &[MissionStep], per_cast_kg: f64) -> String {
         (has(Step::leaves_system), "can leave the system".into()),
         (has(|step| matches!(step, Step::BoardShip { .. })), "changes to another ship and leaves this one there".into()),
         (
-            has(|step| matches!(step, Step::LootNearby { .. } | Step::WreckRound { .. })),
-            "throws cheap goods out of a full hold".into(),
+            has(|step| matches!(step, Step::SetAssemblyPower { .. } | Step::SetAssemblyModuleOnline { .. })),
+            "switches the power or modules of another ship".into(),
         ),
-        (has(|step| matches!(step, Step::KiteDrill { .. })), "fires at raiders".into()),
+        (has(|step| step.rights().contains(&Right::Jettison)), "throws cheap goods out of a full hold".into()),
+        (has(|step| step.rights().contains(&Right::Fire)), "fires at raiders".into()),
         (calls, "raw calls can spend money, trade and hand over goods as far as their scopes allow".into()),
         (!calls, "spends no money, trades nothing and hands over nothing".into()),
     ];
@@ -2728,6 +2730,11 @@ uninstall "Leap Booster"
         assert!(lacks("board_ship assembly:\"Barge 1\"", "observe, ship"));
         assert!(lacks("dock category:Station take", "observe, nav, ship"));
         assert!(!lacks("dock category:Station", "observe, nav, ship"));
+        // So does what a drill loots.
+        for (step, needs_more) in [("kite_drill", false), ("kite_drill loot_kills=true", true)] {
+            assert_eq!(lacks(step, "observe, nav, ship, combat"), needs_more, "{step}");
+            assert!(!lacks(step, "observe, nav, cargo, ship, combat"), "{step}");
+        }
     }
 
     #[test]
@@ -2771,7 +2778,12 @@ uninstall "Leap Booster"
                 r#"{"do": "board_ship", "target": {"assembly": "Barge 1"}}"#.into(),
                 format!("changes to another ship and leaves this one there; {NOTHING}"),
             ),
+            (
+                r#"{"do": "set_assembly_power", "target": {"assembly": "Barge 1"}}"#.into(),
+                format!("switches the power or modules of another ship; {NOTHING}"),
+            ),
             (r#"{"do": "kite_drill", "weapon": "Railgun"}"#.into(), format!("fires at raiders; {NOTHING}")),
+            (r#"{"do": "kite_drill", "loot_kills": true}"#.into(), format!("{THROWS}; fires at raiders; {NOTHING}")),
             (call.into(), "raw calls can spend money, trade and hand over goods as far as their scopes allow".into()),
         ] {
             let mission = parse_mission_doc_str(&declared(&format!("[{steps}]"))).unwrap();
