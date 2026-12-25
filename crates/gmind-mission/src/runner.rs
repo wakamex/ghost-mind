@@ -828,39 +828,35 @@ pub(crate) async fn execute_step(
             // A drill that counts the kills wanted of each kind shoots at those kinds when no others are named.
             let types = if types.is_empty() { kills_wanted.keys().cloned().collect() } else { types.clone() };
             let types = types.iter().filter(|kind| !frail_only || is_weak_raider(kind));
-            combat::execute_kite_drill(
-                client,
-                &combat::KiteDrillParams {
-                    weapon: weapon.as_deref().unwrap_or("Railgun"),
-                    allowed_types: &types.cloned().collect::<Vec<_>>(),
-                    target_ball_id: target_ball_id.as_deref(),
-                    max_shots: max_shots.unwrap_or(5) as usize,
-                    max_kills: *max_kills,
-                    kills_wanted,
-                    loot_kills: *loot_kills == Some(true),
-                    room_m3: room.unwrap_or(0.0),
-                    min_range_m: hop_trigger_m.or(*min_range_m).filter(|_| *leap_backoff != Some(false)),
-                    max_range_m,
-                    move_up_m: move_up_m.unwrap_or(2.0 * max_range_m),
-                    watch: watch_s.and_then(|s| Duration::try_from_secs_f64(s).ok()).unwrap_or(match spar {
-                        Some(_) => Duration::from_secs(60),
-                        None => Duration::ZERO,
-                    }),
-                    slug_speed_mps: slug_speed_mps.unwrap_or(combat::DEFAULT_SLUG_SPEED_MPS),
-                    abort_other_m: *abort_other_m,
-                    break_on_lock: *break_on_lock == Some(true),
-                    offline_after: *offline_after,
-                    spar: spar.as_ref().map(|spar| combat::SparParams {
-                        with: &spar.with,
-                        pilot: &spar.pilot,
-                        max_hits: spar.max_hits.unwrap_or(3) as usize,
-                        min_target_hull: spar.min_hull,
-                        max_slug_damage: spar.max_slug_damage,
-                    }),
-                },
-                &mut ctx,
-            )
-            .await?
+            let params = combat::KiteDrillParams {
+                weapon: weapon.as_deref().unwrap_or("Railgun"),
+                allowed_types: &types.cloned().collect::<Vec<_>>(),
+                target_ball_id: target_ball_id.as_deref(),
+                max_shots: max_shots.unwrap_or(5) as usize,
+                max_kills: *max_kills,
+                kills_wanted,
+                loot_kills: *loot_kills == Some(true),
+                room_m3: room.unwrap_or(0.0),
+                min_range_m: hop_trigger_m.or(*min_range_m).filter(|_| *leap_backoff != Some(false)),
+                max_range_m,
+                move_up_m: move_up_m.unwrap_or(2.0 * max_range_m),
+                watch: watch_s.and_then(|s| Duration::try_from_secs_f64(s).ok()).unwrap_or(match spar {
+                    Some(_) => Duration::from_secs(60),
+                    None => Duration::ZERO,
+                }),
+                slug_speed_mps: slug_speed_mps.unwrap_or(combat::DEFAULT_SLUG_SPEED_MPS),
+                abort_other_m: *abort_other_m,
+                break_on_lock: *break_on_lock == Some(true),
+                offline_after: *offline_after,
+                spar: spar.as_ref().map(|spar| combat::SparParams {
+                    with: &spar.with,
+                    pilot: &spar.pilot,
+                    max_hits: spar.max_hits.unwrap_or(3) as usize,
+                    min_target_hull: spar.min_hull,
+                    max_slug_damage: spar.max_slug_damage,
+                }),
+            };
+            on_heap(|| combat::execute_kite_drill(client, &params, &mut ctx)).await?
         }
         Step::Weave { spar, consent_s, watch_s, weave_deg, slug_speed_mps } => {
             use crate::exec::weave;
@@ -877,7 +873,7 @@ pub(crate) async fn execute_step(
                 weave_deg: weave_deg.unwrap_or(30.0),
                 slug_speed_mps: slug_speed_mps.unwrap_or(crate::exec::combat::DEFAULT_SLUG_SPEED_MPS),
             };
-            weave::execute_weave(client, &params, &mut ctx).await?
+            on_heap(|| weave::execute_weave(client, &params, &mut ctx)).await?
         }
         Step::Call {
             command, arguments, ..
