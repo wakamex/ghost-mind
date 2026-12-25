@@ -1980,25 +1980,43 @@ impl LeapGame {
                     let direction = normalize(sum).unwrap();
                     ((0..3).filter_map(name).collect::<Vec<_>>().join("-"), direction)
                 });
-                let toward = args["ball_id"].as_str().and_then(|id| self.ball(id));
-                let toward = toward.and_then(|(centre, _)| normalize(sub(centre, self.position)));
-                let wrecks = self.wrecks.iter().map(|wreck| (wreck.2, HULL_M));
-                let hulls: Vec<_> = wrecks.chain(self.rock).chain(self.gate).collect();
+                let toward = args["ball_id"].as_str().and_then(|id| Some((id, self.ball(id)?)));
+                let wrecks = self.wrecks.iter().map(|wreck| (wreck.0, (wreck.2, HULL_M)));
+                let (rock, gate) = (self.rock.map(|rock| ("rock-1", rock)), self.gate.map(|gate| ("gate-1", gate)));
+                let hulls: Vec<_> = wrecks.chain(rock).chain(gate).collect();
                 // What a beam touches from the start blinds the whole look.
                 let from_m = |(centre, radius): &(Vec3, f64)| norm(sub(*centre, self.position)) - radius;
-                let is_blind = hulls.iter().any(|hull| from_m(hull) < width_m);
-                let looks = looks.chain(toward.map(|way| ("toward".into(), way))).map(|(name, direction)| {
-                    let hits = hulls.iter().filter(|_| !is_blind).filter_map(|(centre, radius)| {
+                let is_blind = hulls.iter().any(|(_, hull)| from_m(hull) < width_m);
+                let first = |direction: Vec3, hulls: &[(&str, (Vec3, f64))]| {
+                    let hits = hulls.iter().filter(|_| !is_blind).filter_map(|(id, (centre, radius))| {
                         let to = sub(*centre, self.position);
                         let (level, around) = (dot(to, direction), radius + width_m);
                         let half = around * around - dot(to, to) + level * level;
-                        (half > 0.0).then(|| level - half.sqrt()).filter(|m| *m > 0.0 && *m < reach_m)
+                        let hit_m = (half > 0.0).then(|| level - half.sqrt()).filter(|m| *m > 0.0 && *m < reach_m)?;
+                        Some((id.to_string(), hit_m))
                     });
-                    let hit_m = hits.min_by(f64::total_cmp);
-                    let what = hit_m.map(|_| "Rock");
-                    json!({"name": name, "direction": direction, "distance": hit_m, "type_name": what})
-                });
-                json!({"looks": looks.collect::<Vec<_>>()})
+                    hits.min_by(|a, b| a.1.total_cmp(&b.1))
+                };
+                let mut rows: Vec<Value> = looks.map(|(name, direction)| {
+                    let hit_m = first(direction, &hulls).map(|(_, hit_m)| hit_m);
+                    json!({"name": name, "direction": direction, "distance": hit_m, "type_name": hit_m.map(|_| "Rock")})
+                }).collect();
+                // A line of sight meets the other rocks too, and the object itself, and is clear where that comes first.
+                if let Some((id, ball)) = toward
+                    && let Some(direction) = normalize(sub(ball.0, self.position))
+                {
+                    let rocks = self.others.iter().filter(|other| other.0.starts_with("rock"));
+                    let rocks = rocks.map(|other| (other.0, (other.1, other.2)));
+                    let hit = first(direction, &[hulls, rocks.collect(), vec![(id, ball)]].concat());
+                    rows.push(json!({
+                        "name": "toward", "direction": direction, "target": id,
+                        "clear": hit.as_ref().is_none_or(|(first, _)| first == id),
+                        "distance": hit.as_ref().map(|hit| hit.1),
+                        "ball_id": hit.as_ref().map(|hit| hit.0.clone()),
+                        "type_name": hit.as_ref().map(|_| "Rock"),
+                    }));
+                }
+                json!({"looks": rows})
             }
             "get_collision_shapes" if self.rock_hull.is_some() => {
                 let ((centre, _), (off, hull_m)) = (self.rock.unwrap(), self.rock_hull.unwrap());

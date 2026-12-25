@@ -806,6 +806,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_spar_fires_no_slug_while_a_rock_stands_between_the_ships() {
+        let (mut shooter, partner) = games(20_000.0);
+        shooter.others = vec![("rock-2", add(SHOOTER, [0.0, 10_000.0, 0.0]), 5_000.0)];
+        let weave = json!({"weave_deg": 0, "consent_s": 20.0});
+        let (shooter, target) = spar_in((shooter, partner), json!({"max_shots": 6}), weave, |_, _| {}).await;
+        assert!(shooter.ended().ends_with("what partner told last is too old to trust"), "{}", shooter.ended());
+        assert!(target.ended().starts_with("gunner ended the spar"), "{}", target.ended());
+        assert_eq!(shooter.named("drill_shot").len(), 0);
+        let blocked = shooter.named("spar_line");
+        assert!(blocked[0]["blocked_by"].as_str().is_some_and(|by| by.starts_with("Rock ")), "{blocked:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_target_that_somebody_else_hits_breaks_off_and_ends_the_spar() {
         let (shooter, mut partner) = games(20_000.0);
         partner.later.push((15.0, |game| {

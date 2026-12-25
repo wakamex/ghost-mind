@@ -4302,6 +4302,20 @@ async fn fight_back_holds_fire_while_another_player_is_near_the_line() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn fight_back_holds_fire_while_a_rock_stands_between_and_not_for_one_behind_the_attacker() {
+    // The rock is gone after 20 s.
+    for (tag, centre, holds) in [("rock_between", [500_000.0, 0.0, 11_000.0], true), ("rock_behind", [500_000.0, 0.0, 30_000.0], false)] {
+        let mut game = attacked("fire_weapon", [0.0; 3]);
+        game.others = vec![("rock-2", centre, 3_000.0)];
+        game.later.push((20.0, |game| game.others.clear()));
+        watch_fight(&mut game, tag, 3_600, 40).await;
+        let shots = &game.gun.as_ref().unwrap().shots;
+        assert!(!shots.is_empty() && shots.iter().all(|shot| shot.0 >= 20.0) == holds, "{tag}: {shots:?}");
+        assert_eq!(hits_on(&game, "Raider"), shots.len(), "{tag}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn fight_back_fires_past_an_npc_that_the_game_lists_for_a_while_without_details() {
     let mut game = attacked("fire_weapon", [0.0; 3]);
     // Behind the attacker, on the line of fire.

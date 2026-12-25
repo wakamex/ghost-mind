@@ -9,7 +9,7 @@ use crate::daemon::{now_ms, parse_combat_game_message};
 use crate::exec::{ExecContext, Lookout};
 use crate::exec::dock::{loot_with_room, see_emptied};
 use crate::exec::escape::{break_off, check_stop_or_combat_signal};
-use crate::exec::leap::{LeapLeg, coast_tau_s};
+use crate::exec::leap::{LONGEST_LOOK_M, LeapLeg, coast_tau_s};
 use crate::exec::nav::{fly_point, order_flight};
 use crate::exec::pace::{Patience, SOON, wait_for, wait_out};
 use crate::exec::pickup::{come_into_reach, lootable_within, matching_loot_targets};
@@ -70,6 +70,14 @@ pub(crate) const SHOT_MIN_CAP_MJ: f64 = SLUG_MJ + ESCAPE_LEAP_MIN_CAP_MJ;
 const READY_LOOKS: usize = 80;
 /// Time between looks at the ship and its target.
 const LOOK: Duration = Duration::from_secs(1);
+/// How far round its target the drill moves each time that something blocks the line to every target, and how often it
+/// does so between two volleys.
+const ROUND_DEG: f64 = 20.0;
+const ROUNDS: usize = 3;
+/// A slug that passes this close to where the drill saw its target when it got there should have met it. Two in a row
+/// of which the game tells no hit count as a line that something blocks which no look shows.
+const MET_M: f64 = 10.0;
+const UNMET: usize = 2;
 /// Time between looks at a weapon from the time after a shot at which it could fire again after an earlier one,
 /// since the game tells of no weapon that is ready. With a read taking some 25 ms, these looks and those at the
 /// ship stay within the 20 requests a second that the game takes.
@@ -494,6 +502,14 @@ struct Drill<'a> {
     passed: Vec<Value>,
     /// How often a friend near the line of fire held a shot.
     held_for_friends: usize,
+    /// Ball ids of the targets in reach to which something blocks the line from where the ship stands, and what that is,
+    /// until the drill moves round.
+    blocked: Vec<(Value, String)>,
+    /// How often the drill has moved round a target since its last volley, and which way.
+    rounds: usize,
+    round_way: Option<Vec3>,
+    /// The target of the last slugs that should have met it and brought no hit, and how many in a row.
+    unmet: Option<(Value, usize)>,
     /// The ships of the kinds to shoot at that the game lists, nearest first, also those of which no kill is wanted.
     raiders: Vec<Value>,
     /// Ball ids of the targets to which the drill tried to move up since it last destroyed one or stopped short.
@@ -576,6 +592,10 @@ pub async fn execute_kite_drill(
         others: Vec::new(),
         passed: Vec::new(),
         held_for_friends: 0,
+        blocked: Vec::new(),
+        rounds: 0,
+        round_way: None,
+        unmet: None,
         raiders: Vec::new(),
         tried_moving_up: Vec::new(),
         moved_up_from_m: None,
@@ -688,12 +708,23 @@ impl Drill<'_> {
             if self.leap_out(client, ctx).await? {
                 continue;
             }
+            if let Some((ball_id, unmet)) = self.unmet.take_if(|(_, unmet)| *unmet >= UNMET) {
+                let what = format!("what no look shows: {unmet} slugs that should have met the target hit nothing");
+                self.block(ball_id, what, ctx);
+                continue;
+            }
             if self.target.is_none() {
                 // A target that kept it from a kill and has gone keeps it from none, now that the drill knows what its
                 // slugs did.
                 self.guards.retain(|guard| self.raiders.iter().any(|ship| ship["ball_id"] == *guard));
                 if self.loot_next(client, ctx).await? {
                     continue;
+                }
+                if let Some((_, what)) = self.blocked.first().cloned() {
+                    if self.go_round(client, ctx).await? {
+                        continue;
+                    }
+                    return Ok(format!("line blocked by {what}"));
                 }
                 if let Some((from_m, point)) = self.plan_move_up(client, ctx).await {
                     self.move_up(client, from_m, point, ctx).await?;
@@ -731,9 +762,16 @@ impl Drill<'_> {
                 self.pass_over(client).await;
                 continue;
             }
+            let ball_id = self.target.as_ref().map_or(Value::Null, |target| target["ball_id"].clone());
+            if let Some(what) = blocker(client, &ball_id, norm(sub(sight.target, sight.ship))).await {
+                self.block(ball_id, what, ctx);
+                continue;
+            }
             volley = self.fire(client, sight).await;
             if volley.is_empty() {
                 wait_for(client, &[], SOON.min(ctx.options.poll_interval)).await;
+            } else {
+                (self.rounds, self.round_way) = (0, None);
             }
         }
     }
@@ -906,6 +944,9 @@ impl Drill<'_> {
         };
         let in_reach = |ship: &&Value| within(ship, reach_m) && is_wanted(ship);
         let mut targets: Vec<Value> = self.raiders.iter().filter(in_reach).cloned().collect();
+        // A target that leaves reach may come back on another line.
+        self.blocked.retain(|(id, _)| targets.iter().any(|ship| ship["ball_id"] == *id));
+        targets.retain(|ship| self.blocked.iter().all(|(id, _)| ship["ball_id"] != *id));
         if targets.iter().all(|ship| self.passed.contains(&ship["ball_id"])) {
             self.passed.clear();
         }
@@ -932,6 +973,67 @@ impl Drill<'_> {
         }
         self.held_for_friends += 1;
         wait_out(client, LOOK).await;
+    }
+
+    /// Leaves the target `ball_id`, to which `what` blocks the line from where the ship stands, until the drill moves
+    /// round.
+    fn block(&mut self, ball_id: Value, what: String, ctx: &ExecContext<'_>) {
+        if self.target.as_ref().is_some_and(|target| target["ball_id"] == ball_id) {
+            self.target = None;
+        }
+        let kind = self.raiders.iter().find(|ship| ship["ball_id"] == ball_id).map(|ship| ship["type_name"].clone());
+        ctx.options.log_decision("drill_line_blocked", json!({"target_ball_id": ball_id, "type_name": kind, "by": what}));
+        self.blocked.push((ball_id, what));
+    }
+
+    /// Leaps round the nearest target to which the line is blocked, to where the ship stands as far from it and
+    /// `ROUND_DEG` further round, the same way each time: at most `ROUNDS` times between two volleys, only to a place
+    /// that the overlay allows, and where no other ship stands near. Whether the ship leapt.
+    async fn go_round(&mut self, client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<bool> {
+        let Some((ball_id, _)) = self.blocked.first().cloned() else {
+            return Ok(false);
+        };
+        match self.round_place(client, &ball_id, ctx).await {
+            Ok((way, point)) => {
+                let round = self.rounds + 1;
+                ctx.options.log_decision("drill_goes_round", json!({"target_ball_id": ball_id, "point": point, "round": round}));
+                (self.rounds, self.round_way) = (round, Some(way));
+                self.blocked.clear();
+                Ok(self.leap_to(client, point, ctx).await)
+            }
+            Err(why) => {
+                ctx.options.log_decision("drill_cannot_go_round", json!({"target_ball_id": ball_id, "why": why}));
+                Ok(false)
+            }
+        }
+    }
+
+    /// Where the drill would go round the target `ball_id` to, and which way round that is, or why it may not.
+    async fn round_place(
+        &self,
+        client: &mut impl GhostClient,
+        ball_id: &Value,
+        ctx: &ExecContext<'_>,
+    ) -> Result<(Vec3, Vec3), String> {
+        if self.rounds >= ROUNDS {
+            return Err(format!("it went round {ROUNDS} times since its last volley"));
+        }
+        let unknown = || "where the ship and the target stand is not known".to_owned();
+        let ship = client.call("get_ship_state", json!({})).await.map_err(|err| format!("{err:#}"))?;
+        let (here, system) = (parse_vec3(&ship["position"]).ok_or_else(unknown)?, ship["solar_system_id"].as_u64());
+        let target = self.raiders.iter().find(|ship| ship["ball_id"] == *ball_id).ok_or_else(unknown)?;
+        let centre = place_in_view(client, target, here).await.ok_or_else(unknown)?;
+        let from = sub(here, centre);
+        let line = normalize(from).ok_or_else(unknown)?;
+        let kept = self.round_way.and_then(|way| normalize(sub(way, scale(line, dot(way, line)))));
+        let way = kept.or_else(|| perpendicular(line)).ok_or_else(unknown)?;
+        let (sin, cos) = ROUND_DEG.to_radians().sin_cos();
+        let point = add(centre, add(scale(from, cos), scale(way, norm(from) * sin)));
+        ctx.options.check_destination(system.unwrap_or(0), point).map_err(|why| format!("{why:#}"))?;
+        match self.crowd_near(client, here, point).await {
+            Some((why, _)) => Err(why),
+            None => Ok((way, point)),
+        }
     }
 
     /// Chooses a target out of reach to move up to, when it may leap back from a close target. It tries each target
@@ -1514,6 +1616,13 @@ impl Drill<'_> {
         let (muzzle, slug_velocity) = shot.slug_way(self.params.slug_speed_mps);
         let line = normalize(slug_velocity);
         let across = |way: Vec3| line.map_or(norm(way), |line| norm(sub(way, scale(line, dot(way, line)))));
+        let miss_m = seen.map(|at| across(sub(at, muzzle)));
+        if hit {
+            self.unmet = None;
+        } else if known && !self.params.unarmed && miss_m.is_some_and(|miss_m| miss_m <= MET_M) {
+            let unmet = self.unmet.take().filter(|(id, _)| id == ball_id).map_or(1, |(_, unmet)| unmet + 1);
+            self.unmet = Some((ball_id.clone(), unmet));
+        }
         if kill {
             let kind = ship_type_label(&shot.target).unwrap_or_default();
             if let Some(left) = self.still_wanted.iter_mut().find(|(wanted, _)| wanted.eq_ignore_ascii_case(kind)) {
@@ -1547,7 +1656,7 @@ impl Drill<'_> {
             "launch_s": shot.launch_s,
             "crossing_mps": across(target_velocity),
             "swerve_m": seen.map(|at| norm(sub(at, meets_at))),
-            "miss_m": seen.map(|at| across(sub(at, muzzle))),
+            "miss_m": miss_m,
             "hit": known.then_some(hit),
             "damage": known.then_some(damage),
             "text": told["text"],
@@ -1731,6 +1840,20 @@ async fn line_is_clear(client: &mut impl GhostClient, ship: Vec3, ways: &[(Vec3,
     ways.iter().all(|way| check_beam_corridor(way.0, way.1, None, &players).clear)
 }
 
+/// What blocks the line from the ship to the object `ball_id`, `range_m` away, where the game's thin look toward it meets
+/// another hull first: what that is and how far away, or `None` where nothing does or the look fails. The look reaches
+/// only as far as the object's centre, so that what stands behind it holds nothing.
+async fn blocker(client: &mut impl GhostClient, ball_id: &Value, range_m: f64) -> Option<String> {
+    let reach = range_m.clamp(100.0, LONGEST_LOOK_M);
+    let args = json!({"directions": "six", "reach": reach, "width": 0.0, "ball_id": ball_id});
+    let around = client.call("look_around", args).await.ok()?;
+    let mut looks = around["looks"].as_array()?.iter();
+    let toward = looks.find(|look| look["name"] == "toward" && look["clear"] == false)?;
+    let kind = toward["type_name"].as_str().filter(|kind| !kind.is_empty()).unwrap_or("a hull without a name");
+    let at_m = toward["distance"].as_f64().unwrap_or(range_m);
+    Some(format!("{kind} {:.1} km away", at_m / 1000.0))
+}
+
 /// Where fight-back has seen the ship it shoots at, kept from one look of the daemon to the next, and whether
 /// the gun loads on its order.
 #[derive(Debug, Default)]
@@ -1776,6 +1899,9 @@ pub(crate) async fn shoot_back(
     };
     if (aim.lead_s - LAUNCH_S) * DEFAULT_SLUG_SPEED_MPS > SLUG_REACH_M {
         return not_now("the target is beyond the reach of a slug");
+    }
+    if let Some(what) = blocker(client, &json!(target), norm(sub(sight.target, sight.ship))).await {
+        return not_now(&format!("line blocked by {what}"));
     }
     let ships = list_ships(client).await?;
     let mut others = ships["ships"].as_array().cloned().unwrap_or_default();
@@ -2426,6 +2552,90 @@ mod tests {
         assert!(out["held_for_friends"].as_u64() >= Some(1), "{out}");
         let off_m = nearest_to_shots(&game, "Mate");
         assert!(off_m > 8_000.0, "a slug passed {off_m:.0} m from the friend");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_fires_at_no_target_behind_a_rock_and_turns_to_one_with_a_clear_line() {
+        let mut game = weak(range(&[[0.0, 14_000.0, 0.0], [0.0, 0.0, 16_000.0]]));
+        game.others = vec![("rock-2", add(SHIP, [0.0, 7_000.0, 0.0]), 1_000.0)];
+        let (out, shots, log) = drill_and_log(&mut game, json!({"max_kills": 1}), RunOptions::default()).await;
+        assert_eq!(out.unwrap()["ended"], "enough targets destroyed");
+        assert!(!shots.is_empty() && shots.iter().all(|shot| shot["target_ball_id"] == "npc-2"), "{shots:?}");
+        let blocked = decisions(&log, "drill_line_blocked");
+        assert_eq!((&blocked[0]["target_ball_id"], &blocked[0]["by"]), (&json!("npc-1"), &json!("Rock 6.0 km away")));
+        assert!(decisions(&log, "drill_goes_round").is_empty());
+    }
+
+    /// The game with targets that two hits destroy.
+    fn weak(mut game: LeapGame) -> LeapGame {
+        for npc in &mut game.npcs {
+            npc.hull = 250.0;
+        }
+        game
+    }
+
+    /// How close to the centre of the rock `rock` the way of each slug of the game's gun at `target` passes.
+    fn shots_past(game: &LeapGame, rock: (Vec3, f64), target: Vec3) -> Vec<f64> {
+        let shots = &game.gun.as_ref().unwrap().shots;
+        let past = |from: Vec3| {
+            let line = normalize(sub(target, from)).unwrap();
+            let to = sub(rock.0, from);
+            norm(sub(to, scale(line, dot(to, line))))
+        };
+        shots.iter().map(|shot| past(shot.2)).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_leaps_round_its_target_at_the_same_distance_until_a_rock_no_longer_blocks_the_line() {
+        // The rock is as wide as the ship stands from it, and the first place round it clears the line.
+        let (target, rock) = (add(SHIP, [0.0, 14_000.0, 0.0]), (add(SHIP, [0.0, 7_000.0, 0.0]), 1_000.0));
+        let mut game = weak(range(&[[0.0, 14_000.0, 0.0]]));
+        game.others = vec![("rock-2", rock.0, rock.1)];
+        let (out, shots, log) = drill_and_log(&mut game, json!({"max_kills": 1}), RunOptions::default()).await;
+        assert_eq!(out.unwrap()["ended"], "enough targets destroyed");
+        let round = decisions(&log, "drill_goes_round");
+        assert_eq!(round.len(), 1, "{round:?}");
+        let point = parse_vec3(&round[0]["point"]).unwrap();
+        assert!((norm(sub(point, target)) - 14_000.0).abs() < 1.0, "{point:?}");
+        assert!(!shots.is_empty());
+        assert!(shots_past(&game, rock, target).iter().all(|past_m| *past_m > 2_000.0), "{:?}", shots_past(&game, rock, target));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_ends_once_the_line_to_its_target_stays_blocked_after_going_round_three_times() {
+        // The rock is so wide that every place within 60 degrees round the target leaves it in the line.
+        let mut game = range(&[[0.0, 14_000.0, 0.0]]);
+        game.others = vec![("rock-2", add(SHIP, [0.0, 7_000.0, 0.0]), 6_500.0)];
+        let (out, shots, log) = drill_and_log(&mut game, json!({"max_kills": 1}), RunOptions::default()).await;
+        let ended = format!("{:#}", out.unwrap_err());
+        assert!(ended.ends_with("fired 0 shots: line blocked by Rock 7.3 km away"), "{ended}");
+        assert!(shots.is_empty(), "{shots:?}");
+        assert_eq!(decisions(&log, "drill_goes_round").len(), 3);
+        let refused = decisions(&log, "drill_cannot_go_round");
+        assert_eq!(refused[0]["why"], "it went round 3 times since its last volley");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_takes_two_slugs_that_should_have_met_the_target_and_hit_nothing_for_a_blocked_line() {
+        // A wall that no look shows stands in the line to the nearer target.
+        let mut game = weak(range(&[[0.0, 14_000.0, 0.0], [0.0, 0.0, 16_000.0]]));
+        game.gun.as_mut().unwrap().walls = vec![(add(SHIP, [0.0, 7_000.0, 0.0]), 1_000.0)];
+        let (out, shots, log) = drill_and_log(&mut game, json!({"max_kills": 1}), RunOptions::default()).await;
+        assert_eq!(out.unwrap()["ended"], "enough targets destroyed");
+        let to: Vec<_> = shots.iter().map(|shot| shot["target_ball_id"].as_str().unwrap()).collect();
+        assert!(to.len() > 2 && to[..2] == ["npc-1", "npc-1"] && to[2..].iter().all(|id| *id == "npc-2"), "{to:?}");
+        assert!(shots[..2].iter().all(|shot| shot["hit"] == false && shot["miss_m"].as_f64() < Some(MET_M)), "{shots:?}");
+        let blocked = decisions(&log, "drill_line_blocked");
+        assert_eq!((blocked.len(), &blocked[0]["target_ball_id"]), (1, &json!("npc-1")), "{blocked:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rock_behind_the_target_holds_no_slug_of_a_drill() {
+        let mut game = weak(range(&[[0.0, 14_000.0, 0.0]]));
+        game.others = vec![("rock-2", add(SHIP, [0.0, 20_000.0, 0.0]), 3_000.0)];
+        let (out, _, log) = drill_and_log(&mut game, json!({"max_kills": 1}), RunOptions::default()).await;
+        assert_eq!(out.unwrap()["ended"], "enough targets destroyed");
+        assert!(decisions(&log, "drill_line_blocked").is_empty());
     }
 
     #[tokio::test(start_paused = true)]

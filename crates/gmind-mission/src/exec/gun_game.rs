@@ -4,16 +4,16 @@
 //! off. It fires every 4 s
 //! and has to be loaded after 4 slugs, which takes 5 s. A slug leaves 0.05 s after the order, as in the game, or as
 //! long after it as `Gun::launch_s` says, at 8 km/s on top of the ship's velocity at the order, along the last aim that
-//! the gun took by then, flies 45 km and hits a ship whose centre it passes within the radius. The gun reads active from
-//! the start of its cycle until the slug leaves, where that comes later, and takes a new aim (`aim_weapon`) until its
-//! cycle is over. The game tells
+//! the gun took by then, flies 45 km and hits a ship whose centre it passes within the radius, unless a rock stands in
+//! its way. The gun reads active from the start of its cycle until the slug leaves, where that comes later, and takes a
+//! new aim (`aim_weapon`) until its cycle is over. The game tells
 //! of a hit 0.2 s later, and of a miss nothing. It lists an NPC ship from 4.8 s after the ship comes within 35 km
 //! of it, or lands near it, and then at any distance. It gives NPC ships an owner, which is one of its factions,
 //! but no speed.
 
 use crate::exec::leap_game::{LeapGame, RAILGUN_ID};
 use anyhow::{Result, anyhow};
-use ghost_world::shapes::{Vec3, add, norm, scale, sub};
+use ghost_world::shapes::{Vec3, add, dot, norm, scale, sub};
 use gmind_client::GameError;
 use serde_json::{Value, json};
 
@@ -102,6 +102,8 @@ pub(crate) struct Gun {
     pub hits: Vec<(f64, &'static str)>,
     /// Time and text of the game's messages.
     pub told: Vec<(f64, String)>,
+    /// Centre and radius of what stops its slugs and no look shows. The rocks of the game stop them too.
+    pub walls: Vec<(Vec3, f64)>,
 }
 
 impl Default for Gun {
@@ -129,6 +131,7 @@ impl Default for Gun {
             loads: 0,
             hits: Vec::new(),
             told: Vec::new(),
+            walls: Vec::new(),
         }
     }
 }
@@ -188,13 +191,22 @@ impl LeapGame {
         let slug = add(scale(aim, 8_000.0), velocity);
         let npcs = self.npcs.iter().filter(|npc| npc.hull > 0.0).map(|npc| npc.id);
         let ships: Vec<&'static str> = npcs.chain(self.players.iter().map(|ship| ship.0)).collect();
+        let rocks = self.others.iter().filter(|other| other.0.starts_with("rock")).map(|other| (other.1, other.2));
+        let walls: Vec<(Vec3, f64)> = self.rock.into_iter().chain(rocks).chain(gun.walls.iter().copied()).collect();
+        // Whether the slug meets a wall in its first `after_s`.
+        let is_stopped = |after_s: f64| {
+            walls.iter().any(|(centre, radius)| {
+                let nearest_s = (dot(sub(*centre, muzzle), slug) / dot(slug, slug)).clamp(0.0, after_s);
+                norm(sub(add(muzzle, scale(slug, nearest_s)), *centre)) <= *radius
+            })
+        };
         for id in ships {
             let at = |time_s| self.ship_at(id, time_s).unwrap();
             let meets_s = norm(sub(at(leaves_s), muzzle)) / norm(slug);
             let passes_m = |after_s: f64| norm(sub(at(leaves_s + after_s), add(muzzle, scale(slug, after_s))));
             let mut moments = (-1_000..1_000).map(|step| meets_s + f64::from(step) * 1e-3);
             let hit = moments.find(|at| *at > 0.0 && passes_m(*at) <= NPC_RADIUS_M);
-            if let Some(after_s) = hit.filter(|after_s| after_s * 8_000.0 <= 45_000.0) {
+            if let Some(after_s) = hit.filter(|after_s| after_s * 8_000.0 <= 45_000.0 && !is_stopped(*after_s)) {
                 gun.hits.push((leaves_s + after_s, id));
             }
         }

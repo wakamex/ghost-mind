@@ -50,6 +50,8 @@ impl Drill<'_> {
         let mut fired = 0;
         // Until when what the target told last can be trusted. Before the first consent, as long as the drill watches.
         let mut trusted_until_s = talk.now_s() + self.params.watch.as_secs_f64();
+        // What blocks the line to the target at the last look, which holds the next slug.
+        let mut blocked_by = None;
         let mut volley = Vec::new();
         loop {
             let settled = self.settle(client, &mut volley, ctx).await;
@@ -141,6 +143,16 @@ impl Drill<'_> {
             }
             if !line_is_clear(client, sight.ship, &ways, &self.friends).await {
                 self.pass_over(client).await;
+                continue;
+            }
+            let ball_id = self.target.as_ref().map_or(Value::Null, |target| target["ball_id"].clone());
+            let in_the_way = blocker(client, &ball_id, norm(sub(sight.target, sight.ship))).await;
+            if in_the_way != blocked_by {
+                ctx.options.log_decision("spar_line", json!({"blocked_by": in_the_way}));
+                blocked_by = in_the_way;
+            }
+            if blocked_by.is_some() {
+                wait_out(client, LOOK).await;
                 continue;
             }
             if let Some(why) = refuses(given, session, fired + 1, shooter, talk.now_s()) {
