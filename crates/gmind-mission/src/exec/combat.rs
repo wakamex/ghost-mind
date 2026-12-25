@@ -11,7 +11,8 @@ use crate::exec::escape::{break_off, check_stop_or_combat_signal};
 use crate::exec::leap::LeapLeg;
 use crate::exec::nav::{fly_point, order_flight};
 use crate::exec::route::place_of;
-use crate::exec::pace::{Patience, SOON, wait_for};
+use crate::exec::pace::{Patience, SOON, wait_for, wait_out};
+use crate::friends::Friends;
 use crate::resolve::{ResolvedModule, parse_vec3, resolve_ability, resolve_module};
 use crate::runner::RunOptions;
 use crate::safety::{NearbyShipSummary, SafetyVerdict, evaluate_inflight, list_ships, read_safety_snapshot};
@@ -261,7 +262,7 @@ pub struct KiteDrillParams<'a> {
     pub min_range_m: Option<f64>,
     pub max_range_m: f64,
     pub slug_speed_mps: f64,
-    /// The drill ends when any other ship is this close.
+    /// The drill ends when any other ship but a friend's is this close.
     pub abort_other_m: Option<f64>,
     /// Whether a lock by a target ends the drill, or only damage to the ship.
     pub break_on_lock: bool,
@@ -309,10 +310,17 @@ struct Drill<'a> {
     ship_mps: f64,
     /// Since when the ship has flown no faster than it does without a Leap, as far as the drill has seen.
     slow_since: Option<Instant>,
-    /// The ship to shoot at as `list_ships` gives it, where it was at the last looks, and the others.
+    /// The ship to shoot at as `list_ships` gives it, where it was at the last looks, the ships of friends and the
+    /// others.
     target: Option<Value>,
     track: Track,
+    friends: Vec<Value>,
     others: Vec<Value>,
+    /// Ball ids of the targets passed over for a friend near the line of fire, which the drill takes again once it
+    /// has passed over every target in reach.
+    passed: Vec<Value>,
+    /// How often a friend near the line of fire held a shot.
+    held_for_friends: usize,
     /// The nearest target that the game lists out of reach, but within twice the reach.
     beyond: Option<Value>,
     /// How far away the target was that the ship moved up to, which it does once.
@@ -338,7 +346,8 @@ struct Drill<'a> {
 /// Executes `Step::KiteDrill`: brings the weapon online, shoots at one allowed NPC ship after the other
 /// and logs a `drill_shot` for each shot. A drill that leaps back from a close target also moves up once to one
 /// that the game lists out of reach. Its targets may lock the ship and shoot at it. The first damage ends the
-/// drill, as does danger from anyone else, and the ship gets away.
+/// drill, as does danger from anyone else, and the ship gets away. The ships of friends, as the overlay and the
+/// ship's tribe make them, neither end a drill nor hold it up, but it fires no shot that passes near one.
 pub async fn execute_kite_drill(
     client: &mut impl GhostClient,
     params: &KiteDrillParams<'_>,
@@ -358,7 +367,10 @@ pub async fn execute_kite_drill(
         slow_since: None,
         target: None,
         track: Track::default(),
+        friends: Vec::new(),
         others: Vec::new(),
+        passed: Vec::new(),
+        held_for_friends: 0,
         beyond: None,
         moved_up_from_m: None,
         leaps: true,
@@ -386,6 +398,7 @@ pub async fn execute_kite_drill(
         "damage": drill.damage,
         "leap_pulses": drill.leap_pulses,
         "moved_up_from_m": drill.moved_up_from_m,
+        "held_for_friends": drill.held_for_friends,
         "ended": match &ended { Ok(why) => why.clone(), Err(err) => format!("{err:#}") },
     });
     if let Some(ref sink) = ctx.options.log {
@@ -454,6 +467,10 @@ impl Drill<'_> {
             };
             if !line_is_clear(client, sight.ship, aim, &self.others).await {
                 return Ok("a player ship is near the line of fire".into());
+            }
+            if !line_is_clear(client, sight.ship, aim, &self.friends).await {
+                self.pass_over(client).await;
+                continue;
             }
             shot = self.fire(client, sight).await;
             if shot.is_none() {
@@ -589,13 +606,19 @@ impl Drill<'_> {
         let listed = ships["ships"].as_array().cloned().unwrap_or_default();
         let (mut targets, others): (Vec<_>, Vec<_>) =
             listed.into_iter().partition(|ship| is_allowed_drill_target(ship, self.allowed_types));
-        self.others = others;
+        let friends = Friends::of(client, &options.limits);
+        let is_friend = |ship: &Value| friends.is_friend(&NearbyShipSummary::read(ship));
+        (self.friends, self.others) = others.into_iter().partition(is_friend);
         let (wanted, reach_m) = (self.params.target_ball_id, self.params.max_range_m);
         targets.retain(|ship| wanted.is_none() || ship["ball_id"].as_str() == wanted);
         // A drill moves up no farther than to a target twice its reach away, so that it stays near where the
         // mission brought the ship.
         self.beyond = targets.iter().find(|ship| !within(ship, reach_m) && within(ship, 2.0 * reach_m)).cloned();
         targets.retain(|ship| within(ship, reach_m));
+        if targets.iter().all(|ship| self.passed.contains(&ship["ball_id"])) {
+            self.passed.clear();
+        }
+        targets.retain(|ship| !self.passed.contains(&ship["ball_id"]));
         let last = self.target.take();
         let same = targets.iter().find(|ship| last.as_ref().is_some_and(|last| last["ball_id"] == ship["ball_id"]));
         if same.is_none() {
@@ -607,9 +630,19 @@ impl Drill<'_> {
         Ok(())
     }
 
+    /// Leaves the target for a friend near the line of fire until the next look, when the drill turns to the next
+    /// target, or to this one anew.
+    async fn pass_over(&mut self, client: &mut impl GhostClient) {
+        if let Some(target) = self.target.take() {
+            self.passed.push(target["ball_id"].clone());
+        }
+        self.held_for_friends += 1;
+        wait_out(client, LOOK).await;
+    }
+
     /// Flies toward `far`, a target out of reach, to the middle of the distances from which the drill shoots.
     /// Whether the ship went, which it does only when it may leap back from a close target, and when no other
-    /// ship will be within the drill's reach there, nor within `abort_other_m`.
+    /// ship but a friend's will be within the drill's reach there, nor within `abort_other_m`.
     async fn move_up(
         &mut self,
         client: &mut impl GhostClient,
@@ -637,8 +670,8 @@ impl Drill<'_> {
         Ok(true)
     }
 
-    /// Whether no other ship is within the drill's reach of `point`, nor within `abort_other_m`. The drill
-    /// chooses to go there, so it keeps away from any company that it might shoot near or be shot by.
+    /// Whether no other ship but a friend's is within the drill's reach of `point`, nor within `abort_other_m`. The
+    /// drill chooses to go there, so it keeps away from any company that it might shoot near or be shot by.
     async fn leaves_out_others(&self, client: &mut impl GhostClient, here: Vec3, point: Vec3) -> bool {
         let near_m = self.params.max_range_m.max(self.params.abort_other_m.unwrap_or(0.0));
         let may_be_near = near_m + norm(sub(point, here));
@@ -1056,7 +1089,7 @@ mod tests {
     use super::*;
     use crate::daemon::write_stop_request;
     use crate::exec::gun_game::{Gun, NPCS_LISTED_S, Npc};
-    use crate::exec::leap_game::LeapGame;
+    use crate::exec::leap_game::{Change, LeapGame};
     use crate::runner::{RunOptions, execute_step};
     use crate::safety::SafetyLimits;
 
@@ -1318,6 +1351,96 @@ mod tests {
                 assert!(err.contains("player ship is near the line of fire"), "{err}");
             }
         }
+    }
+
+    /// Puts the player `who` at `place` as seen from the ship, flying with `velocity`. Mate is a member of the ship's
+    /// tribe. Returns limits under which the drill goes on with a stranger in view.
+    fn among(game: &mut LeapGame, who: &'static str, place: Vec3, velocity: Vec3) -> RunOptions {
+        game.players = vec![(who, add(SHIP, place), velocity)];
+        game.tribe = Some(vec!["Mate"]);
+        let limits = SafetyLimits { parked_ok: true, parked_ok_limit: Some(12), ..SafetyLimits::default() };
+        RunOptions { limits, ..RunOptions::default() }
+    }
+
+    /// A drill that holds its fire for a friend, which it would do without end while the friend stayed in its line.
+    async fn held<T>(drill: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(600), drill).await.expect("the drill went on for 10 minutes")
+    }
+
+    /// How near the player `who` came to the line of any slug, at the time it was fired.
+    fn nearest_to_shots(game: &LeapGame, who: &str) -> f64 {
+        let (_, start, velocity) = game.players.iter().find(|(name, ..)| *name == who).unwrap();
+        let shots = game.gun.as_ref().unwrap().shots.iter();
+        let off = shots.map(|(at_s, aim, from)| {
+            let there = add(*start, scale(*velocity, *at_s));
+            let along_m = dot(sub(there, *from), *aim).clamp(0.0, SLUG_REACH_M);
+            norm(sub(there, add(*from, scale(*aim, along_m))))
+        });
+        off.fold(f64::INFINITY, f64::min)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_friend_may_stand_within_abort_other_m_of_a_drill() {
+        let locks: Change = |game| game.attackers = vec!["Mate"];
+        for (who, then, ends) in [
+            ("Mate", None, None),
+            ("Pal", None, Some("another ship within 60 km")),
+            // One who locks the ship is no friend, and the ship gets away from them.
+            ("Mate", Some(locks), Some("aborted during kite_drill: Mate (20.0 km) is attacking your ship")),
+        ] {
+            let mut game = range(&[[0.0, 14_000.0, 0.0]]);
+            let options = among(&mut game, who, [20_000.0, 0.0, 0.0], [0.0; 3]);
+            game.later = then.into_iter().map(|then| (0.0, then)).collect();
+            let fields = json!({"max_shots": 2, "abort_other_m": 60_000.0});
+            let (out, shots) = drill(&mut game, fields, options).await;
+            assert_eq!(shots.len(), if ends.is_some() { 0 } else { 2 }, "{who}: {out:?}");
+            if let Some(why) = ends {
+                let err = format!("{:#}", out.unwrap_err());
+                assert!(err.contains(why), "{who}: {err}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_friend_does_not_hold_up_a_drill_that_moves_up() {
+        // The target is out of reach, and the other ship 6 km from where the drill would shoot from.
+        for (who, moves) in [("Mate", true), ("Pal", false)] {
+            let mut game = range(&[[49_000.0, 0.0, 0.0]]);
+            game.npcs[0].seen_s = Some(-10.0);
+            let options = among(&mut game, who, [30_000.0, 5_000.0, 0.0], [0.0; 3]);
+            let fields = json!({"max_shots": 1, "max_range_m": 35_000.0, "hop_trigger_m": 9_000.0});
+            let (out, shots) = drill(&mut game, fields, options).await;
+            assert_eq!(shots.len(), usize::from(moves), "{who}: {out:?}");
+            assert_eq!(norm(sub(game.position, SHIP)) > 10_000.0, moves, "{who}: {out:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_shoots_past_no_friend_and_turns_to_a_target_clear_of_them() {
+        // A member of the tribe stands in the line of fire to the nearest target.
+        let mut game = range(&[[0.0, 14_000.0, 0.0], [0.0, -16_000.0, 0.0]]);
+        let options = among(&mut game, "Mate", [300.0, 9_000.0, 0.0], [0.0; 3]);
+        let (out, shots) = held(drill(&mut game, json!({"max_shots": 3}), options)).await;
+        let out = out.unwrap();
+        assert!(shots.len() == 3 && shots.iter().all(|shot| shot["target_ball_id"] == "npc-2"), "{shots:?}");
+        assert!(out["held_for_friends"].as_u64() >= Some(1), "{out}");
+        let off_m = nearest_to_shots(&game, "Mate");
+        assert!(off_m > 8_000.0, "a slug passed {off_m:.0} m from the friend");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_holds_its_fire_while_a_friend_stands_in_the_line_to_its_only_target() {
+        // The friend flies out of the line at 10 m/s, and is clear of it by the margin for a ship at cruise speed
+        // after some 50 s.
+        let mut game = range(&[[0.0, 14_000.0, 0.0]]);
+        let options = among(&mut game, "Mate", [0.0, 9_000.0, 0.0], [10.0, 0.0, 0.0]);
+        let (out, shots) = held(drill(&mut game, json!({"max_shots": 2}), options)).await;
+        let out = out.unwrap();
+        let first_s = game.gun.as_ref().unwrap().shots.first().map(|shot| shot.0);
+        assert!(shots.len() == 2 && first_s > Some(50.0), "first shot at {first_s:?} s: {out}");
+        assert!(out["held_for_friends"].as_u64() > Some(10), "{out}");
+        let off_m = nearest_to_shots(&game, "Mate");
+        assert!(off_m > 500.0, "a slug passed {off_m:.0} m from the friend");
     }
 
     #[tokio::test(start_paused = true)]

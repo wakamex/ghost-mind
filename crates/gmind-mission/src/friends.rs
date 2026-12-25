@@ -37,25 +37,50 @@ pub(crate) fn set_friends_apart(client: &mut impl GhostClient, snap: &mut Safety
     if snap.all_players.is_empty() {
         return;
     }
-    let (hits, nobody) = (hits_told(client).unwrap_or_default(), HashSet::new());
-    let members = client.kept().and_then(|kept| kept.tribe.as_ref()).map_or(&nobody, |(_, members)| members);
-    let is_known = |ship: &NearbyShipSummary| {
+    let friends = Friends::of(client, limits);
+    snap.all_players.retain(|ship| !friends.is_friend(ship));
+    let nearby = std::mem::take(&mut snap.nearby_players).into_iter();
+    (snap.friends, snap.nearby_players) = nearby.partition(|ship| friends.is_friend(ship));
+    let lists = [&mut snap.all_players, &mut snap.nearby_players, &mut snap.aggressors, &mut snap.friends];
+    for ship in lists.into_iter().flatten().filter(|ship| friends.is_known(ship)) {
+        ship.friend = true;
+    }
+}
+
+/// Whom the ship's pilot takes for friends.
+pub(crate) struct Friends<'a> {
+    limits: &'a SafetyLimits,
+    /// The members of the ship's tribe, when the game has told them.
+    members: Option<&'a HashSet<u64>>,
+    /// What the game has told of the hits on the ship in the present fight.
+    hits: Vec<String>,
+}
+
+impl<'a> Friends<'a> {
+    pub(crate) fn of(client: &'a mut impl GhostClient, limits: &'a SafetyLimits) -> Self {
+        let hits = hits_told(client).unwrap_or_default();
+        let members = client.kept().and_then(|kept| kept.tribe.as_ref()).map(|(_, members)| members);
+        Self { limits, members, hits }
+    }
+
+    /// Whether the pilot of `ship` is a friend: one whom the overlay calls so, or a member of the ship's tribe whom
+    /// it does not avoid.
+    pub(crate) fn is_known(&self, ship: &NearbyShipSummary) -> bool {
         let is_named = |name: &String| name.eq_ignore_ascii_case(&ship.name);
-        let profile = limits.pilot_profiles.iter().find(|profile| is_named(&profile.name));
+        let profile = self.limits.pilot_profiles.iter().find(|profile| is_named(&profile.name));
         ship.pilot_id.is_some_and(|id| match profile {
             Some(profile) => profile.tier == PilotThreatTier::Friend,
-            None => members.contains(&id) && !limits.avoid_pilots.iter().any(is_named),
+            None => {
+                self.members.is_some_and(|members| members.contains(&id))
+                    && !self.limits.avoid_pilots.iter().any(is_named)
+            }
         })
-    };
-    let is_friend = |ship: &NearbyShipSummary| {
-        let attacks = ship.targeting_me || ship.attacking_me || hits.iter().any(|text| text.contains(&ship.name));
-        is_known(ship) && !attacks
-    };
-    snap.all_players.retain(|ship| !is_friend(ship));
-    (snap.friends, snap.nearby_players) = std::mem::take(&mut snap.nearby_players).into_iter().partition(is_friend);
-    let lists = [&mut snap.all_players, &mut snap.nearby_players, &mut snap.aggressors, &mut snap.friends];
-    for ship in lists.into_iter().flatten().filter(|ship| is_known(ship)) {
-        ship.friend = true;
+    }
+
+    /// Whether `ship` is a friend's, who neither locks the ship nor has hit it in the present fight.
+    pub(crate) fn is_friend(&self, ship: &NearbyShipSummary) -> bool {
+        let hits = || self.hits.iter().any(|text| text.contains(&ship.name));
+        self.is_known(ship) && !(ship.targeting_me || ship.attacking_me || hits())
     }
 }
 
