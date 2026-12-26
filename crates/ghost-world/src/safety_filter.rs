@@ -622,6 +622,9 @@ pub struct WorldState {
     pub cast_plotted: bool,
     pub leaping: bool,
     pub ship_radius_m: f64,
+    /// By how much the ship [turns](estimate_align_seconds) slower: the reach of its root Section (m).
+    #[serde(default = "root_04")]
+    pub turn_radius_m: f64,
     pub hull_hp: f64,
     pub hull_max: f64,
     pub cap_mj: f64,
@@ -840,6 +843,10 @@ fn ship_powered_default() -> bool {
     true
 }
 
+fn root_04() -> f64 {
+    DEFAULT_ROOT_TURN_RADIUS_M
+}
+
 impl Default for WorldState {
     fn default() -> Self {
         Self {
@@ -854,6 +861,7 @@ impl Default for WorldState {
             cast_plotted: false,
             leaping: false,
             ship_radius_m: 28.0,
+            turn_radius_m: DEFAULT_ROOT_TURN_RADIUS_M,
             hull_hp: 2_100.0,
             hull_max: 2_100.0,
             cap_mj: 257.2,
@@ -1526,12 +1534,14 @@ fn active_combat_dps(state: &WorldState, cal: &SafetyCalibration) -> f64 {
 /// - `torque` (attr 6251) = `900,000`
 /// - `angularAgility` (attr 5203) = `0.5` (multiplies `agility`, which already carries
 ///   `section_response_time(N)` past 3 sections via `get_ship_stats` "Inertia Modifier")
-/// - `_root_turn_radius` for `Exclave General Root 04` (type 99225, 16 x 12 x 20 m) = `14.14 m`
-///   -> `maxAngularSpeed` (attr 5202) = `torque * 1.3e-5 / 14.14 = 0.827 rad/s`
+/// - top turn rate = `torque * 1.3e-5 / radius`, where the radius is how far the farthest corner of the root Section's
+///   collision shape lies from that Section's origin ([`crate::wire::parse_root_turn_radius`]). The root is the Section
+///   that the ship is steered from, and no other Section counts.
 /// - `skills::face` stops once `dot >= 0.996` (`acos(0.996) ~= 0.08945 rad`).
 pub const ASSEMBLY_BASE_TORQUE: f64 = 900_000.0;
 pub const ASSEMBLY_ANGULAR_AGILITY: f64 = 0.5;
-pub const DEFAULT_ROOT_TURN_RADIUS_M: f64 = 14.14;
+/// That of an Exclave General Root 04, which gives 1.46 rad/s. Such a ship has turned 9% faster still.
+pub const DEFAULT_ROOT_TURN_RADIUS_M: f64 = 8.03;
 const FACE_ALIGN_TOLERANCE_RAD: f64 = 0.089_45;
 const ALIGN_COMMAND_OVERHEAD_S: f64 = 0.5;
 
@@ -1560,10 +1570,7 @@ fn solve_angular_slew_seconds(theta_rad: f64, omega_max: f64, tau_ang: f64) -> f
 /// when unknown) onto `target`, using `max_angular_speed(torque, radius)`
 /// cap and `tau_ang = mass * agility * angularAgility * 1e-6` ramp.
 ///
-/// Matches live measurements:
-/// - Starter 1,496 t (`r_root = 14.14 m`): 2.0 s for 30 deg, 3.7 s for 90 deg, 4.4 s for 120 deg.
-/// - 3,294 t Exclave ship (`r_root = 14.14 m`): 4.7 s for 90 deg, 7.1 s for 180 deg (matching
-///   the ~7 s turnaround during an observed pursuit).
+/// On a Root 04 that is 2.7 s for 90 degrees and 4.0 s for 180 at 1,496 t, and 3.5 s and 5.1 s at 3,294 t.
 pub fn estimate_align_seconds(state: &WorldState, target: Vec3) -> f64 {
     let Some(want_dir) = normalize(sub(target, state.pos)) else {
         return ALIGN_COMMAND_OVERHEAD_S;
@@ -1582,7 +1589,7 @@ pub fn estimate_align_seconds(state: &WorldState, target: Vec3) -> f64 {
     }
     let omega_max = max_angular_speed(
         ASSEMBLY_BASE_TORQUE,
-        DEFAULT_ROOT_TURN_RADIUS_M,
+        state.turn_radius_m,
     )
     .max(0.05);
     let tau_ang = (state.ship_params.mass_kg.max(200_000.0)
@@ -3801,18 +3808,18 @@ mod tests {
             speed_mps: speed,
         };
 
-        // 1. DUSK parked 2.5 km BEHIND us while we mine a Pitch rock 800 m ahead -> CLEAR!
-        let dusk_behind = mk_player("DUSK", [-2_500.0, 0.0, 0.0], 0.0);
-        let v1 = check_beam_corridor([0.0, 0.0, 0.0], [800.0, 0.0, 0.0], None, std::slice::from_ref(&dusk_behind));
+        // 1. A player parked 2.5 km BEHIND us while we mine a Pitch rock 800 m ahead -> CLEAR!
+        let behind = mk_player("Miner", [-2_500.0, 0.0, 0.0], 0.0);
+        let v1 = check_beam_corridor([0.0, 0.0, 0.0], [800.0, 0.0, 0.0], None, std::slice::from_ref(&behind));
         assert!(v1.clear, "parked player behind us must NOT block mining: {v1:?}");
 
-        // 2. DUSK parked 1.2 km off to the side (> 280 m clearance) -> CLEAR!
-        let dusk_side = mk_player("DUSK", [400.0, 1_200.0, 0.0], 0.0);
-        assert!(check_beam_corridor([0.0, 0.0, 0.0], [800.0, 0.0, 0.0], None, &[dusk_side]).clear);
+        // 2. A player parked 1.2 km off to the side (> 280 m clearance) -> CLEAR!
+        let beside = mk_player("Miner", [400.0, 1_200.0, 0.0], 0.0);
+        assert!(check_beam_corridor([0.0, 0.0, 0.0], [800.0, 0.0, 0.0], None, &[beside]).clear);
 
-        // 3. DUSK parked on the far side of the rock (1,200 m > 800 + 50 + 280 = 1,130 m) -> CLEAR!
-        let dusk_far = mk_player("DUSK", [1_200.0, 0.0, 0.0], 0.0);
-        assert!(check_beam_corridor([0.0, 0.0, 0.0], [800.0, 0.0, 0.0], None, &[dusk_far]).clear);
+        // 3. A player parked on the far side of the rock (1,200 m > 800 + 50 + 280 = 1,130 m) -> CLEAR!
+        let beyond = mk_player("Miner", [1_200.0, 0.0, 0.0], 0.0);
+        assert!(check_beam_corridor([0.0, 0.0, 0.0], [800.0, 0.0, 0.0], None, &[beyond]).clear);
 
         // 4. Player sitting 150 m lateral to the beam segment (< 280 m required) -> BLOCKED!
         let in_line = mk_player("PilotB", [400.0, 150.0, 0.0], 0.0);
@@ -3893,10 +3900,10 @@ mod tests {
         );
         assert!(!v_long.clear && (v_long.required_clearance_m - 302.0).abs() < 1e-6);
 
-        // 7. Full PSF integration: Pitch rock with DUSK parked 2.5 km behind us -> ALLOW!
+        // 7. Full PSF integration: Pitch rock with a player parked 2.5 km behind us -> ALLOW!
         let mut st = WorldState::default();
         st.threats.nearest_player_m = Some(2_500.0);
-        st.nearby_players = vec![dusk_behind];
+        st.nearby_players = vec![behind];
         st.occluders.push(rock("pitch1", [800.0, 0.0, 0.0], 150.0, false));
         st.occluders.push(rock("ingot_backup", [50_000.0, 0.0, 0.0], 180.0, false));
         let dec = evaluate_safety_filter(
@@ -3909,7 +3916,7 @@ mod tests {
         );
         assert!(
             matches!(dec, SafetyDecision::Allow { .. }),
-            "expected PSF Allow when DUSK is parked 2.5 km behind us, got {dec:?}"
+            "expected PSF Allow when a player is parked 2.5 km behind us, got {dec:?}"
         );
     }
 
@@ -4546,9 +4553,9 @@ mod tests {
     #[test]
     fn turn_speed_and_nose_heading_steer_heavy_ship_forward_under_fire() {
         let cal = SafetyCalibration::default();
-        // 3,294 t 3-section Exclave ship facing +X, taking 160 DPS Cutting Laser fire at 1,383 HP.
-        // Forward rock (+X, 120 km) takes ~0.8 s to align (~608 HP lost -> survives).
-        // Rear rock (-X, 200 km) requires a 180 deg U-turn (~7.6 s + 3 s Leap = 10.6 s -> ~1,696 HP lost -> dies!).
+        // 3,294 t 3-section Exclave ship facing +X, taking 160 DPS Cutting Laser fire at 1,000 HP.
+        // Forward rock (+X, 120 km) takes ~0.5 s to align (~600 HP lost -> survives).
+        // Rear rock (-X, 200 km) requires a 180 deg U-turn (~5.1 s + 3 s Leap = 8.1 s -> ~1,300 HP lost -> dies!).
         let fwd_rock = rock("rock-ahead", [120_000.0, 0.0, 0.0], 200.0, false);
         let rear_rock = rock("rock-behind", [-200_000.0, 0.0, 0.0], 200.0, false);
         let mut st = WorldState {
@@ -4558,7 +4565,7 @@ mod tests {
             external_k: 24.0,
             sunlit_external_k: 672.8,
             internal_k: 45.0,
-            hull_hp: 1_383.0,
+            hull_hp: 1_000.0,
             hull_max: 2_100.0,
             occluders: vec![fwd_rock, rear_rock],
             threats: ThreatSnapshot {
@@ -4579,19 +4586,23 @@ mod tests {
         let behind_s = estimate_align_seconds(&st, [-200_000.0, 0.0, 0.0]);
         assert!(ahead_s < 1.0, "aligned escape should take <1 s, got {ahead_s}");
         assert!(
-            (4.0..=5.5).contains(&right_angle_s),
-            "3,294 t Exclave 90-deg turn should be ~4.7 s, got {right_angle_s}"
+            (3.3..=3.8).contains(&right_angle_s),
+            "3,294 t Exclave 90-deg turn should be ~3.5 s, got {right_angle_s}"
         );
         assert!(
-            (6.5..=7.8).contains(&behind_s),
-            "3,294 t Exclave 180-deg turn should match ~7 s live measurement, got {behind_s}"
+            (4.9..=5.3).contains(&behind_s),
+            "3,294 t Exclave 180-deg turn should be ~5.1 s, got {behind_s}"
         );
+        // A ship steered from a larger Section turns more slowly.
+        let on_r02 = WorldState { turn_radius_m: 26.65, ..st.clone() };
+        let behind_on_r02_s = estimate_align_seconds(&on_r02, [-200_000.0, 0.0, 0.0]);
+        assert!(behind_on_r02_s > 2.0 * behind_s, "{behind_on_r02_s} s on a Section R02");
 
         let backups = enumerate_backups(&st, &cal);
         let best = &backups[0];
         assert!(best.outcome.survived_to_safe, "forward escape must survive: {best:?}");
         // First movement target (direct Shade point or AwayThenShade's first leg) must launch
-        // forward along +X (0.8 s align) instead of making a fatal 7.6 s 180-deg U-turn into -X.
+        // forward along +X (0.5 s align) instead of making a fatal 5.1 s 180-deg U-turn into -X.
         let first_leg_pt = match &best.primitive {
             BackupPrimitive::Shade { point, .. } => *point,
             BackupPrimitive::AwayThenShade { escape_point, .. } => *escape_point,
@@ -4614,7 +4625,7 @@ mod tests {
             .expect("shade rock-behind");
         assert!(
             shade_ahead.outcome.survived_to_safe && !shade_behind.outcome.survived_to_safe,
-            "0.8 s forward Shade must survive while 7.6 s U-turn Shade dies at 1,383 HP: ahead={:?} behind={:?}",
+            "0.5 s forward Shade must survive while 5.1 s U-turn Shade dies at 1,000 HP: ahead={:?} behind={:?}",
             shade_ahead.outcome,
             shade_behind.outcome
         );
@@ -4668,7 +4679,7 @@ mod tests {
         };
         assert!(
             estimate_align_seconds(&close_band, band_first_pt) < 1.5,
-            "within the same 25 km reach band, faster departure (0.5 s vs 7.1 s) must beat 1 extra km, got {:?}",
+            "within the same 25 km reach band, faster departure (0.5 s vs 5.1 s) must beat 1 extra km, got {:?}",
             band_best.primitive
         );
     }
@@ -5127,9 +5138,9 @@ mod tests {
             (&others, vec![0.0, 400.0], 2.0, 0.0, 0, 250.0, Some((0.0, false))),
             (&players, vec![40.0], 80.0, 0.95, 0, 250.0, Some((42.0, false))),
             // The Leap out of their reach comes first, or else the ship would live.
-            (&players, vec![40.0], 88.0, 0.95, 0, 250.0, None),
-            (&players, vec![20.0], 88.0, 0.95, 0, 30.0, Some((20.0, false))),
-            (&players, vec![40.0], 88.0, 0.95, 4, 250.0, Some((42.0, true))),
+            (&players, vec![40.0], 89.0, 0.95, 0, 250.0, None),
+            (&players, vec![20.0], 89.0, 0.95, 0, 30.0, Some((20.0, false))),
+            (&players, vec![40.0], 89.0, 0.95, 4, 250.0, Some((42.0, true))),
             (&players, vec![40.0], 97.0, 0.95, 4, 250.0, None),
             (&players, vec![40.0], 97.0, 0.0, 0, 250.0, Some((42.0, false))),
             // Out in the open it still needs a cast to get out of the sun.

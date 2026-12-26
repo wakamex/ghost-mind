@@ -1576,11 +1576,17 @@ async fn build_live_world_state_inner(
     if cache.as_deref().is_none_or(StaggeredPollCache::need_modules) {
         let mut calls = vec![("list_modules", json!({})), ("get_ship_stats", json!({}))];
         if cache.is_some() {
-            // Only for the log, and for those to whom its owner shows the ship.
+            // Also for the log, and for those to whom its owner shows the ship. The steps go by what is kept of it.
             calls.push(("list_sections", json!({})));
         }
         let mut replies = client.call_batch(&calls).await.unwrap_or_default().into_iter().map(Result::ok);
         (mods, stats) = (replies.next().flatten(), replies.next().flatten());
+        let radius_m = replies.next().flatten().as_ref().and_then(ghost_world::wire::parse_root_turn_radius);
+        if let Some(told) = snapshot.ship_ball_id.clone().zip(radius_m)
+            && let Some(kept) = client.kept()
+        {
+            kept.turn_radius_m = Some(told);
+        }
     }
     if let Some(c) = cache {
         if let Some(mods) = mods {
@@ -1601,9 +1607,13 @@ async fn build_live_world_state_inner(
             ws.ship_params.leap_speed_mps = parsed.estimated_leap_speed_mps;
         }
     }
-    let last_leap = client.kept().and_then(|kept| kept.leap.clone());
-    let leap_mps = last_leap.filter(|(id, _)| Some(id) == snapshot.ship_ball_id.as_ref()).map(|(_, mps)| mps);
-    count_with(&mut ws.ship_params, stats.as_ref(), leap_mps);
+    let of_this_ship = |told: Option<(String, f64)>| {
+        told.filter(|(id, _)| Some(id) == snapshot.ship_ball_id.as_ref()).map(|(_, value)| value)
+    };
+    let (last_leap, turn_radius_m) =
+        client.kept().map(|kept| (kept.leap.clone(), kept.turn_radius_m.clone())).unwrap_or_default();
+    count_with(&mut ws.ship_params, stats.as_ref(), of_this_ship(last_leap));
+    ws.turn_radius_m = of_this_ship(turn_radius_m).unwrap_or(ws.turn_radius_m);
 
     ws
 }
@@ -2749,6 +2759,28 @@ mod tests {
             let abilities = &game.ship.says[0].1;
             assert_eq!((look.internal_k, extras.abilities.as_ref()), (internal_k, Some(abilities)));
             game.change_ships();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plans_count_with_how_fast_the_ship_turns() {
+        let mut game = LeapGame::with_two_ships().await;
+        // Steered from a Section R02, and the other one from a Root 02.
+        for type_id in [97_302, 98_357] {
+            game.ship.says.push(("list_sections", json!({"sections": [{"root": true, "type_id": type_id}]})));
+            game.change_ships();
+        }
+        let (limits, overlay) = (SafetyLimits::default(), LocalOverlay::default());
+        let mut cache = StaggeredPollCache::default();
+        for radius_m in [26.65, 11.72, 26.65] {
+            let (look, extras) = read_live_tick_batch(&mut game, &limits, &mut cache).await.unwrap();
+            let in_a_step = build_live_world_state(&mut game, &look, &[]).await;
+            assert_eq!(in_a_step.turn_radius_m, 8.03, "before the game has listed its Sections");
+            let told = build_live_world_state_from_tick(&mut game, &look, &extras, &overlay, &mut cache).await;
+            let in_a_step = build_live_world_state(&mut game, &look, &[]).await;
+            assert_eq!([told.turn_radius_m, in_a_step.turn_radius_m], [radius_m; 2]);
+            game.change_ships();
+            game.pass(3.0).await;
         }
     }
 

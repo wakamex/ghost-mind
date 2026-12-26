@@ -163,6 +163,28 @@ pub struct AbilitiesSummary {
     pub leap_module_id: Option<Value>,
 }
 
+/// How far the farthest corner of a Section's collision shape lies from its origin (m), by the number of its type.
+const SECTION_REACH_M: [(u64, f64); 8] = [
+    (97_301, 23.52),
+    (97_302, 26.65),
+    (97_303, 17.54),
+    (97_304, 8.62),
+    (98_357, 11.72),
+    (98_693, 8.03),
+    (99_225, 8.03),
+    (99_408, 14.86),
+];
+
+/// The radius that [a ship's turn rate](crate::safety_filter::max_angular_speed) goes by, from a `list_sections` reply.
+/// It is the reach of the ship's root, the Section that it is steered from. A root of another type than these counts as
+/// the slowest of them, because a ship that turns sooner than planned is no worse off.
+pub fn parse_root_turn_radius(sections_val: &Value) -> Option<f64> {
+    let sections = sections_val.get("result").unwrap_or(sections_val)["sections"].as_array()?;
+    let root = sections.iter().find(|section| section["root"] == true)?;
+    let reach_m = SECTION_REACH_M.iter().find(|(type_id, _)| root["type_id"] == *type_id).map(|(_, reach_m)| *reach_m);
+    reach_m.or_else(|| SECTION_REACH_M.iter().map(|(_, reach_m)| *reach_m).reduce(f64::max))
+}
+
 /// Parses a `list_abilities` response, supporting both the real live `{"modules": [...]}` layout
 /// and legacy `{"abilities": [...]}` mock fixtures.
 pub fn parse_abilities(abilities_val: &Value) -> AbilitiesSummary {
@@ -262,6 +284,24 @@ mod tests {
         assert_eq!(ab.ship_powered, Some(true));
         assert_eq!(ab.has_online_leap, Some(true));
         assert_eq!(ab.leap_module_id, Some(json!(1002)));
+    }
+
+    #[test]
+    fn a_ship_turns_by_the_section_that_it_is_steered_from() {
+        let with_root = |type_id: u64| {
+            json!({"section_count": 3, "sections": [
+                {"section_id": 1, "root": false, "type_id": 98_830},
+                {"section_id": 2, "root": true, "type_id": type_id},
+                {"section_id": 3, "root": false, "type_id": 97_304}
+            ]})
+        };
+        for (type_id, radius_m) in [(99_225, 8.03), (98_693, 8.03), (98_357, 11.72), (97_302, 26.65)] {
+            assert_eq!(parse_root_turn_radius(&with_root(type_id)), Some(radius_m), "{type_id}");
+        }
+        assert_eq!(parse_root_turn_radius(&json!({"result": with_root(97_304)})), Some(8.62));
+        assert_eq!(parse_root_turn_radius(&with_root(99_401)), Some(26.65), "one whose reach is not known");
+        let rootless = json!({"sections": [{"section_id": 1, "root": false, "type_id": 99_225}]});
+        assert_eq!([&rootless, &json!({})].map(parse_root_turn_radius), [None, None]);
     }
 
     #[test]

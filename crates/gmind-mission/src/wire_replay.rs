@@ -287,6 +287,7 @@ struct RollingWireState {
     abilities: Option<Value>,
     modules: Option<Value>,
     stats: Option<Value>,
+    turn_radius_m: Option<f64>,
     leap_mps: Option<f64>,
     cargo: Option<Value>,
     landmarks: Option<Value>,
@@ -369,7 +370,7 @@ impl RollingWireState {
             (self.baseline_hull, self.fight) = (None, Fight::default());
             (self.dock_status, self.abilities) = (None, None);
             (self.modules, self.cargo) = (None, None);
-            (self.stats, self.leap_mps) = (None, None);
+            (self.stats, self.turn_radius_m, self.leap_mps) = (None, None, None);
             self.vitals_due = self.vitals.take().is_some();
         }
     }
@@ -1009,6 +1010,7 @@ fn build_replay_world_state(
         }
     }
     count_with(&mut ws.ship_params, state.stats.as_ref(), state.leap_mps);
+    ws.turn_radius_m = state.turn_radius_m.unwrap_or(ws.turn_radius_m);
 
     ReplayWorldBuild {
         ws,
@@ -1412,6 +1414,7 @@ pub fn replay_wire_logs(
                 "list_abilities" => state.abilities = Some(result.clone()),
                 "list_modules" => state.modules = Some(result.clone()),
                 "get_ship_stats" => state.stats = Some(result.clone()),
+                "list_sections" => state.turn_radius_m = ghost_world::wire::parse_root_turn_radius(result),
                 "list_cargo" => state.cargo = Some(result.clone()),
                 "list_landmarks" => state.landmarks = Some(result.clone()),
                 "list_nearby" => state.nearby = Some(result.clone()),
@@ -2626,6 +2629,20 @@ mod tests {
     fn hull_damage(damage: f64) -> Record {
         poll("get_vitals", json!({"capacitor": 250.0, "capacitor_capacity": 257.0, "fuel": 1_200.0,
             "hull_damage": damage, "hull_hp": 2_100.0}))
+    }
+
+    #[test]
+    fn a_replay_counts_with_how_fast_each_ship_turns() {
+        let turns_by = |state: &RollingWireState| {
+            let none = json!({});
+            let snap = snapshot_from_values(&none, &none, &none, &none, &none, &SafetyLimits::default());
+            build_replay_world_state(state, &snap, &LocalOverlay::default(), None).ws.turn_radius_m
+        };
+        let mut state = RollingWireState { turn_radius_m: Some(26.65), ..Default::default() };
+        for (ship_item_id, radius_m) in [(1, 26.65), (1, 26.65), (2, 8.03)] {
+            state.set_ship(&json!({"ship_item_id": ship_item_id}));
+            assert_eq!(turns_by(&state), radius_m, "ship {ship_item_id}");
+        }
     }
 
     /// A ship that rests alone in shade, as the first records of a log tell it.
