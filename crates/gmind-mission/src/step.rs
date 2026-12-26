@@ -7,6 +7,7 @@
 use crate::exec::dock::Keep;
 use crate::mission::Mission;
 use anyhow::{Context, Result, bail};
+use gmind_client::catalog::scope_of;
 use schemars::{JsonSchema, schema_for};
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::ser::Serializer;
@@ -652,22 +653,193 @@ pub enum Step {
     },
 }
 
+/// Scope reported for a raw `call` step whose command is not in the bundled catalog.
+const UNKNOWN_SCOPE: &str = "unknown";
+
+/// Exclusive ship-local resource slot claimed by a delegated step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StepResource {
+    HullMotion,
+    CastSlot,
+    CargoTransfer,
+    ShipSystem,
+}
+
+/// Single-source-of-truth capability and scheduling descriptor for one `Step`.
+///
+/// Every action verb, header permission action, Ghost Protocol scope list, co-pilot `Right`,
+/// delegated resource slot, and scheduling flag derives from [`Step::spec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepSpec {
+    pub kind: &'static str,
+    pub action: &'static str,
+    pub scopes: &'static [&'static str],
+    pub rights: &'static [Right],
+    pub resource: StepResource,
+    pub background: bool,
+    pub repeats: bool,
+    pub indoors: bool,
+    pub goes_far: bool,
+}
+
 impl Step {
+    /// Returns the unified capability and scheduling descriptor for this step.
+    pub fn spec(&self) -> StepSpec {
+        use StepResource::{CargoTransfer, CastSlot, HullMotion, ShipSystem};
+        const OBS: &[&str] = &["observe"];
+        const OBS_NAV: &[&str] = &["observe", "nav"];
+        const OBS_SHIP: &[&str] = &["observe", "ship"];
+        const OBS_NAV_SHIP: &[&str] = &["observe", "nav", "ship"];
+        const OBS_NAV_CARGO_SHIP: &[&str] = &["observe", "nav", "cargo", "ship"];
+        const OBS_NAV_CARGO_IND: &[&str] = &["observe", "nav", "cargo", "industry"];
+        const OBS_NAV_CARGO_IND_SHIP: &[&str] = &["observe", "nav", "cargo", "industry", "ship"];
+        const OBS_NAV_SHIP_COMBAT: &[&str] = &["observe", "nav", "ship", "combat"];
+        const OBS_NAV_CARGO_SHIP_COMBAT: &[&str] = &["observe", "nav", "cargo", "ship", "combat"];
+
+        const NONE: &[Right] = &[];
+        const LEAVE_SYS: &[Right] = &[Right::LeaveSystem];
+        const OTHER_SHIPS: &[Right] = &[Right::OtherShips];
+        const SHIELD: &[Right] = &[Right::Shield];
+        const JETTISON: &[Right] = &[Right::Jettison];
+        const FIRE: &[Right] = &[Right::Fire];
+        const SPAR: &[Right] = &[Right::Spar];
+        const JETTISON_FIRE: &[Right] = &[Right::Jettison, Right::Fire];
+        const FIRE_SPAR: &[Right] = &[Right::Fire, Right::Spar];
+        const JETTISON_FIRE_SPAR: &[Right] = &[Right::Jettison, Right::Fire, Right::Spar];
+        const FIRE_ATTACK: &[Right] = &[Right::Fire, Right::AttackPlayer];
+        const JETTISON_FIRE_ATTACK: &[Right] = &[Right::Jettison, Right::Fire, Right::AttackPlayer];
+
+        let base = |kind: &'static str, scopes: &'static [&'static str], resource: StepResource| StepSpec {
+            kind,
+            action: kind,
+            scopes,
+            rights: NONE,
+            resource,
+            background: false,
+            repeats: false,
+            indoors: false,
+            goes_far: false,
+        };
+
+        match self {
+            Step::Travel { .. } => base("travel", OBS_NAV_SHIP, HullMotion),
+            Step::Route { .. } => base("route", OBS_NAV_SHIP, HullMotion),
+            Step::Shade { .. } => base("shade", OBS_NAV_SHIP, HullMotion),
+            Step::Wait { .. } => StepSpec { background: true, ..base("wait", OBS, HullMotion) },
+            Step::Use { .. } => StepSpec { background: true, ..base("use", OBS_SHIP, ShipSystem) },
+            Step::Refuel { .. } => StepSpec { background: true, ..base("refuel", OBS_SHIP, ShipSystem) },
+            Step::Dock { take: false, .. } => base("dock", OBS_NAV_SHIP, HullMotion),
+            Step::Dock { .. } => base("dock", OBS_NAV_CARGO_SHIP, HullMotion),
+            Step::Undock {} => base("undock", OBS_NAV, HullMotion),
+            Step::BoardShip { .. } => StepSpec { rights: OTHER_SHIPS, ..base("board_ship", OBS_NAV_SHIP, HullMotion) },
+            Step::SetAssemblyPower { .. } => {
+                StepSpec { rights: OTHER_SHIPS, ..base("set_assembly_power", OBS_SHIP, ShipSystem) }
+            }
+            Step::SetAssemblyModuleOnline { .. } => {
+                StepSpec { rights: OTHER_SHIPS, ..base("set_assembly_module_online", OBS_SHIP, ShipSystem) }
+            }
+            Step::Install { .. } => base("install", OBS_SHIP, ShipSystem),
+            Step::InstallExterior { .. } => base("install_exterior", OBS_SHIP, ShipSystem),
+            Step::Uninstall { .. } => base("uninstall", OBS_SHIP, ShipSystem),
+            Step::SetModuleOnline { .. } => base("set_module_online", OBS_SHIP, ShipSystem),
+            Step::RenameShip { .. } => base("rename_ship", OBS_SHIP, ShipSystem),
+            // An escape leaves ShipSystem to a ship that its shield holds still.
+            Step::Shield { .. } => StepSpec { rights: SHIELD, ..base("shield", OBS_SHIP, ShipSystem) },
+            Step::Craft { fit: true, .. } => {
+                StepSpec { background: true, ..base("craft", OBS_NAV_CARGO_IND_SHIP, HullMotion) }
+            }
+            Step::Craft { .. } => StepSpec { background: true, ..base("craft", OBS_NAV_CARGO_IND, HullMotion) },
+            Step::FinishOrders { .. } => {
+                StepSpec { background: true, ..base("finish_orders", OBS_NAV_CARGO_IND, HullMotion) }
+            }
+            Step::Cast { .. } => StepSpec { goes_far: true, ..base("cast", OBS_NAV_SHIP, CastSlot) },
+            Step::LaidCast { .. } => {
+                StepSpec { rights: LEAVE_SYS, goes_far: true, ..base("laid_cast", OBS_NAV_SHIP, CastSlot) }
+            }
+            Step::StaticCast { .. } => {
+                StepSpec { rights: LEAVE_SYS, goes_far: true, ..base("static_cast", OBS_NAV_SHIP, CastSlot) }
+            }
+            Step::Jump { .. } => {
+                StepSpec { rights: LEAVE_SYS, goes_far: true, ..base("jump", OBS_NAV_SHIP, HullMotion) }
+            }
+            Step::ScoutSystem { refuel: Some(true), .. } => base("scout_system", OBS_SHIP, HullMotion),
+            Step::ScoutSystem { .. } => base("scout_system", OBS, HullMotion),
+            Step::Backtrack { .. } => base("backtrack", OBS_NAV, HullMotion),
+            Step::CrecheExit {} => StepSpec { indoors: true, ..base("creche_exit", OBS_NAV_CARGO_SHIP, HullMotion) },
+            Step::Recharge { .. } => StepSpec { background: true, ..base("recharge", OBS, HullMotion) },
+            Step::TakeNearby { .. } => base("take_nearby", OBS_NAV_CARGO_SHIP, CargoTransfer),
+            Step::LootNearby { .. } => {
+                StepSpec { rights: JETTISON, ..base("loot_nearby", OBS_NAV_CARGO_SHIP, CargoTransfer) }
+            }
+            Step::Harvest { .. } => base("harvest", OBS_NAV_CARGO_IND_SHIP, HullMotion),
+            Step::Extract { .. } => {
+                StepSpec { goes_far: true, ..base("extract", OBS_NAV_CARGO_IND_SHIP, HullMotion) }
+            }
+            Step::WreckRound { repeat, .. } => StepSpec {
+                rights: JETTISON,
+                repeats: *repeat == Some(true),
+                goes_far: true,
+                ..base("wreck_round", OBS_NAV_CARGO_SHIP, HullMotion)
+            },
+            Step::KiteDrill { pilot, ship, unarmed, spar, loot_kills, .. } => {
+                let loot = *loot_kills == Some(true);
+                let (action, scopes, rights) = if pilot.is_some() {
+                    let s = if loot { OBS_NAV_CARGO_SHIP_COMBAT } else { OBS_NAV_SHIP_COMBAT };
+                    let r = if loot { JETTISON_FIRE_ATTACK } else { FIRE_ATTACK };
+                    ("attack_player", s, r)
+                } else if ship.is_some() && *unarmed == Some(true) {
+                    ("kite_drill", OBS_NAV_SHIP, NONE)
+                } else if spar.is_some() {
+                    let s = if loot { OBS_NAV_CARGO_SHIP_COMBAT } else { OBS_NAV_SHIP_COMBAT };
+                    let r = if loot { JETTISON_FIRE_SPAR } else { FIRE_SPAR };
+                    ("kite_drill", s, r)
+                } else {
+                    let s = if loot { OBS_NAV_CARGO_SHIP_COMBAT } else { OBS_NAV_SHIP_COMBAT };
+                    let r = if loot { JETTISON_FIRE } else { FIRE };
+                    ("kite_drill", s, r)
+                };
+                StepSpec { action, rights, ..base("kite_drill", scopes, HullMotion) }
+            }
+            Step::Weave { .. } => StepSpec { rights: SPAR, ..base("weave", OBS_NAV_SHIP, HullMotion) },
+            Step::LeapBursts { .. } => base("leap_bursts", OBS_NAV_SHIP, HullMotion),
+            Step::GoHome { .. } => {
+                StepSpec { rights: LEAVE_SYS, goes_far: true, ..base("go_home", OBS_NAV_SHIP, HullMotion) }
+            }
+            // Raw calls can do anything; the strict lint refuses them altogether.
+            Step::Call { .. } => base("call", OBS, HullMotion),
+        }
+    }
+
+    /// Returns the Ghost Protocol scopes required to execute this step, including dynamic catalog
+    /// lookup for `Step::Call`.
+    pub fn required_scopes(&self) -> Vec<&'static str> {
+        if let Step::Call { command, .. } = self {
+            return match scope_of(command) {
+                Some("observe") => vec!["observe"],
+                scope => vec!["observe", scope.unwrap_or(UNKNOWN_SCOPE)],
+            };
+        }
+        self.spec().scopes.to_vec()
+    }
+
+    /// Exclusive ship-local resource slot claimed when this step is delegated to the runner.
+    pub fn resource(&self) -> StepResource {
+        self.spec().resource
+    }
+
     /// Whether the ship is inside a structure during the whole step.
     pub(crate) fn is_indoors(&self) -> bool {
-        matches!(self, Step::CrecheExit {})
+        self.spec().indoors
     }
 
     /// Whether a mission of nothing but such steps leaves the ship to the others.
     pub(crate) fn is_background(&self) -> bool {
-        let waits = matches!(self, Step::Wait { .. } | Step::Recharge { .. });
-        let uses_up = matches!(self, Step::Refuel { .. } | Step::Use { .. });
-        waits || uses_up || matches!(self, Step::Craft { .. } | Step::FinishOrders { .. })
+        self.spec().background
     }
 
     /// Whether this step comes back until its mission is taken off the daemon's stack.
     pub(crate) fn repeats(&self) -> bool {
-        matches!(self, Step::WreckRound { repeat: Some(true), .. })
+        self.spec().repeats
     }
 
     /// The rest of a round that has to end early: only its way home, if it has one.
@@ -680,44 +852,17 @@ impl Step {
 
     /// Whether this step ends far from where it begins.
     pub(crate) fn goes_far(&self) -> bool {
-        self.leaves_system() || matches!(self, Step::Cast { .. } | Step::WreckRound { .. } | Step::Extract { .. })
+        self.spec().goes_far
     }
 
     /// Whether this step can end in another system.
     pub(crate) fn leaves_system(&self) -> bool {
-        self.rights().contains(&Right::LeaveSystem)
+        self.spec().rights.contains(&Right::LeaveSystem)
     }
 
     /// What somebody who flies the ship for its owner needs for this step besides leave to fly.
     pub(crate) fn rights(&self) -> &'static [Right] {
-        // It names them all, so that whoever adds a step has to decide.
-        match self {
-            Step::Jump { .. } | Step::LaidCast { .. } | Step::StaticCast { .. } | Step::GoHome { .. } => {
-                &[Right::LeaveSystem]
-            }
-            Step::BoardShip { .. } | Step::SetAssemblyPower { .. } | Step::SetAssemblyModuleOnline { .. } => {
-                &[Right::OtherShips]
-            }
-            Step::Shield { .. } => &[Right::Shield],
-            Step::LootNearby { .. } | Step::WreckRound { .. } => &[Right::Jettison],
-            Step::KiteDrill { pilot: Some(_), loot_kills: Some(true), .. } => &[Right::Jettison, Right::Fire, Right::AttackPlayer],
-            Step::KiteDrill { pilot: Some(_), .. } => &[Right::Fire, Right::AttackPlayer],
-            Step::KiteDrill { ship: Some(_), unarmed: Some(true), .. } => &[],
-            Step::KiteDrill { spar: Some(_), loot_kills: Some(true), .. } => &[Right::Jettison, Right::Fire, Right::Spar],
-            Step::KiteDrill { spar: Some(_), .. } => &[Right::Fire, Right::Spar],
-            Step::KiteDrill { loot_kills: Some(true), .. } => &[Right::Jettison, Right::Fire],
-            Step::KiteDrill { .. } => &[Right::Fire],
-            Step::Weave { .. } => &[Right::Spar],
-            Step::Travel { .. } | Step::Route { .. } | Step::Shade { .. } | Step::Wait { .. } | Step::Cast { .. } => &[],
-            Step::LeapBursts { .. } => &[],
-            Step::Dock { .. } | Step::Undock {} | Step::CrecheExit {} | Step::Backtrack { .. } => &[],
-            Step::ScoutSystem { .. } | Step::TakeNearby { .. } | Step::Harvest { .. } | Step::Extract { .. } => &[],
-            Step::Use { .. } | Step::Refuel { .. } | Step::Recharge { .. } | Step::SetModuleOnline { .. } => &[],
-            Step::Install { .. } | Step::InstallExterior { .. } | Step::Uninstall { .. } | Step::RenameShip { .. } => &[],
-            Step::Craft { .. } | Step::FinishOrders { .. } => &[],
-            // It can do anything, so the strict lint, which every such mission has to pass, refuses it altogether.
-            Step::Call { .. } => &[],
-        }
+        self.spec().rights
     }
 
     /// How far the targets of a `kite_drill` may be: its `max_range_m`, or 43 km. `None` for a named ship.
@@ -731,10 +876,7 @@ impl Step {
     /// The action name this step requires in the mission header's `allow.actions`. A `kite_drill` targeting a player
     /// (`pilot`) counts as `attack_player` so ordinary `kite_drill` permission does not cover it.
     pub fn action(&self) -> &'static str {
-        match self {
-            Step::KiteDrill { pilot: Some(_), .. } => "attack_player",
-            other => other.kind(),
-        }
+        self.spec().action
     }
 
     /// Refuses a `kite_drill` that names a ship without `unarmed: true`, or alongside fields that conflict with it.
@@ -768,46 +910,9 @@ impl Step {
         }
         Ok(())
     }
+
     pub fn kind(&self) -> &'static str {
-        match self {
-            Step::Travel { .. } => "travel",
-            Step::Route { .. } => "route",
-            Step::Shade { .. } => "shade",
-            Step::Wait { .. } => "wait",
-            Step::Use { .. } => "use",
-            Step::Refuel { .. } => "refuel",
-            Step::Dock { .. } => "dock",
-            Step::Undock {} => "undock",
-            Step::BoardShip { .. } => "board_ship",
-            Step::SetAssemblyPower { .. } => "set_assembly_power",
-            Step::SetAssemblyModuleOnline { .. } => "set_assembly_module_online",
-            Step::Install { .. } => "install",
-            Step::InstallExterior { .. } => "install_exterior",
-            Step::Uninstall { .. } => "uninstall",
-            Step::SetModuleOnline { .. } => "set_module_online",
-            Step::RenameShip { .. } => "rename_ship",
-            Step::Shield { .. } => "shield",
-            Step::Craft { .. } => "craft",
-            Step::FinishOrders { .. } => "finish_orders",
-            Step::Cast { .. } => "cast",
-            Step::LaidCast { .. } => "laid_cast",
-            Step::StaticCast { .. } => "static_cast",
-            Step::Jump { .. } => "jump",
-            Step::ScoutSystem { .. } => "scout_system",
-            Step::Backtrack { .. } => "backtrack",
-            Step::CrecheExit {} => "creche_exit",
-            Step::Recharge { .. } => "recharge",
-            Step::TakeNearby { .. } => "take_nearby",
-            Step::LootNearby { .. } => "loot_nearby",
-            Step::Harvest { .. } => "harvest",
-            Step::Extract { .. } => "extract",
-            Step::WreckRound { .. } => "wreck_round",
-            Step::KiteDrill { .. } => "kite_drill",
-            Step::Weave { .. } => "weave",
-            Step::LeapBursts { .. } => "leap_bursts",
-            Step::GoHome { .. } => "go_home",
-            Step::Call { .. } => "call",
-        }
+        self.spec().kind
     }
 }
 
@@ -1562,6 +1667,90 @@ mod tests {
             let in_schema: Vec<&String> = kind["properties"].as_object().unwrap().keys().collect();
             assert_eq!(in_schema, expected, "{name}");
         }
+    }
+
+    #[test]
+    fn step_spec_is_exhaustive_and_consistent_with_schema_and_step_docs() {
+        let hull = json!({"assembly": "Hull"});
+        let spar = json!({"with": "mate", "pilot": "Mate", "min_hull": 1_000, "max_slug_damage": 600});
+        let samples = json!([
+            {"do": "travel", "point": [1.0, 2.0, 3.0]},
+            {"do": "route", "point": [1.0, 2.0, 3.0]},
+            {"do": "shade"},
+            {"do": "wait", "seconds": 1},
+            {"do": "use", "type": "Thermal Salve"},
+            {"do": "refuel"},
+            {"do": "dock", "target": hull},
+            {"do": "undock"},
+            {"do": "board_ship", "target": hull},
+            {"do": "set_assembly_power", "target": hull},
+            {"do": "set_assembly_module_online", "target": hull, "module": "Thruster"},
+            {"do": "install", "type": "Thruster"},
+            {"do": "install_exterior", "type": "Cast Torch"},
+            {"do": "uninstall", "type": "Thruster"},
+            {"do": "set_module_online", "module": "Thruster", "online": true},
+            {"do": "rename_ship", "name": "Scout"},
+            {"do": "shield", "up": true},
+            {"do": "craft", "recipe_id": 1},
+            {"do": "finish_orders"},
+            {"do": "cast", "point": [1.0, 2.0, 3.0]},
+            {"do": "laid_cast", "system": "SYS-B"},
+            {"do": "static_cast", "target": {"type": "Static Caster"}},
+            {"do": "jump", "gate_to": "SYS-B"},
+            {"do": "scout_system"},
+            {"do": "backtrack"},
+            {"do": "creche_exit"},
+            {"do": "recharge", "to": 100.0},
+            {"do": "take_nearby", "type": "Ore"},
+            {"do": "loot_nearby"},
+            {"do": "harvest", "kind": "Silicate", "stock": 100, "yields": {"Silicate Ore": 1}},
+            {"do": "extract"},
+            {"do": "wreck_round"},
+            {"do": "kite_drill"},
+            {"do": "weave", "spar": spar},
+            {"do": "leap_bursts"},
+            {"do": "go_home"},
+            {"do": "call", "command": "get_ship_state"}
+        ]);
+        let parsed = parse_mission_values(samples.as_array().unwrap()).unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for ms in &parsed {
+            let spec = ms.step.spec();
+            assert_eq!(spec.kind, ms.step.kind());
+            assert_eq!(spec.action, ms.step.action());
+            assert!(spec.scopes.contains(&"observe"), "{} must require observe", spec.kind);
+            assert_eq!(ms.step.leaves_system(), spec.rights.contains(&Right::LeaveSystem));
+            assert!(seen.insert(spec.kind), "duplicate sample for {}", spec.kind);
+        }
+        let doc_kinds: std::collections::BTreeSet<&str> = STEP_DOCS.iter().map(|d| d.kind).collect();
+        let schema = mission_json_schema();
+        let schema_kinds: std::collections::BTreeSet<&str> = schema["$defs"]["Step"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["properties"]["do"]["const"].as_str().unwrap())
+            .collect();
+        assert_eq!(seen, doc_kinds, "Step::spec() samples must cover every STEP_DOCS kind");
+        assert_eq!(seen, schema_kinds, "Step::spec() samples must cover every schema kind");
+
+        // Parameter-dependent specs (c2ad448 pilotdrill, 9510f37 oneship, 9efe004 shieldstep).
+        let special = parse_mission_values(
+            json!([
+                {"do": "kite_drill", "pilot": 42001},
+                {"do": "kite_drill", "ship": "Mule", "unarmed": true},
+                {"do": "shield", "up": false}
+            ])
+            .as_array()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(special[0].step.spec().action, "attack_player");
+        assert_eq!(special[0].step.spec().rights, &[Right::Fire, Right::AttackPlayer]);
+        assert_eq!(special[1].step.spec().action, "kite_drill");
+        assert_eq!(special[1].step.spec().scopes, &["observe", "nav", "ship"]);
+        assert!(special[1].step.spec().rights.is_empty());
+        assert_eq!(special[2].step.spec().rights, &[Right::Shield]);
+        assert_eq!(special[2].step.spec().resource, StepResource::ShipSystem);
     }
 
     #[test]

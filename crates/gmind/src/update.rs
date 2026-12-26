@@ -9,7 +9,7 @@
 //!   a local Rust toolchain.
 //! - Never auto-runs on startup; invoked strictly when the operator runs `gmind update`.
 
-use crate::daemon::{SwapOptions, SwapReport, execute_daemon_swap};
+use gmind_mission::{SwapOptions, SwapReport, execute_daemon_swap};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -64,7 +64,7 @@ pub struct UpdateResult {
 
 /// Maps the current binary's target triple / OS+arch to the release archive target label.
 pub fn release_target_for_current_host() -> &'static str {
-    let t = crate::BUILD_TARGET;
+    let t = gmind_mission::BUILD_TARGET;
     if t.contains("windows") {
         "x86_64-pc-windows-msvc"
     } else if t.contains("apple-darwin") {
@@ -344,8 +344,8 @@ fn curl_download_file(url: &str, dest: &Path) -> Result<()> {
 /// Checks whether a newer `gmind` binary is available on the selected channel (`Stable` or `Edge`).
 pub fn check_for_update(repo: &str, channel: UpdateChannel) -> Result<UpdateCheck> {
     let target = release_target_for_current_host().to_owned();
-    let current_version = crate::BUILD_VERSION.to_owned();
-    let current_sha = crate::GIT_SHA.to_owned();
+    let current_version = gmind_mission::BUILD_VERSION.to_owned();
+    let current_sha = gmind_mission::GIT_SHA.to_owned();
 
     let newest = match channel {
         UpdateChannel::Stable => "releases/latest",
@@ -398,10 +398,13 @@ pub fn run_update(
         });
     }
 
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
     let tmp_dir = std::env::temp_dir().join(format!(
         "gmind_update_{}_{}",
         std::process::id(),
-        crate::daemon::now_ms()
+        now_ms
     ));
     std::fs::create_dir_all(&tmp_dir)?;
 

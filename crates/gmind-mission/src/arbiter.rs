@@ -32,7 +32,7 @@ use crate::safety::{
     players_in, stays_in_shade,
 };
 use crate::stack::{HotReloadEvent, StackedMission, load_stacked_missions_from_file};
-use crate::step::{MissionStep, ModuleTarget, Right, Step};
+use crate::step::{MissionStep, ModuleTarget, Right, Step, StepResource};
 use anyhow::{Context, Result};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use ghost_world::safety_filter::{
@@ -754,21 +754,11 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                     return GoalTick::Held(refused.to_string());
                 }
             }
-            let resource = match step.as_ref() {
-                Step::LootNearby { .. } | Step::TakeNearby { .. } => ResourceSlot::CargoTransfer,
-                Step::Refuel { .. }
-                | Step::Use { .. }
-                | Step::Install { .. }
-                | Step::InstallExterior { .. }
-                | Step::Uninstall { .. }
-                | Step::SetModuleOnline { .. }
-                | Step::RenameShip { .. }
-                // An escape leaves this slot to a ship that its shield holds still.
-                | Step::Shield { .. }
-                | Step::SetAssemblyPower { .. }
-                | Step::SetAssemblyModuleOnline { .. } => ResourceSlot::ShipSystem,
-                Step::Cast { .. } | Step::LaidCast { .. } | Step::StaticCast { .. } => ResourceSlot::CastSlot,
-                _ => ResourceSlot::HullMotion,
+            let resource = match step.resource() {
+                StepResource::CargoTransfer => ResourceSlot::CargoTransfer,
+                StepResource::ShipSystem => ResourceSlot::ShipSystem,
+                StepResource::CastSlot => ResourceSlot::CastSlot,
+                StepResource::HullMotion => ResourceSlot::HullMotion,
             };
             let ended_early = next.as_ref().is_some_and(|next| next.ended_early.is_some());
             let (step, reason) = match step.way_home().filter(|_| ended_early) {

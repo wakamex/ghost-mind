@@ -46,15 +46,15 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --bin gmind
       - name: Lint bundled missions
+        shell: bash
         run: |
-          cargo run --locked --bin gmind -- lint --strict missions/nearest-asteroid-shade.json
-          cargo run --locked --bin gmind -- lint --strict missions/nearest-asteroid-shade.gmind
-          cargo run --locked --bin gmind -- lint --strict missions/mine-and-shade.gmind
-          cargo run --locked --bin gmind -- lint --strict missions/craft-salves.gmind
-          cargo run --locked --bin gmind -- lint --strict missions/print-fuel.gmind
-          cargo run --locked --bin gmind -- lint --strict missions/creche-exit.gmind
-          cargo run --locked --bin gmind -- lint --strict missions/seek-shade.json
-          cargo run --locked --bin gmind -- lint --strict missions/recharge-in-shade.json
+          set -euo pipefail
+          shopt -s nullglob
+          missions=(missions/*.gmind missions/*.json)
+          test "${#missions[@]}" -gt 0
+          for m in "${missions[@]}"; do
+            cargo run --locked --bin gmind -- lint --strict "$m"
+          done
       - name: Package edge Unix archive
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.ext == 'tar.gz'
         shell: bash

@@ -11,7 +11,6 @@ use crate::step::{
     TypeTarget, deserialize_steps, parse_mission_values, refuse_old_field,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use gmind_client::catalog::scope_of;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1548,57 +1547,9 @@ fn parse_comma_list(tokens: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// What a mission has to declare for a raw call whose command this version does not know, and whose scope it therefore
-/// cannot tell.
-const UNKNOWN_SCOPE: &str = "unknown";
-
-/// Returns the Ghost Protocol scopes required to execute `step`, with those for what it does on the way: a Leap,
-/// a refuel, a directional scan and the end of a cast before its time all need `ship`. A raw call needs the scope of its
-/// command, or [`UNKNOWN_SCOPE`].
+/// Returns the Ghost Protocol scopes required to execute `step`, delegated to [`Step::required_scopes`].
 pub fn step_required_scopes(step: &Step) -> Vec<&'static str> {
-    let scopes: &[&str] = match step {
-        Step::Undock {} | Step::Backtrack { .. } => &["observe", "nav"],
-        Step::Dock { take: false, .. }
-        | Step::Shade { .. }
-        | Step::Travel { .. }
-        | Step::Route { .. }
-        | Step::Cast { .. }
-        | Step::LaidCast { .. }
-        | Step::StaticCast { .. }
-        | Step::Jump { .. }
-        | Step::GoHome { .. }
-        | Step::BoardShip { .. } => &["observe", "nav", "ship"],
-        Step::Dock { .. }
-        | Step::CrecheExit {}
-        | Step::TakeNearby { .. }
-        | Step::LootNearby { .. }
-        | Step::WreckRound { .. } => &["observe", "nav", "cargo", "ship"],
-        Step::Use { .. }
-        | Step::Refuel { .. }
-        | Step::Install { .. }
-        | Step::InstallExterior { .. }
-        | Step::Uninstall { .. }
-        | Step::SetModuleOnline { .. }
-        | Step::SetAssemblyPower { .. }
-        | Step::SetAssemblyModuleOnline { .. }
-        | Step::RenameShip { .. }
-        | Step::Shield { .. }
-        | Step::ScoutSystem { refuel: Some(true), .. } => &["observe", "ship"],
-        Step::Wait { .. } | Step::Recharge { .. } | Step::ScoutSystem { .. } => &["observe"],
-        Step::Harvest { .. } | Step::Extract { .. } | Step::Craft { fit: true, .. } => {
-            &["observe", "nav", "cargo", "industry", "ship"]
-        }
-        Step::Craft { .. } | Step::FinishOrders { .. } => &["observe", "nav", "cargo", "industry"],
-        Step::KiteDrill { ship: Some(_), unarmed: Some(true), .. } => &["observe", "nav", "ship"],
-        Step::KiteDrill { loot_kills: Some(true), .. } => &["observe", "nav", "cargo", "ship", "combat"],
-        Step::KiteDrill { .. } => &["observe", "nav", "ship", "combat"],
-        Step::Weave { .. } | Step::LeapBursts { .. } => &["observe", "nav", "ship"],
-        Step::Call { command, .. } => match scope_of(command) {
-            Some("observe") => &["observe"],
-            scope => return vec!["observe", scope.unwrap_or(UNKNOWN_SCOPE)],
-        },
-    };
-    scopes.to_vec()
+    step.required_scopes()
 }
 
 /// Computes the exact sorted set of scopes and action verbs used by a mission's steps.

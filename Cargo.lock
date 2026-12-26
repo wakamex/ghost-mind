@@ -1081,8 +1081,11 @@ dependencies = [
  "gmind-client",
  "gmind-comms",
  "gmind-mission",
+ "serde",
  "serde_json",
+ "sha2",
  "tokio",
+ "zip",
 ]
 
 [[package]]

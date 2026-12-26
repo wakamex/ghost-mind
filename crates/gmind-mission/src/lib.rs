@@ -36,7 +36,6 @@ pub mod stack;
 pub mod step;
 pub mod telemetry;
 mod under_way;
-pub mod update;
 pub mod when;
 pub mod wire_replay;
 #[cfg(test)]
@@ -125,11 +124,6 @@ pub use safety::{
 };
 pub use session::run_arbiter_daemon_session;
 pub use telemetry::{LogSink, LoggingClient};
-pub use update::{
-    DEFAULT_RELEASE_REPO, UpdateChannel, UpdateCheck, UpdateResult, check_for_update,
-    extract_binary_from_archive, parse_sha256sums, release_target_for_current_host, run_update,
-    select_release_assets, sha256_file_hex, stable_tag_is_newer, verify_archive_checksum,
-};
 pub use wire_replay::{
     FightReplayValidation, LensProgressionPoint, LiveWireProbeReport, PlayerVisit, WireBucket,
     WireProbeCheck, WireReplayConfig, WireReplayReport, WireSample, probe_live_wire_schema,
@@ -149,5 +143,6 @@ pub use stack::{
 };
 pub use step::{
     AssemblyTarget, MissionStep, ModuleTarget, Right, RiskOverrides, STEP_DOCS, ShipItemIdTarget, Step,
-    StepDoc, Target, WreckLookout, mission_json_schema, parse_mission_str, parse_mission_values,
+    StepDoc, StepResource, StepSpec, Target, WreckLookout, mission_json_schema, parse_mission_str,
+    parse_mission_values,
 };

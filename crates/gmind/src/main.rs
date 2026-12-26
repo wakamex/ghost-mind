@@ -4,8 +4,10 @@ mod connections;
 #[cfg(feature = "comms")]
 mod public;
 mod render;
+mod update;
 
 use crate::connections::{Connections, DeadMan};
+use crate::update::{UpdateChannel, run_update};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use gmind_client::{
@@ -23,7 +25,7 @@ use gmind_mission::{
     ExecutionPlan, LintOptions, LintReport, LogSink, LoggingClient, Mission, NewMission,
     OfficerKeypair, PeerEntry, PeerKind, PluginHook, ReconnectState, RunOptions, RunReport, STEP_DOCS, SafetyLimits,
     SafetyVerdict, SavedWork, Severity, ShadowConfig, StackedMission, StackedState,
-    SwapOptions, TribeRoster, UpdateChannel, WaypointDetourHook, add_to_stack, apply_plan,
+    SwapOptions, TribeRoster, WaypointDetourHook, add_to_stack, apply_plan,
     build_officer_entry, build_plan, check_daemon_health, clear_control_file,
     default_atlas_path, default_daemon_dir, default_missions_dir, default_overlay_path,
     default_roster_path, diff_missions, diff_plans, evaluate_preflight, execute_daemon_swap,
@@ -33,7 +35,7 @@ use gmind_mission::{
     load_stack_file, load_stacked_missions_from_file, lock_stack_file, mission_json_schema, mission_sha256,
     parse_mission_doc_file, parse_mission_doc_str, parse_officer_snippet, probe_live_wire_schema,
     read_daemon_status, read_safety_snapshot, replay_wire_logs, resolve_mission_path, run_arbiter_daemon_session,
-    run_missions, run_shadow_session, run_update, save_overlay_to,
+    run_missions, run_shadow_session, save_overlay_to,
     save_roster_to, spawn_detached_command, split_signed_mission_text, starter_overlay_toml,
     stop_requested, take_off_stack, verify_signed_mission_text, vet, WireReplayConfig,
     wreck_table_beside, write_park_request, write_stop_request,
@@ -365,7 +367,7 @@ enum Command {
         #[arg(long = "no-relaunch")]
         no_relaunch: bool,
         /// GitHub repository (OWNER/REPO) to pull releases/builds from.
-        #[arg(long, default_value = gmind_mission::DEFAULT_RELEASE_REPO)]
+        #[arg(long, default_value = crate::update::DEFAULT_RELEASE_REPO)]
         repo: String,
         /// Output structured JSON update report.
         #[arg(long)]

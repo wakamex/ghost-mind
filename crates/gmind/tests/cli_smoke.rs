@@ -181,25 +181,27 @@ fn steps_and_doctor_run_offline() {
 
 #[test]
 fn lint_strict_accepts_bundled_missions() {
-    let root = workspace_root();
-    for file in [
-        "missions/nearest-asteroid-shade.json",
-        "missions/nearest-asteroid-shade.gmind",
-        "missions/mine-and-shade.gmind",
-        "missions/craft-salves.gmind",
-        "missions/print-fuel.gmind",
-        "missions/creche-exit.gmind",
-        "missions/seek-shade.json",
-        "missions/recharge-in-shade.json",
-    ] {
+    let missions_dir = workspace_root().join("missions");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&missions_dir)
+        .unwrap()
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let ext = path.extension()?.to_str()?;
+            (ext == "gmind" || ext == "json").then_some(path)
+        })
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "expected bundled missions in {}", missions_dir.display());
+    for path in files {
         let out = Command::new(gmind_bin())
             .args(["lint", "--strict"])
-            .arg(root.join(file))
+            .arg(&path)
             .output()
             .unwrap();
         assert!(
             out.status.success(),
-            "lint failed for {file}: {}",
+            "lint failed for {}: {}",
+            path.display(),
             String::from_utf8_lossy(&out.stderr)
         );
     }
