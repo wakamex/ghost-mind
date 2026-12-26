@@ -432,6 +432,10 @@ pub enum Step {
         weapon: Option<ModuleTarget>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         types: Vec<String>,
+        /// The exact name of one empty, resting ship of our own or of a friend to fly round without firing. Requires
+        /// `unarmed: true` and excludes `types`, `spar`, `loot_kills`, `kills_wanted` and `target_ball_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ship: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frail_only: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -694,6 +698,7 @@ impl Step {
             Step::LootNearby { .. } | Step::WreckRound { .. } => &[Right::Jettison],
             Step::KiteDrill { pilot: Some(_), loot_kills: Some(true), .. } => &[Right::Jettison, Right::Fire, Right::AttackPlayer],
             Step::KiteDrill { pilot: Some(_), .. } => &[Right::Fire, Right::AttackPlayer],
+            Step::KiteDrill { ship: Some(_), unarmed: Some(true), .. } => &[],
             Step::KiteDrill { spar: Some(_), loot_kills: Some(true), .. } => &[Right::Jettison, Right::Fire, Right::Spar],
             Step::KiteDrill { spar: Some(_), .. } => &[Right::Fire, Right::Spar],
             Step::KiteDrill { loot_kills: Some(true), .. } => &[Right::Jettison, Right::Fire],
@@ -711,10 +716,10 @@ impl Step {
         }
     }
 
-    /// How far the targets of a `kite_drill` may be: its `max_range_m`, or 43 km.
+    /// How far the targets of a `kite_drill` may be: its `max_range_m`, or 43 km. `None` for a named ship.
     pub fn drill_reach_m(&self) -> Option<f64> {
         match self {
-            Step::KiteDrill { max_range_m, .. } => Some(max_range_m.unwrap_or(crate::exec::combat::DRILL_MAX_RANGE_M)),
+            Step::KiteDrill { ship: None, max_range_m, .. } => Some(max_range_m.unwrap_or(crate::exec::combat::DRILL_MAX_RANGE_M)),
             _ => None,
         }
     }
@@ -728,6 +733,37 @@ impl Step {
         }
     }
 
+    /// Refuses a `kite_drill` that names a ship without `unarmed: true`, or alongside fields that conflict with it.
+    pub(crate) fn validate_kite_drill_ship(&self) -> Result<()> {
+        let Step::KiteDrill { ship: Some(name), unarmed, types, pilot, spar, loot_kills, kills_wanted, target_ball_id, .. } = self else {
+            return Ok(());
+        };
+        if name.trim().is_empty() {
+            bail!("kite_drill ship must not be empty");
+        }
+        if *unarmed != Some(true) {
+            bail!("kite_drill with ship requires unarmed: true");
+        }
+        if pilot.is_some() {
+            bail!("kite_drill cannot set both ship and pilot");
+        }
+        if !types.is_empty() {
+            bail!("kite_drill cannot set both ship and types");
+        }
+        if spar.is_some() {
+            bail!("kite_drill cannot set both ship and spar");
+        }
+        if *loot_kills == Some(true) {
+            bail!("kite_drill with ship cannot set loot_kills");
+        }
+        if !kills_wanted.is_empty() {
+            bail!("kite_drill with ship cannot set kills_wanted");
+        }
+        if target_ball_id.is_some() {
+            bail!("kite_drill cannot set both ship and target_ball_id");
+        }
+        Ok(())
+    }
     pub fn kind(&self) -> &'static str {
         match self {
             Step::Travel { .. } => "travel",
@@ -907,6 +943,7 @@ impl<'de> Deserialize<'de> for MissionStep {
                     serde_json::from_value(Value::Object(risk_map)).map_err(de::Error::custom)?;
                 let step: Step =
                     serde_json::from_value(Value::Object(step_map)).map_err(de::Error::custom)?;
+                step.validate_kite_drill_ship().map_err(de::Error::custom)?;
                 Ok(MissionStep { step, note, risk })
             }
         }
@@ -1149,8 +1186,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "kite_drill",
         executable: true,
-        fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, follow_lead?, alternate_follow_lead?, launch_s?, alternate_launch_s?, unarmed?, max_ship_mps?, cross_mps?, moves?, offline_after?, pilot?, spar?",
-        summary: "ROE-gated NPC kiting drill with Leap pulses, a move up to a listed target out of reach, lead ballistics, and player-free line checks, an attack on one player named by character number, or a spar against one player's ship, slug by slug as its pilot agrees over gmind comms",
+        fields: "weapon?, types?, ship?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, follow_lead?, alternate_follow_lead?, launch_s?, alternate_launch_s?, unarmed?, max_ship_mps?, cross_mps?, moves?, offline_after?, pilot?, spar?",
+        summary: "ROE-gated NPC kiting drill with Leap pulses, a move up to a listed target out of reach, lead ballistics, and player-free line checks, an attack on one player named by character number, an unarmed circle round one empty resting ship, or a spar against one player's ship, slug by slug as its pilot agrees over gmind comms",
     },
     StepDoc {
         kind: "weave",
@@ -1427,6 +1464,7 @@ mod tests {
                 {"do": "finish_orders"}, {"do": "cast", "point": [1, 2, 3], "along": ["Barge"]}, {"do": "scout_system"},
                 {"do": "backtrack"}, {"do": "creche_exit"}, {"do": "extract"}, {"do": "call", "command": "stop"},
                 {"do": "harvest", "kind": "Grist", "stock": 1, "yields": {"Floe": 1}}, {"do": "leap_bursts"},
+                {"do": "kite_drill", "unarmed": true, "ship": "Bench"},
             ])),
             (&[Right::LeaveSystem], json!([
                 {"do": "laid_cast", "system": "SYS-B"}, {"do": "static_cast", "target": {"type": "Torch"}},
@@ -1460,6 +1498,29 @@ mod tests {
         let attack: Step = serde_json::from_value(json!({"do": "kite_drill", "pilot": 42001})).unwrap();
         let npc: Step = serde_json::from_value(json!({"do": "kite_drill"})).unwrap();
         assert_eq!((attack.action(), npc.action()), ("attack_player", "kite_drill"));
+    }
+
+    #[test]
+    fn a_kite_drill_with_ship_requires_unarmed_and_excludes_types_in_parser() {
+        let spar = json!({"with": "mate", "pilot": "Mate", "min_hull": 1_000, "max_slug_damage": 600});
+        for bad in [
+            json!({"do": "kite_drill", "ship": "Bench"}),
+            json!({"do": "kite_drill", "ship": "Bench", "unarmed": false}),
+            json!({"do": "kite_drill", "ship": "  ", "unarmed": true}),
+            json!({"do": "kite_drill", "ship": "Bench", "unarmed": true, "types": ["Frail Mycena"]}),
+            json!({"do": "kite_drill", "ship": "Bench", "unarmed": true, "spar": spar}),
+            json!({"do": "kite_drill", "ship": "Bench", "unarmed": true, "loot_kills": true}),
+            json!({"do": "kite_drill", "ship": "Bench", "unarmed": true, "kills_wanted": {"Frail Mycena": 1}}),
+            json!({"do": "kite_drill", "ship": "Bench", "unarmed": true, "target_ball_id": "123"}),
+        ] {
+            assert!(parse_mission_values(std::slice::from_ref(&bad)).is_err(), "{bad}");
+            assert!(serde_json::from_value::<MissionStep>(bad.clone()).is_err(), "{bad}");
+        }
+        let ok = json!({"do": "kite_drill", "ship": "Bench", "unarmed": true, "moves": ["otherwise: keep 4 km, circle"]});
+        assert!(parse_mission_values(&[ok]).is_ok());
+        assert!(crate::mission::parse_mission_doc_str("mission \"Bad\"\n---\nkite_drill ship=\"Bench\"\n").is_err());
+        assert!(crate::mission::parse_mission_doc_str("mission \"Bad\"\n---\nkite_drill unarmed=true ship=\"Bench\" types=\"Frail Mycena\"\n").is_err());
+        assert!(crate::mission::parse_mission_doc_str("mission \"Ok\"\nallow scopes observe, nav, ship\nallow actions kite_drill\n---\nkite_drill unarmed=true ship=\"Bench\"\n").is_ok());
     }
 
     #[test]

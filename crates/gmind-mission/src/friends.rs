@@ -107,7 +107,7 @@ impl<'a> Friends<'a> {
 
     /// Whether `ship` is a friend's, who neither locks the ship nor has hit it in the present fight unless they spar.
     pub(crate) fn is_friend(&self, ship: &NearbyShipSummary) -> bool {
-        let hits = || self.hits.iter().any(|text| text.contains(&ship.name));
+        let hits = || !ship.name.is_empty() && self.hits.iter().any(|text| text.contains(&ship.name));
         let attacks = || ship.targeting_me || ship.attacking_me || hits();
         self.is_known(ship) && (self.limits.is_partner(ship) || !attacks())
     }

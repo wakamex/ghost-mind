@@ -1217,6 +1217,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
         "kite_drill" => {
             let mut weapon = None;
             let mut types = Vec::new();
+            let mut ship = None;
             let mut frail_only = None;
             let mut max_shots = None;
             let mut max_kills = None;
@@ -1250,6 +1251,8 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
                         .collect();
+                } else if let Some(v) = tok.strip_prefix("ship=") {
+                    ship = Some(v.to_owned());
                 } else if tok == "frail_only" {
                     frail_only = Some(true);
                 } else if let Some(v) = tok.strip_prefix("frail_only=") {
@@ -1321,9 +1324,10 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     return Err(refused_token("kite_drill", tok));
                 }
             }
-            Ok(Step::KiteDrill {
+            let step = Step::KiteDrill {
                 weapon,
                 types,
+                ship,
                 frail_only,
                 target_ball_id: None,
                 max_shots,
@@ -1351,7 +1355,9 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 watch_s,
                 pilot: None,
                 spar: None,
-            })
+            };
+            step.validate_kite_drill_ship()?;
+            Ok(step)
         }
         "extract" => {
             let mut want = None;
@@ -1578,6 +1584,7 @@ pub fn step_required_scopes(step: &Step) -> Vec<&'static str> {
             &["observe", "nav", "cargo", "industry", "ship"]
         }
         Step::Craft { .. } | Step::FinishOrders { .. } => &["observe", "nav", "cargo", "industry"],
+        Step::KiteDrill { ship: Some(_), unarmed: Some(true), .. } => &["observe", "nav", "ship"],
         Step::KiteDrill { loot_kills: Some(true), .. } => &["observe", "nav", "cargo", "ship", "combat"],
         Step::KiteDrill { .. } => &["observe", "nav", "ship", "combat"],
         Step::Weave { .. } | Step::LeapBursts { .. } => &["observe", "nav", "ship"],
@@ -2041,6 +2048,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
         Step::KiteDrill {
             weapon,
             types,
+            ship,
             frail_only,
             target_ball_id,
             max_shots,
@@ -2090,6 +2098,9 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if !types.is_empty() {
                 s.push_str(&format!(" types=\"{}\"", types.join(",")));
+            }
+            if let Some(v) = ship {
+                s.push_str(&format!(" ship=\"{v}\""));
             }
             if let Some(v) = frail_only {
                 s.push_str(&format!(" frail_only={v}"));
@@ -2863,11 +2874,14 @@ uninstall "Leap Booster"
         assert!(lacks("board_ship assembly:\"Barge 1\"", "observe, ship"));
         assert!(lacks("dock category:Station take", "observe, nav, ship"));
         assert!(!lacks("dock category:Station", "observe, nav, ship"));
-        // So does what a drill loots.
+        // So does what a drill loots, while an unarmed drill on a named ship needs only what flying needs.
         for (step, needs_more) in [("kite_drill", false), ("kite_drill loot_kills=true", true)] {
             assert_eq!(lacks(step, "observe, nav, ship, combat"), needs_more, "{step}");
             assert!(!lacks(step, "observe, nav, cargo, ship, combat"), "{step}");
         }
+        assert!(!lacks("kite_drill unarmed=true ship=\"Bench\"", "observe, nav, ship"));
+        let named_declared: Value = serde_json::from_str(&declared(r#"[{"do": "kite_drill", "unarmed": true, "ship": "Bench"}]"#)).unwrap();
+        assert_eq!(named_declared["allow"]["scopes"], serde_json::json!(["nav", "observe", "ship"]));
     }
 
     #[test]
@@ -2916,6 +2930,7 @@ uninstall "Leap Booster"
                 format!("switches the power or modules of another ship; {NOTHING}"),
             ),
             (r#"{"do": "kite_drill", "weapon": "Railgun"}"#.into(), format!("fires at raiders; {NOTHING}")),
+            (r#"{"do": "kite_drill", "unarmed": true, "ship": "Bench"}"#.into(), NOTHING.to_owned()),
             (r#"{"do": "kite_drill", "loot_kills": true}"#.into(), format!("{THROWS}; fires at raiders; {NOTHING}")),
             (call.into(), "raw calls can spend money, trade and hand over goods as far as their scopes allow".into()),
         ] {

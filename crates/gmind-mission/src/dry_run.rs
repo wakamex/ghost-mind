@@ -376,6 +376,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
         Step::KiteDrill {
             weapon,
             types,
+            ship,
             max_shots,
             offline_after,
             follow_lead,
@@ -394,6 +395,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "action": step.action(),
                 "weapon": weapon.as_ref().map_or_else(|| json!("Railgun"), |weapon| json!(weapon)),
                 "types": types,
+                "ship": ship,
                 "max_shots": max_shots.unwrap_or(5),
                 "offline_after": offline_after,
                 "follow_lead": *follow_lead == Some(true),

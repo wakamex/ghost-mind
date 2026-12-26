@@ -474,20 +474,23 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
             }
             Step::KiteDrill {
                 types,
+                ship,
                 frail_only,
-                kills_wanted,
                 target_ball_id,
+                kills_wanted,
                 cross_mps,
                 max_ship_mps,
                 pilot,
                 spar,
                 moves,
                 min_range_m,
+                max_range_m,
                 hop_trigger_m,
                 move_up_m,
                 leap_backoff,
                 room,
                 loot_kills,
+                unarmed,
                 ..
             } => {
                 if let Some(pilot_id) = *pilot {
@@ -522,6 +525,14 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                         message: format!("kite_drill with pilot {pilot_id} uses elevated action attack_player"),
                     });
                 }
+                if let Err(err) = ms.step.validate_kite_drill_ship() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "kite_drill_ship".into(),
+                        message: format!("{err:#}"),
+                    });
+                }
                 if target_ball_id.is_some() {
                     diagnostics.push(Diagnostic {
                         severity: strict_sev,
@@ -550,7 +561,27 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     Some(_) if hop_trigger_m.is_some() => Some(keeps_distance("hop_trigger_m")),
                     Some(_) if move_up_m.is_some() => Some(keeps_distance("move_up_m")),
                     Some(_) if *leap_backoff == Some(true) => Some(keeps_distance("leap_backoff")),
-                    Some(lines) => crate::exec::combat::helm::drill_strategy(lines).err().map(|error| format!("{error:#}")),
+                    Some(lines) => match crate::exec::combat::helm::drill_strategy(lines) {
+                        Err(error) => Some(format!("{error:#}")),
+                        Ok(strategy) if ship.is_some() => {
+                            let reach_m = max_range_m.unwrap_or(crate::exec::combat::DRILL_MAX_RANGE_M);
+                            strategy.rules.iter().find_map(|rule| {
+                                let ghost_world::strategy::Go::Keep(to) = rule.order.go else { return None };
+                                let metres = match to.from {
+                                    ghost_world::strategy::Base::Zero => to.plus,
+                                    ghost_world::strategy::Base::MyReach => reach_m + to.plus,
+                                    ghost_world::strategy::Base::TheirReach => f64::NAN,
+                                };
+                                (metres < crate::exec::combat::NAMED_SHIP_KEEP_MIN_M).then(|| {
+                                    format!(
+                                        "a drill on a named ship refuses keep below 1.5 km (got {:.2} km in `{rule}`)",
+                                        metres / 1_000.0
+                                    )
+                                })
+                            })
+                        }
+                        Ok(_) => None,
+                    },
                     None => None,
                 };
                 if let Some(message) = why {
@@ -558,6 +589,10 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 }
                 // Fields that the drill would take and leave unused.
                 let mut unused = Vec::new();
+                if ship.is_some() && *frail_only == Some(true) {
+                    unused.push("frail_only applies to NPC raiders, so a drill on a named ship does not use it".to_owned());
+                }
+                let _ = (types, kills_wanted, unarmed);
                 if moves.is_none() {
                     let leaps_back = hop_trigger_m.or(*min_range_m).is_some() && *leap_backoff != Some(false);
                     if hop_trigger_m.is_some() && min_range_m.is_some() {
@@ -929,7 +964,6 @@ mod tests {
         let raw = r#"[{"do": "shade"}, {"do": "rename_ship", "name": "Example"}]"#;
         assert!(lint_str(raw, LintOptions { strict: false }).diagnostics.is_empty());
     }
-
     #[test]
     fn a_pilot_drill_cannot_stand_beside_spar_or_raider_kinds_and_strict_lint_names_it_elevated() {
         let spar = r#", "spar": {"with": "peer", "pilot": "Pilot", "min_hull": 0.5, "max_slug_damage": 400}"#;
@@ -952,5 +986,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_named_ship_drill_requires_unarmed_and_refuses_keep_below_1_5_km() {
+        // Even if constructed directly without the parser, lint refuses a named ship without unarmed: true.
+        let mut armed: MissionStep = serde_json::from_str(r#"{"do": "kite_drill", "unarmed": true, "ship": "Bench"}"#).unwrap();
+        if let Step::KiteDrill { unarmed, .. } = &mut armed.step {
+            *unarmed = None;
+        }
+        let report = lint_steps(vec![armed], LintOptions { strict: true });
+        assert!(report.diagnostics.iter().any(|d| d.code == "kite_drill_ship"), "{:?}", report.diagnostics);
+
+        for (moves, errors) in [
+            (r#"["otherwise: keep 1 km, circle"]"#, 1),
+            (r#"["otherwise: keep 1.49 km, circle"]"#, 1),
+            (r#"["otherwise: keep my reach - 42 km, circle"]"#, 1),
+            (r#"["otherwise: keep 1.5 km, circle"]"#, 0),
+            (r#"["otherwise: keep 4 km, circle"]"#, 0),
+        ] {
+            let raw = format!(r#"[{{"do": "kite_drill", "unarmed": true, "ship": "Bench", "moves": {moves}}}]"#);
+            let report = lint_str(&raw, LintOptions { strict: true });
+            let found = report.diagnostics.iter().filter(|d| d.code == "kite_drill_moves").count();
+            assert_eq!((found, report.error_count()), (errors, errors), "{moves}: {:?}", report.diagnostics);
+        }
+        let frail = lint_str(r#"[{"do": "kite_drill", "unarmed": true, "ship": "Bench", "frail_only": true}]"#, LintOptions { strict: true });
+        assert!(frail.diagnostics.iter().any(|d| d.code == "kite_drill_unused"), "{:?}", frail.diagnostics);
     }
 }

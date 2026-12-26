@@ -68,6 +68,13 @@ const SLUG_REACH_M: f64 = 45_000.0;
 pub(crate) const DRILL_MAX_RANGE_M: f64 = SLUG_REACH_M - 2_000.0;
 /// How a drill tells that it found nothing to shoot at, which another try at once does not change.
 pub(crate) const NO_TARGET: &str = "no ROE-allowed NPC";
+/// How a named-ship drill tells that no matching resting ship is in view.
+pub(crate) const NO_SHIP: &str = "no resting ship named";
+/// How a named-ship drill tells that the ship(s) of that name in view cannot be used.
+pub(crate) const REFUSED_SHIP: &str = "named ship refused";
+/// Minimum distance to keep from a named resting ship, and the lowest `keep` distance that lint accepts for one.
+pub(crate) const NAMED_SHIP_MIN_M: f64 = 1_000.0;
+pub(crate) const NAMED_SHIP_KEEP_MIN_M: f64 = 1_500.0;
 /// How a drill tells that a line of its moves has made it leave, after which the escape gets the ship away.
 pub(crate) const BROKE_OFF: &str = "broke off";
 /// What a shot takes from the capacitor.
@@ -442,6 +449,8 @@ pub struct KiteDrillParams<'a> {
     pub weapon: ModuleTarget,
     /// Types of the NPC ships to shoot at. Frail Mycenas when empty.
     pub allowed_types: &'a [String],
+    /// Exact name of one empty, resting ship of our own or of a friend to fly round without firing.
+    pub ship: Option<&'a str>,
     pub target_ball_id: Option<&'a str>,
     pub max_shots: usize,
     pub max_kills: Option<u32>,
@@ -784,6 +793,72 @@ struct Drill<'a> {
     damage: f64,
     /// The most damage that one shot did.
     hardest: f64,
+    /// Whether this drill has a helm to steer once a named ship is confirmed at rest.
+    has_helm: bool,
+    /// Whether the named ship has been confirmed at rest.
+    ship_at_rest: bool,
+    /// Why the named ship in view was refused, if it was.
+    ship_refused: Option<String>,
+    /// Fallback distance and cross-speed stats from looks when flying a named ship without `moves`.
+    ship_flight: ShipFlight,
+}
+
+#[derive(Default)]
+struct ShipFlight {
+    min_distance_m: f64,
+    max_distance_m: f64,
+    cross_mps_sum: f64,
+    looks: usize,
+    within_20pct_s: f64,
+    first_m: Option<f64>,
+    last_at: Option<Instant>,
+}
+
+impl ShipFlight {
+    fn record(&mut self, asked: Instant, distance_m: f64, cross_mps: f64) {
+        if self.looks == 0 {
+            self.min_distance_m = distance_m;
+            self.max_distance_m = distance_m;
+            self.first_m = Some(distance_m);
+        } else {
+            self.min_distance_m = self.min_distance_m.min(distance_m);
+            self.max_distance_m = self.max_distance_m.max(distance_m);
+            if let (Some(last), Some(first_m)) = (self.last_at, self.first_m)
+                && first_m > 0.0
+                && (distance_m - first_m).abs() <= 0.20 * first_m
+            {
+                self.within_20pct_s += asked.saturating_duration_since(last).as_secs_f64();
+            }
+        }
+        self.cross_mps_sum += cross_mps;
+        self.looks += 1;
+        self.last_at = Some(asked);
+    }
+
+    fn summary(&self) -> Option<(f64, f64, f64, f64)> {
+        (self.looks > 0).then(|| (self.min_distance_m, self.max_distance_m, self.cross_mps_sum / self.looks as f64, self.within_20pct_s))
+    }
+}
+
+/// Aggregates least/greatest distance, mean cross speed, and seconds within 20% from `drill_moved` records.
+fn moved_summary(records: &[Value]) -> Option<(f64, f64, f64, f64)> {
+    let mut min_m = f64::INFINITY;
+    let mut max_m = 0.0_f64;
+    let mut cross_sum = 0.0;
+    let mut looks = 0usize;
+    let mut within_s = 0.0;
+    for rec in records {
+        let Some(n) = rec["looks"].as_u64().filter(|&n| n > 0) else { continue };
+        let Some(least) = rec["distance_m"]["least"].as_f64() else { continue };
+        let Some(most) = rec["distance_m"]["most"].as_f64() else { continue };
+        let mean_cross = rec["mean_cross_mps"].as_f64().unwrap_or(0.0);
+        min_m = min_m.min(least);
+        max_m = max_m.max(most);
+        cross_sum += mean_cross * n as f64;
+        looks += n as usize;
+        within_s += rec["within_20pct_s"].as_f64().unwrap_or(0.0);
+    }
+    (looks > 0).then(|| (min_m, max_m, cross_sum / looks as f64, within_s))
 }
 
 /// Executes `Step::KiteDrill`: brings the weapon online, shoots at one allowed NPC ship after the other
@@ -810,24 +885,56 @@ pub async fn execute_kite_drill(
     }
     let params = &params;
     let frail = ["Frail Mycena".to_owned()];
-    let fitted = resolve_modules(client, &params.weapon).await.context("kite_drill weapon not fitted")?;
-    // Every gun of the name that is online, or else the first, which the drill switches on. The others join it once
-    // they come online, as one does that a mission switched on just before. A spar fires one.
-    let (mut online, mut idle): (Vec<_>, Vec<_>) = fitted.into_iter().partition(|module| module.online);
-    if online.is_empty() && !idle.is_empty() {
-        online.push(idle.remove(0));
+    if let Some(name) = params.ship {
+        anyhow::ensure!(!name.trim().is_empty(), "kite_drill ship must not be empty");
+        anyhow::ensure!(params.unarmed, "kite_drill with ship requires unarmed: true");
+        anyhow::ensure!(params.allowed_types.is_empty(), "kite_drill cannot set both ship and types");
+        anyhow::ensure!(params.spar.is_none(), "kite_drill cannot set both ship and spar");
+        anyhow::ensure!(!params.loot_kills, "kite_drill with ship cannot set loot_kills");
+        anyhow::ensure!(params.kills_wanted.is_empty(), "kite_drill with ship cannot set kills_wanted");
+        anyhow::ensure!(params.target_ball_id.is_none(), "kite_drill cannot set both ship and target_ball_id");
     }
-    if params.spar.is_some() {
-        (online, idle) = (online.into_iter().take(1).collect(), Vec::new());
+    let (weapons, idle) = if params.ship.is_some() {
+        let virtual_gun = ResolvedModule {
+            module_id: Value::Null,
+            type_name: "unarmed".into(),
+            group_name: String::new(),
+            online: false,
+        };
+        (vec![Weapon::new(virtual_gun)], Vec::new())
+    } else {
+        let fitted = resolve_modules(client, &params.weapon).await.context("kite_drill weapon not fitted")?;
+        // Every gun of the name that is online, or else the first, which the drill switches on. The others join it once
+        // they come online, as one does that a mission switched on just before. A spar fires one.
+        let (mut online, mut idle): (Vec<_>, Vec<_>) = fitted.into_iter().partition(|module| module.online);
+        if online.is_empty() && !idle.is_empty() {
+            online.push(idle.remove(0));
+        }
+        if params.spar.is_some() {
+            (online, idle) = (online.into_iter().take(1).collect(), Vec::new());
+        }
+        (online.into_iter().map(Weapon::new).collect(), idle)
+    };
+    if params.ship.is_some()
+        && ctx.limits.self_character_id.is_none()
+        && let Ok(sheet) = client.call("get_character_sheet", json!({})).await
+    {
+        ctx.limits.self_character_id = character_id(&sheet["character_id"]);
     }
-    let weapons: Vec<Weapon> = online.into_iter().map(Weapon::new).collect();
     let eyes = Eyes::default();
     let link = client.beside().await.ok();
     let mut helm = match &params.moves {
-        Some(moves) => Some(helm_for(client, moves.clone(), params.max_range_m, link.is_some()).await?),
+        Some(moves) => {
+            let (mut h, hlink) = helm_for(client, moves.clone(), params.max_range_m, link.is_some()).await?;
+            if params.ship.is_some() {
+                h.set_min_distance(NAMED_SHIP_MIN_M);
+            }
+            Some((h, hlink))
+        }
         None => None,
     };
-    eyes.steers.set(helm.is_some());
+    let has_helm = helm.is_some();
+    eyes.steers.set(has_helm && params.ship.is_none());
     let mut drill = Drill {
         params,
         allowed_types: if params.pilot.is_some() || params.spar.is_some() {
@@ -900,6 +1007,10 @@ pub async fn execute_kite_drill(
         dropped: Vec::new(),
         damage: 0.0,
         hardest: 0.0,
+        has_helm,
+        ship_at_rest: false,
+        ship_refused: None,
+        ship_flight: ShipFlight::default(),
     };
     if let Some(ref id) = drill.pilot_ship {
         ctx.limits.spars_with = Some(id.clone());
@@ -907,16 +1018,17 @@ pub async fn execute_kite_drill(
     }
     let flown = async {
         match &params.spar {
-            Some(spar) => drill.spar(client, spar, ctx).await,
-            None => drill.run(client, ctx).await,
+            Some(spar) => on_heap(|| drill.spar(client, spar, ctx)).await,
+            None => on_heap(|| drill.run(client, ctx)).await,
         }
     };
-    let ended = eyes.look_during(link, helm.as_mut(), flown).await;
+    let ended = on_heap(|| eyes.look_during(link, helm.as_mut(), flown)).await;
     // On the drill's own connection, which no order of the helm may have been cut off on.
     if let Some((helm, _)) = helm.as_mut() {
         helm.let_go(client).await;
         eyes.moved.borrow_mut().append(&mut helm.records);
     }
+    let circle_stats = params.ship.and_then(|_| moved_summary(&eyes.moved.borrow()).or_else(|| drill.ship_flight.summary()));
     drill.log_moved(ctx);
     if params.pilot.is_some() {
         ctx.limits.spars_with = None;
@@ -947,7 +1059,7 @@ pub async fn execute_kite_drill(
     }
     let mut summary = json!({
         "weapon": drill.weapon,
-        "guns": drill.weapons.len(),
+        "guns": if params.ship.is_some() { 0 } else { drill.weapons.len() },
         "shots_fired": drill.shots,
         "hits": drill.hits,
         "first_shot_ms": drill.first_shot_ms,
@@ -964,6 +1076,15 @@ pub async fn execute_kite_drill(
     });
     if params.unarmed {
         summary["unarmed"] = json!(true);
+    }
+    if let Some(ship) = params.ship {
+        summary["ship"] = json!(ship);
+        if let Some((min_distance_m, max_distance_m, mean_cross_mps, within_20pct_s)) = circle_stats {
+            summary["min_distance_m"] = json!(min_distance_m);
+            summary["max_distance_m"] = json!(max_distance_m);
+            summary["mean_cross_mps"] = json!(mean_cross_mps);
+            summary["within_20pct_s"] = json!(within_20pct_s);
+        }
     }
     if !params.kills_wanted.is_empty() {
         summary["kills_wanted"] = json!(drill.still_wanted);
@@ -1028,7 +1149,7 @@ impl Drill<'_> {
         ctx: &mut ExecContext<'_>,
     ) -> Result<String> {
         let mut pending = Vec::new();
-        let ended = self.shoot(client, &mut pending, ctx).await.map(|why| self.broke_off(ctx).unwrap_or(why));
+        let ended = on_heap(|| self.shoot(client, &mut pending, ctx)).await.map(|why| self.broke_off(ctx).unwrap_or(why));
         self.log_rest(client, &mut pending, ended.is_ok(), ctx).await;
         ended
     }
@@ -1049,7 +1170,7 @@ impl Drill<'_> {
         if let Some(kept) = so_far.as_object_mut() {
             kept.remove("spars_with");
         }
-        if !id.is_empty() {
+        if self.params.ship.is_none() && !id.is_empty() {
             if !so_far.is_object() {
                 so_far = json!({});
             }
@@ -1059,6 +1180,14 @@ impl Drill<'_> {
         let record = json!({"target_ball_id": id, "line": line, "distance_m": distance_m.round()});
         ctx.options.log_decision("drill_break_off", record);
         format!("{BROKE_OFF} from {id} by its moves: {line}")
+    }
+
+    fn refuse_ship(&mut self, why: String) {
+        self.ship_refused.get_or_insert(why);
+        self.ship_at_rest = false;
+        self.target = None;
+        self.eyes.steers.set(false);
+        self.eyes.watch(None);
     }
 
     /// Shoots until there is a reason to end, which it returns. `pending` holds the shots whose records it has not logged.
@@ -1076,7 +1205,7 @@ impl Drill<'_> {
             if let Some(why) = self.broke_off(ctx) {
                 return Ok(why);
             }
-            let settled = self.settle(client, pending, ctx).await?;
+            let settled = on_heap(|| self.settle(client, pending, ctx)).await?;
             if let Some(why) = self.broke_off(ctx) {
                 return Ok(why);
             }
@@ -1084,6 +1213,12 @@ impl Drill<'_> {
                 return Ok(format!("the {weapon} stays \"{why}\""));
             }
             if let Some(why) = self.pilot_ended.take() {
+                return Ok(why);
+            }
+            if let Some(why) = self.ship_refused.take() {
+                self.eyes.steers.set(false);
+                self.eyes.watch(None);
+                self.eyes.let_go_first().await;
                 return Ok(why);
             }
             if let Some(id) = self.yields_to.take() {
@@ -1113,7 +1248,7 @@ impl Drill<'_> {
                 let label = ship_type_label(ship).unwrap_or("another ship");
                 return Ok(format!("{label} within {:.0} km", near / 1000.0));
             }
-            if self.leap_out(client, ctx).await? {
+            if self.params.ship.is_none() && self.leap_out(client, ctx).await? {
                 continue;
             }
             let is_doubted = |ball_id: &Value| self.doubted.as_ref() == Some(ball_id);
@@ -1140,7 +1275,9 @@ impl Drill<'_> {
                     }
                     return Ok(format!("line blocked by {what}"));
                 }
-                if let Some((from_m, point)) = self.plan_move_up(client, ctx).await {
+                if self.params.ship.is_none()
+                    && let Some((from_m, point)) = self.plan_move_up(client, ctx).await
+                {
                     self.move_up(client, from_m, point, ctx).await?;
                     continue;
                 }
@@ -1151,6 +1288,9 @@ impl Drill<'_> {
                 let reach_km = self.params.max_range_m / 1000.0;
                 if let Some(pilot_id) = self.params.pilot {
                     return Ok(format!("pilot {pilot_id} is not within {reach_km:.0} km"));
+                }
+                if let Some(name) = self.params.ship {
+                    return Ok(format!("{NO_SHIP} \"{name}\" within {reach_km:.0} km"));
                 }
                 let types: Vec<_> = self.allowed_types.iter().filter(|kind| self.wants_kind(kind)).collect();
                 return Ok(format!("{NO_TARGET} {types:?} within {reach_km:.0} km"));
@@ -1185,7 +1325,7 @@ impl Drill<'_> {
             // the game no longer lists.
             let sight = if self.listed_at.is_none_or(|at| at.elapsed() >= LOOK) {
                 let aimed_at = self.target.as_ref().map(|target| target["ball_id"].clone());
-                self.look(client, ctx).await?;
+                on_heap(|| self.look(client, ctx)).await?;
                 if let Some(why) = self.pilot_ended.take() {
                     return Ok(why);
                 }
@@ -1200,27 +1340,29 @@ impl Drill<'_> {
             } else {
                 sight
             };
-            let Some(ways) = self.ways(&sight) else {
-                let why = if sight.course.is_some() { "the target is too fast to hit" } else { "the target's course is not known" };
-                return Ok(why.into());
-            };
-            match self.passes_players(client, &ways).await {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(why) => return Ok(why),
-            }
-            let ball_id = self.target.as_ref().map_or(Value::Null, |target| target["ball_id"].clone());
-            if let Some(what) = slug_blocker(&sight, ctx.options) {
-                self.block(ball_id, what, ctx);
-                continue;
-            }
-            if let Some(what) = blocker(client, &ball_id, norm(sub(sight.target, sight.ship))).await {
-                self.block(ball_id, what, ctx);
-                continue;
-            }
-            let stands = sight.course.is_some_and(|course| norm(course.velocity) < STILL_MPS);
-            if stands && !self.quoted.contains(&ball_id) {
-                self.quote_line(client, ball_id, &sight, ctx).await;
+            if self.params.ship.is_none() {
+                let Some(ways) = self.ways(&sight) else {
+                    let why = if sight.course.is_some() { "the target is too fast to hit" } else { "the target's course is not known" };
+                    return Ok(why.into());
+                };
+                match self.passes_players(client, &ways).await {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(why) => return Ok(why),
+                }
+                let ball_id = self.target.as_ref().map_or(Value::Null, |target| target["ball_id"].clone());
+                if let Some(what) = slug_blocker(&sight, ctx.options) {
+                    self.block(ball_id, what, ctx);
+                    continue;
+                }
+                if let Some(what) = blocker(client, &ball_id, norm(sub(sight.target, sight.ship))).await {
+                    self.block(ball_id, what, ctx);
+                    continue;
+                }
+                let stands = sight.course.is_some_and(|course| norm(course.velocity) < STILL_MPS);
+                if stands && !self.quoted.contains(&ball_id) {
+                    self.quote_line(client, ball_id, &sight, ctx).await;
+                }
             }
             if let Some(why) = self.broke_off(ctx) {
                 return Ok(why);
@@ -1273,13 +1415,14 @@ impl Drill<'_> {
         loop {
             self.take_in();
             self.log_moved(ctx);
-            if self.eyes.breaks_off.borrow().is_some() {
+            if self.ship_refused.is_some() || self.eyes.breaks_off.borrow().is_some() {
                 return Ok(None);
             }
             if looked.is_none_or(|at| at.elapsed() >= LOOK) {
-                self.look(client, ctx).await?;
+                on_heap(|| self.look(client, ctx)).await?;
                 looked = Some(Instant::now());
                 if self.yields_to.is_some()
+                    || self.ship_refused.is_some()
                     || self.eyes.breaks_off.borrow().is_some()
                     || self.pilot_ended.is_some()
                     || self.params.pilot.is_some() && self.target.is_none() && self.watch_from.elapsed() >= self.params.watch
@@ -1459,8 +1602,10 @@ impl Drill<'_> {
             return Ok(());
         }
         // Its targets may attack the ship, so what is told of that calls for no escape after the drill. The target of a
-        // spar or pilot attack is left to the loop.
-        if let Some(signals) = options.signals.as_ref().filter(|_| self.params.spar.is_none() && self.params.pilot.is_none()) {
+        // spar, pilot attack, or a named resting ship is left to the loop.
+        if let Some(signals) = options.signals.as_ref().filter(|_| {
+            self.params.spar.is_none() && self.params.pilot.is_none() && self.params.ship.is_none()
+        }) {
             signals.take_under_fire();
             signals.take_locked();
         }
@@ -1470,7 +1615,7 @@ impl Drill<'_> {
         let asked = Instant::now();
         let (snap, [state, mut ships], mut way) = read_safety_snapshot_with(client, &ctx.limits, &also).await?;
         let mut without_targets = snap.clone();
-        if !self.params.break_on_lock {
+        if !self.params.break_on_lock && self.params.ship.is_none() {
             let is_target = |ship: &NearbyShipSummary| {
                 ship.npc && is_one_of(&ship.type_name, self.allowed_types)
             };
@@ -1484,6 +1629,7 @@ impl Drill<'_> {
         ctx.baseline_hull_damage = ctx.baseline_hull_damage.min(snap.hull_damage);
         self.capacitor_mj = snap.capacitor;
         self.slow_since = (snap.speed <= CRUISE_MPS).then(|| self.slow_since.unwrap_or_else(Instant::now));
+        let own_ball_id = snap.ship_ball_id.clone();
         self.snapshot = Some(snap);
 
         let raw_ships = ships["ships"].as_array().cloned().unwrap_or_default();
@@ -1518,14 +1664,19 @@ impl Drill<'_> {
 
         recall(client, &mut ships);
         // A target that the game no longer lists may have been destroyed by a slug that the drill has judged already.
-        if let Some(now) = ships["ships"].as_array() {
+        if self.params.ship.is_none()
+            && let Some(now) = ships["ships"].as_array()
+        {
             let reach_m = self.params.max_range_m;
             let lists = |ship: &&Value| now.iter().any(|listed| listed["ball_id"] == ship["ball_id"]);
             let gone: Vec<Value> = self.raiders.iter().filter(|ship| within(ship, reach_m) && !lists(ship)).cloned().collect();
             self.dropped.extend(gone);
             self.listed_at = Some(Instant::now());
+        } else if ships["ships"].is_array() {
+            self.listed_at = Some(Instant::now());
         }
         let recalled = ships["ships"].as_array().cloned().unwrap_or_default();
+        let friends = Friends::of(client, &ctx.limits);
         // In a pilot drill target identification uses raw ships (never recalled pilot_id), while non-targets use
         // recalled ships so a friend or NPC whose details drop for one look does not land in `others`.
         let (raiders, others): (Vec<_>, Vec<_>) = if let Some(pilot_id) = self.params.pilot {
@@ -1536,6 +1687,55 @@ impl Drill<'_> {
             };
             let others: Vec<_> = recalled.into_iter().filter(|ship| !is_pilot_ship(ship)).collect();
             (raiders, others)
+        } else if let Some(name) = self.params.ship {
+            let is_named = |ship: &Value| {
+                let not_self = own_ball_id.as_deref().is_none_or(|id| ball_id_text(&ship["ball_id"]).as_deref() != Some(id));
+                not_self && ship["name"].as_str() == Some(name)
+            };
+            let (matched, rest): (Vec<_>, Vec<_>) = recalled.into_iter().partition(is_named);
+            match matched.len() {
+                0 => {
+                    self.ship_at_rest = false;
+                    self.eyes.steers.set(false);
+                    (Vec::new(), rest)
+                }
+                1 => {
+                    let ship = matched.into_iter().next().unwrap();
+                    let me = ctx.limits.self_character_id.or_else(|| {
+                        character_id(&state["character_id"]).or_else(|| character_id(&state["owner_id"]))
+                    });
+                    let owner_id = character_id(&ship["owner_id"]).filter(|&id| id != 0);
+                    let is_own = me.is_some() && owner_id == me;
+                    let mut owner = NearbyShipSummary::read(&ship);
+                    owner.pilot_id = owner_id;
+                    owner.name = ship["owner_name"].as_str().map(str::trim).unwrap_or("").to_owned();
+                    let is_friend = friends.is_friend(&owner);
+                    let has_pilot = character_id(&ship["pilot_id"]).is_some() || !is_blank_field(&ship, "pilot_name");
+                    if ship["npc"] == true {
+                        self.refuse_ship(format!("{REFUSED_SHIP}: \"{name}\" is an NPC ship"));
+                        (Vec::new(), rest)
+                    } else if has_pilot {
+                        self.refuse_ship(format!("{REFUSED_SHIP}: ship \"{name}\" has a pilot aboard"));
+                        (Vec::new(), rest)
+                    } else if !(is_own || is_friend) {
+                        self.refuse_ship(format!("{REFUSED_SHIP}: ship \"{name}\" belongs to a stranger"));
+                        (Vec::new(), rest)
+                    } else if ship["speed"].as_f64().is_some_and(|mps| mps >= STILL_MPS) {
+                        self.refuse_ship(format!("{REFUSED_SHIP}: ship \"{name}\" is moving"));
+                        (Vec::new(), rest)
+                    } else {
+                        if ship["speed"].as_f64().is_some() {
+                            self.ship_at_rest = true;
+                            self.eyes.steers.set(self.has_helm);
+                        }
+                        (vec![ship], rest)
+                    }
+                }
+                n => {
+                    self.refuse_ship(format!("{REFUSED_SHIP}: {n} ships named \"{name}\" in view"));
+                    (Vec::new(), rest)
+                }
+            }
         } else {
             // In a spar the ship of the target's pilot is no stranger, but only the one that they agreed for is a target.
             let is_target = |ship: &Value| match &self.params.spar {
@@ -1544,7 +1744,6 @@ impl Drill<'_> {
             };
             recalled.into_iter().partition(is_target)
         };
-        let friends = Friends::of(client, &options.limits);
         let is_friend = |ship: &Value| friends.is_friend(&NearbyShipSummary::read(ship));
         (self.friends, self.others) = others.into_iter().partition(is_friend);
         let players = self.players();
@@ -1554,6 +1753,7 @@ impl Drill<'_> {
         let reach_m = self.params.max_range_m;
         let is_wanted = |ship: &Value| match self.params.spar {
             Some(_) => self.spar_ship.as_ref().is_some_and(|id| ship["ball_id"] == *id),
+            None if self.params.ship.is_some() => true,
             None => self.is_wanted(ship),
         };
         let in_reach = |ship: &&Value| within(ship, reach_m) && is_wanted(ship);
@@ -1969,6 +2169,7 @@ impl Drill<'_> {
     fn has_looked_enough(&self) -> bool {
         match &self.target {
             Some(_) if self.ship_mps > self.params.max_ship_mps => false,
+            Some(_) if self.params.ship.is_some() && !self.ship_at_rest => false,
             Some(_) => self.track.knows_course() && self.track.tells_turn(),
             None => self.params.pilot.is_some() || self.slow_since.is_some_and(|since| since.elapsed() >= SHIPS_LISTED),
         }
@@ -2081,6 +2282,22 @@ impl Drill<'_> {
         self.ship_mps = norm(sight.ship_velocity);
         if let Some(velocity) = sight.target_velocity() {
             self.eyes.target_velocity.set(velocity);
+        }
+        if let Some(name) = self.params.ship {
+            let to_target = sub(sight.target, sight.ship);
+            let distance_m = norm(to_target);
+            let line = normalize(to_target).unwrap_or([1.0, 0.0, 0.0]);
+            let rel = sub(sight.ship_velocity, sight.target_velocity().unwrap_or([0.0; 3]));
+            let cross_mps = norm(sub(rel, scale(line, dot(rel, line))));
+            self.ship_flight.record(asked, distance_m, cross_mps);
+            if let Some(course) = sight.course {
+                if norm(course.velocity) >= STILL_MPS {
+                    self.refuse_ship(format!("{REFUSED_SHIP}: ship \"{name}\" is moving"));
+                } else if !self.ship_at_rest {
+                    self.ship_at_rest = true;
+                    self.eyes.steers.set(self.has_helm);
+                }
+            }
         }
         Some(sight)
     }
@@ -2339,16 +2556,22 @@ impl Drill<'_> {
             }
         }
         let weapon = &mut self.weapons[gun];
-        if weapon.slugs.is_none() {
+        if !self.params.unarmed && weapon.slugs.is_none() {
             weapon.slugs = charges(client, &weapon.module.module_id).await.map(|charges| count(&charges));
         }
         let clear_of: Vec<Value> = self.others.iter().chain(&self.friends).cloned().collect();
         // What the game tells from here on is of this slug or a later one.
-        let after = messages(client).await.map(|told| told.last().and_then(|m| m["time"].as_f64()).unwrap_or(0.0));
+        let after = if self.params.ship.is_some() {
+            None
+        } else {
+            messages(client).await.map(|told| told.last().and_then(|m| m["time"].as_f64()).unwrap_or(0.0))
+        };
         // The slug aims by a look of this moment, as the questions since the drill's last look can take half a second, and
         // its way keeps clear of where the players' ships will be as it flies past them, by their courses up to that look.
         let sight = self.sight(client).await?;
-        if !self.ways(&sight).is_some_and(|ways| self.passers.clear_of(&ways, &clear_of) == Some(true)) {
+        if self.params.ship.is_none()
+            && !self.ways(&sight).is_some_and(|ways| self.passers.clear_of(&ways, &clear_of) == Some(true))
+        {
             return None;
         }
         let shot = self.fire_gun(client, gun, &target, sight, after, &clear_of).await?;
@@ -2562,7 +2785,11 @@ impl Drill<'_> {
         // A drill can end while its slug is on its way, and then what the slug did is not known.
         let known = told.is_some() || shot.is_due();
         let weapon = &mut self.weapons[shot.gun];
-        let left = charges(client, &weapon.module.module_id).await.map(|charges| count(&charges));
+        let left = if self.params.unarmed {
+            None
+        } else {
+            charges(client, &weapon.module.module_id).await.map(|charges| count(&charges))
+        };
         // The slugs that a gun loads may show nowhere until they are in. A count from then would make its next shot
         // look as if no slug left.
         weapon.slugs = left.filter(|_| !weapon.loading);
@@ -2574,11 +2801,15 @@ impl Drill<'_> {
         let told = told.unwrap_or_default();
         let (hit, damage) = (told["hit"] == true, told["damage"].as_f64().unwrap_or(0.0));
         let ball_id = &shot.target["ball_id"];
-        let ships = client.call("list_ships", json!({})).await.unwrap_or_default();
-        let gone = ships["ships"].as_array().is_some_and(|s| s.iter().all(|s| s["ball_id"] != *ball_id));
+        let gone = if self.params.unarmed {
+            false
+        } else {
+            let ships = client.call("list_ships", json!({})).await.unwrap_or_default();
+            ships["ships"].as_array().is_some_and(|s| s.iter().all(|s| s["ball_id"] != *ball_id))
+        };
         // Two slugs that both hit a target that the second destroys may both be judged once it is gone, and the first
         // takes the kill.
-        let kill = !self.killed.contains(ball_id) && (told["kill"] == true || (stayed && hit && gone));
+        let kill = !self.params.unarmed && !self.killed.contains(ball_id) && (told["kill"] == true || (stayed && hit && gone));
         self.shots += 1;
         self.hits += usize::from(hit);
         self.misses += usize::from(known && !hit);
@@ -3915,10 +4146,14 @@ mod tests {
         let missed = shots.iter().filter(|shot| shot["hit"] == false).count();
         assert_eq!(ends[0]["payload"]["misses"], missed);
         let guns = [&game.gun, &game.second_gun].map(|gun| gun.as_ref().map_or(0, |gun| gun.shots.len()));
-        assert_eq!(guns.iter().sum::<usize>(), shots.len(), "{out:?}");
-        // A test with two guns sees for itself which the drill switched off.
-        if game.second_gun.is_none() {
-            assert!(game.gun.as_ref().unwrap().offline_s.is_finite(), "{out:?}");
+        if fields["unarmed"] == true {
+            assert_eq!(guns.iter().sum::<usize>(), 0, "{out:?}");
+        } else {
+            assert_eq!(guns.iter().sum::<usize>(), shots.len(), "{out:?}");
+            // A test with two guns sees for itself which the drill switched off.
+            if game.second_gun.is_none() {
+                assert!(game.gun.as_ref().unwrap().offline_s.is_finite(), "{out:?}");
+            }
         }
         (out, shots, lines)
     }
@@ -6286,5 +6521,159 @@ mod tests {
         assert!(err.contains("empty hull"), "{err}");
         assert_eq!(game.calls.get("fire_weapon"), None);
         assert_eq!(game.calls.get("load_charge"), None);
+    }
+
+
+    /// A ship in shade beside an empty resting hull `"Bench"` owned by `owner` at `offset` moving at `velocity`.
+    fn bench_game(owner: &'static str, offset: Vec3, velocity: Vec3) -> LeapGame {
+        let mut game = by_rules(LeapGame::new(SHIP, [0.0; 3], 0.0));
+        game.rock = Some((sub(SHIP, [90_000.0, 0.0, 0.0]), 60_000.0));
+        game.order_s = 0.005;
+        game.players = vec![("hull-1", add(SHIP, offset), velocity)];
+        game.called = vec![("hull-1", "Bench")];
+        game.owned = vec![("hull-1", owner)];
+        game.adrift = vec!["hull-1"];
+        game
+    }
+
+    fn friend_options(name: &str) -> RunOptions {
+        let overlay: LocalOverlay = toml::from_str(&format!("[[pilot_profiles]]\nname = \"{name}\"\ntier = \"friend\"\n")).unwrap();
+        RunOptions::by(overlay)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unarmed_drill_circles_a_resting_friend_or_own_ship_for_60_s_without_weapon_orders() {
+        use crate::exec::leap_game::pilot_id;
+        for (label, owner, options, with_gun) in [
+            ("friend", "Pal", friend_options("Pal"), true),
+            (
+                "own",
+                "SelfPilot",
+                RunOptions {
+                    limits: SafetyLimits { self_character_id: Some(pilot_id("SelfPilot")), ..SafetyLimits::default() },
+                    ..RunOptions::default()
+                },
+                false,
+            ),
+        ] {
+            let mut game = bench_game(owner, [0.0, 0.0, 4_000.0], [0.0; 3]);
+            if with_gun {
+                game.gun = Some(Gun::default());
+            }
+            let fields = json!({
+                "unarmed": true,
+                "ship": "Bench",
+                "max_shots": 30,
+                "moves": ["otherwise: keep 4 km, circle"],
+            });
+            let (out, shots, log) = drill_and_log(&mut game, fields, options).await;
+            let out = out.unwrap_or_else(|err| panic!("{label}: {err:#}"));
+            assert_eq!(out["ended"], "all shots fired", "{label}: {out}");
+            assert_eq!((&out["unarmed"], &out["ship"], &out["guns"], shots.len()), (&json!(true), &json!("Bench"), &json!(0), 30), "{label}: {out}");
+            let moved = decisions(&log, "drill_moved");
+            assert_eq!(moved.len(), 1, "{label}");
+            let flown_s = moved[0]["flown_s"].as_f64().unwrap();
+            assert!(flown_s >= 60.0, "{label}: only flew {flown_s:.1} s");
+            let min_m = out["min_distance_m"].as_f64().unwrap();
+            let max_m = out["max_distance_m"].as_f64().unwrap();
+            let cross_mps = out["mean_cross_mps"].as_f64().unwrap();
+            let within_s = out["within_20pct_s"].as_f64().unwrap();
+            assert!(min_m >= NAMED_SHIP_MIN_M && max_m < 8_000.0, "{label}: {min_m:.0}..{max_m:.0} m");
+            assert!(cross_mps > 500.0 && within_s > 0.0, "{label}: cross={cross_mps:.0} m/s within={within_s:.1} s");
+            for cmd in ["fire_weapon", "aim_weapon", "load_charge", "list_charges", "set_module_online"] {
+                assert_eq!(game.calls.get(cmd), None, "{label}: unexpected weapon call {cmd}");
+            }
+            assert!(game.assisted && (game.pitch, game.yaw) == (0.0, 0.0) && !game.leaping(), "{label}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_named_ship_drill_never_comes_nearer_than_1_km_and_leave_sets_no_breaks_off_from() {
+        // Even with moves that try to close straight into the hull, the 1 km guard holds.
+        let mut game = bench_game("Pal", [0.0, 0.0, 4_000.0], [0.0; 3]);
+        let fields = json!({
+            "unarmed": true,
+            "ship": "Bench",
+            "max_shots": 12,
+            "moves": ["otherwise: close to 0 km"],
+        });
+        let (out, _, _) = drill_and_log(&mut game, fields, friend_options("Pal")).await;
+        let out = out.unwrap();
+        let min_m = out["min_distance_m"].as_f64().unwrap();
+        assert!(min_m >= NAMED_SHIP_MIN_M, "came within {min_m:.0} m");
+
+        // A leave rule ends the drill cleanly without setting breaks_off_from.
+        let mut game = bench_game("Pal", [0.0, 0.0, 4_000.0], [0.0; 3]);
+        let options = friend_options("Pal");
+        let progress = Arc::clone(&options.progress);
+        let fields = json!({
+            "unarmed": true,
+            "ship": "Bench",
+            "max_shots": 30,
+            "moves": ["when time > 5 s: leave", "otherwise: keep 4 km, circle"],
+        });
+        let (out, _, _) = drill_and_log(&mut game, fields, options).await;
+        assert!(out.unwrap()["ended"].as_str().unwrap().starts_with(BROKE_OFF));
+        assert!(progress.value().get("breaks_off_from").is_none(), "{}", progress.value());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_named_ship_drill_refuses_armed_stranger_piloted_moving_duplicate_and_missing_ships() {
+        // Runner refuses an armed step even when constructed directly in Rust.
+        let mut armed: crate::step::MissionStep = serde_json::from_str(r#"{"do": "kite_drill", "unarmed": true, "ship": "Bench"}"#).unwrap();
+        if let crate::step::Step::KiteDrill { unarmed, .. } = &mut armed.step {
+            *unarmed = None;
+        }
+        let mut game = bench_game("Pal", [0.0, 0.0, 4_000.0], [0.0; 3]);
+        game.gun = Some(Gun::default());
+        let options = friend_options("Pal");
+        let err = game.share(async |mut link| execute_step(&mut link, &armed.step, 0.0, &options).await).await.unwrap_err();
+        assert!(format!("{err:#}").contains("unarmed: true"), "{err:#}");
+        for cmd in ["fire_weapon", "aim_weapon", "load_charge", "list_charges", "set_module_online"] {
+            assert_eq!(game.calls.get(cmd), None, "armed refusal sent {cmd}");
+        }
+
+        let base_fields = json!({
+            "unarmed": true,
+            "ship": "Bench",
+            "max_shots": 4,
+            "moves": ["otherwise: keep 4 km, circle"],
+        });
+
+        // Stranger's empty resting ship.
+        let mut stranger = bench_game("Stranger", [0.0, 0.0, 4_000.0], [0.0; 3]);
+        let (out, shots) = drill(&mut stranger, base_fields.clone(), friend_options("Pal")).await;
+        let err = format!("{:#}", out.unwrap_err());
+        assert!(shots.is_empty() && err.contains("stranger"), "{err}");
+
+        // Friend's ship with a pilot aboard.
+        let mut piloted = bench_game("Pal", [0.0, 0.0, 4_000.0], [0.0; 3]);
+        piloted.adrift.clear();
+        let (out, shots) = drill(&mut piloted, base_fields.clone(), friend_options("Pal")).await;
+        let err = format!("{:#}", out.unwrap_err());
+        assert!(shots.is_empty() && err.contains("pilot aboard"), "{err}");
+
+        // Friend's empty ship that moves.
+        let mut moving = bench_game("Pal", [0.0, 0.0, 4_000.0], [20.0, 0.0, 0.0]);
+        let (out, shots) = drill(&mut moving, base_fields.clone(), friend_options("Pal")).await;
+        let err = format!("{:#}", out.unwrap_err());
+        assert!(shots.is_empty() && err.contains("is moving") && moving.engaged.is_empty(), "{err}");
+
+        // Two empty resting friend ships of the same name.
+        let mut dup = bench_game("Pal", [0.0, 0.0, 4_000.0], [0.0; 3]);
+        dup.players.push(("hull-2", add(SHIP, [0.0, 4_000.0, 0.0]), [0.0; 3]));
+        dup.called.push(("hull-2", "Bench"));
+        dup.owned.push(("hull-2", "Pal"));
+        dup.adrift.push("hull-2");
+        let (out, shots) = drill(&mut dup, base_fields.clone(), friend_options("Pal")).await;
+        let err = format!("{:#}", out.unwrap_err());
+        assert!(shots.is_empty() && err.contains("2 ships named \"Bench\""), "{err}");
+
+        // None in view.
+        let mut none = bench_game("Pal", [0.0, 0.0, 4_000.0], [0.0; 3]);
+        none.players.clear();
+        let (out, shots) = drill(&mut none, base_fields, friend_options("Pal")).await;
+        let err = format!("{:#}", out.unwrap_err());
+        assert!(shots.is_empty() && err.contains(NO_SHIP), "{err}");
     }
 }

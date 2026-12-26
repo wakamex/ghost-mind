@@ -33,7 +33,7 @@ use crate::duel::{DuelAssessment, DuelPolicy, InFightLensTracker, WhenAttacked};
 use crate::exec::Progress;
 use crate::exec::cast::CAUGHT_BY_OTHERS;
 use crate::exec::combat::helm::{self, Helm};
-use crate::exec::combat::{FightMoves, FightTrack, NO_TARGET, helm_of};
+use crate::exec::combat::{FightMoves, FightTrack, NO_SHIP, NO_TARGET, REFUSED_SHIP, helm_of};
 use crate::exec::fit::execute_rename_ship;
 use crate::exec::gun_power::{Duty, gun_switch};
 use crate::exec::harvest::summarize_harvest_site_snapshot;
@@ -2214,6 +2214,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 "no harvestable",
                 UNMET,
                 NO_TARGET,
+                NO_SHIP,
+                REFUSED_SHIP,
                 CAUGHT_BY_OTHERS,
                 LEFT_BEHIND,
                 "kite_drill with pilot refused",

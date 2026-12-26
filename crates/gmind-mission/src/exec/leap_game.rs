@@ -673,6 +673,8 @@ pub(crate) struct LeapGame {
     pub names: Vec<(f64, String)>,
     /// What some of the `players` call their ships.
     pub called: Vec<(&'static str, &'static str)>,
+    /// Who owns some of the `players` (ball_id -> owner name).
+    pub owned: Vec<(&'static str, &'static str)>,
     /// Those of the `players` whose ships nobody flies.
     pub adrift: Vec<&'static str>,
     pub other_ship: Option<OwnShip>,
@@ -995,6 +997,7 @@ impl LeapGame {
             ship,
             names: Vec::new(),
             called: Vec::new(),
+            owned: Vec::new(),
             adrift: Vec::new(),
             other_ship: None,
             boards_s: Vec::new(),
@@ -2090,9 +2093,11 @@ impl LeapGame {
                 let players = self.players_now().map(|(name, place)| {
                     let distance = norm(sub(place, self.position));
                     let ship = self.called.iter().find(|(pilot, _)| *pilot == name).map(|(_, ship)| *ship);
+                    let owner = self.owned.iter().find(|(id, _)| *id == name).map(|(_, owner)| *owner);
                     let is_flown = !self.adrift.contains(&name);
-                    let (ship, pilot) = if is_flown { (ship, Some(name)) } else { (Some(name), None) };
+                    let (ship, pilot) = if is_flown { (ship, Some(name)) } else { (Some(ship.unwrap_or(name)), None) };
                     json!({"ball_id": name, "name": ship, "pilot_name": pilot, "pilot_id": pilot.map(pilot_id),
+                        "owner_name": owner, "owner_id": owner.map(pilot_id),
                         "npc": false, "distance": distance, "speed": null,
                         "attacking_me": self.attackers.contains(&name), "type_name": "Assembly"})
                 });

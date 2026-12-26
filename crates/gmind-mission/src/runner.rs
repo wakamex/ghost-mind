@@ -820,6 +820,7 @@ pub(crate) async fn execute_step(
         Step::KiteDrill {
             weapon,
             types,
+            ship,
             frail_only,
             target_ball_id,
             max_shots,
@@ -860,6 +861,7 @@ pub(crate) async fn execute_step(
                     bail!("kite_drill with pilot cannot also set types, kills_wanted, or frail_only");
                 }
             }
+            step.validate_kite_drill_ship()?;
             let max_range_m = max_range_m.unwrap_or(combat::DRILL_MAX_RANGE_M);
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             let frail_only = *frail_only == Some(true);
@@ -869,6 +871,7 @@ pub(crate) async fn execute_step(
             let params = combat::KiteDrillParams {
                 weapon: weapon.clone().unwrap_or_else(|| ModuleTarget::ByName("Railgun".into())),
                 allowed_types: &types.cloned().collect::<Vec<_>>(),
+                ship: ship.as_deref(),
                 target_ball_id: target_ball_id.as_deref(),
                 max_shots: max_shots.unwrap_or(5) as usize,
                 max_kills: *max_kills,
@@ -904,7 +907,7 @@ pub(crate) async fn execute_step(
                     max_slug_damage: spar.max_slug_damage,
                 }),
             };
-            ctx.limits.flees_locks |= params.break_on_lock;
+            ctx.limits.flees_locks |= params.break_on_lock && params.ship.is_none();
             on_heap(|| combat::execute_kite_drill(client, &params, &mut ctx)).await?
         }
         Step::Weave { spar, consent_s, watch_s, weave_deg, slug_speed_mps } => {

@@ -13,9 +13,9 @@ use anyhow::Result;
 use ghost_world::circle::Friend;
 use ghost_world::flight::{Flyer, Held, Keys, Moving};
 use ghost_world::leap::LeapShipParams;
-use ghost_world::shapes::{Vec3, add, cross, norm, normalize, scale, sub};
+use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 use ghost_world::steer::{Steer, SteerLook};
-use ghost_world::strategy::{self, Go, Order, Strategy};
+use ghost_world::strategy::{self, Go, Length, Order, Strategy};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -251,6 +251,8 @@ struct Flown {
     at: Vec3,
     distances_m: Vec<f64>,
     speeds_mps: Vec<f64>,
+    cross_mps_sum: f64,
+    within_20pct_s: f64,
     leaps: usize,
     leap_looks: usize,
     /// How many looks each line of the strategy gave the order for, and none.
@@ -261,6 +263,8 @@ pub(crate) struct Helm {
     strategy: Strategy,
     /// How far the drill shoots, which is `my reach` to the strategy.
     reach_m: f64,
+    /// Minimum distance to keep from the target (0 unless flying round a named ship).
+    min_distance_m: f64,
     leap_id: Value,
     flyer: Flyer,
     /// How the ship steers at the target at which the helm flies, set up at its first look at it, and the order by the line
@@ -315,6 +319,7 @@ impl Helm {
         Self {
             strategy,
             reach_m,
+            min_distance_m: 0.0,
             leap_id,
             flyer,
             steer: None,
@@ -336,6 +341,11 @@ impl Helm {
             records: Vec::new(),
             leaves: None,
         }
+    }
+
+    /// Sets the minimum distance to keep from the target, in metres.
+    pub(super) fn set_min_distance(&mut self, min_distance_m: f64) {
+        self.min_distance_m = min_distance_m;
     }
 
     /// The line of the strategy that said to leave, once one did.
@@ -382,6 +392,8 @@ impl Helm {
                 at: look.ship,
                 distances_m: Vec::new(),
                 speeds_mps: Vec::new(),
+                cross_mps_sum: 0.0,
+                within_20pct_s: 0.0,
                 leaps: 0,
                 leap_looks: 0,
                 rule_looks: vec![0; self.strategy.rules.len() + 1],
@@ -445,7 +457,34 @@ impl Helm {
         let (Some((_, steer)), Some((_, rule, order))) = (self.steer.as_mut(), self.order.as_ref()) else {
             unreachable!("both were set up above")
         };
-        let (wants, rule) = (steer.order(time_s, order, &seen), *rule);
+        let mut effective = *order;
+        if self.min_distance_m > 0.0 {
+            let floor_m = self.min_distance_m + 500.0;
+            let clamp = |to: Length| Length::metres(to.plus.max(floor_m));
+            effective.go = match effective.go {
+                Go::Close(to) => Go::Close(clamp(to)),
+                Go::Keep(to) => Go::Keep(clamp(to)),
+                Go::Open(to) => Go::Open(clamp(to)),
+                go => go,
+            };
+            let line = normalize(seen.to_target).unwrap_or([1.0, 0.0, 0.0]);
+            let closing_mps = dot(seen.velocity, line).max(0.0);
+            let rests_m = norm(seen.to_target) - closing_mps * self.flyer.tau_s;
+            if distance_m < self.min_distance_m + 200.0 || rests_m < self.min_distance_m + 100.0 {
+                effective = Order { go: Go::Open(Length::metres(self.min_distance_m + 1_000.0)), dodge: None };
+            }
+        }
+        let (mut wants, rule, base_order) = (steer.order(time_s, &effective, &seen), *rule, *order);
+        if self.min_distance_m > 0.0 && wants.leap {
+            let line = normalize(seen.to_target).unwrap_or([1.0, 0.0, 0.0]);
+            let closing_mps = dot(seen.velocity, line).max(0.0);
+            let rests_m = norm(seen.to_target) - closing_mps * self.flyer.tau_s;
+            let inward = wants.heading.map_or(0.0, |heading| dot(heading, line).max(0.0));
+            let after_leap_m = rests_m - inward * self.flyer.leap_mps * LOOK.as_secs_f64();
+            if inward > 0.0 && after_leap_m < self.min_distance_m + 300.0 {
+                wants.leap = false;
+            }
+        }
         let leap = wants.leap && !self.fires && self.charge.is_some();
         let key = |heading| self.flyer.keys(&then, heading, wants.turns, leap, LOOK.as_secs_f64());
         let keys = wants.heading.map_or(Keys::default(), key);
@@ -457,6 +496,18 @@ impl Helm {
         self.held = Held { keys, leap, engines: wants.engines, ..Held::default() };
         self.model = Some((look.asked + Duration::from_secs_f64(COUNTS_AFTER_S), then));
         if let Some(flown) = self.flown.as_mut() {
+            let dt_s = look.asked.saturating_duration_since(flown.last).as_secs_f64();
+            let line = normalize(look.to_target).unwrap_or([1.0, 0.0, 0.0]);
+            let rel = sub(look.velocity, self.target_velocity);
+            let cross_mps = norm(sub(rel, scale(line, dot(rel, line))));
+            flown.cross_mps_sum += cross_mps;
+            let wanted_m = match base_order.go {
+                Go::Keep(to) | Go::Close(to) | Go::Open(to) => to.plus,
+                Go::Hold | Go::Cast(_) | Go::Leave => flown.distances_m.first().copied().unwrap_or(distance_m),
+            };
+            if wanted_m > 0.0 && (distance_m - wanted_m).abs() <= 0.20 * wanted_m {
+                flown.within_20pct_s += dt_s;
+            }
             (flown.last, flown.at) = (look.asked, look.ship);
             flown.distances_m.push(distance_m);
             flown.speeds_mps.push(norm(look.velocity));
@@ -569,6 +620,8 @@ impl Helm {
             "looks": looks,
             "distance_m": spread(flown.distances_m, json!({"first": first_m, "last": last_m})),
             "speed_mps": spread(flown.speeds_mps, json!({})),
+            "mean_cross_mps": flown.cross_mps_sum / looks as f64,
+            "within_20pct_s": flown.within_20pct_s,
             "leaps": flown.leaps,
             "leap_share": flown.leap_looks as f64 / looks as f64,
             "rule_looks": flown.rule_looks,

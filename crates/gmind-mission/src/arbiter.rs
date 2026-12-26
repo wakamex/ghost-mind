@@ -2010,6 +2010,7 @@ fn drill_breaks_off_at_a_lock(goal: &GoalKind) -> Option<bool> {
     };
     flown.iter().rev().find_map(|step| match step {
         GoalKind::DelegatedStep { step, .. } => match **step {
+            Step::KiteDrill { ship: Some(_), .. } => None,
             Step::KiteDrill { break_on_lock, .. } => Some(break_on_lock == Some(true)),
             _ => None,
         },
@@ -2023,7 +2024,7 @@ pub(crate) fn flies_drill(goal: &GoalKind) -> bool {
     match goal {
         GoalKind::Sequence { steps, cursor } => steps.iter().skip(*cursor).any(flies_drill),
         GoalKind::DelegatedStep { step, completed, .. } => {
-            !completed && matches!(**step, Step::KiteDrill { unarmed, pilot, .. } if unarmed != Some(true) && pilot.is_none())
+            !completed && matches!(**step, Step::KiteDrill { unarmed, pilot, ref ship, .. } if unarmed != Some(true) && pilot.is_none() && ship.is_none())
         }
         _ => false,
     }
@@ -2625,6 +2626,8 @@ pub(crate) mod tests {
         };
         assert_eq!([0, 1, 2].map(flies_at), [true, true, false]);
         assert!(!flies_drill(&goal_of(r#"[{"do": "wreck_round"}]"#).goal));
+        assert!(!flies_drill(&goal_of(r#"[{"do": "kite_drill", "unarmed": true, "ship": "Bench"}]"#).goal));
+        assert!(!stands_raiders(&goal_of(r#"[{"do": "kite_drill", "unarmed": true, "ship": "Bench"}]"#).goal));
     }
 
     #[test]
