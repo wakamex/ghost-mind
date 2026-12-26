@@ -22,10 +22,10 @@ const AHEAD_S: [f64; 5] = [0.75, 1.5, 2.5, 3.5, TURNS_ROUND_S];
 const NEAR_ENOUGH_M: f64 = 200.0;
 /// One that jumps aside corrects its distance with its jumps if it is off by less than this.
 const JUMPS_WITHIN_M: f64 = 8_000.0;
-/// A Leap starts once the nose is so near the heading, 10 degrees, and ends when it is off by 35.
-const LEAPS_WITHIN: f64 = 0.17;
-const LEAPS_ON_WITHIN: f64 = 0.61;
-/// A new heading is a new order if it is off by more than 5 degrees.
+/// A Leap goes on as long as the nose is so near the heading, 35 degrees, and starts there. A pilot whose target circles them
+/// would else turn after a heading that turns away, and never Leap.
+const LEAPS_WITHIN: f64 = 0.61;
+/// A new heading is a new order if it is off by more than 5 degrees, or during a Leap by as much as ends one.
 const SAME_HEADING: f64 = 0.09;
 
 /// What the hunter's ship can do.
@@ -184,8 +184,7 @@ impl Hunter {
         let mut wants = self.steers(tactic, look, line);
         wants.leap &= !shoots;
         let told = self.orders(look.time_s, wants);
-        let within = if look.leaping { LEAPS_ON_WITHIN } else { LEAPS_WITHIN };
-        let leap = told.leap && told.heading.is_none_or(|heading| dot(heading, look.nose) > within.cos());
+        let leap = told.leap && told.heading.is_none_or(|heading| dot(heading, look.nose) > LEAPS_WITHIN.cos());
         let shot = aim.filter(|_| look.ready_in_s <= 0.0 && !look.leaping).map(|way| self.misses(way));
         HunterOrder { leap, shot, ..told }
     }
@@ -262,7 +261,7 @@ impl Hunter {
         }
         let want = self.wants.front().filter(|(at, _)| *at <= seen_s).map_or(HunterOrder::default(), |(_, want)| *want);
         let turns = match (want.heading, self.told.heading) {
-            (Some(new), Some(old)) => dot(new, old) < SAME_HEADING.cos(),
+            (Some(new), Some(old)) => dot(new, old) < if self.told.leap { LEAPS_WITHIN } else { SAME_HEADING }.cos(),
             (new, old) => new.is_some() != old.is_some(),
         };
         if (turns || want.leap && !self.told.leap || want.engines != self.told.engines) && now_s >= self.orders_at {
@@ -305,9 +304,13 @@ fn turned(way: Vec3, to: Vec3, most: f64) -> Vec3 {
 mod tests {
     use super::*;
     use crate::circle::{Circle, CircleLook};
+    use crate::flight::{Flyer, Held, Keys, Moving};
 
     const SHIP: HunterShip =
         HunterShip { leap_mps: 7_100.0, leap_mw: 2.0, tau_s: 3.0, reach_m: 45_000.0, slug_mps: 8_000.0, shot_mj: 30.0 };
+    const OURS: Flyer =
+        Flyer { leap_mps: 7_000.0, engine_mps: 78.0, tau_s: 4.6, drag_aside: 1.5, turns_rad_s: 1.6, turn_lag_s: 2.3 };
+    const THEIRS: Flyer = Flyer { leap_mps: 7_100.0, tau_s: 3.0, turn_lag_s: 1.5, ..OURS };
     const PERSON: Person =
         Person { reacts_s: 0.5, orders_every_s: 1.0, turret_rad_s: 0.25, shoots_within: 0.01, misses_by: 0.0 };
     const LOOK: HunterLook = HunterLook {
@@ -323,69 +326,59 @@ mod tests {
     /// Straight in, 10 degrees to one side and then to the other, and shoots from there.
     const WEAVES_IN: Tactic = Tactic { range: Range::Within(3_000.0), dodge: Some(Dodge::Weave { by: 0.17, every_s: 3.0 }) };
 
-    /// A ship that turns by 62 degrees a second, and by 6 during a Leap, and coasts on when its Leap ends.
-    struct Flies {
-        at: Vec3,
-        velocity: Vec3,
-        nose: Vec3,
-        tau_s: f64,
-    }
-
-    impl Flies {
-        fn fly(&mut self, heading: Option<Vec3>, drive_mps: f64, leaping: bool, seconds: f64) {
-            self.nose = turned(self.nose, heading.unwrap_or(self.nose), if leaping { 0.108 } else { 1.08 } * seconds);
-            let drive = scale(self.nose, drive_mps);
-            self.velocity = add(drive, scale(sub(self.velocity, drive), (-seconds / self.tau_s).exp()));
-            self.at = add(self.at, scale(self.velocity, seconds));
-        }
-    }
-
-    /// Hunts for two minutes from 30 km a ship that goes round the hunter by `circle`, or stands still without one. Gives the
-    /// slugs that left and hit, and the distance at the end.
+    /// Hunts for two minutes from 30 km a ship that goes round the hunter by `circle`, or stands still without one. Its orders
+    /// count 0.2 s late. Gives the slugs that left and hit, and the distance at the end.
     fn hunts(tactic: &Tactic, person: Person, circle: Option<Circle>, seed: u64) -> (usize, usize, f64) {
         const DT: f64 = 0.0125;
-        let mut hunter = Hunter::new(SHIP, person, 2.0, [0.0, 1.0, 1.0], seed);
-        let ship = |at, nose, tau_s| Flies { at, velocity: [0.0; 3], nose, tau_s };
-        let (mut us, mut they) =
-            (ship([30_000.0, 0.0, 0.0], [-1.0, 0.0, 0.0], 2.0), ship([0.0; 3], [1.0, 0.0, 0.0], SHIP.tau_s));
-        let (mut leaping, mut round_leaps, mut ready_s) = (false, false, 0.0);
+        let mut hunter = Hunter::new(SHIP, person, OURS.tau_s, [0.0, 1.0, 1.0], seed);
+        let still = |x: f64, nose: f64| Moving {
+            at: [x, 0.0, 0.0],
+            velocity: [0.0; 3],
+            nose: [nose, 0.0, 0.0],
+            turns: [0.0; 2],
+        };
+        let (mut us, mut they) = (still(30_000.0, -1.0), still(0.0, 1.0));
+        let (mut our_keys, mut their_keys, mut ready_s) = (Held::default(), Held::default(), 0.0);
         let mut slugs: Vec<(Vec3, Vec3)> = Vec::new();
         let (mut left, mut hit) = (0, 0);
         for look in 0..480 {
             let time_s = f64::from(look) * LOOK_S;
-            let to_target = sub(us.at, they.at);
             let seen = HunterLook {
                 time_s,
-                to_target,
+                to_target: sub(us.at, they.at),
                 velocity: they.velocity,
                 target_velocity: us.velocity,
                 nose: they.nose,
-                leaping,
+                leaping: their_keys.leap,
                 ready_in_s: ready_s - time_s,
                 ..LOOK
             };
             let order = hunter.look(tactic, &seen);
-            leaping = order.leap;
+            let keys = |heading| THEIRS.keys(&they, heading, [0.0; 3], order.leap, LOOK_S);
+            their_keys = Held { keys: order.heading.map_or(Keys::default(), keys), leap: order.leap, engines: order.engines };
             if let Some(way) = order.shot {
                 slugs.push((they.at, add(they.velocity, scale(way, SHIP.slug_mps))));
                 (left, ready_s) = (left + 1, time_s + 4.0);
             }
-            let round = circle.map(|circle| {
-                let (velocity, target_velocity, nose) = (us.velocity, they.velocity, us.nose);
-                circle.order(&CircleLook {
-                    to_target: scale(to_target, -1.0),
-                    velocity,
-                    target_velocity,
-                    nose,
+            let next = circle.map_or(our_keys, |circle| {
+                let (then, their) = (OURS.flies(&us, &our_keys, 0.2), THEIRS.flies(&they, &their_keys, 0.2));
+                let order = circle.order(&CircleLook {
+                    to_target: sub(their.at, then.at),
+                    velocity: then.velocity,
+                    target_velocity: their.velocity,
+                    nose: then.nose,
                     charge_mj: 50.0,
-                    leaping: round_leaps,
-                    side: [0.0, 1.0, 0.0],
-                })
+                    leaping: our_keys.leap,
+                    side: [0.0, 0.0, 1.0],
+                });
+                let keys = OURS.keys(&then, order.heading, order.turns, order.leap, LOOK_S);
+                Held { keys, leap: order.leap, engines: true }
             });
-            round_leaps = round.is_some_and(|order| order.leap);
-            for _ in 0..20 {
-                they.fly(order.heading, if leaping { SHIP.leap_mps } else { 0.0 }, leaping, DT);
-                us.fly(round.map(|order| order.heading), if round_leaps { 7_100.0 } else { 0.0 }, round_leaps, DT);
+            for part in 0..20 {
+                if part == 16 {
+                    our_keys = next;
+                }
+                (us, they) = (OURS.flies(&us, &our_keys, DT), THEIRS.flies(&they, &their_keys, DT));
                 slugs.retain_mut(|(at, velocity)| {
                     // The nearest that it comes to the ship in this step, seen from the ship.
                     let (from, moves) = (sub(*at, us.at), scale(sub(*velocity, us.velocity), DT));
@@ -401,14 +394,14 @@ mod tests {
     }
 
     #[test]
-    fn a_hunter_hits_a_ship_at_rest_and_hardly_one_that_circles_close_by() {
+    fn a_hunter_hits_a_ship_at_rest_and_hardly_one_that_circles() {
         let (left, hit, distance_m) = hunts(&WEAVES_IN, PERSON, None, 1);
         assert!(left > 20 && hit + 1 >= left && distance_m < 5_000.0, "at rest: {hit} of {left}, {distance_m:.0} m");
         // One whose shots are off by up to a degree misses from afar.
         let (left, hit, _) =
             hunts(&Tactic { range: Range::At(30_000.0), dodge: None }, Person { misses_by: 0.017, ..PERSON }, None, 1);
         assert!(left > 20 && 2 * hit < left, "badly aimed: {hit} of {left}");
-        let circle = Circle { steers_for_m: 1_000.0, leap_mps: 7_100.0, tau_s: 2.0, leap_mw: 2.0, keeps_mj: 0.0 };
+        let circle = Circle { steers_for_m: 10_000.0, ship: OURS, leap_mw: 2.0, keeps_mj: 0.0 };
         let (left, hit) = (1..=4)
             .map(|seed| hunts(&WEAVES_IN, PERSON, Some(circle), seed))
             .fold((0, 0), |sum, (left, hit, _)| (sum.0 + left, sum.1 + hit));

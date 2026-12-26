@@ -5,6 +5,7 @@ pub mod atlas;
 pub mod cast;
 pub mod circle;
 pub mod decision_replay;
+pub mod flight;
 pub mod hunter;
 pub mod lead;
 pub mod leap;
@@ -31,6 +32,7 @@ pub use decision_replay::{
     DecisionSnapshot, FlipClass, ReplayFlip, ReplaySummary, SnapshotKind, ThermalAuditReport,
     audit_thermal_logs, replay_log_files, replay_snapshot,
 };
+pub use flight::{Flyer, Held, Keys, Moving};
 pub use hunter::{Hunter, HunterLook, HunterOrder, HunterShip};
 pub use lead::Course;
 pub use leap::{
