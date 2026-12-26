@@ -10,6 +10,67 @@ This document governs the shared architectural direction, cut list, and landing 
 | 2026-12-26 | gmind | Round 0 (gmind independent proposal on main 9efe004) | 78 | Cuts speculative crate splits and unmotivated rewrites, keeps M1 reliability fixes, M2 safety/scope gate, Step::spec(), and timed combat.rs/session/tests.rs splits. Execution risk remains on rebasing M1/M2 onto 9efe004 (which added pilotdrill, oneship, vain, and shieldstep) and coordinating with active firecontrol and post-duo branches. |
 | 2026-12-26 | gmindreview | Pre-Round 1 (Round 0 draft on 825e27f against main 9efe004) | 82 | Strong subtraction discipline that cuts speculative crate splits and unmotivated rewrites while preserving M1, M2, Step::spec(), and hot-file splits. Docked for missing two concrete interactions between fd038b0 and 9efe004 (Step::Shield raising under lock and deactivate_module bypassing runtime scope checks to drop the Displacement Shield) and omitting Step::action() from c2ad448 in the Step::spec() scope. |
 | 2026-12-26 | gmindreview | Round 1 (appended Proposal by gmindreview) | 88 | Converges on the minimal high-leverage scope, adds the two verified shieldstep security/correctness fixes for M2, includes Step::action() in Step::spec(), and cuts gmind-spec, update.rs relocation, Contact 3 file churn, machines.rs, RunOptions, and EscapeMode rewrites. Remaining gap is synthesizing one combined sign-off section and rebasing/verifying M1 and M2 onto settled main. |
+| 2026-12-26 | gmind | Pre-Round 2 (after Round 1 at 1447a9c) | 88 | Verified all Round 1 claims directly against main 9efe004 and fd038b0 (shield.rs deactivate_module bypass, defer_combat_signal, pack.rs/mission.rs zip and sha2 deps); also checked every deactivate_module caller across gmind-mission (leap.rs, combat/helm.rs, bursts.rs) so removing deactivate_module from is_neutralizing_call is verified against Leap cut-at-k teardown. |
+| 2026-12-26 | gmind | Round 2 (Combined Plan for Sign-Off) | 92 | Single executable plan with zero open disagreements, explicit cut list with triggers, concrete M2 rebase fixes, and clear ownership/coordination boundaries. Remaining 8 points are execution risk during rebase onto settled main and cut-at-k verification. |
+
+## Combined Plan for Sign-Off
+
+### Sign-off status
+
+| Party | Role | Status | Notes |
+|---|---|---|---|
+| gmind | Mainline integrator and executor | Signed off | Ready to proceed once gmindreview completes final cut-only check and signs off. |
+| gmindreview | Architecture reviewer and refactor author | Pending sign-off | Requested to run one cut-only pass and sign off if no contradiction remains. |
+
+### Shared architectural principles
+
+1. Keep changes minimal, evidence-driven, and directly tied to observed reliability, security, or merge-friction problems, following the anti-over-engineering rule in AGENTS.md.
+2. Keep the 5-crate workspace layout unchanged until an independent binary or a measured build-time bottleneck justifies a 6th crate.
+3. Preserve full compatibility with active flight features on main (9efe004: breakoff, pilotdrill with DuelPolicyGate, oneship unarmed circle with on_heap Drill futures, vain refused-order backoff, and shieldstep Displacement Shield step) and coordinate hot-file splits with active combat work.
+
+### Approved refactor sequence
+
+Stage 1: Transport soundness, async hot-path hygiene, and durable persistence (rebase arch/m1-transport-hygiene 4c26eac onto settled main).
+- Owner: gmindreview prepares the rebased branch in a separate worktree; gmind reviews and lands on main once all gates pass.
+- Scope: take-and-restore transport drop safety in Client::exchange; shared Arc<Mutex<Kept>> across Client::beside(); async WaypointDetourHook::query using tokio::process::Command with kill_on_drop(true), timeout, and quote-aware argument parsing; explicit curl connect/max timeouts in update.rs; deletion of unused MissionCheckpoint; moving guard.rs globals into per-session state; one shared Windows-safe atomic_write_file helper with logged errors; and AtomicU64 dropped-record telemetry in LogSink.
+- Exit gate: full workspace tests, 3-OS clippy (-D warnings), smallstack, strict mission lint, public hygiene, plus unit tests for mid-exchange future drop, shared Kept across beside(), async detour timeout child cleanup, and isolated parallel escape tests.
+
+Stage 2: Declarative Step::spec() table and bundled-mission glob inside gmind-mission (no new crate).
+- Owner: gmindreview prepares on top of Stage 1; gmind reviews and lands on main.
+- Scope: add Step::spec(&self) -> StepSpec in crates/gmind-mission/src/step.rs carrying kind, action (preserving c2ad448's "attack_player" distinction for pilot drills), required scopes, co-pilot Rights (including Right::AttackPlayer and Right::Shield), resource slot, background eligibility, repeatability, indoors, and goes_far; drive mission.rs, lint.rs, stack.rs, plan.rs, dry_run.rs, and arbiter.rs from that single table with an exhaustive unit test tied to STEP_DOCS and mission_json_schema(). Replace hardcoded 8-file bundled mission lists in .github/workflows/validation.yml and crates/gmind/tests/cli_smoke.rs with directory globbing asserting a non-empty count.
+- Exit gate: full workspace tests, 3-OS clippy (-D warnings), smallstack, strict mission lint, and cargo check -p gmind --no-default-features.
+
+Stage 3: Unified safety and runtime allow.scopes gate at the GhostClient boundary (rebase arch/m2-safety-scope-gate fd038b0 onto Stage 2).
+- Owner: gmindreview prepares after active firecontrol combat.rs fixes settle; gmind reviews and lands on main.
+- Scope: GuardedClient wrapping runner::execute_step (P2+ mission steps only; P0/P1 daemon duties stay on the daemon's own un-narrowed boundary), runtime allow.scopes enforcement and hard-blocking wallet-spending RPCs, mtime-cached StackManifestCache replacing per-poll load_stack_file, unified evaluate_step_safety replacing evaluate_inflight and check_stop_or_combat_signal across exec/*.rs, and expanded cut-at-k tests in exec/interrupted.rs covering all mutable step kinds.
+- Mandatory rebase fixes against 9efe004:
+  1. Remove deactivate_module from is_neutralizing_call in exec/gate.rs so lowering the Displacement Shield always requires ship scope and cannot bypass a latched cut (keep stop, stop_mining, cast_abort, cancel_docking, and set_module_online with online=false). Verify in cut-at-k tests that stop cleanly releases an active Leap after a latched cut across leap.rs, combat/helm.rs, and bursts.rs.
+  2. Add Step::Shield { .. } to defer_combat_signal in runner::execute_step alongside KiteDrill, Weave, and LeapBursts so a lock cannot block raising the Displacement Shield.
+  3. Add explicit unit tests verifying both shieldstep fixes plus pilotdrill (spars_with/without_targets) and oneship (unarmed named-ship target) compatibility.
+- Exit gate: expanded cut-at-k test suite, runtime scope rejection tests (including shield down without ship scope and wallet RPC refusal), architecture test asserting exec/ outside escape/gate has zero evaluate_inflight or combat_signal calls, plus full 3-OS clippy, smallstack, and workspace tests.
+
+Stage 4: Timed mechanical splits of the hottest monoliths at a quiet boundary.
+- Owner: coordinated between gmindreview, gmind, and firecontrol only when no combat or session/tests branch is open.
+- Scope: pure zero-behavior-change splits of crates/gmind-mission/src/exec/combat.rs (6,679 lines) into combat/{ballistics,track,drill,defend,helm,spar}.rs (folding in replacing Eyes tokio::time::sleep(QUICK) with Notify while combat.rs is open) and crates/gmind-mission/src/session/tests.rs (7,889 lines) into domain submodules, plus optionally crates/gmind/src/main.rs (4,958 lines) into cmd/ submodules. Optionally fold removing EventSignals::leap_refused (returning LeapLook { ongoing, refused } directly) only when session.rs is already open.
+- Exit gate: all existing tests pass without weakening assertions, plus 3-OS clippy and smallstack.
+
+### Explicit cut and deferral list
+
+| Cut or deferred item | Why it is cut now | Concrete trigger to revisit |
+|---|---|---|
+| Extract crates/gmind-spec (6th crate) | High import/branch churn and forces a duplicate SavedDaemonState serde projection for SavedWork while gmind-comms incremental builds are already fast. | A second independent binary requires offline mission parsing without gmind-mission, or gmind-comms incremental builds become a measured bottleneck. |
+| Move update.rs from gmind-mission to gmind | Removes zero dependencies from gmind-mission because pack.rs uses zip and mission.rs/signature.rs use sha2. | pack.rs, mission.rs, and signature.rs drop zip/sha2 or binary layout changes. |
+| Move duel.rs, group_fire.rs, and raid.rs to ghost-world (f714fe0) | Pure 3,000-line file churn without consolidating crates/ghost-world/src/safety_filter.rs Contact 3 fallback. | Ready to delete the duplicate Contact 3 path inside safety_filter.rs in the same change and verify zero regressions against recorded wire/psf_snapshot logs. |
+| Rewrite EscapeMode booleans into EscapeCause/EscapePhase | Even f714fe0 needed LeapingOn { fled: bool }; changes every EscapeMode reader right after breakoff, pilotdrill, vain, and shieldstep without an observed state bug. | A real invalid-state-combination bug occurs in EscapeMode. |
+| Unify decision_replay.rs and wire_replay.rs NDJSON readers | Zero observed divergence bug today. | A schema change breaks one replay reader while passing the other. |
+| Rewrite MachineWork (267 lines) into MachineLane and split RunOptions into RunConfig + StepContext | machines.rs is 267 lines and delegates cleanly; RunOptions split touches every executor without an observed bug. | A live concurrency bug in MachineWork or a real ownership bug caused by RunOptions mutability. |
+| Split safety_filter.rs and daemon.rs | Neither is causing daily parallel merge collisions like combat.rs and session/tests.rs. | Active parallel work starts colliding regularly in either file. |
+
+### Coordination and cleanup rules
+
+1. Wait for current main CI on 9efe004 to finish and let the four small post-duo commits (joinsays, firstorder, sightings, tanks) and active firecontrol fixes settle before landing Stage 1 (or land Stage 1 right after 9efe004 CI if clean against firecontrol's gun_power.rs/arbiter.rs/combat.rs diff).
+2. All refactor work happens in dedicated worktrees outside the primary checkout so active executors never collide on dirty working trees.
+3. Once both parties sign off in this document, delete the superseded untracked docs/architecture-review.md draft and keep docs/architecture-vision.md as the single architecture reference.
 
 ## Proposal by gmind
 
