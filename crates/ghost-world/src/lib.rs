@@ -5,6 +5,8 @@ pub mod atlas;
 pub mod cast;
 pub mod circle;
 pub mod decision_replay;
+pub mod hunter;
+pub mod lead;
 pub mod leap;
 pub mod safety_filter;
 pub mod shadow;
@@ -29,6 +31,8 @@ pub use decision_replay::{
     DecisionSnapshot, FlipClass, ReplayFlip, ReplaySummary, SnapshotKind, ThermalAuditReport,
     audit_thermal_logs, replay_log_files, replay_snapshot,
 };
+pub use hunter::{Hunter, HunterLook, HunterOrder, HunterShip};
+pub use lead::Course;
 pub use leap::{
     DEFAULT_CAP_RECHARGE_MW, DEFAULT_ESCAPE_LEAP_DISTANCE_M, LeapLegKinematics, LeapShipParams,
     SunlitLegCost, cap_recharge_wait_s, escape_leap_cap_reserve_mj, estimate_leg_cost, leap_ramp,

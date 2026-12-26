@@ -25,6 +25,10 @@ const STARTS_WITH_S: f64 = 1.0;
 const GOES_ON_WITH_S: f64 = 0.5;
 /// A ship that crosses the line more slowly may still choose the side by which to go round.
 const GOES_ROUND_FROM_MPS: f64 = 100.0;
+/// Every slug hits a ship at rest. So a ship whose nose is ahead Leaps as soon as it is 20 degrees off the line, wherever it has
+/// to point after that, until the ship crosses the line with this share of its Leap's speed.
+const SETS_OFF_FROM: f64 = 0.35;
+const SETS_OFF_TO: f64 = 0.2;
 
 /// The circle, and what the ship that flies it can do.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -81,8 +85,10 @@ impl Circle {
         let line = normalize(look.to_target).unwrap_or([1.0, 0.0, 0.0]);
         let across = |way: Vec3| sub(way, scale(line, dot(way, line)));
         let moves = sub(look.velocity, look.target_velocity);
-        let goes_round = norm(across(moves)) > GOES_ROUND_FROM_MPS;
-        let way = normalize(across(if goes_round { moves } else { look.side }))
+        // Only its own course tells on which side it goes round. By the course of a target that weaves, a ship at rest would turn
+        // its nose back and forth and never Leap.
+        let crosses = across(look.velocity);
+        let way = normalize(if norm(crosses) > GOES_ROUND_FROM_MPS { crosses } else { across(look.side) })
             .or_else(|| normalize(cross(line, [0.0, 0.0, 1.0])))
             .unwrap_or([0.0, 1.0, 0.0]);
 
@@ -97,11 +103,12 @@ impl Circle {
         let push = add(scale(line, inward), scale(way, onward));
         let drive = add(look.velocity, scale(push, self.tau_s));
 
-        let heading = normalize(drive).unwrap_or(line);
         let (within, seconds) = if look.leaping { (LEAPS_ON_WITHIN, GOES_ON_WITH_S) } else { (LEAPS_WITHIN, STARTS_WITH_S) };
-        let leap = norm(drive) > LEAPS_FROM * self.leap_mps
-            && dot(heading, look.nose) > within.cos()
-            && look.charge_mj - self.keeps_mj >= self.leap_mw * seconds;
+        let charged = look.charge_mj - self.keeps_mj >= self.leap_mw * seconds;
+        let points_aside = dot(look.nose, line) > 0.0 && dot(look.nose, way) > SETS_OFF_FROM.sin();
+        let sets_off = points_aside && norm(crosses) < SETS_OFF_TO * self.leap_mps;
+        let heading = if charged && sets_off { look.nose } else { normalize(drive).unwrap_or(line) };
+        let leap = charged && norm(drive) > LEAPS_FROM * self.leap_mps && dot(heading, look.nose) > within.cos();
         CircleOrder { heading, turns: scale(cross(way, line), turns), leap }
     }
 }
@@ -123,14 +130,16 @@ mod tests {
 
     /// Flies for two minutes from `at`, with four looks a second, whose orders to Leap take effect `late` looks later. The nose
     /// follows the heading by 62 degrees a second at most, and by 6 during a Leap. Gives the least and the greatest distance
-    /// and turn of the line in degrees a second after the first 20 s, and the share of the time that the ship Leaps.
-    fn fly(circle: &Circle, at: Vec3, target_velocity: Vec3, late: usize) -> ([f64; 2], [f64; 2], f64) {
+    /// and turn of the line in degrees a second after the first 20 s, the share of the time that the ship Leaps, and after how
+    /// many seconds it first crosses the line at 1 km/s.
+    fn fly(circle: &Circle, at: Vec3, target: impl Fn(f64) -> Vec3, late: usize) -> ([f64; 2], [f64; 2], f64, f64) {
         const DT: f64 = 0.01;
         let (mut to_target, mut velocity, mut nose) = (scale(at, -1.0), [0.0; 3], [1.0, 0.0, 0.0]);
         let mut orders = vec![false; late];
         let (mut distances, mut turns, mut leapt) = ([f64::INFINITY, 0.0], [f64::INFINITY, 0.0], 0);
-        let mut leaping = false;
+        let (mut leaping, mut off_s) = (false, f64::INFINITY);
         for look in 0..480 {
+            let target_velocity = target(0.25 * f64::from(look));
             let seen = CircleLook { to_target, velocity, target_velocity, nose, leaping, side: [0.0, 0.0, 1.0], ..LOOK };
             let CircleOrder { mut heading, turns: axis, leap } = circle.order(&seen);
             orders.push(leap);
@@ -145,8 +154,11 @@ mod tests {
                 velocity = add(velocity, scale(sub(drive, velocity), DT / circle.tau_s));
                 to_target = add(to_target, scale(sub(target_velocity, velocity), DT));
             }
+            let distance_m = norm(to_target);
+            if norm(cross(to_target, velocity)) > 1_000.0 * distance_m {
+                off_s = off_s.min(0.25 * f64::from(look + 1));
+            }
             if look >= 80 {
-                let distance_m = norm(to_target);
                 let turns_deg_s = (norm(cross(to_target, sub(velocity, target_velocity))) / distance_m.powi(2)).to_degrees();
                 for (range, now) in [(&mut distances, distance_m), (&mut turns, turns_deg_s)] {
                     *range = [range[0].min(now), range[1].max(now)];
@@ -154,7 +166,7 @@ mod tests {
                 leapt += usize::from(leaping);
             }
         }
-        (distances, turns, leapt as f64 / 400.0)
+        (distances, turns, leapt as f64 / 400.0, off_s)
     }
 
     #[test]
@@ -162,7 +174,7 @@ mod tests {
         let (far, near, aside) = ([40_000.0, 0.0, 0.0], [-900.0, 1_200.0, 1_400.0], [9_000.0, 0.0, 9_000.0]);
         for late in [0, 1, 2] {
             for (at, target_velocity) in [(far, [0.0; 3]), (near, [0.0; 3]), (aside, [300.0, -500.0, 1_800.0])] {
-                let (distances, turns, leapt) = fly(&CIRCLE, at, target_velocity, late);
+                let (distances, turns, leapt, _) = fly(&CIRCLE, at, |_| target_velocity, late);
                 let flown = format!("{late} looks late from {at:?}: {distances:.0?} m, {turns:.1?} degrees a second, leapt {leapt:.2}");
                 assert!(distances[0] > 10_000.0 && distances[1] < 18_000.0, "{flown}");
                 assert!(turns[0] > 6.0 && turns[1] < 30.0 && (0.5..0.7).contains(&leapt), "{flown}");
@@ -173,9 +185,19 @@ mod tests {
     #[test]
     fn a_ship_with_a_stronger_leap_goes_round_nearer_and_faster() {
         let circle = Circle { steers_for_m: 1_000.0, leap_mps: 21_400.0, tau_s: 2.3, leap_mw: 6.0, ..CIRCLE };
-        let (distances, turns, leapt) = fly(&circle, [40_000.0, 0.0, 0.0], [0.0; 3], 0);
+        let (distances, turns, leapt, _) = fly(&circle, [40_000.0, 0.0, 0.0], |_| [0.0; 3], 0);
         let flown = format!("{distances:.0?} m, {turns:.1?} degrees a second, leapt {leapt:.2}");
         assert!(distances[0] > 5_000.0 && distances[1] < 13_000.0 && turns[0] > 15.0 && leapt < 0.5, "{flown}");
+    }
+
+    #[test]
+    fn a_ship_at_rest_sets_off_at_once_however_its_target_weaves() {
+        // The target is ahead and comes at 3 km/s, 10 degrees to one side and then to the other for 3 s each.
+        for (km, side) in [(36.0, 1.0), (36.0, -1.0), (10.0, 1.0), (10.0, -1.0)] {
+            let weaves = |t: f64| [-2_950.0, 520.0 * side * if t % 6.0 < 3.0 { 1.0 } else { -1.0 }, 0.0];
+            let (.., off_s) = fly(&CIRCLE, [-1_000.0 * km, 0.0, 0.0], weaves, 0);
+            assert!(off_s <= 1.5, "{km} km, {side}: {off_s} s");
+        }
     }
 
     #[test]
