@@ -365,6 +365,63 @@ pub struct ShipOdds {
     pub loss_as_flown: f64,
 }
 
+/// How the ship may open a fight with one player's ship, by the distance between them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Openings {
+    /// Who flew that ship when the policy was made.
+    pub pilot: String,
+    /// By rising `max_range_m`; the last entry also holds beyond its distance.
+    pub opens: Vec<OpeningsFrom>,
+}
+
+/// The ways to open a fight from up to `max_range_m`, from the safest to the one that wins most. None: leave them alone.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpeningsFrom {
+    pub max_range_m: f64,
+    #[serde(default)]
+    pub ways: Vec<Opening>,
+}
+
+/// One way to open a fight.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Opening {
+    /// The name of its lines among the policy's `strategies`.
+    pub way: String,
+    /// The share of the ship's hull below which it breaks off.
+    pub retreat_hp_frac: f64,
+    /// The shares of the simulated fights that it won and lost, one of each for every skill of pilot that was tried.
+    pub kills: Vec<f64>,
+    pub dies: Vec<f64>,
+}
+
+/// Default minimum win share for opening an attack when `gate` is omitted from a duel policy.
+pub const DEFAULT_MIN_P10_WIN: f64 = 0.9;
+/// Default maximum loss share for opening an attack when `gate` is omitted from a duel policy.
+pub const DEFAULT_MAX_P90_LOSE: f64 = 0.05;
+
+fn default_min_p10_win() -> f64 {
+    DEFAULT_MIN_P10_WIN
+}
+
+fn default_max_p90_lose() -> f64 {
+    DEFAULT_MAX_P90_LOSE
+}
+
+/// Minimum win share and maximum loss share required to open an attack from the policy table.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DuelPolicyGate {
+    #[serde(default = "default_min_p10_win")]
+    pub min_p10_win: f64,
+    #[serde(default = "default_max_p90_lose")]
+    pub max_p90_lose: f64,
+}
+
+impl Default for DuelPolicyGate {
+    fn default() -> Self {
+        Self { min_p10_win: DEFAULT_MIN_P10_WIN, max_p90_lose: DEFAULT_MAX_P90_LOSE }
+    }
+}
+
 /// Top-level `ghost.duel_policy.v1` JSON policy loaded by `gmind daemon run` and `gmind replay --wire`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DuelPolicy {
@@ -383,6 +440,8 @@ pub struct DuelPolicy {
     #[serde(default)]
     pub us_leap_speed_mps: f64,
     #[serde(default)]
+    pub gate: DuelPolicyGate,
+    #[serde(default)]
     pub lens_model: LensModelConfig,
     #[serde(default)]
     pub default_unknown: PilotDuelPolicy,
@@ -392,6 +451,9 @@ pub struct DuelPolicy {
     /// `"when hull < 60%: keep 2 km, circle"`, by name.
     #[serde(default)]
     pub strategies: BTreeMap<String, Vec<String>>,
+    /// How to attack a player's ship, by the name of the ship, for a `kite_drill` with `pilot`.
+    #[serde(default)]
+    pub openings: BTreeMap<String, Openings>,
     /// The strategies that the ship cannot fly, which the load left out, each with the reason.
     #[serde(skip)]
     pub refused_strategies: BTreeMap<String, String>,
@@ -464,6 +526,59 @@ impl DuelPolicy {
         }).or(pilot.moves.last())?;
         let (name, lines) = self.strategies.get_key_value(name)?;
         Some((name.as_str(), lines.as_slice()))
+    }
+
+    /// The way to attack the ship `ship`, flown by `pilot`, from `range_m` away: of those that pass both sides of the
+    /// policy's `gate` (`min(kills) >= gate.min_p10_win` and `max(dies) <= gate.max_p90_lose`) and that the ship can fly,
+    /// the one that wins most. With the lines to fly it by, which break off once the hull is down to where that way does.
+    /// An error says why the ship leaves them alone.
+    pub fn attack(&self, now_ms: u64, ship: &str, pilot: &str, range_m: f64) -> Result<(&Opening, Vec<String>)> {
+        if let Some(why) = self.expired(now_ms) {
+            bail!("{why}");
+        }
+        let openings = self.openings.get(ship).with_context(|| format!("the duel policy has no openings against {ship:?}"))?;
+        if normalize_attacker_name(&openings.pilot) != normalize_attacker_name(pilot) {
+            bail!("the duel policy knows {ship:?} with {:?} aboard, not {pilot:?}", openings.pilot);
+        }
+        let from = openings.opens.iter().find(|from| range_m <= from.max_range_m).or(openings.opens.last());
+        let ways = from.map_or(&[][..], |from| &from.ways);
+        let wins = |way: &Opening| {
+            if way.kills.is_empty() || way.kills.iter().any(|x| !x.is_finite()) {
+                0.0
+            } else {
+                way.kills.iter().copied().fold(f64::INFINITY, f64::min)
+            }
+        };
+        let loses = |way: &Opening| {
+            if way.dies.is_empty() || way.dies.iter().any(|x| !x.is_finite()) {
+                1.0
+            } else {
+                way.dies.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            }
+        };
+        let passes = |way: &Opening| {
+            wins(way) >= self.gate.min_p10_win - 1e-9
+                && loses(way) <= self.gate.max_p90_lose + 1e-9
+                && self.strategies.contains_key(&way.way)
+        };
+        let flown = ways.iter().rev().find(|way| passes(way));
+        let Some(way) = flown else {
+            let km = range_m / 1_000.0;
+            match ways.first() {
+                Some(safest) => bail!(
+                    "no way to attack {ship:?} from {km:.1} km passes the policy gate (win >= {:.0}%, loss <= {:.0}%): {:?} wins {:?} and loses {:?}",
+                    self.gate.min_p10_win * 100.0,
+                    self.gate.max_p90_lose * 100.0,
+                    safest.way,
+                    safest.kills,
+                    safest.dies
+                ),
+                None => bail!("the duel policy has no way to attack {ship:?} from {km:.1} km"),
+            }
+        };
+        let mut lines = vec![format!("when hull < {:.0}%: leave", way.retreat_hp_frac * 100.0)];
+        lines.extend(self.strategies[&way.way].iter().cloned());
+        Ok((way, lines))
     }
 
     /// Why nobody may be fought by this policy at `now_ms`, if it is past its end or names none.
@@ -1456,5 +1571,42 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn an_attack_goes_by_the_ship_its_pilot_and_the_distance_and_requires_both_sides_of_the_policy_gate() {
+        let way = |name: &str, kills: f64, dies: f64| {
+            json!({"way": name, "retreat_hp_frac": 0.8, "kills": [1.0, 0.95, kills], "dies": [0.0, dies, 0.0]})
+        };
+        let policy = DuelPolicy::from_json_str(&json!({
+            "schema": DUEL_POLICY_SCHEMA,
+            "valid_until_utc": "unix:1000",
+            "gate": {"min_p10_win": 0.90, "max_p90_lose": 0.05},
+            "strategies": {"far": ["otherwise: hold"], "near": ["otherwise: close to 4 km"], "not ours": ["otherwise: leave"]},
+            "openings": {"Hull A": {"pilot": "Raider", "opens": [
+                {"max_range_m": 15_000.0, "ways": [way("far", 0.90, 0.0), way("near", 0.92, 0.05), way("not ours", 1.0, 0.0)]},
+                {"max_range_m": 25_000.0, "ways": [way("far", 0.95, 0.04), way("near", 0.99, 0.06)]},
+                {"max_range_m": 32_000.0, "ways": [way("far", 0.89, 0.0)]},
+                {"max_range_m": 36_000.0, "ways": []},
+                {"max_range_m": 45_000.0, "ways": [way("near", 0.95, 0.08)]}
+            ]}}
+        }).to_string()).unwrap();
+        let attack = |ship: &str, pilot: &str, range_m: f64| match policy.attack(999_000, ship, pilot, range_m) {
+            Ok((way, lines)) => format!("{}: {}", way.way, lines.join("; ")),
+            Err(why) => why.to_string(),
+        };
+        assert_eq!(attack("Hull A", "Raider", 15_000.0), "near: when hull < 80%: leave; otherwise: close to 4 km");
+        assert_eq!(attack("Hull A", "Raider", 15_001.0), "far: when hull < 80%: leave; otherwise: hold");
+        for (ship, pilot, range_m, why) in [
+            ("Hull A", "Raider", 30_000.0, "passes the policy gate (win >= 90%, loss <= 5%): \"far\" wins [1.0, 0.95, 0.89] and loses [0.0, 0.0, 0.0]"),
+            ("Hull A", "Raider", 35_000.0, "no way to attack"),
+            ("Hull A", "Raider", 60_000.0, "passes the policy gate (win >= 90%, loss <= 5%): \"near\" wins [1.0, 0.95, 0.95] and loses [0.0, 0.08, 0.0]"),
+            ("Hull A", "Another", 10_000.0, "aboard, not \"Another\""),
+            ("Hull B", "Raider", 10_000.0, "no openings against \"Hull B\""),
+        ] {
+            let said = attack(ship, pilot, range_m);
+            assert!(said.contains(why), "{said}");
+        }
+        assert!(policy.attack(1_000_000, "Hull A", "Raider", 10_000.0).unwrap_err().to_string().contains("expired"));
     }
 }

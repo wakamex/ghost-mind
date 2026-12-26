@@ -556,6 +556,15 @@ pub enum Step {
         /// by default 60 s.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         watch_s: Option<f64>,
+        /// The character number (`pilot_id` in `list_ships`) of one player to attack instead of NPC ships. Looked up by
+        /// this number at every look and again right before every order to fire, never by a name; shoots at nobody else.
+        /// Cannot stand beside `spar`, `types`, `kills_wanted`, or `frail_only`. Counts as the `attack_player` action in
+        /// `allow.actions`. Armed drills require `never_attack` in `overlay.toml`, refuse anyone on it, friends and tribe
+        /// members, and require a duel policy whose `openings` pass the policy `gate` against that ship from the present
+        /// distance, by which the drill flies unless it has `moves` of its own. Unarmed ones take nobody but a friend or
+        /// a member of the ship's tribe.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pilot: Option<u64>,
         /// A spar in place of NPC ships: the drill asks `spar.with` for one and fires at the ship of `spar.pilot` alone,
         /// each slug only on that peer's consent to it, which names this ship, the slug and their own ship, and holds
         /// until a time of their choosing. It ends for good after `max_shots` or `spar.max_hits`, when what they told
@@ -683,6 +692,8 @@ impl Step {
                 &[Right::OtherShips]
             }
             Step::LootNearby { .. } | Step::WreckRound { .. } => &[Right::Jettison],
+            Step::KiteDrill { pilot: Some(_), loot_kills: Some(true), .. } => &[Right::Jettison, Right::Fire, Right::AttackPlayer],
+            Step::KiteDrill { pilot: Some(_), .. } => &[Right::Fire, Right::AttackPlayer],
             Step::KiteDrill { spar: Some(_), loot_kills: Some(true), .. } => &[Right::Jettison, Right::Fire, Right::Spar],
             Step::KiteDrill { spar: Some(_), .. } => &[Right::Fire, Right::Spar],
             Step::KiteDrill { loot_kills: Some(true), .. } => &[Right::Jettison, Right::Fire],
@@ -705,6 +716,15 @@ impl Step {
         match self {
             Step::KiteDrill { max_range_m, .. } => Some(max_range_m.unwrap_or(crate::exec::combat::DRILL_MAX_RANGE_M)),
             _ => None,
+        }
+    }
+
+    /// The action name this step requires in the mission header's `allow.actions`. A `kite_drill` targeting a player
+    /// (`pilot`) counts as `attack_player` so ordinary `kite_drill` permission does not cover it.
+    pub fn action(&self) -> &'static str {
+        match self {
+            Step::KiteDrill { pilot: Some(_), .. } => "attack_player",
+            other => other.kind(),
         }
     }
 
@@ -764,10 +784,19 @@ pub enum Right {
     Fire,
     /// To fire at one player's ship, or to let one fire at this ship, one slug at a time as the other side agrees.
     Spar,
+    /// To attack one player's ship named by character number in `kite_drill`.
+    AttackPlayer,
 }
 
 impl Right {
-    pub const ALL: [Self; 5] = [Self::LeaveSystem, Self::OtherShips, Self::Jettison, Self::Fire, Self::Spar];
+    pub const ALL: [Self; 6] = [
+        Self::LeaveSystem,
+        Self::OtherShips,
+        Self::Jettison,
+        Self::Fire,
+        Self::Spar,
+        Self::AttackPlayer,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -776,6 +805,7 @@ impl Right {
             Self::Jettison => "jettison",
             Self::Fire => "fire",
             Self::Spar => "spar",
+            Self::AttackPlayer => "attack-player",
         }
     }
 
@@ -1119,8 +1149,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "kite_drill",
         executable: true,
-        fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, follow_lead?, alternate_follow_lead?, launch_s?, alternate_launch_s?, unarmed?, max_ship_mps?, cross_mps?, moves?, offline_after?, spar?",
-        summary: "ROE-gated NPC kiting drill with Leap pulses, a move up to a listed target out of reach, lead ballistics, and player-free line checks, or a spar against one player's ship, slug by slug as its pilot agrees over gmind comms",
+        fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, follow_lead?, alternate_follow_lead?, launch_s?, alternate_launch_s?, unarmed?, max_ship_mps?, cross_mps?, moves?, offline_after?, pilot?, spar?",
+        summary: "ROE-gated NPC kiting drill with Leap pulses, a move up to a listed target out of reach, lead ballistics, and player-free line checks, an attack on one player named by character number, or a spar against one player's ship, slug by slug as its pilot agrees over gmind comms",
     },
     StepDoc {
         kind: "weave",
@@ -1409,6 +1439,8 @@ mod tests {
             (&[Right::Jettison], json!([{"do": "loot_nearby"}, {"do": "wreck_round"}])),
             (&[Right::Fire], json!([{"do": "kite_drill"}])),
             (&[Right::Jettison, Right::Fire], json!([{"do": "kite_drill", "loot_kills": true}])),
+            (&[Right::Fire, Right::AttackPlayer], json!([{"do": "kite_drill", "pilot": 42001}])),
+            (&[Right::Jettison, Right::Fire, Right::AttackPlayer], json!([{"do": "kite_drill", "pilot": 42001, "loot_kills": true}])),
             (&[Right::Fire, Right::Spar], json!([{"do": "kite_drill", "spar": spar}])),
             (&[Right::Jettison, Right::Fire, Right::Spar], json!([{"do": "kite_drill", "spar": spar, "loot_kills": true}])),
             (&[Right::Spar], json!([{"do": "weave", "spar": spar}])),
@@ -1424,7 +1456,10 @@ mod tests {
             assert_eq!(serde_json::to_value(right).unwrap(), right.as_str());
         }
         let unknown = "trade".parse::<Right>().unwrap_err().to_string();
-        assert!(unknown.contains("only leave-system, other-ships, jettison, fire"), "{unknown}");
+        assert!(unknown.contains("only leave-system, other-ships, jettison, fire, spar, attack-player"), "{unknown}");
+        let attack: Step = serde_json::from_value(json!({"do": "kite_drill", "pilot": 42001})).unwrap();
+        let npc: Step = serde_json::from_value(json!({"do": "kite_drill"})).unwrap();
+        assert_eq!((attack.action(), npc.action()), ("attack_player", "kite_drill"));
     }
 
     #[test]

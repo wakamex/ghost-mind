@@ -14,13 +14,14 @@ use crate::exec::nav::{fly_point, order_flight};
 use crate::exec::pace::{Patience, SOON, wait_for, wait_out};
 use crate::exec::pickup::{come_into_reach, lootable_within, matching_loot_targets};
 use crate::exec::weave::perpendicular;
-use crate::friends::Friends;
+use crate::friends::{Friends, know_tribe_now};
 use crate::resolve::{ResolvedModule, parse_vec3, place_told, resolve_ability, resolve_modules};
 use crate::runner::{RunOptions, on_heap};
 use crate::stack::{SavedWork, StackFileEntry, StackedState, load_stack_file};
 use crate::raid::Raid;
 use crate::safety::{
-    NearbyShipSummary, SafetySnapshot, SafetyVerdict, evaluate_inflight, list_ships, read_safety_snapshot_with, recall,
+    NearbyShipSummary, SafetyLimits, SafetySnapshot, SafetyVerdict, character_id, evaluate_inflight, fire_back_refusal,
+    list_ships, read_safety_snapshot_with, recall,
 };
 use crate::step::ModuleTarget;
 use crate::telemetry::LogSink;
@@ -211,6 +212,105 @@ fn is_pilot(ship: &Value, pilot: &str) -> bool {
     ship["pilot_name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(pilot))
 }
 
+/// Outcome of re-verifying a `pilot` target right before firing.
+enum PilotCheck {
+    Ok,
+    Hold,
+    End(String),
+}
+
+/// Whether `ship` is a player ship flown by character number `pilot_id`.
+fn is_pilot_id(ship: &Value, pilot_id: u64) -> bool {
+    ship["npc"] != true && character_id(&ship["pilot_id"]) == Some(pilot_id)
+}
+
+/// Whether the player `pilot_id` flying `ship` is a friend or member of the ship's own tribe, ignoring `spars_with` and
+/// regardless of `avoid_pilots` or non-friend `pilot_profiles`.
+fn is_friend_or_tribe(client: &mut impl GhostClient, ship: &Value, pilot_id: u64, limits: &SafetyLimits) -> bool {
+    if client.kept().and_then(|kept| kept.tribe.as_ref()).is_some_and(|(_, members)| members.contains(&pilot_id)) {
+        return true;
+    }
+    let no_partner = SafetyLimits { spars_with: None, ..limits.clone() };
+    let friends = Friends::of(client, &no_partner);
+    let mut summary = NearbyShipSummary::read(ship);
+    summary.pilot_id = Some(pilot_id);
+    friends.is_friend(&summary) || friends.is_known(&summary)
+}
+
+/// Why a drill may not be flown against `pilot_id`, who flies `ship`: an armed one attacks no friend and no member of the
+/// ship's tribe, and an unarmed one, which overlooks what its target does to the ship, takes nobody else.
+fn wrong_pilot(
+    client: &mut impl GhostClient,
+    ship: &Value,
+    pilot_id: u64,
+    unarmed: bool,
+    limits: &SafetyLimits,
+) -> Option<String> {
+    let why = match (is_friend_or_tribe(client, ship, pilot_id, limits), unarmed) {
+        (true, false) => "is a friend or member of our tribe",
+        (false, true) => "is not known as a friend or member of our tribe, and an unarmed drill takes nobody else",
+        _ => return None,
+    };
+    Some(format!("kite_drill with pilot refused: pilot {pilot_id} {why}"))
+}
+
+/// Checks `never_attack`, the friends and the tribe, and the duel policy before switching on or loading any gun for a
+/// `kite_drill` with `pilot`. Returns the target's ball id when found, and the moves by which the policy attacks that
+/// ship, none for an unarmed drill.
+async fn preflight_pilot(
+    client: &mut impl GhostClient,
+    params: &KiteDrillParams<'_>,
+    pilot_id: u64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<(Option<String>, Vec<String>)> {
+    let me = ctx.options.limits.self_character_id;
+    if params.unarmed {
+        // Whoever the game does not tell of is a friend only by the overlay.
+        let _ = know_tribe_now(client, me).await;
+        let ships = client.call("list_ships", json!({})).await?;
+        let ship = ships["ships"].as_array().into_iter().flatten().find(|ship| is_pilot_id(ship, pilot_id));
+        let Some(ship) = ship else { return Ok((None, Vec::new())) };
+        if let Some(why) = wrong_pilot(client, ship, pilot_id, true, &ctx.options.limits) {
+            bail!(why);
+        }
+        return Ok((ball_id_text(&ship["ball_id"]), Vec::new()));
+    }
+
+    let Some(never_attack) = &ctx.options.overlay.never_attack else {
+        bail!("kite_drill with pilot refused: never_attack is not set in overlay.toml");
+    };
+    if never_attack.contains(&pilot_id) {
+        bail!("kite_drill with pilot refused: pilot {pilot_id} is on never_attack");
+    }
+    let Some(policy) = ctx.options.limits.duel_policy.as_deref() else {
+        bail!("kite_drill with pilot refused: there is no duel policy");
+    };
+    if me.is_none() {
+        bail!("kite_drill with pilot refused: the character number of the ship's own pilot is not known");
+    }
+    know_tribe_now(client, me).await.context("kite_drill with pilot refused: could not list tribe members")?;
+    let ships = client.call("list_ships", json!({})).await?;
+    let ship = ships["ships"].as_array().into_iter().flatten().find(|ship| is_pilot_id(ship, pilot_id));
+    let Some(ship) = ship else {
+        if client.kept().and_then(|kept| kept.tribe.as_ref()).is_some_and(|(_, members)| members.contains(&pilot_id)) {
+            bail!("kite_drill with pilot refused: pilot {pilot_id} is a member of our tribe");
+        }
+        bail!("kite_drill with pilot refused: pilot {pilot_id} is not in list_ships");
+    };
+    if let Some(why) = wrong_pilot(client, ship, pilot_id, false, &ctx.options.limits) {
+        bail!(why);
+    }
+    let text = |key: &str| ship[key].as_str().unwrap_or_default();
+    let range_m = ship["distance"].as_f64().context("list_ships gives no distance to the pilot's ship")?;
+    let (way, lines) = policy
+        .attack(now_ms(), text("name"), text("pilot_name"), range_m)
+        .context("kite_drill with pilot refused by the duel policy")?;
+    let (kills, dies) = (&way.kills, &way.dies);
+    let opens = json!({"pilot": pilot_id, "ship": text("name"), "range_m": range_m.round(), "way": way.way, "kills": kills, "dies": dies, "moves": lines});
+    ctx.options.log_decision("drill_opens", opens);
+    Ok((ball_id_text(&ship["ball_id"]), lines))
+}
+
 fn ship_type_label(ship: &Value) -> Option<&str> {
     ship["type_name"]
         .as_str()
@@ -336,6 +436,7 @@ pub fn compute_railgun_lead(
 }
 
 /// Parameters for `execute_kite_drill`.
+#[derive(Clone)]
 pub struct KiteDrillParams<'a> {
     /// The guns to fire, as `weapon` of the step names them.
     pub weapon: ModuleTarget,
@@ -379,11 +480,14 @@ pub struct KiteDrillParams<'a> {
     /// How the ship moves round its target while it fires, by the lines of a strategy.
     pub moves: Option<ghost_world::strategy::Strategy>,
     pub offline_after: bool,
+    /// The character number of one player to attack (`pilot_id` in `list_ships`), in place of NPC ships.
+    pub pilot: Option<u64>,
     /// A drill against the one manned ship whose pilot agrees to each slug, in place of NPC ships.
     pub spar: Option<SparParams<'a>>,
 }
 
 /// A drill against one manned ship whose pilot agrees to each slug over gmind comms.
+#[derive(Clone)]
 pub struct SparParams<'a> {
     /// The peer on the roster of gmind comms who agrees for the target.
     pub with: &'a str,
@@ -575,6 +679,10 @@ struct Drill<'a> {
     snapshot: Option<SafetySnapshot>,
     /// The ship at which the target's pilot last agreed to a slug, in a spar.
     spar_ship: Option<Value>,
+    /// The ball id of the ship that `params.pilot` flew when the drill locked on; a change of ship ends the drill.
+    pilot_ship: Option<String>,
+    /// Reason a `pilot` drill must end immediately without firing another slug.
+    pilot_ended: Option<String>,
     /// The raiders close to the ship when the drill last judged where to be, by ball id in order.
     judged_close: Vec<String>,
     ship_mps: f64,
@@ -689,6 +797,18 @@ pub async fn execute_kite_drill(
     params: &KiteDrillParams<'_>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
+    let (initial_pilot_ship, opens) = match params.pilot {
+        Some(pilot_id) => preflight_pilot(client, params, pilot_id, ctx).await?,
+        None => (None, Vec::new()),
+    };
+    ctx.unarmed = params.unarmed;
+    let mut params = params.clone();
+    if params.moves.is_none() && !opens.is_empty() {
+        params.moves = Some(helm::drill_strategy(&opens)?);
+        // As for a drill with moves of its own, which keeps its distance by them and fires at any speed.
+        (params.max_ship_mps, params.min_range_m, params.cross_mps) = (f64::INFINITY, None, None);
+    }
+    let params = &params;
     let frail = ["Frail Mycena".to_owned()];
     let fitted = resolve_modules(client, &params.weapon).await.context("kite_drill weapon not fitted")?;
     // Every gun of the name that is online, or else the first, which the drill switches on. The others join it once
@@ -710,13 +830,21 @@ pub async fn execute_kite_drill(
     eyes.steers.set(helm.is_some());
     let mut drill = Drill {
         params,
-        allowed_types: if params.allowed_types.is_empty() { &frail } else { params.allowed_types },
+        allowed_types: if params.pilot.is_some() || params.spar.is_some() {
+            &[]
+        } else if params.allowed_types.is_empty() {
+            &frail
+        } else {
+            params.allowed_types
+        },
         weapon: weapons[0].module.type_name.clone(),
         weapons,
         idle,
         capacitor_mj: 0.0,
         snapshot: None,
         spar_ship: None,
+        pilot_ship: initial_pilot_ship,
+        pilot_ended: None,
         judged_close: Vec::new(),
         ship_mps: 0.0,
         sighted: None,
@@ -773,6 +901,10 @@ pub async fn execute_kite_drill(
         damage: 0.0,
         hardest: 0.0,
     };
+    if let Some(ref id) = drill.pilot_ship {
+        ctx.limits.spars_with = Some(id.clone());
+        ctx.options.progress.set(&json!({"spars_with": id}));
+    }
     let flown = async {
         match &params.spar {
             Some(spar) => drill.spar(client, spar, ctx).await,
@@ -786,7 +918,29 @@ pub async fn execute_kite_drill(
         eyes.moved.borrow_mut().append(&mut helm.records);
     }
     drill.log_moved(ctx);
-    if params.offline_after {
+    if params.pilot.is_some() {
+        ctx.limits.spars_with = None;
+        let mut so_far = ctx.options.progress.value();
+        if let Some(map) = so_far.as_object_mut() {
+            map.remove("spars_with");
+        }
+        if so_far.get("breaks_off_from").is_none()
+            && !params.unarmed
+            && let Some(ref ship_id) = drill.pilot_ship
+        {
+            let alive = match client.call("list_ships", json!({})).await {
+                Ok(listed) => listed["ships"].as_array().is_none_or(|ships| {
+                    ships.iter().any(|ship| ball_id_text(&ship["ball_id"]).as_deref() == Some(ship_id.as_str()))
+                }),
+                Err(_) => true,
+            };
+            if alive {
+                so_far["breaks_off_from"] = json!(ship_id);
+            }
+        }
+        ctx.options.progress.set(&so_far);
+    }
+    if params.offline_after && !params.unarmed {
         for weapon in &drill.weapons {
             let _ = client.call("set_module_online", json!({"module_id": weapon.module.module_id, "online": false})).await;
         }
@@ -880,7 +1034,7 @@ impl Drill<'_> {
     }
 
     /// Ends the drill if a line of its moves has said to leave.
-    fn broke_off(&self, ctx: &ExecContext<'_>) -> Option<String> {
+    fn broke_off(&self, ctx: &mut ExecContext<'_>) -> Option<String> {
         let (ball_id, line, distance_m) = self.eyes.breaks_off.borrow_mut().take()?;
         Some(self.break_off(&ball_id, &line, distance_m, ctx))
     }
@@ -888,16 +1042,20 @@ impl Drill<'_> {
     /// Ends the drill by the line `line` of its moves that says to leave, with the target `ball_id` `distance_m` away, and
     /// leaves the ship to the escape: the step's progress names the target, from which the daemon gets the ship away. The
     /// step is done then, as one that failed would fly again after the escape.
-    fn break_off(&self, ball_id: &Value, line: &str, distance_m: f64, ctx: &ExecContext<'_>) -> String {
+    fn break_off(&self, ball_id: &Value, line: &str, distance_m: f64, ctx: &mut ExecContext<'_>) -> String {
         let id = ball_id_text(ball_id).unwrap_or_default();
+        ctx.limits.spars_with = None;
+        let mut so_far = ctx.options.progress.value();
+        if let Some(kept) = so_far.as_object_mut() {
+            kept.remove("spars_with");
+        }
         if !id.is_empty() {
-            let mut so_far = ctx.options.progress.value();
             if !so_far.is_object() {
                 so_far = json!({});
             }
             so_far["breaks_off_from"] = json!(id);
-            ctx.options.progress.set(&so_far);
         }
+        ctx.options.progress.set(&so_far);
         let record = json!({"target_ball_id": id, "line": line, "distance_m": distance_m.round()});
         ctx.options.log_decision("drill_break_off", record);
         format!("{BROKE_OFF} from {id} by its moves: {line}")
@@ -924,6 +1082,9 @@ impl Drill<'_> {
             }
             if let Some(why) = settled {
                 return Ok(format!("the {weapon} stays \"{why}\""));
+            }
+            if let Some(why) = self.pilot_ended.take() {
+                return Ok(why);
             }
             if let Some(id) = self.yields_to.take() {
                 return Ok(format!("mission \"{id}\" was put on the stack"));
@@ -987,8 +1148,11 @@ impl Drill<'_> {
                     wait_out(client, LOOK).await;
                     continue;
                 }
-                let types: Vec<_> = self.allowed_types.iter().filter(|kind| self.wants_kind(kind)).collect();
                 let reach_km = self.params.max_range_m / 1000.0;
+                if let Some(pilot_id) = self.params.pilot {
+                    return Ok(format!("pilot {pilot_id} is not within {reach_km:.0} km"));
+                }
+                let types: Vec<_> = self.allowed_types.iter().filter(|kind| self.wants_kind(kind)).collect();
                 return Ok(format!("{NO_TARGET} {types:?} within {reach_km:.0} km"));
             }
             if self.params.moves.is_some() {
@@ -1022,6 +1186,9 @@ impl Drill<'_> {
             let sight = if self.listed_at.is_none_or(|at| at.elapsed() >= LOOK) {
                 let aimed_at = self.target.as_ref().map(|target| target["ball_id"].clone());
                 self.look(client, ctx).await?;
+                if let Some(why) = self.pilot_ended.take() {
+                    return Ok(why);
+                }
                 if self.yields_to.is_some() || self.target.as_ref().map(|target| &target["ball_id"]) != aimed_at.as_ref() {
                     continue;
                 }
@@ -1058,10 +1225,10 @@ impl Drill<'_> {
             if let Some(why) = self.broke_off(ctx) {
                 return Ok(why);
             }
-            match self.fire(client).await {
+            match self.fire(client, ctx).await {
                 Some(shot) => pending.push(shot),
                 None => {
-                    if let Some(why) = self.broke_off(ctx) {
+                    if let Some(why) = self.pilot_ended.take().or_else(|| self.broke_off(ctx)) {
                         return Ok(why);
                     }
                     wait_for(client, &[], SOON.min(ctx.options.poll_interval)).await;
@@ -1112,7 +1279,11 @@ impl Drill<'_> {
             if looked.is_none_or(|at| at.elapsed() >= LOOK) {
                 self.look(client, ctx).await?;
                 looked = Some(Instant::now());
-                if self.yields_to.is_some() || self.eyes.breaks_off.borrow().is_some() {
+                if self.yields_to.is_some()
+                    || self.eyes.breaks_off.borrow().is_some()
+                    || self.pilot_ended.is_some()
+                    || self.params.pilot.is_some() && self.target.is_none() && self.watch_from.elapsed() >= self.params.watch
+                {
                     return Ok(None);
                 }
             }
@@ -1222,7 +1393,7 @@ impl Drill<'_> {
             };
             // Without a target, the drill waits for the ship to slow down until the game lists the ships around, which
             // takes some 12 s after a Leap at 2 km/s, and only then for an aim.
-            if self.target.is_none() && self.slow_since.is_none() {
+            if self.params.pilot.is_none() && self.target.is_none() && self.slow_since.is_none() {
                 patience = Patience::new(READY_LOOKS, pause);
             }
             if missing.is_none() || !patience.lasts(wait) {
@@ -1234,7 +1405,7 @@ impl Drill<'_> {
             if let Some(event) = self.wait_looking(client, wait, looked.map(|at| at + LOOK)).await {
                 let is_empty = event["event"] == "module_empty";
                 let emptied = self.weapons.iter_mut().find(|weapon| {
-                    is_empty && !weapon.loading && event["payload"]["module_id"] == weapon.module.module_id
+                    !self.params.unarmed && is_empty && !weapon.loading && event["payload"]["module_id"] == weapon.module.module_id
                 });
                 match emptied {
                     Some(weapon) => weapon.loading = load(client, &weapon.module.module_id).await == Some(true),
@@ -1288,8 +1459,8 @@ impl Drill<'_> {
             return Ok(());
         }
         // Its targets may attack the ship, so what is told of that calls for no escape after the drill. The target of a
-        // spar does not, so then it is left to the loop.
-        if let Some(signals) = options.signals.as_ref().filter(|_| self.params.spar.is_none()) {
+        // spar or pilot attack is left to the loop.
+        if let Some(signals) = options.signals.as_ref().filter(|_| self.params.spar.is_none() && self.params.pilot.is_none()) {
             signals.take_under_fire();
             signals.take_locked();
         }
@@ -1315,6 +1486,36 @@ impl Drill<'_> {
         self.slow_since = (snap.speed <= CRUISE_MPS).then(|| self.slow_since.unwrap_or_else(Instant::now));
         self.snapshot = Some(snap);
 
+        let raw_ships = ships["ships"].as_array().cloned().unwrap_or_default();
+        if let Some(pilot_id) = self.params.pilot {
+            if let Some(ship_id) = self.pilot_ship.clone() {
+                let on_other = raw_ships.iter().find(|ship| {
+                    is_pilot_id(ship, pilot_id) && ball_id_text(&ship["ball_id"]).as_deref() != Some(ship_id.as_str())
+                });
+                let same_ship = raw_ships.iter().find(|ship| ball_id_text(&ship["ball_id"]).as_deref() == Some(ship_id.as_str()));
+                if let Some(other) = on_other {
+                    let other_id = ball_id_text(&other["ball_id"]).unwrap_or_default();
+                    if !other_id.is_empty() {
+                        self.pilot_ship = Some(other_id.clone());
+                    }
+                    self.pilot_ended = Some(format!("pilot {pilot_id} changed ship from {ship_id} to {other_id}"));
+                } else if let Some(same) = same_ship {
+                    let other_pilot = character_id(&same["pilot_id"]).is_some_and(|id| id != pilot_id);
+                    if other_pilot || same["npc"] == true {
+                        self.pilot_ended = Some(format!("ship {ship_id} is no longer flown by pilot {pilot_id}"));
+                    }
+                }
+            } else if let Some(ship) = raw_ships.iter().find(|ship| is_pilot_id(ship, pilot_id)) {
+                if let Some(why) = wrong_pilot(client, ship, pilot_id, self.params.unarmed, &ctx.options.limits) {
+                    self.pilot_ended = Some(why);
+                } else if let Some(id) = ball_id_text(&ship["ball_id"]) {
+                    self.pilot_ship = Some(id.clone());
+                    ctx.limits.spars_with = Some(id.clone());
+                    ctx.options.progress.set(&json!({"spars_with": id}));
+                }
+            }
+        }
+
         recall(client, &mut ships);
         // A target that the game no longer lists may have been destroyed by a slug that the drill has judged already.
         if let Some(now) = ships["ships"].as_array() {
@@ -1324,13 +1525,25 @@ impl Drill<'_> {
             self.dropped.extend(gone);
             self.listed_at = Some(Instant::now());
         }
-        let listed = ships["ships"].as_array().cloned().unwrap_or_default();
-        // In a spar the ship of the target's pilot is no stranger, but only the one that they agreed for is a target.
-        let is_target = |ship: &Value| match &self.params.spar {
-            Some(spar) => ship["npc"] == false && is_pilot(ship, spar.pilot),
-            None => is_allowed_drill_target(ship, self.allowed_types),
+        let recalled = ships["ships"].as_array().cloned().unwrap_or_default();
+        // In a pilot drill target identification uses raw ships (never recalled pilot_id), while non-targets use
+        // recalled ships so a friend or NPC whose details drop for one look does not land in `others`.
+        let (raiders, others): (Vec<_>, Vec<_>) = if let Some(pilot_id) = self.params.pilot {
+            let raiders: Vec<_> = raw_ships.into_iter().filter(|ship| is_pilot_id(ship, pilot_id)).collect();
+            let is_pilot_ship = |ship: &Value| {
+                raiders.iter().any(|r| r["ball_id"] == ship["ball_id"])
+                    || self.pilot_ship.as_deref().is_some_and(|id| ball_id_text(&ship["ball_id"]).as_deref() == Some(id))
+            };
+            let others: Vec<_> = recalled.into_iter().filter(|ship| !is_pilot_ship(ship)).collect();
+            (raiders, others)
+        } else {
+            // In a spar the ship of the target's pilot is no stranger, but only the one that they agreed for is a target.
+            let is_target = |ship: &Value| match &self.params.spar {
+                Some(spar) => ship["npc"] == false && is_pilot(ship, spar.pilot),
+                None => is_allowed_drill_target(ship, self.allowed_types),
+            };
+            recalled.into_iter().partition(is_target)
         };
-        let (raiders, others): (Vec<_>, Vec<_>) = listed.into_iter().partition(is_target);
         let friends = Friends::of(client, &options.limits);
         let is_friend = |ship: &Value| friends.is_friend(&NearbyShipSummary::read(ship));
         (self.friends, self.others) = others.into_iter().partition(is_friend);
@@ -1757,7 +1970,7 @@ impl Drill<'_> {
         match &self.target {
             Some(_) if self.ship_mps > self.params.max_ship_mps => false,
             Some(_) => self.track.knows_course() && self.track.tells_turn(),
-            None => self.slow_since.is_some_and(|since| since.elapsed() >= SHIPS_LISTED),
+            None => self.params.pilot.is_some() || self.slow_since.is_some_and(|since| since.elapsed() >= SHIPS_LISTED),
         }
     }
 
@@ -2057,15 +2270,73 @@ impl Drill<'_> {
         Ok(after)
     }
 
+    /// Re-verifies right before an order to fire that a `pilot` target is still in the newest raw `list_ships`, still
+    /// flown by `pilot_id`, and (when armed) still not on `never_attack` or a friend/tribe member. Holds fire without
+    /// ending the drill on a transient `list_ships` failure, a missing target, or a missing `pilot_id`.
+    async fn verify_pilot_before_fire(
+        &mut self,
+        client: &mut impl GhostClient,
+        pilot_id: u64,
+        target: &Value,
+        ctx: &ExecContext<'_>,
+    ) -> PilotCheck {
+        let target_id = ball_id_text(&target["ball_id"]).unwrap_or_default();
+        let Ok(ships) = client.call("list_ships", json!({})).await else {
+            return PilotCheck::Hold;
+        };
+        let entries = ships["ships"].as_array().map_or(&[][..], Vec::as_slice);
+        if let Some(other) = entries.iter().find(|ship| {
+            is_pilot_id(ship, pilot_id) && ball_id_text(&ship["ball_id"]).as_deref() != Some(target_id.as_str())
+        }) {
+            let other_id = ball_id_text(&other["ball_id"]).unwrap_or_default();
+            if !other_id.is_empty() {
+                self.pilot_ship = Some(other_id.clone());
+            }
+            return PilotCheck::End(format!("pilot {pilot_id} changed ship from {target_id} to {other_id}"));
+        }
+        let Some(ship) = entries.iter().find(|ship| ball_id_text(&ship["ball_id"]).as_deref() == Some(target_id.as_str())) else {
+            return PilotCheck::Hold;
+        };
+        let other_pilot = character_id(&ship["pilot_id"]).is_some_and(|id| id != pilot_id);
+        if other_pilot || ship["npc"] == true {
+            return PilotCheck::End(format!("ship {target_id} is no longer flown by pilot {pilot_id}"));
+        }
+        if !is_pilot_id(ship, pilot_id) {
+            return PilotCheck::Hold;
+        }
+        if !self.params.unarmed {
+            let Some(never_attack) = &ctx.options.overlay.never_attack else {
+                return PilotCheck::End("kite_drill with pilot refused: never_attack is not set in overlay.toml".into());
+            };
+            if never_attack.contains(&pilot_id) {
+                return PilotCheck::End(format!("kite_drill with pilot refused: pilot {pilot_id} is on never_attack"));
+            }
+            if let Some(why) = wrong_pilot(client, ship, pilot_id, false, &ctx.options.limits) {
+                return PilotCheck::End(why);
+            }
+        }
+        PilotCheck::Ok
+    }
+
     /// Fires the first gun that can, with the lead of this moment, while the capacitor holds its slug and the Leap away and
     /// the drill has shots left that are not on their way. `None` when none fired.
-    async fn fire(&mut self, client: &mut impl GhostClient) -> Option<Shot> {
+    async fn fire(&mut self, client: &mut impl GhostClient, ctx: &ExecContext<'_>) -> Option<Shot> {
         let target = self.target.clone()?;
         let held_up = self.held_up(client).await;
         let gun = (0..held_up.len()).find(|gun| held_up[*gun].is_none() && self.weapons[*gun].cycle.is_none())?;
         let has_shots = self.shots + self.on_way.len() < self.params.max_shots.max(1);
         if !has_shots || self.capacitor_mj < SHOT_MIN_CAP_MJ {
             return None;
+        }
+        if let Some(pilot_id) = self.params.pilot {
+            match self.verify_pilot_before_fire(client, pilot_id, &target, ctx).await {
+                PilotCheck::Ok => {}
+                PilotCheck::Hold => return None,
+                PilotCheck::End(why) => {
+                    self.pilot_ended = Some(why);
+                    return None;
+                }
+            }
         }
         let weapon = &mut self.weapons[gun];
         if weapon.slugs.is_none() {
@@ -2175,6 +2446,10 @@ impl Drill<'_> {
     /// Whether the drill shoots at `ship`, of a kind that it may shoot at: the target that the mission names if it
     /// does, and of a kind of which kills are still wanted.
     fn is_wanted(&self, ship: &Value) -> bool {
+        if let Some(pilot_id) = self.params.pilot {
+            return is_pilot_id(ship, pilot_id)
+                && self.pilot_ship.as_deref().is_none_or(|id| ball_id_text(&ship["ball_id"]).as_deref() == Some(id));
+        }
         let named = self.params.target_ball_id.is_none_or(|id| ship["ball_id"].as_str() == Some(id));
         let is_guard = self.guards.contains(&ship["ball_id"]);
         named && (is_guard || ship_type_label(ship).is_some_and(|kind| self.wants_kind(kind)))
@@ -3168,6 +3443,7 @@ pub(crate) async fn shoot_back(
     // A gun reads ready until the game starts the cycle of an order, and a look that comes early may find it so.
     let ordered = options.fight_track.guns.lock().expect("nothing panics while holding it").clone();
     let cycles = |gun: &Value| ordered.iter().any(|(id, at)| id == gun && at.is_some_and(|at| at.elapsed() < CYCLES_FROM));
+    let mut checked_ships: Option<Value> = None;
     for gun in &ids {
         let why = if leaping {
             Some("leaping".to_owned())
@@ -3178,7 +3454,16 @@ pub(crate) async fn shoot_back(
             let short = capacitor_mj < SHOT_MIN_CAP_MJ;
             why_held_up(&abilities, gun).or_else(|| short.then(|| "capacitor".to_owned()))
         };
-        match fire_back(client, gun, why.as_deref(), target, sight.as_ref(), options).await {
+        if matches!(why.as_deref(), None | Some("empty")) && checked_ships.is_none() {
+            let mut ships = client.call("list_ships", json!({})).await?;
+            let listed = ships["ships"].as_array().map_or(&[][..], Vec::as_slice);
+            if let Some(why) = fire_back_refusal(listed, target, options.overlay.never_attack.as_deref()) {
+                bail!("{why}");
+            }
+            recall(client, &mut ships);
+            checked_ships = Some(ships);
+        }
+        match fire_back(client, gun, why.as_deref(), target, sight.as_ref(), checked_ships.as_ref(), options).await {
             Ok(answer) => {
                 if answer["fired"] == true {
                     capacitor_mj -= SLUG_MJ;
@@ -3208,6 +3493,7 @@ async fn fire_back(
     why: Option<&str>,
     target: &str,
     sight: Option<&Sight>,
+    ships: Option<&Value>,
     options: &RunOptions,
 ) -> Result<Value> {
     let not_now = |why: &str| Ok(json!({"module_id": module_id, "fired": false, "why": why}));
@@ -3246,8 +3532,10 @@ async fn fire_back(
     if let Some(what) = blocker(client, &json!(target), norm(sub(sight.target, sight.ship))).await {
         return not_now(&format!("line blocked by {what}"));
     }
-    let ships = list_ships(client).await?;
-    let mut others = ships["ships"].as_array().cloned().unwrap_or_default();
+    let mut others = match ships {
+        Some(ships) => ships["ships"].as_array().cloned().unwrap_or_default(),
+        None => list_ships(client).await?["ships"].as_array().cloned().unwrap_or_default(),
+    };
     others.retain(|ship| ball_id_text(&ship["ball_id"]).as_deref() != Some(target));
     // The slug aims by a look of this moment, as the questions since the last one take time and a gun before this one may
     // have fired, and its way keeps clear of where the players' ships will be as it flies past them.
@@ -3531,7 +3819,7 @@ mod tests {
     use super::*;
     use crate::daemon::write_stop_request;
     use crate::exec::gun_game::{Gun, NPCS_LISTED_S, Npc};
-    use crate::exec::leap_game::{Change, LeapGame, RAILGUN_ID, SECOND_RAILGUN_ID};
+    use crate::exec::leap_game::{Change, LeapGame, OUR_PILOT, RAILGUN_ID, SECOND_RAILGUN_ID, pilot_id};
     use crate::overlay::{AvoidZone, LocalOverlay};
     use crate::raid::Target;
     use crate::runner::{RunOptions, execute_step};
@@ -5596,5 +5884,407 @@ mod tests {
             let fired_s = game.gun.unwrap().shots[0].0;
             assert_eq!(fired_s >= 8.0, holds, "fired at {fired_s:.2} s");
         }
+    }
+
+    /// A policy that knows the ship "TargetPilot" (the game of these tests names a ship after its pilot) with `pilot_name` aboard, and one way to attack it, which lost `dies` of its
+    /// fights against the best pilot.
+    fn pilot_policy(pilot_name: &str, dies: f64, holds_s: i64) -> Arc<crate::duel::DuelPolicy> {
+        let until_s = (now_ms() / 1_000).saturating_add_signed(holds_s);
+        let way = json!({"way": "in to 12 km", "retreat_hp_frac": 0.8, "kills": [1.0, 0.98, 0.95], "dies": [0.0, 0.0, dies]});
+        let raw = json!({
+            "schema": "ghost.duel_policy.v1",
+            "valid_until_utc": format!("unix:{until_s}"),
+            "strategies": {"in to 12 km": ["when distance > 13 km: close to 12 km", "otherwise: hold"]},
+            "openings": {"TargetPilot": {"pilot": pilot_name, "opens": [{"max_range_m": 45_000.0, "ways": [way]}]}},
+        });
+        Arc::new(crate::duel::DuelPolicy::from_json_str(&raw.to_string()).unwrap())
+    }
+
+    fn pilot_options(never_attack: Option<Vec<u64>>, policy: Option<Arc<crate::duel::DuelPolicy>>) -> RunOptions {
+        let overlay = LocalOverlay { never_attack, ..LocalOverlay::default() };
+        let options = RunOptions::by(overlay);
+        let self_character_id = Some(OUR_PILOT);
+        RunOptions { limits: SafetyLimits { duel_policy: policy, self_character_id, ..options.limits }, ..options }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pilot_drill_hits_only_the_named_pilot_by_number_and_stands_their_lock() {
+        let mut game = range(&[]);
+        let mut target = Npc::player("p-target", "TargetPilot", 42001, add(SHIP, [0.0, 14_000.0, 0.0]));
+        target.locks_s = 0.0;
+        // Another player with the exact same pilot_name (different pilot_id) and a closer NPC beside them: neither is hit.
+        let namesake = Npc::player("p-other", "TargetPilot", 42002, add(SHIP, [0.0, -14_000.0, 0.0]));
+        let mut raider = Npc::new("npc-1", "Frail Mycena", add(SHIP, [10_000.0, 0.0, 0.0]));
+        raider.seen_s = Some(-10.0);
+        game.npcs = vec![target, namesake, raider];
+        let options = pilot_options(Some(vec![]), Some(pilot_policy("TargetPilot", 0.0, 3_600)));
+        let (out, shots) = drill(&mut game, json!({"pilot": 42001, "max_shots": 3}), options.clone()).await;
+        let out = out.unwrap();
+        assert_eq!((&out["shots_fired"], &out["hits"]), (&json!(3), &json!(3)), "{out}");
+        assert!(shots.iter().all(|shot| shot["target_ball_id"] == "p-target"), "{shots:?}");
+        assert_eq!(game.npcs[1].hull, 1_000.0, "namesake player ship must not be hit");
+        assert_eq!(game.npcs[2].hull, 1_000.0, "NPC ship beside target must not be hit");
+        // After ending with the target still alive and in view, progress drops spars_with and marks breaks_off_from.
+        let progress = options.progress.value();
+        assert_eq!(progress.get("spars_with"), None, "{progress}");
+        assert_eq!(progress["breaks_off_from"], "p-target", "{progress}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pilot_drill_refuses_every_blocked_start_without_switching_on_or_loading_a_gun() {
+        let good_policy = pilot_policy("TargetPilot", 0.0, 3_600);
+        let bad_odds_policy = pilot_policy("TargetPilot", 0.50, 3_600);
+        let unknown_pilot_policy = pilot_policy("SomeoneElse", 0.05, 3_600);
+        let expired_policy = pilot_policy("TargetPilot", 0.0, -60);
+        let friend_profile = crate::overlay::PilotProfile {
+            name: "TargetPilot".into(),
+            tier: crate::overlay::PilotThreatTier::Friend,
+            cast_ability: Default::default(),
+            parked_radius_m: None,
+            notes: String::new(),
+        };
+        let tribe_id = pilot_id("TargetPilot");
+        let allowed = || pilot_options(Some(vec![]), Some(good_policy.clone()));
+        let with_friend = || {
+            let mut options = allowed();
+            options.limits.pilot_profiles = vec![friend_profile];
+            options
+        };
+        let nameless = || {
+            let mut options = allowed();
+            options.limits.self_character_id = None;
+            options
+        };
+        let alone: Change = |_| {};
+        let in_tribe: Change = |game| game.tribe = Some(vec!["TargetPilot"]);
+        let without_us: Change = |game| (game.tribe, game.leaves_us_out) = (Some(vec!["Mate"]), true);
+
+        let cases: Vec<(&str, u64, RunOptions, Change, &str)> = vec![
+            ("absent_never_attack", 42001, pilot_options(None, Some(good_policy.clone())), alone, "never_attack"),
+            ("listed", 42001, pilot_options(Some(vec![42001]), Some(good_policy.clone())), alone, "is on never_attack"),
+            ("friend_profile", 42001, with_friend(), alone, "friend"),
+            ("tribe_member", tribe_id, allowed(), in_tribe, "tribe"),
+            ("tribe_without_us", 42001, allowed(), without_us, "leaves out the ship's own pilot"),
+            ("own_pilot_unknown", 42001, nameless(), in_tribe, "own pilot is not known"),
+            ("no_policy", 42001, pilot_options(Some(vec![]), None), alone, "no duel policy"),
+            ("unknown_in_policy", 42001, pilot_options(Some(vec![]), Some(unknown_pilot_policy)), alone, "aboard, not"),
+            ("bad_odds", 42001, pilot_options(Some(vec![]), Some(bad_odds_policy)), alone, "passes the policy gate"),
+            ("expired_policy", 42001, pilot_options(Some(vec![]), Some(expired_policy)), alone, "expired"),
+        ];
+
+        for (case, pid, options, change, expected) in cases {
+            let mut game = range(&[]);
+            game.gun.as_mut().unwrap().loaded = 0;
+            game.npcs = vec![Npc::player("p-target", "TargetPilot", pid, add(SHIP, [0.0, 14_000.0, 0.0]))];
+            change(&mut game);
+            let step: crate::step::Step = serde_json::from_value(json!({"do": "kite_drill", "pilot": pid, "max_shots": 2})).unwrap();
+            let err = game.share(async |mut link| execute_step(&mut link, &step, 0.0, &options).await).await.unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains(expected), "{case}: got {msg:?}, wanted {expected:?}");
+            for cmd in ["set_module_online", "load_charge", "fire_weapon", "aim_weapon"] {
+                assert_eq!(game.calls.get(cmd), None, "{case}: called {cmd}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pilot_who_changes_ship_or_is_replaced_gets_no_further_slug() {
+        let change_ship: Change = |game| {
+            if !game.gun.as_ref().unwrap().shots.is_empty() && game.npcs.len() == 1 {
+                (game.npcs[0].pilot, game.npcs[0].pilot_id) = (None, None);
+                game.npcs.push(Npc::player("p-new", "TargetPilot", 42001, add(SHIP, [0.0, 15_000.0, 0.0])));
+            }
+        };
+        let replaced_in_seat: Change = |game| {
+            if !game.gun.as_ref().unwrap().shots.is_empty() {
+                (game.npcs[0].pilot, game.npcs[0].pilot_id) = (Some("Bystander"), Some(99999));
+            }
+        };
+        for (case, change, expected) in [
+            ("changed_ship", change_ship, "changed ship"),
+            ("replaced_in_seat", replaced_in_seat, "no longer flown by pilot 42001"),
+        ] {
+            let mut game = range(&[]);
+            game.gun.as_mut().unwrap().online_s = 0.0;
+            game.npcs = vec![Npc::player("p-target", "TargetPilot", 42001, add(SHIP, [0.0, 14_000.0, 0.0]))];
+            game.later = (1..200).map(|step| (f64::from(step) * 0.2, change)).collect();
+            let options = pilot_options(Some(vec![]), Some(pilot_policy("TargetPilot", 0.0, 3_600)));
+            let (out, shots) = drill(&mut game, json!({"pilot": 42001, "max_shots": 5}), options).await;
+            let out = out.unwrap();
+            assert_eq!((shots.len(), game.gun.as_ref().unwrap().shots.len()), (1, 1), "{case}: {out}");
+            assert!(out["ended"].as_str().unwrap().contains(expected), "{case}: {out}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unarmed_pilot_drill_with_a_friend_flies_moves_and_break_off_without_touching_any_gun() {
+        let friend_id = crate::exec::leap_game::pilot_id("Mate");
+        let stats = json!({"sections": [{"stats": [{"label": "Mass", "value": 1_750_000.0}, {"label": "Inertia Modifier", "value": 2.1}]}]});
+        // No never_attack, no duel_policy, target is in our tribe and a friend profile, gun is offline and empty.
+        let friend_profile = crate::overlay::PilotProfile {
+            name: "Mate".into(),
+            tier: crate::overlay::PilotThreatTier::Friend,
+            cast_ability: Default::default(),
+            parked_radius_m: None,
+            notes: String::new(),
+        };
+        for (case, fields, expects_break_off) in [
+            ("shots", json!({"pilot": friend_id, "unarmed": true, "max_shots": 2}), false),
+            (
+                "break_off",
+                json!({"pilot": friend_id, "unarmed": true, "max_shots": 6, "moves": ["when time > 3 s: leave", "otherwise: hold"]}),
+                true,
+            ),
+        ] {
+            let mut game = range(&[]);
+            game.gun.as_mut().unwrap().loaded = 0;
+            game.tribe = Some(vec!["Mate"]);
+            game.flyer = crate::exec::combat::helm::flyer(&stats, game.leap_mps);
+            game.npcs = vec![Npc::player("p-mate", "Mate", friend_id, add(SHIP, [0.0, 14_000.0, 0.0]))];
+            let options = RunOptions::by(LocalOverlay { pilot_profiles: vec![friend_profile.clone()], ..Default::default() });
+            let mut step = json!({"do": "kite_drill", "offline_after": true});
+            step.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            let step: crate::step::Step = serde_json::from_value(step).unwrap();
+            let out = game.share(async |mut link| execute_step(&mut link, &step, 0.0, &options).await).await.unwrap();
+            assert_eq!(out["unarmed"], true, "{case}: {out}");
+            assert_eq!(game.npcs[0].hull, 1_000.0, "{case}: friend took damage");
+            for cmd in ["fire_weapon", "set_module_online", "load_charge", "aim_weapon"] {
+                assert_eq!(game.calls.get(cmd), None, "{case}: called {cmd}");
+            }
+            let progress = options.progress.value();
+            assert_eq!(progress.get("spars_with"), None, "{case}: {progress}");
+            if expects_break_off {
+                assert_eq!(progress["breaks_off_from"], "p-mate", "{case}: {progress}");
+                assert!(out["ended"].as_str().unwrap().starts_with(BROKE_OFF), "{case}: {out}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unarmed_pilot_drill_is_flown_against_nobody_but_friends_and_the_tribe() {
+        // A stranger beside the ship or one who comes later, and one of the tribe while the game tells nothing of it.
+        fn beside(name: &'static str, pilot_id: u64) -> Npc {
+            Npc::player("p-1", name, pilot_id, add(SHIP, [0.0, 14_000.0, 0.0]))
+        }
+        let comes: Change = |game| game.npcs = vec![beside("Stranger", 42001)];
+        let mate = beside("Mate", pilot_id("Mate"));
+        for (case, npcs, later, leaves_us_out) in [
+            ("beside", vec![beside("Stranger", 42001)], vec![], false),
+            ("later", vec![], vec![(3.0, comes)], false),
+            ("untold tribe", vec![mate], vec![], true),
+        ] {
+            let mut game = range(&[]);
+            let target = npcs.first().map_or(42001, |npc: &Npc| npc.pilot_id.unwrap());
+            (game.npcs, game.later, game.tribe, game.leaves_us_out) = (npcs, later, Some(vec!["Mate"]), leaves_us_out);
+            let step: crate::step::Step = serde_json::from_value(json!({
+                "do": "kite_drill", "pilot": target, "unarmed": true, "max_shots": 2, "watch_s": 10
+            }))
+            .unwrap();
+            let options = pilot_options(None, None);
+            let out = game.share(async |mut link| execute_step(&mut link, &step, 0.0, &options).await).await;
+            let why = out.map_or_else(|err| format!("{err:#}"), |out| out["ended"].as_str().unwrap().to_owned());
+            assert!(why.contains("is not known as a friend or member of our tribe"), "{case}: {why}");
+            assert_eq!(options.progress.value().get("spars_with"), None, "{case}");
+            assert_eq!(game.calls.get("set_flight_input"), None, "{case}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shoot_back_refuses_a_pilot_on_never_attack() {
+        let mut game = range(&[]);
+        game.gun.as_mut().unwrap().online_s = 0.0;
+        game.npcs = vec![Npc::player("p-1", "Protected", 42001, add(SHIP, [0.0, 14_000.0, 0.0]))];
+        let options = RunOptions::by(LocalOverlay { never_attack: Some(vec![42001]), ..Default::default() });
+        let err = shoot_back(&mut game, &json!(RAILGUN_ID), "p-1", None, 250.0, &options).await.unwrap_err().to_string();
+        assert!(err.contains("never_attack"), "{err}");
+        assert!(game.gun.unwrap().shots.is_empty());
+        assert_eq!(game.calls.get("fire_weapon"), None);
+        assert_eq!(game.calls.get("load_charge"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pilot_drill_refuses_on_tribe_list_error_without_caching_empty_and_refuses_tribe_despite_overlay_profiles() {
+        let tribe_id = crate::exec::leap_game::pilot_id("TargetPilot");
+        let mut game = range(&[]);
+        game.gun.as_mut().unwrap().loaded = 0;
+        game.tribe = Some(vec!["TargetPilot"]);
+        game.npcs = vec![Npc::player("p-target", "TargetPilot", tribe_id, add(SHIP, [0.0, 14_000.0, 0.0]))];
+        let mut options = pilot_options(Some(vec![]), Some(pilot_policy("TargetPilot", 0.0, 3_600)));
+        options.limits.avoid_pilots = vec!["TargetPilot".into()];
+        options.limits.pilot_profiles = vec![crate::overlay::PilotProfile {
+            name: "TargetPilot".into(),
+            tier: crate::overlay::PilotThreatTier::Hunter,
+            cast_ability: Default::default(),
+            parked_radius_m: None,
+            notes: String::new(),
+        }];
+
+        // A transient list_tribe_members failure must neither cache an empty tribe nor let the attack start.
+        game.laid.unread = "list_tribe_members";
+        let _ = crate::safety::read_safety_snapshot(&mut game, &options.limits).await.unwrap();
+        assert!(game.kept().unwrap().tribe.is_none(), "failed list_tribe_members must not be cached as empty");
+        let step: crate::step::Step = serde_json::from_value(json!({"do": "kite_drill", "pilot": tribe_id, "max_shots": 2})).unwrap();
+        let err = game.share(async |mut link| execute_step(&mut link, &step, 0.0, &options).await).await.unwrap_err();
+        assert!(format!("{err:#}").contains("could not list tribe members"), "{err:#}");
+        assert!(game.kept().unwrap().tribe.is_none(), "failed list_tribe_members in preflight must not be cached as empty");
+
+        // Once list_tribe_members works again, the tribe member is refused even when avoid_pilots and a hunter profile name them.
+        game.laid.unread = "";
+        let err = game.share(async |mut link| execute_step(&mut link, &step, 0.0, &options).await).await.unwrap_err();
+        assert!(format!("{err:#}").contains("tribe"), "{err:#}");
+        for cmd in ["set_module_online", "load_charge", "fire_weapon", "aim_weapon"] {
+            assert_eq!(game.calls.get(cmd), None, "called {cmd}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pilot_drill_that_fails_after_preflight_does_not_leak_spars_with() {
+        for (case, fields, shared) in [
+            ("missing_weapon", json!({"pilot": 42001, "weapon": "Plasma Lance", "max_shots": 2}), true),
+            ("no_helm_link", json!({"pilot": 42001, "moves": ["otherwise: hold"], "max_shots": 2}), false),
+        ] {
+            let mut game = range(&[]);
+            game.npcs = vec![Npc::player("p-target", "TargetPilot", 42001, add(SHIP, [0.0, 14_000.0, 0.0]))];
+            let options = pilot_options(Some(vec![]), Some(pilot_policy("TargetPilot", 0.0, 3_600)));
+            let mut step = json!({"do": "kite_drill"});
+            step.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            let step: crate::step::Step = serde_json::from_value(step).unwrap();
+            let err = if shared {
+                game.share(async |mut link| execute_step(&mut link, &step, 0.0, &options).await).await
+            } else {
+                execute_step(&mut game, &step, 0.0, &options).await
+            };
+            assert!(err.is_err(), "{case}: expected early error");
+            assert_eq!(options.progress.value().get("spars_with"), None, "{case}: leaked spars_with: {}", options.progress.value());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pilot_drill_leaves_the_new_ship_on_ship_change_and_leaves_the_ship_when_exit_list_fails() {
+        // Case A: pilot changes from p-target to p-new and p-target despawns; breaks_off_from must name p-new.
+        let swap_and_despawn: Change = |game| {
+            if !game.gun.as_ref().unwrap().shots.is_empty() && game.npcs.iter().any(|n| n.id == "p-target") {
+                game.npcs.clear();
+                game.npcs.push(Npc::player("p-new", "TargetPilot", 42001, add(SHIP, [0.0, 15_000.0, 0.0])));
+            }
+        };
+        let mut game = range(&[]);
+        game.gun.as_mut().unwrap().online_s = 0.0;
+        game.npcs = vec![Npc::player("p-target", "TargetPilot", 42001, add(SHIP, [0.0, 14_000.0, 0.0]))];
+        game.later = (1..200).map(|step| (f64::from(step) * 0.2, swap_and_despawn)).collect();
+        let options = pilot_options(Some(vec![]), Some(pilot_policy("TargetPilot", 0.0, 3_600)));
+        let (out, _) = drill(&mut game, json!({"pilot": 42001, "max_shots": 5}), options.clone()).await;
+        assert!(out.unwrap()["ended"].as_str().unwrap().contains("changed ship"));
+        assert_eq!(options.progress.value()["breaks_off_from"], "p-new", "{}", options.progress.value());
+
+        // Case B: list_ships fails on the exit check; breaks_off_from must still be set.
+        let fail_exit_list: Change = |game| {
+            if !game.gun.as_ref().unwrap().shots.is_empty()
+                && game.time_s >= game.gun.as_ref().unwrap().shots[0].0 + 2.5
+            {
+                game.laid.unread = "list_ships";
+            }
+        };
+        let mut game = range(&[]);
+        game.gun.as_mut().unwrap().online_s = 0.0;
+        game.npcs = vec![Npc::player("p-target", "TargetPilot", 42001, add(SHIP, [0.0, 14_000.0, 0.0]))];
+        game.later = (1..200).map(|step| (f64::from(step) * 0.2, fail_exit_list)).collect();
+        let options = pilot_options(Some(vec![]), Some(pilot_policy("TargetPilot", 0.0, 3_600)));
+        let (out, _) = drill(&mut game, json!({"pilot": 42001, "max_shots": 1}), options.clone()).await;
+        assert!(out.is_ok(), "{out:?}");
+        assert_eq!(game.laid.unread, "list_ships", "exit list_ships error should have fired");
+        assert_eq!(options.progress.value()["breaks_off_from"], "p-target", "{}", options.progress.value());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pilot_drill_holds_fire_on_a_brief_missing_target_or_pilot_id_and_ends_after_5_s() {
+        // Case 1: target briefly drops pilot_id (untold) for 1.5 s after shot 1, then returns; holds fire and finishes.
+        let brief_untold: Change = |game| {
+            let Some(&(first_s, ..)) = game.gun.as_ref().unwrap().shots.first() else { return };
+            game.untold = (game.time_s >= first_s + 0.1 && game.time_s < first_s + 1.6).then_some("p-target");
+        };
+        let mut game = range(&[]);
+        game.gun.as_mut().unwrap().online_s = 0.0;
+        game.npcs = vec![Npc::player("p-target", "TargetPilot", 42001, add(SHIP, [0.0, 14_000.0, 0.0]))];
+        game.later = (1..400).map(|step| (f64::from(step) * 0.1, brief_untold)).collect();
+        let options = pilot_options(Some(vec![]), Some(pilot_policy("TargetPilot", 0.0, 3_600)));
+        let (out, _) = drill(&mut game, json!({"pilot": 42001, "max_shots": 2}), options).await;
+        let out = out.unwrap();
+        let fired = fired_s(&game.gun);
+        assert_eq!((&out["shots_fired"], &out["hits"]), (&json!(2), &json!(2)), "{out}");
+        assert!(fired[1] >= fired[0] + 1.6, "must not fire while pilot_id is untold: {fired:?}");
+
+        // Case 2: target briefly leaves list_ships for 1.5 s after shot 1, then returns; holds fire and finishes.
+        let brief_missing: Change = |game| {
+            let Some(&(first_s, ..)) = game.gun.as_ref().unwrap().shots.first() else { return };
+            let absent = game.time_s >= first_s + 0.1 && game.time_s < first_s + 1.6;
+            if absent {
+                game.npcs.clear();
+            } else if game.npcs.is_empty() {
+                game.npcs.push(Npc::player("p-target", "TargetPilot", 42001, add(SHIP, [0.0, 14_000.0, 0.0])));
+            }
+        };
+        let mut game = range(&[]);
+        game.gun.as_mut().unwrap().online_s = 0.0;
+        game.npcs = vec![Npc::player("p-target", "TargetPilot", 42001, add(SHIP, [0.0, 14_000.0, 0.0]))];
+        game.later = (1..400).map(|step| (f64::from(step) * 0.1, brief_missing)).collect();
+        let options = pilot_options(Some(vec![]), Some(pilot_policy("TargetPilot", 0.0, 3_600)));
+        let (out, _) = drill(&mut game, json!({"pilot": 42001, "max_shots": 2}), options).await;
+        let out = out.unwrap();
+        let fired = fired_s(&game.gun);
+        assert_eq!((&out["shots_fired"], &out["hits"]), (&json!(2), &json!(2)), "{out}");
+        assert!(fired[1] >= fired[0] + 1.6, "must not fire while target is missing: {fired:?}");
+
+        // Case 3 and 4: target loses pilot_id or disappears permanently after shot 1; holds fire and ends after ~5 s.
+        let stays_untold: Change = |game| {
+            if !game.gun.as_ref().unwrap().shots.is_empty() {
+                game.untold = Some("p-target");
+            }
+        };
+        let stays_gone: Change = |game| {
+            if !game.gun.as_ref().unwrap().shots.is_empty() {
+                game.npcs.clear();
+            }
+        };
+        for (case, change) in [("stays_untold", stays_untold), ("stays_gone", stays_gone)] {
+            let mut game = range(&[]);
+            game.gun.as_mut().unwrap().online_s = 0.0;
+            game.npcs = vec![Npc::player("p-target", "TargetPilot", 42001, add(SHIP, [0.0, 14_000.0, 0.0]))];
+            game.later = (1..400).map(|step| (f64::from(step) * 0.1, change)).collect();
+            let options = pilot_options(Some(vec![]), Some(pilot_policy("TargetPilot", 0.0, 3_600)));
+            let (out, _) = drill(&mut game, json!({"pilot": 42001, "max_shots": 5}), options).await;
+            let out = out.unwrap();
+            let fired = fired_s(&game.gun);
+            assert_eq!(fired.len(), 1, "{case}: must not fire while missing/untold: {fired:?}");
+            let waited_s = game.time_s - fired[0];
+            assert!((4.5..9.0).contains(&waited_s), "{case}: expected ~5 s grace, waited {waited_s:.2} s ({out})");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shoot_back_holds_fire_on_missing_pilot_id_with_never_attack_and_on_empty_hull() {
+        // Case A: pilot_id untold while never_attack holds someone -> refuses without loading or firing.
+        let mut game = range(&[]);
+        game.gun.as_mut().unwrap().online_s = 0.0;
+        game.gun.as_mut().unwrap().loaded = 0;
+        game.npcs = vec![Npc::player("p-1", "Protected", 42001, add(SHIP, [0.0, 14_000.0, 0.0]))];
+        game.untold = Some("p-1");
+        let options = RunOptions::by(LocalOverlay { never_attack: Some(vec![42001]), ..Default::default() });
+        let err = shoot_back(&mut game, &json!(RAILGUN_ID), "p-1", None, 250.0, &options).await.unwrap_err().to_string();
+        assert!(err.contains("pilot_id is not told"), "{err}");
+        assert_eq!(game.calls.get("fire_weapon"), None);
+        assert_eq!(game.calls.get("load_charge"), None);
+
+        // Case B: empty hull (pilot_id: null on told non-NPC hull) -> refuses even when never_attack is absent.
+        let mut game = range(&[]);
+        game.gun.as_mut().unwrap().online_s = 0.0;
+        game.gun.as_mut().unwrap().loaded = 0;
+        game.players = vec![("Adrift", add(SHIP, [0.0, 14_000.0, 0.0]), [0.0; 3])];
+        game.adrift = vec!["Adrift"];
+        let options = RunOptions::default();
+        let err = shoot_back(&mut game, &json!(RAILGUN_ID), "Adrift", None, 250.0, &options).await.unwrap_err().to_string();
+        assert!(err.contains("empty hull"), "{err}");
+        assert_eq!(game.calls.get("fire_weapon"), None);
+        assert_eq!(game.calls.get("load_charge"), None);
     }
 }

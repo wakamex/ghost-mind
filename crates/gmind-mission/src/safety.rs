@@ -108,6 +108,9 @@ pub struct SafetyLimits {
     /// player, and its attack as a reason to leave, until the escape has got the ship away. The drill names it in its
     /// [progress](crate::arbiter::breaks_off_from).
     pub breaks_off_from: Option<String>,
+    /// The player whom the next `kite_drill` step is about to engage (character number and whether unarmed), resolved for
+    /// this look only so a lock or overlay avoidance on that target does not stop the mission before the drill runs.
+    pub pilot_target: Option<(u64, bool)>,
 }
 
 impl SafetyLimits {
@@ -152,6 +155,7 @@ impl Default for SafetyLimits {
             has_repair_unit: false,
             spars_with: None,
             breaks_off_from: None,
+            pilot_target: None,
         }
     }
 }
@@ -196,6 +200,9 @@ pub struct NearbyShipSummary {
     /// A friend or a member of the ship's tribe. The lists of players hold one only while they lock or hit the ship.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub friend: bool,
+    /// A told non-NPC hull with `pilot_id: null`, which nobody flies.
+    #[serde(skip)]
+    pub empty_hull: bool,
 }
 
 impl NearbyShipSummary {
@@ -208,7 +215,7 @@ impl NearbyShipSummary {
             ball_id: parse_id_string(&entry["ball_id"]).unwrap_or_default(),
             name: pilot.or_else(|| told("name")).unwrap_or_default().to_owned(),
             ship_name: told("name").unwrap_or_default().to_owned(),
-            pilot_id: pilot.and_then(|_| character_id(&entry["pilot_id"])),
+            pilot_id: character_id(&entry["pilot_id"]),
             type_name: entry["type_name"].as_str().unwrap_or("").to_owned(),
             npc: entry["npc"].as_bool().unwrap_or(false),
             distance_m: entry["distance"].as_f64().unwrap_or(f64::INFINITY),
@@ -219,6 +226,7 @@ impl NearbyShipSummary {
             attacks_from_afar: false,
             position: None,
             friend: false,
+            empty_hull: is_empty_hull(entry),
         }
     }
 }
@@ -243,12 +251,39 @@ pub(crate) fn is_told(entry: &Value) -> bool {
     entry["type_name"].as_str().is_some_and(|kind| !kind.trim().is_empty())
 }
 
+/// Whether an entry of `list_ships` is a told non-NPC hull that nobody flies (`pilot_id: null`).
+pub(crate) fn is_empty_hull(entry: &Value) -> bool {
+    entry["npc"] != true && is_told(entry) && entry.get("pilot_id").is_some_and(Value::is_null)
+}
+
+/// Why fire-back must hold its fire on `target`, by raw `list_ships` entries: a pilot on `never_attack`, an empty hull
+/// that nobody flies, or a ship whose pilot's number is not told (or absent) while `never_attack` holds anybody.
+pub(crate) fn fire_back_refusal(ships: &[Value], target: &str, never_attack: Option<&[u64]>) -> Option<String> {
+    let has_never = never_attack.is_some_and(|ids| !ids.is_empty());
+    let Some(ship) = ships.iter().find(|ship| parse_id_string(&ship["ball_id"]).as_deref() == Some(target)) else {
+        return has_never.then(|| format!("target {target} is not in list_ships while never_attack is set"));
+    };
+    if is_empty_hull(ship) {
+        return Some(format!("target {target} is an empty hull"));
+    }
+    let pilot_id = character_id(&ship["pilot_id"]);
+    if let Some(id) = pilot_id
+        && never_attack.is_some_and(|ids| ids.contains(&id))
+    {
+        return Some(format!("pilot {id} is on never_attack"));
+    }
+    if has_never && pilot_id.is_none() {
+        return Some(format!("target {target}'s pilot_id is not told while never_attack is set"));
+    }
+    None
+}
+
 /// Whether somebody else than the character `me` flies the ship of this entry of `list_ships`, for all that is known. An
 /// empty hull has no pilot, and our own other hulls may still name us as theirs. A ship of which the game does not tell
 /// what it is may be a player's: of those within 100 km in five days of logs 47 were, 46 were raiders, which all
 /// attacked, and none was an empty hull.
 pub(crate) fn is_flown_by_another(entry: &Value, me: Option<u64>) -> bool {
-    let is_empty = is_told(entry) && entry.get("pilot_id").is_some_and(Value::is_null);
+    let is_empty = is_empty_hull(entry);
     let (pilot_id, owner_id) = (character_id(&entry["pilot_id"]), character_id(&entry["owner_id"]));
     let is_ours = me.is_some() && (pilot_id == me || owner_id == me && pilot_id.is_none());
     entry["npc"] != true && !is_empty && !is_ours
@@ -808,7 +843,9 @@ impl SafetySnapshot {
             true => !raid::could_harm(who, &self.as_target(limits)),
             false => !self.raiders_are_dangerous,
         };
-        limits.is_out_of_reach(who) || who.npc && who.distance_m.is_finite() && !limits.is_left(who) && is_no_danger()
+        limits.is_out_of_reach(who)
+            || limits.is_partner(who)
+            || who.npc && who.distance_m.is_finite() && !limits.is_left(who) && is_no_danger()
     }
 
     /// The ships in view, by ball id, whose attacks are no reason to leave as long as they do not hit. To be asked for
@@ -1839,6 +1876,28 @@ fn was_hit_by_another(client: &mut impl GhostClient, snap: &SafetySnapshot, part
     })
 }
 
+/// The ball id of `pilot_id`'s ship in raw `ships`, when it is safe to mark as the next `kite_drill`'s target before the
+/// drill's own checks run: for an armed drill neither in the known tribe nor a `Friend` profile, and for an unarmed one
+/// either of them.
+fn pilot_target_ball_id(
+    client: &mut impl GhostClient,
+    ships: &Value,
+    pilot_id: u64,
+    unarmed: bool,
+    limits: &SafetyLimits,
+) -> Option<String> {
+    let is_theirs = |entry: &&Value| entry["npc"] != true && character_id(&entry["pilot_id"]) == Some(pilot_id);
+    let ship = ships["ships"].as_array()?.iter().find(is_theirs)?;
+    let tribe = client.kept().and_then(|kept| kept.tribe.as_ref());
+    let is_member = tribe.is_some_and(|(_, members)| members.contains(&pilot_id));
+    let name = ship["pilot_name"].as_str().unwrap_or("");
+    let is_friend_profile = !name.is_empty()
+        && limits.pilot_profiles.iter().any(|profile| {
+            profile.tier == crate::overlay::PilotThreatTier::Friend && profile.name.eq_ignore_ascii_case(name)
+        });
+    ((is_member || is_friend_profile) == unarmed).then(|| parse_id_string(&ship["ball_id"]))?
+}
+
 /// What these replies tell of the ship and of who is around it. Its abilities and its dock tell whether a Leap could get
 /// it away. Where they are not `known`, they are asked for when somebody around could be a danger to the ship.
 async fn see_surroundings(
@@ -1847,6 +1906,18 @@ async fn see_surroundings(
     known: Option<(&Value, &Value)>,
     limits: &SafetyLimits,
 ) -> Result<SafetySnapshot> {
+    let mut resolved;
+    let limits = if limits.spars_with.is_none()
+        && limits.breaks_off_from.is_none()
+        && let Some((pilot_id, unarmed)) = limits.pilot_target
+        && let Some(ball_id) = pilot_target_ball_id(client, &ships, pilot_id, unarmed, limits)
+    {
+        resolved = limits.clone();
+        resolved.spars_with = Some(ball_id);
+        &resolved
+    } else {
+        limits
+    };
     recall(client, &mut ships);
     // The ship that a drill broke off from, raider or player, counts as locking ours on every list that comes of this one.
     let left = limits.breaks_off_from.as_deref().filter(|id| !id.is_empty());
@@ -1862,7 +1933,7 @@ async fn see_surroundings(
     snap.since_landing_s = client.since_landing().map(|since| since.as_secs_f64());
     let raiders_are_deadly = snap.judge_raiders(limits);
     client.set_harmless(snap.harmless(limits));
-    know_tribe(client, &snap).await;
+    know_tribe(client, &snap, limits).await;
     set_friends_apart(client, &mut snap, limits);
     if snap.all_players.iter().any(|ship| !ship.friend)
         && let Some(kept) = client.kept()
@@ -3029,6 +3100,7 @@ mod tests {
                 attacks_from_afar: false,
                 position: None,
                 friend: false,
+                empty_hull: false,
             })
             .collect();
         let near = snap.all_players.iter().filter(|p| p.distance_m <= 25_000.0);
@@ -3393,6 +3465,7 @@ mod tests {
             attacks_from_afar: false,
             position: None,
             friend: false,
+            empty_hull: false,
         };
 
         // Parked neutral at 31.8 km in verified shade (< 50 K): allowed (> 25 km).

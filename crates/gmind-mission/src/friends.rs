@@ -6,7 +6,8 @@ use crate::duel::{is_unknown_attacker_label, normalize_attacker_name};
 use crate::overlay::PilotThreatTier;
 use crate::runner::on_heap;
 use crate::safety::{CRAFT_PARKED_SPEED_MPS, NearbyShipSummary, SafetyLimits, SafetySnapshot, character_id, hits_told};
-use gmind_client::GhostClient;
+use anyhow::{Result, bail};
+use gmind_client::{GameError, GhostClient};
 use serde_json::json;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -18,19 +19,41 @@ const TRIBE_HOLDS: Duration = Duration::from_secs(600);
 
 /// Asks who belongs to the ship's tribe, when that is not known or was long ago. The game's own tribes have no such
 /// list.
-pub(crate) async fn know_tribe(client: &mut impl GhostClient, snap: &SafetySnapshot) {
+pub(crate) async fn know_tribe(client: &mut impl GhostClient, snap: &SafetySnapshot, limits: &SafetyLimits) {
     let is_calm = snap.aggressors.is_empty() && snap.speed < CRAFT_PARKED_SPEED_MPS;
-    let is_old = |(at, _): &(Instant, _)| at.elapsed() >= TRIBE_HOLDS;
-    if !is_calm || !client.kept().is_some_and(|kept| kept.tribe.as_ref().is_none_or(is_old)) {
+    if !is_calm {
         return;
     }
+    let _ = know_tribe_now(client, limits.self_character_id).await;
+}
+
+/// Asks who belongs to the ship's tribe now, when that is not known or was long ago, regardless of speed or aggressors.
+/// An NPC tribe has no member list and counts as empty. Any other error is returned and leaves what is known as it is, as
+/// does a list without the ship's own pilot `me`, where others may be missing as well.
+pub(crate) async fn know_tribe_now(client: &mut impl GhostClient, me: Option<u64>) -> Result<()> {
+    let is_old = |(at, _): &(Instant, _)| at.elapsed() >= TRIBE_HOLDS;
+    if !client.kept().is_some_and(|kept| kept.tribe.as_ref().is_none_or(is_old)) {
+        return Ok(());
+    }
     // Every look at the ship has room for this call, so it is made on the heap.
-    let list = on_heap(|| client.call("list_tribe_members", json!({}))).await.unwrap_or_default();
-    let members = list["members"].as_array().into_iter().flatten();
-    let members = members.filter_map(|member| character_id(&member["character_id"])).collect();
+    let members = match on_heap(|| client.call("list_tribe_members", json!({}))).await {
+        Ok(list) => {
+            let listed = list["members"].as_array().into_iter().flatten();
+            let members: HashSet<u64> = listed.filter_map(|member| character_id(&member["character_id"])).collect();
+            if me.is_some_and(|me| !members.contains(&me)) {
+                bail!("the game's list of the tribe's members leaves out the ship's own pilot");
+            }
+            members
+        }
+        Err(err) if err.chain().any(|e| e.downcast_ref::<GameError>().is_some_and(|e| e.reason == "npc_tribe")) => {
+            HashSet::new()
+        }
+        Err(err) => return Err(err),
+    };
     if let Some(kept) = client.kept() {
         kept.tribe = Some((Instant::now(), members));
     }
+    Ok(())
 }
 
 /// Takes the friends out of the players around the ship, all of whom count as ready to attack it. Those who lock or hit
@@ -103,7 +126,17 @@ impl Partner {
     pub(crate) fn of(client: &mut impl GhostClient, snap: &SafetySnapshot, limits: &SafetyLimits) -> Option<Self> {
         let ball_id = limits.spars_with.as_ref()?;
         let ship = client.kept().and_then(|kept| kept.ships.get(ball_id));
-        let name = ship.and_then(|ship| ship["pilot_name"].as_str()).map(str::to_owned);
+        let name = ship
+            .and_then(|ship| ship["pilot_name"].as_str())
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                snap.friends
+                    .iter()
+                    .chain(&snap.all_players)
+                    .find(|ship| ship.ball_id == *ball_id && !ship.name.trim().is_empty())
+                    .map(|ship| ship.name.clone())
+            });
         let is_alone = snap.all_players.is_empty() && (snap.npcs.is_empty() || snap.stands_raiders);
         Some(Self { name, is_alone })
     }
@@ -123,7 +156,7 @@ impl Partner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::leap_game::{Change, LeapGame};
+    use crate::exec::leap_game::{Change, LeapGame, OUR_PILOT, pilot_id};
     use crate::overlay::LocalOverlay;
     use crate::safety::{certify_start_mining_live, company_refusals, read_safety_snapshot, snapshot_from_values};
     use ghost_world::safety_filter::SafetyDecision;
@@ -173,6 +206,29 @@ mod tests {
         let mut game = beside_two();
         game.tribe = None;
         assert_eq!(sorts(&mut game, &SafetyLimits::default()).await, [vec!["Mate", "Pal"], vec![]], "an NPC tribe");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_list_of_the_tribe_without_the_ships_own_pilot_counts_for_nothing() {
+        let limits = SafetyLimits { self_character_id: Some(OUR_PILOT), ..SafetyLimits::default() };
+        let mut game = beside_two();
+        for (without_us, others, friends) in [(true, vec!["Mate", "Pal"], vec![]), (false, vec!["Pal"], vec!["Mate"])] {
+            game.leaves_us_out = without_us;
+            assert_eq!(sorts(&mut game, &limits).await, [others, friends], "{without_us}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn before_a_pilot_drill_its_target_may_lock_the_ship_only_if_the_drill_may_be_flown_against_them() {
+        // Mate is of the ship's tribe, and Pal is not.
+        for (name, unarmed) in [("Mate", true), ("Pal", true), ("Mate", false), ("Pal", false)] {
+            let mut game = beside_two();
+            let mut limits = SafetyLimits::default();
+            read_safety_snapshot(&mut game, &limits).await.unwrap();
+            (game.attackers, limits.pilot_target) = (vec![name], Some((pilot_id(name), unarmed)));
+            let snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
+            assert_eq!(snap.aggressors.is_empty(), unarmed == (name == "Mate"), "{name}, unarmed {unarmed}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -57,6 +57,8 @@ pub(crate) struct Npc {
     pub seen_s: Option<f64>,
     /// The pilot of a ship that the game lists as a player's.
     pub pilot: Option<&'static str>,
+    /// The character number of that pilot (`pilot_id` in `list_ships`).
+    pub pilot_id: Option<u64>,
 }
 
 impl Npc {
@@ -64,7 +66,26 @@ impl Npc {
         let still = [0.0; 3];
         let (hull, locks_s) = (1_000.0, f64::INFINITY);
         let (dying_s, removed_s) = (0.0, None);
-        Self { id, kind, from, velocity: still, turns: still, swing: still, hull, dying_s, removed_s, locks_s, seen_s: None, pilot: None }
+        Self {
+            id,
+            kind,
+            from,
+            velocity: still,
+            turns: still,
+            swing: still,
+            hull,
+            dying_s,
+            removed_s,
+            locks_s,
+            seen_s: None,
+            pilot: None,
+            pilot_id: None,
+        }
+    }
+
+    /// A player ship listed immediately at any distance with `pilot` and `pilot_id`.
+    pub fn player(id: &'static str, pilot: &'static str, pilot_id: u64, from: Vec3) -> Self {
+        Self { pilot: Some(pilot), pilot_id: Some(pilot_id), ..Self::new(id, "Assembly", from) }
     }
 
     /// Whether the game lists it at `time_s`, as it does until a while after a slug destroyed it.
@@ -193,14 +214,20 @@ impl LeapGame {
 
     pub(crate) fn npcs_listed(&self) -> impl Iterator<Item = Value> {
         let (now_s, landed_s) = (self.time_s, self.landed_s);
-        let listed = move |npc: &&Npc| npc.seen_s.is_some_and(|seen_s| now_s >= seen_s.max(landed_s) + NPCS_LISTED_S);
+        let listed = move |npc: &&Npc| {
+            npc.pilot.is_some()
+                || npc.pilot_id.is_some()
+                || npc.seen_s.is_some_and(|seen_s| now_s >= seen_s.max(landed_s) + NPCS_LISTED_S)
+        };
         self.npcs.iter().filter(move |npc| npc.is_listed(now_s) && listed(npc)).map(|npc| {
             let locks = self.time_s >= npc.locks_s;
-            let (npc_flag, name, owner_id) = (npc.pilot.is_none(), npc.pilot.unwrap_or(""), npc.pilot.map_or(500_021, |_| 7));
+            let is_player = npc.pilot.is_some() || npc.pilot_id.is_some();
+            let pid = npc.pilot_id.or_else(|| npc.pilot.map(pilot_id));
+            let (npc_flag, name, owner_id) = (!is_player, npc.pilot.unwrap_or(""), pid.unwrap_or(500_021));
             json!({
                 "ball_id": npc.id, "type_name": npc.kind, "name": name, "npc": npc_flag,
                 "distance": norm(sub(npc.at(self.time_s), self.position)) - NPC_RADIUS_M,
-                "owner_id": owner_id, "owner_name": npc.pilot.unwrap_or("Unknown"), "pilot_id": npc.pilot.map(pilot_id),
+                "owner_id": owner_id, "owner_name": npc.pilot.unwrap_or("Unknown"), "pilot_id": pid,
                 "pilot_name": npc.pilot, "resolved": true, "speed": null, "targeting_me": locks, "attacking_me": locks
             })
         })

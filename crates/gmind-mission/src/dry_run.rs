@@ -31,7 +31,7 @@ pub(crate) async fn preview(
             _ => has_target_nearby(step) && before().any(Step::goes_far),
         };
         let mut detail = match is_unseen {
-            true => json!({"action": step.kind(), "unseen": true}),
+            true => json!({"action": step.action(), "unseen": true}),
             false => plan_step_dry_run(client, step, options).await?,
         };
         match step {
@@ -386,11 +386,12 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             max_ship_mps,
             cross_mps,
             moves,
+            pilot,
             spar,
             ..
         } => {
             json!({
-                "action": "kite_drill",
+                "action": step.action(),
                 "weapon": weapon.as_ref().map_or_else(|| json!("Railgun"), |weapon| json!(weapon)),
                 "types": types,
                 "max_shots": max_shots.unwrap_or(5),
@@ -404,6 +405,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "max_ship_mps": max_ship_mps.or(moves.is_none().then_some(crate::exec::combat::CRUISE_MPS)),
                 "cross_mps": cross_mps,
                 "moves": moves,
+                "pilot": pilot,
                 "spar_with": spar.as_ref().map(|spar| &spar.with),
             })
         }

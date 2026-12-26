@@ -187,6 +187,10 @@ pub struct LocalOverlay {
     /// after which they may be gone. Without it they hold until the file drops them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slug_blockers_until_s: Option<u64>,
+    /// Character numbers that gmind must never shoot at, in a `kite_drill` or in fire-back.
+    /// Absent (`None`) refuses an armed `kite_drill` with `pilot`; an empty list (`[]`) means the owner has decided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub never_attack: Option<Vec<u64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_pilots: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -231,6 +235,11 @@ pub(crate) fn avoided(zones: &[AvoidZone], solar_system_id: u64, point: [f64; 3]
 }
 
 impl LocalOverlay {
+    /// Whether `pilot_id` is listed in `never_attack`.
+    pub fn is_never_attack(&self, pilot_id: u64) -> bool {
+        self.never_attack.as_ref().is_some_and(|ids| ids.contains(&pilot_id))
+    }
+
     /// The first of the `slug_blockers` in the system `solar_system_id` that the line from `from` to `to` passes
     /// through, while they hold at `now_ms`.
     pub(crate) fn slug_blocker(&self, solar_system_id: u64, from: [f64; 3], to: [f64; 3], now_ms: u64) -> Option<&AvoidZone> {
@@ -586,6 +595,7 @@ pub fn starter_overlay_toml() -> &'static str {
      routine_scopes = [\"observe\", \"nav\"]\n\
      \n\
      # avoid_pilots = []\n\
+     # never_attack = []\n\
      # avoid_systems = []\n\
      \n\
      # How much of a good stays aboard at least when a full hold throws some out.\n\
@@ -749,6 +759,7 @@ cast_ability = "casts"
             attacks_from_afar: false,
             position: None,
             friend: false,
+            empty_hull: false,
         };
 
         // Hunter evades on sight at 200 km.
@@ -775,5 +786,21 @@ cast_ability = "casts"
             overlay.evaluate_pilot_threat(&make_ship("GammaOpp", 50_000.0, 0.0), false),
             PilotThreatAction::Watch { .. }
         ));
+    }
+
+    #[test]
+    fn never_attack_distinguishes_absent_from_empty_and_listed_numbers() {
+        let absent: LocalOverlay = toml::from_str("avoid_pilots = []\n").unwrap();
+        assert_eq!(absent.never_attack, None);
+        assert!(!absent.is_never_attack(42001));
+
+        let empty: LocalOverlay = toml::from_str("never_attack = []\n").unwrap();
+        assert_eq!(empty.never_attack, Some(vec![]));
+        assert!(!empty.is_never_attack(42001));
+
+        let listed: LocalOverlay = toml::from_str("never_attack = [42001, 42002]\n").unwrap();
+        assert_eq!(listed.never_attack, Some(vec![42001, 42002]));
+        assert!(listed.is_never_attack(42001) && listed.is_never_attack(42002) && !listed.is_never_attack(42003));
+        assert_eq!(toml::from_str::<LocalOverlay>(&toml::to_string(&listed).unwrap()).unwrap(), listed);
     }
 }

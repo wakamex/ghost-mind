@@ -156,7 +156,7 @@ impl Drill<'_> {
             if let Some(why) = refuses(given, session, fired + 1, shooter, talk.now_s()) {
                 return Ok(format!("no slug on {why}"));
             }
-            let Some(shot) = self.fire(client).await else {
+            let Some(shot) = self.fire(client, ctx).await else {
                 wait_for(client, &[], SOON.min(ctx.options.poll_interval)).await;
                 continue;
             };

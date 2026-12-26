@@ -3468,6 +3468,236 @@ async fn a_drill_that_breaks_off_drops_a_mission_whose_last_step_repeats() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_pilot_drill_after_break_off_has_the_escape_see_the_target_as_an_attacker() {
+    let mut game = game_beside_a_raider();
+    game.fit_cast_gear();
+    let mut target = Npc::player("p-1", "Raider", 42001, add(game.position, [0.0, 10_000.0, 0.0]));
+    // Starts locking us once the drill is under way; spars_with keeps the drill going until break-off, then escape takes over.
+    target.locks_s = 2.0;
+    (game.npcs, game.hits) = (vec![target], vec![]);
+    let stats = json!({"sections": [{"stats": [{"label": "Mass", "value": game.mass_kg}, {"label": "Inertia Modifier", "value": 2.1}]}]});
+    game.flyer = crate::exec::combat::helm::flyer(&stats, game.leap_mps);
+    let drill = json!({"do": "kite_drill", "pilot": 42001, "max_shots": 6, "moves": ["when time > 4 s: leave", "otherwise: hold"]});
+    let mission = json!({
+        "format": 1,
+        "allow": {"scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player", "wait"]},
+        "steps": [drill, {"do": "wait", "seconds": 100}]
+    })
+    .to_string();
+    let beside = temp_dir("pilot_break_off_policy");
+    let policy_path = beside.join("policy.json");
+    std::fs::write(&policy_path, fight_policy(0.05, 3_600)).unwrap();
+    let overlay_path = beside.join("overlay.toml");
+    std::fs::write(&overlay_path, format!("never_attack = []\nduel_policy_path = {policy_path:?}\n")).unwrap();
+    let (_, log) = watch_game_with(&mut game, "pilot_break_off", 90, Some(&mission), Some(overlay_path)).await;
+    let _ = std::fs::remove_dir_all(&beside);
+    let at_s = |record: &Value| (record["ts_ms"].as_f64().unwrap() - log[0]["ts_ms"].as_f64().unwrap()) / 1e3;
+    let broke: Vec<f64> = log.iter().filter(|record| record["name"] == "drill_break_off").map(at_s).collect();
+    let [broke_s] = broke[..] else { panic!("{broke:?}") };
+    assert!(broke_s >= 4.0, "target lock ended drill before break-off: {broke_s:.1} s");
+    let escape = escapes(&log).first().cloned().expect("an escape after break-off");
+    assert!((broke_s..broke_s + 2.0).contains(&escape.start), "broke off at {broke_s:.1} s, escape from {:.1} s", escape.start);
+    let leapt_s = game.engaged.iter().map(|(at_s, _)| *at_s).find(|at_s| *at_s >= broke_s).expect("a Leap");
+    assert!(!game.casts.is_empty() && game.set_out_s > leapt_s, "Leap at {leapt_s:.1} s, cast at {:.1} s", game.set_out_s);
+    let dropped = named(&log, "goal_failed");
+    assert!(dropped.iter().any(|failed| failed["displaced_by_escape"] == true), "{dropped:?}");
+
+    // Another end (max_shots reached while the target is still alive in view and not locking us) also escapes.
+    let mut game = game_beside_a_raider();
+    game.fit_cast_gear();
+    let target = Npc::player("p-1", "Raider", 42001, add(game.position, [0.0, 14_000.0, 0.0]));
+    (game.npcs, game.hits) = (vec![target], vec![]);
+    let drill = json!({"do": "kite_drill", "pilot": 42001, "max_shots": 1});
+    let mission = json!({
+        "format": 1,
+        "allow": {"scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player", "wait"]},
+        "steps": [drill, {"do": "wait", "seconds": 100}]
+    })
+    .to_string();
+    let beside = temp_dir("pilot_other_end_policy");
+    let policy_path = beside.join("policy.json");
+    std::fs::write(&policy_path, fight_policy(0.05, 3_600)).unwrap();
+    let overlay_path = beside.join("overlay.toml");
+    std::fs::write(&overlay_path, format!("never_attack = []\nduel_policy_path = {policy_path:?}\n")).unwrap();
+    let (_, log) = watch_game_with(&mut game, "pilot_other_end", 90, Some(&mission), Some(overlay_path)).await;
+    let _ = std::fs::remove_dir_all(&beside);
+    assert_eq!(game.gun.as_ref().unwrap().shots.len(), 1);
+    assert!(!escapes(&log).is_empty(), "expected escape after pilot drill ended with target still alive");
+    assert!(!game.casts.is_empty(), "expected escape cast after pilot drill ended");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pilot_or_unarmed_drill_does_not_switch_guns_on_before_checks_pass() {
+    // Armed pilot drill whose preflight will refuse (no duel policy), with gun offline and target in view under defend:
+    // watch_gun must not switch the gun on before preflight_pilot runs.
+    for (case, drill, overlay_toml) in [
+        (
+            "armed_refused",
+            json!({"do": "kite_drill", "pilot": 42001, "max_shots": 1}),
+            "when_attacked = \"defend\"\nnever_attack = []\n",
+        ),
+        (
+            "unarmed",
+            json!({"do": "kite_drill", "pilot": 42001, "unarmed": true, "max_shots": 1}),
+            "when_attacked = \"defend\"\n",
+        ),
+    ] {
+        let mut game = game_beside_a_raider();
+        game.gun.as_mut().unwrap().online_s = f64::INFINITY;
+        let target = Npc::player("p-1", "Raider", 42001, add(game.position, [0.0, 14_000.0, 0.0]));
+        (game.npcs, game.hits) = (vec![target], vec![]);
+        let mission = json!({
+            "format": 1,
+            "allow": {"scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player"]},
+            "steps": [drill]
+        })
+        .to_string();
+        let beside = temp_dir(&format!("pilot_gun_{case}"));
+        let overlay_path = beside.join("overlay.toml");
+        std::fs::write(&overlay_path, overlay_toml).unwrap();
+        let _ = watch_game_with(&mut game, &format!("gun_{case}"), 1, Some(&mission), Some(overlay_path)).await;
+        let _ = std::fs::remove_dir_all(&beside);
+        assert_eq!(game.calls.get("set_module_online"), None, "{case}: switched gun on");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pilot_drill_refusal_or_ship_change_is_not_retried() {
+    // Case 1: preflight refusal fails fatally on attempt 1 without retries.
+    let mut game = game_beside_a_raider();
+    let target = Npc::player("p-1", "Raider", 42001, add(game.position, [0.0, 14_000.0, 0.0]));
+    (game.npcs, game.hits) = (vec![target], vec![]);
+    let mission = json!({
+        "format": 1,
+        "allow": {"scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player"]},
+        "steps": [{"do": "kite_drill", "pilot": 42001, "max_shots": 2}]
+    })
+    .to_string();
+    let beside = temp_dir("pilot_fatal_refusal");
+    let overlay_path = beside.join("overlay.toml");
+    std::fs::write(&overlay_path, "never_attack = [42001]\n").unwrap();
+    let (_, log) = watch_game_with(&mut game, "fatal_refusal", 20, Some(&mission), Some(overlay_path)).await;
+    let _ = std::fs::remove_dir_all(&beside);
+    assert_eq!(named(&log, "goal_error").len(), 1, "refusal must not be retried: {:?}", named(&log, "goal_error"));
+
+    // Case 2: pilot changes ship before shot 1 fires (0 shots -> error with "changed ship"); must not retry on p-new.
+    let swap_early: Change = |game| {
+        if game.time_s >= 1.2 && game.npcs.iter().any(|n| n.id == "p-1") {
+            game.npcs.clear();
+            game.npcs.push(Npc::player("p-new", "Raider", 42001, add(game.position, [0.0, 15_000.0, 0.0])));
+        }
+    };
+    let mut game = game_beside_a_raider();
+    game.fit_cast_gear();
+    game.gun.as_mut().unwrap().online_s = f64::INFINITY;
+    let target = Npc::player("p-1", "Raider", 42001, add(game.position, [0.0, 14_000.0, 0.0]));
+    (game.npcs, game.hits) = (vec![target], vec![]);
+    game.later = (1..200).map(|step| (f64::from(step) * 0.2, swap_early)).collect();
+    let beside = temp_dir("pilot_fatal_swap");
+    let policy_path = beside.join("policy.json");
+    std::fs::write(&policy_path, fight_policy(0.05, 3_600)).unwrap();
+    let overlay_path = beside.join("overlay.toml");
+    std::fs::write(&overlay_path, format!("never_attack = []\nduel_policy_path = {policy_path:?}\n")).unwrap();
+    let (_, log) = watch_game_with(&mut game, "fatal_swap", 40, Some(&mission), Some(overlay_path)).await;
+    let _ = std::fs::remove_dir_all(&beside);
+    let errors = named(&log, "goal_error");
+    assert_eq!(errors.len(), 1, "ship change must not be retried: {errors:?}");
+    assert!(errors[0]["error"].as_str().unwrap().contains("changed ship"), "{errors:?}");
+    assert!(game.gun.as_ref().unwrap().shots.is_empty(), "must not fire at p-new on retry");
+    assert!(!escapes(&log).is_empty(), "must escape from p-new after ship change");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pilot_drill_target_that_already_locks_or_is_avoided_does_not_stop_the_mission_before_checks() {
+    let drill = json!({"do": "kite_drill", "pilot": 42001, "max_shots": 1});
+    let mission = json!({
+        "format": 1,
+        "allow": {"scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player", "wait"]},
+        "steps": [drill.clone()]
+    })
+    .to_string();
+
+    // Case A (daemon): target locks us from t = 0 and is in avoid_pilots + hunter profile + keep_distance.
+    // The drill must start, fire its shot, and then escape after ending.
+    let mut game = game_beside_a_raider();
+    game.fit_cast_gear();
+    let mut target = Npc::player("p-1", "Raider", 42001, add(game.position, [0.0, 14_000.0, 0.0]));
+    target.locks_s = 0.0;
+    (game.npcs, game.hits) = (vec![target], vec![]);
+    let beside = temp_dir("pilot_prelock_daemon");
+    let policy_path = beside.join("policy.json");
+    std::fs::write(&policy_path, fight_policy(0.05, 3_600)).unwrap();
+    let overlay_path = beside.join("overlay.toml");
+    std::fs::write(
+        &overlay_path,
+        format!(
+            "never_attack = []\nmin_player_clearance_m = 50000\navoid_pilots = [\"Raider\"]\nduel_policy_path = {policy_path:?}\n[[pilot_profiles]]\nname = \"Raider\"\ntier = \"hunter\"\n"
+        ),
+    )
+    .unwrap();
+    let (_, log) = watch_game_with(&mut game, "prelock_daemon", 90, Some(&mission), Some(overlay_path.clone())).await;
+    assert_eq!(game.gun.as_ref().unwrap().shots.len(), 1, "drill should have fired despite initial lock/avoid: {log:?}");
+    assert!(!escapes(&log).is_empty(), "must still escape after drill ends");
+
+    // Case B (gmind run / look_before): target locks us at t = 0 and is avoided; run_mission starts the drill.
+    let mut game = game_beside_a_raider();
+    game.fit_cast_gear();
+    let mut target = Npc::player("p-1", "Raider", 42001, add(game.position, [0.0, 14_000.0, 0.0]));
+    target.locks_s = 0.0;
+    (game.npcs, game.hits) = (vec![target], vec![]);
+    let overlay: crate::overlay::LocalOverlay = toml::from_str(&std::fs::read_to_string(&overlay_path).unwrap()).unwrap();
+    let mut options = RunOptions::by(overlay);
+    options.limits.duel_policy = Some(Arc::new(DuelPolicy::load(&policy_path).unwrap()));
+    options.limits.self_character_id = Some(crate::exec::leap_game::OUR_PILOT);
+    options.signals = Some(Arc::clone(&game.signals));
+    let step: Step = serde_json::from_value(drill.clone()).unwrap();
+    let report = game
+        .share(async |mut link| crate::runner::run_mission(&mut link, &[MissionStep::new(step)], &options).await)
+        .await;
+    assert!(report.is_ok(), "run_mission must not be refused by look_before: {report:?}");
+    assert_eq!(game.gun.as_ref().unwrap().shots.len(), 1);
+
+    // Case C: when another step comes before kite_drill, the target is NOT marked during that earlier step.
+    let mut game = game_beside_a_raider();
+    let mut target = Npc::player("p-1", "Raider", 42001, add(game.position, [0.0, 14_000.0, 0.0]));
+    target.locks_s = 0.0;
+    (game.npcs, game.hits) = (vec![target], vec![]);
+    let wait_step: Step = serde_json::from_value(json!({"do": "wait", "seconds": 5})).unwrap();
+    let drill_step: Step = serde_json::from_value(drill).unwrap();
+    let err = game
+        .share(async |mut link| {
+            crate::runner::run_mission(&mut link, &[MissionStep::new(wait_step), MissionStep::new(drill_step)], &options).await
+        })
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("safety preflight"), "earlier step must still refuse lock: {err:#}");
+    let _ = std::fs::remove_dir_all(&beside);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_daemon_leaves_instead_of_firing_back_at_a_pilot_on_never_attack() {
+    let raider_id = crate::exec::leap_game::pilot_id("Raider");
+    for rule in ["defend", "fight"] {
+        let mut game = attacked("fire_weapon", [0.0; 3]);
+        game.fit_cast_gear();
+        let beside = temp_dir(&format!("never_attack_{rule}"));
+        let policy_path = beside.join("policy.json");
+        std::fs::write(&policy_path, fight_policy(0.05, 3_600)).unwrap();
+        let overlay_path = beside.join("overlay.toml");
+        std::fs::write(
+            &overlay_path,
+            format!("when_attacked = {rule:?}\nnever_attack = [{raider_id}]\nduel_policy_path = {policy_path:?}\n"),
+        )
+        .unwrap();
+        let (_, log) = watch_game_with(&mut game, &format!("na_{rule}"), 60, None, Some(overlay_path)).await;
+        let _ = std::fs::remove_dir_all(&beside);
+        assert!(game.gun.as_ref().unwrap().shots.is_empty(), "{rule}: fired at never_attack pilot");
+        assert!(!game.casts.is_empty() || norm(sub(game.position, game.players[0].1)) > 25_000.0, "{rule}: did not leave");
+        assert!(named(&log, "duel_gate").iter().all(|gate| gate["gate_pass"] == false), "{rule}: {:?}", named(&log, "duel_gate"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_fight_ends_without_a_cast_when_nobody_hits_the_resting_ship_any_more() {
     // Without cast gear, in the light of a weak sun. Two hits 30 s apart belong to one fight.
     for (tag, more, escapes) in [("one_fight", None, 1), ("two_fights", Some((160.0, 16.0)), 2)] {
@@ -4587,14 +4817,17 @@ async fn watch_by_policy(game: &mut LeapGame, tag: &str, rule: &str, policy: &st
 }
 
 /// A duel policy that holds for `holds_s` more, by which the bad case of fighting Raider from up to 50 km is
-/// `fight_lose`, and that of leaving 30%.
+/// `fight_lose`, and that of leaving 30%. It knows one way to attack Raider's ship, which stands and never loses.
 fn fight_policy(fight_lose: f64, holds_s: i64) -> String {
     let until_s = (now_ms() / 1_000).saturating_add_signed(holds_s);
     let range = json!({"max_range_m": 50_000.0, "action": "hold_fire", "lose_p90": fight_lose, "leave_lose_p90": 0.30});
+    let way = json!({"way": "stand", "retreat_hp_frac": 0.8, "kills": [1.0], "dies": [0.0]});
     let policy = json!({
         "schema": "ghost.duel_policy.v1",
         "valid_until_utc": format!("unix:{until_s}"),
-        "pilots": {"Raider": {"range_policy": [range]}}
+        "pilots": {"Raider": {"range_policy": [range]}},
+        "strategies": {"stand": ["otherwise: hold"]},
+        "openings": {"Raider": {"pilot": "Raider", "opens": [{"max_range_m": 50_000.0, "ways": [way]}]}}
     });
     policy.to_string()
 }

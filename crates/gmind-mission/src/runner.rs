@@ -332,8 +332,10 @@ pub(crate) async fn look_before(
     steps: &[MergedStep],
     options: &RunOptions,
 ) -> Result<SafetySnapshot> {
-    let indoors = steps.first().is_some_and(|first| first.step.is_indoors());
-    let limits = SafetyLimits { indoors, ..options.limits.clone() };
+    let first = steps.first().map(|first| &first.step);
+    let indoors = first.is_some_and(Step::is_indoors);
+    let pilot_target = first.and_then(|step| crate::arbiter::pilot_target_for(step, options));
+    let limits = SafetyLimits { indoors, pilot_target, ..options.limits.clone() };
     let preflight = read_safety_snapshot(client, &limits).await?;
     match evaluate_preflight(&preflight, &limits) {
         SafetyVerdict::Safe => {
@@ -843,9 +845,21 @@ pub(crate) async fn execute_step(
             max_range_m,
             move_up_m,
             watch_s,
+            pilot,
             spar,
         } => {
             use crate::exec::combat;
+            if let Some(pilot_id) = *pilot {
+                if pilot_id == 0 {
+                    bail!("kite_drill pilot must be a non-zero character number");
+                }
+                if spar.is_some() {
+                    bail!("kite_drill cannot set both pilot and spar");
+                }
+                if !types.is_empty() || !kills_wanted.is_empty() || frail_only.is_some() {
+                    bail!("kite_drill with pilot cannot also set types, kills_wanted, or frail_only");
+                }
+            }
             let max_range_m = max_range_m.unwrap_or(combat::DRILL_MAX_RANGE_M);
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             let frail_only = *frail_only == Some(true);
@@ -864,9 +878,10 @@ pub(crate) async fn execute_step(
                 min_range_m: hop_trigger_m.or(*min_range_m).filter(|_| *leap_backoff != Some(false)),
                 max_range_m,
                 move_up_m: move_up_m.unwrap_or(2.0 * max_range_m),
-                watch: watch_s.and_then(|s| Duration::try_from_secs_f64(s).ok()).unwrap_or(match spar {
-                    Some(_) => Duration::from_secs(60),
-                    None => Duration::ZERO,
+                watch: watch_s.and_then(|s| Duration::try_from_secs_f64(s).ok()).unwrap_or(match (spar, pilot) {
+                    (Some(_), _) => Duration::from_secs(60),
+                    (None, Some(_)) => Duration::from_secs(5),
+                    (None, None) => Duration::ZERO,
                 }),
                 slug_speed_mps: slug_speed_mps.unwrap_or(combat::DEFAULT_SLUG_SPEED_MPS),
                 abort_other_m: *abort_other_m,
@@ -880,6 +895,7 @@ pub(crate) async fn execute_step(
                 cross_mps: *cross_mps,
                 moves: moves.as_deref().map(combat::helm::drill_strategy).transpose()?,
                 offline_after: *offline_after,
+                pilot: *pilot,
                 spar: spar.as_ref().map(|spar| combat::SparParams {
                     with: &spar.with,
                     pilot: &spar.pilot,

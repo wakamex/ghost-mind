@@ -3503,6 +3503,7 @@ mod tests {
                 targeting_me: false,
                 attacks_from_afar: false,
                 friend: false,
+                empty_hull: false,
             };
             SafetySnapshot {
                 friends: vec![],

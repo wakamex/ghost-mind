@@ -52,9 +52,10 @@ impl PermissionBlock {
         let mut exceeded = Vec::new();
         for (idx, ms) in steps.iter().enumerate() {
             let kind = ms.step.kind();
+            let action = ms.step.action();
             let what = match &ms.step {
                 Step::Call { command, .. } => format!("{kind} {command}"),
-                _ => kind.to_owned(),
+                _ => action.to_owned(),
             };
             let mut add = |code: &str, message: String| {
                 exceeded.push(Diagnostic { severity: Severity::Error, step: Some(idx), code: code.into(), message });
@@ -65,8 +66,9 @@ impl PermissionBlock {
                     add("permission_exceeded", format!("step {what} requires scope \"{scope}\", {lacks}"));
                 }
             }
-            if !self.actions.is_empty() && !self.actions.iter().any(|declared| declared == kind) {
-                add("action_not_allowed", format!("step action \"{kind}\" is not listed in the top allow actions block"));
+            let must_declare = action == "attack_player";
+            if (must_declare || !self.actions.is_empty()) && !self.actions.iter().any(|declared| declared == action) {
+                add("action_not_allowed", format!("step action \"{action}\" is not listed in the top allow actions block"));
             }
         }
         exceeded
@@ -1347,6 +1349,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 max_range_m,
                 move_up_m,
                 watch_s,
+                pilot: None,
                 spar: None,
             })
         }
@@ -1591,7 +1594,7 @@ pub fn derive_mission_permissions(steps: &[MissionStep]) -> (BTreeSet<String>, B
     let mut scopes = BTreeSet::new();
     let mut actions = BTreeSet::new();
     for ms in steps {
-        actions.insert(ms.step.kind().to_owned());
+        actions.insert(ms.step.action().to_owned());
         for s in step_required_scopes(&ms.step) {
             scopes.insert((*s).to_owned());
         }
@@ -2063,10 +2066,14 @@ fn format_plain_step(step: &Step) -> Result<String> {
             max_range_m,
             move_up_m,
             watch_s,
+            pilot,
             spar,
         } => {
             if target_ball_id.is_some() {
                 bail!("cannot format hardcoded kite_drill ball_id into portable plain text");
+            }
+            if pilot.is_some() {
+                bail!("cannot format a kite_drill against a pilot into portable plain text");
             }
             if spar.is_some() {
                 bail!("cannot format a kite_drill spar into portable plain text");
@@ -2318,6 +2325,9 @@ pub fn explain_mission(mission: &Mission, overlay: &LocalOverlay) -> Result<Stri
             elevated.join(", ")
         ));
     }
+    if used_actions.contains("attack_player") {
+        out.push("ATTENTION - elevated action: attack_player (targets a player ship)".into());
+    }
     if let Some(ref allow) = mission.allow {
         out.push(format!(
             "Declared allow scopes: {}",
@@ -2366,7 +2376,22 @@ fn effects(steps: &[MissionStep], per_cast_kg: f64) -> String {
             "switches the power or modules of another ship".into(),
         ),
         (has(|step| step.rights().contains(&Right::Jettison)), "throws cheap goods out of a full hold".into()),
-        (has(|step| step.rights().contains(&Right::Fire) && !step.rights().contains(&Right::Spar)), "fires at raiders".into()),
+        (
+            has(|step| {
+                step.rights().contains(&Right::Fire)
+                    && !step.rights().contains(&Right::Spar)
+                    && !step.rights().contains(&Right::AttackPlayer)
+            }),
+            "fires at raiders".into(),
+        ),
+        (
+            has(|step| matches!(step, Step::KiteDrill { pilot: Some(_), unarmed, .. } if *unarmed != Some(true))),
+            "attacks one player's ship".into(),
+        ),
+        (
+            has(|step| matches!(step, Step::KiteDrill { pilot: Some(_), unarmed: Some(true), .. })),
+            "flies an unarmed drill on one player's ship".into(),
+        ),
         (
             has(|step| matches!(step, Step::KiteDrill { spar: Some(_), .. })),
             "fires at one player's ship, slug by slug as its pilot agrees".into(),
@@ -2578,6 +2603,12 @@ pub(crate) fn describe_step(step: &Step) -> String {
                 .map(|p| format!(" at [{:.0}, {:.0}, {:.0}]", p[0], p[1], p[2]))
                 .unwrap_or_default();
             format!("Route home to {dest}{pt} (refuel={refuel}, shade={shade})")
+        }
+        Step::KiteDrill { pilot: Some(id), unarmed: Some(true), .. } => {
+            format!("Unarmed kite_drill rehearsal against player pilot {id}")
+        }
+        Step::KiteDrill { pilot: Some(id), .. } => {
+            format!("Attack player pilot {id} with kite_drill (attack_player)")
         }
         Step::Call { command, .. } => format!("RAW CALL \"{command}\" (untyped)"),
         other => STEP_DOCS.iter().find(|doc| doc.kind == other.kind()).map_or("", |doc| doc.summary).into(),
@@ -3022,5 +3053,30 @@ go_home system_id=30000001 system="SYS-HOME" point=10000,20000,-30000 refuel=fal
         let explanation = explain_mission(&m, &LocalOverlay::default()).unwrap();
         assert!(explanation.contains("Route home to configured [fuel] home"));
         assert!(explanation.contains("Route home to system \"SYS-HOME\" (30000001)"));
+    }
+
+    #[test]
+    fn a_pilot_drill_requires_attack_player_in_allow_actions_and_explains_it() {
+        let step = serde_json::json!({"do": "kite_drill", "pilot": 42001});
+        let scopes = serde_json::json!(["observe", "nav", "ship", "combat"]);
+        // Ordinary kite_drill permission and omitted actions both refuse a drill with pilot.
+        for actions in [serde_json::json!(["kite_drill"]), serde_json::json!([])] {
+            let raw = serde_json::json!({"format": 1, "allow": {"scopes": scopes, "actions": actions}, "steps": [step]}).to_string();
+            let mission = parse_mission_doc_str(&raw).unwrap();
+            let err = mission.check_allow().unwrap_err().to_string();
+            assert!(err.contains("attack_player"), "{actions}: {err}");
+            let diags = check_mission_permissions(&mission);
+            assert!(diags.iter().any(|d| d.code == "action_not_allowed" && d.message.contains("attack_player")), "{diags:?}");
+        }
+        // Declaring attack_player passes permission checks and flags elevated action in explain.
+        let allowed = serde_json::json!({"format": 1, "allow": {"scopes": scopes, "actions": ["attack_player"]}, "steps": [step]}).to_string();
+        let mission = parse_mission_doc_str(&allowed).unwrap();
+        mission.check_allow().unwrap();
+        assert!(check_mission_permissions(&mission).is_empty());
+        let explained = explain_mission(&mission, &LocalOverlay::default()).unwrap();
+        assert!(explained.contains("Actions used: attack_player"), "{explained}");
+        assert!(explained.contains("elevated action: attack_player"), "{explained}");
+        assert!(explained.contains("attacks one player's ship") && !explained.contains("fires at raiders"), "{explained}");
+        assert!(format_mission_text(&mission).is_err());
     }
 }

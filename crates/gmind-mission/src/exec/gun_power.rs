@@ -88,6 +88,10 @@ pub(crate) struct Duty {
     pub rests: bool,
     /// A mission flies a drill still.
     pub drills: bool,
+    /// Do not switch guns on during this look (for an unarmed drill, or a pilot drill before its checks pass).
+    pub no_gun_on: bool,
+    /// Player character number of the active pilot drill's target, excluded from gun power threats before its checks pass.
+    pub skip_pilot: Option<u64>,
 }
 
 /// What a look at the guns is for.
@@ -100,13 +104,35 @@ enum Plan {
     On(Option<(String, f64)>),
 }
 
+fn is_skipped(snap: &SafetySnapshot, ball_id: &str, skip_pilot: Option<u64>) -> bool {
+    let Some(pid) = skip_pilot else { return false };
+    snap.all_players
+        .iter()
+        .chain(&snap.aggressors)
+        .chain(&snap.nearby_players)
+        .any(|ship| ship.ball_id == ball_id && ship.pilot_id == Some(pid))
+}
+
 /// The nearest player who could attack the ship now, with the distance: one who locks or attacks it, or else one who could
 /// hit it before it got away, or where distances decide, one within the clearance.
-fn threat(snap: &SafetySnapshot) -> Option<(&str, f64)> {
-    let aggressor = snap.aggressors.iter().find(|ship| !ship.npc).map(|ship| (ship.name.as_str(), ship.distance_m));
+fn threat(snap: &SafetySnapshot, skip_pilot: Option<u64>) -> Option<(&str, f64)> {
+    let skipped = |ball_id: &str| is_skipped(snap, ball_id, skip_pilot);
+    let aggressor = snap
+        .aggressors
+        .iter()
+        .find(|ship| !ship.npc && !skipped(&ship.ball_id))
+        .map(|ship| (ship.name.as_str(), ship.distance_m));
     let comes = || match &snap.danger {
-        Some(danger) => danger.attackers.first().map(|player| (player.name.as_str(), player.distance_m)),
-        None => snap.nearby_players.first().map(|ship| (ship.name.as_str(), ship.distance_m)),
+        Some(danger) => danger
+            .attackers
+            .iter()
+            .find(|player| !skipped(&player.ball_id))
+            .map(|player| (player.name.as_str(), player.distance_m)),
+        None => snap
+            .nearby_players
+            .iter()
+            .find(|ship| !skipped(&ship.ball_id))
+            .map(|ship| (ship.name.as_str(), ship.distance_m)),
     };
     aggressor.or_else(comes)
 }
@@ -123,14 +149,16 @@ pub(crate) async fn gun_switch(
     duty: Option<Duty>,
 ) -> Option<GunSwitch> {
     let now = Instant::now();
-    let who = threat(snap).filter(|_| options.overlay.when_attacked != WhenAttacked::Leave);
     let duty = duty.unwrap_or_default();
+    let seen_threat = threat(snap, duty.skip_pilot);
+    let who = seen_threat.filter(|_| !duty.no_gun_on && options.overlay.when_attacked != WhenAttacked::Leave);
+    let drills = duty.drills && !duty.no_gun_on;
     let plan = {
         let mut state = options.gun_power.state();
         if who.is_some() {
             state.threat = Some(now);
         }
-        if !duty.rests || duty.drills || threat(snap).is_some() {
+        if !duty.rests || drills || seen_threat.is_some() {
             state.rests_since = None;
         }
         let rests_since = *state.rests_since.get_or_insert(now);
@@ -138,7 +166,7 @@ pub(crate) async fn gun_switch(
             return None;
         }
         let is_calm = state.threat.is_none_or(|at| now - at >= CALM);
-        let plan = if who.is_some() || duty.drills {
+        let plan = if who.is_some() || drills {
             Plan::On(who.map(|(name, distance_m)| (name.to_owned(), distance_m)))
         } else if is_calm && !state.switched_on.is_empty() {
             Plan::Calm(state.switched_on.clone())

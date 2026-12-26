@@ -124,6 +124,8 @@ pub struct ExecContext<'a> {
     pub(crate) seen: Option<SafetySnapshot>,
     /// Where raiders were, by ball id, when a place was last [judged](nav::raid_at) by that, and when that was.
     pub(crate) raiders_at: Option<(Instant, HashMap<String, Vec3>)>,
+    /// True while an unarmed drill owns the step, so `look` never switches any gun on.
+    pub(crate) unarmed: bool,
 }
 
 impl<'a> ExecContext<'a> {
@@ -142,6 +144,7 @@ impl<'a> ExecContext<'a> {
             looked: Instant::now(),
             seen: None,
             raiders_at: None,
+            unarmed: false,
         }
     }
 
@@ -178,7 +181,9 @@ impl<'a> ExecContext<'a> {
         }
         if reasons.is_empty() {
             look_after(client, &snap, options).await;
-            power_gun(client, &snap, options).await;
+            if !self.unarmed {
+                power_gun(client, &snap, options).await;
+            }
             return Ok(snap);
         }
         let label = format!("aborted while {doing}");

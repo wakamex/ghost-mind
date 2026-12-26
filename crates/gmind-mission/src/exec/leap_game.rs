@@ -687,6 +687,8 @@ pub(crate) struct LeapGame {
     pub players: Vec<(&'static str, Vec3, Vec3)>,
     /// The members of the ship's tribe. `None` for one of the game's own, which has no list of them.
     pub tribe: Option<Vec<&'static str>>,
+    /// Whether the list of them leaves out the ship's own pilot, whom it names besides them otherwise.
+    pub leaves_us_out: bool,
     /// The kind of each raider around, like `players`.
     pub raiders: Vec<(&'static str, Vec3, Vec3)>,
     /// Names of those who shoot at the ship.
@@ -1013,6 +1015,7 @@ impl LeapGame {
             landing_k: None,
             players: Vec::new(),
             tribe: None,
+            leaves_us_out: false,
             raiders: Vec::new(),
             attackers: Vec::new(),
             hunter: None,
@@ -2077,6 +2080,12 @@ impl LeapGame {
                 let why = "The ship is not in space";
                 return Some(Err(anyhow!(GameError::new(-32000, "not_in_space", why))));
             }
+            "list_ships" | "list_tribe_members" | "get_map_info" | "list_known_systems"
+                if self.laid.unread == command =>
+            {
+                let why = "Its detail has not loaded yet: try again";
+                return Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
+            }
             "list_ships" if !(self.players.is_empty() && self.raiders.is_empty() && self.laid.hulls.is_empty() && self.npcs.is_empty()) => {
                 let players = self.players_now().map(|(name, place)| {
                     let distance = norm(sub(place, self.position));
@@ -2107,17 +2116,16 @@ impl LeapGame {
                 ships.sort_by(|a, b| far(a).total_cmp(&far(b)));
                 json!({"ships": ships})
             }
+            "get_character_sheet" => json!({"character_id": OUR_PILOT}),
             "list_tribe_members" => {
                 let Some(names) = &self.tribe else {
                     let why = "An NPC tribe shows no member list";
                     return Some(Err(anyhow!(GameError::new(-32000, "npc_tribe", why))));
                 };
-                let member = |name: &&str| json!({"character_id": pilot_id(name), "name": name});
-                json!({"members": names.iter().map(member).collect::<Vec<_>>()})
-            }
-            "get_map_info" | "list_known_systems" if self.laid.unread == command => {
-                let why = "Its detail has not loaded yet: try again";
-                return Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
+                let us = (!self.leaves_us_out).then_some((OUR_PILOT, "Us"));
+                let members = us.into_iter().chain(names.iter().map(|name| (pilot_id(name), *name)));
+                let member = |(id, name): (u64, &str)| json!({"character_id": id, "name": name});
+                json!({"members": members.map(member).collect::<Vec<_>>()})
             }
             "get_map_info" | "list_known_systems" if self.system_id() == BEYOND => {
                 let why = "The game knows nothing of this place";
@@ -2609,6 +2617,10 @@ impl LeapGame {
     }
 }
 
+/// The character number of the ship's own pilot.
+pub(crate) const OUR_PILOT: u64 = 1_000_001;
+
+/// That of another one.
 pub(crate) fn pilot_id(name: &str) -> u64 {
     1_000_000 + name.bytes().map(u64::from).sum::<u64>()
 }

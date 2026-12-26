@@ -269,6 +269,7 @@ pub fn assess_live_duel(
     snap: &SafetySnapshot,
     ws: &WorldState,
     tracker: &InFightLensTracker,
+    never_attack: &[u64],
 ) -> Option<DuelAssessment> {
     let under_combat = !snap.aggressors.is_empty()
         || ws.threats.under_active_fire
@@ -309,6 +310,23 @@ pub fn assess_live_duel(
     if rule == WhenAttacked::Defend && pilots > 1 && duel.gate_pass {
         (duel.gate_pass, duel.verdict, duel.action) = (false, "escape".into(), DuelAction::Escape);
         duel.reason = format!("{pilots} pilots have hit the ship, and the duel policy's odds are for one against one");
+    }
+    let refuses = match ship_choice {
+        Some(s) if s.empty_hull => Some(format!("target {} is an empty hull", s.ball_id)),
+        Some(s) if s.pilot_id.is_some_and(|id| never_attack.contains(&id)) => {
+            Some(format!("pilot {} is on never_attack", s.pilot_id.unwrap()))
+        }
+        Some(s) if !never_attack.is_empty() && s.pilot_id.is_none() => {
+            Some(format!("target {}'s pilot_id is not told while never_attack is set", s.ball_id))
+        }
+        None if !never_attack.is_empty() && duel.gate_pass => {
+            Some("attacker is not in list_ships while never_attack is set".into())
+        }
+        _ => None,
+    };
+    if let Some(why) = refuses {
+        (duel.gate_pass, duel.verdict, duel.action) = (false, "escape".into(), DuelAction::Escape);
+        duel.reason = why;
     }
     Some(duel)
 }
@@ -1063,11 +1081,23 @@ impl EscapeMode {
             let thermal_safe_for_duel =
                 world.ws.internal_k < world.snap.overheat_at_k - 60.0 && !strain_contact;
             let fights_back = options.overlay.when_attacked != WhenAttacked::Leave;
+            let has_never = options.overlay.never_attack.as_ref().is_some_and(|ids| !ids.is_empty());
+            let blocked_target = |ball_id: &str| {
+                let mut ships = world.snap.all_players.iter().chain(&world.snap.aggressors);
+                match ships.find(|ship| ship.ball_id == ball_id) {
+                    Some(ship) if ship.empty_hull => true,
+                    Some(ship) => match ship.pilot_id {
+                        Some(id) => options.overlay.is_never_attack(id),
+                        None => has_never,
+                    },
+                    None => has_never,
+                }
+            };
             let certified_duel = if fights_back && thermal_safe_for_duel {
                 world.active_duel_assessment.as_ref().and_then(|duel| {
                     let weapon_id = world.fitted_weapon_id.as_ref()?;
                     let target_ball_id = duel.attacker_ball_id.as_ref()?;
-                    if duel.gate_pass && world.fitted_weapon_range_m > 0.0 {
+                    if duel.gate_pass && world.fitted_weapon_range_m > 0.0 && !blocked_target(target_ball_id) {
                         Some((duel, target_ball_id.clone(), weapon_id.clone()))
                     } else {
                         None
@@ -1814,6 +1844,31 @@ pub(crate) async fn execute_arbiter_command(
             target_ball_id,
             weapon_module_id,
         } => {
+            let has_never = options.overlay.never_attack.as_ref().is_some_and(|ids| !ids.is_empty());
+            let snap_ship = world
+                .snap
+                .all_players
+                .iter()
+                .chain(&world.snap.aggressors)
+                .find(|ship| ship.ball_id == *target_ball_id);
+            if let Some(ship) = snap_ship {
+                if ship.empty_hull {
+                    anyhow::bail!("target {target_ball_id} is an empty hull");
+                }
+                if let Some(id) = ship.pilot_id.filter(|id| options.overlay.is_never_attack(*id)) {
+                    anyhow::bail!("pilot {id} is on never_attack");
+                }
+                if has_never && ship.pilot_id.is_none() {
+                    anyhow::bail!("target {target_ball_id}'s pilot_id is not told while never_attack is set");
+                }
+            } else if has_never {
+                anyhow::bail!("target {target_ball_id} is not in list_ships while never_attack is set");
+            }
+            let ships = client.call("list_ships", json!({})).await?;
+            let listed = ships["ships"].as_array().map_or(&[][..], Vec::as_slice);
+            if let Some(why) = crate::safety::fire_back_refusal(listed, target_ball_id, options.overlay.never_attack.as_deref()) {
+                anyhow::bail!("{why}");
+            }
             let _ = client
                 .call("lock_target", json!({"ball_id": target_ball_id}))
                 .await;
@@ -1895,11 +1950,27 @@ pub(crate) fn partner(goals: &[ActiveGoal], solar_system_id: u64) -> Option<Stri
 }
 
 /// The step of the first goal that wants the ship, unless the loop flies it itself.
-fn first_step(goals: &[ActiveGoal], solar_system_id: u64) -> Option<&Step> {
+pub(crate) fn first_step(goals: &[ActiveGoal], solar_system_id: u64) -> Option<&Step> {
     match current_step(&want_ship(goals, solar_system_id).next()?.goal)? {
         GoalKind::DelegatedStep { step, .. } => Some(step),
         _ => None,
     }
+}
+
+/// The player whom `step` is about to engage in a `kite_drill` (character number and whether unarmed), if the static
+/// checks that need no look at the ship already pass.
+pub(crate) fn pilot_target_for(step: &Step, options: &RunOptions) -> Option<(u64, bool)> {
+    let Step::KiteDrill { pilot: Some(pilot_id), unarmed, .. } = step else {
+        return None;
+    };
+    let unarmed = *unarmed == Some(true);
+    if !unarmed {
+        let never_attack = options.overlay.never_attack.as_ref()?;
+        if never_attack.contains(pilot_id) || options.limits.duel_policy.is_none() {
+            return None;
+        }
+    }
+    Some((*pilot_id, unarmed))
 }
 
 /// Whether the step of the first goal that wants the ship keeps it inside a structure.
@@ -1946,11 +2017,14 @@ fn drill_breaks_off_at_a_lock(goal: &GoalKind) -> Option<bool> {
     })
 }
 
-/// Whether a goal has a drill still to fly, for which the ship needs its guns.
+/// Whether a goal has a drill still to fly, for which the ship needs its guns. Excludes unarmed drills and player-pilot
+/// drills (whose guns stay off until preflight passes).
 pub(crate) fn flies_drill(goal: &GoalKind) -> bool {
     match goal {
         GoalKind::Sequence { steps, cursor } => steps.iter().skip(*cursor).any(flies_drill),
-        GoalKind::DelegatedStep { step, completed, .. } => !completed && matches!(**step, Step::KiteDrill { .. }),
+        GoalKind::DelegatedStep { step, completed, .. } => {
+            !completed && matches!(**step, Step::KiteDrill { unarmed, pilot, .. } if unarmed != Some(true) && pilot.is_none())
+        }
         _ => false,
     }
 }
@@ -2135,6 +2209,38 @@ impl StackWatch {
             let _ = state.save();
         }
         changes
+    }
+    /// The pilot target of the highest-priority mission waiting in the stack file when the file has not yet been taken up
+    /// into `state.goals`. Used before a tick's first live look so a newly queued pilot drill's target is known without
+    /// altering tick-1 `state.goals` for other missions.
+    pub(crate) fn peek_pilot_target(
+        &self,
+        state: &ArbiterState,
+        solar_system_id: u64,
+        options: &RunOptions,
+    ) -> Option<(u64, bool)> {
+        let path = self.path.as_ref()?;
+        let raw = std::fs::read_to_string(path).ok()?;
+        if self.taken_up.as_ref() == Some(&raw) {
+            return None;
+        }
+        let loaded = load_stacked_missions_from_file(path).ok()?;
+        let vet = self.vet.unwrap_or(|sm, _| sm.mission.check_allow());
+        let mut goals = state.goals.clone();
+        for sm in loaded {
+            let Ok(sha) = mission_sha256(&sm.mission) else { continue };
+            let key = format!("{}:{sha}", sm.id);
+            if state.completed_missions.contains(&key) || vet(&sm, options).is_err() {
+                continue;
+            }
+            if let Some(goal) = goals.iter_mut().find(|goal| goal.id == sm.id) {
+                goal.priority = goal_priority(sm.priority);
+            } else {
+                goals.extend(stacked_goal(&sm, &sha));
+            }
+        }
+        goals.sort_by_key(|goal| goal.priority);
+        first_step(&goals, solar_system_id).and_then(|step| pilot_target_for(step, options))
     }
 }
 
@@ -2967,6 +3073,150 @@ pub(crate) mod tests {
             world.fitted_leap_id = None;
             assert!(fight_moves(&world).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn fire_back_leaves_instead_of_engaging_a_pilot_on_never_attack() {
+        let ships = json!({"ships": [{"ball_id": "raider-1", "pilot_name": "Raider", "pilot_id": 2_000_001,
+            "npc": false, "distance": 22_000.0, "attacking_me": true, "targeting_me": true}]});
+        let snap = crate::safety::snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+            &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+            &ships,
+            &SafetyLimits::default(),
+        );
+        let mut tracker = InFightLensTracker::default();
+        tracker.record_combat_message(10_000, &json!({"kind": "combat", "text": "26 from Raider [TAG] - Cutting Laser - Hits"}), None);
+        let until_s = now_ms() / 1_000 + 3_600;
+        let policy = DuelPolicy::from_json_str(&json!({
+            "schema": "ghost.duel_policy.v1",
+            "valid_until_utc": format!("unix:{until_s}"),
+            "pilots": {"Raider": {"range_policy": [
+                {"max_range_m": 50_000.0, "action": "hold_fire", "lose_p90": 0.02, "leave_lose_p90": 0.30}
+            ]}}
+        }).to_string()).unwrap();
+        let mut world = world_of(snap);
+        (world.fitted_leap_id, world.fitted_weapon_id) = (Some(json!(101)), Some(json!(104)));
+        (world.fitted_weapon_range_m, world.fitted_weapon_aimed) = (45_000.0, true);
+        for rule in [WhenAttacked::Defend, WhenAttacked::Fight] {
+            let allowed = assess_live_duel(Some(&policy), rule, now_ms(), &world.snap, &world.ws, &tracker, &[]).unwrap();
+            assert!(allowed.gate_pass, "{rule:?}: {allowed:?}");
+            let blocked = assess_live_duel(Some(&policy), rule, now_ms(), &world.snap, &world.ws, &tracker, &[2_000_001]).unwrap();
+            assert!(!blocked.gate_pass && blocked.action == DuelAction::Escape && blocked.reason.contains("never_attack"), "{rule:?}: {blocked:?}");
+            // Even if active_duel_assessment still had gate_pass = true, EscapeMode::tick refuses to propose EngageTarget.
+            world.active_duel_assessment = Some(allowed);
+            let overlay = std::sync::Arc::new(crate::overlay::LocalOverlay {
+                when_attacked: rule,
+                never_attack: Some(vec![2_000_001]),
+                ..Default::default()
+            });
+            let options = RunOptions { overlay, ..RunOptions::default() };
+            let EscapeTick::Active { proposals, .. } = EscapeMode::default().tick(&world, 0.0, &options) else {
+                panic!("expected active escape");
+            };
+            assert!(
+                !proposals.iter().any(|p| matches!(p.command, ShipCommand::EngageTarget { .. })),
+                "{rule:?}: {proposals:?}"
+            );
+            // Non-aimed EngageTarget also refuses before locking or activating.
+            let mut non_aimed = world.clone();
+            non_aimed.fitted_weapon_aimed = false;
+            let mut client = gmind_client::MockClient::new();
+            client.set_default("list_ships", ships.clone());
+            let cmd = ShipCommand::EngageTarget { target_ball_id: "raider-1".into(), weapon_module_id: json!(104) };
+            let err = execute_arbiter_command(&mut client, &non_aimed, &cmd, 0.0, &options).await.unwrap_err().to_string();
+            assert!(err.contains("never_attack"), "{err}");
+            assert!(!client.history().iter().any(|r| r.command == "lock_target" || r.command == "activate_module"));
+        }
+        // Unarmed and pilot drills do not pre-warm guns via flies_drill.
+        let goal_of = |json: &str| {
+            let steps = crate::step::parse_mission_str(json).unwrap();
+            mission_to_active_goal("g", 1, "sha", &steps).unwrap()
+        };
+        assert!(!flies_drill(&goal_of(r#"[{"do": "kite_drill", "unarmed": true}]"#).goal));
+        assert!(!flies_drill(&goal_of(r#"[{"do": "kite_drill", "pilot": 42001}]"#).goal));
+    }
+
+    #[tokio::test]
+    async fn fire_back_holds_fire_on_missing_pilot_id_with_never_attack_and_on_empty_hull() {
+        let mut tracker = InFightLensTracker::default();
+        tracker.record_combat_message(10_000, &json!({"kind": "combat", "text": "26 from Raider [TAG] - Cutting Laser - Hits"}), None);
+        let until_s = now_ms() / 1_000 + 3_600;
+        let policy = DuelPolicy::from_json_str(&json!({
+            "schema": "ghost.duel_policy.v1",
+            "valid_until_utc": format!("unix:{until_s}"),
+            "pilots": {"Raider": {"range_policy": [
+                {"max_range_m": 50_000.0, "action": "hold_fire", "lose_p90": 0.02, "leave_lose_p90": 0.30}
+            ]}}
+        }).to_string()).unwrap();
+        let snap_for = |ships: &Value| {
+            crate::safety::snapshot_from_values(
+                &json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+                &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+                &json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+                &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+                ships,
+                &SafetyLimits::default(),
+            )
+        };
+
+        // Case A: pilot_id omitted while never_attack holds someone -> holds fire in assess_live_duel, EscapeMode, and EngageTarget.
+        let untold = json!({"ships": [{"ball_id": "raider-1", "type_name": "", "pilot_name": "Raider",
+            "npc": false, "distance": 22_000.0, "attacking_me": true, "targeting_me": true}]});
+        let mut world = world_of(snap_for(&untold));
+        (world.fitted_leap_id, world.fitted_weapon_id) = (Some(json!(101)), Some(json!(104)));
+        (world.fitted_weapon_range_m, world.fitted_weapon_aimed) = (45_000.0, true);
+        let allowed = assess_live_duel(Some(&policy), WhenAttacked::Defend, now_ms(), &world.snap, &world.ws, &tracker, &[]).unwrap();
+        assert!(allowed.gate_pass, "empty never_attack still fires when pilot_id is omitted: {allowed:?}");
+        let blocked = assess_live_duel(Some(&policy), WhenAttacked::Defend, now_ms(), &world.snap, &world.ws, &tracker, &[2_000_001]).unwrap();
+        assert!(!blocked.gate_pass && blocked.action == DuelAction::Escape, "{blocked:?}");
+        world.active_duel_assessment = Some(allowed);
+        let overlay = std::sync::Arc::new(crate::overlay::LocalOverlay {
+            when_attacked: WhenAttacked::Defend,
+            never_attack: Some(vec![2_000_001]),
+            ..Default::default()
+        });
+        let options = RunOptions { overlay, ..RunOptions::default() };
+        let EscapeTick::Active { proposals, .. } = EscapeMode::default().tick(&world, 0.0, &options) else {
+            panic!("expected active escape");
+        };
+        assert!(!proposals.iter().any(|p| matches!(p.command, ShipCommand::EngageTarget { .. })), "{proposals:?}");
+        let mut non_aimed = world.clone();
+        non_aimed.fitted_weapon_aimed = false;
+        let mut client = gmind_client::MockClient::new();
+        client.set_default("list_ships", untold);
+        let cmd = ShipCommand::EngageTarget { target_ball_id: "raider-1".into(), weapon_module_id: json!(104) };
+        let err = execute_arbiter_command(&mut client, &non_aimed, &cmd, 0.0, &options).await.unwrap_err().to_string();
+        assert!(err.contains("pilot_id is not told"), "{err}");
+        assert!(!client.history().iter().any(|r| r.command == "lock_target" || r.command == "activate_module"));
+
+        // Case B: empty hull (told non-NPC ship with pilot_id: null) -> holds fire even with empty never_attack.
+        let empty = json!({"ships": [{"ball_id": "raider-1", "type_name": "Assembly", "name": "Raider",
+            "pilot_name": null, "pilot_id": null, "npc": false, "distance": 22_000.0, "attacking_me": true, "targeting_me": true}]});
+        let mut world = world_of(snap_for(&empty));
+        (world.fitted_leap_id, world.fitted_weapon_id) = (Some(json!(101)), Some(json!(104)));
+        (world.fitted_weapon_range_m, world.fitted_weapon_aimed) = (45_000.0, true);
+        let blocked = assess_live_duel(Some(&policy), WhenAttacked::Fight, now_ms(), &world.snap, &world.ws, &tracker, &[]).unwrap();
+        assert!(!blocked.gate_pass && blocked.action == DuelAction::Escape && blocked.reason.contains("empty hull"), "{blocked:?}");
+        world.active_duel_assessment = Some(DuelAssessment { gate_pass: true, action: DuelAction::HoldFire, ..blocked });
+        let overlay = std::sync::Arc::new(crate::overlay::LocalOverlay {
+            when_attacked: WhenAttacked::Fight,
+            ..Default::default()
+        });
+        let options = RunOptions { overlay, ..RunOptions::default() };
+        let EscapeTick::Active { proposals, .. } = EscapeMode::default().tick(&world, 0.0, &options) else {
+            panic!("expected active escape");
+        };
+        assert!(!proposals.iter().any(|p| matches!(p.command, ShipCommand::EngageTarget { .. })), "{proposals:?}");
+        let mut non_aimed = world.clone();
+        non_aimed.fitted_weapon_aimed = false;
+        let mut client = gmind_client::MockClient::new();
+        client.set_default("list_ships", empty);
+        let err = execute_arbiter_command(&mut client, &non_aimed, &cmd, 0.0, &options).await.unwrap_err().to_string();
+        assert!(err.contains("empty hull"), "{err}");
+        assert!(!client.history().iter().any(|r| r.command == "lock_target" || r.command == "activate_module"));
     }
 
     /// A ship at 470 K in the sun.

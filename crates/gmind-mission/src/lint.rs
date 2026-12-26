@@ -473,9 +473,13 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 }
             }
             Step::KiteDrill {
+                types,
+                frail_only,
+                kills_wanted,
                 target_ball_id,
                 cross_mps,
                 max_ship_mps,
+                pilot,
                 spar,
                 moves,
                 min_range_m,
@@ -486,6 +490,38 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 loot_kills,
                 ..
             } => {
+                if let Some(pilot_id) = *pilot {
+                    if pilot_id == 0 {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "kite_drill_pilot".into(),
+                            message: "kite_drill pilot must be a non-zero character number".into(),
+                        });
+                    }
+                    if spar.is_some() {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "kite_drill_pilot".into(),
+                            message: "kite_drill cannot set both pilot and spar".into(),
+                        });
+                    }
+                    if !types.is_empty() || !kills_wanted.is_empty() || frail_only.is_some() {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "kite_drill_pilot".into(),
+                            message: "kite_drill with pilot cannot also set raider kinds (types, kills_wanted, or frail_only)".into(),
+                        });
+                    }
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Warning,
+                        step: Some(idx),
+                        code: "elevated_action".into(),
+                        message: format!("kite_drill with pilot {pilot_id} uses elevated action attack_player"),
+                    });
+                }
                 if target_ball_id.is_some() {
                     diagnostics.push(Diagnostic {
                         severity: strict_sev,
@@ -892,5 +928,29 @@ mod tests {
         // Another name leaves the ship where it is.
         let raw = r#"[{"do": "shade"}, {"do": "rename_ship", "name": "Example"}]"#;
         assert!(lint_str(raw, LintOptions { strict: false }).diagnostics.is_empty());
+    }
+
+    #[test]
+    fn a_pilot_drill_cannot_stand_beside_spar_or_raider_kinds_and_strict_lint_names_it_elevated() {
+        let spar = r#", "spar": {"with": "peer", "pilot": "Pilot", "min_hull": 0.5, "max_slug_damage": 400}"#;
+        for (fields, errors) in [
+            (r#""pilot": 42001"#.to_owned(), 0),
+            (r#""pilot": 0"#.to_owned(), 1),
+            (format!(r#""pilot": 42001{spar}"#), 1),
+            (r#""pilot": 42001, "types": ["Frail Mycena"]"#.to_owned(), 1),
+            (r#""pilot": 42001, "kills_wanted": {"Frail Mycena": 1}"#.to_owned(), 1),
+            (r#""pilot": 42001, "frail_only": true"#.to_owned(), 1),
+        ] {
+            let report = lint_str(&format!(r#"[{{"do": "kite_drill", {fields}}}]"#), LintOptions { strict: true });
+            let found = report.diagnostics.iter().filter(|d| d.code == "kite_drill_pilot").count();
+            assert_eq!((found, report.error_count()), (errors, errors), "{fields}: {:?}", report.diagnostics);
+            if errors == 0 {
+                assert!(
+                    report.diagnostics.iter().any(|d| d.code == "elevated_action" && d.message.contains("attack_player")),
+                    "{:?}",
+                    report.diagnostics
+                );
+            }
+        }
     }
 }

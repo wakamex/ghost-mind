@@ -18,9 +18,9 @@ use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, EscapeMode, EscapeTick, FUEL_PRINTER, GoalFailure, GoalKind,
     GoalTick, IndustryJobState, IndustrySlot, Outcome, ResourceSlot, ShipCommand, StackWatch,
     active_step_parked_ok, arbitrate, assess_live_duel, book_craft, book_jobs_gone, book_round, breaks_off_from,
-    current_step, execute_arbiter_command, fight_moves, flees_locks, flees_raiders, flies_drill, flies_on,
+    current_step, execute_arbiter_command, fight_moves, first_step, flees_locks, flees_raiders, flies_drill, flies_on,
     goal_contains_craft, is_indoors, is_safe_but_hurt, leave_lookout, log_order, mark_one_shot_goal_completed,
-    mission_to_active_goal, parse_industry_slots, partner, progress_of, retire, should_use_leap, spars_with,
+    mission_to_active_goal, parse_industry_slots, partner, pilot_target_for, progress_of, retire, should_use_leap, spars_with,
     stands_raiders, want_ship,
 };
 use crate::daemon::{
@@ -499,7 +499,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let is_safe = !self.options.auto_escape || !self.escape.active && is_at_rest;
         // What a round has put into a processor last is still to come aboard.
         let refines = self.ship.refusals.are_none() && is_refining(&self.state, &self.ship.machines);
-        self.state.goals.is_empty() && is_safe && !refines
+        self.state.goals.is_empty() && self.state.breaks_off_from.is_none() && is_safe && !refines
     }
 
     /// Ends the missions that are left.
@@ -723,8 +723,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let ends = self.outcome.is_some() && self.state.goals.is_empty();
         limits.flees_locks = self.escape.active || ends || first.is_some_and(|goal| flees_locks(&goal.goal));
         // The first look after a spar still goes by it. What the partner has done until then counts no more.
-        let partner = partner(&self.state.goals, system);
-        limits.spars_with = partner.clone().or_else(|| self.spars_with.clone());
+        let is_left = self.state.breaks_off_from.is_some();
+        let partner = partner(&self.state.goals, system).filter(|_| !is_left);
+        limits.spars_with = partner.clone().or_else(|| self.spars_with.clone()).filter(|_| !is_left);
+        if !self.escape.active && !is_left && limits.spars_with.is_none() {
+            limits.pilot_target = self
+                .stack
+                .peek_pilot_target(&self.state, system, &self.options)
+                .or_else(|| first_step(&self.state.goals, system).and_then(|step| pilot_target_for(step, &self.options)));
+        }
         limits.breaks_off_from = self.state.breaks_off_from.clone();
         let (mut snap, extras) = match read_live_tick_batch(self.client, &limits, &mut self.polls).await {
             Err(err) if is_system_loading(&err) => {
@@ -733,6 +740,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
             look => look?,
         };
+        if limits.spars_with.is_none()
+            && let Some((pilot_id, _)) = limits.pilot_target
+            && let Some(ship) = snap.friends.iter().find(|ship| ship.pilot_id == Some(pilot_id))
+        {
+            limits.spars_with = Some(ship.ball_id.clone());
+        }
         self.spars_with = partner;
         self.options.fight_track.watch_friends(&snap.friends);
         if let Some(left) = self.state.breaks_off_from.as_deref() {
@@ -1183,7 +1196,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return None;
         }
         let policy = self.options.limits.duel_policy.as_deref();
-        let Some(mut duel) = assess_live_duel(policy, rule, now_ms(), snap, ws, &self.lens_tracker) else {
+        let never_attack = self.options.overlay.never_attack.as_deref().unwrap_or(&[]);
+        let Some(mut duel) = assess_live_duel(policy, rule, now_ms(), snap, ws, &self.lens_tracker, never_attack) else {
             self.fight_draw = None;
             return None;
         };
@@ -1635,8 +1649,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let snap = &tick.world.snap;
         let drills = self.state.goals.iter().any(|goal| flies_drill(&goal.goal));
+        let (no_gun_on, skip_pilot) = match first_step(&self.state.goals, snap.solar_system_id) {
+            Some(Step::KiteDrill { unarmed: Some(true), pilot, .. }) => (true, *pilot),
+            Some(Step::KiteDrill { pilot: Some(pid), .. }) => (!self.escape.active, Some(*pid)),
+            _ => (false, None),
+        };
         let rests = snap.speed < CRAFT_PARKED_SPEED_MPS && !self.escape.active && snap.aggressors.is_empty();
-        let Some(switch) = gun_switch(self.client, snap, &self.options, Some(Duty { rests, drills })).await else { return };
+        let duty = Duty { rests, drills, no_gun_on, skip_pilot };
+        let Some(switch) = gun_switch(self.client, snap, &self.options, Some(duty)).await else { return };
         let command = ShipCommand::SwitchGun { module_ids: switch.module_ids, online: switch.online };
         // Of the safety, since an escape keeps every other order off the gun, and the ship has to be able to fight
         // back where it would leave otherwise.
@@ -1988,11 +2008,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.failures.remove(&win.goal_id);
         }
         self.record_wrecks(&visits_by_then(&so_far), world.snap.solar_system_id);
-        self.spars_with = spars_with(&so_far).or(self.spars_with.take());
         if let Some(left) = breaks_off_from(&so_far) {
             self.state.breaks_off_from = Some(left);
             self.left_missing = 0;
         }
+        let partner = spars_with(&so_far).or(self.spars_with.take());
+        self.spars_with = partner.filter(|_| self.state.breaks_off_from.is_none());
         if let Some(kept) = progress_of(&mut self.state.goals, &win.goal_id) {
             *kept = so_far;
         }
@@ -2195,6 +2216,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 NO_TARGET,
                 CAUGHT_BY_OTHERS,
                 LEFT_BEHIND,
+                "kite_drill with pilot refused",
+                "changed ship",
             ]);
         if !is_fatal && !repeats && attempts < MAX_GOAL_CONSECUTIVE_FAILURES {
             return self.options.say(&format!("{goal_id}: this did not work and is tried again: {error}"));

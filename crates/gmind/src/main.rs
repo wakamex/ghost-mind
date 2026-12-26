@@ -945,7 +945,8 @@ enum CommsCommand {
         fly: bool,
         /// What those missions may do besides that, separated by commas: `leave-system`, `other-ships` (board another
         /// ship, or switch its power and modules), `jettison` (looting throws cheap goods out of a full hold), `fire` (at
-        /// raiders) and `spar` (fire at one player's ship, or let one fire at yours, slug by slug as the other agrees).
+        /// raiders), `spar` (fire at one player's ship, or let one fire at yours, slug by slug as the other agrees), and
+        /// `attack-player` (attack one player's ship named by character number in `kite_drill`).
         #[arg(long, requires = "fly", value_delimiter = ',')]
         also: Vec<gmind_mission::Right>,
         /// Path to comms.toml.

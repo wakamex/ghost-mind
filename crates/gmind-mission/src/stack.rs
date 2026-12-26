@@ -564,7 +564,7 @@ pub(crate) fn merge_mission_stack(
                 resources: step_resources(step),
                 step: step.clone(),
                 destination: None,
-                detail: json!({"action": step.kind()}),
+                detail: json!({"action": step.action()}),
             });
         }
         // Of what is under way, a job ends last.
@@ -627,6 +627,9 @@ pub fn explain_stack(missions: &[StackedMission], routine_scopes: &[String]) -> 
             "ATTENTION - elevated scopes above routine baseline: {}\n",
             elevated.join(", ")
         ));
+    }
+    if needs.actions.iter().any(|action| action == "attack_player") {
+        out.push_str("ATTENTION - elevated action: attack_player (targets a player ship)\n");
     }
 
     if conflicts.is_empty() {
@@ -752,5 +755,11 @@ mod tests {
         silent[0].mission.allow = None;
         assert!(error(&silent).contains("`allow actions wait`"));
         assert!(error(&[]).contains("no mission"));
+        // A pilot drill surfaces attack_player in explain_stack and refuses missing attack_player in vet.
+        let mut attack = stack(&[("hit", &[r#"{"do": "kite_drill", "pilot": 42001}"#])]);
+        let explained = explain_stack(&attack, &[]).unwrap();
+        assert!(explained.contains("Combined actions: attack_player") && explained.contains("elevated action: attack_player"), "{explained}");
+        attack[0].mission.allow.as_mut().unwrap().actions = vec!["kite_drill".into()];
+        assert!(error(&attack).contains("attack_player"));
     }
 }

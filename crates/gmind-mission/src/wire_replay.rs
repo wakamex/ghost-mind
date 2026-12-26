@@ -1045,7 +1045,11 @@ pub fn replay_wire_logs(
     let cal = SafetyCalibration::default();
     let env = RiskEnvelope::default();
     let base_options = RunOptions {
-        overlay: Arc::new(LocalOverlay { when_attacked: config.when_attacked, ..LocalOverlay::default() }),
+        overlay: Arc::new(LocalOverlay {
+            when_attacked: config.when_attacked,
+            never_attack: config.overlay.never_attack.clone(),
+            ..LocalOverlay::default()
+        }),
         ..RunOptions::default()
     };
     let default_lens_model = LensModelConfig::default();
@@ -1631,9 +1635,10 @@ pub fn replay_wire_logs(
 
                     lens_tracker.prune_stale(tick_now);
                     let (policy, rule) = (config.duel_policy.as_deref(), config.when_attacked);
+                    let never_attack = config.overlay.never_attack.as_deref().unwrap_or(&[]);
                     let is_judged = policy.is_some() || rule == WhenAttacked::Fight;
                     let active_duel_assessment = is_judged
-                        .then(|| assess_live_duel(policy, rule, tick_now, &snap, &ws, &lens_tracker))
+                        .then(|| assess_live_duel(policy, rule, tick_now, &snap, &ws, &lens_tracker, never_attack))
                         .flatten();
                     if let Some(ref duel) = active_duel_assessment {
                         fight_active = true;
