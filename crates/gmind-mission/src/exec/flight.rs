@@ -6,7 +6,7 @@ use crate::exec::escape::{break_off, check_stop_or_combat_signal};
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{NoWay, order_flight, travel_near};
 use crate::exec::pace::{Patience, SOON, arrival_due};
-use crate::exec::repair::repair_hull;
+use crate::exec::shell::look_after;
 use crate::resolve::{norm, sub};
 use crate::runner::RunOptions;
 use crate::safety::{SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safety_snapshot};
@@ -138,7 +138,7 @@ pub(crate) async fn monitor_guided_flight(
         {
             return Err(break_off(client, "aborted flight for safety", &reasons).await);
         }
-        repair_hull(client, &snap, options).await;
+        look_after(client, &snap, options).await;
         let flight = client.call("get_flight_input", json!({})).await?;
         if flight["guided"]["flight"].is_null() {
             return Ok(snap);
@@ -191,7 +191,8 @@ mod tests {
     async fn aborts_and_stops_when_ship_is_targeted_mid_flight() {
         let mut client = MockClient::new();
         seed_safe_space(&mut client);
-        // Preflight is clear; first inflight poll reports an attacker.
+        // The looks before the flight are clear; the first one in flight reports an attacker.
+        client.push_reply("list_ships", json!({"ships": []}));
         client.push_reply("list_ships", json!({"ships": []}));
         client.set_default(
             "list_ships",

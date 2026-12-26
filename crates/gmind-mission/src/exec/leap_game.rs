@@ -54,6 +54,7 @@ use gmind_client::{GameError, GhostClient, Kept, MockClient};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -180,6 +181,17 @@ const RUN_MJ: f64 = 30.0;
 pub(crate) const RUN_HP: f64 = 300.0;
 /// How long after its start the game shows the unit running, and only then it takes the order to switch it off.
 const RUNS_SHOWN_S: f64 = 0.8;
+/// From how near an Armilla hits the ship, how often, and for how many hull points.
+const ARMILLA_HITS_M: f64 = 3_000.0;
+const ARMILLA_EVERY_S: f64 = 4.0;
+const ARMILLA_HP: f64 = 42.0;
+/// By how much of the full Corruption rises and drains in a second, how long it rises after a hit, and from when to when
+/// an inoculation keeps it off, counted from its use.
+const RISES_PER_S: f64 = 0.0225;
+const DRAINS_PER_S: f64 = 0.0106;
+const RISES_ON_S: f64 = 15.0;
+const INOCULATED_S: Range<f64> = 1.2..32.0;
+const INOCULATION_ID: u64 = 5_010;
 const SWING_S: f64 = 0.2;
 const HOLE_M: f64 = 12.0;
 const BEAM_RANGE_M: f64 = 14_049.4;
@@ -396,6 +408,28 @@ impl RepairUnit {
     /// One that somebody has switched on before.
     pub fn left_on() -> Self {
         Self { is_on: true, on_since_s: -RUNS_SHOWN_S, ..Self::default() }
+    }
+}
+
+/// Corruption in the pilot's shell, which goes as it did live beside an Armilla: it rises for a while after each hit and
+/// drains then, and once it has been full it takes points of the shell until it is gone.
+#[derive(Default)]
+pub(crate) struct Corruption {
+    /// How far it has risen, from 0 to 1, and how many points it has taken.
+    pub risen: f64,
+    pub points: f64,
+    /// Psyche Inoculations in the hold, and when each was used.
+    pub inoculations: usize,
+    pub inoculated_s: Vec<f64>,
+    /// When the next shot comes, until when the last hit lets it rise, and when it takes points next, once it was full.
+    pub shoots_s: f64,
+    pub rises_until_s: f64,
+    pub takes_s: Option<f64>,
+}
+
+impl Corruption {
+    fn is_kept_off(&self, now_s: f64) -> bool {
+        self.inoculated_s.iter().any(|used_s| INOCULATED_S.contains(&(now_s - used_s)))
     }
 }
 
@@ -671,6 +705,8 @@ pub(crate) struct LeapGame {
     pub hits: Vec<(f64, f64)>,
     pub signals: Arc<EventSignals>,
     pub repair_unit: Option<RepairUnit>,
+    /// What an Armilla among the `raiders` brings to the pilot's shell. Without it, one does nothing.
+    pub corruption: Option<Corruption>,
     /// A gun on the ship, with NPC ships around, and a second one of the same kind.
     pub gun: Option<Gun>,
     pub second_gun: Option<Gun>,
@@ -981,6 +1017,7 @@ impl LeapGame {
             hits: Vec::new(),
             signals: EventSignals::new(),
             repair_unit: None,
+            corruption: None,
             gun: None,
             second_gun: None,
             npcs: Vec::new(),
@@ -1152,6 +1189,69 @@ impl LeapGame {
                 self.run_repair_unit();
                 let runs = self.repair_unit.as_ref()?.ends_s.is_some();
                 Some(Ok(json!({"active": runs, "issued": true, "pending": false})))
+            }
+            _ => None,
+        }
+    }
+
+    /// Lets an Armilla hit the ship from nearby, and Corruption rise, drain and injure the pilot's shell.
+    fn corrupt(&mut self) {
+        let hits = |(kind, place)| kind == "Armilla" && norm(sub(place, self.position)) < ARMILLA_HITS_M;
+        let is_beside = self.now_at(&self.raiders).any(hits);
+        let (now_s, Some(shell)) = (self.time_s, &mut self.corruption) else { return };
+        let (was, is_hit) = (shell.risen, is_beside && now_s >= shell.shoots_s);
+        if is_hit {
+            (shell.shoots_s, shell.rises_until_s) = (now_s + ARMILLA_EVERY_S, now_s + RISES_ON_S);
+            self.ship.hull_damage += ARMILLA_HP;
+        }
+        let change = if now_s < shell.rises_until_s { RISES_PER_S } else { -DRAINS_PER_S };
+        shell.risen = (was + change * STEP_S).clamp(0.0, 1.0);
+        let is_full = shell.risen >= 1.0;
+        let triggers = is_full && shell.takes_s.is_none();
+        if triggers {
+            shell.takes_s = Some(now_s + 2.0);
+        }
+        shell.takes_s = shell.takes_s.filter(|_| shell.risen > 0.0);
+        let takes = shell.takes_s.is_some_and(|at_s| now_s >= at_s);
+        if takes {
+            shell.takes_s = Some(now_s + if is_full { 3.0 } else { 24.0 });
+        }
+        let injures = takes && !shell.is_kept_off(now_s);
+        shell.points += if injures { 10.0 } else { 0.0 };
+        assert!(shell.points < 100.0, "Corruption kills the pilot at {now_s:.1} s");
+        let (risen, points) = (shell.risen, shell.points);
+        if is_hit {
+            self.tell_of_hit("42 from Armilla - Hits");
+        }
+        let effect = json!({"key": "feralization", "name": "Corruption", "grace": risen});
+        for (name, is_so) in [
+            ("status_effect_armed", was == 0.0 && risen > 0.0),
+            ("status_effect_triggered", triggers),
+            ("status_effect_disarmed", was > 0.0 && risen == 0.0),
+        ] {
+            if is_so {
+                self.signal(name, effect.clone());
+            }
+        }
+        if injures {
+            self.signal("shell_injured", json!({"shell_points": points, "shell_points_cap": 100.0}));
+        }
+    }
+
+    fn shell_reply(&mut self, command: &str, args: &Value) -> Option<Result<Value>> {
+        let (now_s, shell) = (self.time_s, self.corruption.as_mut()?);
+        match command {
+            "get_shell_status" => Some(Ok(json!({"shell_points": shell.points, "shell_points_cap": 100.0, "effects": [{
+                "key": "feralization", "name": "Corruption", "armed": shell.risen > 0.0, "grace": shell.risen,
+                "immune": shell.is_kept_off(now_s), "triggered": shell.takes_s.is_some()
+            }]}))),
+            "list_cargo" if shell.inoculations > 0 => Some(Ok(json!({"items": [
+                {"item_id": INOCULATION_ID, "type_name": "Psyche Inoculation", "quantity": shell.inoculations}
+            ]}))),
+            "use_item" if shell.inoculations > 0 && args["item_id"] == INOCULATION_ID => {
+                shell.inoculations -= 1;
+                shell.inoculated_s.push(now_s);
+                Some(Ok(json!({"issued": true, "item_id": INOCULATION_ID, "pending": false})))
             }
             _ => None,
         }
@@ -1596,6 +1696,7 @@ impl LeapGame {
             self.hunt(STEP_S);
             self.see_npcs();
             self.run_repair_unit();
+            self.corrupt();
             self.happen();
         }
     }
@@ -1816,7 +1917,8 @@ impl LeapGame {
         if command == "get_shell_status" && self.danger.is_some_and(|(at, locks)| !locks && self.requests > at) {
             return Some(Ok(json!({"shell_points": 65.0, "shell_points_cap": 100.0})));
         }
-        if let Some(reply) = self.repair_reply(command, args).or_else(|| self.gun_reply(command, args)) {
+        let reply = self.repair_reply(command, args).or_else(|| self.gun_reply(command, args));
+        if let Some(reply) = reply.or_else(|| self.shell_reply(command, args)) {
             return Some(reply);
         }
         let reply = self.refiner_reply(command, args).or_else(|| self.printer_reply(command, args));

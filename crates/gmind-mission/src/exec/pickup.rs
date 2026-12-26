@@ -7,7 +7,7 @@
 use crate::exec::ExecContext;
 use crate::exec::dock::{is_full_hold_error, see_emptied};
 use crate::exec::harvest::approach_object_for_harvest;
-use crate::exec::nav::NoWay;
+use crate::exec::nav::{NoWay, check_here};
 use crate::exec::pace::{Patience, up_to};
 use crate::resolve::{ball_id_json_value, count_cargo_qty};
 use anyhow::Result;
@@ -121,20 +121,25 @@ pub(crate) async fn pick_up(
 }
 
 /// Flies to where the ship can take or open an object that is `distance_m` away. The reason when it does not get
-/// there.
+/// there, or when a step that [flees raiders](crate::safety::SafetyLimits::flee_raiders) had better
+/// [leave alone](check_here) what is within reach already.
 pub(crate) async fn come_into_reach(
     client: &mut impl GhostClient,
     ball_id: &str,
     distance_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Option<String>> {
-    if distance_m <= REACH_M {
-        return Ok(None);
-    }
-    see_emptied(client, Some(json!({"ball_id": ball_id_json_value(ball_id)})), ctx).await?;
-    match Box::pin(approach_object_for_harvest(client, ball_id, 1_800.0, REACH_M, ctx)).await {
+    let came = if distance_m > REACH_M {
+        see_emptied(client, Some(json!({"ball_id": ball_id_json_value(ball_id)})), ctx).await?;
+        Box::pin(approach_object_for_harvest(client, ball_id, 1_800.0, REACH_M, ctx)).await
+    } else if ctx.limits.flee_raiders {
+        check_here(client, ctx).await
+    } else {
+        Ok(())
+    };
+    match came {
         Err(err) if err.is::<NoWay>() => Ok(Some(err.to_string())),
-        flown => flown.map(|()| None),
+        came => came.map(|()| None),
     }
 }
 
@@ -201,7 +206,7 @@ pub(crate) fn matching_loot_targets<'a>(objects: &'a [Value], object_type: Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::leap_game::{LeapGame, REEL_S, STUCK, THEIRS};
+    use crate::exec::leap_game::{Corruption, LeapGame, REEL_S, STUCK, THEIRS};
     use crate::runner::RunOptions;
     use crate::telemetry::LogSink;
     use ghost_world::shapes::{Vec3, add, norm, parse_vec3, sub};
@@ -361,6 +366,33 @@ mod tests {
                 let expected = if kept { (0, 0) } else { (1, 1) };
                 assert_eq!((game.looted.len(), game.cans.len()), expected, "{told}: {out:?}");
             }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_loot_leaves_what_lies_beside_a_raider_who_brings_corruption() {
+        let mut game = LeapGame::new(HERE, [0.0; 3], 0.0);
+        let at = |km: f64| add(HERE, [0.0, 0.0, 1_000.0 * km]);
+        game.wrecks = vec![("beside it", "Wreck", at(30.0)), ("free", "Wreck", at(-35.0))];
+        game.raiders = vec![("Armilla", at(33.0), [0.0; 3])];
+        let steps = crate::step::parse_mission_str(r#"[{"do": "loot_nearby", "radius": 45000}]"#).unwrap();
+        let report = crate::runner::run_mission(&mut game, &steps, &RunOptions::default()).await.unwrap();
+        let detail = &report.steps[0].detail;
+        assert_eq!((&detail["looted"], &game.looted), (&json!(1), &vec!["free"]));
+        let why = "raiders are too close to it: if every raider attacked now (\"Armilla\" 3.0 km), a hit would bring";
+        assert!(detail["left"].as_str().unwrap().contains(why), "{detail}");
+        // One that is within reach already stays closed as well, unless the pilot has taken an inoculation.
+        game.wrecks = vec![("within reach", "Wreck", add(game.position, [0.0, 2_000.0, 0.0]))];
+        game.raiders = vec![("Armilla", add(game.position, [0.0, 5_000.0, 0.0]), [0.0; 3])];
+        game.corruption = Some(Corruption { inoculations: 1, ..Corruption::default() });
+        for is_immune in [false, true] {
+            let inoculation = json!({"do": "use", "type": "Psyche Inoculation"});
+            let loot = json!({"do": "loot_nearby"});
+            let steps = if is_immune { json!([inoculation, loot]) } else { json!([loot]) };
+            let steps = crate::step::parse_mission_str(&steps.to_string()).unwrap();
+            let report = crate::runner::run_mission(&mut game, &steps, &RunOptions::default()).await.unwrap();
+            let looted: &[&str] = if is_immune { &["free", "within reach"] } else { &["free"] };
+            assert_eq!(game.looted, looted, "{:?}", report.steps.last().unwrap().detail);
         }
     }
 

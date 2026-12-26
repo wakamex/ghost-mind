@@ -16,6 +16,7 @@ use crate::exec::leap::AT_REST_MPS;
 use crate::exec::nav::{ensure_within_travel, order_flight};
 use crate::exec::repair::repair_hull;
 use crate::exec::shade::ways_into_shade;
+use crate::exec::shell::use_item;
 use crate::exec::wreck::{self, NextRound, found_by_then};
 use crate::exec::wreck_clock::WreckClock;
 use crate::guard::{
@@ -23,7 +24,7 @@ use crate::guard::{
     place_aside, recent_escape_points, record_recent_escape_point, should_cast_for_escape, vary_away_escape_point,
 };
 use crate::mission::{Requirements, mission_sha256};
-use crate::resolve::{SHADE_GAP_M, find_cargo_item};
+use crate::resolve::SHADE_GAP_M;
 use crate::runner::{FailedMission, RunOptions, StepOutcome, execute_step};
 use crate::safety::{
     NearbyShipSummary, SafetyLimits, SafetySnapshot, company_in, ensure_certified, evaluate_backup_decision,
@@ -784,7 +785,6 @@ pub struct EscapeMode {
     pub recoverable: bool,
     pub last_contact: Option<String>,
     pub salve_used_ms: u64,
-    pub psyche_used_ms: u64,
     /// Backoff timestamp after an `EscapeCast` failure (e.g. cast cooldown or >800 K heat) so the
     /// next tick falls back immediately to a Leap escape instead of stalling.
     pub cast_backoff_until_ms: u64,
@@ -818,7 +818,7 @@ impl EscapeMode {
 
     /// Lets the next look give its orders again, because the last ones were not carried out.
     pub(crate) fn forget_orders(&mut self) {
-        (self.last_escape_fly, self.salve_used_ms, self.psyche_used_ms) = (None, 0, 0);
+        (self.last_escape_fly, self.salve_used_ms) = (None, 0);
     }
 }
 
@@ -1043,38 +1043,22 @@ impl EscapeMode {
                 });
             }
 
-            // 3. Wrap thermal salve or psyche inoculation when requested (20 s cooldown).
-            if let Some(ref b) = backup {
-                if b.use_thermal_salve
-                    && !world.ws.heat_immune
-                    && world.ws.thermal_salves > 0
-                    && world.now_ms.saturating_sub(self.salve_used_ms) >= 20_000
-                {
-                    self.salve_used_ms = world.now_ms;
-                    proposals.push(CommandProposal {
-                        priority: 0,
-                        goal_id: "P0:safety".into(),
-                        resource: ResourceSlot::ShipSystem,
-                        command: ShipCommand::UseConsumable {
-                            type_name: "Thermal Salve".into(),
-                        },
-                        reason: "wrap Thermal Salve for safety escape".into(),
-                    });
-                } else if b.use_psyche_inoc
-                    && world.ws.psyche_inoculations > 0
-                    && world.now_ms.saturating_sub(self.psyche_used_ms) >= 20_000
-                {
-                    self.psyche_used_ms = world.now_ms;
-                    proposals.push(CommandProposal {
-                        priority: 0,
-                        goal_id: "P0:safety".into(),
-                        resource: ResourceSlot::ShipSystem,
-                        command: ShipCommand::UseConsumable {
-                            type_name: "Psyche Inoculation".into(),
-                        },
-                        reason: "wrap Psyche Inoculation for strain/corruption".into(),
-                    });
-                }
+            // 3. Wrap a thermal salve when requested (20 s cooldown).
+            if backup.as_ref().is_some_and(|b| b.use_thermal_salve)
+                && !world.ws.heat_immune
+                && world.ws.thermal_salves > 0
+                && world.now_ms.saturating_sub(self.salve_used_ms) >= 20_000
+            {
+                self.salve_used_ms = world.now_ms;
+                proposals.push(CommandProposal {
+                    priority: 0,
+                    goal_id: "P0:safety".into(),
+                    resource: ResourceSlot::ShipSystem,
+                    command: ShipCommand::UseConsumable {
+                        type_name: "Thermal Salve".into(),
+                    },
+                    reason: "wrap Thermal Salve for safety escape".into(),
+                });
             }
 
             // 4. Emit the fight-back (as the overlay's `when_attacked` says, against an attacker) or escape actuator
@@ -1652,12 +1636,7 @@ pub(crate) async fn execute_arbiter_command(
         }
         ShipCommand::CastAbort => client.call("cast_abort", json!({})).await,
         ShipCommand::CancelDocking => client.call("cancel_docking", json!({})).await,
-        ShipCommand::UseConsumable { type_name } => {
-            let item_id = find_cargo_item(client, type_name)
-                .await?
-                .with_context(|| format!("consumable \"{type_name}\" not found in cargo"))?;
-            client.call("use_item", json!({"item_id": item_id})).await
-        }
+        ShipCommand::UseConsumable { type_name } => use_item(client, type_name).await,
         // The daemon loop flies the Leap itself (`LeapLeg`) once this has the ship turning.
         ShipCommand::FlyToPoint {
             point,
@@ -3171,7 +3150,6 @@ pub(crate) mod tests {
                 undock_first: false,
             },
             use_thermal_salve: false,
-            use_psyche_inoc: false,
             recharge_to_mj: None,
             outcome: ghost_world::safety_filter::RolloutOutcome {
                 survived_to_safe: true,

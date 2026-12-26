@@ -45,17 +45,17 @@ use crate::exec::dock::{FuelWanted, execute_refuel, loot_with_room, see_emptied}
 use crate::exec::escape::Interrupted;
 use crate::exec::harvest::{check_scan, start_scan};
 use crate::exec::leap::LONGEST_LOOK_M;
-use crate::exec::nav::{NoWay, order_flight, safe_unit_toward, travel_into_reach, travel_point_multihop};
+use crate::exec::nav::{NoWay, order_flight, raid_at, safe_unit_toward, travel_into_reach, travel_point_multihop};
 use crate::exec::route::come_to_rest;
 use crate::exec::wreck_clock::{WreckClock, chance_of_exchange};
 use crate::exec::wreck_fields::{Ahead, fields_ahead, known_fields, wrecks_per_min};
 use crate::fuel::{BINGO_FUEL, compute_fuel_headroom};
 use crate::mission::Requirements;
 use crate::plan::{UNMET, what_is_lacking};
-use crate::raid::{Raid, Target};
+use crate::raid::Raid;
 use crate::resolve::parse_vec3;
 use crate::runner::{RunOptions, on_heap};
-use crate::safety::{NearbyShipSummary, SafetySnapshot, list_ships, npcs_in, place_ships};
+use crate::safety::{SafetySnapshot, list_ships, npcs_in};
 use crate::step::WreckLookout;
 use anyhow::{Context, Result};
 use ghost_world::atlas::{Atlas, FIELD_M, WreckVisit};
@@ -100,33 +100,6 @@ const SOONEST_MS: u64 = 40 * 60_000;
 const FD_PER_WRECK: f64 = 1.4;
 /// What a dead raider brings is unknown, so it ranks below the wrecks.
 const FD_PER_RAIDER: f64 = 0.5;
-
-/// What the raiders around the ship of `snap`, which is `here`, could do to it at `place` before a cast got it away. The
-/// way there and the loot take as long as a cast, so what a Leap first would save does not count.
-async fn raid_at(
-    client: &mut impl GhostClient,
-    snap: &SafetySnapshot,
-    here: Vec3,
-    place: Vec3,
-    ctx: &ExecContext<'_>,
-) -> Raid {
-    let ships = list_ships(client).await.unwrap_or_default();
-    let mut raiders: Vec<_> = npcs_in(&ships).collect();
-    let judge = |raiders: &[NearbyShipSummary]| {
-        let seen = raiders.iter().map(|raider| {
-            let least_m = (raider.distance_m - norm(sub(place, here))).abs();
-            let distance_m = raider.position.map_or(least_m, |at| norm(sub(at, place)));
-            NearbyShipSummary { distance_m, ..raider.clone() }
-        });
-        Raid::new(seen, Target { leap_out_mps: None, ..snap.as_target(&ctx.limits) })
-    };
-    let at_worst = judge(&raiders);
-    if !at_worst.must_leave() {
-        return at_worst;
-    }
-    place_ships(client, here, &mut raiders).await;
-    judge(&raiders)
-}
 
 /// Ids of everything around the ship that is ours, or `None` when the game does not say.
 pub(crate) async fn own_objects(client: &mut impl GhostClient) -> Option<HashSet<String>> {
@@ -756,13 +729,13 @@ impl Round {
         ctx: &mut ExecContext<'_>,
     ) -> Result<()> {
         while self.low_fuel.is_none() && !self.so_far.to_visit.is_empty() {
-            let snap = ctx.look(client, "looting wrecks").await?;
+            let mut snap = ctx.look(client, "looting wrecks").await?;
             let here = snap.position.unwrap_or([0.0; 3]);
             let Some((id, position)) = self.next(here, ahead, ctx) else {
                 break;
             };
             let raid = raid_at(client, &snap, here, position, ctx).await;
-            if raid.must_leave() {
+            if raid.is_to_be_avoided() {
                 self.put_off(id, &raid, ctx);
                 continue;
             }
@@ -791,8 +764,9 @@ impl Round {
                 continue;
             }
 
+            snap.npcs = npcs_in(&list_ships(client).await.unwrap_or_default()).collect();
             let raid = raid_at(client, &snap, position, position, ctx).await;
-            if raid.must_leave() {
+            if raid.is_to_be_avoided() {
                 self.so_far.finds.new_wrecks -= usize::from(wreck.spawned);
                 self.so_far.finds.visited.pop();
                 self.so_far.to_visit.insert(id.clone(), wreck);
@@ -938,7 +912,7 @@ mod tests {
             let options = RunOptions::default();
             let mut ctx = ExecContext::new(0.0, &options);
             let snap = ctx.look(&mut game, "looking").await.unwrap();
-            assert_eq!(raid_at(&mut game, &snap, here, here, &ctx).await.raiders.len(), 1, "{kind:?}");
+            assert_eq!(raid_at(&mut game, &snap, here, here, &mut ctx).await.raiders.len(), 1, "{kind:?}");
         }
     }
 
@@ -1013,9 +987,17 @@ mod tests {
     async fn a_wreck_is_given_up_when_raiders_who_could_kill_the_ship_stay() {
         // From there a scan shows it again. The ship is hit on its way.
         let lookout = add(HERE, [0.0, -220_000.0, 0.0]);
-        for (lookouts, hit_s) in [(&[][..], None), (&[lookout], None), (&[lookout], Some(90.0))] {
-            let out = round_past_raiders(&PACK, &[], lookouts, hit_s).await;
-            assert_eq!(out, json!([["free"], ["free"], 1]), "{lookouts:?}, {hit_s:?}");
+        // The ship would survive an Armilla, but its first hit would end the round there with Corruption. It is not that
+        // close to where the round ends.
+        let armilla = [("Armilla", add(HERE, [0.0, 36_000.0, 0.0]), [0.0; 3])];
+        for (raiders, lookouts, hit_s) in [
+            (&PACK[..], &[][..], None),
+            (&PACK, &[lookout], None),
+            (&PACK, &[lookout], Some(90.0)),
+            (&armilla, &[], None),
+        ] {
+            let out = round_past_raiders(raiders, &[], lookouts, hit_s).await;
+            assert_eq!(out, json!([["free"], ["free"], 1]), "{raiders:?}, {lookouts:?}, {hit_s:?}");
         }
     }
 

@@ -13,16 +13,17 @@ use crate::exec::dock::{FuelWanted, docked, execute_refuel, is_full_hold_error, 
 use crate::exec::fit::{
     execute_install, execute_install_exterior, execute_rename_ship, execute_set_module_online,
 };
-use crate::exec::flight::fly_object_guarded;
+use crate::exec::flight::{Destination, fly_object_guarded};
 use crate::exec::gun_power::GunPower;
 use crate::exec::harvest::RocksSeen;
 use crate::exec::home::execute_go_home;
 use crate::exec::jump::execute_jump;
 use crate::exec::laid_cast::execute_laid_cast;
-use crate::exec::nav::{WaypointDetourHook, ensure_arrived, fly_into_shade, fly_point};
+use crate::exec::nav::{WaypointDetourHook, check_place, ensure_arrived, fly_into_shade, fly_point};
 use crate::exec::pickup::{come_into_reach, lootable_within, matching_loot_targets, reel_in};
 use crate::exec::route::{fly_route, place_of};
 use crate::exec::shade::seek_shade;
+use crate::exec::shell::use_item;
 use crate::exec::wreck_clock::WreckClock;
 use crate::exec::{ExecContext, Progress};
 use crate::guard::NoShade;
@@ -34,8 +35,7 @@ use crate::overlay::AvoidZone;
 use crate::overlay::{LocalOverlay, avoided};
 use crate::plan::check_all_requirements;
 use crate::resolve::{
-    DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, count_cargo_qty, find_cargo_item, resolve_module,
-    resolve_target,
+    DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, count_cargo_qty, resolve_module, resolve_target,
 };
 use crate::safety::{
     SafetyLimits, SafetySnapshot, SafetyVerdict, evaluate_preflight, read_safety_snapshot,
@@ -44,7 +44,7 @@ use crate::session::fly;
 use crate::stack::{HotReloadEvent, MergedStep, StackedMission, StackedMissionSummary, merge_mission_stack, vet};
 use crate::step::{MissionStep, ModuleTarget, Step, refuse_repeating};
 use crate::telemetry::LogSink;
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use ghost_world::safety_filter::{WorldState, is_weak_raider};
 use gmind_client::GhostClient;
 use serde::Serialize;
@@ -433,6 +433,8 @@ pub(crate) async fn execute_step(
                 flown["target_type"] = json!(resolved.type_name);
                 flown
             } else {
+                let mut ctx = ExecContext::new(baseline_hull_damage, options);
+                on_heap(|| check_place(client, Destination::Object(&resolved.ball_id), &mut ctx)).await?;
                 let arrival = on_heap(|| fly_object_guarded(
                     client,
                     &resolved.ball_id,
@@ -569,10 +571,7 @@ pub(crate) async fn execute_step(
             on_heap(|| seek_shade(client, *radius, *clearance, &mut ctx)).await?
         }
         Step::Use { item_type } => {
-            let item_id = find_cargo_item(client, item_type)
-                .await?
-                .with_context(|| format!("no \"{item_type}\" found in cargo"))?;
-            let result = client.call("use_item", json!({"item_id": item_id})).await?;
+            let result = use_item(client, item_type).await?;
             if item_type.eq_ignore_ascii_case("Thermal Salve") {
                 options.log_decision("salve", json!({"goal_id": options.active_goal_id, "type": item_type}));
             }
@@ -1125,6 +1124,26 @@ pub(crate) mod tests {
             let failed = run_steps(&mut game, &fly, &RunOptions::default()).await.unwrap_err();
             assert!(format!("{failed:#}").contains("blocked: something is in the way"), "{step}: {failed:#}");
             assert_eq!(game.flown_from.len(), orders, "{step}, {distance_m} m");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_travel_leads_to_a_raider_who_brings_corruption() {
+        let to_the_rock = r#""do": "travel", "target": {"category": "Asteroid"}, "gap": 300.0"#;
+        let to_a_point = r#""do": "travel", "point": [500000.0, 0.0, 2000.0]"#;
+        for (kind, is_refused) in [("Armilla", true), ("Caird", false)] {
+            for (step, distance_m) in
+                [(to_the_rock, 60_000.0), (to_the_rock, 8_000.0), (to_a_point, 60_000.0), (to_a_point, 8_000.0)]
+            {
+                let mut game = beside_a_rock([0.0, 0.0, 1.0], distance_m);
+                game.raiders = vec![(kind, add(ROCK, [0.0, 9_000.0, 0.0]), [0.0; 3])];
+                let fly = parse_mission_str(&format!("[{{{step}}}]")).unwrap();
+                let flown = run_mission(&mut game, &fly, &RunOptions::default()).await;
+                let why = flown.as_ref().err().map(|err| format!("{err:#}")).unwrap_or_default();
+                assert_eq!(why.contains("raiders are too close to it: if every"), is_refused, "{kind}, {step}: {why}");
+                let found = (flown.is_err(), !game.flown_from.is_empty());
+                assert_eq!(found, (is_refused, !is_refused), "{kind}, {step}, {distance_m} m: {why}");
+            }
         }
     }
 

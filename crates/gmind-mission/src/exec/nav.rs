@@ -6,18 +6,23 @@ use crate::exec::ExecContext;
 use crate::exec::cast::{FORMS_S, surroundings_listed, watch_cast};
 use crate::exec::dock::{FuelWanted, execute_refuel, see_emptied};
 use crate::exec::escape::{break_off, check_stop_or_combat_signal};
-use crate::exec::flight::{fly_object_guarded, fly_point_guarded, wait_for_flight_unsuppressed};
+use crate::exec::flight::{Destination, fly_object_guarded, fly_point_guarded, wait_for_flight_unsuppressed};
 use crate::exec::laid_cast::{keeps_away, ships_near, too_near};
 use crate::exec::leap::{Around, LONGEST_LOOK_M, LeapLeg, LegState, coast_tau_s, look_around};
 use crate::exec::pace::{Patience, SOON, Trend, arrival_due, coast_due};
 use crate::exec::repair::repair_hull;
+use crate::exec::shell::{inoculate, look_after};
 use crate::group_fire::Exposure;
 use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
+use crate::raid::{Raid, Target as RaidTarget};
 use crate::resolve::{
     ShadeGeometry, compute_anti_sun_shade_point, parse_vec3, place_told, resolve_ability, resolve_target,
 };
 use crate::runner::{POINT_GAP_M, RunOptions};
-use crate::safety::{SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safety_snapshot, recall, see_company};
+use crate::safety::{
+    NearbyShipSummary, SafetySnapshot, SafetyVerdict, evaluate_inflight, list_ships, npcs_in, place_ships,
+    read_safety_snapshot, recall, see_company,
+};
 use crate::step::Target;
 use anyhow::{Context, Result, bail, ensure};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
@@ -26,6 +31,7 @@ use ghost_world::shapes::{Sphere, Vec3, add, cross, dot, norm, normalize, scale,
 use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -278,7 +284,7 @@ pub async fn fly_rock_waypoints(
             {
                 return Err(break_off(client, "aborted during rock waypoint flight", &reasons).await);
             }
-            repair_hull(client, &snap, ctx.options).await;
+            look_after(client, &snap, ctx.options).await;
 
             let dist = snap
                 .position
@@ -505,6 +511,7 @@ pub(crate) async fn fly_point(
         let legs = travel_point_multihop(client, point, gap_m, ctx).await?;
         return Ok(json!({"point": point, "multihop": legs}));
     }
+    check_place(client, Destination::Point(point), ctx).await?;
     let (hull_damage, options) = (ctx.baseline_hull_damage, ctx.options);
     let arrival = fly_point_guarded(client, point, gap_m, hull_damage, options).await?;
     ensure_arrived(client).await?;
@@ -544,9 +551,116 @@ fn spot(center: Vec3) -> Sphere {
     Sphere { center, radius: 0.0 }
 }
 
+/// What the raiders around the ship of `snap`, which is `here`, could do to it at `place` before a cast got it away. The
+/// way there and a loot take as long as a cast, so what a Leap first would save does not count. Where the raiders are is
+/// asked only when that decides, and then does for every place that the step judges until its next look would be due.
+pub(crate) async fn raid_at(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    here: Vec3,
+    place: Vec3,
+    ctx: &mut ExecContext<'_>,
+) -> Raid {
+    let target = RaidTarget { leap_out_mps: None, corruption: None, ..snap.as_target(&ctx.limits) };
+    let judge = |raiders_at: &HashMap<String, Vec3>| {
+        let seen = snap.npcs.iter().map(|raider| {
+            let least_m = (raider.distance_m - norm(sub(place, here))).abs();
+            let distance_m = raiders_at.get(&raider.ball_id).map_or(least_m, |at| norm(sub(*at, place)));
+            NearbyShipSummary { distance_m, ..raider.clone() }
+        });
+        Raid::new(seen, target)
+    };
+    let at_worst = judge(&HashMap::new());
+    if !at_worst.is_to_be_avoided() {
+        return at_worst;
+    }
+    let holds = ctx.options.poll_interval;
+    let raiders_at = match ctx.raiders_at.take().filter(|(asked, _)| asked.elapsed() < holds) {
+        Some(known) => known,
+        None => {
+            let mut raiders = snap.npcs.clone();
+            place_ships(client, here, &mut raiders).await;
+            let told = raiders.into_iter().filter_map(|raider| Some((raider.ball_id, raider.position?)));
+            (tokio::time::Instant::now(), told.collect())
+        }
+    };
+    judge(&ctx.raiders_at.insert(raiders_at).1)
+}
+
+/// The point of a body that is nearest to `here`.
+fn near_side(body: &Sphere, here: Vec3) -> Vec3 {
+    add(body.center, scale(safe_unit_toward(body.center, here), body.radius))
+}
+
+/// Refuses a place where the raiders around the ship of `snap` could kill it or bring Corruption to its pilot's shell. A
+/// step that looks out for others has judged them itself, as a drill does for its places.
+async fn keep_off_raiders(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    place: Vec3,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    if ctx.lookout.is_some() || snap.npcs.is_empty() {
+        return Ok(());
+    }
+    let here = snap.position.context("ship position unavailable")?;
+    let raid = raid_at(client, snap, here, place, ctx).await;
+    if raid.is_to_be_avoided() { Err(too_close(&raid, place, ctx)) } else { Ok(()) }
+}
+
+fn too_close(raid: &Raid, place: Vec3, ctx: &ExecContext<'_>) -> anyhow::Error {
+    let why = raid.reason();
+    ctx.options.log_decision("place_refused", json!({"place": place, "reason": why}));
+    NoWay(format!("raiders are too close to it: {why}")).into()
+}
+
+/// The ship and the raiders around it by its last look, or by a new one when that is due. One look does for all places
+/// that a step judges until then, such as those of wrecks that it leaves. `None` without raiders.
+async fn see_raiders_around(
+    client: &mut impl GhostClient,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Option<SafetySnapshot>> {
+    if let Some(last) = ctx.seen.clone().filter(|_| !ctx.look_due().is_zero()) {
+        return Ok(Some(last).filter(|last| !last.npcs.is_empty()));
+    }
+    if npcs_in(&list_ships(client).await.unwrap_or_default()).next().is_none() {
+        return Ok(None);
+    }
+    Ok(Some(ctx.read(client).await?))
+}
+
+/// Refuses work that the ship could do from where it is when a raider's hit there would bring Corruption. Whether raiders
+/// could kill it there, each look at the ship tells.
+pub(crate) async fn check_here(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<()> {
+    let Some(snap) = see_raiders_around(client, ctx).await? else { return Ok(()) };
+    let here = snap.position.context("ship position unavailable")?;
+    match snap.raid.filter(Raid::brings_corruption) {
+        Some(raid) => Err(too_close(&raid, here, ctx)),
+        None => Ok(()),
+    }
+}
+
+/// [Keeps off raiders](keep_off_raiders) before a flight straight to a point, or to the near side of an object.
+pub(crate) async fn check_place(
+    client: &mut impl GhostClient,
+    to: Destination<'_>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    let Some(snap) = see_raiders_around(client, ctx).await? else { return Ok(()) };
+    let place = match to {
+        Destination::Point(point) => point,
+        Destination::Object(ball_id) => {
+            let way = client.call("get_direction", json!({"ball_id": ball_id})).await?;
+            let here = snap.position.context("ship position unavailable")?;
+            near_side(&place_told(&way, here).context("get_direction does not tell the way")?, here)
+        }
+    };
+    keep_off_raiders(client, &snap, place, ctx).await
+}
+
 /// Goes to `wanted` beside an object, or to the safest place within `reach_m` of it when players make that
 /// one dangerous. False when the ship can go to `wanted` as it does without any players around, and an error
-/// of [`NoWay`] when there is no such place.
+/// of [`NoWay`] when there is no such place, or [raiders](keep_off_raiders) are too close to the object.
 pub(crate) async fn go_beside(
     client: &mut impl GhostClient,
     ball_id: &str,
@@ -555,12 +669,17 @@ pub(crate) async fn go_beside(
     ctx: &mut ExecContext<'_>,
 ) -> Result<bool> {
     let snap = ctx.look(client, "choosing a place beside an object").await?;
-    let Some(company) = see_company(client, &snap, &ctx.limits).await else {
+    let company = see_company(client, &snap, &ctx.limits).await;
+    if company.is_none() && snap.npcs.is_empty() {
         return Ok(false);
-    };
+    }
     let way = client.call("get_direction", json!({"ball_id": ball_id})).await?;
     let here = snap.position.context("ship position unavailable")?;
     let body = place_told(&way, here).context("get_direction does not tell the way")?;
+    keep_off_raiders(client, &snap, near_side(&body, here), ctx).await?;
+    let Some(company) = company else {
+        return Ok(false);
+    };
     let wanted = wanted(&body, here);
     // The flight may end twice its gap from the place.
     let place = company.place_beside(&body, wanted, reach_m - 2.0 * POINT_GAP_M);
@@ -749,13 +868,16 @@ async fn travel(
             return Ok(done);
         }
         ensure_within_travel(dist)?;
-        let out = normalize(sub(here, to.center)).unwrap_or_default();
-        let destination = add(to.center, scale(out, to.radius));
+        let destination = near_side(to, here);
         ctx.options.check_destination(snap.solar_system_id, destination)?;
         let company = Box::pin(see_company(client, &snap, &ctx.limits)).await;
         let danger_at = |place: Vec3| company.as_ref().map(|c| c.danger_at(place)).filter(Exposure::must_leave);
         if let Some(danger) = danger_at(destination) {
             return Err(NoWay::too_close(&danger).into());
+        }
+        // (a round looks after the wrecks that it passes itself, and at a gate the ship is gone in a moment)
+        if pass.is_none() {
+            Box::pin(keep_off_raiders(client, &snap, destination, ctx)).await?;
         }
         if hops == 0 {
             wait_for_flight_unsuppressed(client, ctx.options).await;
@@ -959,6 +1081,7 @@ impl TravelLeg {
                     }
                     return Ok(());
                 }
+                inoculate(client, &snap, options).await;
                 // A flight that waits for the charge of its next Leap has none to spare.
                 if self.leap.is_none() && self.recharging_for_mps.is_none() {
                     repair_hull(client, &snap, options).await;
@@ -1532,6 +1655,7 @@ pub fn safe_unit_toward(from: Vec3, to: Vec3) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::Lookout;
     use crate::exec::leap_game::LeapGame;
     use crate::overlay::LocalOverlay;
     use crate::safety::list_ships;
@@ -1853,6 +1977,21 @@ mod tests {
         assert_eq!(aim_past([-1_000.0, 0.0, 0.0], place, &body), None, "no such line from so close");
         let onward = [60_000.0, 0.0, 0.0];
         assert_eq!(aim_past(place, onward, &body), Some(onward), "the body is behind the ship");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_flight_with_its_own_lookout_goes_to_a_place_beside_strong_raiders() {
+        let options = RunOptions::default();
+        for (from_km, has_lookout) in [(8.0, false), (8.0, true), (60.0, false), (60.0, true)] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            let to = add(game.position, [0.0, from_km * 1_000.0, 0.0]);
+            game.raiders = vec![("Armilla", add(to, [0.0, 5_000.0, 0.0]), [0.0; 3])];
+            let mut ctx = ExecContext::new(0.0, &options);
+            ctx.lookout = has_lookout.then(|| Lookout { listed: ["Armilla".to_owned()].into(), expected: vec![] });
+            let flown = fly_point(&mut game, to, POINT_GAP_M, &mut ctx).await;
+            assert_eq!(flown.is_ok(), has_lookout, "{from_km} km: {flown:?}");
+            assert!(flown.is_ok() || flown.unwrap_err().is::<NoWay>());
+        }
     }
 
     /// Travels to a wreck with a detour hook that answers `reply`.

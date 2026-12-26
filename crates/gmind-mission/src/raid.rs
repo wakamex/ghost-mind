@@ -14,6 +14,12 @@
 //! Their guns still reach the ship after a Leap, so it gets away from them by cast. They hit it far less often from
 //! there, though, and a cast takes a while. So the ship Leaps away first when it is likelier to live through both than
 //! through a cast from where it is.
+//!
+//! A hit of an Armilla or a Mycena also brings Corruption to the pilot's shell, as none of 219 hits of other kinds did.
+//! It rises by 0.5% to 3.5% a second while they go on, and for some 15 s longer. Beside an Armilla it was full after 44 s
+//! and then injured the shell by 10 points every 3 s, of which 100 kill. Once nobody hits the ship any more it falls by
+//! 1% a second. So the ship leaves at the first sign of it, and by Leap, because a cast alone takes nearly as long as
+//! all of that.
 
 use crate::exec::cast::FORMS_S;
 use crate::exec::repair::{RUN_HP, RUN_S};
@@ -57,6 +63,8 @@ struct Gun {
     mps: f64,
     /// By what factor the damage and the reach may usually be off.
     doubt: f64,
+    /// The chance that hits of this kind bring Corruption.
+    corrupts: f64,
 }
 
 impl Gun {
@@ -91,10 +99,12 @@ impl Gun {
             "Scrivener" => (0.0, 10.0, 10_000.0, 300.0),
             // The game shows no figures of it. It took 260 points every 2.1 s from a ship, and its reach is a guess.
             "Silphid Guard" => (260.0, 2.1, 165_000.0, 60.0),
-            // About the middle of the kinds above, and as wide a guess as they are apart.
-            _ => return Self { hit_hp: 120.0, every_s: 7.0, falloff_m: 250_000.0, mps: 100.0, doubt: E },
+            // About the middle of the kinds above, and as wide a guess as they are apart. Five of them bring Corruption.
+            _ => return Self { hit_hp: 120.0, every_s: 7.0, falloff_m: 250_000.0, mps: 100.0, doubt: E, corrupts: 0.2 },
         };
-        Self { hit_hp, every_s, falloff_m, mps, doubt: 1.0 }
+        let brings_corruption = matches!(kind, "Armilla" | "Mycena" | "Calliphor" | "Histerid" | "Dermestid");
+        let corrupts = if brings_corruption { 1.0 } else { 0.0 };
+        Self { hit_hp, every_s, falloff_m, mps, doubt: 1.0, corrupts }
     }
 
     /// The chance that a shot from this far away hits, and the damage of a usual hit, in one of the [`CASES`].
@@ -119,6 +129,10 @@ pub struct Target {
     pub since_landing_s: Option<f64>,
     /// Whether the sun shines on it and hardly heats it, so that its cast away need not go far.
     pub in_mild_sun: bool,
+    /// How far Corruption has risen in the pilot's shell, from 0 to 1, if there is any and nothing keeps it off.
+    pub corruption: Option<f64>,
+    /// Whether an inoculation keeps Corruption off right now.
+    pub is_immune: bool,
 }
 
 impl Target {
@@ -167,6 +181,11 @@ fn with_cases(ways: &[Way]) -> impl Iterator<Item = (Way, f64)> {
     ways.iter().copied().zip(CASES.into_iter().cycle())
 }
 
+/// The mean of what `each` gives for these ways out, each with a case.
+fn mean(ways: &[Way], each: impl Fn(Way, f64) -> f64) -> f64 {
+    with_cases(ways).map(|(way, case)| each(way, case)).sum::<f64>() / ways.len() as f64
+}
+
 /// A shot of a raider: when, its chance to hit, and the damage of a usual hit.
 struct Shot {
     at_s: f64,
@@ -186,8 +205,7 @@ fn shots(raider: &NearbyShipSummary, way: Way, case: f64) -> impl Iterator<Item 
 
 /// Hull points that `raider` takes on average from a ship that gets away in one of these ways.
 fn usual_damage(raider: &NearbyShipSummary, ways: &[Way]) -> f64 {
-    let shots = with_cases(ways).flat_map(|(way, case)| shots(raider, way, case));
-    shots.map(|shot| shot.hits * shot.hit_hp).sum::<f64>() / ways.len() as f64
+    mean(ways, |way, case| shots(raider, way, case).map(|shot| shot.hits * shot.hit_hp).sum())
 }
 
 /// Whether `raider` is near enough to do a point of damage or more on average to a ship that casts at once.
@@ -218,6 +236,16 @@ fn death_chance(raiders: &[NearbyShipSummary], target: &Target, way: Way, case: 
     chances[0]
 }
 
+/// The chance that one of `raiders` brings Corruption to the pilot's shell before the ship is gone, in one of the
+/// [`CASES`].
+fn corruption_chance(raiders: &[NearbyShipSummary], way: Way, case: f64) -> f64 {
+    let brings_none = |raider: &NearbyShipSummary| {
+        let misses: f64 = shots(raider, way, case).map(|shot| 1.0 - shot.hits).product();
+        1.0 - Gun::of(&raider.type_name).corrupts * (1.0 - misses)
+    };
+    1.0 - raiders.iter().map(brings_none).product::<f64>()
+}
+
 /// The chances after something that takes so many hull points, each number with a chance of its own.
 fn after(chances: &[f64], takes: &[(f64, f64)]) -> Vec<f64> {
     let mut next = vec![0.0; chances.len()];
@@ -246,7 +274,7 @@ pub(crate) fn warnings(npcs: &[NearbyShipSummary], target: Target) -> Vec<String
         "{silphids} leave a ship alone until a laser touches one of them, but then a Silphid Guard took 2,100 hull \
          points in 15 s. A `harvest` step keeps its beam off them, a raw `start_mining` call does not"
     );
-    let raid = raid.must_leave().then(|| raid.reason());
+    let raid = raid.is_to_be_avoided().then(|| raid.reason());
     raid.into_iter().chain((!silphids.is_empty()).then_some(provoked)).collect()
 }
 
@@ -266,6 +294,11 @@ pub struct Raid {
     pub damage: f64,
     pub hull_left: f64,
     pub death_chance: f64,
+    /// How far Corruption has risen in the pilot's shell already, from 0 to 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corruption: Option<f64>,
+    /// The chance that a hit brings Corruption before a cast at once would have taken the ship away.
+    pub corruption_chance: f64,
     /// Whether the ship is better off when it Leaps away before it casts. The other numbers count for that then.
     pub leap_first: bool,
     /// In how many seconds the ship is usually gone.
@@ -284,29 +317,50 @@ impl Raid {
             let by_leap = LEAP_STARTS_S.map(|starts_s| Way::by_leap(&target, mps, starts_s));
             Self { leap_first: true, ..Self::by(casts.raiders.clone(), &target, &by_leap) }
         });
-        leaps.filter(|leaps| leaps.death_chance + WORTH_A_LEAP < casts.death_chance).unwrap_or(casts)
+        let is_better = |leaps: &Self| leaps.is_corrupting() || leaps.death_chance + WORTH_A_LEAP < casts.death_chance;
+        leaps.filter(is_better).unwrap_or(casts)
     }
 
     /// The same for a ship that gets away in one of these ways.
     fn by(raiders: Vec<NearbyShipSummary>, target: &Target, ways: &[Way]) -> Self {
-        let chance = |(way, case)| if raiders.is_empty() { 0.0 } else { death_chance(&raiders, target, way, case) };
+        let by_cast = [Way::by_cast(target); CASES.len()];
+        let dies = |way, case| if raiders.is_empty() { 0.0 } else { death_chance(&raiders, target, way, case) };
+        let corrupts = |way, case| if target.is_immune { 0.0 } else { corruption_chance(&raiders, way, case) };
         Self {
             damage: raiders.iter().map(|raider| usual_damage(raider, ways)).sum(),
             hull_left: target.hull_left,
-            death_chance: with_cases(ways).map(chance).sum::<f64>() / ways.len() as f64,
+            death_chance: mean(ways, dies),
+            corruption: target.corruption,
+            corruption_chance: mean(&by_cast, corrupts),
             leap_first: false,
             gone_s: ways[ways.len() / 2].gone_s,
             raiders,
         }
     }
 
+    /// Whether Corruption is in the pilot's shell where another hit is likely to bring more.
+    fn is_corrupting(&self) -> bool {
+        self.corruption.is_some() && self.brings_corruption()
+    }
+
+    /// Whether a hit that brings Corruption is likely before a cast had taken the ship away.
+    pub(crate) fn brings_corruption(&self) -> bool {
+        self.corruption_chance > MAX_DEATH_CHANCE
+    }
+
     pub fn must_leave(&self) -> bool {
-        self.death_chance > MAX_DEATH_CHANCE
+        self.death_chance > MAX_DEATH_CHANCE || self.is_corrupting()
     }
 
     /// Whether these raiders are dangerous enough for the ship to ask whether it can Leap.
     pub(crate) fn is_worth_a_leap(&self) -> bool {
-        self.death_chance > WORTH_A_LEAP
+        self.death_chance > WORTH_A_LEAP || self.is_corrupting()
+    }
+
+    /// Whether the ship had better not come to where they could do this. A hit that brings Corruption would end what it
+    /// is there for.
+    pub(crate) fn is_to_be_avoided(&self) -> bool {
+        self.death_chance > MAX_DEATH_CHANCE || self.brings_corruption()
     }
 
     /// The middle of the raiders whose places are known, by how hard each still hits a ship that has Leapt away.
@@ -324,14 +378,26 @@ impl Raid {
 
     /// The numbers in words, for a refusal.
     pub fn reason(&self) -> String {
+        let who = listed(self.raiders.iter());
+        let takes = if self.leap_first { "a Leap and then a cast have taken" } else { "a cast has taken" };
+        let is_deadly = self.death_chance > MAX_DEATH_CHANCE;
+        if let Some(risen) = self.corruption.filter(|_| self.is_corrupting() && !is_deadly) {
+            let risen = 100.0 * risen;
+            return format!("Corruption is at {risen:.0}% in the pilot's shell, with raiders in reach ({who})");
+        }
+        if self.is_to_be_avoided() && !is_deadly {
+            let chance = 100.0 * self.corruption_chance;
+            return format!(
+                "if every raider attacked now ({who}), a hit would bring Corruption to the pilot's shell before a cast \
+                 has taken the ship away ({chance:.0}% likely)"
+            );
+        }
         format!(
-            "if every raider attacked now ({}), the ship would take some {:.0} damage on {:.0} hull points in the \
-             {:.0} s until {} it away ({:.0}% chance of dying)",
-            listed(self.raiders.iter()),
+            "if every raider attacked now ({who}), the ship would take some {:.0} damage on {:.0} hull points in the \
+             {:.0} s until {takes} it away ({:.0}% chance of dying)",
             self.damage,
             self.hull_left,
             self.gone_s,
-            if self.leap_first { "a Leap and then a cast have taken" } else { "a cast has taken" },
             100.0 * self.death_chance,
         )
     }
@@ -431,6 +497,41 @@ mod tests {
     }
 
     #[test]
+    fn a_ship_leaps_away_at_the_first_sign_of_corruption_from_whoever_could_bring_more() {
+        for (kind, km, corruption, leaves) in [
+            // As it began beside both kinds that bring it, before it had risen.
+            ("Armilla", 2.4, Some(0.0), true),
+            ("Mycena", 1.6, Some(0.0), true),
+            ("Newcomer", 10.0, Some(0.4), true),
+            ("Caird", 0.0, Some(0.4), false),
+            ("Armilla", 2.4, None, false),
+            // While it drains, a ship stays where they hardly reach it.
+            ("Armilla", 40.0, Some(0.4), false),
+            ("Mycena", 2_505.0, Some(0.34), false),
+        ] {
+            let target = Target { leap_out_mps: Some(4_000.0), corruption, ..ship(3_850.0) };
+            let raid = Raid::new(raiders(&[(kind, km)]).into_iter(), target);
+            let found = (raid.must_leave(), raid.leap_first, raid.is_worth_a_leap());
+            assert_eq!(found, (leaves, leaves, leaves), "{kind} {km} km away, {corruption:?}");
+            // Without a Leap it casts.
+            let raid = Raid::new(raiders(&[(kind, km)]).into_iter(), Target { leap_out_mps: None, ..target });
+            assert_eq!((raid.must_leave(), raid.leap_first), (leaves, false), "{kind} {km} km away, {corruption:?}");
+        }
+    }
+
+    #[test]
+    fn a_place_where_a_hit_would_bring_corruption_is_avoided_although_the_ship_would_survive_it() {
+        let nearest = |kind, number| {
+            let is_free = |km: &u32| !raid(&vec![(kind, f64::from(*km)); number], 3_850.0).is_to_be_avoided();
+            (0..100).find(is_free).unwrap()
+        };
+        assert_eq!(["Armilla", "Mycena", "Newcomer", "Caird"].map(|kind| nearest(kind, 1)), [32, 15, 48, 0]);
+        assert_eq!([2, 4].map(|number| nearest("Armilla", number)), [44, 61]);
+        // A ship that is there already stays until it is hit.
+        assert!(!raid(&[("Armilla", 0.0); 4], 3_850.0).must_leave());
+    }
+
+    #[test]
     fn a_ship_in_mild_sunlight_is_gone_sooner() {
         let leaves = |target: Target, kind, number| {
             Raid::new(raiders(&vec![(kind, 0.0); number]).into_iter(), target).must_leave()
@@ -494,8 +595,10 @@ mod tests {
         let damage = |kind, km| raid(&[(kind, km)], 2_100.0).damage.round();
         let from = [0.0, 5.0, 10.0, 20.0, 40.0, 80.0];
         assert_eq!(from.map(|km| damage("Caird", km)), [180.0, 155.0, 102.0, 41.0, 12.0, 3.0]);
-        let kinds = ["Dowser", "Frail Mycena", "Caird", "Wright", "Newcomer"];
-        assert_eq!(kinds.map(|kind| damage(kind, 20.0)), [0.0, 1.0, 41.0, 349.0, 704.0]);
+        let kinds = ["Frail Mycena", "Caird", "Wright", "Newcomer"];
+        assert_eq!(kinds.map(|kind| damage(kind, 20.0)), [1.0, 41.0, 349.0, 704.0]);
+        // These two have no gun.
+        assert_eq!(["Dowser", "Scrivener"].map(|kind| damage(kind, 0.0)), [0.0; 2]);
         // Who would not do a point of damage is no raider to count.
         assert!(raid(&[("Frail Mycena", 60.0), ("Shambler", 600.0)], 100.0).raiders.is_empty());
     }
@@ -568,6 +671,15 @@ mod tests {
         let by_leap = "129 damage on 600 hull points in the 62 s until a Leap and then a cast have taken it away \
                        (0% chance of dying)";
         assert_eq!(raid_before_a_leap(&two, 600.0).reason(), format!("{who} {by_leap}"));
+        // Corruption goes before what the ship would survive.
+        let armilla = [("Armilla", 5.0)];
+        let would = "if every raider attacked now (\"Armilla\" 5.0 km), a hit would bring Corruption to the pilot's \
+                     shell before a cast has taken the ship away (100% likely)";
+        assert_eq!(raid(&armilla, 3_850.0).reason(), would);
+        let risen = Target { corruption: Some(0.049), ..ship(3_850.0) };
+        let reason = Raid::new(raiders(&armilla).into_iter(), risen).reason();
+        assert_eq!(reason, "Corruption is at 5% in the pilot's shell, with raiders in reach (\"Armilla\" 5.0 km)");
+        assert!(raid(&[("Armilla", 0.0); 20], 100.0).reason().ends_with("(100% chance of dying)"));
     }
 
     #[test]

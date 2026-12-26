@@ -12,7 +12,7 @@ use crate::exec::nav::{
     ASIDE_GAP_M, FLIGHTS_ASIDE, MULTIHOP_LEAP_MIN_M, NoWay, fly_aside, fly_away, square_to, travel_point_multihop,
 };
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, Trend, due_in, up_to, wait_for};
-use crate::exec::repair::repair_hull;
+use crate::exec::shell::look_after;
 use crate::exec::route::coast_down;
 use crate::exec::wreck::{DEFAULT_CAST_OVER_M, own_objects};
 use crate::fuel::{check_bingo_fuel_for_cast, compute_fuel_headroom};
@@ -1125,7 +1125,7 @@ pub(crate) async fn watch_cast(
     {
         return Err(break_off(client, &format!("broke off {what}"), &[why]).await);
     }
-    repair_hull(client, &snap, options).await;
+    look_after(client, &snap, options).await;
     Ok(())
 }
 
@@ -1354,7 +1354,7 @@ pub(crate) async fn execute_cast_escape_sequence(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::leap_game::{LeapGame, READ_S, TRANSIT_S};
+    use crate::exec::leap_game::{Corruption, LeapGame, READ_S, TRANSIT_S};
     use crate::overlay::AvoidZone;
     use crate::runner::{RunReport, run_mission, run_steps};
     use crate::runner::tests::seed_safe_space;
@@ -1407,6 +1407,20 @@ mod tests {
     fn put_beside(game: &mut LeapGame, name: &'static str, km: f64) {
         let ships = if name == RAIDER { &mut game.raiders } else { &mut game.players };
         ships.push((name, [500_000.0, km * 1_000.0, 0.0], [0.0; 3]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pilot_takes_an_inoculation_while_a_cast_forms() {
+        let (game, ended) = cast_beside(|game| {
+            game.later = vec![(20.0, |game| {
+                game.corruption = Some(Corruption { risen: 0.97, inoculations: 2, ..Corruption::default() });
+                game.raiders = vec![("Armilla", add(game.position, [0.0, 2_000.0, 0.0]), [0.0; 3])];
+            })];
+        })
+        .await;
+        ended.unwrap();
+        let shell = game.corruption.as_ref().unwrap();
+        assert!(shell.inoculated_s.len() == 1 && shell.points <= 10.0, "{:?}, {}", shell.inoculated_s, shell.points);
     }
 
     #[tokio::test(start_paused = true)]

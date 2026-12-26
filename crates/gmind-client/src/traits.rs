@@ -69,6 +69,8 @@ pub struct Kept {
     pub leap: Option<(String, f64)>,
     /// The character ids of the members of the ship's tribe, and when the game told them.
     pub tribe: Option<(Instant, HashSet<u64>)>,
+    /// When the pilot last took a Psyche Inoculation.
+    pub inoculated: Option<Instant>,
 }
 
 /// Minimal async client interface shared between live `Client` and offline test clients.

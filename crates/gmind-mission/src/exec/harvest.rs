@@ -2098,7 +2098,7 @@ mod tests {
         }
 
         // One that the ship would survive is no reason to give up the ore, however near.
-        for (kind, near) in [("Frail Mycena", [440_000.0, 37_200.0, 0.0]), ("Mycena", [500_000.0, 3_000.0, 0.0])] {
+        for (kind, near) in [("Frail Mycena", [440_000.0, 37_200.0, 0.0]), ("Caird", [500_000.0, 3_000.0, 0.0])] {
             let mut game = beside(&[kind], near, [0.0; 3]);
             cut_one(&mut game).await.unwrap();
             assert_eq!((game.casts.len(), game.cuts_s.len()), (0, 1), "{kind}");

@@ -6,6 +6,7 @@
 
 use crate::daemon::is_incoming_combat_hit;
 use crate::exec::repair::repaired_in_s;
+use crate::exec::shell::just_inoculated;
 use crate::friends::{Partner, know_tribe, set_friends_apart};
 use crate::group_fire::{self, Arms, Company, Exposure};
 use crate::overlay::{AvoidZone, LocalOverlay, PilotProfile, PilotThreatAction};
@@ -716,6 +717,13 @@ impl SafetySnapshot {
         raid::warnings(&self.npcs, self.as_target(&SafetyLimits::default()))
     }
 
+    /// How far Corruption has risen in the pilot's shell, from 0 to 1, if there is any and no inoculation keeps it off.
+    /// The game calls it armed from the first hit on, before it has risen, and until it has drained away.
+    pub(crate) fn corruption(&self) -> Option<f64> {
+        let is_there = self.corruption_armed || self.corruption_triggered || self.corruption_grace > 0.0;
+        (is_there && !self.corruption_immune).then_some(self.corruption_grace)
+    }
+
     pub(crate) fn as_target(&self, limits: &SafetyLimits) -> Target {
         Target {
             hull_left: self.hull_hp - self.hull_damage,
@@ -724,6 +732,8 @@ impl SafetySnapshot {
             leap_out_mps: self.leap_out_mps,
             since_landing_s: self.since_landing_s,
             in_mild_sun: self.is_in_mild_sun(limits.sunlit_k),
+            corruption: self.corruption(),
+            is_immune: self.corruption_immune,
         }
     }
 
@@ -752,7 +762,8 @@ impl SafetySnapshot {
         let mut aggressors = std::mem::take(&mut self.aggressors);
         aggressors.retain(|who| !self.attacks_in_vain(who, limits));
         self.aggressors = aggressors;
-        let is_told = limits.flee_raiders || !self.aggressors.is_empty();
+        // (the game may list who attacks only seconds after the first hit)
+        let is_told = limits.flee_raiders || !self.aggressors.is_empty() || self.corruption().is_some();
         if !is_told && !limits.stands_raiders {
             return false;
         }
@@ -1749,6 +1760,7 @@ async fn see_surroundings(
     recall(client, &mut ships);
     let temp = read_temperature(client, &ship, &ships, limits).await?;
     let mut snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
+    snap.corruption_immune |= just_inoculated(client);
     snap.since_landing_s = client.since_landing().map(|since| since.as_secs_f64());
     let raiders_are_deadly = snap.judge_raiders(limits);
     client.set_out_of_reach(snap.out_of_reach(limits));
@@ -2739,6 +2751,24 @@ mod tests {
         assert!(ws.corruption_armed);
         assert!(ws.corruption_immune);
         assert!(ws.strain_armed);
+    }
+
+    #[test]
+    fn corruption_counts_from_the_first_hit_until_it_has_drained_unless_an_inoculation_keeps_it_off() {
+        for (armed, grace, triggered, immune, expected) in [
+            (true, 0.0, false, false, Some(0.0)),
+            (true, 0.34, false, false, Some(0.34)),
+            (true, 0.7, true, false, Some(0.7)),
+            (true, 0.7, true, true, None),
+            (false, 0.0, false, false, None),
+        ] {
+            let shell = json!({"effects": [{
+                "key": "feralization", "armed": armed, "grace": grace, "triggered": triggered, "immune": immune
+            }]});
+            let none = json!({});
+            let snap = snapshot_from_values(&none, &none, &shell, &none, &none, &SafetyLimits::default());
+            assert_eq!(snap.corruption(), expected, "{shell}");
+        }
     }
 
     #[test]

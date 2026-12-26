@@ -750,9 +750,11 @@ impl WorldState {
         self.strain_triggered || self.strain_grace >= STRAIN_DANGER_GRACE
     }
 
-    /// True when Feral Corruption is armed, triggered, or accumulating grace (unless Psyche immune).
+    /// True when Feral Corruption is armed, triggered, or accumulating grace (unless Psyche immune) while raiders attack
+    /// the ship. Their hits bring it. Without them it only drains, wherever the ship is, and there is nothing to flee.
     pub fn corruption_active(&self) -> bool {
         !self.corruption_immune
+            && !self.nearby_raiders.is_empty()
             && (self.corruption_armed || self.corruption_triggered || self.corruption_grace > 0.01)
     }
 
@@ -1065,7 +1067,6 @@ fn f64_cmp_desc(a: f64, b: f64) -> Ordering {
 pub struct BackupPlan {
     pub primitive: BackupPrimitive,
     pub use_thermal_salve: bool,
-    pub use_psyche_inoc: bool,
     /// Charge (MJ) to wait for, in the sun and on salves, before the Leap.
     #[serde(default)]
     pub recharge_to_mj: Option<f64>,
@@ -1606,13 +1607,12 @@ fn simulate_backup(
     state: &WorldState,
     primitive: BackupPrimitive,
     use_thermal_salve: bool,
-    use_psyche_inoc: bool,
     cal: &SafetyCalibration,
 ) -> BackupPlan {
     let mut sim = SimState::from_world(state, cal, use_thermal_salve);
     let dps = active_combat_dps(state, cal);
     let started_triggered = state.heat_triggered;
-    let salves_used = u8::from(use_thermal_salve) + u8::from(use_psyche_inoc);
+    let salves_used = u8::from(use_thermal_salve);
 
     let in_kill_zone;
     let reached_safe;
@@ -1941,7 +1941,6 @@ fn simulate_backup(
     BackupPlan {
         primitive,
         use_thermal_salve,
-        use_psyche_inoc,
         recharge_to_mj: None,
         outcome,
     }
@@ -1975,7 +1974,7 @@ fn on_salves(state: &WorldState, primitive: &BackupPrimitive, cal: &SafetyCalibr
     let mut charged = state.clone();
     charged.cap_mj = state.cap_mj.max(needed);
     charged.salve_immune_s = leg.total_flight_s + 120.0;
-    let mut plan = simulate_backup(&charged, primitive.clone(), false, false, cal);
+    let mut plan = simulate_backup(&charged, primitive.clone(), false, cal);
     plan.recharge_to_mj = (wait_s > 0.0).then_some(needed);
     plan.outcome.salves_used = salves;
     plan.outcome.time_to_safe_s += wait_s;
@@ -2376,18 +2375,17 @@ pub fn enumerate_backups(state: &WorldState, cal: &SafetyCalibration) -> Vec<Bac
     }
 
     let can_salve = state.thermal_salves > 0 && state.salve_immune_s < 5.0;
-    let need_psyche = state.corruption_grace > 0.05 && state.psyche_inoculations > 0;
 
     let ways = |prim: BackupPrimitive| {
         let mut plans = Vec::with_capacity(2);
-        let unwrapped = simulate_backup(state, prim.clone(), false, false, cal);
+        let unwrapped = simulate_backup(state, prim.clone(), false, cal);
         if !need_away && !unwrapped.outcome.certified && state.external_k >= state.overheat_at_k {
             plans.extend(on_salves(state, &prim, cal));
         }
         let needs_salve_wrap = can_salve && !unwrapped.outcome.certified;
         plans.push(unwrapped);
         if needs_salve_wrap {
-            plans.push(simulate_backup(state, prim, true, need_psyche, cal));
+            plans.push(simulate_backup(state, prim, true, cal));
         }
         plans
     };
@@ -3085,7 +3083,7 @@ pub fn evaluate_safety_filter(
                 .iter()
                 .find(|b| !matches!(b.primitive, BackupPrimitive::Hold) && b.outcome.survived_to_safe)
                 .cloned()
-                .unwrap_or_else(|| simulate_backup(&post_state, BackupPrimitive::Hold, false, false, cal)),
+                .unwrap_or_else(|| simulate_backup(&post_state, BackupPrimitive::Hold, false, cal)),
             reason: "no shade certified: carried by salves".to_owned(),
         };
     }
@@ -4375,6 +4373,15 @@ mod tests {
             occluders: vec![cover],
             ..WorldState::default()
         };
+        let raider = NearbyRaider {
+            ball_id: "raider".into(),
+            name: "Armilla".into(),
+            distance_m: 50_000.0,
+            attacking_me: true,
+            targeting_me: true,
+            pos: None,
+        };
+        let beside_it = WorldState { nearby_raiders: vec![raider], ..base.clone() };
 
         for (label, mutate) in [
             ("strain_grace", Box::new(|w: &mut WorldState| w.strain_grace = 0.3) as Box<dyn Fn(&mut WorldState)>),
@@ -4382,13 +4389,17 @@ mod tests {
             ("corruption_armed", Box::new(|w: &mut WorldState| w.corruption_armed = true)),
             ("corruption_triggered", Box::new(|w: &mut WorldState| w.corruption_triggered = true)),
         ] {
-            let mut st = base.clone();
+            let mut st = beside_it.clone();
             mutate(&mut st);
             let res = chain(&st, &RiskEnvelope::default(), &cal);
             assert!(
                 matches!(res, ChainState::Open { contact: SafetyContact::StrainAndCorruption, plan: Some(_), .. }),
                 "{label} must open StrainAndCorruption with escape plan, got {res:?}"
             );
+            // Corruption only drains once the raiders are left behind, but Strain comes from the place.
+            st.nearby_raiders.clear();
+            let is_closed = chain(&st, &RiskEnvelope::default(), &cal).is_closed();
+            assert_eq!(is_closed, label.starts_with("corruption"), "{label} with nobody around");
         }
 
         // A change of system arms Strain as well, and takes it back within 8 s.
@@ -4398,7 +4409,7 @@ mod tests {
         assert!(chain(&passing, &RiskEnvelope::default(), &cal).is_closed());
 
         // Psyche Inoculation immunity suppresses Corruption without suppressing Strain.
-        let mut immune = base.clone();
+        let mut immune = beside_it;
         immune.corruption_armed = true;
         immune.corruption_grace = 0.4;
         immune.corruption_immune = true;

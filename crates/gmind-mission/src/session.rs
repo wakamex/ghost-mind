@@ -41,6 +41,7 @@ use crate::exec::leap::{LEAPING_MPS, LeapLeg, LegState};
 use crate::exec::nav::{DetourQuery, DetourReply, flight_end};
 use crate::exec::pace::SOON;
 use crate::exec::repair::{has_repair_unit, idle_repair_unit, is_damaged, running_repair_unit, wants_repair};
+use crate::exec::shell::{INOCULATION, wants_inoculation};
 use crate::exec::wreck::visits_by_then;
 use crate::exec::wreck_clock::chance_of_exchange;
 use crate::exec::wreck_fields::wreck_table_beside;
@@ -461,6 +462,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             let is_parking = self.park(&mut tick);
             self.watch_fuel(&mut tick);
             self.watch_debris(&mut tick);
+            self.watch_shell(&mut tick);
             self.watch_hull(&mut tick);
             self.watch_gun(&mut tick).await;
             self.hold_if_stuck(&mut tick);
@@ -1503,6 +1505,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if rests && self.ship.refusals.allow_a_try() && let Some(hold) = self.polls.cached_cargo() {
             tick.orders.extend(refining(&self.state, &tick.world.industry, hold));
         }
+    }
+
+    /// Has the pilot take an inoculation once Corruption injures the shell. During a step its own looks see to that.
+    fn watch_shell(&mut self, tick: &mut Tick) {
+        let world = &tick.world;
+        if world.ws.psyche_inoculations == 0 || !wants_inoculation(&world.snap) {
+            return;
+        }
+        let why = format!("Corruption injures the pilot's shell, which has {:.0} points by now", world.snap.shell_points);
+        let command = ShipCommand::UseConsumable { type_name: INOCULATION.into() };
+        let order = own_order("P0:shell", ResourceSlot::ShipSystem, command, why);
+        // An escape goes on beside it.
+        tick.orders.push(CommandProposal { priority: 0, ..order });
     }
 
     /// Has the hull repaired at rest, between two steps and during an escape. During a step its own looks see to that.

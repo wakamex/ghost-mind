@@ -10,7 +10,8 @@ use crate::exec::hunter_game::GameHunter;
 use ghost_world::hunter::HunterShip;
 use crate::exec::leap::ACROSS_THE_NOSE;
 use crate::exec::leap_game::{
-    Change, Changes, LeapGame, PRINTER_ID, Refiner, RepairUnit, SECOND_RAILGUN_ID, SYS_A, SYS_B, heard, listen,
+    Change, Changes, Corruption, LeapGame, PRINTER_ID, Refiner, RepairUnit, SECOND_RAILGUN_ID, SYS_A, SYS_B, heard,
+    listen,
 };
 use crate::mission::{Mission, declared};
 use crate::overlay::LocalOverlay;
@@ -2360,13 +2361,15 @@ async fn a_ship_that_takes_or_loots_gets_away_from_raiders_who_could_destroy_it(
             game.loose = (0..20).map(|n| (format!("piece-{n}"), 3.0, beside(800.0))).collect();
             game
         };
-        // From eight it would get away once they attack, so it goes on beside them and does not ask where they are.
+        // From three it would get away once they attack, so it goes on beside them and does not ask where they are. With
+        // eight around it only what is within reach already is safe to take.
         let mut asked = vec![];
-        for raiders in [0, 8] {
+        for (raiders, refused) in [(0, 0), (3, 0), (8, if does == "loots" { 5 } else { 0 })] {
             let mut game = begin();
             game.raiders = vec![("Shambler", game.position, [0.0; 3]); raiders];
             let (_, log) = watch_game(&mut game, &format!("{does}_beside_{raiders}"), 60, Some(&steps)).await;
             assert_eq!((escapes(&log).len(), named(&log, "mission_done").len()), (0, 1), "{does}: {log:#?}");
+            assert_eq!(named(&log, "place_refused").len(), refused, "{does} beside {raiders}");
             asked.push(game.calls["get_direction"]);
         }
         assert!(asked[1] < asked[0] + 8, "{does}: {asked:?}");
@@ -3006,6 +3009,70 @@ fn game_beside_a_raider() -> LeapGame {
     game
 }
 
+/// A ship at rest in that shadow, 2.4 km from an Armilla. That hits it every 4 s while it is near, and brings Corruption.
+fn game_beside_an_armilla() -> LeapGame {
+    let mut game = game_beside_a_raider();
+    (game.gun, game.npcs, game.hits, game.capacitor_mj) = (None, vec![], vec![], 250.0);
+    game.raiders = vec![("Armilla", add(game.position, [0.0, 2_400.0, 0.0]), [0.0; 3])];
+    (game.attackers, game.corruption) = (vec!["Armilla"], Some(Corruption::default()));
+    game
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_leaps_away_at_the_first_sign_of_corruption_and_stays_there_while_it_drains() {
+    let mut game = game_beside_an_armilla();
+    game.fit_cast_gear();
+    let begins = game.position;
+    let (_, log) = watch_game(&mut game, "corruption", 120, None).await;
+    let (flights, far_m) = ((game.engaged.len(), game.casts.len()), norm(sub(game.position, begins)));
+    assert_eq!((escapes(&log).len(), flights), (1, (1, 1)), "{:?}", named(&log, "arbiter"));
+    assert!(game.engaged[0].0 < 10.0 && far_m > 45_000.0, "off at {:.1} s, {far_m:.0} m away", game.engaged[0].0);
+    let shell = game.corruption.as_ref().unwrap();
+    assert_eq!((shell.risen, shell.points), (0.0, 0.0));
+
+    // Those who brought it go on attacking from where a cast has left them.
+    let mut game = game_beside_an_armilla();
+    game.raiders = vec![("Mycena", add(begins, [0.0, 2_505_000.0, 0.0]), [0.0; 3])];
+    (game.attackers, game.corruption.as_mut().unwrap().risen) = (vec!["Mycena"], 0.34);
+    let (_, log) = watch_game(&mut game, "corruption_drains", 40, None).await;
+    assert_eq!((escapes(&log).len(), game.flown_from.len()), (0, 0), "{:?}", named(&log, "arbiter"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pilot_whose_ship_cannot_get_away_takes_one_inoculation_after_the_other() {
+    let mut game = game_beside_an_armilla();
+    game.cruise_mps = 0.0;
+    game.corruption.as_mut().unwrap().inoculations = 2;
+    watch_game(&mut game, "corruption_stays", 130, None).await;
+    // Corruption is full after 44 s, and each of them keeps it off until 32 s after its use.
+    let shell = game.corruption.as_ref().unwrap();
+    let used_s = &shell.inoculated_s;
+    assert!(used_s.len() == 2 && (44.0..46.5).contains(&used_s[0]), "{used_s:?}");
+    assert!((32.0..33.6).contains(&(used_s[1] - used_s[0])), "{used_s:?}");
+    assert!(shell.points <= 30.0, "{} points", shell.points);
+}
+
+/// A step looks after the pilot's shell by itself.
+#[tokio::test(start_paused = true)]
+async fn a_pilot_takes_an_inoculation_during_a_step_and_the_step_goes_on() {
+    let (far, loot) = (json!({"do": "travel", "point": [561_505.0, 0.0, 0.0]}), json!({"do": "loot_nearby"}));
+    for (tag, step, from_s) in [("in_flight", flight_for(40.0), 10.0), ("in_a_leap", far, 10.0), ("looting", loot, 3.0)] {
+        let (mut game, _) = game_at_rest();
+        game.wrecks = vec![("wreck", "Wreck", add(game.position, [0.0, 1_000.0, 0.0]))];
+        (game.hold_slow_s, game.holds_back) = (10.0, false);
+        game.later = vec![(from_s, |game| {
+            let takes_s = Some(game.time_s + 1.0);
+            game.corruption = Some(Corruption { risen: 0.3, takes_s, inoculations: 2, ..Corruption::default() });
+        })];
+        let (_, log) = watch_game(&mut game, tag, 60, Some(&json!([step]).to_string())).await;
+        let found = [named(&log, "inoculation").len(), named(&log, "mission_done").len(), escapes(&log).len()];
+        assert_eq!(found, [1, 1, 0], "{tag}: {:?}", named(&log, "goal_failed"));
+        let shell = game.corruption.as_ref().unwrap();
+        let is_soon = shell.inoculated_s[0] < from_s + 3.5;
+        assert!(is_soon && shell.points <= 10.0, "{tag}: {:?}, {} points", shell.inoculated_s, shell.points);
+    }
+}
+
 /// A mission's cast is committed 3 s after the start, and one that gets the ship away from raiders 9 s after it. Both charge
 /// for 14 s and form for 19 s.
 #[tokio::test(start_paused = true)]
@@ -3077,6 +3144,11 @@ async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_th
         game.raiders = vec![("Wright", [500_000.0, 10_000.0, 0.0], [0.0; 3]); 6];
         (game.attackers, game.npcs, game.hits) = (vec!["Wright"], vec![], vec![]);
     };
+    // It could not kill the ship, but its hits bring Corruption.
+    let add_armilla = |game: &mut LeapGame| {
+        game.raiders = vec![("Armilla", [500_000.0, 2_400.0, 0.0], [0.0; 3])];
+        game.corruption = Some(Corruption::default());
+    };
     // From the middle of the drill until the flight after it the game lists the raider without details.
     let lose_its_details = |game: &mut LeapGame| {
         game.later = vec![(6.0, |game| game.untold = Some("npc-1")), (30.0, |game| game.untold = None)];
@@ -3094,6 +3166,7 @@ async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_th
         ("unnamed_hit", &drill, unnamed_hit_alone, None),
         ("strong_raiders", &drill, add_strong_raiders, Some(5.0..7.0)),
         ("strong_attackers", &drill, add_strong_attackers, Some(0.0..2.0)),
+        ("armilla", &drill, add_armilla, Some(0.0..2.0)),
         ("raider_who_ends_the_drill", &ends_with_a_lock, as_it_is, Some(5.0..7.0)),
         ("raider_without_drill", &wait, as_it_is, Some(5.0..7.0)),
     ] {
@@ -5095,10 +5168,15 @@ async fn a_round_loots_on_while_raiders_shoot_who_could_not_kill_the_ship() {
     let here = [500_000.0, 0.0, 0.0];
     let at = |km: f64| add(here, [0.0, 0.0, 1_000.0 * km]);
     let four_mycenas: Change = |game| game.raiders = vec![("Frail Mycena", game.position, [0.0; 3]); 4];
+    let an_armilla: Change = |game| {
+        game.raiders = vec![("Armilla", add(game.position, [0.0, 2_000.0, 0.0]), [0.0; 3])];
+        game.corruption = Some(Corruption::default());
+    };
     let round = r#"[{"do": "wreck_round", "lookouts": [], "refuel": false}]"#;
     for (tag, later, looted) in [
         ("weak_raiders", vec![(1.0, four_mycenas)], &["first", "beside", "farther"][..]),
         ("strong_raiders", strong_raiders_come(1.0), &["first"]),
+        ("armilla", vec![(3.0, an_armilla)], &["first"]),
     ] {
         let mut game = LeapGame::new(here, at(1.0), 0.0);
         game.sunny_k = 200.0;
