@@ -1367,14 +1367,11 @@ impl Drill<'_> {
             if let Some(why) = self.broke_off(ctx) {
                 return Ok(why);
             }
-            match self.fire(client, ctx).await {
-                Some(shot) => pending.push(shot),
-                None => {
-                    if let Some(why) = self.pilot_ended.take().or_else(|| self.broke_off(ctx)) {
-                        return Ok(why);
-                    }
-                    wait_for(client, &[], SOON.min(ctx.options.poll_interval)).await;
+            if self.fire_volley(client, pending, ctx).await == 0 {
+                if let Some(why) = self.pilot_ended.take().or_else(|| self.broke_off(ctx)) {
+                    return Ok(why);
                 }
+                wait_for(client, &[], SOON.min(ctx.options.poll_interval)).await;
             }
         }
     }
@@ -2538,54 +2535,91 @@ impl Drill<'_> {
         PilotCheck::Ok
     }
 
-    /// Fires the first gun that can, with the lead of this moment, while the capacitor holds its slug and the Leap away and
-    /// the drill has shots left that are not on their way. `None` when none fired.
+    /// Fires one ready gun (used by a spar, which fires one slug per consent). `None` when none fired.
     async fn fire(&mut self, client: &mut impl GhostClient, ctx: &ExecContext<'_>) -> Option<Shot> {
-        let target = self.target.clone()?;
+        let mut fired = Vec::new();
+        self.fire_volley(client, &mut fired, ctx).await;
+        fired.pop()
+    }
+
+    /// Fires every gun that is ready right now in one salvo (keeping `eyes.fires` held and sharing the pre-fire
+    /// `list_abilities`, pilot verification, and `list_game_messages` checks across the salvo), refreshing `sight` and
+    /// player clearance right before each gun fires. Stops after one gun when firing one-by-one (spar, doubted line,
+    /// `cross_mps`, or `follow_lead`) or once the target is already doomed or capacitor/shot limits are reached.
+    async fn fire_volley(&mut self, client: &mut impl GhostClient, pending: &mut Vec<Shot>, ctx: &ExecContext<'_>) -> usize {
+        let Some(target) = self.target.clone() else {
+            return 0;
+        };
         let held_up = self.held_up(client).await;
-        let gun = (0..held_up.len()).find(|gun| held_up[*gun].is_none() && self.weapons[*gun].cycle.is_none())?;
-        let has_shots = self.shots + self.on_way.len() < self.params.max_shots.max(1);
-        if !has_shots || self.capacitor_mj < SHOT_MIN_CAP_MJ {
-            return None;
+        let ready: Vec<usize> =
+            (0..held_up.len()).filter(|&gun| held_up[gun].is_none() && self.weapons[gun].cycle.is_none()).collect();
+        if ready.is_empty()
+            || self.shots + self.on_way.len() >= self.params.max_shots.max(1)
+            || self.capacitor_mj < SHOT_MIN_CAP_MJ
+        {
+            return 0;
         }
         if let Some(pilot_id) = self.params.pilot {
             match self.verify_pilot_before_fire(client, pilot_id, &target, ctx).await {
                 PilotCheck::Ok => {}
-                PilotCheck::Hold => return None,
+                PilotCheck::Hold => return 0,
                 PilotCheck::End(why) => {
                     self.pilot_ended = Some(why);
-                    return None;
+                    return 0;
                 }
             }
         }
-        let weapon = &mut self.weapons[gun];
-        if !self.params.unarmed && weapon.slugs.is_none() {
-            weapon.slugs = charges(client, &weapon.module.module_id).await.map(|charges| count(&charges));
-        }
         let clear_of: Vec<Value> = self.others.iter().chain(&self.friends).cloned().collect();
-        // What the game tells from here on is of this slug or a later one.
+        // What the game tells from here on is of this salvo or a later one.
         let after = if self.params.ship.is_some() {
             None
         } else {
             messages(client).await.map(|told| told.last().and_then(|m| m["time"].as_f64()).unwrap_or(0.0))
         };
-        // The slug aims by a look of this moment, as the questions since the drill's last look can take half a second, and
-        // its way keeps clear of where the players' ships will be as it flies past them, by their courses up to that look.
-        let sight = self.sight(client).await?;
-        if self.params.ship.is_none()
-            && !self.ways(&sight).is_some_and(|ways| self.passers.clear_of(&ways, &clear_of) == Some(true))
-        {
-            return None;
+        let one_by_one = self.params.spar.is_some()
+            || self.params.cross_mps.is_some()
+            || self.doubted.as_ref() == Some(&target["ball_id"]);
+        let mut count_fired = 0;
+        for gun in ready {
+            if self.shots + self.on_way.len() >= self.params.max_shots.max(1)
+                || self.capacitor_mj < SHOT_MIN_CAP_MJ
+                || self.eyes.breaks_off.borrow().is_some()
+                || (count_fired > 0 && self.is_doomed(&target))
+            {
+                break;
+            }
+            let weapon = &mut self.weapons[gun];
+            if !self.params.unarmed && weapon.slugs.is_none() {
+                weapon.slugs = charges(client, &weapon.module.module_id).await.map(|charges| count(&charges));
+            }
+            // Each slug aims by a look of this moment, and its way keeps clear of where players' ships will be.
+            let Some(sight) = self.sight(client).await else {
+                break;
+            };
+            if self.params.ship.is_none()
+                && !self.ways(&sight).is_some_and(|ways| self.passers.clear_of(&ways, &clear_of) == Some(true))
+            {
+                break;
+            }
+            let Some(shot) = self.fire_gun(client, gun, &target, sight, after, &clear_of).await else {
+                break;
+            };
+            let unarmed = self.params.unarmed;
+            let followed = shot.follow_lead;
+            let weapon = &mut self.weapons[gun];
+            weapon.cycle = Some((shot.at, false));
+            // Its next shot counts from one slug fewer, also where the drill has not counted them since.
+            weapon.slugs = weapon.slugs.map(|slugs| if unarmed { slugs } else { slugs - 1.0 });
+            self.slugs_fired += 1;
+            self.first_shot_ms.get_or_insert(shot.at_ms);
+            pending.push(shot);
+            self.on_way = on_way(pending);
+            count_fired += 1;
+            if one_by_one || followed {
+                break;
+            }
         }
-        let shot = self.fire_gun(client, gun, &target, sight, after, &clear_of).await?;
-        let unarmed = self.params.unarmed;
-        let weapon = &mut self.weapons[gun];
-        weapon.cycle = Some((shot.at, false));
-        // Its next shot counts from one slug fewer, also where the drill has not counted them since.
-        weapon.slugs = weapon.slugs.map(|slugs| if unarmed { slugs } else { slugs - 1.0 });
-        self.slugs_fired += 1;
-        self.first_shot_ms.get_or_insert(shot.at_ms);
-        Some(shot)
+        count_fired
     }
 
     /// Whether the gun of the next slug turns its aim along the target's lead until the slug has left: as the mission
@@ -6885,5 +6919,20 @@ mod tests {
         assert_eq!(out["fired"], true, "{out}");
         assert_eq!(game.calls.get("fire_weapon"), Some(&2), "{out}");
         assert_eq!(game.calls.get("look_around"), Some(&1), "two-gun volley should only call look_around once per tick");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_two_gun_drill_fires_both_ready_guns_in_one_salvo_sharing_pre_fire_checks() {
+        let mut game = two_guns(&[[14_000.0, 0.0, 0.0]]);
+        game.npcs[0].hull = 100_000.0;
+        game.npcs[0].seen_s = Some(-10.0);
+        game.order_s = 0.02;
+        let (out, shots) = drill(&mut game, json!({"max_shots": 2}), RunOptions::default()).await;
+        assert_eq!(out.unwrap()["ended"], "all shots fired");
+        assert_eq!(shots.len(), 2);
+        let t0 = game.gun.as_ref().unwrap().shots[0].0;
+        let t1 = game.second_gun.as_ref().unwrap().shots[0].0;
+        assert!((t1 - t0).abs() < 0.25, "expected simultaneous salvo, got gap {:.3} s", (t1 - t0).abs());
+        assert_eq!(game.calls.get("look_around"), Some(&1), "two-gun salvo should only call look_around once");
     }
 }
