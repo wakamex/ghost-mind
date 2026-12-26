@@ -7,8 +7,8 @@
 //!
 //! The ship drives towards the distance on engines and Leaps there when it is far off, and goes round the other ship by
 //! [`Circle`] for a `circle`. Weaving, it turns from one side of its course to the other at the beat; jumping, it Leaps square
-//! to the line for the time of the jump, to the side to which its nose points, turned towards the distance that it is to
-//! keep. A `strafe`, sideways on the engines without turning, is not flown here.
+//! to the line for the time of the jump, to the side to which its nose points or away from where the other ship goes, turned
+//! towards the distance that it is to keep. A `strafe`, sideways on the engines without turning, is not flown here.
 
 use crate::circle::{Circle, CircleLook};
 use crate::flight::Flyer;
@@ -21,6 +21,9 @@ use std::f64::consts::{FRAC_PI_2, PI};
 pub(crate) const JUMPS_WITHIN_M: f64 = 8_000.0;
 /// The smallest circle.
 const CIRCLES_FROM_M: f64 = 500.0;
+/// A ship jumps away from the side to which the other one goes faster than this. Side by side, the line between them stands
+/// still, and slugs hit.
+const GOES_ACROSS_MPS: f64 = 100.0;
 /// How far a ship that leaves goes.
 const GONE_M: f64 = 100_000.0;
 /// A ship drives towards the distance of its order while it is off by more than this.
@@ -90,7 +93,7 @@ impl Steer {
     pub fn new(ship: Flyer, leap_mw: f64, keeps_mj: f64, step_s: f64, seed: u64) -> Self {
         let mut dice = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let way = if rolls(&mut dice) < 0.5 { -1.0 } else { 1.0 };
-        Self { ship, leap_mw, keeps_mj, step_s, dodges: Dodges::new(way, dice) }
+        Self { ship, leap_mw, keeps_mj, step_s, dodges: Dodges::new(way, dice, true) }
     }
 
     /// What the ship that `look` shows does by `order` until the next look, `time_s` being when the order counts. Its
@@ -124,11 +127,13 @@ pub(crate) struct Dodges {
     turns_at: f64,
     jumps_until: f64,
     dice: u64,
+    /// Whether a jump goes away from the side to which the other ship goes, as ours does.
+    jumps_away: bool,
 }
 
 impl Dodges {
-    pub(crate) fn new(way: f64, dice: u64) -> Self {
-        Self { way, turns_at: f64::NEG_INFINITY, jumps_until: f64::NEG_INFINITY, dice }
+    pub(crate) fn new(way: f64, dice: u64, jumps_away: bool) -> Self {
+        Self { way, turns_at: f64::NEG_INFINITY, jumps_until: f64::NEG_INFINITY, dice, jumps_away }
     }
 
     /// How a ship that sees all at once steers by `order` for `step_s`, before its nose has come round: where the nose has to
@@ -145,9 +150,9 @@ impl Dodges {
         let (mine, theirs, course) = (dot(look.velocity, line), dot(look.target_velocity, line), dot(look.target_course, line));
         let rests_m = distance_m - mine * tau_s + theirs * look.target_tau_s + course * TURNS_ROUND_S;
         let coasts = |tau_s: f64, after_s: f64| tau_s * (1.0 - (-after_s / tau_s).exp());
-        let nears_m = AHEAD_S.map(|t| distance_m - mine * coasts(tau_s, t) + course * t + (theirs - course) * coasts(look.target_tau_s, t));
+        let nears_m = |t: f64| distance_m - mine * coasts(tau_s, t) + course * t + (theirs - course) * coasts(look.target_tau_s, t);
         let over_m = match order.go {
-            Go::Close(to) => (nears_m.into_iter().fold(rests_m, f64::min) - to.plus).max(0.0),
+            Go::Close(to) => (AHEAD_S.into_iter().map(nears_m).fold(rests_m, f64::min) - to.plus).max(0.0),
             Go::Open(to) => (rests_m - to.plus).min(0.0),
             Go::Keep(to) | Go::Cast(to) => rests_m - to.plus,
             Go::Leave => -GONE_M,
@@ -181,9 +186,11 @@ impl Dodges {
         };
         let mut wants = SteerOrder::default();
         wants.heading = if jumps && !far {
-            // To the side on which the nose is, and towards the distance that it is to keep.
+            // To the side on which the nose is unless the other ship goes there too, and towards the distance that it is to keep.
             wants.leap = self.jumps_until > time_s + 0.5 * step_s;
-            Some(aside(line, normalize(across(look.nose)).unwrap_or(side), over_m))
+            let (to, theirs) = (normalize(across(look.nose)).unwrap_or(side), across(look.target_velocity));
+            let along = self.jumps_away && norm(theirs) > GOES_ACROSS_MPS && dot(to, theirs) > 0.0;
+            Some(aside(line, if along { scale(theirs, -1.0 / norm(theirs)) } else { to }, over_m))
         } else if far || over_m.abs() > NEAR_ENOUGH_M {
             (wants.leap, wants.engines) = (far, true);
             let off = self.way * weave.unwrap_or(0.0);
@@ -344,6 +351,19 @@ pub(crate) mod tests {
         let back = steer.order(0.0, &order, &far);
         assert!(back.leap && back.engines && back.heading == Some([1.0, 0.0, 0.0]), "{back:?}");
         assert!(!steer.order(0.0, &order, &SteerLook { nose: [0.0, 1.0, 0.0], ..far }).leap);
+    }
+
+    #[test]
+    fn a_jump_goes_away_from_the_side_to_which_the_other_ship_crosses() {
+        let order = order("keep 10 km, jump 0.25 s every 1 s");
+        let side = |crosses_mps: f64| {
+            let across = [0.0, 0.0, crosses_mps];
+            let look = SteerLook { to_target: [10_000.0, 0.0, 0.0], nose: [0.0, 0.0, 1.0], target_velocity: across, target_course: across, charge_mj: 10.0, ..LOOK };
+            let wants = Steer::new(SHIP, 2.0, 0.0, LOOK_S, 7).order(0.0, &order, &look);
+            wants.heading.expect("a jump")[2].signum()
+        };
+        // To the side of the nose, unless the other ship goes there faster than 100 m/s.
+        assert_eq!([0.0, 80.0, 300.0, -300.0].map(side), [1.0, 1.0, -1.0, 1.0]);
     }
 
     #[test]

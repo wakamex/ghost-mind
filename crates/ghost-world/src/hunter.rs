@@ -107,7 +107,7 @@ impl Hunter {
             person,
             target_tau_s,
             side,
-            dodges: Dodges::new(-1.0, seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
+            dodges: Dodges::new(-1.0, seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, false),
             looked: None,
             course: [0.0; 3],
             gun: None,
