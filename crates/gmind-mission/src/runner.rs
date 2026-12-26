@@ -889,6 +889,21 @@ pub(crate) async fn execute_step(
             };
             on_heap(|| weave::execute_weave(client, &params, &mut ctx)).await?
         }
+        Step::LeapBursts { bursts_s, repeats, throttles, clear_m } => {
+            use crate::exec::bursts;
+            let bursts_s = bursts_s.clone().unwrap_or_else(|| vec![0.25, 0.5, 1.0]);
+            let throttles = throttles.clone().unwrap_or_else(|| vec![1.0, 0.0]);
+            if bursts_s.iter().any(|burst_s| !(burst_s.is_finite() && *burst_s > 0.0)) {
+                bail!("leap_bursts needs bursts_s above 0 s");
+            }
+            if throttles.iter().any(|throttle| !(-0.25..=1.0).contains(throttle)) {
+                bail!("leap_bursts needs throttles from -0.25 to 1");
+            }
+            let (repeats, clear_m) = (repeats.unwrap_or(3), clear_m.unwrap_or(30_000.0));
+            let params = bursts::BurstParams { bursts_s, repeats, throttles, clear_m };
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            on_heap(|| bursts::execute_leap_bursts(client, &params, &mut ctx)).await?
+        }
         Step::Call {
             command, arguments, ..
         } => {

@@ -407,6 +407,13 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
         Step::Weave { spar, weave_deg, .. } => {
             json!({"action": "weave", "spar_with": spar.with, "weave_deg": weave_deg.unwrap_or(30.0)})
         }
+        Step::LeapBursts { bursts_s, repeats, throttles, clear_m } => json!({
+            "action": "leap_bursts",
+            "bursts_s": bursts_s.clone().unwrap_or_else(|| vec![0.25, 0.5, 1.0]),
+            "repeats": repeats.unwrap_or(3),
+            "throttles": throttles.clone().unwrap_or_else(|| vec![1.0, 0.0]),
+            "clear_m": clear_m.unwrap_or(30_000.0),
+        }),
         Step::Travel {
             target: None,
             point: None,

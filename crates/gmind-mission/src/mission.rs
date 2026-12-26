@@ -1563,7 +1563,7 @@ pub fn step_required_scopes(step: &Step) -> Vec<&'static str> {
         Step::Craft { .. } | Step::FinishOrders { .. } => &["observe", "nav", "cargo", "industry"],
         Step::KiteDrill { loot_kills: Some(true), .. } => &["observe", "nav", "cargo", "ship", "combat"],
         Step::KiteDrill { .. } => &["observe", "nav", "ship", "combat"],
-        Step::Weave { .. } => &["observe", "nav", "ship"],
+        Step::Weave { .. } | Step::LeapBursts { .. } => &["observe", "nav", "ship"],
         Step::Call { command, .. } => match scope_of(command) {
             Some("observe") => &["observe"],
             scope => return vec!["observe", scope.unwrap_or(UNKNOWN_SCOPE)],
@@ -2347,6 +2347,7 @@ fn effects(steps: &[MissionStep], per_cast_kg: f64) -> String {
             "fires at one player's ship, slug by slug as its pilot agrees".into(),
         ),
         (has(|step| matches!(step, Step::Weave { .. })), "lets one player's ship fire at it, slug by slug as it agrees".into()),
+        (has(|step| matches!(step, Step::LeapBursts { .. })), "burns fuel on short Leaps where the ship is".into()),
         (calls, "raw calls can spend money, trade and hand over goods as far as their scopes allow".into()),
         (!calls, "spends no money, trades nothing and hands over nothing".into()),
     ];

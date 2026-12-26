@@ -551,6 +551,28 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         slug_speed_mps: Option<f64>,
     },
+    /// Flies short Leaps where the ship is, to measure them: `repeats` bursts of each length of `bursts_s` at each of
+    /// `throttles`, each from rest. For each the ship turns its nose a quarter round, to the side that points back to
+    /// where the step began, sets the throttle and engages the Leap while the nose still turns, lets go as long after
+    /// the game answered as the burst lasts, and reads its flight input as often as the game allows until 3 s after the
+    /// release. Each burst goes to the log as a `leap_burst` decision with the times of the orders and readings. No
+    /// burst starts while a ship other than a friend's is within `clear_m`.
+    LeapBursts {
+        /// How long each Leap is held, in seconds, by default 0.25, 0.5 and 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bursts_s: Option<Vec<f64>>,
+        /// How many bursts of each length at each throttle, by default 3.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 1))]
+        repeats: Option<u32>,
+        /// The throttle before each Leap, from -0.25 to 1: by default full for the first bursts, and then zero.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        throttles: Option<Vec<f64>>,
+        /// How far every ship but a friend's has to be, by default 30 km.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("minimum" = 0))]
+        clear_m: Option<f64>,
+    },
     /// Route-aware return home from any solar system to configured `[fuel]` home (`home_system_id`
     /// / `home_point`) or explicit overrides: plans gate hops dynamically via `list_known_systems`,
     /// `add_waypoint`+`get_route`, or local `atlas.json`, casts + jumps each gate with auto-refuel,
@@ -630,6 +652,7 @@ impl Step {
             Step::KiteDrill { .. } => &[Right::Fire],
             Step::Weave { .. } => &[Right::Spar],
             Step::Travel { .. } | Step::Route { .. } | Step::Shade { .. } | Step::Wait { .. } | Step::Cast { .. } => &[],
+            Step::LeapBursts { .. } => &[],
             Step::Dock { .. } | Step::Undock {} | Step::CrecheExit {} | Step::Backtrack { .. } => &[],
             Step::ScoutSystem { .. } | Step::TakeNearby { .. } | Step::Harvest { .. } | Step::Extract { .. } => &[],
             Step::Use { .. } | Step::Refuel { .. } | Step::Recharge { .. } | Step::SetModuleOnline { .. } => &[],
@@ -675,6 +698,7 @@ impl Step {
             Step::WreckRound { .. } => "wreck_round",
             Step::KiteDrill { .. } => "kite_drill",
             Step::Weave { .. } => "weave",
+            Step::LeapBursts { .. } => "leap_bursts",
             Step::GoHome { .. } => "go_home",
             Step::Call { .. } => "call",
         }
@@ -1060,6 +1084,12 @@ pub const STEP_DOCS: &[StepDoc] = &[
         summary: "The target's side of a spar: agree to one slug at a time from the ship of the pilot who asks over gmind comms, fly across their line of sight on legs that change sides by chance, and tell the hull and injuries after each slug",
     },
     StepDoc {
+        kind: "leap_bursts",
+        executable: true,
+        fields: "bursts_s?, repeats?, throttles?, clear_m?",
+        summary: "Short Leaps from rest at each throttle, the nose turning, with the times of the orders and the flight input read as often as the game allows, to measure how short a Leap can be",
+    },
+    StepDoc {
         kind: "go_home",
         executable: true,
         fields: "system_id? | system_name?, point?, refuel?, shade?",
@@ -1305,7 +1335,7 @@ mod tests {
                 {"do": "rename_ship", "name": "Wren"}, {"do": "craft", "module": "Printer", "recipe_id": 1},
                 {"do": "finish_orders"}, {"do": "cast", "point": [1, 2, 3], "along": ["Barge"]}, {"do": "scout_system"},
                 {"do": "backtrack"}, {"do": "creche_exit"}, {"do": "extract"}, {"do": "call", "command": "stop"},
-                {"do": "harvest", "kind": "Grist", "stock": 1, "yields": {"Floe": 1}},
+                {"do": "harvest", "kind": "Grist", "stock": 1, "yields": {"Floe": 1}}, {"do": "leap_bursts"},
             ])),
             (&[Right::LeaveSystem], json!([
                 {"do": "laid_cast", "system": "SYS-B"}, {"do": "static_cast", "target": {"type": "Torch"}},
