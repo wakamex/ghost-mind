@@ -129,6 +129,9 @@ struct Finds {
     visited: Vec<String>,
     new_wrecks: usize,
     total_looted: usize,
+    /// How much Feral Data was in them.
+    #[serde(default)]
+    feral_data: u64,
     /// The wrecks given up because of raiders.
     raider_skipped: usize,
     /// Why each place was left out that the ship did not get to.
@@ -584,8 +587,18 @@ impl Round {
             }
             looted = loot_with_room(client, id, self.room_m3, ctx).await?;
         }
-        if looted.is_ok() {
-            self.note(ctx, |so_far| so_far.finds.total_looted += 1);
+        if let Ok(answer) = looted {
+            let stacks = answer["contents"].as_array().into_iter().flatten();
+            let feral_data = stacks.filter(|stack| stack["type_name"] == "Feral Data");
+            let feral_data: f64 = feral_data.filter_map(|stack| stack["quantity"].as_f64()).sum();
+            self.note(ctx, |so_far| {
+                so_far.finds.total_looted += 1;
+                so_far.finds.feral_data += feral_data as u64;
+            });
+            // Others may see this, so it names no place.
+            let Finds { total_looted, feral_data, .. } = self.so_far.finds;
+            let opened = json!({"goal_id": ctx.options.active_goal_id, "wrecks": total_looted, "feral_data": feral_data});
+            ctx.options.log_decision("wrecks_opened", opened);
         }
         Ok(())
     }
@@ -1585,6 +1598,7 @@ mod tests {
         let out = round(&mut game, &[first, second], home).await;
         assert_eq!(game.looted, ["south", "raider close", "between", "beyond"], "{out}");
         assert_eq!((&out["total_looted"], &out["visited"]), (&json!(4), &json!(game.looted)));
+        assert_eq!(out["feral_data"], 4, "one in each");
         assert_eq!(out["new_wrecks"], 3, "a dead raider does not tell of new wrecks");
         assert_eq!(game.too_early, 0, "orders while the game still had the ship");
         let late_s = game.commit_delays_s.iter().copied().fold(0.0, f64::max);
@@ -1933,6 +1947,12 @@ mod tests {
             assert!(left_out.len() == 1 && left_out[0].as_str().unwrap().starts_with(why), "{out}");
             assert_eq!(out["returned"], true);
         }
+    }
+
+    #[test]
+    fn what_a_round_of_an_older_version_has_found_still_counts() {
+        let finds = json!({"visited": ["a"], "new_wrecks": 1, "total_looted": 1, "raider_skipped": 0, "left_out": []});
+        assert_eq!(found_by_then(json!({"finds": finds}))["total_looted"], 1);
     }
 
     #[tokio::test(start_paused = true)]

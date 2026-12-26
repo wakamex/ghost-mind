@@ -4797,6 +4797,9 @@ async fn a_long_chain_of_loots_does_not_look_dead() {
     let (_, log) = watch_game(&mut game, "chain_of_loots", 40, Some(round)).await;
     assert_eq!((named(&log, "mission_done").len(), &game.looted[..]), (1, &names[..]));
     assert_eq!(game.flown_from.len(), 0, "a chain without a flight in it");
+    let goal = &named(&log, "mission_done")[0]["goal_id"];
+    let so_far = |n| json!({"goal_id": goal, "wrecks": n, "feral_data": n});
+    assert_eq!(named(&log, "wrecks_opened"), [1, 2, 3, 4, 5, 6].map(so_far));
 }
 
 const ROUNDS: &str = r#"[{"do": "wreck_round", "lookouts": [], "refuel": false, "repeat": true}]"#;
