@@ -3,7 +3,7 @@
 //! The gun is said to draw 2.61 MW, and is online 2.6 s after it is switched on, and offline 0.2 s after it is switched
 //! off. It fires every 4 s, or as often as `Gun::cycle_s` says,
 //! and has to be loaded after 4 slugs, which takes 5 s. A slug leaves 0.05 s after the order, as in the game, or as
-//! long after it as `Gun::launch_s` says, at 8 km/s on top of the ship's velocity at the order, along the last aim that
+//! long after it as `Gun::launch_s` says, at 8 km/s on top of the ship's velocity as it leaves, along the last aim that
 //! the gun took by then, flies 45 km and hits a ship whose centre it passes within the radius, unless a rock stands in
 //! its way. The gun reads active from the start of its cycle until the slug leaves, where that comes later, and takes a
 //! new aim (`aim_weapon`) until its cycle is over. The game tells
@@ -14,6 +14,7 @@
 use crate::exec::leap_game::{LeapGame, RAILGUN_ID};
 use anyhow::{Result, anyhow};
 use ghost_world::shapes::{Vec3, add, dot, norm, scale, sub};
+use ghost_world::track::Course;
 use gmind_client::GameError;
 use serde_json::{Value, json};
 
@@ -40,6 +41,8 @@ pub(crate) struct Npc {
     /// Where it is at the start.
     pub from: Vec3,
     pub velocity: Vec3,
+    /// The axis about which its way turns, as long as the rate in radians a second.
+    pub turns: Vec3,
     /// How far it swings to each side of its course, back and forth every 6.3 s.
     pub swing: Vec3,
     pub hull: f64,
@@ -55,11 +58,12 @@ impl Npc {
     pub fn new(id: &'static str, kind: &'static str, from: Vec3) -> Self {
         let still = [0.0; 3];
         let (hull, locks_s) = (1_000.0, f64::INFINITY);
-        Self { id, kind, from, velocity: still, swing: still, hull, locks_s, seen_s: None, pilot: None }
+        Self { id, kind, from, velocity: still, turns: still, swing: still, hull, locks_s, seen_s: None, pilot: None }
     }
 
     fn at(&self, time_s: f64) -> Vec3 {
-        add(add(self.from, scale(self.velocity, time_s)), scale(self.swing, time_s.sin()))
+        let course = Course { at_s: 0.0, place: self.from, velocity: self.velocity, turns: self.turns };
+        add(course.place_after(time_s), scale(self.swing, time_s.sin()))
     }
 }
 
@@ -258,12 +262,20 @@ impl LeapGame {
         }
     }
 
+    /// Lets the slugs of the guns leave in the step of the game in which they are due.
+    pub(crate) fn launch_slugs(&mut self) {
+        let mut guns = [self.gun.take(), self.second_gun.take()];
+        for gun in guns.iter_mut().flatten() {
+            self.launch(gun);
+        }
+        [self.gun, self.second_gun] = guns;
+    }
+
     /// The answer of the game to what a drill asks, when the ship has a gun.
     pub(crate) fn gun_reply(&mut self, command: &str, args: &Value) -> Option<Result<Value>> {
         let mut guns = vec![self.gun.take()?];
         guns.extend(self.second_gun.take());
         for gun in &mut guns {
-            self.launch(gun);
             self.hit_npcs(gun);
         }
         let reply = self.shoot(&mut guns, command, args);

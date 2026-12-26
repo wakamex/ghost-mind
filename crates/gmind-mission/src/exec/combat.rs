@@ -20,7 +20,7 @@ use crate::runner::{RunOptions, on_heap};
 use crate::stack::{SavedWork, StackFileEntry, StackedState, load_stack_file};
 use crate::raid::Raid;
 use crate::safety::{
-    NearbyShipSummary, SafetySnapshot, SafetyVerdict, evaluate_inflight, list_ships, read_safety_snapshot,
+    NearbyShipSummary, SafetySnapshot, SafetyVerdict, evaluate_inflight, list_ships, read_safety_snapshot_with, recall,
 };
 use crate::step::ModuleTarget;
 use crate::telemetry::LogSink;
@@ -29,9 +29,11 @@ use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use ghost_world::lead::flown_s;
 use ghost_world::safety_filter::{NearbyPlayer, check_beam_corridor};
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
+use ghost_world::track::Course;
 use ghost_world::wire::parse_fitted_modules;
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::sync::Mutex;
@@ -86,11 +88,24 @@ const BESIDE_M: f64 = 1_000.0;
 /// earlier one, since the game tells of no weapon that is ready. With a read taking some 25 ms, these looks and those
 /// at the ship stay within the 20 requests a second that the game takes.
 const QUICK: Duration = Duration::from_millis(50);
-/// Two looks at a target this far apart tell how it moves.
-const COURSE: Duration = Duration::from_millis(900);
-/// How long a look at a target counts for its course: longer than a drill's turn and Leap across the line to the target
-/// take, which see no look at it, 5 to 9 s in the game.
+/// How long a drill keeps its looks at a target, to tell where it was when a slug got there: longer than a drill's turn
+/// and Leap across the line to the target take, 5 to 9 s in the game, which see no look at it where the drill has no
+/// [`Eyes`]. Its course counts the looks of the last [`ghost_world::track::WINDOW_S`] only.
 const COURSE_KEPT: Duration = Duration::from_secs(12);
+/// A course is known only while the newest look at the target is this young.
+const COURSE_FRESH: Duration = Duration::from_secs(1);
+/// How often the drill looks at its target while it has one, besides the look before each slug, where it has no [`Eyes`].
+/// A look asks for the ship's state and the target's direction together, so that both are of one tick, and the game
+/// counts that as three of the 20 requests a second that it takes on a connection. The drill's other questions take
+/// some 10 a second on a link that answers at once, so that a look every 500 ms leaves room for the orders of a shot.
+const LOOKS_EVERY: Duration = Duration::from_millis(500);
+/// How often the drill's [`Eyes`] look at its target, on a connection of their own: 15 of the 20 requests a second that
+/// the game takes on it, while the server moves the ships some 20 times a second.
+const EYES_EVERY: Duration = Duration::from_millis(200);
+/// How far on the drill checks where the course of each look put the target, and how near to that time the looks
+/// before and after have to be to tell where it was.
+const AHEAD_S: f64 = 4.0;
+const CHECKED_WITHIN: Duration = Duration::from_secs(1);
 /// How far the speed of a coasting ship may stray from its coast between two looks that both show it as it moves. The
 /// game's looks agreed within 0.4%, and one taken just after a Leap ended was 37 to 43% off.
 const SETTLED: f64 = 0.01;
@@ -415,8 +430,11 @@ struct Sight {
     at: Instant,
     ship: Vec3,
     ship_velocity: Vec3,
+    /// Where the target is, by its course where that is known.
     target: Vec3,
-    target_velocity: Vec3,
+    /// How the target moves and turns by the looks of the last few seconds. `None` while they are too few to tell,
+    /// which fires no slug.
+    course: Option<Course>,
     /// The target's direction as seen from the ship: ahead, right and up.
     bearing: [Value; 3],
     /// The time constant with which the ship slows down as it coasts.
@@ -523,6 +541,11 @@ struct Drill<'a> {
     /// The raiders close to the ship when the drill last judged where to be, by ball id in order.
     judged_close: Vec<String>,
     ship_mps: f64,
+    /// When the drill last looked at its target, by a look of its own or of its eyes.
+    sighted: Option<Instant>,
+    eyes: &'a Eyes,
+    /// How far off the course of each look put a target [`AHEAD_S`] later, by kind.
+    ahead: BTreeMap<String, Vec<f64>>,
     /// Since when the ship has flown no faster than it does without a Leap, as far as the drill has seen.
     slow_since: Option<Instant>,
     /// The ship to shoot at as `list_ships` gives it, where it was at the last looks, the ships of friends and the
@@ -623,6 +646,8 @@ pub async fn execute_kite_drill(
         (online, idle) = (online.into_iter().take(1).collect(), Vec::new());
     }
     let weapons: Vec<Weapon> = online.into_iter().map(Weapon::new).collect();
+    let eyes = Eyes::default();
+    let link = client.beside().await.ok();
     let mut drill = Drill {
         params,
         allowed_types: if params.allowed_types.is_empty() { &frail } else { params.allowed_types },
@@ -634,6 +659,9 @@ pub async fn execute_kite_drill(
         spar_ship: None,
         judged_close: Vec::new(),
         ship_mps: 0.0,
+        sighted: None,
+        eyes: &eyes,
+        ahead: BTreeMap::new(),
         slow_since: None,
         target: None,
         track: Track::default(),
@@ -676,10 +704,13 @@ pub async fn execute_kite_drill(
         damage: 0.0,
         hardest: 0.0,
     };
-    let ended = match &params.spar {
-        Some(spar) => drill.spar(client, spar, ctx).await,
-        None => drill.run(client, ctx).await,
+    let flown = async {
+        match &params.spar {
+            Some(spar) => drill.spar(client, spar, ctx).await,
+            None => drill.run(client, ctx).await,
+        }
     };
+    let ended = eyes.look_during(link, flown).await;
     if params.offline_after {
         for weapon in &drill.weapons {
             let _ = client.call("set_module_online", json!({"module_id": weapon.module.module_id, "online": false})).await;
@@ -697,6 +728,7 @@ pub async fn execute_kite_drill(
         "moved_up_from_m": drill.moved_up_from_m,
         "held_for_friends": drill.held_for_friends,
         "bursts": drill.bursts.iter().map(Burst::record).collect::<Vec<_>>(),
+        "ahead_4s": drill.ahead.iter().map(|(kind, off_m)| (kind.clone(), off_record(off_m))).collect::<serde_json::Map<_, _>>(),
         "ended": match &ended { Ok(why) => why.clone(), Err(err) => format!("{err:#}") },
     });
     if params.unarmed {
@@ -805,7 +837,7 @@ impl Drill<'_> {
                 let reach_km = self.params.max_range_m / 1000.0;
                 return Ok(format!("{NO_TARGET} {types:?} within {reach_km:.0} km"));
             }
-            let Some(sight) = self.sight(client).await else {
+            let Some(sight) = self.sight(client).await.filter(|sight| sight.course.is_some()) else {
                 continue;
             };
             if self.back_off(client, &sight, ctx).await {
@@ -820,7 +852,8 @@ impl Drill<'_> {
                 None => sight,
             };
             let Some(ways) = self.ways(&sight) else {
-                return Ok("the target is too fast to hit".into());
+                let why = if sight.course.is_some() { "the target is too fast to hit" } else { "the target's course is not known" };
+                return Ok(why.into());
             };
             if !line_is_clear(client, sight.ship, &ways, &self.others).await {
                 return Ok("a player ship is near the line of fire".into());
@@ -877,6 +910,7 @@ impl Drill<'_> {
         let mut switching = vec![false; self.weapons.len()];
         self.on_way = on_way(pending);
         loop {
+            self.take_in();
             if looked.is_none_or(|at| at.elapsed() >= LOOK) {
                 self.look(client, ctx).await?;
                 looked = Some(Instant::now());
@@ -983,13 +1017,18 @@ impl Drill<'_> {
                 let has_aim = (known || self.params.spar.is_none()) && self.has_looked_enough();
                 (!has_aim).then(|| "without an aim".into())
             };
+            // Without a target, the drill waits for the ship to slow down until the game lists the ships around, which
+            // takes some 12 s after a Leap at 2 km/s, and only then for an aim.
+            if self.target.is_none() && self.slow_since.is_none() {
+                patience = Patience::new(READY_LOOKS, pause);
+            }
             if missing.is_none() || !patience.lasts(wait) {
                 return Ok(missing);
             }
             // The last slug has left a gun, which may load while it cools down. It reads empty while it loads, and
             // another order could start that over, so the drill orders the load again after the cooldown only when the
             // game refuses this one.
-            if let Ok(Some(event)) = client.wait_event(&["module_empty"], wait).await {
+            if let Some(event) = self.wait_looking(client, wait, looked.map(|at| at + LOOK)).await {
                 let is_empty = event["event"] == "module_empty";
                 let emptied = self.weapons.iter_mut().find(|weapon| {
                     is_empty && !weapon.loading && event["payload"]["module_id"] == weapon.module.module_id
@@ -999,6 +1038,27 @@ impl Drill<'_> {
                     None => looked = None,
                 }
             }
+        }
+    }
+
+    /// Waits up to `wait` for the game to tell that a gun is empty, and looks at the target meanwhile as often as
+    /// [`LOOKS_EVERY`] has it, where the eyes do not, but for a look that would come less than half that before the
+    /// drill's next look around is due, which sees the target as well.
+    async fn wait_looking(&mut self, client: &mut impl GhostClient, wait: Duration, looks_around: Option<Instant>) -> Option<Value> {
+        let until = Instant::now() + wait;
+        loop {
+            self.take_in();
+            let look_at = self.sighted.filter(|_| self.target.is_some()).map(|at| at + LOOKS_EVERY);
+            let look_at = look_at.filter(|look_at| looks_around.is_none_or(|due| *look_at + LOOKS_EVERY / 2 < due));
+            let ends = look_at.map_or(until, |look_at| look_at.min(until));
+            let event = client.wait_event(&["module_empty"], ends.saturating_duration_since(Instant::now())).await;
+            if let Ok(Some(event)) = event {
+                return Some(event);
+            }
+            if ends >= until {
+                return None;
+            }
+            self.sight(client).await;
         }
     }
 
@@ -1023,7 +1083,11 @@ impl Drill<'_> {
             signals.take_under_fire();
             signals.take_locked();
         }
-        let snap = read_safety_snapshot(client, &ctx.limits).await?;
+        // One batch tells what the guard needs, the ships around and where the target is.
+        let sighted = self.target.as_ref().map(|target| target["ball_id"].clone());
+        let also: Vec<(&str, Value)> = sighted.iter().map(|ball_id| ("get_direction", json!({"ball_id": ball_id}))).collect();
+        let asked = Instant::now();
+        let (snap, [state, mut ships], mut way) = read_safety_snapshot_with(client, &ctx.limits, &also).await?;
         let mut without_targets = snap.clone();
         if !self.params.break_on_lock {
             let is_target = |ship: &NearbyShipSummary| {
@@ -1041,7 +1105,7 @@ impl Drill<'_> {
         self.slow_since = (snap.speed <= CRUISE_MPS).then(|| self.slow_since.unwrap_or_else(Instant::now));
         self.snapshot = Some(snap);
 
-        let ships = list_ships(client).await?;
+        recall(client, &mut ships);
         let listed = ships["ships"].as_array().cloned().unwrap_or_default();
         // In a spar the ship of the target's pilot is no stranger, but only the one that they agreed for is a target.
         let is_target = |ship: &Value| match &self.params.spar {
@@ -1082,7 +1146,13 @@ impl Drill<'_> {
         if self.target.is_some() {
             self.watch_from = Instant::now();
         }
-        self.sight(client).await;
+        self.eyes.watch(self.target.as_ref());
+        self.take_in();
+        let way = way.pop().and_then(Result::ok);
+        match (sighted, self.target.as_ref().map(|target| target["ball_id"].clone())) {
+            (Some(was), Some(ball_id)) if was == ball_id => _ = self.saw(&ball_id, asked, Some(state), way),
+            _ => _ = self.sight(client).await,
+        }
         Ok(())
     }
 
@@ -1092,6 +1162,7 @@ impl Drill<'_> {
         if let Some(target) = self.target.take() {
             self.passed.push(target["ball_id"].clone());
         }
+        self.eyes.watch(None);
         self.held_for_friends += 1;
         wait_out(client, LOOK).await;
     }
@@ -1101,6 +1172,7 @@ impl Drill<'_> {
     fn block(&mut self, ball_id: Value, what: String, ctx: &ExecContext<'_>) {
         if self.target.as_ref().is_some_and(|target| target["ball_id"] == ball_id) {
             self.target = None;
+            self.eyes.watch(None);
         }
         let kind = self.raiders.iter().find(|ship| ship["ball_id"] == ball_id).map(|ship| ship["type_name"].clone());
         ctx.options.log_decision("drill_line_blocked", json!({"target_ball_id": ball_id, "type_name": kind, "by": what}));
@@ -1415,7 +1487,7 @@ impl Drill<'_> {
     fn has_looked_enough(&self) -> bool {
         match &self.target {
             Some(_) if self.ship_mps > self.params.max_ship_mps => false,
-            Some(_) => self.track.knows_course(),
+            Some(_) => self.track.knows_course() && self.track.tells_turn(),
             None => self.slow_since.is_some_and(|since| since.elapsed() >= SHIPS_LISTED),
         }
     }
@@ -1434,12 +1506,7 @@ impl Drill<'_> {
             let Some(now) = parse_vec3(&state["position"]).zip(parse_vec3(&state["velocity"])) else {
                 return;
             };
-            let coasts = |was: (Vec3, Vec3)| {
-                flown_s(was, now).is_none_or(|flown_s| {
-                    let slows = norm(now.1) / norm(was.1).max(1.0);
-                    flown_s > 0.0 && (slows - (-flown_s / tau_s).exp()).abs() <= SETTLED
-                })
-            };
+            let coasts = |was: (Vec3, Vec3)| flown_s(was, now).is_none() || coasted_s(was, now, tau_s).is_some();
             if last.is_some_and(coasts) {
                 return;
             }
@@ -1447,10 +1514,51 @@ impl Drill<'_> {
         }
     }
 
-    /// Looks where the target is. `None` when there is none, or it cannot be read.
+    /// Looks where the target is, after taking in what the eyes saw, so that a shot aims by a look of this moment. `None`
+    /// when there is none, or it cannot be read.
     async fn sight(&mut self, client: &mut impl GhostClient) -> Option<Sight> {
-        let target = self.target.as_ref()?["ball_id"].clone();
-        let sight = self.track.look(client, &target).await?;
+        let ball_id = self.target.as_ref()?["ball_id"].clone();
+        self.take_in();
+        let asked = Instant::now();
+        let [state, way] = Track::ask(client, &ball_id).await;
+        self.saw(&ball_id, asked, state, way)
+    }
+
+    /// Looks at the target until its course is known and could show a turn, for at most as long as the looks that tell it
+    /// span, as after a Leap that saw no look at it.
+    async fn sight_course(&mut self, client: &mut impl GhostClient) -> Option<Sight> {
+        let until = Instant::now() + Duration::from_secs_f64(ghost_world::track::WINDOW_S);
+        loop {
+            let sight = self.sight(client).await;
+            let known = sight.as_ref().is_none_or(|sight| sight.course.is_some() && self.track.tells_turn());
+            if known || Instant::now() >= until {
+                return sight;
+            }
+            wait_out(client, LOOKS_EVERY).await;
+        }
+    }
+
+    /// Takes in the looks of the eyes at the drill's target, oldest first.
+    fn take_in(&mut self) {
+        let mut looks = std::mem::take(&mut *self.eyes.seen.borrow_mut());
+        looks.sort_by_key(|look| look.1);
+        let target = self.target.as_ref().map(|target| target["ball_id"].clone());
+        for (ball_id, asked, state, way) in looks.into_iter().filter(|look| target.as_ref() == Some(&look.0)) {
+            self.saw(&ball_id, asked, Some(state), Some(way));
+        }
+    }
+
+    /// Takes in what the game told of the ship's state and the direction to the target `ball_id` for a question asked at
+    /// `asked`, and how far off its course put the target where the looks now tell.
+    fn saw(&mut self, ball_id: &Value, asked: Instant, state: Option<Value>, way: Option<Value>) -> Option<Sight> {
+        self.sighted = self.sighted.max(Some(asked));
+        let sight = self.track.saw(ball_id, asked, state, way);
+        let checked = std::mem::take(&mut self.track.checks);
+        if let Some(target) = self.target.as_ref().filter(|_| !checked.is_empty()) {
+            let kind = ship_type_label(target).unwrap_or("target").to_owned();
+            self.ahead.entry(kind).or_default().extend(checked);
+        }
+        let sight = sight?;
         self.ship_mps = norm(sight.ship_velocity);
         Some(sight)
     }
@@ -1482,8 +1590,8 @@ impl Drill<'_> {
     ) -> bool {
         let pulse = self.params.min_range_m.filter(|_| self.leaps).and_then(|min_m| {
             let max_m = self.params.max_range_m.max(min_m + 2_000.0);
-            let Sight { ship, ship_velocity, target, target_velocity, .. } = *sight;
-            plan_leap_pulse(ship, ship_velocity, target, target_velocity, min_m, max_m, COAST_TAU_S)
+            let (ship, ship_velocity, target, velocity) = (sight.ship, sight.ship_velocity, sight.target, sight.target_velocity());
+            plan_leap_pulse(ship, ship_velocity, target, velocity.unwrap_or_default(), min_m, max_m, COAST_TAU_S)
         });
         let Some(pulse) = pulse else {
             return false;
@@ -1626,7 +1734,7 @@ impl Drill<'_> {
         }
         (self.leap_pulses, self.crossed) = (self.leap_pulses + 1, Some((way, sight.ship)));
         self.wait_for_true_state(client).await;
-        let after = self.sight(client).await;
+        let after = self.sight_course(client).await;
         let across_mps = after.as_ref().map_or(0.0, |after| dot(after.ship_velocity, way));
         if across_mps > 0.0 {
             self.cross_gain = (self.cross_gain * cross_mps / across_mps).clamp(0.5, 2.0);
@@ -1826,9 +1934,11 @@ impl Drill<'_> {
             (burst.shots, burst.to_ms) = (burst.shots + 1, burst.to_ms.max(shot.at_ms));
             burst.damage.extend(hit.then_some(damage));
         }
-        let Sight { at: looked, ship, ship_velocity, target, target_velocity, ref bearing, .. } = shot.sight;
+        let Sight { at: looked, ship, ship_velocity, target, course, ref bearing, .. } = shot.sight;
         // Where the slug was to meet the target, which is where a target that it destroys leaves its wreck.
-        let meets_at = add(target, scale(target_velocity, (shot.at - looked).as_secs_f64() + shot.flight_s));
+        let meets_s = (shot.at - looked).as_secs_f64() + shot.flight_s;
+        let meets_at = course.map_or(target, |course| course.place_after(meets_s));
+        let target_velocity = course.map(|course| course.velocity);
         // Where the target was when the slug got there, as the drill saw it, and how far that was from the slug's way.
         let seen = shot.seen.or_else(|| self.track.place_at(ball_id, shot.arrives()));
         let (muzzle, slug_velocity) = shot.slug_way(self.params.slug_speed_mps);
@@ -1868,14 +1978,15 @@ impl Drill<'_> {
             "target_ball_id": ball_id,
             "target_type": ship_type_label(&shot.target),
             "range_m": norm(sub(target, ship)),
-            "target_mps": norm(target_velocity),
+            "target_mps": target_velocity.map(norm),
+            "turn_deg_s": course.map(|course| norm(course.turns).to_degrees()),
             "ship_mps": norm(ship_velocity),
             "ahead_right_up": bearing,
             "aim": shot.aim,
             "meets_at": meets_at,
             "lead_s": shot.flight_s,
             "launch_s": shot.launch_s,
-            "crossing_mps": across(target_velocity),
+            "crossing_mps": target_velocity.map(across),
             "swerve_m": seen.map(|at| norm(sub(at, meets_at))),
             "miss_m": miss_m,
             "hit": known.then_some(hit),
@@ -1913,10 +2024,8 @@ impl Shot {
     /// with the ship's on top of its own. A ship that crosses the line at speed carries a slug kilometres beside the
     /// line of its aim.
     fn slug_way(&self, slug_speed_mps: f64) -> (Vec3, Vec3) {
-        let Sight { at, ship, ship_velocity, target, target_velocity, coast_tau_s, .. } = self.sight;
-        let leaves_s = (self.at - at).as_secs_f64() + self.launch_s;
-        let (muzzle, velocity, _) =
-            predict_coasting_launch(ship, ship_velocity, target, target_velocity, coast_tau_s, leaves_s);
+        let leaves_s = (self.at - self.sight.at).as_secs_f64() + self.launch_s;
+        let (muzzle, velocity) = coasted(&self.sight, leaves_s);
         (muzzle, add(scale(self.aim, slug_speed_mps), velocity))
     }
 
@@ -1947,70 +2056,184 @@ impl Shot {
     }
 }
 
-/// Where the ship has seen another, to know how that one moves, and how the ship itself slows down as it coasts, where
-/// that is known.
+/// Where the ship has seen another, to know how that one moves, how far off its course was a while later, and how the ship
+/// itself slows down as it coasts, where that is known.
 #[derive(Debug, Default)]
 pub struct Track {
     ball_id: Value,
-    seen: Vec<(Instant, Vec3)>,
+    seen: Vec<Seen>,
     coast_tau_s: Option<f64>,
+    /// When the course of a look is due to be checked, and where it put the other ship by then.
+    forecasts: Vec<(Instant, Vec3)>,
+    /// How far off such places were, in metres, since the owner last took them.
+    pub checks: Vec<f64>,
+}
+
+/// One look at the other ship.
+#[derive(Debug, Clone, Copy)]
+struct Seen {
+    /// When the ship asked, and the time of the game's tick that the look showed, in seconds from an earlier look.
+    asked: Instant,
+    tick_s: f64,
+    ship: Vec3,
+    ship_velocity: Vec3,
+    target: Vec3,
 }
 
 impl Track {
     /// Where `ball_id` was at `at`, between two looks around then.
     fn place_at(&self, ball_id: &Value, at: Instant) -> Option<Vec3> {
-        let before = self.seen.iter().rev().find(|(when, _)| *when <= at).filter(|_| self.ball_id == *ball_id)?;
-        let after = self.seen.iter().find(|(when, _)| *when >= at)?;
-        let span_s = (after.0 - before.0).as_secs_f64();
-        let share = if span_s > 0.0 { (at - before.0).as_secs_f64() / span_s } else { 0.0 };
-        Some(add(before.1, scale(sub(after.1, before.1), share)))
+        let before = self.seen.iter().rev().find(|seen| seen.asked <= at).filter(|_| self.ball_id == *ball_id)?;
+        let after = self.seen.iter().find(|seen| seen.asked >= at)?;
+        let span_s = (after.asked - before.asked).as_secs_f64();
+        let share = if span_s > 0.0 { (at - before.asked).as_secs_f64() / span_s } else { 0.0 };
+        Some(add(before.target, scale(sub(after.target, before.target), share)))
     }
 
-    /// Looks where the ship is and how it moves, and where `ball_id` is. How that one moves comes from where it
-    /// was at a look at least `COURSE` before, and is nought until then. `None` when either cannot be read.
+    /// Looks where the ship is and how it moves, and where `ball_id` is and how that one moves by its course. `None`
+    /// when either cannot be read.
     async fn look(&mut self, client: &mut impl GhostClient, ball_id: &Value) -> Option<Sight> {
-        if self.ball_id != *ball_id {
-            (self.ball_id, self.seen) = (ball_id.clone(), Vec::new());
-        }
-        let calls = [("get_ship_state", json!({})), ("get_direction", json!({"ball_id": ball_id}))];
         // The game tells how the ships were when it got the question, which counts for a ship that flies fast.
         let asked = Instant::now();
-        let mut replies = client.call_batch(&calls).await.unwrap_or_default().into_iter().flatten();
-        let read = replies.next().zip(replies.next()).and_then(|(state, way)| {
+        let [state, way] = Self::ask(client, ball_id).await;
+        self.saw(ball_id, asked, state, way)
+    }
+
+    /// Asks the game for the ship's state and the direction to `ball_id` in one batch, so that both are of one tick.
+    async fn ask(client: &mut impl GhostClient, ball_id: &Value) -> [Option<Value>; 2] {
+        let calls = [("get_ship_state", json!({})), ("get_direction", json!({"ball_id": ball_id}))];
+        let mut replies = client.call_batch(&calls).await.unwrap_or_default().into_iter().map(Result::ok);
+        [replies.next().flatten(), replies.next().flatten()]
+    }
+
+    /// Takes in what the game told of the ship's state and the direction to `ball_id` for a question asked at `asked`.
+    /// `None` also for a look asked before the newest, which tells nothing new.
+    fn saw(&mut self, ball_id: &Value, asked: Instant, state: Option<Value>, way: Option<Value>) -> Option<Sight> {
+        if self.ball_id != *ball_id {
+            (self.ball_id, self.seen, self.forecasts) = (ball_id.clone(), Vec::new(), Vec::new());
+        }
+        if self.seen.last().is_some_and(|newest| newest.asked >= asked) {
+            return None;
+        }
+        let read = state.zip(way).and_then(|(state, way)| {
             let ship = parse_vec3(&state["position"])?;
             let to_target = scale(parse_vec3(&way["direction"])?, way["centre_distance"].as_f64()?);
             Some((state, way, ship, add(ship, to_target)))
         });
         let Some((state, way, ship, target)) = read else {
-            self.seen.clear();
+            self.clear();
             return None;
         };
-        let now = asked;
-        self.seen.retain(|(at, _)| now - *at < COURSE_KEPT);
-        let before = self.seen.iter().rev().find(|(at, _)| now - *at >= COURSE);
-        let target_velocity = before.map_or([0.0; 3], |(at, was)| {
-            scale(sub(target, *was), 1.0 / (now - *at).as_secs_f64())
+        let ship_velocity = parse_vec3(&state["velocity"]).unwrap_or([0.0; 3]);
+        // The game shows the places of its last tick, which the ship's own way since the last look times where it coasts
+        // fast enough to tell, and else the clock.
+        let tau_s = self.coast_tau_s.unwrap_or(COAST_TAU_S);
+        let tick_s = self.seen.last().map_or(0.0, |was| {
+            let clock_s = (asked - was.asked).as_secs_f64();
+            let coasted = coasted_s((was.ship, was.ship_velocity), (ship, ship_velocity), tau_s);
+            was.tick_s + coasted.filter(|coasted_s| *coasted_s < 2.0 * clock_s + 0.2).unwrap_or(clock_s)
         });
-        self.seen.push((now, target));
+        self.seen.retain(|seen| asked - seen.asked < COURSE_KEPT);
+        self.seen.push(Seen { asked, tick_s, ship, ship_velocity, target });
+        self.check(asked);
+        let course = self.course();
+        if let Some(course) = course {
+            self.forecasts.push((asked + Duration::from_secs_f64(AHEAD_S), course.place_after(AHEAD_S)));
+        }
         Some(Sight {
-            at: now,
+            at: asked,
             ship,
-            ship_velocity: parse_vec3(&state["velocity"]).unwrap_or([0.0; 3]),
-            target,
-            target_velocity,
+            ship_velocity,
+            target: course.map_or(target, |course| course.place),
+            course,
             bearing: ["ahead", "right", "up"].map(|axis| way[axis].clone()),
             coast_tau_s: self.coast_tau_s.unwrap_or(COAST_TAU_S),
         })
     }
 
-    /// Whether it has watched the other ship for long enough to know its course.
+    /// The course of the other ship by the looks at it.
+    fn course(&self) -> Option<Course> {
+        Course::through(&self.looks())
+    }
+
+    /// Each look as the time of its tick and where it showed the other ship.
+    fn looks(&self) -> Vec<(f64, Vec3)> {
+        self.seen.iter().map(|seen| (seen.tick_s, seen.target)).collect()
+    }
+
+    /// Checks each place that a course put the other ship in by a time that the looks have now passed, against where
+    /// the looks around then show it, if one came within [`CHECKED_WITHIN`] before and one after.
+    fn check(&mut self, now: Instant) {
+        let due: Vec<(Instant, Vec3)> = self.forecasts.extract_if(.., |(at, _)| *at <= now).collect();
+        for (at, place) in due {
+            let near = |seen: &&Seen| seen.asked.max(at) - seen.asked.min(at) <= CHECKED_WITHIN;
+            let around = self.seen.iter().rev().find(|seen| seen.asked <= at).filter(near).is_some()
+                && self.seen.iter().find(|seen| seen.asked >= at).filter(near).is_some();
+            if let Some(was) = self.place_at(&self.ball_id, at).filter(|_| around) {
+                self.checks.push(norm(sub(was, place)));
+            }
+        }
+    }
+
+    /// Whether the looks of the last few seconds tell the other ship's course, the newest of them young enough.
     fn knows_course(&self) -> bool {
-        let watched = self.seen.first().zip(self.seen.last());
-        watched.is_some_and(|(first, last)| last.0 - first.0 >= COURSE)
+        self.seen.last().is_some_and(|seen| seen.asked.elapsed() < COURSE_FRESH) && self.course().is_some()
+    }
+
+    /// Whether the looks are enough to tell a turn of the other ship, which a drill waits for before its first slug.
+    fn tells_turn(&self) -> bool {
+        Course::tells_turn(&self.looks())
     }
 
     fn clear(&mut self) {
-        self.seen.clear();
+        (self.seen, self.forecasts) = (Vec::new(), Vec::new());
+    }
+}
+
+/// A look at the ship and a target, by the target's ball id, when it was asked, and the game's answers to
+/// `get_ship_state` and `get_direction`.
+type Look = (Value, Instant, Value, Value);
+
+/// What a drill shares with its eyes, which look at its target every [`EYES_EVERY`] on a connection of their own, so
+/// that the drill's connection keeps room for its orders and the course is known also right after a Leap: the target
+/// to look at, and the looks that the drill has not taken in yet.
+#[derive(Default)]
+struct Eyes {
+    target: RefCell<Option<Value>>,
+    seen: RefCell<Vec<Look>>,
+}
+
+impl Eyes {
+    /// Turns the eyes to `target`, as `list_ships` gives it.
+    fn watch(&self, target: Option<&Value>) {
+        *self.target.borrow_mut() = target.map(|target| target["ball_id"].clone());
+    }
+
+    /// Looks on `link` while `flown` runs, where the game takes another connection, and else leaves the looks to the
+    /// drill.
+    async fn look_during<T>(&self, link: Option<impl GhostClient>, flown: impl Future<Output = T>) -> T {
+        let Some(mut link) = link else {
+            return flown.await;
+        };
+        let looks = async {
+            loop {
+                let next = Instant::now() + EYES_EVERY;
+                let target = self.target.borrow().clone();
+                if let Some(ball_id) = target {
+                    let asked = Instant::now();
+                    // Only what can be read: the drill's own looks tell when the target cannot be.
+                    if let [Some(state), Some(way)] = Track::ask(&mut link, &ball_id).await {
+                        self.seen.borrow_mut().push((ball_id, asked, state, way));
+                    }
+                }
+                tokio::time::sleep_until(next).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            told = flown => told,
+            () = looks => unreachable!("the eyes look until the drill ends"),
+        }
     }
 }
 
@@ -2113,6 +2336,9 @@ pub(crate) async fn shoot_back(
     let mut track = std::mem::take(&mut *kept());
     let sight = track.look(client, &json!(target)).await;
     let knows_course = track.knows_course();
+    for off_m in std::mem::take(&mut track.checks) {
+        options.log_decision("fight_track", json!({"target_ball_id": target, "ahead_s": AHEAD_S, "off_m": off_m}));
+    }
     *kept() = track;
     let sight = sight.filter(|_| knows_course);
     let abilities = client.call("list_abilities", json!({})).await.unwrap_or_default();
@@ -2198,7 +2424,7 @@ async fn fire_back(
         "module_id": module_id,
         "target_ball_id": target,
         "range_m": norm(sub(sight.target, sight.ship)),
-        "target_mps": norm(sight.target_velocity),
+        "target_mps": sight.target_velocity().map(norm),
         "ship_mps": norm(sight.ship_velocity),
         "aim": aim,
         "lead_s": lead_s,
@@ -2243,30 +2469,64 @@ struct Aim {
 }
 
 /// The direction in which a slug fired now meets the target of `sight`, should it leave `delay_s` from now, and the
-/// time from now until it does. Both ships go on as they moved when the ship looked, and the ship then coasts.
+/// time from now until it does. The ship coasts from its look on, and the target keeps to its course, turning as it
+/// turned. `None` while the course of the target is not known, or when no slug can catch it.
 fn aim_after(sight: &Sight, slug_speed_mps: f64, delay_s: f64) -> Option<Aim> {
-    let (muzzle, ship_velocity, target, target_velocity) = launch_after(sight, delay_s);
-    let (to, flight_s) = compute_railgun_lead(muzzle, ship_velocity, target, target_velocity, slug_speed_mps)?;
+    let course = sight.course?;
+    let after_s = sight.at.elapsed().as_secs_f64() + delay_s;
+    let ((muzzle, ship_velocity), target) = (coasted(sight, after_s), course.place_after(after_s));
+    // The lead meets a target that turns with the velocity that takes it from where it is when the slug leaves to where
+    // its course has it when the slug gets there, which the time of flight tells in turn.
+    let mut flight_s = norm(sub(target, muzzle)) / slug_speed_mps;
+    let mut to = None;
+    for _ in 0..3 {
+        let velocity = scale(sub(course.place_after(after_s + flight_s), target), 1.0 / flight_s.max(1e-3));
+        let (way, next_s) = compute_railgun_lead(muzzle, ship_velocity, target, velocity, slug_speed_mps)?;
+        (to, flight_s) = (Some(way), next_s);
+    }
+    let to = to?;
     Some(Aim { to, lead_s: delay_s + flight_s, way: way_after(sight, to, slug_speed_mps, delay_s) })
 }
 
 /// The way of a slug fired now along `to` by `sight`, should it leave `delay_s` from now: from where the ship is then
 /// to where the slug is once it has flown as far as it can, with the ship's velocity then on top of its own.
 fn way_after(sight: &Sight, to: Vec3, slug_speed_mps: f64, delay_s: f64) -> (Vec3, Vec3) {
-    let (muzzle, ship_velocity, ..) = launch_after(sight, delay_s);
+    let (muzzle, ship_velocity) = coasted(sight, sight.at.elapsed().as_secs_f64() + delay_s);
     let flown = scale(add(scale(to, slug_speed_mps), ship_velocity), SLUG_REACH_M / slug_speed_mps);
     (muzzle, add(muzzle, flown))
 }
 
-/// Where the ship of `sight` is `delay_s` from now and how it moves then, and the same of its target. The ship slows down
-/// from the look on, also before the order: in the game the looks by which the drill fired came 0.2 to 0.5 s before it,
-/// and a ship that came out of a Leap at 1.3 km/s had lost some 80 m/s by then.
-fn launch_after(sight: &Sight, delay_s: f64) -> (Vec3, Vec3, Vec3, Vec3) {
-    let Sight { at, ship, ship_velocity, target, target_velocity, coast_tau_s, .. } = *sight;
-    let after_s = at.elapsed().as_secs_f64() + delay_s;
-    let (muzzle, ship_velocity, target) =
-        predict_coasting_launch(ship, ship_velocity, target, target_velocity, coast_tau_s, after_s);
-    (muzzle, ship_velocity, target, target_velocity)
+/// Where the ship of `sight` is `after_s` after the look and how it moves then. It slows down from the look on, also
+/// before the order: in the game the looks by which the drill fired came 0.2 to 0.5 s before it, and a ship that came out
+/// of a Leap at 1.3 km/s had lost some 80 m/s by then.
+fn coasted(sight: &Sight, after_s: f64) -> (Vec3, Vec3) {
+    let Sight { ship, ship_velocity, coast_tau_s, .. } = *sight;
+    let (muzzle, velocity, _) = predict_coasting_launch(ship, ship_velocity, ship, [0.0; 3], coast_tau_s, after_s);
+    (muzzle, velocity)
+}
+
+/// The seconds between two looks of the ship at itself by its own way, where it was fast enough to tell and coasted from
+/// one to the other: its speed fell as a coast takes it in that time, within [`SETTLED`]. Just after a Leap, the game
+/// shows the ship hundreds of m/s too fast for a moment.
+fn coasted_s(was: (Vec3, Vec3), now: (Vec3, Vec3), tau_s: f64) -> Option<f64> {
+    let flown_s = flown_s(was, now).filter(|flown_s| *flown_s > 0.0)?;
+    let slows = norm(now.1) / norm(was.1).max(1.0);
+    ((slows - (-flown_s / tau_s).exp()).abs() <= SETTLED).then_some(flown_s)
+}
+
+impl Sight {
+    /// How the target moves, where its course is known.
+    fn target_velocity(&self) -> Option<Vec3> {
+        self.course.map(|course| course.velocity)
+    }
+}
+
+/// The count, middle, 90th percentile and most of how far off the course of looks put targets [`AHEAD_S`] on.
+fn off_record(off_m: &[f64]) -> Value {
+    let mut sorted = off_m.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let at = |share: f64| sorted.get(((sorted.len() - 1) as f64 * share).round() as usize).copied();
+    json!({"checks": sorted.len(), "median_m": at(0.5), "p90_m": at(0.9), "max_m": sorted.last()})
 }
 
 /// An order to fire that the game has taken: from which gun, when, along what aim, how fast its slug flies, and how
@@ -2321,7 +2581,7 @@ async fn follow_lead(
         let aimed_s = sight.at.saturating_duration_since(fired.at).as_secs_f64();
         let left_s = (fired.launch_s - aimed_s).max(0.0);
         let Some(Aim { to: aim, lead_s, way }) = aim_after(&sight, fired.slug_speed_mps, left_s) else {
-            break "the target was too fast to hit".into();
+            break if sight.course.is_some() { "the target was too fast to hit" } else { "the target's course was not known" }.into();
         };
         if !line_is_clear(client, sight.ship, &[way], clear_of).await {
             break "a player ship was near the new line of fire".into();
@@ -2470,7 +2730,7 @@ mod tests {
         let step = serde_json::from_value(step).unwrap();
         let signals = Some(game.signals.clone());
         let options = RunOptions { log: Some(sink.clone()), signals, ..options };
-        let out = execute_step(game, &step, 0.0, &options).await;
+        let out = game.share(async |mut link| execute_step(&mut link, &step, 0.0, &options).await).await;
         sink.flush();
         let log = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
@@ -2493,6 +2753,56 @@ mod tests {
     /// The payloads of the decisions named `name` in `log`.
     fn decisions<'a>(log: &'a [Value], name: &str) -> Vec<&'a Value> {
         log.iter().filter(|line| line["name"] == name).map(|line| &line["payload"]).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_lead_meets_a_target_that_goes_round_where_its_circle_takes_it() {
+        let course = Course { at_s: 0.0, place: [0.0, 14_000.0, 0.0], velocity: [400.0, 0.0, 0.0], turns: [0.0, 0.0, 0.1] };
+        let (at, ship, bearing) = (Instant::now(), [0.0; 3], Default::default());
+        let sight = Sight { at, ship, ship_velocity: [0.0; 3], target: course.place, course: Some(course), bearing, coast_tau_s: COAST_TAU_S };
+        let aim = aim_after(&sight, 8_000.0, 0.05).unwrap();
+        let closest_m = (500..40_000)
+            .map(|step| f64::from(step) * 1e-4)
+            .map(|s| norm(sub(scale(aim.to, 8_000.0 * (s - 0.05)), course.place_after(s))))
+            .fold(f64::INFINITY, f64::min);
+        assert!(closest_m < 3.0, "{closest_m:.1} m, {:?} in {:.2} s", aim.to, aim.lead_s);
+        // Looks every 500 ms for 3 s, as the game shows them by its ticks of 10 ms.
+        let looks: Vec<(f64, Vec3)> = (0..7).map(|step| f64::from(step) * 0.5 + 0.003 * f64::from(step % 3)).map(|s| ((s / 0.01).floor() * 0.01 + 0.0, course.place_after(s - 3.0))).collect();
+        let seen = Course::through(&looks).unwrap();
+        let off_m = norm(sub(seen.place_after(2.0), course.place_after(2.0)));
+        assert!(off_m < 5.0, "{off_m:.1} m off, {seen:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_hits_a_target_that_goes_round_by_the_turn_of_its_course() {
+        // A feral 14 km away goes round at 400 m/s on a circle of 4 km. Led as if it flew straight on, a slug would pass
+        // some 60 m beside it, where the game counts a hit within 25 m. This game takes 0.25 s for an order, so that the
+        // slug leaves 0.3 s after it is sent.
+        let mut game = range(&[[0.0, 14_000.0, 0.0]]);
+        (game.npcs[0].velocity, game.npcs[0].turns, game.npcs[0].hull) = ([400.0, 0.0, 0.0], [0.0, 0.0, 0.1], 1e9);
+        let (out, shots) = drill(&mut game, json!({"max_shots": 6, "launch_s": 0.3}), RunOptions::default()).await;
+        let out = out.unwrap();
+        assert_eq!((&out["shots_fired"], &out["hits"]), (&json!(6), &json!(6)), "{shots:?}");
+        // It turns by 5.73 degrees a second, which four to seven looks tell within some 15%.
+        let turns = |shot: &Value| shot["turn_deg_s"].as_f64().is_some_and(|deg_s| (deg_s - 5.73).abs() < 0.9);
+        assert!(shots.iter().all(turns), "{shots:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_looks_at_its_target_five_times_a_second_on_a_connection_of_its_own_or_twice_on_its_one_and_tells_how_far_off_its_course_was_4_s_on() {
+        for (has_no_link, least) in [(false, 4.5), (true, 1.5)] {
+            let mut game = range(&[[0.0, 14_000.0, 0.0]]);
+            (game.npcs[0].velocity, game.npcs[0].hull) = ([40.0, 0.0, 0.0], 1e9);
+            game.printer.borrow_mut().has_no_link = has_no_link;
+            let (out, shots, log) = drill_and_log(&mut game, json!({"max_shots": 4}), RunOptions::default()).await;
+            assert_eq!(out.unwrap()["shots_fired"], 4, "{has_no_link}");
+            assert!(shots.iter().all(|shot| shot["hit"] == true), "{has_no_link}: {shots:?}");
+            let looks = game.calls["get_direction"] as f64;
+            assert!(looks / game.time_s >= least, "{has_no_link}: {looks} looks in {:.1} s", game.time_s);
+            let summary = &decisions(&log, "drill_summary")[0];
+            let checked = &summary["ahead_4s"]["Frail Mycena"];
+            assert!(checked["checks"].as_u64() > Some(10) && checked["max_m"].as_f64() < Some(1.0), "{has_no_link}: {summary}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -2986,7 +3296,9 @@ mod tests {
         game.others = vec![("rock-2", add(SHIP, [0.0, 7_000.0, 0.0]), 6_500.0)];
         let (out, shots, log) = drill_and_log(&mut game, json!({"max_kills": 1}), RunOptions::default()).await;
         let ended = format!("{:#}", out.unwrap_err());
-        assert!(ended.ends_with("fired 0 shots: line blocked by Rock 7.3 km away"), "{ended}");
+        // How far the rock is from where the ship has come to after going round.
+        let km = ended.strip_prefix("kite_drill fired 0 shots: line blocked by Rock ").and_then(|rest| rest.strip_suffix(" km away"));
+        assert!(km.and_then(|km| km.parse::<f64>().ok()).is_some_and(|km| (7.0..7.5).contains(&km)), "{ended}");
         assert!(shots.is_empty(), "{shots:?}");
         assert_eq!(decisions(&log, "drill_goes_round").len(), 3);
         let refused = decisions(&log, "drill_cannot_go_round");
@@ -3973,7 +4285,8 @@ mod tests {
         let on_the_late_way: Change = |game| {
             let (ship, ship_velocity, target) = (game.position, game.velocity, game.npcs[0].from);
             let (at, bearing, coast_tau_s) = (Instant::now(), Default::default(), COAST_TAU_S);
-            let sight = Sight { at, ship, ship_velocity, target, target_velocity: [0.0; 3], bearing, coast_tau_s };
+            let course = Some(Course { at_s: 0.0, place: target, velocity: [0.0; 3], turns: [0.0; 3] });
+            let sight = Sight { at, ship, ship_velocity, target, course, bearing, coast_tau_s };
             let (muzzle, end) = way_after(&sight, aim_after(&sight, 8_000.0, 0.05).unwrap().to, 8_000.0, 1.5);
             let out = add(muzzle, scale(normalize(sub(end, muzzle)).unwrap(), 8_000.0));
             game.players[0].1 = if game.time_s < 8.0 { out } else { add(SHIP, [0.0, -40_000.0, 0.0]) };

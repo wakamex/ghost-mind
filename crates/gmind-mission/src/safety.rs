@@ -1851,35 +1851,27 @@ pub async fn read_safety_snapshot(
     client: &mut impl GhostClient,
     limits: &SafetyLimits,
 ) -> Result<SafetySnapshot> {
-    let batch = client
-        .call_batch(&[
-            ("get_ship_state", json!({})),
-            ("get_shell_status", json!({})),
-            ("get_vitals", json!({})),
-            ("list_ships", json!({})),
-        ])
-        .await
-        .context("reading safety snapshot")?;
+    Ok(read_safety_snapshot_with(client, limits, &[]).await?.0)
+}
 
-    let mut iter = batch.into_iter();
-    let ship = iter
-        .next()
-        .context("missing get_ship_state reply")?
-        .context("get_ship_state failed")?;
-    let shell = iter
-        .next()
-        .context("missing get_shell_status reply")?
-        .context("get_shell_status failed")?;
-    let vitals = iter
-        .next()
-        .context("missing get_vitals reply")?
-        .context("get_vitals failed")?;
-    let ships = iter
-        .next()
-        .context("missing list_ships reply")?
-        .context("list_ships failed")?;
-
-    see_surroundings(client, [ship, shell, vitals, ships], None, limits).await
+/// What [`read_safety_snapshot`] reads, with the calls `also` in the same batch: the snapshot, the ship's state and the
+/// ships listed as the game told them, and the replies to `also` in their order.
+pub(crate) async fn read_safety_snapshot_with(
+    client: &mut impl GhostClient,
+    limits: &SafetyLimits,
+    also: &[(&str, Value)],
+) -> Result<(SafetySnapshot, [Value; 2], Vec<Result<Value>>)> {
+    let mut calls =
+        vec![("get_ship_state", json!({})), ("get_shell_status", json!({})), ("get_vitals", json!({})), ("list_ships", json!({}))];
+    calls.extend(also.iter().cloned());
+    let mut replies = client.call_batch(&calls).await.context("reading safety snapshot")?.into_iter();
+    let mut next = |name: &str| -> Result<Value> {
+        replies.next().with_context(|| format!("missing {name} reply"))?.with_context(|| format!("{name} failed"))
+    };
+    let (ship, shell, vitals, ships) = (next("get_ship_state")?, next("get_shell_status")?, next("get_vitals")?, next("list_ships")?);
+    let told = [ship.clone(), ships.clone()];
+    let snap = see_surroundings(client, [ship, shell, vitals, ships], None, limits).await?;
+    Ok((snap, told, replies.collect()))
 }
 
 /// How fast a Leap started now would carry the ship away from others, in m/s on average, for a ship with

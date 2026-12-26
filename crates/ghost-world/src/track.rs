@@ -36,18 +36,24 @@ impl Course {
     /// ship's place then, the oldest first. `None` where they are too few or too near in time to tell.
     pub fn through(looks: &[(f64, Vec3)]) -> Option<Self> {
         let &(at_s, _) = looks.last()?;
-        let part = &looks[looks.partition_point(|(time_s, _)| at_s - time_s > WINDOW_S)..];
+        let part = window(looks);
         let (middle_s, middle, velocity) = line(part, LINE_LOOKS)?;
         let straight = Self { at_s, place: add(middle, scale(velocity, at_s - middle_s)), velocity, turns: [0.0; 3] };
         let half = part.len() / 2;
         let halves = line(&part[..=half], (2, 0.0)).zip(line(&part[half..], (2, 0.0)));
-        let turns = halves.filter(|_| line(part, TURN_LOOKS).is_some()).and_then(|((older_s, _, older), (newer_s, _, newer))| {
+        let turns = halves.filter(|_| Self::tells_turn(looks)).and_then(|((older_s, _, older), (newer_s, _, newer))| {
             let axis = cross(older, newer);
             let slow = norm(older).min(norm(newer)) < TURNS_FROM_MPS;
             (!slow && norm(axis) > 0.0 && newer_s > older_s)
                 .then(|| scale(axis, norm(axis).atan2(dot(older, newer)) / (newer_s - older_s) / norm(axis)))
         });
         Some(turns.and_then(|turns| circle(part, turns)).unwrap_or(straight))
+    }
+
+    /// Whether the looks of the last [`WINDOW_S`] of `looks` are enough to tell a turn, so that a course through them that
+    /// goes straight on was seen to.
+    pub fn tells_turn(looks: &[(f64, Vec3)]) -> bool {
+        line(window(looks), TURN_LOOKS).is_some()
     }
 
     /// How the ship moves `seconds` after the newest look.
@@ -122,6 +128,12 @@ fn circle(looks: &[(f64, Vec3)], turns: Vec3) -> Option<Course> {
     let in_plane = |z: Complex| add(scale(across, z.0 / det), scale(aside, z.1 / det));
     let place = add(in_plane(z0), add(middle, scale(climbs, at_s - middle_s)));
     Some(Course { at_s, place, velocity: add(in_plane(u), climbs), turns })
+}
+
+/// The looks of the last [`WINDOW_S`] of `looks`.
+fn window(looks: &[(f64, Vec3)]) -> &[(f64, Vec3)] {
+    let at_s = looks.last().map_or(0.0, |&(at_s, _)| at_s);
+    &looks[looks.partition_point(|(time_s, _)| at_s - time_s > WINDOW_S)..]
 }
 
 /// The straight line that comes nearest to `looks`: the middle of their times, the place there, and the velocity. `None`
@@ -199,9 +211,10 @@ mod tests {
         assert!(Course::through(&looks[looks.len() - 2..]).is_none());
         // Three looks 0.6 s apart from the first to the last.
         assert!(Course::through(&looks[looks.len() - 4..]).is_none());
-        // Five looks 0.8 s apart tell a line, but no turn yet.
+        // Five looks 0.8 s apart tell a line, but no turn yet, and seven 1.2 s apart a turn.
         let course = Course::through(&looks[looks.len() - 5..]).unwrap();
         assert_eq!(course.turns, [0.0; 3]);
+        assert!(!Course::tells_turn(&looks[looks.len() - 5..]) && Course::tells_turn(&looks[looks.len() - 7..]));
         // Looks older than the window before the newest do not count.
         let mut late = looks.clone();
         late.push((5.0, [0.0, 0.0, 0.0]));
