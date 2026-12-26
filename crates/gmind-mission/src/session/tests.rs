@@ -10,9 +10,10 @@ use crate::exec::hunter_game::GameHunter;
 use ghost_world::hunter::HunterShip;
 use crate::exec::leap::ACROSS_THE_NOSE;
 use crate::exec::leap_game::{
-    Change, Changes, Corruption, LeapGame, PRINTER_ID, RAILGUN_ID, Refiner, RepairUnit, SECOND_RAILGUN_ID, SYS_A, SYS_B, Shield,
-    heard, listen,
+    Change, Changes, Corruption, FuelStock, LeapGame, PRINTER_ID, RAILGUN_ID, Refiner, RepairUnit, SECOND_RAILGUN_ID,
+    SYS_A, SYS_B, Shield, heard, listen,
 };
+use crate::fuel::RECIPE_FIELD_FUEL_ID;
 use crate::mission::{Mission, declared};
 use crate::overlay::LocalOverlay;
 use crate::plan::{ExecutionPlan, apply_plan, build_plan};
@@ -7905,5 +7906,105 @@ async fn a_stack_run_begins_nothing_when_a_mission_may_not_fly_or_the_ship_is_in
         let error = format!("{:#}", report.unwrap_err());
         assert!(error.contains(why) && game.flown_from.is_empty(), "{tag}: {error}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn keep_ready_kg_prints_oxidiser_and_fuel_up_to_target_and_tops_up_missing_tank_at_rest() {
+    let (dir, (mut game, _)) = (temp_dir("keep_ready_rest"), game_at_rest());
+    let overlay = dir.join("overlay.toml");
+    std::fs::write(
+        &overlay,
+        "[fuel]\nhome_system_id = 30000001\nreturn_casts_in_home = 1\nper_cast_fuel_kg = 170.0\nkeep_ready_kg = 2500.0\n",
+    )
+    .unwrap();
+    game.fuel_kg = 900.0;
+    game.tank_kg = 1498.4; // missing ~598 kg (>= 500 kg tank)
+    {
+        let mut p = game.printer.borrow_mut();
+        p.job_s = Some(5.0);
+        p.is_for_emergencies = true;
+        p.stock = Some(FuelStock { dfuel_kg: 0.0, oxidiser: 0.0, organics_kg: 1000.0, water_kg: 1200.0 });
+    }
+    let (_, _) = Box::pin(watch_session(&mut game, &dir, 260, Some(overlay))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let p = game.printer.borrow();
+    let stock = p.stock.as_ref().unwrap();
+    // Prints r73 (1 run) then r300 (5 runs = 942.9 kg) then r300 (4 runs = 754.3 kg) -> >= 2500 kg ready, then stops.
+    assert_eq!(p.recipes, vec![73, 300, 300], "recipes: {:?}, runs: {:?}", p.recipes, p.runs);
+    assert_eq!(p.runs, vec![1, 5, 4], "runs: {:?}", p.runs);
+    assert!(game.fuel_kg + stock.dfuel_kg >= 2500.0, "ready={}", game.fuel_kg + stock.dfuel_kg);
+    // Whole tank missing at rest triggers auto-refuel from the printed D-Fuel.
+    assert!(game.fuel_kg > 1400.0, "expected tank top-up at rest, fuel_kg={}", game.fuel_kg);
+}
+
+#[tokio::test(start_paused = true)]
+async fn keep_ready_kg_lets_mission_craft_go_first_and_preserves_its_inputs() {
+    let (dir, (mut game, _)) = (temp_dir("keep_ready_mission_first"), game_at_rest());
+    let overlay = dir.join("overlay.toml");
+    std::fs::write(
+        &overlay,
+        "[fuel]\nhome_system_id = 30000001\nreturn_casts_in_home = 1\nper_cast_fuel_kg = 170.0\nkeep_ready_kg = 3000.0\n",
+    )
+    .unwrap();
+    game.fuel_kg = 1200.0; // above preemptive trigger (370 kg), not missing a whole tank
+    {
+        let mut p = game.printer.borrow_mut();
+        p.job_s = Some(5.0);
+        p.is_for_emergencies = true;
+        // 400 kg Organics aboard: mission needs 3 * 100 = 300 kg, leaving only 100 kg (1 run of r300) for stock.
+        p.stock = Some(FuelStock { dfuel_kg: 0.0, oxidiser: 45.0, organics_kg: 400.0, water_kg: 0.0 });
+    }
+    game.mock.set_default(
+        "list_recipes",
+        json!({"recipes": [{
+            "recipe_id": 77,
+            "name": "MissionPart",
+            "inputs_per_run": [
+                {"name": "Combustible", "per_run": 100.0, "stacks": [{"type_name": "Organics", "quantity": 400.0}]}
+            ]
+        }]}),
+    );
+    let mission = json!([{"do": "craft", "module": "Emergency Printer", "recipe_id": 77, "runs": 3}]).to_string();
+    put_all_on_stack(&dir, &[("part", mission)]);
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 90, Some(overlay))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let p = game.printer.borrow();
+    // Mission recipe 77 runs FIRST; fuel stock uses only the leftover 100 kg Organics (1 run of r300).
+    assert_eq!(p.recipes, vec![77, 300], "recipes: {:?}, runs: {:?}", p.recipes, p.runs);
+    assert_eq!(p.runs, vec![3, 1], "runs: {:?}", p.runs);
+    assert_eq!(named(&log, "goal_error"), Vec::<Value>::new());
+}
+
+#[tokio::test(start_paused = true)]
+async fn keep_ready_kg_prints_fuel_beside_a_waiting_cast_step() {
+    for (tag, with_keep_ready) in [("without_keep_ready", false), ("with_keep_ready", true)] {
+        let (dir, (mut game, _)) = (temp_dir(tag), game_at_rest());
+        game.fit_cast_gear();
+        let overlay = dir.join("overlay.toml");
+        let extra = if with_keep_ready { "keep_ready_kg = 2500.0\n" } else { "" };
+        std::fs::write(
+            &overlay,
+            format!("[fuel]\nhome_system_id = 30000001\nreturn_casts_in_home = 1\nper_cast_fuel_kg = 170.0\n{extra}"),
+        )
+        .unwrap();
+        game.fuel_kg = 1200.0; // above preemptive trigger (370 kg), not missing a whole tank
+        {
+            let mut p = game.printer.borrow_mut();
+            p.job_s = Some(5.0);
+            p.is_for_emergencies = true;
+            p.stock = Some(FuelStock { dfuel_kg: 0.0, oxidiser: 45.0, organics_kg: 500.0, water_kg: 0.0 });
+        }
+        let cast = json!([{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]).to_string();
+        put_all_on_stack(&dir, &[("trip", cast)]);
+        let (_, _) = Box::pin(watch_session(&mut game, &dir, 75, Some(overlay))).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = game.printer.borrow();
+        if with_keep_ready {
+            assert!(!p.started.is_empty() && p.recipes.contains(&300), "{tag}: {p:?}");
+            assert!(p.fuel_kg > 0.0, "{tag}: expected D-Fuel printed beside cast, {p:?}");
+        } else {
+            assert!(p.started.is_empty(), "{tag}: should not print without keep_ready_kg, {p:?}");
+        }
     }
 }

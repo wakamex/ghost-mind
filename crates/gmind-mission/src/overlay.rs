@@ -604,8 +604,10 @@ pub fn starter_overlay_toml() -> &'static str {
      # \"Iron sulfide\" = 5000\n\
      \n\
      # The daemon tells `reserve_low` once when the ship has less fuel than this, with what it can make of its hold.\n\
+     # `keep_ready_kg` keeps that much ready fuel (tanks and hold together) printed in the background.\n\
      # [fuel]\n\
      # reserve_kg = 2000.0\n\
+     # keep_ready_kg = 3000.0\n\
      \n\
      # [[pilot_profiles]]\n\
      # name = \"Example Pilot\"\n\

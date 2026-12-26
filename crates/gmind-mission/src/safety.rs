@@ -9,7 +9,7 @@ use crate::duel::DuelPolicy;
 use crate::exec::repair::repaired_in_s;
 use crate::exec::shell::just_inoculated;
 use crate::friends::{Partner, know_tribe, set_friends_apart};
-use crate::fuel::tank_fuel_kg;
+use crate::fuel::{missing_whole_tank, tank_fuel_kg};
 use crate::group_fire::{self, Arms, Company, Exposure, Stronger};
 use crate::overlay::{AvoidZone, LocalOverlay, PilotProfile, PilotThreatAction};
 use crate::raid::{self, Raid, Target};
@@ -730,6 +730,9 @@ pub struct SafetySnapshot {
     /// Fuel in the bays, in kg. `None` for a moment after the pilot has boarded the ship, until the game
     /// tells it.
     pub fuel: Option<f64>,
+    /// Whether the online fuel tanks are short by at least one whole tank's capacity.
+    #[serde(default)]
+    pub fuel_missing_tank: bool,
     /// How fast a Leap started now would carry the ship away from others, in m/s on average. `None` while none can start,
     /// and where nobody around made it matter.
     pub leap_out_mps: Option<f64>,
@@ -2409,6 +2412,7 @@ pub fn snapshot_from_values(
         capacitor: vitals["capacitor"].as_f64().unwrap_or(0.0),
         capacitor_capacity: vitals["capacitor_capacity"].as_f64().unwrap_or(0.0),
         fuel: tank_fuel_kg(vitals),
+        fuel_missing_tank: missing_whole_tank(vitals),
         leap_out_mps: None,
         since_landing_s: None,
         danger: None,

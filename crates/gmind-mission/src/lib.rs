@@ -14,6 +14,7 @@ pub mod duel;
 pub mod exec;
 mod friends;
 pub mod fuel;
+mod fuel_print;
 pub mod group_fire;
 pub mod guard;
 pub mod lint;

@@ -545,7 +545,7 @@ impl ActiveGoal {
     }
 
     /// The steps of its mission.
-    fn steps(&self) -> &[GoalKind] {
+    pub(crate) fn steps(&self) -> &[GoalKind] {
         match &self.goal {
             GoalKind::Sequence { steps, .. } => steps,
             step => std::slice::from_ref(step),
@@ -2271,7 +2271,7 @@ pub(crate) fn book_craft(
 ) {
     let goal_id = &order.goal_id;
     let module_of = |key: &str| find_slot(slots, key).map(|slot| slot.module_id.clone());
-    let (module, now_is, what, told) = match &order.command {
+    let (module, now_is, now_recipe, what, told) = match &order.command {
         ShipCommand::StartCraft { machine_key, recipe_id, runs, .. } => {
             state.active_jobs.insert(machine_key.clone(), *recipe_id);
             let started = found["runs"].as_f64().map_or(*runs, |started| started as u32);
@@ -2280,7 +2280,7 @@ pub(crate) fn book_craft(
                 (*batch_started, *rest) = (true, runs.saturating_sub(started));
             }
             let told = json!({"goal_id": goal_id, "machine": machine_key, "recipe_id": recipe_id, "runs": started});
-            (module_of(machine_key), IndustryJobState::Running, "craft_started", told)
+            (module_of(machine_key), IndustryJobState::Running, Some(*recipe_id), "craft_started", told)
         }
         ShipCommand::CollectCraft { machine_key, recipe_id, .. } => {
             state.active_jobs.remove(machine_key);
@@ -2295,12 +2295,13 @@ pub(crate) fn book_craft(
                 }
             }
             let told = json!({"goal_id": goal_id, "machine": machine_key, "recipe_id": recipe_id});
-            (module, IndustryJobState::Idle, "crafted", told)
+            (module, IndustryJobState::Idle, None, "crafted", told)
         }
         _ => return,
     };
     for slot in slots.values_mut().filter(|slot| Some(&slot.module_id) == module.as_ref()) {
         slot.state = now_is.clone();
+        slot.recipe_id = now_recipe;
     }
     if let Some(sink) = &options.log {
         sink.write("decision", what, told);
@@ -2337,6 +2338,9 @@ pub(crate) fn book_jobs_gone(
             count_batch(craft);
         }
     }
+    state.active_jobs.retain(|key, _| {
+        find_slot(slots, key).is_none_or(|slot| slot.state != IndustryJobState::Idle)
+    });
 }
 
 /// How far the step that a goal is at had come when it was last interrupted.
@@ -3601,6 +3605,7 @@ pub(crate) mod tests {
             capacitor: 200.0,
             capacitor_capacity: 250.0,
             fuel: Some(400.0),
+            fuel_missing_tank: false,
             danger: None,
             stronger: Vec::new(),
             stranded: false,
@@ -3842,6 +3847,7 @@ pub(crate) mod tests {
             capacitor: 200.0,
             capacitor_capacity: 257.0,
             fuel: Some(400.0),
+            fuel_missing_tank: false,
             danger: None,
             stronger: Vec::new(),
             stranded: false,

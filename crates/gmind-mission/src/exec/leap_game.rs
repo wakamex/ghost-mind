@@ -46,7 +46,10 @@ use crate::exec::cast::FORMS_S;
 use crate::exec::gun_game::{Gun, Npc};
 use crate::exec::hunter_game::GameHunter;
 use crate::exec::laid_cast;
-use crate::fuel::{FIELD_FUEL_OUTPUT_KG_PER_RUN, RECIPE_FIELD_FUEL_ID};
+use crate::fuel::{
+    FIELD_FUEL_COMBUSTIBLE_KG_PER_RUN, FIELD_FUEL_OUTPUT_KG_PER_RUN, FIELD_FUEL_OXIDISER_PER_RUN,
+    OXIDISER_ELECTROLYSIS_KG_PER_RUN, OXIDISER_OUTPUT_UNITS_PER_RUN, RECIPE_FIELD_FUEL_ID, RECIPE_OXIDISER_ID,
+};
 use anyhow::{Result, anyhow, bail, ensure};
 use ghost_world::flight::{Flyer, Held, Keys, Moving};
 use ghost_world::safety_filter::point_to_segment_distance;
@@ -223,6 +226,15 @@ const JOB_TOLD_S: f64 = 0.3;
 /// How many stacks the game's server merges a second.
 pub(crate) const MERGES_PER_S: f64 = 20.0;
 
+/// Fuel inputs and output tracked in the simulated hold for multi-job Emergency Printer tests.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct FuelStock {
+    pub dfuel_kg: f64,
+    pub oxidiser: f64,
+    pub organics_kg: f64,
+    pub water_kg: f64,
+}
+
 /// The printer of a ship, and the jobs it was given.
 #[derive(Debug, Default)]
 pub(crate) struct Printer {
@@ -244,10 +256,13 @@ pub(crate) struct Printer {
     job: Option<(u64, f64)>,
     /// When each job was ordered, with how many runs, and when its output was.
     pub started: Vec<f64>,
+    pub recipes: Vec<u64>,
     pub runs: Vec<u64>,
     pub collected: Vec<f64>,
     /// How much D-Fuel it has made, which all lies in the hold.
     pub fuel_kg: f64,
+    /// When set, `start_job` consumes inputs and `collect_output` credits outputs here, and `list_cargo` reports it.
+    pub stock: Option<FuelStock>,
 }
 
 impl Printer {
@@ -280,8 +295,35 @@ impl Printer {
                          drawn from every stack of it the job lists, and the facility caps the runs at {most})"
                     ));
                 }
-                self.job = Some((args["recipe_id"].as_u64().unwrap(), now_s + job_s));
+                let recipe_id = args["recipe_id"].as_u64().unwrap();
+                if let Some(stock) = self.stock.as_mut() {
+                    let r = runs as f64;
+                    if recipe_id == RECIPE_FIELD_FUEL_ID {
+                        let need_org = r * FIELD_FUEL_COMBUSTIBLE_KG_PER_RUN;
+                        let need_ox = r * FIELD_FUEL_OXIDISER_PER_RUN;
+                        if stock.organics_kg + 1e-6 < need_org || stock.oxidiser + 1e-6 < need_ox {
+                            return refused("NotEnoughMaterial");
+                        }
+                        stock.organics_kg = (stock.organics_kg - need_org).max(0.0);
+                        stock.oxidiser = (stock.oxidiser - need_ox).max(0.0);
+                    } else if recipe_id == RECIPE_OXIDISER_ID {
+                        let need_water = r * OXIDISER_ELECTROLYSIS_KG_PER_RUN;
+                        if stock.water_kg + 1e-6 < need_water {
+                            return refused("NotEnoughMaterial");
+                        }
+                        stock.water_kg = (stock.water_kg - need_water).max(0.0);
+                    } else {
+                        // Test mission recipe consuming 100 kg Organics per run.
+                        let need_org = r * 100.0;
+                        if stock.organics_kg + 1e-6 < need_org {
+                            return refused("NotEnoughMaterial");
+                        }
+                        stock.organics_kg = (stock.organics_kg - need_org).max(0.0);
+                    }
+                }
+                self.job = Some((recipe_id, now_s + job_s));
                 self.started.push(now_s);
+                self.recipes.push(recipe_id);
                 self.runs.push(runs);
                 Some(Ok(json!({"started": true, "runs": runs as f64})))
             }
@@ -292,8 +334,17 @@ impl Printer {
                 let Some((recipe_id, _)) = self.job.take_if(|(_, done_s)| now_s >= *done_s) else {
                     return refused("The job is not done");
                 };
+                let last_runs = self.runs[self.runs.len() - 1] as f64;
                 if recipe_id == RECIPE_FIELD_FUEL_ID {
-                    self.fuel_kg += self.runs[self.runs.len() - 1] as f64 * FIELD_FUEL_OUTPUT_KG_PER_RUN;
+                    let made = last_runs * FIELD_FUEL_OUTPUT_KG_PER_RUN;
+                    self.fuel_kg += made;
+                    if let Some(stock) = self.stock.as_mut() {
+                        stock.dfuel_kg += made;
+                    }
+                } else if recipe_id == RECIPE_OXIDISER_ID
+                    && let Some(stock) = self.stock.as_mut()
+                {
+                    stock.oxidiser += last_runs * OXIDISER_OUTPUT_UNITS_PER_RUN;
                 }
                 self.collected.push(now_s);
                 if self.loses.is_some_and(|loses| loses(self.collected.len() - 1)) {
@@ -2258,6 +2309,32 @@ impl LeapGame {
                 {"id": 30_000_003, "name": "SYS-B2", "stargate_jumps": 1},
                 {"id": SYS_B, "name": "SYS-B", "stargate_jumps": self.laid.by_gates.then_some(1)}
             ]}),
+            "list_cargo" if self.printer.borrow().stock.is_some() => {
+                let p = self.printer.borrow();
+                let s = p.stock.as_ref().unwrap();
+                let mut items = Vec::new();
+                if s.dfuel_kg > 0.0 {
+                    items.push(json!({"item_id": 5_003, "type_name": "D-Fuel", "type_id": 98666, "is_fuel": true, "quantity": s.dfuel_kg}));
+                }
+                if s.oxidiser > 0.0 {
+                    items.push(json!({"item_id": 5_004, "type_name": "Oxidiser", "type_id": 98215, "quantity": s.oxidiser}));
+                }
+                if s.organics_kg > 0.0 {
+                    items.push(json!({"item_id": 5_005, "type_name": "Organics", "type_id": 96697, "quantity": s.organics_kg}));
+                }
+                if s.water_kg > 0.0 {
+                    items.push(json!({"item_id": 5_006, "type_name": "Water", "type_id": 96717, "quantity": s.water_kg}));
+                }
+                json!({"items": items})
+            }
+            "refuel" if self.printer.borrow().stock.as_ref().is_some_and(|s| s.dfuel_kg > 0.0) => {
+                let mut p = self.printer.borrow_mut();
+                let s = p.stock.as_mut().unwrap();
+                let amount = s.dfuel_kg.min(self.stack_kg).min((self.tank_kg - self.fuel_kg).max(0.0));
+                self.fuel_kg += amount;
+                s.dfuel_kg -= amount;
+                json!({"loads": 1, "amount": amount})
+            }
             "list_cargo" if self.hold_kg > 0.0 => {
                 let stack_kg = self.hold_kg.min(self.stack_kg);
                 json!({"items": [{"item_id": 5_003, "type_name": "D-Fuel", "quantity": stack_kg}]})
@@ -3089,7 +3166,7 @@ impl LeapGame {
             let stack = json!({"item_id": 9_001, "type_name": "Debris", "quantity": debris, "volume": 0.15});
             hold["items"].as_array_mut().unwrap().push(stack);
         }
-        let printed_kg = self.printer.borrow().fuel_kg;
+        let printed_kg = if self.printer.borrow().stock.is_none() { self.printer.borrow().fuel_kg } else { 0.0 };
         if let (Ok(hold), "list_cargo", 1.0..) = (&mut told, command, printed_kg) {
             let stack = json!({"item_id": 9_002, "type_name": "D-Fuel", "type_id": 98667, "quantity": printed_kg});
             hold["items"].as_array_mut().unwrap().push(stack);

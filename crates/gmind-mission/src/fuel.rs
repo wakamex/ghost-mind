@@ -98,6 +98,10 @@ pub struct FuelPolicy {
     /// hold. `reserve_low` tells once when it has less.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserve_kg: Option<f64>,
+    /// Ready fuel (kg, tanks and hold together) that the daemon prints toward while the Emergency Printer is free and
+    /// inputs are aboard, also beside flights. Without it only pre-emptive printing below 1.5x the trip home runs.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "non_negative_option_f64")]
+    pub keep_ready_kg: Option<f64>,
     /// Fallback per-cast fuel estimate (kg, default 170 kg) used when a live quote is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub per_cast_fuel_kg: Option<f64>,
@@ -112,6 +116,20 @@ pub struct FuelPolicy {
     pub bingo_enforce: Option<bool>,
 }
 
+/// Rejects negative or non-finite values when parsing an optional mass or threshold.
+fn non_negative_option_f64<'de, D>(deserializer: D) -> std::result::Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<f64>::deserialize(deserializer)?;
+    if let Some(kg) = value
+        && (!kg.is_finite() || kg < 0.0)
+    {
+        return Err(serde::de::Error::custom(format!("expected a finite non-negative number, got {kg}")));
+    }
+    Ok(value)
+}
+
 /// The fuel (kg) in the tanks that feed the engine, by the answer to `get_vitals`. For about a second after some casts
 /// the game tells 0 of it, although the tanks that it lists are not empty, or lists none.
 pub(crate) fn tank_fuel_kg(vitals: &Value) -> Option<f64> {
@@ -120,6 +138,26 @@ pub(crate) fn tank_fuel_kg(vitals: &Value) -> Option<f64> {
     let online = tanks.iter().filter(|tank| tank["online"] != false);
     let held_kg = online.filter_map(|tank| tank["fuel"].as_f64()).sum();
     (!tanks.is_empty()).then_some(held_kg)
+}
+
+/// Whether the online fuel tanks are short by at least one whole tank's capacity, by `get_vitals`.
+pub(crate) fn missing_whole_tank(vitals: &Value) -> bool {
+    let Some(held_kg) = tank_fuel_kg(vitals) else { return false };
+    if let Some(tanks) = vitals["fuel_tanks"].as_array() {
+        let online: Vec<f64> = tanks
+            .iter()
+            .filter(|tank| tank["online"] != false)
+            .filter_map(|tank| tank["capacity"].as_f64().filter(|cap| cap.is_finite() && *cap > 0.0))
+            .collect();
+        let Some(one_tank_kg) = online.iter().copied().reduce(f64::min) else { return false };
+        let cap_kg: f64 = online.iter().sum();
+        return cap_kg - held_kg >= one_tank_kg;
+    }
+    let Some(cap_kg) = vitals["fuel_capacity"].as_f64().filter(|cap| cap.is_finite() && *cap > 0.0) else {
+        return false;
+    };
+    let one_tank_kg = cap_kg.min(500.0);
+    cap_kg - held_kg >= one_tank_kg
 }
 
 impl FuelPolicy {
@@ -137,6 +175,10 @@ impl FuelPolicy {
 
     pub fn effective_reserve_kg(&self) -> f64 {
         self.reserve_kg.unwrap_or(DEFAULT_RESERVE_KG)
+    }
+
+    pub fn effective_keep_ready_kg(&self) -> Option<f64> {
+        self.keep_ready_kg.filter(|kg| kg.is_finite() && *kg > 0.0)
     }
 
     pub fn effective_auto_print(&self) -> bool {
@@ -282,6 +324,51 @@ pub struct FuelHeadroom {
     pub recommended_print: Option<PreemptivePrintAction>,
 }
 
+impl FuelHeadroom {
+    /// Recommends the next Emergency Printer job (`r300` Field Fuel, or one `r73` Oxidiser run when
+    /// Oxidiser is below one `r300` run) to bring ready fuel up to `target_kg`.
+    pub fn print_up_to(&self, target_kg: f64) -> Option<PreemptivePrintAction> {
+        if !target_kg.is_finite() || self.ready_fuel_kg >= target_kg {
+            return None;
+        }
+        let combustible_max_job_runs = self
+            .combustible_by_type
+            .values()
+            .map(|qty| (qty / FIELD_FUEL_COMBUSTIBLE_KG_PER_RUN).floor().max(0.0) as u32)
+            .max()
+            .unwrap_or(0);
+        if combustible_max_job_runs == 0 {
+            return None;
+        }
+        let oxidiser_direct_runs = (self.oxidiser_units / FIELD_FUEL_OXIDISER_PER_RUN)
+            .floor()
+            .max(0.0) as u32;
+        let deficit_kg = (target_kg - self.ready_fuel_kg).max(FIELD_FUEL_OUTPUT_KG_PER_RUN);
+        let desired_r300 = (deficit_kg / FIELD_FUEL_OUTPUT_KG_PER_RUN)
+            .ceil()
+            .clamp(1.0, f64::from(FIELD_FUEL_MAX_RUNS_PER_JOB)) as u32;
+        if oxidiser_direct_runs >= 1 {
+            let runs = desired_r300
+                .min(oxidiser_direct_runs)
+                .min(combustible_max_job_runs)
+                .min(FIELD_FUEL_MAX_RUNS_PER_JOB);
+            return Some(PreemptivePrintAction::StartFieldFuel { runs });
+        }
+        let electrolysis_max_job_runs = self
+            .electrolysis_by_type
+            .values()
+            .map(|qty| (qty / OXIDISER_ELECTROLYSIS_KG_PER_RUN).floor().max(0.0) as u32)
+            .max()
+            .unwrap_or(0);
+        if electrolysis_max_job_runs >= 1 {
+            // One r73 run yields 100 Oxidiser (enough for 11 r300 runs) while capping at <= 5 runs.
+            let runs = 1u32.min(electrolysis_max_job_runs).min(OXIDISER_MAX_RUNS_PER_JOB);
+            return Some(PreemptivePrintAction::StartOxidiser { runs });
+        }
+        None
+    }
+}
+
 fn match_named_type(
     item: &Value,
     table: &[(u64, &'static str)],
@@ -355,22 +442,17 @@ pub fn compute_fuel_headroom(
     let combustible_kg: f64 = combustible_by_type.values().sum();
     let electrolysis_kg: f64 = electrolysis_by_type.values().sum();
 
-    // One material per input: sum integer runs available per distinct material type, and track the
-    // largest single-job run count (capped at 5) from any one material type.
+    // One material per input: sum integer runs available per distinct material type.
     let mut combustible_total_runs = 0u32;
-    let mut combustible_max_job_runs = 0u32;
     for &qty in combustible_by_type.values() {
         let runs = (qty / FIELD_FUEL_COMBUSTIBLE_KG_PER_RUN).floor().max(0.0) as u32;
         combustible_total_runs = combustible_total_runs.saturating_add(runs);
-        combustible_max_job_runs = combustible_max_job_runs.max(runs);
     }
 
     let mut electrolysis_total_runs = 0u32;
-    let mut electrolysis_max_job_runs = 0u32;
     for &qty in electrolysis_by_type.values() {
         let runs = (qty / OXIDISER_ELECTROLYSIS_KG_PER_RUN).floor().max(0.0) as u32;
         electrolysis_total_runs = electrolysis_total_runs.saturating_add(runs);
-        electrolysis_max_job_runs = electrolysis_max_job_runs.max(runs);
     }
 
     let oxidiser_direct_runs = (oxidiser_units / FIELD_FUEL_OXIDISER_PER_RUN)
@@ -403,34 +485,7 @@ pub fn compute_fuel_headroom(
     let below_bingo = total_fuel_kg < bingo_floor_kg;
     let below_preemptive_threshold = ready_fuel_kg < preemptive_trigger_kg;
 
-    let recommended_print = if below_preemptive_threshold {
-        let deficit_kg = (preemptive_trigger_kg - ready_fuel_kg).max(FIELD_FUEL_OUTPUT_KG_PER_RUN);
-        let desired_r300 = (deficit_kg / FIELD_FUEL_OUTPUT_KG_PER_RUN)
-            .ceil()
-            .clamp(1.0, f64::from(FIELD_FUEL_MAX_RUNS_PER_JOB)) as u32;
-        if oxidiser_direct_runs >= 1 && combustible_max_job_runs >= 1 {
-            let runs = desired_r300
-                .min(oxidiser_direct_runs)
-                .min(combustible_max_job_runs)
-                .min(FIELD_FUEL_MAX_RUNS_PER_JOB);
-            Some(PreemptivePrintAction::StartFieldFuel { runs })
-        } else if oxidiser_direct_runs == 0
-            && combustible_max_job_runs >= 1
-            && electrolysis_max_job_runs >= 1
-        {
-            // One r73 run yields 100 Oxidiser (enough for 11 r300 runs) while capping at <= 5 runs.
-            let runs = 1u32
-                .min(electrolysis_max_job_runs)
-                .min(OXIDISER_MAX_RUNS_PER_JOB);
-            Some(PreemptivePrintAction::StartOxidiser { runs })
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    FuelHeadroom {
+    let mut headroom = FuelHeadroom {
         bay_fuel_kg,
         cargo_dfuel_kg,
         ready_fuel_kg,
@@ -457,8 +512,10 @@ pub fn compute_fuel_headroom(
         casts_above_bingo,
         below_bingo,
         below_preemptive_threshold,
-        recommended_print,
-    }
+        recommended_print: None,
+    };
+    headroom.recommended_print = headroom.print_up_to(preemptive_trigger_kg);
+    headroom
 }
 
 /// How the reason begins why a cast is refused that would leave too little fuel for the way home.
@@ -620,6 +677,48 @@ mod tests {
         let cargo_ok = json!({"items": [{"type_name": "D-Fuel", "quantity": 650.0, "is_fuel": true}]});
         let hr_ok = compute_fuel_headroom(550.0, Some(&cargo_ok), 170.0, 4, 200.0);
         assert!(check_bingo_fuel_for_cast(&hr_ok, 170.0, "site-12").is_ok());
+    }
+
+    #[test]
+    fn keep_ready_kg_rejects_negative_and_non_finite_values_and_plans_up_to_target() {
+        for bad in ["-1.0", "nan", "inf", "-inf"] {
+            let parsed: Result<FuelPolicy, _> = toml::from_str(&format!("keep_ready_kg = {bad}\n"));
+            assert!(parsed.is_err(), "{bad} should be refused");
+        }
+        let ok: FuelPolicy = toml::from_str("keep_ready_kg = 3000.0\n").unwrap();
+        assert_eq!(ok.effective_keep_ready_kg(), Some(3000.0));
+        let off: FuelPolicy = toml::from_str("keep_ready_kg = 0.0\n").unwrap();
+        assert_eq!(off.effective_keep_ready_kg(), None);
+
+        let cargo = json!({
+            "items": [
+                {"type_name": "D-Fuel", "quantity": 1200.0, "is_fuel": true},
+                {"type_name": "Oxidiser", "quantity": 45.0},
+                {"type_name": "Organics", "quantity": 600.0}
+            ]
+        });
+        let hr = compute_fuel_headroom(500.0, Some(&cargo), 170.0, 1, 200.0);
+        // Ready = 1700 kg, above preemptive trigger (370 kg), but short of keep_ready_kg (3000 kg) by 1300 kg -> 5 runs.
+        assert_eq!(hr.recommended_print, None);
+        assert_eq!(hr.print_up_to(3000.0), Some(PreemptivePrintAction::StartFieldFuel { runs: 5 }));
+        // Short by 180 kg -> 1 run; at or above target -> None.
+        assert_eq!(hr.print_up_to(1880.0), Some(PreemptivePrintAction::StartFieldFuel { runs: 1 }));
+        assert_eq!(hr.print_up_to(1700.0), None);
+    }
+
+    #[test]
+    fn missing_whole_tank_checks_online_tank_capacities() {
+        let tank = |cap: f64, kg: f64, online: bool| json!({"capacity": cap, "fuel": kg, "online": online});
+        for (vitals, missing) in [
+            (json!({"fuel": 1100.0, "fuel_tanks": [tank(499.5, 499.5, true), tank(499.5, 499.5, true), tank(499.5, 101.0, true)]}), false),
+            (json!({"fuel": 990.0, "fuel_tanks": [tank(499.5, 499.5, true), tank(499.5, 490.5, true), tank(499.5, 0.0, true)]}), true),
+            (json!({"fuel": 499.5, "fuel_tanks": [tank(499.5, 499.5, true), tank(499.5, 0.0, false)]}), false),
+            (json!({"fuel": 0.0, "fuel_tanks": []}), false),
+            (json!({"fuel": 950.0, "fuel_capacity": 1498.4}), true),
+            (json!({"fuel": 1100.0, "fuel_capacity": 1498.4}), false),
+        ] {
+            assert_eq!(missing_whole_tank(&vitals), missing, "{vitals}");
+        }
     }
 
     #[test]

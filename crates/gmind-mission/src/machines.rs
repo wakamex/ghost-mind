@@ -12,6 +12,8 @@ use crate::arbiter::{
 use crate::daemon::{DaemonStatus, EventSignals, now_ms};
 use crate::exec::dock::{free_room_m3, room_needed_m3};
 use crate::exec::pace::Refusals;
+use crate::fuel::compute_fuel_headroom;
+use crate::fuel_print::{FUEL_PRINT, RecipeCache, ensure_mission_recipes, fuel_printing};
 use crate::refine::{REFINING, REFUSED_FOR, refining};
 use crate::runner::RunOptions;
 use crate::safety::{SafetySnapshot, read_safety_snapshot};
@@ -48,7 +50,11 @@ pub(crate) struct MachineWork<'a> {
     pub world: &'a ArbiterWorld,
     /// Whether the daemon wants the Emergency Printer for fuel.
     pub wants_fuel: bool,
-    /// What the game has refused to refine.
+    /// Whether this loop is the daemon (not a one-shot `gmind run`), so background fuel stock runs.
+    pub daemon: bool,
+    /// Cached mission craft recipes so stock fuel printing preserves their inputs.
+    pub recipes: &'a mut RecipeCache,
+    /// What the game has refused to refine or print.
     pub refusals: &'a mut Refusals,
     pub options: &'a RunOptions,
     pub signals: &'a EventSignals,
@@ -76,8 +82,8 @@ impl MachineWork<'_> {
     /// or loses meanwhile counts at once, but for the step's own goal.
     pub async fn beside<T>(self, step: impl Future<Output = T>, other: Option<&impl GhostClient>) -> Flown<T> {
         let Self {
-            state, failures, slots, stack, status, mut outcome, flying, world, wants_fuel, refusals, options, signals,
-            stacks,
+            state, failures, slots, stack, status, mut outcome, flying, world, wants_fuel, daemon, recipes, refusals,
+            options, signals, stacks,
         } = self;
         let mut step = pin!(step);
         // The step looks out for other ships itself, and a job goes on wherever the ship goes.
@@ -88,16 +94,23 @@ impl MachineWork<'_> {
         let _ = timeout(Duration::ZERO, signals.feed.next(&mut seen, &[])).await;
         let (mut under_way, mut look_at) = (None::<UnderWay>, Instant::now());
         let throws_out = state.goals.iter().any(|goal| goal.id == flying && goal.throws_out());
-        let (mut refines, mut last_free_m3) = (false, None);
+        let keeps_fuel = daemon
+            && options.overlay.fuel.effective_auto_print()
+            && options.overlay.fuel.effective_keep_ready_kg().is_some();
+        let (mut refines, mut stocks_fuel, mut last_free_m3) = (false, false, None);
         let ended = loop {
             let may_refine = refusals.waits_for_room(REFINING) || refusals.allow(REFINING, REFUSED_FOR, last_free_m3);
             let is_time = throws_out && signals.only_waits() && may_refine;
+            let may_fuel = refusals.waits_for_room(FUEL_PRINT) || refusals.allow(FUEL_PRINT, REFUSED_FOR, last_free_m3);
+            let is_fuel_time = keeps_fuel && signals.only_waits() && may_fuel;
             // Something can have come aboard since the last time.
-            if is_time && !refines {
+            if (is_time && !refines) || (is_fuel_time && !stocks_fuel) {
                 look_at = Instant::now();
             }
-            refines = is_time;
-            let is_wanted = under_way.is_none() && !attacked && (refines || state.goals.iter().any(needs_only_a_machine));
+            (refines, stocks_fuel) = (is_time, is_fuel_time);
+            let is_wanted = under_way.is_none()
+                && !attacked
+                && (refines || stocks_fuel || state.goals.iter().any(needs_only_a_machine));
             let is_due = async {
                 sleep_until(look_at).await;
                 // Only the step changes this, and whenever the step goes on, this is looked at again.
@@ -131,8 +144,8 @@ impl MachineWork<'_> {
                             }
                             book_craft(state, slots, &win, &found, options);
                             failures.remove(&win.goal_id);
-                            if win.goal_id == REFINING {
-                                refusals.forget(REFINING);
+                            if matches!(win.goal_id.as_str(), REFINING | FUEL_PRINT) {
+                                refusals.forget(&win.goal_id);
                             }
                         }
                         Err(error) => {
@@ -141,13 +154,13 @@ impl MachineWork<'_> {
                                 let what = json!({"goal_id": win.goal_id, "error": text});
                                 sink.write("decision", "craft_refused", what);
                             }
-                            if win.goal_id == REFINING {
+                            if matches!(win.goal_id.as_str(), REFINING | FUEL_PRINT) {
                                 let needs = matches!(win.command, ShipCommand::CollectCraft { .. })
                                     .then(|| room_needed_m3(&text))
                                     .flatten();
                                 match needs {
-                                    Some(needs_m3) => refusals.note_room(REFINING, needs_m3, last_free_m3),
-                                    None => refusals.note(REFINING),
+                                    Some(needs_m3) => refusals.note_room(&win.goal_id, needs_m3, last_free_m3),
+                                    None => refusals.note(&win.goal_id),
                                 }
                                 if !state.goals.iter().any(needs_only_a_machine) {
                                     let _ = state.save();
@@ -178,10 +191,10 @@ impl MachineWork<'_> {
             let looked = tokio::select! {
                 biased;
                 ended = &mut step => break ended,
-                looked = look_at_machines(other, refines, options) => looked,
+                looked = look_at_machines(other, refines || stocks_fuel, options) => looked,
             };
             look_at = Instant::now() + LOOK_AGAIN;
-            let Some((client, now, hold, snap)) = looked else {
+            let Some((mut client, now, hold, snap)) = looked else {
                 let goals = state.goals.iter().filter(|goal| needs_only_a_machine(goal));
                 refused.extend(goals.map(|goal| (goal.id.clone(), Instant::now())));
                 continue;
@@ -196,8 +209,10 @@ impl MachineWork<'_> {
             }
             let (mut orders, mut finished) = (Vec::new(), Vec::new());
             // The step may have gone on during the look.
-            if refines && signals.only_waits() {
+            if (refines || stocks_fuel) && signals.only_waits() {
                 last_free_m3 = free_room_m3(&hold);
+            }
+            if refines && signals.only_waits() {
                 let mut wanted = refining(state, slots, &hold);
                 for order in &wanted {
                     if !matches!(order.command, ShipCommand::CollectCraft { .. }) {
@@ -205,7 +220,27 @@ impl MachineWork<'_> {
                     }
                 }
                 wanted.retain(|_| refusals.allow(REFINING, REFUSED_FOR, last_free_m3));
-                orders = wanted;
+                orders.extend(wanted);
+            }
+            if stocks_fuel && signals.only_waits() && let Some(fuel_kg) = snap.fuel {
+                ensure_mission_recipes(&mut client, state, slots, &hold, recipes).await;
+                let policy = &options.overlay.fuel;
+                let casts = policy.estimate_return_casts(snap.solar_system_id, snap.position, false);
+                let headroom = compute_fuel_headroom(
+                    fuel_kg,
+                    Some(&hold),
+                    policy.effective_per_cast_kg(),
+                    casts,
+                    policy.effective_escape_reserve_kg(),
+                );
+                if let Some(order) = fuel_printing(state, slots, fuel_kg, &hold, &headroom, policy, recipes, true) {
+                    if !matches!(order.command, ShipCommand::CollectCraft { .. }) {
+                        refusals.forget_room(FUEL_PRINT);
+                    }
+                    if refusals.allow(FUEL_PRINT, REFUSED_FOR, last_free_m3) {
+                        orders.push(order);
+                    }
+                }
             }
             for (idx, goal) in state.goals.iter_mut().enumerate() {
                 let told = match &mut outcome {

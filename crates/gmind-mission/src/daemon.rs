@@ -3538,6 +3538,7 @@ mod tests {
                 capacitor: 250.0,
                 capacitor_capacity: 257.0,
                 fuel: Some(500.0),
+                fuel_missing_tank: false,
                 danger: None,
                 stronger: vec![],
                 stranded: false,
