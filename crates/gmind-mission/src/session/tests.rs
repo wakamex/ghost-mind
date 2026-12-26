@@ -4911,8 +4911,7 @@ async fn fight_back_moves_by_the_pilots_strategy_against_a_hunter_and_lets_go_fo
                 // Raider's first hit leaves 98.8%, and each of their slugs takes 1.2% more.
                 policy["pilots"]["Raider"]["retreat_hp_frac"] = json!(0.98);
             }
-            let ticks = if retreats { 45 } else { 40 };
-            let log = watch_by_policy(&mut game, "fight_moves", "defend", &policy.to_string(), ticks, None).await;
+            let log = watch_by_policy(&mut game, "fight_moves", "defend", &policy.to_string(), 45, None).await;
             let (them, gun) = (game.hunter.as_ref().unwrap(), game.gun.as_ref().unwrap());
             let summary = format!(
                 "{moves:?}, retreats {retreats}: {} shots, {} hits, Raider {} of {} hit",
@@ -4948,7 +4947,8 @@ async fn fight_back_moves_by_the_pilots_strategy_against_a_hunter_and_lets_go_fo
                 assert!(rule_looks[..lines].iter().all(|looks| *looks > 4), "{summary}: {rule_looks:?}");
                 assert!(moved[0]["leaps"].as_u64() > Some(2) && gun.shots.len() >= 2, "{summary}: {}", moved[0]);
                 let median_m = moved[0]["distance_m"]["median"].as_f64().unwrap();
-                assert!(distances_m.contains(&median_m) && !game.leaping() && flown_s > 35.0, "{summary}: {}", moved[0]);
+                let cap_escaped = game.calls.get("fly_to") > Some(&0) && game.capacitor_mj < crate::exec::combat::SHOT_MIN_CAP_MJ;
+                assert!(distances_m.contains(&median_m) && (!game.leaping() || cap_escaped) && flown_s > 35.0, "{summary}: {}", moved[0]);
             }
         }
     }

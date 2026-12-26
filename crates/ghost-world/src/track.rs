@@ -19,6 +19,10 @@ const LINE_LOOKS: (usize, f64) = (3, 0.8);
 const TURN_LOOKS: (usize, f64) = (4, 1.2);
 /// A line slower than this tells no turn.
 const TURNS_FROM_MPS: f64 = 1.0;
+/// Maximum fit residual tolerated before trimming older pre-maneuver looks: at least 25 m or 50 ms of travel
+/// (2x typical 25 ms tick jitter).
+const FIT_RESIDUAL_MIN_M: f64 = 25.0;
+const FIT_RESIDUAL_S: f64 = 0.05;
 
 /// How a ship moves by the looks at it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -33,15 +37,42 @@ pub struct Course {
 
 impl Course {
     /// The course through the looks of the last [`WINDOW_S`] of `looks`, each the time of its tick in seconds and the
-    /// ship's place then, the oldest first. `None` where they are too few or too near in time to tell.
+    /// ship's place then, the oldest first. `None` where they are too few or too near in time to tell. When a sharp
+    /// heading or speed change (such as a fast weave flip, dodge reversal, or the end of a Leap) causes at least two looks
+    /// to violate the fit tolerance, older looks are trimmed down to the longest recent suffix that fits cleanly while
+    /// keeping [`TURN_LOOKS`] whenever the full window spanned [`TURN_LOOKS`] (preserving [`Self::tells_turn`]). Falls
+    /// back to the full window when no suffix fits within tolerance, and leaves slow targets below the 25 m floor untouched.
     pub fn through(looks: &[(f64, Vec3)]) -> Option<Self> {
-        let &(at_s, _) = looks.last()?;
         let part = window(looks);
+        let full = Self::fit(part)?;
+        let tol = |course: &Self| FIT_RESIDUAL_MIN_M.max(FIT_RESIDUAL_S * norm(course.velocity));
+        // Require at least two looks to exceed tolerance so a single-tick poll/lag outlier cannot trigger over-trimming.
+        if second_max_residual(&full, part) <= tol(&full) {
+            return Some(full);
+        }
+        let least = if line(part, TURN_LOOKS).is_some() { TURN_LOOKS } else { LINE_LOOKS };
+        for start in 1..part.len().saturating_sub(least.0 - 1) {
+            let sub = &part[start..];
+            if line(sub, least).is_none() {
+                break;
+            }
+            let Some(cand) = Self::fit(sub) else {
+                break;
+            };
+            if max_residual(&cand, sub) <= tol(&cand) {
+                return Some(cand);
+            }
+        }
+        Some(full)
+    }
+
+    fn fit(part: &[(f64, Vec3)]) -> Option<Self> {
+        let &(at_s, _) = part.last()?;
         let (middle_s, middle, velocity) = line(part, LINE_LOOKS)?;
         let straight = Self { at_s, place: add(middle, scale(velocity, at_s - middle_s)), velocity, turns: [0.0; 3] };
         let half = part.len() / 2;
         let halves = line(&part[..=half], (2, 0.0)).zip(line(&part[half..], (2, 0.0)));
-        let turns = halves.filter(|_| Self::tells_turn(looks)).and_then(|((older_s, _, older), (newer_s, _, newer))| {
+        let turns = halves.filter(|_| line(part, TURN_LOOKS).is_some()).and_then(|((older_s, _, older), (newer_s, _, newer))| {
             let axis = cross(older, newer);
             let slow = norm(older).min(norm(newer)) < TURNS_FROM_MPS;
             (!slow && norm(axis) > 0.0 && newer_s > older_s)
@@ -128,6 +159,25 @@ fn circle(looks: &[(f64, Vec3)], turns: Vec3) -> Option<Course> {
     let in_plane = |z: Complex| add(scale(across, z.0 / det), scale(aside, z.1 / det));
     let place = add(in_plane(z0), add(middle, scale(climbs, at_s - middle_s)));
     Some(Course { at_s, place, velocity: add(in_plane(u), climbs), turns })
+}
+
+/// Largest position residual between `course` and the looks it was fit to.
+fn max_residual(course: &Course, looks: &[(f64, Vec3)]) -> f64 {
+    looks.iter().map(|&(time_s, place)| norm(sub(place, course.place_after(time_s - course.at_s)))).fold(0.0, f64::max)
+}
+
+/// Second-largest position residual between `course` and `looks` (0.0 with fewer than two looks).
+fn second_max_residual(course: &Course, looks: &[(f64, Vec3)]) -> f64 {
+    let (mut first, mut second) = (0.0_f64, 0.0_f64);
+    for &(time_s, place) in looks {
+        let err = norm(sub(place, course.place_after(time_s - course.at_s)));
+        if err >= first {
+            (first, second) = (err, first);
+        } else if err > second {
+            second = err;
+        }
+    }
+    second
 }
 
 /// The looks of the last [`WINDOW_S`] of `looks`.
@@ -227,5 +277,84 @@ mod tests {
         let course = Course::through(&looks).unwrap();
         assert_eq!((course.velocity, course.turns), ([0.0; 3], [0.0; 3]));
         assert_eq!(course.place_after(4.0), [7.0, 8.0, 9.0]);
+    }
+
+    #[test]
+    fn a_sudden_maneuver_trims_pre_maneuver_looks_without_degrading_jittered_circles_or_single_outliers() {
+        // 1. Steady fast circle (10 km radius, 7 km/s) with 25 ms and 50 ms jitter must keep full-window accuracy.
+        for jitter_s in [0.025, 0.050] {
+            let looks = circling(10_000.0, 7_000.0, 0.2, 3.0, jitter_s);
+            let course = Course::through(&looks).unwrap();
+            let rate: f64 = 7_000.0 / 10_000.0;
+            let ahead = [10_000.0 * (rate * 4.0).cos(), 10_000.0 * (rate * 4.0).sin(), 0.0];
+            let off_m = norm(sub(course.place_after(4.0), ahead));
+            assert!(off_m < 100.0, "jitter {jitter_s} s: expected < 100 m at 4 s, got {off_m:.1} m ({course:?})");
+            assert!((norm(course.turns) - rate).abs() < 0.03 * rate, "jitter {jitter_s} s: {course:?}");
+        }
+
+        // 2. Single 100 ms (700 m) poll/tick outlier on the newest look of a steady 7 km/s line must not trigger trimming
+        //    or blow up 4 s lead.
+        let mut glitch: Vec<_> = (-15..=0)
+            .map(|step| {
+                let t = f64::from(step) * 0.2;
+                (t, [7_000.0 * t, 0.0, 0.0])
+            })
+            .collect();
+        glitch.last_mut().unwrap().0 += 0.100;
+        let full = Course::fit(window(&glitch)).unwrap();
+        let chosen = Course::through(&glitch).unwrap();
+        assert_eq!(chosen, full, "single late outlier must keep full-window fit");
+        let off_m = norm(sub(chosen.place_after(4.0), [7_000.0 * 4.0, 0.0, 0.0]));
+        assert!(off_m < 600.0, "single late outlier blew up 4 s lead to {off_m:.1} m");
+
+        // 3. Sudden 180-degree dodge reversal 1.2 s before the newest look (with 25 ms tick jitter) trims cleanly and
+        //    preserves TURN_LOOKS / tells_turn.
+        let reversal = |t: f64| if t <= -1.2 { [0.0, 1_500.0 * (t + 1.2), 0.0] } else { [0.0, -1_500.0 * (t + 1.2), 0.0] };
+        let looks: Vec<_> = (-15..=0)
+            .map(|step| {
+                let t = f64::from(step) * 0.2;
+                (t + 0.025 * (f64::from(step) * 2.39).sin(), reversal(t))
+            })
+            .collect();
+        assert!(Course::tells_turn(&looks));
+        let course = Course::through(&looks).unwrap();
+        let off_m = norm(sub(course.place_after(2.0), reversal(2.0)));
+        assert!(off_m < 80.0, "expected < 80 m after reversal, got {off_m:.1} m ({course:?})");
+
+        // 4. Sudden 20-degree weave flip 1.2 s before the newest look.
+        let weave = |t: f64| {
+            let ang = if t <= -1.2 { 20.0_f64.to_radians() } else { -20.0_f64.to_radians() };
+            [1_000.0 * ang.cos() * (t + 1.2), 1_000.0 * ang.sin() * (t + 1.2), 0.0]
+        };
+        let looks: Vec<_> = (-15..=0)
+            .map(|step| {
+                let t = f64::from(step) * 0.2;
+                (t + 0.025 * (f64::from(step) * 2.39).sin(), weave(t))
+            })
+            .collect();
+        let course = Course::through(&looks).unwrap();
+        let off_m = norm(sub(course.place_after(2.0), weave(2.0)));
+        assert!(off_m < 60.0, "expected < 60 m after weave flip, got {off_m:.1} m ({course:?})");
+
+        // 5. Leap-end to coast transition 1.4 s before the newest look improves over the untrimmed 3 s fit.
+        let leap_end = |t: f64| {
+            if t <= -1.4 {
+                [3_000.0 * (t + 1.4), 0.0, 0.0]
+            } else {
+                let dt = t + 1.4;
+                [3_000.0 * 4.6 * (1.0 - (-dt / 4.6).exp()), 0.0, 0.0]
+            }
+        };
+        let looks: Vec<_> = (-15..=0)
+            .map(|step| {
+                let t = f64::from(step) * 0.2;
+                (t + 0.025 * (f64::from(step) * 2.39).sin(), leap_end(t))
+            })
+            .collect();
+        let orig = Course::fit(window(&looks)).unwrap();
+        let trimmed = Course::through(&looks).unwrap();
+        let orig_err = norm(sub(orig.place_after(2.0), leap_end(2.0)));
+        let trim_err = norm(sub(trimmed.place_after(2.0), leap_end(2.0)));
+        assert!(trim_err < orig_err, "expected trimmed {trim_err:.1} m < untrimmed {orig_err:.1} m");
     }
 }
