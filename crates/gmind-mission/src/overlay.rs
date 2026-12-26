@@ -11,6 +11,7 @@ use crate::group_fire::Arms;
 use crate::resolve::{norm, sub};
 use crate::safety::{NearbyShipSummary, SafetyLimits, SafetySnapshot};
 use anyhow::{Context, Result};
+use ghost_world::safety_filter::point_to_segment_distance;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -21,7 +22,7 @@ use std::time::SystemTime;
 /// File beside the overlay file that says what other players shoot with. See [`Arms`].
 pub const WEAPONS_FILE: &str = "gmind-weapons.json";
 
-/// One private avoid zone (for example a known hostile camp or kill zone).
+/// One private avoid zone (for example a known hostile camp or kill zone), or a place that stops slugs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AvoidZone {
@@ -171,6 +172,14 @@ pub struct LocalOverlay {
     pub keep: Keep,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_zones: Vec<AvoidZone>,
+    /// Places at rest that stop slugs although no look shows them, each a sphere in a system, until
+    /// `slug_blockers_until_s`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slug_blockers: Vec<AvoidZone>,
+    /// The Unix time in seconds from which `slug_blockers` no longer hold, such as that of the next server restart,
+    /// after which they may be gone. Without it they hold until the file drops them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug_blockers_until_s: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_pilots: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -215,6 +224,17 @@ pub(crate) fn avoided(zones: &[AvoidZone], solar_system_id: u64, point: [f64; 3]
 }
 
 impl LocalOverlay {
+    /// The first of the `slug_blockers` in the system `solar_system_id` that the line from `from` to `to` passes
+    /// through, while they hold at `now_ms`.
+    pub(crate) fn slug_blocker(&self, solar_system_id: u64, from: [f64; 3], to: [f64; 3], now_ms: u64) -> Option<&AvoidZone> {
+        if self.slug_blockers_until_s.is_some_and(|until_s| now_ms / 1_000 >= until_s) {
+            return None;
+        }
+        self.slug_blockers.iter().find(|zone| {
+            zone.solar_system_id.is_none_or(|id| id == solar_system_id) && point_to_segment_distance(zone.position, from, to) <= zone.radius_m
+        })
+    }
+
     /// Applies the overlay to `base` limits. Can only tighten limits, never loosen them, but for the pilots it calls
     /// friends.
     pub fn tighten_limits(&self, mut base: SafetyLimits) -> SafetyLimits {
@@ -580,6 +600,20 @@ mod tests {
         assert!(slip.contains("`keep` names \"Nickel iron\", which no ship throws out"), "{slip}");
         let starter = starter_overlay_toml().replace("# [keep]\n# Nickel-iron", "[keep]\nNickel-iron");
         assert_eq!(toml::from_str::<LocalOverlay>(&starter).unwrap().keep.to_string(), "Nickel-iron:94000");
+    }
+
+    #[test]
+    fn a_slug_blocker_stands_in_the_lines_through_it_in_its_system_until_its_time() {
+        let text = "slug_blockers_until_s = 2000\n[[slug_blockers]]\nname = \"Wall\"\nsolar_system_id = 7\nposition = [0, 7000, 0]\nradius_m = 1000\n";
+        let read: LocalOverlay = toml::from_str(text).unwrap();
+        assert_eq!(toml::from_str::<LocalOverlay>(&toml::to_string(&read).unwrap()).unwrap(), read);
+        let stops = |system: u64, to: [f64; 3], now_s: u64| read.slug_blocker(system, [0.0; 3], to, now_s * 1_000).map(|zone| zone.name.as_str());
+        assert_eq!(stops(7, [0.0, 14_000.0, 0.0], 1_999), Some("Wall"));
+        // Past its edge, short of it, in another system, and once its time is over.
+        assert_eq!(stops(7, [2_100.0, 14_000.0, 0.0], 1_999), None);
+        assert_eq!(stops(7, [0.0, 5_900.0, 0.0], 1_999), None);
+        assert_eq!(stops(8, [0.0, 14_000.0, 0.0], 1_999), None);
+        assert_eq!(stops(7, [0.0, 14_000.0, 0.0], 2_000), None);
     }
 
     #[test]

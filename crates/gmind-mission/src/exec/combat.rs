@@ -448,6 +448,8 @@ struct Sight {
     bearing: [Value; 3],
     /// How far the target's hull reaches from its centre.
     target_radius_m: f64,
+    /// The system that the ship is in.
+    solar_system_id: Option<u64>,
     /// The time constant with which the ship slows down as it coasts.
     coast_tau_s: f64,
 }
@@ -883,6 +885,10 @@ impl Drill<'_> {
                 continue;
             }
             let ball_id = self.target.as_ref().map_or(Value::Null, |target| target["ball_id"].clone());
+            if let Some(what) = slug_blocker(&sight, ctx.options) {
+                self.block(ball_id, what, ctx);
+                continue;
+            }
             if let Some(what) = blocker(client, &ball_id, norm(sub(sight.target, sight.ship))).await {
                 self.block(ball_id, what, ctx);
                 continue;
@@ -1330,6 +1336,9 @@ impl Drill<'_> {
         let (sin, cos) = ROUND_DEG.to_radians().sin_cos();
         let point = add(centre, add(scale(from, cos), scale(way, norm(from) * sin)));
         ctx.options.check_destination(system.unwrap_or(0), point).map_err(|why| format!("{why:#}"))?;
+        if let Some(zone) = ctx.options.overlay.slug_blocker(system.unwrap_or(0), point, centre, now_ms()) {
+            return Err(format!("\"{}\", which stops slugs, stands in the line from there", zone.name));
+        }
         match self.crowd_near(client, here, point).await {
             Some((why, _)) => Err(why),
             None => Ok((way, point)),
@@ -1391,10 +1400,12 @@ impl Drill<'_> {
             let point = add(*there, scale(way, back_m));
             let off_m = |(_, place): &&(&Value, Vec3)| norm(sub(*place, point));
             let nearest = others.iter().filter(|other| off_m(other) <= near_m).min_by(|a, b| off_m(a).total_cmp(&off_m(b)));
-            let why = match (nearest, ctx.options.check_destination(system, point)) {
-                (Some(other), _) => format!("{} stands {:.1} km from where it would shoot from", label(other.0), off_m(&other) / 1000.0),
-                (None, Err(why)) => format!("{why:#}"),
-                (None, Ok(())) => {
+            let stopper = ctx.options.overlay.slug_blocker(system, point, *there, now_ms());
+            let why = match (nearest, ctx.options.check_destination(system, point), stopper) {
+                (Some(other), _, _) => format!("{} stands {:.1} km from where it would shoot from", label(other.0), off_m(&other) / 1000.0),
+                (None, Err(why), _) => format!("{why:#}"),
+                (None, Ok(()), Some(zone)) => format!("\"{}\", which stops slugs, stands in the line from there", zone.name),
+                (None, Ok(()), None) => {
                     let (id, kind) = (&target["ball_id"], &target["type_name"]);
                     let why = json!({"target_ball_id": id, "type_name": kind, "from_m": from_m.round(), "apart_m": apart_m.round()});
                     ctx.options.log_decision("drill_moves_up", why);
@@ -2210,6 +2221,7 @@ impl Track {
             course,
             bearing: ["ahead", "right", "up"].map(|axis| way[axis].clone()),
             target_radius_m: way["centre_distance"].as_f64().zip(way["distance"].as_f64()).map_or(0.0, |(centre_m, m)| centre_m - m),
+            solar_system_id: state["solar_system_id"].as_u64(),
             coast_tau_s: self.coast_tau_s.unwrap_or(COAST_TAU_S),
         })
     }
@@ -2362,6 +2374,12 @@ async fn line_is_clear(client: &mut impl GhostClient, ship: Vec3, ways: &[(Vec3,
     ways.iter().all(|way| check_beam_corridor(way.0, way.1, None, &players).clear)
 }
 
+/// Which place of the overlay that stops slugs stands in the line from the ship to the target by `sight`, in words.
+fn slug_blocker(sight: &Sight, options: &RunOptions) -> Option<String> {
+    let zone = options.overlay.slug_blocker(sight.solar_system_id?, sight.ship, sight.target, now_ms())?;
+    Some(format!("\"{}\", which stops slugs", zone.name))
+}
+
 /// What blocks the line from the ship to the object `ball_id`, `range_m` away, where the game's thin look toward it meets
 /// another hull first: what that is and how far away, or `None` where nothing does or the look fails. The look reaches
 /// only as far as the object's centre, so that what stands behind it holds nothing.
@@ -2497,6 +2515,9 @@ async fn fire_back(
     };
     if (aim.lead_s - LAUNCH_S) * DEFAULT_SLUG_SPEED_MPS > SLUG_REACH_M {
         return not_now("the target is beyond the reach of a slug");
+    }
+    if let Some(what) = slug_blocker(sight, options) {
+        return not_now(&format!("line blocked by {what}"));
     }
     if let Some(what) = blocker(client, &json!(target), norm(sub(sight.target, sight.ship))).await {
         return not_now(&format!("line blocked by {what}"));
@@ -2862,7 +2883,7 @@ mod tests {
     async fn the_lead_meets_a_target_that_goes_round_where_its_circle_takes_it() {
         let course = Course { at_s: 0.0, place: [0.0, 14_000.0, 0.0], velocity: [400.0, 0.0, 0.0], turns: [0.0, 0.0, 0.1] };
         let (at, ship, bearing) = (Instant::now(), [0.0; 3], Default::default());
-        let sight = Sight { at, ship, ship_velocity: [0.0; 3], target: course.place, course: Some(course), bearing, target_radius_m: 0.0, coast_tau_s: COAST_TAU_S };
+        let sight = Sight { at, ship, ship_velocity: [0.0; 3], target: course.place, course: Some(course), bearing, target_radius_m: 0.0, solar_system_id: None, coast_tau_s: COAST_TAU_S };
         let aim = aim_after(&sight, 8_000.0, 0.05).unwrap();
         let closest_m = (500..40_000)
             .map(|step| f64::from(step) * 1e-4)
@@ -3431,6 +3452,24 @@ mod tests {
         // The cast quote along the line saw nothing in the way either.
         let quoted = decisions(&log, "drill_line_quoted");
         assert_eq!((&quoted[0]["target_ball_id"], &quoted[0]["arrival"], &quoted[0]["in_doubt"]), (&json!("npc-1"), &json!(1.0), &json!(false)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_fires_no_slug_through_a_slug_blocker_of_the_overlay_while_it_holds() {
+        // It stands in the line to the nearer target.
+        let wall = (add(SHIP, [0.0, 7_000.0, 0.0]), 1_000.0);
+        for (until_s, first) in [(None, "npc-2"), (Some(1), "npc-1")] {
+            let mut game = weak(range(&[[0.0, 14_000.0, 0.0], [0.0, 0.0, 16_000.0]]));
+            let blocker = AvoidZone { name: "Wall".into(), solar_system_id: None, position: wall.0, radius_m: wall.1 };
+            let overlay = LocalOverlay { slug_blockers: vec![blocker], slug_blockers_until_s: until_s, ..LocalOverlay::default() };
+            let (out, shots, log) = drill_and_log(&mut game, json!({"max_kills": 1}), RunOptions::by(overlay)).await;
+            assert_eq!(out.unwrap()["ended"], "enough targets destroyed");
+            assert_eq!((&shots[0]["target_ball_id"], &shots[0]["hit"]), (&json!(first), &json!(true)), "{until_s:?}: {shots:?}");
+            let blocked = decisions(&log, "drill_line_blocked");
+            let by: Vec<_> = blocked.iter().map(|left| (left["target_ball_id"].clone(), left["by"].clone())).collect();
+            let wanted = if until_s.is_none() { vec![(json!("npc-1"), json!("\"Wall\", which stops slugs"))] } else { vec![] };
+            assert_eq!(by, wanted, "{until_s:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -4420,7 +4459,7 @@ mod tests {
             let (ship, ship_velocity, target) = (game.position, game.velocity, game.npcs[0].from);
             let (at, bearing, coast_tau_s) = (Instant::now(), Default::default(), COAST_TAU_S);
             let course = Some(Course { at_s: 0.0, place: target, velocity: [0.0; 3], turns: [0.0; 3] });
-            let sight = Sight { at, ship, ship_velocity, target, course, bearing, target_radius_m: 0.0, coast_tau_s };
+            let sight = Sight { at, ship, ship_velocity, target, course, bearing, target_radius_m: 0.0, solar_system_id: None, coast_tau_s };
             let (muzzle, end) = way_after(&sight, aim_after(&sight, 8_000.0, 0.05).unwrap().to, 8_000.0, 1.5);
             let out = add(muzzle, scale(normalize(sub(end, muzzle)).unwrap(), 8_000.0));
             game.players[0].1 = if game.time_s < 8.0 { out } else { add(SHIP, [0.0, -40_000.0, 0.0]) };

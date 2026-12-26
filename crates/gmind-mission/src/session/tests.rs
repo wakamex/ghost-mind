@@ -4359,6 +4359,19 @@ async fn fight_back_holds_fire_while_a_rock_stands_between_and_not_for_one_behin
 }
 
 #[tokio::test(start_paused = true)]
+async fn fight_back_holds_fire_while_a_slug_blocker_of_the_overlay_stands_between() {
+    let mut game = attacked("fire_weapon", [0.0; 3]);
+    let beside = temp_dir("slug_blocker_policy");
+    let (policy, overlay) = (beside.join("policy.json"), beside.join("overlay.toml"));
+    std::fs::write(&policy, fight_policy(0.05, 3_600)).unwrap();
+    let wall = "[[slug_blockers]]\nname = \"Wall\"\nposition = [500000, 0, 11000]\nradius_m = 3000\n";
+    std::fs::write(&overlay, format!("when_attacked = \"defend\"\nduel_policy_path = {policy:?}\n{wall}")).unwrap();
+    let (_, log) = watch_game_with(&mut game, "slug_blocker", 30, None, Some(overlay)).await;
+    let _ = std::fs::remove_dir_all(&beside);
+    assert!(game.gun.as_ref().unwrap().shots.is_empty() && named(&log, "fight_shot").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn fight_back_fires_past_an_npc_that_the_game_lists_for_a_while_without_details() {
     let mut game = attacked("fire_weapon", [0.0; 3]);
     // Behind the attacker, on the line of fire.
