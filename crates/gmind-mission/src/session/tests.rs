@@ -4778,6 +4778,49 @@ async fn the_gun_goes_off_again_a_while_after_no_player_could_attack() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn every_gun_goes_off_once_the_ship_has_rested_and_those_come_on_again_together_for_a_player() {
+    // Two Railguns that the pilot has left on, while the ship rests with nobody near it, until Raider comes at 330 s.
+    let mut game = gun_off(f64::INFINITY);
+    game.gun.as_mut().unwrap().online_s = 0.0;
+    game.second_gun = Some(Gun { id: SECOND_RAILGUN_ID, online_s: 0.0, loaded: 20, ..Gun::default() });
+    game.players.clear();
+    let comes: Change = |game| {
+        for gun in [&game.gun, &game.second_gun] {
+            let offline_s = gun.as_ref().unwrap().offline_s;
+            assert!((300.0..312.0).contains(&offline_s), "offline after {offline_s:.1} s");
+        }
+        game.players = vec![("Raider", [500_000.0, 0.0, 22_000.0], [0.0; 3])];
+    };
+    game.later = vec![(330.0, comes)];
+    let log = watch_fight(&mut game, "guns_rest", 3_600, 345).await;
+    let switches = named(&log, "gun_power");
+    let told: Vec<_> = switches.iter().map(|switch| (&switch["online"], &switch["guns"], switch["reason"].as_str().unwrap())).collect();
+    let rested = "the ship has rested for 5 min with nobody who could attack it";
+    let comes = r#""Raider" 22.0 km away could attack the ship"#;
+    assert_eq!(told, [(&json!(false), &json!(2), rested), (&json!(true), &json!(2), comes)], "{switches:?}");
+    for gun in [&game.gun, &game.second_gun] {
+        let gun = gun.as_ref().unwrap();
+        assert!((330.0..334.0).contains(&gun.online_s) && gun.offline_s.is_infinite(), "online after {:.1} s", gun.online_s);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_with_a_drill_to_fly_switches_on_the_guns_that_are_off() {
+    let mut game = gun_off(f64::INFINITY);
+    game.players.clear();
+    game.second_gun = Some(Gun { id: SECOND_RAILGUN_ID, online_s: f64::INFINITY, loaded: 20, ..Gun::default() });
+    let mission = json!([{"do": "wait", "seconds": 20}, {"do": "kite_drill", "max_shots": 2}]).to_string();
+    let log = watch_fight_by(&mut game, "drill_guns", "defend", 0.05, 3_600, 10, Some(&mission)).await;
+    let switches = named(&log, "gun_power");
+    let first = switches.first().map(|switch| (&switch["online"], &switch["guns"], switch["reason"].as_str().unwrap()));
+    assert_eq!(first, Some((&json!(true), &json!(2), "a mission flies a drill")), "{switches:?}");
+    for gun in [&game.gun, &game.second_gun] {
+        let online_s = gun.as_ref().unwrap().online_s;
+        assert!(online_s < 5.0, "online after {online_s:.1} s");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_gun_stays_off_unloaded_short_of_power_or_when_the_ship_leaves() {
     for (tag, why) in [
         ("unloaded", Some("it holds no charges")),

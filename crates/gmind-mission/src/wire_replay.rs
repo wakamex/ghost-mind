@@ -414,8 +414,8 @@ fn ship_command_to_wire_calls(
         ShipCommand::SetShipPower { powered } => {
             vec![("set_ship_power", json!({"on": *powered}))]
         }
-        ShipCommand::SwitchGun { module_id, online } => {
-            vec![("set_module_online", json!({"module_id": module_id, "online": online}))]
+        ShipCommand::SwitchGun { module_ids, online } => {
+            module_ids.iter().map(|id| ("set_module_online", json!({"module_id": id, "online": online}))).collect()
         }
         ShipCommand::CastAbort => vec![("cast_abort", json!({}))],
         ShipCommand::CancelDocking => vec![("cancel_docking", json!({}))],

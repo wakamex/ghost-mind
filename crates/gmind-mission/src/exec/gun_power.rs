@@ -1,28 +1,33 @@
-//! Switches the gun on while a player could attack the ship, so that it can fight back as `when_attacked` in the overlay
-//! says, and off again once none could for a while. A pilot may keep the gun off for its power: a Railgun draws 2.61 MW,
-//! and the game takes a second or two from the order until it is online.
+//! Switches the guns on while a player could attack the ship, so that it can fight back as `when_attacked` in the
+//! overlay says, and off again once none could for a while. A pilot may keep a gun off for its power: a Railgun draws
+//! 2.61 MW, and the game takes a second or two from the order until it is online.
 //!
-//! The gun comes on only when it holds charges and the generator can feed it as well as everything else that is online,
-//! because a module that draws more than the generator has left trips the main breaker, and then the Leap is down too. It
-//! goes off only after it was switched on here, so a gun that the pilot or a mission has switched on stays on.
+//! Every gun of the kind that fights comes on, as long as it holds charges and the generator can feed it as well as
+//! everything else that is online, because a module that draws more than the generator has left trips the main breaker,
+//! and then the Leap is down too. The calm after a player switches off only the guns that were switched on here. A gun
+//! draws its power also while the ship rests, though, and the generator burns fuel for it, so once the daemon's ship has
+//! rested for [`REST`], every gun goes off, whoever switched it on. They come on again for a player who could attack, and
+//! for a mission that flies a drill.
 
 use crate::duel::WhenAttacked;
 use crate::runner::RunOptions;
 use crate::safety::SafetySnapshot;
-use ghost_world::wire::longest_weapon;
+use ghost_world::wire::weapons;
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// How long no player may have been able to attack the ship before the gun goes off again. A player at the edge of reach
-/// comes and goes from one look to the next, and every switch keeps the gun from firing for a second or two.
+/// How long no player may have been able to attack the ship before the guns go off again. A player at the edge of reach
+/// comes and goes from one look to the next, and every switch keeps a gun from firing for a second or two.
 const CALM: Duration = Duration::from_secs(30);
-/// How long after a look at the gun, or an order to it, the next one may come.
+/// How long after a look at the guns, or an order to them, the next one may come.
 const RECHECK: Duration = Duration::from_secs(10);
+/// How long the daemon's ship rests before its guns go off, and how often it looks for a gun that is on again after that.
+pub(crate) const REST: Duration = Duration::from_secs(5 * 60);
 
-/// What the ship has done with its gun for a fight that may come. The runs of one daemon share it.
+/// What the ship has done with its guns for a fight that may come. The runs of one daemon share it.
 #[derive(Debug, Default)]
 pub struct GunPower {
     state: Mutex<GunState>,
@@ -30,12 +35,16 @@ pub struct GunPower {
 
 #[derive(Debug, Default)]
 struct GunState {
-    /// When the gun was switched on here, and which module it is, until it is switched off again.
-    switched_on: Option<(Instant, Value)>,
+    /// The guns switched on here, until they are switched off again.
+    switched_on: Vec<Value>,
+    /// When a gun was last switched here, and whether on.
+    switched: Option<(Instant, bool)>,
     /// When a player could last attack the ship.
     threat: Option<Instant>,
-    /// When the gun was last looked at for that, or switched off.
+    /// When the guns were last looked at for that, or switched off.
     checked: Option<Instant>,
+    /// Since when the daemon's ship has rested, or its guns were last looked at for its rest.
+    rests_since: Option<Instant>,
 }
 
 impl GunPower {
@@ -43,28 +52,52 @@ impl GunPower {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Notes that the game has taken an order to switch the gun `module_id` on or off.
-    pub(crate) fn note(&self, module_id: &Value, online: bool) {
-        self.state().switched_on = online.then(|| (Instant::now(), module_id.clone()));
+    /// Notes that the game has taken an order to switch the guns `module_ids` on or off.
+    pub(crate) fn note(&self, module_ids: &[Value], online: bool) {
+        let mut state = self.state();
+        state.switched = Some((Instant::now(), online));
+        state.switched_on.retain(|id| !module_ids.contains(id));
+        if online {
+            state.switched_on.extend_from_slice(module_ids);
+        }
     }
 
-    /// Forgets what was done with the gun of a ship that the pilot has left.
+    /// Forgets what was done with the guns of a ship that the pilot has left.
     pub(crate) fn forget(&self) {
         *self.state() = GunState::default();
     }
 
-    /// When the gun was switched on here, while it is meant to be on still.
-    pub(crate) fn switched_on(&self) -> Option<Instant> {
-        self.state().switched_on.as_ref().map(|(at, _)| *at)
+    /// When a gun was last switched here, and whether on.
+    pub(crate) fn switched(&self) -> Option<(Instant, bool)> {
+        self.state().switched
     }
 }
 
-/// An order to switch the gun on or off, and why.
+/// An order to switch guns on or off, and why.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct GunSwitch {
-    pub module_id: Value,
+    pub module_ids: Vec<Value>,
     pub online: bool,
     pub why: String,
+}
+
+/// What the daemon's ship does that its guns are for.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Duty {
+    /// It stands still, with no escape and nobody who attacks it.
+    pub rests: bool,
+    /// A mission flies a drill still.
+    pub drills: bool,
+}
+
+/// What a look at the guns is for.
+enum Plan {
+    /// The guns that were switched on here, once no player could attack for [`CALM`] and no mission flies a drill.
+    Calm(Vec<Value>),
+    /// Every gun that is on, since the ship has rested for [`REST`].
+    Rest,
+    /// The guns of the kind that fights, for a player who could attack or else for a drill.
+    On(Option<(String, f64)>),
 }
 
 /// The nearest player who could attack the ship now, with the distance: one who locks or attacks it, or else one who could
@@ -78,69 +111,117 @@ fn threat(snap: &SafetySnapshot) -> Option<(&str, f64)> {
     aggressor.or_else(comes)
 }
 
-/// The switch that the gun needs now: on while a player could attack the ship and the overlay says to fight back, if it
-/// is loaded and the generator can feed it, and off once no player could for [`CALM`], if it was switched on here. `None`
-/// when it needs none, or cannot be switched on. It looks at the gun, or switches it off, once every [`RECHECK`] at
-/// most.
+/// The switch that the guns need now: on while a player could attack the ship and the overlay says to fight back, or the
+/// daemon's mission flies a drill, as far as they are loaded and the generator can feed them; off once neither has been
+/// so for [`CALM`], if switched on here; and for the daemon's ship, by its `duty`, every gun off once it has rested for
+/// [`REST`] with nobody who could attack. `None` when they need none, or cannot be switched on. It looks at the guns, or
+/// switches them off, once every [`RECHECK`] at most.
 pub(crate) async fn gun_switch(
     client: &mut impl GhostClient,
     snap: &SafetySnapshot,
     options: &RunOptions,
+    duty: Option<Duty>,
 ) -> Option<GunSwitch> {
     let now = Instant::now();
     let who = threat(snap).filter(|_| options.overlay.when_attacked != WhenAttacked::Leave);
-    {
+    let duty = duty.unwrap_or_default();
+    let plan = {
         let mut state = options.gun_power.state();
         if who.is_some() {
             state.threat = Some(now);
         }
+        if !duty.rests || duty.drills || threat(snap).is_some() {
+            state.rests_since = None;
+        }
+        let rests_since = *state.rests_since.get_or_insert(now);
         if state.checked.is_some_and(|at| now - at < RECHECK) {
             return None;
         }
-        if who.is_none() {
-            let is_calm = state.threat.is_none_or(|at| now - at >= CALM);
-            let module_id = state.switched_on.as_ref().filter(|_| is_calm)?.1.clone();
-            state.checked = Some(now);
-            return Some(GunSwitch { module_id, online: false, why: "no player could attack the ship".into() });
-        }
+        let is_calm = state.threat.is_none_or(|at| now - at >= CALM);
+        let plan = if who.is_some() || duty.drills {
+            Plan::On(who.map(|(name, distance_m)| (name.to_owned(), distance_m)))
+        } else if is_calm && !state.switched_on.is_empty() {
+            Plan::Calm(state.switched_on.clone())
+        } else if duty.rests && now - rests_since >= REST {
+            state.rests_since = Some(now);
+            Plan::Rest
+        } else {
+            return None;
+        };
         state.checked = Some(now);
+        plan
+    };
+    match plan {
+        Plan::Calm(module_ids) => {
+            Some(GunSwitch { module_ids, online: false, why: "no player could attack the ship, and no mission flies a drill".into() })
+        }
+        Plan::Rest => {
+            let modules = client.call("list_modules", json!({})).await.ok()?;
+            let on = weapons(&modules).into_iter().filter(|gun| gun["online"] == true);
+            let module_ids: Vec<Value> = on.map(|gun| gun["module_id"].clone()).collect();
+            let why = format!("the ship has rested for {} min with nobody who could attack it", REST.as_secs() / 60);
+            (!module_ids.is_empty()).then_some(GunSwitch { module_ids, online: false, why })
+        }
+        Plan::On(who) => switch_on(client, who).await,
     }
-    let (name, distance_m) = who?;
+}
+
+/// Switches on the guns of the kind that reaches farthest that are off, as many as the generator can feed, for a player
+/// `who` could attack, or else for a drill.
+async fn switch_on(client: &mut impl GhostClient, who: Option<(String, f64)>) -> Option<GunSwitch> {
     let asks = [("list_modules", json!({})), ("get_vitals", json!({}))];
     let mut replies = client.call_batch(&asks).await.ok()?.into_iter();
     let (modules, vitals) = (replies.next()?.ok()?, replies.next()?.ok()?);
-    let gun = longest_weapon(&modules)?;
-    if gun["online"] == true {
-        return None;
-    }
+    let fitted = weapons(&modules);
+    let kind = |gun: &Value| gun["type_name"].as_str().or_else(|| gun["name"].as_str()).map(str::to_owned);
+    let fights = kind(fitted.first()?);
+    let guns = fitted.iter().filter(|gun| kind(gun) == fights && gun["online"] != true);
     let online = modules["modules"].as_array().into_iter().flatten().filter(|module| module["online"] == true);
     let draws = online.filter_map(|module| module["power_draw"].as_f64()).fold(0.0, |sum, draw| sum + draw);
-    let used = vitals["power_load"].as_f64().map_or(draws, |load| load.max(draws));
-    let is_loaded = gun["charge"]["quantity"].as_f64().is_some_and(|charges| charges > 0.0);
-    let held = match (gun["power_draw"].as_f64(), vitals["power_output"].as_f64()) {
-        _ if !is_loaded => Some("it holds no charges".to_owned()),
-        (Some(needs), Some(output)) if used + needs <= output => None,
-        (Some(needs), Some(output)) => {
-            Some(format!("it needs {needs:.2} MW, and {used:.2} of the generator's {output:.2} MW are in use"))
+    let mut used = vitals["power_load"].as_f64().map_or(draws, |load| load.max(draws));
+    let (mut fed, mut held) = (Vec::new(), None);
+    for gun in guns {
+        let is_loaded = gun["charge"]["quantity"].as_f64().is_some_and(|charges| charges > 0.0);
+        let why = match (gun["power_draw"].as_f64(), vitals["power_output"].as_f64()) {
+            _ if !is_loaded => Some("it holds no charges".to_owned()),
+            (Some(needs), Some(output)) if used + needs <= output => {
+                used += needs;
+                None
+            }
+            (Some(needs), Some(output)) => {
+                Some(format!("it needs {needs:.2} MW, and {used:.2} of the generator's {output:.2} MW are in use"))
+            }
+            _ => Some("the game does not tell what it needs and what the generator gives".to_owned()),
+        };
+        match why {
+            None => fed.push(gun["module_id"].clone()),
+            Some(why) => drop(held.get_or_insert((gun["module_id"].clone(), why))),
         }
-        _ => Some("the game does not tell what it needs and what the generator gives".to_owned()),
-    };
-    let why = format!("\"{name}\" {:.1} km away could attack the ship", distance_m / 1_000.0);
-    if let Some(held) = held {
-        let payload = json!({"module_id": gun["module_id"], "reason": format!("{why}, but the gun stays off: {held}")});
-        client.log_change("gun_stays_off", &held, payload);
-        return None;
     }
-    Some(GunSwitch { module_id: gun["module_id"].clone(), online: true, why })
+    let why = match &who {
+        Some((name, distance_m)) => format!("\"{name}\" {:.1} km away could attack the ship", distance_m / 1_000.0),
+        None => "a mission flies a drill".to_owned(),
+    };
+    if let Some((module_id, held)) = held {
+        let payload = json!({"module_id": module_id, "reason": format!("{why}, but the gun stays off: {held}")});
+        client.log_change("gun_stays_off", &held, payload);
+    }
+    (!fed.is_empty()).then_some(GunSwitch { module_ids: fed, online: true, why })
 }
 
 /// Switches the gun as [`gun_switch`] says, for a step that has the ship.
 pub(crate) async fn power_gun(client: &mut impl GhostClient, snap: &SafetySnapshot, options: &RunOptions) {
-    let Some(switch) = gun_switch(client, snap, options).await else { return };
-    let order = json!({"module_id": switch.module_id, "online": switch.online});
-    if client.call("set_module_online", order).await.is_ok() {
-        options.gun_power.note(&switch.module_id, switch.online);
-        options.log_decision("gun_power", json!({"online": switch.online, "reason": switch.why}));
+    let Some(switch) = gun_switch(client, snap, options, None).await else { return };
+    let mut switched = Vec::new();
+    for module_id in &switch.module_ids {
+        let order = json!({"module_id": module_id, "online": switch.online});
+        if client.call("set_module_online", order).await.is_ok() {
+            switched.push(module_id.clone());
+        }
+    }
+    if !switched.is_empty() {
+        options.gun_power.note(&switched, switch.online);
+        options.log_decision("gun_power", json!({"online": switch.online, "reason": switch.why, "guns": switched.len()}));
     }
 }
 

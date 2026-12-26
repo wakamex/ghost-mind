@@ -18,8 +18,8 @@ use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, EscapeMode, EscapeTick, FUEL_PRINTER, GoalFailure, GoalKind,
     GoalTick, IndustryJobState, IndustrySlot, Outcome, ResourceSlot, ShipCommand, StackWatch,
     active_step_parked_ok, arbitrate, assess_live_duel, book_craft, book_jobs_gone, book_round, current_step, escape_needed,
-    execute_arbiter_command, fight_moves, flees_locks, flees_raiders, flies_on, goal_contains_craft, is_indoors,
-    is_safe_but_hurt, leave_lookout, log_order, mark_one_shot_goal_completed, mission_to_active_goal,
+    execute_arbiter_command, fight_moves, flees_locks, flees_raiders, flies_drill, flies_on, goal_contains_craft,
+    is_indoors, is_safe_but_hurt, leave_lookout, log_order, mark_one_shot_goal_completed, mission_to_active_goal,
     parse_industry_slots, partner, progress_of, retire, should_use_leap, spars_with, stands_raiders, want_ship,
 };
 use crate::daemon::{
@@ -34,7 +34,7 @@ use crate::exec::cast::CAUGHT_BY_OTHERS;
 use crate::exec::combat::helm::{self, Helm};
 use crate::exec::combat::{FightMoves, FightTrack, NO_TARGET, SHOT_MIN_CAP_MJ, helm_of};
 use crate::exec::fit::execute_rename_ship;
-use crate::exec::gun_power::gun_switch;
+use crate::exec::gun_power::{Duty, gun_switch};
 use crate::exec::harvest::summarize_harvest_site_snapshot;
 use crate::exec::laid_cast::LEFT_BEHIND;
 use crate::exec::leap::{LEAPING_MPS, LeapLeg, LegState};
@@ -258,8 +258,9 @@ struct Aboard {
     /// What the game has refused to [refine](crate::refine).
     refusals: Refusals,
     fuel: FuelWatch,
-    /// When the gun was switched on for a fight that may come, as of the last look for it.
-    gun_switched: Option<Instant>,
+    /// When a gun was last switched for a fight that may come or for the ship's rest, and whether on, as of the last look
+    /// for it.
+    gun_switched: Option<(Instant, bool)>,
 }
 
 /// The modules that the daemon itself works with.
@@ -1547,23 +1548,27 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.polls.forget_abilities();
     }
 
-    /// Switches the gun on while a player could attack the ship, so that it can fight back, and off again afterwards.
+    /// Switches the gun on while a player could attack the ship, so that it can fight back, and off again afterwards, and
+    /// every gun off while the ship rests.
     async fn watch_gun(&mut self, tick: &mut Tick) {
         // The weapon to fight with shows only in a look at the modules from after the switch, which takes the game a
         // moment. The switch may also have come during a step.
-        let on = self.options.gun_power.switched_on();
-        if on != self.ship.gun_switched {
-            self.ship.gun_switched = on;
+        let switched = self.options.gun_power.switched();
+        if switched != self.ship.gun_switched {
+            self.ship.gun_switched = switched;
             self.forget_modules();
-        } else if on.is_some_and(|at| at.elapsed() < GUN_SHOWS) && self.ship.fitted.weapon_id.is_none() {
+        } else if switched.is_some_and(|(at, on)| on && at.elapsed() < GUN_SHOWS) && self.ship.fitted.weapon_id.is_none() {
             self.polls.invalidate_modules();
         }
         // A Leap has to be let go of on time, and a docked ship fights nobody.
         if self.signals.needs_answers() || tick.world.ws.docked {
             return;
         }
-        let Some(switch) = gun_switch(self.client, &tick.world.snap, &self.options).await else { return };
-        let command = ShipCommand::SwitchGun { module_id: switch.module_id, online: switch.online };
+        let snap = &tick.world.snap;
+        let drills = self.state.goals.iter().any(|goal| flies_drill(&goal.goal));
+        let rests = snap.speed < CRAFT_PARKED_SPEED_MPS && !self.escape.active && snap.aggressors.is_empty();
+        let Some(switch) = gun_switch(self.client, snap, &self.options, Some(Duty { rests, drills })).await else { return };
+        let command = ShipCommand::SwitchGun { module_ids: switch.module_ids, online: switch.online };
         // Of the safety, since an escape keeps every other order off the gun, and the ship has to be able to fight
         // back where it would leave otherwise.
         let goal_id = "P0:gun".into();
@@ -2019,9 +2024,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.polls.invalidate_modules();
                 (self.ship.fitted.leap_id, self.ship.fitted.miner_id) = (None, None);
             }
-            ShipCommand::SwitchGun { module_id, online } => {
-                self.options.gun_power.note(module_id, *online);
-                options.log_decision("gun_power", json!({"online": online, "reason": win.reason}));
+            ShipCommand::SwitchGun { module_ids, online } => {
+                self.options.gun_power.note(module_ids, *online);
+                options.log_decision("gun_power", json!({"online": online, "reason": win.reason, "guns": module_ids.len()}));
             }
             ShipCommand::UseConsumable { type_name } if type_name.eq_ignore_ascii_case("Thermal Salve") => {
                 let what = json!({"goal_id": win.goal_id, "type": type_name, "reason": win.reason});

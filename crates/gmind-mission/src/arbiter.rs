@@ -163,9 +163,9 @@ pub enum ShipCommand {
         target_ball_id: String,
         weapon_module_id: Value,
     },
-    /// Switches the gun on for a fight that may come, or off again afterwards.
+    /// Switches guns on for a fight that may come, or off again afterwards.
     SwitchGun {
-        module_id: Value,
+        module_ids: Vec<Value>,
         online: bool,
     },
     /// A step of a mission that takes the ship, see `runner::execute_step`.
@@ -1631,8 +1631,10 @@ pub(crate) async fn execute_arbiter_command(
     match cmd {
         ShipCommand::Stop => client.call("stop", json!({})).await,
         ShipCommand::SetShipPower { powered } => client.call("set_ship_power", json!({"on": powered})).await,
-        ShipCommand::SwitchGun { module_id, online } => {
-            client.call("set_module_online", json!({"module_id": module_id, "online": online})).await
+        ShipCommand::SwitchGun { module_ids, online } => {
+            let orders: Vec<_> = module_ids.iter().map(|id| ("set_module_online", json!({"module_id": id, "online": online}))).collect();
+            let answers = client.call_batch(&orders).await?.into_iter().collect::<Result<Vec<Value>>>()?;
+            Ok(Value::Array(answers))
         }
         ShipCommand::CastAbort => client.call("cast_abort", json!({})).await,
         ShipCommand::CancelDocking => client.call("cancel_docking", json!({})).await,
@@ -1838,6 +1840,15 @@ fn drill_breaks_off_at_a_lock(goal: &GoalKind) -> Option<bool> {
         },
         _ => None,
     })
+}
+
+/// Whether a goal has a drill still to fly, for which the ship needs its guns.
+pub(crate) fn flies_drill(goal: &GoalKind) -> bool {
+    match goal {
+        GoalKind::Sequence { steps, cursor } => steps.iter().skip(*cursor).any(flies_drill),
+        GoalKind::DelegatedStep { step, completed, .. } => !completed && matches!(**step, Step::KiteDrill { .. }),
+        _ => false,
+    }
 }
 
 /// Whether the step that a goal is at takes the ship on from wherever an escape has left it.
@@ -2392,6 +2403,18 @@ pub(crate) mod tests {
         let GoalKind::Sequence { cursor, .. } = &mut goal.goal else { panic!("{goal:?}") };
         *cursor = 1;
         assert!(!goal.needs_ship(), "after that");
+    }
+
+    #[test]
+    fn a_goal_flies_a_drill_until_it_is_past_it() {
+        let flies_at = |done| {
+            let mut goal = goal_of(r#"[{"do": "wait", "seconds": 5}, {"do": "kite_drill"}, {"do": "wreck_round"}]"#);
+            let GoalKind::Sequence { cursor, .. } = &mut goal.goal else { panic!("{goal:?}") };
+            *cursor = done;
+            flies_drill(&goal.goal)
+        };
+        assert_eq!([0, 1, 2].map(flies_at), [true, true, false]);
+        assert!(!flies_drill(&goal_of(r#"[{"do": "wreck_round"}]"#).goal));
     }
 
     #[test]
