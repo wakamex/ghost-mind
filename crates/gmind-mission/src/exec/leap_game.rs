@@ -2907,16 +2907,26 @@ async fn call_on(link: &mut impl Reach, command: &str, arguments: Value) -> Resu
     reply
 }
 
+fn is_batchable_read(command: &str) -> bool {
+    command.starts_with("get_")
+        || command.starts_with("list_")
+        || matches!(command, "look_around" | "show_info" | "status" | "ping" | "describe_command")
+}
+
 async fn call_batch_on(link: &mut impl Reach, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
     // A batch counts as one request more than it has calls.
     take_requests(link, calls.len() + 1).await;
     hear(link).await?;
-    // The replies tell how it was when the game got the question.
+    // The replies tell how it was when the game got the question; the game accepts only read-only calls in a batch.
     let mut replies = Vec::new();
     for (command, arguments) in calls {
         let gap_s = link.on(|game, _| game.reply_gap_s);
         if gap_s > 0.0 && !replies.is_empty() {
             pass_on(link, gap_s).await;
+        }
+        if !is_batchable_read(command) {
+            replies.push(Err(anyhow::anyhow!("batch allows read-only commands only, not {command}")));
+            continue;
         }
         replies.push(link.on(|game, _| {
             game.count(command);

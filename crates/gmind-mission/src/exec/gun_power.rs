@@ -41,8 +41,8 @@ struct GunState {
     switched: Option<(Instant, bool)>,
     /// When a player could last attack the ship.
     threat: Option<Instant>,
-    /// When the guns were last looked at for that, or switched off.
-    checked: Option<Instant>,
+    /// When the guns were last looked at or switched, and whether that was to switch them on.
+    checked: Option<(Instant, bool)>,
     /// Since when the daemon's ship has rested, or its guns were last looked at for its rest.
     rests_since: Option<Instant>,
 }
@@ -141,7 +141,7 @@ fn threat(snap: &SafetySnapshot, skip_pilot: Option<u64>) -> Option<(&str, f64)>
 /// daemon's mission flies a drill, as far as they are loaded and the generator can feed them; off once neither has been
 /// so for [`CALM`], if switched on here; and for the daemon's ship, by its `duty`, every gun off once it has rested for
 /// [`REST`] with nobody who could attack. `None` when they need none, or cannot be switched on. It looks at the guns, or
-/// switches them off, once every [`RECHECK`] at most.
+/// switches them off, once every [`RECHECK`] at most, except that switching them on after a calm or rest check runs at once.
 pub(crate) async fn gun_switch(
     client: &mut impl GhostClient,
     snap: &SafetySnapshot,
@@ -162,21 +162,26 @@ pub(crate) async fn gun_switch(
             state.rests_since = None;
         }
         let rests_since = *state.rests_since.get_or_insert(now);
-        if state.checked.is_some_and(|at| now - at < RECHECK) {
-            return None;
-        }
         let is_calm = state.threat.is_none_or(|at| now - at >= CALM);
         let plan = if who.is_some() || drills {
+            if state.checked.is_some_and(|(at, was_on)| was_on && now - at < RECHECK) {
+                return None;
+            }
             Plan::On(who.map(|(name, distance_m)| (name.to_owned(), distance_m)))
-        } else if is_calm && !state.switched_on.is_empty() {
-            Plan::Calm(state.switched_on.clone())
-        } else if duty.rests && now - rests_since >= REST {
-            state.rests_since = Some(now);
-            Plan::Rest
         } else {
-            return None;
+            if state.checked.is_some_and(|(at, _)| now - at < RECHECK) {
+                return None;
+            }
+            if is_calm && !state.switched_on.is_empty() {
+                Plan::Calm(state.switched_on.clone())
+            } else if duty.rests && now - rests_since >= REST {
+                state.rests_since = Some(now);
+                Plan::Rest
+            } else {
+                return None;
+            }
         };
-        state.checked = Some(now);
+        state.checked = Some((now, matches!(plan, Plan::On(_))));
         plan
     };
     match plan {
@@ -287,5 +292,61 @@ mod tests {
         assert!(is_over && (10.0..15.0).contains(&online_s) && (48.0..53.0).contains(&offline_s), "{online_s} {offline_s}");
         let (online_s, _, is_over) = step_waits(WhenAttacked::Leave).await;
         assert!(is_over && online_s.is_infinite(), "{online_s}");
+    }
+
+    async fn apply_switch(game: &mut LeapGame, options: &RunOptions, duty: Duty) -> Option<GunSwitch> {
+        let snap = crate::safety::read_safety_snapshot(game, &options.limits).await.unwrap();
+        let switch = gun_switch(game, &snap, options, Some(duty)).await?;
+        for module_id in &switch.module_ids {
+            game.call("set_module_online", json!({"module_id": module_id, "online": switch.online})).await.unwrap();
+        }
+        options.gun_power.note(&switch.module_ids, switch.online);
+        Some(switch)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_player_or_drill_right_after_rest_or_calm_switches_guns_on_without_waiting_recheck() {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.fit_railgun("fire_weapon");
+        game.gun.as_mut().unwrap().online_s = 0.0;
+        let overlay = Arc::new(LocalOverlay { when_attacked: WhenAttacked::Defend, ..LocalOverlay::default() });
+        let options = RunOptions { overlay, signals: Some(Arc::clone(&game.signals)), ..RunOptions::default() };
+        let resting = Duty { rests: true, ..Duty::default() };
+
+        // 1. After REST switches the gun off, a player arriving 1 s later switches it back on at once.
+        assert_eq!(apply_switch(&mut game, &options, resting).await, None);
+        tokio::time::advance(REST).await;
+        let off = apply_switch(&mut game, &options, resting).await.expect("rest switches gun off");
+        assert!(!off.online);
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        game.players = vec![("Raider", [500_000.0, 0.0, 22_000.0], [0.0; 3])];
+        let on = apply_switch(&mut game, &options, resting).await.expect("threat right after rest switches gun on");
+        assert!(on.online);
+
+        // Repeated Plan::On checks within RECHECK stay throttled.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(apply_switch(&mut game, &options, resting).await, None);
+
+        // 2. After CALM switches the gun off, a player arriving 1 s later switches it back on at once.
+        game.players.clear();
+        tokio::time::advance(CALM).await;
+        let off = apply_switch(&mut game, &options, resting).await.expect("calm switches gun off");
+        assert!(!off.online);
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        game.players = vec![("Raider", [500_000.0, 0.0, 22_000.0], [0.0; 3])];
+        let on = apply_switch(&mut game, &options, resting).await.expect("threat right after calm switches gun on");
+        assert!(on.online);
+
+        // 3. After REST switches the gun off again, a drill starting 1 s later switches it on at once.
+        game.players.clear();
+        tokio::time::advance(CALM).await;
+        assert!(apply_switch(&mut game, &options, resting).await.is_some_and(|s| !s.online));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let on = apply_switch(&mut game, &options, Duty { drills: true, ..Duty::default() })
+            .await
+            .expect("drill right after calm switches gun on");
+        assert!(on.online);
     }
 }

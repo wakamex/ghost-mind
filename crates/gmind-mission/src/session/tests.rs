@@ -4911,7 +4911,8 @@ async fn fight_back_moves_by_the_pilots_strategy_against_a_hunter_and_lets_go_fo
                 // Raider's first hit leaves 98.8%, and each of their slugs takes 1.2% more.
                 policy["pilots"]["Raider"]["retreat_hp_frac"] = json!(0.98);
             }
-            let log = watch_by_policy(&mut game, "fight_moves", "defend", &policy.to_string(), 45, None).await;
+            let ticks = if retreats { 45 } else { 40 };
+            let log = watch_by_policy(&mut game, "fight_moves", "defend", &policy.to_string(), ticks, None).await;
             let (them, gun) = (game.hunter.as_ref().unwrap(), game.gun.as_ref().unwrap());
             let summary = format!(
                 "{moves:?}, retreats {retreats}: {} shots, {} hits, Raider {} of {} hit",
