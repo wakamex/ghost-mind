@@ -6,14 +6,18 @@ use crate::exec::flight::{Destination, fly_object_guarded, monitor_guided_flight
 use crate::exec::nav::order_flight;
 use crate::exec::pace::{Patience, SOON, up_to};
 use crate::fuel::MIN_LOADABLE_FUEL_STACK_KG;
+use crate::mission::format_amounts;
 use crate::resolve::{ball_id_json_value, resolve_target};
 use crate::runner::RunOptions;
 use crate::step::{ModuleTarget, Target};
 use anyhow::{Context, Result, bail};
 use ghost_world::shapes::parse_id_string;
 use gmind_client::GhostClient;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -30,22 +34,74 @@ const SPARE_ROOM: f64 = 3.0;
 const THROWS: usize = 5;
 const THROWS_PER: Duration = Duration::from_secs(300);
 
-/// Strict allowlist of bulky, easily-replaced junk that may be jettisoned to free cargo room for
-/// valuable salvage (rare loot, lenses, salves, fuel, and modules are never on this list).
-/// Returns `(tier, floor_qty)`: lower tier drops first, each material as a whole, and total quantity
-/// aboard never drops below `floor_qty`.
-pub fn loot_junk_rule(type_name: &str) -> Option<(u8, f64)> {
-    match type_name {
-        "Emergency Container" | "Debris" => Some((0, 0.0)),
-        "Iron sulfide" => Some((1, 0.0)),
-        "Serpentine" => Some((2, 0.0)),
-        "Olivine" => Some((3, 60_000.0)),
-        "Carbon" | "Pyroxene" => Some((4, 10_000.0)),
-        "Feldspar" | "Silica" => Some((4, 1_000.0)),
-        "Nickel-iron" => Some((5, 80_000.0)),
-        "Organics" => Some((6, 20_000.0)),
-        "Water" => Some((6, 15_000.0)),
-        _ => None,
+/// The goods that a ship may throw out to make room for salvage, the first to go first, and how much of each stays
+/// aboard. They are bulky and easy to get again. Debris is last: ten pieces refine into a tonne of metal and more.
+/// Whatever is not named here stays, such as rare loot, lenses, salves, fuel and modules.
+const JUNK: [(&str, f64); 14] = [
+    ("Emergency Container", 0.0),
+    ("Iron sulfide", 0.0),
+    ("Silica", 1_000.0),
+    ("Serpentine", 0.0),
+    ("Olivine", 60_000.0),
+    ("Pyroxene", 10_000.0),
+    ("Feldspar", 1_000.0),
+    ("Carbon", 10_000.0),
+    ("Organics", 20_000.0),
+    ("Water", 15_000.0),
+    ("Nickel-iron", 80_000.0),
+    ("Copper", 80_000.0),
+    ("Debris", 0.0),
+    ("Cargo Debris", 0.0),
+];
+
+/// How much of these goods a ship keeps at least when it throws some out, by their names. It keeps no less than it does
+/// anyway.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "BTreeMap<String, f64>")]
+pub struct Keep(BTreeMap<String, f64>);
+
+impl TryFrom<BTreeMap<String, f64>> for Keep {
+    type Error = anyhow::Error;
+
+    /// Refuses a name that would keep nothing, such as one with a slip in it.
+    fn try_from(amounts: BTreeMap<String, f64>) -> Result<Self> {
+        for (name, amount) in &amounts {
+            if !JUNK.iter().any(|(junk, _)| junk == name) {
+                let goods = JUNK.map(|(junk, _)| junk).join(", ");
+                bail!("`keep` names {name:?}, which no ship throws out. It takes these goods: {goods}");
+            }
+            if amount.is_nan() || *amount < 0.0 {
+                bail!("`keep` says {amount} of {name:?}: give an amount, such as 5000");
+            }
+        }
+        Ok(Self(amounts))
+    }
+}
+
+impl fmt::Display for Keep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&format_amounts(&self.0))
+    }
+}
+
+impl Keep {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Keeps what `other` keeps as well.
+    pub(crate) fn add(&mut self, other: &Self) {
+        for (name, amount) in &other.0 {
+            let kept = self.0.entry(name.clone()).or_default();
+            *kept = kept.max(*amount);
+        }
+    }
+
+    /// The place of a good among those that may go, the lowest first, and how much of it stays. `None` when none may go.
+    fn rule(&self, type_name: &str) -> Option<(usize, f64)> {
+        let place = JUNK.iter().position(|(junk, _)| *junk == type_name)?;
+        let kept = self.0.get(type_name).copied().unwrap_or_default();
+        Some((place, kept.max(JUNK[place].1)))
     }
 }
 
@@ -57,7 +113,7 @@ pub fn is_full_hold_error(reason: &str) -> bool {
 }
 
 /// Frees at least `to_free_m3` in the largest non-dedicated cargo hold when less than `min_free_m3` are free in it, by
-/// jettisoning only whole stacks on `loot_junk_rule` that remain above their per-material floor. Of a material it throws
+/// throwing out whole stacks of [`JUNK`] beyond what stays of each good and what `ctx` [keeps](Keep). Of a good it throws
 /// out all that may go, so that the next throw is long in coming. Whether it threw out any: while the game would refuse
 /// a throw, it throws out nothing, or it `waits` until the game takes one again.
 pub async fn make_loot_room(
@@ -98,7 +154,7 @@ pub async fn make_loot_room(
         }
     }
 
-    let mut cands: Vec<(u8, f64, f64, Value, String, f64)> = cargo["items"]
+    let mut cands: Vec<(usize, f64, f64, Value, String, f64)> = cargo["items"]
         .as_array()
         .into_iter()
         .flatten()
@@ -107,14 +163,14 @@ pub async fn make_loot_room(
         })
         .filter_map(|it| {
             let name = it["type_name"].as_str()?;
-            let (tier, floor) = loot_junk_rule(name)?;
+            let (place, floor) = ctx.keep.rule(name)?;
             let vol = it["volume"].as_f64().unwrap_or(1.0).max(0.01);
             let qty = it["quantity"].as_f64().unwrap_or(0.0);
             let id = it["item_id"].clone();
-            Some((tier, floor, vol, id, name.to_owned(), qty))
+            Some((place, floor, vol, id, name.to_owned(), qty))
         })
         .collect();
-    cands.sort_by(|a, b| (a.0, &a.4).cmp(&(b.0, &b.4)).then_with(|| b.2.total_cmp(&a.2)));
+    cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.2.total_cmp(&a.2)));
 
     let mut freed = 0.0;
     let mut ids = Vec::new();
@@ -1043,7 +1099,7 @@ mod tests {
         let mut client = MockClient::new();
         seed_clean(&mut client);
         let hold = json!({"container_id": 1, "capacity": 500.0, "free": 10.0, "dedicated": false});
-        let goods = [(1, "Debris"), (2, "Emergency Container"), (3, "Iron sulfide"), (4, "Serpentine")];
+        let goods = [(1, "Serpentine"), (2, "Emergency Container"), (3, "Iron sulfide"), (4, "Debris")];
         let junk = goods.map(|(id, name)| json!({"item_id": id, "type_name": name, "quantity": 1.0, "volume": 20.0}));
         client.set_default("list_cargo", json!({"containers": [hold], "items": junk}));
         client.set_default("jettison", json!({"issued": true}));
@@ -1051,7 +1107,7 @@ mod tests {
         let opts = fast_opts();
         loot_with_room(&mut client, "wreck", 20.0, &mut ExecContext::new(0.0, &opts)).await.unwrap().unwrap();
         let thrown = client.history().iter().find(|call| call.command == "jettison").unwrap();
-        assert_eq!(thrown.arguments["item_ids"], json!([1, 2, 3]));
+        assert_eq!(thrown.arguments["item_ids"], json!([2, 3, 1]));
     }
 
     #[tokio::test]
@@ -1222,8 +1278,8 @@ mod tests {
                 "containers": [{"container_id": 1, "capacity": 500.0, "free": 10.0, "dedicated": false}],
                 "items": [
                     {"item_id": "rare-1", "container_id": 1, "type_name": "Feral Data", "quantity": 5.0, "volume": 50.0},
-                    {"item_id": "junk-1", "container_id": 1, "type_name": "Iron sulfide", "quantity": 500.0, "volume": 60.0},
-                    {"item_id": "junk-0", "container_id": 1, "type_name": "Debris", "quantity": 360.0, "volume": 54.0},
+                    {"item_id": "junk-1", "container_id": 1, "type_name": "Serpentine", "quantity": 5e2, "volume": 60.0},
+                    {"item_id": "junk-0", "container_id": 1, "type_name": "Iron sulfide", "quantity": 3e2, "volume": 54.0},
                     {"item_id": "floor-1", "container_id": 1, "type_name": "Carbon", "quantity": 5000.0, "volume": 50.0}
                 ]
             }),
@@ -1264,11 +1320,82 @@ mod tests {
         let opts = fast_opts();
         let mut ctx = ExecContext::new(0.0, &opts);
         // Of each good that it throws out goes all that may, though one stack would do.
-        for (m3, last) in [(5.0, 3), (400.0, 4)] {
+        for (m3, last) in [(5.0, 2), (400.0, 4)] {
             assert!(make_loot_room(&mut client, m3, m3, false, &mut ctx).await.unwrap());
             let thrown = client.history().iter().rfind(|c| c.command == "jettison").unwrap();
-            let goes = ["iron-30", "organics-15", "organics-1", "water-20"];
+            let goes = ["organics-15", "organics-1", "water-20", "iron-30"];
             assert_eq!(thrown.arguments["item_ids"], json!(goes[..last]), "{m3} m3");
+        }
+    }
+
+    /// The names of what a ship with these goods throws out when it needs all the room that it can get, each good in two
+    /// stacks of `kg`, a small one and a larger one.
+    async fn thrown_out(goods: &[&str], kg: f64, overlay: Value, step: Value) -> Vec<String> {
+        let mut client = MockClient::new();
+        let stack = |id: usize, share: f64| {
+            json!({"item_id": id, "container_id": 1, "type_name": goods[id / 2], "quantity": share * kg, "volume": share})
+        };
+        let items: Vec<_> = (0..2 * goods.len()).map(|id| stack(id, [0.25, 0.75][id % 2])).collect();
+        let holds = json!([{"container_id": 1, "capacity": 500.0, "free": 0.0, "dedicated": false}]);
+        client.set_default("list_cargo", json!({"containers": holds, "items": items}));
+        client.set_default("jettison", json!({"ok": true}));
+        let mut opts = fast_opts();
+        std::sync::Arc::make_mut(&mut opts.overlay).keep = serde_json::from_value(overlay).unwrap();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        ctx.keep.add(&serde_json::from_value(step).unwrap());
+        make_loot_room(&mut client, 400.0, 400.0, false, &mut ctx).await.unwrap();
+        let thrown = client.history().iter().rfind(|call| call.command == "jettison");
+        let ids = thrown.and_then(|call| call.arguments["item_ids"].as_array()).into_iter().flatten();
+        let ids = ids.map(|id| id.as_u64().unwrap() as usize);
+        ids.map(|id| format!("{}{}", goods[id / 2], ["/4", ""][id % 2])).collect()
+    }
+
+    #[tokio::test]
+    async fn metal_and_the_debris_that_gives_it_are_the_last_to_go() {
+        let goods = [
+            "Debris", "Copper", "Water", "Feldspar", "Olivine", "Silica", "Emergency Container", "Cargo Debris",
+            "Nickel-iron", "Organics", "Carbon", "Pyroxene", "Serpentine", "Iron sulfide", "Feral Data", "D-Fuel",
+        ];
+        let order = [
+            "Emergency Container", "Iron sulfide", "Silica", "Serpentine", "Olivine", "Pyroxene", "Feldspar", "Carbon",
+            "Organics", "Water", "Nickel-iron", "Copper", "Debris", "Cargo Debris",
+        ];
+        let thrown = thrown_out(&goods, 1.0e9, json!({}), json!({})).await;
+        // The larger stack of each goes first, and the smaller one as well where nothing has to stay.
+        let kinds: Vec<_> = thrown.iter().filter(|name| !name.ends_with("/4")).cloned().collect();
+        assert_eq!(kinds, order);
+        let whole: Vec<_> = thrown.iter().filter_map(|name| name.strip_suffix("/4")).collect();
+        assert_eq!(whole, ["Emergency Container", "Iron sulfide", "Serpentine", "Debris", "Cargo Debris"]);
+    }
+
+    #[tokio::test]
+    async fn a_ship_keeps_what_its_overlay_and_its_step_name() {
+        let goods = ["Iron sulfide", "Olivine", "Nickel-iron", "Debris"];
+        for (overlay, step, kg, thrown) in [
+            // Of 100 t only the smaller stack of Olivine, and none of 80 t of metal, may go.
+            (json!({}), json!({}), 1.0e5, vec!["Iron sulfide", "Iron sulfide/4", "Olivine/4", "Debris", "Debris/4"]),
+            (json!({"Iron sulfide": 3e4}), json!({}), 1.0e5, vec!["Iron sulfide/4", "Olivine/4", "Debris", "Debris/4"]),
+            (json!({}), json!({"Iron sulfide": 3e4}), 1.0e5, vec!["Iron sulfide/4", "Olivine/4", "Debris", "Debris/4"]),
+            // The larger amount of the two holds, and never less than any ship keeps.
+            (json!({"Iron sulfide": 3e4}), json!({"Iron sulfide": 9e4}), 1.0e5, vec!["Olivine/4", "Debris", "Debris/4"]),
+            (json!({"Iron sulfide": 9e4}), json!({"Iron sulfide": 3e4}), 1.0e5, vec!["Olivine/4", "Debris", "Debris/4"]),
+            (json!({"Olivine": 1.0}), json!({"Debris": 1e9}), 1.0e5, vec!["Iron sulfide", "Iron sulfide/4", "Olivine/4"]),
+            (json!({"Iron sulfide": 1e9, "Olivine": 1e9}), json!({"Nickel-iron": 1e9, "Debris": 1e9}), 1.0e8, vec![]),
+        ] {
+            let told = format!("{overlay} and {step}");
+            assert_eq!(thrown_out(&goods, kg, overlay, step).await, thrown, "{told}");
+        }
+    }
+
+    #[test]
+    fn only_goods_that_a_ship_throws_out_can_be_kept() {
+        for (keep, why) in [
+            (json!({"Nickel iron": 9e4}), "names \"Nickel iron\", which no ship throws out. It takes these goods: "),
+            (json!({"Feral Data": 1}), "which no ship throws out"),
+            (json!({"Debris": -1}), "`keep` says -1 of \"Debris\": give an amount, such as 5000"),
+        ] {
+            let error = serde_json::from_value::<Keep>(keep).unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
         }
     }
 

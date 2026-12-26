@@ -5,6 +5,7 @@
 //! loosen them, except that the pilots it calls friends are no danger until they attack.
 
 use crate::duel::WhenAttacked;
+use crate::exec::dock::Keep;
 use crate::fuel::FuelPolicy;
 use crate::group_fire::Arms;
 use crate::resolve::{norm, sub};
@@ -165,6 +166,9 @@ pub struct LocalOverlay {
     /// Optional bingo-fuel, home-return, and pre-emptive D-Fuel/Oxidiser printing policy (`[fuel]`).
     #[serde(default, skip_serializing_if = "is_default_fuel_policy")]
     pub fuel: FuelPolicy,
+    /// How much of which goods stays aboard when the ship throws some out to make room (`[keep]`).
+    #[serde(default, skip_serializing_if = "Keep::is_empty")]
+    pub keep: Keep,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_zones: Vec<AvoidZone>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -545,6 +549,11 @@ pub fn starter_overlay_toml() -> &'static str {
      # avoid_pilots = []\n\
      # avoid_systems = []\n\
      \n\
+     # How much of a good stays aboard at least when a full hold throws some out.\n\
+     # [keep]\n\
+     # Nickel-iron = 94000\n\
+     # \"Iron sulfide\" = 5000\n\
+     \n\
      # [[pilot_profiles]]\n\
      # name = \"Example Pilot\"\n\
      # tier = \"friend\"\n\
@@ -559,6 +568,19 @@ pub fn starter_overlay_toml() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_overlay_names_goods_to_keep_by_their_amounts() {
+        let text = "[keep]\nNickel-iron = 94000\n\"Iron sulfide\" = 5000.5\nDebris = 1e9\n";
+        let read: LocalOverlay = toml::from_str(text).unwrap();
+        assert_eq!(read.keep.to_string(), "Debris:1000000000,Iron sulfide:5000.5,Nickel-iron:94000");
+        assert_eq!(toml::from_str::<LocalOverlay>(&toml::to_string(&read).unwrap()).unwrap(), read);
+        // One that a slip in a name would leave without what its pilot wants to keep.
+        let slip = toml::from_str::<LocalOverlay>("[keep]\n\"Nickel iron\" = 94000\n").unwrap_err().to_string();
+        assert!(slip.contains("`keep` names \"Nickel iron\", which no ship throws out"), "{slip}");
+        let starter = starter_overlay_toml().replace("# [keep]\n# Nickel-iron", "[keep]\nNickel-iron");
+        assert_eq!(toml::from_str::<LocalOverlay>(&starter).unwrap().keep.to_string(), "Nickel-iron:94000");
+    }
 
     #[test]
     fn a_creche_plan_needs_three_boxes_of_the_hull() {

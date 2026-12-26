@@ -141,7 +141,7 @@ A mission from bob has to pass `gmind lint --strict`. So it holds no raw call, s
 
 - `leave-system`: jump, cast to another system, or go home from one. If you gave gmind the scope `wallet`, which it does not ask for by itself, your wallet may sign for a jump through another player's gate.
 - `other-ships`: board another ship, or switch the power and the modules of one.
-- `jettison`: loot wrecks, because a full hold throws out cheap goods to make room for better ones.
+- `jettison`: loot wrecks, because a full hold throws out cheap goods to make room for better ones. The `[keep]` table of your own `overlay.toml` says [how much of them stays](missions.md#wreck-rounds).
 - `fire`: fire at raiders.
 - `spar`: fire at one player's ship, or let one fire at yours, one slug at a time as the other side agrees (see [spars](safety.md#other-players)).
 

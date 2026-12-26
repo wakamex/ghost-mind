@@ -3705,6 +3705,9 @@ fn cmd_overlay(action: OverlayCommand) -> Result<()> {
                 effective.max_shell_injuries,
                 effective.overheat_margin_k
             );
+            if !overlay.keep.is_empty() {
+                println!("Keeps in a full hold: {}", overlay.keep);
+            }
             println!("Avoid systems: {:?}", overlay.avoid_systems);
             println!("Avoid pilots: {:?}", overlay.avoid_pilots);
             println!("Avoid zones: {}", overlay.avoid_zones.len());

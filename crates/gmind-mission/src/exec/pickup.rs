@@ -339,6 +339,32 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_step_that_loots_throws_out_nothing_that_it_or_the_overlay_keeps() {
+        let keep = json!({"Iron sulfide": 1.0e9});
+        for step in [json!({"do": "loot_nearby"}), json!({"do": "wreck_round", "lookouts": []})] {
+            for (by_step, by_overlay) in [(false, false), (true, false), (false, true)] {
+                let mut game = LeapGame::new(HERE, [0.0; 3], 0.0);
+                game.wrecks = vec![("wreck", "Wreck", add(HERE, [0.0, 1_000.0, 0.0]))];
+                // Too little for the 24 m3 that a wreck brings.
+                (game.room_m3, game.junk) = (Some(60.0), vec![1, 2]);
+                let (mut step, mut options) = (step.clone(), RunOptions::default());
+                if by_step {
+                    step["keep"] = keep.clone();
+                }
+                if by_overlay {
+                    std::sync::Arc::make_mut(&mut options.overlay).keep = serde_json::from_value(keep.clone()).unwrap();
+                }
+                let told = format!("{step}, overlay {by_overlay}");
+                let steps = crate::step::parse_mission_str(&json!([step]).to_string()).unwrap();
+                let out = crate::runner::run_steps(&mut game, &steps, &options).await;
+                let kept = by_step || by_overlay;
+                let expected = if kept { (0, 0) } else { (1, 1) };
+                assert_eq!((game.looted.len(), game.cans.len()), expected, "{told}: {out:?}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_loot_takes_what_dead_raiders_left_within_its_radius_and_logs_where_it_lay() {
         let mut game = LeapGame::new(HERE, [0.0; 3], 0.0);
         let left = add(HERE, [0.0, 0.0, 40_000.0]);

@@ -528,12 +528,14 @@ pub(crate) async fn execute_step(
             object_type,
             radius,
             room,
+            keep,
         } => {
             let min_room_m3 = room.unwrap_or(0.0);
             let lootable = lootable_within(client, radius.unwrap_or(30_000.0)).await?;
             let targets = matching_loot_targets(&lootable, object_type.as_deref());
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             ctx.limits.flee_raiders = true;
+            ctx.keep.add(keep);
             let (mut looted, mut left) = (0usize, None);
             for (ball_id, object) in targets {
                 let dist = client
@@ -777,6 +779,7 @@ pub(crate) async fn execute_step(
             lookouts,
             return_to,
             room,
+            keep,
             standoff_m,
             refuel,
             fuel_floor_kg,
@@ -788,6 +791,7 @@ pub(crate) async fn execute_step(
             repeat: _,
         } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            ctx.keep.add(keep);
             let params = crate::exec::wreck::WreckRoundParams {
                 lookouts: lookouts.as_deref(),
                 return_to: *return_to,

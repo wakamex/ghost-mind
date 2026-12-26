@@ -2,6 +2,7 @@
 //! strict ASCII plain-text `.gmind` missions with top-of-file permission blocks, bounded
 //! parameters, requirements, canonical formatting, SHA-256 hashing, and plain-English explanation.
 
+use crate::exec::dock::Keep;
 use crate::exec::jump::most_casts;
 use crate::lint::{Diagnostic, Severity};
 use crate::overlay::LocalOverlay;
@@ -938,6 +939,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             let mut object_type = None;
             let mut radius = None;
             let mut room = None;
+            let mut keep = Keep::default();
             for tok in &tokens[1..] {
                 if let Some(v) = tok.strip_prefix("type=") {
                     object_type = Some(v.to_owned());
@@ -945,6 +947,8 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     radius = Some(v.parse().context("invalid radius")?);
                 } else if let Some(v) = tok.strip_prefix("room=") {
                     room = Some(v.parse().context("invalid room")?);
+                } else if let Some(v) = tok.strip_prefix("keep=") {
+                    keep = parse_amounts("keep", v)?.try_into()?;
                 } else {
                     bail!("unknown loot_nearby token \"{tok}\"");
                 }
@@ -953,6 +957,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 object_type,
                 radius,
                 room,
+                keep,
             })
         }
         "cast" => {
@@ -1048,19 +1053,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 if let Some(v) = tok.strip_prefix("stock=") {
                     stock = Some(v.parse().context("invalid stock")?);
                 } else if let Some(v) = tok.strip_prefix("yields=") {
-                    for pair in v.split(',') {
-                        let pair = pair.trim();
-                        if pair.is_empty() {
-                            continue;
-                        }
-                        let (ore, worth) = pair.split_once(':').with_context(|| {
-                            format!("invalid yield entry \"{pair}\"; expected Ore:worth")
-                        })?;
-                        yields.insert(
-                            ore.trim().to_owned(),
-                            worth.trim().parse().context("invalid yield worth")?,
-                        );
-                    }
+                    yields.extend(parse_amounts("yields", v)?);
                 } else if let Some(v) = tok.strip_prefix("max_cuts=") {
                     max_cuts = Some(v.parse().context("invalid max_cuts")?);
                 } else if let Some(v) = tok.strip_prefix("cut_s=") {
@@ -1384,6 +1377,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
         }
         "wreck_round" => {
             let mut room = None;
+            let mut keep = Keep::default();
             let mut standoff_m = None;
             let mut refuel = None;
             let mut fuel_floor_kg = None;
@@ -1394,6 +1388,8 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             for tok in &tokens[1..] {
                 if let Some(v) = tok.strip_prefix("room=") {
                     room = Some(v.parse().context("invalid room")?);
+                } else if let Some(v) = tok.strip_prefix("keep=") {
+                    keep = parse_amounts("keep", v)?.try_into()?;
                 } else if tok == "repeat" {
                     repeat = Some(true);
                 } else if let Some(v) = tok.strip_prefix("repeat=") {
@@ -1420,6 +1416,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 lookouts: None,
                 return_to: None,
                 room,
+                keep,
                 standoff_m,
                 refuel,
                 fuel_floor_kg,
@@ -1433,6 +1430,22 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
         "call" => bail!("plain-text shared missions forbid raw `call`"),
         other => bail!("unknown plain-text step verb \"{other}\""),
     }
+}
+
+/// Goods with an amount each, as in `Nickel-iron:94000,Copper:40000`.
+fn parse_amounts(field: &str, list: &str) -> Result<BTreeMap<String, f64>> {
+    let mut amounts = BTreeMap::new();
+    for pair in list.split(',').map(str::trim).filter(|pair| !pair.is_empty()) {
+        let invalid = || format!("{field} takes NAME:NUMBER, not \"{pair}\"");
+        let (name, amount) = pair.split_once(':').with_context(invalid)?;
+        amounts.insert(name.trim().to_owned(), amount.trim().parse().with_context(invalid)?);
+    }
+    Ok(amounts)
+}
+
+/// The same as text.
+pub(crate) fn format_amounts(amounts: &BTreeMap<String, f64>) -> String {
+    amounts.iter().map(|(name, amount)| format!("{name}:{amount}")).collect::<Vec<_>>().join(",")
 }
 
 fn expand_param_token(tok: &str, bound: &BTreeMap<String, String>) -> Result<String> {
@@ -1841,6 +1854,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             object_type,
             radius,
             room,
+            keep,
         } => {
             let mut s = "loot_nearby".to_owned();
             if let Some(ty) = object_type {
@@ -1851,6 +1865,9 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if let Some(rm) = room {
                 s.push_str(&format!(" room={rm}"));
+            }
+            if !keep.is_empty() {
+                s.push_str(&format!(" keep=\"{keep}\""));
             }
             Ok(s)
         }
@@ -1901,8 +1918,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             if target.as_ref().is_some_and(|t| t.is_hardcoded_id()) {
                 bail!("cannot format hardcoded harvest target into portable plain text");
             }
-            let y: Vec<String> = yields.iter().map(|(k, v)| format!("{k}:{v}")).collect();
-            let mut s = format!("harvest \"{kind}\" stock={stock} yields=\"{}\"", y.join(","));
+            let mut s = format!("harvest \"{kind}\" stock={stock} yields=\"{}\"", format_amounts(yields));
             if let Some(mc) = max_cuts {
                 s.push_str(&format!(" max_cuts={mc}"));
             }
@@ -2162,6 +2178,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             lookouts,
             return_to,
             room,
+            keep,
             standoff_m,
             refuel,
             fuel_floor_kg,
@@ -2177,6 +2194,9 @@ fn format_plain_step(step: &Step) -> Result<String> {
             let mut s = "wreck_round".to_owned();
             if let Some(v) = room {
                 s.push_str(&format!(" room={v}"));
+            }
+            if !keep.is_empty() {
+                s.push_str(&format!(" keep=\"{keep}\""));
             }
             if let Some(v) = standoff_m {
                 s.push_str(&format!(" standoff_m={v}"));
@@ -2939,32 +2959,36 @@ shade
 mission "Full Plain Text Coverage"
 format 1
 allow scopes observe, nav, ship, cargo, industry, combat
-allow actions set_module_online, static_cast, extract, wreck_round, kite_drill, shade, rename_ship, cast
+allow actions set_module_online, static_cast, extract, loot_nearby, wreck_round, kite_drill, shade, rename_ship, cast
 ---
 set_module_online "Cutting Laser" on
 set_module_online "Leap" online=false
 static_cast assembly:"Field Caster"
 extract want=250 seconds=90 cast_away=true
-wreck_round room=120 standoff_m=3000 refuel=true fuel_floor_kg=250 min_fd_per_min=2.5 cast_over_m=500000 nearby_m=30000 repeat=true
+loot_nearby type="Can" radius=9000 room=20 keep="Copper:40000,Nickel-iron:94000.5"
+wreck_round room=120 keep="Debris:1000000000" standoff_m=3000 refuel=true fuel_floor_kg=250 min_fd_per_min=2.5 cast_over_m=500000 nearby_m=30000 repeat=true
 kite_drill weapon="Railgun" types="Frail Mycena" frail_only=true kills_wanted="Frail Mycena:2,Ostler:1" loot_kills=true room=40 slug_speed_mps=8000 hop_trigger_m=15000 leap_backoff=false abort_other_m=32000 break_on_lock=true follow_lead=true alternate_follow_lead=true launch_s=0.05 alternate_launch_s=0.5 unarmed=true max_ship_mps=1500 cross_mps=1250 offline_after=true move_up_m=250000 watch_s=420
 rename_ship "READY TO GO"
 cast point 1 2 3 along="First Pilot" refuel along:Second
 shade
 "#;
         let m = parse_mission_doc_str(src).unwrap();
-        assert_eq!(m.steps.len(), 9);
+        assert_eq!(m.steps.len(), 10);
         assert!(check_mission_permissions(&m).is_empty());
 
         let formatted = format_mission_text(&m).unwrap();
+        for keep in ["keep=\"Copper:40000,Nickel-iron:94000.5\"", "keep=\"Debris:1000000000\""] {
+            assert!(formatted.contains(keep), "{formatted}");
+        }
         let reparsed = parse_mission_doc_str(&formatted).unwrap();
         assert_eq!(mission_sha256(&m).unwrap(), mission_sha256(&reparsed).unwrap());
-        assert_eq!(step_required_scopes(&m.steps[6].step), ["observe", "ship"]);
-        assert!(matches!(&m.steps[7].step, Step::Cast { along, .. } if *along == ["First Pilot", "Second"]));
+        assert_eq!(step_required_scopes(&m.steps[7].step), ["observe", "ship"]);
+        assert!(matches!(&m.steps[8].step, Step::Cast { along, .. } if *along == ["First Pilot", "Second"]));
         let launch = |step: &Step| match step {
             Step::KiteDrill { launch_s, alternate_launch_s, .. } => Some((*launch_s, *alternate_launch_s)),
             _ => None,
         };
-        assert_eq!(launch(&m.steps[5].step), Some((Some(0.05), Some(0.5))));
+        assert_eq!(launch(&m.steps[6].step), Some((Some(0.05), Some(0.5))));
         let told = explain_mission(&m, &LocalOverlay::default()).unwrap();
         for line in ["Name the ship \"READY TO GO\"", "cast to coordinates [1, 2, 3] with First Pilot and Second"] {
             assert!(told.contains(line), "{told}");

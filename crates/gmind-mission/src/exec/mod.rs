@@ -40,6 +40,7 @@ pub mod weave;
 pub mod wreck_clock;
 pub mod wreck_fields;
 
+use crate::exec::dock::Keep;
 use crate::exec::escape::{break_off, check_stop_or_combat_signal};
 use crate::exec::gun_power::power_gun;
 use crate::exec::repair::repair_hull;
@@ -106,6 +107,8 @@ pub struct ExecContext<'a> {
     pub(crate) looted_last: Option<(String, usize)>,
     /// When the step gave an order to throw something out of the hold, the first time first.
     pub(crate) thrown: Vec<Instant>,
+    /// What stays in the hold then, by the pilot's overlay and by the step.
+    pub(crate) keep: Keep,
     /// Consecutive position/distance samples for `speed: null` nearby ships (build 3871971+),
     /// used to verify `parked_ok` without re-sleeping on every poll.
     pub observed_ship_samples: HashMap<String, ObservedShipSample>,
@@ -125,6 +128,7 @@ impl<'a> ExecContext<'a> {
             emptied_containers: HashSet::new(),
             looted_last: None,
             thrown: Vec::new(),
+            keep: options.overlay.keep.clone(),
             observed_ship_samples: HashMap::new(),
             lookout: None,
             looked: Instant::now(),
