@@ -267,6 +267,9 @@ pub enum Step {
         #[schemars(length(min = 1, max = 20))]
         name: String,
     },
+    Shield {
+        up: bool,
+    },
     Craft {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         module: Option<ModuleTarget>,
@@ -695,6 +698,7 @@ impl Step {
             Step::BoardShip { .. } | Step::SetAssemblyPower { .. } | Step::SetAssemblyModuleOnline { .. } => {
                 &[Right::OtherShips]
             }
+            Step::Shield { .. } => &[Right::Shield],
             Step::LootNearby { .. } | Step::WreckRound { .. } => &[Right::Jettison],
             Step::KiteDrill { pilot: Some(_), loot_kills: Some(true), .. } => &[Right::Jettison, Right::Fire, Right::AttackPlayer],
             Step::KiteDrill { pilot: Some(_), .. } => &[Right::Fire, Right::AttackPlayer],
@@ -782,6 +786,7 @@ impl Step {
             Step::Uninstall { .. } => "uninstall",
             Step::SetModuleOnline { .. } => "set_module_online",
             Step::RenameShip { .. } => "rename_ship",
+            Step::Shield { .. } => "shield",
             Step::Craft { .. } => "craft",
             Step::FinishOrders { .. } => "finish_orders",
             Step::Cast { .. } => "cast",
@@ -822,16 +827,19 @@ pub enum Right {
     Spar,
     /// To attack one player's ship named by character number in `kite_drill`.
     AttackPlayer,
+    /// To raise and lower the Displacement Shield.
+    Shield,
 }
 
 impl Right {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::LeaveSystem,
         Self::OtherShips,
         Self::Jettison,
         Self::Fire,
         Self::Spar,
         Self::AttackPlayer,
+        Self::Shield,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -842,6 +850,7 @@ impl Right {
             Self::Fire => "fire",
             Self::Spar => "spar",
             Self::AttackPlayer => "attack-player",
+            Self::Shield => "shield",
         }
     }
 
@@ -1104,6 +1113,12 @@ pub const STEP_DOCS: &[StepDoc] = &[
         executable: true,
         fields: "name",
         summary: "Give the ship another name, of at most 20 characters, which others find in `list_ships`",
+    },
+    StepDoc {
+        kind: "shield",
+        executable: true,
+        fields: "up (true or false)",
+        summary: "Raise the Displacement Shield, or lower it once nobody around could harm the ship, and go on when the ship shows it",
     },
     StepDoc {
         kind: "call",
@@ -1482,6 +1497,7 @@ mod tests {
             (&[Right::Fire, Right::Spar], json!([{"do": "kite_drill", "spar": spar}])),
             (&[Right::Jettison, Right::Fire, Right::Spar], json!([{"do": "kite_drill", "spar": spar, "loot_kills": true}])),
             (&[Right::Spar], json!([{"do": "weave", "spar": spar}])),
+            (&[Right::Shield], json!([{"do": "shield", "up": true}, {"do": "shield", "up": false}])),
         ] {
             for step in parse_mission_values(steps.as_array().unwrap()).unwrap() {
                 assert_eq!(Right::needed_by(std::slice::from_ref(&step)), needed, "{}", step.step.kind());

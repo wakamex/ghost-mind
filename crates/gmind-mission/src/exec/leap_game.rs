@@ -180,7 +180,9 @@ const REPAIR_ID: u64 = 112;
 pub(crate) const SECOND_RAILGUN_ID: u64 = 113;
 pub(crate) const REFINER_ID: u64 = 114;
 const SHIELD_ID: u64 = 115;
-/// How long after the order to lower it the shield still holds the ship, and how long until it can go up again.
+/// How long after the order to raise it the shield holds the ship, how long it still does after the order to lower it,
+/// and how long it takes from then until it can go up again.
+const SHIELD_RISES_S: f64 = 12.0;
 const SHIELD_DROPS_S: f64 = 11.0;
 const SHIELD_COOLS_S: f64 = 66.0;
 /// How long a run of the unit that repairs the hull lasts, what it takes as it begins, and what it gives back as it ends.
@@ -429,8 +431,8 @@ impl RepairUnit {
     }
 }
 
-/// A Displacement Shield. Until it has dropped, the ship cannot move nor turn onto a plot, and nothing comes of an order
-/// to repair it.
+/// A Displacement Shield. From when it is up until it has dropped, the ship cannot move, and nothing comes of an order to
+/// repair it. It cannot turn onto a plot while the shield goes up either.
 pub(crate) struct Shield {
     is_up: bool,
     /// When it was last raised or lowered.
@@ -443,12 +445,21 @@ impl Shield {
         Self { is_up: true, since_s: f64::NEG_INFINITY }
     }
 
+    pub fn down() -> Self {
+        Self { is_up: false, since_s: f64::NEG_INFINITY }
+    }
+
     fn holds(&self, now_s: f64) -> bool {
-        self.is_up || now_s < self.since_s + SHIELD_DROPS_S
+        let takes_s = if self.is_up { SHIELD_RISES_S } else { SHIELD_DROPS_S };
+        self.is_up == (now_s >= self.since_s + takes_s)
+    }
+
+    fn cools(&self, now_s: f64) -> bool {
+        !self.is_up && now_s < self.since_s + SHIELD_COOLS_S
     }
 
     fn told(&self, now_s: f64) -> Value {
-        let (name, cools) = ("Displacement Shield", !self.is_up && now_s < self.since_s + SHIELD_COOLS_S);
+        let (name, cools) = ("Displacement Shield", self.cools(now_s));
         json!({
             "module_id": SHIELD_ID, "name": name, "type_name": name, "online": true, "slot_online": true,
             "active": self.is_up, "cooldown": cools, "abilities": [
@@ -1227,13 +1238,30 @@ impl LeapGame {
         }
     }
 
-    fn is_shielded(&self) -> bool {
+    pub fn is_shielded(&self) -> bool {
         self.shield.as_ref().is_some_and(|shield| shield.holds(self.time_s))
     }
 
     /// Lowers the shield, as another program or the pilot does.
     pub fn lower_shield(&mut self) {
         self.shield = Some(Shield { is_up: false, since_s: self.time_s });
+    }
+
+    fn shield_reply(&mut self, command: &str, args: &Value) -> Option<Result<Value>> {
+        let is_up = command == "activate_module";
+        if !(is_up || command == "deactivate_module") || args["module_id"] != SHIELD_ID {
+            return None;
+        }
+        let (now_s, is_taken) = (self.time_s, self.taken());
+        let shield = self.shield.as_mut()?;
+        if is_up == shield.is_up || is_up && shield.cools(now_s) {
+            return Some(Err(anyhow!(GameError::new(-32000, "game_error", "The game refused it"))));
+        }
+        // The game takes the order also while it holds the ship after a landing, but then nothing comes of it.
+        if !is_taken {
+            *shield = Shield { is_up, since_s: now_s };
+        }
+        Some(Ok(json!({"active": shield.is_up, "issued": true, "module_id": SHIELD_ID, "pending": false})))
     }
 
     /// How fast the ship can fly now without a Leap.
@@ -2021,7 +2049,8 @@ impl LeapGame {
         if command == "get_shell_status" && self.danger.is_some_and(|(at, locks)| !locks && self.requests > at) {
             return Some(Ok(json!({"shell_points": 65.0, "shell_points_cap": 100.0})));
         }
-        let reply = self.repair_reply(command, args).or_else(|| self.gun_reply(command, args));
+        let reply = self.shield_reply(command, args).or_else(|| self.repair_reply(command, args));
+        let reply = reply.or_else(|| self.gun_reply(command, args));
         if let Some(reply) = reply.or_else(|| self.shell_reply(command, args)) {
             return Some(reply);
         }
@@ -2416,7 +2445,7 @@ impl LeapGame {
                 let why = "The game refused it (RefuseNoCastingVector)";
                 return Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
             }
-            "cast_plot" if self.is_shielded() => {
+            "cast_plot" if self.is_shielded() || self.shield.as_ref().is_some_and(|shield| shield.is_up) => {
                 let why = "A Mass Displacement Shield holds the ship still, so it cannot turn onto a plot";
                 return Some(Err(anyhow!(GameError::new(-32000, "held_still", why))));
             }

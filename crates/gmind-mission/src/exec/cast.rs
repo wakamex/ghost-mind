@@ -905,6 +905,9 @@ fn awaited(status: &CastStatus) -> String {
     }
 }
 
+/// Why no cast goes from behind a shield.
+const SHIELDED: &str = "held_still (a Displacement Shield holds the ship, and a `shield down` step lowers it)";
+
 /// Plots a cast and waits for alignment (`plot.aligned == true`) while beating `LeaseHeartbeat`,
 /// re-plotting once on turn stall, failing fast on `held_still` (Mass Displacement Shield), and
 /// enforcing a hard alignment timeout so a cast never hangs.
@@ -925,15 +928,13 @@ async fn align_cast_plot(
                 || low.contains("displacement shield")
                 || low.contains("not_held_still")
             {
-                bail!(
-                    "cast_plot refused for {label}: held_still (active Mass Displacement Shield): {text}"
-                );
+                bail!("cast_plot refused for {label}: {SHIELDED}: {text}");
             }
             return Err(err);
         }
     };
     if plot_res["shielded"] == true {
-        bail!("cast_plot refused for {label}: held_still (active Mass Displacement Shield)");
+        bail!("cast_plot refused for {label}: {SHIELDED}");
     }
     // The answer already tells of something in the way, before the ship turns.
     if let Some(why) = blocked(&plot_res["plot"]["quote"], label) {
@@ -972,9 +973,7 @@ async fn align_cast_plot(
         };
         if parsed.shielded {
             let _ = client.call("cast_abort", json!({})).await;
-            bail!(
-                "cast aborted while aligning for {label}: held_still (active Mass Displacement Shield)"
-            );
+            bail!("cast aborted while aligning for {label}: {SHIELDED}");
         }
         waited_for = awaited(&parsed);
         match next_cast_action(&parsed, false, None) {

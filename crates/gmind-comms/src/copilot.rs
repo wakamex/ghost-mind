@@ -413,6 +413,7 @@ mod tests {
     async fn a_co_pilots_mission_flies_when_it_passes_the_strict_lint_and_does_only_what_was_granted() {
         let jump = json!({"do": "jump", "gate_to": "SYS-B"});
         let circle = json!({"do": "kite_drill", "unarmed": true, "ship": "Bench", "moves": ["otherwise: keep 4 km, circle"]});
+        let shield = json!({"do": "shield", "up": false});
         let undeclared = json!([{"do": "wait", "seconds": 5}]).to_string();
         for (tag, text, granted, refused) in [
             ("a wait", mission("a wait", wait()), &[][..], None),
@@ -421,6 +422,8 @@ mod tests {
             ("a jump with leave", mission("a jump with leave", json!([jump])), &[Right::LeaveSystem], None),
             ("both", mission("both", json!([jump, {"do": "kite_drill"}])), &[Right::Fire], Some("granted: leave-system")),
             ("none", mission("none", json!([jump, {"do": "loot_nearby"}])), &[], Some(": leave-system, jettison")),
+            ("a shield", mission("a shield", json!([shield])), &[Right::Jettison], Some("has not granted: shield")),
+            ("a shield with leave", mission("a shield with leave", json!([shield])), &[Right::Shield], None),
             ("undeclared", undeclared, &Right::ALL, Some("allow")),
             ("raw", mission("raw", json!([{"do": "call", "command": "stop"}])), &Right::ALL, Some("raw")),
             ("path", mission("path", json!([{"do": "backtrack", "log_path": "x"}])), &Right::ALL, Some("log_path")),

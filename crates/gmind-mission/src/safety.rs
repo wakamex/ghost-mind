@@ -2104,14 +2104,21 @@ pub(crate) fn judge_company(
 ) {
     snapshot.leap_out_mps = leap_out_now(abilities, dock, snapshot.capacitor);
     snapshot.danger = group_fire(snapshot, limits);
-    let is_of_our_hull = |policy: &Arc<DuelPolicy>| (policy.us_hull_hp - snapshot.hull_hp).abs() < 0.5;
-    if limits.duel_policy.as_ref().is_some_and(is_of_our_hull) && !snapshot.cannot_move() {
-        snapshot.stronger = Stronger::among(&snapshot.all_players, limits);
+    if !snapshot.cannot_move() {
+        snapshot.stronger = stronger_in_view(snapshot, limits);
     }
     snapshot.judge_raiders(limits);
     if limits.indoors || ghost_world::wire::parse_fitted_modules(abilities).stranded {
         snapshot.strand();
     }
+}
+
+/// The players in view against whose ships this one would lose a fight too often. Nobody when the odds are for a ship
+/// with another hull.
+pub(crate) fn stronger_in_view(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> Vec<Stronger> {
+    let is_of_our_hull = |policy: &&Arc<DuelPolicy>| (policy.us_hull_hp - snapshot.hull_hp).abs() < 0.5;
+    let odds = limits.duel_policy.as_ref().filter(is_of_our_hull);
+    odds.map(|_| Stronger::among(&snapshot.all_players, limits)).unwrap_or_default()
 }
 
 fn group_fire(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> Option<Exposure> {

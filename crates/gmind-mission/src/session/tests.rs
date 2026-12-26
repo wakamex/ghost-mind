@@ -6181,7 +6181,69 @@ async fn a_cast_behind_the_shield_fails_once_and_tells_why() {
     let (_, log) = watch_game(&mut game, "cast_shielded", 60, Some(cast)).await;
     let [failed] = &named(&log, "goal_failed")[..] else { panic!("{log:#?}") };
     let why = failed["error"].as_str().unwrap();
-    assert!(game.calls["cast_plot"] == 1 && why.contains("held_still (active Mass Displacement Shield)"), "{failed}");
+    assert!(game.calls["cast_plot"] == 1 && why.contains("a `shield down` step lowers it"), "{failed}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_lowers_the_shield_for_its_cast_and_raises_it_again_at_the_other_end() {
+    let (mut game, _) = game_at_rest();
+    game.fit_cast_gear();
+    game.shield = Some(Shield::up());
+    let there = json!({"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false});
+    let trip = json!([{"do": "shield", "up": false}, there, {"do": "shield", "up": true}]).to_string();
+    let (_, log) = watch_game(&mut game, "shield_trip", 200, Some(&trip)).await;
+    let done = told(&log, "mission_done");
+    let [(_, done_s)] = done[..] else { panic!("{:?}", named(&log, "goal_error")) };
+    assert!(game.casts.len() == 1 && game.is_shielded(), "done at {done_s} s, cast to {:?}", game.casts);
+    // It is up as soon as it can go up again.
+    assert!((78.0..84.0).contains(&done_s), "done at {done_s} s");
+    assert!(game.leases.last().is_some_and(|(at_s, is_held)| !is_held && (done_s..done_s + 3.0).contains(at_s)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_shield_comes_down_for_a_mission_once_nobody_around_could_harm_the_ship() {
+    // They are there from the start and leave after 40 s.
+    let far: Change = |game| game.players = vec![("Raider", add(game.position, [0.0, 0.0, 900_000.0]), [0.0; 3])];
+    let locks: Change = |game| {
+        game.players = vec![("Raider", add(game.position, [0.0, 0.0, 60_000.0]), [0.0; 3])];
+        game.attackers = vec!["Raider"];
+    };
+    let close: Change = |game| {
+        let beside = add(game.position, [0.0, 0.0, 5_000.0]);
+        game.players = ["Raider", "Second", "Third"].map(|name| (name, beside, [0.0; 3])).into();
+    };
+    let weak: Change = |game| {
+        game.raiders = vec![("Frail Mycena", add(game.position, [0.0, 0.0, 9_000.0]), [0.0; 3])];
+        game.attackers = vec!["Frail Mycena"];
+    };
+    let strong: Change = |game| game.raiders = vec![("Shambler", game.position, [0.0; 3]); 12];
+    let gone: Change = |game| {
+        (game.players, game.raiders, game.attackers) = Default::default();
+    };
+    let mut odds: Value = serde_json::from_str(&fight_policy(0.05, 3_600)).unwrap();
+    odds["us_hull_hp"] = json!(2_100.0);
+    odds["ships"] = json!({"Hammer": {"pilot": "Raider", "loss_as_flown": 0.4}, "Feather": {"loss_as_flown": 0.02}});
+    for (tag, ship, comes, why) in [
+        ("shield_weaker", "Feather", far, None),
+        ("shield_stronger", "Hammer", far, Some("would win a fight against the ship")),
+        ("shield_locked", "Feather", locks, Some("Raider attacks or locks the ship")),
+        ("shield_players", "Feather", close, Some("the ship could not leave for 11.1 s")),
+        ("shield_weak_raider", "Feather", weak, None),
+        ("shield_raiders", "Feather", strong, Some("the raiders in view could do the ship great harm")),
+    ] {
+        let (mut game, _) = game_at_rest();
+        (game.shield, game.called) = (Some(Shield::up()), vec![("Raider", ship)]);
+        game.later = vec![(0.0, comes), (40.0, gone)];
+        let lowers = json!([{"do": "shield", "up": false}]).to_string();
+        let log = watch_by_policy(&mut game, tag, "defend", &odds.to_string(), 80, Some(&lowers)).await;
+        let held: Vec<Value> = named(&log, "held").iter().flat_map(|held| held["goals"].as_array().unwrap().clone()).collect();
+        let done = told(&log, "mission_done");
+        let [(_, done_s)] = done[..] else { panic!("{tag}: {held:?}, {:?}", named(&log, "goal_error")) };
+        let begins_s = if why.is_some() { 40.0 } else { 0.0 };
+        assert!((begins_s + 11.0..begins_s + 16.0).contains(&done_s), "{tag}: down at {done_s} s, {held:?}");
+        let is_told = |why| held.iter().any(|held| held.as_str().unwrap().contains(why));
+        assert!(why.is_none_or(is_told) && held.is_empty() == why.is_none(), "{tag}: {held:?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

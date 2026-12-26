@@ -764,6 +764,8 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                 | Step::Uninstall { .. }
                 | Step::SetModuleOnline { .. }
                 | Step::RenameShip { .. }
+                // An escape leaves this slot to a ship that its shield holds still.
+                | Step::Shield { .. }
                 | Step::SetAssemblyPower { .. }
                 | Step::SetAssemblyModuleOnline { .. } => ResourceSlot::ShipSystem,
                 Step::Cast { .. } | Step::LaidCast { .. } | Step::StaticCast { .. } => ResourceSlot::CastSlot,
@@ -1015,14 +1017,15 @@ impl EscapeMode {
                     false,
                 ),
             };
-            // Players who do nothing only interrupt a goal, unless one of them would win a fight.
+            // Players who do nothing only interrupt a goal, unless one of them would win a fight. A ship that cannot move
+            // never leaves its place, so nothing displaces its missions either.
             let raiders_only = world.ws.threats.npc_fire_only;
             let is_weaker = !world.snap.stronger.is_empty();
             let steps_aside = world.ws.threats.leap_first && !raiders_only && !is_attacked && !is_weaker;
             self.stepped_aside |= steps_aside;
             self.from_someone |= steps_aside || is_attacked || is_weaker;
             self.from_someone |= raiders_only && world.ws.threats.known_hostile_evade;
-            let is_recov = options.auto_resume && (!drops_mission || steps_aside);
+            let is_recov = options.auto_resume && (!drops_mission || steps_aside || world.is_held_still());
             if !self.active {
                 self.active = true;
                 self.recoverable = is_recov;

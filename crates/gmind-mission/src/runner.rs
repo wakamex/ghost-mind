@@ -23,6 +23,7 @@ use crate::exec::pickup::{come_into_reach, lootable_within, matching_loot_target
 use crate::exec::route::{fly_route, place_of};
 use crate::exec::shade::seek_shade;
 use crate::exec::shell::use_item;
+use crate::exec::shield::execute_shield;
 use crate::exec::wreck_clock::WreckClock;
 use crate::exec::{ExecContext, Progress};
 use crate::guard::NoShade;
@@ -609,6 +610,10 @@ pub(crate) async fn execute_step(
             on_heap(|| execute_set_module_online(client, module, *online, &mut ctx)).await?
         }
         Step::RenameShip { name } => execute_rename_ship(client, name).await?,
+        Step::Shield { up } => {
+            let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            on_heap(|| execute_shield(client, *up, &mut ctx)).await?
+        }
         Step::Dock { target, take, stay } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             on_heap(|| crate::exec::dock::execute_dock(client, target, *take, *stay, &mut ctx)).await?

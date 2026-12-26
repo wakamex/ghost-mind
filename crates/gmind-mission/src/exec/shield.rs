@@ -1,11 +1,197 @@
 //! The Displacement Shield. It holds the ship still from when it goes up until it has dropped.
 
-use serde_json::Value;
+use crate::exec::ExecContext;
+use crate::exec::escape::stop_asked;
+use crate::exec::pace::{up_to, wait_out};
+use crate::group_fire::Stronger;
+use crate::runner::RunOptions;
+use crate::safety::{SafetyLimits, SafetySnapshot, player_refusal_reason, stronger_in_view};
+use crate::under_way::danger_meanwhile;
+use anyhow::{Context, Result, bail, ensure};
+use gmind_client::GhostClient;
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::time::Instant;
 
-/// Whether the shield of the ship is up or goes up, by the answer to `list_abilities` or `list_modules`.
-pub(crate) fn is_up(modules: &Value) -> bool {
-    modules["modules"].as_array().into_iter().flatten().any(|module| {
+/// How long the shield takes to drop at most. Nothing gets the ship away until then.
+const DROPS_S: f64 = 11.1;
+/// How long a step waits at most until the ship shows that the shield is up, which takes 8 to 21 s, or has dropped.
+const MOVES_WITHIN: Duration = Duration::from_secs(45);
+/// How long it waits at most until a shield that was lowered can go up again, which takes some 66 s.
+const COOLS_WITHIN: Duration = Duration::from_secs(90);
+/// How long it repeats an order of which nothing comes, as in the first seconds after a landing.
+const TAKES_WITHIN: Duration = Duration::from_secs(10);
+/// The game sends no event for any of this.
+const LOOKS_EVERY: Duration = Duration::from_millis(500);
+
+/// The shields of the ship, by the answer to `list_abilities` or `list_modules`.
+fn shields(modules: &Value) -> impl Iterator<Item = &Value> {
+    modules["modules"].as_array().into_iter().flatten().filter(|module| {
         let name = module["type_name"].as_str().or(module["name"].as_str());
-        module["active"] == true && name.is_some_and(|name| name.ends_with("Displacement Shield"))
+        name.is_some_and(|name| name.ends_with("Displacement Shield"))
     })
+}
+
+/// Whether a shield of the ship is up or goes up, by such an answer.
+pub(crate) fn is_up(modules: &Value) -> bool {
+    shields(modules).any(|shield| shield["active"] == true)
+}
+
+/// Why the shield has to stay up: somebody attacks the ship, or could harm it before it got away, for which the shield
+/// has to drop first.
+pub(crate) fn why_it_stays_up(snap: &SafetySnapshot, limits: &SafetyLimits) -> Option<String> {
+    let attacker = snap.aggressors.first().map(|ship| format!("{} attacks or locks the ship", ship.label()));
+    let raiders = || snap.raiders_are_dangerous.then(|| "the raiders in view could do the ship great harm".to_owned());
+    let stronger = || stronger_in_view(snap, limits).first().map(Stronger::reason);
+    let players = || match snap.danger {
+        Some(_) => danger_meanwhile(snap, &limits.arms, DROPS_S),
+        // Without a Leap to get away by, their distance decides.
+        None => snap.all_players.iter().find_map(|player| player_refusal_reason(player, limits)),
+    };
+    let why = attacker.or_else(raiders).or_else(stronger).or_else(players)?;
+    Some(format!("the shield stays up: {why}"))
+}
+
+/// A shield, and whether the ship can move.
+struct Seen {
+    module_id: Value,
+    is_up: bool,
+    /// Whether it was lowered so lately that it cannot go up again yet.
+    cools: bool,
+    can_move: bool,
+}
+
+async fn see(client: &mut impl GhostClient) -> Result<Seen> {
+    let asks = [("list_abilities", json!({})), ("get_ship_state", json!({}))];
+    let mut replies = client.call_batch(&asks).await?.into_iter();
+    let mut reply = || replies.next().context("missing reading of the shield")?;
+    let (abilities, ship) = (reply()?, reply()?);
+    let shield = shields(&abilities).next().context("the ship has no Displacement Shield")?;
+    Ok(Seen {
+        module_id: shield["module_id"].clone(),
+        is_up: shield["active"] == true,
+        cools: shield["cooldown"] == true,
+        can_move: ship["max_speed"] != 0.0,
+    })
+}
+
+async fn see_again(client: &mut impl GhostClient, options: &RunOptions) -> Result<Seen> {
+    if let Some(reason) = stop_asked(options) {
+        bail!("the wait for the shield stopped cleanly: {reason}");
+    }
+    wait_out(client, up_to(LOOKS_EVERY, options.poll_interval)).await;
+    see(client).await
+}
+
+/// Executes `Step::Shield`. Returns once the ship shows that the shield is up, by standing still, or that it has dropped,
+/// by being able to move.
+pub(crate) async fn execute_shield(
+    client: &mut impl GhostClient,
+    up: bool,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    let options = ctx.options;
+    let (goes, command) = if up { ("up", "activate_module") } else { ("down", "deactivate_module") };
+    let mut seen = see(client).await?;
+    let is_ordered = seen.is_up != up;
+    if is_ordered && up {
+        let ends = Instant::now() + COOLS_WITHIN;
+        while seen.cools {
+            ensure!(Instant::now() < ends, "the shield still cannot go up again");
+            ctx.watch(client, &[], options.poll_interval, "waiting until the shield can go up again").await?;
+            seen = see(client).await?;
+        }
+    } else if is_ordered && let Some(why) = why_it_stays_up(&ctx.read(client).await?, &ctx.limits) {
+        bail!(why);
+    }
+
+    // Nothing gets the ship away once the order is out, so in danger as well the step sees it through.
+    let ends = Instant::now() + TAKES_WITHIN;
+    while seen.is_up != up {
+        ensure!(Instant::now() < ends, "nothing comes of the order for the shield to go {goes}");
+        client.call(command, json!({"module_id": seen.module_id})).await?;
+        seen = see_again(client, options).await?;
+    }
+    let ends = Instant::now() + MOVES_WITHIN;
+    while seen.can_move == up {
+        ensure!(seen.is_up == up, "somebody has ordered the shield back while it went {goes}");
+        ensure!(Instant::now() < ends, "the shield goes {goes}, but the ship does not show it");
+        seen = see_again(client, options).await?;
+    }
+    Ok(json!({"shield": goes, "ordered": is_ordered}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::leap_game::{LeapGame, Shield};
+
+    fn ship(shield: Shield) -> LeapGame {
+        let mut game = LeapGame::new([0.0; 3], [100_000.0, 0.0, 0.0], 0.0);
+        (game.sunny_k, game.shield) = (200.0, Some(shield));
+        game
+    }
+
+    /// Flies the step. Returns what it told, and how long it took.
+    async fn goes(game: &mut LeapGame, up: bool, options: &RunOptions) -> (Result<Value>, f64) {
+        let began_s = game.time_s;
+        let done = execute_shield(game, up, &mut ExecContext::new(0.0, options)).await;
+        (done, game.time_s - began_s)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_step_ends_once_the_ship_shows_what_the_shield_has_done() {
+        let (mut game, options) = (ship(Shield::down()), RunOptions::default());
+        // The shield rises for 12 s and drops for 11 s. It can go up again 66 s after it was lowered, so 55 s after it is
+        // down.
+        for (up, is_ordered, takes_s) in
+            [(true, true, 12.0), (true, false, 0.0), (false, true, 11.0), (false, false, 0.0), (true, true, 55.0 + 12.0)]
+        {
+            let (done, took_s) = goes(&mut game, up, &options).await;
+            assert_eq!(done.unwrap(), json!({"shield": if up { "up" } else { "down" }, "ordered": is_ordered}));
+            assert!((takes_s..takes_s + 2.5).contains(&took_s), "{took_s} s instead of {takes_s} s");
+            assert_eq!(game.is_shielded(), up);
+        }
+        assert_eq!([game.calls["activate_module"], game.calls["deactivate_module"]], [2, 1]);
+
+        // Without a shield there is nothing to wait for.
+        game.shield = None;
+        let (refused, _) = goes(&mut game, true, &options).await;
+        assert!(refused.unwrap_err().to_string().contains("no Displacement Shield"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn right_after_a_landing_the_order_goes_out_until_something_comes_of_it() {
+        let (mut game, options) = (ship(Shield::down()), RunOptions::default());
+        // The game holds the ship for 6.1 s.
+        game.landed_s = 0.0;
+        let (done, took_s) = goes(&mut game, true, &options).await;
+        assert!(done.is_ok() && (18.1..20.0).contains(&took_s) && game.is_shielded(), "{done:?} after {took_s} s");
+
+        // It is over when nothing ever does.
+        let mut game = ship(Shield::down());
+        (game.landed_s, game.hold_s) = (0.0, 600.0);
+        let (failed, took_s) = goes(&mut game, true, &options).await;
+        assert!(failed.unwrap_err().to_string().contains("nothing comes of the order"), "{took_s} s");
+        assert!((10.0..12.0).contains(&took_s), "{took_s} s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_step_that_was_stopped_finds_the_shield_on_its_way() {
+        let control = std::env::temp_dir().join(format!("gmind_shield_stop_{}.json", std::process::id()));
+        let options = RunOptions { control_file: Some(control.clone()), ..RunOptions::default() };
+        let mut game = ship(Shield::down());
+        game.stop_file = Some(control.clone());
+        game.later = vec![(5.0, |game| {
+            crate::daemon::write_stop_request(game.stop_file.as_ref().unwrap(), "test").unwrap();
+        })];
+        let (stopped, took_s) = goes(&mut game, true, &options).await;
+        let _ = std::fs::remove_file(&control);
+        assert!(stopped.unwrap_err().to_string().contains("stopped cleanly"));
+        assert!((5.0..6.5).contains(&took_s), "{took_s} s");
+
+        let (done, _) = goes(&mut game, true, &options).await;
+        assert!(done.unwrap()["ordered"] == false && game.is_shielded() && game.calls["activate_module"] == 1);
+        assert!((12.0..14.0).contains(&game.time_s), "{} s", game.time_s);
+    }
 }

@@ -916,6 +916,10 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             };
             Ok(Step::RenameShip { name: name.clone() })
         }
+        "shield" => match tokens.as_slice() {
+            [_, to] if to == "up" || to == "down" => Ok(Step::Shield { up: to == "up" }),
+            _ => bail!("shield goes up or down (for example `shield up`)"),
+        },
         "take_nearby" => {
             if tokens.len() < 2 {
                 bail!("take_nearby requires an object type");
@@ -1578,6 +1582,7 @@ pub fn step_required_scopes(step: &Step) -> Vec<&'static str> {
         | Step::SetAssemblyPower { .. }
         | Step::SetAssemblyModuleOnline { .. }
         | Step::RenameShip { .. }
+        | Step::Shield { .. }
         | Step::ScoutSystem { refuel: Some(true), .. } => &["observe", "ship"],
         Step::Wait { .. } | Step::Recharge { .. } | Step::ScoutSystem { .. } => &["observe"],
         Step::Harvest { .. } | Step::Extract { .. } | Step::Craft { fit: true, .. } => {
@@ -1847,6 +1852,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             Ok(format!("{verb} \"{name}\""))
         }
         Step::RenameShip { name } => Ok(format!("rename_ship \"{name}\"")),
+        Step::Shield { up } => Ok(format!("shield {}", if *up { "up" } else { "down" })),
         Step::TakeNearby {
             object_type,
             count,
@@ -2519,6 +2525,8 @@ pub(crate) fn describe_step(step: &Step) -> String {
             if *online { "online" } else { "offline" }
         ),
         Step::RenameShip { name } => format!("Name the ship \"{name}\", which others see beside it"),
+        Step::Shield { up: true } => "Raise the Displacement Shield, which holds the ship still".into(),
+        Step::Shield { up: false } => "Lower the Displacement Shield once nobody around could harm the ship".into(),
         Step::TakeNearby {
             object_type, count, ..
         } => format!(
@@ -3010,7 +3018,7 @@ shade
 mission "Full Plain Text Coverage"
 format 1
 allow scopes observe, nav, ship, cargo, industry, combat
-allow actions set_module_online, static_cast, extract, loot_nearby, wreck_round, kite_drill, shade, rename_ship, cast
+allow actions set_module_online, static_cast, extract, loot_nearby, wreck_round, kite_drill, shade, rename_ship, cast, shield
 ---
 set_module_online "Cutting Laser" on
 set_module_online "Leap" online=false
@@ -3022,9 +3030,11 @@ kite_drill weapon="Railgun" types="Frail Mycena" frail_only=true kills_wanted="F
 rename_ship "READY TO GO"
 cast point 1 2 3 along="First Pilot" refuel along:Second
 shade
+shield up
+shield down
 "#;
         let m = parse_mission_doc_str(src).unwrap();
-        assert_eq!(m.steps.len(), 10);
+        assert_eq!(m.steps.len(), 12);
         assert!(check_mission_permissions(&m).is_empty());
 
         let formatted = format_mission_text(&m).unwrap();
@@ -3035,6 +3045,12 @@ shade
         assert_eq!(mission_sha256(&m).unwrap(), mission_sha256(&reparsed).unwrap());
         assert_eq!(step_required_scopes(&m.steps[7].step), ["observe", "ship"]);
         assert!(matches!(&m.steps[8].step, Step::Cast { along, .. } if *along == ["First Pilot", "Second"]));
+        assert_eq!(step_required_scopes(&m.steps[10].step), ["observe", "ship"]);
+        let goes_up = |n: usize| matches!(m.steps[n].step, Step::Shield { up: true });
+        assert_eq!([goes_up(10), goes_up(11)], [true, false]);
+        for wrong in ["shield", "shield on", "shield up now"] {
+            assert!(parse_mission_doc_str(&src.replace("shield up", wrong)).is_err(), "{wrong}");
+        }
         let launch = |step: &Step| match step {
             Step::KiteDrill { launch_s, alternate_launch_s, .. } => Some((*launch_s, *alternate_launch_s)),
             _ => None,

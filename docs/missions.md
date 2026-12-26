@@ -170,6 +170,19 @@ gmind run missions/print-fuel.gmind --param "printer=Printer" --param runs=3
 
 `printer` is the name of the machine, `Emergency Printer` unless you say otherwise. The fuel goes into the hold, and the ship stays where it is. When materials run out or the hold is full, the mission ends with the game's reason, and a batch that did not fit waits in the printer.
 
+## Displacement Shield
+
+`shield up` raises the ship's Displacement Shield, and `shield down` lowers it, in JSON `{"do": "shield", "up": true}`. The next step begins once the ship shows it: behind the shield it cannot move, repair itself or cast, and it can again once the shield has dropped. So a mission for a ship that rests behind its shield begins with `shield down` and ends with `shield up`:
+
+```
+shield down
+wreck_round
+shield up
+```
+
+- The shield is up 8 to 21 s after the order and has dropped after at most 11 s. It cannot go up again until some 66 s after it was lowered, which `shield up` waits for.
+- It comes down only when nobody around could harm the ship before it got away: while somebody attacks or locks it, while raiders in view are dangerous, while a player is there who would win a fight or could hit the ship on its way, the mission waits, and the `held` record in the log says why.
+
 ## Travel, casts and jumps
 
 - A `travel` to a ship that the game lists, right before a `kite_drill`, is over as soon as no Leap drives our ship and the other is 500 m or more inside the drill's `max_range_m`, 43 km when unset. On the engines it goes no nearer than that, or than its `gap` where that is farther. The log gets a `travel_in_drill_reach` decision where it ended after its Leap.

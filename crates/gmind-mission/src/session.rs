@@ -1807,7 +1807,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let mut is_first = true;
         for (idx, goal) in self.state.goals.iter_mut().enumerate() {
             // Do not advance or launch ship-using goals during an escape or while waiting to leave a broken-off target.
-            if (self.escape.active || self.state.breaks_off_from.is_some()) && goal.needs_ship() {
+            // A ship held still behind its Displacement Shield still asks its goal so `shield down` logs why it waits.
+            if (self.escape.active && !tick.world.is_held_still() || self.state.breaks_off_from.is_some())
+                && goal.needs_ship()
+            {
                 is_first = false;
                 continue;
             }
@@ -1921,9 +1924,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
         Ok(())
     }
 
-    /// Why an order that takes long has to wait: the ship would not get away in time from the players around it, if it could
-    /// give its next order only after the answer.
+    /// Why an order has to wait until others have gone. They could harm the ship if its shield came down, or it would not
+    /// get away from the players among them in time if it could give its next order only after the answer to this one.
     fn why_to_wait(&self, win: &CommandProposal, world: &ArbiterWorld) -> Option<String> {
+        if matches!(&win.command, ShipCommand::ExecuteStep { step, .. } if matches!(**step, Step::Shield { up: false })) {
+            return shield::why_it_stays_up(&world.snap, &self.options.limits);
+        }
         if !takes_long(win) || world.is_held_still() {
             return None;
         }

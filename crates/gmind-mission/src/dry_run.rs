@@ -216,6 +216,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             })
         }
         Step::RenameShip { name } => json!({"action": "rename_ship", "name": name}),
+        Step::Shield { up } => json!({"action": "shield", "up": up}),
         Step::Install { module_type } => json!({"action": "install_module", "type": module_type}),
         Step::InstallExterior {
             module_type,

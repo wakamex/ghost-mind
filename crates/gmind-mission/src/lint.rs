@@ -703,6 +703,7 @@ fn ends_in_safe_cover(steps: &[MissionStep]) -> bool {
             | Step::Refuel { .. }
             | Step::SetModuleOnline { .. }
             | Step::RenameShip { .. }
+            | Step::Shield { .. }
             | Step::SetAssemblyPower { .. }
             | Step::SetAssemblyModuleOnline { .. } => {}
             _ => shaded = false,
