@@ -102,6 +102,8 @@ const LOOKS_EVERY: Duration = Duration::from_millis(500);
 /// How often the drill's [`Eyes`] look at its target, on a connection of their own: 15 of the 20 requests a second that
 /// the game takes on it, while the server moves the ships some 20 times a second.
 const EYES_EVERY: Duration = Duration::from_millis(200);
+/// How long after fight-back last shot at a ship the daemon looks at it between its ticks: longer than a tick or two.
+const FIGHT_WATCHED: Duration = Duration::from_secs(3);
 /// How far on the drill checks where the course of each look put the target, and how near to that time the looks
 /// before and after have to be to tell where it was.
 const AHEAD_S: f64 = 4.0;
@@ -2319,6 +2321,40 @@ async fn blocker(client: &mut impl GhostClient, ball_id: &Value, range_m: f64) -
 pub struct FightTrack {
     track: Mutex<Track>,
     loading: Mutex<Vec<Value>>,
+    /// The ship that fight-back last shot at or watched, and when.
+    watched: Mutex<Option<(Value, Instant)>>,
+}
+
+impl FightTrack {
+    /// The ship that fight-back has shot at or watched within the last [`FIGHT_WATCHED`].
+    pub(crate) fn watched(&self) -> Option<Value> {
+        let watched = self.watched.lock().expect("nothing panics while holding it");
+        watched.as_ref().filter(|(_, at)| at.elapsed() < FIGHT_WATCHED).map(|(ball_id, _)| ball_id.clone())
+    }
+
+    /// When fight-back's next look at the ship it watches is due: [`EYES_EVERY`] after the newest look at it, so that
+    /// the looks keep their pace however often the daemon's waits between its ticks end early. `None` while it watches
+    /// none.
+    pub(crate) fn next_look(&self) -> Option<Instant> {
+        self.watched()?;
+        let track = self.track.lock().expect("nothing panics while holding it");
+        Some(track.seen.last().map_or_else(Instant::now, |newest| newest.asked + EYES_EVERY))
+    }
+
+    /// Looks at the ship that fight-back watches on `link`, a connection of its own, so that its course comes from more
+    /// looks than the daemon's one each tick.
+    pub(crate) async fn look(&self, link: &mut impl GhostClient) {
+        let Some(ball_id) = self.watched() else {
+            return;
+        };
+        let asked = Instant::now();
+        let [state, way] = Track::ask(link, &ball_id).await;
+        // Only what can be read: fire-back's own look tells when the target cannot be.
+        if state.is_some() && way.is_some() {
+            let mut track = self.track.lock().expect("nothing panics while holding it");
+            track.saw(&ball_id, asked, state, way);
+        }
+    }
 }
 
 /// One look of fight-back at the ship `target`, with the gun `module_id` that the pilot aims and every other gun of its
@@ -2333,6 +2369,7 @@ pub(crate) async fn shoot_back(
     options: &RunOptions,
 ) -> Result<Value> {
     let kept = || options.fight_track.track.lock().expect("nothing panics while holding it");
+    *options.fight_track.watched.lock().expect("nothing panics while holding it") = Some((json!(target), Instant::now()));
     let mut track = std::mem::take(&mut *kept());
     let sight = track.look(client, &json!(target)).await;
     let knows_course = track.knows_course();

@@ -31,7 +31,7 @@ use crate::daemon::{
 use crate::duel::{DuelAssessment, DuelPolicy, InFightLensTracker, WhenAttacked};
 use crate::exec::Progress;
 use crate::exec::cast::CAUGHT_BY_OTHERS;
-use crate::exec::combat::NO_TARGET;
+use crate::exec::combat::{FightTrack, NO_TARGET};
 use crate::exec::fit::execute_rename_ship;
 use crate::exec::gun_power::gun_switch;
 use crate::exec::harvest::summarize_harvest_site_snapshot;
@@ -149,7 +149,7 @@ pub(crate) async fn fly(
 }
 
 /// The loop on one set of connections, and all that it keeps from tick to tick.
-struct Session<'a, G> {
+struct Session<'a, G: GhostClient> {
     client: &'a mut G,
     /// The daemon's files, hooks and duties. Other flights have none.
     daemon: Option<&'a DaemonConfig>,
@@ -194,6 +194,8 @@ struct Session<'a, G> {
     stops_drawing: bool,
 
     ship: Aboard,
+    /// A connection of its own for fight-back's looks at the ship it shoots at between the ticks, while it fights.
+    fight_link: Option<G::Beside>,
     /// The ship, by ball id, that the last step spars with, or has until the last look.
     spars_with: Option<String>,
     was_powered: bool,
@@ -358,6 +360,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             overview_tick: 0,
             stops_drawing: daemon.is_some_and(|daemon| daemon.render_off) && !has_stopped_drawing,
             ship: Aboard::default(),
+            fight_link: None,
             spars_with: None,
             was_powered: true,
             ordered_flight: None,
@@ -2106,30 +2109,48 @@ impl<'a, G: GhostClient> Session<'a, G> {
     }
 
     /// Waits for the next tick, or for an event that calls for one at once.
+    /// Waits for the next tick, and while fight-back shoots at a ship, looks at it meanwhile on a connection of its own.
     async fn wait_until(&mut self, tick_ends: Instant) {
         let leap = self.ship.leap.take();
         let flees = leap.as_ref().is_some_and(LeapUnderWay::flees);
-        self.ship.leap = wait_for_tick(tick_ends, leap, &self.signals, self.client, &self.options).await;
+        let fights = self.options.fight_track.watched().is_some();
+        if !fights {
+            self.fight_link = None;
+        } else if self.fight_link.is_none() {
+            self.fight_link = self.client.beside().await.ok();
+        }
+        let fight = self.fight_link.as_mut().map(|link| (&*self.options.fight_track, link));
+        self.ship.leap = wait_for_tick(tick_ends, leap, fight, &self.signals, self.client, &self.options).await;
         self.escape.has_fled |= flees && self.ship.leap.is_none();
     }
 }
 
 /// Waits for the next event, at most until `tick_ends`. A Leap under way gets its looks on time
-/// meanwhile, and the wait ends when it is over.
+/// meanwhile, and the wait ends when it is over. While fight-back watches a ship, it looks at it as well, on a
+/// connection of its own.
 async fn wait_for_tick(
     tick_ends: Instant,
     mut leap_leg: Option<LeapUnderWay>,
+    mut fight: Option<(&FightTrack, &mut impl GhostClient)>,
     signals: &EventSignals,
     client: &mut impl GhostClient,
     options: &RunOptions,
 ) -> Option<LeapUnderWay> {
     loop {
-        let due = leap_leg.as_ref().map_or(tick_ends, |leap| leap.due.min(tick_ends));
+        let fight_due = fight.as_ref().and_then(|(track, _)| track.next_look());
+        let leap_due = leap_leg.as_ref().map(|leap| leap.due);
+        let due = [fight_due, leap_due].into_iter().flatten().fold(tick_ends, Instant::min);
         let woken = signals.wait_or_timeout(due - Instant::now()).await;
         if woken || Instant::now() >= tick_ends {
             return leap_leg;
         }
-        leap_leg = Some(leap_leg?.look(client, options).await?);
+        let is_due = |due: Option<Instant>| due.is_some_and(|due| due <= Instant::now());
+        if let Some((track, link)) = fight.as_mut().filter(|_| is_due(fight_due)) {
+            track.look(&mut **link).await;
+        }
+        if is_due(leap_due) {
+            leap_leg = Some(leap_leg?.look(client, options).await?);
+        }
     }
 }
 

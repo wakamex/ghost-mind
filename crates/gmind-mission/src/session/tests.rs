@@ -98,16 +98,17 @@ async fn the_wait_for_the_next_tick_ends_with_an_event_or_with_the_leap() {
     assert_eq!(looks(&client), 0, "it looked before the look was due");
 
     signals.ingest(&json!({"event": "came_to_rest", "payload": {}}), None);
-    let leap = wait_for_tick(started + tick, leap, &signals, &mut client, &options).await;
+    let no_fight = || None::<(&FightTrack, &mut MockClient)>;
+    let leap = wait_for_tick(started + tick, leap, no_fight(), &signals, &mut client, &options).await;
     assert!(leap.is_some() && started.elapsed().is_zero(), "the event did not end the wait");
 
     // The game refuses the Leap at the first look.
     client.push_error("activate_module", GameError::new(-32000, "client", "no capacitor"));
-    let leap = wait_for_tick(started + tick, leap, &signals, &mut client, &options).await;
+    let leap = wait_for_tick(started + tick, leap, no_fight(), &signals, &mut client, &options).await;
     assert!(leap.is_none());
     assert_eq!((looks(&client), started.elapsed()), (1, tick / 2), "the next tick is late");
 
-    let leap = wait_for_tick(started + tick, None, &signals, &mut client, &options).await;
+    let leap = wait_for_tick(started + tick, None, no_fight(), &signals, &mut client, &options).await;
     assert!(leap.is_none());
     assert_eq!(started.elapsed(), tick);
 }
@@ -4287,6 +4288,22 @@ async fn fight_back_leads_its_shots_at_a_moving_attacker_and_loads_the_gun() {
     let gun = game.gun.as_ref().unwrap();
     assert!(gun.shots.len() >= 4 && gun.loads >= 1, "{} shots, {} loads", gun.shots.len(), gun.loads);
     assert_eq!((hits_on(&game, "Raider"), named(&log, "fight_shot").len()), (gun.shots.len(), gun.shots.len()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn fight_back_looks_at_its_target_between_the_ticks_on_a_connection_of_its_own() {
+    // Five times a second, and the daemon's other looks at the attacker on top, some once a tick.
+    for (has_no_link, looks_per_s) in [(false, 4.5..7.0), (true, 0.5..2.5)] {
+        let mut game = attacked("fire_weapon", [70.0, -40.0, 20.0]);
+        (game.gun.as_mut().unwrap().loaded, game.order_s) = (2, 0.02);
+        game.printer.borrow_mut().has_no_link = has_no_link;
+        let log = watch_fight(&mut game, "fight_looks", 3_600, 30).await;
+        let rate = game.calls["get_direction"] as f64 / game.time_s;
+        assert!(looks_per_s.contains(&rate), "{has_no_link}: {rate:.1} looks a second");
+        let gun = game.gun.as_ref().unwrap();
+        assert!(gun.shots.len() >= 3 && hits_on(&game, "Raider") == gun.shots.len(), "{has_no_link}: {:?}", gun.told);
+        assert!(named(&log, "fight_track").len() as f64 > rate * 10.0, "{has_no_link}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
