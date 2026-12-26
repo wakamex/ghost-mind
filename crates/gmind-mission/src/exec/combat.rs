@@ -1367,11 +1367,17 @@ impl Drill<'_> {
             if let Some(why) = self.broke_off(ctx) {
                 return Ok(why);
             }
-            if self.fire_volley(client, pending, ctx).await == 0 {
-                if let Some(why) = self.pilot_ended.take().or_else(|| self.broke_off(ctx)) {
-                    return Ok(why);
+            match self.fire_volley(client, pending, ctx).await {
+                Ok(0) => {
+                    if let Some(why) = self.pilot_ended.take().or_else(|| self.broke_off(ctx)) {
+                        return Ok(why);
+                    }
+                    if self.target.is_some() {
+                        wait_for(client, &[], SOON.min(ctx.options.poll_interval)).await;
+                    }
                 }
-                wait_for(client, &[], SOON.min(ctx.options.poll_interval)).await;
+                Ok(_) => {}
+                Err(why) => return Ok(why),
             }
         }
     }
@@ -1795,6 +1801,7 @@ impl Drill<'_> {
             self.passed.push(target["ball_id"].clone());
         }
         self.eyes.watch(None);
+        self.eyes.fires.set(false);
         self.held_for_friends += 1;
         wait_out(client, LOOK).await;
     }
@@ -2535,37 +2542,45 @@ impl Drill<'_> {
         PilotCheck::Ok
     }
 
-    /// Fires one ready gun (used by a spar, which fires one slug per consent). `None` when none fired.
-    async fn fire(&mut self, client: &mut impl GhostClient, ctx: &ExecContext<'_>) -> Option<Shot> {
+    /// Fires one ready gun (used by a spar, which fires one slug per consent). `Ok(None)` when none fired, or `Err`
+    /// when a stranger enters the line of fire on the fresh sight.
+    async fn fire(&mut self, client: &mut impl GhostClient, ctx: &ExecContext<'_>) -> Result<Option<Shot>, String> {
         let mut fired = Vec::new();
-        self.fire_volley(client, &mut fired, ctx).await;
-        fired.pop()
+        self.fire_volley(client, &mut fired, ctx).await?;
+        Ok(fired.pop())
     }
 
     /// Fires every gun that is ready right now in one salvo (keeping `eyes.fires` held and sharing the pre-fire
     /// `list_abilities`, pilot verification, and `list_game_messages` checks across the salvo), refreshing `sight` and
     /// player clearance right before each gun fires. Stops after one gun when firing one-by-one (spar, doubted line,
     /// `cross_mps`, or `follow_lead`) or once the target is already doomed or capacitor/shot limits are reached.
-    async fn fire_volley(&mut self, client: &mut impl GhostClient, pending: &mut Vec<Shot>, ctx: &ExecContext<'_>) -> usize {
+    /// Returns `Err` when a stranger enters the line of fire on a fresh sight.
+    async fn fire_volley(
+        &mut self,
+        client: &mut impl GhostClient,
+        pending: &mut Vec<Shot>,
+        ctx: &ExecContext<'_>,
+    ) -> Result<usize, String> {
         let Some(target) = self.target.clone() else {
-            return 0;
+            return Ok(0);
         };
         let held_up = self.held_up(client).await;
         let ready: Vec<usize> =
             (0..held_up.len()).filter(|&gun| held_up[gun].is_none() && self.weapons[gun].cycle.is_none()).collect();
+        drop(held_up);
         if ready.is_empty()
             || self.shots + self.on_way.len() >= self.params.max_shots.max(1)
             || self.capacitor_mj < SHOT_MIN_CAP_MJ
         {
-            return 0;
+            return Ok(0);
         }
         if let Some(pilot_id) = self.params.pilot {
             match self.verify_pilot_before_fire(client, pilot_id, &target, ctx).await {
                 PilotCheck::Ok => {}
-                PilotCheck::Hold => return 0,
+                PilotCheck::Hold => return Ok(0),
                 PilotCheck::End(why) => {
                     self.pilot_ended = Some(why);
-                    return 0;
+                    return Ok(0);
                 }
             }
         }
@@ -2596,10 +2611,19 @@ impl Drill<'_> {
             let Some(sight) = self.sight(client).await else {
                 break;
             };
-            if self.params.ship.is_none()
-                && !self.ways(&sight).is_some_and(|ways| self.passers.clear_of(&ways, &clear_of) == Some(true))
-            {
-                break;
+            if self.params.ship.is_none() {
+                let Some(ways) = self.ways(&sight) else {
+                    break;
+                };
+                match (self.passers.clear_of(&ways, &self.others), self.passers.clear_of(&ways, &self.friends)) {
+                    (Some(true), Some(true)) => {}
+                    (Some(false), _) => return Err("a player ship is near the line of fire".into()),
+                    (_, Some(false)) => {
+                        self.pass_over(client).await;
+                        break;
+                    }
+                    (None, _) | (_, None) => break,
+                }
             }
             let Some(shot) = self.fire_gun(client, gun, &target, sight, after, &clear_of).await else {
                 break;
@@ -2619,7 +2643,7 @@ impl Drill<'_> {
                 break;
             }
         }
-        count_fired
+        Ok(count_fired)
     }
 
     /// Whether the gun of the next slug turns its aim along the target's lead until the slug has left: as the mission
@@ -2673,7 +2697,8 @@ impl Drill<'_> {
             self.capacitor_mj -= SLUG_MJ;
         }
         let (at, at_ms, turns) = (Instant::now(), now_ms(), self.follows_lead());
-        self.eyes.slug_leaves.set(Some(at + Duration::from_secs_f64(launch_s) + LEAVES_WITHIN));
+        let until = at + Duration::from_secs_f64(launch_s) + LEAVES_WITHIN;
+        self.eyes.slug_leaves.set(Some(self.eyes.slug_leaves.get().map_or(until, |prev| prev.max(until))));
         let (mut aim, mut flight_s, mut follows) = (aim, flight_s, None);
         if turns && !self.params.unarmed {
             let fired = Fired { module_id: &module_id, at, aim, slug_speed_mps: self.params.slug_speed_mps, launch_s };
@@ -2847,11 +2872,12 @@ impl Drill<'_> {
         let told = told.unwrap_or_default();
         let (hit, damage) = (told["hit"] == true, told["damage"].as_f64().unwrap_or(0.0));
         let ball_id = &shot.target["ball_id"];
-        let gone = if self.params.unarmed {
-            false
-        } else {
+        let need_gone = !self.params.unarmed && stayed && hit && told["kill"] != true && !self.killed.contains(ball_id);
+        let gone = if need_gone {
             let ships = client.call("list_ships", json!({})).await.unwrap_or_default();
             ships["ships"].as_array().is_some_and(|s| s.iter().all(|s| s["ball_id"] != *ball_id))
+        } else {
+            false
         };
         // Two slugs that both hit a target that the second destroys may both be judged once it is gone, and the first
         // takes the kill.
@@ -3278,7 +3304,8 @@ impl Eyes {
                 if let Some(ball_id) = target {
                     let mut others = self.players_now();
                     let asked = Instant::now();
-                    // A look asks about one other ship at most: where it is no player's turn, about a friend's.
+                    // A look asks about one other ship at most so the eyes stay under 20 req/s: where it is no player's
+                    // turn, about a friend's.
                     if moves && others.is_empty() {
                         let friend = self.friends.borrow_mut().next_to_ask(asked);
                         others.extend(friend.map(|ball_id| json!({"ball_id": ball_id})));
@@ -3465,12 +3492,18 @@ impl Passers {
     }
 }
 
-/// On the turn of `looks`, one of `players` on every second, each in turn, and none on the others.
+/// On the turn of `looks`, at most one of `players` (keeping the eyes' connection under the 20 req/s rate limit):
+/// for one player on even looks (leaving odd looks for friend spacing), and for two or more players one per look in
+/// round-robin so 2-3 players stay well within [`COURSE_FRESH`] at `helm::LOOK` (500-750 ms) and up to 4 at
+/// `EYES_EVERY` (800 ms).
 fn in_turn(players: &[Value], looks: usize) -> Vec<Value> {
-    if looks % 2 == 1 || players.is_empty() {
+    if players.is_empty() {
         return Vec::new();
     }
-    vec![players[(looks / 2) % players.len()].clone()]
+    if players.len() == 1 {
+        return if looks.is_multiple_of(2) { vec![players[0].clone()] } else { Vec::new() };
+    }
+    vec![players[looks % players.len()].clone()]
 }
 
 /// How near a slug along `way` comes to a ship that keeps to `course`, of a look `age_s` ago, while the slug flies.
@@ -3570,7 +3603,8 @@ impl FightTrack {
         let ball_id = self.watched()?;
         let mut others = self.players_now();
         let asked = Instant::now();
-        // A look asks about one other ship at most: where it is no player's turn, about a friend's.
+        // A look asks about one other ship at most so the link stays under 20 req/s: where it is no player's turn, about a
+        // friend's.
         if with_nose && others.is_empty() {
             let friend = self.friends.lock().expect("nothing panics while holding it").next_to_ask(asked);
             others.extend(friend.map(|ball_id| json!({"ball_id": ball_id})));
@@ -6934,5 +6968,265 @@ mod tests {
         let t1 = game.second_gun.as_ref().unwrap().shots[0].0;
         assert!((t1 - t0).abs() < 0.25, "expected simultaneous salvo, got gap {:.3} s", (t1 - t0).abs());
         assert_eq!(game.calls.get("look_around"), Some(&1), "two-gun salvo should only call look_around once");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn in_turn_keeps_multiple_passers_fresh_within_course_fresh_at_helm_cadence() {
+        assert!(in_turn(&[], 0).is_empty());
+        let p = |i: usize| json!({"ball_id": format!("p-{i}"), "npc": false, "distance": 10_000.0});
+        let one = [p(0)];
+        assert_eq!(in_turn(&one, 0).len(), 1);
+        assert!(in_turn(&one, 1).is_empty());
+
+        // With 3 moving players at helm::LOOK (250 ms), round-robin 1-per-look visits each every 750 ms (< COURSE_FRESH)
+        // while staying at <= 16 req/s (< 20 req/s wire limit).
+        let three: Vec<Value> = (0..3).map(p).collect();
+        let mut passers = Passers::default();
+        let way = SlugWay { from: [0.0; 3], velocity: [0.0, DEFAULT_SLUG_SPEED_MPS, 0.0], leaves_in_s: 0.0, flight_s: 5.0 };
+        let ship_state = json!({"position": [0.0, 0.0, 0.0], "velocity": [0.0, 0.0, 0.0]});
+        for tick in 0..14 {
+            let asked = Instant::now();
+            let batch = in_turn(&three, tick);
+            assert_eq!(batch.len(), 1, "tick {tick}: expected 1 player per look under wire rate limit");
+            let t = tick as f64 * 0.25;
+            let found: Vec<Option<Value>> = batch
+                .iter()
+                .map(|ship| {
+                    let idx = ship["ball_id"].as_str().unwrap()[2..].parse::<f64>().unwrap();
+                    let pos = [15_000.0 + idx * 1_000.0, t * 200.0, 0.0];
+                    let dist = norm(pos);
+                    let dir = scale(pos, 1.0 / dist);
+                    Some(json!({"direction": dir, "centre_distance": dist, "distance": dist - 10.0}))
+                })
+                .collect();
+            passers.saw_all(&batch, asked, Some(&ship_state), found);
+            // After 9 ticks (2.25 s), every one of the 3 players has >= 3 looks and age <= 0.50 s < COURSE_FRESH.
+            if tick >= 8 {
+                assert_eq!(passers.clear_of(&[way], &three), Some(true), "tick {tick}: expected all 3 players fresh");
+            }
+            tokio::time::advance(helm::LOOK).await;
+        }
+    }
+
+    fn test_drill_params(kills_wanted: &BTreeMap<String, u32>) -> KiteDrillParams<'_> {
+        KiteDrillParams {
+            weapon: ModuleTarget::ByName("Railgun".into()),
+            allowed_types: &[],
+            ship: None,
+            target_ball_id: None,
+            max_shots: 5,
+            max_kills: None,
+            kills_wanted,
+            loot_kills: false,
+            room_m3: 0.0,
+            min_range_m: None,
+            max_range_m: 35_000.0,
+            move_up_m: 0.0,
+            watch: Duration::from_secs(1),
+            slug_speed_mps: DEFAULT_SLUG_SPEED_MPS,
+            abort_other_m: None,
+            break_on_lock: false,
+            follow_lead: false,
+            alternate_follow_lead: false,
+            launch_s: LAUNCH_S,
+            alternate_launch_s: None,
+            unarmed: false,
+            max_ship_mps: CRUISE_MPS,
+            cross_mps: None,
+            moves: None,
+            offline_after: false,
+            pilot: None,
+            spar: None,
+        }
+    }
+
+    fn test_drill<'a>(params: &'a KiteDrillParams<'a>, eyes: &'a Eyes) -> Drill<'a> {
+        let weapon = ResolvedModule {
+            module_id: json!(RAILGUN_ID),
+            type_name: "Railgun".into(),
+            group_name: "Railgun".into(),
+            online: true,
+        };
+        Drill {
+            params,
+            allowed_types: &[],
+            weapon: "Railgun".into(),
+            weapons: vec![Weapon::new(weapon)],
+            idle: Vec::new(),
+            capacitor_mj: 250.0,
+            snapshot: None,
+            spar_ship: None,
+            pilot_ship: None,
+            pilot_ended: None,
+            judged_close: Vec::new(),
+            ship_mps: 0.0,
+            sighted: None,
+            eyes,
+            ahead: BTreeMap::new(),
+            slow_since: None,
+            target: None,
+            track: Track::default(),
+            friends: Vec::new(),
+            others: Vec::new(),
+            passers: Passers::default(),
+            passed: Vec::new(),
+            held_for_friends: 0,
+            blocked: Vec::new(),
+            rounds: 0,
+            round_way: None,
+            unmet: None,
+            quoted: Vec::new(),
+            doubted: None,
+            stacked: Vec::new(),
+            yields_to: None,
+            raiders: Vec::new(),
+            tried_moving_up: Vec::new(),
+            moved_up_from_m: None,
+            still_wanted: BTreeMap::new(),
+            unlooted: Vec::new(),
+            looted: 0,
+            guarded: Vec::new(),
+            guards: Vec::new(),
+            left: Vec::new(),
+            watch_from: Instant::now(),
+            leaps: true,
+            leap_pulses: 0,
+            crossed: None,
+            cross_gain: 1.0,
+            slugs_fired: 0,
+            first_shot_ms: None,
+            first_hit_ms: None,
+            looks: Vec::new(),
+            misfires: Vec::new(),
+            claimed: Vec::new(),
+            on_way: Vec::new(),
+            doomed: Vec::new(),
+            destroyed_by: BTreeMap::new(),
+            bursts: Vec::new(),
+            shots: 0,
+            hits: 0,
+            misses: 0,
+            kills: 0,
+            killed: Vec::new(),
+            last_hits: Vec::new(),
+            listed_at: None,
+            dropped: Vec::new(),
+            damage: 0.0,
+            hardest: 0.0,
+            has_helm: false,
+            ship_at_rest: false,
+            ship_refused: None,
+            ship_flight: ShipFlight::default(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn judge_skips_list_ships_on_miss_and_explicit_kill_and_calls_it_on_unreported_hit_kill() {
+        let mut game = range(&[[0.0, 14_000.0, 0.0]]);
+        let eyes = Eyes::default();
+        let wanted = BTreeMap::new();
+        let params = test_drill_params(&wanted);
+        let mut drill = test_drill(&params, &eyes);
+        let shot_at = Instant::now();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let make_shot = |told: Option<Value>| Shot {
+            at: shot_at,
+            at_ms: 1,
+            target: json!({"ball_id": "npc-1", "type_name": "Frail Mycena"}),
+            sight: Sight {
+                at: shot_at,
+                ship: SHIP,
+                ship_velocity: [0.0; 3],
+                target: add(SHIP, [0.0, 14_000.0, 0.0]),
+                course: None,
+                bearing: [json!(1.0), json!(0.0), json!(0.0)],
+                target_radius_m: 10.0,
+                solar_system_id: Some(1),
+                coast_tau_s: COAST_TAU_S,
+                leaping: false,
+                target_leap: None,
+            },
+            aim: [0.0, 1.0, 0.0],
+            flight_s: 1.75,
+            seen: None,
+            after: Some(0.0),
+            slugs: Some(10.0),
+            told,
+            ready_s: None,
+            outcome: None,
+            slug: None,
+            follow_lead: false,
+            follows: None,
+            gun: 0,
+            leaps: 0,
+            launch_s: LAUNCH_S,
+            look_age_s: 0.0,
+            mixed_with: Vec::new(),
+        };
+        // 1. Miss: no list_ships needed.
+        game.gun.as_mut().unwrap().spare = 0;
+        game.gun.as_mut().unwrap().loaded = 9;
+        game.calls.remove("list_ships");
+        let mut miss = make_shot(None);
+        assert!(drill.judge(&mut game, &mut miss, true).await);
+        assert_eq!(game.calls.get("list_ships").copied().unwrap_or(0), 0);
+
+        // 2. Explicit kill message: no list_ships needed.
+        game.gun.as_mut().unwrap().loaded = 8;
+        let mut explicit_kill = make_shot(Some(json!({"hit": true, "damage": 400.0, "kill": true, "text": "destroyed"})));
+        assert!(drill.judge(&mut game, &mut explicit_kill, true).await);
+        assert_eq!(game.calls.get("list_ships").copied().unwrap_or(0), 0);
+        assert_eq!(drill.kills, 1);
+
+        // 3. Hit on a different target without explicit kill flag: calls list_ships to check whether gone.
+        drill.killed.clear();
+        game.npcs.clear();
+        game.gun.as_mut().unwrap().loaded = 7;
+        let mut hit_gone = make_shot(Some(json!({"hit": true, "damage": 400.0, "kill": false, "text": "hit"})));
+        assert!(drill.judge(&mut game, &mut hit_gone, true).await);
+        assert_eq!(game.calls.get("list_ships").copied().unwrap_or(0), 1);
+        assert_eq!(drill.kills, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fire_volley_aborts_on_fresh_sight_stranger_and_passes_over_fresh_sight_friend() {
+        let options = RunOptions::default();
+        let ctx = ExecContext::new(0.0, &options);
+        for (is_friend, expect_err) in [(false, true), (true, false)] {
+            let mut game = range(&[[0.0, 14_000.0, 0.0]]);
+            game.gun.as_mut().unwrap().online_s = 0.0;
+            game.npcs[0].hull = 100_000.0;
+            let passer_id = if is_friend { "friend-1" } else { "stranger-1" };
+            let passer = json!({"ball_id": passer_id, "npc": false, "distance": 7_000.0});
+            game.players = vec![(passer_id, add(SHIP, [0.0, 7_000.0, 0.0]), [0.0; 3])];
+            let eyes = Eyes::default();
+            let wanted = BTreeMap::new();
+            let params = test_drill_params(&wanted);
+            let mut drill = test_drill(&params, &eyes);
+            drill.target = Some(json!({"ball_id": "npc-1", "type_name": "Frail Mycena"}));
+            if is_friend {
+                drill.friends.push(passer);
+            } else {
+                drill.others.push(passer);
+            }
+            // Prime target course so drill.ways(&sight) succeeds inside fire_volley.
+            for _ in 0..3 {
+                assert!(drill.sight(&mut game).await.is_some());
+                tokio::time::advance(Duration::from_millis(500)).await;
+            }
+            eyes.fires.set(true);
+            let mut pending = Vec::new();
+            let res = drill.fire_volley(&mut game, &mut pending, &ctx).await;
+            if expect_err {
+                assert!(res.is_err(), "expected stranger error, got {res:?}");
+                assert_eq!(drill.held_for_friends, 0);
+            } else {
+                assert_eq!(res, Ok(0));
+                assert_eq!(drill.held_for_friends, 1);
+                assert!(drill.target.is_none());
+                assert!(!eyes.fires.get());
+            }
+            assert!(pending.is_empty());
+        }
     }
 }
