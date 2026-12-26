@@ -12,6 +12,8 @@ pub mod leap;
 pub mod safety_filter;
 pub mod shadow;
 pub mod shapes;
+pub mod steer;
+pub mod strategy;
 pub mod thermal;
 pub mod track;
 pub mod wire;

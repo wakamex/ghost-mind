@@ -196,6 +196,7 @@ impl LeapGame {
         if !std::mem::take(&mut gun.leaving) {
             return;
         }
+        assert!(!self.leaping(), "a slug left at {:.2} s during a Leap", self.time_s);
         // The game moves the ship by steps, so the slug leaves from where the ship was at its time.
         let (muzzle, velocity) = (sub(self.position, scale(self.velocity, self.time_s - gun.leaves_s)), self.velocity);
         let (leaves_s, aim) = (gun.leaves_s, gun.shots.last().unwrap().1);

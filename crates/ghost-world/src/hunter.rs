@@ -3,24 +3,20 @@
 //! [`Hunter::look`] takes what one look at the two ships tells, and says how the hunter steers until the next one and whether a
 //! slug leaves now. It is made for four looks a second. It goes by what a person can do: they answer what they saw a moment ago,
 //! give one order at a time, and shoot once their turret has come round. The caller flies the ship and its slugs, and picks the
-//! [`Tactic`] at every look, so that a hunter can back off while the guns load.
+//! order at every look, as the first rule of a [`crate::strategy`] that holds, so that a hunter can back off while the guns
+//! load. They steer by that order as [`crate::steer`] has it, but do not circle: no pilot has been seen to.
 
-use crate::circle::{JUMPS_WITHIN_M, aside, rolls};
 use crate::lead::Course;
 use crate::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
+use crate::steer::{Dodges, SteerLook};
+use crate::strategy::Order;
 use std::collections::VecDeque;
-use std::f64::consts::{FRAC_PI_2, PI};
+use std::f64::consts::PI;
 
 /// The time from one look to the next.
 const LOOK_S: f64 = 0.25;
-/// A pilot takes the other ship to keep its present course for so long, about what it takes to turn round. A course is what its
-/// drive did in the last second or so, or every short Leap would count as one.
-const TURNS_ROUND_S: f64 = 4.5;
+/// A course is what the other ship's drive did in the last second or so, or every short Leap would count as one.
 const COURSE_S: f64 = 1.0;
-/// When a pilot who closes in looks how near they will be, so as not to fly past one who runs.
-const AHEAD_S: [f64; 5] = [0.75, 1.5, 2.5, 3.5, TURNS_ROUND_S];
-/// A ship so near to where it wants to be corrects nothing.
-const NEAR_ENOUGH_M: f64 = 200.0;
 /// A Leap goes on as long as the nose is so near the heading, 35 degrees, and starts there. A pilot whose target circles them
 /// would else turn after a heading that turns away, and never Leap.
 const LEAPS_WITHIN: f64 = 0.61;
@@ -52,31 +48,6 @@ pub struct Person {
     pub shoots_within: f64,
     /// By how many radians a shot is off at most.
     pub misses_by: f64,
-}
-
-/// How far from the target the hunter wants to be, in metres.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Range {
-    /// Wherever it is.
-    Any,
-    Within(f64),
-    Beyond(f64),
-    At(f64),
-}
-
-/// Changes of course against slugs. They are blind, as nothing shows that the target fires, and never quite regular.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Dodge {
-    /// Turns from so many radians on one side of the course to as many on the other.
-    Weave { by: f64, every_s: f64 },
-    /// Leaps sideways for so long.
-    Jump { for_s: f64, every_s: f64 },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Tactic {
-    pub range: Range,
-    pub dodge: Option<Dodge>,
 }
 
 /// What a look at the two ships tells.
@@ -116,9 +87,7 @@ pub struct Hunter {
     pub target_tau_s: f64,
     /// Which way across the line to the target they turn first.
     pub side: Vec3,
-    way: f64,
-    turns_at: f64,
-    jumps_until: f64,
+    dodges: Dodges,
     /// When they last looked, how the target moved then, and its course.
     looked: Option<(f64, Vec3)>,
     course: Vec3,
@@ -128,7 +97,6 @@ pub struct Hunter {
     wants: VecDeque<(f64, HunterOrder)>,
     told: HunterOrder,
     orders_at: f64,
-    dice: u64,
 }
 
 impl Hunter {
@@ -139,21 +107,19 @@ impl Hunter {
             person,
             target_tau_s,
             side,
-            way: -1.0,
-            turns_at: 0.0,
-            jumps_until: f64::NEG_INFINITY,
+            dodges: Dodges::new(-1.0, seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
             looked: None,
             course: [0.0; 3],
             gun: None,
             wants: VecDeque::new(),
             told: HunterOrder::default(),
             orders_at: 0.0,
-            dice: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
         }
     }
 
-    /// What the hunter does until the next look.
-    pub fn look(&mut self, tactic: &Tactic, look: &HunterLook) -> HunterOrder {
+    /// What the hunter does by `order` until the next look. Its distances are in metres, as
+    /// [`crate::strategy::Order::in_metres`] gives them.
+    pub fn look(&mut self, order: &Order, look: &HunterLook) -> HunterOrder {
         let line = normalize(look.to_target).unwrap_or([1.0, 0.0, 0.0]);
         let (before_s, before) =
             self.looked.replace((look.time_s, look.target_velocity)).unwrap_or((look.time_s, look.target_velocity));
@@ -180,7 +146,7 @@ impl Hunter {
 
         // No slug leaves during a Leap, so they let go of it for a shot.
         let shoots = aim.is_some() && look.ready_in_s <= LOOK_S;
-        let mut wants = self.steers(tactic, look, line);
+        let mut wants = self.steers(order, look);
         wants.leap &= !shoots;
         let told = self.orders(look.time_s, wants);
         let leap = told.leap && told.heading.is_none_or(|heading| dot(heading, look.nose) > LEAPS_WITHIN.cos());
@@ -189,65 +155,23 @@ impl Hunter {
     }
 
     /// How a pilot steers who sees all at once and has a hand free for every order.
-    fn steers(&mut self, tactic: &Tactic, look: &HunterLook, line: Vec3) -> HunterOrder {
-        let across = |way: Vec3| sub(way, scale(line, dot(way, line)));
-        let coasts = |tau_s: f64, seconds: f64| tau_s * (1.0 - (-seconds / tau_s).exp());
-        let distance_m = norm(look.to_target).max(1.0);
-        let [closes, goes, course] = [look.velocity, look.target_velocity, self.course].map(|way| dot(way, line));
-        let (tau_s, target_tau_s) = (self.ship.tau_s, self.target_tau_s);
-        // How far apart the two would come to rest if the hunter stopped their drive now, and the target a little later.
-        let rests_m = distance_m - closes * tau_s + goes * target_tau_s + course * TURNS_ROUND_S;
-        // How near they come before that, while the target keeps its course.
-        let nears_m =
-            |s: f64| distance_m - closes * coasts(tau_s, s) + course * s + (goes - course) * coasts(target_tau_s, s);
-        let over_m = match tactic.range {
-            Range::Any => 0.0,
-            Range::Within(m) => (AHEAD_S.into_iter().map(nears_m).fold(rests_m, f64::min) - m).max(0.0),
-            Range::Beyond(m) => (rests_m - m).min(0.0),
-            Range::At(m) => rests_m - m,
+    fn steers(&mut self, order: &Order, look: &HunterLook) -> HunterOrder {
+        let seen = SteerLook {
+            to_target: look.to_target,
+            velocity: look.velocity,
+            target_velocity: look.target_velocity,
+            target_course: self.course,
+            target_tau_s: self.target_tau_s,
+            their_fire: None,
+            nose: look.nose,
+            charge_mj: look.charge_mj,
+            leaping: look.leaping,
+            side: self.side,
         };
-
-        let now_s = look.time_s;
-        if let Some(Dodge::Weave { every_s, .. } | Dodge::Jump { every_s, .. }) = tactic.dodge
-            && now_s >= self.turns_at
-        {
-            self.way = -self.way;
-            self.turns_at = now_s + every_s * (0.75 + 0.5 * self.rolls());
-            if let Some(Dodge::Jump { for_s, .. }) = tactic.dodge {
-                self.jumps_until = now_s + for_s;
-            }
-        }
-        let weaves = if let Some(Dodge::Weave { by, .. }) = tactic.dodge { Some(by) } else { None };
-        let side =
-            normalize(across(self.side)).or_else(|| normalize(cross(line, [0.0, 0.0, 1.0]))).unwrap_or([0.0, 1.0, 0.0]);
-        let towards = |angle: f64, side: Vec3| Some(add(scale(line, angle.cos()), scale(side, angle.sin())));
-
-        let may_leap = self.ship.leap_mps > 0.0 && look.charge_mj > self.ship.leap_mw * LOOK_S;
-        let jumps = may_leap && matches!(tactic.dodge, Some(Dodge::Jump { .. }));
-        // A Leap carries the ship its top speed times the time it is on, though most of the way comes after.
-        let far = may_leap && over_m.abs() > if jumps { JUMPS_WITHIN_M } else { 0.5 * self.ship.leap_mps * LOOK_S };
-        let mut order = HunterOrder::default();
-        if jumps && !far {
-            // To the side on which the nose is, and towards the distance that it is to keep.
-            order.heading = Some(aside(line, normalize(across(look.nose)).unwrap_or(side), over_m));
-            order.leap = self.jumps_until > now_s + 0.5 * LOOK_S;
-        } else if far || over_m.abs() > NEAR_ENOUGH_M {
-            let aside = self.way * weaves.unwrap_or(0.0);
-            order = HunterOrder {
-                heading: towards(if over_m > 0.0 { aside } else { PI + aside }, side),
-                leap: far,
-                engines: true,
-                shot: None,
-            };
-        } else if let Some(by) = weaves {
-            // Sideways on its engines.
-            order.heading = towards(FRAC_PI_2 - if self.way < 0.0 { by } else { 0.0 }, side);
-            order.engines = true;
-        } else if matches!(tactic.range, Range::At(_) | Range::Beyond(_)) {
-            // One that keeps away waits with its nose turned away, as its guns turn by themselves.
-            order.heading = Some(scale(line, -1.0));
-        }
-        order
+        let HunterShip { leap_mps, leap_mw, tau_s, .. } = self.ship;
+        let may_leap = leap_mps > 0.0 && look.charge_mj > leap_mw * LOOK_S;
+        let wants = self.dodges.steer(look.time_s, LOOK_S, [leap_mps, tau_s], may_leap, order, &seen);
+        HunterOrder { heading: wants.heading, leap: wants.leap, engines: wants.engines, shot: None }
     }
 
     /// Holds back what the pilot `wants` until they have taken it in and have a hand free.
@@ -280,7 +204,7 @@ impl Hunter {
 
     /// Evenly from 0 to 1.
     fn rolls(&mut self) -> f64 {
-        rolls(&mut self.dice)
+        self.dodges.rolls()
     }
 }
 
@@ -300,6 +224,7 @@ mod tests {
     use super::*;
     use crate::circle::{Circle, CircleLook};
     use crate::flight::{Flyer, Held, Keys, Moving};
+    use crate::strategy::{Beat, Dodge, Go, How, Length, Strategy};
 
     const SHIP: HunterShip =
         HunterShip { leap_mps: 7_100.0, leap_mw: 2.0, tau_s: 3.0, reach_m: 45_000.0, slug_mps: 8_000.0, shot_mj: 30.0 };
@@ -318,12 +243,19 @@ mod tests {
         leaping: false,
         ready_in_s: 0.0,
     };
+    /// The order of a strategy's rule, such as `close to 3 km`.
+    fn order(text: &str) -> Order {
+        Strategy::parse("test", &format!("otherwise: {text}")).unwrap().rules[0].order
+    }
+
     /// Straight in, 10 degrees to one side and then to the other, and shoots from there.
-    const WEAVES_IN: Tactic = Tactic { range: Range::Within(3_000.0), dodge: Some(Dodge::Weave { by: 0.17, every_s: 3.0 }) };
+    fn weaves_in() -> Order {
+        order("close to 3 km, weave 10 degrees every 3 s")
+    }
 
     /// Hunts for two minutes from 30 km a ship that goes round the hunter by `circle`, or stands still without one. Its orders
     /// count 0.2 s late. Gives the slugs that left and hit, and the distance at the end.
-    fn hunts(tactic: &Tactic, person: Person, circle: Option<Circle>, seed: u64) -> (usize, usize, f64) {
+    fn hunts(order: &Order, person: Person, circle: Option<Circle>, seed: u64) -> (usize, usize, f64) {
         const DT: f64 = 0.0125;
         let mut hunter = Hunter::new(SHIP, person, OURS.tau_s, [0.0, 1.0, 1.0], seed);
         let still = |x: f64, nose: f64| Moving {
@@ -348,7 +280,7 @@ mod tests {
                 ready_in_s: ready_s - time_s,
                 ..LOOK
             };
-            let order = hunter.look(tactic, &seen);
+            let order = hunter.look(order, &seen);
             let keys = |heading| THEIRS.keys(&they, heading, [0.0; 3], order.leap, LOOK_S);
             their_keys = Held { keys: order.heading.map_or(Keys::default(), keys), leap: order.leap, engines: order.engines };
             if let Some(way) = order.shot {
@@ -390,15 +322,14 @@ mod tests {
 
     #[test]
     fn a_hunter_hits_a_ship_at_rest_and_hardly_one_that_circles() {
-        let (left, hit, distance_m) = hunts(&WEAVES_IN, PERSON, None, 1);
+        let (left, hit, distance_m) = hunts(&weaves_in(), PERSON, None, 1);
         assert!(left > 20 && hit + 1 >= left && distance_m < 5_000.0, "at rest: {hit} of {left}, {distance_m:.0} m");
         // One whose shots are off by up to a degree misses from afar.
-        let (left, hit, _) =
-            hunts(&Tactic { range: Range::At(30_000.0), dodge: None }, Person { misses_by: 0.017, ..PERSON }, None, 1);
+        let (left, hit, _) = hunts(&order("keep 30 km"), Person { misses_by: 0.017, ..PERSON }, None, 1);
         assert!(left > 20 && 2 * hit < left, "badly aimed: {hit} of {left}");
         let circle = Circle { steers_for_m: 10_000.0, ship: OURS, leap_mw: 2.0, keeps_mj: 0.0 };
         let (left, hit) = (1..=4)
-            .map(|seed| hunts(&WEAVES_IN, PERSON, Some(circle), seed))
+            .map(|seed| hunts(&weaves_in(), PERSON, Some(circle), seed))
             .fold((0, 0), |sum, (left, hit, _)| (sum.0 + left, sum.1 + hit));
         assert!(left < 40 && 4 * hit <= left, "circling: {hit} of {left}");
     }
@@ -407,16 +338,15 @@ mod tests {
     fn a_hunter_goes_to_the_distance_that_they_want_and_stays_there() {
         // One who has to react flies on for as long.
         let quick = Person { reacts_s: 0.0, orders_every_s: 0.0, ..PERSON };
-        let jumps = Some(Dodge::Jump { for_s: 0.25, every_s: 1.0 });
-        for (range, dodge, least, most) in [
-            (Range::Within(3_000.0), None, 2_000.0, 3_500.0),
-            (Range::Within(35_000.0), None, 29_000.0, 31_000.0),
-            (Range::At(20_000.0), None, 19_000.0, 21_000.0),
-            (Range::At(20_000.0), jumps, 14_000.0, 26_000.0),
-            (Range::Beyond(38_000.0), None, 37_500.0, 60_000.0),
+        for (text, least, most) in [
+            ("close to 3 km", 2_000.0, 3_500.0),
+            ("close to 35 km", 29_000.0, 31_000.0),
+            ("keep 20 km", 19_000.0, 21_000.0),
+            ("keep 20 km, jump 0.25 s every 1 s", 14_000.0, 26_000.0),
+            ("open to 38 km", 37_500.0, 60_000.0),
         ] {
-            let (.., distance_m) = hunts(&Tactic { range, dodge }, quick, None, 1);
-            assert!((least..most).contains(&distance_m), "{range:?} {dodge:?}: {distance_m:.0} m");
+            let (.., distance_m) = hunts(&order(text), quick, None, 1);
+            assert!((least..most).contains(&distance_m), "{text}: {distance_m:.0} m");
         }
     }
 
@@ -424,7 +354,8 @@ mod tests {
     fn a_hunter_answers_late_and_gives_one_order_a_second() {
         let mut hunter = Hunter::new(SHIP, PERSON, 2.0, [0.0, 1.0, 0.0], 1);
         // Orders that a person with free hands would give at every look.
-        let tactic = Tactic { range: Range::Within(3_000.0), dodge: Some(Dodge::Weave { by: 0.5, every_s: 0.25 }) };
+        let weave = Dodge { how: How::Weave(0.5_f64.to_degrees()), beat: Beat::Every(0.25) };
+        let tactic = Order { go: Go::Close(Length::metres(3_000.0)), dodge: Some(weave) };
         let mut last = None;
         let mut orders = Vec::new();
         for look in 0..40 {
@@ -442,7 +373,7 @@ mod tests {
     #[test]
     fn a_turret_comes_round_before_a_shot_and_a_leap_waits_for_it() {
         let mut hunter = Hunter::new(SHIP, PERSON, 2.0, [0.0, 1.0, 0.0], 1);
-        let stays = Tactic { range: Range::Any, dodge: None };
+        let stays = order("hold");
         assert!(hunter.look(&stays, &LOOK).shot.is_some());
         // A quarter turn takes 6.3 s.
         let shoots = |hunter: &mut Hunter, look: HunterLook| hunter.look(&stays, &look).shot.is_some();
@@ -462,7 +393,7 @@ mod tests {
         let quick = Person { reacts_s: 0.0, ..PERSON };
         let leaps = |ready_in_s| {
             Hunter::new(SHIP, quick, 2.0, [0.0, 1.0, 0.0], 1)
-                .look(&Tactic { range: Range::Within(3_000.0), dodge: None }, &HunterLook { ready_in_s, ..LOOK })
+                .look(&order("close to 3 km"), &HunterLook { ready_in_s, ..LOOK })
                 .leap
         };
         assert!(leaps(1.0) && !leaps(0.25));

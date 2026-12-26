@@ -5,7 +5,7 @@
 //! shaded endings.
 
 use crate::mission::{Mission, check_mission_permissions};
-use crate::step::{MissionStep, Moves, Step};
+use crate::step::{MissionStep, Step};
 use anyhow::{Result, ensure};
 use gmind_client::WALLET_COMMANDS;
 use serde::Serialize;
@@ -454,13 +454,8 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     Some(_) if cross_mps.is_some() => Some(keeps_distance("cross_mps")),
                     Some(_) if min_range_m.is_some() => Some(keeps_distance("min_range_m")),
                     Some(_) if hop_trigger_m.is_some() => Some(keeps_distance("hop_trigger_m")),
-                    Some(Moves::Circle { steers_for_m }) if *steers_for_m <= 0.0 => {
-                        Some(format!("a circle of {steers_for_m} m is none"))
-                    }
-                    Some(Moves::SideLeaps { for_s, every_s }) if *for_s <= 0.0 || *for_s >= *every_s => {
-                        Some(format!("a Leap of {for_s} s every {every_s} s is no Leap now and then"))
-                    }
-                    _ => None,
+                    Some(lines) => crate::exec::combat::helm::strategy(lines).err().map(|error| format!("{error:#}")),
+                    None => None,
                 };
                 if let Some(message) = why {
                     diagnostics.push(Diagnostic { severity: Severity::Error, step: Some(idx), code: "kite_drill_moves".into(), message });
@@ -670,24 +665,46 @@ mod tests {
     #[test]
     fn a_drill_that_moves_keeps_its_own_distance_and_is_no_spar() {
         let spar = r#", "spar": {"with": "peer", "pilot": "Pilot", "min_hull": 0.5, "max_slug_damage": 400}"#;
-        let (circle, side) = (r#""moves": {"circle": {"steers_for_m": 2000}}"#, r#""moves": {"side_leaps": {"for_s": 0.25, "every_s": 1}}"#);
-        for (fields, errors) in [
-            (circle.to_owned(), 0),
-            (side.to_owned(), 0),
+        let moves = |lines: &[&str]| format!(r#""moves": {}"#, serde_json::to_string(lines).unwrap());
+        let (circle, rule) = (moves(&["otherwise: keep 2 km, circle"]), moves(&[
+            "when hull < 60%: keep 2 km, circle",
+            "when distance > my reach - 40 km and time < 300 s: close to 3 km, weave 20 degrees every 3 s",
+            "when battery > 20%: hold, jump 0.25 s every 1 s",
+            "otherwise: open to 20 km",
+        ]));
+        let mut cases = vec![
+            (circle.clone(), 0),
+            (rule.clone(), 0),
             (format!("{circle}, \"max_ship_mps\": 3000"), 0),
             (format!("{circle}, \"cross_mps\": 1250, \"max_ship_mps\": 1500"), 1),
-            (format!("{side}, \"min_range_m\": 5000"), 1),
-            (format!("{side}, \"hop_trigger_m\": 5000"), 1),
+            (format!("{rule}, \"min_range_m\": 5000"), 1),
+            (format!("{rule}, \"hop_trigger_m\": 5000"), 1),
             (format!("{circle}{spar}"), 1),
-            (r#""moves": {"circle": {"steers_for_m": 0}}"#.to_owned(), 1),
-            (r#""moves": {"side_leaps": {"for_s": 1, "every_s": 1}}"#.to_owned(), 1),
+        ];
+        // What a drill cannot tell or fly, and lines that are no strategy.
+        for line in [
+            "when their hull < 30%: hold",
+            "when ready: hold",
+            "when distance < their reach: open to 30 km",
+            "otherwise: keep their reach + 3 km",
+            "otherwise: leave",
+            "otherwise: cast to 6 km",
+            "otherwise: hold, strafe every 4 s",
+            "otherwise: hold, jump 0.25 s on their beat",
+            "otherwise: flee",
+            "hold",
         ] {
+            cases.push((moves(&[line]), 1));
+        }
+        cases.push((moves(&["otherwise: hold", "aim: marker"]), 1));
+        cases.push((moves(&[]), 1));
+        for (fields, errors) in cases {
             let report = lint_str(&format!(r#"[{{"do": "kite_drill", {fields}}}]"#), LintOptions { strict: true });
             let found = report.diagnostics.iter().filter(|found| found.code == "kite_drill_moves").count();
-            assert_eq!((found, report.error_count()), (errors, errors), "{fields}");
+            assert_eq!((found, report.error_count()), (errors, errors), "{fields}: {:?}", report.diagnostics);
         }
-        // Each way of moving takes its own numbers and no others, which the mission's parse holds to.
-        for fields in [r#""moves": {"circle": {"for_s": 1}}"#, r#""moves": {"weave": {}}"#, r#""moves": "circle""#] {
+        // The lines of a strategy are strings.
+        for fields in [r#""moves": {"circle": {"steers_for_m": 2000}}"#, r#""moves": "otherwise: hold""#] {
             assert!(serde_json::from_str::<MissionStep>(&format!(r#"{{"do": "kite_drill", {fields}}}"#)).is_err(), "{fields}");
         }
     }

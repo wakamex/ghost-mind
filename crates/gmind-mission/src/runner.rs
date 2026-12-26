@@ -869,7 +869,7 @@ pub(crate) async fn execute_step(
                 unarmed: *unarmed == Some(true),
                 max_ship_mps: max_ship_mps.unwrap_or(if moves.is_some() { f64::INFINITY } else { combat::CRUISE_MPS }),
                 cross_mps: *cross_mps,
-                moves: *moves,
+                moves: moves.as_deref().map(combat::helm::strategy).transpose()?,
                 offline_after: *offline_after,
                 spar: spar.as_ref().map(|spar| combat::SparParams {
                     with: &spar.with,

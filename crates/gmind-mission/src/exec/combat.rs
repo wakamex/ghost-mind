@@ -22,7 +22,7 @@ use crate::raid::Raid;
 use crate::safety::{
     NearbyShipSummary, SafetySnapshot, SafetyVerdict, evaluate_inflight, list_ships, read_safety_snapshot_with, recall,
 };
-use crate::step::{ModuleTarget, Moves};
+use crate::step::ModuleTarget;
 use crate::telemetry::LogSink;
 use anyhow::{Context, Result, bail};
 use ghost_world::cast::{ESCAPE_LEAP_MIN_CAP_MJ, parse_cast_quote};
@@ -40,7 +40,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tokio::time::Instant;
 
-mod helm;
+pub(crate) mod helm;
 mod spar;
 
 use helm::Helm;
@@ -364,8 +364,8 @@ pub struct KiteDrillParams<'a> {
     pub max_ship_mps: f64,
     /// The speed to which the drill leaps across the line to its target before each slug.
     pub cross_mps: Option<f64>,
-    /// How the ship moves round its target while it fires.
-    pub moves: Option<Moves>,
+    /// How the ship moves round its target while it fires, by the lines of a strategy.
+    pub moves: Option<ghost_world::strategy::Strategy>,
     pub offline_after: bool,
     /// A drill against the one manned ship whose pilot agrees to each slug, in place of NPC ships.
     pub spar: Option<SparParams<'a>>,
@@ -671,8 +671,8 @@ pub async fn execute_kite_drill(
     let weapons: Vec<Weapon> = online.into_iter().map(Weapon::new).collect();
     let eyes = Eyes::default();
     let link = client.beside().await.ok();
-    let mut helm = match params.moves {
-        Some(moves) => Some(helm_for(client, moves, link.is_some()).await?),
+    let mut helm = match &params.moves {
+        Some(moves) => Some(helm_for(client, moves.clone(), params.max_range_m, link.is_some()).await?),
         None => None,
     };
     eyes.steers.set(helm.is_some());
@@ -792,7 +792,12 @@ pub async fn execute_kite_drill(
 
 /// The helm of a drill that moves by `moves`, with a connection of its own for its orders, where the drill's eyes have one
 /// for their looks, by which it flies, as `has_eyes` says.
-async fn helm_for<G: GhostClient>(client: &mut G, moves: Moves, has_eyes: bool) -> Result<(Helm, G::Beside)> {
+async fn helm_for<G: GhostClient>(
+    client: &mut G,
+    moves: ghost_world::strategy::Strategy,
+    reach_m: f64,
+    has_eyes: bool,
+) -> Result<(Helm, G::Beside)> {
     anyhow::ensure!(has_eyes, "a drill that moves needs a connection of its own for its looks at the target");
     let leap = resolve_ability(client, "Leap").await.ok().and_then(|leap| leap.module_id);
     let leap = leap.context("a drill that moves needs a Leap")?;
@@ -801,7 +806,7 @@ async fn helm_for<G: GhostClient>(client: &mut G, moves: Moves, has_eyes: bool) 
     let stats = client.call("get_ship_stats", json!({})).await?;
     let flyer = helm::flyer(&stats, leap_mps).context("the ship's mass is not known, by which a drill that moves flies")?;
     let link = client.beside().await.context("a drill that moves needs a connection of its own for its orders")?;
-    Ok((Helm::new(moves, leap, flyer), link))
+    Ok((Helm::new(moves, reach_m, leap, flyer), link))
 }
 
 /// How fast the Leap of the ship `ship` goes: as the client measured it, or else as the fitted modules have it.
@@ -1945,6 +1950,7 @@ impl Drill<'_> {
             self.capacitor_mj -= SLUG_MJ;
         }
         let (at, at_ms, turns) = (Instant::now(), now_ms(), self.follows_lead());
+        self.eyes.slug_leaves.set(Some(at + Duration::from_secs_f64(launch_s) + LEAVES_WITHIN));
         let (mut aim, mut flight_s, mut follows) = (aim, flight_s, None);
         if turns && !self.params.unarmed {
             let fired = Fired { module_id: &module_id, at, aim, slug_speed_mps: self.params.slug_speed_mps, launch_s };
@@ -2347,6 +2353,8 @@ struct Eyes {
     for_helm: RefCell<Option<(Value, helm::Look)>>,
     steers: Cell<bool>,
     fires: Cell<bool>,
+    /// Until when the last slug may still be in the gun.
+    slug_leaves: Cell<Option<Instant>>,
     holds: Cell<bool>,
     leaps: Cell<bool>,
     leap_ended: Cell<Option<Instant>>,
@@ -2356,6 +2364,9 @@ struct Eyes {
 
 /// How long the drill waits for the helm to let go of the ship or of its Leap.
 const LET_GO_WITHIN: Duration = Duration::from_secs(3);
+/// A slug leaves the gun within so long of the time after the order by which the drill aims it, and no Leap may start
+/// before: one would carry the slug off with the ship.
+const LEAVES_WITHIN: Duration = Duration::from_millis(100);
 
 impl Eyes {
     /// Turns the eyes to `target`, as `list_ships` gives it.
@@ -2373,6 +2384,11 @@ impl Eyes {
         while self.holds.get() && Instant::now() < gives_up {
             tokio::time::sleep(QUICK).await;
         }
+    }
+
+    /// Whether the drill fires now or its last slug may not have left yet, so that no Leap may be on.
+    fn fires(&self) -> bool {
+        self.fires.get() || self.slug_leaves.get().is_some_and(|until| Instant::now() < until)
     }
 
     /// Holds back the helm's Leaps for a slug and waits until none is on. Whether none is, and whether one ended so lately
@@ -2442,7 +2458,7 @@ impl Eyes {
         let leapt = helm.leaps();
         match look {
             Some((ball_id, look)) if watched.as_ref() == Some(&ball_id) => {
-                (helm.fires, helm.target_velocity) = (self.fires.get(), self.target_velocity.get());
+                (helm.fires, helm.target_velocity) = (self.fires(), self.target_velocity.get());
                 let orders = helm.steer(&ball_id, &look, SHOT_MIN_CAP_MJ);
                 // A Leap counts as on until the game has taken the order to let go of it.
                 self.holds.set(true);
@@ -2450,7 +2466,7 @@ impl Eyes {
                 helm.give(link, orders).await;
             }
             _ if watched.is_none() && helm.holds() => helm.let_go(link).await,
-            _ if leapt && (self.fires.get() || helm.is_blind()) => helm.drop_leap(link).await,
+            _ if leapt && (self.fires() || helm.is_blind()) => helm.drop_leap(link).await,
             _ => tokio::time::sleep(QUICK).await,
         }
         if leapt && !helm.leaps() {
@@ -3613,10 +3629,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_drill_moves_round_one_feral_and_hits_it_while_no_leap_is_on() {
-        // The game panics at a slug fired during a Leap.
-        let circle = json!({"circle": {"steers_for_m": 2_000.0}});
-        let side = json!({"side_leaps": {"for_s": 0.25, "every_s": 1.0}});
-        for (moves, distances_m) in [(circle, 2_500.0..7_500.0), (side, 9_000.0..14_000.0)] {
+        // The game panics at a slug fired during a Leap. The last is the rule that the simulator found best for a new ship.
+        let circle = json!(["otherwise: keep 2 km, circle"]);
+        let side = json!(["otherwise: keep 10 km, jump 0.25 s every 1 s"]);
+        let closes = json!(["when distance > 4.5 km: close to 3 km, weave 20 degrees every 3 s", "otherwise: hold, jump 0.25 s every 1 s"]);
+        for (moves, distances_m) in [(circle, 2_500.0..7_500.0), (side, 9_000.0..14_000.0), (closes, 4_000.0..8_000.0)] {
             // A slug leaves 0.05 s after the order is sent, as in the game, where the test game answers the order first.
             let mut game = by_rules(range(&[[0.0, 0.0, 10_000.0]]));
             game.order_s = 0.005;
@@ -3630,8 +3647,13 @@ mod tests {
             let moved = decisions(&log, "drill_moved");
             assert_eq!(moved.len(), 1, "{moves}");
             let median_m = moved[0]["distance_m"]["median"].as_f64().unwrap();
-            assert!(distances_m.contains(&median_m) && moved[0]["leaps"].as_u64() > Some(3), "{moves}: {}", moved[0]);
+            assert!(distances_m.contains(&median_m) && moved[0]["leaps"].as_u64() > Some(2), "{moves}: {}", moved[0]);
             assert!(moved[0]["leap_share"].as_f64().is_some_and(|share| share > 0.05), "{moves}: {}", moved[0]);
+            // Each line gave the order for a while, and the drill ends where the second holds.
+            let lines = moves.as_array().unwrap().len();
+            let rule_looks: Vec<u64> = moved[0]["rule_looks"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+            assert!(rule_looks.len() == lines + 1 && rule_looks[..lines].iter().all(|looks| *looks > 4), "{moves}: {rule_looks:?}");
+            assert!(lines == 1 || moved[0]["distance_m"]["last"].as_f64() < Some(4_500.0), "{moves}: {}", moved[0]);
             // It has let go of the ship.
             assert!(game.assisted && (game.pitch, game.yaw) == (0.0, 0.0) && !game.leaping(), "{moves}");
         }

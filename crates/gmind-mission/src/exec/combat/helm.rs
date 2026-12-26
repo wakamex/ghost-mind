@@ -1,17 +1,19 @@
-//! The helm of a drill that moves round its target while the guns fire at it, by the rules of `ghost_world::circle`, which
-//! the duel simulator flies as well.
+//! The helm of a drill that moves round its target while the guns fire at it, by the lines of a `ghost_world::strategy`, whose
+//! orders it flies by `ghost_world::steer`, as the duel simulator does.
 //!
 //! It flies by the eyes' looks, four a second, each of which tells where the ship and the target are, how the ship moves and
 //! where its nose points, and it gives its orders on a connection of its own, so that a slow order delays no look: the keys
-//! that turn the nose, in manual flight and with the throttle at full, and the Leap. No slug leaves during a Leap, so the helm
-//! lets go of the Leap while the drill fires and starts none until the slug has left.
+//! that turn the nose in manual flight, the throttle and the Leap. Once a second it checks the strategy's lines for the
+//! order. No slug leaves during a Leap, so the helm lets go of the Leap while the drill fires and starts none until the slug
+//! has left.
 
 use crate::resolve::parse_vec3;
-use crate::step::Moves;
-use ghost_world::circle::{Circle, CircleLook, SideLeaps};
+use anyhow::{Result, bail};
 use ghost_world::flight::{Flyer, Held, Keys, Moving};
 use ghost_world::leap::LeapShipParams;
 use ghost_world::shapes::{Vec3, add, cross, norm, normalize, scale, sub};
+use ghost_world::steer::{Steer, SteerLook};
+use ghost_world::strategy::{self, Aim, Ask, Base, Beat, Go, How, Length, Order, Reading, Strategy};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -21,9 +23,13 @@ use tokio::time::Instant;
 pub(super) const LOOK: Duration = Duration::from_millis(250);
 /// The helm's orders count so long after the look that they answer.
 const COUNTS_AFTER_S: f64 = 0.2;
-/// The charge that a Leap draws each second, and how often the helm asks how much the capacitor holds.
+/// The charge that a Leap draws each second, and how often the helm asks how much the capacitor holds and the hull has left.
 const LEAP_MW: f64 = 2.0;
 const CHARGE_EVERY: Duration = Duration::from_secs(1);
+/// How often it checks the strategy's lines.
+const RULES_EVERY: Duration = Duration::from_secs(1);
+/// How fast a target is taken to lose speed when nothing drives it, as the drill's aim takes it.
+const TARGET_TAU_S: f64 = 4.0;
 /// How fast a ship turns with a key at full, in radians a second: as one on Root 04 turned in 17 turns by yaw on 2026-12-26,
 /// 9% faster than [`Flyer::new`] has it for that hull. The keys go by it on every hull, and each look corrects them where it
 /// is off.
@@ -43,7 +49,6 @@ pub(super) struct Look {
     /// Whether the ship's state shows the speed limit of a Leap, and whether Assisted Flight is on.
     pub shows_leap: bool,
     pub assisted: bool,
-    pub throttle: f64,
 }
 
 impl Look {
@@ -59,7 +64,6 @@ impl Look {
             to_target,
             shows_leap,
             assisted: input["assisted_flight"] == true,
-            throttle: input["throttle"].as_f64().unwrap_or(0.0),
         })
     }
 }
@@ -68,16 +72,10 @@ impl Look {
 #[derive(Debug, Default)]
 pub(super) struct Orders {
     manual: bool,
-    throttle: bool,
+    throttle: Option<f64>,
     keys: Option<Keys>,
     leap: Option<bool>,
     charge: bool,
-}
-
-/// The rules for the target at which the helm flies, set up at its first look at it.
-enum Rule {
-    Circle(Circle),
-    Side(SideLeaps),
 }
 
 /// How the ship moved round one target, for the `drill_moved` record.
@@ -92,13 +90,20 @@ struct Flown {
     speeds_mps: Vec<f64>,
     leaps: usize,
     leap_looks: usize,
+    /// How many looks each line of the strategy gave the order for, and none.
+    rule_looks: Vec<usize>,
 }
 
 pub(super) struct Helm {
-    moves: Moves,
+    strategy: Strategy,
+    /// How far the drill shoots, which is `my reach` to the strategy.
+    reach_m: f64,
     leap_id: Value,
     flyer: Flyer,
-    rule: Option<(Value, Rule)>,
+    /// How the ship steers at the target at which the helm flies, set up at its first look at it, and the order by the line
+    /// of the strategy that held when the helm last checked them, and when that was.
+    steer: Option<(Value, Steer)>,
+    order: Option<(Instant, Option<usize>, Order)>,
     began: Instant,
     /// What the ship holds by the helm's orders, and how it moves then by the rules of flight, from which come the turn rates of
     /// its nose, which two looks tell badly.
@@ -106,11 +111,13 @@ pub(super) struct Helm {
     model: Option<(Instant, Moving)>,
     leap_since: Option<Instant>,
     steered: Option<Instant>,
-    /// Whether the helm turned Assisted Flight off, and opened the throttle.
+    /// Whether the helm turned Assisted Flight off, and where it set the throttle.
     manual: bool,
-    throttle: bool,
-    /// What the capacitor held when the helm last asked, and when.
+    throttle: Option<f64>,
+    /// What the capacitor held when the helm last asked, and when, and the shares of the hull and of the capacitor left.
     charge: Option<(Instant, f64)>,
+    hull: f64,
+    battery: f64,
     /// The way round for a ship that does not yet go round, and how the target moves by the drill's track.
     side: Option<Vec3>,
     pub(super) target_velocity: Vec3,
@@ -128,21 +135,54 @@ pub(crate) fn flyer(stats: &Value, leap_mps: f64) -> Option<Flyer> {
     Some(Flyer { turns_rad_s: TURNS_RAD_S, ..Flyer::new(&ship, 8.03) })
 }
 
+/// The strategy of a drill's `moves`, which may ask only what a drill can tell and order only what it flies.
+pub(crate) fn strategy(lines: &[String]) -> Result<Strategy> {
+    let strategy = Strategy::parse("moves", &lines.join("\n"))?;
+    let theirs = |length: Length| length.from == Base::TheirReach;
+    for rule in &strategy.rules {
+        for test in &rule.when {
+            match test.ask {
+                Ask::Is(_, _, limit) if theirs(limit) => bail!("a drill does not know their reach: {rule}"),
+                Ask::Is(Reading::Distance | Reading::Hull | Reading::Battery | Reading::Time, ..) => {}
+                _ => bail!("a drill cannot tell whether {test}: {rule}"),
+            }
+        }
+        match rule.order.go {
+            Go::Cast(_) | Go::Leave => bail!("a drill neither casts nor leaves by its moves: {rule}"),
+            Go::Close(to) | Go::Open(to) | Go::Keep(to) if theirs(to) => bail!("a drill does not know their reach: {rule}"),
+            _ => {}
+        }
+        match rule.order.dodge.map(|dodge| (dodge.how, dodge.beat)) {
+            Some((How::Strafe, _)) => bail!("a drill does not strafe: {rule}"),
+            Some((_, Beat::Theirs)) => bail!("a drill cannot tell their beat: {rule}"),
+            _ => {}
+        }
+    }
+    if strategy.aim != Aim::Drive || strategy.fires_within_s != Some(0.0) {
+        bail!("a drill aims and fires by its own fields, so its moves take no aim: or fire: line");
+    }
+    Ok(strategy)
+}
+
 impl Helm {
-    pub(super) fn new(moves: Moves, leap_id: Value, flyer: Flyer) -> Self {
+    pub(super) fn new(strategy: Strategy, reach_m: f64, leap_id: Value, flyer: Flyer) -> Self {
         Self {
-            moves,
+            strategy,
+            reach_m,
             leap_id,
             flyer,
-            rule: None,
+            steer: None,
+            order: None,
             began: Instant::now(),
             held: Held { engines: true, ..Held::default() },
             model: None,
             leap_since: None,
             steered: None,
             manual: false,
-            throttle: false,
+            throttle: None,
             charge: None,
+            hull: 1.0,
+            battery: 1.0,
             side: None,
             target_velocity: [0.0; 3],
             fires: false,
@@ -166,18 +206,21 @@ impl Helm {
         self.steered.is_some_and(|at| at.elapsed() > BLIND_FOR)
     }
 
-    /// What to do after `look` at the target `ball_id`: where the nose has to point and whether to Leap, as the ship will be when
-    /// the orders count, which the keys bring it to as fast as the rules of flight let them.
+    /// What to do after `look` at the target `ball_id`: where the nose has to point, whether to Leap and where the throttle
+    /// stands, as the ship will be when the orders count, which the keys bring it to as fast as the rules of flight let them.
     pub(super) fn steer(&mut self, ball_id: &Value, look: &Look, keeps_mj: f64) -> Orders {
-        let mut orders = Orders { manual: look.assisted, throttle: look.throttle < 1.0, ..Orders::default() };
+        let mut orders = Orders { manual: look.assisted, ..Orders::default() };
         self.steered = Some(Instant::now());
         if self.held.leap && !look.shows_leap && self.leap_since.is_some_and(|since| since.elapsed() >= SHOWN_WITHIN) {
             (self.held.leap, self.leap_since) = (false, None);
         }
         let distance_m = norm(look.to_target);
-        if self.rule.as_ref().is_none_or(|(id, _)| id != ball_id) {
+        if self.steer.as_ref().is_none_or(|(id, _)| id != ball_id) {
             self.end_record();
-            self.rule = Some((ball_id.clone(), self.rule_for(distance_m, keeps_mj)));
+            // Each drill a beat of its own.
+            let seed = self.began.elapsed().as_nanos() as u64 ^ distance_m.to_bits();
+            self.steer = Some((ball_id.clone(), Steer::new(self.flyer, LEAP_MW, keeps_mj, LOOK.as_secs_f64(), seed)));
+            self.order = None;
             self.side = normalize(cross(look.to_target, [0.0, 1.0, 0.0]));
             self.flown = Some(Flown {
                 target: ball_id.clone(),
@@ -189,7 +232,29 @@ impl Helm {
                 speeds_mps: Vec::new(),
                 leaps: 0,
                 leap_looks: 0,
+                rule_looks: vec![0; self.strategy.rules.len() + 1],
             });
+        }
+        if self.order.as_ref().is_none_or(|(at, ..)| at.elapsed() >= RULES_EVERY) {
+            let began = self.flown.as_ref().map_or(look.asked, |flown| flown.began);
+            let seen = strategy::Look {
+                distance_m,
+                my_reach_m: self.reach_m,
+                hull: self.hull,
+                battery: self.battery,
+                time_s: (look.asked - began).as_secs_f64(),
+                // A drill's moves ask for nothing else.
+                their_reach_m: f64::NAN,
+                their_hull: f64::NAN,
+                since_hit_s: f64::INFINITY,
+                ready: false,
+                reloading: false,
+                can_cast: false,
+                safe_to_cast: false,
+            };
+            let rule = self.strategy.rule(&seen);
+            let order = rule.map_or(Order { go: Go::Hold, dodge: None }, |rule| self.strategy.rules[rule].order.in_metres(&seen));
+            self.order = Some((Instant::now(), rule, order));
         }
         let turns = self.model.map_or([0.0; 2], |(at, model)| {
             let since_s = look.asked.saturating_duration_since(at).as_secs_f64();
@@ -201,27 +266,32 @@ impl Helm {
         let charge_mj = self.charge.map_or(0.0, |(at, charge_mj)| {
             charge_mj - if self.held.leap { LEAP_MW * at.elapsed().as_secs_f64() } else { 0.0 }
         });
-        let circle_look = CircleLook {
+        let seen = SteerLook {
             to_target: sub(add(look.to_target, scale(self.target_velocity, COUNTS_AFTER_S)), sub(then.at, look.ship)),
             velocity: then.velocity,
             target_velocity: self.target_velocity,
+            target_course: self.target_velocity,
+            target_tau_s: TARGET_TAU_S,
+            their_fire: None,
             nose: then.nose,
             charge_mj: charge_mj - drawn_mj,
             leaping: self.held.leap,
             side: self.side.unwrap_or([0.0, 0.0, 1.0]),
         };
         let time_s = (look.asked - self.began).as_secs_f64() + COUNTS_AFTER_S;
-        let order = match self.rule.as_mut() {
-            Some((_, Rule::Circle(circle))) => circle.order(&circle_look),
-            Some((_, Rule::Side(side))) => side.order(time_s, &circle_look),
-            None => unreachable!("the rule was set up above"),
+        let (Some((_, steer)), Some((_, rule, order))) = (self.steer.as_mut(), self.order.as_ref()) else {
+            unreachable!("both were set up above")
         };
-        let leap = order.leap && !self.fires && self.charge.is_some();
-        let keys = self.flyer.keys(&then, order.heading, order.turns, leap, LOOK.as_secs_f64());
+        let (wants, rule) = (steer.order(time_s, order, &seen), *rule);
+        let leap = wants.leap && !self.fires && self.charge.is_some();
+        let key = |heading| self.flyer.keys(&then, heading, wants.turns, leap, LOOK.as_secs_f64());
+        let keys = wants.heading.map_or(Keys::default(), key);
+        let throttle = if wants.engines { 1.0 } else { 0.0 };
+        orders.throttle = (self.throttle != Some(throttle)).then_some(throttle);
         orders.keys = (keys != self.held.keys).then_some(keys);
         orders.leap = (leap != self.held.leap).then_some(leap);
         orders.charge = self.charge.is_none_or(|(at, _)| at.elapsed() >= CHARGE_EVERY);
-        self.held = Held { keys, leap, engines: true };
+        self.held = Held { keys, leap, engines: wants.engines };
         self.model = Some((look.asked + Duration::from_secs_f64(COUNTS_AFTER_S), then));
         if let Some(flown) = self.flown.as_mut() {
             (flown.last, flown.at) = (look.asked, look.ship);
@@ -229,21 +299,9 @@ impl Helm {
             flown.speeds_mps.push(norm(look.velocity));
             flown.leaps += usize::from(orders.leap == Some(true));
             flown.leap_looks += usize::from(leap);
+            flown.rule_looks[rule.unwrap_or(self.strategy.rules.len())] += 1;
         }
         orders
-    }
-
-    /// The rules for a target first seen `distance_m` away.
-    fn rule_for(&self, distance_m: f64, keeps_mj: f64) -> Rule {
-        let (ship, leap_mw) = (self.flyer, LEAP_MW);
-        match self.moves {
-            Moves::Circle { steers_for_m } => Rule::Circle(Circle { steers_for_m, ship, leap_mw, keeps_mj }),
-            Moves::SideLeaps { for_s, every_s } => {
-                // Each drill a beat of its own.
-                let seed = self.began.elapsed().as_nanos() as u64 ^ distance_m.to_bits();
-                Rule::Side(SideLeaps::new(for_s, every_s, distance_m, ship, leap_mw, keeps_mj, seed))
-            }
-        }
     }
 
     /// Gives `orders` on `link`, and takes in what came of them.
@@ -251,8 +309,10 @@ impl Helm {
         if orders.manual && link.call("set_flight_mode", json!({"assisted": false})).await.is_ok() {
             self.manual = true;
         }
-        if orders.throttle && link.call("set_throttle", json!({"fraction": 1.0})).await.is_ok() {
-            self.throttle = true;
+        if let Some(fraction) = orders.throttle
+            && link.call("set_throttle", json!({"fraction": fraction})).await.is_ok()
+        {
+            self.throttle = Some(fraction);
         }
         if let Some(keys) = orders.keys {
             let _ = link.call("set_flight_input", keys_json(keys)).await;
@@ -272,6 +332,14 @@ impl Helm {
         if orders.charge {
             let vitals = link.call("get_vitals", json!({})).await.unwrap_or_default();
             self.charge = vitals["capacitor"].as_f64().map(|charge_mj| (Instant::now(), charge_mj));
+            let share = |part: f64, of: &str| vitals[of].as_f64().filter(|of| *of > 0.0).map(|of| (part / of).clamp(0.0, 1.0));
+            if let Some(battery) = self.charge.and_then(|(_, charge_mj)| share(charge_mj, "capacitor_capacity")) {
+                self.battery = battery;
+            }
+            let damage = vitals["hull_damage"].as_f64().unwrap_or(0.0);
+            if let Some(hull) = vitals["hull_hp"].as_f64().and_then(|hull_hp| share(hull_hp - damage, "hull_hp")) {
+                self.hull = hull;
+            }
         }
     }
 
@@ -294,8 +362,8 @@ impl Helm {
         }
         let _ = link.call("stop", json!({})).await;
         (self.held, self.model, self.leap_since, self.steered, self.manual, self.throttle) =
-            (Held { engines: true, ..Held::default() }, None, None, None, false, false);
-        self.rule = None;
+            (Held { engines: true, ..Held::default() }, None, None, None, false, None);
+        (self.steer, self.order) = (None, None);
         self.end_record();
     }
 
@@ -304,10 +372,7 @@ impl Helm {
         let Some(flown) = self.flown.take().filter(|flown| !flown.distances_m.is_empty()) else {
             return;
         };
-        let moves = match self.moves {
-            Moves::Circle { steers_for_m } => json!({"circle": {"steers_for_m": steers_for_m}}),
-            Moves::SideLeaps { for_s, every_s } => json!({"side_leaps": {"for_s": for_s, "every_s": every_s}}),
-        };
+        let moves: Vec<String> = self.strategy.rules.iter().map(ToString::to_string).collect();
         let looks = flown.distances_m.len();
         let (first_m, last_m) = (flown.distances_m[0], flown.distances_m[looks - 1]);
         self.records.push(json!({
@@ -319,6 +384,7 @@ impl Helm {
             "speed_mps": spread(flown.speeds_mps, json!({})),
             "leaps": flown.leaps,
             "leap_share": flown.leap_looks as f64 / looks as f64,
+            "rule_looks": flown.rule_looks,
             "moved_m": norm(sub(flown.at, flown.from)),
         }));
     }

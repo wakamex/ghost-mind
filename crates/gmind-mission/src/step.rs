@@ -119,27 +119,6 @@ pub struct ModuleTypeTarget {
     pub type_name: String,
 }
 
-/// A way of moving round the target while the guns fire at it, by the rules that the duel simulator flies by.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum Moves {
-    /// Round the target by short Leaps, steering for a circle of `steers_for_m` metres. The nose turns late, so a small circle
-    /// comes out wider than the one that the ship steers for: one of 2 km by some 2 km.
-    Circle {
-        #[schemars(extend("exclusiveMinimum" = 0))]
-        steers_for_m: f64,
-    },
-    /// A Leap of `for_s` seconds square to the line to the target every `every_s` seconds or so, never quite on the beat, to
-    /// the side to which the nose points, so that each carries the ship on round the target. Each turns towards the distance
-    /// at which the first began, and the ship comes to fly up to 3 km beyond it, from 3 km out to 6 or 7.
-    SideLeaps {
-        #[schemars(extend("exclusiveMinimum" = 0))]
-        for_s: f64,
-        #[schemars(extend("exclusiveMinimum" = 0))]
-        every_s: f64,
-    },
-}
-
 /// The other ship of a spar, a drill against one manned ship whose pilot agrees to each slug in messages signed by the keys
 /// of gmind comms.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -527,15 +506,22 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(extend("exclusiveMinimum" = 0))]
         cross_mps: Option<f64>,
-        /// How the ship moves round its target while it fires, by the rules that the duel simulator flies by, as
-        /// `{"circle": {"steers_for_m": 2000}}` or `{"side_leaps": {"for_s": 0.25, "every_s": 1}}`. It flies by four looks a
-        /// second at the target on a connection of its own, gives its orders on another, and lets go of its Leap for each
-        /// slug. Such a drill fires at any speed unless `max_ship_mps` says otherwise, keeps its own distance, so takes
-        /// neither `cross_mps`, `min_range_m` nor `hop_trigger_m`, and is no spar. For each target it logs how the ship
-        /// moved as a `drill_moved` decision: the distances and speeds of its looks, how many Leaps it took and for what
-        /// share of the time, and how far the ship moved from where it began. Unset, the drill fires from where it is.
+        /// How the ship moves round its target while it fires, as the lines of a strategy that the duel simulator flies as
+        /// well, such as `["when distance > 4.5 km: close to 3 km, weave 20 degrees every 3 s", "otherwise: hold, jump 0.25
+        /// s every 1 s"]` or `["otherwise: keep 2 km, circle"]`. Of the lines whose conditions hold, checked once a second,
+        /// the first gives the order: to close to, open to or keep a distance, or to hold, and how to dodge meanwhile, by
+        /// weaving, by jumping (a short Leap sideways) or by going round in short Leaps. The conditions may ask for the
+        /// distance, the ship's hull and battery, and the time since the drill began on its target, and distances may count
+        /// from `my reach`, which is `max_range_m`. A drill takes no other condition, no `cast to` or `leave`, no `strafe`,
+        /// no dodge on their beat, and no `aim:` or `fire:` line. It flies by four looks a second at the target on a
+        /// connection of its own, gives its orders on another, and lets go of its Leap for each slug. Such a drill fires at
+        /// any speed unless `max_ship_mps` says otherwise, keeps its own distance, so takes neither `cross_mps`,
+        /// `min_range_m` nor `hop_trigger_m`, and is no spar. For each target it logs how the ship moved as a `drill_moved`
+        /// decision: the distances and speeds of its looks, how many Leaps it took and for what share of the time, how many
+        /// looks each line held for, and how far the ship moved from where it began. Unset, the drill fires from where it
+        /// is.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        moves: Option<Moves>,
+        moves: Option<Vec<String>>,
         /// Distance under which the drill leaps back from its target, in place of `min_range_m`. When another ship of
         /// the game that could hit the ship comes this close, the drill leaps up to its reach away to where those in
         /// view could do the least, and shoots on. When that Leap does not engage, the drill breaks off, so that the
