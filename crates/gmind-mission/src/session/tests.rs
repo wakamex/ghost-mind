@@ -5089,6 +5089,25 @@ async fn a_ship_whose_leap_does_not_start_casts_away_from_where_it_is() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_escape_tells_how_long_after_the_first_hit_its_first_order_went_out() {
+    let attacks: Change = |game| {
+        game.attackers = vec!["Raider"];
+        game.tell_of_attack("Raider");
+    };
+    for (tag, begins, by) in [("hits", RAIDER_HITS, "after_hit_s"), ("attacks", attacks, "after_attack_s")] {
+        let mut game = attacked("fire_weapon", [0.0; 3]);
+        game.later = vec![(10.0, begins), (10.2, RAIDER_HITS), (11.0, RAIDER_HITS)];
+        let (_, log) = watch_game(&mut game, &format!("{tag}_first"), 40, None).await;
+        let told = named(&log, "first_order");
+        assert_eq!(told.len(), 1, "{tag}: {told:?}");
+        // The Leap itself waits until the nose has turned.
+        let (after_s, flew_s) = (told[0][by].as_f64().unwrap(), game.flown_from[0].0 - 10.0);
+        assert!(after_s > 0.0 && (0.0..1.0).contains(&(flew_s - after_s)), "{tag}: {} but {flew_s:.2} s", told[0]);
+        assert_eq!((&told[0]["contact"], &told[0]["resource"]["slot"]), (&json!("Hit"), &json!("hull_motion")));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_ship_leaves_a_stronger_one_on_sight_and_does_not_fight_it() {
     const HERE: Vec3 = [501_505.0, 0.0, 0.0];
     let comes: Change = |game| game.players = vec![("Raider", add(HERE, [0.0, 0.0, 900_000.0]), [0.0; 3])];

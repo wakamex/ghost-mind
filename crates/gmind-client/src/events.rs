@@ -79,6 +79,14 @@ impl EventFeed {
         recent.map(|event| event.body.clone()).collect()
     }
 
+    /// How long ago the first of the events called `name` came whose body `is_meant` picks, of those within the last
+    /// `within`.
+    pub fn first(&self, name: &str, within: Duration, is_meant: impl Fn(&Value) -> bool) -> Option<Duration> {
+        let log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+        let meant = log.latest.iter().filter(|event| event.name == name && is_meant(&event.body));
+        meant.map(|event| event.at.elapsed()).filter(|age| *age <= within).max()
+    }
+
     /// Drops the events called `name` whose body `is_meant` picks, as if they had not come. Returns whether it met any.
     pub fn forget(&self, name: &str, is_meant: impl Fn(&Value) -> bool) -> bool {
         let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
@@ -194,6 +202,11 @@ mod tests {
         tokio::time::advance(Duration::from_secs(4)).await;
         let within = |seconds| feed.recent("game_message", Duration::from_secs(seconds));
         assert_eq!([3, 4, 11, 12].map(within), [vec![], vec![json!(3)], vec![json!(3)], vec![json!(1), json!(3)]]);
+        let first = |within_s, least| {
+            let age = feed.first("game_message", Duration::from_secs(within_s), |body| body.as_i64() >= Some(least));
+            age.map(|age| age.as_secs())
+        };
+        assert_eq!([first(60, 0), first(11, 0), first(60, 2), first(60, 4)], [Some(12), Some(4), Some(4), None]);
     }
 
     #[tokio::test]

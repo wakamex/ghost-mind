@@ -26,8 +26,8 @@ use crate::arbiter::{
 use crate::daemon::{
     CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, ContactTracker, DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S,
     DaemonConfig, DaemonReport, DaemonStatus, EventSignals, LeaseHeartbeat, clear_control_file, dispatch_hooks,
-    extract_system_security, now_ms, park_requested, passive_cast, stop_requested, summarize_scan_signatures,
-    swap_requested, write_daemon_status,
+    extract_system_security, is_incoming_combat_hit, now_ms, park_requested, passive_cast, stop_requested,
+    summarize_scan_signatures, swap_requested, write_daemon_status,
 };
 use crate::duel::{DuelAssessment, DuelPolicy, InFightLensTracker, WhenAttacked};
 use crate::exec::Progress;
@@ -65,8 +65,8 @@ use crate::resolve::SHADE_GAP_M;
 use crate::runner::RunOptions;
 use crate::safety::{
     CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K, Fight, LiveTickExtras, SafetyLimits, SafetySnapshot,
-    StaggeredPollCache, build_live_world_state_from_tick, craft_player_hold, evaluate_backup_decision, hull_base,
-    is_cast_plotted, is_system_loading, leap_from_left, mark_raid, place_ships, read_live_tick_batch,
+    StaggeredPollCache, build_live_world_state_from_tick, craft_player_hold, evaluate_backup_decision, fight_so_far,
+    hull_base, is_cast_plotted, is_system_loading, leap_from_left, mark_raid, place_ships, read_live_tick_batch,
 };
 use crate::step::{MissionStep, RiskOverrides, Step};
 use crate::under_way::{Order, UnderWay, danger_meanwhile, drive, is_for_machine, refuels, takes_long, usual_s};
@@ -245,6 +245,8 @@ struct Logged {
     duel_gate: Option<String>,
     heat_guard: bool,
     park: bool,
+    /// What an escape gets away from whose first order is still to go out.
+    contact: Option<String>,
 }
 
 /// What holds for the ship that the pilot is aboard. Nothing of it holds for another one.
@@ -377,7 +379,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             started: Instant::now(),
             ticks: 0,
             status: DaemonStatus::for_current_process("arbiter", reconnects, Some("started".into())),
-            logged: Logged { mode: "Rest", chain: None, duel_gate: None, heat_guard: false, park: false },
+            logged: Logged { mode: "Rest", chain: None, duel_gate: None, heat_guard: false, park: false, contact: None },
             duel_policy_path: None,
             duel_policy_written: None,
             state,
@@ -1331,6 +1333,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     async fn begin_escape(&mut self, contact: &str, reason: &str) {
         self.status.guard_escapes += u64::from(self.options.auto_escape);
         self.status.last_event = Some(format!("escape: {contact}"));
+        self.logged.contact = Some(contact.to_owned());
         self.options.say(&format!("The ship is in danger, so getting away goes first: {reason}."));
         self.tell_hooks("contact_open", &json!({"contact": contact, "reason": reason}));
         // A harvest that has not begun leaves no entry of its own about the site, so a look at it goes into the log now.
@@ -1358,6 +1361,24 @@ impl<'a, G: GhostClient> Session<'a, G> {
             );
             self.options.log_decision("harvest_search", site);
         }
+    }
+
+    /// Tells how long after the first hit, attack and lock of the present fight the first order of an escape goes out.
+    fn log_first_order(&mut self, win: &CommandProposal) {
+        let Some(contact) = self.logged.contact.take_if(|_| win.goal_id == "P0:safety") else { return };
+        let feed = &self.signals.feed;
+        let after_s = |name: &str, is_meant: fn(&Value) -> bool| {
+            let first = feed.first(name, fight_so_far(feed.since_landing()), is_meant);
+            first.map(|age| (age.as_secs_f64() * 100.0).round() / 100.0)
+        };
+        let record = json!({
+            "contact": contact,
+            "resource": win.resource,
+            "after_hit_s": after_s("game_message", |body| is_incoming_combat_hit(&body["payload"])),
+            "after_attack_s": after_s("attacked_by", |_| true),
+            "after_lock_s": after_s("locked_by", |_| true),
+        });
+        self.options.log_decision("first_order", record);
     }
 
     /// Keeps where the escape under way goes.
@@ -1981,6 +2002,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
         }
         log_order(&self.state.goals, &win, &self.options);
+        self.log_first_order(&win);
         // A daemon that is killed before the answer goes on from here.
         self.save();
 
