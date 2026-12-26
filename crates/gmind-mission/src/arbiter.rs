@@ -278,8 +278,8 @@ pub fn assess_live_duel(
         let is_locked_by_stranger = rule == WhenAttacked::Fight && !ship.friend && (ship.targeting_me || ship.attacking_me);
         !ship.npc && (tracker.was_hit_by(&ship.name) || is_locked_by_stranger)
     };
-    let ship_choice =
-        snap.all_players.iter().filter(has_attacked).min_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+    let attackers: Vec<&NearbyShipSummary> = snap.all_players.iter().filter(has_attacked).collect();
+    let ship_choice = attackers.iter().copied().min_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
 
     let (attacker_name, attacker_ball_id, range_m) = if let Some(s) = ship_choice {
         let name = if !s.name.trim().is_empty() {
@@ -297,16 +297,15 @@ pub fn assess_live_duel(
     let hull_frac =
         ((snap.hull_hp - snap.hull_damage).max(0.0) / snap.hull_hp.max(1.0)).clamp(0.0, 1.0);
     let hits = tracker.hits_for(attacker_name.as_deref());
-    Some(evaluate_duel_gate(
-        policy,
-        rule,
-        now_ms,
-        attacker_name.as_deref(),
-        attacker_ball_id,
-        hits,
-        range_m,
-        hull_frac,
-    ))
+    let mut duel = evaluate_duel_gate(policy, rule, now_ms, attacker_name.as_deref(), attacker_ball_id, hits, range_m, hull_frac);
+    // The odds of a duel policy are for one against one, so a defence leaves two who have hit the ship, as it leaves where the
+    // policy has no odds.
+    let pilots = attackers.len();
+    if rule == WhenAttacked::Defend && pilots > 1 && duel.gate_pass {
+        (duel.gate_pass, duel.verdict, duel.action) = (false, "escape".into(), DuelAction::Escape);
+        duel.reason = format!("{pilots} pilots have hit the ship, and the duel policy's odds are for one against one");
+    }
+    Some(duel)
 }
 
 /// The slot of a printer or refinery by its key, as [`ArbiterWorld::find_printer`] takes it.

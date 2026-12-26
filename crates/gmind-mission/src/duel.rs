@@ -754,7 +754,9 @@ pub struct DuelAssessment {
 ///   the attacker's hits tell of counts as well, if that makes the fight worse,
 /// - that entry does not say to leave.
 ///
-/// [`WhenAttacked::Fight`] fights whatever these say, and [`WhenAttacked::Leave`] never does.
+/// [`WhenAttacked::Fight`] fights whatever these say, and [`WhenAttacked::Leave`] never does. A defence also leaves where
+/// more than one pilot has hit the ship, which [`crate::arbiter::assess_live_duel`] counts, as the odds are for one against
+/// one.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_duel_gate(
     policy: Option<&DuelPolicy>,

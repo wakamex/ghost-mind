@@ -4749,6 +4749,29 @@ async fn a_defence_fights_nobody_whom_the_game_has_not_named_in_a_hit() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_defence_leaves_two_pilots_who_have_hit_the_ship_as_its_odds_are_for_one_against_one() {
+    // Second is 25 km away, off the line to Raider, and hits the ship just after Raider does, or not at all.
+    let second_hits: Change = |game| {
+        game.attackers.push("Second");
+        game.ship.hull_damage += 26.0;
+        game.tell_of_hit("26 from Second [TAG] - Cutting Laser - Hits");
+    };
+    for (tag, both) in [("one_hits", false), ("two_hit", true)] {
+        let mut game = attacked("fire_weapon", [0.0; 3]);
+        game.players.push(("Second", [500_000.0, 25_000.0, 0.0], [0.0; 3]));
+        if both {
+            game.later.push((0.0, second_hits));
+        }
+        let log = watch_fight(&mut game, tag, 3_600, 20).await;
+        let shots = &game.gun.as_ref().unwrap().shots;
+        assert_eq!(shots.is_empty(), both, "{tag}: {shots:?}");
+        let why = "2 pilots have hit the ship, and the duel policy's odds are for one against one";
+        let gates = named(&log, "duel_gate");
+        assert_eq!(gates.iter().any(|gate| gate["reason"] == why && gate["gate_pass"] == false), both, "{tag}: {gates:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_fight_takes_the_lock_of_a_stranger_for_an_attack_and_waits_for_a_hit_from_a_mate() {
     let locks: Change = |game| game.attackers = vec!["Raider"];
     for (tag, tribe, comes, fights) in [
