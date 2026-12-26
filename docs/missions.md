@@ -46,7 +46,7 @@ gmind steps
 gmind steps --schema > gmind-mission.schema.json
 ```
 
-`lint` refuses unknown step kinds, unknown fields, non-ASCII or Unicode bidirectional override characters, a mission without an `allow` block, and any step whose required scopes or action exceed it. That counts what a step does on its way: a flight can Leap, and a cast can refuel or be broken off, so both need the `ship` scope besides `nav`. Only `undock` and `backtrack` move the ship without it. With `--strict`, it also rejects hardcoded ball or module IDs, raw `call` steps, and risk-override fields.
+`lint` refuses unknown step kinds, unknown fields, non-ASCII or Unicode bidirectional override characters, a mission without an `allow` block, and any step whose required scopes or action exceed it. That counts what a step does on its way: a flight can Leap, and a cast can refuel or be broken off, so both need the `ship` scope besides `nav`. Only `undock` and `backtrack` move the ship without it. With `--strict`, it also rejects hardcoded ball or module IDs, raw `call` steps, and risk-override fields. It refuses a `kite_drill` field that the drill's other fields leave unused, such as a `move_up_m` without `hop_trigger_m` or `min_range_m`, and warns of a step that works with what is around the ship, such as a `kite_drill`, a `loot_nearby` or a travel to a type, right after a `wreck_round` or `extract` that ends at its `return_to`, as that step then starts at `return_to`.
 
 ## Local overlay and planning
 

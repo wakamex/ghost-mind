@@ -540,7 +540,9 @@ pub enum Step {
         /// place to move up to.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_range_m: Option<f64>,
-        /// How far away a target may be that the drill moves up to, by default twice `max_range_m`.
+        /// How far away a target may be that the drill moves up to, by default twice `max_range_m`. It moves up only where
+        /// it leaps back from a close target, so only with `hop_trigger_m` or `min_range_m`, and with `leap_backoff` not
+        /// false.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         move_up_m: Option<f64>,
         /// How long the drill watches for a target while none is in reach, from when it last had one, began or moved

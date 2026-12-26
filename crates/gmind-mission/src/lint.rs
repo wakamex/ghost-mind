@@ -5,7 +5,7 @@
 //! shaded endings.
 
 use crate::mission::{Mission, check_mission_permissions};
-use crate::step::{MissionStep, Step};
+use crate::step::{MissionStep, Step, Target};
 use anyhow::{Result, ensure};
 use gmind_client::WALLET_COMMANDS;
 use serde::Serialize;
@@ -44,6 +44,30 @@ impl fmt::Display for Diagnostic {
         let place = self.step.map_or("mission".into(), |step| format!("step {}", step + 1));
         write!(f, "[{place}] {}: {}", self.code, self.message)
     }
+}
+
+/// The kind of a step that works with what is around the ship where it starts, as a mission writes it for one place.
+fn works_where_it_is(step: &Step) -> Option<&'static str> {
+    let finds = matches!(step, Step::Travel { target: Some(Target::ByType(_) | Target::ByCategory(_)), point: None, .. });
+    let works = matches!(step, Step::KiteDrill { .. } | Step::LootNearby { .. } | Step::TakeNearby { .. } | Step::Harvest { .. });
+    (finds || works).then(|| step.kind())
+}
+
+/// Whether a step takes the ship somewhere, so that the next starts where it ends.
+fn takes_the_ship_away(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::Travel { .. }
+            | Step::Route { .. }
+            | Step::Cast { .. }
+            | Step::LaidCast { .. }
+            | Step::StaticCast { .. }
+            | Step::Jump { .. }
+            | Step::GoHome { .. }
+            | Step::Backtrack { .. }
+            | Step::WreckRound { .. }
+            | Step::Extract { .. }
+    )
 }
 
 /// Linter configuration.
@@ -124,6 +148,27 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 step: Some(idx),
                 code: "risk_override".into(),
                 message: "step carries risk-envelope override fields that gmind run refuses".into(),
+            });
+        }
+
+        // A step that works with what is around the ship, after one that ends at its return_to.
+        let before = steps[..idx].iter().enumerate().rev().find(|(_, before)| takes_the_ship_away(&before.step));
+        let returns = before.filter(|(_, before)| match &before.step {
+            Step::WreckRound { return_to, .. } | Step::Extract { return_to, .. } => return_to.is_some(),
+            _ => false,
+        });
+        if let (Some(kind), Some((at, before))) = (works_where_it_is(&ms.step), returns) {
+            let what = before.step.kind();
+            diagnostics.push(Diagnostic {
+                severity: Severity::Warning,
+                step: Some(idx),
+                code: "starts_at_return_to".into(),
+                message: format!(
+                    "the {what} of step {} ends at its return_to, so this {kind} starts there and works only with what is \
+                     around return_to, not where the {what} went. A cast, or a travel to a point, between them takes the \
+                     ship there first",
+                    at + 1
+                ),
             });
         }
 
@@ -427,7 +472,20 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     });
                 }
             }
-            Step::KiteDrill { target_ball_id, cross_mps, max_ship_mps, spar, moves, min_range_m, hop_trigger_m, .. } => {
+            Step::KiteDrill {
+                target_ball_id,
+                cross_mps,
+                max_ship_mps,
+                spar,
+                moves,
+                min_range_m,
+                hop_trigger_m,
+                move_up_m,
+                leap_backoff,
+                room,
+                loot_kills,
+                ..
+            } => {
                 if target_ball_id.is_some() {
                     diagnostics.push(Diagnostic {
                         severity: strict_sev,
@@ -454,11 +512,45 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     Some(_) if cross_mps.is_some() => Some(keeps_distance("cross_mps")),
                     Some(_) if min_range_m.is_some() => Some(keeps_distance("min_range_m")),
                     Some(_) if hop_trigger_m.is_some() => Some(keeps_distance("hop_trigger_m")),
+                    Some(_) if move_up_m.is_some() => Some(keeps_distance("move_up_m")),
+                    Some(_) if *leap_backoff == Some(true) => Some(keeps_distance("leap_backoff")),
                     Some(lines) => crate::exec::combat::helm::strategy(lines).err().map(|error| format!("{error:#}")),
                     None => None,
                 };
                 if let Some(message) = why {
                     diagnostics.push(Diagnostic { severity: Severity::Error, step: Some(idx), code: "kite_drill_moves".into(), message });
+                }
+                // Fields that the drill would take and leave unused.
+                let mut unused = Vec::new();
+                if moves.is_none() {
+                    let leaps_back = hop_trigger_m.or(*min_range_m).is_some() && *leap_backoff != Some(false);
+                    if hop_trigger_m.is_some() && min_range_m.is_some() {
+                        unused.push("hop_trigger_m takes the place of min_range_m, so the drill does not use min_range_m".to_owned());
+                    }
+                    if *leap_backoff == Some(false) {
+                        let no_leap_back = "leap_backoff false keeps the drill from leaping back from a close target, so it does not use";
+                        let set = [("hop_trigger_m", hop_trigger_m), ("min_range_m", min_range_m)];
+                        unused.extend(set.iter().filter(|(_, value)| value.is_some()).map(|(name, _)| format!("{no_leap_back} {name}")));
+                    } else if *leap_backoff == Some(true) && !leaps_back {
+                        unused.push(
+                            "the drill leaps back from a close target only with hop_trigger_m or min_range_m, so without them it \
+                             does not use leap_backoff"
+                                .to_owned(),
+                        );
+                    }
+                    if move_up_m.is_some() && !leaps_back {
+                        unused.push(
+                            "the drill moves up to a target out of reach only where it leaps back from a close one, by \
+                             hop_trigger_m or min_range_m with leap_backoff not false, so it does not use move_up_m"
+                                .to_owned(),
+                        );
+                    }
+                }
+                if room.is_some() && *loot_kills != Some(true) {
+                    unused.push("room is the room in the hold for each loot, so the drill does not use it without loot_kills".to_owned());
+                }
+                for message in unused {
+                    diagnostics.push(Diagnostic { severity: Severity::Error, step: Some(idx), code: "kite_drill_unused".into(), message });
                 }
             }
             Step::Call {
@@ -663,6 +755,55 @@ mod tests {
     }
 
     #[test]
+    fn a_step_that_works_where_the_ship_is_is_named_after_one_that_ends_at_its_return_to() {
+        let round = r#"{"do": "wreck_round", "return_to": [1e9, 0, 0]}"#;
+        let (drill, mycena) = (r#"{"do": "kite_drill"}"#, r#"{"do": "travel", "target": {"type": "Frail Mycena"}, "shade": true}"#);
+        for (steps, warned) in [
+            (format!("{round}, {drill}"), Some(2)),
+            (format!(r#"{round}, {{"do": "wait", "seconds": 5}}, {mycena}, {drill}"#), Some(3)),
+            (format!(r#"{round}, {{"do": "loot_nearby"}}"#), Some(2)),
+            (format!(r#"{round}, {{"do": "travel", "point": [2e9, 0, 0]}}, {drill}"#), None),
+            (format!(r#"{round}, {{"do": "cast", "point": [2e9, 0, 0]}}, {{"do": "loot_nearby"}}"#), None),
+            (format!(r#"{{"do": "wreck_round"}}, {drill}"#), None),
+            (format!(r#"{drill}, {round}"#), None),
+        ] {
+            let report = lint_str(&format!("[{steps}]"), LintOptions { strict: true });
+            let found: Vec<_> = report.diagnostics.iter().filter(|found| found.code == "starts_at_return_to").collect();
+            assert!(found.iter().all(|found| found.severity == Severity::Warning), "{steps}");
+            assert_eq!(found.first().and_then(|found| found.step).map(|idx| idx + 1), warned, "{steps}: {found:?}");
+            if let Some(found) = found.first() {
+                assert!(found.message.starts_with("the wreck_round of step 1 ends at its return_to, so this"), "{}", found.message);
+            }
+        }
+    }
+
+    #[test]
+    fn a_drill_takes_no_field_that_it_would_not_use() {
+        for (fields, errors) in [
+            (r#""move_up_m": 90000"#, 1),
+            (r#""move_up_m": 90000, "hop_trigger_m": 9000"#, 0),
+            (r#""move_up_m": 90000, "min_range_m": 9000"#, 0),
+            (r#""move_up_m": 90000, "hop_trigger_m": 9000, "leap_backoff": false"#, 2),
+            (r#""hop_trigger_m": 9000, "min_range_m": 20000"#, 1),
+            (r#""min_range_m": 20000, "leap_backoff": false"#, 1),
+            (r#""leap_backoff": false"#, 0),
+            (r#""leap_backoff": true"#, 1),
+            (r#""leap_backoff": true, "hop_trigger_m": 9000"#, 0),
+            (r#""room": 5"#, 1),
+            (r#""room": 5, "loot_kills": true"#, 0),
+            (r#""moves": ["otherwise: keep 2 km, circle"], "room": 5"#, 1),
+        ] {
+            let report = lint_str(&format!(r#"[{{"do": "kite_drill", {fields}}}]"#), LintOptions { strict: true });
+            let found = report.diagnostics.iter().filter(|found| found.code == "kite_drill_unused").count();
+            assert_eq!((found, report.error_count()), (errors, errors), "{fields}: {:?}", report.diagnostics);
+        }
+        // What is missing is named.
+        let report = lint_str(r#"[{"do": "kite_drill", "move_up_m": 90000}]"#, LintOptions { strict: true });
+        let message = &report.diagnostics.iter().find(|found| found.code == "kite_drill_unused").unwrap().message;
+        assert!(message.contains("by hop_trigger_m or min_range_m") && message.ends_with("move_up_m"), "{message}");
+    }
+
+    #[test]
     fn a_drill_that_moves_keeps_its_own_distance_and_is_no_spar() {
         let spar = r#", "spar": {"with": "peer", "pilot": "Pilot", "min_hull": 0.5, "max_slug_damage": 400}"#;
         let moves = |lines: &[&str]| format!(r#""moves": {}"#, serde_json::to_string(lines).unwrap());
@@ -679,6 +820,8 @@ mod tests {
             (format!("{circle}, \"cross_mps\": 1250, \"max_ship_mps\": 1500"), 1),
             (format!("{rule}, \"min_range_m\": 5000"), 1),
             (format!("{rule}, \"hop_trigger_m\": 5000"), 1),
+            (format!("{rule}, \"move_up_m\": 90000"), 1),
+            (format!("{rule}, \"leap_backoff\": true"), 1),
             (format!("{circle}{spar}"), 1),
         ];
         // What a drill cannot tell or fly, and lines that are no strategy.

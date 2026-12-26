@@ -1428,7 +1428,6 @@ impl Drill<'_> {
     /// drill's reach of there, nor within `abort_other_m`. Where it finds no such place, the log says why. Returns how
     /// far away the target is, and the point.
     async fn plan_move_up(&mut self, client: &mut impl GhostClient, ctx: &ExecContext<'_>) -> Option<(f64, Vec3)> {
-        let min_m = self.params.min_range_m.filter(|_| self.leaps)?;
         // A drill moves up no farther than `move_up_m`, by default twice its reach, so that it stays near where the
         // mission brought the ship.
         let (max_m, move_up_m) = (self.params.max_range_m, self.params.move_up_m);
@@ -1436,6 +1435,16 @@ impl Drill<'_> {
         let out_of_reach = |ship: &&Value| !within(ship, max_m) && within(ship, move_up_m);
         let chosen_from: Vec<Value> = self.raiders.iter().filter(untried).filter(out_of_reach).cloned().collect();
         if chosen_from.is_empty() {
+            return None;
+        }
+        let Some(min_m) = self.params.min_range_m else {
+            self.tried_moving_up.extend(chosen_from.iter().map(|ship| ship["ball_id"].clone()));
+            let why = "it moves up only where it leaps back from a close target, as hop_trigger_m or min_range_m asks unless \
+                       leap_backoff is false";
+            ctx.options.log_decision("drill_cannot_move_up", json!({"why": why, "targets": chosen_from.len()}));
+            return None;
+        };
+        if !self.leaps {
             return None;
         }
         // Each choice is made once, as reading where all these ships are takes many requests.
@@ -3997,6 +4006,21 @@ mod tests {
         let why = json!("Ostler stands 13.0 km from where it would shoot from");
         let refused = json!({"target_ball_id": "npc-1", "type_name": "Frail Mycena", "from_m": 49_000.0, "why": why});
         assert_eq!(decisions(&log, "drill_cannot_move_up"), [&json!({"targets": [refused]})]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_that_does_not_leap_back_says_once_that_it_does_not_move_up_either() {
+        // Two that it wants 53 km away, which it watches for 60 s.
+        let mut game = range(&[[53_000.0, 0.0, 0.0], [53_000.0, 2_000.0, 0.0]]);
+        for npc in &mut game.npcs {
+            npc.seen_s = Some(-10.0);
+        }
+        let fields = json!({"max_shots": 1, "move_up_m": 90_000.0, "watch_s": 60.0});
+        let (out, shots, log) = drill_and_log(&mut game, fields, RunOptions::default()).await;
+        assert!(shots.is_empty() && format!("{:#}", out.unwrap_err()).contains(NO_TARGET));
+        let why = "it moves up only where it leaps back from a close target, as hop_trigger_m or min_range_m asks unless \
+                   leap_backoff is false";
+        assert_eq!(decisions(&log, "drill_cannot_move_up"), [&json!({"why": why, "targets": 2})]);
     }
 
     #[tokio::test(start_paused = true)]
