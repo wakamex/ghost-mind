@@ -9,7 +9,7 @@
 
 use crate::daemon::{DaemonStatus, now_ms};
 use crate::duel::{DuelAction, DuelAssessment, DuelPolicy, InFightLensTracker, WhenAttacked, evaluate_duel_gate};
-use crate::exec::combat::{SHOT_MIN_CAP_MJ, shoot_back};
+use crate::exec::combat::{FightMoves, SHOT_MIN_CAP_MJ, shoot_back};
 use crate::exec::craft::{is_no_active_job_error, start_job};
 use crate::exec::fit::fit_collected;
 use crate::exec::leap::AT_REST_MPS;
@@ -1087,7 +1087,23 @@ impl EscapeMode {
                     && duel
                         .recommended_fight_max_m
                         .is_none_or(|mx| duel.range_m <= mx);
-                if duel.action == DuelAction::OpenRange || duel.range_m < fight_min_m {
+                if fight_moves(world).is_some() {
+                    // The pilot's strategy moves the ship between the ticks, and each tick fires the guns that can.
+                    self.last_escape_fly = None;
+                    proposals.push(CommandProposal {
+                        priority: 0,
+                        goal_id: "P0:safety".into(),
+                        resource: ResourceSlot::MinerOrWeapon,
+                        command: ShipCommand::EngageTarget {
+                            target_ball_id,
+                            weapon_module_id: weapon_id,
+                        },
+                        reason: format!(
+                            "duel by strategy {} against {} (range={:.0} m): {}",
+                            duel.strategy_name.as_deref().unwrap_or("of the policy"), duel.attacker_name, duel.range_m, duel.reason
+                        ),
+                    });
+                } else if duel.action == DuelAction::OpenRange || duel.range_m < fight_min_m {
                     // Never sit inside 12 km Cutting Laser kill range: Leap-open range first.
                     let here = world.snap.position.unwrap_or(world.ws.pos);
                     let away = open_range_escape_point(&world.ws, here);
@@ -1712,7 +1728,9 @@ pub(crate) async fn execute_arbiter_command(
         ShipCommand::EngageTarget {
             target_ball_id,
             weapon_module_id,
-        } if world.fitted_weapon_aimed => shoot_back(client, weapon_module_id, target_ball_id, options).await,
+        } if world.fitted_weapon_aimed => {
+            shoot_back(client, weapon_module_id, target_ball_id, fight_moves(world), options).await
+        }
         ShipCommand::EngageTarget {
             target_ball_id,
             weapon_module_id,
@@ -1730,6 +1748,14 @@ pub(crate) async fn execute_arbiter_command(
             fly_step(client, step, baseline_hull_damage, options).await
         }
     }
+}
+
+/// How the ship moves while it fights the attacker of the duel by the strategy that the policy gives for them, which takes
+/// a gun that the ship aims and a Leap. `None` where the policy gives none.
+pub(crate) fn fight_moves(world: &ArbiterWorld) -> Option<FightMoves> {
+    let duel = world.active_duel_assessment.as_ref().filter(|duel| !duel.strategy.is_empty())?;
+    let can = world.fitted_weapon_aimed && world.fitted_leap_id.is_some();
+    can.then(|| FightMoves { lines: duel.strategy.clone(), reach_m: world.fitted_weapon_range_m })
 }
 
 /// Flies a step for the loop. In danger the step only stops the ship, and the loop gets it away and starts the step again.
@@ -2769,6 +2795,42 @@ pub(crate) mod tests {
         assert_eq!(orders(&mut EscapeMode { is_leaping: true, ..EscapeMode::default() }, &world), (false, false));
         world.ws.leaping = true;
         assert_eq!(orders(&mut EscapeMode::default(), &world), (false, true));
+    }
+
+    #[test]
+    fn a_duel_by_the_pilots_strategy_leaves_the_ship_to_its_helm_and_only_fires() {
+        let ships = |distance_m: f64| json!({"ships": [{"ball_id": "raider-1", "pilot_name": "Raider", "pilot_id": 2_000_001,
+            "npc": false, "distance": distance_m, "attacking_me": true, "targeting_me": true}]});
+        let rule = WhenAttacked::Fight;
+        let overlay = std::sync::Arc::new(crate::overlay::LocalOverlay { when_attacked: rule, ..Default::default() });
+        let options = RunOptions { overlay, ..RunOptions::default() };
+        // Inside the 12 km open range, beyond the guns' reach, and during a Leap of the helm.
+        for (distance_m, leaping) in [(3_000.0, false), (60_000.0, false), (22_000.0, true)] {
+            let mut world = world_of(crate::safety::snapshot_from_values(
+                &json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+                &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+                &json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+                &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+                &ships(distance_m),
+                &SafetyLimits::default(),
+            ));
+            (world.fitted_leap_id, world.fitted_weapon_id) = (Some(json!(101)), Some(json!(104)));
+            (world.fitted_weapon_range_m, world.fitted_weapon_aimed, world.ws.leaping) = (45_000.0, true, leaping);
+            let mut duel = evaluate_duel_gate(None, rule, 0, Some("Raider"), Some("raider-1".into()), &[], distance_m, 1.0);
+            duel.strategy = vec!["otherwise: keep 2 km, circle".into()];
+            world.active_duel_assessment = Some(duel);
+            let moves = fight_moves(&world).expect("a strategy with an aimed gun and a Leap");
+            assert_eq!((moves.lines.len(), moves.reach_m), (1, 45_000.0));
+            let EscapeTick::Active { proposals, blocked_slots, .. } = EscapeMode::default().tick(&world, 0.0, &options) else {
+                panic!("the fight is an escape")
+            };
+            let commands: Vec<&ShipCommand> = proposals.iter().map(|order| &order.command).collect();
+            assert!(matches!(commands[..], [ShipCommand::EngageTarget { .. }]), "{distance_m}: {commands:?}");
+            assert!(blocked_slots.contains(&ResourceSlot::HullMotion), "no goal flies the ship meanwhile");
+            // Without a Leap the helm cannot fly it, and the duel moves as before.
+            world.fitted_leap_id = None;
+            assert!(fight_moves(&world).is_none());
+        }
     }
 
     /// A ship at 470 K in the sun.

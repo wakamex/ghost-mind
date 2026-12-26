@@ -44,6 +44,7 @@
 use crate::daemon::EventSignals;
 use crate::exec::cast::FORMS_S;
 use crate::exec::gun_game::{Gun, Npc};
+use crate::exec::hunter_game::GameHunter;
 use crate::exec::laid_cast;
 use anyhow::{Result, anyhow, bail, ensure};
 use ghost_world::flight::{Flyer, Held, Keys, Moving};
@@ -649,6 +650,8 @@ pub(crate) struct LeapGame {
     pub raiders: Vec<(&'static str, Vec3, Vec3)>,
     /// Names of those who shoot at the ship.
     pub attackers: Vec<&'static str>,
+    /// One of the `players` who hunts the ship by the hunter rules, and flies their ship by them.
+    pub hunter: Option<Box<GameHunter>>,
     /// Who of them all the game lists without details, as it does with some for a few seconds.
     pub untold: Option<&'static str>,
     /// Control file in which someone asks for a stop as soon as a Leap engages.
@@ -965,6 +968,7 @@ impl LeapGame {
             tribe: None,
             raiders: Vec::new(),
             attackers: Vec::new(),
+            hunter: None,
             untold: None,
             stop_file: None,
             then: None,
@@ -1585,6 +1589,7 @@ impl LeapGame {
                 self.closest_m = self.closest_m.min(norm(sub(centre, self.position)) - radius);
             }
             self.launch_slugs();
+            self.hunt(STEP_S);
             self.see_npcs();
             self.run_repair_unit();
             self.happen();

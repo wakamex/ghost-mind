@@ -1,10 +1,10 @@
-//! The helm of a drill that moves round its target while the guns fire at it, by the lines of a `ghost_world::strategy`, whose
-//! orders it flies by `ghost_world::steer`, as the duel simulator does.
+//! The helm of a drill, or of fire-back, that moves round its target while the guns fire at it, by the lines of a
+//! `ghost_world::strategy`, whose orders it flies by `ghost_world::steer`, as the duel simulator does.
 //!
-//! It flies by the eyes' looks, four a second, each of which tells where the ship and the target are, how the ship moves and
-//! where its nose points, and it gives its orders on a connection of its own, so that a slow order delays no look: the keys
+//! It flies by looks four a second, each of which tells where the ship and the target are, how the ship moves and where its
+//! nose points, and it gives its orders on another connection than they take, so that a slow order delays no look: the keys
 //! that turn the nose in manual flight, the throttle and the Leap. Once a second it checks the strategy's lines for the
-//! order. No slug leaves during a Leap, so the helm lets go of the Leap while the drill fires and starts none until the slug
+//! order. No slug leaves during a Leap, so the helm lets go of the Leap while a gun may fire and starts none until the slug
 //! has left.
 
 use crate::resolve::parse_vec3;
@@ -20,7 +20,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 /// The eyes look so often while the helm flies, as its rules want.
-pub(super) const LOOK: Duration = Duration::from_millis(250);
+pub(crate) const LOOK: Duration = Duration::from_millis(250);
 /// The helm's orders count so long after the look that they answer.
 const COUNTS_AFTER_S: f64 = 0.2;
 /// The charge that a Leap draws each second, and how often the helm asks how much the capacitor holds and the hull has left.
@@ -40,7 +40,7 @@ const SHOWN_WITHIN: Duration = Duration::from_millis(600);
 const BLIND_FOR: Duration = Duration::from_secs(1);
 
 /// What one look of the eyes tells the helm.
-pub(super) struct Look {
+pub(crate) struct Look {
     pub asked: Instant,
     pub ship: Vec3,
     pub velocity: Vec3,
@@ -53,9 +53,9 @@ pub(super) struct Look {
 
 impl Look {
     /// Reads a look from the game's answers to `get_ship_state`, `get_direction` and `get_flight_input`.
-    pub(super) fn read(asked: Instant, state: &Value, way: &Value, input: &Value) -> Option<Self> {
+    pub(crate) fn read(asked: Instant, state: &Value, way: &Value, input: &Value) -> Option<Self> {
         let to_target = scale(parse_vec3(&way["direction"])?, way["centre_distance"].as_f64()?);
-        let shows_leap = state["max_speed"].as_f64().is_some_and(|max_mps| max_mps > 500.0);
+        let shows_leap = shows_leap(state);
         Some(Self {
             asked,
             ship: parse_vec3(&state["position"])?,
@@ -68,9 +68,14 @@ impl Look {
     }
 }
 
+/// Whether the ship's state `state` shows the speed limit of a Leap.
+pub(crate) fn shows_leap(state: &Value) -> bool {
+    state["max_speed"].as_f64().is_some_and(|max_mps| max_mps > 500.0)
+}
+
 /// The orders that a look calls for, each only where it changes what the ship holds.
 #[derive(Debug, Default)]
-pub(super) struct Orders {
+pub(crate) struct Orders {
     manual: bool,
     throttle: Option<f64>,
     keys: Option<Keys>,
@@ -94,7 +99,7 @@ struct Flown {
     rule_looks: Vec<usize>,
 }
 
-pub(super) struct Helm {
+pub(crate) struct Helm {
     strategy: Strategy,
     /// How far the drill shoots, which is `my reach` to the strategy.
     reach_m: f64,
@@ -120,12 +125,12 @@ pub(super) struct Helm {
     battery: f64,
     /// The way round for a ship that does not yet go round, and how the target moves by the drill's track.
     side: Option<Vec3>,
-    pub(super) target_velocity: Vec3,
+    pub(crate) target_velocity: Vec3,
     /// Whether the drill fires now, for which no Leap may be on.
-    pub(super) fires: bool,
+    pub(crate) fires: bool,
     flown: Option<Flown>,
     /// The `drill_moved` records that the drill has yet to log.
-    pub(super) records: Vec<Value>,
+    pub(crate) records: Vec<Value>,
 }
 
 /// How the ship flies by the rules of flight, from its answer to `get_ship_stats` and the speed of its Leap.
@@ -135,31 +140,32 @@ pub(crate) fn flyer(stats: &Value, leap_mps: f64) -> Option<Flyer> {
     Some(Flyer { turns_rad_s: TURNS_RAD_S, ..Flyer::new(&ship, 8.03) })
 }
 
-/// The strategy of a drill's `moves`, which may ask only what a drill can tell and order only what it flies.
+/// The strategy of a drill's `moves` or of a pilot's in the duel policy, which may ask only what the ship can tell and
+/// order only what the helm flies. Casts and leaving are the escape's, and the guns aim and fire by their own rules.
 pub(crate) fn strategy(lines: &[String]) -> Result<Strategy> {
     let strategy = Strategy::parse("moves", &lines.join("\n"))?;
     let theirs = |length: Length| length.from == Base::TheirReach;
     for rule in &strategy.rules {
         for test in &rule.when {
             match test.ask {
-                Ask::Is(_, _, limit) if theirs(limit) => bail!("a drill does not know their reach: {rule}"),
+                Ask::Is(_, _, limit) if theirs(limit) => bail!("their reach is not known: {rule}"),
                 Ask::Is(Reading::Distance | Reading::Hull | Reading::Battery | Reading::Time, ..) => {}
-                _ => bail!("a drill cannot tell whether {test}: {rule}"),
+                _ => bail!("the ship cannot tell whether {test}: {rule}"),
             }
         }
         match rule.order.go {
-            Go::Cast(_) | Go::Leave => bail!("a drill neither casts nor leaves by its moves: {rule}"),
-            Go::Close(to) | Go::Open(to) | Go::Keep(to) if theirs(to) => bail!("a drill does not know their reach: {rule}"),
+            Go::Cast(_) | Go::Leave => bail!("casts and leaving are the escape's, not the moves': {rule}"),
+            Go::Close(to) | Go::Open(to) | Go::Keep(to) if theirs(to) => bail!("their reach is not known: {rule}"),
             _ => {}
         }
         match rule.order.dodge.map(|dodge| (dodge.how, dodge.beat)) {
-            Some((How::Strafe, _)) => bail!("a drill does not strafe: {rule}"),
-            Some((_, Beat::Theirs)) => bail!("a drill cannot tell their beat: {rule}"),
+            Some((How::Strafe, _)) => bail!("the helm does not strafe: {rule}"),
+            Some((_, Beat::Theirs)) => bail!("their beat is not known: {rule}"),
             _ => {}
         }
     }
     if strategy.aim != Aim::Drive || strategy.fires_within_s != Some(0.0) {
-        bail!("a drill aims and fires by its own fields, so its moves take no aim: or fire: line");
+        bail!("the guns aim and fire by their own rules, so the moves take no aim: or fire: line");
     }
     Ok(strategy)
 }
@@ -193,22 +199,22 @@ impl Helm {
 
     /// Whether the helm holds the keys, a Leap or the flight mode, which it has to let go of before anything else flies the
     /// ship.
-    pub(super) fn holds(&self) -> bool {
+    pub(crate) fn holds(&self) -> bool {
         self.held.keys != Keys::default() || self.held.leap || self.manual
     }
 
-    pub(super) fn leaps(&self) -> bool {
+    pub(crate) fn leaps(&self) -> bool {
         self.held.leap
     }
 
     /// Whether the helm's last look is older than it may fly by.
-    pub(super) fn is_blind(&self) -> bool {
+    pub(crate) fn is_blind(&self) -> bool {
         self.steered.is_some_and(|at| at.elapsed() > BLIND_FOR)
     }
 
     /// What to do after `look` at the target `ball_id`: where the nose has to point, whether to Leap and where the throttle
     /// stands, as the ship will be when the orders count, which the keys bring it to as fast as the rules of flight let them.
-    pub(super) fn steer(&mut self, ball_id: &Value, look: &Look, keeps_mj: f64) -> Orders {
+    pub(crate) fn steer(&mut self, ball_id: &Value, look: &Look, keeps_mj: f64) -> Orders {
         let mut orders = Orders { manual: look.assisted, ..Orders::default() };
         self.steered = Some(Instant::now());
         if self.held.leap && !look.shows_leap && self.leap_since.is_some_and(|since| since.elapsed() >= SHOWN_WITHIN) {
@@ -305,7 +311,7 @@ impl Helm {
     }
 
     /// Gives `orders` on `link`, and takes in what came of them.
-    pub(super) async fn give(&mut self, link: &mut impl GhostClient, orders: Orders) {
+    pub(crate) async fn give(&mut self, link: &mut impl GhostClient, orders: Orders) {
         if orders.manual && link.call("set_flight_mode", json!({"assisted": false})).await.is_ok() {
             self.manual = true;
         }
@@ -344,7 +350,7 @@ impl Helm {
     }
 
     /// Lets go of the Leap at once.
-    pub(super) async fn drop_leap(&mut self, link: &mut impl GhostClient) {
+    pub(crate) async fn drop_leap(&mut self, link: &mut impl GhostClient) {
         let _ = link.call("deactivate_module", json!({"module_id": self.leap_id})).await;
         (self.held.leap, self.leap_since) = (false, None);
     }
@@ -352,7 +358,7 @@ impl Helm {
     /// Lets go of the keys and the Leap, turns Assisted Flight on again where the helm turned it off, and stops the ship, so
     /// that what flies it next starts from the engines' own speed. `deactivate_module` alone can leave a Leap engaged, so
     /// `stop` follows it.
-    pub(super) async fn let_go(&mut self, link: &mut impl GhostClient) {
+    pub(crate) async fn let_go(&mut self, link: &mut impl GhostClient) {
         let _ = link.call("set_flight_input", keys_json(Keys::default())).await;
         if self.held.leap {
             let _ = link.call("deactivate_module", json!({"module_id": self.leap_id})).await;
@@ -365,6 +371,30 @@ impl Helm {
             (Held { engines: true, ..Held::default() }, None, None, None, false, None);
         (self.steer, self.order) = (None, None);
         self.end_record();
+    }
+
+    /// Lets go of the keys, and of the Leap unless what flies the ship next `keeps_leap`, and turns Assisted Flight on again
+    /// where the helm turned it off, so that what flies the ship next takes it as it moves. Unlike [`Helm::let_go`] it does
+    /// not stop the ship.
+    pub(crate) async fn release(&mut self, link: &mut impl GhostClient, keeps_leap: bool) {
+        if self.held.keys != Keys::default() {
+            let _ = link.call("set_flight_input", keys_json(Keys::default())).await;
+        }
+        if self.held.leap && !keeps_leap {
+            let _ = link.call("deactivate_module", json!({"module_id": self.leap_id})).await;
+        }
+        if self.manual {
+            let _ = link.call("set_flight_mode", json!({"assisted": true})).await;
+        }
+        (self.held, self.model, self.leap_since, self.steered, self.manual, self.throttle) =
+            (Held { engines: true, ..Held::default() }, None, None, None, false, None);
+        (self.steer, self.order) = (None, None);
+        self.end_record();
+    }
+
+    /// How far the guns reach, which is `my reach` to the strategy.
+    pub(crate) fn reach_m(&self) -> f64 {
+        self.reach_m
     }
 
     /// Puts down how the ship moved round its last target.

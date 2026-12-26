@@ -201,8 +201,11 @@ impl LeapGame {
         let (muzzle, velocity) = (sub(self.position, scale(self.velocity, self.time_s - gun.leaves_s)), self.velocity);
         let (leaves_s, aim) = (gun.leaves_s, gun.shots.last().unwrap().1);
         let slug = add(scale(aim, 8_000.0), velocity);
+        // A hunter turns while it flies, so that it counts as it flies.
+        let hunted = self.fires_at_hunter(muzzle, slug).then(|| self.hunter.as_ref().map(|them| them.name)).flatten();
         let npcs = self.npcs.iter().filter(|npc| npc.hull > 0.0).map(|npc| npc.id);
-        let ships: Vec<&'static str> = npcs.chain(self.players.iter().map(|ship| ship.0)).collect();
+        let players = self.players.iter().map(|ship| ship.0).filter(|name| Some(*name) != hunted);
+        let ships: Vec<&'static str> = npcs.chain(players).collect();
         let rocks = self.others.iter().filter(|other| other.0.starts_with("rock")).map(|other| (other.1, other.2));
         let walls: Vec<(Vec3, f64)> = self.rock.into_iter().chain(rocks).chain(gun.walls.iter().copied()).collect();
         // Whether the slug meets a wall in its first `after_s`.

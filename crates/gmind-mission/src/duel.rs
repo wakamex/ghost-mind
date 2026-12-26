@@ -306,6 +306,12 @@ pub struct PilotDuelPolicy {
     pub retreat_hp_frac: f64,
     #[serde(default)]
     pub range_policy: Vec<RangePolicyEntry>,
+    /// How the ship moves while it fights this pilot: names of the policy's `strategies`, each with its weight, of which
+    /// each fight draws one. Where they are given, the strategy sets the distance in place of the open range below
+    /// [`LASER_KILL_RANGE_M`], `recommended_fight_min_m` and `recommended_fight_max_m`, and the actions of `range_policy`
+    /// that fight. Whether to fight at all stays with the rest of the policy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<(String, f64)>,
 }
 
 fn default_retreat_hp_frac() -> f64 {
@@ -328,6 +334,7 @@ impl Default for PilotDuelPolicy {
             recommended_fight_max_m: None,
             retreat_hp_frac: default_retreat_hp_frac(),
             range_policy: Vec::new(),
+            moves: Vec::new(),
         }
     }
 }
@@ -371,6 +378,10 @@ pub struct DuelPolicy {
     pub default_unknown: PilotDuelPolicy,
     #[serde(default)]
     pub pilots: BTreeMap<String, PilotDuelPolicy>,
+    /// The strategies that the pilots' `moves` name: lines in the duel simulator's words, such as
+    /// `"when hull < 60%: keep 2 km, circle"`, by name.
+    #[serde(default)]
+    pub strategies: BTreeMap<String, Vec<String>>,
 }
 
 impl DuelPolicy {
@@ -391,7 +402,33 @@ impl DuelPolicy {
                 policy.schema
             );
         }
+        for (name, lines) in &policy.strategies {
+            crate::exec::combat::helm::strategy(lines).with_context(|| format!("the strategy {name:?}"))?;
+        }
+        let pilots = policy.pilots.iter().map(|(name, pilot)| (name.as_str(), pilot));
+        for (pilot, entry) in std::iter::once(("default_unknown", &policy.default_unknown)).chain(pilots) {
+            for (name, weight) in &entry.moves {
+                if !policy.strategies.contains_key(name) {
+                    bail!("the moves of {pilot} name {name:?}, which is not among the strategies");
+                }
+                if !(weight.is_finite() && *weight > 0.0) {
+                    bail!("the moves of {pilot} give {name:?} the weight {weight}, which is not above 0");
+                }
+            }
+        }
         Ok(policy)
+    }
+
+    /// The strategy of `pilot`'s moves on which `roll`, from 0 to 1, falls by their weights, with its name and lines.
+    pub fn draw(&self, pilot: &PilotDuelPolicy, roll: f64) -> Option<(&str, &[String])> {
+        let total: f64 = pilot.moves.iter().map(|(_, weight)| weight).sum();
+        let mut left = roll.clamp(0.0, 1.0) * total;
+        let (name, _) = pilot.moves.iter().find(|(_, weight)| {
+            left -= weight;
+            left < 0.0
+        }).or(pilot.moves.last())?;
+        let (name, lines) = self.strategies.get_key_value(name)?;
+        Some((name.as_str(), lines.as_slice()))
     }
 
     /// Why nobody may be fought by this policy at `now_ms`, if it is past its end or names none.
@@ -676,6 +713,12 @@ pub struct DuelAssessment {
     pub retreat_hp_frac: f64,
     pub lens_update: LensHitUpdate,
     pub reason: String,
+    /// The strategy by which the ship moves while it fights them, of those that the policy's moves for the pilot give, and
+    /// its name, as the fight has drawn it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strategy: Vec<String>,
 }
 
 /// Evaluates for one live attacker whether the ship fights back by `rule`, and how.
@@ -831,6 +874,8 @@ pub fn evaluate_duel_gate(
         retreat_hp_frac,
         lens_update,
         reason,
+        strategy_name: None,
+        strategy: Vec::new(),
     }
 }
 
@@ -1103,6 +1148,31 @@ mod tests {
         assert_eq!(found("Raider Alpha [Assembly]"), Some("Raider Alpha"));
         assert_eq!(found("RAIDER ALPHA"), Some("RAIDER ALPHA"));
         assert!(found("raider alpha").is_some() && found("Raider Beta").is_none());
+    }
+
+    #[test]
+    fn a_pilots_moves_name_strategies_that_are_checked_at_load_and_drawn_by_weight() {
+        let with = |strategies: serde_json::Value, moves: serde_json::Value| {
+            let mut policy = serde_json::to_value(sample_policy()).unwrap();
+            policy["strategies"] = strategies;
+            policy["pilots"]["Raider Alpha"]["moves"] = moves;
+            DuelPolicy::from_json_str(&policy.to_string())
+        };
+        let circle = ["when hull < 60%: keep 2 km, circle", "otherwise: close to 3 km, weave 20 degrees every 3 s"];
+        let strategies = json!({"round": circle, "far": ["otherwise: keep 30 km, jump 0.25 s every 1 s"]});
+        let policy = with(strategies.clone(), json!([["round", 3.0], ["far", 1.0]])).unwrap();
+        let (pilot, _) = policy.policy_for(Some("Raider Alpha"));
+        let drawn = |roll| policy.draw(pilot, roll).map(|(name, lines)| (name, lines.len()));
+        assert_eq!([0.0, 0.74, 0.76, 1.0].map(drawn), [Some(("round", 2)), Some(("round", 2)), Some(("far", 1)), Some(("far", 1))]);
+        // A pilot without moves has none.
+        assert!(policy.draw(&policy.default_unknown, 0.5).is_none());
+        // A line that the ship cannot fly, a name that no strategy has and a weight of 0 fail the load.
+        let err = with(json!({"round": ["otherwise: leave"]}), json!([["round", 1.0]])).unwrap_err();
+        assert!(format!("{err:#}").contains("the strategy \"round\""), "{err:#}");
+        assert!(with(json!({"round": ["when their hull < 50%: hold"]}), json!([])).is_err());
+        let err = with(strategies.clone(), json!([["square", 1.0]])).unwrap_err();
+        assert!(format!("{err:#}").contains("Raider Alpha name \"square\""), "{err:#}");
+        assert!(with(strategies, json!([["round", 0.0]])).is_err());
     }
 
     #[test]

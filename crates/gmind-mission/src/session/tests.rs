@@ -6,6 +6,8 @@ use crate::daemon::{
     DAEMON_LEASE_RENEW_S, DEFAULT_DEADMAN_TIMEOUT_S, PluginHook, write_park_request, write_stop_request,
 };
 use crate::exec::gun_game::{Gun, Npc};
+use crate::exec::hunter_game::GameHunter;
+use ghost_world::hunter::HunterShip;
 use crate::exec::leap::ACROSS_THE_NOSE;
 use crate::exec::leap_game::{
     Change, Changes, LeapGame, PRINTER_ID, Refiner, RepairUnit, SECOND_RAILGUN_ID, SYS_A, SYS_B, heard, listen,
@@ -101,16 +103,17 @@ async fn the_wait_for_the_next_tick_ends_with_an_event_or_with_the_leap() {
 
     signals.ingest(&json!({"event": "came_to_rest", "payload": {}}), None);
     let no_fight = || None::<(&FightTrack, &mut MockClient)>;
-    let leap = wait_for_tick(started + tick, leap, no_fight(), &signals, &mut client, &options).await;
+    let no_helm = || None::<(&mut Helm, &mut MockClient)>;
+    let leap = wait_for_tick(started + tick, leap, no_fight(), no_helm(), &signals, &mut client, &options).await;
     assert!(leap.is_some() && started.elapsed().is_zero(), "the event did not end the wait");
 
     // The game refuses the Leap at the first look.
     client.push_error("activate_module", GameError::new(-32000, "client", "no capacitor"));
-    let leap = wait_for_tick(started + tick, leap, no_fight(), &signals, &mut client, &options).await;
+    let leap = wait_for_tick(started + tick, leap, no_fight(), no_helm(), &signals, &mut client, &options).await;
     assert!(leap.is_none());
     assert_eq!((looks(&client), started.elapsed()), (1, tick / 2), "the next tick is late");
 
-    let leap = wait_for_tick(started + tick, None, no_fight(), &signals, &mut client, &options).await;
+    let leap = wait_for_tick(started + tick, None, no_fight(), no_helm(), &signals, &mut client, &options).await;
     assert!(leap.is_none());
     assert_eq!(started.elapsed(), tick);
 }
@@ -4234,9 +4237,14 @@ async fn watch_fight_by(
     ticks: u64,
     mission: Option<&str>,
 ) -> Vec<Value> {
+    watch_by_policy(game, tag, rule, &fight_policy(fight_lose, holds_s), ticks, mission).await
+}
+
+/// Watches the game for `ticks`, with a `mission` if any, and `when_attacked = rule`, by the duel policy `policy`.
+async fn watch_by_policy(game: &mut LeapGame, tag: &str, rule: &str, policy: &str, ticks: u64, mission: Option<&str>) -> Vec<Value> {
     let beside = temp_dir(&format!("{tag}_policy"));
     let path = beside.join("policy.json");
-    std::fs::write(&path, fight_policy(fight_lose, holds_s)).unwrap();
+    std::fs::write(&path, policy).unwrap();
     let overlay = beside.join("overlay.toml");
     std::fs::write(&overlay, format!("when_attacked = {rule:?}\nduel_policy_path = {path:?}\n")).unwrap();
     let (_, log) = watch_game_with(game, tag, ticks, mission, Some(overlay)).await;
@@ -4255,6 +4263,19 @@ fn fight_policy(fight_lose: f64, holds_s: i64) -> String {
         "pilots": {"Raider": {"range_policy": [range]}}
     });
     policy.to_string()
+}
+
+/// Raider of [`attacked`], who hunts the ship by `strategy` with a Railgun and has `hull_hp` left, while the ship flies by the
+/// rules of flight in manual flight, as Raider's does.
+fn hunted(strategy: &str, hull_hp: f64) -> LeapGame {
+    let mut game = attacked("fire_weapon", [0.0; 3]);
+    let stats = json!({"sections": [{"stats": [{"label": "Mass", "value": game.mass_kg}, {"label": "Inertia Modifier", "value": 2.1}]}]});
+    let flyer = helm::flyer(&stats, game.leap_mps).unwrap();
+    let ship = HunterShip { leap_mps: flyer.leap_mps, leap_mw: 2.0, tau_s: flyer.tau_s, reach_m: 45_000.0, slug_mps: 8_000.0, shot_mj: 30.0 };
+    let mut them = GameHunter::new("Raider", game.players[0].1, [0.0, 0.0, -1.0], flyer, ship, strategy, 1);
+    (them.hull_hp, them.hull_left, game.flyer) = (hull_hp, hull_hp, Some(flyer));
+    game.hunter = Some(Box::new(them));
+    game
 }
 
 /// A ship with a Railgun that fires with `command`, and Raider 22 km away with this velocity, who has just hit it.
@@ -4295,6 +4316,54 @@ async fn the_daemon_fights_by_a_duel_policy_until_its_end_with_a_gun_it_activate
         assert_eq!(left_m > 25_000.0, leaves, "{tag}: {left_m:.0} m from the attacker");
         if let Some(gun) = &game.gun {
             assert!(!gun.shots.is_empty() && hits_on(&game, "Raider") == gun.shots.len(), "{tag}: {:?}", gun.told);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fight_back_moves_by_the_pilots_strategy_against_a_hunter_and_lets_go_for_the_escape() {
+    // Raider closes in weaving, as the simulator's hunters do. The test game panics at a slug that leaves during a Leap. The
+    // last is the rule that the simulator found best for a new ship.
+    let raider = "otherwise: close to 8 km, weave 10 degrees every 3 s";
+    let side = vec!["otherwise: keep 10 km, jump 0.25 s every 1 s"];
+    let circle = vec!["otherwise: keep 2 km, circle"];
+    let closes = vec!["when distance > 4.5 km: close to 3 km, weave 20 degrees every 3 s", "otherwise: hold, jump 0.25 s every 1 s"];
+    for (moves, distances_m) in [(side, 7_000.0..16_000.0), (circle, 1_500.0..9_000.0), (closes, 2_500.0..12_000.0)] {
+        // Until the run ends, and until the hull is below the policy's line, when the escape takes the ship.
+        for retreats in [false, true] {
+            let mut game = hunted(raider, 2_100.0);
+            // The game answers an order as fast as it does an order to fire, so that the slug leaves as soon after the aim
+            // as in the game.
+            game.order_s = 0.02;
+            let mut policy: Value = serde_json::from_str(&fight_policy(0.05, 3_600)).unwrap();
+            policy["strategies"] = json!({"test": moves});
+            policy["pilots"]["Raider"]["moves"] = json!([["test", 1.0]]);
+            if retreats {
+                // Raider's first hit leaves 98.8%, and each of their slugs takes 1.2% more.
+                policy["pilots"]["Raider"]["retreat_hp_frac"] = json!(0.98);
+            }
+            let log = watch_by_policy(&mut game, "fight_moves", "defend", &policy.to_string(), 45, None).await;
+            let (them, gun) = (game.hunter.as_ref().unwrap(), game.gun.as_ref().unwrap());
+            let summary = format!(
+                "{moves:?}, retreats {retreats}: {} shots, {} hits, Raider {} of {} hit",
+                gun.shots.len(), hits_on(&game, "Raider"), them.hit, them.fired
+            );
+            let moved = named(&log, "fight_moved");
+            assert_eq!(moved.len(), 1, "{summary}");
+            // It has let go of the keys, and of its Leap where the escape does not fly on by one.
+            assert!(game.assisted && (game.pitch, game.yaw) == (0.0, 0.0), "{summary}");
+            let flown_s = moved[0]["flown_s"].as_f64().unwrap();
+            if retreats {
+                // The escape flies off.
+                assert!(flown_s < 40.0 && them.hit >= 1 && game.calls.get("fly_to") > Some(&0), "{summary}: flown {flown_s:.0} s");
+            } else {
+                let lines = moves.len();
+                let rule_looks: Vec<u64> = moved[0]["rule_looks"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+                assert!(rule_looks[..lines].iter().all(|looks| *looks > 4), "{summary}: {rule_looks:?}");
+                assert!(moved[0]["leaps"].as_u64() > Some(2) && gun.shots.len() >= 2, "{summary}: {}", moved[0]);
+                let median_m = moved[0]["distance_m"]["median"].as_f64().unwrap();
+                assert!(distances_m.contains(&median_m) && !game.leaping() && flown_s > 35.0, "{summary}: {}", moved[0]);
+            }
         }
     }
 }

@@ -43,7 +43,7 @@ use tokio::time::Instant;
 pub(crate) mod helm;
 mod spar;
 
-use helm::Helm;
+use helm::{Helm, shows_leap};
 
 const BALLISTICS_EPSILON: f64 = 1e-9;
 /// How long after an order to fire a Railgun's slug leaves the gun, by default: some 50 ms, as the times of its hits
@@ -114,6 +114,8 @@ const LOOKS_EVERY: Duration = Duration::from_millis(500);
 const EYES_EVERY: Duration = Duration::from_millis(200);
 /// How long after fight-back last shot at a ship the daemon looks at it between its ticks: longer than a tick or two.
 const FIGHT_WATCHED: Duration = Duration::from_secs(3);
+/// A gun that fired is ready again no sooner than this: two Railguns took 3.8 and 4.5 s from one order to the next.
+const CYCLES_FROM: Duration = Duration::from_millis(3_500);
 /// How far on the drill checks where the course of each look put the target, and how near to that time the looks
 /// before and after have to be to tell where it was.
 const AHEAD_S: f64 = 4.0;
@@ -457,6 +459,8 @@ struct Sight {
     solar_system_id: Option<u64>,
     /// The time constant with which the ship slows down as it coasts.
     coast_tau_s: f64,
+    /// Whether the ship's state showed the speed limit of a Leap.
+    leaping: bool,
 }
 
 struct Shot {
@@ -799,14 +803,20 @@ async fn helm_for<G: GhostClient>(
     has_eyes: bool,
 ) -> Result<(Helm, G::Beside)> {
     anyhow::ensure!(has_eyes, "a drill that moves needs a connection of its own for its looks at the target");
+    let helm = helm_of(client, moves, reach_m).await?;
+    let link = client.beside().await.context("a drill that moves needs a connection of its own for its orders")?;
+    Ok((helm, link))
+}
+
+/// A helm that flies `moves` with the ship's Leap, by the ship's rules of flight, where its guns reach `reach_m`.
+pub(crate) async fn helm_of(client: &mut impl GhostClient, moves: ghost_world::strategy::Strategy, reach_m: f64) -> Result<Helm> {
     let leap = resolve_ability(client, "Leap").await.ok().and_then(|leap| leap.module_id);
-    let leap = leap.context("a drill that moves needs a Leap")?;
+    let leap = leap.context("moving by a strategy needs a Leap")?;
     let ship = client.call("get_ship_state", json!({})).await?["ball_id"].as_str().map(str::to_owned);
     let leap_mps = leap_speed_mps(client, ship.as_deref()).await;
     let stats = client.call("get_ship_stats", json!({})).await?;
-    let flyer = helm::flyer(&stats, leap_mps).context("the ship's mass is not known, by which a drill that moves flies")?;
-    let link = client.beside().await.context("a drill that moves needs a connection of its own for its orders")?;
-    Ok((Helm::new(moves, reach_m, leap, flyer), link))
+    let flyer = helm::flyer(&stats, leap_mps).context("the ship's mass is not known, by which it moves by a strategy")?;
+    Ok(Helm::new(moves, reach_m, leap, flyer))
 }
 
 /// How fast the Leap of the ship `ship` goes: as the client measured it, or else as the fitted modules have it.
@@ -2295,6 +2305,7 @@ impl Track {
             target_radius_m: way["centre_distance"].as_f64().zip(way["distance"].as_f64()).map_or(0.0, |(centre_m, m)| centre_m - m),
             solar_system_id: state["solar_system_id"].as_u64(),
             coast_tau_s: self.coast_tau_s.unwrap_or(COAST_TAU_S),
+            leaping: shows_leap(&state),
         })
     }
 
@@ -2568,6 +2579,18 @@ pub struct FightTrack {
     loading: Mutex<Vec<Value>>,
     /// The ship that fight-back last shot at or watched, and when.
     watched: Mutex<Option<(Value, Instant)>>,
+    /// The moves by which fight-back's last tick asked to fly, until the daemon takes them.
+    moves: Mutex<Option<FightMoves>>,
+    /// The guns that fight-back fires, each with when it last gave the order to fire.
+    guns: Mutex<Vec<(Value, Option<Instant>)>>,
+}
+
+/// How the ship moves while it fights a pilot by the strategy that the duel policy gives for them: its lines, and how far
+/// the guns reach, which is `my reach` to them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FightMoves {
+    pub lines: Vec<String>,
+    pub reach_m: f64,
 }
 
 impl FightTrack {
@@ -2577,28 +2600,47 @@ impl FightTrack {
         watched.as_ref().filter(|(_, at)| at.elapsed() < FIGHT_WATCHED).map(|(ball_id, _)| ball_id.clone())
     }
 
-    /// When fight-back's next look at the ship it watches is due: [`EYES_EVERY`] after the newest look at it, so that
-    /// the looks keep their pace however often the daemon's waits between its ticks end early. `None` while it watches
-    /// none.
-    pub(crate) fn next_look(&self) -> Option<Instant> {
+    /// When fight-back's next look at the ship it watches is due: [`EYES_EVERY`] after the newest look at it, or
+    /// [`helm::LOOK`] where a helm `steers` by the looks, so that the looks keep their pace however often the daemon's
+    /// waits between its ticks end early. `None` while it watches none.
+    pub(crate) fn next_look(&self, steers: bool) -> Option<Instant> {
         self.watched()?;
+        let every = if steers { helm::LOOK } else { EYES_EVERY };
         let track = self.track.lock().expect("nothing panics while holding it");
-        Some(track.seen.last().map_or_else(Instant::now, |newest| newest.asked + EYES_EVERY))
+        Some(track.seen.last().map_or_else(Instant::now, |newest| newest.asked + every))
     }
 
     /// Looks at the ship that fight-back watches on `link`, a connection of its own, so that its course comes from more
-    /// looks than the daemon's one each tick.
-    pub(crate) async fn look(&self, link: &mut impl GhostClient) {
-        let Some(ball_id) = self.watched() else {
-            return;
-        };
+    /// looks than the daemon's one each tick. Where a helm steers by the looks, `with_nose`, it also asks where the nose
+    /// points, and returns the ship looked at, what the look tells the helm, and how the ship moves by its course.
+    pub(crate) async fn look(&self, link: &mut impl GhostClient, with_nose: bool) -> Option<(Value, helm::Look, Vec3)> {
+        let ball_id = self.watched()?;
         let asked = Instant::now();
-        let [state, way] = Track::ask(link, &ball_id).await;
+        let [state, way, input] = Track::ask_more(link, &ball_id, with_nose).await;
         // Only what can be read: fire-back's own look tells when the target cannot be.
-        if state.is_some() && way.is_some() {
-            let mut track = self.track.lock().expect("nothing panics while holding it");
-            track.saw(&ball_id, asked, state, way);
-        }
+        let (state, way) = state.zip(way)?;
+        let look = input.and_then(|input| helm::Look::read(asked, &state, &way, &input));
+        let mut track = self.track.lock().expect("nothing panics while holding it");
+        let sight = track.saw(&ball_id, asked, Some(state), Some(way));
+        let velocity = sight.and_then(|sight| sight.target_velocity()).unwrap_or([0.0; 3]);
+        Some((ball_id, look?, velocity))
+    }
+
+    /// The moves that fight-back asked for since the daemon last took them, at the ship that it shoots at.
+    pub(crate) fn take_moves(&self) -> Option<(Value, FightMoves)> {
+        let moves = self.moves.lock().expect("nothing panics while holding it").take()?;
+        Some((self.watched()?, moves))
+    }
+
+    /// Whether no Leap may be on, by what the guns did: right after an order to fire, as its slug may not have left yet,
+    /// and from `before` the tick at `tick` on, when a gun may be ready to fire then.
+    pub(crate) fn holds_leaps(&self, tick: Instant, before: Duration) -> bool {
+        let guns = self.guns.lock().expect("nothing panics while holding it");
+        let loading = self.loading.lock().expect("nothing panics while holding it");
+        let leaves_within = Duration::from_secs_f64(LAUNCH_S) + LEAVES_WITHIN;
+        let fires_now = guns.iter().any(|(_, fired)| fired.is_some_and(|fired| fired.elapsed() < leaves_within));
+        let ready = |(gun, fired): &(Value, Option<Instant>)| !loading.contains(gun) && fired.is_none_or(|at| tick >= at + CYCLES_FROM);
+        fires_now || Instant::now() + before >= tick && guns.iter().any(ready)
     }
 }
 
@@ -2611,10 +2653,13 @@ pub(crate) async fn shoot_back(
     client: &mut impl GhostClient,
     module_id: &Value,
     target: &str,
+    moves: Option<FightMoves>,
     options: &RunOptions,
 ) -> Result<Value> {
     let kept = || options.fight_track.track.lock().expect("nothing panics while holding it");
     *options.fight_track.watched.lock().expect("nothing panics while holding it") = Some((json!(target), Instant::now()));
+    let moves_on = moves.is_some();
+    *options.fight_track.moves.lock().expect("nothing panics while holding it") = moves;
     let mut track = std::mem::take(&mut *kept());
     let sight = track.look(client, &json!(target)).await;
     let knows_course = track.knows_course();
@@ -2629,13 +2674,31 @@ pub(crate) async fn shoot_back(
     let others = modules.iter().filter(|module| module["module_id"] != *module_id && module["online"] == true);
     let others = others.filter(|module| name.is_some_and(|name| module["name"] == *name)).map(|module| &module["module_id"]);
     let (mut guns, mut failed) = (Vec::new(), None);
-    for gun in std::iter::once(module_id).chain(others) {
-        let why = why_held_up(&abilities, gun);
+    let ids: Vec<Value> = std::iter::once(module_id).chain(others).cloned().collect();
+    // The helm of a fight by moves lets go of its Leaps for a gun that may fire, and no slug leaves during one.
+    let leaping = moves_on && sight.as_ref().is_some_and(|sight| sight.leaping);
+    // A gun reads ready until the game starts the cycle of an order, and a look that comes early may find it so.
+    let ordered = options.fight_track.guns.lock().expect("nothing panics while holding it").clone();
+    let cycles = |gun: &Value| ordered.iter().any(|(id, at)| id == gun && at.is_some_and(|at| at.elapsed() < CYCLES_FROM));
+    for gun in &ids {
+        let why = if leaping {
+            Some("leaping".to_owned())
+        } else if cycles(gun) {
+            Some("cooldown".to_owned())
+        } else {
+            why_held_up(&abilities, gun)
+        };
         match fire_back(client, gun, why.as_deref(), target, sight.as_ref(), options).await {
             Ok(answer) => guns.push(answer),
             Err(err) => failed = failed.or(Some(err)),
         }
     }
+    let mut fired = options.fight_track.guns.lock().expect("nothing panics while holding it");
+    let last = |gun: &Value| fired.iter().find(|(id, _)| id == gun).and_then(|(_, at)| *at);
+    let now = Instant::now();
+    let fires = |gun: &Value| guns.iter().any(|answer| answer["module_id"] == *gun && answer["fired"] == true);
+    *fired = ids.iter().map(|gun| (gun.clone(), if fires(gun) { Some(now) } else { last(gun) })).collect();
+    drop(fired);
     match failed.filter(|_| guns.is_empty()) {
         Some(err) => Err(err),
         None => Ok(json!({"fired": guns.iter().any(|gun| gun["fired"] == true), "guns": guns})),
@@ -2663,8 +2726,8 @@ async fn fire_back(
     };
     match why {
         None => {}
-        // It fires again once its cycle is over.
-        Some(why @ ("cooldown" | "active")) => return not_now(why),
+        // It fires again once its cycle is over, or the Leap.
+        Some(why @ ("cooldown" | "active" | "leaping")) => return not_now(why),
         Some("empty") => {
             if was_loading || load(client, module_id).await.context("the gun is out of charges")? {
                 loading().push(module_id.clone());
@@ -3049,7 +3112,7 @@ mod tests {
     async fn the_lead_meets_a_target_that_goes_round_where_its_circle_takes_it() {
         let course = Course { at_s: 0.0, place: [0.0, 14_000.0, 0.0], velocity: [400.0, 0.0, 0.0], turns: [0.0, 0.0, 0.1] };
         let (at, ship, bearing) = (Instant::now(), [0.0; 3], Default::default());
-        let sight = Sight { at, ship, ship_velocity: [0.0; 3], target: course.place, course: Some(course), bearing, target_radius_m: 0.0, solar_system_id: None, coast_tau_s: COAST_TAU_S };
+        let sight = Sight { at, ship, ship_velocity: [0.0; 3], target: course.place, course: Some(course), bearing, target_radius_m: 0.0, solar_system_id: None, coast_tau_s: COAST_TAU_S, leaping: false };
         let aim = aim_after(&sight, 8_000.0, 0.05).unwrap();
         let closest_m = (500..40_000)
             .map(|step| f64::from(step) * 1e-4)
@@ -4664,7 +4727,7 @@ mod tests {
             let (ship, ship_velocity, target) = (game.position, game.velocity, game.npcs[0].from);
             let (at, bearing, coast_tau_s) = (Instant::now(), Default::default(), COAST_TAU_S);
             let course = Some(Course { at_s: 0.0, place: target, velocity: [0.0; 3], turns: [0.0; 3] });
-            let sight = Sight { at, ship, ship_velocity, target, course, bearing, target_radius_m: 0.0, solar_system_id: None, coast_tau_s };
+            let sight = Sight { at, ship, ship_velocity, target, course, bearing, target_radius_m: 0.0, solar_system_id: None, coast_tau_s, leaping: false };
             let (muzzle, end) = way_after(&sight, aim_after(&sight, 8_000.0, 0.05).unwrap().to, 8_000.0, 1.5);
             let out = add(muzzle, scale(normalize(sub(end, muzzle)).unwrap(), 8_000.0));
             game.players[0].1 = if game.time_s < 8.0 { out } else { add(SHIP, [0.0, -40_000.0, 0.0]) };

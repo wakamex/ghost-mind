@@ -28,6 +28,8 @@ pub(crate) mod jump;
 pub(crate) mod laid_cast;
 pub mod leap;
 #[cfg(test)]
+pub(crate) mod hunter_game;
+#[cfg(test)]
 pub(crate) mod leap_game;
 pub mod nav;
 pub(crate) mod pace;

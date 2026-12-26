@@ -18,7 +18,7 @@ use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, EscapeMode, EscapeTick, FUEL_PRINTER, GoalFailure, GoalKind,
     GoalTick, IndustryJobState, IndustrySlot, Outcome, ResourceSlot, ShipCommand, StackWatch,
     active_step_parked_ok, arbitrate, assess_live_duel, book_craft, book_jobs_gone, book_round, current_step, escape_needed,
-    execute_arbiter_command, flees_raiders, flies_on, goal_contains_craft, is_indoors, is_safe_but_hurt, leave_lookout,
+    execute_arbiter_command, fight_moves, flees_raiders, flies_on, goal_contains_craft, is_indoors, is_safe_but_hurt, leave_lookout,
     log_order, mark_one_shot_goal_completed, mission_to_active_goal, parse_industry_slots, partner, progress_of, retire,
     should_use_leap, spars_with, stands_raiders, want_ship,
 };
@@ -31,7 +31,8 @@ use crate::daemon::{
 use crate::duel::{DuelAssessment, DuelPolicy, InFightLensTracker, WhenAttacked};
 use crate::exec::Progress;
 use crate::exec::cast::CAUGHT_BY_OTHERS;
-use crate::exec::combat::{FightTrack, NO_TARGET};
+use crate::exec::combat::helm::{self, Helm};
+use crate::exec::combat::{FightMoves, FightTrack, NO_TARGET, SHOT_MIN_CAP_MJ, helm_of};
 use crate::exec::fit::execute_rename_ship;
 use crate::exec::gun_power::gun_switch;
 use crate::exec::harvest::summarize_harvest_site_snapshot;
@@ -90,6 +91,9 @@ const FUEL_CAST_RESERVE_KG: f64 = 500.0;
 const MAX_GOAL_CONSECUTIVE_FAILURES: u32 = 5;
 /// How often a flight without the daemon looks at the game at least.
 const RUN_TICK: Duration = Duration::from_secs(1);
+/// So long before a tick at which a gun may fire, the helm of a fight lets go of its Leap: a look and the time that the game
+/// takes for the order.
+const HOLDS_BEFORE_TICK: Duration = Duration::from_millis(300);
 /// Why a mission has ended that neither failed nor was stopped.
 const CALLED_OFF: &str = "called off";
 /// How far the place of a flight may move until it is another flight. Where a body stands is read better the
@@ -197,6 +201,11 @@ struct Session<'a, G: GhostClient> {
     ship: Aboard,
     /// A connection of its own for fight-back's looks at the ship it shoots at between the ticks, while it fights.
     fight_link: Option<G::Beside>,
+    /// The attacker of the fight, and the number from 0 to 1 by which it drew the strategy of the pilot's moves.
+    fight_roll: Option<(String, f64)>,
+    /// The helm by which the ship moves while it fights by a pilot's strategy, with the moves that it flies and a connection
+    /// of its own for its orders, so that no order waits behind the questions of a tick during a Leap.
+    fight_helm: Option<(FightMoves, Helm, G::Beside)>,
     /// The ship, by ball id, that the last step spars with, or has until the last look.
     spars_with: Option<String>,
     was_powered: bool,
@@ -219,6 +228,8 @@ struct Logged {
     mode: &'static str,
     chain: Option<String>,
     duel_gate: Option<String>,
+    /// The moves of a fight that the helm could not take.
+    fight_moves: Option<Vec<String>>,
     heat_guard: bool,
     park: bool,
 }
@@ -343,7 +354,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             started: Instant::now(),
             ticks: 0,
             status: DaemonStatus::for_current_process("arbiter", reconnects, Some("started".into())),
-            logged: Logged { mode: "Rest", chain: None, duel_gate: None, heat_guard: false, park: false },
+            logged: Logged { mode: "Rest", chain: None, duel_gate: None, fight_moves: None, heat_guard: false, park: false },
             duel_policy_path: None,
             duel_policy_written: None,
             state,
@@ -364,6 +375,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             stops_drawing: daemon.is_some_and(|daemon| daemon.render_off) && !has_stopped_drawing,
             ship: Aboard::default(),
             fight_link: None,
+            fight_roll: None,
+            fight_helm: None,
             spars_with: None,
             was_powered: true,
             ordered_flight: None,
@@ -439,6 +452,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.reload_files();
             let Some(mut tick) = self.observe().await? else { continue };
             self.shield(&mut tick).await;
+            self.free_ship_for_escape(&tick).await;
             if let Some(report) = self.hand_over_if_asked(&tick.world).await {
                 return Ok(report);
             }
@@ -553,6 +567,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return Some(report);
         }
         let had_all = self.daemon.is_some_and(|daemon| daemon.max_ticks > 0 && self.ticks >= daemon.max_ticks);
+        if had_all {
+            self.release_helm(false).await;
+        }
         had_all.then(|| self.end("idle_done", None))
     }
 
@@ -591,6 +608,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Stops the ship, unless the flight is another program's: the daemon keeps the lease for as long as its own lasts.
     async fn stop_own_flight(&mut self) {
+        self.release_helm(false).await;
         if self.client.holds_lease() {
             let _ = self.client.call("stop", json!({})).await;
         }
@@ -1112,7 +1130,22 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return None;
         }
         let policy = self.options.duel_policy.as_deref();
-        let duel = assess_live_duel(policy, rule, now_ms(), snap, ws, &self.lens_tracker)?;
+        let Some(mut duel) = assess_live_duel(policy, rule, now_ms(), snap, ws, &self.lens_tracker) else {
+            self.fight_roll = None;
+            return None;
+        };
+        // Each fight draws the strategy of the pilot's moves once, and keeps it until it ends, also while the attacker is
+        // out of view.
+        let roll = match &self.fight_roll {
+            Some((attacker, roll)) if *attacker == duel.attacker_name => *roll,
+            _ => roll(),
+        };
+        self.fight_roll = Some((duel.attacker_name.clone(), roll));
+        if let Some(policy) = policy
+            && let Some((name, lines)) = policy.draw(policy.policy_for(duel.matched_policy_pilot.as_deref()).0, roll)
+        {
+            (duel.strategy_name, duel.strategy) = (Some(name.to_owned()), lines.to_vec());
+        }
         let key = format!(
             "{}:{}:{}:{}:{}",
             duel.attacker_name,
@@ -2153,34 +2186,117 @@ impl<'a, G: GhostClient> Session<'a, G> {
         } else if self.fight_link.is_none() {
             self.fight_link = self.client.beside().await.ok();
         }
+        self.take_helm(leap.is_some()).await;
         let fight = self.fight_link.as_mut().map(|link| (&*self.options.fight_track, link));
-        self.ship.leap = wait_for_tick(tick_ends, leap, fight, &self.signals, self.client, &self.options).await;
+        let helm = self.fight_helm.as_mut().map(|(_, helm, link)| (helm, link));
+        self.ship.leap = wait_for_tick(tick_ends, leap, fight, helm, &self.signals, self.client, &self.options).await;
         self.escape.has_fled |= flees && self.ship.leap.is_none();
     }
+
+    /// Takes the helm for the moves that fire-back asked for at this tick, where its looks have a connection of their own
+    /// and no Leap of the daemon's flies, and lets go of it once fire-back no longer asks.
+    async fn take_helm(&mut self, leaps: bool) {
+        let asked = self.options.fight_track.take_moves().filter(|_| self.fight_link.is_some() && !leaps);
+        let Some((_, moves)) = asked else {
+            return self.release_helm(leaps).await;
+        };
+        if self.fight_helm.as_ref().is_some_and(|(flown, ..)| *flown == moves) {
+            return;
+        }
+        self.release_helm(false).await;
+        let helm = match helm::strategy(&moves.lines) {
+            Ok(strategy) => helm_of(self.client, strategy, moves.reach_m).await,
+            Err(err) => Err(err),
+        };
+        let helm = match helm {
+            Ok(helm) => self.client.beside().await.map(|link| (helm, link)).map_err(|err| err.context("the helm needs a connection of its own")),
+            Err(err) => Err(err),
+        };
+        match helm {
+            Ok((helm, link)) => self.fight_helm = Some((moves, helm, link)),
+            Err(err) if self.logged.fight_moves.as_ref() != Some(&moves.lines) => {
+                self.options.log_decision("fight_moves_refused", json!({"moves": moves.lines, "error": format!("{err:#}")}));
+                self.logged.fight_moves = Some(moves.lines);
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Lets go of the helm of a fight by a pilot's strategy before anything else flies the ship, once the escape no longer
+    /// fights by it, so that what flies it next finds the keys at rest. Its Leap stays on where the escape flies by one.
+    async fn free_ship_for_escape(&mut self, tick: &Tick) {
+        if self.fight_helm.is_none() {
+            return;
+        }
+        let ordered = |is: fn(&ShipCommand) -> bool| tick.orders.iter().any(|order| order.goal_id == "P0:safety" && is(&order.command));
+        if ordered(|command| matches!(command, ShipCommand::EngageTarget { .. })) && fight_moves(&tick.world).is_some() {
+            return;
+        }
+        let keeps_leap = ordered(|command| matches!(command, ShipCommand::FlyToPoint { activate_leap: true, .. }));
+        self.release_helm(keeps_leap).await;
+    }
+
+    /// Lets go of the helm of a fight, and logs how the ship moved by it.
+    async fn release_helm(&mut self, keeps_leap: bool) {
+        let Some((_, mut helm, mut link)) = self.fight_helm.take() else {
+            return;
+        };
+        helm.release(&mut link, keeps_leap).await;
+        for record in std::mem::take(&mut helm.records) {
+            self.options.log_decision("fight_moved", record);
+        }
+    }
+}
+
+/// A number from 0 to 1 that nobody can foretell.
+fn roll() -> f64 {
+    let mut bytes = [0u8; 8];
+    getrandom::getrandom(&mut bytes).expect("the system gives random bytes");
+    (u64::from_le_bytes(bytes) >> 11) as f64 / (1_u64 << 53) as f64
 }
 
 /// Waits for the next event, at most until `tick_ends`. A Leap under way gets its looks on time
 /// meanwhile, and the wait ends when it is over. While fight-back watches a ship, it looks at it as well, on a
-/// connection of its own.
+/// connection of its own, and the `helm` of a fight by a strategy steers by each look and gives its orders on another. It
+/// lets go of its Leap in time for a gun that may fire at the next tick.
 async fn wait_for_tick(
     tick_ends: Instant,
     mut leap_leg: Option<LeapUnderWay>,
     mut fight: Option<(&FightTrack, &mut impl GhostClient)>,
+    mut helm: Option<(&mut Helm, &mut impl GhostClient)>,
     signals: &EventSignals,
     client: &mut impl GhostClient,
     options: &RunOptions,
 ) -> Option<LeapUnderWay> {
+    // Whether the target was within the guns' reach at the last look, which holds back the Leaps for them.
+    let mut in_reach = true;
     loop {
-        let fight_due = fight.as_ref().and_then(|(track, _)| track.next_look());
+        let steers = helm.is_some();
+        let fight_due = fight.as_ref().and_then(|(track, _)| track.next_look(steers));
         let leap_due = leap_leg.as_ref().map(|leap| leap.due);
-        let due = [fight_due, leap_due].into_iter().flatten().fold(tick_ends, Instant::min);
+        let holds_from = tick_ends - HOLDS_BEFORE_TICK;
+        let holds_due = helm.as_ref().filter(|(helm, _)| helm.leaps() && holds_from > Instant::now()).map(|_| holds_from);
+        let due = [fight_due, leap_due, holds_due].into_iter().flatten().fold(tick_ends, Instant::min);
         let woken = signals.wait_or_timeout(due - Instant::now()).await;
         if woken || Instant::now() >= tick_ends {
             return leap_leg;
         }
         let is_due = |due: Option<Instant>| due.is_some_and(|due| due <= Instant::now());
-        if let Some((track, link)) = fight.as_mut().filter(|_| is_due(fight_due)) {
-            track.look(&mut **link).await;
+        if let Some((track, link)) = fight.as_mut() {
+            let seen = if is_due(fight_due) { track.look(&mut **link, steers).await } else { None };
+            if let Some((helm, orders_link)) = helm.as_mut() {
+                in_reach = seen.as_ref().map_or(in_reach, |(_, look, _)| norm(look.to_target) <= helm.reach_m());
+                helm.fires = in_reach && track.holds_leaps(tick_ends, HOLDS_BEFORE_TICK);
+                match seen {
+                    Some((ball_id, look, velocity)) => {
+                        helm.target_velocity = velocity;
+                        let orders = helm.steer(&ball_id, &look, SHOT_MIN_CAP_MJ);
+                        helm.give(&mut **orders_link, orders).await;
+                    }
+                    None if helm.leaps() && (helm.fires || helm.is_blind()) => helm.drop_leap(&mut **orders_link).await,
+                    None => {}
+                }
+            }
         }
         if is_due(leap_due) {
             leap_leg = Some(leap_leg?.look(client, options).await?);
